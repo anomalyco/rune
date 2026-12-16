@@ -364,12 +364,24 @@ fn encode_png_stored_roundtrips_small_and_multiblock_rgba_images() {
         }
     }
     let big_png = encode_png_stored(w, h, &big).expect("encode 200x100 stored PNG");
-    let decoder = png::Decoder::new(std::io::Cursor::new(&big_png));
-    let info = decoder.read_info().expect("read multi-block stored PNG header");
-    assert_eq!(info.info().srgb, Some(png::SrgbRenderingIntent::Perceptual));
+    let info = rune_codecs::png::read_info(&big_png, rune_codecs::DecodeLimits::default())
+        .expect("read multi-block stored PNG header");
+    assert_eq!(info.srgb, Some(rune_codecs::png::SrgbIntent::Perceptual));
     let decoded = rune_image::png_rgba8(&big_png).expect("decode multi-block stored PNG");
     assert_eq!(decoded.dimensions(), (w, h));
     assert_eq!(decoded.into_raw(), big);
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn encode_png_emits_perceptual_srgb_and_roundtrips() {
+    let rgba = [255u8, 0, 128, 255, 10, 20, 30, 0];
+    let encoded = encode_png(2, 1, &rgba).expect("encode 2x1 PNG");
+    let decoded = rune_codecs::png::decode_rgba8(&encoded, rune_codecs::DecodeLimits::default())
+        .expect("decode 2x1 PNG");
+    assert_eq!((decoded.info.width, decoded.info.height), (2, 1));
+    assert_eq!(decoded.info.srgb, Some(rune_codecs::png::SrgbIntent::Perceptual));
+    assert_eq!(decoded.pixels, rgba);
 }
 
 #[test]

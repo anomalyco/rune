@@ -85,12 +85,10 @@ fn snap_with(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, f
         .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), scale.to_string()])
         .try_run()
         .unwrap();
-    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
+    let bytes = std::fs::read(&path).unwrap();
+    let decoded = rune_codecs::png::decode_rgba8(&bytes, rune_codecs::DecodeLimits::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (info.width, buf)
+    (decoded.info.width, decoded.pixels)
 }
 
 fn px(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
@@ -281,12 +279,10 @@ fn snap_by_mark(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool
         .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), "1".to_string()])
         .try_run()
         .unwrap();
-    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
+    let bytes = std::fs::read(&path).unwrap();
+    let decoded = rune_codecs::png::decode_rgba8(&bytes, rune_codecs::DecodeLimits::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (info.width, buf)
+    (decoded.info.width, decoded.pixels)
 }
 
 fn single_glass_scene(_: &(), _: &mut Cx<()>) -> El {
@@ -887,12 +883,10 @@ fn snap_transparent_lens(name: &'static str, srgb: bool, preserve_backdrop_alpha
         .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), "1".to_string()])
         .try_run()
         .unwrap();
-    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
+    let bytes = std::fs::read(&path).unwrap();
+    let decoded = rune_codecs::png::decode_rgba8(&bytes, rune_codecs::DecodeLimits::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (info.width, buf)
+    (decoded.info.width, decoded.pixels)
 }
 
 #[test]
@@ -941,8 +935,6 @@ fn write_demo_still() {
         out.extend_from_slice(&gamma[row]);
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/fx/in-layer.png");
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path).unwrap()), w * 2, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().unwrap().write_image_data(&out).unwrap();
+    let encoded = rune_codecs::png::encode_rgba8(w * 2, h, &out).unwrap();
+    std::fs::write(path, encoded).unwrap();
 }

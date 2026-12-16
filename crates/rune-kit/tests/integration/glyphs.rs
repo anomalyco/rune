@@ -192,12 +192,8 @@ fn write_sheet(path: &std::path::Path, rows: &[Row]) {
             }
         }
     }
-    let file = std::fs::File::create(path).unwrap();
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().unwrap();
-    writer.write_image_data(&data).unwrap();
+    let encoded = rune_codecs::png::encode_rgba8(w, h, &data).unwrap();
+    std::fs::write(path, encoded).unwrap();
 }
 
 #[test]
