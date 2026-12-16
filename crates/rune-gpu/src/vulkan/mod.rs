@@ -17,6 +17,9 @@ pub mod instance;
 pub mod exports;
 pub(crate) mod pass_state;
 #[cfg(test)]
+#[path = "command_soundness_tests.rs"]
+mod command_soundness_tests;
+#[cfg(test)]
 mod pass_state_tests;
 pub mod pipeline;
 pub mod query;
@@ -591,7 +594,7 @@ pub(crate) fn validate_buffer_span(buf_size: u64, offset: u64, size: u64) -> Res
 }
 
 /// Validates copy bounds and computes texel-unit `buffer_row_length` (P1-8).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn build_buf_img_copy(
     buf_size: u64,
     buffer_offset: u64,
@@ -602,65 +605,18 @@ pub(crate) fn build_buf_img_copy(
     origin: Origin3d,
     extent: Extent3d,
 ) -> Result<vk::BufferImageCopy, VulkanError> {
-    if mip_level >= tex.mip_level_count() {
-        return Err(VulkanError::InvalidArgument("copy mip_level out of bounds"));
-    }
-    let mip_ext = tex.extent().mip_level_size(mip_level, tex.inner.dimension);
-    if origin.x.checked_add(extent.width).is_none_or(|e| e > mip_ext.width)
-        || origin.y.checked_add(extent.height).is_none_or(|e| e > mip_ext.height)
-    {
-        return Err(VulkanError::InvalidArgument("copy texture extent out of bounds"));
-    }
-    let (bw, bh) = tex.format().block_dimensions();
-    let block_bytes = tex.format().block_copy_size(None).unwrap_or(4).max(1);
-    let row_blocks = extent.width.div_ceil(bw);
-    let min_row_bytes = row_blocks.saturating_mul(block_bytes);
-    let row_stride = if bytes_per_row == 0 {
-        min_row_bytes
-    } else if bytes_per_row < min_row_bytes || !bytes_per_row.is_multiple_of(block_bytes) {
-        return Err(VulkanError::InvalidArgument("invalid bytes_per_row for texture format"));
-    } else {
-        bytes_per_row
-    };
-    let rows_in_blocks = extent.height.div_ceil(bh);
-    let img_rows_blocks = if rows_per_image == 0 { rows_in_blocks } else { rows_per_image.div_ceil(bh).max(rows_in_blocks) };
-    let slices = extent.depth_or_array_layers.max(1);
-    let total_bytes = if slices == 1 {
-        u64::from(rows_in_blocks.saturating_sub(1))
-            .saturating_mul(u64::from(row_stride))
-            .saturating_add(u64::from(min_row_bytes))
-    } else {
-        u64::from(slices - 1)
-            .saturating_mul(u64::from(img_rows_blocks))
-            .saturating_mul(u64::from(row_stride))
-            .saturating_add(
-                u64::from(rows_in_blocks.saturating_sub(1))
-                    .saturating_mul(u64::from(row_stride))
-                    .saturating_add(u64::from(min_row_bytes)),
-            )
-    };
-    validate_buffer_span(buf_size, buffer_offset, total_bytes)?;
-
-    // P1-8: Vulkan `bufferRowLength` is in TEXELS (`(bytes_per_row / block_bytes) * block_width`).
-    let buffer_row_length = if bytes_per_row > 0 { (bytes_per_row / block_bytes).saturating_mul(bw) } else { 0 };
-    let is_3d = tex.inner.dimension == TextureDimension::D3;
-    Ok(vk::BufferImageCopy {
+    pass_state::build_buf_img_copy_checked(
+        buf_size,
         buffer_offset,
-        buffer_row_length,
-        buffer_image_height: rows_per_image,
-        image_subresource: vk::ImageSubresourceLayers {
-            aspect_mask: texture_aspect_flags(tex.format(), TextureAspect::All),
-            mip_level,
-            base_array_layer: if is_3d { 0 } else { origin.z },
-            layer_count: if is_3d { 1 } else { slices },
-        },
-        image_offset: vk::Offset3D { x: origin.x as i32, y: origin.y as i32, z: if is_3d { origin.z as i32 } else { 0 } },
-        image_extent: vk::Extent3D {
-            width: extent.width,
-            height: extent.height,
-            depth: if is_3d { slices } else { 1 },
-        },
-    })
+        bytes_per_row,
+        rows_per_image,
+        tex,
+        mip_level,
+        origin,
+        extent,
+        TextureAspect::All,
+    )?
+    .ok_or(VulkanError::InvalidArgument("copy texture extent must be non-zero"))
 }
 
 pub(crate) const fn state_for_layout(layout: vk::ImageLayout) -> ImageAccessState {
