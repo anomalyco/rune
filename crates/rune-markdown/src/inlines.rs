@@ -60,6 +60,9 @@ impl<'a> InlineCtx<'a, '_> {
 
 enum Tok<'a> {
     Text(Range<usize>),
+    /// Unmodified slice emitted verbatim without bare-URL or smart-punctuation rewriting
+    /// (used for backslash-escaped ASCII punctuation and angle-bracket autolinks).
+    RawText(Range<usize>),
     TextOwned(Cow<'a, str>, Range<usize>),
     Code(Cow<'a, str>, Range<usize>),
     InlineMath(Cow<'a, str>, Range<usize>),
@@ -162,8 +165,8 @@ fn parse_segmap<'a>(
                     text_start = i;
                 } else if i + 1 < end && bytes[i + 1].is_ascii_punctuation() {
                     flush_text(&mut toks, text_start, i);
-                    // Emit just the escaped character with its own source range.
-                    toks.push(Tok::Text(i + 1..i + 2));
+                    // Emit just the escaped character verbatim with its own source range.
+                    toks.push(Tok::RawText(i + 1..i + 2));
                     i += 2;
                     text_start = i;
                 } else {
@@ -300,7 +303,7 @@ fn parse_segmap<'a>(
                         id: Cow::Borrowed(""),
                     };
                     toks.push(Tok::Start(tag, full.clone(), i..in_s));
-                    toks.push(Tok::Text(in_s..in_e));
+                    toks.push(Tok::RawText(in_s..in_e));
                     toks.push(Tok::End(TagEnd::Link, full, in_e..total_e));
                     i = total_e;
                     text_start = i;
@@ -342,29 +345,12 @@ fn parse_segmap<'a>(
                     i += 1;
                 }
             }
-            b'.' if enable_smart && i + 2 < end && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' => {
-                flush_text(&mut toks, text_start, i);
-                toks.push(Tok::TextOwned(Cow::Borrowed("\u{2026}"), segs.span(i, i + 3)));
-                i += 3;
-                text_start = i;
-            }
-            b'-' if enable_smart && i + 1 < end && bytes[i + 1] == b'-' => {
-                flush_text(&mut toks, text_start, i);
-                if i + 2 < end && bytes[i + 2] == b'-' {
-                    toks.push(Tok::TextOwned(Cow::Borrowed("\u{2014}"), segs.span(i, i + 3)));
-                    i += 3;
-                } else {
-                    toks.push(Tok::TextOwned(Cow::Borrowed("\u{2013}"), segs.span(i, i + 2)));
-                    i += 2;
-                }
-                text_start = i;
-            }
             _ => i += 1,
         }
     }
     flush_text(&mut toks, text_start, end);
     delims.process(&mut toks, None);
-    emit_tokens(toks, segs, ctx.options.bare_autolinks(), out);
+    emit_tokens(toks, segs, ctx.options.bare_autolinks(), enable_smart, out);
 }
 
 #[inline]

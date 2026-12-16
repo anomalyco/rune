@@ -519,11 +519,18 @@ fn reference_expansion_budget_caps_owned_clones() {
 
 #[test]
 fn comment_bare_url_depth_paren_math_and_html5_entities() {
-    // Repeated unclosed HTML comments before a closing comment stay linear and emit the tail.
+    // Repeated `<!--` openers before the first `-->` stay linear and form one HTML comment
+    // per CommonMark 0.31.2 §6.6 (no restriction against inner `--` or nested `<!--`).
     // Prefix non-space text so the line does not start a type-2 HTML block (CommonMark §4.6).
     let comments = format!("x {}a-->", "<!-- ".repeat(5_000));
     let cevs = events_only(&comments, Options::empty());
-    assert!(cevs.iter().any(|e| matches!(e, Event::InlineHtml(h) if h == "<!-- a-->")));
+    assert!(
+        cevs.iter()
+            .any(|e| matches!(e, Event::InlineHtml(h) if h.as_ref() == &comments[2..])),
+    );
+    let unclosed_comments = format!("x {}", "<!-- ".repeat(5_000));
+    let ucevs = events_only(&unclosed_comments, Options::empty());
+    assert!(!ucevs.iter().any(|e| matches!(e, Event::InlineHtml(_))));
 
     // Repeated invalid bare-URL prefixes stay linear; following valid URL still links.
     let bad_urls = format!("{} https://good.example", "(https://x/".repeat(5_000));
