@@ -400,3 +400,99 @@ fn populate_data_object_writes_native_url_formats_and_text_fallback() {
         assert!(!formats_file.contains(&url_a_format()));
     }
 }
+
+fn decode_hdrop(raw: &[u8]) -> Vec<String> {
+    assert!(raw.len() >= 22, "CF_HDROP buffer too short: {}", raw.len());
+    assert_eq!(&raw[0..4], &20u32.to_le_bytes());
+    assert_eq!(&raw[16..20], &1u32.to_le_bytes());
+    let units: Vec<u16> =
+        raw[20..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let mut paths = Vec::new();
+    let mut idx = 0;
+    while idx < units.len() {
+        let end = units[idx..].iter().position(|&u| u == 0).expect("NUL-terminated CF_HDROP path");
+        if end == 0 {
+            idx += 1;
+            break;
+        }
+        paths.push(String::from_utf16_lossy(&units[idx..idx + end]));
+        idx += end + 1;
+    }
+    assert!(units[idx..].iter().all(|&u| u == 0), "trailing non-zero bytes after double-NUL");
+    paths
+}
+
+#[test]
+fn cf_hdrop_rejects_interior_nul_injection_and_skips_empty_paths() {
+    let only_invalid = DragItem::new()
+        .file("")
+        .file("\0")
+        .file("C:\\Windows\\notepad.exe\0C:\\evil\\payload.exe");
+    assert!(drop_files(&only_invalid).is_none());
+
+    let mixed = DragItem::new()
+        .file("")
+        .file("C:\\Windows\\notepad.exe\0C:\\evil\\payload.exe")
+        .file("C:/nonexistent-rune-test-a/first.txt")
+        .file(r"D:\nonexistent-rune-test-b\second.txt");
+    let expected = vec![
+        r"C:\nonexistent-rune-test-a\first.txt".to_owned(),
+        r"D:\nonexistent-rune-test-b\second.txt".to_owned(),
+    ];
+
+    let h = drop_files(&mixed).expect("valid CF_HDROP");
+    // SAFETY: `h` is a newly allocated owned `HGLOBAL` returned by `drop_files`.
+    let raw_drop = unsafe {
+        let size = rune_win32::Win32::System::Memory::GlobalSize(h);
+        let ptr = rune_win32::Win32::System::Memory::GlobalLock(h);
+        assert!(!ptr.is_null());
+        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+        rune_win32::Win32::System::Memory::GlobalUnlock(h);
+        rune_win32::Win32::Foundation::GlobalFree(h);
+        bytes
+    };
+    assert_eq!(decode_hdrop(&raw_drop), expected);
+
+    // SAFETY: in-process COM/OLE data object test (no window, no DoDragDrop, no clipboard).
+    unsafe {
+        let _ole = OleGuard::init().expect("OleInitialize");
+
+        let data_empty = populate_data_object(&only_invalid).expect("IDataObject");
+        let empty_fmts = enumerated_formats(&data_empty);
+        assert!(!empty_fmts.contains(&CF_HDROP));
+        assert!(!empty_fmts.contains(&CF_UNICODETEXT));
+
+        let data_mixed = populate_data_object(&mixed).expect("IDataObject");
+        assert_eq!(decode_hdrop(&read_data_object_format(&data_mixed, CF_HDROP)), expected);
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&read_data_object_format(
+                &data_mixed,
+                CF_UNICODETEXT,
+            ))
+            .as_deref(),
+            Some(r"C:\nonexistent-rune-test-a\first.txt"),
+        );
+
+        let invalid_with_url = DragItem::new()
+            .file("")
+            .file("C:\\a.txt\0C:\\evil.exe")
+            .url("https://example.com/fallback");
+        let data_url = populate_data_object(&invalid_with_url).expect("IDataObject");
+        assert_eq!(
+            crate::clipboard::windows::decode_url_w(&read_data_object_format(
+                &data_url,
+                url_w_format(),
+            ))
+            .as_deref(),
+            Some("https://example.com/fallback"),
+        );
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&read_data_object_format(
+                &data_url,
+                CF_UNICODETEXT,
+            ))
+            .as_deref(),
+            Some("https://example.com/fallback"),
+        );
+    }
+}

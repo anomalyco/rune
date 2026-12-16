@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use rune_core::com::ole::{IDataObject, IDataObjectVtbl, IEnumFORMATETC, IStream};
@@ -33,7 +33,10 @@ use rune_win32::Win32::UI::Shell::{
 };
 use rune_win32::core::BOOL;
 
-use super::ole_com::{IDataObjectAsyncCapability, IDataObjectAsyncCapabilityVtbl, ffi_guard_hr};
+use super::ole_com::{
+    IDataObjectAsyncCapability, IDataObjectAsyncCapabilityVtbl, PromiseStaging,
+    StreamMediumReleaseCom, ffi_guard_hr,
+};
 use super::promise::{PromisedFile, create_staging_dir, unique_promise_names};
 
 const FILE_ATTR_NORMAL: u32 = rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
@@ -66,7 +69,7 @@ pub(super) fn wrap_with_promises(
         inner,
         promises,
         names,
-        staging_dir: Mutex::new(None),
+        staging: PromiseStaging::new(),
         async_mode: AtomicBool::new(true),
         in_operation: AtomicBool::new(false),
     })
@@ -145,28 +148,14 @@ struct PromiseDataObject {
     inner: ComPtr<IDataObject>,
     promises: Vec<PromisedFile>,
     names: Vec<String>,
-    staging_dir: Mutex<Option<PathBuf>>,
+    staging: Arc<PromiseStaging>,
     async_mode: AtomicBool,
     in_operation: AtomicBool,
 }
 
 impl PromiseDataObject {
     fn ensure_staging_dir(&self) -> std::io::Result<PathBuf> {
-        let existing = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(dir) = existing {
-            return Ok(dir);
-        }
-        let fresh = create_staging_dir()?;
-        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.as_ref() {
-            let winner = existing.clone();
-            drop(guard);
-            std::fs::remove_dir_all(&fresh).ok();
-            return Ok(winner);
-        }
-        *guard = Some(fresh.clone());
-        drop(guard);
-        Ok(fresh)
+        self.staging.ensure_dir(create_staging_dir)
     }
 
     fn materialize_index(&self, idx: usize) -> std::io::Result<PathBuf> {
@@ -180,16 +169,7 @@ impl PromiseDataObject {
     }
 
     fn cleanup_staging(&self) {
-        let dir = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(dir) = dir else { return };
-        if let Err(err) = std::fs::remove_dir_all(&dir)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                *guard = Some(dir);
-            }
-        }
+        self.staging.request_cleanup();
     }
 
     unsafe fn get_data(&self, pformatetcin: *const FORMATETC, pmedium: *mut STGMEDIUM) -> HResult {
@@ -239,11 +219,12 @@ impl PromiseDataObject {
                 Ok(idx) => idx,
                 Err(hr) => return hr,
             };
+            let lease = self.staging.begin_stream();
             let Ok(path) = self.materialize_index(idx) else {
                 return HResult::E_FAIL;
             };
             let wide_path = super::windows::wide(&path.to_string_lossy());
-            let mut stream: *mut c_void = ptr::null_mut();
+            let mut raw_stream: *mut c_void = ptr::null_mut();
             // SAFETY: `wide_path` is a NUL-terminated UTF-16 path to the staged file.
             let hr = HResult(unsafe {
                 SHCreateStreamOnFileEx(
@@ -252,22 +233,29 @@ impl PromiseDataObject {
                     FILE_ATTR_NORMAL,
                     FALSE,
                     ptr::null_mut(),
-                    &mut stream,
+                    &mut raw_stream,
                 )
             });
-            if hr.is_err() || stream.is_null() {
-                if !stream.is_null() {
-                    // SAFETY: release any stream populated despite a failing `HRESULT`.
-                    drop(unsafe { ComPtr::<IStream>::from_raw(stream) });
-                }
+            // SAFETY: adopt any non-null `IStream` returned by `SHCreateStreamOnFileEx` so it
+            // drops automatically if `hr` failed or transfers into `StreamMediumReleaseCom`.
+            let stream = unsafe { ComPtr::<IStream>::from_raw(raw_stream) };
+            if hr.is_err() {
                 return HResult::E_FAIL;
             }
+            let Some(stream) = stream else {
+                return HResult::E_FAIL;
+            };
+            let releaser = StreamMediumReleaseCom::create(stream.clone(), lease);
             // SAFETY: caller thunk verified `pmedium` is a valid writable `STGMEDIUM` out-pointer.
+            // For `TYMED_ISTREAM`, `ReleaseStgMedium` calls `pstm->Release()` and then
+            // `pUnkForRelease->Release()`, so `releaser` owns an independent `AddRef`'d clone
+            // while `STGMEDIUM.u.pstm` keeps the original reference (`2 -> 1` on `pstm`, then
+            // `1 -> 0` in `StreamMediumReleaseCom::drop` strictly before dropping `lease`).
             unsafe {
                 *pmedium = STGMEDIUM {
                     tymed: TYMED_ISTREAM as u32,
-                    u: STGMEDIUM_0 { pstm: stream },
-                    pUnkForRelease: ptr::null_mut(),
+                    u: STGMEDIUM_0 { pstm: stream.into_raw() },
+                    pUnkForRelease: releaser.into_raw(),
                 };
             }
             return HResult::S_OK;
@@ -396,9 +384,7 @@ impl PromiseDataObject {
 
 impl Drop for PromiseDataObject {
     fn drop(&mut self) {
-        if let Some(dir) = self.staging_dir.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-            std::fs::remove_dir_all(&dir).ok();
-        }
+        self.staging.request_cleanup();
     }
 }
 

@@ -9,8 +9,15 @@
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
-use rune_core::com::ole::IDataObject;
-use rune_core::com::{ComInterface, ComPtr, Guid, HResult, IUnknownVtbl, ffi_guard_or};
+use core::sync::atomic::AtomicU32;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use rune_core::com::ole::{IDataObject, IStream};
+use rune_core::com::{
+    ComInterface, ComPtr, ComServer, Guid, HResult, IUnknown, IUnknownVtbl, ffi_guard_or,
+    iunknown_vtbl_for_slot,
+};
 use rune_win32::Win32::Foundation::{HWND, POINT};
 use rune_win32::Win32::System::Ole::DROPEFFECT;
 use rune_win32::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
@@ -163,4 +170,204 @@ pub(super) unsafe fn create_shell_data_object(
     hr.ok().ok()?;
     // SAFETY: `SHCreateDataObject` succeeded and transferred one owned `IDataObject` reference.
     unsafe { ComPtr::from_raw(out) }
+}
+
+struct StagingState {
+    dir: Option<PathBuf>,
+    retired_dirs: Vec<PathBuf>,
+    open_streams: usize,
+    cleanup_pending: bool,
+}
+
+/// Shared lifecycle state for a promised-file staging directory and its live `IStream` handles.
+///
+/// Tracks the active staging path, previously retired paths waiting on deletion retry, active
+/// stream count, and deferred-cleanup flag behind a single mutex so `EndOperation` and
+/// `PromiseDataObject::drop` never race with stream creation, never delete sibling staged files
+/// while another stream is open, never overwrite or lose a retired directory when a newer one is
+/// installed, and never leak the directory when the data object is released before its `STGMEDIUM`.
+pub(super) struct PromiseStaging {
+    state: Mutex<StagingState>,
+}
+
+/// RAII guard holding one active stream count against a [`PromiseStaging`] directory.
+pub(super) struct StreamLease {
+    staging: Arc<PromiseStaging>,
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        self.staging.release_stream();
+    }
+}
+
+impl PromiseStaging {
+    /// Creates an empty staging-directory tracker with no directory and no open streams.
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(StagingState {
+                dir: None,
+                retired_dirs: Vec::new(),
+                open_streams: 0,
+                cleanup_pending: false,
+            }),
+        })
+    }
+
+    /// Increments the active stream count before staging or opening a file, returning a lease that
+    /// decrements it on drop and runs any deferred cleanup once the count reaches zero.
+    pub(super) fn begin_stream(self: &Arc<Self>) -> StreamLease {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.open_streams =
+            state.open_streams.checked_add(1).expect("open promise stream count overflow");
+        drop(state);
+        StreamLease { staging: Arc::clone(self) }
+    }
+
+    /// Returns the existing staging directory, or calls `create` outside the lock and stores the
+    /// winning directory (removing or retiring any losing concurrent directory).
+    pub(super) fn ensure_dir(
+        &self,
+        create: impl FnOnce() -> std::io::Result<PathBuf>,
+    ) -> std::io::Result<PathBuf> {
+        let existing = self.state.lock().unwrap_or_else(|e| e.into_inner()).dir.clone();
+        if let Some(dir) = existing {
+            return Ok(dir);
+        }
+        let fresh = create()?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = state.dir.as_ref() {
+            let winner = existing.clone();
+            drop(state);
+            self.remove_dirs_or_retire(vec![fresh]);
+            return Ok(winner);
+        }
+        state.dir = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// Removes the active staging directory and any retired directories outside the lock when no
+    /// streams are open; otherwise marks cleanup pending so the final [`StreamLease`] removes them
+    /// once all streams close.
+    pub(super) fn request_cleanup(&self) {
+        let dirs = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.open_streams > 0 {
+                state.cleanup_pending = true;
+                Vec::new()
+            } else {
+                state.cleanup_pending = false;
+                let mut dirs = std::mem::take(&mut state.retired_dirs);
+                if let Some(dir) = state.dir.take() {
+                    dirs.push(dir);
+                }
+                dirs
+            }
+        };
+        self.remove_dirs_or_retire(dirs);
+    }
+
+    fn release_stream(&self) {
+        let dirs = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.open_streams = state.open_streams.saturating_sub(1);
+            if state.open_streams == 0 {
+                let mut dirs = std::mem::take(&mut state.retired_dirs);
+                if state.cleanup_pending {
+                    state.cleanup_pending = false;
+                    if let Some(dir) = state.dir.take() {
+                        dirs.push(dir);
+                    }
+                }
+                dirs
+            } else {
+                Vec::new()
+            }
+        };
+        self.remove_dirs_or_retire(dirs);
+    }
+
+    fn remove_dirs_or_retire(&self, dirs: Vec<PathBuf>) {
+        if dirs.is_empty() {
+            return;
+        }
+        let mut failed = Vec::new();
+        for dir in dirs {
+            if let Err(err) = std::fs::remove_dir_all(&dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                failed.push(dir);
+            }
+        }
+        if !failed.is_empty() {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.retired_dirs.extend(failed);
+        }
+    }
+}
+
+impl Drop for PromiseStaging {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if state.open_streams == 0 {
+            for dir in state.retired_dirs.drain(..) {
+                std::fs::remove_dir_all(&dir).ok();
+            }
+            if let Some(dir) = state.dir.take() {
+                std::fs::remove_dir_all(&dir).ok();
+            }
+        }
+    }
+}
+
+/// `IUnknown` `STGMEDIUM::pUnkForRelease` server owning an independent `IStream` reference
+/// alongside its [`StreamLease`].
+///
+/// For `TYMED_ISTREAM`, `ReleaseStgMedium` calls `pstm->Release()` and then
+/// `pUnkForRelease->Release()`, so callers must pass a distinct `AddRef`'d `ComPtr<IStream>` here
+/// while leaving the original reference in `STGMEDIUM::u.pstm`. `ReleaseStgMedium` releases `pstm`
+/// (`2 -> 1`) and then this object, whose fields drop in declaration order so `_stream` closes the
+/// OS file handle (`1 -> 0`) strictly before `_lease` decrements `open_streams` and runs any
+/// deferred staging-directory removal.
+#[repr(C)]
+pub(super) struct StreamMediumReleaseCom {
+    vtbl: *const IUnknownVtbl,
+    refs: AtomicU32,
+    _stream: ComPtr<IStream>,
+    _lease: StreamLease,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(StreamMediumReleaseCom, vtbl) == 0);
+};
+
+// SAFETY: `StreamMediumReleaseCom` is `#[repr(C)]` with its single `IUnknownVtbl` pointer at slot
+// 0, allocated via `Box::into_raw` with initial refcount 1. `IUnknown::IID` is answered with the
+// canonical slot-0 pointer by `iunknown_vtbl_for_slot`.
+unsafe impl ComServer for StreamMediumReleaseCom {
+    fn ref_count(&self) -> &AtomicU32 {
+        &self.refs
+    }
+
+    unsafe fn query_interface(_this: *mut Self, _iid: &Guid) -> Option<*mut c_void> {
+        None
+    }
+}
+
+impl StreamMediumReleaseCom {
+    const VTBL: IUnknownVtbl = iunknown_vtbl_for_slot::<Self, 0>();
+
+    /// Allocates an owned `IUnknown` (refcount 1) that releases `stream` before dropping `lease`.
+    pub(super) fn create(stream: ComPtr<IStream>, lease: StreamLease) -> ComPtr<IUnknown> {
+        let raw = Box::into_raw(Box::new(Self {
+            vtbl: &Self::VTBL,
+            refs: AtomicU32::new(1),
+            _stream: stream,
+            _lease: lease,
+        }))
+        .cast::<c_void>();
+        // SAFETY: `raw` is a non-null `StreamMediumReleaseCom` with `IUnknownVtbl` at offset 0
+        // and initial refcount 1.
+        unsafe { ComPtr::from_raw(raw).unwrap_unchecked() }
+    }
 }
