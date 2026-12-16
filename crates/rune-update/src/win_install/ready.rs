@@ -403,16 +403,82 @@ pub fn should_retire_ready(
     if is_reparse_or_symlink(&meta) || !meta.is_dir() || !dir_lock_free(path) {
         return false;
     }
-    match parse_ready_owner(rest) {
+    let is_pid_owned = match parse_ready_owner(rest) {
         ReadyOwner::Unknown => return false,
         ReadyOwner::Pid { pid } if pid != ctx.self_pid && !process_gone(pid) => return false,
         ReadyOwner::LegacySha if !is_older_than(&meta, LEGACY_READY_GRACE) => return false,
-        ReadyOwner::Pid { .. } | ReadyOwner::LegacySha => {}
+        ReadyOwner::Pid { .. } => true,
+        ReadyOwner::LegacySha => false,
+    };
+    if is_pid_owned {
+        let exe_path = path.join(ctx.exe);
+        match std::fs::symlink_metadata(&exe_path) {
+            Ok(m) if !is_reparse_or_symlink(&m) && m.is_file() => {}
+            Ok(m) if is_reparse_or_symlink(&m) => return false,
+            Ok(_) => return true,
+            Err(e) if e.kind() == ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
     }
     let Some(cand_ver) = bundle_version(path, ctx.exe, ctx.companion_dll) else {
         return false;
     };
     version_superseded_in_ctx(&cand_ver, ctx)
+}
+
+/// Selects the single highest comparable `bundle_version` dead-PID (or `self_pid`) `.ready-*`
+/// candidate newer than `running_version` (tie-breaking by newest mtime, then lexicographically
+/// greatest directory name).
+///
+/// Used when no explicit `keep_ready` receipt pins a stage so sweep retains at most one unpinned
+/// newer dead-PID ready bundle and retires all older/duplicate `.ready-*` bundles.
+pub fn pick_highest_ready_candidate(
+    entries: &[(String, PathBuf)],
+    ready_prefix: &str,
+    running_version: &str,
+    exe: &str,
+    companion_dll: Option<&str>,
+    self_pid: u32,
+) -> Option<(String, String)> {
+    type CandidateRank = ([u32; 3], bool, String, u64, std::time::SystemTime, String);
+
+    let mut best: Option<(CandidateRank, String, String)> = None;
+    for (entry_name, path) in entries {
+        let Some(rest) = strip_prefix_ci(entry_name, ready_prefix) else {
+            continue;
+        };
+        let ReadyOwner::Pid { pid } = parse_ready_owner(rest) else {
+            continue;
+        };
+        if pid != self_pid && !process_gone(pid) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&meta) || !meta.is_dir() || !dir_lock_free(path) {
+            continue;
+        }
+        let Some(ver) = bundle_version(path, exe, companion_dll) else {
+            continue;
+        };
+        if is_superseded_version(&ver, running_version) {
+            continue;
+        }
+        let Some((core, pre)) = parse_comparable_version(&ver) else {
+            continue;
+        };
+        let (is_stable, pre_tag, pre_num) = match pre {
+            None => (true, String::new(), 0),
+            Some((tag, num)) => (false, tag.to_ascii_lowercase(), num),
+        };
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let rank: CandidateRank = (core, is_stable, pre_tag, pre_num, mtime, entry_name.clone());
+        if best.as_ref().is_none_or(|(b_rank, _, _)| rank > *b_rank) {
+            best = Some((rank, entry_name.clone(), ver));
+        }
+    }
+    best.map(|(_, name, ver)| (name, ver))
 }
 
 /// Conservative check for retiring a legacy `.<folder>.staged` sibling directory.

@@ -1,45 +1,43 @@
-//! Windows transactional bundle swap (`BundleTx`) and reparse-safe retirement primitives.
+//! Windows transactional bundle swap (`BundleTx`), reparse-safe retirement primitives,
+//! `SwapMode::InPlace` child-entry fallback, and cold Win32 holder diagnostics.
 //!
 //! Preferred path (`SwapMode::Transacted`): KTM `CreateTransaction` + `MoveFileTransactedW`
 //! commits both directory renames atomically so `live_path` is never absent.
 //!
-//! Runtime fallback (`SwapMode::Plain`): on ReFS / exFAT / FAT32 / TxF-disabled volumes
-//! (`tx_not_supported`), drives [`crate::handoff::windows::step_plain_swap`] (`MoveOldAside` ->
-//! `PlaceNew`, rolling back via `RestoreOld` on failure).
+//! Runtime fallback (`SwapMode::Plain`): on ReFS / exFAT / FAT32 / TxF-disabled volumes (or
+//! Windows 11 Build 26300+ where `txf.sys` is absent), drives
+//! [`crate::handoff::windows::step_plain_swap`] (`MoveOldAside` -> `PlaceNew`, rolling back via
+//! `RestoreOld` on failure).
 //!
-//! Handle-bound deletion (`unlink_node`, `remove_file_safe`) opens every file and directory with
-//! `FILE_FLAG_OPEN_REPARSE_POINT`, rejects junctions/symlinks on the live handle, clears
-//! `FILE_ATTRIBUTE_READONLY` via `SetFileInformationByHandle(FileBasicInfo)`, guards a bundle's
-//! primary executable with exclusive `GENERIC_WRITE | DELETE` (`share = 0`) so a mapped `.exe`
-//! fails fast intact, and unlinks via `FileDispositionInfo`.
+//! Directory-hold fallback (`SwapMode::InPlace`): when an external handle pins `root` so whole-dir
+//! rename fails with a directory-hold error, [`publish_inplace`] evacuates and repopulates child
+//! entries in place with a LIFO rollback journal, keeping the flat `<root>\<exe>` layout intact.
 
-use std::ffi::OsString;
+pub mod diag;
+pub mod inplace;
+mod unlink;
+
 use std::os::windows::{
-    ffi::{OsStrExt as _, OsStringExt as _},
+    ffi::OsStrExt as _,
     io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
 };
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{fs, io, mem, ptr};
+use std::{fs, io, ptr};
 
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION,
-        ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_NOT_SUPPORTED_ON_DAX,
+        ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, ERROR_NOT_SUPPORTED_ON_DAX,
         ERROR_RM_DISCONNECTED, ERROR_RM_NOT_ACTIVE, ERROR_SHARING_VIOLATION,
         ERROR_TRANSACTED_MAPPING_UNSUPPORTED_REMOTE, ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED,
         ERROR_TRANSACTIONMANAGER_NOT_FOUND, ERROR_TRANSACTIONMANAGER_NOT_ONLINE,
-        ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE, INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CommitTransaction, CreateFileTransactedW, CreateFileW,
-        CreateTransaction, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
-        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo,
-        FileIdBothDirectoryInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        MoveFileTransactedW, OPEN_EXISTING, SetFileInformationByHandle,
+        CommitTransaction, CreateFileTransactedW, CreateTransaction, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, MoveFileTransactedW, OPEN_EXISTING,
     },
 };
 
@@ -47,6 +45,14 @@ use crate::handoff::windows::{
     PlainSwapEffect, PlainSwapEvent, PlainSwapState, PublishFailure, step_plain_swap,
 };
 use crate::model::UpdateError;
+
+pub use diag::{format_publish_error, win32_error_symbol};
+pub use inplace::{
+    FAULT_WIN_INPLACE_MID_POPULATE, PublishError, is_dir_hold_error, publish_inplace,
+};
+pub use unlink::{
+    clear_readonly, handle_attrs, mark_delete, open_node, open_plain, remove_file_safe, unlink_node,
+};
 
 use super::SwapHandle;
 
@@ -56,12 +62,14 @@ pub const FAULT_WIN_TXF_UNSUPPORTED: &str = "win_txf_unsupported";
 pub const FAULT_SWAP_THREE_STEP_PLACE_NEW: &str = "swap_three_step_place_new";
 
 static TX_SEQ: AtomicU64 = AtomicU64::new(1);
+static TXF_DRIVER_PRESENT: OnceLock<bool> = OnceLock::new();
 
 /// Active swap strategy chosen for a Windows directory publish or retirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapMode {
     Transacted,
     Plain,
+    InPlace,
 }
 
 impl SwapMode {
@@ -69,15 +77,49 @@ impl SwapMode {
         match self {
             Self::Transacted => "transacted",
             Self::Plain => "plain-fallback",
+            Self::InPlace => "in-place-fallback",
         }
     }
 }
 
-fn wide(p: &Path) -> Vec<u16> {
+/// Returns `true` when `%SystemRoot%\System32\drivers\txf.sys` is present on this OS build.
+///
+/// Cached once per process so OS builds without TxF (such as Windows 11 Build 26300+) issue zero
+/// KTM probes. Bypassed when a `FAULT_WIN_TXF_UNSUPPORTED` rule is active in the current fault
+/// plan so fault-injection tests deterministically exercise the KTM unsupported path without
+/// poisoning process-global state.
+pub fn os_has_txf_driver() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if has_txf_fault_rule() {
+        return true;
+    }
+    *TXF_DRIVER_PRESENT.get_or_init(probe_txf_driver)
+}
+
+fn probe_txf_driver() -> bool {
+    let sys_root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    fs::symlink_metadata(sys_root.join(r"System32\drivers\txf.sys")).is_ok()
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn has_txf_fault_rule() -> bool {
+    let Some(plan) = crate::fault::current_plan() else {
+        return false;
+    };
+    plan.action_for(&crate::fault::FaultSite::Custom(
+        FAULT_WIN_TXF_UNSUPPORTED.to_owned(),
+    ))
+    .is_some()
+}
+
+pub(crate) fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
 }
 
-fn check(ok: i32) -> io::Result<()> {
+pub(crate) fn check(ok: i32) -> io::Result<()> {
     if ok == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -188,8 +230,9 @@ impl Transaction {
             return Err(err);
         }
         let path_w = wide(path);
-        // SAFETY: NUL-terminated UTF-16 path and live transaction handle; `FILE_FLAG_OPEN_REPARSE_POINT`
-        // refuses symlink/junction traversal and `FILE_FLAG_BACKUP_SEMANTICS` allows opening directories.
+        // SAFETY: NUL-terminated UTF-16 path and live transaction handle;
+        // `FILE_FLAG_OPEN_REPARSE_POINT` refuses symlink/junction traversal and
+        // `FILE_FLAG_BACKUP_SEMANTICS` allows opening directories.
         let h = unsafe {
             CreateFileTransactedW(
                 path_w.as_ptr(),
@@ -216,259 +259,6 @@ impl Transaction {
         // SAFETY: `self.0` is an owned live transaction handle committed once before drop.
         check(unsafe { CommitTransaction(self.0.as_raw_handle()) })
     }
-}
-
-/// Opens a file or directory directly without following reparse points (junctions/symlinks).
-#[allow(unsafe_code)]
-pub fn open_plain(path: &Path, access: u32, share: u32) -> io::Result<OwnedHandle> {
-    let path_w = wide(path);
-    // SAFETY: NUL-terminated UTF-16 path; `FILE_FLAG_OPEN_REPARSE_POINT` refuses reparse traversal.
-    let h = unsafe {
-        CreateFileW(
-            path_w.as_ptr(),
-            access,
-            share,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            ptr::null_mut(),
-        )
-    };
-    if h == INVALID_HANDLE_VALUE || h.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `CreateFileW` succeeded and returned a valid owned handle.
-    Ok(unsafe { OwnedHandle::from_raw_handle(h) })
-}
-
-pub fn open_node(
-    tx: Option<&Transaction>,
-    path: &Path,
-    access: u32,
-    share: u32,
-) -> io::Result<OwnedHandle> {
-    match tx {
-        Some(tx) => tx.open_node(path, access, share),
-        None => open_plain(path, access, share),
-    }
-}
-
-#[allow(unsafe_code)]
-pub fn handle_attrs(h: &OwnedHandle) -> io::Result<u32> {
-    let mut info = mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
-    // SAFETY: valid handle and writable `BY_HANDLE_FILE_INFORMATION` out-buffer.
-    check(unsafe { GetFileInformationByHandle(h.as_raw_handle(), info.as_mut_ptr()) })?;
-    // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
-    Ok(unsafe { info.assume_init().dwFileAttributes })
-}
-
-#[allow(unsafe_code)]
-pub fn clear_readonly(h: &OwnedHandle, attrs: u32) -> io::Result<()> {
-    if attrs & FILE_ATTRIBUTE_READONLY == 0 {
-        return Ok(());
-    }
-    let next = attrs & !FILE_ATTRIBUTE_READONLY;
-    let info = FILE_BASIC_INFO {
-        CreationTime: 0,
-        LastAccessTime: 0,
-        LastWriteTime: 0,
-        ChangeTime: 0,
-        FileAttributes: if next == 0 {
-            FILE_ATTRIBUTE_NORMAL
-        } else {
-            next
-        },
-    };
-    // SAFETY: valid open handle with `FILE_WRITE_ATTRIBUTES` access and sized `FILE_BASIC_INFO`.
-    check(unsafe {
-        SetFileInformationByHandle(
-            h.as_raw_handle(),
-            FileBasicInfo,
-            (&raw const info).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    })
-}
-
-#[allow(unsafe_code)]
-pub fn mark_delete(h: &OwnedHandle) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: valid open handle with `DELETE` access and sized `FILE_DISPOSITION_INFO`.
-    check(unsafe {
-        SetFileInformationByHandle(
-            h.as_raw_handle(),
-            FileDispositionInfo,
-            (&raw const info).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    })
-}
-
-#[allow(unsafe_code)]
-fn read_dir_handle(h: &OwnedHandle) -> io::Result<Vec<OsString>> {
-    let mut names = Vec::new();
-    let mut buf = vec![0u64; 2048];
-    let byte_len = buf.len() * size_of::<u64>();
-    loop {
-        // SAFETY: valid open directory handle and 8-byte-aligned buffer of `byte_len` bytes.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                h.as_raw_handle(),
-                FileIdBothDirectoryInfo,
-                buf.as_mut_ptr().cast(),
-                byte_len as u32,
-            )
-        };
-        if ok == 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
-                break;
-            }
-            return Err(err);
-        }
-        // SAFETY: `buf` owns `byte_len` initialized bytes for the duration of this loop body.
-        let bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), byte_len) };
-        let mut off = 0usize;
-        loop {
-            if off + size_of::<FILE_ID_BOTH_DIR_INFO>() > bytes.len() {
-                break;
-            }
-            // SAFETY: `off` is 8-byte aligned and within `bytes`.
-            let entry = unsafe { &*(bytes.as_ptr().add(off).cast::<FILE_ID_BOTH_DIR_INFO>()) };
-            let name_bytes = entry.FileNameLength as usize;
-            let name_off = off + mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
-            if name_bytes > 0 && name_off + name_bytes <= bytes.len() && name_bytes % 2 == 0 {
-                let units = name_bytes / 2;
-                let mut wide_name = Vec::with_capacity(units);
-                for i in 0..units {
-                    wide_name.push(u16::from_le_bytes([
-                        bytes[name_off + i * 2],
-                        bytes[name_off + i * 2 + 1],
-                    ]));
-                }
-                let name = OsString::from_wide(&wide_name);
-                if name != "." && name != ".." {
-                    names.push(name);
-                }
-            }
-            if entry.NextEntryOffset == 0 {
-                break;
-            }
-            let next = off.saturating_add(entry.NextEntryOffset as usize);
-            if next <= off || next >= bytes.len() || next % align_of::<FILE_ID_BOTH_DIR_INFO>() != 0
-            {
-                break;
-            }
-            off = next;
-        }
-    }
-    Ok(names)
-}
-
-fn open_exclusive_delete(tx: Option<&Transaction>, path: &Path) -> io::Result<Option<OwnedHandle>> {
-    let h = match open_node(tx, path, GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES, 0) {
-        Ok(h) => h,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            let attr_h = match open_node(tx, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0)
-            {
-                Ok(h) => h,
-                Err(e2) if e2.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(_) => return Err(e),
-            };
-            let attrs = handle_attrs(&attr_h)?;
-            if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(io::Error::other("not following an update reparse point"));
-            }
-            if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                return Err(io::Error::other(
-                    "expected a regular file, found a directory",
-                ));
-            }
-            if attrs & FILE_ATTRIBUTE_READONLY == 0 {
-                return Err(e);
-            }
-            clear_readonly(&attr_h, attrs)?;
-            drop(attr_h);
-            match open_node(tx, path, GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES, 0) {
-                Ok(h) => h,
-                Err(e2) if e2.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e2) => return Err(e2),
-            }
-        }
-        Err(e) => return Err(e),
-    };
-    let attrs = handle_attrs(&h)?;
-    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other("not following an update reparse point"));
-    }
-    if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        return Err(io::Error::other(
-            "expected a regular file, found a directory",
-        ));
-    }
-    if attrs & FILE_ATTRIBUTE_READONLY != 0 {
-        clear_readonly(&h, attrs)?;
-    }
-    Ok(Some(h))
-}
-
-/// Handle-bound, reparse-point-safe recursive delete. When `guard_exe` is `Some(name)` at the root,
-/// that executable is opened with exclusive `GENERIC_WRITE | DELETE` (`share = 0`) and marked
-/// deleted before any sibling file so a mapped executable fails fast leaving the bundle intact.
-pub fn unlink_node(
-    tx: Option<&Transaction>,
-    path: &Path,
-    guard_exe: Option<&str>,
-) -> io::Result<()> {
-    let base_access = DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
-    let h = open_node(
-        tx,
-        path,
-        base_access | FILE_WRITE_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-    )
-    .or_else(|e| {
-        if e.kind() == io::ErrorKind::PermissionDenied {
-            open_node(tx, path, base_access, FILE_SHARE_READ | FILE_SHARE_WRITE)
-        } else {
-            Err(e)
-        }
-    })?;
-    let attrs = handle_attrs(&h)?;
-    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other("not following an update reparse point"));
-    }
-    if attrs & FILE_ATTRIBUTE_READONLY != 0 {
-        clear_readonly(&h, attrs)?;
-    }
-    if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
-        mark_delete(&h)?;
-        return Ok(());
-    }
-    if let Some(exe_name) = guard_exe
-        && let Some(exe_h) = open_exclusive_delete(tx, &path.join(exe_name))?
-    {
-        mark_delete(&exe_h)?;
-        drop(exe_h);
-    }
-    for name in read_dir_handle(&h)? {
-        if guard_exe.is_some_and(|exe| name.to_string_lossy().eq_ignore_ascii_case(exe)) {
-            continue;
-        }
-        unlink_node(tx, &path.join(name), None)?;
-    }
-    mark_delete(&h)
-}
-
-/// Handle-bound, reparse-point-safe single-file deletion (`share = 0` so mapped `.exe`/`.dll`
-/// files fail fast without altering anything).
-pub fn remove_file_safe(path: &Path) -> io::Result<()> {
-    if let Some(h) = open_exclusive_delete(None, path)? {
-        mark_delete(&h)?;
-    }
-    Ok(())
 }
 
 /// Runs the non-transacted two-step directory swap driven by [`step_plain_swap`].
@@ -557,6 +347,9 @@ pub fn publish_dir(
     stage: &Path,
     previous: &Path,
 ) -> Result<SwapMode, (io::Error, PublishFailure)> {
+    if !os_has_txf_driver() {
+        return publish_plain_with_status(root, stage, previous).map(|()| SwapMode::Plain);
+    }
     let tx = match Transaction::begin() {
         Ok(tx) => tx,
         Err(e) if tx_not_supported(&e) => {
@@ -580,27 +373,39 @@ pub fn publish_dir(
         .map_err(|e| (e, PublishFailure::Unchanged))
 }
 
-/// Retires `old` inside a KTM transaction, falling back to plain handle-bound deletion on
-/// volumes without TxF support (never falling back after an ambiguous `CommitTransaction`).
-pub fn retire_dir(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
+fn retire_dir_txf_once(old: &Path, guard_exe: Option<&str>) -> Result<SwapMode, (io::Error, bool)> {
     let tx = match Transaction::begin() {
         Ok(tx) => tx,
-        Err(e) if tx_not_supported(&e) => {
-            return unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain);
-        }
-        Err(e) => return Err(e),
+        Err(e) if tx_not_supported(&e) => return Err((e, true)),
+        Err(e) => return Err((e, false)),
     };
     if let Err(e) = unlink_node(Some(&tx), old, guard_exe) {
         drop(tx);
         if tx_not_supported(&e) && old.exists() {
-            return unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain);
+            return Err((e, true));
         }
-        return Err(e);
+        return Err((e, false));
     }
-    tx.commit().map(|()| SwapMode::Transacted)
+    tx.commit()
+        .map(|()| SwapMode::Transacted)
+        .map_err(|e| (e, false))
+}
+
+/// Retires `old` inside a KTM transaction, falling back to plain handle-bound deletion on
+/// volumes without TxF support (never falling back after an ambiguous `CommitTransaction`).
+pub fn retire_dir(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
+    if !os_has_txf_driver() {
+        return unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain);
+    }
+    match retire_dir_txf_once(old, guard_exe) {
+        Ok(mode) => Ok(mode),
+        Err((_, true)) => unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain),
+        Err((e, false)) => Err(e),
+    }
 }
 
 pub(crate) const RESTORE_TRIES: usize = 8;
+
 fn is_transient_lock(err: &io::Error) -> bool {
     err.raw_os_error()
         .is_some_and(|c| c == ERROR_SHARING_VIOLATION as i32 || c == ERROR_LOCK_VIOLATION as i32)
@@ -656,11 +461,27 @@ fn restore_previous_retrying(previous: &Path, root: &Path) -> io::Result<()> {
     )
 }
 
-/// Retires `old`, treating `NotFound` as success and retrying brief sharing/lock holds.
+/// Retires `old`, treating `NotFound` as success, latching off KTM after the first unsupported
+/// probe within this call, and retrying brief sharing/lock holds.
 pub fn retire_dir_retrying(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
-    let op = || match retire_dir(old, guard_exe) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SwapMode::Plain),
-        other => other,
+    let mut try_txf = os_has_txf_driver();
+    let op = || {
+        let res = if try_txf {
+            match retire_dir_txf_once(old, guard_exe) {
+                Ok(mode) => Ok(mode),
+                Err((_, true)) => {
+                    try_txf = false;
+                    unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain)
+                }
+                Err((e, false)) => Err(e),
+            }
+        } else {
+            unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain)
+        };
+        match res {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SwapMode::Plain),
+            other => other,
+        }
     };
     retry_transient(3, is_transient_lock, op, std::thread::sleep)
 }
@@ -698,6 +519,14 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
                 ))
             })?
             .label()
+    } else if !os_has_txf_driver() {
+        fs::rename(staged_path, live_path).map_err(|err| {
+            UpdateError::handoff(format!(
+                "Windows fresh bundle placement into {} failed: {err}",
+                live_path.display()
+            ))
+        })?;
+        SwapMode::Plain.label()
     } else {
         match Transaction::begin() {
             Ok(tx) => {

@@ -11,6 +11,7 @@ pub mod bundle;
 pub mod handoff_spawn;
 pub mod plain;
 pub mod receipt;
+pub(crate) mod recovery;
 mod stage;
 pub mod supervisor;
 pub mod sweep;

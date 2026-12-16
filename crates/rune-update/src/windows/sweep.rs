@@ -186,6 +186,16 @@ pub fn sweep(
         .and_then(|(p, v)| Some((p.file_name()?.to_string_lossy().into_owned(), v.to_owned())))
         .or_else(|| {
             active_receipt_keep(root, exe_name, companion_dll, running_version, store, true)
+        })
+        .or_else(|| {
+            crate::win_install::pick_highest_ready_candidate(
+                &entries,
+                &ready_prefix,
+                running_version,
+                exe_name,
+                companion_dll,
+                self_pid,
+            )
         });
     #[cfg(feature = "win-install")]
     let ctx = crate::win_install::ReadySweepContext {
@@ -262,6 +272,18 @@ pub fn sweep_post_apply(
     let name = dir_name(root);
     let self_pid = std::process::id();
 
+    let (old_prefix, failed_prefix, staging_prefix, ready_prefix, legacy_staged) = (
+        format!(".{name}.old-"),
+        format!(".{name}.failed-"),
+        format!(".{name}.staging-"),
+        format!(".{name}.ready-"),
+        format!(".{name}.staged"),
+    );
+    let entries: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+
     #[cfg(feature = "win-install")]
     let keep_ready = active_receipt_keep(
         root,
@@ -270,7 +292,17 @@ pub fn sweep_post_apply(
         installed_version,
         store,
         false,
-    );
+    )
+    .or_else(|| {
+        crate::win_install::pick_highest_ready_candidate(
+            &entries,
+            &ready_prefix,
+            installed_version,
+            exe_name,
+            companion_dll,
+            self_pid,
+        )
+    });
     #[cfg(feature = "win-install")]
     let ctx = crate::win_install::ReadySweepContext {
         current_version: installed_version,
@@ -282,22 +314,12 @@ pub fn sweep_post_apply(
     #[cfg(not(feature = "win-install"))]
     let _ = (installed_version, companion_dll, store);
 
-    let (old_prefix, failed_prefix, staging_prefix, ready_prefix, legacy_staged) = (
-        format!(".{name}.old-"),
-        format!(".{name}.failed-"),
-        format!(".{name}.staging-"),
-        format!(".{name}.ready-"),
-        format!(".{name}.staged"),
-    );
-
     let mut swept = 0usize;
-    for entry in entries.flatten() {
-        let entry_name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let retire_it = if let Some(rest) = strip_prefix_ci(&entry_name, &ready_prefix) {
+    for (entry_name, path) in &entries {
+        let retire_it = if let Some(rest) = strip_prefix_ci(entry_name, &ready_prefix) {
             #[cfg(feature = "win-install")]
             {
-                crate::win_install::should_retire_ready(&entry_name, &path, rest, &ctx)
+                crate::win_install::should_retire_ready(entry_name, path, rest, &ctx)
             }
             #[cfg(not(feature = "win-install"))]
             {
@@ -305,21 +327,21 @@ pub fn sweep_post_apply(
                 false
             }
         } else if let Some(pid) =
-            strip_prefix_ci(&entry_name, &staging_prefix).and_then(parse_pid_prefix)
+            strip_prefix_ci(entry_name, &staging_prefix).and_then(parse_pid_prefix)
         {
             bundle::process_gone(pid)
         } else if let Some(pid) =
-            strip_prefix_ci(&entry_name, &old_prefix).and_then(|p| p.parse::<u32>().ok())
+            strip_prefix_ci(entry_name, &old_prefix).and_then(|p| p.parse::<u32>().ok())
         {
             pid != self_pid && bundle::process_gone(pid)
         } else if let Some(pid) =
-            strip_prefix_ci(&entry_name, &failed_prefix).and_then(|p| p.parse::<u32>().ok())
+            strip_prefix_ci(entry_name, &failed_prefix).and_then(|p| p.parse::<u32>().ok())
         {
             pid != self_pid && bundle::process_gone(pid)
         } else if entry_name.eq_ignore_ascii_case(&legacy_staged) {
             #[cfg(feature = "win-install")]
             {
-                crate::win_install::should_retire_legacy_staged(&entry_name, &path, &ctx)
+                crate::win_install::should_retire_legacy_staged(entry_name, path, &ctx)
             }
             #[cfg(not(feature = "win-install"))]
             {
@@ -328,7 +350,7 @@ pub fn sweep_post_apply(
         } else {
             false
         };
-        if retire_it && plain::retire_retrying(&path, Some(exe_name)).is_ok() {
+        if retire_it && plain::retire_retrying(path, Some(exe_name)).is_ok() {
             swept += 1;
         }
     }

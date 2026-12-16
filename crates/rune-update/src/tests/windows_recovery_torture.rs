@@ -354,3 +354,361 @@ fn supervisor_publish_respects_install_lock_and_records_reopen_failure() {
 
     std::fs::remove_dir_all(&sandbox).ok();
 }
+
+fn pin_dir_handle(dir: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .expect("pin Win32 directory handle")
+}
+
+#[test]
+fn inplace_mid_populate_lifo_rollback_and_hard_kill_repair_interrupted() {
+    use crate::store::MemoryUpdateStore;
+    use crate::tx::windows::{
+        FAULT_WIN_INPLACE_MID_POPULATE, is_dir_hold_error, publish_inplace,
+    };
+    use crate::windows::{beside, plain, receipt};
+
+    let sandbox = temp_sandbox("inplace-lifo-repair");
+    let root = sandbox.join("PinApp");
+    let staged = beside(&root, &format!("ready-{}-1-1", "a".repeat(64)));
+    let old_dir = beside(&root, "old-999999");
+
+    std::fs::create_dir_all(root.join("i18n")).unwrap();
+    std::fs::create_dir_all(staged.join("i18n")).unwrap();
+    std::fs::write(root.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(root.join("app.dll"), b"v1-dll").unwrap();
+    std::fs::write(root.join("i18n").join("en.json"), b"v1-en").unwrap();
+    std::fs::write(root.join("install.json"), br#"{"app":"pin"}"#).unwrap();
+
+    std::fs::write(staged.join("app.exe"), b"v2-exe-longer").unwrap();
+    std::fs::write(staged.join("app.dll"), b"v2-dll-longer").unwrap();
+    std::fs::write(staged.join("i18n").join("en.json"), b"v2-en-longer").unwrap();
+
+    // Hold real Win32 directory handles (no FILE_SHARE_DELETE) on BOTH root and root\i18n.
+    let _pin_root = pin_dir_handle(&root);
+    let _pin_i18n = pin_dir_handle(&root.join("i18n"));
+    assert!(is_dir_hold_error(
+        &std::fs::rename(&root, &old_dir).unwrap_err()
+    ));
+
+    // 1. Mid-populate Fail -> LIFO rollback restores BOTH staged and root 100% intact.
+    let fail_plan = FaultPlan::default().with_rule(
+        FaultSite::Custom(FAULT_WIN_INPLACE_MID_POPULATE.to_owned()),
+        FaultAction::Fail("simulated mid-populate failure".to_owned()),
+    );
+    let (err, status) = with_fault_plan(fail_plan, || {
+        publish_inplace(&root, &staged, &old_dir, Some("app.exe"), Some("app.dll"))
+    })
+    .unwrap_err();
+    assert_eq!(status, PublishFailure::Restored);
+    assert_eq!(err.phase, "populate");
+    assert_eq!(std::fs::read(root.join("app.exe")).unwrap(), b"v1-exe");
+    assert_eq!(std::fs::read(root.join("app.dll")).unwrap(), b"v1-dll");
+    assert_eq!(
+        std::fs::read(root.join("i18n").join("en.json")).unwrap(),
+        b"v1-en"
+    );
+    assert_eq!(
+        std::fs::read(root.join("install.json")).unwrap(),
+        br#"{"app":"pin"}"#
+    );
+    assert_eq!(
+        std::fs::read(staged.join("app.exe")).unwrap(),
+        b"v2-exe-longer"
+    );
+    assert_eq!(
+        std::fs::read(staged.join("app.dll")).unwrap(),
+        b"v2-dll-longer"
+    );
+    assert_eq!(
+        std::fs::read(staged.join("i18n").join("en.json")).unwrap(),
+        b"v2-en-longer"
+    );
+    assert!(!staged.join("install.json").exists());
+    assert!(!old_dir.exists());
+
+    // 2. Mid-populate hard crash -> leaves partial root without app.exe while still pinned;
+    //    repair_interrupted restores v1 from dead_old via publish_inplace!
+    let crash_plan = FaultPlan::default().with_rule(
+        FaultSite::Custom(FAULT_WIN_INPLACE_MID_POPULATE.to_owned()),
+        FaultAction::Crash(9),
+    );
+    let (_, crash_status) = with_fault_plan(crash_plan, || {
+        publish_inplace(&root, &staged, &old_dir, Some("app.exe"), Some("app.dll"))
+    })
+    .unwrap_err();
+    assert_eq!(crash_status, PublishFailure::Unrestored);
+    assert!(root.is_dir() && !root.join("app.exe").is_file());
+    assert!(old_dir.join("app.exe").is_file());
+
+    let store = MemoryUpdateStore::default();
+    assert!(plain::repair_interrupted(
+        &root,
+        "app.exe",
+        Some("app.dll"),
+        Some(&store)
+    ));
+    assert_eq!(std::fs::read(root.join("app.exe")).unwrap(), b"v1-exe");
+    assert_eq!(std::fs::read(root.join("app.dll")).unwrap(), b"v1-dll");
+    assert_eq!(
+        std::fs::read(root.join("i18n").join("en.json")).unwrap(),
+        b"v1-en"
+    );
+    assert!(!old_dir.exists());
+
+    // 3. Hard-kill leaving empty pinned root with verified stage receipt -> promotes verified stage.
+    let staged_v3 = beside(&root, &format!("ready-{}-1-2", "b".repeat(64)));
+    std::fs::create_dir_all(&staged_v3).unwrap();
+    std::fs::write(staged_v3.join("app.exe"), b"v3-promoted").unwrap();
+    std::fs::write(staged_v3.join("app.dll"), b"v3-dll").unwrap();
+    receipt::stage(
+        &root,
+        &staged_v3,
+        "app.exe",
+        Some("app.dll"),
+        "3.0.0",
+        &"b".repeat(64),
+        &store,
+    )
+    .expect("write verified stage receipt");
+    std::fs::remove_file(root.join("app.exe")).unwrap();
+    assert!(plain::repair_interrupted(
+        &root,
+        "app.exe",
+        Some("app.dll"),
+        Some(&store)
+    ));
+    assert_eq!(
+        std::fs::read(root.join("app.exe")).unwrap(),
+        b"v3-promoted"
+    );
+    assert_eq!(std::fs::read(root.join("app.dll")).unwrap(), b"v3-dll");
+
+    // 4. Reparse point inside staged fails closed with PublishFailure::Unchanged.
+    let victim = sandbox.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), b"safe").unwrap();
+    let bad_stage = beside(&root, "ready-junc");
+    std::fs::create_dir_all(&bad_stage).unwrap();
+    std::fs::write(bad_stage.join("app.exe"), b"v4").unwrap();
+    let junc = bad_stage.join("link-out");
+    let mklink = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junc)
+        .arg(&victim)
+        .output()
+        .expect("mklink /J");
+    assert!(mklink.status.success());
+    let (junc_err, junc_status) = publish_inplace(
+        &root,
+        &bad_stage,
+        &beside(&root, "old-junc"),
+        Some("app.exe"),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(junc_status, PublishFailure::Unchanged);
+    assert!(junc_err.io.to_string().contains("reparse"));
+    assert_eq!(
+        std::fs::read(root.join("app.exe")).unwrap(),
+        b"v3-promoted"
+    );
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "rmdir"])
+        .arg(&junc)
+        .status();
+
+    drop(_pin_i18n);
+    drop(_pin_root);
+    std::fs::remove_dir_all(&sandbox).ok();
+}
+
+#[test]
+fn txf_zero_repeat_probe_ledger_and_non_poisoning() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use crate::fault::FaultLedger;
+    use crate::tx::windows::{
+        FAULT_WIN_TXF_UNSUPPORTED, SwapMode, os_has_txf_driver, retire_dir_retrying,
+    };
+    use crate::windows::beside;
+    use crate::windows::supervisor::publish_with_retry_for;
+
+    let sandbox = temp_sandbox("txf-latch");
+    let root = sandbox.join("LatchApp");
+    let staged = beside(&root, "ready-v2");
+    let old = beside(&root, "old-1");
+    let updates = sandbox.join("updates");
+    for d in [&root, &staged, &updates] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let held_file = root.join("held.bin");
+    std::fs::write(&held_file, b"v1").unwrap();
+    std::fs::write(staged.join("held.bin"), b"v2").unwrap();
+
+    // Hold held.bin with share_mode(0) for 90ms so publish_with_retry_for executes multiple tries.
+    let locked = Arc::new(AtomicBool::new(false));
+    let (l2, p2) = (locked.clone(), held_file.clone());
+    let holder = std::thread::spawn(move || {
+        let _g = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&p2)
+            .unwrap();
+        l2.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(90));
+    });
+    while !locked.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+
+    let ledger_path = updates.join("txf-probe-ledger.jsonl");
+    let plan = FaultPlan::default().with_ledger(&ledger_path).with_rule(
+        FaultSite::Custom(FAULT_WIN_TXF_UNSUPPORTED.to_owned()),
+        FaultAction::Fail("enlist".to_owned()),
+    );
+    let log = ApplyLog::new(&updates);
+    let mode = with_fault_plan(plan, || {
+        publish_with_retry_for(&root, &staged, &old, Some("held.bin"), None, &log)
+    })
+    .expect("plain fallback must succeed after transient hold");
+    holder.join().unwrap();
+    assert_eq!(mode, SwapMode::Plain);
+    assert_eq!(std::fs::read(root.join("held.bin")).unwrap(), b"v2");
+
+    // KTM must have been probed AT MOST ONCE across all retry attempts.
+    let probes = FaultLedger::new(&ledger_path).read_all().unwrap();
+    assert_eq!(
+        probes.len(),
+        1,
+        "expected exactly 1 KTM probe before latching off, got: {probes:?}"
+    );
+
+    // retire_dir_retrying must also probe KTM at most once and latch off cleanly.
+    let retire_ledger = updates.join("txf-retire-ledger.jsonl");
+    let retire_plan = FaultPlan::default().with_ledger(&retire_ledger).with_rule(
+        FaultSite::Custom(FAULT_WIN_TXF_UNSUPPORTED.to_owned()),
+        FaultAction::Fail("create".to_owned()),
+    );
+    let retire_mode = with_fault_plan(retire_plan, || retire_dir_retrying(&old, None))
+        .expect("retire_dir_retrying fallback");
+    assert_eq!(retire_mode, SwapMode::Plain);
+    assert_eq!(FaultLedger::new(&retire_ledger).read_all().unwrap().len(), 1);
+
+    // Process-global state MUST NOT be poisoned after exiting with_fault_plan.
+    let staged_v3 = beside(&root, "ready-v3");
+    let old_v3 = beside(&root, "old-3");
+    std::fs::create_dir_all(&staged_v3).unwrap();
+    std::fs::write(staged_v3.join("held.bin"), b"v3").unwrap();
+    let mode_after = publish_with_retry_for(&root, &staged_v3, &old_v3, Some("held.bin"), None, &log)
+        .expect("subsequent publish without fault plan");
+    if os_has_txf_driver() {
+        assert_eq!(mode_after, SwapMode::Transacted);
+    } else {
+        assert_eq!(mode_after, SwapMode::Plain);
+    }
+
+    std::fs::remove_dir_all(&sandbox).ok();
+}
+
+#[test]
+fn publish_error_diag_format_sanitizes_http_words_and_avoids_double_version_prefix() {
+    use crate::tx::windows::format_publish_error;
+    use crate::windows::receipt;
+
+    let sandbox = temp_sandbox("diag-format");
+    let root = sandbox.join("DiagApp");
+    let updates = sandbox.join("updates");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("app.exe"), b"exe").unwrap();
+
+    let diag = format_publish_error(
+        "evacuate",
+        &root.join("app.exe"),
+        &root,
+        "app.exe",
+        None,
+        &io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32),
+    );
+    assert!(diag.starts_with("evacuate 'app.exe' blocked: "), "diag: {diag}");
+    assert!(
+        diag.contains("[Win32 32: ERROR_SHARING_VIOLATION]"),
+        "diag: {diag}"
+    );
+    assert!(
+        diag.contains(r"directory handle held by external watcher/antivirus; see Updates\apply.log"),
+        "diag: {diag}"
+    );
+    let lower = diag.to_ascii_lowercase();
+    assert!(!lower.contains("refused"), "diag: {diag}");
+    assert!(!lower.contains("timeout"), "diag: {diag}");
+    assert!(!lower.contains("timed out"), "diag: {diag}");
+
+    // Ensure forbidden words inside OS messages are also scrubbed cleanly.
+    let scrubbed = format_publish_error(
+        "move",
+        &root,
+        &root,
+        "app.exe",
+        None,
+        &io::Error::other("connection refused; operation timed out after timeout"),
+    );
+    let scrub_lower = scrubbed.to_ascii_lowercase();
+    assert!(!scrub_lower.contains("refused"), "scrubbed: {scrubbed}");
+    assert!(!scrub_lower.contains("timeout"), "scrubbed: {scrubbed}");
+    assert!(!scrub_lower.contains("timed out"), "scrubbed: {scrubbed}");
+
+    // Storing `diag` directly into apply-error.json must never duplicate the version string.
+    receipt::record_apply_failure(&updates, "2.5.0", &diag);
+    let toast = receipt::take_apply_failure(&updates, "1.0.0", None).expect("toast message");
+    assert_eq!(
+        toast.matches("2.5.0").count(),
+        1,
+        "toast must not repeat version prefix: {toast}"
+    );
+    assert!(toast.contains("[Win32 32: ERROR_SHARING_VIOLATION]"));
+
+    std::fs::remove_dir_all(&sandbox).ok();
+}
+
+#[test]
+fn stage_with_channel_retires_displaced_self_pid_ready_dir() {
+    use crate::store::MemoryUpdateStore;
+    use crate::windows::{beside, receipt};
+
+    let sandbox = temp_sandbox("displaced-stage");
+    let root = sandbox.join("StageApp");
+    std::fs::create_dir_all(&root).unwrap();
+    let pid = std::process::id();
+    let sha1 = "1".repeat(64);
+    let sha2 = "2".repeat(64);
+    let d1 = beside(&root, &format!("ready-{sha1}-{pid}-1"));
+    let d2 = beside(&root, &format!("ready-{sha2}-{pid}-2"));
+    for (d, bytes) in [(&d1, b"v2-exe".as_slice()), (&d2, b"v3-exe".as_slice())] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("app.exe"), bytes).unwrap();
+    }
+
+    let store = MemoryUpdateStore::default();
+    receipt::stage_with_channel(&root, &d1, "app.exe", None, "2.0.0", &sha1, Some("dev"), &store)
+        .expect("stage v2");
+    assert!(d1.is_dir());
+
+    receipt::stage_with_channel(&root, &d2, "app.exe", None, "3.0.0", &sha2, Some("dev"), &store)
+        .expect("stage v3");
+    assert!(!d1.exists(), "displaced self-PID ready dir must be retired");
+    assert!(d2.is_dir(), "active staged ready dir must remain");
+
+    std::fs::remove_dir_all(&sandbox).ok();
+}

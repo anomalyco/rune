@@ -118,9 +118,10 @@ pub use process::{
 #[cfg(all(windows, feature = "win-install"))]
 pub use ready::{
     LEGACY_READY_GRACE, ReadyOwner, ReadySweepContext, StageReceipt, bundle_version,
-    clear_stage_receipt, is_superseded_version, parse_ready_owner, process_gone, read_pe_version,
-    read_stage_receipt, should_retire_legacy_staged, should_retire_ready, stage_receipt_path,
-    strip_prefix_ci, write_stage_receipt, write_stage_receipt_with_channel,
+    clear_stage_receipt, is_superseded_version, parse_ready_owner, pick_highest_ready_candidate,
+    process_gone, read_pe_version, read_stage_receipt, should_retire_legacy_staged,
+    should_retire_ready, stage_receipt_path, strip_prefix_ci, write_stage_receipt,
+    write_stage_receipt_with_channel,
 };
 #[cfg(all(windows, feature = "win-install"))]
 pub use receipt::{RECEIPT, has_receipt, installed_by_setup, write_receipt};
