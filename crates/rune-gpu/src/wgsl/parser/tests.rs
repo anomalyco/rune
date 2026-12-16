@@ -74,6 +74,45 @@ fn deep_left_binary_member_and_index_chains_fail_cleanly_without_stack_overflow(
         .expect_err("parenthesized call subtree height must compose with outer binary chain");
     assert!(err.message.contains("nesting depth"), "unexpected error: {err}");
 
+    let mut mixed_template_add = String::from("fn f() { let x = array<u32, 1");
+    for _ in 0..90 {
+        mixed_template_add.push_str(" + 1");
+    }
+    mixed_template_add.push_str(">()");
+    for _ in 0..90 {
+        mixed_template_add.push_str(" + 1");
+    }
+    mixed_template_add.push_str("; }");
+    let err = parse_module(&mixed_template_add)
+        .expect_err("template-arg expression height must compose with outer binary chain");
+    assert!(err.message.contains("nesting depth"), "unexpected error: {err}");
+
+    let mut mixed_nested_tpl_type = String::from("fn f() { let x = bitcast<array<u32, 1");
+    for _ in 0..90 {
+        mixed_nested_tpl_type.push_str(" + 1");
+    }
+    mixed_nested_tpl_type.push_str(">>(v)");
+    for _ in 0..90 {
+        mixed_nested_tpl_type.push_str(" + 1");
+    }
+    mixed_nested_tpl_type.push_str("; }");
+    let err = parse_module(&mixed_nested_tpl_type)
+        .expect_err("nested type template-arg expression height must compose with outer chain");
+    assert!(err.message.contains("nesting depth"), "unexpected error: {err}");
+
+    let mut deep_tpl_call_len = String::from("fn f() { let x = ");
+    for _ in 0..200 {
+        deep_tpl_call_len.push_str("array<u32, ");
+    }
+    deep_tpl_call_len.push('1');
+    for _ in 0..200 {
+        deep_tpl_call_len.push_str(">()");
+    }
+    deep_tpl_call_len.push_str("; }");
+    let err = parse_module(&deep_tpl_call_len)
+        .expect_err("200-deep nested array template call length must fail cleanly");
+    assert!(err.message.contains("nesting depth"), "unexpected error: {err}");
+
     let mut moderate_sum = String::from("fn f() { let x = 1");
     for _ in 1..64 {
         moderate_sum.push_str(" + 1");

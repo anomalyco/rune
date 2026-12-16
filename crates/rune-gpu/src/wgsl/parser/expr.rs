@@ -38,7 +38,7 @@ fn bin_op_prec(kind: TokenKind, pending_gt: u8) -> Option<(BinOp, u8)> {
 }
 
 impl<'a> Parser<'a> {
-    fn check_expr_height(&self, height: u32) -> Result<(), WgslError> {
+    pub(super) fn check_expr_height(&self, height: u32) -> Result<(), WgslError> {
         if self.depth.saturating_add(height) > MAX_PARSE_DEPTH {
             return Err(WgslError::at(
                 self.cur().span,
@@ -52,8 +52,8 @@ impl<'a> Parser<'a> {
         Ok(self.parse_prec(1)?.0)
     }
 
-    pub(super) fn parse_additive(&mut self) -> Result<Expr, WgslError> {
-        Ok(self.parse_prec(9)?.0)
+    pub(super) fn parse_additive_h(&mut self) -> Result<(Expr, u32), WgslError> {
+        self.parse_prec(9)
     }
 
     fn parse_prec(&mut self, min_prec: u8) -> Result<(Expr, u32), WgslError> {
@@ -219,20 +219,25 @@ impl<'a> Parser<'a> {
                 }
                 self.bump();
                 let name = tok.text.to_owned();
-                let template_args =
+                let (template_args, tpl_h) =
                     if is_templated_expr_ident(&name) && self.looks_like_template_call() {
-                        self.bump(); // '<'
-                        let args = self.parse_template_args(&name)?;
-                        self.expect_gt()?;
-                        args
+                        self.enter_depth()?;
+                        let tpl_res = (|| {
+                            self.bump(); // '<'
+                            let args = self.parse_template_args_h(&name)?;
+                            self.expect_gt()?;
+                            Ok(args)
+                        })();
+                        self.exit_depth();
+                        tpl_res?
                     } else {
-                        Vec::new()
+                        (Vec::new(), 0)
                     };
                 if self.eat(TokenKind::LParen) {
                     self.enter_depth()?;
                     let res = (|| {
                         let mut args = Vec::new();
-                        let mut max_arg_h = 0u32;
+                        let mut max_arg_h = tpl_h;
                         while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
                             let (arg, arg_h) = self.parse_prec(1)?;
                             max_arg_h = max_arg_h.max(arg_h);

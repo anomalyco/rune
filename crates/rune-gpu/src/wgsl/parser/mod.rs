@@ -313,43 +313,53 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, WgslError> {
+        Ok(self.parse_type_h()?.0)
+    }
+
+    fn parse_type_h(&mut self) -> Result<(TypeExpr, u32), WgslError> {
         self.enter_depth()?;
         let res = (|| {
             let (name, _) = self.expect_ident()?;
             if self.eat(TokenKind::Lt) {
-                let args = self.parse_template_args(&name)?;
+                let (args, args_h) = self.parse_template_args_h(&name)?;
                 self.expect_gt()?;
-                Ok(TypeExpr::Template { name, args })
+                Ok((TypeExpr::Template { name, args }, args_h.saturating_add(1)))
             } else {
-                Ok(TypeExpr::Named(name))
+                Ok((TypeExpr::Named(name), 1))
             }
         })();
         self.exit_depth();
-        res
+        let (ty, height) = res?;
+        self.check_expr_height(height)?;
+        Ok((ty, height))
     }
 
-    pub(super) fn parse_template_args(&mut self, name: &str) -> Result<Vec<TemplateArg>, WgslError> {
+    pub(super) fn parse_template_args_h(
+        &mut self,
+        name: &str,
+    ) -> Result<(Vec<TemplateArg>, u32), WgslError> {
         let mut args = Vec::new();
+        let mut max_h = 0u32;
         let mut idx = 0usize;
         while !self.at_gt() && !self.at(TokenKind::Eof) {
             let is_expr_arg = (name == "array" && idx == 1)
                 || matches!(self.cur().kind, TokenKind::IntLit | TokenKind::FloatLit);
             if is_expr_arg {
-                args.push(TemplateArg::Expr(self.parse_template_expr()?));
+                // Parse an expression stopping before `>` / `>>` / `,`.
+                let (expr, expr_h) = self.parse_additive_h()?;
+                max_h = max_h.max(expr_h);
+                args.push(TemplateArg::Expr(expr));
             } else {
-                args.push(TemplateArg::Type(self.parse_type()?));
+                let (ty, ty_h) = self.parse_type_h()?;
+                max_h = max_h.max(ty_h);
+                args.push(TemplateArg::Type(ty));
             }
             idx += 1;
             if !self.eat(TokenKind::Comma) {
                 break;
             }
         }
-        Ok(args)
-    }
-
-    fn parse_template_expr(&mut self) -> Result<Expr, WgslError> {
-        // Parse an expression stopping before `>` / `>>` / `,`
-        self.parse_additive()
+        Ok((args, max_h))
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, WgslError> {
