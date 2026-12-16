@@ -39,10 +39,27 @@ pub struct ChunkArtifact {
     pub split_points: Vec<String>,
 }
 
+/// Validates an optional variant chunk tag (lowercase ASCII `[a-z0-9][a-z0-9_-]*`).
+pub fn validate_chunk_tag(tag: &str) -> Result<&str, CliError> {
+    let bytes = tag.as_bytes();
+    let valid = !bytes.is_empty()
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if !valid {
+        return Err(error_fmt(format_args!(
+            "invalid --chunk-tag `{tag}`: expected lowercase ASCII `[a-z0-9][a-z0-9_-]*`"
+        )));
+    }
+    Ok(tag)
+}
+
 /// Top-level JSON manifest written by `rune split` and updated by `rune split --finalize-manifest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitManifest {
     pub build_id: String,
+    pub chunk_tag: Option<String>,
     pub main: MainArtifact,
     pub shared: Option<ChunkArtifact>,
     pub chunks: Vec<ChunkArtifact>,
@@ -50,23 +67,31 @@ pub struct SplitManifest {
 
 impl SplitManifest {
     /// Serializes the manifest to pretty deterministic JSON.
+    ///
+    /// Omits `chunk_tag` when `None` so untagged manifests remain 100% byte-identical.
     pub fn to_json_string(&self) -> Result<String, CliError> {
         let shared_val = match &self.shared {
             Some(s) => chunk_to_json(s),
             None => Value::Null,
         };
         let chunks_val: Vec<Value> = self.chunks.iter().map(chunk_to_json).collect();
-        let root = json!({
-            "build_id": self.build_id,
-            "main": {
+        let mut root_map = serde_json::Map::new();
+        root_map.insert("build_id".to_string(), json!(self.build_id));
+        if let Some(tag) = &self.chunk_tag {
+            root_map.insert("chunk_tag".to_string(), json!(tag));
+        }
+        root_map.insert(
+            "main".to_string(),
+            json!({
                 "file": self.main.file,
                 "hash": self.main.hash,
                 "raw_bytes": self.main.raw_bytes,
                 "brotli_bytes": self.main.brotli_bytes,
-            },
-            "shared": shared_val,
-            "chunks": chunks_val,
-        });
+            }),
+        );
+        root_map.insert("shared".to_string(), shared_val);
+        root_map.insert("chunks".to_string(), Value::Array(chunks_val));
+        let root = Value::Object(root_map);
         serde_json::to_string_pretty(&root)
             .map(|mut s| {
                 s.push('\n');
@@ -89,6 +114,16 @@ impl SplitManifest {
                 "invalid `build_id` `{build_id}` in split manifest: expected 16 lowercase hex chars"
             )));
         }
+
+        let chunk_tag = match obj.get("chunk_tag") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(validate_chunk_tag(s)?.to_string()),
+            Some(_) => {
+                return Err(CliError::new(
+                    "split manifest field `chunk_tag` must be a string or null",
+                ));
+            }
+        };
 
         let main_obj = obj
             .get("main")
@@ -121,7 +156,7 @@ impl SplitManifest {
             chunks.push(parse_chunk_value(item)?);
         }
 
-        Ok(Self { build_id, main, shared, chunks })
+        Ok(Self { build_id, chunk_tag, main, shared, chunks })
     }
 }
 
@@ -131,10 +166,33 @@ pub fn chunk_hash12(logical_name: &str, chunk_wasm_bytes: &[u8]) -> String {
     hex[..12].to_string()
 }
 
+/// Formats `<logical>.<hash12>.wasm` when `chunk_tag` is `None`, or
+/// `<logical>.<tag>.<hash12>.wasm` when `chunk_tag` is `Some(tag)`.
+pub fn format_chunk_filename(
+    logical_name: &str,
+    hash_hex: &str,
+    chunk_tag: Option<&str>,
+) -> String {
+    let h12 = &hash_hex[..12];
+    match chunk_tag {
+        Some(tag) => format!("{logical_name}.{tag}.{h12}.wasm"),
+        None => format!("{logical_name}.{h12}.wasm"),
+    }
+}
+
 /// Returns the deterministic chunk filename `<logical>.<hash12>.wasm`.
 pub fn chunk_filename(logical_name: &str, chunk_wasm_bytes: &[u8]) -> String {
-    let h12 = chunk_hash12(logical_name, chunk_wasm_bytes);
-    format!("{logical_name}.{h12}.wasm")
+    chunk_filename_with_tag(logical_name, chunk_wasm_bytes, None)
+}
+
+/// Returns the deterministic chunk filename `<logical>[.<tag>].<hash12>.wasm`.
+pub fn chunk_filename_with_tag(
+    logical_name: &str,
+    chunk_wasm_bytes: &[u8],
+    chunk_tag: Option<&str>,
+) -> String {
+    let hex = chunk_hash_hex(logical_name, chunk_wasm_bytes);
+    format_chunk_filename(logical_name, &hex, chunk_tag)
 }
 
 /// Computes the 64-hex-char BLAKE3 digest over `logical_name || "\0" || chunk_wasm_bytes`.
@@ -157,6 +215,31 @@ pub fn compute_build_id(module_hashes: &[(&str, &str)]) -> String {
     }
     let full = hasher.finalize().to_hex();
     full.as_str()[..16].to_string()
+}
+
+/// Computes the 16-hex-char `rune_build_id` from all output modules' content hashes, folding in an
+/// optional variant `chunk_tag` when present (identical to [`compute_build_id`] when `None`).
+pub fn compute_build_id_with_tag(
+    module_hashes: &[(&str, &str)],
+    chunk_tag: Option<&str>,
+) -> String {
+    match chunk_tag {
+        None => compute_build_id(module_hashes),
+        Some(tag) => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"__chunk_tag\0");
+            hasher.update(tag.as_bytes());
+            hasher.update(b"\n");
+            for (name, hex) in module_hashes {
+                hasher.update(name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(hex.as_bytes());
+                hasher.update(b"\n");
+            }
+            let full = hasher.finalize().to_hex();
+            full.as_str()[..16].to_string()
+        }
+    }
 }
 
 /// Optionally measures brotli-11 compressed byte length via the `brotli` CLI when on `PATH`.
@@ -204,6 +287,20 @@ pub fn finalize_manifest_dir(
     dir: &Path,
     manifest_override: Option<&Path>,
 ) -> Result<SplitManifest, CliError> {
+    finalize_manifest_dir_with_tag(dir, manifest_override, None)
+}
+
+/// Re-hashes post-opt `.wasm` files in `dir`, verifying `expected_chunk_tag` (when supplied)
+/// matches the manifest's `chunk_tag`, renames chunks whose bytes changed (preserving the
+/// `chunk_tag` infix), stamps `rune_build_id` into `main.wasm`, and rewrites the manifest.
+pub fn finalize_manifest_dir_with_tag(
+    dir: &Path,
+    manifest_override: Option<&Path>,
+    expected_chunk_tag: Option<&str>,
+) -> Result<SplitManifest, CliError> {
+    if let Some(tag) = expected_chunk_tag {
+        validate_chunk_tag(tag)?;
+    }
     let manifest_path = resolve_manifest_path(dir, manifest_override);
     let raw_manifest = fs::read_to_string(&manifest_path).map_err(|err| {
         error_fmt(format_args!(
@@ -212,6 +309,16 @@ pub fn finalize_manifest_dir(
         ))
     })?;
     let prev = SplitManifest::from_json_str(&raw_manifest)?;
+    if let Some(expected) = expected_chunk_tag {
+        let actual = prev.chunk_tag.as_deref();
+        if actual != Some(expected) {
+            return Err(error_fmt(format_args!(
+                "--chunk-tag `{expected}` does not match split manifest chunk_tag `{}`",
+                actual.unwrap_or("<none>")
+            )));
+        }
+    }
+    let chunk_tag = prev.chunk_tag.as_deref();
 
     // 1. Load & validate `main.wasm` (stripping old `rune_build_id` for idempotency).
     let main_path = dir.join(&prev.main.file);
@@ -225,7 +332,7 @@ pub fn finalize_manifest_dir(
             let bytes = read_wasm_file(&dir.join(&s.file))?;
             validate_wasm(&bytes, SHARED_CHUNK_NAME)?;
             let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &bytes);
-            let new_file = format!("{SHARED_CHUNK_NAME}.{}.wasm", &hash[..12]);
+            let new_file = format_chunk_filename(SHARED_CHUNK_NAME, &hash, chunk_tag);
             Some((s.clone(), bytes, hash, new_file))
         }
         None => None,
@@ -236,7 +343,7 @@ pub fn finalize_manifest_dir(
         let bytes = read_wasm_file(&dir.join(&c.file))?;
         validate_wasm(&bytes, &c.name)?;
         let hash = chunk_hash_hex(&c.name, &bytes);
-        let new_file = format!("{}.{}.wasm", c.name, &hash[..12]);
+        let new_file = format_chunk_filename(&c.name, &hash, chunk_tag);
         chunks_loaded.push((c.clone(), bytes, hash, new_file));
     }
     chunks_loaded.sort_by(|a, b| a.0.name.cmp(&b.0.name));
@@ -250,7 +357,7 @@ pub fn finalize_manifest_dir(
     for (meta, _, hash, _) in &chunks_loaded {
         hash_entries.push((meta.name.as_str(), hash.as_str()));
     }
-    let build_id = compute_build_id(&hash_entries);
+    let build_id = compute_build_id_with_tag(&hash_entries, chunk_tag);
 
     // 4. Stamp `rune_build_id` into `main.wasm`; rename any chunks whose post-opt hash changed.
     let main_stamped = stamp_build_id(&main_canon, &build_id, MAIN_MODULE_NAME)?;
@@ -294,6 +401,7 @@ pub fn finalize_manifest_dir(
 
     let finalized = SplitManifest {
         build_id,
+        chunk_tag: prev.chunk_tag,
         main: main_artifact,
         shared: shared_artifact,
         chunks: chunk_artifacts,

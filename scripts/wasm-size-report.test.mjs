@@ -416,3 +416,58 @@ test('analyzes split-manifest.json alongside main in JSON and text reports and s
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('supports --webgl-wasm and --webgl-manifest with top-level webgl key while preserving WebGPU fields (#8006)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rune-wasm-dual-report-'));
+    try {
+        const gpuMain = stripNameSection(buildSyntheticWasm({ includeNameSection: true }));
+        const gpuChunk = stripNameSection(buildSyntheticWasm({ includeNameSection: false }));
+        const glMain = buildSyntheticWasm({ includeNameSection: true });
+        const glChunk = stripNameSection(buildSyntheticWasm({ includeNameSection: false }));
+
+        const gpuMainPath = join(dir, 'app_bg.wasm');
+        const glMainPath = join(dir, 'app-webgl_bg.wasm');
+        writeFileSync(gpuMainPath, gpuMain);
+        writeFileSync(glMainPath, glMain);
+        writeFileSync(join(dir, 'settings.111111111111.wasm'), gpuChunk);
+        writeFileSync(join(dir, 'settings.webgl.222222222222.wasm'), glChunk);
+
+        const gpuManPath = join(dir, 'split-manifest.json');
+        const glManPath = join(dir, 'split-manifest-webgl.json');
+        writeFileSync(gpuManPath, JSON.stringify({
+            build_id: '1111222233334444',
+            main: { file: 'app_bg.wasm', raw_bytes: gpuMain.length },
+            shared: null,
+            chunks: [{ name: 'settings', file: 'settings.111111111111.wasm', raw_bytes: gpuChunk.length }],
+        }));
+        writeFileSync(glManPath, JSON.stringify({
+            build_id: '5555666677778888',
+            chunk_tag: 'webgl',
+            main: { file: 'app-webgl_bg.wasm', raw_bytes: glMain.length },
+            shared: null,
+            chunks: [{ name: 'settings', file: 'settings.webgl.222222222222.wasm', raw_bytes: glChunk.length }],
+        }));
+
+        const jsonOut = JSON.parse(execFileSync(
+            process.execPath,
+            [CLI, '--wasm', gpuMainPath, '--manifest', gpuManPath, '--webgl-wasm', glMainPath, '--webgl-manifest', glManPath, '--json', '--no-twiggy'],
+            { encoding: 'utf8' },
+        ));
+        assert.equal(jsonOut.sizes.raw, gpuMain.length);
+        assert.equal(jsonOut.split.build_id, '1111222233334444');
+        assert.equal(jsonOut.split.chunks[0].file, 'settings.111111111111.wasm');
+        assert.equal(jsonOut.webgl.sizes.raw, glMain.length);
+        assert.equal(jsonOut.webgl.split.build_id, '5555666677778888');
+        assert.equal(jsonOut.webgl.split.chunks[0].file, 'settings.webgl.222222222222.wasm');
+
+        const textOut = execFileSync(
+            process.execPath,
+            [CLI, '--wasm', gpuMainPath, '--manifest', gpuManPath, '--webgl-wasm', glMainPath, '--webgl-manifest', glManPath, '--no-twiggy'],
+            { encoding: 'utf8' },
+        );
+        assert.match(textOut, /settings\.111111111111\.wasm/);
+        assert.match(textOut, /settings\.webgl\.222222222222\.wasm/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

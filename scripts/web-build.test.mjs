@@ -1218,7 +1218,7 @@ fi
         assert.equal(readFileSync(join(ws.out, 'favicon.ico'), 'utf8'), 'ico-bytes');
         assert.equal(readFileSync(join(ws.out, '_headers'), 'utf8'), '/*\n  Cache-Control: public\n');
         const manifest1 = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
-        assert.deepEqual(manifest1, ['app.js', 'app_bg.wasm']);
+        assert.deepEqual(manifest1, ['app.js', 'app_bg.wasm', 'assets.json']);
 
         // --dual-gpu into a directory containing an untracked custom user loader.js must fail closed
         // and leave the custom loader.js and existing $out completely untouched.
@@ -1327,27 +1327,34 @@ test('non-destructive publication preserves user math/custom.txt when math is en
         mkdirSync(join(ws.out, 'math'), { recursive: true });
         writeFileSync(join(ws.out, 'math', 'custom.txt'), 'keep-me-even-with-math\n');
 
-        // Build 1: math enabled -> installs Rune math assets beside math/custom.txt without deleting it.
+        // Build 1: math enabled -> installs content-hashed Rune math assets beside math/custom.txt without deleting it.
         execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
         assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'keep-me-even-with-math\n');
-        assert.equal(readFileSync(join(ws.out, 'math', 'ratex-math.wasm.deflate'), 'utf8'), 'rune-ratex-bytes');
-        assert.equal(readFileSync(join(ws.out, 'math', 'katex-fonts.pack.deflate'), 'utf8'), 'rune-katex-bytes');
+        const ratexHash12 = createHash('sha256').update('rune-ratex-bytes').digest('hex').slice(0, 12);
+        const katexHash12 = createHash('sha256').update('rune-katex-bytes').digest('hex').slice(0, 12);
+        const hashedRatex = `ratex-math.${ratexHash12}.wasm.deflate`;
+        const hashedKatex = `katex-fonts.${katexHash12}.pack.deflate`;
+        assert.equal(readFileSync(join(ws.out, 'math', hashedRatex), 'utf8'), 'rune-ratex-bytes');
+        assert.equal(readFileSync(join(ws.out, 'math', hashedKatex), 'utf8'), 'rune-katex-bytes');
+        assert.equal(existsSync(join(ws.out, 'math', 'ratex-math.wasm.deflate')), false);
+        assert.equal(existsSync(join(ws.out, 'math', 'katex-fonts.pack.deflate')), false);
         const manifestWithMath = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
         assert.deepEqual(manifestWithMath, [
             'app.js',
             'app_bg.wasm',
-            'math/katex-fonts.pack.deflate',
-            'math/ratex-math.wasm.deflate',
+            'assets.json',
+            `math/${hashedKatex}`,
+            `math/${hashedRatex}`,
         ]);
 
         // Build 2: math disabled -> prunes only Rune's math files while keeping math/ and math/custom.txt.
         rmSync(mathEnabledFlag);
         execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
-        assert.equal(existsSync(join(ws.out, 'math', 'ratex-math.wasm.deflate')), false);
-        assert.equal(existsSync(join(ws.out, 'math', 'katex-fonts.pack.deflate')), false);
+        assert.equal(existsSync(join(ws.out, 'math', hashedRatex)), false);
+        assert.equal(existsSync(join(ws.out, 'math', hashedKatex)), false);
         assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'keep-me-even-with-math\n');
         const manifestWithoutMath = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
-        assert.deepEqual(manifestWithoutMath, ['app.js', 'app_bg.wasm']);
+        assert.deepEqual(manifestWithoutMath, ['app.js', 'app_bg.wasm', 'assets.json']);
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
@@ -1691,7 +1698,8 @@ test('--help documents --opt-level, --opt-by, and --split and rejects invalid fl
             [['demo', '--opt-by', 'gzip'], /invalid --opt-by: gzip/],
             [['demo', '--opt-by', 'brotli', '--opt-level', 'z'], /--opt-by brotli cannot be combined with --opt-level/],
             [['demo', '--split', '--dev'], /--split is release-only and cannot be combined with --dev/],
-            [['demo', '--split', '--dual-gpu'], /--split cannot be combined with --dual-gpu/],
+            [['demo', '--webgl-lto', 'full'], /invalid --webgl-lto: full/],
+            [['demo', '--keep-chunks', '-1'], /invalid --keep-chunks: -1/],
         ]) {
             assert.throws(
                 () => execFileSync('bash', [SCRIPT, ...args, '--no-html', '--out', ws.out], {
@@ -2184,18 +2192,19 @@ fi
         assert.ok(shippedMain.includes(Buffer.from('rune_build_id')));
         assert.ok(shippedMain.includes(Buffer.from(manifest.build_id)));
 
-        // 6. chunk-loader.js exists and has stamped SPLIT_MANIFEST
+        // 6. chunk-loader.js exists and remains unstamped (`const SPLIT_MANIFEST = null;`)
         const loaderJs = readFileSync(join(ws.out, 'chunk-loader.js'), 'utf8');
         assert.match(loaderJs, /window\.__runeSplitLoad|SPLIT_LOAD_GLOBAL = '__runeSplitLoad'/);
-        assert.ok(!loaderJs.includes('const SPLIT_MANIFEST = null;'), 'SPLIT_MANIFEST must be stamped');
-        assert.ok(loaderJs.includes(manifest.chunks[0].file));
+        assert.ok(loaderJs.includes('const SPLIT_MANIFEST = null;'), 'chunk-loader.js must stay unstamped');
 
-        // 7. index.html has <link rel="modulepreload"> strictly for main entry (NO chunks!) and compiles mainModule once
+        // 7. index.html has <link rel="modulepreload"> strictly for main entry + manifest (NO chunks!) and awaits compileMain + getManifest before init()
         const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
         assert.match(html, /<link rel="modulepreload" href="\.\/app\.js\?v=[0-9a-f]{16}">/);
         assert.match(html, /<link rel="modulepreload" href="\.\/chunk-loader\.js\?v=[0-9a-f]{16}">/);
         assert.match(html, /<link rel="preload" as="fetch" href="\.\/app_bg\.wasm\?v=[0-9a-f]{16}" crossorigin>/);
-        assert.match(html, /compileMain\('\.\/app_bg\.wasm\?v=[0-9a-f]{16}'\)/);
+        assert.match(html, /<link rel="preload" as="fetch" href="\.\/split-manifest\.json\?v=[0-9a-f]{16}" crossorigin>/);
+        assert.match(html, /createSplitLoader\(\{ manifestUrl: '\.\/split-manifest\.json\?v=[0-9a-f]{16}' \}\)/);
+        assert.match(html, /Promise\.all\(\[\s*splitLoader\.compileMain\('\.\/app_bg\.wasm\?v=[0-9a-f]{16}'\),\s*splitLoader\.getManifest\(\)/);
         assert.match(html, /bindMain\(mainExports, \{ mainModule \}\)/);
         assert.ok(!html.includes(manifest.shared.file), 'index.html must not preload shared chunk');
         assert.ok(!html.includes(manifest.chunks[0].file), 'index.html must not preload feature chunks');
@@ -2511,4 +2520,421 @@ test('Python unit test suite scripts/web_build_snippets_tests.py passes', () => 
     const python = process.env.PYTHON || 'python3';
     const pyTests = resolve(fileURLToPath(new URL('./web_build_snippets_tests.py', import.meta.url)));
     execFileSync(python, ['-m', 'unittest', '-v', pyTests], { stdio: 'pipe' });
+});
+
+test('--split --dual-gpu builds both variants with tagged WebGL2 chunks, unstamped chunk-loader.js, --webgl-lto, chunk parity check, and dual --report-json (#8004/#8006)', async () => {
+    const ws = makeStubWorkspace();
+    try {
+        const ltoLog = join(ws.dir, 'lto.log');
+        const splitLog = join(ws.dir, 'split.log');
+        const mismatchFlag = join(ws.dir, 'mismatch-chunks');
+        const wasmPayload = (tag) => Buffer.concat([
+            Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+            Buffer.from([0x00, tag.length + 5, 0x04, ...Buffer.from('note'), ...Buffer.from(tag)]),
+        ]);
+        const gpuMainWasm = wasmPayload('gpu-main');
+        const glMainWasm = wasmPayload('gl-main-extra');
+        const sharedWasm = wasmPayload('shared');
+        const settingsWasm = wasmPayload('settings');
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        writeFileSync(
+            cargoPath,
+            origCargo.replace(
+                'printf \'%s\\n\' "$@" >>',
+                `printf 'LTO=%s ARGS=%s\\n' "\${CARGO_PROFILE_RELEASE_LTO:-}" "$*" >> "${toPosix(ltoLog)}"\nprintf '%s\\n' "$@" >>`,
+            ),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        const fakeRune = join(ws.dir, 'bin', 'rune');
+        writeFileSync(
+            fakeRune,
+            `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${toPosix(splitLog)}"
+shift # split
+finalize_dir=
+out_dir=
+chunk_tag=
+while (($#)); do
+    case "$1" in
+        --finalize-manifest) finalize_dir=$2; shift 2 ;;
+        --out-dir|-o) out_dir=$2; shift 2 ;;
+        --chunk-tag) chunk_tag=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [[ -n $finalize_dir ]]; then
+    python3 - "$finalize_dir" "$chunk_tag" <<'PY'
+import hashlib, json, os, pathlib, sys
+stage = pathlib.Path(sys.argv[1])
+expected_tag = sys.argv[2] or None
+mpath = stage / "split-manifest.json"
+m = json.loads(mpath.read_text(encoding="utf-8"))
+if expected_tag is not None and m.get("chunk_tag") != expected_tag:
+    sys.exit("tag mismatch")
+tag = m.get("chunk_tag")
+def h12(name, b):
+    return hashlib.sha256((name + "\\0").encode() + b).hexdigest()[:12]
+def fmt(name, d12):
+    return f"{name}.{tag}.{d12}.wasm" if tag else f"{name}.{d12}.wasm"
+def add_build_id(b, bid):
+    sec = b"\\x0drune_build_id" + bid.encode()
+    return b + b"\\x00" + bytes([len(sec)]) + sec
+bid = hashlib.sha256(("bid:" + (tag or "webgpu") + ":" + str(len((stage / m["main"]["file"]).read_bytes()))).encode()).hexdigest()[:16]
+m["build_id"] = bid
+main_p = stage / m["main"]["file"]
+main_b = add_build_id(main_p.read_bytes(), bid)
+main_p.write_bytes(main_b)
+m["main"]["raw_bytes"] = len(main_b)
+for key in ("shared",):
+    ent = m.get(key)
+    if ent:
+        p = stage / ent["file"]
+        b = p.read_bytes()
+        nf = fmt(ent["name"], h12(ent["name"], b))
+        if nf != ent["file"]:
+            os.replace(p, stage / nf)
+            ent["file"] = nf
+        ent["raw_bytes"] = len(b)
+for ent in m.get("chunks") or []:
+    p = stage / ent["file"]
+    b = p.read_bytes()
+    nf = fmt(ent["name"], h12(ent["name"], b))
+    if nf != ent["file"]:
+        os.replace(p, stage / nf)
+        ent["file"] = nf
+    ent["raw_bytes"] = len(b)
+mpath.write_text(json.dumps(m, indent=2) + "\\n", encoding="utf-8")
+PY
+    exit 0
+fi
+mkdir -p "$out_dir"
+python3 - "$out_dir" "$chunk_tag" "${toPosix(mismatchFlag)}" <<'PY'
+import base64, json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+tag = sys.argv[2] or None
+mismatch = pathlib.Path(sys.argv[3]).is_file()
+main_b = base64.b64decode("${glMainWasm.toString('base64')}" if tag == "webgl" else "${gpuMainWasm.toString('base64')}")
+shared_b = base64.b64decode("${sharedWasm.toString('base64')}")
+settings_b = base64.b64decode("${settingsWasm.toString('base64')}")
+def fname(name, suffix):
+    return f"{name}.{tag}.{suffix}.wasm" if tag else f"{name}.{suffix}.wasm"
+(out / "main.wasm").write_bytes(main_b)
+sf = fname("shared", "000000000001")
+cf = fname("settings", "000000000002")
+(out / sf).write_bytes(shared_b)
+(out / cf).write_bytes(settings_b)
+chunks = [{"name": "settings", "file": cf, "hash": "2"*64, "raw_bytes": len(settings_b), "brotli_bytes": None, "imports": ["main", "shared"], "split_points": ["__rune_split_impl_settings"]}]
+if tag == "webgl" and mismatch:
+    ef = fname("extra_only", "000000000003")
+    (out / ef).write_bytes(settings_b)
+    chunks.append({"name": "extra_only", "file": ef, "hash": "3"*64, "raw_bytes": len(settings_b), "brotli_bytes": None, "imports": ["main"], "split_points": ["__rune_split_impl_extra"]})
+man = {
+    "build_id": "0000000000000001",
+    "main": {"file": "main.wasm", "hash": "0"*64, "raw_bytes": len(main_b), "brotli_bytes": None},
+    "shared": {"name": "shared", "file": sf, "hash": "1"*64, "raw_bytes": len(shared_b), "brotli_bytes": None, "imports": ["main"], "split_points": []},
+    "chunks": chunks,
+}
+if tag:
+    man["chunk_tag"] = tag
+(out / "split-manifest.json").write_text(json.dumps(man, indent=2) + "\\n", encoding="utf-8")
+PY
+`,
+        );
+        chmodSync(fakeRune, 0o755);
+
+        const cleanEnv = { ...ws.env, RUNE_CLI: toPosix(fakeRune) };
+        delete cleanEnv.CARGO_PROFILE_RELEASE_LTO;
+
+        const jsonOut = execFileSync(
+            'bash',
+            [SCRIPT, 'demo', '--split', '--dual-gpu', '--report-json', '--out', ws.out],
+            { cwd: ws.dir, env: cleanEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+
+        // 1. Default --webgl-lto is thin under --split --dual-gpu while WebGPU stays fat.
+        const ltoLines = readFileSync(ltoLog, 'utf8').trim().split(/\r?\n/);
+        assert.equal(ltoLines.length, 2);
+        assert.match(ltoLines[0], /^LTO=fat /);
+        assert.match(ltoLines[1], /^LTO=thin /);
+
+        // 2. Both manifests exist with distinct build_ids and tagged WebGL2 chunks.
+        const gpuMan = JSON.parse(readFileSync(join(ws.out, 'split-manifest.json'), 'utf8'));
+        const glMan = JSON.parse(readFileSync(join(ws.out, 'split-manifest-webgl.json'), 'utf8'));
+        assert.equal(gpuMan.main.file, 'app_bg.wasm');
+        assert.equal(gpuMan.chunk_tag, undefined);
+        assert.equal(glMan.main.file, 'app-webgl_bg.wasm');
+        assert.equal(glMan.chunk_tag, 'webgl');
+        assert.notEqual(gpuMan.build_id, glMan.build_id);
+        assert.match(glMan.shared.file, /^shared\.webgl\.[0-9a-f]{12}\.wasm$/);
+        assert.match(glMan.chunks[0].file, /^settings\.webgl\.[0-9a-f]{12}\.wasm$/);
+        assert.ok(existsSync(join(ws.out, gpuMan.chunks[0].file)));
+        assert.ok(existsSync(join(ws.out, glMan.chunks[0].file)));
+
+        // 3. ONE unstamped chunk-loader.js and loader.js stamped with chunkLoader + per-variant manifests.
+        const chunkLoaderSrc = readFileSync(join(ws.out, 'chunk-loader.js'), 'utf8');
+        assert.ok(chunkLoaderSrc.includes('const SPLIT_MANIFEST = null;'));
+        const loaderSrc = readFileSync(join(ws.out, 'loader.js'), 'utf8');
+        const verMatch = loaderSrc.match(/const BUILD_VERSIONS = (\{[\s\S]*?\});/);
+        assert.ok(verMatch, 'loader.js must stamp BUILD_VERSIONS');
+        const stamped = JSON.parse(verMatch[1]);
+        assert.equal(stamped.chunkLoader, sha256_16(join(ws.out, 'chunk-loader.js')));
+        assert.equal(stamped.webgpu.manifest, sha256_16(join(ws.out, 'split-manifest.json')));
+        assert.equal(stamped.webgl.manifest, sha256_16(join(ws.out, 'split-manifest-webgl.json')));
+
+        // 4. index.html boots via bootRune() (not raw single-variant split script).
+        const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
+        assert.match(html, /bootRune\(\)/);
+
+        // 5. --report-json includes both WebGPU top-level split and top-level webgl.split!
+        const report = JSON.parse(jsonOut);
+        assert.equal(report.split.build_id, gpuMan.build_id);
+        assert.equal(report.webgl.split.build_id, glMan.build_id);
+        assert.equal(report.webgl.split.chunks[0].file, glMan.chunks[0].file);
+
+        // 6. --webgl-lto fat overrides default thin on WebGL2 variant.
+        writeFileSync(ltoLog, '');
+        execFileSync(
+            'bash',
+            [SCRIPT, 'demo', '--split', '--dual-gpu', '--webgl-lto', 'fat', '--no-html', '--out', ws.out],
+            { cwd: ws.dir, env: cleanEnv, stdio: 'pipe' },
+        );
+        const fatLines = readFileSync(ltoLog, 'utf8').trim().split(/\r?\n/);
+        assert.match(fatLines[0], /^LTO=fat /);
+        assert.match(fatLines[1], /^LTO=fat /);
+
+        // 7. Mismatched logical chunk sets between WebGPU and WebGL2 MUST fail the build.
+        writeFileSync(mismatchFlag, '1');
+        assert.throws(
+            () => execFileSync(
+                'bash',
+                [SCRIPT, 'demo', '--split', '--dual-gpu', '--no-html', '--out', ws.out],
+                { cwd: ws.dir, env: cleanEnv, stdio: 'pipe' },
+            ),
+            /split chunk sets differ/,
+        );
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--keep-chunks retains previous N split builds chunks and prunes everything when switching off --split (#8009)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const revFile = join(ws.dir, 'rev');
+        const fakeRune = join(ws.dir, 'bin', 'rune');
+        writeFileSync(
+            fakeRune,
+            `#!/usr/bin/env bash
+set -euo pipefail
+shift
+finalize_dir=
+out_dir=
+while (($#)); do
+    case "$1" in
+        --finalize-manifest) finalize_dir=$2; shift 2 ;;
+        --out-dir|-o) out_dir=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [[ -n $finalize_dir ]]; then exit 0; fi
+mkdir -p "$out_dir"
+rev=$(cat "${toPosix(revFile)}")
+python3 - "$out_dir" "$rev" <<'PY'
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+rev = sys.argv[2]
+wasm = b"\\x00asm\\x01\\x00\\x00\\x00"
+h12 = (rev * 12)[:12]
+cf = f"settings.{h12}.wasm"
+(out / "main.wasm").write_bytes(wasm)
+(out / cf).write_bytes(wasm)
+man = {
+    "build_id": (rev * 16)[:16],
+    "main": {"file": "main.wasm", "hash": "0"*64, "raw_bytes": len(wasm), "brotli_bytes": None},
+    "shared": None,
+    "chunks": [{"name": "settings", "file": cf, "hash": "1"*64, "raw_bytes": len(wasm), "brotli_bytes": None, "imports": ["main"], "split_points": []}],
+}
+(out / "split-manifest.json").write_text(json.dumps(man, indent=2) + "\\n", encoding="utf-8")
+PY
+`,
+        );
+        chmodSync(fakeRune, 0o755);
+        const env = { ...ws.env, RUNE_CLI: toPosix(fakeRune) };
+
+        // Release A -> B -> C with --keep-chunks 1
+        writeFileSync(revFile, 'a');
+        execFileSync('bash', [SCRIPT, 'demo', '--split', '--keep-chunks', '1', '--no-html', '--out', ws.out], { cwd: ws.dir, env });
+        assert.ok(existsSync(join(ws.out, 'settings.aaaaaaaaaaaa.wasm')));
+
+        writeFileSync(revFile, 'b');
+        execFileSync('bash', [SCRIPT, 'demo', '--split', '--keep-chunks', '1', '--no-html', '--out', ws.out], { cwd: ws.dir, env });
+        assert.ok(existsSync(join(ws.out, 'settings.bbbbbbbbbbbb.wasm')));
+        assert.ok(existsSync(join(ws.out, 'settings.aaaaaaaaaaaa.wasm')), 'previous build chunk A must be retained');
+
+        writeFileSync(revFile, 'c');
+        execFileSync('bash', [SCRIPT, 'demo', '--split', '--keep-chunks', '1', '--no-html', '--out', ws.out], { cwd: ws.dir, env });
+        assert.ok(existsSync(join(ws.out, 'settings.cccccccccccc.wasm')));
+        assert.ok(existsSync(join(ws.out, 'settings.bbbbbbbbbbbb.wasm')), 'previous build chunk B must be retained');
+        assert.equal(existsSync(join(ws.out, 'settings.aaaaaaaaaaaa.wasm')), false, 'build chunk A must age out after N=1');
+
+        // Switching off --split (even if --keep-chunks is passed) MUST prune ALL retained split chunks!
+        execFileSync('bash', [SCRIPT, 'demo', '--keep-chunks', '2', '--no-html', '--out', ws.out], { cwd: ws.dir, env });
+        assert.equal(existsSync(join(ws.out, 'settings.cccccccccccc.wasm')), false);
+        assert.equal(existsSync(join(ws.out, 'settings.bbbbbbbbbbbb.wasm')), false);
+        assert.equal(existsSync(join(ws.out, 'split-manifest.json')), false);
+        assert.equal(existsSync(join(ws.out, '.rune-web-chunk-history.json')), false);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('hashes side assets, prepends plain-object __runeAssetUrls only when side assets exist, emits assets.json, and guards custom assets.json (#8010)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        // 1. Pre-existing untracked custom assets.json must fail closed without mutating $out.
+        mkdirSync(ws.out, { recursive: true });
+        writeFileSync(join(ws.out, 'assets.json'), '{"custom":true}\n');
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env, stdio: 'pipe' }),
+            /refusing to overwrite existing custom .*assets\.json/,
+        );
+        assert.equal(readFileSync(join(ws.out, 'assets.json'), 'utf8'), '{"custom":true}\n');
+        rmSync(join(ws.out, 'assets.json'));
+
+        // 2. Build with ZERO side assets: app.js must NOT be prefixed with __runeAssetUrls, assets.json is emitted.
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        const plainAppJs = readFileSync(join(ws.out, 'app.js'), 'utf8');
+        assert.equal(plainAppJs.includes('__runeAssetUrls'), false, 'app.js must not get __runeAssetUrls when 0 side assets exist');
+        const plainAssets = JSON.parse(readFileSync(join(ws.out, 'assets.json'), 'utf8'));
+        assert.equal(plainAssets.schema, 'rune-web-assets-v1');
+        assert.deepEqual(plainAssets.side_assets, {});
+        assert.ok(plainAssets.files.some((f) => f.path === 'app.js' && f.kind === 'entry'));
+        assert.ok(plainAssets.files.some((f) => f.path === 'app_bg.wasm' && f.kind === 'entry'));
+
+        // 3. Build with highlights + mermaid + spell + math side assets (and --dual-gpu):
+        //    all 5 are content-hashed, plain-object __runeAssetUrls is prepended to both app.js and app-webgl.js
+        //    WITHOUT import.meta.url, and assets.json lists every hashed file!
+        const hlDir = join(ws.dir, 'crates', 'rune-highlights', 'vendor');
+        const hlSrc = join(ws.dir, 'crates', 'rune-highlights', 'src');
+        const mmDir = join(ws.dir, 'crates', 'rune-mermaid', 'assets');
+        const mmSrc = join(ws.dir, 'crates', 'rune-mermaid', 'src');
+        const spDir = join(ws.dir, 'crates', 'rune-spell', 'assets');
+        const spSrc = join(ws.dir, 'crates', 'rune-spell', 'src');
+        const mathDir = join(ws.dir, 'crates', 'rune-kit-core', 'assets', 'math');
+        for (const d of [hlDir, hlSrc, mmDir, mmSrc, spDir, spSrc, mathDir]) mkdirSync(d, { recursive: true });
+        writeFileSync(join(hlDir, 'highlights.wasm'), '\0asm\x01\0\0\0hl-v1');
+        writeFileSync(join(hlSrc, 'wasm_host.rs'), '');
+        writeFileSync(join(mmDir, 'mermaid.wasm'), '\0asm\x01\0\0\0mm-v1');
+        writeFileSync(join(mmSrc, 'wasm_host.rs'), '');
+        writeFileSync(join(spDir, 'spell.wasm'), '\0asm\x01\0\0\0sp-v1');
+        writeFileSync(join(spSrc, 'wasm_host.rs'), '');
+        writeFileSync(join(mathDir, 'ratex-math.wasm.deflate'), 'math-wasm-v1');
+        writeFileSync(join(mathDir, 'katex-fonts.pack.deflate'), 'math-fonts-v1');
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const depLine = [
+            toPosix(join(hlSrc, 'wasm_host.rs')),
+            toPosix(join(mmSrc, 'wasm_host.rs')),
+            toPosix(join(spSrc, 'wasm_host.rs')),
+            toPosix(join(mathDir, 'ratex-math.wasm.deflate')),
+        ].join(' ');
+        writeFileSync(
+            cargoPath,
+            origCargo.replace(
+                ': > "$artifact_dir/demo.d"',
+                `printf 'demo.wasm: %s\\n' '${depLine}' > "$artifact_dir/demo.d"`,
+            ),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        const assetsDoc = JSON.parse(readFileSync(join(ws.out, 'assets.json'), 'utf8'));
+        assert.equal(assetsDoc.schema, 'rune-web-assets-v1');
+        assert.match(assetsDoc.side_assets['highlights.wasm'], /^highlights\.[0-9a-f]{12}\.wasm$/);
+        assert.match(assetsDoc.side_assets['mermaid.wasm'], /^mermaid\.[0-9a-f]{12}\.wasm$/);
+        assert.match(assetsDoc.side_assets['spell.wasm'], /^spell\.[0-9a-f]{12}\.wasm$/);
+        assert.match(assetsDoc.side_assets['math/ratex-math.wasm.deflate'], /^math\/ratex-math\.[0-9a-f]{12}\.wasm\.deflate$/);
+        assert.match(assetsDoc.side_assets['math/katex-fonts.pack.deflate'], /^math\/katex-fonts\.[0-9a-f]{12}\.pack\.deflate$/);
+        for (const hashedRel of Object.values(assetsDoc.side_assets)) {
+            assert.ok(existsSync(join(ws.out, hashedRel)), `hashed side asset missing: ${hashedRel}`);
+            assert.ok(assetsDoc.files.some((f) => f.path === hashedRel && /^[0-9a-f]{64}$/.test(f.sha256)));
+        }
+
+        for (const jsFile of ['app.js', 'app-webgl.js']) {
+            const jsSrc = readFileSync(join(ws.out, jsFile), 'utf8');
+            assert.ok(
+                jsSrc.startsWith('globalThis.__runeAssetUrls = Object.assign(Object.create(null), {'),
+                `${jsFile} must start with plain-object globalThis.__runeAssetUrls assignment`,
+            );
+            assert.equal(jsSrc.includes('import.meta.url'), false, `${jsFile} must NOT use new URL(..., import.meta.url)`);
+            assert.ok(jsSrc.includes(assetsDoc.side_assets['mermaid.wasm']));
+        }
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('assets.json classifies split chunks named spell/mermaid/highlights as chunk rather than side_module (#8010)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const fakeRune = join(ws.dir, 'bin', 'rune');
+        writeFileSync(
+            fakeRune,
+            `#!/usr/bin/env bash
+set -euo pipefail
+shift
+finalize_dir=
+out_dir=
+while (($#)); do
+    case "$1" in
+        --finalize-manifest) finalize_dir=$2; shift 2 ;;
+        --out-dir|-o) out_dir=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [[ -n $finalize_dir ]]; then exit 0; fi
+mkdir -p "$out_dir"
+python3 - "$out_dir" <<'PY'
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+wasm = b"\\x00asm\\x01\\x00\\x00\\x00"
+(out / "main.wasm").write_bytes(wasm)
+(out / "mermaid.1234567890ab.wasm").write_bytes(wasm)
+(out / "spell.abcdef123456.wasm").write_bytes(wasm)
+(out / "highlights.fedcba654321.wasm").write_bytes(wasm)
+man = {
+    "build_id": "0123456789abcdef",
+    "main": {"file": "main.wasm", "hash": "0"*64, "raw_bytes": len(wasm), "brotli_bytes": None},
+    "shared": None,
+    "chunks": [
+        {"name": "highlights", "file": "highlights.fedcba654321.wasm", "hash": "1"*64, "raw_bytes": len(wasm), "brotli_bytes": None, "imports": ["main"], "split_points": []},
+        {"name": "mermaid", "file": "mermaid.1234567890ab.wasm", "hash": "2"*64, "raw_bytes": len(wasm), "brotli_bytes": None, "imports": ["main"], "split_points": []},
+        {"name": "spell", "file": "spell.abcdef123456.wasm", "hash": "3"*64, "raw_bytes": len(wasm), "brotli_bytes": None, "imports": ["main"], "split_points": []},
+    ],
+}
+(out / "split-manifest.json").write_text(json.dumps(man, indent=2) + "\\n", encoding="utf-8")
+PY
+`,
+        );
+        chmodSync(fakeRune, 0o755);
+        const env = { ...ws.env, RUNE_CLI: toPosix(fakeRune) };
+
+        execFileSync('bash', [SCRIPT, 'demo', '--split', '--no-html', '--out', ws.out], { cwd: ws.dir, env });
+        const assetsDoc = JSON.parse(readFileSync(join(ws.out, 'assets.json'), 'utf8'));
+        assert.equal(assetsDoc.schema, 'rune-web-assets-v1');
+        assert.deepEqual(assetsDoc.side_assets, {}, 'split chunks named highlights/mermaid/spell must not populate side_assets');
+        for (const chunkFile of ['highlights.fedcba654321.wasm', 'mermaid.1234567890ab.wasm', 'spell.abcdef123456.wasm']) {
+            const entry = assetsDoc.files.find((f) => f.path === chunkFile);
+            assert.ok(entry, `missing assets.json entry for ${chunkFile}`);
+            assert.equal(entry.kind, 'chunk', `${chunkFile} must be classified as kind="chunk"`);
+            assert.equal('logical' in entry, false, `${chunkFile} must not carry a side-module logical mapping`);
+        }
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
 });

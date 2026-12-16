@@ -253,3 +253,139 @@ test('verifyDeterminism passes identical builds and rejects hash or byte drift',
         });
     });
 });
+
+test('verifyDualSplitBuild validates paired WebGPU + WebGL2 manifests, unstamped chunk-loader.js, BUILD_VERSIONS, and chunk-set parity (#8004/#8006)', async () => {
+    const { verifyDualSplitBuild } = await import('./check-web-split.mjs');
+
+    function writeDualFixture(dir, {
+        gpuBuildId = '0123456789abcdef',
+        glBuildId = 'fedcba9876543210',
+        glChunkTag = 'webgl',
+        glExtraChunk = false,
+        stampChunkLoader = false,
+        includeManifestVersions = true,
+    } = {}) {
+        writeSplitFixture(dir, { buildId: gpuBuildId });
+        writeFileSync(
+            join(dir, 'chunk-loader.js'),
+            stampChunkLoader ? 'const SPLIT_MANIFEST = {"build_id":"0123456789abcdef"};\n' : 'const SPLIT_MANIFEST = null;\n',
+        );
+        const versions = includeManifestVersions
+            ? {
+                chunkLoader: 'aaaa1111bbbb2222',
+                webgpu: { js: '1111', wasm: '2222', manifest: '3333' },
+                webgl: { js: '4444', wasm: '5555', manifest: '6666' },
+            }
+            : {
+                webgpu: { js: '1111', wasm: '2222' },
+                webgl: { js: '4444', wasm: '5555' },
+            };
+        writeFileSync(join(dir, 'loader.js'), `const BUILD_VERSIONS = ${JSON.stringify(versions)};\n`);
+
+        const mainBuf = buildTinyWasm({ buildId: glBuildId });
+        const sharedBuf = buildTinyWasm({});
+        const settingsBuf = buildTinyWasm({});
+        const dashboardBuf = buildTinyWasm({});
+        const sharedHash = sha256(sharedBuf);
+        const settingsHash = sha256(settingsBuf);
+        const dashboardHash = sha256(dashboardBuf);
+        const tagPart = glChunkTag ? `.${glChunkTag}` : '';
+        const sharedFile = `shared${tagPart}.${sharedHash.slice(0, 12)}.wasm`;
+        const settingsFile = `settings${tagPart}.${settingsHash.slice(0, 12)}.wasm`;
+        const dashboardFile = `dashboard${tagPart}.${dashboardHash.slice(0, 12)}.wasm`;
+
+        writeFileSync(join(dir, 'app-webgl_bg.wasm'), mainBuf);
+        writeFileSync(join(dir, sharedFile), sharedBuf);
+        writeFileSync(join(dir, settingsFile), settingsBuf);
+        writeFileSync(join(dir, dashboardFile), dashboardBuf);
+
+        const chunks = [
+            {
+                name: 'dashboard',
+                file: dashboardFile,
+                hash: dashboardHash,
+                sha256: dashboardHash,
+                raw_bytes: dashboardBuf.length,
+                brotli_bytes: dashboardBuf.length,
+                imports: ['main', 'shared'],
+                split_points: ['__rune_split_impl_dashboard'],
+            },
+            {
+                name: 'settings',
+                file: settingsFile,
+                hash: settingsHash,
+                sha256: settingsHash,
+                raw_bytes: settingsBuf.length,
+                brotli_bytes: settingsBuf.length,
+                imports: ['main', 'shared'],
+                split_points: ['__rune_split_impl_settings'],
+            },
+        ];
+        if (glExtraChunk) {
+            const extraBuf = buildTinyWasm({});
+            const extraHash = sha256(extraBuf);
+            const extraFile = `extra${tagPart}.${extraHash.slice(0, 12)}.wasm`;
+            writeFileSync(join(dir, extraFile), extraBuf);
+            chunks.push({
+                name: 'extra',
+                file: extraFile,
+                hash: extraHash,
+                sha256: extraHash,
+                raw_bytes: extraBuf.length,
+                brotli_bytes: extraBuf.length,
+                imports: ['main', 'shared'],
+                split_points: ['__rune_split_impl_extra'],
+            });
+        }
+        const glManifest = {
+            build_id: glBuildId,
+            ...(glChunkTag ? { chunk_tag: glChunkTag } : {}),
+            main: {
+                file: 'app-webgl_bg.wasm',
+                hash: sha256(mainBuf),
+                sha256: sha256(mainBuf),
+                raw_bytes: mainBuf.length,
+                brotli_bytes: mainBuf.length,
+            },
+            shared: {
+                name: 'shared',
+                file: sharedFile,
+                hash: sharedHash,
+                sha256: sharedHash,
+                raw_bytes: sharedBuf.length,
+                brotli_bytes: sharedBuf.length,
+                imports: ['main'],
+                split_points: [],
+            },
+            chunks,
+        };
+        writeFileSync(join(dir, 'split-manifest-webgl.json'), `${JSON.stringify(glManifest, null, 2)}\n`);
+    }
+
+    withTempDir((dir) => {
+        writeDualFixture(dir);
+        const res = verifyDualSplitBuild(dir, { expectNames: false });
+        assert.equal(res.ok, true, `expected dual split fixture to pass: ${res.errors.join('; ')}`);
+    });
+
+    withTempDir((dir) => {
+        writeDualFixture(dir, { stampChunkLoader: true });
+        const res = verifyDualSplitBuild(dir, { expectNames: false });
+        assert.equal(res.ok, false);
+        assert.ok(res.errors.some((e) => e.includes('must remain unstamped')));
+    });
+
+    withTempDir((dir) => {
+        writeDualFixture(dir, { glExtraChunk: true });
+        const res = verifyDualSplitBuild(dir, { expectNames: false });
+        assert.equal(res.ok, false);
+        assert.ok(res.errors.some((e) => e.includes('logical chunk sets differ')));
+    });
+
+    withTempDir((dir) => {
+        writeDualFixture(dir, { includeManifestVersions: false });
+        const res = verifyDualSplitBuild(dir, { expectNames: false });
+        assert.equal(res.ok, false);
+        assert.ok(res.errors.some((e) => e.includes('missing chunkLoader hash')));
+    });
+});

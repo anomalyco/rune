@@ -375,6 +375,7 @@ def main(argv: list[str]) -> int:
         print(br_val)
         return 0
     wasm_path = named_path = manifest_path = None
+    webgl_wasm_path = webgl_named_path = webgl_manifest_path = None
     auto_manifest = True
     as_json = False
     use_twiggy = True
@@ -386,6 +387,12 @@ def main(argv: list[str]) -> int:
             named_path = argv[i + 1]; i += 2
         elif argv[i] in ("--manifest", "--split-manifest") and i + 1 < len(argv):
             manifest_path = argv[i + 1]; i += 2
+        elif argv[i] == "--webgl-wasm" and i + 1 < len(argv):
+            webgl_wasm_path = argv[i + 1]; i += 2
+        elif argv[i] == "--webgl-named" and i + 1 < len(argv):
+            webgl_named_path = argv[i + 1]; i += 2
+        elif argv[i] == "--webgl-manifest" and i + 1 < len(argv):
+            webgl_manifest_path = argv[i + 1]; i += 2
         elif argv[i] == "--no-manifest":
             auto_manifest = False; i += 1
         elif argv[i] == "--json":
@@ -396,110 +403,124 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"unknown option: {argv[i]}\n")
             return 2
     if not wasm_path:
-        sys.stderr.write("usage: wasm-size-report.py --wasm FILE [--named FILE] [--manifest FILE] [--json] [--no-twiggy]\n")
+        sys.stderr.write("usage: wasm-size-report.py --wasm FILE [--named FILE] [--manifest FILE] [--webgl-wasm FILE] [--webgl-manifest FILE] [--json] [--no-twiggy]\n")
         return 2
 
-    sb = pathlib.Path(wasm_path).read_bytes()
-    eff_named = named_path or wasm_path
-    nb = sb if eff_named == wasm_path else pathlib.Path(eff_named).read_bytes()
-    try:
+    def build_variant_report(v_wasm: str, v_named: str | None, v_manifest: str | None, default_manifest_name: str):
+        sb = pathlib.Path(v_wasm).read_bytes()
+        eff_named = v_named or v_wasm
+        nb = sb if eff_named == v_wasm else pathlib.Path(eff_named).read_bytes()
         shipped = parse_wasm(sb)
         named = shipped if nb is sb else parse_wasm(nb)
-    except ValueError as err:
+        gz = len(gzip.compress(sb, mtime=0))
+        br = brotli_size(sb)
+
+        sec_agg: dict[str, list] = {}
+        for sid, sname, sbytes in shipped["sections"]:
+            entry = sec_agg.setdefault(sname, [sid, 0])
+            entry[1] += sbytes
+        sections = [
+            {"id": v[0], "name": k, "bytes": v[1], "share": v[1] / len(sb) if sb else 0}
+            for k, v in sorted(sec_agg.items(), key=lambda kv: -kv[1][1])
+        ]
+
+        cmap: dict[str, list[int]] = {}
+        funcs, fcode = [], 0
+        for local_i, sz in named["bodies"]:
+            idx = named["imported"] + local_i
+            raw = named["func_names"].get(idx)
+            nm = demangle(raw) if raw else f"<unnamed#{idx}>"
+            cr = crate_of(raw) if raw else "<unnamed>"
+            fcode += sz
+            funcs.append((idx, nm, cr, sz))
+            c = cmap.setdefault(cr, [0, 0])
+            c[0] += sz
+            c[1] += 1
+        crates = sorted(((k, v[0], v[1]) for k, v in cmap.items()), key=lambda x: (-x[1], x[0]))
+        topf = sorted(funcs, key=lambda x: (-x[3], x[0]))[:15]
+        rep = {
+            "file": v_wasm,
+            "sizes": {"raw": len(sb), "gzip": gz, "brotli": br},
+            "data_bytes": shipped["data_bytes"],
+            "code_bytes": shipped["code_bytes"],
+            "function_code_bytes": fcode,
+            "function_count": len(named["bodies"]),
+            "imported_function_count": named["imported"],
+            "has_name_section": named["has_name"],
+            "sections": sections,
+            "crates": [{"crate": k, "bytes": b, "share": b / fcode if fcode else 0, "functions": f} for k, b, f in crates[:20]],
+            "top_functions": [{"index": idx, "name": nm, "crate": cr, "bytes": b, "share": b / fcode if fcode else 0} for idx, nm, cr, b in topf],
+        }
+        eff_man = v_manifest
+        if not eff_man and auto_manifest:
+            sibling = pathlib.Path(v_wasm).parent / default_manifest_name
+            if sibling.is_file():
+                eff_man = str(sibling)
+        if eff_man:
+            rep["split"] = analyze_split_manifest(eff_man, rep)
+        return rep, eff_named
+
+    def print_text_report(rep: dict, eff_named_path: str | None, allow_twiggy: bool):
+        raw_len = rep["sizes"]["raw"]
+        gz_val = rep["sizes"]["gzip"]
+        br_val = rep["sizes"]["brotli"]
+        br_s = f"{br_val:,} bytes brotli" if br_val is not None else "brotli n/a"
+        print(f"=== Wasm Size Report: {rep['file']} ===")
+        print(f"Total:  {raw_len:,} bytes raw | {gz_val:,} bytes gzip | {br_s}")
+        print(f"Data:   {rep['data_bytes']:,} bytes ({(rep['data_bytes'] / raw_len * 100 if raw_len else 0):.1f}% of raw)")
+        print(f"Code:   {rep['code_bytes']:,} bytes ({(rep['code_bytes'] / raw_len * 100 if raw_len else 0):.1f}% of raw, {rep['function_count']:,} functions)")
+        if "split" in rep:
+            sp = rep["split"]
+            build_tag = f" (build {sp['build_id']})" if sp.get("build_id") else ""
+            rows = [sp["main"]] + ([sp["shared"]] if sp.get("shared") is not None else []) + sp["chunks"]
+            nw = max(18, *(len(r["name"]) for r in rows))
+            fw = max(24, *(len(r["file"]) for r in rows))
+            print(f"\nSplit chunks{build_tag}:\n  {'Chunk':<{nw}} {'File':<{fw}} {'Raw':>12} {'Brotli':>12}")
+            for r in rows:
+                r_br = f"{r['sizes']['brotli']:,}" if r["sizes"]["brotli"] is not None else "n/a"
+                print(f"  {r['name']:<{nw}} {r['file']:<{fw}} {r['sizes']['raw']:>12,} {r_br:>12}")
+            t_lbl = f"total ({sp['totals']['module_count']} modules)"
+            t_br = f"{sp['totals']['brotli']:,}" if sp["totals"]["brotli"] is not None else "n/a"
+            print(f"  {t_lbl:<{nw}} {'':<{fw}} {sp['totals']['raw']:>12,} {t_br:>12}")
+        if rep["sections"]:
+            print(f"\nSections:\n  {'Section':<22} {'Bytes':>12} {'Share':>7}")
+            for s in rep["sections"]:
+                print(f"  {s['name']:<22} {s['bytes']:>12,} {s['share'] * 100:>6.1f}%")
+        if rep["crates"]:
+            print(f"\nTop crates (by code bytes):\n  {'Crate':<28} {'Bytes':>12} {'Share':>7} {'Funcs':>7}")
+            for c in rep["crates"]:
+                print(f"  {c['crate']:<28} {c['bytes']:>12,} {c['share'] * 100:>6.1f}% {c['functions']:>7,}")
+        twiggy_printed = False
+        if allow_twiggy and eff_named_path and shutil.which("twiggy"):
+            for cmd, label in (("top", "Twiggy top (shallow size):"), ("dominators", "Twiggy dominators (retained size):")):
+                r = subprocess.run(["twiggy", cmd, "-n", "15", eff_named_path], capture_output=True, text=True)
+                if r.returncode == 0 and r.stdout.strip():
+                    print(f"\n{label}\n{r.stdout.rstrip()}")
+                    twiggy_printed = True
+        if not twiggy_printed and rep["top_functions"]:
+            print(f"\nTop functions (by code bytes):\n  {'Bytes':>10} {'Share':>7}  Function")
+            for f in rep["top_functions"]:
+                print(f"  {f['bytes']:>10,} {f['share'] * 100:>6.1f}%  {f['name']}")
+
+    try:
+        report, eff_named = build_variant_report(wasm_path, named_path, manifest_path, "split-manifest.json")
+        if webgl_wasm_path:
+            gl_report, _ = build_variant_report(
+                webgl_wasm_path, webgl_named_path, webgl_manifest_path, "split-manifest-webgl.json"
+            )
+            report["webgl"] = gl_report
+    except (OSError, ValueError, json.JSONDecodeError) as err:
         sys.stderr.write(f"error: {err}\n")
         return 1
-    gz = len(gzip.compress(sb, mtime=0))
-    br = brotli_size(sb)
-
-    sec_agg: dict[str, list] = {}
-    for sid, sname, sbytes in shipped["sections"]:
-        entry = sec_agg.setdefault(sname, [sid, 0])
-        entry[1] += sbytes
-    sections = [
-        {"id": v[0], "name": k, "bytes": v[1], "share": v[1] / len(sb) if sb else 0}
-        for k, v in sorted(sec_agg.items(), key=lambda kv: -kv[1][1])
-    ]
-
-    cmap: dict[str, list[int]] = {}
-    funcs, fcode = [], 0
-    for local_i, sz in named["bodies"]:
-        idx = named["imported"] + local_i
-        raw = named["func_names"].get(idx)
-        nm = demangle(raw) if raw else f"<unnamed#{idx}>"
-        cr = crate_of(raw) if raw else "<unnamed>"
-        fcode += sz
-        funcs.append((idx, nm, cr, sz))
-        c = cmap.setdefault(cr, [0, 0])
-        c[0] += sz
-        c[1] += 1
-    crates = sorted(((k, v[0], v[1]) for k, v in cmap.items()), key=lambda x: (-x[1], x[0]))
-    topf = sorted(funcs, key=lambda x: (-x[3], x[0]))[:15]
-    report = {
-        "file": wasm_path,
-        "sizes": {"raw": len(sb), "gzip": gz, "brotli": br},
-        "data_bytes": shipped["data_bytes"],
-        "code_bytes": shipped["code_bytes"],
-        "function_code_bytes": fcode,
-        "function_count": len(named["bodies"]),
-        "imported_function_count": named["imported"],
-        "has_name_section": named["has_name"],
-        "sections": sections,
-        "crates": [{"crate": k, "bytes": b, "share": b / fcode if fcode else 0, "functions": f} for k, b, f in crates[:20]],
-        "top_functions": [{"index": idx, "name": nm, "crate": cr, "bytes": b, "share": b / fcode if fcode else 0} for idx, nm, cr, b in topf],
-    }
-    eff_manifest = manifest_path
-    if not eff_manifest and auto_manifest:
-        sibling = pathlib.Path(wasm_path).parent / "split-manifest.json"
-        if sibling.is_file():
-            eff_manifest = str(sibling)
-    if eff_manifest:
-        try:
-            report["split"] = analyze_split_manifest(eff_manifest, report)
-        except (OSError, ValueError, json.JSONDecodeError) as err:
-            sys.stderr.write(f"error: {err}\n")
-            return 1
 
     if as_json:
         print(json.dumps(report, indent=2))
         return 0
 
-    br_s = f"{br:,} bytes brotli" if br is not None else "brotli n/a"
-    print(f"=== Wasm Size Report: {wasm_path} ===")
-    print(f"Total:  {len(sb):,} bytes raw | {gz:,} bytes gzip | {br_s}")
-    print(f"Data:   {shipped['data_bytes']:,} bytes ({(shipped['data_bytes'] / len(sb) * 100 if sb else 0):.1f}% of raw)")
-    print(f"Code:   {shipped['code_bytes']:,} bytes ({(shipped['code_bytes'] / len(sb) * 100 if sb else 0):.1f}% of raw, {len(named['bodies']):,} functions)")
-    if "split" in report:
-        sp = report["split"]
-        build_tag = f" (build {sp['build_id']})" if sp.get("build_id") else ""
-        rows = [sp["main"]] + ([sp["shared"]] if sp.get("shared") is not None else []) + sp["chunks"]
-        nw = max(18, *(len(r["name"]) for r in rows))
-        fw = max(24, *(len(r["file"]) for r in rows))
-        print(f"\nSplit chunks{build_tag}:\n  {'Chunk':<{nw}} {'File':<{fw}} {'Raw':>12} {'Brotli':>12}")
-        for r in rows:
-            r_br = f"{r['sizes']['brotli']:,}" if r["sizes"]["brotli"] is not None else "n/a"
-            print(f"  {r['name']:<{nw}} {r['file']:<{fw}} {r['sizes']['raw']:>12,} {r_br:>12}")
-        t_lbl = f"total ({sp['totals']['module_count']} modules)"
-        t_br = f"{sp['totals']['brotli']:,}" if sp["totals"]["brotli"] is not None else "n/a"
-        print(f"  {t_lbl:<{nw}} {'':<{fw}} {sp['totals']['raw']:>12,} {t_br:>12}")
-    if sections:
-        print(f"\nSections:\n  {'Section':<22} {'Bytes':>12} {'Share':>7}")
-        for s in sections:
-            print(f"  {s['name']:<22} {s['bytes']:>12,} {s['share'] * 100:>6.1f}%")
-    if report["crates"]:
-        print(f"\nTop crates (by code bytes):\n  {'Crate':<28} {'Bytes':>12} {'Share':>7} {'Funcs':>7}")
-        for c in report["crates"]:
-            print(f"  {c['crate']:<28} {c['bytes']:>12,} {c['share'] * 100:>6.1f}% {c['functions']:>7,}")
-    twiggy_printed = False
-    if use_twiggy and shutil.which("twiggy"):
-        for cmd, label in (("top", "Twiggy top (shallow size):"), ("dominators", "Twiggy dominators (retained size):")):
-            r = subprocess.run(["twiggy", cmd, "-n", "15", eff_named], capture_output=True, text=True)
-            if r.returncode == 0 and r.stdout.strip():
-                print(f"\n{label}\n{r.stdout.rstrip()}")
-                twiggy_printed = True
-    if not twiggy_printed and report["top_functions"]:
-        print(f"\nTop functions (by code bytes):\n  {'Bytes':>10} {'Share':>7}  Function")
-        for f in report["top_functions"]:
-            print(f"  {f['bytes']:>10,} {f['share'] * 100:>6.1f}%  {f['name']}")
+    print_text_report(report, eff_named, use_twiggy)
+    if "webgl" in report:
+        print()
+        print_text_report(report["webgl"], None, False)
     return 0
 
 

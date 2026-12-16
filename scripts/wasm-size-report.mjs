@@ -661,6 +661,9 @@ export function formatTextReport(report, options = {}) {
             lines.push(`  ${fmtInt(fn.bytes).padStart(10)} ${fmtPct(fn.share).padStart(7)}  ${fn.name}`);
         }
     }
+    if (report.webgl) {
+        lines.push('', formatTextReport(report.webgl, { twiggy: null }));
+    }
     return lines.join('\n');
 }
 
@@ -679,6 +682,7 @@ function tryRunTwiggy(wasmPath, topN = 15) {
 function runCli(argv) {
     let stripIn = null, stripOut = null, brotliPath = null, brotliStrip = false;
     let wasmPath = null, namedPath = null, manifestPath = null, autoManifest = true;
+    let webglWasmPath = null, webglNamedPath = null, webglManifestPath = null;
     let json = false, topN = 20, useTwiggy = true;
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
@@ -691,6 +695,9 @@ function runCli(argv) {
         else if (arg === '--wasm') wasmPath = argv[++i];
         else if (arg === '--named') namedPath = argv[++i];
         else if (arg === '--manifest' || arg === '--split-manifest') manifestPath = argv[++i];
+        else if (arg === '--webgl-wasm') webglWasmPath = argv[++i];
+        else if (arg === '--webgl-named') webglNamedPath = argv[++i];
+        else if (arg === '--webgl-manifest') webglManifestPath = argv[++i];
         else if (arg === '--no-manifest') autoManifest = false;
         else if (arg === '--json') json = true;
         else if (arg === '--top') topN = Math.max(1, Number.parseInt(argv[++i], 10) || 20);
@@ -714,7 +721,7 @@ function runCli(argv) {
         return;
     }
     if (!wasmPath) {
-        console.error('usage: wasm-size-report.mjs --wasm FILE [--named FILE] [--manifest FILE] [--json] [--top N]');
+        console.error('usage: wasm-size-report.mjs --wasm FILE [--named FILE] [--manifest FILE] [--webgl-wasm FILE] [--webgl-manifest FILE] [--json] [--top N]');
         process.exit(2);
     }
 
@@ -729,6 +736,21 @@ function runCli(argv) {
     }
     if (effectiveManifest) {
         report.split = analyzeSplitManifest(effectiveManifest, report);
+    }
+    if (webglWasmPath) {
+        const glShipped = new Uint8Array(readFileSync(webglWasmPath));
+        const effGlNamed = webglNamedPath || webglWasmPath;
+        const glNamed = effGlNamed === webglWasmPath ? glShipped : new Uint8Array(readFileSync(effGlNamed));
+        const glReport = analyzeWasm(glShipped, glNamed, { file: webglWasmPath, topCrates: topN, topFuncs: Math.min(topN, 15) });
+        let effGlManifest = webglManifestPath;
+        if (!effGlManifest && autoManifest) {
+            const sibling = join(dirname(webglWasmPath), 'split-manifest-webgl.json');
+            if (existsSync(sibling)) effGlManifest = sibling;
+        }
+        if (effGlManifest) {
+            glReport.split = analyzeSplitManifest(effGlManifest, glReport);
+        }
+        report.webgl = glReport;
     }
     const twiggy = useTwiggy ? tryRunTwiggy(effectiveNamedPath, Math.min(topN, 15)) : null;
 

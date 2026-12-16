@@ -354,12 +354,14 @@ export function createSplitLoader(options = {}) {
     let mainBuildIdVerified = false;
     let mainWasmFetchPromise = null;
     let publishedBuildId = null;
+    let destroyed = false;
     let resolveMainReady;
     const mainReady = new Promise((resolve) => {
         resolveMainReady = resolve;
     });
 
     function publishBuildId(buildId) {
+        if (destroyed) return;
         publishedBuildId = buildId;
         if (target) {
             try {
@@ -367,6 +369,18 @@ export function createSplitLoader(options = {}) {
             } catch {
                 // Ignore non-writable global objects.
             }
+        }
+    }
+
+    function maybePublishVerifiedBuildId() {
+        if (destroyed) return;
+        if (
+            typeof mainBuildIdKnown === 'string'
+            && /^[0-9a-f]{16}$/.test(mainBuildIdKnown)
+            && manifestValue?.build_id === mainBuildIdKnown
+        ) {
+            mainBuildIdVerified = true;
+            publishBuildId(mainBuildIdKnown);
         }
     }
 
@@ -385,14 +399,7 @@ export function createSplitLoader(options = {}) {
             mainBuildIdKnown = bindOptions.mainBuildId || null;
             mainBuildIdVerified = false;
         }
-        if (
-            typeof mainBuildIdKnown === 'string'
-            && /^[0-9a-f]{16}$/.test(mainBuildIdKnown)
-            && manifestValue?.build_id === mainBuildIdKnown
-        ) {
-            mainBuildIdVerified = true;
-            publishBuildId(mainBuildIdKnown);
-        }
+        maybePublishVerifiedBuildId();
         resolveMainReady(mainImportObj);
         return mainImportObj;
     }
@@ -416,35 +423,55 @@ export function createSplitLoader(options = {}) {
             mainBytesRef = bytes;
             mainBuildIdKnown = readBuildIdFromModule(mod) ?? readBuildIdFromBytes(bytes);
             mainBuildIdVerified = false;
+            maybePublishVerifiedBuildId();
             return mod;
         } finally {
             deadline.clear();
         }
     }
 
-    async function getManifest(deadline) {
-        if (manifestValue) return manifestValue;
-        if (!manifestPromise) {
-            if (typeof fetchImpl !== 'function') {
-                throw new SplitLoadError('FETCH', 'No fetch implementation available to load split-manifest.json');
-            }
-            const manifestFile = options.manifestFile ?? 'split-manifest.json';
-            const url = options.manifestUrl ?? resolveAssetUrl(manifestFile, options);
-            manifestPromise = (async () => {
-                const res = await fetchWithDeadline(fetchImpl, url, deadline);
-                if (!res || !res.ok) {
-                    const status = typeof res?.status === 'number' ? res.status : 0;
-                    throw new SplitLoadError('FETCH', `HTTP ${status} fetching split manifest ${url}`, { status });
-                }
-                const parsed = await deadline.race(Promise.resolve().then(() => res.json()));
-                manifestValue = parsed;
-                return parsed;
-            })().catch((err) => {
-                manifestPromise = null;
-                throw err;
-            });
+    async function getManifest(deadlineOrOptions) {
+        if (manifestValue) {
+            maybePublishVerifiedBuildId();
+            return manifestValue;
         }
-        return deadline.race(manifestPromise);
+        const isExternal = !deadlineOrOptions || typeof deadlineOrOptions.race !== 'function';
+        const timeoutMs = isExternal
+            ? (deadlineOrOptions?.timeoutMs ?? defaultTimeoutMs)
+            : defaultTimeoutMs;
+        const deadline = isExternal
+            ? createDeadline(timeoutMs, 'fetching split manifest')
+            : deadlineOrOptions;
+        try {
+            if (!manifestPromise) {
+                if (typeof fetchImpl !== 'function') {
+                    throw new SplitLoadError('FETCH', 'No fetch implementation available to load split-manifest.json');
+                }
+                const manifestFile = options.manifestFile ?? 'split-manifest.json';
+                const url = options.manifestUrl ?? resolveAssetUrl(manifestFile, options);
+                manifestPromise = (async () => {
+                    const res = await fetchWithDeadline(fetchImpl, url, deadline);
+                    if (!res || !res.ok) {
+                        const status = typeof res?.status === 'number' ? res.status : 0;
+                        throw new SplitLoadError('FETCH', `HTTP ${status} fetching split manifest ${url}`, { status });
+                    }
+                    const parsed = await deadline.race(Promise.resolve().then(() => res.json()));
+                    manifestValue = parsed;
+                    maybePublishVerifiedBuildId();
+                    return parsed;
+                })().catch((err) => {
+                    manifestPromise = null;
+                    throw err;
+                });
+            }
+            const resolved = await deadline.race(manifestPromise);
+            maybePublishVerifiedBuildId();
+            return resolved;
+        } finally {
+            if (isExternal) {
+                deadline.clear();
+            }
+        }
     }
 
     async function resolveMainBuildId(manifest, deadline) {
@@ -559,6 +586,17 @@ export function createSplitLoader(options = {}) {
 
                 const url = resolveAssetUrl(entry.file, options);
                 const response = await fetchWithDeadline(fetchImpl, url, deadline);
+                if (response && (response.status === 404 || response.status === 410)) {
+                    throw new SplitLoadError(
+                        'STALE',
+                        `HTTP ${response.status} fetching content-addressed split chunk ${canonicalName} (${entry.file})`,
+                        {
+                            status: response.status,
+                            expected: manifest.build_id ?? '',
+                            found: `http-${response.status}`,
+                        },
+                    );
+                }
                 const bytes = await readResponseBytes(response, url, deadline);
                 await verifyChunkBytes(entry, bytes, deadline);
 
@@ -703,6 +741,7 @@ export function createSplitLoader(options = {}) {
     }
 
     function destroy() {
+        destroyed = true;
         reset();
         if (target) {
             try {

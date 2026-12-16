@@ -2,7 +2,7 @@
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli] [--size] [--split] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]"
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli] [--size] [--split] [--keep-chunks N] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
 print_help() {
     cat <<EOF
 $usage
@@ -20,6 +20,8 @@ Options:
                          codegen-units=1, panic=abort, plus wasm-opt -Oz when available
   --split                Release-only code-split build: --size preset + relocs, rune split,
                          main-only wasm-bindgen, shared chunk-loader.js, and split-manifest.json
+  --keep-chunks N        Keep up to N previous split builds' content-addressed chunks on disk
+                         when publishing over an existing folder (default: 0; split builds only)
   --size-report, --report
                          Print per-section and per-crate wasm byte breakdown (raw, gzip,
                          and brotli), using twiggy when installed or the built-in parser
@@ -30,9 +32,10 @@ Options:
   --names                Keep the wasm function-name section in release builds
   --dual-gpu, --split-webgl
                          Build slim WebGPU (app) and WebGL2 fallback (app-webgl) variants
-                         with runtime loader.js selection
+                         with runtime loader.js selection (composable with --split)
   --webgl-feature FEATURE
                          Cargo feature for the WebGL2 variant (default: crate webgl or rune/webgl)
+  --webgl-lto fat|thin   LTO mode for the WebGL2 variant (default: thin under --split --dual-gpu)
   -h, --help             Show this help message
 EOF
 }
@@ -50,6 +53,7 @@ opt_level_explicit=false
 opt_by=
 size=false
 split=false
+keep_chunks=0
 size_report=false
 report_format=text
 dev=false
@@ -58,6 +62,7 @@ html=true
 names=false
 dual_gpu=false
 webgl_feature=
+webgl_lto=
 # Cargo feature flags for the app's build, as cargo takes them: an app turns off for the web what
 # a browser can't do.
 features=()
@@ -74,6 +79,8 @@ while (($#)); do
         --opt-by=*) opt_by=${1#--opt-by=}; shift ;;
         --size) size=true; shift ;;
         --split) split=true; shift ;;
+        --keep-chunks) keep_chunks=${2:?--keep-chunks needs a non-negative integer}; shift 2 ;;
+        --keep-chunks=*) keep_chunks=${1#--keep-chunks=}; shift ;;
         --size-report|--report|--size-report=text|--report=text) size_report=true; shift ;;
         --size-report=json|--report=json|--report-json) size_report=true; report_format=json; shift ;;
         --dev) dev=true; shift ;;
@@ -82,6 +89,8 @@ while (($#)); do
         --names) names=true; shift ;;
         --dual-gpu|--split-webgl) dual_gpu=true; shift ;;
         --webgl-feature) webgl_feature=${2:?--webgl-feature needs a feature name}; shift 2 ;;
+        --webgl-lto) webgl_lto=${2:?--webgl-lto needs fat or thin}; shift 2 ;;
+        --webgl-lto=*) webgl_lto=${1#--webgl-lto=}; shift ;;
         -h|--help) print_help; exit 0 ;;
         *) echo "unknown option: $1" >&2; echo "$usage" >&2; exit 2 ;;
     esac
@@ -100,12 +109,16 @@ if [[ -n $opt_by ]] && $opt_level_explicit; then
     echo "--opt-by $opt_by cannot be combined with --opt-level" >&2
     exit 2
 fi
-if $split && $dev; then
-    echo "--split is release-only and cannot be combined with --dev" >&2
+if [[ -n $webgl_lto && $webgl_lto != fat && $webgl_lto != thin ]]; then
+    echo "invalid --webgl-lto: $webgl_lto (expected fat or thin)" >&2
     exit 2
 fi
-if $split && $dual_gpu; then
-    echo "--split cannot be combined with --dual-gpu" >&2
+if [[ ! $keep_chunks =~ ^[0-9]+$ ]]; then
+    echo "invalid --keep-chunks: $keep_chunks (expected non-negative integer)" >&2
+    exit 2
+fi
+if $split && $dev; then
+    echo "--split is release-only and cannot be combined with --dev" >&2
     exit 2
 fi
 # Build with the toolchain's own cargo rather than a `cargo` wrapper on PATH, which may run
@@ -222,19 +235,24 @@ write_html() {
     elif $split; then
         if $watch; then
             reload='<script src="reload.js"></script>'
-            load="const v = Date.now(); const { createSplitLoader } = await import('./chunk-loader.js?v=' + v); const splitLoader = createSplitLoader({ cacheBust: v }); const { default: init } = await import('./app.js?v=' + v); const mainModule = await splitLoader.compileMain('./app_bg.wasm?v=' + v); const mainExports = await init({ module_or_path: mainModule }); splitLoader.bindMain(mainExports, { mainModule });"
+            load="const v = Date.now(); const { createSplitLoader } = await import('./chunk-loader.js?v=' + v); const splitLoader = createSplitLoader({ manifestUrl: './split-manifest.json?v=' + v, cacheBust: v }); const [{ default: init }, mainModule] = await Promise.all([import('./app.js?v=' + v), splitLoader.compileMain('./app_bg.wasm?v=' + v), splitLoader.getManifest()]); const mainExports = await init({ module_or_path: mainModule }); splitLoader.bindMain(mainExports, { mainModule });"
         else
-            local js_hash wasm_hash chunk_loader_hash
+            local js_hash wasm_hash chunk_loader_hash manifest_hash
             js_hash=$(file_sha256_16 "$out/app.js") || return 1
             wasm_hash=$(file_sha256_16 "$out/app_bg.wasm") || return 1
             chunk_loader_hash=$(file_sha256_16 "$out/chunk-loader.js") || return 1
+            manifest_hash=$(file_sha256_16 "$out/split-manifest.json") || return 1
             preload="<link rel=\"modulepreload\" href=\"./app.js?v=${js_hash}\">
 <link rel=\"modulepreload\" href=\"./chunk-loader.js?v=${chunk_loader_hash}\">
-<link rel=\"preload\" as=\"fetch\" href=\"./app_bg.wasm?v=${wasm_hash}\" crossorigin>"
+<link rel=\"preload\" as=\"fetch\" href=\"./app_bg.wasm?v=${wasm_hash}\" crossorigin>
+<link rel=\"preload\" as=\"fetch\" href=\"./split-manifest.json?v=${manifest_hash}\" crossorigin>"
             import="import init from './app.js?v=${js_hash}';
 import { createSplitLoader } from './chunk-loader.js?v=${chunk_loader_hash}';
-const splitLoader = createSplitLoader();"
-            load="const mainModule = await splitLoader.compileMain('./app_bg.wasm?v=${wasm_hash}');
+const splitLoader = createSplitLoader({ manifestUrl: './split-manifest.json?v=${manifest_hash}' });"
+            load="const [mainModule] = await Promise.all([
+        splitLoader.compileMain('./app_bg.wasm?v=${wasm_hash}'),
+        splitLoader.getManifest(),
+    ]);
     const mainExports = await init({ module_or_path: mainModule });
     splitLoader.bindMain(mainExports, { mainModule });"
         fi
@@ -728,12 +746,19 @@ run_rune_split() {
 }
 
 run_size_report() {
-    local shipped=$1 named=$2 fmt=$3 manifest_path=${4:-} helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
+    local shipped=$1 named=$2 fmt=$3 manifest_path=${4:-} webgl_wasm=${5:-} webgl_manifest=${6:-}
+    local helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
     local args=(--wasm "$shipped" --named "$named")
     if [[ -n $manifest_path && -f $manifest_path ]]; then
         args+=(--manifest "$manifest_path")
     else
         args+=(--no-manifest)
+    fi
+    if [[ -n $webgl_wasm && -f $webgl_wasm ]]; then
+        args+=(--webgl-wasm "$webgl_wasm")
+        if [[ -n $webgl_manifest && -f $webgl_manifest ]]; then
+            args+=(--webgl-manifest "$webgl_manifest")
+        fi
     fi
     [[ $fmt == json ]] && args+=(--json)
     if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
@@ -1350,11 +1375,18 @@ PY
 stamp_loader_versions() {
     local dir=$1
     local webgpu_js webgpu_wasm webgl_js webgl_wasm
+    local chunk_loader_hash="" webgpu_manifest="" webgl_manifest=""
     webgpu_js=$(file_sha256_16 "$dir/app.js") || return 1
     webgpu_wasm=$(file_sha256_16 "$dir/app_bg.wasm") || return 1
     webgl_js=$(file_sha256_16 "$dir/app-webgl.js") || return 1
     webgl_wasm=$(file_sha256_16 "$dir/app-webgl_bg.wasm") || return 1
-    python3 - "$dir/loader.js" "$webgpu_js" "$webgpu_wasm" "$webgl_js" "$webgl_wasm" <<'PY'
+    if $split; then
+        chunk_loader_hash=$(file_sha256_16 "$dir/chunk-loader.js") || return 1
+        webgpu_manifest=$(file_sha256_16 "$dir/split-manifest.json") || return 1
+        webgl_manifest=$(file_sha256_16 "$dir/split-manifest-webgl.json") || return 1
+    fi
+    python3 - "$dir/loader.js" "$webgpu_js" "$webgpu_wasm" "$webgl_js" "$webgl_wasm" \
+        "$chunk_loader_hash" "$webgpu_manifest" "$webgl_manifest" <<'PY'
 import json, pathlib, sys
 
 loader_path = pathlib.Path(sys.argv[1])
@@ -1362,6 +1394,13 @@ versions = {
     "webgpu": {"js": sys.argv[2], "wasm": sys.argv[3]},
     "webgl": {"js": sys.argv[4], "wasm": sys.argv[5]},
 }
+chunk_loader_hash, webgpu_manifest, webgl_manifest = sys.argv[6], sys.argv[7], sys.argv[8]
+if chunk_loader_hash or webgpu_manifest or webgl_manifest:
+    versions = {
+        "chunkLoader": chunk_loader_hash,
+        "webgpu": {"js": sys.argv[2], "wasm": sys.argv[3], "manifest": webgpu_manifest},
+        "webgl": {"js": sys.argv[4], "wasm": sys.argv[5], "manifest": webgl_manifest},
+    }
 placeholder = "const BUILD_VERSIONS = null;"
 src = loader_path.read_text(encoding="utf-8")
 count = src.count(placeholder)
@@ -1379,7 +1418,12 @@ build_wasm_variant() {
     if (($#)); then
         extra=("$@")
     fi
-    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    if [[ $out_name == app-webgl && -n $webgl_lto ]]; then
+        CARGO_PROFILE_RELEASE_LTO="$webgl_lto" \
+            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    else
+        "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    fi
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
@@ -1428,28 +1472,10 @@ build_wasm_variant() {
     fi
 }
 
-stamp_chunk_loader_manifest() {
-    local loader_path=$1 manifest_path=$2
-    python3 - "$loader_path" "$manifest_path" <<'PY'
-import json, pathlib, sys
-
-loader_path = pathlib.Path(sys.argv[1])
-manifest_path = pathlib.Path(sys.argv[2])
-manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-placeholder = "const SPLIT_MANIFEST = null;"
-src = loader_path.read_text(encoding="utf-8")
-count = src.count(placeholder)
-if count != 1:
-    sys.exit(f"expected exactly 1 {placeholder!r} placeholder in {loader_path}, found {count}")
-replacement = "const SPLIT_MANIFEST = " + json.dumps(manifest, separators=(",", ":")) + ";"
-loader_path.write_text(src.replace(placeholder, replacement, 1), encoding="utf-8", newline="\n")
-PY
-}
-
-# Copies finalized split chunk files and writes split-manifest.json in $next_dir with
-# main.file = "app_bg.wasm" and populated raw_bytes / brotli_bytes for every module.
+# Copies finalized split chunk files and writes $manifest_name in $next_dir with
+# main.file = "${out_name}_bg.wasm" and populated raw_bytes / brotli_bytes for every module.
 publish_split_artifacts_to_stage() {
-    local split_stage=$1 next_dir=$2
+    local split_stage=$1 next_dir=$2 out_name=${3:-app} manifest_name=${4:-split-manifest.json}
     local chunk_list
     chunk_list=$(python3 - "$split_stage/split-manifest.json" <<'PY'
 import json, pathlib, sys
@@ -1477,7 +1503,7 @@ PY
         cp "$split_stage/$f" "$next_dir/$f" || return 1
     done <<< "$chunk_list"
 
-    # Write finalized split-manifest.json with main.file updated to app_bg.wasm and
+    # Write finalized $manifest_name with main.file updated to ${out_name}_bg.wasm and
     # brotli_bytes populated for every artifact.
     local helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
     local br_runner=()
@@ -1488,12 +1514,14 @@ PY
     else
         br_runner=(python3 "$py_helper")
     fi
-    python3 - "$split_stage/split-manifest.json" "$next_dir" "${br_runner[@]}" <<'PY'
+    python3 - "$split_stage/split-manifest.json" "$next_dir" "${out_name}_bg.wasm" "$manifest_name" "${br_runner[@]}" <<'PY'
 import hashlib, json, pathlib, subprocess, sys
 
 src_manifest = pathlib.Path(sys.argv[1])
 next_dir = pathlib.Path(sys.argv[2])
-br_cmd = sys.argv[3:]
+main_wasm_name = sys.argv[3]
+manifest_name = sys.argv[4]
+br_cmd = sys.argv[5:]
 manifest = json.loads(src_manifest.read_text(encoding="utf-8"))
 
 def measure_br(path: pathlib.Path):
@@ -1507,8 +1535,8 @@ def measure_br(path: pathlib.Path):
 
 main_obj = manifest.get("main")
 if isinstance(main_obj, dict):
-    main_obj["file"] = "app_bg.wasm"
-    main_path = next_dir / "app_bg.wasm"
+    main_obj["file"] = main_wasm_name
+    main_path = next_dir / main_wasm_name
     main_bytes = main_path.read_bytes()
     main_obj["raw_bytes"] = len(main_bytes)
     main_obj["sha256"] = hashlib.sha256(main_bytes).hexdigest()
@@ -1532,7 +1560,7 @@ refresh_chunk(manifest.get("shared"))
 for chunk in manifest.get("chunks") or []:
     refresh_chunk(chunk)
 
-(next_dir / "split-manifest.json").write_text(
+(next_dir / manifest_name).write_text(
     json.dumps(manifest, indent=2) + "\n",
     encoding="utf-8",
     newline="\n",
@@ -1541,19 +1569,38 @@ PY
 }
 
 build_split_wasm() {
-    local next_dir=$1 run_wasm_opt=$2 named_copy=$3
+    local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4
+    shift 4
+    local extra=()
+    if (($#)); then
+        extra=("$@")
+    fi
+    local manifest_name="split-manifest.json" chunk_tag=""
+    if [[ $out_name == app-webgl ]]; then
+        manifest_name="split-manifest-webgl.json"
+        chunk_tag="webgl"
+    fi
     # Scope wasm-split RUSTFLAGS strictly to the wasm32 target build so host invocations
     # like `cargo run -p rune-cli -- split` never inherit wasm-ld flags.
-    RUSTFLAGS="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments" \
-        "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
+    if [[ $out_name == app-webgl ]]; then
+        local gl_lto=${webgl_lto:-thin}
+        CARGO_PROFILE_RELEASE_LTO="$gl_lto" \
+            RUSTFLAGS="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments" \
+            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    else
+        RUSTFLAGS="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments" \
+            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+    fi
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
     fi
-    local split_stage="$next_dir/.split"
+    local split_stage="$next_dir/.split-$out_name"
     rm -rf "$split_stage" || return 1
     mkdir -p "$split_stage" || return 1
-    run_rune_split "$artifact" --out-dir "$split_stage" --pre-opt || { rm -rf "$split_stage"; return 1; }
+    local -a tag_args=()
+    [[ -n $chunk_tag ]] && tag_args=(--chunk-tag "$chunk_tag")
+    run_rune_split "$artifact" --out-dir "$split_stage" --pre-opt ${tag_args[@]+"${tag_args[@]}"} || { rm -rf "$split_stage"; return 1; }
     if [[ ! -f "$split_stage/split-manifest.json" ]]; then
         echo "rune split finished but $split_stage/split-manifest.json is missing" >&2
         rm -rf "$split_stage"
@@ -1596,18 +1643,18 @@ PY
         return 1
     fi
 
-    # Run wasm-bindgen --target web on main.wasm ONLY so JS snippet imports stay once in app.js.
+    # Run wasm-bindgen --target web on main.wasm ONLY so JS snippet imports stay once in ${out_name}.js.
     local keep_names=false need_named_copy=false
     ($dev || $names) && keep_names=true
     [[ -n $named_copy ]] && need_named_copy=true
-    local bindgen_dir="$next_dir/.bindgen-app"
+    local bindgen_dir="$next_dir/.bindgen-$out_name"
     rm -rf "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
     mkdir -p "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
-    local bindgen=(--target web --keep-lld-exports --out-dir "$bindgen_dir" --out-name app)
+    local bindgen=(--target web --keep-lld-exports --out-dir "$bindgen_dir" --out-name "$out_name")
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
-    patch_wasm_bindgen_release "$bindgen_dir/app.js" "$bindgen_dir/app.d.ts" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
-    content_address_snippets "$bindgen_dir" app || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    content_address_snippets "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     if [[ -d "$bindgen_dir/snippets" ]]; then
         local snip snip_name
         for snip in "$bindgen_dir/snippets"/*; do
@@ -1627,16 +1674,16 @@ PY
     done
     rm -rf "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
 
-    # Optimize main (app_bg.wasm) via --opt-level / --opt-by brotli / default -Oz.
+    # Optimize main (${out_name}_bg.wasm) via --opt-level / --opt-by brotli / default -Oz.
     if $run_wasm_opt; then
         local opt_keep_names=false strip_for_measure=false
         ($keep_names || $need_named_copy) && opt_keep_names=true
         ($need_named_copy && ! $keep_names) && strip_for_measure=true
-        optimize_wasm_file "$next_dir/app_bg.wasm" "$opt_keep_names" "$strip_for_measure" true || { rm -rf "$split_stage"; return 1; }
+        optimize_wasm_file "$next_dir/${out_name}_bg.wasm" "$opt_keep_names" "$strip_for_measure" true || { rm -rf "$split_stage"; return 1; }
     fi
     if $need_named_copy; then
-        cp "$next_dir/app_bg.wasm" "$named_copy" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
-        strip_wasm_name_section "$named_copy" "$next_dir/app_bg.wasm" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
+        cp "$next_dir/${out_name}_bg.wasm" "$named_copy" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
+        strip_wasm_name_section "$named_copy" "$next_dir/${out_name}_bg.wasm" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
     fi
 
     # Optimize every split chunk (shared + feature chunks) independently.
@@ -1661,23 +1708,187 @@ PY
 
     # Synchronize post-opt main wasm into $split_stage, finalize content hashes + build_id,
     # then pull the stamped main wasm and finalized chunks into $next_dir.
-    cp "$next_dir/app_bg.wasm" "$split_stage/$main_file" || { rm -rf "$split_stage"; return 1; }
-    run_rune_split --finalize-manifest "$split_stage" || { rm -rf "$split_stage"; return 1; }
-    cp "$split_stage/$main_file" "$next_dir/app_bg.wasm" || { rm -rf "$split_stage"; return 1; }
-    publish_split_artifacts_to_stage "$split_stage" "$next_dir" || { rm -rf "$split_stage"; return 1; }
-
-    if [[ ! -f "$script_dir/web-chunk-loader.mjs" ]]; then
-        echo "missing Rune split chunk loader: $script_dir/web-chunk-loader.mjs" >&2
-        rm -rf "$split_stage"
-        return 1
-    fi
-    cp "$script_dir/web-chunk-loader.mjs" "$next_dir/chunk-loader.js" || { rm -rf "$split_stage"; return 1; }
-    stamp_chunk_loader_manifest "$next_dir/chunk-loader.js" "$next_dir/split-manifest.json" || { rm -rf "$split_stage"; return 1; }
+    cp "$next_dir/${out_name}_bg.wasm" "$split_stage/$main_file" || { rm -rf "$split_stage"; return 1; }
+    run_rune_split --finalize-manifest "$split_stage" ${tag_args[@]+"${tag_args[@]}"} || { rm -rf "$split_stage"; return 1; }
+    cp "$split_stage/$main_file" "$next_dir/${out_name}_bg.wasm" || { rm -rf "$split_stage"; return 1; }
+    publish_split_artifacts_to_stage "$split_stage" "$next_dir" "$out_name" "$manifest_name" || { rm -rf "$split_stage"; return 1; }
     rm -rf "$split_stage" || return 1
 }
 
+verify_dual_split_manifests() {
+    local webgpu_manifest=$1 webgl_manifest=$2
+    python3 - "$webgpu_manifest" "$webgl_manifest" <<'PY'
+import json, pathlib, sys
+
+gpu = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+gl = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+gpu_names = sorted(c["name"] for c in (gpu.get("chunks") or []))
+gl_names = sorted(c["name"] for c in (gl.get("chunks") or []))
+if gpu_names != gl_names:
+    sys.exit(
+        f"split chunk sets differ between WebGPU ({gpu_names}) and WebGL2 ({gl_names}); "
+        "both variants must declare the exact same logical split chunks"
+    )
+PY
+}
+
+# Content-hashes any present side assets (`highlights.wasm`, `mermaid.wasm`, `spell.wasm`,
+# `math/ratex-math.wasm.deflate`, `math/katex-fonts.pack.deflate`) and prepends plain-object
+# `globalThis.__runeAssetUrls` onto `app*.js` ONLY when at least one side asset exists.
+stamp_side_assets() {
+    local next_dir=$1
+    python3 - "$next_dir" <<'PY'
+import hashlib, json, os, pathlib, sys
+
+next_dir = pathlib.Path(sys.argv[1])
+SIDE_SPECS = [
+    ("highlights.wasm", "highlights", ".wasm"),
+    ("mermaid.wasm", "mermaid", ".wasm"),
+    ("spell.wasm", "spell", ".wasm"),
+    ("math/ratex-math.wasm.deflate", "math/ratex-math", ".wasm.deflate"),
+    ("math/katex-fonts.pack.deflate", "math/katex-fonts", ".pack.deflate"),
+]
+
+asset_urls = {}
+for logical, stem, ext in SIDE_SPECS:
+    src = next_dir / logical
+    if not src.is_file():
+        continue
+    digest12 = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    hashed_rel = f"{stem}.{digest12}{ext}"
+    dst = next_dir / hashed_rel
+    os.replace(src, dst)
+    asset_urls[logical] = hashed_rel
+
+if not asset_urls:
+    sys.exit(0)
+
+prefix = (
+    "globalThis.__runeAssetUrls = Object.assign(Object.create(null), "
+    + json.dumps(asset_urls, sort_keys=True, separators=(",", ":"))
+    + ", globalThis.__runeAssetUrls);\n"
+)
+for js_name in ("app.js", "app-webgl.js"):
+    js_path = next_dir / js_name
+    if js_path.is_file():
+        body = js_path.read_text(encoding="utf-8")
+        js_path.write_text(prefix + body, encoding="utf-8", newline="\n")
+PY
+}
+
+# Writes `assets.json` (`schema: "rune-web-assets-v1"`) listing every runtime asset in `$next_dir`
+# with deterministic size and SHA-256 digests for service-worker precaching and CDN warm-up.
+write_assets_manifest() {
+    local next_dir=$1
+    python3 - "$next_dir" <<'PY'
+import hashlib, json, os, pathlib, re, sys
+
+next_dir = pathlib.Path(sys.argv[1])
+
+SIDE_PATTERNS = [
+    (re.compile(r"^highlights\.[0-9a-f]{12}\.wasm$"), "highlights.wasm", "side_module"),
+    (re.compile(r"^mermaid\.[0-9a-f]{12}\.wasm$"), "mermaid.wasm", "side_module"),
+    (re.compile(r"^spell\.[0-9a-f]{12}\.wasm$"), "spell.wasm", "side_module"),
+    (re.compile(r"^math/ratex-math\.[0-9a-f]{12}\.wasm\.deflate$"), "math/ratex-math.wasm.deflate", "math"),
+    (re.compile(r"^math/katex-fonts\.[0-9a-f]{12}\.pack\.deflate$"), "math/katex-fonts.pack.deflate", "math"),
+]
+
+split_chunk_files = set()
+for mname in ("split-manifest.json", "split-manifest-webgl.json"):
+    mp = next_dir / mname
+    if mp.is_file():
+        mdata = json.loads(mp.read_text(encoding="utf-8"))
+        sh = mdata.get("shared")
+        if isinstance(sh, dict) and sh.get("file"):
+            split_chunk_files.add(sh["file"])
+        for ch in mdata.get("chunks") or []:
+            if isinstance(ch, dict) and ch.get("file"):
+                split_chunk_files.add(ch["file"])
+
+side_assets = {}
+files = []
+for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
+    dirnames.sort()
+    filenames.sort()
+    for name in filenames:
+        if name.startswith("."):
+            continue
+        p = pathlib.Path(dirpath) / name
+        rel = p.relative_to(next_dir).as_posix()
+        if rel in ("assets.json", "index.html", "reload.js") or rel.endswith(".d.ts"):
+            continue
+        if p.is_symlink():
+            continue
+        data = p.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        logical = None
+        kind = "asset"
+        if rel in split_chunk_files:
+            kind = "chunk"
+        else:
+            for rx, log_name, rx_kind in SIDE_PATTERNS:
+                if rx.fullmatch(rel):
+                    logical = log_name
+                    kind = rx_kind
+                    side_assets[log_name] = rel
+                    break
+            if logical is None:
+                if rel in ("app.js", "app_bg.wasm", "app-webgl.js", "app-webgl_bg.wasm"):
+                    kind = "entry"
+                elif rel in ("loader.js", "chunk-loader.js"):
+                    kind = "loader"
+                elif rel in ("split-manifest.json", "split-manifest-webgl.json"):
+                    kind = "manifest"
+                elif rel.startswith("snippets/"):
+                    kind = "snippet"
+                elif rel.startswith("math/"):
+                    kind = "math"
+                elif rel.endswith(".ttf") or rel.endswith(".woff2"):
+                    kind = "font"
+        entry = {"path": rel, "kind": kind, "bytes": len(data), "sha256": sha}
+        if logical is not None:
+            entry["logical"] = logical
+        files.append(entry)
+
+files.sort(key=lambda e: e["path"])
+doc = {
+    "schema": "rune-web-assets-v1",
+    "side_assets": dict(sorted(side_assets.items())),
+    "files": files,
+}
+(next_dir / "assets.json").write_text(
+    json.dumps(doc, indent=2) + "\n",
+    encoding="utf-8",
+    newline="\n",
+)
+PY
+}
+
 print_wasm_sizes() {
-    if $dual_gpu; then
+    if $dual_gpu && $split && [[ -f "$out/split-manifest.json" && -f "$out/split-manifest-webgl.json" ]]; then
+        python3 - "$out" "$out/split-manifest.json" "$out/split-manifest-webgl.json" <<'PY'
+import gzip, json, pathlib, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+for variant_label, man_arg in (("webgpu", sys.argv[2]), ("webgl", sys.argv[3])):
+    manifest = json.loads(pathlib.Path(man_arg).read_text(encoding="utf-8"))
+    entries = [("main", manifest.get("main") or {})]
+    if isinstance(manifest.get("shared"), dict):
+        entries.append((manifest["shared"].get("name", "shared"), manifest["shared"]))
+    for chunk in manifest.get("chunks") or []:
+        entries.append((chunk.get("name", chunk.get("file", "chunk")), chunk))
+    for label, entry in entries:
+        fname = entry.get("file")
+        if not fname:
+            continue
+        p = out_dir / fname
+        b = p.read_bytes()
+        gz = len(gzip.compress(b, mtime=0))
+        br = entry.get("brotli_bytes")
+        br_s = f", {br:,} bytes brotli" if isinstance(br, int) else ""
+        print(f"{variant_label:<7} {label:<12} {p}: {len(b):,} bytes raw, {gz:,} bytes gzip{br_s}")
+PY
+    elif $dual_gpu; then
         python3 -c '
 import gzip, pathlib, sys
 wp, gp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -2003,15 +2214,19 @@ sys.stdout.write(next(iter(dirs)))
 # sorted relative POSIX file paths in `.rune-web-build-manifest`, prunes only exact stale file
 # paths from the previous manifest, and removes now-empty subdirectories bottom-up with `rmdir`.
 publish_staged_output() {
-    local next_dir=$1 out_dir=$2
-    python3 - "$next_dir" "$out_dir" <<'PY'
-import os, pathlib, re, sys
+    local next_dir=$1 out_dir=$2 split_active=${3:-false} keep_n=${4:-0}
+    python3 - "$next_dir" "$out_dir" "$split_active" "$keep_n" <<'PY'
+import json, os, pathlib, re, sys
 
 next_dir = pathlib.Path(sys.argv[1])
 out_dir = pathlib.Path(sys.argv[2])
+split_active = sys.argv[3] == "true"
+keep_n = int(sys.argv[4]) if split_active else 0
 manifest_name = ".rune-web-build-manifest"
+history_name = ".rune-web-chunk-history.json"
 prev_manifest = out_dir / manifest_name
 next_manifest = next_dir / manifest_name
+history_path = out_dir / history_name
 
 MANAGED_FILES = {
     "app.js",
@@ -2025,6 +2240,8 @@ MANAGED_FILES = {
     "loader.js",
     "chunk-loader.js",
     "split-manifest.json",
+    "split-manifest-webgl.json",
+    "assets.json",
     "Inter-Regular.ttf",
     "Inter-Medium.ttf",
     "Inter-SemiBold.ttf",
@@ -2033,7 +2250,8 @@ MANAGED_FILES = {
     "spell.wasm",
 }
 MANAGED_DIRS = {"snippets", "math"}
-SPLIT_CHUNK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*\.[0-9a-f]{12}\.wasm$")
+SPLIT_CHUNK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)?\.[0-9a-f]{12}\.wasm$")
+SIDE_WASM_RE = re.compile(r"^(?:highlights|mermaid|spell)\.[0-9a-f]{12}\.wasm$")
 
 
 def is_allowed_manifest_path(rel: str) -> bool:
@@ -2042,11 +2260,30 @@ def is_allowed_manifest_path(rel: str) -> bool:
     parts = rel.split("/")
     if any(p in ("", ".", "..") or ":" in p for p in parts):
         return False
-    if rel in (manifest_name, "index.html"):
+    if rel in (manifest_name, history_name, "index.html"):
         return False
     if len(parts) == 1:
         return parts[0] in MANAGED_FILES or SPLIT_CHUNK_RE.fullmatch(parts[0]) is not None
     return parts[0] in MANAGED_DIRS
+
+
+def read_split_chunks_from_dir(d: pathlib.Path) -> list[str]:
+    found = set()
+    for mname in ("split-manifest.json", "split-manifest-webgl.json"):
+        mp = d / mname
+        if not mp.is_file():
+            continue
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        sh = data.get("shared")
+        if isinstance(sh, dict) and isinstance(sh.get("file"), str) and SPLIT_CHUNK_RE.fullmatch(sh["file"]):
+            found.add(sh["file"])
+        for ch in data.get("chunks") or []:
+            if isinstance(ch, dict) and isinstance(ch.get("file"), str) and SPLIT_CHUNK_RE.fullmatch(ch["file"]):
+                found.add(ch["file"])
+    return sorted(found)
 
 
 new_files = []
@@ -2056,7 +2293,7 @@ for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
     for name in filenames:
         p = pathlib.Path(dirpath) / name
         rel = p.relative_to(next_dir).as_posix()
-        if rel in (manifest_name, "index.html"):
+        if rel in (manifest_name, history_name, "index.html"):
             continue
         if p.is_symlink():
             sys.exit(f"refusing symlink in staged web build output: {rel}")
@@ -2064,21 +2301,18 @@ for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
 
 new_files.sort()
 new_set = set(new_files)
-next_manifest.write_text("".join(f"{rel}\n" for rel in new_files), encoding="utf-8", newline="\n")
 
 prev_entries = set()
-to_prune = []
 if prev_manifest.is_file():
     for raw in prev_manifest.read_text(encoding="utf-8").splitlines():
         rel = raw.rstrip("\r")
         if is_allowed_manifest_path(rel):
             prev_entries.add(rel)
-            if rel not in new_set:
-                to_prune.append(rel)
 
 for guarded_name, marker_text, label in (
     ("loader.js", "// Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`.", "Rune web-loader marker"),
     ("chunk-loader.js", "// Runtime split-chunk loader for `scripts/web-build.sh --split`.", "Rune chunk-loader marker"),
+    ("assets.json", '"rune-web-assets-v1"', "Rune assets manifest schema"),
 ):
     if guarded_name in new_set and guarded_name not in prev_entries:
         existing_file = out_dir / guarded_name
@@ -2095,6 +2329,45 @@ for guarded_name, marker_text, label in (
                     f"refusing to overwrite existing custom {existing_file}: "
                     f"not tracked in .rune-web-build-manifest and missing {label}"
                 )
+
+retained_set = set()
+updated_history = None
+if keep_n > 0:
+    current_chunks = read_split_chunks_from_dir(next_dir)
+    prev_current = []
+    prev_retained = []
+    if history_path.is_file():
+        try:
+            hist = json.loads(history_path.read_text(encoding="utf-8"))
+            if isinstance(hist, dict):
+                prev_current = [f for f in (hist.get("current") or []) if isinstance(f, str) and SPLIT_CHUNK_RE.fullmatch(f)]
+                for gen in hist.get("retained") or []:
+                    if isinstance(gen, list):
+                        prev_retained.append([f for f in gen if isinstance(f, str) and SPLIT_CHUNK_RE.fullmatch(f)])
+        except (OSError, json.JSONDecodeError):
+            pass
+    if not prev_current:
+        prev_current = read_split_chunks_from_dir(out_dir)
+        if not prev_current:
+            prev_current = sorted(
+                rel for rel in prev_entries
+                if SPLIT_CHUNK_RE.fullmatch(rel) and not SIDE_WASM_RE.fullmatch(rel)
+            )
+    retained_gens = list(prev_retained)
+    if prev_current and set(prev_current) != set(current_chunks):
+        retained_gens.insert(0, prev_current)
+    retained_gens = retained_gens[:keep_n]
+    cleaned_gens = []
+    for gen in retained_gens:
+        live = [f for f in gen if f in prev_entries and (out_dir / f).is_file()]
+        if live:
+            cleaned_gens.append(live)
+            retained_set.update(f for f in live if f not in new_set)
+    updated_history = {"current": current_chunks, "retained": cleaned_gens}
+
+to_prune = [rel for rel in sorted(prev_entries) if rel not in new_set and rel not in retained_set]
+tracked_files = sorted(new_set | retained_set)
+next_manifest.write_text("".join(f"{rel}\n" for rel in tracked_files), encoding="utf-8", newline="\n")
 
 for rel in new_files:
     src = next_dir / rel
@@ -2115,6 +2388,10 @@ for rel in to_prune:
         parent = parent.parent
 
 os.replace(next_manifest, prev_manifest)
+if updated_history is not None:
+    history_path.write_text(json.dumps(updated_history, indent=2) + "\n", encoding="utf-8", newline="\n")
+elif history_path.is_file() or history_path.is_symlink():
+    history_path.unlink()
 
 for dirpath, _, _ in os.walk(next_dir, topdown=False, followlinks=False):
     pathlib.Path(dirpath).rmdir()
@@ -2157,7 +2434,7 @@ build_once() {
         report_named="$out/.wasm-size-report.named.wasm"
     fi
     if $split; then
-        build_split_wasm "$next" "$run_wasm_opt" "$report_named" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        build_split_wasm app "$next" "$run_wasm_opt" "$report_named" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     else
         build_wasm_variant app "$next" "$run_wasm_opt" "$report_named" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
@@ -2167,7 +2444,23 @@ build_once() {
     copy_mermaid_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_spell_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $dual_gpu; then
-        build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        if $split; then
+            build_split_wasm app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+            verify_dual_split_manifests "$next/split-manifest.json" "$next/split-manifest-webgl.json" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        else
+            build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        fi
+    fi
+    if $split; then
+        if [[ ! -f "$script_dir/web-chunk-loader.mjs" ]]; then
+            echo "missing Rune split chunk loader: $script_dir/web-chunk-loader.mjs" >&2
+            [[ -n ${report_named:-} ]] && rm -f "$report_named"
+            return 1
+        fi
+        cp "$script_dir/web-chunk-loader.mjs" "$next/chunk-loader.js" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    fi
+    stamp_side_assets "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    if $dual_gpu; then
         if [[ ! -f "$script_dir/web-loader.mjs" ]]; then
             echo "missing Rune dual-GPU loader: $script_dir/web-loader.mjs" >&2
             [[ -n ${report_named:-} ]] && rm -f "$report_named"
@@ -2176,7 +2469,8 @@ build_once() {
         cp "$script_dir/web-loader.mjs" "$next/loader.js" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         stamp_loader_versions "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
-    publish_staged_output "$next" "$out" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    write_assets_manifest "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    publish_staged_output "$next" "$out" "$split" "$keep_chunks" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $html; then
         if [[ ! -e $out/index.html ]] || grep -qF "$marker" "$out/index.html"; then
             write_html || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
@@ -2213,11 +2507,17 @@ JS
         rm -f "$out/reload.js" "$out/.stamp" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
     if $size_report; then
-        local report_src="${report_named:-$out/app_bg.wasm}" report_manifest="" report_rc=0
+        local report_src="${report_named:-$out/app_bg.wasm}" report_manifest="" report_webgl_wasm="" report_webgl_manifest="" report_rc=0
         if $split && [[ -f "$out/split-manifest.json" ]]; then
             report_manifest="$out/split-manifest.json"
         fi
-        run_size_report "$out/app_bg.wasm" "$report_src" "$report_format" "$report_manifest" || report_rc=$?
+        if $dual_gpu && [[ -f "$out/app-webgl_bg.wasm" ]]; then
+            report_webgl_wasm="$out/app-webgl_bg.wasm"
+            if $split && [[ -f "$out/split-manifest-webgl.json" ]]; then
+                report_webgl_manifest="$out/split-manifest-webgl.json"
+            fi
+        fi
+        run_size_report "$out/app_bg.wasm" "$report_src" "$report_format" "$report_manifest" "$report_webgl_wasm" "$report_webgl_manifest" || report_rc=$?
         [[ -n ${report_named:-} ]] && rm -f "$report_named"
         (( report_rc == 0 )) || return "$report_rc"
         if [[ $report_format == json ]]; then
