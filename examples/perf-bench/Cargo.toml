@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 procwatch = { workspace = true }
 rune = { workspace = true, default-features = true }
-serde_json = { workspace = true }
+rune-json = { workspace = true }
 
 [lints]
 workspace = true

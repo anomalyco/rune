@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use procwatch::alloc::{live_bytes, thread_traffic};
-use serde_json::{Map, Value, json};
+use rune_json::Value;
 
 pub(crate) const SCHEMA: &str = "rune.bench.v1";
 
@@ -169,47 +169,56 @@ pub(crate) const fn build_profile() -> &'static str {
     }
 }
 
+fn json_f64(value: f64) -> Value {
+    if value.is_finite() {
+        Value::Float(value)
+    } else {
+        Value::Null
+    }
+}
+
 pub(crate) fn to_json_value(card: &Scorecard) -> Value {
     let rows: Vec<Value> = card
         .results
         .iter()
         .map(|r| {
-            let mut obj = Map::new();
-            obj.insert("name".into(), json!(r.name));
-            obj.insert("category".into(), json!(r.category));
-            obj.insert("unit".into(), json!(r.unit));
-            obj.insert("runs".into(), json!(r.runs));
-            obj.insert("opsPerRun".into(), json!(r.ops_per_run));
-            obj.insert("medianNs".into(), json!(r.median_ns));
-            obj.insert("p95Ns".into(), json!(r.p95_ns));
-            obj.insert("minNs".into(), json!(r.min_ns));
-            obj.insert("meanNs".into(), json!(r.mean_ns));
-            obj.insert("median".into(), json!(value_in_unit(r.median_ns, r.unit)));
-            obj.insert("p95".into(), json!(value_in_unit(r.p95_ns, r.unit)));
-            obj.insert("allocs".into(), json!(r.allocs));
-            obj.insert("allocBytes".into(), json!(r.alloc_bytes));
-            obj.insert("heapLiveBytes".into(), json!(r.heap_live_bytes));
+            let mut obj = vec![
+                ("name".into(), Value::from(r.name)),
+                ("category".into(), Value::from(r.category)),
+                ("unit".into(), Value::from(r.unit)),
+                ("runs".into(), Value::from(r.runs as u64)),
+                ("opsPerRun".into(), Value::from(r.ops_per_run as u64)),
+                ("medianNs".into(), json_f64(r.median_ns)),
+                ("p95Ns".into(), json_f64(r.p95_ns)),
+                ("minNs".into(), json_f64(r.min_ns)),
+                ("meanNs".into(), json_f64(r.mean_ns)),
+                ("median".into(), json_f64(value_in_unit(r.median_ns, r.unit))),
+                ("p95".into(), json_f64(value_in_unit(r.p95_ns, r.unit))),
+                ("allocs".into(), json_f64(r.allocs)),
+                ("allocBytes".into(), json_f64(r.alloc_bytes)),
+                ("heapLiveBytes".into(), Value::from(r.heap_live_bytes)),
+            ];
             if !r.notes.is_empty() {
-                obj.insert("notes".into(), json!(r.notes));
+                obj.push(("notes".into(), Value::from(r.notes.as_str())));
             }
             Value::Object(obj)
         })
         .collect();
-    json!({
-        "schema": SCHEMA,
-        "gitRev": card.git_rev,
-        "binaryRev": card.git_rev,
-        "platform": card.platform,
-        "profile": card.profile,
-        "binaryProfile": card.profile,
-        "results": rows,
-    })
+    Value::Object(vec![
+        ("schema".into(), Value::from(SCHEMA)),
+        ("gitRev".into(), Value::from(card.git_rev)),
+        ("binaryRev".into(), Value::from(card.git_rev)),
+        ("platform".into(), Value::from(card.platform.as_str())),
+        ("profile".into(), Value::from(card.profile)),
+        ("binaryProfile".into(), Value::from(card.profile)),
+        ("results".into(), Value::Array(rows)),
+    ])
 }
 
 pub(crate) fn load_baseline(path: &Path) -> Result<Vec<BaselineRow>, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read baseline {}: {e}", path.display()))?;
-    let val: Value = serde_json::from_str(&raw)
+    let val = rune_json::parse_owned(&raw)
         .map_err(|e| format!("failed to parse baseline JSON {}: {e}", path.display()))?;
     let items = val
         .get("results")
