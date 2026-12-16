@@ -17,6 +17,7 @@ mod ops_tests;
 pub(super) use ops::is_float;
 use ops::{
     common_numeric_scalar, normalize_spv_val_ty, resolve_logical_type, scalar_of, spv_scalar,
+    with_scalar,
 };
 
 const OP_ARRAY_LENGTH: u16 = 68;
@@ -49,10 +50,10 @@ const GLSL_U_CLAMP: u32 = 44;
 const GLSL_S_CLAMP: u32 = 45;
 const GLSL_F_MIX: u32 = 46;
 pub(super) const GLSL_SMOOTH_STEP: u32 = 49;
-const GLSL_PACK_SNORM_2X16: u32 = 54;
-const GLSL_PACK_UNORM_2X16: u32 = 55;
-const GLSL_PACK_SNORM_4X8: u32 = 56;
-const GLSL_PACK_UNORM_4X8: u32 = 57;
+const GLSL_PACK_SNORM_4X8: u32 = 54;
+const GLSL_PACK_UNORM_4X8: u32 = 55;
+const GLSL_PACK_SNORM_2X16: u32 = 56;
+const GLSL_PACK_UNORM_2X16: u32 = 57;
 const GLSL_PACK_HALF_2X16: u32 = 58;
 const GLSL_UNPACK_SNORM_2X16: u32 = 60;
 const GLSL_UNPACK_UNORM_2X16: u32 = 61;
@@ -173,7 +174,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         template_args: &[TemplateArg],
         args: &[Expr],
     ) -> Result<Val, WgslError> {
-        let logical_half = matches!(callee, "vec2h" | "vec3h" | "vec4h")
+        let explicit_half = matches!(callee, "vec2h" | "vec3h" | "vec4h")
             || matches!(scalar_opt, Some(Scalar::F16))
             || matches!(
                 template_args.first(),
@@ -181,19 +182,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     if matches!(resolve_logical_type(self.b.module, t), Ok(Type::Scalar(Scalar::F16)))
             );
         let scalar_opt = scalar_opt.map(spv_scalar);
-        let finish = |id: u32, s: Scalar| Val {
-            id,
-            ty: Type::Vec(n, if logical_half { Scalar::F16 } else { s }),
-        };
         if args.is_empty() {
             let s = scalar_opt.unwrap_or(Scalar::F32);
-            return Ok(finish(self.zero_value(&Type::Vec(n, s))?.id, s));
+            let ty = Type::Vec(n, if explicit_half { Scalar::F16 } else { s });
+            return Ok(Val { id: self.zero_value(&Type::Vec(n, s))?.id, ty });
         }
         let mut evals = Vec::with_capacity(args.len());
         let hint = scalar_opt.map(Type::Scalar);
         for a in args {
             evals.push(self.emit_expr(a, hint.as_ref())?);
         }
+        let logical_half = explicit_half
+            || (scalar_opt.is_none()
+                && evals.iter().zip(args).any(|(v, a)| self.is_logical_half_expr(a, &v.ty)));
+        let finish = |id: u32, s: Scalar| Val {
+            id,
+            ty: Type::Vec(n, if logical_half { Scalar::F16 } else { s }),
+        };
         let s = scalar_opt.unwrap_or_else(|| {
             if evals.iter().any(|v| is_float(&v.ty)) {
                 Scalar::F32
@@ -238,7 +243,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         args: &[Expr],
     ) -> Result<Val, WgslError> {
         let elem_hint = match template_args.first() {
-            Some(TemplateArg::Type(t)) => Some(resolve_ast_type(self.b.module, t)?),
+            Some(TemplateArg::Type(t)) => Some(resolve_logical_type(self.b.module, t)?),
             _ => None,
         };
         let tpl_len = matrix::resolve_array_len(self.b.module, template_args.get(1))?;
@@ -264,12 +269,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 args.len()
             )));
         }
+        let emit_hint = elem_hint.as_ref().map(normalize_spv_val_ty);
         let mut elems = Vec::with_capacity(args.len());
         for a in args {
-            elems.push(self.emit_expr(a, elem_hint.as_ref())?);
+            elems.push(self.emit_expr(a, emit_hint.as_ref())?);
         }
-        let elem_ty = elem_hint
-            .unwrap_or_else(|| elems.first().map_or(Type::Scalar(Scalar::F32), |v| v.ty.clone()));
+        let elem_ty = elem_hint.unwrap_or_else(|| match (args.first(), elems.first()) {
+            (Some(a), Some(v)) if self.is_logical_half_expr(a, &v.ty) => {
+                with_scalar(&v.ty, Scalar::F16)
+            }
+            (_, Some(v)) => v.ty.clone(),
+            _ => Type::Scalar(Scalar::F32),
+        });
         let arr_ty = Type::Array {
             elem: Box::new(elem_ty.clone()),
             len: Some(elems.len() as u32),
@@ -300,12 +311,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
         };
         if is_float(&a.ty) || is_float(&b.ty) {
+            let is_half = self.is_logical_half_expr(a_expr, &a.ty)
+                || self.is_logical_half_expr(b_expr, &b.ty);
             let vty = Type::Vec(n, Scalar::F32);
             let (a, b) = (self.coerce(a, &vty)?, self.coerce(b, &vty)?);
             let f32_ty = self.b.intern_type(SpvType::F32)?;
             let id = self.b.alloc_id();
             push_inst(&mut self.body, OP_DOT, &[f32_ty, id, a.id, b.id]);
-            return Ok(Val { id, ty: Type::Scalar(Scalar::F32) });
+            return Ok(Val { id, ty: Type::Scalar(if is_half { Scalar::F16 } else { Scalar::F32 }) });
         }
         let s = match (spv_scalar(scalar_of(&a.ty)), spv_scalar(scalar_of(&b.ty))) {
             (Scalar::U32, Scalar::U32 | Scalar::I32) | (Scalar::I32, Scalar::U32) => Scalar::U32,
@@ -408,10 +421,22 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let val = match callee {
             "select" if args.len() == 3 => {
                 let f = self.emit_expr(&args[0], None)?;
-                let t = self.emit_expr(&args[1], Some(&f.ty))?;
-                let t = self.coerce(t, &f.ty)?;
+                let hint = matches!(f.ty, Type::Scalar(_) | Type::Vec(..))
+                    .then(|| Type::Scalar(spv_scalar(scalar_of(&f.ty))));
+                let t = self.emit_expr(&args[1], hint.as_ref())?;
+                let (f, t, res_ty) = if matches!(f.ty, Type::Scalar(_) | Type::Vec(..)) {
+                    let is_half = self.is_logical_half_expr(&args[0], &f.ty)
+                        || self.is_logical_half_expr(&args[1], &t.ty);
+                    let target = wide_ty(&[&f.ty, &t.ty], common_numeric_scalar(&[&f.ty, &t.ty]));
+                    let (f, t) = (self.coerce(f, &target)?, self.coerce(t, &target)?);
+                    (f, t, maybe_half_ty(target, is_half))
+                } else {
+                    let t = self.coerce(t, &f.ty)?;
+                    let res_ty = f.ty.clone();
+                    (f, t, res_ty)
+                };
                 let mut c = self.emit_expr(&args[2], Some(&Type::Scalar(Scalar::Bool)))?;
-                if let Type::Vec(n, _) = f.ty
+                if let Type::Vec(n, _) = res_ty
                     && c.ty == Type::Scalar(Scalar::Bool)
                 {
                     let bvec_id = self.b.intern_type(SpvType::Vec(n, Scalar::Bool))?;
@@ -421,10 +446,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         ty: Type::Vec(n, Scalar::Bool),
                     };
                 }
-                let res_id_ty = self.b.intern_type(self.b.spv_type_for(&f.ty, false)?)?;
+                let res_id_ty = self.b.intern_type(self.b.spv_type_for(&res_ty, false)?)?;
                 let id = self.b.alloc_id();
                 push_inst(&mut self.body, OP_SELECT, &[res_id_ty, id, c.id, t.id, f.id]);
-                Val { id, ty: f.ty }
+                Val { id, ty: res_ty }
             }
             "any" | "all" if args.len() == 1 => {
                 let v = self.emit_expr(&args[0], None)?;
@@ -440,16 +465,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "determinant" if args.len() == 1 => self.emit_determinant(&args[0])?,
             "length" if args.len() == 1 => {
                 let a = self.emit_expr(&args[0], Some(&f32_ty))?;
+                let is_half = self.is_logical_half_expr(&args[0], &a.ty);
                 let target_ty = wide_ty(&[&a.ty], Scalar::F32);
                 let a = self.splat_or_coerce(a, &target_ty)?;
                 let f32_tid = self.b.intern_type(SpvType::F32)?;
-                Val { id: self.emit_ext(f32_tid, GLSL_LENGTH, &[a.id]), ty: f32_ty }
+                Val { id: self.emit_ext(f32_tid, GLSL_LENGTH, &[a.id]), ty: maybe_half_ty(f32_ty, is_half) }
             }
             "round" | "floor" | "ceil" | "fract" | "sin" | "cos" | "exp" | "log" | "sqrt"
             | "inverseSqrt" | "normalize"
                 if args.len() == 1 =>
             {
                 let a = self.emit_expr(&args[0], Some(&f32_ty))?;
+                let is_half = self.is_logical_half_expr(&args[0], &a.ty);
                 let target_ty = wide_ty(&[&a.ty], Scalar::F32);
                 let a = self.splat_or_coerce(a, &target_ty)?;
                 let inst = match callee {
@@ -466,12 +493,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     _ => GLSL_NORMALIZE,
                 };
                 let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
-                Val { id: self.emit_ext(tid, inst, &[a.id]), ty: target_ty }
+                Val { id: self.emit_ext(tid, inst, &[a.id]), ty: maybe_half_ty(target_ty, is_half) }
             }
             "abs" | "sign" if args.len() == 1 => {
                 let a = self.emit_expr(&args[0], None)?;
+                let is_half = self.is_logical_half_expr(&args[0], &a.ty);
                 let s = spv_scalar(scalar_of(&a.ty));
-                let res_ty = normalize_spv_val_ty(&a.ty);
+                let res_ty = maybe_half_ty(normalize_spv_val_ty(&a.ty), is_half);
                 let inst = if callee == "abs" {
                     if s == Scalar::F32 { GLSL_F_ABS } else { GLSL_S_ABS }
                 } else {
@@ -538,6 +566,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let a = self.emit_expr(&args[0], None)?;
                 let hint = Type::Scalar(spv_scalar(scalar_of(&a.ty)));
                 let b = self.emit_expr(&args[1], Some(&hint))?;
+                let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty)]);
                 let s = common_numeric_scalar(&[&a.ty, &b.ty]);
                 let target_ty = wide_ty(&[&a.ty, &b.ty], s);
                 let (a, b) = (self.splat_or_coerce(a, &target_ty)?, self.splat_or_coerce(b, &target_ty)?);
@@ -550,23 +579,25 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     _ => GLSL_S_MAX,
                 };
                 let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
-                Val { id: self.emit_ext(tid, inst, &[a.id, b.id]), ty: target_ty }
+                Val { id: self.emit_ext(tid, inst, &[a.id, b.id]), ty: maybe_half_ty(target_ty, is_half) }
             }
             "pow" | "atan2" if args.len() == 2 => {
                 let a = self.emit_expr(&args[0], Some(&f32_ty))?;
                 let b_hint = wide_ty(&[&a.ty], Scalar::F32);
                 let b = self.emit_expr(&args[1], Some(&b_hint))?;
+                let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty)]);
                 let target = wide_ty(&[&a.ty, &b.ty], Scalar::F32);
                 let (a, b) = (self.splat_or_coerce(a, &target)?, self.splat_or_coerce(b, &target)?);
                 let inst = if callee == "atan2" { GLSL_ATAN2 } else { GLSL_POW };
                 let tid = self.b.intern_type(self.b.spv_type_for(&target, false)?)?;
-                Val { id: self.emit_ext(tid, inst, &[a.id, b.id]), ty: target }
+                Val { id: self.emit_ext(tid, inst, &[a.id, b.id]), ty: maybe_half_ty(target, is_half) }
             }
             "clamp" if args.len() == 3 => {
                 let a = self.emit_expr(&args[0], None)?;
                 let hint = Type::Scalar(spv_scalar(scalar_of(&a.ty)));
                 let b = self.emit_expr(&args[1], Some(&hint))?;
                 let c = self.emit_expr(&args[2], Some(&hint))?;
+                let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty), (&args[2], &c.ty)]);
                 let s = common_numeric_scalar(&[&a.ty, &b.ty, &c.ty]);
                 let target_ty = wide_ty(&[&a.ty, &b.ty, &c.ty], s);
                 let a = self.splat_or_coerce(a, &target_ty)?;
@@ -578,19 +609,20 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     _ => GLSL_S_CLAMP,
                 };
                 let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
-                Val { id: self.emit_ext(tid, inst, &[a.id, b.id, c.id]), ty: target_ty }
+                Val { id: self.emit_ext(tid, inst, &[a.id, b.id, c.id]), ty: maybe_half_ty(target_ty, is_half) }
             }
             "mix" | "smoothstep" if args.len() == 3 => {
                 let a = self.emit_expr(&args[0], Some(&f32_ty))?;
                 let b = self.emit_expr(&args[1], Some(&f32_ty))?;
                 let c = self.emit_expr(&args[2], Some(&f32_ty))?;
+                let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty), (&args[2], &c.ty)]);
                 let target_ty = wide_ty(&[&a.ty, &b.ty, &c.ty], Scalar::F32);
                 let a = self.splat_or_coerce(a, &target_ty)?;
                 let b = self.splat_or_coerce(b, &target_ty)?;
                 let c = self.splat_or_coerce(c, &target_ty)?;
                 let inst = if callee == "mix" { GLSL_F_MIX } else { GLSL_SMOOTH_STEP };
                 let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
-                Val { id: self.emit_ext(tid, inst, &[a.id, b.id, c.id]), ty: target_ty }
+                Val { id: self.emit_ext(tid, inst, &[a.id, b.id, c.id]), ty: maybe_half_ty(target_ty, is_half) }
             }
             _ => return Ok(None),
         };
@@ -610,6 +642,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "SPIR-V: texture/sampler argument must be a resource variable or parameter",
         ))
     }
+}
+
+fn maybe_half_ty(ty: Type, is_half: bool) -> Type {
+    if is_half { with_scalar(&ty, Scalar::F16) } else { ty }
 }
 
 fn wide_ty(tys: &[&Type], s: Scalar) -> Type {

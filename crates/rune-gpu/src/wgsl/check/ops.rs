@@ -464,7 +464,17 @@ pub(super) fn resolve_std_builtin_return(
     let ty = match callee {
         "select" if arg_tys.len() == 3 => first_ty(),
         "any" | "all" if arg_tys.len() == 1 => Type::Scalar(Scalar::Bool),
-        "dot" | "distance" if arg_tys.len() == 2 => Type::Scalar(Scalar::F32),
+        "dot" if arg_tys.len() == 2 => match (&arg_tys[0], &arg_tys[1]) {
+            (Type::Vec(_, s0), Type::Vec(_, s1)) => Type::Scalar(match (*s0, *s1) {
+                (Scalar::F16, _) | (_, Scalar::F16) => Scalar::F16,
+                (Scalar::F32, _) | (_, Scalar::F32) => Scalar::F32,
+                (Scalar::U32, _) | (_, Scalar::U32) => Scalar::U32,
+                (Scalar::I32, Scalar::I32) => Scalar::I32,
+                _ => Scalar::F32,
+            }),
+            _ => Type::Scalar(Scalar::F32),
+        },
+        "distance" if arg_tys.len() == 2 => Type::Scalar(Scalar::F32),
         "length" if arg_tys.len() == 1 => Type::Scalar(Scalar::F32),
         "determinant" if arg_tys.len() == 1 => match first_ty() {
             Type::Mat(c, r, s) if c == r => Type::Scalar(s),

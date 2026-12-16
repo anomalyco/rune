@@ -12,12 +12,13 @@ use super::super::{
     DEC_BINDING, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
     OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT, OP_CONVERT_F_TO_S,
     OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE, OP_DOT, OP_EXT_INST,
-    OP_F_ADD, OP_F_NEGATE,
-    OP_F_DIV, OP_F_MUL, OP_F_ORD_EQUAL, OP_F_ORD_GREATER_THAN, OP_F_ORD_GREATER_THAN_EQUAL,
-    OP_F_ORD_LESS_THAN, OP_F_ORD_LESS_THAN_EQUAL, OP_F_REM, OP_F_SUB, OP_F_UNORD_NOT_EQUAL,
-    OP_I_ADD, OP_I_EQUAL, OP_I_MUL, OP_I_NOT_EQUAL, OP_I_SUB, OP_LOGICAL_AND, OP_LOGICAL_OR,
-    OP_S_DIV, OP_S_GREATER_THAN, OP_S_GREATER_THAN_EQUAL, OP_S_LESS_THAN, OP_S_LESS_THAN_EQUAL,
-    OP_S_NEGATE, OP_S_REM, OP_SELECT, OP_STORE, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_INT,
+    OP_F_ADD, OP_F_DIV, OP_F_MUL, OP_F_NEGATE, OP_F_ORD_EQUAL, OP_F_ORD_GREATER_THAN,
+    OP_F_ORD_GREATER_THAN_EQUAL, OP_F_ORD_LESS_THAN, OP_F_ORD_LESS_THAN_EQUAL, OP_F_REM, OP_F_SUB,
+    OP_F_UNORD_NOT_EQUAL, OP_FUNCTION_PARAMETER, OP_I_ADD, OP_I_EQUAL, OP_I_MUL, OP_I_NOT_EQUAL,
+    OP_I_SUB, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_S_DIV, OP_S_GREATER_THAN,
+    OP_S_GREATER_THAN_EQUAL, OP_S_LESS_THAN, OP_S_LESS_THAN_EQUAL, OP_S_NEGATE, OP_S_REM,
+    OP_SELECT, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_BOOL,
+    OP_TYPE_FLOAT, OP_TYPE_INT,
     OP_TYPE_POINTER, OP_TYPE_VECTOR,
     OP_U_DIV, OP_U_GREATER_THAN, OP_U_GREATER_THAN_EQUAL, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL,
     OP_U_MOD, OP_VARIABLE, OP_VECTOR_SHUFFLE, SpvOptions,
@@ -64,12 +65,14 @@ fn cs_main() {
     let v4b: vec4<bool> = u > vec4f(1.0);
     let eq_v4: bool = all(v4a == v4b);
     let ne_v4: bool = any(v4a != v4b);
+    let and_v4: bool = all(v4a & v4b);
+    let or_v4: bool = any(v4a | v4b);
 
     out = vec4f(
         f32(eq_s) + f32(ne_s) + f32(and_s) + f32(or_s),
         f32(land_s) + f32(lor_s) + f32(any(eq_v2)) + f32(all(ne_v2)),
         f32(any(and_v2)) + f32(all(or_v2)),
-        f32(eq_v4) + f32(ne_v4),
+        f32(eq_v4) + f32(ne_v4) + f32(and_v4) + f32(or_v4),
     );
 }
 "#;
@@ -304,35 +307,77 @@ fn cs_main() {
     out = run_casts(f16(u.x), vec2<f16>(u.xy), vec4<f16>(u));
 }
 "#;
+    assert_eq!(
+        [
+            GLSL_PACK_SNORM_4X8,
+            GLSL_PACK_UNORM_4X8,
+            GLSL_PACK_SNORM_2X16,
+            GLSL_PACK_UNORM_2X16,
+            GLSL_PACK_HALF_2X16,
+            GLSL_UNPACK_SNORM_2X16,
+            GLSL_UNPACK_UNORM_2X16,
+            GLSL_UNPACK_HALF_2X16,
+            GLSL_UNPACK_SNORM_4X8,
+            GLSL_UNPACK_UNORM_4X8,
+        ],
+        [54, 55, 56, 57, 58, 60, 61, 62, 63, 64]
+    );
     let cast_spv =
         compile_to_spv(cast_src, &SpvOptions::default()).expect("half bitcast shader must compile");
-    let mut cast_ext = HashMap::<u32, usize>::new();
+    let (mut f32_t, mut u32_t, mut v2f_t, mut v4f_t) = (None, None, None, None);
+    let mut c_vty = HashMap::<u32, u32>::new();
+    let mut cast_ext = HashMap::<u32, Vec<(u32, u32)>>::new();
     let (mut shuffles, mut constructs, mut bitcasts) = (0usize, 0usize, 0usize);
     for_each_spv_inst(&cast_spv, |op, inst| match op {
-        OP_EXT_INST if inst.len() >= 5 && inst[3] == 1 => {
-            *cast_ext.entry(inst[4]).or_insert(0) += 1;
+        OP_TYPE_FLOAT if inst.len() >= 3 && inst[2] == 32 => f32_t = Some(inst[1]),
+        OP_TYPE_INT if inst.len() >= 4 && inst[2] == 32 && inst[3] == 0 => u32_t = Some(inst[1]),
+        OP_TYPE_VECTOR if inst.len() >= 4 && Some(inst[2]) == f32_t => match inst[3] {
+            2 => v2f_t = Some(inst[1]),
+            4 => v4f_t = Some(inst[1]),
+            _ => {}
+        },
+        OP_EXT_INST if inst.len() >= 6 && inst[3] == 1 => {
+            let arg_t = c_vty.get(&inst[5]).copied().unwrap_or(0);
+            cast_ext.entry(inst[4]).or_default().push((inst[1], arg_t));
+            c_vty.insert(inst[2], inst[1]);
         }
-        OP_VECTOR_SHUFFLE => shuffles += 1,
-        OP_COMPOSITE_CONSTRUCT => constructs += 1,
-        OP_BITCAST => bitcasts += 1,
+        OP_VECTOR_SHUFFLE if inst.len() >= 3 => {
+            shuffles += 1;
+            c_vty.insert(inst[2], inst[1]);
+        }
+        OP_COMPOSITE_CONSTRUCT if inst.len() >= 3 => {
+            constructs += 1;
+            c_vty.insert(inst[2], inst[1]);
+        }
+        OP_BITCAST if inst.len() >= 3 => {
+            bitcasts += 1;
+            c_vty.insert(inst[2], inst[1]);
+        }
+        OP_CONSTANT | OP_LOAD | OP_FUNCTION_PARAMETER | OP_COMPOSITE_EXTRACT if inst.len() >= 3 => {
+            c_vty.insert(inst[2], inst[1]);
+        }
         _ => {}
     });
-    for req in [
-        GLSL_PACK_SNORM_2X16,
-        GLSL_PACK_UNORM_2X16,
-        GLSL_PACK_SNORM_4X8,
-        GLSL_PACK_UNORM_4X8,
-        GLSL_PACK_HALF_2X16,
-        GLSL_UNPACK_SNORM_2X16,
-        GLSL_UNPACK_UNORM_2X16,
-        GLSL_UNPACK_HALF_2X16,
-        GLSL_UNPACK_SNORM_4X8,
-        GLSL_UNPACK_UNORM_4X8,
+    for (op, want_res, want_arg) in [
+        (54, u32_t, v4f_t),
+        (55, u32_t, v4f_t),
+        (56, u32_t, v2f_t),
+        (57, u32_t, v2f_t),
+        (58, u32_t, v2f_t),
+        (60, v2f_t, u32_t),
+        (61, v2f_t, u32_t),
+        (62, v2f_t, u32_t),
+        (63, v4f_t, u32_t),
+        (64, v4f_t, u32_t),
     ] {
-        assert!(cast_ext.get(&req).copied().unwrap_or(0) >= 1, "missing GLSL.std.450 op {req}");
+        let calls = cast_ext.get(&op).unwrap_or_else(|| panic!("missing GLSL.std.450 op {op}"));
+        for &(res, arg) in calls {
+            assert_eq!(Some(res), want_res, "GLSL.std.450 op {op} result type mismatch");
+            assert_eq!(Some(arg), want_arg, "GLSL.std.450 op {op} operand type mismatch");
+        }
     }
-    assert!(cast_ext[&GLSL_PACK_HALF_2X16] >= 11);
-    assert!(cast_ext[&GLSL_UNPACK_HALF_2X16] >= 10);
+    assert!(cast_ext[&58].len() >= 11);
+    assert!(cast_ext[&62].len() >= 10);
     assert!(shuffles >= 9 && constructs >= 3 && bitcasts >= 10);
     verify_spirv_with_spirv_val("f16_half_bitcasts_and_pack_unpack", &cast_spv);
 
@@ -356,23 +401,68 @@ fn cs_main() {
     assert_eq!(noop_bitcasts, 0, "identity f16/u32 bitcasts must be no-ops");
     verify_spirv_with_spirv_val("noop_bitcasts", &noop_spv);
 
-    for (label, expr) in [
-        ("f32_to_vec2f", "bitcast<vec2f>(1.0f)"),
-        ("vec2f_to_u32", "bitcast<u32>(vec2f(1.0, 2.0))"),
-        ("f16_to_u16", "bitcast<u16>(1.0h)"),
-        ("u32_to_f16", "bitcast<f16>(1u)"),
-        ("f16_lit_to_u32", "bitcast<u32>(1.0h)"),
-        ("f16_ctor_to_u32", "bitcast<u32>(f16(1.0))"),
-        ("u32_to_bool", "bitcast<bool>(1u)"),
-        ("bool_to_u32", "bitcast<u32>(true)"),
+    let track_src = r#"
+enable f16;
+@group(0) @binding(0) var<storage, read_write> out: vec4<u32>;
+fn direct_v2h(v: vec2h) -> u32 { return bitcast<u32>(v); }
+fn shadow_f32(h: f32) -> u32 { return bitcast<u32>(h); }
+fn make_v2h() -> vec2h { return vec2h(0.5h, 1.5h); }
+@compute @workgroup_size(1)
+fn cs_main() {
+    let v_sum = vec2h(1.0h, 2.0h) + vec2h(3.0h, 4.0h);
+    let p1: u32 = bitcast<u32>(v_sum);
+    let p2: u32 = bitcast<u32>(vec2(1.0h, 2.0h));
+    let p3: u32 = bitcast<u32>(abs(vec2h(-1.0h, 2.0h)));
+    let p4: u32 = bitcast<u32>(make_v2h());
+    let h: f16 = 1.0h;
+    var ok_shadow: u32 = shadow_f32(1.0f);
+    {
+        let h: f32 = 2.0f;
+        ok_shadow = ok_shadow ^ bitcast<u32>(h);
+    }
+    out = vec4u(p1 ^ direct_v2h(v_sum), p2 ^ p3, p4 ^ u32(f32(h)), ok_shadow);
+}
+"#;
+    let track_spv = compile_to_spv(track_src, &SpvOptions::default())
+        .expect("logical f16 tracking across ops/params/shadowing must compile");
+    let (mut pack_half, mut raw_bc) = (0usize, 0usize);
+    for_each_spv_inst(&track_spv, |op, inst| match op {
+        OP_EXT_INST if inst.len() >= 5 && inst[3] == 1 && inst[4] == 58 => pack_half += 1,
+        OP_BITCAST => raw_bc += 1,
+        _ => {}
+    });
+    assert_eq!(pack_half, 5, "expected 5 PackHalf2x16 ops for tracked vec2h bitcasts");
+    assert_eq!(raw_bc, 2, "expected 2 raw OpBitcast ops for f32 param and shadowed f32 local");
+    verify_spirv_with_spirv_val("f16_logical_tracking_bitcasts", &track_spv);
+
+    for (label, body) in [
+        ("f32_to_vec2f", "let _x = bitcast<vec2f>(1.0f);"),
+        ("vec2f_to_u32", "let _x = bitcast<u32>(vec2f(1.0, 2.0));"),
+        ("vec2h_to_vec2f", "let _x = bitcast<vec2f>(vec2h(1.0h, 2.0h));"),
+        ("f16_to_u16", "let _x = bitcast<u16>(1.0h);"),
+        ("u32_to_f16", "let _x = bitcast<f16>(1u);"),
+        ("f16_lit_to_u32", "let _x = bitcast<u32>(1.0h);"),
+        ("f16_let_lit_to_u32", "let h = 1.0h; let _x = bitcast<u32>(h);"),
+        ("f16_let_typed_to_u32", "let h: f16 = 1.0; let _x = bitcast<u32>(h);"),
+        ("f16_var_to_u32", "var h: f16 = 1.0h; let _x = bitcast<u32>(h);"),
+        ("f16_binop_to_u32", "let _x = bitcast<u32>(1.0h + 2.0h);"),
+        ("f16_vec_elem_to_u32", "var v = vec2h(1.0h, 2.0h); let _x = bitcast<u32>(v.x);"),
+        ("f16_arr_elem_to_u32", "var a: array<f16, 2>; let _x = bitcast<u32>(a[0]);"),
+        ("f16_ctor_to_u32", "let _x = bitcast<u32>(f16(1.0));"),
+        ("u32_to_bool", "let _x = bitcast<bool>(1u);"),
+        ("bool_to_u32", "let _x = bitcast<u32>(true);"),
     ] {
-        let bad = format!(
-            "enable f16; @compute @workgroup_size(1) fn cs_main() {{ let _x = {expr}; }}"
-        );
+        let bad = format!("enable f16; @compute @workgroup_size(1) fn cs_main() {{ {body} }}");
         assert!(
             compile_to_spv(&bad, &SpvOptions::default()).is_err(),
-            "{label}: invalid bitcast `{expr}` must fail"
+            "{label}: invalid bitcast `{body}` must fail"
         );
+    }
+    for (label, src) in [
+        ("f16_param_to_u32", "enable f16; fn f(h: f16) -> u32 { return bitcast<u32>(h); } @compute @workgroup_size(1) fn cs() {}"),
+        ("f16_const_to_u32", "enable f16; const H = 1.0h; @compute @workgroup_size(1) fn cs() { let _x = bitcast<u32>(H); }"),
+    ] {
+        assert!(compile_to_spv(src, &SpvOptions::default()).is_err(), "{label}: must fail");
     }
 }
 
@@ -392,9 +482,9 @@ fn cs_main() {
 
     let df: f32 = dot(vf, vec2f(3.0, 4.0));
     let dmf: f32 = dot(vec2(1, 2), vec2f(3.0, 4.0));
-    let di: i32 = i32(dot(vec2i(1, -2), vec2i(3, 4)));
-    let du3: u32 = u32(dot(vec3u(1u, 2u, 3u), vec3u(4u, 5u, 6u)));
-    let du4: u32 = u32(dot(vec4(1, 2, 3, 4), vec4u(1u, 1u, 1u, 1u)));
+    let di: i32 = dot(vec2i(1, -2), vec2i(3, 4));
+    let du3: u32 = dot(vec3u(1u, 2u, 3u), vec3u(4u, 5u, 6u));
+    let du4: u32 = dot(vec4(1, 2, 3, 4), vec4u(1u, 1u, 1u, 1u));
 
     let len_v: f32 = length(vec2(3, 4));
     let u_sum = floor(1) + ceil(2) + fract(3) + sin(1) + cos(0) + exp(1) + log(2) + sqrt(4)
@@ -653,4 +743,80 @@ fn cs_main() {
         compile_to_spv(swizzle_lhs_src, &SpvOptions::default()).is_err(),
         "multi-component swizzle lvalue must fail"
     );
+
+    for (label, stmt) in [
+        ("dot_vec2i_as_f32", "let _x: f32 = dot(vec2i(1, 2), vec2i(3, 4));"),
+        ("dot_vec2u_as_f32", "let _x: f32 = dot(vec2u(1u, 2u), vec2u(3u, 4u));"),
+        ("dot_vec2u_as_i32", "let _x: i32 = dot(vec2u(1u, 2u), vec2u(3u, 4u));"),
+    ] {
+        let bad = format!("@compute @workgroup_size(1) fn cs_main() {{ {stmt} }}");
+        assert!(compile_to_spv(&bad, &SpvOptions::default()).is_err(), "{label}: must fail");
+    }
+}
+
+#[test]
+fn symmetric_abstract_int_binary_coercion_preserves_float_and_signed_shift() {
+    let src = r#"
+@group(0) @binding(0) var<uniform> u: vec4<f32>;
+@group(0) @binding(1) var<uniform> ui: vec4<u32>;
+@group(0) @binding(2) var<uniform> si: vec4<i32>;
+@group(0) @binding(3) var<storage, read_write> out: vec4<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let af: f32 = 1 + u.x;
+    let mf: f32 = 2 * u.y;
+    let cf: bool = 1 < u.z;
+    let vf: vec2<f32> = vec2(1, 2) + vec2f(0.5, 1.5);
+    let vs: vec2<f32> = vec2(1, 2) + 0.5;
+    let au: u32 = 1 + ui.x;
+    let cu: bool = 1 < ui.y;
+    let vu: vec2<u32> = vec2(1, 2) + 3u;
+    let sf: f32 = f32(select(0, u.w, cf));
+    let sh: i32 = si.x >> 1u;
+    out = vec4f(
+        af + mf + sf + f32(cf),
+        vf.x + vf.y + vs.x + vs.y,
+        f32(au) + f32(cu) + f32(vu.x),
+        f32(sh),
+    );
+}
+"#;
+    let spv = compile_to_spv(src, &SpvOptions::default())
+        .expect("symmetric abstract-int binary coercion shader must compile");
+    let (mut f32_t, mut u32_t, mut v2u_t) = (None, None, None);
+    let (mut f_add, mut f_mul, mut f_lt, mut u_lt, mut s_lt) = (0, 0, 0, 0, 0);
+    let (mut s_to_f, mut f_to_s, mut f_to_u, mut shr_a, mut shr_l, mut i_add) = (0, 0, 0, 0, 0, 0);
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_TYPE_FLOAT if inst.len() >= 3 && inst[2] == 32 => f32_t = Some(inst[1]),
+        OP_TYPE_INT if inst.len() >= 4 && inst[2] == 32 && inst[3] == 0 => u32_t = Some(inst[1]),
+        OP_TYPE_VECTOR if inst.len() >= 4 && Some(inst[2]) == u32_t && inst[3] == 2 => {
+            v2u_t = Some(inst[1]);
+        }
+        OP_F_ADD => f_add += 1,
+        OP_F_MUL => f_mul += 1,
+        OP_F_ORD_LESS_THAN => f_lt += 1,
+        OP_U_LESS_THAN => u_lt += 1,
+        OP_S_LESS_THAN => s_lt += 1,
+        OP_CONVERT_S_TO_F => s_to_f += 1,
+        OP_CONVERT_F_TO_S => f_to_s += 1,
+        OP_CONVERT_F_TO_U => f_to_u += 1,
+        OP_SHIFT_RIGHT_ARITHMETIC => shr_a += 1,
+        OP_SHIFT_RIGHT_LOGICAL => shr_l += 1,
+        OP_I_ADD if inst.len() >= 2 => {
+            assert!(
+                Some(inst[1]) == u32_t || Some(inst[1]) == v2u_t,
+                "1 + u32 and vec2(1, 2) + 3u must emit unsigned OpIAdd"
+            );
+            i_add += 1;
+        }
+        OP_SELECT if inst.len() >= 2 => {
+            assert_eq!(Some(inst[1]), f32_t, "select(0, u.w, cf) must return f32");
+        }
+        _ => {}
+    });
+    assert!(f_add >= 3 && f_mul >= 1 && f_lt == 1 && u_lt == 1 && s_lt == 0);
+    assert!(s_to_f >= 4 && f_to_s == 0 && f_to_u == 0);
+    assert_eq!((i_add, shr_a, shr_l), (2, 1, 0));
+    verify_spirv_with_spirv_val("symmetric_abstract_int_binary_coercion", &spv);
 }
