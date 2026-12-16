@@ -7,14 +7,15 @@
 //! explicitly requested.
 
 use std::fmt;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter};
 use std::path::Path;
 
-use serde_json::{Value, json};
+use rune_json::Value;
 
 use crate::CliError;
 use crate::args::{ReplayArgs, error_fmt};
 use crate::capture::{MAX_DECODE_BYTES, SemanticDiff, first_semantic_diff, read_file_bounded};
+use crate::json::{json, obj_remove, parse_slice, write_line};
 
 /// Exit code returned when a replay plan omits one or more required external effects.
 pub const EXIT_MISSING_EFFECTS: i32 = 3;
@@ -56,7 +57,7 @@ pub fn evaluate_plan(
     if !plan.is_object() {
         return Err("replay plan root must be a JSON object".into());
     }
-    let effects = plan.get("effects").and_then(Value::as_object);
+    let effects = plan.get("effects");
     let mut missing = Vec::new();
     for &key in REQUIRED_EFFECTS {
         let present = effects
@@ -70,12 +71,16 @@ pub fn evaluate_plan(
         return Ok(PlanCheckOutcome::MissingExternalEffects(missing));
     }
 
-    let steps = plan["steps"]
-        .as_array()
+    let steps = plan
+        .get("steps")
+        .and_then(Value::as_array)
         .ok_or_else(|| "replay plan requires a \"steps\" array".to_owned())?;
-    let clock = plan["effects"]["clock_dt_s"].as_array().ok_or_else(|| {
-        "effects.clock_dt_s must be an array of finite non-negative seconds".to_owned()
-    })?;
+    let clock = effects
+        .and_then(|m| m.get("clock_dt_s"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            "effects.clock_dt_s must be an array of finite non-negative seconds".to_owned()
+        })?;
     if clock.len() != steps.len() {
         return Err(len_err("effects.clock_dt_s", clock.len(), "must equal", "steps", steps.len()));
     }
@@ -105,9 +110,12 @@ pub fn evaluate_plan(
     if steps.is_empty() {
         return Err("replay plan has zero steps; cannot claim semantic replay match".into());
     }
-    let expected = plan["expectedRevisions"].as_array().ok_or_else(|| {
-        "replay plan requires an \"expectedRevisions\" array to compare against".to_owned()
-    })?;
+    let expected = plan
+        .get("expectedRevisions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            "replay plan requires an \"expectedRevisions\" array to compare against".to_owned()
+        })?;
     if expected.len() != steps.len() {
         return Err(len_err("expectedRevisions", expected.len(), "must equal", "steps", steps.len()));
     }
@@ -143,15 +151,15 @@ fn len_err(lhs: &str, a: usize, rel: &str, rhs: &str, b: usize) -> String {
 /// `label` is only formatted on the error paths, so the success path never renders the path.
 fn parse_actual_revisions_file(raw: &[u8], label: &Path) -> Result<Vec<Value>, CliError> {
     let label = label.display();
-    let val: Value = serde_json::from_slice(raw)
+    let mut val = parse_slice(raw)
         .map_err(|e| error_fmt(format_args!("{label}: invalid JSON: {e}")))?;
-    match val {
-        Value::Array(arr) => Ok(arr),
-        Value::Object(mut obj) => match obj
-            .remove("revisions")
-            .or_else(|| obj.remove("actualRevisions"))
+    match &mut val {
+        Value::Array(arr) => Ok(std::mem::take(arr)),
+        Value::Object(obj) => match obj_remove(obj, "revisions")
+            .or_else(|| obj_remove(obj, "actualRevisions"))
+            .as_mut()
         {
-            Some(Value::Array(arr)) => Ok(arr),
+            Some(Value::Array(arr)) => Ok(std::mem::take(arr)),
             _ => Err(error_fmt(format_args!(
                 "{label}: expected a JSON array or an object with a \"revisions\" array"
             ))),
@@ -164,12 +172,7 @@ fn parse_actual_revisions_file(raw: &[u8], label: &Path) -> Result<Vec<Value>, C
 
 fn write_json_pretty_stdout(value: &Value) -> Result<(), CliError> {
     let stdout = io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer_pretty(&mut writer, value).map_err(|e| stdout_err(&e))?;
-    writer
-        .write_all(b"\n")
-        .and_then(|()| writer.flush())
-        .map_err(|e| stdout_err(&e))
+    write_line(BufWriter::new(stdout.lock()), value, true).map_err(|e| stdout_err(&e))
 }
 
 #[cold]
@@ -181,7 +184,7 @@ fn stdout_err(e: &dyn fmt::Display) -> CliError {
 /// Runs `rune replay`.
 pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
     let raw = read_file_bounded(&opts.plan, MAX_DECODE_BYTES)?;
-    let plan: Value = serde_json::from_slice(&raw)
+    let plan = parse_slice(&raw)
         .map_err(|e| error_fmt(format_args!("{}: invalid JSON: {e}", opts.plan.display())))?;
 
     let actual_buf = match &opts.actual_revisions {

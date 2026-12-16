@@ -7,12 +7,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::Value as JsonValue;
+use rune_json::Node;
 use rune_toml::{DocumentMut, Value};
 
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::glob;
+use crate::json::parse_doc_slice;
 
 /// Folders a wildcard member never descends into.
 const SKIPPED_DIRS: &[&str] = &["target", ".git", "node_modules"];
@@ -74,23 +75,23 @@ fn metadata_err(what: &str, err: &dyn fmt::Display) -> String {
 
 /// Picks the workspace members' manifest paths out of `cargo metadata` JSON.
 pub(super) fn parse_metadata_members(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
-    let value: JsonValue = serde_json::from_slice(stdout)
+    let doc = parse_doc_slice(stdout)
         .map_err(|err| metadata_err("cargo metadata printed invalid JSON", &err))?;
+    let value = doc.root();
     let members: BTreeSet<&str> = value
         .get("workspace_members")
-        .and_then(JsonValue::as_array)
+        .and_then(Node::iter_array)
         .ok_or_else(|| "cargo metadata printed no workspace_members".to_string())?
-        .iter()
-        .filter_map(JsonValue::as_str)
+        .filter_map(Node::as_str)
         .collect();
     let packages = value
         .get("packages")
-        .and_then(JsonValue::as_array)
+        .and_then(Node::iter_array)
         .ok_or_else(|| "cargo metadata printed no packages".to_string())?;
     let mut manifests = Vec::with_capacity(members.len());
     for package in packages {
-        let id = package.get("id").and_then(JsonValue::as_str);
-        let manifest = package.get("manifest_path").and_then(JsonValue::as_str);
+        let id = package.get("id").and_then(Node::as_str);
+        let manifest = package.get("manifest_path").and_then(Node::as_str);
         if let (Some(id), Some(manifest)) = (id, manifest)
             && members.contains(id)
         {

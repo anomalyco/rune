@@ -505,10 +505,10 @@ fn end_to_end_bin_path_packaging_across_macos_windows_and_linux_with_receipts() 
         read_zip_entry_data(&mac_zip_bytes, "Orbit.app/Contents/MacOS/orbit-bin").unwrap(),
         b"FAKE-RUNE-BINARY-PAYLOAD"
     );
-    let mac_json: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(receipt_path(&mac_cfg)).unwrap()).unwrap();
-    assert_eq!(mac_json["schema"], 1);
-    assert_eq!(mac_json["app_id"], "com.example.orbit");
+    let mac_json =
+        rune_json::parse_owned(&fs::read_to_string(receipt_path(&mac_cfg)).unwrap()).unwrap();
+    assert_eq!(mac_json.get("schema").and_then(rune_json::Value::as_u64), Some(1));
+    assert_eq!(mac_json.get("app_id").and_then(rune_json::Value::as_str), Some("com.example.orbit"));
 
     // 2. Windows (win-dir, win-zip)
     let win_out = td.path().join("out-win");

@@ -402,11 +402,15 @@ pub fn sync_mirror(
 
     let inputs_manifest = mirror_dir.join(".inputs.json");
     if let Ok(old_text) = fs::read_to_string(&inputs_manifest)
-        && let Ok(old_keys) = serde_json::from_str::<Vec<String>>(&old_text)
+        && let Ok(doc) = rune_json::parse(&old_text)
+        && let Some(arr) = doc.root().iter_array()
+        && let Some(old_keys) = arr
+            .map(rune_json::Node::as_str)
+            .collect::<Option<Vec<&str>>>()
     {
         for old_key in old_keys {
-            if !snapshot.contains_key(&old_key) {
-                let stale = join_posix(mirror_dir, &old_key);
+            if !snapshot.contains_key(old_key) {
+                let stale = join_posix(mirror_dir, old_key);
                 fs::remove_file(stale).ok();
             }
         }
@@ -430,9 +434,17 @@ pub fn sync_mirror(
         }
     }
 
-    let keys: Vec<&String> = snapshot.keys().collect();
-    let json = serde_json::to_vec(&keys)
-        .map_err(|err| error_fmt(format_args!("failed to serialize mirror index: {err}")))?;
+    let mut json = Vec::new();
+    let mut writer = rune_json::JsonWriter::compact(&mut json);
+    let ser_err = |err: rune_json::JsonError| {
+        error_fmt(format_args!("failed to serialize mirror index: {err}"))
+    };
+    writer.begin_array().map_err(ser_err)?;
+    for key in snapshot.keys() {
+        writer.str(key).map_err(ser_err)?;
+    }
+    writer.end_array().map_err(ser_err)?;
+    writer.finish().map_err(ser_err)?;
     atomic_write(&inputs_manifest, &json)?;
     Ok(())
 }

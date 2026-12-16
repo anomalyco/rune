@@ -1,6 +1,8 @@
 //! MCP tool declarations and their `rune-inspect` JSON-RPC method mapping.
 
-use serde_json::{Map, Value, json};
+use rune_json::Value;
+
+use crate::json::{json, sorted_object};
 
 fn rune_input_event_item_schema() -> Value {
     let event_types = [
@@ -39,17 +41,26 @@ fn rune_input_event_item_schema() -> Value {
     ];
     let buttons = ["primary", "secondary", "middle", "back", "forward"];
     let phases = ["began", "moved", "ended"];
-    let mut props = Map::new();
-    props.insert("t".into(), json!({ "type": "number", "minimum": 0 }));
-    props.insert(
-        "type".into(),
-        json!({ "type": "string", "enum": event_types }),
-    );
+    let mut props = vec![
+        ("t".into(), json!({ "type": "number", "minimum": 0 })),
+        (
+            "type".into(),
+            json!({ "type": "string", "enum": event_types }),
+        ),
+        ("button".into(), json!({ "type": "string", "enum": buttons })),
+        ("phase".into(), json!({ "type": "string", "enum": phases })),
+        ("hold".into(), json!({ "type": ["number", "string"] })),
+        ("clipboard".into(), json!({ "type": ["string", "object"] })),
+        ("paste".into(), json!({ "type": ["string", "object"] })),
+        ("formats".into(), json!({ "type": "object" })),
+        ("drag_files".into(), json!({ "type": ["string", "object"] })),
+        ("drop_files".into(), json!({ "type": "object" })),
+    ];
     for num in ["x", "y", "dx", "dy", "delta", "degrees"] {
-        props.insert(num.into(), json!({ "type": "number" }));
+        props.push((num.into(), json!({ "type": "number" })));
     }
     for non_neg in ["dur", "gap", "every"] {
-        props.insert(non_neg.into(), json!({ "type": "number", "minimum": 0 }));
+        props.push((non_neg.into(), json!({ "type": "number", "minimum": 0 })));
     }
     for s in [
         "key",
@@ -66,25 +77,17 @@ fn rune_input_event_item_schema() -> Value {
         "preedit",
         "commit",
     ] {
-        props.insert(s.into(), json!({ "type": "string" }));
+        props.push((s.into(), json!({ "type": "string" })));
     }
     for b in [
         "repeat", "shift", "ctrl", "alt", "cmd", "logo", "precise", "notch", "momentum", "down",
         "focus", "ring",
     ] {
-        props.insert(b.into(), json!({ "type": "boolean" }));
+        props.push((b.into(), json!({ "type": "boolean" })));
     }
-    props.insert("button".into(), json!({ "type": "string", "enum": buttons }));
-    props.insert("phase".into(), json!({ "type": "string", "enum": phases }));
-    props.insert("hold".into(), json!({ "type": ["number", "string"] }));
-    props.insert("clipboard".into(), json!({ "type": ["string", "object"] }));
-    props.insert("paste".into(), json!({ "type": ["string", "object"] }));
-    props.insert("formats".into(), json!({ "type": "object" }));
-    props.insert("drag_files".into(), json!({ "type": ["string", "object"] }));
-    props.insert("drop_files".into(), json!({ "type": "object" }));
     json!({
         "type": "object",
-        "properties": Value::Object(props),
+        "properties": sorted_object(props),
         "additionalProperties": true
     })
 }

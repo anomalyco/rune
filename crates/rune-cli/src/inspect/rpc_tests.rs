@@ -22,9 +22,12 @@ fn rpc_command_builder_execution_and_error_handling() {
         build_rpc_call_with_reader(&cmd, Cursor::new(Vec::<u8>::new())).unwrap();
     assert_eq!(method, "input");
     assert!(!compact);
-    assert_eq!(params["window"], "editor");
-    assert_eq!(params["timeout"], 4.0);
-    assert_eq!(params["events"][0]["type"], "wheel");
+    assert_eq!(params.get("window").and_then(Value::as_str), Some("editor"));
+    assert_eq!(params.get("timeout").and_then(Value::as_f64), Some(4.0));
+    assert_eq!(
+        params.get("events").and_then(|e| e.index(0)).and_then(|e| e.get("type")).and_then(Value::as_str),
+        Some("wheel")
+    );
 
     // Stdin JSON payload for `rune inspect input --stdin`.
     let stdin_cmd = parse_inspect_cmd(&[
@@ -40,8 +43,15 @@ fn rpc_command_builder_execution_and_error_handling() {
         &stdin_cmd,
         Cursor::new(br#"[{"type":"type","text":"hi"}]"#.as_slice()),
         |rpc| {
-            assert_eq!(rpc["method"], "input");
-            assert_eq!(rpc["params"]["events"][0]["text"], "hi");
+            assert_eq!(rpc.get("method").and_then(Value::as_str), Some("input"));
+            assert_eq!(
+                rpc.get("params")
+                    .and_then(|p| p.get("events"))
+                    .and_then(|e| e.index(0))
+                    .and_then(|e| e.get("text"))
+                    .and_then(Value::as_str),
+                Some("hi")
+            );
             Ok(json!({ "jsonrpc": "2.0", "id": 1, "result": { "dispatched": 2, "frame": 8 } }))
         },
     )
@@ -67,10 +77,10 @@ fn rpc_command_builder_execution_and_error_handling() {
         build_rpc_call_with_reader(&snap_cmd, Cursor::new(Vec::<u8>::new())).unwrap();
     assert_eq!(snap_method, "snap");
     assert!(
-        std::path::Path::new(snap_params["path"].as_str().unwrap()).is_absolute(),
+        std::path::Path::new(snap_params.get("path").and_then(Value::as_str).unwrap()).is_absolute(),
         "snap path must be resolved to absolute path"
     );
-    assert_eq!(snap_params["rect"], json!([1.0, 2.0, 30.0, 40.0]));
+    assert_eq!(snap_params.get("rect"), Some(&json!([1.0, 2.0, 30.0, 40.0])));
 
     // `capture-save` rejects non-.runecap extension.
     let bad_cap = parse_inspect_cmd(&[
@@ -205,13 +215,13 @@ fn unix_socket_roundtrip_over_loopback_listener() {
         BufReader::new(stream.try_clone().unwrap())
             .read_line(&mut line)
             .expect("read line");
-        let req: Value = serde_json::from_str(&line).expect("parse req");
+        let req: Value = rune_json::parse_owned(&line).expect("parse req");
         let resp = json!({
             "jsonrpc": "2.0",
-            "id": req["id"],
-            "result": { "echoMethod": req["method"], "echoParams": req["params"] }
+            "id": req.get("id"),
+            "result": { "echoMethod": req.get("method"), "echoParams": req.get("params") }
         });
-        writeln!(stream, "{resp}").expect("write resp");
+        writeln!(stream, "{}", rune_json::to_string(&resp).unwrap()).expect("write resp");
     });
 
     let cmd = parse_inspect_cmd(&[
@@ -228,8 +238,15 @@ fn unix_socket_roundtrip_over_loopback_listener() {
         |rpc| crate::inspect_mcp::send_inspect_rpc(&path, rpc),
     )
     .expect("roundtrip");
-    assert_eq!(res["echoMethod"], "input");
-    assert_eq!(res["echoParams"]["events"][0]["x"], 12);
+    assert_eq!(res.get("echoMethod").and_then(Value::as_str), Some("input"));
+    assert_eq!(
+        res.get("echoParams")
+            .and_then(|p| p.get("events"))
+            .and_then(|e| e.index(0))
+            .and_then(|e| e.get("x"))
+            .and_then(Value::as_u64),
+        Some(12)
+    );
 
     server.join().expect("server thread");
     std::fs::remove_file(&path).ok();
@@ -410,7 +427,7 @@ fn execute_rpc_command_checked_warns_and_enriches_errors() {
         &client,
         |rpc| {
             calls += 1;
-            assert_eq!(rpc["method"], "hello");
+            assert_eq!(rpc.get("method").and_then(Value::as_str), Some("hello"));
             Ok(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -428,7 +445,7 @@ fn execute_rpc_command_checked_warns_and_enriches_errors() {
     )
     .unwrap();
     assert_eq!(calls, 1);
-    assert_eq!(res["runeRev"], "bbbbbbb2222222222");
+    assert_eq!(res.get("runeRev").and_then(Value::as_str), Some("bbbbbbb2222222222"));
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("bbbbbbb22"));
 
@@ -440,7 +457,7 @@ fn execute_rpc_command_checked_warns_and_enriches_errors() {
         Cursor::new(Vec::<u8>::new()),
         &client,
         |rpc| {
-            if rpc["method"] == "hello" {
+            if rpc.get("method").and_then(Value::as_str) == Some("hello") {
                 Ok(json!({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -509,11 +526,11 @@ fn unix_long_socket_path_roundtrip_preserves_cwd_and_relative_file_args() {
             BufReader::new(stream.try_clone().unwrap())
                 .read_line(&mut line)
                 .expect("read");
-            let req: Value = serde_json::from_str(&line).expect("parse");
-            let resp = if req["method"] == "hello" {
+            let req: Value = rune_json::parse_owned(&line).expect("parse");
+            let resp = if req.get("method").and_then(Value::as_str) == Some("hello") {
                 json!({
                     "jsonrpc": "2.0",
-                    "id": req["id"],
+                    "id": req.get("id"),
                     "result": {
                         "protocol": "rune-inspect",
                         "version": 2,
@@ -526,11 +543,11 @@ fn unix_long_socket_path_roundtrip_preserves_cwd_and_relative_file_args() {
             } else {
                 json!({
                     "jsonrpc": "2.0",
-                    "id": req["id"],
-                    "result": { "receivedPath": req["params"]["path"] }
+                    "id": req.get("id"),
+                    "result": { "receivedPath": req.get("params").and_then(|p| p.get("path")) }
                 })
             };
-            writeln!(stream, "{resp}").expect("write");
+            writeln!(stream, "{}", rune_json::to_string(&resp).unwrap()).expect("write");
         }
     });
 
@@ -560,8 +577,8 @@ fn unix_long_socket_path_roundtrip_preserves_cwd_and_relative_file_args() {
 
     // Relative output path resolved against the caller's CWD, and CWD was never mutated.
     assert_eq!(
-        res["receivedPath"],
-        cwd_before.join("relative-shot.png").to_string_lossy().as_ref()
+        res.get("receivedPath").and_then(Value::as_str),
+        Some(cwd_before.join("relative-shot.png").to_string_lossy().as_ref())
     );
     assert_eq!(std::env::current_dir().expect("cwd after"), cwd_before);
     assert_eq!(warnings.len(), 1);

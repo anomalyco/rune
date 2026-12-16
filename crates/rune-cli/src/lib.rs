@@ -21,6 +21,7 @@ pub mod glob;
 pub mod guard;
 pub mod inspect;
 pub mod inspect_mcp;
+pub(crate) mod json;
 pub mod new;
 pub mod pins;
 pub mod pins_sync;

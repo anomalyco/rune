@@ -6,11 +6,8 @@
 
 use std::env;
 use std::fmt;
-use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-use serde_json::json;
 
 use crate::CliError;
 use crate::args::{
@@ -18,6 +15,7 @@ use crate::args::{
     value_or_next,
 };
 use crate::config::strip_windows_verbatim;
+use crate::json::{json, write_pretty_stdout};
 
 use super::{find_first_bad_frame, read_file};
 
@@ -108,12 +106,6 @@ fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
     Ok(cwd.join(path))
 }
 
-#[cold]
-#[inline(never)]
-fn launch_plan_err(e: &dyn fmt::Display) -> CliError {
-    error_fmt(format_args!("failed to serialize launch plan: {e}"))
-}
-
 /// Executes `rune capture view`: validates the untrusted `.runecap` file first, resolves the
 /// standalone viewer binary or `cargo run -p rune --example runecap_viewer`, and launches it
 /// (or prints the validated launch plan when `--dry-run` is set).
@@ -143,12 +135,7 @@ pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
                     "currentDir": plan.current_dir.as_ref().map(|p| p.to_string_lossy()),
                 },
             });
-            let mut writer = BufWriter::new(io::stdout().lock());
-            serde_json::to_writer_pretty(&mut writer, &out).map_err(|e| launch_plan_err(&e))?;
-            writer
-                .write_all(b"\n")
-                .and_then(|()| writer.flush())
-                .map_err(|e| launch_plan_err(&e))?;
+            write_pretty_stdout(&out, "failed to serialize launch plan")?;
         } else {
             println!("{} {}", plan.program.display(), Joined(&plan.args, " "));
         }

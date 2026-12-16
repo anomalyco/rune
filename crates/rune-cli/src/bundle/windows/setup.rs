@@ -15,13 +15,14 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value, json};
+use rune_json::Value;
 
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::bundle::BundleFormat;
 use crate::bundle::archive::{collect_dir_entries, sha256, write_bundle_zip};
 use crate::bundle::config::ResolvedBundleConfig;
+use crate::json::{json, parse_slice, sorted_object};
 
 use super::msix::publisher_display_name;
 use super::{planned_output_path, windows_exe_name};
@@ -146,7 +147,7 @@ impl OverlayFooter {
 }
 
 /// Verified `RNWINSETUP_V1` overlay parsed back from a setup executable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedSetupOverlay {
     pub overlay_end: u64,
     pub footer: OverlayFooter,
@@ -335,20 +336,21 @@ pub fn build_setup_meta_json(cfg: &ResolvedBundleConfig) -> Value {
         })
         .collect();
 
-    let mut obj = Map::new();
-    obj.insert("name".to_string(), json!(cfg.name));
+    let mut obj = vec![
+        ("name".to_string(), json!(cfg.name)),
+        ("app_id".to_string(), json!(cfg.app_id)),
+        ("scheme".to_string(), json!(scheme)),
+        ("extra_schemes".to_string(), json!(extra_schemes)),
+        ("file_types".to_string(), Value::Array(file_types)),
+        ("version".to_string(), json!(cfg.version)),
+        ("exe".to_string(), json!(exe)),
+        ("publisher".to_string(), json!(publisher)),
+        ("payload_format".to_string(), json!("zip")),
+    ];
     if let Some(basename) = &cfg.shortcut_basename {
-        obj.insert("shortcut_basename".to_string(), json!(basename));
+        obj.push(("shortcut_basename".to_string(), json!(basename)));
     }
-    obj.insert("app_id".to_string(), json!(cfg.app_id));
-    obj.insert("scheme".to_string(), json!(scheme));
-    obj.insert("extra_schemes".to_string(), json!(extra_schemes));
-    obj.insert("file_types".to_string(), Value::Array(file_types));
-    obj.insert("version".to_string(), json!(cfg.version));
-    obj.insert("exe".to_string(), json!(exe));
-    obj.insert("publisher".to_string(), json!(publisher));
-    obj.insert("payload_format".to_string(), json!("zip"));
-    Value::Object(obj)
+    sorted_object(obj)
 }
 
 /// Strips any pre-existing `WIN_CERTIFICATE` table from `pe_bytes` and appends an 8-byte aligned
@@ -426,7 +428,7 @@ pub fn read_setup_overlay(bytes: &[u8]) -> Result<Option<ParsedSetupOverlay>, Cl
     validate_overlay_bounds(&layout, &footer, footer_start)?;
     let meta_start = footer.meta_offset as usize;
     let meta_end = (footer.meta_offset + footer.meta_len) as usize;
-    let meta: Value = serde_json::from_slice(&bytes[meta_start..meta_end])
+    let meta = parse_slice(&bytes[meta_start..meta_end])
         .map_err(|e| error_fmt(format_args!("invalid SetupMeta JSON: {e}")))?;
 
     let payload_start = footer.payload_offset as usize;
@@ -616,7 +618,7 @@ pub fn build_win_setup(
 
     let payload = build_win_setup_archive(cfg, win_dir)?;
     let meta = build_setup_meta_json(cfg);
-    let meta_bytes = serde_json::to_vec(&meta)
+    let meta_bytes = rune_json::to_vec(&meta)
         .map_err(|err| error_fmt(format_args!("failed to serialize SetupMeta JSON: {err}")))?;
 
     append_setup_overlay(&mut pe_bytes, &payload, &meta_bytes)?;
