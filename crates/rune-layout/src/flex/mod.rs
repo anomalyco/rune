@@ -12,7 +12,7 @@ use setup::{compute_constants, determine_available_space, generate_anonymous_fle
 use setup::item_known_dimension_definiteness;
 
 use crate::geom::{AvailableSpace, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
-use crate::scratch::{RectAxisExt, RectAxisSumExt, SizeAxisExt};
+use crate::scratch::{FlexItem, RectAxisExt, RectAxisSumExt, SizeAxisExt};
 use crate::solver::aspect::{ContainerCtx, resolve_container_size_and_ratio};
 use crate::solver::root::clear_hidden_subtree;
 use crate::solver::{LayoutSolver, StepOutcome};
@@ -576,4 +576,34 @@ fn finish_flex(
     });
     cleanup_scratch(solver, s);
     StepOutcome::Done(out)
+}
+
+#[inline(never)]
+fn sort_u64_u32_pairs(slice: &mut [(u64, u32)]) {
+    slice.sort_unstable();
+}
+
+/// Reorders `items` in place according to `(key, original_index)` pairs using one shared,
+/// non-generic `ipnsort` instantiation (keeps `rune-layout` zero-dependency and avoids
+/// monomorphizing `driftsort` or `ipnsort` over the full `FlexItem` struct).
+#[inline(never)]
+pub(super) fn sort_flex_items_by_keys(items: &mut [FlexItem], keys: &mut [(u64, u32)]) {
+    debug_assert_eq!(items.len(), keys.len());
+    assert!(items.len() < u32::MAX as usize);
+    sort_u64_u32_pairs(keys);
+    for start in 0..keys.len() {
+        if keys[start].1 == u32::MAX {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            let src = keys[cur].1 as usize;
+            keys[cur].1 = u32::MAX;
+            if src == start {
+                break;
+            }
+            items.swap(cur, src);
+            cur = src;
+        }
+    }
 }

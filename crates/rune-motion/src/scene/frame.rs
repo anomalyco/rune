@@ -268,7 +268,7 @@ impl Scene {
                 let i = s as usize;
                 nodes.get(i).is_some_and(|n| n.is_alive()) && order_pos.get(i).copied().unwrap_or(NONE) != NONE
             });
-            self.dirty_slots.sort_unstable_by_key(|&s| self.order_pos[s as usize]);
+            super::sparse::sort_slots_by_order(&mut self.dirty_slots, &self.order_pos, &self.order);
             self.dirty_slots.dedup();
             self.out.reserve(self.dirty_slots.len());
             if !scale_changed

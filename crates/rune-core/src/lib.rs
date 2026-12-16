@@ -78,6 +78,7 @@ pub mod renderer_kind;
 pub mod rest_hooks;
 pub mod selector;
 pub mod shape;
+pub mod sort;
 pub mod sync;
 pub mod system_prefs;
 pub mod task;
