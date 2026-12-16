@@ -6,6 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::HunspellError;
+use crate::error::MAX_FLAG_ALIASES;
 use crate::error::MAX_FLAG_SETS;
 use crate::error::MAX_FLAGS_PER_SET;
 
@@ -108,6 +109,63 @@ pub(crate) fn decode_flags(
             }
         }
     }
+    Ok(())
+}
+
+/// Resolves a flag-list token: when `aliases` is non-empty and `raw` is a non-empty ASCII
+/// decimal integer, returns `Ok(Some(aliases[id - 1]))` (1-based) or `Err(InvalidFlag)` when
+/// `id` is `0` or out of range; otherwise decodes literal flags into `out` and returns `Ok(None)`.
+pub(crate) fn decode_flags_or_alias(
+    mode: FlagMode,
+    aliases: &[u16],
+    raw: &str,
+    line: usize,
+    out: &mut Vec<Flag>,
+) -> Result<Option<u16>, HunspellError> {
+    out.clear();
+    if !aliases.is_empty() && !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let id = raw
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| (1..=aliases.len()).contains(&n))
+            .ok_or(HunspellError::InvalidFlag { line })?;
+        return Ok(Some(aliases[id - 1]));
+    }
+    decode_flags(mode, raw, line, out)?;
+    Ok(None)
+}
+
+/// Resolves an `AF` alias or literal flag token and interns it into `pool` using `index`.
+pub(crate) fn resolve_flag_set(
+    mode: FlagMode,
+    aliases: &[u16],
+    raw: &str,
+    line: usize,
+    scratch: &mut Vec<Flag>,
+    pool: &mut FlagSetPool,
+    index: &mut BTreeMap<Box<[Flag]>, u16>,
+) -> Result<u16, HunspellError> {
+    match decode_flags_or_alias(mode, aliases, raw, line, scratch)? {
+        Some(id) => Ok(id),
+        None => pool.intern_indexed(scratch, index),
+    }
+}
+
+/// Decodes a literal `AF` entry (never referencing prior aliases) and appends its flag-set ID.
+pub(crate) fn push_flag_alias(
+    aliases: &mut Vec<u16>,
+    mode: FlagMode,
+    raw: &str,
+    line: usize,
+    scratch: &mut Vec<Flag>,
+    pool: &mut FlagSetPool,
+    index: &mut BTreeMap<Box<[Flag]>, u16>,
+) -> Result<(), HunspellError> {
+    if aliases.len() >= MAX_FLAG_ALIASES {
+        return Err(HunspellError::LimitExceeded);
+    }
+    let id = resolve_flag_set(mode, &[], raw, line, scratch, pool, index)?;
+    aliases.push(id);
     Ok(())
 }
 

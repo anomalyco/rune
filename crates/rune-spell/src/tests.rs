@@ -823,7 +823,7 @@ fn web_misspelled_across_fails_open_when_unchecked_or_trapped() {
 }
 
 #[test]
-fn hunspell_misspelled_with_matches_direct_spellbook_parity() {
+fn hunspell_misspelled_with_matches_direct_rune_hunspell_parity() {
     let aff = b"SET UTF-8\nTRY esianrtolcdugmphbyfvkwz'\nSFX S Y 1\nSFX S 0 s .\n";
     let dic = b"5\nhello\nworld\ncat/S\ndon't\nspelling\n";
     let dict = hunspell::parse(aff, dic).expect("parse test dict");

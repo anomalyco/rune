@@ -8,6 +8,7 @@ use crate::Dictionary;
 use crate::aff::AffixRule;
 use crate::aff::BreakAnchor;
 use crate::aff::CompoundPos;
+use crate::aff::strip_ignored;
 use crate::error::MAX_WORD_BYTES;
 use crate::flags::Flag;
 use crate::flags::contains_flag;
@@ -114,10 +115,11 @@ impl Dictionary {
         let Some(conv) = self.aff.iconv.apply(word) else {
             return false;
         };
-        if conv.is_empty() || conv.len() > MAX_WORD_BYTES {
+        let cleaned = strip_ignored(&conv, &self.aff.ignore_chars);
+        if cleaned.is_empty() || cleaned.len() > MAX_WORD_BYTES {
             return false;
         }
-        self.check_converted(&conv, false)
+        self.check_converted(&cleaned, false)
     }
 
     /// Validates an already-`ICONV`-converted word for suggestion emission (honors `NOSUGGEST` and

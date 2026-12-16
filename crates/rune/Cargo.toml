@@ -230,10 +230,11 @@ speech = ["dep:rune-speech"]
 # `rune::split::{SplitError, SplitLoader, hook, loader}` stays available without this feature.
 split = ["dep:rune-split-macro"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
-# dictionaries via `spellbook` (MPL-2.0) and `rune-unicode` (installed system dictionaries
-# on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
-# `default-features = false` or a permissive-only licence policy), `spellbook` and the web
-# dictionary loader are not compiled and `El::spellcheck` falls back to a no-op on Linux and web.
+# dictionaries via `rune-hunspell` (MIT) on Linux and lazy `spell.wasm` on web, with
+# `rune-unicode` for word boundaries (installed system dictionaries on Linux, fetched
+# `spell/<tag>.aff`/`.dic` files on web). Off (for example with `default-features = false`),
+# `rune-hunspell` and the web dictionary loader are not compiled and `El::spellcheck` falls
+# back to a no-op on Linux and web.
 # No effect on Windows (`ISpellChecker`) or macOS (`NSSpellChecker`).
 hunspell = ["spellcheck", "rune-spell?/hunspell"]
 # Platform spellchecking (`rune::spell`, `El::spellcheck`) via `rune-spell`. On by default and

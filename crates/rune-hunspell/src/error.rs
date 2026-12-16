@@ -20,6 +20,8 @@ pub(crate) const MAX_BREAK_RULES: usize = 1_024;
 pub(crate) const MAX_WORD_BYTES: usize = 4_096;
 /// Maximum number of distinct deduplicated flag sets (fits in `u16`).
 pub(crate) const MAX_FLAG_SETS: usize = u16::MAX as usize;
+/// Maximum number of `AF` flag-alias table entries (1-based `u16` index).
+pub(crate) const MAX_FLAG_ALIASES: usize = u16::MAX as usize;
 /// Maximum number of unique flags in a single flag set.
 pub(crate) const MAX_FLAGS_PER_SET: usize = 1_024;
 /// Maximum number of condition atoms in a single affix rule.
