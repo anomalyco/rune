@@ -65,7 +65,11 @@ impl RuntimeCore {
                 .map_or(0.0, |st| st.offset.max(0.0) as f32);
             let vis_y0 = (scroll_y - entry.list_top).max(0.0);
             let vis_y1 = (scroll_y + vp_h - entry.list_top).min(entry.content_h);
-            if vis_y0 <= entry.mat_y0 && vis_y1 >= entry.mat_y1 {
+            if vis_y0 <= entry.mat_y0
+                && vis_y1 >= entry.mat_y1
+                && entry.revealed_rows.is_empty()
+            {
+                entry.overscan_incomplete = false;
                 continue;
             }
             let mut list_end = list_idx + 1;
@@ -86,9 +90,9 @@ impl RuntimeCore {
                     row_end += 1;
                 }
                 let (ry, rh) = (nodes[cur].local.y, nodes[cur].local.h);
+                let in_vis = (ry + rh) >= vis_y0 && ry <= vis_y1;
                 let seen_any = (cur..row_end).any(|i| seen.get(i).copied().unwrap_or(false));
-                if !((ry + rh) >= vis_y0 && ry <= vis_y1) && !seen_any && !entry.is_pinned(row_ord)
-                {
+                if !in_vis && !seen_any && !entry.is_pinned(row_ord) {
                     any_deferred = true;
                     if nodes[(cur + 1)..row_end]
                         .iter()
@@ -105,13 +109,15 @@ impl RuntimeCore {
                             }
                         }
                     }
-                } else {
+                } else if in_vis || seen_any {
                     active_start = active_start.min(row_ord);
                     active_end = active_end.max(row_ord + 1);
                 }
                 cur = row_end;
                 row_ord += 1;
             }
+            entry.revealed_rows.clear();
+            entry.overscan_incomplete = false;
             if any_deferred {
                 entry.mat_y0 = vis_y0;
                 entry.mat_y1 = vis_y1;

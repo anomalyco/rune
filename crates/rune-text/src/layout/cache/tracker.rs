@@ -406,6 +406,7 @@ pub(crate) trait CacheValue {
     #[inline] fn tracker_release(&self, _tracker: &mut LayoutTracker) {}
     #[inline] fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, entry_cost: u32) -> bool { self.tracker_acquire(tracker, entry_cost); false }
     #[inline] fn tracker_release_whole(&self, tracker: &mut LayoutTracker) { self.tracker_release(tracker); }
+    #[inline] fn stamp_shape_key(&self, _shape: u64) {}
 }
 
 impl<T: CacheValue> Entry<T> {
@@ -448,6 +449,13 @@ impl CacheValue for Rc<BrokenParagraph> {
             return stage2_heap_bytes(self);
         }
         layout_heap_bytes(self)
+    }
+
+    #[inline]
+    fn stamp_shape_key(&self, shape: u64) {
+        if shape != 0 {
+            self.cache_shape_key.set(shape);
+        }
     }
 
     #[inline]
@@ -542,6 +550,7 @@ impl<T: CacheValue> Cache<T> {
         {
             v.prepared |= PROMOTED_BIT;
         }
+        v.value.stamp_shape_key(v.shape);
         let (v_used, v_cost, v_promoted) = (v.used, v.cost, v.is_promoted());
         let added = v_cost as u64;
         let added_direct = v.value.direct_gauge_bytes(v_cost) as u64;
@@ -629,6 +638,7 @@ impl<T: CacheValue> Cache<T> {
         if let Some(mut retired) = self.retired.take() {
             retired.flush_all(None);
         }
+        self.clear_culled_shapes();
         self.ghost = None;
         self.l1 = None;
         self.l1_len = 0;

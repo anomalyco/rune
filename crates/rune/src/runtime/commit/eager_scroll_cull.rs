@@ -14,6 +14,8 @@
 mod cache;
 mod eligibility;
 mod materialize;
+#[cfg(test)]
+mod materialize_tests;
 
 use std::rc::Rc;
 
@@ -35,6 +37,10 @@ use materialize::solve_single_row_subtree;
 const OVERSCAN_VIEWPORTS: f32 = 1.0;
 /// Proactive trigger margin (fraction of viewport height) before reaching the materialized edge.
 const TRIGGER_MARGIN_VIEWPORTS: f32 = 0.25;
+/// Mandatory overscan materialized unconditionally around the visible scrollport.
+const MANDATORY_OVERSCAN_VIEWPORTS: f32 = 0.30;
+/// Hysteresis retention margin (viewport heights) before releasing materialized rows.
+const RELEASE_VIEWPORTS: f32 = 2.5;
 
 /// Committed offscreen-cull metadata for one active vertical scroll list.
 #[derive(Clone, Debug)]
@@ -51,7 +57,9 @@ pub(in crate::runtime) struct EagerCullViewport {
     pub(in crate::runtime) active_end: u32,
     pub(in crate::runtime) pinned_bottom: bool,
     pub(in crate::runtime) has_deferred: bool,
+    pub(in crate::runtime) overscan_incomplete: bool,
     pub(in crate::runtime) pinned_children: Vec<u32>,
+    pub(in crate::runtime) revealed_rows: Vec<u32>,
     cache: CachedRows,
 }
 
@@ -66,6 +74,18 @@ impl EagerCullViewport {
         self.cache.list_idx
     }
 
+    /// Whether `self.cache.rows` still matches `nodes[..present_len]` rooted at `list_idx`.
+    #[inline]
+    pub(super) fn has_fresh_rows(&self, nodes: &[Node], present_len: usize, list_idx: usize) -> bool {
+        self.cache.indices_fresh
+            && self.cache.nodes_len == present_len
+            && self.cache.list_idx == list_idx
+            && self.cache.list_end <= present_len
+            && nodes
+                .get(list_idx)
+                .is_some_and(|n| n.id == self.list_id && n.parent() == self.cache.list_parent)
+    }
+
     /// Returns the contiguous unpinned offscreen deferred node range `(start, end)` starting at
     /// `node_idx` (which must be the root of an unpinned offscreen row), or `None` if `node_idx`
     /// is active, pinned, stale after a splice, or outside this viewport's rows.
@@ -76,14 +96,9 @@ impl EagerCullViewport {
         node_idx: usize,
     ) -> Option<(usize, usize)> {
         if !self.has_deferred
-            || !self.cache.indices_fresh
-            || self.cache.nodes_len != nodes.len()
-            || self.cache.list_end > nodes.len()
+            || !self.has_fresh_rows(nodes, nodes.len(), self.cache.list_idx)
             || node_idx < self.cache.list_idx + 1
             || node_idx >= self.cache.list_end
-            || !nodes
-                .get(self.cache.list_idx)
-                .is_some_and(|n| n.id == self.list_id && n.parent() == self.cache.list_parent)
             || !nodes
                 .get(node_idx)
                 .is_some_and(|n| n.parent() == Some(self.cache.list_idx))
@@ -96,11 +111,12 @@ impl EagerCullViewport {
         if ord == 0
             || (ord_u32 >= self.active_start && ord_u32 < self.active_end)
             || self.pinned_children.binary_search(&ord_u32).is_ok()
+            || self.revealed_rows.binary_search(&ord_u32).is_ok()
         {
             return None;
         }
-        // Extend across consecutive unpinned offscreen rows up to the active window, the next
-        // pinned row, or the end of the list.
+        // Extend across consecutive unpinned, unrevealed offscreen rows up to the active window,
+        // the next pinned or revealed row, or the end of the list.
         let stop_ord = if ord_u32 < self.active_start {
             self.active_start as usize
         } else {
@@ -111,7 +127,12 @@ impl EagerCullViewport {
             .pinned_children
             .get(next_pin_pos)
             .map_or(stop_ord, |&p| (p as usize).min(stop_ord));
-        let end_ord = pin_stop.min(rows.len());
+        let next_rev_pos = self.revealed_rows.partition_point(|&r| r <= ord_u32);
+        let rev_stop = self
+            .revealed_rows
+            .get(next_rev_pos)
+            .map_or(pin_stop, |&r| (r as usize).min(pin_stop));
+        let end_ord = rev_stop.min(rows.len());
         if end_ord <= ord {
             return None;
         }
@@ -134,6 +155,9 @@ impl EagerCullViewport {
             || cur_vp_h <= 0.0
         {
             return false;
+        }
+        if self.overscan_incomplete {
+            return true;
         }
         let trigger = cur_vp_h * TRIGGER_MARGIN_VIEWPORTS;
         let vis_y0 = (cur_scroll_y - self.list_top).max(0.0);
@@ -197,10 +221,16 @@ impl EagerScrollCullState {
                 .viewports
                 .iter()
                 .map(|v| {
-                    v.pinned_children.capacity() * std::mem::size_of::<u32>()
+                    (v.pinned_children.capacity() + v.revealed_rows.capacity())
+                        * std::mem::size_of::<u32>()
                         + v.cache.estimated_bytes()
                 })
                 .sum::<usize>()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_incomplete_overscan(&self) -> bool {
+        self.viewports.iter().any(|v| v.has_deferred && v.overscan_incomplete)
     }
 
     /// Whether `vp_id` has deferred offscreen rows that would be uncovered at `scroll_y`.
@@ -259,6 +289,44 @@ struct PlannedList {
     rows: Rc<[RowSpan]>,
     static_pinned: Rc<[u32]>,
     pinned_children: Vec<u32>,
+}
+
+impl PlannedList {
+    #[allow(clippy::too_many_arguments)]
+    fn to_viewport(
+        &self,
+        nodes_len: usize,
+        vp_id: NodeId,
+        list_id: NodeId,
+        list_top: f32,
+        viewport_h: f32,
+        content_h: f32,
+        scroll_y: f32,
+        mat_y0: f32,
+        mat_y1: f32,
+        active_start: u32,
+        active_end: u32,
+    ) -> EagerCullViewport {
+        EagerCullViewport {
+            vp_id, list_id, list_top, viewport_h, content_h, scroll_y, mat_y0, mat_y1,
+            active_start, active_end,
+            pinned_bottom: self.pinned_bottom,
+            has_deferred: true,
+            overscan_incomplete: false,
+            pinned_children: self.pinned_children.clone(),
+            revealed_rows: Vec::new(),
+            cache: CachedRows {
+                nodes_len,
+                vp_idx: self.vp_idx, list_idx: self.list_idx, list_end: self.list_end,
+                list_parent: self.list_parent, list_align: self.list_align,
+                web_focus: self.web_focus, has_external_targets: self.has_external_targets,
+                has_nested_virtual: self.has_nested_virtual, indices_fresh: true,
+                row_ids_hash: self.row_ids_hash,
+                rows: Rc::clone(&self.rows),
+                static_pinned: Rc::clone(&self.static_pinned),
+            },
+        }
+    }
 }
 
 /// Pre-solve culling plan prepared from `nodes` and installed onto `taffy`.
@@ -553,7 +621,7 @@ fn row_already_deferred_fast(
 }
 
 #[inline(always)]
-fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], start: usize, end: usize) {
+fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], text: &mut TextSystem, start: usize, end: usize) {
     let already_deferred = !taffy.has_cached_layout(nodes[start].taffy)
         && nodes[(start + 1)..end].iter().all(|n| {
             n.deferred_offscreen()
@@ -566,10 +634,16 @@ fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], start: usiz
     for n in &nodes[start..end] {
         taffy.clear_slot_cache(n.taffy);
     }
+    let text_epoch = text.text_epoch();
     for n in &mut nodes[(start + 1)..end] {
         n.set_deferred_offscreen(true);
         if n.text_layout().is_some() {
-            n.set_text_layout(None);
+            let fresh_epoch = n.text_epoch() == text_epoch;
+            if let Some(laid) = n.take_text_layout()
+                && fresh_epoch
+            {
+                text.park_culled_layout(laid);
+            }
             n.set_elided(None);
         }
     }
@@ -633,39 +707,13 @@ pub(super) fn mark_deferred_rows(
                     }
                     ensure_row_text_shapes(nodes, start, end, scale);
                 } else if !row_already_deferred_fast(taffy, nodes, start, end) {
-                    defer_offscreen_row(taffy, nodes, start, end);
+                    defer_offscreen_row(taffy, nodes, text, start, end);
                 }
             }
-            out.push(EagerCullViewport {
-                vp_id,
-                list_id,
-                list_top: res.list_top,
-                viewport_h: res.viewport_h,
-                content_h: res.content_h,
-                scroll_y: res.scroll_y,
-                mat_y0: res.mat_y0,
-                mat_y1: res.mat_y1,
-                active_start: res.active_start,
-                active_end: res.active_end,
-                pinned_bottom: pl.pinned_bottom,
-                has_deferred: true,
-                pinned_children: pl.pinned_children.clone(),
-                cache: CachedRows {
-                    nodes_len: nodes.len(),
-                    vp_idx: pl.vp_idx,
-                    list_idx: pl.list_idx,
-                    list_end: pl.list_end,
-                    list_parent: pl.list_parent,
-                    list_align: pl.list_align,
-                    web_focus: pl.web_focus,
-                    has_external_targets: pl.has_external_targets,
-                    has_nested_virtual: pl.has_nested_virtual,
-                    indices_fresh: true,
-                    row_ids_hash: pl.row_ids_hash,
-                    rows: Rc::clone(&pl.rows),
-                    static_pinned: Rc::clone(&pl.static_pinned),
-                },
-            });
+            out.push(pl.to_viewport(
+                nodes.len(), vp_id, list_id, res.list_top, res.viewport_h, res.content_h,
+                res.scroll_y, res.mat_y0, res.mat_y1, res.active_start, res.active_end,
+            ));
             continue;
         }
 
@@ -742,41 +790,15 @@ pub(super) fn mark_deferred_rows(
             } else {
                 any_deferred = true;
                 if !row_already_deferred_fast(taffy, nodes, start, end) {
-                    defer_offscreen_row(taffy, nodes, start, end);
+                    defer_offscreen_row(taffy, nodes, text, start, end);
                 }
             }
         }
         if any_deferred {
-            out.push(EagerCullViewport {
-                vp_id,
-                list_id,
-                list_top,
-                viewport_h: vp_h,
-                content_h,
-                scroll_y: eff_scroll_y,
-                mat_y0,
-                mat_y1,
-                active_start,
-                active_end,
-                pinned_bottom: pl.pinned_bottom,
-                has_deferred: true,
-                pinned_children: pl.pinned_children.clone(),
-                cache: CachedRows {
-                    nodes_len: nodes.len(),
-                    vp_idx: pl.vp_idx,
-                    list_idx: pl.list_idx,
-                    list_end: pl.list_end,
-                    list_parent: pl.list_parent,
-                    list_align: pl.list_align,
-                    web_focus: pl.web_focus,
-                    has_external_targets: pl.has_external_targets,
-                    has_nested_virtual: pl.has_nested_virtual,
-                    indices_fresh: true,
-                    row_ids_hash: pl.row_ids_hash,
-                    rows: Rc::clone(&pl.rows),
-                    static_pinned: Rc::clone(&pl.static_pinned),
-                },
-            });
+            out.push(pl.to_viewport(
+                nodes.len(), vp_id, list_id, list_top, vp_h, content_h,
+                eff_scroll_y, mat_y0, mat_y1, active_start, active_end,
+            ));
         }
     }
 

@@ -279,6 +279,8 @@ pub struct BrokenParagraph {
     pub mask_stamp: Cell<MaskEpochStamp>,
     /// Inline monotonic `LayoutId` (`0` when unstamped), replacing `LayoutIds` address hashing.
     pub(crate) layout_id: Cell<u64>,
+    /// Stamped `shape_key` from `TextSystem::layouts` (`0` when unstamped or uncached).
+    pub(crate) cache_shape_key: Cell<u64>,
     pub width: f32,
     pub full_width: f32,
     pub height: f32,
@@ -304,6 +306,7 @@ impl Clone for BrokenParagraph {
             mask_stamp: Cell::new(self.mask_stamp.get()),
             // A cloned paragraph is a distinct instance; never inherit the source's LayoutId.
             layout_id: Cell::new(0),
+            cache_shape_key: Cell::new(0),
             width: self.width,
             full_width: self.full_width,
             height: self.height,
@@ -351,6 +354,7 @@ impl BrokenParagraph {
         constraint_for: Option<F>,
     ) {
         self.layout_id.set(0);
+        self.cache_shape_key.set(0);
         self.shaped = shaped;
         self.lines.clear();
         self.line_byte_ranges.clear();

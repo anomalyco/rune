@@ -210,6 +210,7 @@ pub(crate) fn rebreak_incremental_from(
     }
 
     target.layout_id.set(0);
+    target.cache_shape_key.set(0);
     target.shaped = Arc::clone(new_shaped);
     target.lines.clear();
     target.line_byte_ranges.clear();

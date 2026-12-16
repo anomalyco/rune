@@ -1,5 +1,6 @@
 //! The shaped-layout caches' eviction: what stale text stays shaped between commits.
 
+mod culled;
 mod fast;
 mod grid;
 mod maintenance;
@@ -59,6 +60,7 @@ pub(crate) struct Cache<T> {
     ephemeral: Option<Rc<BrokenParagraph>>,
     retired: Option<Box<ParagraphRetireQueue>>,
     ghost: Option<Box<evict::ShapeGhostRing>>,
+    culled_shapes: Option<Box<culled::CulledShapeCache>>,
     l1: Option<Box<L1Cache>>,
     l1_len: usize,
     has_probationary: bool,
@@ -79,6 +81,7 @@ impl<T> Cache<T> {
             ephemeral: None,
             retired: None,
             ghost: None,
+            culled_shapes: None,
             l1: None,
             l1_len: 0,
             has_probationary: false,

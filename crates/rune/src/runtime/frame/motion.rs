@@ -496,7 +496,10 @@ impl RuntimeCore {
                 .placeholder_fading(self.t, self.reduced_motion),
             AnimSource::TEXT_FLIGHT,
         );
-        let text_fill_due = source(self.text_fill_due(), AnimSource::TEXT_FILL);
+        let text_fill_due = source(
+            self.text_fill_due() || self.commit.eager_scroll_cull.has_incomplete_overscan(),
+            AnimSource::TEXT_FILL,
+        );
         animating |= flights_source | placeholder_fading | text_fill_due;
         other_anim |= flights_source | placeholder_fading | text_fill_due;
         if !animating && !self.paint.is_snapshot() && raster_check::on() {
