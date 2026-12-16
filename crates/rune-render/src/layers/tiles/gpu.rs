@@ -722,6 +722,13 @@ impl Renderer {
         self.layers.encode_tracker.record_readers(encoder, readers);
     }
 
+    /// Returns whether any active tiled `El::cache` target was scheduled for rendering this frame.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_pending_tile_renders(&self) -> bool {
+        self.layers.tiled.has_pending_renders()
+    }
+
     /// Synchronizes per-tile GPU cache residency into `Atlas::resident_cache_tiles`, reusing
     /// existing and pooled `Vec<u64>` coordinate buffers across frames.
     pub fn sync_resident_cache_tiles(&mut self, out: &mut HashMap<u64, ResidentTileEntry>) {

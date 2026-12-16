@@ -8,7 +8,7 @@ impl super::Renderer {
     /// `prepare`.
     #[inline]
     pub(crate) fn sync_confirmed_tiled_residency(&mut self, atlas: &mut crate::text::Atlas) {
-        if self.core.layers.tiled.has_pending_renders() {
+        if self.core.has_pending_tile_renders() {
             self.core.sync_resident_caches(&mut atlas.resident_caches);
             self.core.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
         }
