@@ -595,8 +595,8 @@ fn entity_semicolons_stay_intact_in_pipe_and_inline_edge_labels() {
 
 #[test]
 fn numeric_hex_colours_do_not_swallow_following_statements() {
+    fn node_a(f: &Flowchart) -> &Node { f.nodes.iter().find(|n| n.id == "A").unwrap() }
     let hex = |s| Some(rune::color::hex(s).unwrap());
-    let node_a = |f: &Flowchart| f.nodes.iter().find(|n| n.id == "A").unwrap();
 
     let short = flow("flowchart LR\n  style A fill:#333; A --> B");
     assert_eq!(edges(&short), [("A", "B")]);
