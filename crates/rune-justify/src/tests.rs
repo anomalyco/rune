@@ -316,6 +316,178 @@ fn handles_empty_paragraphs_and_rejects_invalid_input() {
     assert_eq!(solve(&p, &[100.0], &Options { tracking: -1.0, ..Options::default() }), Err(Invalid::Policy));
     assert_eq!(solve(&p, &[100.0], &Options { lines: Some(LineCount::Exactly(0)), ..Options::default() }), Err(Invalid::LineCount));
 }
+
+#[test]
+fn default_paragraph_and_empty_or_oob_line_queries_do_not_panic() {
+    let mut p = Paragraph::default();
+    assert_eq!(p.len(), 0);
+    assert!(p.is_empty());
+    assert_eq!(p.natural(0, 0), 0.0);
+    assert_eq!(p.natural(0, 5), 0.0);
+    assert_eq!(p.natural(3, 1), 0.0);
+    assert_eq!(p.opportunities(0, 0), 0.0);
+    assert_eq!(p.opportunities(2, 9), 0.0);
+    assert_eq!(Line::default().set_width(&p), 0.0);
+    assert_eq!(solve(&p, &[100.0], &Options::default()), Ok(Layout::default()));
+
+    p.set_end_hang(0, 4.0);
+    p.set_start_hang(0, 4.0);
+    p.push_word(24.0, 3.0, 0);
+    assert_eq!(p.len(), 1);
+    assert_eq!(solve(&p, &[100.0], &Options::default()), Err(Invalid::Space));
+    p.set_space(4.0);
+    p.push_gap(4.0, 1);
+    p.push_word(16.0, 2.0, 0);
+    p.set_end_hang(99, 4.0);
+    p.set_start_hang(99, 4.0);
+
+    assert_eq!(Line::default().set_width(&p), 0.0);
+    let oob = Line { start: 5, end: 10, natural: 12.0, word_spacing: 3.0, tracking: 2.0, ..Line::default() };
+    assert_eq!(oob.set_width(&p), 12.0);
+    assert_eq!(p.natural(1, 1), 0.0);
+    assert_eq!(p.natural(2, 0), 0.0);
+    assert_eq!(p.natural(0, 99), p.natural(0, p.len()));
+    assert_eq!(p.opportunities(0, 99), p.opportunities(0, p.len()));
+    assert!(solve(&p, &[100.0], &Options::default()).is_ok());
+}
+
+#[test]
+fn out_of_order_builder_calls_and_protrusion_mismatch_stay_safe() {
+    let mut p = Paragraph::new(4.0);
+    p.push_gap(4.0, 1);
+    assert!(p.is_empty());
+
+    p.push_word(16.0, 2.0, 0);
+    p.push_word(24.0, 3.0, 1);
+    assert_eq!(p.natural(0, 2), 40.0);
+    assert_eq!(p.opportunities(0, 2), 1.0);
+
+    p.push_gap(2.0, 1);
+    p.push_gap(3.0, 2);
+    p.push_word(20.0, 2.0, 0);
+    assert_eq!(p.natural(1, 3), 49.0);
+    assert_eq!(p.opportunities(1, 3), 4.0);
+
+    p.push_gap(4.0, 1);
+    assert!(solve(&p, &[100.0], &Options::default()).is_ok());
+
+    let mut synced = Paragraph::new(4.0);
+    synced.push_word(16.0, 2.0, 0);
+    synced.set_protrusions(vec![1.5], vec![2.5]);
+    synced.push_word(16.0, 2.0, 0);
+    assert!(solve(&synced, &[100.0], &Options::default()).is_ok());
+
+    let mut mismatched = Paragraph::new(4.0);
+    mismatched.push_word(16.0, 2.0, 0);
+    mismatched.push_gap(4.0, 1);
+    mismatched.push_word(16.0, 2.0, 0);
+    mismatched.set_protrusions(vec![1.0], vec![1.0, 1.0]);
+    assert_eq!(solve(&mismatched, &[100.0], &Options::default()), Err(Invalid::Measure));
+    mismatched.set_protrusions(vec![1.0, 1.0], vec![1.0, 1.0, 1.0]);
+    assert_eq!(solve(&mismatched, &[100.0], &Options::default()), Err(Invalid::Measure));
+}
+
+#[test]
+fn rejects_non_finite_paragraph_measurements_and_preserves_exact_lines_under_extreme_widths() {
+    let opts = Options::default();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut p = Paragraph::new(4.0);
+        p.push_word(bad, 1.0, 0);
+        assert_eq!(solve(&p, &[100.0], &opts), Err(Invalid::Measure));
+
+        let mut p = Paragraph::new(4.0);
+        p.push_word(16.0, 2.0, 0);
+        p.push_gap(bad, 1);
+        p.push_word(16.0, 2.0, 0);
+        assert_eq!(solve(&p, &[100.0], &opts), Err(Invalid::Measure));
+    }
+
+    let mut overflow = Paragraph::new(4.0);
+    overflow.push_word(f64::MAX, 1.0, 0);
+    overflow.push_gap(4.0, 1);
+    overflow.push_word(f64::MAX, 1.0, 0);
+    assert_eq!(solve(&overflow, &[100.0], &opts), Err(Invalid::Measure));
+
+    for bad in [f64::NAN, f64::INFINITY, -1.0] {
+        let mut p = Paragraph::new(4.0);
+        p.push_word(16.0, bad, 0);
+        assert_eq!(solve(&p, &[100.0], &opts), Err(Invalid::Measure));
+
+        let mut p = Paragraph::new(4.0);
+        p.push_word(16.0, 2.0, 0);
+        p.set_end_hang(0, bad);
+        assert_eq!(solve(&p, &[100.0], &opts), Err(Invalid::Measure));
+
+        let mut p = Paragraph::new(4.0);
+        p.push_word(16.0, 2.0, 0);
+        p.set_start_hang(0, bad);
+        assert_eq!(solve(&p, &[100.0], &opts), Err(Invalid::Measure));
+
+        let mut p = Paragraph::new(4.0);
+        p.push_word(16.0, 2.0, 0);
+        p.set_protrusions(vec![bad], vec![0.0]);
+        assert_eq!(solve(&p, &[100.0], &opts), Err(Invalid::Measure));
+
+        let mut p = Paragraph::new(4.0);
+        p.push_word(16.0, 2.0, 0);
+        p.set_protrusions(vec![0.0], vec![bad]);
+        assert_eq!(solve(&p, &[100.0], &opts), Err(Invalid::Measure));
+    }
+
+    let nan_end = Paragraph::from_text("word.", |s| if s == "." { f64::NAN } else if s == " " { 4.0 } else { 32.0 });
+    assert_eq!(solve(&nan_end, &[100.0], &opts), Err(Invalid::Measure));
+    let nan_start = Paragraph::from_text("“word", |s| if s == "“" { f64::NAN } else if s == " " { 4.0 } else { 32.0 });
+    assert_eq!(solve(&nan_start, &[100.0], &opts), Err(Invalid::Measure));
+    let inf_end = Paragraph::from_text("word.", |s| if s == "." { f64::INFINITY } else if s == " " { 4.0 } else { 32.0 });
+    assert_eq!(solve(&inf_end, &[100.0], &opts), Err(Invalid::Measure));
+
+    let mut kern = Paragraph::new(4.0);
+    kern.push_word(-2.0, 1.0, 0);
+    kern.push_gap(-1.0, 1);
+    kern.push_word(12.0, 2.0, 0);
+    assert!(solve(&kern, &[100.0], &opts).is_ok());
+
+    let mut huge = Paragraph::new(4.0);
+    huge.push_word(1e160, 1.0, 0);
+    huge.push_gap(4.0, 1);
+    huge.push_word(1e160, 1.0, 0);
+    let mut normal = Paragraph::new(4.0);
+    normal.push_word(16.0, 2.0, 0);
+    normal.push_gap(4.0, 1);
+    normal.push_word(16.0, 2.0, 0);
+    for mode in [Mode::Balanced, Mode::Strict] {
+        let exact = Options { mode, lines: Some(LineCount::Exactly(2)), ..opts };
+        let over = solve(&huge, &[100.0], &exact).unwrap();
+        assert_eq!(over.lines.len(), 2);
+        assert_eq!((over.lines[0].start, over.lines[0].end, over.lines[1].start, over.lines[1].end), (0, 1, 1, 2));
+        assert!(over.cost.is_finite());
+
+        let under = solve(&normal, &[1e160], &exact).unwrap();
+        assert_eq!(under.lines.len(), 2);
+        assert!(under.cost.is_finite());
+    }
+
+    let mut mixed = Paragraph::new(4.0);
+    mixed.push_word(1e160, 1.0, 0);
+    mixed.push_gap(4.0, 1);
+    mixed.push_word(1e160, 1.0, 0);
+    mixed.push_gap(4.0, 1);
+    mixed.push_word(10.0, 1.0, 0);
+    let mixed_exact = solve(&mixed, &[100.0], &Options { lines: Some(LineCount::Exactly(2)), ..opts }).unwrap();
+    assert_eq!(mixed_exact.lines.len(), 2);
+    assert_eq!(mixed_exact.lines[0].end, 2);
+    assert!(mixed_exact.cost.is_finite());
+
+    let max_adj = solve(&normal, &[1e160], &Options { adjacent_penalty: f64::MAX, lines: Some(LineCount::Exactly(2)), ..opts }).unwrap();
+    assert_eq!(max_adj.lines.len(), 2);
+    assert!(max_adj.cost.is_finite());
+
+    let mut many = vec![100.0; 65_536];
+    assert_eq!(solve(&normal, &many, &opts), solve(&normal, &[100.0, 100.0], &opts));
+    many[65_535] = f64::NAN;
+    assert_eq!(solve(&normal, &many, &opts), Err(Invalid::Measure));
+}
+
 /// Solve cost on long paragraphs: `cargo test -p rune-justify --release -- --ignored --nocapture`.
 #[test]
 #[ignore]
