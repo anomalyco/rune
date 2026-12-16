@@ -8,7 +8,7 @@
 // Full license text: `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
 //! Purpose-built Skia-matched Bezier path container, builder, curve math, and stroker operating
-//! directly on `zeno::{Point, Transform, Cap, Join}` with reusable scratch buffers.
+//! directly on `crate::geom::{Point, Transform, Cap, Join}` with reusable scratch buffers.
 
 pub mod bezier;
 pub mod conic;
@@ -18,7 +18,7 @@ pub mod stroker;
 #[cfg(test)]
 mod tests;
 
-use zeno::{Point, Transform};
+use crate::geom::{Point, Transform};
 
 pub use geom::compute_resolution_scale;
 pub use stroker::{PathStroker, Stroke};
@@ -149,6 +149,15 @@ impl PathBuf {
         self.points.clear();
         self.weights.clear();
         self.bounds = Rect::default();
+    }
+
+    /// Total heap bytes currently retained by this path buffer.
+    pub fn heap_bytes(&self) -> usize {
+        self.verbs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Verb>())
+            .saturating_add(self.points.capacity().saturating_mul(std::mem::size_of::<Point>()))
+            .saturating_add(self.weights.capacity().saturating_mul(std::mem::size_of::<f32>()))
     }
 
     /// Shrinks oversized scratch allocations back to a steady-state cap.
@@ -398,6 +407,15 @@ impl PathBuilder {
         self.weights.clear();
         self.last_move_to_index = 0;
         self.move_to_required = true;
+    }
+
+    /// Total heap bytes currently retained by this path builder.
+    pub fn heap_bytes(&self) -> usize {
+        self.verbs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Verb>())
+            .saturating_add(self.points.capacity().saturating_mul(std::mem::size_of::<Point>()))
+            .saturating_add(self.weights.capacity().saturating_mul(std::mem::size_of::<f32>()))
     }
 
     pub fn shrink_scratch(&mut self, max_cap: usize) {

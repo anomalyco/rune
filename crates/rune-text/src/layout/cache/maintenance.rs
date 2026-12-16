@@ -462,6 +462,7 @@ impl TextSystem {
         if idle_rest {
             crate::icon::area::shrink_idle_scratch();
             crate::raster::effects::shrink_idle_scratch();
+            crate::raster::synthetic_bold::shrink_idle_scratch();
         }
         self.windows.trim(idle_rest);
         self.apple.trim();

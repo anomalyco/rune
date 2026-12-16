@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use rune_svg::aaa::Rule;
 use rune_svg::{CanvasGradientStop, CanvasIconPlan, CanvasPaint, compile_icon_plan};
 use wasm_bindgen::{JsCast, JsValue};
-use zeno::{Cap, Join};
+use rune_svg::{Cap, Join};
 
 use crate::icon::dynamic::IconData;
 

@@ -300,19 +300,21 @@ impl TextSystem {
                     // Off Windfoil, synthetic bold draws from Skia's stroked outline, through its text gamma.
                     None if face.bold => {
                         let lum = direct_write.then_some(gamma);
-                        match synthetic_bold::mask(&font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew) {
-                            Some((mut data, at)) if at.width > 0 && at.height > 0 && data.iter().any(|&c| c != 0) => {
-                                if let Some(lum) = lum {
-                                    let table = windows::skia_gamma::table(lum);
-                                    data.iter_mut().for_each(|c| *c = table[*c as usize]);
+                        synthetic_bold::with_mask(&font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew, |res| {
+                            match res {
+                                Some((data, at)) if at.width > 0 && at.height > 0 && data.iter().any(|&c| c != 0) => {
+                                    if let Some(lum) = lum {
+                                        let table = windows::skia_gamma::table(lum);
+                                        data.iter_mut().for_each(|c| *c = table[*c as usize]);
+                                    }
+                                    match self.atlas.put(at.width, at.height, data, at.left, at.top) {
+                                        Some(g) => Rasterized::Placed(g),
+                                        None => Rasterized::Unplaced,
+                                    }
                                 }
-                                match self.atlas.put(at.width, at.height, &data, at.left, at.top) {
-                                    Some(g) => Rasterized::Placed(g),
-                                    None => Rasterized::Unplaced,
-                                }
+                                _ => Rasterized::Empty,
                             }
-                            _ => Rasterized::Empty,
-                        }
+                        })
                     }
                     None => self.apple.rasterize(
                         &mut self.atlas,
@@ -361,7 +363,7 @@ impl TextSystem {
         key: GlyphKey,
         face: &Face,
         pixels: rune_image::pixels::Pixels,
-        at: zeno::Placement,
+        at: rune_svg::Placement,
     ) -> ColorGlyph {
         self.note_mask_font(face);
         self.color_bytes = self.color_bytes.saturating_add((at.width as usize) * (at.height as usize) * 4);

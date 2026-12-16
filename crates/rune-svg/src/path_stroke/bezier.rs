@@ -7,7 +7,7 @@
 //! Quadratic and cubic Bezier subdivision, root-finding, curvature, inflection, and cusp math
 //! matching Skia's `SkGeometry.cpp`.
 
-use zeno::Point;
+use crate::geom::Point;
 
 use super::geom::{
     FLOAT_PI, NormalizedF32, NormalizedF32Exclusive, bound, interp_pt, is_nearly_zero,

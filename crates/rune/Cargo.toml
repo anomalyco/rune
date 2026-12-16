@@ -425,11 +425,11 @@ log = "0.4"
 # WGSL validation in mask/motion-blur/transform unit tests.
 rune-render = { workspace = true, features = ["test-hooks"] }
 serde_json = { workspace = true }
-# Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
+# Experimental skrifa + rune-svg oracle in `examples/text_quality.rs`.
+rune-svg = { workspace = true }
 skrifa = { workspace = true }
 # Differential UAX #29 grapheme oracle in `line_clamp_tests.rs` and `truncate_tests.rs`.
 unicode-segmentation = { workspace = true }
-zeno = { workspace = true }
 
 # Test fixtures and snapshot assertions when running `--no-default-features --tests`.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

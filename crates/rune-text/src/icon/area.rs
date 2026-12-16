@@ -33,7 +33,7 @@ use crate::path_stroke::geom::transform_map_points;
 use crate::path_stroke::{
     PathBuf, PathBuilder, PathStroker, Rect, Segment, Stroke, compute_resolution_scale,
 };
-use zeno::{Cap, Fill, Join, Point, Transform};
+use rune_svg::{Cap, Fill, Join, Point, Transform};
 
 const SCRATCH_SHRINK_THRESHOLD: usize = 4096;
 

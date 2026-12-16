@@ -1,6 +1,6 @@
 //! Non-recursive fill/stroke path rasterization and paint compositing (solid, gradient, pattern spawn).
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::blit::gradient::GradientSampler;
 use crate::blit::mask::rasterize_path_mask;

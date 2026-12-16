@@ -20,7 +20,6 @@ text = ["svg", "dep:skrifa", "dep:harfrust"]
 harfrust = { version = "0.12", default-features = false, features = ["std"], optional = true }
 rune-core = { workspace = true }
 skrifa = { workspace = true, optional = true }
-zeno = { workspace = true }
 
 [lints]
 workspace = true

@@ -2,7 +2,7 @@
 //! across `<g>`, `<svg>`, `<use>`, `<mask>`, `<clipPath>`, `<pattern>`, `<marker>`, `<filter>`,
 //! `<feImage>`, and embedded `data:image/svg+xml` sub-SVGs.
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::css::Stylesheet;
 use crate::filter::parse::{PendingFeImage, parse_filter_attr};

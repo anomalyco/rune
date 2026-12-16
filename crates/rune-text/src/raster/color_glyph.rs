@@ -7,7 +7,7 @@
 //! open Core Text faces.
 
 use rune_image::pixels::Pixels;
-use zeno::Placement;
+use rune_svg::Placement;
 
 #[cfg(target_os = "ios")]
 mod core_text;

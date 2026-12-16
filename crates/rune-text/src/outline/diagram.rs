@@ -118,14 +118,14 @@ impl DiagramPathResolution {
 }
 
 #[inline]
-fn to_zeno_yup(cmd: PathCommand) -> zeno::Command {
+fn to_outline_yup(cmd: PathCommand) -> rune_svg::Command {
     let pt = |p: [f32; 2]| [p[0], -p[1]].into();
     match cmd {
-        PathCommand::MoveTo(p) => zeno::Command::MoveTo(pt(p)),
-        PathCommand::LineTo(p) => zeno::Command::LineTo(pt(p)),
-        PathCommand::QuadTo(c, p) => zeno::Command::QuadTo(pt(c), pt(p)),
-        PathCommand::CubicTo(c1, c2, p) => zeno::Command::CurveTo(pt(c1), pt(c2), pt(p)),
-        PathCommand::Close => zeno::Command::Close,
+        PathCommand::MoveTo(p) => rune_svg::Command::MoveTo(pt(p)),
+        PathCommand::LineTo(p) => rune_svg::Command::LineTo(pt(p)),
+        PathCommand::QuadTo(c, p) => rune_svg::Command::QuadTo(pt(c), pt(p)),
+        PathCommand::CubicTo(c1, c2, p) => rune_svg::Command::CurveTo(pt(c1), pt(c2), pt(p)),
+        PathCommand::Close => rune_svg::Command::Close,
     }
 }
 
@@ -162,7 +162,7 @@ pub(super) fn compile_diagram_path_with_scale(
     scale: f32,
     budget: &PathBudget,
 ) -> Result<CompiledDiagramPath, PathFallbackReason> {
-    let cmds = spec.commands().iter().copied().map(to_zeno_yup);
+    let cmds = spec.commands().iter().copied().map(to_outline_yup);
     let bounded = build_bounded_closed(cmds, f64::from(spec.tolerance()), scale, budget)?;
     check_compiled_budget(bounded.stats, bounded.built.bbox, scale, budget)?;
     Ok(CompiledDiagramPath {

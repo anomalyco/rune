@@ -11,7 +11,7 @@
 mod bounded;
 
 pub(crate) use bounded::build_bounded_closed;
-use zeno::Command;
+use rune_svg::Command;
 
 /// A flat quadratic: x0, y0, cx, cy, x1, y1.
 type Quad = [f64; 6];
@@ -247,7 +247,7 @@ fn contours_into(
 ) {
     quads.clear();
     ranges.clear();
-    let p = |v: zeno::Point| [(v.x as f64 + v.y as f64 * skew) * unit, v.y as f64 * unit];
+    let p = |v: rune_svg::Point| [(v.x as f64 + v.y as f64 * skew) * unit, v.y as f64 * unit];
     let (mut cur, mut start, mut open) = ([0.0; 2], [0.0; 2], false);
     let close = |quads: &mut Vec<Quad>, ranges: &mut Vec<std::ops::Range<usize>>, cur: [f64; 2], start: [f64; 2]| {
         if let Some(r) = ranges.last_mut() && r.start < r.end {

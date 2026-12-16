@@ -1,6 +1,6 @@
 //! Non-recursive SVG `<pattern>` tile preparation and tiled sampling with strict size & live-byte caps.
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::blit::pixmap::{Pixmap, scale_premul};
 use crate::compile::PatternPlan;

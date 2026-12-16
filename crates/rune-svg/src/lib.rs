@@ -2,8 +2,8 @@
 //! Pure-Rust SVG parser, iterative compiler, software rasterizer, Skia-matched Bezier path
 //! stroker, and analytic anti-aliasing scan converter for Rune.
 //!
-//! Default features expose only [`path_stroke`], [`aaa`], and [`Pixmap`] (depending solely on
-//! `rune-core` and `zeno`). Enabling the `svg` feature adds the full sandboxed SVG/SVGZ compiler,
+//! Default features expose only [`geom`], [`path_stroke`], [`aaa`], and [`Pixmap`] (depending
+//! solely on `rune-core`). Enabling the `svg` feature adds the full sandboxed SVG/SVGZ compiler,
 //! CSS cascade, gradients, patterns, clips, masks, markers, filters, and iterative rasterizer.
 //! Enabling `text` adds isolated SFNT/TTC `<text>` shaping via `harfrust` + `skrifa`.
 
@@ -15,6 +15,7 @@ pub mod compile;
 pub mod css;
 #[cfg(feature = "svg")]
 pub mod filter;
+pub mod geom;
 pub mod limits;
 pub mod path_stroke;
 #[cfg(feature = "text")]
@@ -24,7 +25,9 @@ pub mod xml;
 #[cfg(all(test, feature = "svg"))]
 mod tests;
 
+pub use aaa::{Mask, Scratch, Style};
 pub use blit::pixmap::{BlendMode, Pixmap};
+pub use geom::{Cap, Command, Fill, Format, Join, Origin, Placement, Point, Transform, Vector};
 pub use limits::{
     CompileBudget, DEFAULT_MAX_ALLOC_BYTES, DEFAULT_MAX_LAYER_SIDE, DEFAULT_MAX_PIXELS,
     DecodedRaster, MAX_SUB_SVG_BYTES, MAX_SUB_SVG_COUNT, MAX_SUB_SVG_DEPTH, MAX_SUB_SVG_XML_DEPTH,
@@ -98,7 +101,7 @@ pub fn render_compiled_svg_pixmap(
     let k = target as f32 / longest;
     let w = ((iw * k).round() as u32).clamp(1, target);
     let h = ((ih * k).round() as u32).clamp(1, target);
-    let scale_tf = zeno::Transform::new(k, 0.0, 0.0, k, 0.0, 0.0);
+    let scale_tf = Transform::new(k, 0.0, 0.0, k, 0.0, 0.0);
     let root_tf = compile::shapes::concat_tf(scale_tf, compiled.root_vb_tf);
     let mut budget = compiled.budget_snapshot.tighten_for_render(&options.budget)?;
     let pm = blit::render_compiled(
@@ -127,7 +130,7 @@ pub fn render_compiled_svg_cover_pixmap(
     }
     let [iw, ih] = compiled.intrinsic_size();
     let k = px as f32 / iw.min(ih);
-    let cover_tf = zeno::Transform::new(
+    let cover_tf = Transform::new(
         k,
         0.0,
         0.0,

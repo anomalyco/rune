@@ -4,13 +4,13 @@
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
 // see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-//! Skia-matched path stroker (`SkStroke.cpp`) operating directly on `zeno::{Point, Cap, Join}`
+//! Skia-matched path stroker (`SkStroke.cpp`) operating directly on `crate::geom::{Point, Cap, Join}`
 //! and writing into caller-supplied [`PathBuf`] scratch buffers.
 
 mod curves;
 mod reduce;
 
-use zeno::{Cap, Join, Point, Transform};
+use crate::geom::{Cap, Join, Point, Transform};
 
 use super::conic::Conic;
 use super::geom::{
@@ -20,7 +20,7 @@ use super::geom::{
 };
 use super::{PathBuf, PathBuilder, Segment, SegmentsIter};
 
-/// Stroke style parameters using `zeno::{Cap, Join}` directly.
+/// Stroke style parameters using `crate::geom::{Cap, Join}` directly.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Stroke {
     pub width: f32,
@@ -37,6 +37,34 @@ impl Default for Stroke {
             cap: Cap::Butt,
             join: Join::Miter,
         }
+    }
+}
+
+impl Stroke {
+    #[inline]
+    pub fn new(width: f32) -> Self {
+        Self {
+            width,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub fn cap(&mut self, cap: Cap) -> &mut Self {
+        self.cap = cap;
+        self
+    }
+
+    #[inline]
+    pub fn join(&mut self, join: Join) -> &mut Self {
+        self.join = join;
+        self
+    }
+
+    #[inline]
+    pub fn miter_limit(&mut self, miter_limit: f32) -> &mut Self {
+        self.miter_limit = miter_limit;
+        self
     }
 }
 
@@ -136,6 +164,14 @@ impl PathStroker {
         self.inner.clear();
         self.outer.clear();
         self.cusper.clear();
+    }
+
+    /// Total heap bytes currently retained across internal scratch builders.
+    pub fn heap_bytes(&self) -> usize {
+        self.inner
+            .heap_bytes()
+            .saturating_add(self.outer.heap_bytes())
+            .saturating_add(self.cusper.heap_bytes())
     }
 
     /// Shrinks oversized internal scratch builders back to a steady-state cap.

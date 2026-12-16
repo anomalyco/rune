@@ -1,7 +1,7 @@
 //! Strictly iterative resource resolution helpers for Pass 2: `ResourceGuard`, sub-SVG parsing,
 //! `<clipPath>`, `<pattern>`, `<mask>` setup, and shape/paint preparation (zero call-stack recursion).
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::css::Stylesheet;
 use crate::css::color::{PaintValue, parse_url_ref};

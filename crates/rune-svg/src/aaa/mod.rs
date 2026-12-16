@@ -14,6 +14,14 @@
 
 mod blit;
 mod edge;
+mod flatten;
+mod raster;
+#[cfg(test)]
+mod raster_tests;
+mod scan;
+
+pub use crate::geom::{Cap, Command, Fill, Format, Join, Origin, Placement, Point, Transform, Vector};
+pub use raster::{Mask, Scratch, Style};
 
 use crate::path_stroke::PathBuf as Path;
 
@@ -57,7 +65,7 @@ pub fn fill_bounded(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8])
     if iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096 || (iw as u64) * (ih as u64) > 4096 * 4096 {
         return None;
     }
-    let mut mask = Mask { w: iw as usize, left: ir[0], top: ir[1], data: vec![0u8; (iw as usize * ih as usize) + 2] };
+    let mut mask = AaaMask { w: iw as usize, left: ir[0], top: ir[1], data: vec![0u8; (iw as usize * ih as usize) + 2] };
     sort_and_link(&mut edges);
     let skip_intersect = path.points().len() > (ch * 2) as usize;
     walk_edges(&mut edges, rule, &mut mask, ir[1], ir[3], ir[0] << 16, ir[2] << 16, skip_intersect);
@@ -81,14 +89,14 @@ fn snap_alpha(a: u8) -> u8 {
     }
 }
 
-pub(super) struct Mask {
+pub(super) struct AaaMask {
     pub(super) w: usize,
     pub(super) left: i32,
     pub(super) top: i32,
     pub(super) data: Vec<u8>,
 }
 
-impl Mask {
+impl AaaMask {
     pub(super) fn at(&mut self, y: i32, x: i32) -> Option<&mut u8> {
         let i = 1 + (y - self.top) as i64 * self.w as i64 + (x - self.left) as i64;
         usize::try_from(i).ok().and_then(|i| self.data.get_mut(i))
@@ -228,7 +236,7 @@ fn edges_too_close_rite(prev_rite: i32, ul: Fixed, ll: Fixed) -> bool {
 
 /// `aaa_walk_edges`, for a non-inverse fill into a mask.
 #[allow(clippy::too_many_arguments)]
-fn walk_edges(e: &mut [Edge], rule: Rule, mask: &mut Mask, start_y: i32, stop_y: i32, left_clip: Fixed, right_clip: Fixed, skip_intersect: bool) {
+fn walk_edges(e: &mut [Edge], rule: Rule, mask: &mut AaaMask, start_y: i32, stop_y: i32, left_clip: Fixed, right_clip: Fixed, skip_intersect: bool) {
     const HEAD: usize = 0;
     e[HEAD].x = left_clip;
     e[HEAD].upper_x = left_clip;

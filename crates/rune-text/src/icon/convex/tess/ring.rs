@@ -1,7 +1,7 @@
 //! The rings of the convex tessellator: `createOuterRing` pushes the polygon out, and
 //! `createInsetRings` pulls it in, each ring a device pixel apart, ramping the coverage.
 
-use zeno::Join;
+use rune_svg::Join;
 
 use super::super::geom::{V, nearly_equal, nearly_zero};
 use super::{Curve, Ring, RingPt, Tess, duplicate};

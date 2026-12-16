@@ -229,7 +229,7 @@ fn ref_prepare_outline(
 }
 
 fn ref_mask(path: &[Cmd]) -> (Vec<u8>, Placement) {
-    let p = |v: Point| zeno::Point::new(v[0] as f32, v[1] as f32);
+    let p = |v: Point| rune_svg::Point::new(v[0] as f32, v[1] as f32);
     let cmds: Vec<Command> = path
         .iter()
         .map(|c| match *c {
@@ -240,7 +240,7 @@ fn ref_mask(path: &[Cmd]) -> (Vec<u8>, Placement) {
             Cmd::Close => Command::Close,
         })
         .collect();
-    Mask::new(&cmds[..]).format(Format::Alpha).origin(Origin::BottomLeft).inspect(|_, _, _| {}).render()
+    Mask::new(&cmds[..]).format(Format::Alpha).origin(Origin::BottomLeft).cell_accumulation(true).render()
 }
 
 /// Self-contained pre-change allocating oracle independent of [`SmoothingScratch`].

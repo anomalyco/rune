@@ -1,6 +1,6 @@
 //! Element dispatch, shape/marker/pattern enqueueing, and sub-SVG scheduling for `CompileEngine`.
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::limits::{CompileBudget, SvgError, SvgOptions};
 use crate::path_stroke::PathBuf;
