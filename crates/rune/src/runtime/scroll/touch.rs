@@ -482,7 +482,7 @@ impl RuntimeCore {
     /// coast's math lives here, and a coast reports whether its viewport is still moving.
     fn apply_touch(&mut self, effects: Effects<TouchEffect>) -> Option<bool> {
         let mut active = None;
-        for effect in effects {
+        'effects: for effect in effects {
             match effect {
                 TouchEffect::Halt(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
@@ -598,7 +598,7 @@ impl RuntimeCore {
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
                     let (moving, hand_stepped) = 'coast: {
-                        let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
+                        let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue 'effects };
                         if horizontal { st.x.max = overflow.max(0.0); } else { st.max = overflow.max(0.0); }
                         let mut v = if horizontal { st.x.coast() } else { st.coast() };
                         let v0 = v;
