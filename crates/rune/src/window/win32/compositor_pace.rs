@@ -116,9 +116,12 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         }
     }
 
-    /// Creates an inactive pacer bound to `wake` (`WakeEvent::DisplayTick(slot)`).
-    pub(crate) fn with_wake(wake: Waker) -> Self {
-        Self::with_clock(C::default(), Some(wake))
+    /// Creates an inactive pacer bound to `wake` (`WakeEvent::DisplayTick(slot)`) and seeded
+    /// with the window's initial `monitor` so the first same-monitor move/resize hits the cache.
+    pub(crate) fn with_wake(wake: Waker, monitor: MonitorKey) -> Self {
+        let mut this = Self::with_clock(C::default(), Some(wake));
+        this.monitor = monitor;
+        this
     }
 
     /// Creates a pacer configured immediately for `(present_mode, backend, display_hz, monitor)`.
@@ -209,7 +212,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.active_clock
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn monitor(&self) -> MonitorKey {
         self.monitor
