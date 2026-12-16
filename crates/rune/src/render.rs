@@ -206,6 +206,7 @@ pub(crate) use rune_render::loop_pixel_check_failed;
 pub use rune_render::make_layer_blur;
 #[doc(hidden)]
 pub use rune_render::make_straight_alpha;
+#[cfg(any(feature = "partial-damage", test))]
 pub(crate) use rune_render::occluder_opaque_box_max_area;
 #[doc(hidden)]
 pub use rune_render::pinned_wgsl_blake3;

@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -31,6 +31,14 @@ cpu-boot = []
 # so lean builds omit those modules and repaint directly each frame while keeping public
 # `Runtime` APIs, `PaintState` scratch trimming, layer closing, and direct `DotCycle` painting.
 retained-paint = []
+# Cross-frame partial-damage diffing and scroll-blit planning (`window::surface::damage`:
+# instance diffing, primitive clustering, flat-rect/occluder subtraction, dirty image atlas
+# mapping, scroll-blit matching, Wayland `VK_KHR_incremental_present` overlay tracking, and
+# DX12 preserving copy-ring targeting). On by default (and in unit-test builds); disable with
+# `default-features = false` so lean builds omit those modules and redraw whole swap-chain
+# frames via zero-diff stubs (`window::surface::damage::stub`) while keeping all public APIs
+# intact.
+partial-damage = []
 # Full deterministic cross-platform text stack (`harfrust`, `skrifa`, `rune-unicode`, Windfoil
 # GPU outlines, rich spans, SVG icons, and system-font discovery), forwarded to
 # `rune-text/text-full`. Enabled by `default` (alongside `rune-text/default`).

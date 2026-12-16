@@ -10,6 +10,10 @@ pub(in crate::window) mod backoff;
 pub(in crate::window) mod configure;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod corners;
+#[cfg(any(feature = "partial-damage", test))]
+pub(crate) mod damage;
+#[cfg(not(any(feature = "partial-damage", test)))]
+#[path = "surface/damage/stub.rs"]
 pub(crate) mod damage;
 #[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) mod frame_cap;
