@@ -1,0 +1,1 @@
+- **Fixed macOS compilation error in `rune-window`.** Merged the duplicate stacked `#[derive(Clone, ...)]` attributes on `MacOsDisplayHandle` into a single `#[derive(Clone, Copy, Debug, Default)]` so macOS builds no longer fail with conflicting `Clone` trait implementations (#8037).
