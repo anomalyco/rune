@@ -433,7 +433,7 @@ impl LinuxMediaHost for DualPathMockHost {
         }
         match frame {
             DecodedFrame::Dmabuf(_) => self.pushed_dmabuf.push(frame_id),
-            DecodedFrame::Bytes(_) => self.pushed_bytes.push(frame_id),
+            DecodedFrame::Bytes(_) | DecodedFrame::PooledBytes(_) => self.pushed_bytes.push(frame_id),
         }
         Ok(())
     }

@@ -247,7 +247,7 @@ impl WorkerRun {
                             ReplacementPullQueue::Preroll => s.appsink_try_pull_preroll(t),
                         })
                     },
-                    |c, sample| match sample.unpack_frame(&c.1.import_formats, &c.1.dmabuf_lifecycle)? {
+                    |c, sample| match sample.unpack_frame(&c.1.import_formats, &c.1.dmabuf_lifecycle, &c.1.plane_pool)? {
                         SampleUnpack::Frame { frame, caps, pts } => Ok(Some((frame, caps, pts))),
                         SampleUnpack::DowngradeDmabufAndSkip => Ok(None),
                     },
@@ -703,7 +703,7 @@ pub(super) fn run_worker(
                 ReplacementPullQueue::Preroll => s.appsink_try_pull_preroll(POLL_NS),
             });
             if let Some(sample) = sample {
-                match sample.unpack_frame(&p.import_formats, &p.dmabuf_lifecycle) {
+                match sample.unpack_frame(&p.import_formats, &p.dmabuf_lifecycle, &p.plane_pool) {
                     Ok(SampleUnpack::Frame { frame, caps, pts }) => {
                         let caps_changed = run.video_caps != Some(caps);
                         run.video_caps = Some(caps);

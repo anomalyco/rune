@@ -327,7 +327,10 @@ pub(super) struct StubDmabuf {
 /// One decoded video frame ready to push into [`NativeSurface`](crate::NativeSurface).
 pub(super) enum DecodedFrame {
     /// System-memory frame unpacked on CPU (`push_bytes`).
+    #[cfg_attr(not(test), allow(dead_code))]
     Bytes(ByteFrame),
+    /// System-memory frame unpacked into reusable pooled plane buffers.
+    PooledBytes(super::pool::PooledByteFrame),
     /// Zero-copy Linux dmabuf frame imported on the Vulkan GPU (`push_dmabuf`).
     #[cfg(target_os = "linux")]
     Dmabuf(crate::native_surface::linux::Dmabuf),

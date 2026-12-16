@@ -12,6 +12,7 @@ use super::caps::build_appsink_caps;
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
 use super::gpu::prefers_custom_decoder_order;
 use super::lifecycle::{DmabufLifecycle, MediaStreamSlot};
+use super::pool::PlaneBufferPool;
 use super::state::{DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time};
 use crate::lock::lock;
 use crate::native_surface::linux as ns_linux;
@@ -74,6 +75,7 @@ pub(super) struct GstPipeline {
     pub(super) import_formats: Vec<(u32, u64)>,
     pub(super) dmabuf_disabled: bool,
     pub(super) dmabuf_lifecycle: Arc<DmabufLifecycle<GstSampleRef>>,
+    pub(super) plane_pool: PlaneBufferPool,
 }
 
 impl Drop for GstPipeline {
@@ -110,6 +112,7 @@ impl GstPipeline {
             let _ = appsink.set_null();
             drop(appsink);
         }
+        self.plane_pool.close();
         let all_non_playsink_stopped =
             self.playbin.as_ref().is_some_and(GstElementRef::stop_non_playsink_children);
         if let Some(slot) = self.stream_slot.take() {
@@ -283,6 +286,7 @@ impl GstPipeline {
             import_formats,
             dmabuf_disabled,
             dmabuf_lifecycle: Arc::new(DmabufLifecycle::new()),
+            plane_pool: PlaneBufferPool::new(),
         })
     }
 

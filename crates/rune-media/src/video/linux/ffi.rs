@@ -19,9 +19,10 @@ use super::abi::{
 use super::caps::{
     DmabufFallbackAction, DrmFormatCaps, GstPixelFormat, NegotiatedCaps, PlaneLayout,
     classify_dmabuf_fallback, default_plane_layouts, parse_colorimetry, parse_drm_format_caps,
-    parse_framerate, unpack_video_frame,
+    parse_framerate, unpack_video_frame, unpack_video_frame_pooled,
 };
 use super::lifecycle::DmabufLifecycle;
+use super::pool::{PlaneBufferPool, PooledByteFrame};
 use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs};
 use crate::native_surface::ByteFrame;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -242,6 +243,7 @@ impl GstSampleRef {
         self,
         allowed_formats: &[(u32, u64)],
         lifecycle: &Arc<DmabufLifecycle<Self>>,
+        plane_pool: &PlaneBufferPool,
     ) -> Result<SampleUnpack, String> {
         let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
         let ParsedSampleCaps::Ready { caps, drm, has_dmabuf, format_name } =
@@ -257,6 +259,7 @@ impl GstSampleRef {
             && let Some(dmabuf) =
                 dmabuf::try_extract_dmabuf(self.api, buf_ptr, &caps, drm, allowed_formats)
         {
+            plane_pool.on_external_frame();
             let lc = Arc::clone(lifecycle);
             let dmabuf = dmabuf.on_read(move |result| lc.handle_read_result(self, &result));
             return Ok(SampleUnpack::Frame { frame: DecodedFrame::Dmabuf(dmabuf), caps, pts });
@@ -268,8 +271,8 @@ impl GstSampleRef {
             return Ok(SampleUnpack::DowngradeDmabufAndSkip);
         }
 
-        let frame = unpack_mapped_bytes(self.api, buf_ptr, &caps)?;
-        Ok(SampleUnpack::Frame { frame: DecodedFrame::Bytes(frame), caps, pts })
+        let frame = unpack_mapped_bytes_pooled(self.api, buf_ptr, &caps, plane_pool)?;
+        Ok(SampleUnpack::Frame { frame: DecodedFrame::PooledBytes(frame), caps, pts })
     }
 
     /// Extracts the decoded video frame into CPU system memory (`ByteFrame`), used by headless
@@ -303,11 +306,12 @@ impl GstSampleRef {
     }
 }
 
-fn unpack_mapped_bytes(
+fn with_mapped_bytes<T>(
     api: GstApi,
     buf_ptr: *mut c_void,
     caps: &NegotiatedCaps,
-) -> Result<ByteFrame, String> {
+    f: impl FnOnce(&[u8], &[PlaneLayout]) -> Result<T, String>,
+) -> Result<T, String> {
     let mut map_info = GstMapInfo::zeroed();
     // SAFETY: `buf_ptr` is a live `GstBuffer*` and `map_info` is zero-initialized.
     if unsafe { (api.gst_buffer_map)(buf_ptr, &mut map_info, GST_MAP_READ) } == 0 {
@@ -334,7 +338,26 @@ fn unpack_mapped_bytes(
     // `guard` drops.
     let data = unsafe { std::slice::from_raw_parts(guard.info.data, guard.info.size) };
     let (planes, n_planes) = read_plane_layouts(api, buf_ptr, caps, data.len())?;
-    unpack_video_frame(caps, data, &planes[..n_planes])
+    f(data, &planes[..n_planes])
+}
+
+fn unpack_mapped_bytes(
+    api: GstApi,
+    buf_ptr: *mut c_void,
+    caps: &NegotiatedCaps,
+) -> Result<ByteFrame, String> {
+    with_mapped_bytes(api, buf_ptr, caps, |data, planes| unpack_video_frame(caps, data, planes))
+}
+
+fn unpack_mapped_bytes_pooled(
+    api: GstApi,
+    buf_ptr: *mut c_void,
+    caps: &NegotiatedCaps,
+    pool: &PlaneBufferPool,
+) -> Result<PooledByteFrame, String> {
+    with_mapped_bytes(api, buf_ptr, caps, |data, planes| {
+        unpack_video_frame_pooled(caps, data, planes, pool)
+    })
 }
 
 fn caps_has_dmabuf_feature(api: GstApi, caps_ptr: *const c_void) -> bool {
