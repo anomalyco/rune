@@ -5,7 +5,8 @@ use super::RangeDecoder;
 use super::math::{
     ChannelState, CodingMode, DecodeKind, FrameControl, LTP_ORDER, MAX_FRAME_LEN, MAX_LPC_ORDER,
     MAX_NB_SUBFR, MAX_SUBFRAME_LEN, TYPE_NO_VOICE_ACTIVITY, TYPE_VOICED, div32_varq,
-    inverse32_varq, log2lin, next_rand, rshift_round, sat16, shl, smlawb, smulwb, smulww,
+    inverse32_varq, log2lin, lshift_sat32, next_rand, rshift_round, sat16, shl, smlawb, smultt,
+    smulwb, smulww, sqrt_approx,
 };
 use super::nlsf_lpc::{bwexpander, lpc_analysis_filter, nlsf_decode, nlsf_to_a, nlsf_unpack};
 use super::plc::{plc_glue_frames, plc_process};
@@ -39,6 +40,7 @@ const MAX_PITCH_LAG_MS: i32 = 18;
 
 const CNG_BUF_MASK_MAX: usize = 255;
 const CNG_GAIN_SMTH_Q16: i32 = 4_634;
+const CNG_GAIN_SMTH_THRESHOLD_Q16: i32 = 46_396;
 const CNG_NLSF_SMTH_Q16: i32 = 16_348;
 
 /// Decodes a single 10 ms or 20 ms SILK frame for one channel into `out[..ch.frame_len]`.
@@ -80,8 +82,8 @@ pub(super) fn decode_single_frame(
     ch.out_buf.copy_within(frame_len..frame_len + mv_len, 0);
     ch.out_buf[mv_len..mv_len + frame_len].copy_from_slice(&out[..frame_len]);
 
-    plc_glue_frames(ch, &mut out[..frame_len]);
     cng_process(ch, &ctrl, &mut out[..frame_len]);
+    plc_glue_frames(ch, &mut out[..frame_len]);
 
     ch.lag_prev = ctrl.pitch_l[ch.nb_subfr - 1];
 }
@@ -487,41 +489,58 @@ fn cng_process(ch: &mut ChannelState, ctrl: &FrameControl, frame: &mut [i16]) {
         for i in 0..ch.nb_subfr {
             ch.cng.smth_gain_q16 +=
                 smulwb(ctrl.gains_q16[i] - ch.cng.smth_gain_q16, CNG_GAIN_SMTH_Q16);
+            if smulww(ch.cng.smth_gain_q16, CNG_GAIN_SMTH_THRESHOLD_Q16) > ctrl.gains_q16[i] {
+                ch.cng.smth_gain_q16 = ctrl.gains_q16[i];
+            }
         }
     }
 
     if ch.loss_cnt != 0 {
+        // Subtract the active PLC noise level from the smoothed CNG gain and synthesize the full
+        // Q14 excitation + prediction signal (matching upstream libopus silk/CNG.c).
+        let plc_gain_q14 = smulww(i32::from(ch.plc.rand_scale_q14), ch.plc.prev_gain_q16[1]);
+        let gain_q16 = if plc_gain_q14 >= (1 << 21) || ch.cng.smth_gain_q16 > (1 << 23) {
+            let plc_sq = smultt(plc_gain_q14, plc_gain_q14);
+            let cng_sq = smultt(ch.cng.smth_gain_q16, ch.cng.smth_gain_q16);
+            shl(sqrt_approx(cng_sq.wrapping_sub(shl(plc_sq, 5))), 16)
+        } else {
+            let plc_sq = smulww(plc_gain_q14, plc_gain_q14);
+            let cng_sq = smulww(ch.cng.smth_gain_q16, ch.cng.smth_gain_q16);
+            shl(sqrt_approx(cng_sq.wrapping_sub(shl(plc_sq, 5))), 8)
+        };
+        let gain_q10 = gain_q16 >> 6;
+
         let len = frame.len();
-        let mut cng_sig_q10 = [0i32; MAX_FRAME_LEN + MAX_LPC_ORDER];
+        let mut cng_sig_q14 = [0i32; MAX_FRAME_LEN + MAX_LPC_ORDER];
         let mut exc_mask = CNG_BUF_MASK_MAX;
         while exc_mask > len {
             exc_mask >>= 1;
         }
         let mut seed = ch.cng.rand_seed;
-        let gain_q12 = ch.cng.smth_gain_q16 >> 4;
-        for slot in &mut cng_sig_q10[MAX_LPC_ORDER..MAX_LPC_ORDER + len] {
+        for slot in &mut cng_sig_q14[MAX_LPC_ORDER..MAX_LPC_ORDER + len] {
             seed = next_rand(seed);
             let idx = ((seed >> 24) as usize) & exc_mask;
-            *slot = i32::from(sat16(smulww(ch.cng.exc_buf_q14[idx], gain_q12)));
+            *slot = ch.cng.exc_buf_q14[idx];
         }
         ch.cng.rand_seed = seed;
 
         let mut a_q12 = [0i16; MAX_LPC_ORDER];
         nlsf_to_a(&mut a_q12, &ch.cng.smth_nlsf_q15, order);
 
-        cng_sig_q10[..MAX_LPC_ORDER].copy_from_slice(&ch.cng.synth_state);
+        cng_sig_q14[..MAX_LPC_ORDER].copy_from_slice(&ch.cng.synth_state);
         for (i, out_slot) in frame.iter_mut().enumerate() {
             let base = MAX_LPC_ORDER + i;
-            let mut sum_q6 = (order as i32) >> 1;
+            let mut pred_q10 = (order as i32) >> 1;
             for j in 0..order {
-                sum_q6 = smlawb(sum_q6, cng_sig_q10[base - 1 - j], i32::from(a_q12[j]));
+                pred_q10 = smlawb(pred_q10, cng_sig_q14[base - 1 - j], i32::from(a_q12[j]));
             }
-            cng_sig_q10[base] = cng_sig_q10[base].wrapping_add(shl(sum_q6, 4));
-            *out_slot = out_slot.saturating_add(rshift_round(sum_q6, 6) as i16);
+            cng_sig_q14[base] = cng_sig_q14[base].saturating_add(lshift_sat32(pred_q10, 4));
+            let sample = sat16(rshift_round(smulww(cng_sig_q14[base], gain_q10), 8));
+            *out_slot = out_slot.saturating_add(sample);
         }
         ch.cng
             .synth_state
-            .copy_from_slice(&cng_sig_q10[len..len + MAX_LPC_ORDER]);
+            .copy_from_slice(&cng_sig_q14[len..len + MAX_LPC_ORDER]);
     } else {
         ch.cng.synth_state[..order].fill(0);
     }

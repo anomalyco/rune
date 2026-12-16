@@ -112,6 +112,12 @@ const WB20M_LBRR_1: [u8; 62] = [
     0x81, 0x7d, 0xfe, 0x08, 0x43, 0x64, 0xc9, 0x56, 0x6d, 0x58, 0x0b, 0x9b, 0x44, 0x80,
 ];
 const DTX_INACTIVE: [u8; 7] = [0x07, 0xc9, 0x79, 0xc8, 0xc9, 0x57, 0xc0];
+const CNG_INACTIVE: [u8; 23] = [
+    0x3a, 0x8a, 0x05, 0x4b, 0x7f, 0x55, 0xa7, 0x15, 0x86, 0x44, 0xf6, 0xf6, 0xe3, 0xc2, 0x82, 0xa4,
+    0xb2, 0xa9, 0x54, 0x06, 0xb6, 0xc7, 0xc4,
+];
+// NB 10 ms voiced frame selecting LTP codebook 0 entry 1 ([0, 0, 2, 0, 0], gain 256, scale 45_876).
+const LOW_LTP_NB10: [u8; 7] = [0xa7, 0x73, 0x64, 0x20, 0x41, 0x5a, 0x60];
 
 fn must_ok(res: Result<usize, SilkError>) -> usize {
     match res {
@@ -412,12 +418,14 @@ fn decodes_lbrr_skip_recovery_and_reset_determinism() {
     let mut dec = SilkDecoder::new(1);
     let mut out = vec![0.0f32; 960];
 
+    // Clone before packet 0 so LBRR recovery exercises losing packet 0 and decoding it from pkt 1.
+    let mut cloned = dec.clone();
+
     let mut rd0 = RangeDecoder::new(&WB20M_LBRR_0);
     let n0 = must_ok(dec.decode_frame(&mut rd0, SilkBandwidth::Wb, 20, false, false, &mut out));
     assert!(!dec.last_frame_info().lbrr);
     let mut all = out[..n0].to_vec();
 
-    let mut cloned = dec.clone();
     let mut rd1 = RangeDecoder::new(&WB20M_LBRR_1);
     let n1 = must_ok(dec.decode_frame(&mut rd1, SilkBandwidth::Wb, 20, false, false, &mut out));
     assert!(dec.last_frame_info().vad);
@@ -425,19 +433,18 @@ fn decodes_lbrr_skip_recovery_and_reset_determinism() {
     all.extend_from_slice(&out[..n1]);
     assert_eq!(checksum(&all), -1_683_688_507);
 
-    // Recover packet 0's successor via embedded LBRR from cloned pre-packet-1 state.
     let mut rd_lbrr = RangeDecoder::new(&WB20M_LBRR_1);
     let nl =
         must_ok(cloned.decode_lbrr(&mut rd_lbrr, SilkBandwidth::Wb, 20, false, false, &mut out));
     assert_eq!(nl, 960);
     assert!(cloned.last_frame_info().lbrr);
-    assert_eq!(checksum(&out[..nl]), -1_273_888_084);
+    assert_eq!(checksum(&out[..nl]), -385_703_436);
     let peak = to_i16_vec(&out[..nl])
         .into_iter()
         .map(i32::abs)
         .max()
         .unwrap_or(0);
-    assert_eq!(peak, 4_012);
+    assert_eq!(peak, 3_984);
 
     // Reset produces bit-identical output on re-decode.
     dec.reset();
@@ -542,6 +549,62 @@ fn decodes_real_sine_opus_fixture_and_plc_cng() {
         960
     );
     assert_eq!(dtx_dec.last_frame_info(), SilkFrameInfo::default());
+
+    // Steady inactive noise frames populate CNG excitation; once PLC decays across 8 DTX frames,
+    // synthesized comfort noise (excitation + prediction) stays non-zero and matches libopus.
+    let mut cng_dec = SilkDecoder::new(1);
+    for _ in 0..6 {
+        let mut rd = RangeDecoder::new(&CNG_INACTIVE);
+        assert_eq!(
+            must_ok(cng_dec.decode_frame(&mut rd, SilkBandwidth::Wb, 20, false, false, &mut out)),
+            960
+        );
+        assert_eq!(cng_dec.last_frame_info(), SilkFrameInfo::default());
+    }
+    let mut dtx_checksums = [0i32; 8];
+    for (step, slot) in dtx_checksums.iter_mut().enumerate() {
+        let slice: &[u8] = if step % 2 == 0 { &empty } else { &one };
+        let mut rd = RangeDecoder::new(slice);
+        assert_eq!(
+            must_ok(cng_dec.decode_frame(&mut rd, SilkBandwidth::Wb, 20, false, false, &mut out)),
+            960
+        );
+        assert_eq!(cng_dec.last_frame_info(), SilkFrameInfo::default());
+        *slot = checksum(&out);
+    }
+    let cng_i16 = to_i16_vec(&out);
+    let cng_nonzero = cng_i16.iter().filter(|&&s| s != 0).count();
+    let cng_peak = cng_i16.into_iter().map(i32::abs).max().unwrap_or(0);
+    assert!(cng_nonzero > 900);
+    assert_eq!(cng_peak, 105);
+    assert_eq!(dtx_checksums[0], 1_750_218_884);
+    assert_eq!(dtx_checksums[1], -1_073_433_647);
+    assert_eq!(dtx_checksums[7], -1_025_674_598);
+
+    // PLC low-LTP-gain scaling regression: [0, 0, 2, 0, 0] yields scale_q10 = 45_876 (> i16::MAX).
+    let mut low_dec = SilkDecoder::new(1);
+    let mut nb_out = vec![0.0f32; 480];
+    let mut rd_low = RangeDecoder::new(&LOW_LTP_NB10);
+    assert_eq!(
+        must_ok(low_dec.decode_frame(
+            &mut rd_low,
+            SilkBandwidth::Nb,
+            10,
+            false,
+            false,
+            &mut nb_out
+        )),
+        480
+    );
+    assert_eq!(low_dec.prev_pitch_lag(), 192);
+    assert_eq!(must_ok(low_dec.decode_plc(10, &mut nb_out)), 480);
+    assert_eq!(checksum(&nb_out), -1_072_943_092);
+    let low_peak = to_i16_vec(&nb_out)
+        .into_iter()
+        .map(i32::abs)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(low_peak, 43);
 }
 
 #[test]

@@ -288,11 +288,16 @@ pub(super) fn sat16(a: i32) -> i16 {
 }
 
 #[inline]
-fn lshift_sat32(a: i32, shift: i32) -> i32 {
+pub(super) fn lshift_sat32(a: i32, shift: i32) -> i32 {
     let shift = shift.clamp(0, 31);
     let lo = i32::MIN >> shift;
     let hi = i32::MAX >> shift;
     a.clamp(lo, hi).wrapping_shl(shift as u32)
+}
+
+#[inline]
+pub(super) const fn smultt(a: i32, b: i32) -> i32 {
+    (a >> 16).wrapping_mul(b >> 16)
 }
 
 #[inline]

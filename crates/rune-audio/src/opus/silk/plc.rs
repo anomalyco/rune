@@ -76,14 +76,16 @@ fn plc_update(ch: &mut ChannelState, ctrl: &FrameControl) {
         ch.plc.ltp_coef_q14[LTP_ORDER / 2] = ltp_gain_q14 as i16;
 
         if ltp_gain_q14 < V_PITCH_GAIN_START_MIN_Q14 {
+            // Widen before shifting: LTP codebook entry [0, 0, 2, 0, 0] gives ltp_gain_q14 = 256
+            // and scale_q10 = 45_876, which smulbb would truncate to -19_660 and invert the tap.
             let scale_q10 = shl(V_PITCH_GAIN_START_MIN_Q14, 10) / ltp_gain_q14.max(1);
             for c in &mut ch.plc.ltp_coef_q14 {
-                *c = (smulbb(i32::from(*c), scale_q10) >> 10) as i16;
+                *c = ((i64::from(*c) * i64::from(scale_q10)) >> 10) as i16;
             }
         } else if ltp_gain_q14 > V_PITCH_GAIN_START_MAX_Q14 {
             let scale_q14 = shl(V_PITCH_GAIN_START_MAX_Q14, 14) / ltp_gain_q14.max(1);
             for c in &mut ch.plc.ltp_coef_q14 {
-                *c = (smulbb(i32::from(*c), scale_q14) >> 14) as i16;
+                *c = ((i64::from(*c) * i64::from(scale_q14)) >> 14) as i16;
             }
         }
     } else {
