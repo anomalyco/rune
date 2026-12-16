@@ -192,3 +192,45 @@ fn nested_turn_clock_guards_are_reentrant_and_monotonic() {
         },
     );
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn wait_until_refresh_avoids_delaying_expired_deadline_after_long_turn() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let now_ms = Rc::new(Cell::new(1000.0_f64));
+    let reads = Rc::new(Cell::new(0_usize));
+    let src_ms = Rc::clone(&now_ms);
+    let src_reads = Rc::clone(&reads);
+
+    js::with_test_source(
+        move || {
+            src_reads.set(src_reads.get() + 1);
+            src_ms.get()
+        },
+        || {
+            let _guard = enter_turn();
+            let turn_start = turn_now();
+            let deadline = turn_start + Duration::from_millis(10);
+            assert_eq!(reads.get(), 1);
+
+            // Simulate a 20 ms non-redraw turn where the 10 ms deadline has already expired.
+            now_ms.set(1020.0);
+            assert_eq!(
+                deadline.checked_duration_since(turn_now()),
+                Some(Duration::from_millis(10)),
+            );
+
+            // Refreshing the turn clock before arming WaitUntil sees the live 1020 ms clock so
+            // the remaining delay is 0 ms instead of re-delaying an already-expired deadline.
+            let start = refresh_turn();
+            let delay_ms = deadline
+                .checked_duration_since(start)
+                .map_or(0, |d| d.as_millis().min(i32::MAX as u128) as i32);
+            assert_eq!(reads.get(), 2);
+            assert_eq!(delay_ms, 0);
+            assert_eq!(turn_now(), start);
+        },
+    );
+}

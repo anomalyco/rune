@@ -735,7 +735,7 @@ impl<T: 'static> RunnerInner<T> {
                 }
                 ControlFlow::Wait => RunningPhase::Wait { start: rune_core::time::turn_now() },
                 ControlFlow::WaitUntil(end) => {
-                    let start = rune_core::time::turn_now();
+                    let start = rune_core::time::refresh_turn_clock();
                     let delay_ms = end.checked_duration_since(start).map_or(0, |d| d.as_millis().min(i32::MAX as u128) as i32);
                     let weak = Rc::downgrade(self);
                     let timeout = TimeoutRequest::new(self.core.window.clone(), delay_ms, move || {
