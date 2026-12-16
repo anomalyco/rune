@@ -329,7 +329,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, Option<&str>) -> bool + 'static,
     ) -> Self {
-        self.handlers.on_scroll_snap = Some(Rc::new(move |s, key| f(downcast::<S>(s), key)));
+        rune_render::layers::register_layer_effects(); self.handlers.on_scroll_snap = Some(Rc::new(move |s, key| f(downcast::<S>(s), key)));
         self
     }
 }
