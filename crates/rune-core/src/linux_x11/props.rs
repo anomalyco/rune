@@ -422,8 +422,8 @@ pub mod resource_manager {
                 rm_bytes = reply.value;
             }
         }
-        let home = crate::env::var_os("HOME");
-        let xenv = crate::env::var_os("XENVIRONMENT");
+        let home = std::env::var_os("HOME");
+        let xenv = std::env::var_os("XENVIRONMENT");
         let host = if xenv.is_none() { super::local_hostname() } else { None };
         Ok(load_default_sources(
             &rm_bytes,

@@ -285,7 +285,8 @@ fn map_oklab_to_gamut_from(
 
 /// An `f32`'s bits for hashing a type that compares its floats with `==`: `-0.0` hashes as
 /// `0.0`, which it equals, and every NaN alike.
-pub(crate) fn hash_bits(x: f32) -> u32 {
+#[doc(hidden)]
+pub fn hash_bits(x: f32) -> u32 {
     if x == 0.0 { 0 } else if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() }
 }
 
