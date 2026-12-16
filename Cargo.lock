@@ -2564,9 +2564,9 @@ name = "rune-theme-opencode"
 version = "0.0.1"
 dependencies = [
  "rune",
+ "rune-json",
  "rune-kit",
  "rune-kit-core",
- "serde_json",
 ]
 
 [[package]]
