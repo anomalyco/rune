@@ -449,7 +449,7 @@ impl RuntimeCore {
                 return Vec::new();
             }
             let _blend = crate::theme::scope(self.paint.srgb_blend());
-            let _bars = crate::platform::scroll_bars::scope(
+            let _bars = crate::runtime::host_hooks::scroll_bars_scope(
                 self.host.scroll_bars.state,
                 self.host.scroll_bars.runtime_id,
             );

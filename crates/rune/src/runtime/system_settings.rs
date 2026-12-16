@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 
 pub(super) struct ScrollBarHost {
-    pub(super) state: crate::platform::scroll_bars::SystemScrollBars,
+    pub(super) state: rune_core::system_prefs::SystemScrollBars,
     pub(super) runtime_id: u64,
 }
 
@@ -114,7 +114,7 @@ impl window_requests::HostState {
         set_system_reduced_transparency(bool) => system_reduced_transparency;
         set_system_reduced_motion(bool) => system_reduced_motion;
         set_system_caret_blink(Option<crate::platform::caret_blink::CaretBlinkTiming>) => system_caret_blink;
-        set_system_scroll_bars_state(crate::platform::scroll_bars::SystemScrollBars) => scroll_bars.state;
+        set_system_scroll_bars_state(rune_core::system_prefs::SystemScrollBars) => scroll_bars.state;
         set_window_manager_state(crate::WindowManagerState) => wm_state;
     }
 
@@ -149,7 +149,7 @@ impl window_requests::HostState {
         system_text_scale -> f32 => system_text_scale;
         /// Whether iOS Large Content Viewer is active (`false` off iOS and in headless runs).
         large_content_viewer_enabled -> bool => large_content_viewer_enabled;
-        system_scroll_bars_state -> crate::platform::scroll_bars::SystemScrollBars => scroll_bars.state;
+        system_scroll_bars_state -> rune_core::system_prefs::SystemScrollBars => scroll_bars.state;
         system_scroll_bars -> crate::ScrollBars => scroll_bars.state.bars;
         system_scroller_overlay -> bool => scroll_bars.state.scroller_overlay;
         system_scroller_jumps -> bool => scroll_bars.state.jump_to_click;
@@ -167,8 +167,7 @@ impl window_requests::HostState {
 
     #[inline]
     pub(super) fn set_system_text_scale(&mut self, scale: f32) -> bool {
-        let clean = crate::platform::text_scale::sanitize(scale)
-            .unwrap_or(crate::platform::text_scale::DEFAULT);
+        let clean = crate::runtime::host_hooks::sanitize_text_scale(scale);
         if clean.to_bits() == self.system_text_scale.to_bits() { return false; }
         self.system_text_scale = clean;
         self.languages_gen = self.languages_gen.wrapping_add(1);
@@ -192,7 +191,7 @@ impl window_requests::HostState {
         let normalized = crate::platform::languages::normalize(languages);
         let same = match &self.system_languages {
             Some(prev) => prev.as_ref() == normalized.as_slice(),
-            None => crate::platform::languages::cached() == normalized.as_slice(),
+            None => crate::runtime::host_hooks::cached_languages() == normalized.as_slice(),
         };
         if same { return false; }
         self.system_languages = Some(Rc::from(normalized));
@@ -202,7 +201,7 @@ impl window_requests::HostState {
 
     #[inline]
     pub(crate) fn system_hour_cycle(&self) -> crate::HourCycle {
-        self.system_hour_cycle.unwrap_or_else(crate::platform::hour_cycle::cached)
+        self.system_hour_cycle.unwrap_or_else(crate::runtime::host_hooks::cached_hour_cycle)
     }
 
     pub(super) fn set_system_hour_cycle(&mut self, cycle: crate::HourCycle) -> bool {
@@ -219,8 +218,8 @@ impl window_requests::HostState {
         if self.system_hour_cycle_override { return false; }
         let same = match self.system_hour_cycle {
             Some(prev) => prev == cycle,
-            None => crate::platform::hour_cycle::is_cached()
-                && crate::platform::hour_cycle::cached() == cycle,
+            None => crate::runtime::host_hooks::hour_cycle_is_cached()
+                && crate::runtime::host_hooks::cached_hour_cycle() == cycle,
         };
         self.system_hour_cycle = Some(cycle);
         if same { return false; }
@@ -388,7 +387,7 @@ impl RuntimeCore {
         /// Settled target of `keyboard_inset` while a keyboard animation is in flight.
         pub fn keyboard_inset_target -> f32;
         pub(crate) fn display_features -> &[crate::DisplayFeature];
-        pub(crate) fn system_scroll_bars_state -> crate::platform::scroll_bars::SystemScrollBars;
+        pub(crate) fn system_scroll_bars_state -> rune_core::system_prefs::SystemScrollBars;
     }
 
     core_host_settings! { @field
@@ -460,7 +459,7 @@ impl RuntimeCore {
         /// clamp to `0.0`. A change re-runs the view and its memos.
         pub fn set_safe_area(insets: [f32; 4]);
         pub fn set_display_features(features: impl IntoIterator<Item = crate::DisplayFeature>);
-        pub(crate) fn set_system_scroll_bars_state(next: crate::platform::scroll_bars::SystemScrollBars);
+        pub(crate) fn set_system_scroll_bars_state(next: rune_core::system_prefs::SystemScrollBars);
         /// What [`Cx::scroll_bars`] reports. Native macOS windows set it from `AppleShowScrollBars` and
         /// `NSPreferredScrollerStyleDidChangeNotification`, and native Windows windows set it from
         /// `UISettings.AutoHideScrollBars` (`DynamicScrollbars` fallback); a change re-runs the view
@@ -482,7 +481,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn enable_live_page_url(&mut self) {
         self.host.syncs_live_page_url = true;
-        self.host.live_url_gen = crate::platform::web_history::live_page_url_gen().wrapping_sub(1);
+        self.host.live_url_gen = crate::runtime::host_hooks::live_page_url_gen().wrapping_sub(1);
         self.sync_live_page_url();
     }
 
@@ -494,12 +493,12 @@ impl RuntimeCore {
         if !self.host.syncs_live_page_url {
             return false;
         }
-        let url_gen = crate::platform::web_history::live_page_url_gen();
+        let url_gen = crate::runtime::host_hooks::live_page_url_gen();
         if self.host.live_url_gen == url_gen {
             return false;
         }
         self.host.live_url_gen = url_gen;
-        let Some(live) = crate::platform::web_history::live_page_url() else {
+        let Some(live) = crate::runtime::host_hooks::live_page_url() else {
             return false;
         };
         if self.host.set_current_url_rc(Some(live)) {
@@ -516,9 +515,9 @@ impl RuntimeCore {
     pub(crate) fn sync_programmatic_url(&mut self, href: &str) -> bool {
         let changed = self.host.set_current_url(Some(href));
         if self.host.syncs_live_page_url
-            && crate::platform::web_history::live_page_url().as_deref() == Some(href)
+            && crate::runtime::host_hooks::live_page_url().as_deref() == Some(href)
         {
-            self.host.live_url_gen = crate::platform::web_history::live_page_url_gen();
+            self.host.live_url_gen = crate::runtime::host_hooks::live_page_url_gen();
         }
         if changed {
             self.commit.dirty = true;
@@ -634,7 +633,7 @@ impl RuntimeCore {
     /// app scheme (`AppHandle::set_color_scheme`).
     #[inline] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn effective_color_scheme(&self) -> crate::ColorScheme {
-        self.effective_color_scheme_with_app(crate::window::app_color_scheme())
+        self.effective_color_scheme_with_app(crate::runtime::host_hooks::app_color_scheme())
     }
 
     /// Whether native pop-up menus, system tooltips, and system-styled drag labels should draw
@@ -649,7 +648,7 @@ impl RuntimeCore {
     /// Like [`Self::surface_dark_with_app`], reading the process-wide app scheme.
     #[inline]
     pub(crate) fn surface_dark(&self) -> bool {
-        self.surface_dark_with_app(crate::window::app_color_scheme())
+        self.surface_dark_with_app(crate::runtime::host_hooks::app_color_scheme())
     }
 
     /// Whether `backdrop` is currently reported supported by [`Cx::window_backdrop_supported`].
@@ -722,15 +721,15 @@ impl RuntimeCore {
     #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_windows_languages_if_changed(&mut self) -> bool {
-        let current_gen = crate::platform::languages::setting_generation();
+        let current_gen = crate::runtime::host_hooks::languages_setting_gen();
         if current_gen == self.host.languages_setting_gen { return false; }
         self.host.languages_setting_gen = current_gen;
         if self.host.system_languages_override
-            || (self.host.system_languages.is_none() && !crate::platform::languages::is_cached())
+            || (self.host.system_languages.is_none() && !crate::runtime::host_hooks::languages_is_cached())
         {
             return false;
         }
-        self.sync_os_languages_with(crate::platform::languages::system_languages)
+        self.sync_os_languages_with(crate::runtime::host_hooks::system_languages)
     }
 
     #[cfg(any(test, target_os = "windows", target_os = "android"))]
@@ -770,9 +769,9 @@ impl RuntimeCore {
     #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_windows_hour_cycle(&mut self) -> bool {
-        self.host.hour_cycle_setting_gen = crate::platform::hour_cycle::setting_generation();
+        self.host.hour_cycle_setting_gen = crate::runtime::host_hooks::hour_cycle_setting_gen();
         if self.host.system_hour_cycle_override { return false; }
-        self.sync_os_hour_cycle(crate::platform::hour_cycle::current())
+        self.sync_os_hour_cycle(crate::runtime::host_hooks::current_hour_cycle())
     }
 
     /// Re-samples Windows' 12/24-hour time format only when `WM_SETTINGCHANGE` (`"Intl"`)
@@ -780,11 +779,11 @@ impl RuntimeCore {
     #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_windows_hour_cycle_if_changed(&mut self) -> bool {
-        let current_gen = crate::platform::hour_cycle::setting_generation();
+        let current_gen = crate::runtime::host_hooks::hour_cycle_setting_gen();
         if current_gen == self.host.hour_cycle_setting_gen { return false; }
         self.host.hour_cycle_setting_gen = current_gen;
         if self.host.system_hour_cycle_override { return false; }
-        self.sync_os_hour_cycle(crate::platform::hour_cycle::current())
+        self.sync_os_hour_cycle(crate::runtime::host_hooks::current_hour_cycle())
     }
 
     /// Sets the bottom overlap of an on-screen software keyboard in logical points reported by
@@ -847,18 +846,18 @@ impl RuntimeCore {
     #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_windows_tablet_mode(&mut self) -> bool {
-        self.host.tablet_setting_gen = crate::platform::win32::touch_input::setting_generation();
-        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode()) | self.sync_windows_keyboard_cues()
+        self.host.tablet_setting_gen = crate::runtime::host_hooks::win32_tablet_setting_gen();
+        self.sync_system_tablet_mode(crate::runtime::host_hooks::win32_system_tablet_mode()) | self.sync_windows_keyboard_cues()
     }
 
     /// Re-samples Windows tablet/slate posture only when `WM_SETTINGCHANGE` bumped the generation.
     #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_windows_tablet_mode_if_changed(&mut self) -> bool {
-        let current_gen = crate::platform::win32::touch_input::setting_generation();
+        let current_gen = crate::runtime::host_hooks::win32_tablet_setting_gen();
         if current_gen == self.host.tablet_setting_gen { return false; }
         self.host.tablet_setting_gen = current_gen;
-        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode()) | self.sync_windows_keyboard_cues()
+        self.sync_system_tablet_mode(crate::runtime::host_hooks::win32_system_tablet_mode()) | self.sync_windows_keyboard_cues()
     }
 
     /// Sets whether [`Cx::touch_controls`] (and [`Cx::hover_none`]) report coarse touch controls

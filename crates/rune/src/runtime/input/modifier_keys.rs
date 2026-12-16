@@ -348,7 +348,7 @@ impl focus_machine::KeyboardState {
         if let Some(has) = self.modifier_keys.rtl_layout_override {
             return has;
         }
-        crate::platform::ime::has_rtl_keyboard_layout()
+        crate::runtime::host_hooks::has_rtl_keyboard_layout()
     }
 
     /// Steps Ctrl+Shift's direction chord; returns the flow direction when the release completes it.

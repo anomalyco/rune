@@ -170,7 +170,7 @@ impl RuntimeCore {
         if self.host.force_popup_menu_fallback {
             return true;
         }
-        !cfg!(target_arch = "wasm32") && (self.host.in_window_popup_menus || !crate::popup_menu_supported())
+        !cfg!(target_arch = "wasm32") && (self.host.in_window_popup_menus || !crate::runtime::host_hooks::popup_menu_supported())
     }
 
     /// Advances `self.host.popup_fallback` via [`step`], keeping the live open flags in sync

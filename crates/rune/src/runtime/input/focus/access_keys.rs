@@ -63,19 +63,10 @@ pub(in crate::runtime) fn with_keyboard_cues<T>(show: bool, f: impl FnOnce() -> 
 /// Queries Windows' "Underline access keys when available" preference (`SPI_GETKEYBOARDCUES`).
 /// Always returns `false` on non-Windows targets.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-#[cfg_attr(target_os = "windows", allow(unsafe_code))]
 pub(in crate::runtime) fn system_keyboard_cues() -> bool {
     #[cfg(target_os = "windows")]
     {
-        use rune_win32::Win32::UI::WindowsAndMessaging::{
-            SPI_GETKEYBOARDCUES, SystemParametersInfoW,
-        };
-        let mut always: i32 = 0;
-        // SAFETY: reads a BOOL system preference into a stack-allocated `i32`.
-        unsafe {
-            SystemParametersInfoW(SPI_GETKEYBOARDCUES, 0, (&raw mut always).cast(), 0) != 0
-                && always != 0
-        }
+        crate::runtime::host_hooks::win32_access_key_cues()
     }
     #[cfg(not(target_os = "windows"))]
     {

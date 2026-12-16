@@ -99,7 +99,7 @@ impl RuntimeCore {
     fn measure_from(&mut self, app: &dyn ViewDriver, tx: &Tx, committing: bool, passes: usize) -> Measured {
         if committing { self.commit.note_view_commit(); }
         let _blend = crate::theme::scope(self.paint.srgb_blend());
-        let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+        let _bars = crate::runtime::host_hooks::scroll_bars_scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         let _focus_keys = self.scope_focus_target_keys();
         let selection = self.selection_by_path();
@@ -557,7 +557,7 @@ impl Measurement<'_> {
             let cx = fresh_cx(self);
             let recover = self.panic.enabled();
             let emptied = (cfg!(feature = "hot") || recover).then(|| self.memo.emptied());
-            let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
+            let view_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::View);
             let (mut root, cx, memo) = if let Some(report) = self.panic.report().cloned() {
                 // Already in panic recovery: render the fallback UI instead of calling `view`.
                 let cache = std::mem::take(self.memo);

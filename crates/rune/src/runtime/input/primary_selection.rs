@@ -129,9 +129,9 @@ impl RuntimeCore {
     pub(in crate::runtime) fn owns_in_process_primary(&mut self) -> bool {
         #[cfg(target_os = "linux")]
         if self.edit.primary.source.is_some() {
-            if crate::platform::wayland::primary_selection::wire::dispatch_pending() {
+            if crate::runtime::host_hooks::wayland_primary_dispatch_pending() {
                 self.primary_selection_lost();
-            } else if crate::platform::wayland::primary_selection::wire::needs_wake_on_read() {
+            } else if crate::runtime::host_hooks::wayland_primary_needs_wake() {
                 return true;
             }
         }

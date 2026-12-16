@@ -357,7 +357,7 @@ impl RuntimeCore {
             self.sync_effective_view_wall_wake();
         }
         #[cfg(all(target_os = "linux", feature = "dbus"))]
-        crate::drag_out::ensure_portal_probe();
+        crate::runtime::host_hooks::ensure_drag_out_portal_probe();
         if self.clock_generation_read() {
             self.host.clock_generation_cached = true;
         }

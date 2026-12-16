@@ -15,9 +15,9 @@ impl RuntimeCore {
     }
 
     fn new_inner(viewport: (f32, f32), env: Env, text: TextSystem, scratch: bool) -> Self {
-        crate::ensure_el_hooks();
+        crate::runtime::host_hooks::ensure_el_hooks();
         if !scratch {
-            crate::frame::profile::install_text_hook();
+            crate::runtime::host_hooks::install_text_profile_hook();
             crate::runtime::tooling_hooks::perf_warn_warm();
             #[cfg(feature = "media")]
             {

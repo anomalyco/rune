@@ -15,9 +15,9 @@ use crate::runtime::Runtime;
 pub(crate) use semantic::{SemanticActionFence, SemanticActionRejection, SemanticRevision};
 
 pub(crate) mod actions;
-mod adapter;
+mod host;
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use adapter::Adapter;
+pub(crate) use host::Adapter;
 #[cfg(test)]
 mod actions_tests;
 #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -84,7 +84,7 @@ mod unix_tests;
 mod virtual_set_pos_tests;
 
 #[cfg(any(all(feature = "accessibility", target_os = "macos"), test))]
-mod macos;
+use host::macos;
 
 /// Installs the macOS `NSApplication` hooks for `AXManualAccessibility` and
 /// `AXEnhancedUserInterface` once per process so assistive and window-management clients
@@ -126,9 +126,7 @@ pub(crate) fn system_screen_reader_active() -> bool {
     false
 }
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
-mod unix;
-#[cfg(all(feature = "accessibility", target_os = "windows"))]
-mod windows;
+use host::unix;
 
 mod announcement;
 pub(crate) use announcement::Announcement;

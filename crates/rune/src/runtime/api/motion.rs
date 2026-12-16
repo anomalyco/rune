@@ -402,7 +402,7 @@ impl<S: 'static> Runtime<S> {
     /// [`bring_window_to_front`](crate::bring_window_to_front) during headless runs and tests.
     #[inline(always)]
     pub fn take_foreground_requests(&mut self) -> Vec<crate::ForegroundRequest> {
-        crate::platform::foreground::take_requests()
+        crate::runtime::host_hooks::take_foreground_requests()
     }
 
     #[cfg(feature = "hot")]

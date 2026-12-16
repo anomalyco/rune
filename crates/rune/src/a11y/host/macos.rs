@@ -3,7 +3,7 @@
 //! through `MacosA11yViewHandler`, and `NSApplication` observes `AXManualAccessibility` and
 //! `AXEnhancedUserInterface` for lazy accessibility activation.
 
-pub(super) mod state;
+pub(in crate::a11y) mod state;
 
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 mod app;
@@ -41,7 +41,7 @@ mod native {
     use rune_objc::{AnyObject, NSString, RcBlock, Retained, Weak, autoreleasepool, lookup_class};
     use winit::platform::macos::{MacosA11yQuery, MacosA11yViewHandler, WindowExtMacOS};
 
-    use super::super::{Actions, Activation, Shared};
+    use crate::a11y::{Actions, Activation, Shared};
     use super::{app, state};
 
     struct MacActivation {
@@ -179,7 +179,7 @@ mod native {
         }
     }
 
-    impl super::super::tree::TreeCommitTarget for Adapter {
+    impl crate::a11y::tree::TreeCommitTarget for Adapter {
         fn commit_full(
             &mut self,
             shared: &mut rune_a11y::SharedA11yTree,

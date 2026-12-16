@@ -37,7 +37,7 @@ impl RuntimeCore {
         if self.host.force_field_menu_fallback {
             return true;
         }
-        self.host.in_window_popup_menus || !crate::popup_menu_supported()
+        self.host.in_window_popup_menus || !crate::runtime::host_hooks::popup_menu_supported()
     }
 
     /// Whether `(tx, ty)` lands directly inside any painted glyph box of model byte range

@@ -15,7 +15,7 @@ impl window_requests::HostState {
             self.push_url_request(link.url.clone());
             return Ok(());
         }
-        crate::open_url::open_system(link)
+        crate::runtime::host_hooks::open_url_system(link)
     }
 
     /// Opens `link` on Unix desktop with an optional Wayland `XDG_ACTIVATION_TOKEN`, or records
@@ -33,7 +33,7 @@ impl window_requests::HostState {
             self.push_url_request(link.url.clone());
             return Ok(());
         }
-        crate::open_url::open_system_with_token(link, token)
+        crate::runtime::host_hooks::open_url_system_with_token(link, token)
     }
 
     /// Handles URL scheme status, claim, register, and restore requests natively in a live window,
@@ -44,9 +44,9 @@ impl window_requests::HostState {
     ) {
         for request in requests {
             if self.open_urls_natively {
-                crate::open_url::scheme::dispatch_native(request);
+                crate::runtime::host_hooks::url_scheme_dispatch_native(request);
             } else {
-                crate::open_url::scheme::dispatch_headless(self, request);
+                crate::runtime::host_hooks::url_scheme_dispatch_headless(self, request);
             }
         }
     }
@@ -90,7 +90,7 @@ impl RuntimeCore {
             let result = open(&mut self.host, &link);
             #[cfg(target_arch = "wasm32")]
             if link.same_tab && result.is_ok() && self.host.open_urls_natively
-                && let Some(href) = crate::platform::web::current_url()
+                && let Some(href) = crate::runtime::host_hooks::web_current_url()
             {
                 self.sync_programmatic_url(&href);
             }
@@ -111,7 +111,7 @@ impl RuntimeCore {
         }
         for req in requests {
             if !self.host.open_urls_natively {
-                if let Ok(resolved) = crate::platform::web_history::resolve_same_origin(
+                if let Some(resolved) = crate::runtime::host_hooks::resolve_same_origin(
                     self.host.current_url(),
                     &req.url,
                 ) {
@@ -126,8 +126,8 @@ impl RuntimeCore {
             #[cfg(target_arch = "wasm32")]
             {
                 let res = match req.action {
-                    crate::open_url::HistoryAction::Push => crate::platform::web::push_url_resolved(&req.url),
-                    crate::open_url::HistoryAction::Replace => crate::platform::web::replace_url_resolved(&req.url),
+                    crate::open_url::HistoryAction::Push => crate::runtime::host_hooks::web_push_url_resolved(&req.url),
+                    crate::open_url::HistoryAction::Replace => crate::runtime::host_hooks::web_replace_url_resolved(&req.url),
                 };
                 match res {
                     Ok(resolved) => {

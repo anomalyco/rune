@@ -20,7 +20,7 @@ use winit::platform::windows::{
 
 use crate::machine::Effects;
 
-use super::{Actions, Activation, Inbox};
+use crate::a11y::{Actions, Activation, Inbox};
 /// Grace period after activation / most recent `WM_GETOBJECT` before checking whether a traversed
 /// UIA client left no live listeners or COM references.
 const IDLE_DEACTIVATE_GRACE: Duration = Duration::from_secs(10);
@@ -408,7 +408,7 @@ struct RootWinEventState {
 }
 
 fn notify_events(
-    changes: super::tree::Changes,
+    changes: crate::a11y::tree::Changes,
     motion: bool,
     now: crate::time::Instant,
     state: &Cell<RootWinEventState>,
@@ -544,7 +544,7 @@ impl Adapter {
     /// While `motion` is true, both structure and location changes latch and flush once on settle;
     /// at rest, root `OBJID_CLIENT` broadcasts are debounced to [`ROOT_WINEVENT_INTERVAL`] while
     /// AccessKit's targeted UIA focus/property events continue immediately.
-    pub(super) fn notify(&self, changes: super::tree::Changes, motion: bool, now: crate::time::Instant) {
+    pub(super) fn notify(&self, changes: crate::a11y::tree::Changes, motion: bool, now: crate::time::Instant) {
         use rune_win32::Win32::UI::Accessibility::NotifyWinEvent;
         use rune_win32::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, OBJID_CLIENT};
         notify_events(changes, motion, now, &self.win_events, |event| {
@@ -560,7 +560,7 @@ impl Adapter {
         if !s.pending_reorder && !s.pending_moved {
             return;
         }
-        self.notify(super::tree::Changes::default(), false, now);
+        self.notify(crate::a11y::tree::Changes::default(), false, now);
     }
 
     /// Clears any rest-debounce timer while motion is active without dropping latched
@@ -598,7 +598,7 @@ impl Adapter {
     }
 }
 
-impl super::tree::TreeCommitTarget for Adapter {
+impl crate::a11y::tree::TreeCommitTarget for Adapter {
     fn commit_full(
         &mut self,
         shared_tree: &mut rune_a11y::SharedA11yTree,
@@ -664,8 +664,8 @@ impl Drop for Adapter {
 }
 
 #[cfg(test)]
-#[path = "windows_tests.rs"]
+#[path = "../windows_tests.rs"]
 mod tests;
 #[cfg(test)]
-#[path = "windows_pacing_tests.rs"]
+#[path = "../windows_pacing_tests.rs"]
 mod pacing_tests;

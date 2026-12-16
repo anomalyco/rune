@@ -332,7 +332,7 @@ impl RuntimeCore {
 
     fn with_view_scopes<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let _blend = crate::theme::scope(self.paint.srgb_blend());
-        let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+        let _bars = crate::runtime::host_hooks::scroll_bars_scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         f(self)
     }

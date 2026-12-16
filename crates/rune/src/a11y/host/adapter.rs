@@ -2,13 +2,17 @@
 //! or an uninhabited zero-cost enum when OS desktop accessibility is compiled out.
 
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-use super::{AccessibilityLink, Actions, Activation, env_a11y_disabled, throttle};
+use crate::a11y::{AccessibilityLink, Actions, Activation, env_a11y_disabled, throttle};
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
-use super::{Deactivation, unix};
+use crate::a11y::Deactivation;
+#[cfg(all(feature = "accessibility", target_os = "linux"))]
+use super::unix;
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 use super::macos;
 #[cfg(all(feature = "accessibility", target_os = "windows"))]
-use super::{tree, windows};
+use crate::a11y::tree;
+#[cfg(all(feature = "accessibility", target_os = "windows"))]
+use super::windows;
 
 /// One surface's platform adapter.
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]

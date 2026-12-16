@@ -444,6 +444,41 @@ pub(crate) fn install_text_hook() {
     }
 }
 
+thread_local! {
+    static HOST_SCOPES: std::cell::RefCell<Vec<Scope>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Enters a phase scope for `crate::runtime::host_hooks`, returning `0` when inactive.
+#[inline(always)]
+pub(crate) fn enter_phase(phase: Phase) -> u8 {
+    #[cfg(not(feature = "frame-profile"))]
+    if !crate::runtime::tooling_hooks::budget_on()
+        && !crate::runtime::tooling_hooks::interaction_active()
+        && !crate::frame::stage::active()
+    {
+        return 0;
+    }
+    HOST_SCOPES.with_borrow_mut(|scopes| {
+        if scopes.len() == scopes.capacity() {
+            scopes.reserve(8);
+        }
+    });
+    let scope = Scope::new(phase);
+    HOST_SCOPES.with_borrow_mut(|scopes| scopes.push(scope));
+    1
+}
+
+/// Exits the phase scope previously entered by [`enter_phase`].
+#[inline]
+pub(crate) fn exit_phase(token: u8) {
+    if token == 0 {
+        return;
+    }
+    let scope = HOST_SCOPES.try_with(|scopes| scopes.borrow_mut().pop()).ok().flatten();
+    drop(scope);
+}
+
 #[cfg(all(test, feature = "frame-profile"))]
 #[path = "profile_tests.rs"]
 mod tests;

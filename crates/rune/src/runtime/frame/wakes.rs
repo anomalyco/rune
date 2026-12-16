@@ -219,9 +219,9 @@ impl RuntimeCore {
             return false;
         }
         if self.host.syncs_live_page_url
-            && crate::platform::web_history::live_page_url().as_deref() == Some(url)
+            && crate::runtime::host_hooks::live_page_url().as_deref() == Some(url)
         {
-            self.host.live_url_gen = crate::platform::web_history::live_page_url_gen();
+            self.host.live_url_gen = crate::runtime::host_hooks::live_page_url_gen();
         }
         self.commit.dirty = true;
         if app.has_on_url_change() {
@@ -381,7 +381,7 @@ impl RuntimeCore {
         // A deadline no clock can reach (infinite or NaN) never wakes.
         let Some(delay) = Tx::wake_delay(due, self.clock) else { return };
         #[cfg(feature = "frame-profile")]
-        crate::frame::live_log::waker(std::panic::Location::caller(), delay);
+        crate::runtime::host_hooks::live_log_waker(std::panic::Location::caller(), delay);
         let clock = self.clock;
         self.schedule_wakes_from(clock, [delay]);
     }
@@ -413,7 +413,7 @@ impl RuntimeCore {
 
     /// The native window or overlay's frame counts; `None` headless.
     pub fn surface_stats(&self) -> Option<crate::SurfaceStats> {
-        self.host.surface_stats.as_deref().map(crate::frame::surface_stats::read)
+        self.host.surface_stats.as_deref().map(crate::runtime::host_hooks::read_surface_stats)
     }
 
     /// When `poll` last ran, on `wake_deadline`'s clock.
