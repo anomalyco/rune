@@ -9,10 +9,10 @@ use crate::frame::stage::{FrameStage, StageGuard};
 use crate::tooling::{FrameTiming, crop, tree_json_core};
 
 use crate::tooling::headless::app::HeadlessRenderArgs;
-use crate::tooling::headless::frame::{FrameShot, SETTLE_PASSES, step_window_frame, take_window_frame};
+use crate::tooling::headless::frame::{FrameShot, SETTLE_PASSES, settle, step_window_frame, take_window_frame};
 use crate::tooling::headless::report_traffic_light_overlaps;
 
-use super::{HeadlessLoop, HostedWindow, OutputSink, ShutteredFrameCtx, wait_settle_ready_app};
+use super::{HeadlessLoop, HostedWindow, OutputSink, ShutteredFrameCtx};
 
 /// Renders `ctx.shutter.samples` virtual-clock subframes for captured frame `ctx.k`, accumulates
 /// them in linear light in `state.shutter_accum`, and delivers the single averaged frame to
@@ -79,8 +79,17 @@ pub(super) fn run_shuttered_frame(
                 if let (_, Some(settled)) = win.app.settle_layout_passes(SETTLE_PASSES) {
                     animating = settled;
                 }
-                if is_first_sub && let Some(timeout) = win.app.settle_ready_timeout() {
-                    let outcome = wait_settle_ready_app(state, win, ctx.k, ctx.real_t, timeout, &mut animating);
+                if is_first_sub && !state.has_comp && let Some(timeout) = win.app.settle_ready_timeout() {
+                    let outcome = settle::wait_settle_ready_app(
+                        win.app.as_mut(),
+                        &win.shortcuts,
+                        &mut win.menus,
+                        &state.wake,
+                        ctx.k,
+                        ctx.real_t,
+                        timeout,
+                        &mut animating,
+                    );
                     state.settle_outcome = Some(outcome);
                     state.settle_summary.record(outcome);
                 }
@@ -115,9 +124,6 @@ pub(super) fn run_shuttered_frame(
         }
 
         let (wp, hp, scale, dark, has_comp) = (state.wp, state.hp, state.scale, state.dark, state.has_comp);
-        if is_first_sub && ctx.want_pixels && state.args.chrome_overlay {
-            chrome = Some(win.app.rt().headless_chrome_current());
-        }
         if state.gpu.is_none() && state.cpu.is_none() {
             if let Err(err) = state.ensure_pixel_backend(win.app.as_mut()) {
                 state.record_error(err);
@@ -134,18 +140,57 @@ pub(super) fn run_shuttered_frame(
             ));
             break;
         }
-        if state.cpu.is_some() {
-            let comp_anim = match state
-                .cpu
-                .as_mut()
-                .unwrap()
-                .paint_app(win.app.as_mut(), sub_dt, sub_update_ms)
-            {
-                Ok(anim) => anim,
-                Err(hard) => {
-                    state.record_error(format!("headless CPU renderer could not paint subframe ({})", hard.name()));
-                    break;
+        let mut prerendered_cpu = None;
+        let mut prerendered_gpu = None;
+        if is_first_sub && state.args.settle && state.is_settle_frame(ctx.k) && has_comp {
+            let mut settle_update_ms = sub_update_ms;
+            let Some((pass, _, _)) = settle::settle_compositor_frame(
+                state,
+                win.app.as_mut(),
+                &win.shared_core,
+                &win.shortcuts,
+                &mut win.menus,
+                &mut ctx.requested_place,
+                settle::CompositorSettleParams {
+                    k: ctx.k,
+                    real_t: sub_t,
+                    log_t: ctx.real_t,
+                    frame_start: sub_start,
+                    dt: sub_dt,
+                    want_pixels: ctx.want_pixels,
+                    acquire_sink: false,
+                },
+                &mut animating,
+                &mut settle_update_ms,
+            ) else {
+                break;
+            };
+            total_update_ms += (settle_update_ms - sub_update_ms).max(0.0);
+            match pass {
+                settle::PendingPass::Cpu { comp_animating } => prerendered_cpu = Some(comp_animating),
+                settle::PendingPass::Gpu { encoder, comp_animating } => {
+                    prerendered_gpu = Some((encoder, comp_animating));
                 }
+            }
+        }
+        if is_first_sub && ctx.want_pixels && state.args.chrome_overlay {
+            chrome = Some(win.app.rt().headless_chrome_current());
+        }
+        if state.cpu.is_some() {
+            let comp_anim = match prerendered_cpu {
+                Some(anim) => anim,
+                None => match state
+                    .cpu
+                    .as_mut()
+                    .unwrap()
+                    .paint_app(win.app.as_mut(), sub_dt, sub_update_ms)
+                {
+                    Ok(anim) => anim,
+                    Err(hard) => {
+                        state.record_error(format!("headless CPU renderer could not paint subframe ({})", hard.name()));
+                        break;
+                    }
+                },
             };
             #[cfg(test)]
             crate::tooling::headless::run_pool::note_headless_raster_frame();
@@ -187,63 +232,67 @@ pub(super) fn run_shuttered_frame(
         }
         let (mut encoder, comp_animating, capture_batch) = {
             let g = state.gpu.as_mut().expect("shuttered capture requires GPU resources");
-            {
-                let _upload = StageGuard::enter(FrameStage::Upload);
-                prepare_gpu_resources(&mut g.renderer, &g.gpu, win.app.rt_mut(), (wp, hp), false);
-            }
-            let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
             let out_texture = g.target.texture();
             let out_view = &g.target.view;
             let view = g.alpha.as_ref().map_or(out_view, |a| &a.view);
-            let comp_animating = {
-                let _encode = StageGuard::enter(FrameStage::Encode);
-                let comp_animating = if has_comp {
-                    win.app.render_compositor(HeadlessRenderArgs {
-                        device: &g.gpu.device,
-                        queue: &g.gpu.queue,
-                        encoder: &mut encoder,
-                        target: view,
-                        format: g.target_format,
-                        size: (wp, hp),
-                        dt: sub_dt,
-                        update_ms: sub_update_ms,
-                        ui: &mut g.renderer,
-                    })
-                } else {
-                    let opacity = win.app.overlay_opacity();
-                    let rt = win.app.rt_mut();
-                    let clear = rt.clear_color_for([wp as f32, hp as f32]);
-                    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-                    if opacity < 1.0 - 1e-4 {
-                        crate::overlay::headless::draw_ui_faded(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear, opacity);
-                    } else {
-                        draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
-                    }
-                    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+            let (mut encoder, comp_animating) = match prerendered_gpu {
+                Some(pair) => pair,
+                None => {
                     {
-                        let _ = opacity;
-                        draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
+                        let _upload = StageGuard::enter(FrameStage::Upload);
+                        prepare_gpu_resources(&mut g.renderer, &g.gpu, win.app.rt_mut(), (wp, hp), false);
                     }
-                    false
-                };
-                if let Some((ov, ui)) = g.overlay.as_mut() {
-                    let _mask = crate::frame::stage::mask_outer_scope();
-                    let rt = win.app.rt();
-                    let ort = ov.frame(sub_t, sub_dt, rt.effective_color_scheme().surface_dark(rt.backdrop_dark(), dark));
-                    if !ort.instances.is_empty() {
-                        ui.set_fade_stops(ort.fade_stops());
-                        ui.set_element_shaders(ort.element_shaders());
-                        ui.set_layer_masks(ort.layer_masks());
-                        ui.set_layer_motion_blurs(ort.layer_motion_blurs());
-                        ui.set_layer_drop_shadows(ort.layer_drop_shadows());
-                        ui.set_backdrop_filters(ort.backdrop_filters());
-                        ui.set_effect_backdrops(ort.effect_backdrops());
-                        ui.prepare_ui(&g.gpu.device, &g.gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
-                        ui.draw_over(&mut encoder, view);
-                    }
+                    let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
+                    let _encode = StageGuard::enter(FrameStage::Encode);
+                    let comp_animating = if has_comp {
+                        win.app.render_compositor(HeadlessRenderArgs {
+                            device: &g.gpu.device,
+                            queue: &g.gpu.queue,
+                            encoder: &mut encoder,
+                            target: view,
+                            format: g.target_format,
+                            size: (wp, hp),
+                            dt: sub_dt,
+                            update_ms: sub_update_ms,
+                            ui: &mut g.renderer,
+                        })
+                    } else {
+                        let opacity = win.app.overlay_opacity();
+                        let rt = win.app.rt_mut();
+                        let clear = rt.clear_color_for([wp as f32, hp as f32]);
+                        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                        if opacity < 1.0 - 1e-4 {
+                            crate::overlay::headless::draw_ui_faded(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear, opacity);
+                        } else {
+                            draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
+                        }
+                        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+                        {
+                            let _ = opacity;
+                            draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
+                        }
+                        false
+                    };
+                    (encoder, comp_animating)
                 }
-                comp_animating
             };
+            if let Some((ov, ui)) = g.overlay.as_mut() {
+                let _encode = StageGuard::enter(FrameStage::Encode);
+                let _mask = crate::frame::stage::mask_outer_scope();
+                let rt = win.app.rt();
+                let ort = ov.frame(sub_t, sub_dt, rt.effective_color_scheme().surface_dark(rt.backdrop_dark(), dark));
+                if !ort.instances.is_empty() {
+                    ui.set_fade_stops(ort.fade_stops());
+                    ui.set_element_shaders(ort.element_shaders());
+                    ui.set_layer_masks(ort.layer_masks());
+                    ui.set_layer_motion_blurs(ort.layer_motion_blurs());
+                    ui.set_layer_drop_shadows(ort.layer_drop_shadows());
+                    ui.set_backdrop_filters(ort.backdrop_filters());
+                    ui.set_effect_backdrops(ort.effect_backdrops());
+                    ui.prepare_ui(&g.gpu.device, &g.gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
+                    ui.draw_over(&mut encoder, view);
+                }
+            }
             let capture_batch = if is_last_sub {
                 let captures = win.app.rt_mut().take_frame_captures();
                 if !captures.is_empty() {

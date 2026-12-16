@@ -23,12 +23,9 @@ use parse::{
 use super::HeadlessWake;
 use super::app::HeadlessRenderArgs;
 use super::capture::clamped_dims_px;
-use super::frame::{SETTLE_PASSES, SettleReadyOutcome, SettleSummary};
+use super::frame::{SETTLE_PASSES, SettleReadyOutcome, SettleSummary, settle};
 use super::windows::HostedWindow;
 use super::{paint_traffic_lights, report_traffic_light_overlaps};
-
-/// Poll interval while `--settle` waits on `App::settle_ready`.
-const SETTLE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Identity key for continuing an already-open stage across consecutive monotone `at` shots.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,22 +184,43 @@ pub(super) fn run<S: 'static>(
                 win.menus.drain();
                 win.app.drain_updates(&mut win.menus);
                 win.app.frame(step);
-                if k == shot.target_frame && shot.settle {
-                    settle_shot_frame(&mut win, &wake, k, shot.at, &mut settle_summary);
+                let is_capture = k == shot.target_frame;
+                let settle_frame = is_capture && shot.settle;
+                if settle_frame {
+                    settle_shot_frame(&mut win, &wake, k, shot.at, has_comp, &mut settle_summary);
                 }
                 win.app.open_popup_headless();
                 total_frames_stepped += 1;
 
-                let is_capture = k == shot.target_frame;
                 if is_capture || has_comp || win.app.rt().has_pending_frame_captures() {
-                    sync_srgb_blend(&gpu.device, &mut renderer, win.app.rt_mut(), &mut target_format, &mut surface);
-                    if surface.as_ref().is_some_and(|s| s.wp != wp || s.hp != hp || s.format != target_format) {
-                        surface = None;
-                    }
-                    let surf = surface.get_or_insert_with(|| GpuSurface::new(&gpu.device, wp, hp, target_format, transparent));
                     let update_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+                    let prerendered = if settle_frame && has_comp {
+                        Some(render_settled_plan_compositor(
+                            &mut win,
+                            &gpu,
+                            &mut renderer,
+                            &mut target_format,
+                            &mut surface,
+                            &mut in_flight,
+                            &wake,
+                            k,
+                            shot.at,
+                            step,
+                            update_ms,
+                            (wp, hp),
+                            transparent,
+                            &mut settle_summary,
+                        ))
+                    } else {
+                        sync_srgb_blend(&gpu.device, &mut renderer, win.app.rt_mut(), &mut target_format, &mut surface);
+                        if surface.as_ref().is_some_and(|s| s.wp != wp || s.hp != hp || s.format != target_format) {
+                            surface = None;
+                        }
+                        None
+                    };
+                    let surf = surface.get_or_insert_with(|| GpuSurface::new(&gpu.device, wp, hp, target_format, transparent));
                     let px = render_and_maybe_readback(
-                        &mut win, &gpu, &mut renderer, surf, &mut in_flight, has_comp, step, update_ms, shot.scale, is_capture,
+                        &mut win, &gpu, &mut renderer, surf, &mut in_flight, has_comp, step, update_ms, shot.scale, is_capture, prerendered,
                     )
                     .map_err(|e| shot_start_err(shot.index, &e))?;
                     if is_capture {
@@ -392,52 +410,129 @@ fn settle_shot_frame(
     wake: &HeadlessWake,
     k: usize,
     real_t: f64,
+    has_comp: bool,
     summary: &mut SettleSummary,
 ) {
     win.app.settle_layout_passes(SETTLE_PASSES);
-    let Some(timeout) = win.app.settle_ready_timeout() else { return };
-    let start = crate::time::now();
-    if win.app.is_settle_ready() {
-        summary.record(SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 });
+    if has_comp {
         return;
     }
+    let Some(timeout) = win.app.settle_ready_timeout() else { return };
+    let mut animating = false;
+    summary.record(settle::wait_settle_ready_app(
+        win.app.as_mut(),
+        &win.shortcuts,
+        &mut win.menus,
+        wake,
+        k,
+        real_t,
+        timeout,
+        &mut animating,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settled_plan_compositor(
+    win: &mut HostedWindow,
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    target_format: &mut rune_gpu::TextureFormat,
+    surface: &mut Option<GpuSurface>,
+    in_flight: &mut crate::tooling::record::InFlight,
+    wake: &HeadlessWake,
+    k: usize,
+    real_t: f64,
+    step: f64,
+    update_ms: f64,
+    dims: (u32, u32),
+    transparent: bool,
+    summary: &mut SettleSummary,
+) -> rune_gpu::CommandEncoder {
+    let encode_pass = |win: &mut HostedWindow,
+                       renderer: &mut Renderer,
+                       target_format: &mut rune_gpu::TextureFormat,
+                       surface: &mut Option<GpuSurface>,
+                       dt: f64,
+                       pass_update_ms: f64|
+     -> rune_gpu::CommandEncoder {
+        sync_srgb_blend(&gpu.device, renderer, win.app.rt_mut(), target_format, surface);
+        if surface.as_ref().is_some_and(|s| s.wp != dims.0 || s.hp != dims.1 || s.format != *target_format) {
+            *surface = None;
+        }
+        let surf = surface.get_or_insert_with(|| GpuSurface::new(&gpu.device, dims.0, dims.1, *target_format, transparent));
+        prepare_gpu_resources(renderer, gpu, win.app.rt_mut(), dims, false);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let view = surf.alpha.as_ref().map_or(&surf.target.view, |a| &a.view);
+        let _comp_animating = win.app.render_compositor(HeadlessRenderArgs {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: view,
+            format: surf.format,
+            size: dims,
+            dt,
+            update_ms: pass_update_ms,
+            ui: renderer,
+        });
+        encoder
+    };
+    let ready_timeout = win.app.settle_ready_timeout();
+    let has_timeout = ready_timeout.is_some();
+    let ready_before_pass = win.app.is_settle_ready();
+    let mut encoder = encode_pass(win, renderer, target_format, surface, step, update_ms);
+    let (settled, mut ready_now, mut local_work) =
+        settle::compositor_pass_settled(win.app.as_mut(), ready_before_pass);
+    if settled {
+        if has_timeout {
+            summary.record(SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 });
+        }
+        return encoder;
+    }
+    let start = crate::time::now();
+    let timeout = ready_timeout.unwrap_or(settle::DEFAULT_COMPOSITOR_SETTLE_TIMEOUT);
     let deadline = start.checked_add(timeout);
+    let mut extra_passes = 0usize;
+    let mut animating = false;
     loop {
-        let remaining = deadline.map(|d| d.saturating_duration_since(crate::time::now()));
-        match remaining {
-            Some(r) if r.is_zero() => {}
-            Some(r) => { wake.wait_timeout(r.min(SETTLE_POLL_STEP)); }
-            None => { wake.wait_timeout(SETTLE_POLL_STEP); }
-        }
-        win.shortcuts.drain();
-        win.menus.drain();
-        win.app.drain_updates(&mut win.menus);
-        let ready_before = win.app.is_settle_ready();
-        win.app.frame(0.0);
-        win.app.settle_layout_passes(SETTLE_PASSES);
-        if ready_before || win.app.is_settle_ready() {
-            if !ready_before {
-                win.shortcuts.drain();
-                win.menus.drain();
-                win.app.drain_updates(&mut win.menus);
-                win.app.frame(0.0);
-                win.app.settle_layout_passes(SETTLE_PASSES);
+        let timed_out = deadline.is_some_and(|d| crate::time::now() >= d);
+        let cap_hit = ready_now && extra_passes >= settle::MAX_COMPOSITOR_SETTLE_PASSES;
+        if timed_out || cap_hit {
+            if let Some(outcome) =
+                settle::finish_compositor_settle_stop(has_timeout, ready_now, k, real_t, start)
+            {
+                summary.record(outcome);
             }
-            summary.record(SettleReadyOutcome {
-                ready: true,
-                timed_out: false,
-                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-            });
-            return;
+            return encoder;
         }
-        if deadline.is_some_and(|d| crate::time::now() >= d) {
-            let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "rune: --settle timed out on frame {k} (t={real_t:.3}s) after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)"
-            );
-            summary.record(SettleReadyOutcome { ready: false, timed_out: true, wait_ms });
-            return;
+        extra_passes += 1;
+        let submission = renderer.submit(&gpu.queue, encoder);
+        in_flight.push(submission);
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
+        in_flight.clear();
+        if !local_work && !ready_now {
+            settle::wait_for_settle_wake(wake, deadline);
         }
+        let ready_before = settle::pump_compositor_runtime(
+            win.app.as_mut(),
+            &win.shortcuts,
+            &mut win.menus,
+            &mut animating,
+        );
+        win.app.open_popup_headless();
+        encoder = encode_pass(win, renderer, target_format, surface, 0.0, 0.0);
+        let status = settle::compositor_pass_settled(win.app.as_mut(), ready_before);
+        if status.0 {
+            if has_timeout {
+                summary.record(SettleReadyOutcome {
+                    ready: true,
+                    timed_out: false,
+                    wait_ms: start.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+            return encoder;
+        }
+        ready_now = status.1;
+        local_work = status.2;
     }
 }
 
@@ -469,28 +564,35 @@ fn render_and_maybe_readback(
     update_ms: f64,
     scale: f32,
     read_pixels: bool,
+    prerendered: Option<rune_gpu::CommandEncoder>,
 ) -> Result<Option<Vec<u8>>, String> {
     let (wp, hp) = (surf.wp, surf.hp);
-    prepare_gpu_resources(renderer, gpu, win.app.rt_mut(), (wp, hp), false);
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let view = surf.alpha.as_ref().map_or(&surf.target.view, |a| &a.view);
-    if has_comp {
-        let _comp_animating = win.app.render_compositor(HeadlessRenderArgs {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            encoder: &mut encoder,
-            target: view,
-            format: surf.format,
-            size: (wp, hp),
-            dt: step,
-            update_ms,
-            ui: renderer,
-        });
-    } else {
-        let rt = win.app.rt_mut();
-        let clear = rt.clear_color_for([wp as f32, hp as f32]);
-        draw_ui(renderer, gpu, &mut encoder, view, rt, (wp, hp), clear);
-    }
+    let mut encoder = match prerendered {
+        Some(encoder) => encoder,
+        None => {
+            prepare_gpu_resources(renderer, gpu, win.app.rt_mut(), (wp, hp), false);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            if has_comp {
+                let _comp_animating = win.app.render_compositor(HeadlessRenderArgs {
+                    device: &gpu.device,
+                    queue: &gpu.queue,
+                    encoder: &mut encoder,
+                    target: view,
+                    format: surf.format,
+                    size: (wp, hp),
+                    dt: step,
+                    update_ms,
+                    ui: renderer,
+                });
+            } else {
+                let rt = win.app.rt_mut();
+                let clear = rt.clear_color_for([wp as f32, hp as f32]);
+                draw_ui(renderer, gpu, &mut encoder, view, rt, (wp, hp), clear);
+            }
+            encoder
+        }
+    };
     let captures = win.app.rt_mut().take_frame_captures();
     let pending_capture = if !captures.is_empty() {
         let src_texture = surf.alpha.as_ref().map_or(surf.target.texture(), |a| a.texture());
