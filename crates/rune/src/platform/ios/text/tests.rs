@@ -787,6 +787,7 @@ fn app_ime_harness(initial: AppImeState) -> IosHarness<AppImeState> {
         match ev {
             Ime::Preedit(t, ..) => s.ime_log.push(format!("preedit:{t}")),
             Ime::Commit(t) => s.ime_log.push(format!("commit:{t}")),
+            Ime::Disabled => s.ime_log.push("disabled".into()),
             _ => {}
         }
         true
@@ -863,4 +864,67 @@ fn race_11_field_ime_is_not_hijacked_by_dangling_app_composition() {
         "field IME must never leak into App::on_ime: {:?}",
         h.rt.state.ime_log
     );
+}
+
+#[test]
+fn race_12_terminal_caret_resign_while_idle_notifies_app_and_retap_reopens() {
+    #[derive(Default)]
+    struct TermState {
+        keyboard_up: bool,
+        disabled_count: u32,
+    }
+    fn term_view(s: &TermState, _: &mut Cx<TermState>) -> El {
+        let mut root = col()
+            .key("term")
+            .w_full()
+            .h_full()
+            .on_press(|st: &mut TermState, _: &mut Tx| st.keyboard_up = true);
+        if s.keyboard_up {
+            root = root.child(el().key("caret").ime_cursor().size(2.0, 18.0));
+        }
+        root
+    }
+    let spec = AppSpec::new("Term", (393.0, 852.0), TermState::default, term_view);
+    let app = App::new(spec).on_ime(|s, ev, _| {
+        if matches!(ev, Ime::Disabled) {
+            s.disabled_count += 1;
+            s.keyboard_up = false;
+            return true;
+        }
+        false
+    });
+    let mut h = IosHarness::from_app(app, TermState { keyboard_up: true, disabled_count: 0 });
+    let id1 = h.active_id().expect("initial terminal caret session");
+    assert!(matches!(h.active_target(), Some(KeyboardTarget::App { .. })));
+
+    // UIKit hides the keyboard while idle; repeat resign and dismiss_active are ignored.
+    let closed = h.sessions.on_resigned(id1).expect("active session");
+    assert!(h.sessions.on_resigned(id1).is_none());
+    assert!(h.sessions.dismiss_active().is_none());
+    h.rt.core_mut().queue_keyboard_closed(closed);
+
+    // Frame delivers Ime::Disabled, app unmounts caret, and sync retires without duplicate close.
+    h.rt.frame(1.0 / 60.0);
+    assert_eq!(h.rt.state.disabled_count, 1);
+    assert!(!h.rt.state.keyboard_up);
+    let out = h.sessions.sync(sample_runtime(h.rt.core_mut()));
+    assert_eq!(out.closed_target, None);
+    assert_eq!(out.effects, vec![SessionEffect::RetireResponder { id: id1, resign: false }]);
+    assert!(h.active_id().is_none());
+
+    // Subsequent tap re-mounts the caret and opens a fresh responder.
+    let fx = h.touch_key("term");
+    let id2 = h.active_id().expect("fresh terminal caret session");
+    assert_ne!(id1, id2);
+    assert!(matches!(fx.as_slice(), [SessionEffect::OpenResponder { id, .. }] if *id == id2));
+    assert_eq!(h.rt.state.disabled_count, 1);
+
+    // Dismissing (Active -> Dismissing) still emits one resign, and close_all does not duplicate.
+    assert_eq!(h.sessions.dismiss_active(), Some(SessionEffect::DismissResponder { id: id2 }));
+    assert_eq!(h.sessions.dismiss_active(), None);
+    assert!(h.sessions.on_resigned(id2).is_some());
+    assert!(h.sessions.on_resigned(id2).is_none());
+    let detached = h.sessions.close_all();
+    assert_eq!(detached.closed_target, None);
+    assert_eq!(detached.effects, vec![SessionEffect::RetireResponder { id: id2, resign: false }]);
 }

@@ -412,8 +412,9 @@ impl RuntimeCore {
     }
 
     /// Executes `Action::KeyboardClosed`: commits an open composition only if `target` is still
-    /// current; if an `App` target lost its `El::ime_cursor` caret while composing, drops its
-    /// abandoned preedit without writing it into the next editor.
+    /// current, and for a current `App` target also delivers `Ime::Disabled` to `App::on_ime`
+    /// even when idle. If an `App` target lost its `El::ime_cursor` caret while composing, drops
+    /// its abandoned preedit without writing it into the next editor.
     pub(in crate::runtime) fn run_keyboard_closed_impl(
         &mut self,
         app: &mut dyn AppDriver,
@@ -429,14 +430,39 @@ impl RuntimeCore {
                     self.finish_field_composition_inner(app, one, false)
                 }
                 KeyboardTarget::App { path, .. } => {
+                    if !app.has_on_ime() {
+                        return false;
+                    }
+                    let mut live = None;
+                    let mut local = None;
+                    let mut ran = false;
                     if self.app_ime_composing(app)
                         && self.edit.app_ime_owner.as_deref().is_none_or(|o| o == path)
+                        && let Some(text) = self.edit.take_app_ime_composing()
                     {
-                        let Some(text) = self.edit.take_app_ime_composing() else { return false };
                         self.edit.app_ime_owner = None;
-                        return self.app_ime_event(app, &Ime::Commit(text), one);
+                        let mut commit_tx = self.transaction(app);
+                        let took = self.app_ime_event(app, &Ime::Commit(text), &mut commit_tx);
+                        crate::runtime::fold_live(&mut live, took, &commit_tx);
+                        crate::runtime::fold_local(&mut local, took, &commit_tx);
+                        if took && commit_tx.live_only {
+                            commit_tx.strip_live_only_motion();
+                        }
+                        merge(one, commit_tx);
+                        ran |= took;
                     }
-                    false
+                    let mut disabled_tx = self.transaction(app);
+                    let took = self.app_ime_event(app, &Ime::Disabled, &mut disabled_tx);
+                    crate::runtime::fold_live(&mut live, took, &disabled_tx);
+                    crate::runtime::fold_local(&mut local, took, &disabled_tx);
+                    if took && disabled_tx.live_only {
+                        disabled_tx.strip_live_only_motion();
+                    }
+                    merge(one, disabled_tx);
+                    ran |= took;
+                    one.live_only = ran && live == Some(true);
+                    one.local_only = ran && !one.live_only && local == Some(true);
+                    ran
                 }
             };
         }

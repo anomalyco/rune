@@ -521,8 +521,10 @@ fn ios_keyboard_target_app_and_touch_press_into_field_preserve_live_only_isolati
     rt.frame(1.0 / 60.0);
     assert_eq!((rt.stats.commits - commits0, rt.live_only_events() - skips0), (0, 3));
 
+    rt.state.log.clear();
     rt.core_mut().queue_keyboard_closed(target);
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, [r#"Commit("ね")"#, "Disabled"]);
     assert_eq!((rt.stats.commits - commits0, rt.live_only_events() - skips0), (0, 4));
 
     // 2. Touch press into a `text_input` mid-app-composition finishes `App::on_ime` via
@@ -628,4 +630,49 @@ fn ios_keyboard_target_app_and_touch_press_into_field_preserve_live_only_isolati
     assert_eq!(drag_rt.stats.commits, commits_before_drag + 1, "text drag drop must commit");
     assert_eq!(drag_rt.live_only_events(), skips_before_drag);
     assert!(drag_rt.wake_deadline().is_some(), "wake_after from finish_ime_before_edit merges");
+}
+
+#[test]
+fn ios_keyboard_closed_on_idle_app_target_delivers_disabled_and_commits_state() {
+    let mut rt = app_ime_rt(AppImeState {
+        live_only: false,
+        bump_view: true,
+        nudge_caret: false,
+        ..AppImeState::default()
+    });
+    rt.check_live_only(false);
+    let target = rt.core().keyboard_target().expect("app keyboard target");
+    assert!(matches!(target, KeyboardTarget::App { .. }), "{target:?}");
+    assert!(!rt.core().edit.app_ime_composing());
+    let commits0 = rt.stats.commits;
+    let skips0 = rt.live_only_events();
+
+    rt.core_mut().queue_keyboard_closed(target.clone());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, ["Disabled"]);
+    assert_eq!(rt.state.view_count, 1);
+    assert_eq!(rt.stats.commits, commits0 + 1, "idle App KeyboardClosed must commit state");
+    assert_eq!(rt.live_only_events(), skips0);
+
+    // Mixed `live_only` across mid-composition `Commit` (live_only + animated) and `Disabled`
+    // (non-live) folds to a commit and strips `Commit`'s motion before merging.
+    rt.state.live_only = true;
+    rt.state.ask_animated = true;
+    rt.state.bump_view = false;
+    rt.state.disabled_override = Some((true, false, false));
+    rt.core_mut().queue_keyboard_edit(
+        target.clone(),
+        KeyboardEdit::Ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new())),
+    );
+    rt.frame(1.0 / 60.0);
+    rt.state.log.clear();
+    let mut frame_tx = Tx::default();
+    let res = {
+        let (core, mut app) = rt.split_mut();
+        core.run_action(&mut app, Action::KeyboardClosed(target), None, None, &mut frame_tx)
+    };
+    assert!(res.ran, "non-live Disabled after live_only Commit commits");
+    assert!(!frame_tx.asked_motion, "live_only Commit motion must be stripped before merge");
+    assert_eq!(rt.state.log, [r#"Commit("か")"#, "Disabled"]);
+    assert!(!rt.core().edit.app_ime_composing());
 }
