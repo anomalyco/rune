@@ -10,10 +10,19 @@ use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::{Type, ValidatedModule};
 
+/// Reachable module-scope `var<private>` global and its optional AST initializer.
+#[derive(Clone)]
+pub(super) struct PrivateGlobal {
+    pub(super) name: String,
+    pub(super) ty: Type,
+    pub(super) init: Option<Expr>,
+}
+
 /// Reachable module globals (with assigned Metal slots) and reachable function names.
 pub(super) struct ResolvedGlobals {
     pub(super) globals: Vec<GlobalSlot>,
     pub(super) workgroup_globals: Vec<(String, Type)>,
+    pub(super) private_globals: Vec<PrivateGlobal>,
     /// `Some` when `opts.entry_point` is set (transitively reachable functions from that entry
     /// point); `None` when emitting the full module.
     pub(super) reachable_fns: Option<HashSet<String>>,
@@ -93,6 +102,7 @@ pub(super) fn resolve_globals(
 
     let mut globals = Vec::new();
     let mut workgroup_globals = Vec::new();
+    let mut private_globals = Vec::new();
 
     for g in module.globals() {
         if !is_reachable(&g.name) {
@@ -103,6 +113,13 @@ pub(super) fn resolve_globals(
             continue;
         }
         if g.space == AddressSpace::Private {
+            let init = module
+                .ast
+                .globals
+                .iter()
+                .find(|ag| ag.name == g.name)
+                .and_then(|ag| ag.init.clone());
+            private_globals.push(PrivateGlobal { name: g.name.clone(), ty: g.ty.clone(), init });
             continue;
         }
         let slot = if g.space == AddressSpace::Immediate {
@@ -146,7 +163,7 @@ pub(super) fn resolve_globals(
         });
     }
 
-    Ok(ResolvedGlobals { globals, workgroup_globals, reachable_fns })
+    Ok(ResolvedGlobals { globals, workgroup_globals, private_globals, reachable_fns })
 }
 
 pub(super) fn alloc_slot(
