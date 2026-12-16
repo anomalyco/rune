@@ -689,20 +689,26 @@ pub(crate) struct StagedTextureWritePlan {
     pub total_bytes: u64,
 }
 
-/// Validates mip/plane bounds, full-subresource depth-stencil coverage, block alignment, and
-/// 256-byte row pitch / 512-byte multi-layer slice sizing for a resolved staged texture write.
+/// Validates single-sample destination, mip/plane bounds, full-subresource depth-stencil coverage,
+/// block alignment, and 256-byte row pitch / 512-byte multi-layer slice sizing for a staged write.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_staged_texture_write(
     format: types::TextureFormat,
     dimension: types::TextureDimension,
     tex_size: types::Extent3d,
     mip_level_count: u32,
+    sample_count: u32,
     mip_level: u32,
     origin: types::Origin3d,
     layout: types::TexelCopyBufferLayout,
     size: types::Extent3d,
     resolved: ResolvedTextureCopyPlane,
 ) -> Result<StagedTextureWritePlan, Dx12Error> {
+    if sample_count != 1 {
+        return Err(Dx12Error::InvalidArgument(
+            "write_texture does not support multisampled textures".into(),
+        ));
+    }
     if mip_level >= mip_level_count {
         return Err(Dx12Error::InvalidArgument("write_texture mip_level out of range".into()));
     }

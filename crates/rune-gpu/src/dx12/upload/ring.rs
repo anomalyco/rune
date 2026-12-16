@@ -453,7 +453,7 @@ impl UploadRing {
         }
         let resolved = resolve_dx12_texture_copy(dst, aspect)?;
         let plan = plan_staged_texture_write(
-            dst.format, dst.dimension, dst.size, dst.mip_level_count,
+            dst.format, dst.dimension, dst.size, dst.mip_level_count, dst.sample_count,
             mip_level, origin, layout, size, resolved,
         )?;
         if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {

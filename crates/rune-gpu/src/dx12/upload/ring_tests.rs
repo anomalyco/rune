@@ -24,7 +24,7 @@ fn stage_plan(
     size: Extent3d,
 ) -> Result<StagedTextureWritePlan, Dx12Error> {
     let resolved = resolve_texture_copy_plane(fmt, raw, 0, aspect)?;
-    plan_staged_texture_write(fmt, dim, tex_size, mips, mip, origin, layout, size, resolved)
+    plan_staged_texture_write(fmt, dim, tex_size, mips, 1, mip, origin, layout, size, resolved)
 }
 
 #[test]
@@ -219,4 +219,26 @@ fn staged_write_rejects_short_row_stride_and_out_of_range_mip() {
         stage_plan(Tf::NV12, DXGI_FORMAT_NV12, Td::D2, ext, 1, 0, Origin3d::ZERO, Ta::All, PACKED, empty),
         Err(Dx12Error::InvalidArgument(_))
     ));
+}
+
+#[test]
+fn staged_write_rejects_multisampled_destinations() {
+    let ext = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+    let empty = Extent3d { width: 0, height: 0, depth_or_array_layers: 1 };
+    for samples in [2, 4] {
+        for (fmt, raw, aspect, size) in [
+            (Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM, Ta::All, ext),
+            (Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM, Ta::All, empty),
+            (Tf::Depth24PlusStencil8, DXGI_FORMAT_R24G8_TYPELESS, Ta::StencilOnly, ext),
+        ] {
+            let resolved = resolve_texture_copy_plane(fmt, raw, 0, aspect).expect("valid aspect");
+            let res = plan_staged_texture_write(
+                fmt, Td::D2, ext, 1, samples, 0, Origin3d::ZERO, PACKED, size, resolved,
+            );
+            assert!(
+                matches!(res, Err(Dx12Error::InvalidArgument(msg)) if msg.contains("multisampled")),
+                "expected multisampled rejection for ({fmt:?}, {aspect:?}, samples={samples}, size={size:?})"
+            );
+        }
+    }
 }
