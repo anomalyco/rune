@@ -156,21 +156,26 @@ impl<S: 'static> Runtime<S> {
         self.core().snapshot_static_html(opts)
     }
 
+    #[cfg(any(target_arch = "wasm32", feature = "headless", test))]
     #[inline(always)]
     pub(crate) fn page_mode(&mut self) { self.core_mut().page_mode(); }
 
+    #[cfg(any(target_arch = "wasm32", feature = "headless", test))]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn page_height(&self) -> f32 { self.core().page_height() }
 
+    #[cfg(any(target_arch = "wasm32", feature = "headless", test))]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn set_band(&mut self, band: f32, view: f32) -> bool { self.core_mut().set_band(band, view) }
 
+    #[cfg(any(target_arch = "wasm32", feature = "headless", test))]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn set_page_scroll(&mut self, y: f32) -> bool { self.core_mut().set_page_scroll(y) }
 
+    #[cfg(any(target_arch = "wasm32", feature = "headless", test))]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn page_scroll_y(&self) -> f32 { self.core().page_scroll_y() }
@@ -179,6 +184,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn page_window(&self) -> (f32, f32) { self.core().page_window() }
 
+    #[cfg(any(target_arch = "wasm32", feature = "headless", test))]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn set_page_scroll_x(&mut self, path: &str, x: f32) -> bool { self.core_mut().set_page_scroll_x(path, x) }
