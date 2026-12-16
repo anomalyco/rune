@@ -101,3 +101,322 @@ fn dormant_settled_tracks_fast_out_active_queries_while_preserving_read_values()
     store.mark_reflow(node, TEST_X);
     assert!(!store.is_reflowing(node, TEST_X));
 }
+
+#[test]
+fn pre_compaction_dead_track_ids_never_alias_survivors_or_fresh_allocations() {
+    use crate::scene::{Mount, NodeSpec, Scene};
+    use crate::value::Rect;
+
+    // 1. `live_tracks > 0` compaction in `Scene` (all tracks `scene_owned`).
+    let mut scene = Scene::new();
+    let stay = NodeId(1);
+    let dead = NodeId(2);
+    let survivor = NodeId(500);
+    let box_rect = Rect::new(0.0, 0.0, 20.0, 20.0);
+    scene.insert(stay, NodeSpec::new(box_rect), Mount::Initial);
+    scene.set(stay, prop::OPACITY, 0.25);
+    scene.insert(dead, NodeSpec::new(box_rect), Mount::Initial);
+    scene.set(dead, prop::OPACITY, 0.35);
+    for i in 10..210u64 {
+        let id = NodeId(i);
+        scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
+        scene.set(id, prop::OPACITY, 0.5);
+    }
+    scene.insert(survivor, NodeSpec::new(box_rect), Mount::Initial);
+    scene.set(survivor, prop::OPACITY, 0.75);
+    scene.set(survivor, prop::SCALE, 1.25);
+    scene.frame_at(0.0);
+
+    let stay_id = scene.store().track_id(stay, prop::OPACITY).expect("stay opacity track");
+    let dead_id = scene.store().track_id(dead, prop::OPACITY).expect("dead opacity track");
+    let survivor_op_old = scene.store().track_id(survivor, prop::OPACITY).expect("survivor opacity");
+    let survivor_sc_old = scene.store().track_id(survivor, prop::SCALE).expect("survivor scale");
+
+    scene.animate(survivor, prop::OPACITY, 0.6, Curve::linear(0.05));
+    scene.frame_at(0.1);
+    assert_eq!(scene.store().active_len(), 0);
+
+    scene.unmount(dead);
+    for i in 10..210u64 {
+        scene.unmount(NodeId(i));
+    }
+    scene.shrink_to_live();
+
+    let survivor_op_new = scene.store().track_id(survivor, prop::OPACITY).expect("remapped opacity");
+    let survivor_sc_new = scene.store().track_id(survivor, prop::SCALE).expect("remapped scale");
+    assert_eq!(scene.store().track_id(stay, prop::OPACITY), Some(stay_id));
+    assert!(scene.store().contains(stay_id));
+    assert_eq!(survivor_op_new.index_usize(), dead_id.index_usize());
+    assert!(survivor_op_new.generation_raw() > dead_id.generation_raw());
+    assert!(survivor_sc_new.generation_raw() > dead_id.generation_raw());
+    assert!(!scene.store().contains(dead_id), "dead handle must not alias relocated survivor");
+    assert!(!scene.store().contains(survivor_op_old), "pre-relocation handle must not remain valid");
+    assert!(!scene.store().contains(survivor_sc_old));
+    assert!(scene.store().contains(survivor_op_new));
+    assert!(scene.store().contains(survivor_sc_new));
+
+    let settled_track = scene
+        .store()
+        .events()
+        .iter()
+        .find_map(|ev| match *ev {
+            MotionEvent::Settled { track, node, prop: ev_prop } if node == survivor && ev_prop == prop::OPACITY.id => Some(track),
+            _ => None,
+        })
+        .expect("survivor Settled event retained");
+    assert_eq!(settled_track, survivor_op_new, "Settled event remaps both index and generation");
+
+    // Second shrink_to_live is idempotent: zero reallocations and no generation bump.
+    let gen_after = scene.store().min_generation;
+    let ptr_after = scene.store().t_meta.as_ptr();
+    let bytes_after = scene.store().estimated_bytes();
+    scene.shrink_to_live();
+    assert_eq!(scene.store().min_generation, gen_after);
+    assert_eq!(scene.store().t_meta.as_ptr(), ptr_after);
+    assert_eq!(scene.store().estimated_bytes(), bytes_after);
+    assert_eq!(scene.store().track_id(survivor, prop::OPACITY), Some(survivor_op_new));
+
+    // Cached hot (OPACITY) and cold (SCALE) handles in Scene stay valid on subsequent re-present.
+    scene.set(survivor, prop::BLUR, 2.0);
+    scene.frame_at(0.2);
+    let presented = scene.presented(survivor).expect("survivor presented");
+    assert!((presented.opacity - 0.6).abs() < 1e-6);
+    assert!((presented.transform.scale.x - 1.25).abs() < 1e-6);
+
+    // 2. `live_tracks == 0` compaction prevents aliasing fresh allocations and wraps MAX -> MIN.
+    let mut store = AnimationStore::new();
+    for i in 0..150u64 {
+        store.set(NodeId(i), TEST_X, i as f32);
+    }
+    let first_dead = store.track_id(NodeId(0), TEST_X).expect("slot 0 track");
+    for i in 0..150u64 {
+        store.remove(NodeId(i), TEST_X);
+    }
+    assert!(store.compact_with_remap().is_some());
+    let empty_gen = store.min_generation;
+    assert_eq!(store.compact_with_remap(), None, "second empty compact is a no-op");
+    assert_eq!(store.min_generation, empty_gen);
+
+    let fresh = store.set(NodeId(999), TEST_X, 7.0);
+    assert_eq!(fresh.index_usize(), 0);
+    assert!(fresh.generation_raw() > first_dead.generation_raw());
+    assert!(!store.contains(first_dead));
+    assert!(store.contains(fresh));
+
+    for i in 0..150u64 {
+        store.set(NodeId(1000 + i), TEST_X, i as f32);
+    }
+    store.set_track_generation_for_test(fresh, NonZeroU32::MAX);
+    store.remove(NodeId(999), TEST_X);
+    for i in 0..150u64 {
+        store.remove(NodeId(1000 + i), TEST_X);
+    }
+    assert!(store.compact_with_remap().is_some());
+    assert_eq!(store.min_generation, NonZeroU32::MIN, "u32::MAX wraps cleanly to 1");
+    let wrapped = store.set(NodeId(2000), TEST_X, 9.0);
+    assert_eq!(wrapped.generation_raw(), 1);
+}
+
+#[test]
+fn idle_shrink_to_live_preserves_live_external_and_phase_animator_track_ids() {
+    use crate::choreo::{PhaseAnimator, When};
+    use crate::scene::{Mount, NodeSpec, Scene};
+    use crate::value::Rect;
+
+    let mut scene = Scene::new();
+    let box_rect = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for i in 1000..1200u64 {
+        let id = NodeId(i);
+        scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
+        scene.set(id, prop::OPACITY, 0.5);
+    }
+
+    let ext_node = NodeId(1);
+    let phase_node = NodeId(2);
+    scene.insert(ext_node, NodeSpec::new(box_rect), Mount::Initial);
+    scene.insert(phase_node, NodeSpec::new(box_rect), Mount::Initial);
+    let ext_id = scene.store_mut().set(ext_node, TEST_X, 10.0);
+
+    let mut ph = PhaseAnimator::new()
+        .phase(|ops| {
+            ops.animate(phase_node, prop::OPACITY, 1.0, Curve::linear(0.05));
+        })
+        .phase(|ops| {
+            ops.animate(phase_node, prop::OPACITY, 0.2, Curve::linear(0.05));
+        })
+        .phase(|ops| {
+            ops.animate(phase_node, prop::OPACITY, 0.9, Curve::linear(0.05));
+        })
+        .advance_on(When::Settled)
+        .hold(0.5)
+        .once();
+    scene.set_time(0.0);
+    ph.tick(scene.store_mut());
+    assert_eq!(ph.current(), 1);
+    let phase_id = scene.store().track_id(phase_node, prop::OPACITY).expect("phase track");
+
+    // Trailing scene-owned tracks beyond the live external tracks.
+    for i in 2000..2200u64 {
+        let id = NodeId(i);
+        scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
+        scene.set(id, prop::OPACITY, 0.5);
+    }
+    let trailing_dead = scene.store().track_id(NodeId(2199), prop::OPACITY).expect("trailing track");
+
+    // Let phase 1 settle so the animator sits in its idle 0.5 s hold (`active_len == 0`).
+    scene.frame_at(0.1);
+    assert_eq!(scene.store().active_len(), 0);
+    scene.set_time(0.1);
+    ph.tick(scene.store_mut());
+
+    let peak_lane_cap = scene.store().lane_capacity();
+    let peak_index_cap = scene.store().index.capacity();
+    let peak_head_cap = scene.store().node_head.capacity();
+    for i in 1000..1200u64 {
+        scene.unmount(NodeId(i));
+    }
+    for i in 2000..2200u64 {
+        scene.unmount(NodeId(i));
+    }
+
+    scene.shrink_to_live();
+    assert!(scene.store().contains(ext_id), "external TrackId stays valid across idle shrink");
+    assert_eq!(scene.store().track_id(ext_node, TEST_X), Some(ext_id));
+    assert!(scene.store().contains(phase_id), "PhaseAnimator TrackId stays valid across hold shrink");
+    assert_eq!(scene.store().track_id(phase_node, prop::OPACITY), Some(phase_id));
+    assert_eq!(scene.store().t_meta.len(), ext_id.index_usize().max(phase_id.index_usize()) + 1);
+    assert!(scene.store().lane_capacity() < peak_lane_cap / 2);
+    assert!(scene.store().index.capacity() < peak_index_cap);
+    assert!(scene.store().node_head.capacity() < peak_head_cap);
+    assert!(!scene.store().contains(trailing_dead));
+
+    // Second idle shrink with external tracks is idempotent (no further min_generation bump).
+    let gen_after = scene.store().min_generation;
+    let bytes_after = scene.store().estimated_bytes();
+    scene.shrink_to_live();
+    assert_eq!(scene.store().min_generation, gen_after);
+    assert_eq!(scene.store().estimated_bytes(), bytes_after);
+
+    // PhaseAnimator advances cleanly after its hold expires.
+    scene.set_time(0.7);
+    ph.tick(scene.store_mut());
+    assert_eq!(ph.current(), 2);
+    scene.frame_at(1.0);
+    assert!((scene.store().get(phase_node, prop::OPACITY).unwrap() - 0.9).abs() < 1e-3);
+
+    // Direct store check: trailing dead slots shrink all the way to the 64-slot floor and bump gen.
+    let mut store = AnimationStore::new();
+    let head_ext = store.set(NodeId(1), TEST_X, 1.0);
+    for i in 2..202u64 {
+        store.set(NodeId(i), TEST_X, i as f32);
+    }
+    let tail_dead = store.track_id(NodeId(2), TEST_X).expect("slot 1 dead candidate");
+    for i in 2..202u64 {
+        store.remove(NodeId(i), TEST_X);
+    }
+    assert_eq!(store.compact_with_remap(), None);
+    assert!(store.contains(head_ext));
+    assert_eq!(store.t_meta.len(), 1);
+    assert!(store.t_meta.capacity() <= 64);
+    assert!(store.track_free.is_empty());
+    let pushed = store.set(NodeId(300), TEST_X, 3.0);
+    assert_eq!(pushed.index_usize(), 1);
+    assert!(pushed.generation_raw() > tail_dead.generation_raw());
+    assert!(!store.contains(tail_dead));
+}
+
+#[test]
+fn sub_clocks_reclaim_on_shrink_and_infinite_delay_or_nan_time_never_corrupt_store() {
+    use crate::curve::AnimExt;
+
+    let mut store = AnimationStore::new();
+    for i in 0..80u64 {
+        store.set_node_time_scale(NodeId(100 + i), 2.0 + i as f32 * 0.1);
+    }
+    let keep = NodeId(1);
+    store.set_node_time_scale(keep, 0.5);
+    let keep_id = store.set(keep, TEST_X, 0.0);
+    store.animate(keep, TEST_X, 100.0, Curve::linear(1.0));
+    store.tick_at(0.2);
+
+    for i in 0..80u64 {
+        store.remove_node(NodeId(100 + i));
+    }
+    assert!(store.clocks_sparse());
+    assert_eq!(store.compact_with_remap(), None);
+    assert_eq!(store.clocks.len(), 2, "sentinel plus one surviving sub-clock");
+    assert!(store.clock_free.is_empty() && store.clock_free.capacity() == 0);
+    assert_eq!(store.node_clock.len(), 1);
+    assert!(store.node_clock.capacity() <= 32);
+    assert_eq!(store.t_clock[keep_id.index_usize()], 1);
+    assert!(!store.clocks_sparse());
+    assert!((store.node_time_scale(keep) - 0.5).abs() < 1e-6);
+    assert!((store.node_time(keep) - 0.1).abs() < 1e-12);
+
+    // Remapped sub-clock keeps advancing smoothly at 0.5x.
+    store.tick_at(1.2);
+    assert!((store.get(keep, TEST_X).unwrap() - 60.0).abs() < 1e-2);
+
+    // Non-finite `set_time` is ignored without corrupting store or sub-clock time.
+    let now_before = store.now();
+    let sub_before = store.node_time(keep);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        store.set_time(bad);
+        assert_eq!(store.now(), now_before);
+        assert_eq!(store.node_time(keep), sub_before);
+    }
+
+    // Releasing the last scaled node triggers full sub-clock release on compaction.
+    store.set_node_time_scale(keep, 1.0);
+    store.remove_node(keep);
+    assert!(store.clocks_sparse());
+    assert!(store.compact_with_remap().is_some());
+    assert_eq!(store.clocks.capacity(), 0);
+    assert_eq!(store.clock_free.capacity(), 0);
+    assert_eq!(store.node_clock.capacity(), 0);
+    assert!(!store.clocks_sparse());
+    assert_eq!(store.compact_with_remap(), None);
+
+    // Non-finite `set_time` is also ignored when `node_clock` is empty, while finite advances.
+    store.set_time(2.0);
+    assert_eq!(store.now(), 2.0);
+    store.set_time(f64::NAN);
+    assert_eq!(store.now(), 2.0);
+
+    // Non-finite delays (`+Inf`, `-Inf`, `NaN`) normalize to 0.0 and never leave orphaned Pending.
+    let n = NodeId(50);
+    let id = store.set(n, TEST_X, 0.0);
+    let l0 = store.t_lane0[id.index_usize()] as usize;
+    for (idx, bad_delay) in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN].into_iter().enumerate() {
+        let target = (idx as f32 + 1.0) * 10.0;
+        let t0 = store.now();
+        store.animate(n, TEST_X, target, Curve::linear(0.1).delay(bad_delay));
+        assert_eq!(store.l_pending[l0], NONE);
+        assert_eq!(store.waiting_until(), None);
+        store.tick_at(t0 + 0.05);
+        let mid = store.get(n, TEST_X).unwrap();
+        assert!(mid > target - 10.0 && mid < target, "delay {bad_delay:?} started immediately: {mid}");
+        store.tick_at(t0 + 0.2);
+        assert_eq!(store.get(n, TEST_X), Some(target));
+        assert!(store.is_settled(id));
+        assert_eq!(store.l_pending[l0], NONE);
+    }
+    assert!(store.pending.is_empty());
+
+    let n2 = NodeId(51);
+    let id2 = store.set(n2, TEST_XY, Vec2::ZERO);
+    let l2 = store.t_lane0[id2.index_usize()] as usize;
+    let t0 = store.now();
+    store.animate_axes_2(
+        id2.index_usize(),
+        [20.0, 40.0],
+        [Curve::linear(0.1).delay(f32::INFINITY), Curve::linear(0.1).delay(f32::NAN)],
+        [0.0, 0.0],
+    );
+    assert_eq!(store.l_pending[l2], NONE);
+    assert_eq!(store.l_pending[l2 + 1], NONE);
+    assert!(store.pending.is_empty());
+    store.tick_at(t0 + 0.2);
+    assert_eq!(store.get(n2, TEST_XY), Some(Vec2::new(20.0, 40.0)));
+    assert!(store.is_settled(id2));
+}

@@ -253,8 +253,9 @@ impl Scene {
         //     stale handles never pin `HotTrackSlab` slots while other animations run.
         self.prune_stale_hot_tracks();
 
-        // 5. Compact animation-store lanes/extra/pending while active (preserving external
-        //    `TrackId`s), or full track+lane arrays once idle; otherwise trim transient buffers.
+        // 5. Compact animation-store lanes/extra/pending/clocks while active or while external
+        //    (`!scene_owned`) tracks are live (preserving their `TrackId`s), or full track+lane
+        //    arrays once idle with only scene-owned tracks; otherwise trim transient buffers.
         if let Some(track_remap) = self.store.compact_with_remap() {
             for node in &mut self.nodes {
                 if !node.is_alive() || node.hot_slot == NONE {
@@ -264,7 +265,7 @@ impl Scene {
                 for (h, slot) in self.hot_tracks.slot_mut(hot_slot).iter_mut().enumerate() {
                     if let Some(id) = slot {
                         if let Some(&new_idx) = track_remap.get(id.index_usize()) && new_idx != NONE {
-                            id.set_index(new_idx);
+                            *id = self.store.id_of(new_idx as usize);
                         } else {
                             *slot = None;
                             node.track_mask &= !(1u16 << HOT_PROPS[h].0);
@@ -280,7 +281,7 @@ impl Scene {
                 let nodes = &mut self.nodes;
                 self.cold_tracks.retain(|&key, id| {
                     if let Some(&new_idx) = track_remap.get(id.index_usize()) && new_idx != NONE {
-                        id.set_index(new_idx);
+                        *id = self.store.id_of(new_idx as usize);
                         true
                     } else {
                         let (slot, prop_id) = split_cold_track_key(key);
@@ -294,7 +295,7 @@ impl Scene {
             if !self.presence_opacity_tracks.is_empty() {
                 self.presence_opacity_tracks.retain(|_, id| {
                     if let Some(&new_idx) = track_remap.get(id.index_usize()) && new_idx != NONE {
-                        id.set_index(new_idx);
+                        *id = self.store.id_of(new_idx as usize);
                         true
                     } else {
                         false
