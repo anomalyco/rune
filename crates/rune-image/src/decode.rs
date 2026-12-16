@@ -28,7 +28,7 @@ pub(crate) use queue::{
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "ico"))]
 pub(crate) use png::decode_png_rgba;
 #[cfg(feature = "png")]
-pub(crate) use png::png_buffer_to_rgba8;
+pub(crate) use png::png_filter_overhead;
 #[cfg(feature = "svg-raster")]
 pub(crate) use raster::decode_svg_embedded_raster;
 #[cfg(any(

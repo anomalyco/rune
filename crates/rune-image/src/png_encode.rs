@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Lossless PNG encoding of in-memory straight-alpha sRGB RGBA8 pixels.
 //!
-//! Encodes straight-alpha sRGB RGBA8 buffers directly via the `png` crate without needing an
+//! Encodes straight-alpha sRGB RGBA8 buffers directly via `rune_codecs::png` without needing an
 //! [`crate::ImageCache`], tagging output streams with an `sRGB` (Perceptual) chunk so straight
 //! alpha — including non-zero RGB channels under `alpha == 0` — round-trips bit-exactly across
 //! native and `wasm32` targets.
@@ -86,21 +86,12 @@ pub fn encode_png_rgba8(
     {
         validate_png_rgba8_dims(width, height, rgba.len())?;
 
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        let mut writer = enc
-            .write_header()
-            .map_err(|e| ImageError(format!("PNG encode failed: {e}")))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|e| ImageError(format!("PNG encode failed: {e}")))?;
-        writer
-            .finish()
-            .map_err(|e| ImageError(format!("PNG encode failed: {e}")))?;
-        Ok(out)
+        let opts = rune_codecs::png::EncodeOptions {
+            srgb: Some(rune_codecs::png::SrgbIntent::Perceptual),
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        rune_codecs::png::encode_rgba8_with_options(width, height, rgba, &opts)
+            .map_err(|e| ImageError(format!("PNG encode failed: {e}")))
     }
 }
 

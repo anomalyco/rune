@@ -10,21 +10,16 @@ fn encode_png_rgba(w: u32, h: u32, rgba: &[u8], icc: Option<Vec<u8>>) -> Vec<u8>
 }
 
 fn encode_fast_rgb_png(w: u32, h: u32, row_fn: impl Fn(u32) -> Vec<u8>) -> Vec<u8> {
-    use std::io::Write;
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.set_filter(png::Filter::NoFilter);
-    let mut writer = enc.write_header().unwrap();
-    let mut stream = writer.stream_writer().unwrap();
+    let mut raw = Vec::with_capacity(w as usize * h as usize * 3);
     for y in 0..h {
-        stream.write_all(&row_fn(y)).unwrap();
+        raw.extend_from_slice(&row_fn(y));
     }
-    stream.finish().unwrap();
-    drop(writer);
-    out
+    let opts = rune_codecs::png::EncodeOptions {
+        compression: 1,
+        filter: rune_codecs::png::FilterStrategy::None,
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    rune_codecs::png::encode_rgb8_with_options(w, h, &raw, &opts).unwrap()
 }
 
 fn encode_rgb_jpeg(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {

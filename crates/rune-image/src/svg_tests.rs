@@ -101,34 +101,40 @@ fn gzip_fixed_ascii(data: &[u8]) -> Vec<u8> {
     gz
 }
 
-/// Encodes `data` as a valid gzip stream using a dynamic-Huffman DEFLATE block.
+/// Encodes `data` as a valid gzip stream using a complete dynamic-Huffman DEFLATE block.
 fn gzip_dynamic_ascii(data: &[u8]) -> Vec<u8> {
-    // 257 literal/end symbols: assign 8 bits to symbols 0..=127 and 256, and 1 unused 1-bit distance.
-    // Even simpler: use 9-bit codes for 0..=256 (257 symbols -> 257/512 < 1? No, canonical tree is valid
-    // when not oversubscribed, and 257 * 2^-9 = 257/512 < 1).
+    // 257 literal/end symbols forming a strictly complete RFC 1951 Huffman tree:
+    // symbols 0..=254 have length 8 (255/256), symbols 255 and 256 have length 9 (2/512),
+    // total Kraft sum = 512/512 = 1.0, plus 1 unused distance symbol of length 0.
     let mut bw = BitWriter::new();
     bw.write_bits(1, 1); // BFINAL = 1
     bw.write_bits(2, 2); // BTYPE = 2 (dynamic)
     bw.write_bits(0, 5); // HLIT = 257
     bw.write_bits(0, 5); // HDIST = 1
     bw.write_bits(15, 4); // HCLEN = 19
-    // Code-length alphabet: give symbols 0, 9, 17, 18 two-bit codes (2 bits each -> 4/4 = 1.0).
+    // Code-length alphabet: give symbols 0, 8, 9, 17 two-bit codes (2 bits each -> 4/4 = 1.0).
     // Order: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
-    let cl_lens = [0u32, 2, 2, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let cl_lens = [0u32, 2, 0, 2, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     for &l in &cl_lens {
         bw.write_bits(l, 3);
     }
-    // Canonical 2-bit codes sorted by symbol: 0 -> 00, 9 -> 01, 17 -> 10, 18 -> 11.
-    // Emit 257 lengths of 9 (for literals 0..=255 and EOB 256), plus 1 length of 0 (dist 0).
-    for _ in 0..257 {
-        bw.write_huff(0b01, 2); // symbol 9
+    // Canonical 2-bit codes sorted by symbol: 0 -> 00, 8 -> 01, 9 -> 10, 17 -> 11.
+    // Emit 255 lengths of 8 (0..=254), 2 lengths of 9 (255 and EOB 256), plus 1 length of 0.
+    for _ in 0..255 {
+        bw.write_huff(0b01, 2); // symbol 8
     }
+    bw.write_huff(0b10, 2); // symbol 9 (literal 255)
+    bw.write_huff(0b10, 2); // symbol 9 (EOB 256)
     bw.write_huff(0b00, 2); // symbol 0 (distance 0 unused)
-    // Canonical 9-bit codes for symbols 0..=256 are simply `sym` in 9 bits.
+    // Canonical codes: 0..=254 -> sym in 8 bits; 255 -> 0x1fe (9 bits); 256 -> 0x1ff (9 bits).
     for &b in data {
-        bw.write_huff(u32::from(b), 9);
+        if b < 255 {
+            bw.write_huff(u32::from(b), 8);
+        } else {
+            bw.write_huff(0x1fe, 9);
+        }
     }
-    bw.write_huff(256, 9);
+    bw.write_huff(0x1ff, 9);
     let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
     gz.extend_from_slice(&bw.finish());
     gz.extend_from_slice(&crc32(data).to_le_bytes());

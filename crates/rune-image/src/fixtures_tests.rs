@@ -3,9 +3,6 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
-#[cfg(feature = "png")]
-use std::io::Write;
-
 #[cfg(feature = "icc")]
 mod icc_builders {
 use crate::icc::math::{D65_XY, Mat3, rgb_to_xyz_d50};
@@ -308,13 +305,7 @@ fn inject_png_iccp(png: &[u8], icc: &[u8]) -> Vec<u8> {
 
 #[cfg(feature = "png")]
 pub(crate) fn encode_png_rgba(w: u32, h: u32, rgba: &[u8], icc: Option<&[u8]>) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().unwrap();
-    writer.write_image_data(rgba).unwrap();
-    writer.finish().unwrap();
+    let out = rune_codecs::png::encode_rgba8(w, h, rgba).unwrap();
     match icc {
         Some(profile) => inject_png_iccp(&out, profile),
         None => out,
@@ -323,13 +314,7 @@ pub(crate) fn encode_png_rgba(w: u32, h: u32, rgba: &[u8], icc: Option<&[u8]>) -
 
 #[cfg(feature = "png")]
 pub(crate) fn encode_png_rgb(w: u32, h: u32, rgb: &[u8], icc: Option<&[u8]>) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().unwrap();
-    writer.write_image_data(rgb).unwrap();
-    writer.finish().unwrap();
+    let out = rune_codecs::png::encode_rgb8(w, h, rgb).unwrap();
     match icc {
         Some(profile) => inject_png_iccp(&out, profile),
         None => out,
@@ -427,57 +412,134 @@ pub(crate) fn encode_jpeg_solid_luma_8x8(luma: u8) -> Vec<u8> {
 }
 
 #[cfg(feature = "gif")]
+fn gif_lzw_encode(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+    let clear = 1u16 << min_code_size;
+    let eoi = clear + 1;
+    let mut code_size = min_code_size + 1;
+    let mut next_code = eoi + 1;
+    let mut dict: rune_core::HashMap<(u16, u8), u16> = rune_core::HashMap::default();
+    let mut bytes = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    let mut write_code = |code: u16, width: u8| {
+        buf |= u32::from(code) << bits;
+        bits += width;
+        while bits >= 8 {
+            bytes.push((buf & 0xff) as u8);
+            buf >>= 8;
+            bits -= 8;
+        }
+    };
+    write_code(clear, code_size);
+    if let Some((&first, rest)) = indices.split_first() {
+        let mut prefix = u16::from(first);
+        for &k in rest {
+            if let Some(&c) = dict.get(&(prefix, k)) {
+                prefix = c;
+            } else {
+                write_code(prefix, code_size);
+                if next_code < 4096 {
+                    dict.insert((prefix, k), next_code);
+                    if next_code == (1u16 << code_size) && code_size < 12 {
+                        code_size += 1;
+                    }
+                    next_code += 1;
+                } else {
+                    write_code(clear, code_size);
+                    dict.clear();
+                    code_size = min_code_size + 1;
+                    next_code = eoi + 1;
+                }
+                prefix = u16::from(k);
+            }
+        }
+        write_code(prefix, code_size);
+    }
+    write_code(eoi, code_size);
+    if bits > 0 {
+        bytes.push((buf & 0xff) as u8);
+    }
+    bytes
+}
+
+#[cfg(feature = "gif")]
 pub(crate) fn encode_gif_frames(w: u16, h: u16, frames: &[(&[u8], u16)], repeat: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    {
-        let mut enc = gif::Encoder::new(&mut out, w, h, &[]).unwrap();
-        if repeat {
-            enc.set_repeat(gif::Repeat::Infinite).unwrap();
-        }
-        for &(rgba, delay_ms) in frames {
-            let mut palette: Vec<u8> = Vec::new();
-            let mut indices: Vec<u8> = Vec::with_capacity(usize::from(w) * usize::from(h));
-            let mut transparent: Option<u8> = None;
-            for px in rgba.as_chunks::<4>().0 {
-                if px[3] == 0 {
-                    let idx = *transparent.get_or_insert_with(|| {
-                        let i = (palette.len() / 3) as u8;
-                        palette.extend_from_slice(&[0, 0, 0]);
-                        i
-                    });
-                    indices.push(idx);
-                } else {
-                    let rgb = [px[0], px[1], px[2]];
-                    let existing = palette
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .enumerate()
-                        .find(|&(i, c)| Some(i as u8) != transparent && *c == rgb)
-                        .map(|(i, _)| i as u8);
-                    let idx = match existing {
-                        Some(i) => i,
-                        None => {
-                            let count = palette.len() / 3;
-                            if count < 256 {
-                                palette.extend_from_slice(&rgb);
-                                count as u8
-                            } else {
-                                0
-                            }
-                        }
-                    };
-                    indices.push(idx);
-                }
-            }
-            if palette.is_empty() {
-                palette.extend_from_slice(&[0, 0, 0]);
-            }
-            let mut frame = gif::Frame::from_palette_pixels(w, h, indices, palette, transparent);
-            frame.delay = (delay_ms / 10).max(1);
-            enc.write_frame(&frame).unwrap();
-        }
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&[0x70, 0, 0]);
+    if repeat {
+        out.extend_from_slice(&[0x21, 0xff, 0x0b]);
+        out.extend_from_slice(b"NETSCAPE2.0");
+        out.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
     }
+    for &(rgba, delay_ms) in frames {
+        let mut palette: Vec<u8> = Vec::new();
+        let mut indices: Vec<u8> = Vec::with_capacity(usize::from(w) * usize::from(h));
+        let mut transparent: Option<u8> = None;
+        for px in rgba.as_chunks::<4>().0 {
+            if px[3] == 0 {
+                let idx = *transparent.get_or_insert_with(|| {
+                    let i = (palette.len() / 3) as u8;
+                    palette.extend_from_slice(&[0, 0, 0]);
+                    i
+                });
+                indices.push(idx);
+            } else {
+                let rgb = [px[0], px[1], px[2]];
+                let existing = palette
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, c)| Some(i as u8) != transparent && *c == rgb)
+                    .map(|(i, _)| i as u8);
+                let idx = match existing {
+                    Some(i) => i,
+                    None => {
+                        let count = palette.len() / 3;
+                        if count < 256 {
+                            palette.extend_from_slice(&rgb);
+                            count as u8
+                        } else {
+                            0
+                        }
+                    }
+                };
+                indices.push(idx);
+            }
+        }
+        if palette.is_empty() {
+            palette.extend_from_slice(&[0, 0, 0]);
+        }
+        let table_entries = (palette.len() / 3).next_power_of_two().max(2);
+        palette.resize(table_entries * 3, 0);
+        let color_bits = table_entries.trailing_zeros() as u8;
+        let delay_cs = (delay_ms / 10).max(1);
+        let gce_packed = u8::from(transparent.is_some());
+        out.extend_from_slice(&[0x21, 0xf9, 0x04, gce_packed]);
+        out.extend_from_slice(&delay_cs.to_le_bytes());
+        out.push(transparent.unwrap_or(0));
+        out.push(0x00);
+
+        out.push(0x2c);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.push(0x80 | (color_bits - 1));
+        out.extend_from_slice(&palette);
+
+        let min_code_size = color_bits.max(2);
+        out.push(min_code_size);
+        let lzw = gif_lzw_encode(&indices, min_code_size);
+        for chunk in lzw.chunks(255) {
+            out.push(chunk.len() as u8);
+            out.extend_from_slice(chunk);
+        }
+        out.push(0x00);
+    }
+    out.push(0x3b);
     out
 }
 
@@ -578,6 +640,6 @@ pub(crate) fn encode_ico_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&32u16.to_le_bytes()); // bpp
     out.extend_from_slice(&(png.len() as u32).to_le_bytes());
     out.extend_from_slice(&22u32.to_le_bytes()); // offset
-    out.write_all(&png).unwrap();
+    out.extend_from_slice(&png);
     out
 }

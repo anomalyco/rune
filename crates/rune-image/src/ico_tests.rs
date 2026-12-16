@@ -80,14 +80,7 @@ fn ico_decodes_png_embedded_entry_and_roundtrips_through_decode() {
         10, 20, 30, 255, 40, 50, 60, 128,
         70, 80, 90, 64, 200, 100, 50, 255,
     ];
-    let mut png = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png, 2, 2);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(&rgba_src).unwrap();
-    }
+    let png = rune_codecs::png::encode_rgba8(2, 2, &rgba_src).unwrap();
     let ico = build_ico(&[(2, 2, 32, &png)]);
     let (info, fmt) = probe_raster_with_format(&ico, ImageLimits::new()).expect("probe PNG-in-ICO");
     assert_eq!(fmt, RasterFormat::Ico);

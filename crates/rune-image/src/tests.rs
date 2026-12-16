@@ -491,11 +491,7 @@ fn synthetic_app(dir: &std::path::Path) -> std::path::PathBuf {
             rgba.extend_from_slice(&[x as u8, y as u8, (x + y) as u8 / 2, if inside { 255 } else { 0 }]);
         }
     }
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, 256, 256);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
+    let png = rune_codecs::png::encode_rgba8(256, 256, &rgba).unwrap();
     let mut icns = b"icns".to_vec();
     icns.extend_from_slice(&((png.len() as u32 + 16).to_be_bytes()));
     icns.extend_from_slice(b"ic08");

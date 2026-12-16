@@ -398,3 +398,127 @@ fn decoder_recovers_from_would_block_and_interrupted() {
         assert_eq!(out, payload, "mismatch for {fmt:?}");
     }
 }
+
+#[test]
+fn zlib_inflater_streams_one_byte_at_a_time_and_checks_trailer_and_limits() {
+    use rune_deflate::{DeflateError, ZlibInflater, compress_zlib};
+
+    let mut payload = Vec::with_capacity(80_000);
+    for i in 0..80_000u32 {
+        payload.push(if i % 17 < 10 { (i / 17) as u8 } else { (i.wrapping_mul(31) >> 3) as u8 });
+    }
+    for level in [0u8, 1, 6, 9] {
+        let compressed = compress_zlib(&payload, level);
+        let mut inf = ZlibInflater::new_with_limit(payload.len() as u64);
+        let mut out = Vec::with_capacity(payload.len());
+        let mut idx = 0usize;
+        let mut byte = [0u8; 1];
+        while !inf.is_done() {
+            let chunk = if idx < compressed.len() { &compressed[idx..idx + 1] } else { &[] };
+            let p = inf.decompress(chunk, &mut byte).unwrap();
+            idx += p.consumed;
+            out.extend_from_slice(&byte[..p.written]);
+            if !p.done && p.consumed == 0 && p.written == 0 {
+                panic!("stalled at level {level}, idx {idx}/{}", compressed.len());
+            }
+        }
+        assert_eq!(out, payload, "level {level} mismatch");
+        assert_eq!(idx, compressed.len());
+        assert_eq!(inf.buffered_input(), 0);
+        assert_eq!(inf.total_out(), payload.len() as u64);
+    }
+
+    // Bad Adler-32 fails.
+    let mut bad = compress_zlib(b"hello streaming zlib world!", 6);
+    *bad.last_mut().unwrap() ^= 0xff;
+    let mut inf = ZlibInflater::new();
+    let mut out = vec![0u8; 64];
+    let p = inf.decompress(&bad, &mut out);
+    assert_eq!(p, Err(DeflateError::ChecksumMismatch));
+
+    // Output limit is enforced before emitting past the cap.
+    let z = compress_zlib(&[b'A'; 4096], 6);
+    let mut inf = ZlibInflater::new_with_limit(100);
+    let mut buf = [0u8; 256];
+    let err = inf.decompress(&z, &mut buf).unwrap_err();
+    assert!(matches!(err, DeflateError::OutputLimitExceeded { .. }), "got {err:?}");
+
+    // Trailing byte after trailer is reported via remaining input or buffered_input.
+    let mut with_tail = compress_zlib(b"abc", 6);
+    with_tail.push(0x42);
+    let mut inf = ZlibInflater::new();
+    let mut buf = [0u8; 3];
+    let p = inf.decompress(&with_tail, &mut buf).unwrap();
+    assert_eq!(p.written, 3);
+    assert!(p.done);
+    assert_eq!((with_tail.len() - p.consumed) + inf.buffered_input(), 1);
+}
+
+#[test]
+fn gzip_limits_enforce_cumulative_empty_members_and_per_member_inflate_limits() {
+    use rune_deflate::{crc32, decompress_gzip_stream_with_limits};
+
+    let empty_member = compress_gzip(b"", 0);
+    let one_byte_member = compress_gzip(b"x", 0);
+
+    let build_interleaved = |empties: usize| -> Vec<u8> {
+        let mut s = Vec::new();
+        for _ in 0..empties {
+            s.extend_from_slice(&empty_member);
+            s.extend_from_slice(&one_byte_member);
+        }
+        s
+    };
+
+    // 64 interleaved empty members succeed; 65 fail when `max_total_empty_members == Some(64)`.
+    let ok64 = build_interleaved(64);
+    let bad65 = build_interleaved(65);
+    let mut scratch = InflateScratch::new();
+    let lim = GzipLimits { max_total_empty_members: Some(64), ..GzipLimits::new(1024) };
+    let mut out = Vec::new();
+    decompress_gzip_stream_with_limits(&ok64, 0, &mut out, lim, &mut scratch).unwrap();
+    assert_eq!(out.len(), 64);
+    out.clear();
+    assert_eq!(
+        decompress_gzip_stream_with_limits(&bad65, 0, &mut out, lim, &mut scratch),
+        Err(DeflateError::TooManyBlocks)
+    );
+    // Default GzipLimits leaves `max_total_empty_members: None` and still decodes 65.
+    out.clear();
+    decompress_gzip_stream_with_limits(&bad65, 0, &mut out, GzipLimits::new(1024), &mut scratch)
+        .unwrap();
+    assert_eq!(out.len(), 65);
+
+    // Per-member InflateLimits enforces cumulative empty DEFLATE blocks and total blocks.
+    let mut raw = Vec::new();
+    let mut payload = Vec::new();
+    for i in 0..65u8 {
+        raw.extend_from_slice(&[0x00, 0x01, 0x00, 0xfe, 0xff, i]);
+        payload.push(i);
+        raw.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+    }
+    raw.extend_from_slice(&[0x01, 0x01, 0x00, 0xfe, 0xff, 0x7f]);
+    payload.push(0x7f);
+    let mut gz = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff];
+    gz.extend_from_slice(&raw);
+    gz.extend_from_slice(&crc32(&payload).to_le_bytes());
+    gz.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+
+    let mut ml = InflateLimits::new(1024);
+    ml.max_total_empty_blocks = Some(64);
+    let lim_empty_blk = GzipLimits { member_inflate_limits: Some(ml), ..GzipLimits::new(1024) };
+    out.clear();
+    assert_eq!(
+        decompress_gzip_stream_with_limits(&gz, 0, &mut out, lim_empty_blk, &mut scratch),
+        Err(DeflateError::TooManyBlocks)
+    );
+
+    let mut ml_blocks = InflateLimits::new(1024);
+    ml_blocks.max_blocks = Some(100);
+    let lim_blocks = GzipLimits { member_inflate_limits: Some(ml_blocks), ..GzipLimits::new(1024) };
+    out.clear();
+    assert_eq!(
+        decompress_gzip_stream_with_limits(&gz, 0, &mut out, lim_blocks, &mut scratch),
+        Err(DeflateError::TooManyBlocks)
+    );
+}

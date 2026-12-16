@@ -23,6 +23,7 @@ mod error;
 mod gzip;
 mod huffman;
 mod inflate;
+mod inflate_stream;
 mod stream;
 mod tables;
 mod zlib;
@@ -43,6 +44,7 @@ pub use inflate::{
     decompress_raw_with_scratch, inflate_raw_stream, inflate_raw_stream_with_limits,
     inflate_raw_stream_with_scratch,
 };
+pub use inflate_stream::{InflateProgress, ZlibInflater};
 pub use stream::{DeflateScratch, InflateScratch};
 #[cfg(feature = "std")]
 pub use stream::{Decoder, Encoder, Format};

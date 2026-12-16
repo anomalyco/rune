@@ -12,11 +12,11 @@ use crate::tables::{
     MAX_CL_BITS, MAX_CL_SYMS, MAX_DIST_HEADER_SYMS, MAX_DIST_SYMS, MAX_LITLEN_SYMS,
 };
 
-const LITLEN_ROOT_BITS: usize = 10;
-const DIST_ROOT_BITS: usize = 8;
-const CL_ROOT_BITS: usize = 7;
+pub(crate) const LITLEN_ROOT_BITS: usize = 10;
+pub(crate) const DIST_ROOT_BITS: usize = 8;
+pub(crate) const CL_ROOT_BITS: usize = 7;
 
-const DEFAULT_MAX_CONSECUTIVE_EMPTY_BLOCKS: usize = 64;
+pub(crate) const DEFAULT_MAX_CONSECUTIVE_EMPTY_BLOCKS: usize = 64;
 const DEFAULT_MAX_WINDOW_BYTES: usize = 32_768;
 
 /// Safety bounds applied while inflating an RFC 1951 raw DEFLATE stream.

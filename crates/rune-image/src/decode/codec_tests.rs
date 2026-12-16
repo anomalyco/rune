@@ -6,14 +6,7 @@
 use crate::{ImageLimits, RasterFormat, decode, probe_raster_with_format};
 
 fn encode_png_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().expect("png header");
-    writer.write_image_data(rgba).expect("png data");
-    drop(writer);
-    out
+    rune_codecs::png::encode_rgba8(w, h, rgba).expect("png encode")
 }
 
 fn inject_jpeg_segment(jpeg: &[u8], marker: u8, payload: &[u8]) -> Vec<u8> {
@@ -231,14 +224,13 @@ fn direct_png_16bit_rounds_channels_accurately_instead_of_truncating() {
         .into_iter()
         .flat_map(u16::to_be_bytes)
         .collect();
-    let mut png16 = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png16, 1, 1);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Sixteen);
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(&samples_be).unwrap();
-    }
+    let png16 = rune_codecs::png::encode_rgba16_with_options(
+        1,
+        1,
+        &samples_be,
+        &rune_codecs::png::EncodeOptions::default(),
+    )
+    .unwrap();
     let img = crate::png_rgba8(&png16).expect("decode 16-bit PNG");
     assert_eq!(img.dimensions(), (1, 1));
     assert_eq!(img.into_raw(), vec![1, 128, 255, 255]);
