@@ -17,7 +17,7 @@ use crate::win_com::{DxWrapper, SendCom};
 
 use crate::dx12::command::{
     AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, Dx12CommandBuffer,
-    RetainedResources, SubmissionStats,
+    LazyInitShadow, RetainedResources, SubmissionStats, build_lazy_init_preamble,
 };
 use crate::dx12::device::Dx12Device;
 use crate::dx12::readback::BufferMapState;
@@ -371,6 +371,7 @@ impl Dx12SyncState {
                 .subresource_states
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            debug_assert_eq!(shared.len(), rec.subs.len());
             let mut any_needed = false;
             for (sub_idx, opt_pair) in rec.subs.iter().enumerate() {
                 let Some((first_needed, final_state)) = *opt_pair else { continue };
@@ -447,6 +448,7 @@ impl Dx12SyncState {
             drain_marker,
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
+            lazy_init_ops: Vec::new(),
             retained,
             pending_maps: Vec::new(),
             pending_work_done: Vec::new(),
@@ -636,15 +638,29 @@ impl Dx12Queue {
             for buf in self.sync.upload_ring.staged_buffer_destinations() {
                 ensure_buffer_submittable(&buf, upcoming_serial)?;
             }
-            let mut submitted_buffers = Vec::with_capacity(user_buffers.len() + 2);
-            if let Some(up) = self
-                .sync
-                .upload_ring
-                .flush_staged_copies(&self.sync.device, &self.sync.drain)?
-            {
+            let mut submitted_buffers = Vec::with_capacity(user_buffers.len() * 2 + 2);
+            let mut lazy_shadow = LazyInitShadow::default();
+            let mut staged_uploads = None;
+            if let Some((up, guard)) = self.sync.upload_ring.flush_staged_copies(
+                &self.sync.device,
+                &self.sync.drain,
+                &mut lazy_shadow,
+            )? {
                 submitted_buffers.push(up);
+                staged_uploads = Some(guard);
             }
             for cb in user_buffers {
+                if cb.list.is_some()
+                    && let Some(init_cb) = build_lazy_init_preamble(
+                        &self.sync.device,
+                        &self.sync.drain,
+                        &cb.lazy_init_ops,
+                        &mut lazy_shadow,
+                    )?
+                {
+                    submitted_buffers.push(init_cb);
+                }
+                lazy_shadow.save_cb_states(&cb);
                 if let Some(preamble) = self.sync.build_state_preamble(&cb)? {
                     submitted_buffers.push(preamble);
                 }
@@ -687,6 +703,11 @@ impl Dx12Queue {
                 if cap > high {
                     lists_guard.shrink_to(used_lists.saturating_mul(2).max(TEMP_LISTS_RETAIN_CAPACITY));
                 }
+            }
+
+            lazy_shadow.commit();
+            if let (Some(guard), Some(up)) = (staged_uploads.take(), submitted_buffers.first_mut()) {
+                guard.commit(&mut up.retained);
             }
 
             let serial = self.sync.fence.next_serial();

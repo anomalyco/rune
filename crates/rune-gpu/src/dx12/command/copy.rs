@@ -10,6 +10,16 @@ use crate::dx12::upload::{Dx12Buffer, Dx12Texture};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily, map_texture_format};
 use crate::types;
 
+#[inline]
+fn subresource_copy_location(tex: &Dx12Texture, subresource: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: caller retains `tex` in `self.retained.textures` through GPU completion.
+        pResource: unsafe { borrow_interface_temporarily(&tex.resource) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+    }
+}
+
 impl Dx12CommandEncoder {
     pub fn copy_buffer_to_buffer(
         &mut self,
@@ -142,6 +152,9 @@ impl Dx12CommandEncoder {
         self.retained.buffers.push(dst.clone());
 
         if src.dimension == types::TextureDimension::D3 {
+            if size.depth_or_array_layers > 0 {
+                self.record_subresource_use(src, mip_level, 0)?;
+            }
             let sub = src.calc_subresource(mip_level, 0);
             self.queue_texture_subresource(src, sub, D3D12_RESOURCE_STATE_COPY_SOURCE);
             let list = self.ensure_list()?;
@@ -180,6 +193,10 @@ impl Dx12CommandEncoder {
             unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box)) };
             self.stats.commands += 1;
         } else {
+            let end_layer = (origin.z + size.depth_or_array_layers).min(src.array_layer_count);
+            for layer in origin.z..end_layer {
+                self.record_subresource_use(src, mip_level, layer)?;
+            }
             for layer_idx in 0..size.depth_or_array_layers {
                 let sub = src.calc_subresource(mip_level, origin.z + layer_idx);
                 self.queue_texture_subresource(src, sub, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -242,6 +259,9 @@ impl Dx12CommandEncoder {
         self.retained.textures.push(dst.clone());
 
         if dst.dimension == types::TextureDimension::D3 {
+            if size.depth_or_array_layers > 0 {
+                self.record_subresource_use(dst, mip_level, 0)?;
+            }
             let sub = dst.calc_subresource(mip_level, 0);
             self.queue_texture_subresource(dst, sub, D3D12_RESOURCE_STATE_COPY_DEST);
             let list = self.ensure_list()?;
@@ -272,6 +292,10 @@ impl Dx12CommandEncoder {
             unsafe { list.CopyTextureRegion(&dst_loc, origin.x, origin.y, origin.z, &src_loc, None) };
             self.stats.commands += 1;
         } else {
+            let end_layer = (origin.z + size.depth_or_array_layers).min(dst.array_layer_count);
+            for layer in origin.z..end_layer {
+                self.record_subresource_use(dst, mip_level, layer)?;
+            }
             for layer_idx in 0..size.depth_or_array_layers {
                 let sub = dst.calc_subresource(mip_level, origin.z + layer_idx);
                 self.queue_texture_subresource(dst, sub, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -310,6 +334,35 @@ impl Dx12CommandEncoder {
         Ok(())
     }
 
+    fn validate_copy_extent(
+        tex: &Dx12Texture,
+        mip: u32,
+        origin: types::Origin3d,
+        size: types::Extent3d,
+        label: &str,
+    ) -> Result<(), Dx12Error> {
+        if mip >= tex.mip_level_count {
+            return Err(Dx12Error::InvalidArgument(format!("{label} mip_level out of range")));
+        }
+        let ext = tex.size.mip_level_size(mip, tex.dimension);
+        let end_x = origin
+            .x
+            .checked_add(size.width)
+            .ok_or_else(|| Dx12Error::InvalidArgument(format!("{label} x + width overflow")))?;
+        let end_y = origin
+            .y
+            .checked_add(size.height)
+            .ok_or_else(|| Dx12Error::InvalidArgument(format!("{label} y + height overflow")))?;
+        let end_z = origin
+            .z
+            .checked_add(size.depth_or_array_layers)
+            .ok_or_else(|| Dx12Error::InvalidArgument(format!("{label} z + depth overflow")))?;
+        if end_x > ext.width || end_y > ext.height || end_z > ext.depth_or_array_layers {
+            return Err(Dx12Error::InvalidArgument(format!("{label} region exceeds mip extent")));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn copy_texture_to_texture(
         &mut self,
@@ -322,26 +375,43 @@ impl Dx12CommandEncoder {
         size: types::Extent3d,
     ) -> Result<(), Dx12Error> {
         let subrects = dst.take_copy_subrects();
-        let src_sub = src.calc_subresource(src_mip, src_origin.z);
-        let dst_sub = dst.calc_subresource(dst_mip, dst_origin.z);
-        self.queue_texture_subresource(src, src_sub, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.queue_texture_subresource(dst, dst_sub, D3D12_RESOURCE_STATE_COPY_DEST);
+        Self::validate_copy_extent(src, src_mip, src_origin, size, "copy_texture_to_texture src")?;
+        Self::validate_copy_extent(dst, dst_mip, dst_origin, size, "copy_texture_to_texture dst")?;
+        if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+            return Ok(());
+        }
+        let src_is_3d = src.dimension == types::TextureDimension::D3;
+        let dst_is_3d = dst.dimension == types::TextureDimension::D3;
+        let src_layers = if src_is_3d {
+            0..1
+        } else {
+            src_origin.z..(src_origin.z + size.depth_or_array_layers).min(src.array_layer_count)
+        };
+        let dst_layers = if dst_is_3d {
+            0..1
+        } else {
+            dst_origin.z..(dst_origin.z + size.depth_or_array_layers).min(dst.array_layer_count)
+        };
+        for layer in src_layers.clone() {
+            self.record_subresource_use(src, src_mip, layer)?;
+        }
+        for layer in dst_layers.clone() {
+            self.record_subresource_use(dst, dst_mip, layer)?;
+        }
+        for layer in src_layers {
+            let sub = src.calc_subresource(src_mip, layer);
+            self.queue_texture_subresource(src, sub, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        for layer in dst_layers {
+            let sub = dst.calc_subresource(dst_mip, layer);
+            self.queue_texture_subresource(dst, sub, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         self.retained.textures.push(src.clone());
         self.retained.textures.push(dst.clone());
         let list = self.ensure_list()?;
-        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: `src` is kept in `self.retained.textures`.
-            pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub },
-        };
-        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: `dst` is kept in `self.retained.textures`.
-            pResource: unsafe { borrow_interface_temporarily(&dst.resource) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: dst_sub },
-        };
         let use_subrects = !subrects.is_empty()
+            && !src_is_3d
+            && !dst_is_3d
             && src_mip == 0
             && dst_mip == 0
             && src_origin == types::Origin3d::ZERO
@@ -356,6 +426,8 @@ impl Dx12CommandEncoder {
                     && y.checked_add(h).is_some_and(|e| e <= size.height)
             });
         if use_subrects {
+            let src_loc = subresource_copy_location(src, src.calc_subresource(0, 0));
+            let dst_loc = subresource_copy_location(dst, dst.calc_subresource(0, 0));
             let count = subrects.len() as u32;
             for [x, y, w, h] in subrects {
                 let b = D3D12_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
@@ -363,18 +435,42 @@ impl Dx12CommandEncoder {
                 unsafe { list.CopyTextureRegion(&dst_loc, x, y, 0, &src_loc, Some(&b)) };
             }
             self.stats.commands += count;
-        } else {
+        } else if src_is_3d && dst_is_3d {
+            let src_loc = subresource_copy_location(src, src.calc_subresource(src_mip, 0));
+            let dst_loc = subresource_copy_location(dst, dst.calc_subresource(dst_mip, 0));
             let b = D3D12_BOX {
                 left: src_origin.x,
                 top: src_origin.y,
-                front: 0,
+                front: src_origin.z,
                 right: src_origin.x + size.width,
                 bottom: src_origin.y + size.height,
-                back: size.depth_or_array_layers,
+                back: src_origin.z + size.depth_or_array_layers,
             };
-            // SAFETY: valid texture-to-texture region copy on open command list.
-            unsafe { list.CopyTextureRegion(&dst_loc, dst_origin.x, dst_origin.y, 0, &src_loc, Some(&b)) };
+            // SAFETY: validated 3D texture-to-texture region copy on open command list.
+            unsafe {
+                list.CopyTextureRegion(&dst_loc, dst_origin.x, dst_origin.y, dst_origin.z, &src_loc, Some(&b));
+            }
             self.stats.commands += 1;
+        } else {
+            for slice in 0..size.depth_or_array_layers {
+                let (src_layer, src_z) = if src_is_3d { (0, src_origin.z + slice) } else { (src_origin.z + slice, 0) };
+                let (dst_layer, dst_z) = if dst_is_3d { (0, dst_origin.z + slice) } else { (dst_origin.z + slice, 0) };
+                let src_loc = subresource_copy_location(src, src.calc_subresource(src_mip, src_layer));
+                let dst_loc = subresource_copy_location(dst, dst.calc_subresource(dst_mip, dst_layer));
+                let b = D3D12_BOX {
+                    left: src_origin.x,
+                    top: src_origin.y,
+                    front: src_z,
+                    right: src_origin.x + size.width,
+                    bottom: src_origin.y + size.height,
+                    back: src_z + 1,
+                };
+                // SAFETY: validated per-slice texture-to-texture region copy on open command list.
+                unsafe {
+                    list.CopyTextureRegion(&dst_loc, dst_origin.x, dst_origin.y, dst_z, &src_loc, Some(&b));
+                }
+            }
+            self.stats.commands += size.depth_or_array_layers;
         }
         Ok(())
     }

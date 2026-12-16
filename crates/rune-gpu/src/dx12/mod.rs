@@ -4,7 +4,7 @@
 //! - System32-only DLL loading (`d3d12.dll`, `dxgi.dll`, lazy `dcomp.dll`, lazy `d3dcompiler_47.dll`)
 //! - Zero-device DXGI adapter enumeration (no sleeping dGPU / WARP wake during enumeration)
 //! - Persistently mapped committed `UPLOAD` / `READBACK` buffers and 4 MiB upload slabs
-//! - Legacy-Intel-safe 4 MiB TLSF placed `DEFAULT` heaps (`CREATE_NOT_ZEROED`)
+//! - Legacy-Intel-safe 4 MiB TLSF placed `DEFAULT` heaps
 //! - Exact D3D12 Root Signature ABI matching Rune's precompiled `.dxbc` shaders
 //! - Explicit state machines for swapchain, DirectComposition, command encoding, allocator
 //!   trimming, and buffer readback mapping

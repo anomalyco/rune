@@ -119,7 +119,7 @@ pub(crate) trait RootCommandSink<P, G> {
     fn set_root_signature(&mut self, pipeline: &P);
     fn set_pipeline_state(&mut self, pipeline: &P);
     fn set_sampler_heap(&mut self, root_index: u32);
-    fn prepare_bind_group(&mut self, group: &G);
+    fn prepare_bind_group(&mut self, group: &G) -> Result<(), Dx12Error>;
     fn flush_barriers(&mut self);
     fn set_descriptor_table(&mut self, root_index: u32, gpu_ptr: u64);
     fn set_root_cbv(&mut self, root_index: u32, gpu_va: u64);
@@ -539,7 +539,7 @@ impl<P, G> PassBindState<P, G> {
             let bit = 1u32 << slot;
             if (self.dirty_groups & bit) != 0 && pipeline.bind_group_info(slot).is_some() {
                 if let GroupSlot::Bound(bound) = &self.groups[slot] {
-                    sink.prepare_bind_group(&bound.group);
+                    sink.prepare_bind_group(&bound.group)?;
                     active_dirty |= bit;
                 }
             }

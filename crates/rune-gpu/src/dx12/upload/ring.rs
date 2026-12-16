@@ -13,7 +13,7 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, SendCom};
 
 use super::resource::{Dx12Buffer, Dx12Texture};
-use crate::dx12::command::RetainedResources;
+use crate::dx12::command::{LazyInitShadow, RetainedResources, ensure_subresource_initialized_direct};
 use crate::dx12::readback::BufferMapState;
 use crate::dx12::sync::{DrainTracker, ensure_buffer_submittable};
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily, map_texture_format};
@@ -217,6 +217,33 @@ enum StagedCopy {
         rows_per_slice: u32,
         format: DXGI_FORMAT,
     },
+}
+
+/// Owns drained staged uploads until `ExecuteCommandLists` succeeds, restoring them to the front
+/// of [`UploadRing`]'s FIFO queue on drop while keeping every `UploadSlice` lease pinned.
+pub(crate) struct StagedUploadGuard {
+    ring: Arc<UploadRing>,
+    copies: Vec<StagedCopy>,
+}
+
+impl StagedUploadGuard {
+    /// Transfers pinned [`UploadSlice`] leases into `retained` once executed, disarming rollback.
+    pub(crate) fn commit(mut self, retained: &mut RetainedResources) {
+        for copy in self.copies.drain(..) {
+            let slice = match copy {
+                StagedCopy::Buffer { slice, .. } | StagedCopy::Texture { slice, .. } => slice,
+            };
+            retained.upload_slices.push(slice);
+        }
+    }
+}
+
+impl Drop for StagedUploadGuard {
+    fn drop(&mut self) {
+        if !self.copies.is_empty() {
+            self.ring.requeue_staged_front(std::mem::take(&mut self.copies));
+        }
+    }
 }
 
 /// Statistics for the persistently mapped upload ring.
@@ -498,31 +525,42 @@ impl UploadRing {
             .unwrap_or_else(|e| e.into_inner())
             .staged
             .push(StagedCopy::Texture {
-                slice,
-                dst: dst.clone(),
-                mip_level,
-                origin,
-                size,
-                row_pitch: dst_row_pitch,
-                rows_per_slice: height_blocks,
-                format: map_texture_format(dst.format),
-            });
+            slice,
+            dst: dst.clone(),
+            mip_level,
+            origin,
+            size,
+            row_pitch: dst_row_pitch,
+            rows_per_slice: height_blocks,
+            format: map_texture_format(dst.format),
+        });
         Ok(())
     }
 
+    fn requeue_staged_front(&self, mut copies: Vec<StagedCopy>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.staged.is_empty() {
+            copies.append(&mut guard.staged);
+        }
+        guard.staged = copies;
+    }
+
     /// Flushes staged CPU-to-GPU copies onto a direct command list (called under `submit_lock`).
+    /// Returned [`StagedUploadGuard`] restores drained copies on drop until `commit` runs.
     pub(crate) fn flush_staged_copies(
-        &self,
+        self: &Arc<Self>,
         device: &ID3D12Device,
         drain: &DrainTracker,
-    ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
-        let copies: Vec<StagedCopy> = {
+        lazy_shadow: &mut LazyInitShadow,
+    ) -> Result<Option<(Dx12CommandBuffer, StagedUploadGuard)>, Dx12Error> {
+        let copies = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.staged.is_empty() {
                 return Ok(None);
             }
             std::mem::take(&mut guard.staged)
         };
+        let staged_guard = StagedUploadGuard { ring: Arc::clone(self), copies };
         // SAFETY: create a direct allocator + command list for this upload batch.
         let allocator: ID3D12CommandAllocator =
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
@@ -533,39 +571,29 @@ impl UploadRing {
                 .map_err(|e| Dx12Error::from_win("CreateCommandList(upload)", &e))?;
 
         let mut retained = RetainedResources::default();
-        for copy in copies {
+        let record_res = (|| -> Result<(), Dx12Error> {
+        for copy in &staged_guard.copies {
             match copy {
-                StagedCopy::Buffer {
-                    slice,
-                    dst,
-                    dst_offset,
-                    size,
-                } => {
+                StagedCopy::Buffer { slice, dst, dst_offset, size } => {
+                    let (dst_offset, size) = (*dst_offset, *size);
+                    lazy_shadow.save_buf_state(dst);
                     dst.transition_on(&list, D3D12_RESOURCE_STATE_COPY_DEST);
-                    let src = &slice.upload_ref.resource;
-                    let src_offset = slice.upload_ref.offset;
-                    // SAFETY: valid buffer copy region inside live `src` and `dst`.
+                    let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
+                    // SAFETY: valid buffer copy region; `slice` stays pinned in `staged_guard`.
                     unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, src, src_offset, size) };
-                    retained.upload_slices.push(slice);
-                    retained.buffers.push(dst);
+                    retained.buffers.push(dst.clone());
                 }
-                StagedCopy::Texture {
-                    slice,
-                    dst,
-                    mip_level,
-                    origin,
-                    size,
-                    row_pitch,
-                    rows_per_slice,
-                    format,
-                } => {
-                    let src = &slice.upload_ref.resource;
-                    let src_offset = slice.upload_ref.offset;
+                StagedCopy::Texture { slice, dst, mip_level, origin, size, row_pitch, rows_per_slice, format } => {
+                    let (mip_level, origin, size, row_pitch, rows_per_slice, format) =
+                        (*mip_level, *origin, *size, *row_pitch, *rows_per_slice, *format);
+                    let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
                     if dst.dimension == types::TextureDimension::D3 {
+                        ensure_subresource_initialized_direct(&list, dst, mip_level, 0, lazy_shadow, &mut retained)?;
+                        lazy_shadow.save_tex_state(dst);
                         let sub = dst.calc_subresource(mip_level, 0);
                         dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                         let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                            // SAFETY: `src` is pinned by `slice` in `retained.upload_slices`.
+                            // SAFETY: `src` is pinned by `slice` in `staged_guard` until commit.
                             pResource: unsafe { borrow_interface_temporarily(src) },
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -593,11 +621,18 @@ impl UploadRing {
                         }
                     } else {
                         let slice_bytes = u64::from(row_pitch) * u64::from(rows_per_slice);
-                        for layer_idx in 0..size.depth_or_array_layers {
-                            let sub = dst.calc_subresource(mip_level, origin.z + layer_idx);
+                        let end_layer = origin
+                            .z
+                            .saturating_add(size.depth_or_array_layers)
+                            .min(dst.array_layer_count);
+                        for layer in origin.z..end_layer {
+                            let layer_idx = layer - origin.z;
+                            ensure_subresource_initialized_direct(&list, dst, mip_level, layer, lazy_shadow, &mut retained)?;
+                            lazy_shadow.save_tex_state(dst);
+                            let sub = dst.calc_subresource(mip_level, layer);
                             dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                             let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                                // SAFETY: `src` is pinned by `slice` in `retained.upload_slices`.
+                                // SAFETY: `src` is pinned by `slice` in `staged_guard` until commit.
                                 pResource: unsafe { borrow_interface_temporarily(src) },
                                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -625,15 +660,21 @@ impl UploadRing {
                             }
                         }
                     }
-                    retained.upload_slices.push(slice);
-                    retained.textures.push(dst);
+                    retained.textures.push(dst.clone());
                 }
             }
+        }
+        Ok(())
+        })();
+        if let Err(err) = record_res {
+            // SAFETY: close the open upload command list before dropping list then allocator.
+            unsafe { list.Close() }.ok();
+            return Err(err);
         }
         let drain_marker = drain.record(&list);
         // SAFETY: closing open upload command list prior to submission.
         unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("Close(upload)", &e))?;
-        Ok(Some(Dx12CommandBuffer {
+        Ok(Some((Dx12CommandBuffer {
             // SAFETY: upload allocator is exclusively owned by this command buffer.
             allocator: Some(unsafe { SendCom::from_wrapper(allocator) }),
             trim_state: None,
@@ -643,10 +684,11 @@ impl UploadRing {
             drain_marker,
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
+            lazy_init_ops: Vec::new(),
             retained,
             pending_maps: Vec::new(),
             pending_work_done: Vec::new(),
-        }))
+        }, staged_guard)))
     }
 
     /// Atomically converts all retained [`UploadSlice`]s in `submitted` into [`UploadSlabPin`]s
