@@ -30,6 +30,8 @@ pub(super) struct Prev {
     /// Glyph atlas eviction counter (`Scene::atlas_resets`) on that frame, guarding moved
     /// `Kind::Glyph` instances against UV reuse across an atlas reset.
     pub atlas_resets: u64,
+    /// Scene-wide switches (`Scene::flags`, with `fade_stops` as bit patterns) on that frame.
+    pub(super) flags: super::Flags,
 }
 
 impl Prev {
@@ -433,7 +435,7 @@ pub(super) fn plan<'a>(
     scratch: &'a mut ScrollScratch,
 ) -> Option<Shift<'a>> {
     scratch.used_since_trim = true;
-    if prev.bins.cols != bins.cols || prev.bins.rows != bins.rows { return None; }
+    if prev.bins.cols != bins.cols || prev.bins.rows != bins.rows || !super::painter::same_render_flags(prev.flags, scene.flags()) { return None; }
     let old = &prev.instances;
     let (dx, dy, rect) = vote_axis(old, scene, scratch, Axis::Vertical)
         .or_else(|| vote_axis(old, scene, scratch, Axis::Horizontal))

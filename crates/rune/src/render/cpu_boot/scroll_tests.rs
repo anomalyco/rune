@@ -102,7 +102,7 @@ fn rect_and_atlas_glyph_scroll_votes_stay_unchanged() {
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
     let mut image_hashes = Vec::new();
     Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes, atlas_resets: 0 };
+    let prev = Prev { bins: Bins::of(&old_scene), flags: old_scene.flags(), instances: old_insts, image_hashes, atlas_resets: 0 };
     for i in &prev.instances {
         let mut moved = *i;
         moved.translate_geometry(0.0, -24.0);
@@ -179,7 +179,7 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
     let mut image_hashes = Vec::new();
     Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes, atlas_resets: 0 };
+    let prev = Prev { bins: Bins::of(&old_scene), flags: old_scene.flags(), instances: old_insts, image_hashes, atlas_resets: 0 };
 
     let new_insts = build(-24.0);
     let new_scene = Scene::new(&new_insts, &atlas, &images, size, [0.0; 4]);
@@ -806,6 +806,7 @@ fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() 
     let burst_old = build(240, 0.0);
     let burst_prev = Prev {
         bins: Bins::of(&Scene::new(&burst_old, &atlas, &images, size, [0.0; 4])),
+        flags: Scene::new(&burst_old, &atlas, &images, size, [0.0; 4]).flags(),
         instances: burst_old,
         image_hashes: Vec::new(), atlas_resets: 0,
     };
@@ -833,6 +834,7 @@ fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() 
     let small_old = build(24, 0.0);
     let small_prev = Prev {
         bins: Bins::of(&Scene::new(&small_old, &atlas, &images, size, [0.0; 4])),
+        flags: Scene::new(&small_old, &atlas, &images, size, [0.0; 4]).flags(),
         instances: small_old,
         image_hashes: Vec::new(), atlas_resets: 0,
     };

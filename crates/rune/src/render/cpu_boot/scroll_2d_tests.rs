@@ -576,12 +576,14 @@ fn glyph_atlas_reset_invalidates_scroll_blit_and_repaints_new_glyph_masks() {
     // Direct `scroll::plan` check: a shifted `Kind::Glyph` tile MUST NOT be marked clean when
     // `prev.atlas_resets != scene.atlas_resets`.
     let old_insts = build(-200.0);
-    let old_bins = Bins::of(&glyph_scene(&old_insts, &atlas, &images, &page_gen0, size, 0));
+    let old_scene = glyph_scene(&old_insts, &atlas, &images, &page_gen0, size, 0);
+    let (old_bins, old_flags) = (Bins::of(&old_scene), old_scene.flags());
     let prev = Prev {
         bins: old_bins,
         instances: old_insts,
         image_hashes: Vec::new(),
         atlas_resets: 0,
+        flags: old_flags,
     };
     let next_insts = build(-184.0);
     let reset_scene = glyph_scene(&next_insts, &atlas, &images, &page_gen1, size, 1);
