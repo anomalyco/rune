@@ -38,6 +38,19 @@ fn batch_key_changed(old: &Instance, new: &Instance) -> bool {
 }
 
 #[inline]
+fn patched_batch_key_changed(old: &Instance, new: &Instance) -> bool {
+    // `Kind::Glyph` stores rotation angle in `params[0]`, which only alters batching when
+    // `RunKind::of` changes (e.g. an unscaled LCD atlas glyph entering or leaving 0 rad).
+    if old.params[1].to_bits() == new.params[1].to_bits() && new.kind() == Some(Kind::Glyph) {
+        old.params[2].to_bits() != new.params[2].to_bits()
+            || old.params[3].to_bits() != new.params[3].to_bits()
+            || RunKind::of(old) != RunKind::of(new)
+    } else {
+        batch_key_changed(old, new)
+    }
+}
+
+#[inline]
 const fn can_skip_slot_compare(
     outcome: &DiffOutcome,
     scopes: &[(u32, u32)],
@@ -94,7 +107,7 @@ pub(super) fn classify_patched_span_tracked(
             outcome.layer_structure_changed = true;
         }
         let need_batch = !outcome.rebatch || tracked.as_deref().is_some_and(|t| t.needs_batch(idx));
-        if need_batch && batch_key_changed(h, i) {
+        if need_batch && patched_batch_key_changed(h, i) {
             outcome.rebatch = true;
             if let Some(t) = tracked.as_deref_mut() {
                 t.note_batch(idx);
