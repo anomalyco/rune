@@ -34,13 +34,9 @@ if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
 fi
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/rune-metallib.XXXXXX")"
-rollback_failed=0
 cleanup() {
-    if [ -e "$tmp/capture/rollback_failed" ]; then
-        rollback_failed=1
-    fi
-    if [ "$rollback_failed" -eq 1 ]; then
-        echo "warning: rollback failed; preserving backups in $tmp/capture/backup" >&2
+    if [ -e "$tmp/capture/backup" ] && [ ! -e "$tmp/capture/cleanup_ok" ]; then
+        echo "warning: preserving backups in $tmp/capture/backup" >&2
     else
         rm -rf "$tmp"
     fi
@@ -476,13 +472,16 @@ except BaseException:
         except OSError as err:
             rollback_failed = 1
             print(f"warning: failed to restore {dest}: {err}", file=sys.stderr)
-    if rollback_failed:
+    if not rollback_failed:
         try:
-            (cap / "rollback_failed").touch()
+            (cap / "cleanup_ok").touch()
         except OSError as err:
-            print(f"warning: failed to mark rollback failure: {err}", file=sys.stderr)
+            print(f"warning: failed to mark rollback cleanup ready: {err}", file=sys.stderr)
     raise
-shutil.rmtree(backup, ignore_errors=True)
+try:
+    (cap / "cleanup_ok").touch()
+except OSError as err:
+    print(f"warning: failed to mark cleanup ready: {err}", file=sys.stderr)
 for _, _, message, _ in backups:
     if message:
         print(message)
