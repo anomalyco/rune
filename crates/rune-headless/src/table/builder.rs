@@ -254,7 +254,7 @@ pub struct Table {
     multi_select: bool,
     cycle_sort: bool,
     show_header: bool,
-    version: u64,
+    version: Option<u64>,
     container: Option<El>,
     header_row: Option<El>,
     state_ref: Option<TableStateRef>,
@@ -288,7 +288,7 @@ impl Table {
             multi_select: false,
             cycle_sort: false,
             show_header: true,
-            version: 0,
+            version: None,
             container: None,
             header_row: None,
             state_ref: None,
@@ -377,7 +377,7 @@ impl Table {
 
     /// Sets the row-content version forwarded to [`El::virtual_rows_version`].
     pub fn version(mut self, version: u64) -> Self {
-        self.version = version;
+        self.version = Some(version);
         self
     }
 
@@ -658,7 +658,7 @@ impl Table {
             on_cell_select: self.on_cell_select,
         });
 
-        let body = col()
+        let mut body = col()
             .key([table_key.as_str(), "-rows"].concat())
             .w_full()
             .growth(self.growth)
@@ -773,8 +773,10 @@ impl Table {
                     }
                     aria_row(row_el, Some(selected), Some(row_index), nesting)
                 },
-            )
-            .virtual_rows_version(self.version);
+            );
+        if let Some(version) = self.version {
+            body = body.virtual_rows_version(version);
+        }
 
         root.child(
             col()

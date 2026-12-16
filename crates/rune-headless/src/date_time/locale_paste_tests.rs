@@ -235,8 +235,8 @@ fn locale_precedence_is_order_independent_for_hour_cycle_and_first_day() {
     assert!(rt.find("t2-period").is_some());
 
     let tree = rt.accessibility_json();
-    assert_eq!(find_a11y(&tree, "p1-wd-0").unwrap()["label"], "Wednesday");
-    assert_eq!(find_a11y(&tree, "p2-wd-0").unwrap()["label"], "Monday");
+    assert_eq!(find_a11y(&tree, "p1-wd-0").unwrap()["name"], "Wednesday");
+    assert_eq!(find_a11y(&tree, "p2-wd-0").unwrap()["name"], "Monday");
 }
 
 #[test]
