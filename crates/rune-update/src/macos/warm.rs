@@ -229,7 +229,7 @@ fn sorted_matching_files(dir: &Path, prefix: &str, suffix: &str) -> Vec<PathBuf>
         })
         .map(|e| e.path())
         .collect();
-    paths.sort();
+    paths.sort_unstable();
     paths
 }
 

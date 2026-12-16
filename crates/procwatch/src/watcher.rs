@@ -126,22 +126,22 @@ impl Watcher {
 
 /// The threads that used the most CPU between two samples, as percentages of one core.
 pub(crate) fn busiest(old: &Snapshot, new: &Snapshot, span: f64) -> String {
-    let mut used: Vec<(&str, f64)> = Vec::with_capacity(new.threads.len() + 1);
-    for t in &new.threads {
+    let mut used: Vec<(&str, f64, usize)> = Vec::with_capacity(new.threads.len() + 1);
+    for (idx, t) in new.threads.iter().enumerate() {
         let before = old.threads.iter().find(|o| o.id == t.id).map_or(0.0, |o| o.cpu_s);
         let name = if t.name.is_empty() { "unnamed" } else { t.name.as_str() };
-        used.push((name, (t.cpu_s - before).max(0.0)));
+        used.push((name, (t.cpu_s - before).max(0.0), idx));
     }
     // Whatever the live threads don't account for went to threads that exited in between,
     // counting only their CPU since `old`, not their whole lives.
-    let exited = (new.cpu_s - old.cpu_s) - used.iter().map(|(_, s)| s).sum::<f64>();
+    let exited = (new.cpu_s - old.cpu_s) - used.iter().map(|(_, s, _)| s).sum::<f64>();
     if exited > 0.01 * span {
-        used.push(("exited threads", exited));
+        used.push(("exited threads", exited, new.threads.len()));
     }
-    used.sort_by(|a, b| b.1.total_cmp(&a.1));
+    used.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
     let denom = span.max(1e-9);
     let mut out = String::with_capacity(64);
-    for (n, s) in used.iter().take(4).filter(|(_, s)| *s > 0.0) {
+    for (n, s, _) in used.iter().take(4).filter(|(_, s, _)| *s > 0.0) {
         if !out.is_empty() {
             out.push_str(", ");
         }

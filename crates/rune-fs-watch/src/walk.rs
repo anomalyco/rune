@@ -186,7 +186,7 @@ struct PendingDir {
 
 enum FrameEntries {
     Stream(fs::ReadDir),
-    Sorted(std::vec::IntoIter<io::Result<fs::DirEntry>>),
+    Sorted(std::vec::IntoIter<(usize, io::Result<fs::DirEntry>)>),
 }
 
 impl fmt::Debug for FrameEntries {
@@ -305,8 +305,10 @@ impl IntoIter {
 
         let rd = fs::read_dir(&pending.path)?;
         let entries = if self.sort {
-            let mut items: Vec<io::Result<fs::DirEntry>> = rd.collect();
-            items.sort_by(cmp_read_dir_result);
+            let mut items: Vec<(usize, io::Result<fs::DirEntry>)> = rd.enumerate().collect();
+            items.sort_unstable_by(|a, b| {
+                cmp_read_dir_result(&a.1, &b.1).then_with(|| a.0.cmp(&b.0))
+            });
             FrameEntries::Sorted(items.into_iter())
         } else {
             FrameEntries::Stream(rd)
@@ -446,7 +448,7 @@ impl Iterator for IntoIter {
                 let frame = self.stack.last_mut()?;
                 let item = match &mut frame.entries {
                     FrameEntries::Stream(rd) => rd.next(),
-                    FrameEntries::Sorted(iter) => iter.next(),
+                    FrameEntries::Sorted(iter) => iter.next().map(|(_, item)| item),
                 };
                 (frame.depth, item)
             };

@@ -221,7 +221,7 @@ fn collect_ordered_entries(
             _ => middle.push(item),
         }
     }
-    middle.sort_by(|a, b| a.0.cmp(&b.0));
+    middle.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let mut out = Vec::with_capacity(
         head1.len() + head2.len() + middle.len() + tail2.len() + tail1.len(),
