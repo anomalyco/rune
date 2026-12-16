@@ -176,7 +176,7 @@ pub(super) fn move_slice(
             copy.clear_run_layout();
             copy
         } else {
-            let mut n = if slot.has_table_overflow() || slot.glide_layout().is_some() {
+            let mut n = if slot.has_table_overflow() {
                 has_input = true;
                 Node::clone_moved(slot)
             } else {

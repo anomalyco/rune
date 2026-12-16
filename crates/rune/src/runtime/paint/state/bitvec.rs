@@ -106,6 +106,26 @@ impl BitVec {
         self.words[idx >> 6] |= u64::from(val) << (idx & 63);
     }
 
+    /// True when every bit in `0..self.len` is `1` (word-at-a-time scan).
+    #[inline]
+    pub(in crate::runtime) fn all_ones(&self) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        let full = self.len >> 6;
+        if self.words[..full].iter().any(|&w| w != u64::MAX) {
+            return false;
+        }
+        let rem = self.len & 63;
+        rem == 0 || self.words[full] == ((1u64 << rem) - 1)
+    }
+
+    /// True when every bit in `0..self.len` is `0` (word-at-a-time scan).
+    #[inline]
+    pub(in crate::runtime) fn all_zeros(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
     #[inline]
     pub(in crate::runtime) fn iter_ones(&self) -> BitVecOnes<'_> {
         BitVecOnes { words: &self.words, word_idx: 0, cur: 0 }

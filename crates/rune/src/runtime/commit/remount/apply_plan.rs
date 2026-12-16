@@ -265,15 +265,13 @@ impl Measurement<'_> {
         self.memo.remount_old_to_new = old_to_new;
 
         if self.measure_virtuals(&nodes, false, None) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
             }
-            nodes.clear();
-            *self.spare_nodes = nodes;
-            pending.clear();
-            reused.clear();
+            nodes.clear(); *self.spare_nodes = nodes;
+            pending.clear(); reused.clear();
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             self.virtual_items.clear_staged();
@@ -733,15 +731,13 @@ impl Measurement<'_> {
             {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
             }
-            nodes.clear();
-            *self.spare_nodes = nodes;
-            pending.clear();
-            reused.clear();
+            nodes.clear(); *self.spare_nodes = nodes;
+            pending.clear(); reused.clear();
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             self.virtual_items.clear_staged();

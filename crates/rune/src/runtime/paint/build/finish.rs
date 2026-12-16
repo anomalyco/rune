@@ -109,6 +109,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) node_turn: Option<Turn>,
     pub(super) turn_index: u32,
     pub(super) growth_bottom: Option<f32>,
+    pub(super) unclamped_r3: f32,
     pub(super) in_open_layer: bool,
     pub(super) own_faded: bool,
     pub(super) loop_drawn: bool,
@@ -128,7 +129,7 @@ impl RuntimeCore {
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_xy, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, exact_anchor, blur, m, visible, isolate, in_cache,
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
-            own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded, loop_drawn, layers,
+            own_turn, node_turn, turn_index, growth_bottom, unclamped_r3, in_open_layer, own_faded, loop_drawn, layers,
         } = d;
             let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)));
             if (eff_brightness - 1.0).abs() > 1e-6 {
@@ -576,7 +577,7 @@ impl RuntimeCore {
                         && !self.paint.pixel_snap.node_gliding(self.tree.nodes[i].id)
                         && !pc_snap_parent_left_moving
                         && self.paint.pixel_snap.layer_settled(snap_layer));
-                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
+                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
             }
             if (!self.paint.keep.recording || self.paint.keep.in_lifted)
                 && self.tree.has_retained_layer

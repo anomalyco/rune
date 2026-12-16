@@ -54,6 +54,14 @@ pub(in crate::runtime::paint::keep) fn note_painted(
 
     let has_round = n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
     let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
+    let growth_card_reached = n.vis.cold.get().and_then(|v| v.growth_card).is_some_and(|[inset_b, _]| {
+        if n.instant_changes() {
+            return false;
+        }
+        let reach_b = info.unclamped_r3 + inset_b * info.sc * s + 1.0;
+        bounds[3] = bounds[3].max(reach_b);
+        c.growth_bottom.is_some_and(|gb| !gb.is_finite() || gb <= reach_b)
+    });
     let base_common_ok = n.vis.cutouts.is_empty()
         && info.unmasked
         && !n.collapsing()
@@ -66,8 +74,7 @@ pub(in crate::runtime::paint::keep) fn note_painted(
         && c.scroll_dy_err.is_finite()
         && c.scroll_rigid_err.is_finite()
         && c.snap_phase_err.is_finite()
-        && !(c.growth_bottom.is_some()
-            && n.vis.cold.get().is_some_and(|v| v.growth_card.is_some()));
+        && !growth_card_reached;
     let common_ok = base_common_ok
         && !(rt.paint.row_phase_pt_at(i) != 0.0
             && n.parent().is_none_or(|p| rt.tree.nodes[p].growth.is_none()));

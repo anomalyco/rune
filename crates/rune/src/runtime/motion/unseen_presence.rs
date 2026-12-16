@@ -18,11 +18,16 @@ pub(in crate::runtime) struct UnseenScratch {
     inner: Vec<([f32; 4], [f64; 2], [f64; 2])>,
     after: Vec<bool>,
     alpha: Vec<f32>,
+    anc_seen_before: Vec<bool>,
+    visited: Vec<usize>,
     /// The answer's buffer, given back once the commit is done with it.
     pub(in crate::runtime) unseen: Vec<bool>,
     /// Number of full clip-sweep passes executed by `unseen_before_and_after`.
     #[cfg(test)]
     pub(in crate::runtime) sweep_runs: u64,
+    /// Cumulative non-skipped nodes visited by `unseen_before_and_after`.
+    #[cfg(test)]
+    pub(in crate::runtime) visited_nodes: u64,
 }
 
 impl UnseenScratch {
@@ -34,15 +39,21 @@ impl UnseenScratch {
             inner,
             after,
             alpha,
+            anc_seen_before,
+            visited,
             unseen,
             #[cfg(test)]
             sweep_runs: _,
+            #[cfg(test)]
+            visited_nodes: _,
         } = self;
         shrink_clear(seen, 64);
         shrink_clear(olds, 64);
         shrink_clear(inner, 64);
         shrink_clear(after, 64);
         shrink_clear(alpha, 64);
+        shrink_clear(anc_seen_before, 64);
+        shrink_clear(visited, 64);
         shrink_clear(unseen, 64);
     }
 }
@@ -78,6 +89,14 @@ impl RuntimeCore {
     pub(in crate::runtime) fn drew_nothing_into(&self, nothing: &mut Vec<bool>) {
         nothing.clear();
         if !self.tree.built || self.paint.seen().len() != self.tree.nodes.len() || self.paint.inh_scratch.len() != self.tree.nodes.len() {
+            return;
+        }
+        if self.paint.seen().all_ones() {
+            nothing.extend(self.paint.inh_scratch.iter().map(|h| h.opacity < 1.0 / 512.0));
+            return;
+        }
+        if self.paint.seen().all_zeros() {
+            nothing.resize(self.tree.nodes.len(), true);
             return;
         }
         self.paint.seen().extend_bools_into(nothing);
@@ -337,6 +356,7 @@ impl RuntimeCore {
         nodes: &[Node],
         skip: &[memo_reuse::CleanApplySpan],
         needed: bool,
+        has_non_preorder: bool,
         scratch: &mut UnseenScratch,
         last: &mut paint_tracks::Finder,
     ) -> Vec<bool> {
@@ -346,9 +366,13 @@ impl RuntimeCore {
             inner,
             after,
             alpha,
+            anc_seen_before,
+            visited,
             unseen,
             #[cfg(test)]
             sweep_runs,
+            #[cfg(test)]
+            visited_nodes,
         } = scratch;
         unseen.clear();
         if !needed
@@ -364,16 +388,17 @@ impl RuntimeCore {
         if seen.is_empty() || (!mounts && seen.iter().all(|&s| s)) {
             return std::mem::take(unseen);
         }
-        let any_active_unseen = self.tree.nodes.iter().zip(seen.iter()).any(|(old, &s)| {
-            !s && self.tree.node_index.get(&old.id).is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
-        });
-        if !any_active_unseen && !mounts { return std::mem::take(unseen); }
+        if !mounts {
+            let any_active_unseen = self.tree.nodes.iter().zip(seen.iter()).any(|(old, &s)| {
+                !s && self.tree.node_index.get(&old.id).is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
+            });
+            if !any_active_unseen { return std::mem::take(unseen); }
+        }
         #[cfg(test)]
         { *sweep_runs += 1; }
-        // Each new node's place in the last build, found walking both trees in step.
         last.rewind();
         olds.clear();
-        olds.extend(nodes.iter().map(|n| last.find(&self.tree.nodes, n.id)));
+        olds.resize(nodes.len(), None);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         // Per node: the swept clip and scroll-offset range its children are under, in points.
         inner.clear();
@@ -384,7 +409,48 @@ impl RuntimeCore {
         // A live opacity, a loop, or a hover-revealed `El::group_opacity` may show it mid-flight.
         alpha.clear();
         alpha.resize(nodes.len(), 1.0f32);
-        for (i, n) in nodes.iter().enumerate() {
+        anc_seen_before.clear();
+        anc_seen_before.resize(nodes.len(), false);
+        visited.clear();
+        unseen.resize(nodes.len(), false);
+        let mut skip_idx = 0usize;
+        let mut i = 0usize;
+        while i < nodes.len() {
+            while skip_idx < skip.len() && skip[skip_idx].new_start + skip[skip_idx].len <= i {
+                skip_idx += 1;
+            }
+            if let Some(span) = skip.get(skip_idx)
+                && span.new_start == i
+                && span.len > 0
+            {
+                let new_end = span.new_start + span.len;
+                let descendant_closed = !has_non_preorder
+                    && new_end <= nodes.len()
+                    && (new_end == nodes.len()
+                        || nodes[new_end].parent().is_none_or(|p| p < span.new_start));
+                let parent_seen = nodes[i]
+                    .parent()
+                    .filter(|&p| p < i)
+                    .is_some_and(|p| anc_seen_before[p]);
+                if descendant_closed && parent_seen {
+                    last.seek(span.old_start + span.len);
+                    i = new_end;
+                    skip_idx += 1;
+                    continue;
+                }
+            }
+            #[cfg(test)]
+            { *visited_nodes += 1; }
+            let n = &nodes[i];
+            let old_i = last.find(&self.tree.nodes, n.id);
+            olds[i] = old_i;
+            let self_seen = old_i.is_some_and(|o| seen[o]);
+            anc_seen_before[i] = self_seen
+                && match n.parent() {
+                    None => true,
+                    Some(p) if p < i => anc_seen_before[p],
+                    Some(_) => false,
+                };
             // A hover group's actions (`El::group_opacity`) show at their hovered level once the
             // pointer or focus arrives, which may happen while their layout is still moving:
             // landing them unseen would place them at their destination apart from a moving
@@ -493,11 +559,27 @@ impl RuntimeCore {
                 (shift_min, shift_max)
             };
             inner[i] = (clip, shift_min, shift_max);
+            visited.push(i);
+            i += 1;
         }
-        mark_ancestors(nodes, after);
+        for &vi in visited.iter() {
+            if !after[vi] {
+                continue;
+            }
+            let mut p = nodes[vi].parent();
+            while let Some(j) = p {
+                if after[j] {
+                    break;
+                }
+                after[j] = true;
+                p = nodes[j].parent();
+            }
+        }
         // A node new out of sight (a ticking digit in a row scrolled out of view, a row mounting
         // past its list's viewport) enters where nothing shows, so it lands at once too.
-        unseen.extend((0..nodes.len()).map(|i| !after[i] && olds[i].is_none_or(|o| !seen[o])));
+        for &vi in visited.iter() {
+            unseen[vi] = !after[vi] && olds[vi].is_none_or(|o| !seen[o]);
+        }
         std::mem::take(unseen)
     }
 }

@@ -188,6 +188,7 @@ impl Measurement<'_> {
                 epoch_bumped = true;
             }
         } else {
+            crate::runtime::motion::tracks::record_departing_glide(self.departing_glides, &nodes[i]);
             text_layout::release_non_paragraph_layout(&mut nodes[i]);
         }
         relayout::lay_out_text(text, &mut nodes[i], self.tables, w, scale);

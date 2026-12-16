@@ -767,3 +767,96 @@ fn fold_limit_is_unbounded_for_pinned_stick_bottom_and_tolerates_one_pixel_snap_
         "truly offscreen row must cut to 70.0, got {lim_cut}"
     );
 }
+
+#[test]
+fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_offscreen_initial_mount() {
+    struct State {
+        extra_offscreen: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut content = col().key("content").w_full().child(crate::memo(
+            "settled-4000",
+            0u32,
+            || {
+                col().key("bulk").w_full().children((0..2000).map(|i| {
+                    col()
+                        .key(format!("r{i}"))
+                        .w_full()
+                        .h(20.0)
+                        .child(el().key(format!("d{i}")).size(10.0, 10.0).fill(Color::WHITE))
+                }))
+            },
+        ));
+        if s.extra_offscreen {
+            content = content.child(
+                el().key("new-offscreen")
+                    .w_full()
+                    .h(40.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity().springs(rune_motion::SpringPair {
+                        enter: Spring::new(0.6, 0.0),
+                        exit: Spring::new(0.6, 0.0),
+                    })),
+            );
+        }
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .h(120.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(content),
+            )
+            .child(
+                el().key("ticker")
+                    .size(12.0, 12.0)
+                    .fill(if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK }),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State { extra_offscreen: false, tick: 0 },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.tree.nodes.len() >= 4_000, "expected >= 4000 resting nodes, got {}", rt.tree.nodes.len());
+
+    let sweeps_before = rt.commit.unseen_sweep_runs();
+    let visited_before = rt.commit.unseen_visited_nodes();
+    rt.update(|s, _| {
+        s.extra_offscreen = true;
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 120.0);
+
+    assert_eq!(
+        rt.commit.unseen_sweep_runs(),
+        sweeps_before + 1,
+        "mounting a new offscreen animated node must run unseen_before_and_after"
+    );
+    let visited_delta = rt.commit.unseen_visited_nodes() - visited_before;
+    assert!(
+        visited_delta <= 64,
+        "4,000 resting CleanApplySpan nodes must be skipped in O(1), visited {visited_delta}"
+    );
+    let new_id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("new-offscreen"))
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.scene.phase(new_id),
+        Some(PresencePhase::Present),
+        "newly mounted offscreen node must still land via Mount::Initial"
+    );
+}

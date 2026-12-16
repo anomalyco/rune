@@ -113,6 +113,7 @@ impl RuntimeCore {
         let mut touch_scroll = None;
         let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_diagnostics) = (HashSet::default(), HashMap::default(), FrameStats::default(), crate::input::key_diagnostics::KeyDiagnostics::non_strict());
         let mut released_layouts = Vec::new();
+        let mut departing_glides = crate::runtime::motion::tracks::DepartingGlides::default();
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
         let mut m = measurement!(self, {
@@ -178,6 +179,7 @@ impl RuntimeCore {
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
             released_layouts: &mut released_layouts,
+            departing_glides: &mut departing_glides,
             panic: &mut panic,
             frozen_texts: None,
             reflow_widths: None,

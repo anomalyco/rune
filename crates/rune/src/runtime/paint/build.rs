@@ -544,10 +544,10 @@ impl RuntimeCore {
             {
                 r[3] = b;
             }
-            let (hairline_alpha, covers_growth_edge) = if n.vis.cold.get().is_some() {
+            let (hairline_alpha, covers_growth_edge, unclamped_r3) = if n.vis.cold.get().is_some() {
                 motion_cold::apply_hairline_and_growth_card_cold(n, r_paint_exact, pc_growth_bottom, sc, s, &mut r, &mut r_exact)
             } else {
-                (1.0, false)
+                (1.0, false, r[3])
             };
             // Keep the rim opaque even when only the growth feather reaches it.
             // A closer viewport fade and the ancestor clip still belong to the caller.
@@ -716,7 +716,7 @@ impl RuntimeCore {
                 hit_press_off, press_off_by, anchor, anchor_to,
                 exact_anchor: sp.has_exact_anchor.then_some([sp.exact_anchor_y, sp.exact_anchor_to_y]), blur, m, visible, isolate,
                 in_cache, open_cache, skip_paint, is_flight, raised, own_scale_moving,
-                scale_motion, cover, own_turn, node_turn, turn_index, growth_bottom,
+                scale_motion, cover, own_turn, node_turn, turn_index, growth_bottom, unclamped_r3,
                 in_open_layer: !layers.is_empty(), own_faded: paint_own < 1.0 || cycle_iso, loop_drawn, layers: &mut layers,
             });
             if self.tree.has_retained_layer { self.activate_retained_viewport_children(i, layers.len()); }

@@ -143,6 +143,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) layout_seen: layout_read::LayoutRects,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
     pub(in crate::runtime) released_layouts: &'a mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
+    pub(in crate::runtime) departing_glides: &'a mut crate::runtime::motion::tracks::DepartingGlides,
     pub(in crate::runtime) panic: &'a mut panic_recovery::PanicRecovery,
     pub(in crate::runtime) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(in crate::runtime) reflow_widths: Option<&'a HashMap<NodeId, tracks::ReflowState>>,

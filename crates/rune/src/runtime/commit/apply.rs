@@ -203,7 +203,7 @@ impl RuntimeCore {
         let unseen_needed = tracing || !instant || !live_by_id.is_empty() || !next_summary.instant_animated.is_empty()
             || (!next_summary.reveal_text.is_empty() && !first && !concealing && (matches!(tx.commit, Commit::Unprompted) || (keeps_flights && !self.motion.reveals_is_empty())))
             || (matches!(tx.commit, Commit::Unprompted) && !first && !concealing && !next_summary.growth.is_empty() && !self.motion.grows.is_empty());
-        let unseen = self.unseen_before_and_after(&nodes, &skip_spans, unseen_needed, &mut scratch.unseen, &mut scratch.old_finder);
+        let unseen = self.unseen_before_and_after(&nodes, &skip_spans, unseen_needed, next_summary.flags.has_non_preorder(), &mut scratch.unseen, &mut scratch.old_finder);
         let mut unkeyed_snap = apply_scratch::take_cleared(&mut scratch.unkeyed_snap);
         if !first && !matches!(kind, relayout::CommitKind::Relayout) {
             let has_unkeyed_abs = cfg!(debug_assertions)
@@ -614,7 +614,7 @@ impl RuntimeCore {
                         if reflow && changed { self.scene.store_mut().mark_reflow(id, prop::FRAME); }
                     }
                     if (reflow || (reflowing && !land_reflow)) && nodes[i].has_text() {
-                        self.track_reflow_text(&nodes, i, old, reflowing, was);
+                        self.track_reflow_text(&nodes, i, old, reflowing, was, &scratch.departing_glides);
                     }
                 }
                 let quiet = (lands && !riding) || out_of_sight || hidden_snap;

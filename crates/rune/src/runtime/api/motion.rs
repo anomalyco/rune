@@ -157,6 +157,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn paint_keep_mismatches(&self) -> usize { self.core().paint.keep_check_mismatches() }
 
+    /// Per-frame memo and paint-keep hit/miss counts from the latest frame step.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn frame_cache_counts(&self) -> crate::FrameCacheCounts { self.core().cache_counts() }
+
     #[cfg(test)]
     pub(in crate::runtime) fn paint_keep_last_kept(&self) -> usize {
         self.core().paint.keep_last_kept()

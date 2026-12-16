@@ -352,7 +352,7 @@ impl InhCold {
             scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
             snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int: _, scroll_dy_err,
             scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
-            in_scroll, rigid_corr, rigid_gliding, snap_layer, snap_parent, growth_bottom,
+            in_scroll, rigid_corr, rigid_gliding, snap_layer, snap_parent, growth_bottom: _,
             screen_units, clip_spill: _,
         } = self;
         const ONE: u32 = 1.0f32.to_bits();
@@ -369,7 +369,6 @@ impl InhCold {
             && outer.is_none()
             && press_to.is_none()
             && snap_parent.is_none()
-            && growth_bottom.is_none()
             && first_fade.to_bits() == ONE
             && blur.to_bits() == 0
             && brightness.to_bits() == ONE
@@ -755,13 +754,8 @@ pub(in crate::runtime) fn inh_keys(
             Some(sp) => { h.write_u8(1); sp.hash_bits(&mut h); }
             None => h.write_u8(0),
         }
-        match c.growth_bottom {
-            Some(gb) if gb.is_finite() => { h.write_u8(1); hash_f32s(&mut h, &[gb]); }
-            Some(gb) => { h.write_u8(2); hash_f32s(&mut h, &[gb]); }
-            None => h.write_u8(0),
-        }
     }
-    let base = h.finish();
+    let base = h.finish() ^ keep::mix_growth_bottom(c.growth_bottom);
     let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin);
     (full, base)
 }

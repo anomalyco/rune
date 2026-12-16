@@ -152,13 +152,11 @@ impl RuntimeCore {
                 None, None, empty_layout_rects(), false, true,
             ),
         };
-        let selection_active =
-            full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
+        let selection_active = full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
             selection_active, eager_scroll_cull_disabled: self.commit.eager_scroll_cull.disabled(),
-            prev_eager_culls: self.commit.eager_scroll_cull.viewports(),
-            eager_scroll_culls: None,
+            prev_eager_culls: self.commit.eager_scroll_cull.viewports(), eager_scroll_culls: None,
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false, window_focused_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
@@ -168,10 +166,8 @@ impl RuntimeCore {
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
             layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
             path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
-            next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls,
-            scroll_requests: &self.scroll.requests,
-            resize_proportions: &mut self.commit.resize_proportions,
-            touch_scroll: self.pointer.touch_scroll_mut(),
+            next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
+            resize_proportions: &mut self.commit.resize_proportions, touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals, recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items, retained: &mut self.commit.retained,
             virtual_culled: &mut self.commit.virtual_culled, virtual_inputs: &mut self.commit.virtual_inputs,
@@ -179,11 +175,9 @@ impl RuntimeCore {
             portal_warnings: (full && committing).then_some(&mut self.commit.portal_warnings),
             focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows,
             windowed: HashMap::default(), kept_lists: Vec::new(),
-            released_layouts: &mut self.commit.apply_scratch.released_layouts,
-            panic: &mut self.commit.panic,
-            frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
-            reflow_widths: full.then_some(&self.motion.reflow_widths),
-            motion: full.then_some(&self.motion),
+            released_layouts: &mut self.commit.apply_scratch.released_layouts, departing_glides: &mut self.commit.apply_scratch.departing_glides,
+            panic: &mut self.commit.panic, frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
+            reflow_widths: full.then_some(&self.motion.reflow_widths), motion: full.then_some(&self.motion),
         });
         if !full {
             (m.window_key, m.window_title, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None, None);
@@ -416,7 +410,7 @@ impl Measurement<'_> {
     }
 
     fn recycle_pass(&mut self, taffy: LayoutEngine, mut nodes: Vec<Node>, pending: Vec<memo_reuse::PendingFlat>, mut reused: Vec<memo_reuse::ReusedSpan>) {
-        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
         nodes.clear();
         *self.spare_nodes = nodes;
         reused.clear();
@@ -770,12 +764,10 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) caret_read: bool,
     pub(in crate::runtime) window_size_read: Option<cx::WindowSizeRead>,
     pub(in crate::runtime) wm_state_read: Option<bool>, pub(in crate::runtime) window_focused_read: Option<bool>,
-    pub(in crate::runtime) primary_pointer_read: Option<bool>,
-    pub(in crate::runtime) edr_headroom_read: Option<bool>,
+    pub(in crate::runtime) primary_pointer_read: Option<bool>, pub(in crate::runtime) edr_headroom_read: Option<bool>,
     pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,
     pub(in crate::runtime) network_status_read: Option<bool>, pub(in crate::runtime) shortcuts_inhibit_status_read: Option<bool>,
-    pub(in crate::runtime) clock_generation_read: Option<bool>,
-    pub(in crate::runtime) view_wall_wake: Option<Option<i128>>,
+    pub(in crate::runtime) clock_generation_read: Option<bool>, pub(in crate::runtime) view_wall_wake: Option<Option<i128>>,
     pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
     pub(in crate::runtime) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,

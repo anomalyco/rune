@@ -535,7 +535,7 @@ impl Measurement<'_> {
         taffy.finish_flatten();
         if let Some(reason) = post_flatten_blocker {
             mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, true);
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -621,7 +621,7 @@ impl Measurement<'_> {
             if can_subtree {
                 mark_plans_dirty_to_root(&mut layout, &nodes, &plans, true);
             }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);

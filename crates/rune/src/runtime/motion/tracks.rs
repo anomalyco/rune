@@ -9,6 +9,7 @@ mod scrolling;
 mod wrap_glide;
 
 pub(in crate::runtime) use loops::{scene_color, shadow_at_in, shadow_loop_alpha_in};
+pub(in crate::runtime) use wrap_glide::{DepartingGlide, DepartingGlides, record_departing_glide};
 pub(in crate::runtime) use scrolling::{
     SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64,
     virtual_layout_origin_between_in, virtual_omitted_under_in,
