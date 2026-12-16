@@ -108,12 +108,19 @@ impl SurfaceRenderer {
                     .map(|f| (f, Self::pipeline(&device_for, &layout_for, f, Blend::SourceOver)))
                     .collect();
                 sender.send((primary, extra)).ok();
-                done();
                 // A clip's layer (Windows) needs the punch; it compiles once the pictures can show.
                 #[cfg(target_os = "windows")]
-                punch_sender.send(Self::pipeline_with(&device_for, &layout_for, format, PUNCH)).ok();
+                {
+                    done();
+                    punch_sender.send(Self::pipeline_with(&device_for, &layout_for, format, PUNCH)).ok();
+                }
+                // Drop GPU handles before firing `done` so the detached worker cannot drop the
+                // last `Device` reference concurrently with process teardown.
                 #[cfg(not(target_os = "windows"))]
-                drop(punch_sender);
+                {
+                    drop((punch_sender, layout_for, device_for));
+                    done();
+                }
             });
             let ok = spawned.is_ok();
             Building {

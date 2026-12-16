@@ -576,6 +576,12 @@ impl Dx12Device {
         &self,
         desc: &types::BufferDescriptor<types::Label<'_>>,
     ) -> Result<Dx12Buffer, Dx12Error> {
+        if desc.size > self.limits.max_buffer_size {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "buffer size {} exceeds max_buffer_size ({})",
+                desc.size, self.limits.max_buffer_size
+            )));
+        }
         Dx12Buffer::new(&self.raw, &self.allocator, &self.sync, desc)
     }
 
@@ -694,6 +700,8 @@ impl Dx12Device {
             }
         };
 
+        let deadline = wait_target
+            .and_then(|(_, timeout)| timeout.and_then(|d| rune_core::time::now().checked_add(d)));
         if let Some((target, timeout)) = wait_target {
             if target > 0 {
                 match self.sync.fence.wait(&self.raw, target, timeout) {
@@ -715,6 +723,12 @@ impl Dx12Device {
         };
 
         self.sync.reap_and_run_callbacks(completed);
+        if let Some((target, _)) = wait_target
+            && target > 0
+            && !self.sync.wait_active_callbacks(target, deadline)
+        {
+            return Err(types::PollError::Timeout);
+        }
         if completed >= last_submitted {
             Ok(types::PollStatus::QueueEmpty)
         } else if wait_target.is_some() {

@@ -327,6 +327,7 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
         return;
     };

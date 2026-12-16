@@ -21,25 +21,25 @@ fn is_in_lottie_waker(state_addr: usize) -> bool {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(super) struct NotifyGuard<'a> {
-    state: &'a State,
+pub(super) struct NotifyGuard {
+    notified: Arc<OnceLock<()>>,
     prev_waker_addr: usize,
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-impl<'a> NotifyGuard<'a> {
-    pub(super) fn enter(state: &'a State) -> Self {
-        let addr = std::ptr::from_ref(state).addr();
+impl NotifyGuard {
+    pub(super) fn enter(notified: &Arc<OnceLock<()>>) -> Self {
+        let addr = Arc::as_ptr(notified).addr();
         let prev_waker_addr = IN_LOTTIE_WAKER.with(|cell| cell.replace(addr));
-        Self { state, prev_waker_addr }
+        Self { notified: Arc::clone(notified), prev_waker_addr }
     }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-impl Drop for NotifyGuard<'_> {
+impl Drop for NotifyGuard {
     fn drop(&mut self) {
         IN_LOTTIE_WAKER.with(|cell| cell.set(self.prev_waker_addr));
-        self.state.notified.set(()).ok();
+        self.notified.set(()).ok();
     }
 }
 
@@ -73,7 +73,7 @@ pub(crate) struct State {
     pub(crate) animation_id: Option<Arc<str>>,
     pub(crate) result: OnceLock<Result<Arc<LoadedLottie>, LottieError>>,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) notified: OnceLock<()>,
+    pub(crate) notified: Arc<OnceLock<()>>,
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
@@ -90,7 +90,7 @@ impl State {
             animation_id,
             result: OnceLock::new(),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            notified: OnceLock::new(),
+            notified: Arc::new(OnceLock::new()),
             #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }
@@ -246,7 +246,7 @@ impl Lottie {
         };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let res = {
-            let addr = Arc::as_ptr(&self.0).addr();
+            let addr = Arc::as_ptr(&self.0.notified).addr();
             if !is_in_lottie_waker(addr) {
                 self.0.notified.wait();
             }

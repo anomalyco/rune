@@ -304,8 +304,8 @@ fn compact_region(
 const EVICT_DONE: usize = usize::MAX;
 
 #[inline]
-fn evict_stamp(id: ParagraphLayoutId, keep_rows: (f32, f32), pinned_hash: u64, sc: usize) -> (u64, u32, u32, u64, u32) {
-    (id.get().get(), keep_rows.0.to_bits(), keep_rows.1.to_bits(), pinned_hash, sc.min(u32::MAX as usize) as u32)
+fn evict_stamp(id: ParagraphLayoutId, keep_rows: (f32, f32), pinned_hash: u64, sc: usize, shaped_epoch: u64) -> (u64, u32, u32, u64, u32) {
+    (id.get().get(), keep_rows.0.to_bits(), keep_rows.1.to_bits(), pinned_hash ^ shaped_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15), sc.min(u32::MAX as usize) as u32)
 }
 
 impl ParagraphLayout {
@@ -318,7 +318,7 @@ impl ParagraphLayout {
             return false;
         }
         let pinned = normalize_pinned(pinned_bytes);
-        let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid));
+        let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid), laid.shaped_epoch.get());
         let resume_from = match k.evict_state.get() {
             Some((s, c, _, _)) if s == stamp && c >= laid.paragraphs.len() => return false,
             Some((s, c, _, _)) if s == stamp => c,
@@ -357,7 +357,15 @@ impl TextSystem {
         self.follow_language();
         self.follow_script_fonts();
         self.follow_family_features();
-        if laid.shaped_epoch.get() != self.shaped_epoch || !layout_evict_eligible(laid, keep_rows) {
+        if !layout_evict_eligible(laid, keep_rows) {
+            return false;
+        }
+        if laid.shaped_epoch.get() != self.shaped_epoch {
+            if let Some(k) = laid.keyed.as_ref() {
+                let pinned = normalize_pinned(pinned_bytes);
+                let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid), laid.shaped_epoch.get());
+                k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0)));
+            }
             return false;
         }
         let (meta, cache_key): (Rc<LazyMeta>, u64) = {
@@ -375,7 +383,7 @@ impl TextSystem {
         let in_last = self.last_paragraphs.as_ref().is_some_and(|l| Rc::ptr_eq(l, laid));
         let expected_refs = 1 + usize::from(in_cache) + usize::from(in_last);
         let sc = Rc::strong_count(laid);
-        let stamp = evict_stamp(laid.id, keep_rows, pinned_hash, sc);
+        let stamp = evict_stamp(laid.id, keep_rows, pinned_hash, sc, laid.shaped_epoch.get());
         let (started, bounded) = (rune_core::time::now(), budget != Duration::MAX);
         if !bounded
             && let Some(k) = laid.keyed.as_ref()
@@ -547,7 +555,7 @@ impl TextSystem {
             k.cost_shaped.set(cost_shaped);
             k.tracked_bytes.set(0);
             let next = if !stats.exhausted || next_cursor >= pl.paragraphs.len() { EVICT_DONE } else { next_cursor };
-            k.evict_state.set(Some((evict_stamp(new_id, keep_rows, pinned_hash, final_sc), next, stats.protected_bytes as u32, stats.protected_paras as u16)));
+            k.evict_state.set(Some((evict_stamp(new_id, keep_rows, pinned_hash, final_sc, self.shaped_epoch), next, stats.protected_bytes as u32, stats.protected_paras as u16)));
         }
         let cost_stats = cost_shaped.map_or_else(|| (ParagraphLayoutId::next(), 0, 0), |(sb, sc)| (new_id, sb, sc));
         let waiting_stats = if new_waiting > 0 { (new_id, new_waiting) } else { (ParagraphLayoutId::next(), 0) };

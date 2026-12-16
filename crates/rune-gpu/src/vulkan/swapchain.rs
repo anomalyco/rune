@@ -545,7 +545,7 @@ impl VulkanSwapchain {
         };
         // P0-7: if waiting for the previous submit using `acq_sem` times out, bail immediately so
         // `vkAcquireNextImageKHR` never re-signals an in-flight binary semaphore.
-        if prev_serial > 0 && !self.generation.device.sync.wait_for_serial(
+        if prev_serial > 0 && !self.generation.device.sync.wait_for_serial_fence_only(
             &self.generation.device, prev_serial, effective,
         )? {
             return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout));

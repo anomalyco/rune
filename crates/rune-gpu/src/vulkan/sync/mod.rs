@@ -7,6 +7,8 @@ use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use crate::retire::{CallbackRetireGuard, CallbackRetireTracker, run_sorted_batches};
+
 use super::vk_ffi as vk;
 use super::{VulkanError, lock_unpoison};
 use super::allocator::VulkanAllocation;
@@ -113,6 +115,14 @@ impl RetainedResources {
         max_serial
     }
 
+    pub(crate) fn take_completed_batches(&mut self, completed_serial: u64) -> Vec<(u64, Vec<RetainedObject>)> {
+        let mut out = Vec::new();
+        while self.entries.front().is_some_and(|&(s, _)| s <= completed_serial) {
+            if let Some(entry) = self.entries.pop_front() { out.push(entry); }
+        }
+        out
+    }
+
     #[must_use] pub fn pending_batches(&self) -> usize { self.entries.len() }
 }
 
@@ -152,6 +162,8 @@ struct SyncState {
     retained: RetainedResources,
 }
 
+type CompletedPoll<'a> = (u64, Vec<(u64, Vec<RetainedObject>)>, Option<CallbackRetireGuard<'a>>);
+
 pub(crate) enum SubmitSignal {
     Timeline { semaphore: vk::Semaphore, value: u64 },
     Fence { slot: Arc<FenceSlot>, serial: u64 },
@@ -162,6 +174,7 @@ pub struct VulkanSync {
     last_submitted: AtomicU64,
     last_completed: AtomicU64,
     state: Mutex<SyncState>,
+    callback_retires: CallbackRetireTracker,
 }
 
 impl VulkanSync {
@@ -169,7 +182,7 @@ impl VulkanSync {
     #[must_use]
     pub fn new_fence_ring() -> Self {
         let backend = SyncBackend::FenceRing { free_fences: Vec::new(), in_flight: VecDeque::new() };
-        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend, retained: RetainedResources::default() }) }
+        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend, retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default() }
     }
 
     /// # Safety
@@ -182,7 +195,7 @@ impl VulkanSync {
         // SAFETY: both structs have Vulkan headers; timeline semaphores are verified enabled on `raw`.
         let semaphore = unsafe { vk::push_next(&mut info, &mut type_info); raw.create_semaphore(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(timeline)", e))?;
-        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retained: RetainedResources::default() }) })
+        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default() })
     }
 
     #[must_use] pub fn uses_timeline_semaphore(&self) -> bool {
@@ -256,13 +269,15 @@ impl VulkanSync {
         let immediate = {
             let mut state = lock_unpoison(&self.state);
             if self.last_completed.load(Ordering::Acquire) >= serial || shared.is_hardware_lost() {
-                Some(obj)
+                let guard = matches!(obj, RetainedObject::Callback(_))
+                    .then(|| self.callback_retires.begin(serial));
+                Some((obj, guard))
             } else {
                 state.retained.push(serial, vec![obj]);
                 None
             }
         };
-        if let Some(item) = immediate {
+        if let Some((item, _guard)) = immediate {
             release_retained(shared, vec![item]);
         }
     }
@@ -278,7 +293,7 @@ impl VulkanSync {
             return Err(VulkanError::DeviceLost);
         }
 
-        let poll_res: Result<(u64, Vec<RetainedObject>), (VulkanError, Vec<RetainedObject>)> = {
+        let poll_res: Result<CompletedPoll<'_>, (VulkanError, Vec<RetainedObject>)> = {
             let mut state = lock_unpoison(&self.state);
             let completed_res: Result<u64, VulkanError> = match &mut state.backend {
                 SyncBackend::Timeline { semaphore } => {
@@ -318,8 +333,9 @@ impl VulkanSync {
                 Ok(completed) => {
                     let capped = completed.min(max_serial);
                     self.advance_completed(capped);
-                    let batch = state.retained.take_completed(capped);
-                    Ok((capped, batch))
+                    let batches = state.retained.take_completed_batches(capped);
+                    let guard = batches.iter().find(|(_, b)| b.iter().any(|o| matches!(o, RetainedObject::Callback(_)))).map(|(s, _)| self.callback_retires.begin(*s));
+                    Ok((capped, batches, guard))
                 }
                 Err(err) => {
                     let drained = if matches!(err, VulkanError::DeviceLost) {
@@ -332,23 +348,29 @@ impl VulkanSync {
                 }
             }
         };
-        let (completed, to_release) = match poll_res {
-            Ok(pair) => pair,
+        let (completed, to_release, retire_guard) = match poll_res {
+            Ok(triple) => triple,
             Err((err, drained)) => {
-                if !drained.is_empty() {
-                    release_retained(shared, drained);
-                }
-                if matches!(err, VulkanError::DeviceLost) {
-                    shared.notify_hardware_lost();
-                }
+                if !drained.is_empty() { release_retained(shared, drained); }
+                if matches!(err, VulkanError::DeviceLost) { shared.notify_hardware_lost(); }
                 return Err(err);
             }
         };
-        release_retained(shared, to_release);
+        run_sorted_batches(retire_guard, to_release, |b| b.iter().any(|o| matches!(o, RetainedObject::Callback(_))), |b| release_retained(shared, b));
         Ok(completed)
     }
 
     pub fn wait_for_serial(
+        &self, shared: &VulkanDeviceShared, target_serial: u64, timeout: Option<Duration>,
+    ) -> Result<bool, VulkanError> {
+        let deadline = timeout.and_then(|d| rune_core::time::now().checked_add(d));
+        if !self.wait_for_serial_fence_only(shared, target_serial, timeout)? { return Ok(false); }
+        Ok(target_serial == 0 || self.callback_retires.wait(target_serial, deadline))
+    }
+
+    /// Waits for GPU completion through `target_serial` and reaps locally ready objects without
+    /// blocking on callbacks already executing on other threads (safe under internal surface locks).
+    pub(crate) fn wait_for_serial_fence_only(
         &self, shared: &VulkanDeviceShared, target_serial: u64, timeout: Option<Duration>,
     ) -> Result<bool, VulkanError> {
         if shared.is_lost() {
@@ -440,7 +462,7 @@ impl VulkanSync {
         };
         if !shared.is_hardware_lost() {
             if let Some(serial) = max_serial.filter(|&s| s > 0) {
-                self.wait_for_serial(shared, serial, Some(Duration::from_secs(5))).ok();
+                self.wait_for_serial_fence_only(shared, serial, Some(Duration::from_secs(5))).ok();
             }
         }
         let matching = {
