@@ -21,7 +21,10 @@
 //! app's.
 
 mod cause;
-#[cfg(any(all(target_os = "macos", target_arch = "aarch64", feature = "devtools"), test))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64", feature = "devtools"),
+    test
+))]
 mod demangle;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;

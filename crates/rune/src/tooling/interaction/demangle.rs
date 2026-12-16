@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
 const MAX_DEPTH: u8 = 128;
 const MAX_OUT: usize = 8_192;
 const MAX_STEPS: usize = 32_768;
@@ -41,6 +43,60 @@ fn finish(mut out: String, sfx: &str) -> Option<String> {
     let ok = sfx.is_empty() || (sfx.starts_with('.') && sfx.bytes().all(|b| b.is_ascii_graphic()));
     ok.then_some(())?;
     push(&mut out, sfx).map(|()| out)
+}
+fn decode_punycode(raw: &str, steps: &mut usize) -> Option<String> {
+    let (ascii, puny) = raw.rsplit_once('_').unwrap_or(("", raw));
+    if puny.is_empty() || ascii.len() > MAX_OUT {
+        return None;
+    }
+    let mut chars: Vec<char> = ascii.chars().collect();
+    let mut bytes = ascii.len();
+    let mut iter = puny.bytes().peekable();
+    let (mut damp, mut bias, mut i, mut n) = (700u64, 72u64, 0u64, 0x80u64);
+    loop {
+        let (mut delta, mut w, mut k) = (0u64, 1u64, 0u64);
+        loop {
+            *steps = steps.checked_add(1).filter(|&s| s <= MAX_STEPS)?;
+            k = k.checked_add(36)?;
+            let t = k.saturating_sub(bias).clamp(1, 26);
+            let d = match iter.next()? {
+                b @ b'a'..=b'z' => b - b'a',
+                b @ b'0'..=b'9' => b - b'0' + 26,
+                _ => return None,
+            };
+            let d = u64::from(d);
+            delta = delta.checked_add(d.checked_mul(w)?)?;
+            if d < t {
+                break;
+            }
+            w = w.checked_mul(36 - t)?;
+        }
+        let len = u64::try_from(chars.len()).ok()?.checked_add(1)?;
+        i = i.checked_add(delta)?;
+        n = n.checked_add(i / len)?;
+        i %= len;
+        let c = char::from_u32(u32::try_from(n).ok()?)?;
+        bytes = bytes.checked_add(c.len_utf8())?;
+        (bytes <= MAX_OUT).then_some(())?;
+        let at = usize::try_from(i).ok()?;
+        let shift = chars.len().checked_sub(at)?.checked_add(1)?;
+        *steps = steps.checked_add(shift).filter(|&s| s <= MAX_STEPS)?;
+        chars.insert(at, c);
+        i = i.checked_add(1)?;
+        if iter.peek().is_none() {
+            return Some(chars.into_iter().collect());
+        }
+        delta /= damp;
+        damp = 2;
+        delta = delta.checked_add(delta / len)?;
+        let mut bk = 0u64;
+        while delta > 35 * 26 / 2 {
+            delta /= 35;
+            bk = bk.checked_add(36)?;
+        }
+        let adj = 36u64.checked_mul(delta)? / delta.checked_add(38)?;
+        bias = bk.checked_add(adj)?;
+    }
 }
 fn legacy_esc<'a>(esc: &str, buf: &'a mut [u8; 4]) -> Option<&'a str> {
     let m = ESC
@@ -177,7 +233,7 @@ impl<'a> V0<'a> {
         }
         self.int62()?.checked_add(1)
     }
-    fn ident(&mut self) -> Option<&'a str> {
+    fn ident(&mut self) -> Option<Cow<'a, str>> {
         let puny = self.eat(b'u');
         let first = self.next()?;
         let mut len = first.is_ascii_digit().then(|| usize::from(first - b'0'))?;
@@ -190,8 +246,11 @@ impl<'a> V0<'a> {
         self.eat(b'_');
         let raw = self.sym.get(self.pos..self.pos.checked_add(len)?)?;
         self.pos += len;
-        let t = raw.rsplit_once('_').map_or(raw, |(_, p)| p);
-        (!puny || (!t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()))).then_some(raw)
+        if puny {
+            decode_punycode(raw, &mut self.steps).map(Cow::Owned)
+        } else {
+            Some(Cow::Borrowed(raw))
+        }
     }
     fn backref(&mut self, f: impl FnOnce(&mut Self) -> Option<()>) -> Option<()> {
         self.steps = (self.steps < MAX_STEPS).then_some(self.steps + 1)?;
@@ -246,7 +305,7 @@ impl<'a> V0<'a> {
             b'C' => {
                 p.opt62(b's')?;
                 let id = p.ident()?;
-                p.put(id)
+                p.put(&id)
             }
             b'N' => {
                 let ns = p.next()?;
@@ -330,7 +389,7 @@ impl<'a> V0<'a> {
                 if q.eat(b'K') {
                     let ok = q.peek() != Some(b'u');
                     let a = if q.eat(b'C') {
-                        "C"
+                        Cow::Borrowed("C")
                     } else {
                         ok.then(|| q.ident())??
                     };
@@ -356,13 +415,26 @@ impl<'a> V0<'a> {
             }
         })
     }
-    fn dyn_trait(&mut self) -> Option<()> {
-        let mut open = self.eat(b'I');
-        self.path(false)?;
-        if open {
+    fn path_maybe_open(&mut self) -> Option<bool> {
+        if self.eat(b'B') {
+            let mut open = false;
+            self.backref(|p| {
+                open = p.path_maybe_open()?;
+                Some(())
+            })?;
+            Some(open)
+        } else if self.eat(b'I') {
+            self.path(false)?;
             self.put("<")?;
             self.list(", ", Self::arg)?;
+            Some(true)
+        } else {
+            self.path(false)?;
+            Some(false)
         }
+    }
+    fn dyn_trait(&mut self) -> Option<()> {
+        let mut open = self.path_maybe_open()?;
         while self.eat(b'p') {
             let id = self.ident()?;
             self.put(&format!("{}{id} = ", if open { ", " } else { "<" }))?;
@@ -416,7 +488,9 @@ mod tests {
         "_ZN3foo17h0123456789abcdefE.llvm.1A2B3C@0 => foo | _ZN5h123417h0123456789ABCDEFE => h1234::h0123456789ABCDEF",
         "_ZN27_$LT$Foo$u20$as$u20$Bar$GT$3bazE => <Foo as Bar>::baz | _ZN3foo28_$u7b$$u7b$closure$u7d$$u7d$E => foo::{{closure}}",
         "_ZN23$SP$$BP$$RF$$LP$$RP$$C$E => @*&(), | _ZN35$u22$$u27$$u2b$$u3b$$u5b$$u5d$$u7e$E => \"'+;[]~",
-        "_ZN6$u3b1$6a..b.c5$u00$7$LT..xyE => α::a::b.c::$u00$::$LT..xy | _RNvCs1_1au5_ab_1c => a::ab_1c | _RNvCs1_1a0 => a",
+        "_ZN6$u3b1$6a..b.c5$u00$7$LT..xyE => α::a::b.c::$u00$::$LT..xy | _RNvC1au7caf_dma => a::café | _RNvC1au7_caf_dma => a::café | _RNvCs1_1a0 => a",
+        "_RNqCs4fqI2P2rA04_11utf8_identsu30____7hkackfecea1cbdathfdh9hlq6y => utf8_idents::საჭმელად_გემრიელი_სადილი",
+        "_RMC1aTIC2TrbEDB4_p1AlEL_E => <(Tr<bool>, dyn Tr<bool, A = i32>)> | _RMC1aTC2TrDB4_p1AlEL_E => <(Tr, dyn Tr<A = i32>)> | _RMC1aTIC2TrbEDB4_EL_E => <(Tr<bool>, dyn Tr<bool>)> | _RMC1aTIC2TrbEB4_DBb_p1AlEL_E => <(Tr<bool>, Tr<bool>, dyn Tr<bool, A = i32>)>",
         "__RNvCs1mieHSqJ4qC_1m11local_thing => m::local_thing | _RNvCs1_1a1bCs2_1c.cold.0 => a::b.cold.0",
         "_RNCNvC1a1f0 => a::f::{closure#0} | _RNCNvC1a1fs_0 => a::f::{closure#1} | _RNSNvC1a1f6vtable => a::f::{shim:vtable#0}",
         "_RNvMs_C1aC1T3foo => <T>::foo | _RNvMMC1aFG_RL0_eEuC1S3foo => <S>::foo | _RNvYC1SC2Tr3baz => <S as Tr>::baz",
@@ -437,7 +511,7 @@ mod tests {
         }
         let all = format!("<({})>", BASIC_VALS.replace(' ', ", "));
         assert_eq!(demangle_alt("_RMC1aTabcdefhijlmnopstuvxyzE"), all);
-        let bad = " main __semwait_signal ReadFile foo.llvm.1234 _ZNE _ZN17h0123456789abcdefE _ZN5fooE _ZN3foo _ZN3fooEjunk _ZN99999999999999999999999E _ZN2éE _R _Rfoo _RC99a _RNvC1a1bjunk _RMC0TB_E _RIC1fB9_E _RIC1fKjn1_E _RIC1fKj_E _RNvCs1_1au0 _RNvCs1_1au2a_ _RNvCs1_1au3a_! _RMC1aFGu _RMC1aDC2ItE _RMC1aRL0_e";
+        let bad = " main __semwait_signal ReadFile foo.llvm.1234 _ZNE _ZN17h0123456789abcdefE _ZN5fooE _ZN3foo _ZN3fooEjunk _ZN99999999999999999999999E _ZN2éE _R _Rfoo _RC99a _RNvC1a1bjunk _RMC0TB_E _RIC1fB9_E _RIC1fKjn1_E _RIC1fKj_E _RNvCs1_1au0 _RNvCs1_1au2a_ _RNvCs1_1au3a_! _RNvCs1_1au5_ab_1c _RNvC1au7caf_DMA _RNvC1au14_9999999999999a _RNvC1au6_99999a _RMC1aFGu _RMC1aDC2ItE _RMC1aRL0_e";
         for s in bad.split(' ') {
             assert_eq!(demangle_alt(s), s, "bad: {s}");
         }
