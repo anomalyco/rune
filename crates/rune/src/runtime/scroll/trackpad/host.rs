@@ -234,7 +234,7 @@ fn advance_pan_state(
         HostOverscroll::Panning { id: cur, horizontal: cur_h, mut travel, mut vel, edge_excess }
             if cur == id && cur_h == horizontal =>
         {
-            travel += offset_delta;
+            travel = add_travel(travel, offset_delta);
             vel.record(now, offset_delta, travel);
             *host = HostOverscroll::Panning { id, horizontal, travel, vel, edge_excess };
             edge_excess

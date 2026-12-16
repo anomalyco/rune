@@ -306,6 +306,38 @@ impl requests::ScrollTables {
             st.hand.clear();
         }
     }
+
+    /// Records the wheel actions remaining in a detached `run_action_queue_active` batch.
+    #[inline]
+    pub(in crate::runtime) fn begin_wheel_drain<'a>(
+        &mut self,
+        actions: impl IntoIterator<Item = &'a Action>,
+    ) {
+        self.wheel_lock
+            .begin_wheel_drain(actions.into_iter().filter_map(wheel_action_gesture));
+    }
+
+    /// Decrements the detached-batch count when a wheel action is popped for dispatch.
+    #[inline]
+    pub(in crate::runtime) fn take_draining_wheel(&mut self, gesture: Attempt) {
+        self.wheel_lock.take_draining_wheel(gesture);
+    }
+
+    /// Clears detached-batch wheel tracking when a drain pass exits.
+    #[inline]
+    pub(in crate::runtime) fn clear_wheel_drain(&mut self) {
+        self.wheel_lock.clear_wheel_drain();
+    }
+}
+
+/// Returns the gesture carried by a queued wheel or wheel-repost action.
+#[inline]
+pub(in crate::runtime) fn wheel_action_gesture(action: &Action) -> Option<Attempt> {
+    match action {
+        Action::Wheel(w) => Some(w.gesture),
+        Action::WheelRepost(r) => Some(r.gesture),
+        _ => None,
+    }
 }
 
 impl RuntimeCore {
@@ -331,21 +363,21 @@ impl RuntimeCore {
     /// The gesture the oldest wheel delta still waiting for `on_wheel` handlers belongs to: the
     /// only owner a new gesture can hand over to, since the queue runs in order.
     pub(in crate::runtime) fn wheel_pending(&self) -> Option<Attempt> {
-        self.frame.queue.iter().find_map(|a| match a {
-            Action::Wheel(w) => Some(w.gesture),
-            Action::WheelRepost(r) => Some(r.gesture),
-            _ => None,
-        })
+        self.scroll
+            .wheel_lock
+            .draining_wheel_pending()
+            .or_else(|| self.frame.queue.iter().find_map(wheel_action_gesture))
     }
 
-    /// Whether a wheel delta waits in the queue for `on_wheel` handlers: one of gesture `of`,
-    /// or of any gesture.
+    /// Whether a wheel delta waits in the queue or detached active drain batch for `on_wheel`
+    /// handlers: one of gesture `of`, or of any gesture.
     pub(in crate::runtime) fn wheel_queued(&self, of: Option<Attempt>) -> bool {
-        self.frame.queue.iter().any(|a| match a {
-            Action::Wheel(w) => of.is_none_or(|of| w.gesture == of),
-            Action::WheelRepost(r) => of.is_none_or(|of| r.gesture == of),
-            _ => false,
-        })
+        self.scroll.wheel_lock.draining_wheel_queued(of)
+            || self
+                .frame
+                .queue
+                .iter()
+                .any(|a| wheel_action_gesture(a).is_some_and(|g| of.is_none_or(|of| g == of)))
     }
 
     /// Scrolls by a delta no `on_wheel` handler took, on the axis the gesture locked to.

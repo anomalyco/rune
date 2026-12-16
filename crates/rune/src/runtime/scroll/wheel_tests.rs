@@ -898,3 +898,95 @@ fn queued_on_wheel_followed_by_standalone_wheel_ended_settles_trackpad_and_keeps
     assert!(!host_cancel.scroll.trackpad_state().is_active());
     assert_eq!(scroll_offset(&host_cancel, "list").0, 40.0);
 }
+
+#[test]
+fn queued_multi_delta_wheel_defers_end_once_and_clamps_travel_overflow() {
+    use crate::GesturePhase;
+    use crate::runtime::scroll_trackpad as tp;
+
+    fn view_with(listen: bool) -> El {
+        let mut list = col().key("list").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false });
+        if listen { list = list.on_wheel(|_: &mut (), _, _| false); }
+        col().size(200.0, 200.0).child(list.child(el().w_full().h(10_000.0)))
+    }
+    fn queued(_: &(), _: &mut Cx<()>) -> El { view_with(true) }
+    fn plain(_: &(), _: &mut Cx<()>) -> El { view_with(false) }
+    let make = |listen: bool, host: bool| {
+        let view: fn(&(), &mut Cx<()>) -> El = if listen { queued } else { plain };
+        let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_trackpad_momentum(true);
+        if host { rt.core_mut().set_host_trackpad_momentum(true); }
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 100.0);
+        rt.frame(DT_60);
+        rt
+    };
+    let moved = |dy: f32| WheelEvent::new(0.0, dy).at(100.0, 100.0).phase(GesturePhase::Moved).precise(true);
+    let settle = |rt: &mut Runtime<()>| {
+        for _ in 0..600 { if !rt.frame(DT_60) { break; } }
+        scroll_offset(rt, "list").0
+    };
+
+    // 3x queued Moved deltas drained from detached pending_actions: deferred end fires strictly
+    // once after the last delta, matching the momentum of a single -120 pt delta.
+    let mut multi = make(true, false);
+    multi.wheel_began();
+    for _ in 0..3 { multi.wheel_event(moved(-40.0)); }
+    multi.wheel_ended();
+    multi.frame(DT_60);
+    assert!(multi.scroll.trackpad_state().is_pan_idle());
+    assert!(multi.core().has_active_trackpad_scroll(), "momentum must survive detached drain");
+    assert!(!multi.core().wheel_queued(None), "detached wheel count must clear after drain");
+    let y_multi = settle(&mut multi);
+
+    let mut single = make(true, false);
+    single.wheel_began();
+    single.wheel_event(moved(-120.0));
+    single.wheel_ended();
+    single.frame(DT_60);
+    let y_single = settle(&mut single);
+    assert!(y_multi > 120.0 && (y_multi - y_single).abs() < 1e-3, "multi={y_multi} single={y_single}");
+
+    // Cancelled multi-delta gesture settles once with zero coast after applying all 3 deltas.
+    let mut cancel = make(true, false);
+    cancel.wheel_began();
+    for _ in 0..3 { cancel.wheel_event(moved(-40.0)); }
+    cancel.core_mut().wheel_cancelled();
+    cancel.frame(DT_60);
+    assert!(cancel.scroll.trackpad_state().is_pan_idle() && !cancel.core().has_active_trackpad_scroll());
+    assert_eq!(scroll_offset(&cancel, "list").0, 120.0);
+
+    // Extreme finite deltas saturating f32::MAX + f32::MAX must never overflow travel to inf/NaN.
+    for delta in [f32::MAX, f32::MIN] {
+        let mut synth = make(true, false);
+        let id = synth.tree.nodes.iter().find(|n| n.named("list")).expect("list").id;
+        let mut state = tp::State::Idle;
+        let _ = tp::step(&mut state, tp::Event::Began { now: 0.0 });
+        let _ = tp::step(&mut state, tp::Event::Delta { id, horizontal: false, delta, now: DT_60 });
+        let mut saw_pan = false;
+        for eff in tp::step(&mut state, tp::Event::Delta { id, horizontal: false, delta, now: 2.0 * DT_60 }) {
+            if let tp::Effect::Pan { travel, .. } = eff {
+                assert!(travel.is_finite(), "travel overflowed for delta={delta}: {travel}");
+                saw_pan = true;
+            }
+        }
+        assert!(saw_pan);
+        synth.wheel_began();
+        synth.wheel_event(moved(delta));
+        synth.wheel_event(moved(delta));
+        synth.frame(DT_60);
+        let sdbg = format!("{:?}", synth.scroll.trackpad_state());
+        assert!(scroll_offset(&synth, "list").0.is_finite() && sdbg.contains("Panning") && !sdbg.contains("inf") && !sdbg.contains("NaN"), "{sdbg}");
+        synth.wheel_ended();
+        synth.frame(DT_60);
+        assert!(scroll_offset(&synth, "list").0.is_finite());
+
+        let mut host = make(false, true);
+        host.wheel_began();
+        host.wheel_event(moved(delta));
+        host.wheel_event(moved(delta));
+        let hdbg = format!("{:?}", host.scroll.trackpad_state());
+        assert!(scroll_offset(&host, "list").0.is_finite() && hdbg.contains("Panning") && !hdbg.contains("inf") && !hdbg.contains("NaN"), "{hdbg}");
+    }
+}

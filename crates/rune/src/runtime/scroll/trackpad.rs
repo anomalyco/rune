@@ -47,6 +47,7 @@ fn delta_sign(delta: f32) -> i8 {
     if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 }
 }
 #[inline] fn clamp_0_max(v: f64, max: f64) -> f64 { let hi = if max.is_finite() && max > 0.0 { max } else { 0.0 }; if v.is_finite() { v.clamp(0.0, hi) } else { 0.0 } }
+#[inline] pub(super) fn add_travel(travel: f32, delta: f32) -> f32 { let next = travel + delta; if next.is_finite() { next } else if delta >= 0.0 { f32::MAX } else { f32::MIN } }
 
 #[cfg(test)]
 use super::scroll_touch::{RUBBER_COEFF, RUBBER_DIM};
@@ -366,7 +367,7 @@ pub(in crate::runtime) fn step(state: &mut State, event: Event) -> Effects<Effec
         }
         (PanState::Panning { id: cur, horizontal: cur_h, mut travel, mut vel }, Event::Delta { id, horizontal, delta, now }) => {
             if cur == id && cur_h == horizontal {
-                travel += delta;
+                travel = add_travel(travel, delta);
                 vel.record(now, delta, travel);
                 state.pan = PanState::Panning { id: cur, horizontal: cur_h, travel, vel };
                 Effects::one(Effect::Pan { id: cur, horizontal: cur_h, travel })

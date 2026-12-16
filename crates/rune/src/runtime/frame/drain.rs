@@ -163,7 +163,39 @@ impl RuntimeCore {
         drag_cancelled: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
+        struct ClearWheelDrain<'a>(&'a mut RuntimeCore);
+        impl Drop for ClearWheelDrain<'_> {
+            fn drop(&mut self) {
+                self.0.scroll.clear_wheel_drain();
+            }
+        }
+        let mut rt = ClearWheelDrain(self);
+        rt.0.run_action_queue_inner(
+            app, queue, tx, ran, ran_shared, ran_layout, why, pointer_hover, handler_ran,
+            drag_cancelled,
+            #[cfg(debug_assertions)]
+            ran_other,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_action_queue_inner(
+        &mut self,
+        app: &mut dyn AppDriver,
+        queue: ActionQueue,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        ran_layout: &mut bool,
+        why: &mut u16,
+        pointer_hover: &mut bool,
+        handler_ran: &mut bool,
+        drag_cancelled: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) {
         let mut pending_actions = queue.into_deque();
+        self.scroll
+            .begin_wheel_drain(pending_actions.iter().map(|q| &q.action));
         let mut cancel_seq = self.pointer.cancel_pointer_seq;
         let _input_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Input);
@@ -200,6 +232,9 @@ impl RuntimeCore {
                 a11y_fence,
                 mods_snapshot,
             } = queued;
+            if let Some(gesture) = scroll_x::wheel_action_gesture(&action) {
+                self.scroll.take_draining_wheel(gesture);
+            }
             if let Some(fence) = a11y_fence
                 && !self.verify_queued_a11y_fence(fence)
             {
