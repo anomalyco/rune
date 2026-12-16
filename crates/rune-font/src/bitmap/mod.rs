@@ -1,11 +1,18 @@
 mod cbdt;
 mod sbix;
+#[allow(dead_code)] // Re-exported from `lib.rs` in the follow-up integration PR.
+mod strike_select;
+#[cfg(test)]
+mod strike_select_tests;
 
 use crate::be::{GlyphId, slice_at, tags, tail_at, u16_at, u32_at};
 use crate::error::FontError;
 
 pub use cbdt::{BitmapDataFormat, BitmapGlyph, BitmapStrike, EmbeddedBitmaps};
 pub use sbix::{MAX_SBIX_DUPE_DEPTH, Sbix, SbixGlyph, SbixStrike, sbix_type};
+pub use strike_select::{
+    BitmapData, BitmapFormat, BitmapOrigin, MaskData, SelectedBitmap, select_bitmap_glyph,
+};
 
 /// Glyph placement metrics shared by `CBLC`/`CBDT` and `EBLC`/`EBDT` embedded bitmap strikes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

@@ -1,4 +1,10 @@
+#[allow(dead_code)] // Re-exported from `lib.rs` in the follow-up integration PR.
+mod brush;
 mod paint;
+#[allow(dead_code)] // Re-exported from `lib.rs` in the follow-up integration PR.
+mod traverse;
+#[cfg(test)]
+mod traverse_tests;
 
 use core::cmp::Ordering;
 
@@ -8,7 +14,9 @@ use crate::be::{
 use crate::error::FontError;
 use crate::hvar::{DeltaSetIndexMap, ItemVariationStore};
 
+pub use brush::{Brush, Point2D};
 pub use paint::{Affine2D, ClipBox, ColorLine, ColorStop, CompositeMode, Extend, Paint, PaintRef};
+pub use traverse::{ColorPainter, MAX_COLR_NODES};
 
 /// Sentinel `COLR` palette index indicating the caller's current foreground text color.
 pub const FOREGROUND_PALETTE_INDEX: u16 = 0xFFFF;
@@ -136,8 +144,9 @@ impl<'a> Cpal<'a> {
         })
     }
 
-    /// Iterates over all RGBA entries in `palette_index`.
-    pub fn palette(&self, palette_index: u16) -> Option<PaletteIter<'a>> {
+    /// Returns the raw `CPAL` `ColorRecord` bytes (`num_palette_entries * 4`, in BGRA order) for
+    /// `palette_index`, or `None` if out of bounds.
+    pub fn palette_slice(&self, palette_index: u16) -> Option<&'a [u8]> {
         if palette_index >= self.num_palettes {
             return None;
         }
@@ -146,8 +155,17 @@ impl<'a> Cpal<'a> {
         if first.checked_add(count)? > self.num_color_records as usize {
             return None;
         }
-        let records = slice_at(self.color_records, first * 4, count * 4)?;
-        Some(PaletteIter { records, index: 0, count })
+        slice_at(self.color_records, first * 4, count * 4)
+    }
+
+    /// Iterates over all RGBA entries in `palette_index`.
+    pub fn palette(&self, palette_index: u16) -> Option<PaletteIter<'a>> {
+        let records = self.palette_slice(palette_index)?;
+        Some(PaletteIter {
+            records,
+            index: 0,
+            count: self.num_palette_entries as usize,
+        })
     }
 }
 

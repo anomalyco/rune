@@ -46,7 +46,7 @@ impl CompositeMode {
 }
 
 /// Single stop in a `COLR` v1 gradient [`ColorLine`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ColorStop {
     pub stop_offset: f32,
     pub palette_index: u16,
@@ -114,6 +114,47 @@ pub struct Affine2D {
     pub yy: f32,
     pub dx: f32,
     pub dy: f32,
+}
+
+impl Affine2D {
+    /// Identity 2D affine transform.
+    pub const IDENTITY: Self = Self {
+        xx: 1.0,
+        yx: 0.0,
+        xy: 0.0,
+        yy: 1.0,
+        dx: 0.0,
+        dy: 0.0,
+    };
+
+    /// Returns `self` composed after `rhs` (`rhs` is applied first).
+    #[inline]
+    pub fn concat(self, rhs: Self) -> Self {
+        Self {
+            xx: self.xx * rhs.xx + self.xy * rhs.yx,
+            yx: self.yx * rhs.xx + self.yy * rhs.yx,
+            xy: self.xx * rhs.xy + self.xy * rhs.yy,
+            yy: self.yx * rhs.xy + self.yy * rhs.yy,
+            dx: self.xx * rhs.dx + self.xy * rhs.dy + self.dx,
+            dy: self.yx * rhs.dx + self.yy * rhs.dy + self.dy,
+        }
+    }
+
+    /// Applies this transform to point `(x, y)`.
+    #[inline]
+    pub fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        (
+            self.xx * x + self.xy * y + self.dx,
+            self.yx * x + self.yy * y + self.dy,
+        )
+    }
+}
+
+impl Default for Affine2D {
+    #[inline]
+    fn default() -> Self {
+        Self::IDENTITY
+    }
 }
 
 /// Opaque reference to a `COLR` v1 `Paint` table node inside a [`super::Colr`] table.
