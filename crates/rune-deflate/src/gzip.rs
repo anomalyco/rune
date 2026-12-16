@@ -9,7 +9,7 @@ use crate::error::DeflateError;
 use crate::inflate::{InflateLimits, inflate_raw_stream_with_limits, initial_buffer};
 use crate::stream::{DeflateScratch, InflateScratch};
 
-const DEFAULT_MAX_CONSECUTIVE_EMPTY_MEMBERS: usize = 64;
+pub(crate) const DEFAULT_MAX_CONSECUTIVE_EMPTY_MEMBERS: usize = 64;
 
 /// Safety bounds applied while decompressing single or concatenated RFC 1952 gzip streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +27,8 @@ pub struct GzipLimits {
     /// Optional per-member [`InflateLimits`] applied when inflating each member's raw DEFLATE
     /// payload (default `None`, using `InflateLimits::new(max_output_bytes)`).
     ///
-    /// When set, each member's `max_output_bytes` is clamped to `self.max_output_bytes` so
+    /// When set, its `max_output_bytes` caps the bytes appended by each individual member
+    /// (relative to `out.len()` before that member), clamped to `self.max_output_bytes` so
     /// cumulative `out.len()` never exceeds `GzipLimits::max_output_bytes`.
     pub member_inflate_limits: Option<InflateLimits>,
 }
@@ -55,11 +56,11 @@ impl Default for GzipLimits {
     }
 }
 
-const FLG_FHCRC: u8 = 0x02;
-const FLG_FEXTRA: u8 = 0x04;
-const FLG_FNAME: u8 = 0x08;
-const FLG_FCOMMENT: u8 = 0x10;
-const FLG_RESERVED: u8 = 0xe0;
+pub(crate) const FLG_FHCRC: u8 = 0x02;
+pub(crate) const FLG_FEXTRA: u8 = 0x04;
+pub(crate) const FLG_FNAME: u8 = 0x08;
+pub(crate) const FLG_FCOMMENT: u8 = 0x10;
+pub(crate) const FLG_RESERVED: u8 = 0xe0;
 
 /// Decompresses one or more concatenated RFC 1952 gzip members from `src` with no explicit output cap.
 ///
@@ -128,13 +129,6 @@ pub fn decompress_gzip_stream_with_limits(
     if start_pos > src.len() {
         return Err(DeflateError::UnexpectedEof);
     }
-    let member_limits = match limits.member_inflate_limits {
-        Some(mut ml) => {
-            ml.max_output_bytes = ml.max_output_bytes.min(limits.max_output_bytes);
-            ml
-        }
-        None => InflateLimits::new(limits.max_output_bytes),
-    };
     let mut pos = start_pos;
     let mut members = 0usize;
     let mut empty_members = 0usize;
@@ -142,6 +136,14 @@ pub fn decompress_gzip_stream_with_limits(
 
     loop {
         let before = out.len();
+        let member_limits = match limits.member_inflate_limits {
+            Some(mut ml) => {
+                ml.max_output_bytes =
+                    before.saturating_add(ml.max_output_bytes).min(limits.max_output_bytes);
+                ml
+            }
+            None => InflateLimits::new(limits.max_output_bytes),
+        };
         pos = decompress_member(src, pos, out, member_limits, scratch)?;
         members = members.saturating_add(1);
         if let Some(limit) = limits.max_members

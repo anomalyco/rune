@@ -522,3 +522,215 @@ fn gzip_limits_enforce_cumulative_empty_members_and_per_member_inflate_limits() 
         Err(DeflateError::TooManyBlocks)
     );
 }
+
+#[test]
+fn gzip_member_inflate_limits_apply_per_member_and_respect_existing_prefix() {
+    let m1 = compress_gzip(b"abcd", 6);
+    let m2 = compress_gzip(b"efgh", 6);
+    let m3 = compress_gzip(b"ijkl", 6);
+    let mut two = Vec::new();
+    two.extend_from_slice(&m1);
+    two.extend_from_slice(&m2);
+
+    let mut scratch = InflateScratch::new();
+    let limits = GzipLimits {
+        member_inflate_limits: Some(InflateLimits::new(4)),
+        ..GzipLimits::new(10)
+    };
+
+    // Each 4-byte member fits within the per-member cap, and 2-byte prefix + 8 decoded == 10.
+    let mut out = b"!!".to_vec();
+    let consumed = decompress_gzip_with_limits(&two, &mut out, limits, &mut scratch).unwrap();
+    assert_eq!(consumed, two.len());
+    assert_eq!(&out, b"!!abcdefgh");
+
+    // A single 5-byte member exceeds the per-member cap of 4 despite fitting under 10 cumulative.
+    let big = compress_gzip(b"abcde", 6);
+    let mut out = Vec::new();
+    assert!(matches!(
+        decompress_gzip_with_limits(&big, &mut out, limits, &mut scratch),
+        Err(DeflateError::OutputLimitExceeded { .. })
+    ));
+
+    // A 3-byte prefix + two 4-byte members (11 bytes) hits the cumulative cap of 10.
+    let mut out = b"pre".to_vec();
+    assert!(matches!(
+        decompress_gzip_with_limits(&two, &mut out, limits, &mut scratch),
+        Err(DeflateError::OutputLimitExceeded { .. })
+    ));
+    assert!(out.len() <= 10);
+
+    // Three 4-byte members with an empty prefix (12 bytes) also hit the cumulative cap of 10.
+    let mut three = two;
+    three.extend_from_slice(&m3);
+    let mut out = Vec::new();
+    assert!(matches!(
+        decompress_gzip_with_limits(&three, &mut out, limits, &mut scratch),
+        Err(DeflateError::OutputLimitExceeded { .. })
+    ));
+    assert!(out.len() <= 10);
+
+    // Pre-existing prefix already exceeding cumulative `max_output_bytes` fails immediately.
+    let empty = compress_gzip(b"", 0);
+    let mut out = vec![0u8; 11];
+    assert_eq!(
+        decompress_gzip_with_limits(&empty, &mut out, limits, &mut scratch),
+        Err(DeflateError::OutputLimitExceeded { needed: Some(11) })
+    );
+}
+
+#[test]
+fn zlib_inflater_latches_terminal_error() {
+    use rune_deflate::{ZlibInflater, compress_zlib};
+
+    let valid = compress_zlib(b"hello", 6);
+    let mut inf = ZlibInflater::new();
+    let mut out = [0u8; 16];
+    assert_eq!(inf.decompress(&[0x00, 0x00], &mut out), Err(DeflateError::InvalidHeader));
+    assert!(!inf.is_done());
+    assert_eq!(inf.decompress(&valid, &mut out), Err(DeflateError::InvalidHeader));
+    assert_eq!(inf.decompress(&[], &mut []), Err(DeflateError::InvalidHeader));
+
+    let mut bad_crc = compress_zlib(b"latch checksum", 6);
+    *bad_crc.last_mut().unwrap() ^= 0x01;
+    let mut inf = ZlibInflater::new();
+    let mut out = [0u8; 32];
+    assert_eq!(inf.decompress(&bad_crc, &mut out), Err(DeflateError::ChecksumMismatch));
+    assert!(!inf.is_done());
+    assert_eq!(inf.decompress(&[], &mut out), Err(DeflateError::ChecksumMismatch));
+
+    let big = compress_zlib(&[b'Z'; 256], 6);
+    let mut inf = ZlibInflater::new_with_limit(8);
+    let err = inf.decompress(&big, &mut out).unwrap_err();
+    assert!(matches!(err, DeflateError::OutputLimitExceeded { .. }), "got {err:?}");
+    assert_eq!(inf.decompress(&[], &mut out), Err(err));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn streaming_decoder_bounds_endless_input_rejects_raw_tail_and_latches_errors() {
+    use rune_deflate::{Decoder, Format, compress_zlib, crc32};
+    use std::io::{self, Cursor, Read};
+
+    struct CountedRepeat {
+        byte: u8,
+        reads: usize,
+        max_reads: usize,
+    }
+
+    impl Read for CountedRepeat {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(self.reads < self.max_reads, "decoder read past bound ({})", self.max_reads);
+            self.reads += 1;
+            buf.fill(self.byte);
+            Ok(buf.len())
+        }
+    }
+
+    let deflate_err = |err: &io::Error| {
+        err.get_ref().and_then(|e| e.downcast_ref::<DeflateError>()).copied()
+    };
+
+    // 1. Endless invalid input fails on the first 8 KiB read and latches without re-reading.
+    for fmt in [Format::Raw, Format::Zlib, Format::Gzip] {
+        let reader = CountedRepeat { byte: 0xff, reads: 0, max_reads: 1 };
+        let mut dec = Decoder::with_limit(reader, fmt, 64);
+        let mut out = [0u8; 32];
+        let err = dec.read(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "fmt={fmt:?}");
+        let again = dec.read(&mut out).unwrap_err();
+        assert_eq!(deflate_err(&again), deflate_err(&err), "fmt={fmt:?}");
+    }
+
+    // 2. Trailing bytes are rejected across raw, zlib, and gzip, and the error is latched.
+    let payload = b"no trailing bytes";
+    for (fmt, mut wire) in [
+        (Format::Raw, compress_raw(payload, 6)),
+        (Format::Zlib, compress_zlib(payload, 6)),
+        (Format::Gzip, compress_gzip(payload, 6)),
+    ] {
+        wire.push(0x99);
+        let mut dec = Decoder::with_limit(Cursor::new(wire), fmt, payload.len());
+        let mut out = [0u8; 64];
+        let err = dec.read(&mut out).unwrap_err();
+        assert_eq!(deflate_err(&err), Some(DeflateError::TrailingData), "fmt={fmt:?}");
+        let again = dec.read(&mut out).unwrap_err();
+        assert_eq!(deflate_err(&again), Some(DeflateError::TrailingData), "fmt={fmt:?}");
+    }
+
+    // 3. Multi-member gzip with FEXTRA/FNAME/FCOMMENT/FHCRC decodes cleanly, while oversized
+    //    FNAME (>1 MiB), >64 consecutive empty members, and cross-member back-refs are rejected.
+    let mut m1 = vec![0x1f, 0x8b, 0x08, 0x1e, 0, 0, 0, 0, 0, 0x03];
+    m1.extend_from_slice(&2u16.to_le_bytes());
+    m1.extend_from_slice(b"AB");
+    m1.extend_from_slice(b"file.txt\0");
+    m1.extend_from_slice(b"note\0");
+    m1.extend_from_slice(&((crc32(&m1) & 0xffff) as u16).to_le_bytes());
+    m1.extend_from_slice(&compress_raw(b"first-", 6));
+    m1.extend_from_slice(&crc32(b"first-").to_le_bytes());
+    m1.extend_from_slice(&6u32.to_le_bytes());
+    m1.extend_from_slice(&compress_gzip(b"second", 6));
+    let mut dec = Decoder::with_limit(Cursor::new(m1), Format::Gzip, 12);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).unwrap();
+    assert_eq!(&out, b"first-second");
+
+    let fname_hdr = Cursor::new(vec![0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 0x03]);
+    let endless_fname = fname_hdr.chain(CountedRepeat { byte: b'a', reads: 0, max_reads: 160 });
+    let mut dec = Decoder::new(endless_fname, Format::Gzip);
+    let err = dec.read(&mut [0u8; 16]).unwrap_err();
+    assert_eq!(deflate_err(&err), Some(DeflateError::InvalidHeader));
+
+    let empty_m = compress_gzip(b"", 0);
+    let mut flood = Vec::new();
+    for _ in 0..65 {
+        flood.extend_from_slice(&empty_m);
+    }
+    let mut dec = Decoder::new(Cursor::new(flood), Format::Gzip);
+    let err = dec.read(&mut [0u8; 16]).unwrap_err();
+    assert_eq!(deflate_err(&err), Some(DeflateError::TooManyBlocks));
+
+    let mut p = BitPacker::new();
+    p.push(1, 1);
+    p.push(1, 2);
+    p.push_msb(0b000_0001, 7); // len 3
+    p.push_msb(0, 5); // dist 1
+    p.push_msb(0, 7); // EOB
+    let mut cross = compress_gzip(b"abc", 6);
+    cross.extend_from_slice(&[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0x03]);
+    cross.extend_from_slice(&p.finish());
+    cross.extend_from_slice(&0u64.to_le_bytes());
+    let mut dec = Decoder::new(Cursor::new(cross), Format::Gzip);
+    let err = dec.read(&mut [0u8; 32]).unwrap_err();
+    assert_eq!(deflate_err(&err), Some(DeflateError::InvalidDistance));
+
+    // 4. Already-decoded bytes are returned before calling the underlying reader again.
+    struct OnceThenBlock(Option<Vec<u8>>);
+    impl Read for OnceThenBlock {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.take() {
+                Some(data) => {
+                    buf[..data.len()].copy_from_slice(&data);
+                    Ok(data.len())
+                }
+                None => Err(io::Error::new(io::ErrorKind::WouldBlock, "wait")),
+            }
+        }
+    }
+    let mut dec = Decoder::new(OnceThenBlock(Some(compress_raw(b"streamed", 6))), Format::Raw);
+    let mut out = [0u8; 32];
+    assert_eq!(dec.read(&mut out).unwrap(), 8);
+    assert_eq!(&out[..8], b"streamed");
+    assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+    // 5. Reader returning `n > requested` is rejected with InvalidData without panicking.
+    struct OverReader;
+    impl Read for OverReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Ok(buf.len() + 1)
+        }
+    }
+    let mut dec = Decoder::new(OverReader, Format::Raw);
+    let err = dec.read(&mut [0u8; 16]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}

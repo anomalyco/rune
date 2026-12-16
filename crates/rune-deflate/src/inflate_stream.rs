@@ -8,6 +8,7 @@
 use alloc::vec::Vec;
 
 use crate::adler32::Adler32;
+use crate::deflate::WINDOW_SIZE;
 use crate::error::DeflateError;
 use crate::huffman::{
     FIXED_DIST_VIEW, FIXED_LITLEN_VIEW, FLAG_SUBTABLE, HuffmanView, TableKind,
@@ -37,58 +38,20 @@ enum State {
     ZlibHeader,
     BlockHeader,
     StoredHeader,
-    StoredBody {
-        remaining: u16,
-    },
+    StoredBody { remaining: u16 },
     DynamicCounts,
-    DynamicClLens {
-        hlit: u16,
-        hdist: u8,
-        hclen: u8,
-        idx: u8,
-    },
-    DynamicCodeLens {
-        hlit: u16,
-        total: u16,
-        idx: u16,
-    },
-    DynamicRepeat {
-        hlit: u16,
-        total: u16,
-        idx: u16,
-        val: u8,
-        extra_bits: u8,
-        base: u8,
-    },
-    HuffmanSym {
-        fixed: bool,
-    },
-    PendingLiteral {
-        fixed: bool,
-        byte: u8,
-    },
-    HuffmanLenExtra {
-        fixed: bool,
-        base: u16,
-        extra_bits: u8,
-    },
-    HuffmanDistSym {
-        fixed: bool,
-        len: u16,
-    },
-    HuffmanDistExtra {
-        fixed: bool,
-        len: u16,
-        base: u16,
-        extra_bits: u8,
-    },
-    HuffmanCopy {
-        fixed: bool,
-        dist: u16,
-        remaining: u16,
-    },
+    DynamicClLens { hlit: u16, hdist: u8, hclen: u8, idx: u8 },
+    DynamicCodeLens { hlit: u16, total: u16, idx: u16 },
+    DynamicRepeat { hlit: u16, total: u16, idx: u16, val: u8, extra_bits: u8, base: u8 },
+    HuffmanSym { fixed: bool },
+    PendingLiteral { fixed: bool, byte: u8 },
+    HuffmanLenExtra { fixed: bool, base: u16, extra_bits: u8 },
+    HuffmanDistSym { fixed: bool, len: u16 },
+    HuffmanDistExtra { fixed: bool, len: u16, base: u16, extra_bits: u8 },
+    HuffmanCopy { fixed: bool, dist: u16, remaining: u16 },
     ZlibTrailer,
     Done,
+    Failed(DeflateError),
 }
 
 /// Pull-based RFC 1950 zlib inflater backed by a bounded sliding window (`<= 32 KiB`).
@@ -102,11 +65,13 @@ pub struct ZlibInflater {
     bit_len: u32,
     tmp: [u8; 4],
     tmp_len: u8,
+    raw_mode: bool,
     bfinal: bool,
     block_emitted: bool,
     empty_blocks: usize,
     max_output_bytes: u64,
     total_out: u64,
+    member_start: u64,
     window: Vec<u8>,
     window_size: usize,
     window_mask: usize,
@@ -137,11 +102,13 @@ impl ZlibInflater {
             bit_len: 0,
             tmp: [0; 4],
             tmp_len: 0,
+            raw_mode: false,
             bfinal: false,
             block_emitted: false,
             empty_blocks: 0,
             max_output_bytes,
             total_out: 0,
+            member_start: 0,
             window: Vec::new(),
             window_size: 0,
             window_mask: 0,
@@ -150,6 +117,52 @@ impl ZlibInflater {
             scratch: InflateScratch::new(),
             cl_lens: [0; MAX_CL_SYMS],
         }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn new_raw_with_limit(max_output_bytes: u64) -> Self {
+        let mut inf = Self::new_with_limit(max_output_bytes);
+        inf.state = State::BlockHeader;
+        inf.raw_mode = true;
+        inf
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn reset_raw_member(&mut self) {
+        self.state = State::BlockHeader;
+        self.bit_buf = 0;
+        self.bit_len = 0;
+        self.tmp = [0; 4];
+        self.tmp_len = 0;
+        self.bfinal = false;
+        self.block_emitted = false;
+        self.empty_blocks = 0;
+        self.member_start = self.total_out;
+        self.win_pos = 0;
+        self.raw_mode = true;
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn pop_buffered_byte(&mut self) -> Option<u8> {
+        if self.bit_len < 8 {
+            return None;
+        }
+        let b = (self.bit_buf & 0xff) as u8;
+        self.bit_buf >>= 8;
+        self.bit_len -= 8;
+        Some(b)
+    }
+
+    fn init_window(&mut self, window_size: usize) -> Result<(), DeflateError> {
+        let mut window = Vec::new();
+        window.try_reserve_exact(window_size).map_err(|_| DeflateError::OutOfMemory)?;
+        window.resize(window_size, 0);
+        self.window = window;
+        self.window_size = window_size;
+        self.window_mask = window_size - 1;
+        self.win_pos = 0;
+        Ok(())
     }
 
     /// Returns `true` once the stream has completed and its Adler-32 trailer passed verification.
@@ -181,14 +194,20 @@ impl ZlibInflater {
         input: &[u8],
         out: &mut [u8],
     ) -> Result<InflateProgress, DeflateError> {
+        if let State::Failed(err) = self.state {
+            return Err(err);
+        }
         let mut in_pos = 0usize;
         let mut out_pos = 0usize;
         let mut adler_pos = 0usize;
         let res = self.step_loop(input, out, &mut in_pos, &mut out_pos, &mut adler_pos);
-        if adler_pos < out_pos {
+        if let Err(err) = res {
+            self.state = State::Failed(err);
+            return Err(err);
+        }
+        if !self.raw_mode && adler_pos < out_pos {
             self.adler.update(&out[adler_pos..out_pos]);
         }
-        res?;
         Ok(InflateProgress { consumed: in_pos, written: out_pos, done: self.is_done() })
     }
 
@@ -217,13 +236,7 @@ impl ZlibInflater {
                         return Err(DeflateError::UnsupportedPresetDict);
                     }
                     let window_size = 1usize << (usize::from(cinfo) + 8);
-                    let mut window = Vec::new();
-                    window.try_reserve_exact(window_size).map_err(|_| DeflateError::OutOfMemory)?;
-                    window.resize(window_size, 0);
-                    self.window = window;
-                    self.window_size = window_size;
-                    self.window_mask = window_size - 1;
-                    self.win_pos = 0;
+                    self.init_window(window_size)?;
                     self.tmp_len = 0;
                     self.state = State::BlockHeader;
                 }
@@ -231,18 +244,22 @@ impl ZlibInflater {
                     let Some(header) = self.try_read_bits(3, input, in_pos) else {
                         return Ok(());
                     };
+                    let next = match header >> 1 {
+                        0 => State::StoredHeader,
+                        1 => State::HuffmanSym { fixed: true },
+                        2 => State::DynamicCounts,
+                        _ => return Err(DeflateError::InvalidBlockType),
+                    };
+                    if self.window_size == 0 {
+                        self.init_window(WINDOW_SIZE)?;
+                    }
                     self.bfinal = (header & 1) != 0;
                     self.block_emitted = false;
-                    match header >> 1 {
-                        0 => {
-                            self.align_byte();
-                            self.tmp_len = 0;
-                            self.state = State::StoredHeader;
-                        }
-                        1 => self.state = State::HuffmanSym { fixed: true },
-                        2 => self.state = State::DynamicCounts,
-                        _ => return Err(DeflateError::InvalidBlockType),
+                    if matches!(next, State::StoredHeader) {
+                        self.align_byte();
+                        self.tmp_len = 0;
                     }
+                    self.state = next;
                 }
                 State::StoredHeader => {
                     if !self.fill_tmp(4, input, in_pos) {
@@ -576,13 +593,14 @@ impl ZlibInflater {
                     return Ok(());
                 }
                 State::Done => return Ok(()),
+                State::Failed(err) => return Err(err),
             }
         }
     }
 
     #[inline]
     fn enter_copy(&mut self, fixed: bool, len: u16, dist: u16) -> Result<(), DeflateError> {
-        let max_dist = self.total_out.min(self.window_size as u64);
+        let max_dist = (self.total_out - self.member_start).min(self.window_size as u64);
         if dist == 0 || u64::from(dist) > max_dist {
             return Err(DeflateError::InvalidDistance);
         }
@@ -617,7 +635,7 @@ impl ZlibInflater {
         if self.bfinal {
             self.align_byte();
             self.tmp_len = 0;
-            self.state = State::ZlibTrailer;
+            self.state = if self.raw_mode { State::Done } else { State::ZlibTrailer };
         } else {
             self.state = State::BlockHeader;
         }
