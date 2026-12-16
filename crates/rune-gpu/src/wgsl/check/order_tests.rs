@@ -192,31 +192,179 @@ fn cs_main() {
     assert_eq!(outer.fields[0].size, 96);
     assert!(matches!(outer.fields[0].ty, super::Type::Array { len: Some(4), stride: 16, .. }));
 
+}
+
+#[test]
+fn preserves_independent_alias_struct_and_const_order() {
     let already_ordered = r#"
+alias Alpha = f32;
+alias Beta = u32;
 struct First { x: f32, }
-struct Second { y: f32, }
-alias RefSecond = Second;
+struct Second { y: Beta, }
+alias Gamma = Second;
 const K1: u32 = 1u;
 const K2: u32 = 2u;
 @compute @workgroup_size(1)
 fn cs_main() {}
 "#;
     let ordered = parse_and_validate(already_ordered).expect("ordered module validates");
+    let alias_names: Vec<&str> = ordered.ast.aliases.iter().map(|a| a.name.as_str()).collect();
     let struct_names: Vec<&str> = ordered.ast.structs.iter().map(|s| s.name.as_str()).collect();
     let const_names: Vec<&str> = ordered.ast.consts.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(alias_names, vec!["Alpha", "Beta", "Gamma"]);
     assert_eq!(struct_names, vec!["First", "Second"]);
     assert_eq!(const_names, vec!["K1", "K2"]);
 }
 
 #[test]
-fn rejects_cyclic_and_duplicate_type_declarations() {
+fn forward_const_type_annotation_and_array_template_arg() {
+    let alias_src = r#"
+const X: MyU32 = 1u;
+const Y: MyU32 = 2;
+struct A { a: array<u32, Y>, }
+alias MyU32 = u32;
+@group(0) @binding(0) var<storage, read> s: A;
+@compute @workgroup_size(1)
+fn cs_main() {
+    let _v = s.a[0u] + X;
+}
+"#;
+    let module = parse_and_validate(alias_src).expect("forward scalar alias on const validates");
+    assert_eq!(module.const_value("X"), Some(super::ConstValue::U32(1)));
+    assert_eq!(module.const_value("Y"), Some(super::ConstValue::U32(2)));
+    let layout_a = module.struct_layout("A").expect("layout for A");
+    assert_eq!((layout_a.size, layout_a.align), (8, 4));
+
+    let msl = compile_to_msl(alias_src, &MslOptions::default()).expect("compile alias const MSL");
+    verify_msl_with_xcrun("order_const_forward_alias", &msl.source);
+    let hlsl = compile_to_hlsl(alias_src, &HlslOptions::default()).expect("compile alias const HLSL");
+    verify_hlsl_with_fxc("order_const_forward_alias", &hlsl.source, &hlsl.entry_points);
+    let spv = compile_to_spv(alias_src, &SpvOptions::default()).expect("compile alias const SPIR-V");
+    verify_spirv_with_spirv_val("order_const_forward_alias", &spv);
+
+    let zero_arr_src = r#"
+const ARR = array<u32, N>();
+const N: u32 = 2u;
+@compute @workgroup_size(1)
+fn cs_main() {}
+"#;
+    let zero_mod = parse_and_validate(zero_arr_src).expect("forward N in array ctor validates");
+    let const_names: Vec<&str> = zero_mod.ast.consts.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(const_names, vec!["N", "ARR"]);
+    let zero_msl = compile_to_msl(zero_arr_src, &MslOptions::default()).expect("MSL zero array");
+    assert_emitted_before("msl forward N", &zero_msl.source, "constant uint N", "constant auto ARR");
+    let zero_hlsl = compile_to_hlsl(zero_arr_src, &HlslOptions::default()).expect("HLSL zero array");
+    verify_hlsl_with_fxc("order_const_array_template", &zero_hlsl.source, &zero_hlsl.entry_points);
+}
+
+#[test]
+fn aliased_array_of_shared_uniform_and_storage_struct() {
+    let src = r#"
+alias ArrShared = array<Shared, 2>;
+struct Shared { mats: array<mat3x2f, 2>, tail: f32, }
+struct Wrap { arr: ArrShared, end_val: f32, }
+alias InnerArr = array<f32, 2>;
+alias OuterArr = array<InnerArr, 2>;
+struct WrapNested { a: OuterArr, }
+@group(0) @binding(0) var<uniform> u: Wrap;
+@group(0) @binding(1) var<storage, read> s: Wrap;
+@group(0) @binding(2) var<uniform> un: WrapNested;
+@compute @workgroup_size(1)
+fn cs_main() {
+    let _v = u.end_val + s.end_val + un.a[0u][0u];
+}
+"#;
+    let module = parse_and_validate(src).expect("shared uniform/storage aliased array validates");
+    let u_shared = module.struct_layout_for("Shared", true).expect("uniform Shared");
+    let s_shared = module.struct_layout_for("Shared", false).expect("storage Shared");
+    assert_eq!((u_shared.size, u_shared.align), (80, 16));
+    assert_eq!((s_shared.size, s_shared.align), (56, 8));
+
+    let u_wrap = module.struct_layout_for("Wrap", true).expect("uniform Wrap");
+    let s_wrap = module.struct_layout_for("Wrap", false).expect("storage Wrap");
+    assert_eq!(
+        u_wrap.fields[0].ty,
+        super::Type::Array {
+            elem: Box::new(super::Type::Struct("Shared".to_owned())),
+            len: Some(2),
+            stride: 80,
+        }
+    );
+    assert_eq!(u_wrap.fields[1].offset, 160);
+    assert_eq!((u_wrap.size, u_wrap.align), (176, 16));
+
+    assert_eq!(
+        s_wrap.fields[0].ty,
+        super::Type::Array {
+            elem: Box::new(super::Type::Struct("Shared".to_owned())),
+            len: Some(2),
+            stride: 56,
+        }
+    );
+    assert_eq!(s_wrap.fields[1].offset, 112);
+    assert_eq!((s_wrap.size, s_wrap.align), (120, 8));
+
+    let u_nested = module.struct_layout_for("WrapNested", true).expect("uniform WrapNested");
+    assert_eq!((u_nested.size, u_nested.align), (64, 16));
+    assert!(matches!(u_nested.fields[0].ty, super::Type::Array { len: Some(2), stride: 32, .. }));
+}
+
+#[test]
+fn deep_512_level_declaration_chains_do_not_overflow() {
+    use std::fmt::Write as _;
+
+    const DEPTH: usize = 512;
+    let mut src = String::new();
+    for i in 0..DEPTH - 1 {
+        writeln!(src, "const C{i}: u32 = C{} + 1u;", i + 1).ok();
+    }
+    writeln!(src, "const C{}: u32 = 1u;", DEPTH - 1).ok();
+    for i in 0..DEPTH - 1 {
+        writeln!(src, "alias A{i} = A{};", i + 1).ok();
+    }
+    writeln!(src, "alias A{} = u32;", DEPTH - 1).ok();
+    for i in 0..DEPTH - 1 {
+        writeln!(src, "struct S{i} {{ f: S{}, }}", i + 1).ok();
+    }
+    writeln!(src, "struct S{} {{ f: vec4<f32>, }}", DEPTH - 1).ok();
+    src.push_str(
+        "@group(0) @binding(0) var<uniform> u: S0;\n\
+         @compute @workgroup_size(1)\n\
+         fn cs_main() { let _n: A0 = C0; }\n",
+    );
+
+    let module = parse_and_validate(&src).expect("512-level declaration chains validate");
+    assert_eq!(module.const_u32("C0"), Some(DEPTH as u32));
+    assert_eq!(module.ast.consts.first().map(|c| c.name.as_str()), Some("C511"));
+    assert_eq!(module.ast.consts.last().map(|c| c.name.as_str()), Some("C0"));
+    assert_eq!(module.ast.aliases.first().map(|a| a.name.as_str()), Some("A511"));
+    assert_eq!(module.ast.aliases.last().map(|a| a.name.as_str()), Some("A0"));
+    assert_eq!(module.ast.structs.first().map(|s| s.name.as_str()), Some("S511"));
+    assert_eq!(module.ast.structs.last().map(|s| s.name.as_str()), Some("S0"));
+    assert!(module.uniform_structs.contains_key("S511"));
+    assert_eq!(module.struct_layout("S0").map(|l| (l.size, l.align)), Some((16, 16)));
+}
+
+#[test]
+fn rejects_cyclic_and_duplicate_declarations() {
     let cases = [
         ("self struct cycle", "struct A { a: A }", "cyclic"),
         ("mutual struct cycle", "struct A { b: B } struct B { a: A }", "cyclic"),
         ("alias cycle", "alias A = B; alias B = array<A, 2>;", "cyclic"),
         ("mixed struct-alias cycle", "struct A { b: B } alias B = array<A, 2>;", "cyclic"),
+        ("const self cycle via template arg", "const A = array<u32, A>();", "cyclic"),
+        ("const-alias cycle", "const N: A = 1u; alias A = array<u32, N>;", "cyclic"),
+        (
+            "const-alias-struct cycle",
+            "const N: A = 1u; alias A = S; struct S { x: array<u32, N> }",
+            "cyclic",
+        ),
+        ("const cycle via expr template arg", "const A = array<u32, B + 1u>(); const B = A;", "cyclic"),
+        ("duplicate const", "const A = 1u; const A = 2u;", "duplicate const 'A'"),
         ("duplicate struct", "struct A { x: f32 } struct A { y: f32 }", "duplicate struct 'A'"),
         ("duplicate alias", "alias A = f32; alias A = u32;", "duplicate alias 'A'"),
+        ("const then alias collision", "const A = 1u; alias A = u32;", "duplicate"),
+        ("struct then const collision", "struct A { x: f32 } const A = 1u;", "duplicate"),
         ("alias then struct collision", "alias A = f32; struct A { x: f32 }", "duplicate"),
         ("struct then alias collision", "struct A { x: f32 } alias A = f32;", "duplicate"),
     ];

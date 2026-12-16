@@ -560,7 +560,7 @@ impl CheckCtx {
             TypeExpr::Named(name) => {
                 if let Some(aliased) = self.aliases.get(name) {
                     return if in_uniform {
-                        matrix::apply_uniform_array_stride(aliased.clone())
+                        matrix::apply_uniform_array_stride(self, aliased.clone())
                     } else {
                         Ok(aliased.clone())
                     };

@@ -1,44 +1,82 @@
-//! Topological dependency ordering and cycle checking for WGSL module-scope declarations.
+//! Unified topological dependency ordering and cycle checking for WGSL module-scope declarations.
 //!
 //! WGSL makes module-scope `const`, `alias`, and `struct` declarations visible across the whole
-//! module regardless of source order. This pass checks for duplicate type names and declaration
-//! cycles, evaluates scalar constants in dependency order, resolves interleaved aliases and
-//! structs in post-order, and rewrites `Module::{consts, aliases, structs}` in that order so
-//! downstream backends emit dependencies before dependents while keeping original declaration order
-//! for independent items.
+//! module regardless of source order. This pass validates uniqueness across `const`/`alias`/`struct`
+//! names, runs an iterative 3-color DFS over the unified declaration graph (starting in ascending
+//! source-span order so independent declarations keep their original relative order), resolves
+//! constants, aliases, and structs in post-order, and rewrites `Module::{consts, aliases, structs}`
+//! so downstream backends emit every dependency before its dependents.
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 
-use super::CheckCtx;
-use super::matrix::{collect_expr_idents, collect_space_structs, detect_const_cycles};
+use super::matrix::{collect_expr_idents, collect_space_structs, collect_type_idents};
+use super::{CheckCtx, Scalar, Type};
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{
-    AddressSpace, AliasDecl, ConstDecl, Module, StructDecl, TemplateArg, TypeExpr,
-};
+use crate::wgsl::ast::{AddressSpace, AttrArg, Module, TypeExpr};
+use crate::wgsl::lexer::Span;
 
-#[derive(Clone, Copy)]
-enum TypeDeclNode {
-    Alias(usize),
-    Struct(usize),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclKind {
+    Const,
+    Alias,
+    Struct,
 }
 
-impl TypeDeclNode {
-    fn slot(self, alias_count: usize) -> usize {
+impl DeclKind {
+    fn label(self) -> &'static str {
         match self {
-            Self::Alias(i) => i,
-            Self::Struct(i) => alias_count + i,
+            Self::Const => "const",
+            Self::Alias => "alias",
+            Self::Struct => "struct",
+        }
+    }
+
+    fn tie_rank(self) -> u8 {
+        match self {
+            Self::Const => 0,
+            Self::Struct => 1,
+            Self::Alias => 2,
         }
     }
 }
 
-pub(super) fn resolve_module_declarations(
-    ast: &mut Module,
-    ctx: &mut CheckCtx,
-) -> Result<(), WgslError> {
-    resolve_consts(&mut ast.consts, ctx)?;
-    resolve_types(ast, ctx)
+#[derive(Clone, Copy)]
+enum DeclNode {
+    Const(usize),
+    Alias(usize),
+    Struct(usize),
+}
+
+#[derive(Clone, Copy)]
+struct DeclCounts {
+    consts: usize,
+    aliases: usize,
+}
+
+impl DeclNode {
+    fn index(self) -> usize {
+        match self {
+            Self::Const(i) | Self::Alias(i) | Self::Struct(i) => i,
+        }
+    }
+
+    fn slot(self, counts: DeclCounts) -> usize {
+        match self {
+            Self::Const(i) => i,
+            Self::Alias(i) => counts.consts + i,
+            Self::Struct(i) => counts.consts + counts.aliases + i,
+        }
+    }
+
+    fn meta<'a>(self, ast: &'a Module) -> (DeclKind, &'a str, Span) {
+        match self {
+            Self::Const(i) => (DeclKind::Const, ast.consts[i].name.as_str(), ast.consts[i].span),
+            Self::Alias(i) => (DeclKind::Alias, ast.aliases[i].name.as_str(), ast.aliases[i].span),
+            Self::Struct(i) => (DeclKind::Struct, ast.structs[i].name.as_str(), ast.structs[i].span),
+        }
+    }
 }
 
 fn reorder_in_place<T>(items: &mut Vec<T>, order: &[usize]) {
@@ -50,167 +88,142 @@ fn reorder_in_place<T>(items: &mut Vec<T>, order: &[usize]) {
     }
 }
 
-fn collect_type_refs<'a>(te: &'a TypeExpr, out: &mut Vec<&'a str>) {
-    match te {
-        TypeExpr::Named(name) => out.push(name.as_str()),
-        TypeExpr::Template { args, .. } => {
-            for arg in args {
-                if let TemplateArg::Type(inner) = arg {
-                    collect_type_refs(inner, out);
+fn collect_decl_refs<'a>(node: DeclNode, ast: &'a Module, out: &mut Vec<&'a str>) {
+    out.clear();
+    match node {
+        DeclNode::Const(i) => {
+            let c = &ast.consts[i];
+            if let Some(ty) = &c.ty {
+                collect_type_idents(ty, out);
+            }
+            collect_expr_idents(&c.init, out);
+        }
+        DeclNode::Alias(i) => collect_type_idents(&ast.aliases[i].ty, out),
+        DeclNode::Struct(i) => {
+            for f in &ast.structs[i].fields {
+                for attr in &f.attrs {
+                    for arg in &attr.args {
+                        if let AttrArg::Expr(e) = arg {
+                            collect_expr_idents(e, out);
+                        }
+                    }
                 }
+                collect_type_idents(&f.ty, out);
             }
         }
     }
 }
 
-fn resolve_consts(consts: &mut Vec<ConstDecl>, ctx: &mut CheckCtx) -> Result<(), WgslError> {
-    detect_const_cycles(consts)?;
+pub(super) fn resolve_module_declarations(
+    ast: &mut Module,
+    ctx: &mut CheckCtx,
+) -> Result<(), WgslError> {
+    let counts = DeclCounts { consts: ast.consts.len(), aliases: ast.aliases.len() };
+    let total = counts.consts + counts.aliases + ast.structs.len();
 
-    let by_name: HashMap<&str, usize> =
-        consts.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
-    let mut state = vec![0u8; consts.len()];
-    let mut post_order = Vec::with_capacity(consts.len());
+    let mut ordered_roots = Vec::with_capacity(total);
+    ordered_roots.extend((0..ast.consts.len()).map(DeclNode::Const));
+    ordered_roots.extend((0..ast.aliases.len()).map(DeclNode::Alias));
+    ordered_roots.extend((0..ast.structs.len()).map(DeclNode::Struct));
+    ordered_roots.sort_by_key(|&n| {
+        let (kind, _, span) = n.meta(ast);
+        (span.start, span.end, kind.tie_rank(), n.index())
+    });
 
-    fn visit(
-        idx: usize,
-        consts: &[ConstDecl],
-        by_name: &HashMap<&str, usize>,
-        state: &mut [u8],
-        post_order: &mut Vec<usize>,
-    ) {
-        if state[idx] != 0 {
-            return;
-        }
-        state[idx] = 1;
-        let mut refs = Vec::new();
-        collect_expr_idents(&consts[idx].init, &mut refs);
-        for name in refs {
-            if let Some(&dep) = by_name.get(name) {
-                visit(dep, consts, by_name, state, post_order);
-            }
-        }
-        state[idx] = 2;
-        post_order.push(idx);
-    }
-
-    for i in 0..consts.len() {
-        visit(i, consts, &by_name, &mut state, &mut post_order);
-    }
-    drop(by_name);
-
-    reorder_in_place(consts, &post_order);
-
-    for c in consts.iter() {
-        if let Ok(val) = ctx.eval_const(&c.init, c.ty.as_ref()) {
-            ctx.consts.insert(c.name.clone(), val);
-        }
-    }
-    Ok(())
-}
-
-fn resolve_types(ast: &mut Module, ctx: &mut CheckCtx) -> Result<(), WgslError> {
-    let alias_count = ast.aliases.len();
-    let struct_count = ast.structs.len();
-    let mut nodes: HashMap<&str, TypeDeclNode> = HashMap::with_capacity(alias_count + struct_count);
-    for (i, a) in ast.aliases.iter().enumerate() {
-        if nodes.insert(a.name.as_str(), TypeDeclNode::Alias(i)).is_some() {
-            return Err(WgslError::at(a.span, format!("duplicate alias '{}'", a.name)));
-        }
-    }
-    for (i, s) in ast.structs.iter().enumerate() {
-        if let Some(prev) = nodes.insert(s.name.as_str(), TypeDeclNode::Struct(i)) {
-            let msg = match prev {
-                TypeDeclNode::Struct(_) => format!("duplicate struct '{}'", s.name),
-                TypeDeclNode::Alias(_) => {
-                    format!("duplicate type declaration '{}' (conflicts with alias)", s.name)
-                }
+    let mut nodes: HashMap<&str, DeclNode> = HashMap::with_capacity(total);
+    for &node in &ordered_roots {
+        let (kind, name, span) = node.meta(ast);
+        if let Some(prev) = nodes.insert(name, node) {
+            let (prev_kind, _, _) = prev.meta(ast);
+            let msg = if prev_kind == kind {
+                format!("duplicate {} '{name}'", kind.label())
+            } else {
+                format!(
+                    "duplicate {} declaration '{name}' (conflicts with {})",
+                    kind.label(),
+                    prev_kind.label()
+                )
             };
-            return Err(WgslError::at(s.span, msg));
+            return Err(WgslError::at(span, msg));
         }
     }
 
-    let mut state = vec![0u8; alias_count + struct_count];
-    let mut post_order = Vec::with_capacity(alias_count + struct_count);
+    let mut state = vec![0u8; total];
+    let mut post_order = Vec::with_capacity(total);
+    let mut stack: Vec<(DeclNode, bool)> = Vec::new();
+    let mut refs: Vec<&str> = Vec::new();
 
-    fn visit(
-        node: TypeDeclNode,
-        aliases: &[AliasDecl],
-        structs: &[StructDecl],
-        nodes: &HashMap<&str, TypeDeclNode>,
-        state: &mut [u8],
-        post_order: &mut Vec<TypeDeclNode>,
-    ) -> Result<(), WgslError> {
-        let slot = node.slot(aliases.len());
-        if state[slot] == 2 {
-            return Ok(());
+    for &root in &ordered_roots {
+        if state[root.slot(counts)] != 0 {
+            continue;
         }
-        let (name, span) = match node {
-            TypeDeclNode::Alias(i) => (aliases[i].name.as_str(), aliases[i].span),
-            TypeDeclNode::Struct(i) => (structs[i].name.as_str(), structs[i].span),
-        };
-        if state[slot] == 1 {
-            return Err(WgslError::at(
-                span,
-                format!("cyclic type declaration involving '{name}'"),
-            ));
-        }
-        state[slot] = 1;
-        let mut refs = Vec::new();
-        match node {
-            TypeDeclNode::Alias(i) => collect_type_refs(&aliases[i].ty, &mut refs),
-            TypeDeclNode::Struct(i) => {
-                for f in &structs[i].fields {
-                    collect_type_refs(&f.ty, &mut refs);
+        stack.push((root, false));
+        while let Some((node, done)) = stack.pop() {
+            let slot = node.slot(counts);
+            if done {
+                state[slot] = 2;
+                post_order.push(node);
+                continue;
+            }
+            if state[slot] != 0 {
+                continue;
+            }
+            state[slot] = 1;
+            stack.push((node, true));
+            collect_decl_refs(node, ast, &mut refs);
+            for &dep_name in refs.iter().rev() {
+                if let Some(&dep) = nodes.get(dep_name) {
+                    let dep_slot = dep.slot(counts);
+                    if state[dep_slot] == 1 {
+                        let (kind, name, span) = dep.meta(ast);
+                        let what = if kind == DeclKind::Const { "constant" } else { "type" };
+                        return Err(WgslError::at(
+                            span,
+                            format!("cyclic {what} declaration involving '{name}'"),
+                        ));
+                    }
+                    if state[dep_slot] == 0 {
+                        stack.push((dep, false));
+                    }
                 }
             }
         }
-        for dep_name in refs {
-            if let Some(&dep) = nodes.get(dep_name) {
-                visit(dep, aliases, structs, nodes, state, post_order)?;
-            }
-        }
-        state[slot] = 2;
-        post_order.push(node);
-        Ok(())
     }
-
-    // Walk structs before aliases so already-ordered `ast.structs` preserve exact source order
-    // (keeping MSL/HLSL output snapshots stable) even when an alias refers to a later struct.
-    for i in 0..struct_count {
-        visit(
-            TypeDeclNode::Struct(i),
-            &ast.aliases,
-            &ast.structs,
-            &nodes,
-            &mut state,
-            &mut post_order,
-        )?;
-    }
-    for i in 0..alias_count {
-        visit(
-            TypeDeclNode::Alias(i),
-            &ast.aliases,
-            &ast.structs,
-            &nodes,
-            &mut state,
-            &mut post_order,
-        )?;
-    }
+    drop(refs);
     drop(nodes);
 
     let uniform_names = collect_space_structs(ast, AddressSpace::Uniform);
     let storage_names = collect_space_structs(ast, AddressSpace::Storage);
-    let mut alias_order = Vec::with_capacity(alias_count);
-    let mut struct_order = Vec::with_capacity(struct_count);
+    let mut const_order = Vec::with_capacity(ast.consts.len());
+    let mut alias_order = Vec::with_capacity(ast.aliases.len());
+    let mut struct_order = Vec::with_capacity(ast.structs.len());
+
     for node in post_order {
         match node {
-            TypeDeclNode::Alias(i) => {
+            DeclNode::Const(i) => {
+                let c = &ast.consts[i];
+                let resolved_hint = c.ty.as_ref().and_then(|t| match t {
+                    TypeExpr::Named(n) if matches!(n.as_str(), "u32" | "i32" | "f32") => None,
+                    _ => match ctx.resolve_type(t, c.span).ok()? {
+                        Type::Scalar(Scalar::U32) => Some(TypeExpr::Named("u32".to_owned())),
+                        Type::Scalar(Scalar::I32) => Some(TypeExpr::Named("i32".to_owned())),
+                        Type::Scalar(Scalar::F32) => Some(TypeExpr::Named("f32".to_owned())),
+                        _ => None,
+                    },
+                });
+                let hint = resolved_hint.as_ref().or(c.ty.as_ref());
+                if let Ok(val) = ctx.eval_const(&c.init, hint) {
+                    ctx.consts.insert(c.name.clone(), val);
+                }
+                const_order.push(i);
+            }
+            DeclNode::Alias(i) => {
                 let a = &ast.aliases[i];
                 let ty = ctx.resolve_type(&a.ty, a.span)?;
                 ctx.aliases.insert(a.name.clone(), ty);
                 alias_order.push(i);
             }
-            TypeDeclNode::Struct(i) => {
+            DeclNode::Struct(i) => {
                 let s = &ast.structs[i];
                 let in_u = uniform_names.contains(&s.name);
                 let in_s = storage_names.contains(&s.name);
@@ -226,6 +239,8 @@ fn resolve_types(ast: &mut Module, ctx: &mut CheckCtx) -> Result<(), WgslError> 
             }
         }
     }
+
+    reorder_in_place(&mut ast.consts, &const_order);
     reorder_in_place(&mut ast.aliases, &alias_order);
     reorder_in_place(&mut ast.structs, &struct_order);
     Ok(())
