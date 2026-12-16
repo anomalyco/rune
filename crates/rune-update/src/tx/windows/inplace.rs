@@ -41,6 +41,10 @@ pub const FAULT_WIN_INPLACE_MID_POPULATE: &str = "win_inplace_mid_populate";
 /// removed before rollback begins mutating `old_dir`, allowing crash recovery to distinguish a
 /// complete Phase-2 backup from a partial Phase-1 evacuation or interrupted rollback.
 pub const EVACUATION_COMPLETE_MARKER: &str = ".rune-evacuation-complete";
+/// Marker file written inside `staged` right before Phase 2 (`populate_dir`) moves the first entry
+/// out of `staged`, and removed strictly after LIFO rollback restores every entry, allowing crash
+/// recovery and ready-sweep to detect partially drained stages even when `<exe>` still exists.
+pub const STAGE_DRAINING_MARKER: &str = ".rune-stage-draining";
 
 static INPLACE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -177,12 +181,13 @@ fn collect_ordered_entries(
     for entry in iter {
         let entry = entry.map_err(|e| PublishError::new(phase, dir, e))?;
         let name = entry.file_name();
-        if skip_evac_marker
-            && name
-                .to_string_lossy()
-                .eq_ignore_ascii_case(EVACUATION_COMPLETE_MARKER)
-        {
-            continue;
+        if skip_evac_marker {
+            let ns = name.to_string_lossy();
+            if ns.eq_ignore_ascii_case(EVACUATION_COMPLETE_MARKER)
+                || ns.eq_ignore_ascii_case(STAGE_DRAINING_MARKER)
+            {
+                continue;
+            }
         }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|e| PublishError::new(phase, &path, e))?;
@@ -659,26 +664,36 @@ pub fn publish_inplace(
         };
     }
 
-    // If `staged` itself carries `EVACUATION_COMPLETE_MARKER` (Phase-2 restore from `.old-*`),
-    // remove and verify removal STRICTLY AFTER Step 1 cleaned `root` and BEFORE Step 2 moves the
-    // first file out of `staged`. On a double crash mid-restore, the missing marker guarantees the
-    // next startup repair performs a non-destructive merge instead of discarding restored files.
+    // Strictly remove any `EVACUATION_COMPLETE_MARKER` inside `staged` (Phase-2 restore from
+    // `.old-*`) AFTER Step 1 cleaned `root` and BEFORE Step 2 moves the first file out of `staged`.
+    // On a double crash mid-restore, the missing marker guarantees non-destructive merge recovery.
     let staged_marker = staged.join(EVACUATION_COMPLETE_MARKER);
-    if fs::symlink_metadata(&staged_marker).is_ok()
-        && let Err(e) = fs::remove_file(&staged_marker)
-    {
-        let err = PublishError::new("populate", &staged_marker, e);
-        if copied_receipt {
-            fs::remove_file(staged.join("install.json")).ok();
-        }
-        fs::remove_file(&evac_marker).ok();
-        return match unwind_evac(evac, root, old_dir, exe_name, false) {
-            Ok(()) => Err((err, PublishFailure::Restored)),
-            Err(rb) => Err((
-                append_rollback_detail(err, &rb, old_dir),
-                PublishFailure::Unrestored,
-            )),
-        };
+    if let Err(e) = remove_marker_strict(&staged_marker) {
+        return Err(abort_after_evac_marker(
+            PublishError::new("populate", &staged_marker, e),
+            evac,
+            root,
+            old_dir,
+            staged,
+            copied_receipt,
+            &evac_marker,
+            exe_name,
+        ));
+    }
+
+    // Mark `staged` as draining right BEFORE Phase 2 moves the first entry out of `staged`.
+    let stage_draining = staged.join(STAGE_DRAINING_MARKER);
+    if let Err(e) = File::create(&stage_draining) {
+        return Err(abort_after_evac_marker(
+            PublishError::new("populate", &stage_draining, e),
+            evac,
+            root,
+            old_dir,
+            staged,
+            copied_receipt,
+            &evac_marker,
+            exe_name,
+        ));
     }
 
     // Step 2: populate `root` from `staged` (`companion_dll` second-to-last, `exe_name` LAST).
@@ -692,13 +707,27 @@ pub fn publish_inplace(
         #[cfg(any(test, feature = "test-hooks"))]
         Err(PopulateAbort::HardCrash(err)) => Err((err, PublishFailure::Unrestored)),
         Err(PopulateAbort::Rollback(err)) => {
-            let pop_rb = unwind_populate(journal);
-            if copied_receipt {
-                fs::remove_file(staged.join("install.json")).ok();
+            let mut pop_rb = unwind_populate(journal);
+            if pop_rb.is_ok() {
+                if copied_receipt {
+                    fs::remove_file(staged.join("install.json")).ok();
+                }
+                if let Err(e) = remove_marker_strict(&stage_draining) {
+                    pop_rb = Err(e.to_string());
+                }
             }
-            // Clear the marker before mutating `old_dir` so an interrupted rollback is repaired via
-            // non-destructive merge rather than discarding already-restored v1 siblings in `root`.
-            fs::remove_file(&evac_marker).ok();
+            // Strictly clear `evac_marker` before mutating `old_dir`: if removal fails, abort
+            // WITHOUT draining `old_dir` so `.old-*` is never mutated while the marker persists.
+            if let Err(me) = remove_marker_strict(&evac_marker) {
+                let detail = match pop_rb {
+                    Ok(()) => format!("clearing evacuation marker failed: {me}"),
+                    Err(pr) => format!("{pr}; clearing evacuation marker failed: {me}"),
+                };
+                return Err((
+                    append_rollback_detail(err, &detail, old_dir),
+                    PublishFailure::Unrestored,
+                ));
+            }
             let evac_rb = unwind_evac(evac, root, old_dir, exe_name, pop_rb.is_err());
             match (pop_rb, evac_rb) {
                 (Ok(()), Ok(())) => Err((err, PublishFailure::Restored)),
@@ -712,6 +741,43 @@ pub fn publish_inplace(
                 )),
             }
         }
+    }
+}
+
+fn remove_marker_strict(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn abort_after_evac_marker(
+    err: PublishError,
+    evac: Vec<EvacEntry>,
+    root: &Path,
+    old_dir: &Path,
+    staged: &Path,
+    copied_receipt: bool,
+    evac_marker: &Path,
+    exe_name: Option<&str>,
+) -> (PublishError, PublishFailure) {
+    if copied_receipt {
+        fs::remove_file(staged.join("install.json")).ok();
+    }
+    if let Err(me) = remove_marker_strict(evac_marker) {
+        return (
+            append_rollback_detail(err, &format!("clearing evacuation marker failed: {me}"), old_dir),
+            PublishFailure::Unrestored,
+        );
+    }
+    match unwind_evac(evac, root, old_dir, exe_name, false) {
+        Ok(()) => (err, PublishFailure::Restored),
+        Err(rb) => (
+            append_rollback_detail(err, &rb, old_dir),
+            PublishFailure::Unrestored,
+        ),
     }
 }
 

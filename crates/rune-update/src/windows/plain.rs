@@ -13,8 +13,8 @@ use crate::handoff::windows::{PublishFailure, RepairAction, repair_plan};
 use crate::store::UpdateStore;
 pub use crate::tx::windows::{
     EVACUATION_COMPLETE_MARKER, FAULT_SWAP_THREE_STEP_PLACE_NEW, FAULT_WIN_INPLACE_MID_POPULATE,
-    PublishError, is_dir_hold_error, merge_into_dir, os_has_txf_driver, publish_inplace,
-    publish_plain_with_status as publish_plain, retire_dir_retrying, unlink_node,
+    PublishError, STAGE_DRAINING_MARKER, is_dir_hold_error, merge_into_dir, os_has_txf_driver,
+    publish_inplace, publish_plain_with_status as publish_plain, retire_dir_retrying, unlink_node,
 };
 
 use super::txf::{self, Mode, TransactedError, TransactedPhase};
@@ -125,6 +125,13 @@ pub fn retire_retrying(old: &Path, guard_exe: Option<&str>) -> io::Result<Mode> 
     retire_dir_retrying(old, guard_exe)
 }
 
+fn stage_has_draining_marker(dir: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(dir.join(STAGE_DRAINING_MARKER)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    )
+}
+
 fn retire_interrupted_stage(
     root: &Path,
     restored_old: &Path,
@@ -135,8 +142,15 @@ fn retire_interrupted_stage(
     let store_rel = store.and_then(receipt::staged);
     let (dir, is_broken) = if let Some(ref st) = store_rel {
         let path = st.staged_path(root);
-        let intact = path.join(exe_name).is_file()
-            && bundle::matches_id_for_version(&path, exe_name, companion_dll, &st.bundle, &st.version);
+        let intact = !stage_has_draining_marker(&path)
+            && path.join(exe_name).is_file()
+            && bundle::matches_id_for_version(
+                &path,
+                exe_name,
+                companion_dll,
+                &st.bundle,
+                &st.version,
+            );
         (path, !intact)
     } else {
         #[cfg(feature = "win-install")]
@@ -148,7 +162,7 @@ fn retire_interrupted_stage(
             };
             let needs_dll = companion_dll.is_some_and(|d| root.join(d).is_file());
             let dll_ok = !needs_dll || companion_dll.is_none_or(|d| path.join(d).is_file());
-            let intact = path.join(exe_name).is_file() && dll_ok;
+            let intact = !stage_has_draining_marker(&path) && path.join(exe_name).is_file() && dll_ok;
             (path, !intact)
         }
         #[cfg(not(feature = "win-install"))]

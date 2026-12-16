@@ -656,5 +656,58 @@ fn windows_double_crash_phase2_restore_and_intact_unrelated_stage_preserved() {
     );
     drop(pin_u);
 
+    // 3. Single-exe mid-populate crash (exe STILL present & verifiable in stage, but
+    //    `STAGE_DRAINING_MARKER` is present): repair_interrupted MUST retire the partially drained
+    //    stage and clear its receipt!
+    let root_s = sandbox.join("SingleExeDrainApp");
+    let old_s = beside(&root_s, "old-999993");
+    let sha_s = "b".repeat(64);
+    let drain_stage = beside(&root_s, &format!("ready-{sha_s}-{}-2", std::process::id()));
+    std::fs::create_dir_all(root_s.join("i18n")).unwrap();
+    std::fs::create_dir_all(drain_stage.join("i18n")).unwrap();
+    std::fs::write(root_s.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(root_s.join("i18n").join("en.txt"), b"v1-en").unwrap();
+    std::fs::write(drain_stage.join("app.exe"), b"v2-single-exe").unwrap();
+    std::fs::write(drain_stage.join("i18n").join("en.txt"), b"v2-en").unwrap();
+
+    let store_s = MemoryUpdateStore::default();
+    receipt::stage(
+        &root_s,
+        &drain_stage,
+        "app.exe",
+        None,
+        "2.0.0",
+        &sha_s,
+        &store_s,
+    )
+    .expect("stage single-exe v2");
+    let pin_s = pin_directory(&root_s);
+    let crash_s = FaultPlan::default().with_rule(
+        FaultSite::Custom(FAULT_WIN_INPLACE_MID_POPULATE.to_owned()),
+        FaultAction::Crash(9),
+    );
+    let _ = with_fault_plan(crash_s, || {
+        publish_inplace(&root_s, &drain_stage, &old_s, Some("app.exe"), None)
+    })
+    .unwrap_err();
+    assert!(drain_stage.join("app.exe").is_file());
+    assert!(drain_stage.join(rune_update::tx::windows::STAGE_DRAINING_MARKER).is_file());
+    assert!(plain::repair_interrupted(
+        &root_s,
+        "app.exe",
+        None,
+        Some(&store_s)
+    ));
+    assert_eq!(std::fs::read(root_s.join("app.exe")).unwrap(), b"v1-exe");
+    assert_eq!(
+        std::fs::read(root_s.join("i18n").join("en.txt")).unwrap(),
+        b"v1-en"
+    );
+    assert!(
+        receipt::staged(&store_s).is_none() && !drain_stage.exists(),
+        "draining single-exe stage must be cleared & retired even though exe still verified"
+    );
+    drop(pin_s);
+
     std::fs::remove_dir_all(&sandbox).ok();
 }

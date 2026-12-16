@@ -16,6 +16,15 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitFo
 use windows::core::HRESULT;
 
 const REPARSE: u32 = 0x0400;
+/// Mirrors `tx::windows::inplace::STAGE_DRAINING_MARKER` so `win-install` builds without `local-tx`.
+const STAGE_DRAINING_MARKER: &str = ".rune-stage-draining";
+
+fn has_stage_draining_marker(dir: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(dir.join(STAGE_DRAINING_MARKER)),
+        Err(e) if e.kind() == ErrorKind::NotFound
+    )
+}
 
 /// Minimum age before an unowned legacy `.ready-<sha256>` or `.staged` folder may be retired
 /// without a PID tag (still requiring a positively parsed superseded version).
@@ -413,7 +422,11 @@ pub fn should_retire_ready(
     if is_pid_owned {
         let exe_path = path.join(ctx.exe);
         match std::fs::symlink_metadata(&exe_path) {
-            Ok(m) if !is_reparse_or_symlink(&m) && m.is_file() => {}
+            Ok(m) if !is_reparse_or_symlink(&m) && m.is_file() => {
+                if has_stage_draining_marker(path) {
+                    return true;
+                }
+            }
             Ok(m) if is_reparse_or_symlink(&m) => return false,
             Ok(_) => return true,
             Err(e) if e.kind() == ErrorKind::NotFound => return true,
@@ -495,8 +508,11 @@ pub fn pick_highest_ready_candidate(
         if is_reparse_or_symlink(&meta) || !meta.is_dir() || !dir_lock_free(path) {
             continue;
         }
-        // Require a regular non-reparse `<exe>` file so a DLL-only drained directory can never win
-        // retention ahead of complete bundles.
+        // Require a regular non-reparse `<exe>` file and absence of `.rune-stage-draining` so a
+        // partially drained or DLL-only directory can never win retention ahead of complete bundles.
+        if has_stage_draining_marker(path) {
+            continue;
+        }
         let Ok(exe_meta) = std::fs::symlink_metadata(path.join(exe)) else {
             continue;
         };
