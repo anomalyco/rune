@@ -31,6 +31,7 @@ fn schedule_on_parent_rt(host: &mut PopupHost, parent_clock_step: f64) -> (Optio
     rt.update(|_, tx| {
         due = host.schedule_retry_wake(tx);
     });
+    rt.schedule_pending_wakes();
     (due, rt.next_wake())
 }
 

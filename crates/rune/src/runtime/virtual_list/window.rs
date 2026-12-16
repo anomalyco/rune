@@ -259,9 +259,12 @@ impl RuntimeCore {
         pointer_hover: bool,
     ) {
         if self.commit.virtuals.is_empty() { return; }
+        let remaining =
+            layout_read::PASSES.saturating_sub(usize::from(self.frame.visible_rows_followups));
+        if remaining == 0 { return; }
         if self.scrolling() { self.commit.step_feedback(layout_read::FeedbackEvent::Reopened); }
         let mut scratch_tx = Tx::default();
-        for _ in 0..layout_read::PASSES {
+        for _ in 0..remaining {
             let (reports, _) = self.take_visible_row_reports(false);
             if reports.is_empty() { break; }
             let mut changed = false;
@@ -281,6 +284,7 @@ impl RuntimeCore {
                 || (commit == Commit::Instant && commits0 > 0 && !tx.commit.lands() && tx.commit != Commit::Instant);
             let mut follow_tx = Tx { commit, preserve_scroll_slack, unprompted: tx.unprompted, ..Tx::default() };
             self.commit.set_state_unchanged(false);
+            self.frame.visible_rows_followups = self.frame.visible_rows_followups.saturating_add(1);
             self.commit_for(app, &follow_tx, CommitWhy::LAYOUT);
             self.apply_keeps(app);
             self.queue_reveal_selected(&mut follow_tx, pointer_hover);

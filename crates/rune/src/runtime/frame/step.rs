@@ -153,6 +153,7 @@ impl RuntimeCore {
             false
         };
         self.frame.set_poll_capped(false);
+        self.frame.visible_rows_followups = 0;
         let mut frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {
             self.poll_frame_staged(app, &mut tx, frame_had_input, &mut ran, &mut ran_shared, &mut why);
@@ -182,7 +183,8 @@ impl RuntimeCore {
                 || !self.pointer.drag_ends.borrow().is_empty()
                 || deferred_touch_hold
                 || tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some())
-                || self.edit.selection_basis_changed(self.commit.commits),
+                || (hooks::selection_registered()
+                    && self.edit.selection_basis_changed(self.commit.commits)),
             FrameStage::Input,
         );
         let ended: Vec<_> = self.pointer.drag_ends.borrow_mut().drain(..).collect();
