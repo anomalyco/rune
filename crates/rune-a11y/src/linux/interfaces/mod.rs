@@ -1,5 +1,5 @@
-//! D-Bus `#[zbus::interface]` adapters exposing AT-SPI2 interfaces over [`PlatformNode`] and
-//! [`PlatformRoot`].
+//! `rune-dbus` [`rune_dbus::Interface`] adapters exposing AT-SPI2 interfaces over [`PlatformNode`]
+//! and [`PlatformRoot`].
 
 mod accessible;
 mod cache;
@@ -8,17 +8,16 @@ mod table_cell;
 mod text;
 mod value_selection;
 
-use zbus::fdo;
-use zbus::names::UniqueName;
+use rune_dbus::MethodError;
 
 use super::node::PlatformNode;
 use super::wire::{Error, ObjectAddress, ObjectId, map_error};
 
-pub(super) fn map_root_error(error: Error) -> fdo::Error {
+pub(super) fn map_root_error(error: Error) -> MethodError {
     map_error(ObjectId::Root, error)
 }
 
-pub(super) fn map_node_error(node: &PlatformNode, error: Error) -> fdo::Error {
+pub(super) fn map_node_error(node: &PlatformNode, error: Error) -> MethodError {
     map_error(
         ObjectId::Node {
             adapter: node.adapter_id(),
@@ -29,7 +28,7 @@ pub(super) fn map_node_error(node: &PlatformNode, error: Error) -> fdo::Error {
 }
 
 pub(super) fn optional_object_address(
-    bus_name: &UniqueName<'_>,
+    bus_name: &str,
     object_id: Option<ObjectId>,
 ) -> (ObjectAddress,) {
     match object_id {

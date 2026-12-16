@@ -1,28 +1,26 @@
-//! Shared process-level AT-SPI2 application context and lazy D-Bus worker thread (`async-io` +
-//! `async-executor` + `futures-lite`, zero `tokio` or `futures-util`).
+//! Shared process-level AT-SPI2 application context and lazy synchronous `poll(2)` D-Bus worker
+//! thread over `rune-dbus` (zero hidden async reactor threads).
 
 use core::fmt::{self, Debug, Formatter};
-use core::pin::pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 
-use async_channel::{Receiver, Sender};
-use async_executor::Executor;
-use futures_lite::{StreamExt, future};
-use zbus::connection::Builder;
-use zbus::proxy::PropertyChanged;
-use zbus::{Connection, Proxy};
+use rune_dbus::{
+    Connection, MatchRule, PollSource, TryRecv, Value, VarDict, WakeReceiver, WakeSender,
+    poll_until, wake_channel,
+};
 
 use crate::model::NodeId;
 use crate::roles::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler};
 use crate::tree::{A11yTree, SharedA11yTree};
 
 use super::adapter::{AdapterState, EventSink, TreeAdapter};
-use super::bus::{Bus, map_or_ignoring_recoverable_error, zbus_error_is_unrecoverable};
+use super::bus::{Bus, RPC_TIMEOUT};
 use super::node::PlatformNode;
 use super::wire::{Event, InterfaceSet, WindowBounds};
 
 const A11Y_BUS_DEST: &str = "org.a11y.Bus";
+const MAX_ADAPTER_BATCH: usize = 64;
 const A11Y_BUS_PATH: &str = "/org/a11y/bus";
 const A11Y_STATUS_IFACE: &str = "org.a11y.Status";
 const IS_ENABLED_PROP: &str = "IsEnabled";
@@ -172,7 +170,7 @@ pub(crate) enum Message {
 }
 
 static APP_CONTEXT: OnceLock<Arc<RwLock<AppContext>>> = OnceLock::new();
-static MESSAGES: OnceLock<Sender<Message>> = OnceLock::new();
+static MESSAGES: OnceLock<WakeSender<Message>> = OnceLock::new();
 
 fn app_name() -> Option<String> {
     std::env::current_exe().ok().and_then(|path| {
@@ -185,24 +183,17 @@ pub(crate) fn get_or_init_app_context<'a>() -> &'a Arc<RwLock<AppContext>> {
     APP_CONTEXT.get_or_init(|| AppContext::new(app_name()))
 }
 
-pub(crate) fn get_or_init_messages() -> Sender<Message> {
+pub(crate) fn get_or_init_messages() -> WakeSender<Message> {
     MESSAGES
         .get_or_init(|| {
-            let (tx, rx) = async_channel::unbounded();
+            let (tx, rx) = wake_channel().expect("create AT-SPI2 wakeup channel");
             drop(
                 thread::Builder::new()
                     .name("rune-a11y-atspi".into())
                     .spawn(move || {
-                        let executor = Executor::new();
-                        async_io::block_on(executor.run(async {
-                            if let Ok(builder) = Builder::session()
-                                && let Ok(session_bus) = builder.internal_executor(false).build().await
-                                && let Err(error) = run_event_loop(&executor, session_bus, rx).await
-                                && zbus_error_is_unrecoverable(&error)
-                            {
-                                panic!("Accessibility event loop failed: {error}");
-                            }
-                        }));
+                        if let Ok(session_bus) = Connection::session() {
+                            drop(run_event_loop(session_bus, rx));
+                        }
                     }),
             );
             tx
@@ -276,28 +267,14 @@ fn deactivate_adapter(entry: &mut AdapterEntry) {
     }
 }
 
-async fn sync_bus_after_status_change(
-    atspi_bus: &mut Option<Bus>,
-    change: Option<PropertyChanged<'_, bool>>,
-    session_bus: &Connection,
-    executor: &Executor<'_>,
-) -> zbus::Result<()> {
-    let enabled = match change {
-        Some(change) => change.get().await?,
-        None => false,
-    };
+fn sync_bus_enabled(atspi_bus: &mut Option<Bus>, enabled: bool, session_bus: &Connection) {
     if enabled {
         if atspi_bus.is_none() {
-            *atspi_bus = map_or_ignoring_recoverable_error(
-                Bus::new(session_bus, executor).await,
-                None,
-                Some,
-            )?;
+            *atspi_bus = Bus::new(session_bus).ok();
         }
     } else {
         *atspi_bus = None;
     }
-    Ok(())
 }
 
 fn sync_adapters(adapters: &mut [AdapterEntry], atspi_bus: &Option<Bus>) {
@@ -311,68 +288,109 @@ fn sync_adapters(adapters: &mut [AdapterEntry], atspi_bus: &Option<Bus>) {
     }
 }
 
-enum LoopEvent<'a> {
-    Status(Option<PropertyChanged<'a, bool>>),
-    Message(Option<Message>),
+fn read_is_enabled(session_bus: &Connection) -> Option<bool> {
+    session_bus
+        .get_property::<bool>(
+            A11Y_BUS_DEST,
+            A11Y_BUS_PATH,
+            A11Y_STATUS_IFACE,
+            IS_ENABLED_PROP,
+            RPC_TIMEOUT,
+        )
+        .ok()
 }
 
-async fn run_event_loop(
-    executor: &Executor<'_>,
-    session_bus: Connection,
-    rx: Receiver<Message>,
-) -> zbus::Result<()> {
-    let session_bus_copy = session_bus.clone();
-    let _session_bus_task = executor.spawn(async move {
-        loop {
-            session_bus_copy.executor().tick().await;
-        }
-    });
+fn run_event_loop(session_bus: Connection, rx: WakeReceiver<Message>) -> rune_dbus::Result<()> {
+    let status_rule = MatchRule::signal()
+        .sender(A11Y_BUS_DEST)
+        .path(A11Y_BUS_PATH)
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged");
+    let status_sub = session_bus.subscribe(status_rule, RPC_TIMEOUT)?;
 
-    let status = zbus::proxy::Builder::<Proxy<'static>>::new(&session_bus)
-        .destination(A11Y_BUS_DEST)?
-        .path(A11Y_BUS_PATH)?
-        .interface(A11Y_STATUS_IFACE)?
-        .build()
-        .await?;
-    let mut changes = pin!(status.receive_property_changed::<bool>(IS_ENABLED_PROP).await);
-    let mut messages = pin!(rx);
+    let initial_enabled = read_is_enabled(&session_bus).unwrap_or(false);
+    let mut atspi_bus: Option<Bus> = if initial_enabled {
+        Bus::new(&session_bus).ok()
+    } else {
+        None
+    };
+    let mut adapters: Vec<AdapterEntry> = Vec::new();
     let mut status_open = true;
 
-    let mut atspi_bus: Option<Bus> = None;
-    let mut adapters: Vec<AdapterEntry> = Vec::new();
-
     loop {
-        let next = if status_open {
-            future::or(
-                async { LoopEvent::Status(changes.next().await) },
-                async { LoopEvent::Message(messages.next().await) },
-            )
-            .await
-        } else {
-            LoopEvent::Message(messages.next().await)
-        };
-        match next {
-            LoopEvent::Status(change) => {
-                if change.is_none() {
-                    status_open = false;
+        // 1. Clear wakeup BEFORE draining a bounded batch from `rx` so concurrent UI-thread sends
+        // never lose a wake and sustained UI updates cannot starve the D-Bus sockets.
+        rx.clear_wakeup();
+        let mut drained = 0usize;
+        loop {
+            if drained >= MAX_ADAPTER_BATCH {
+                rx.rearm_wakeup();
+                break;
+            }
+            match rx.try_recv() {
+                TryRecv::Item(msg) => {
+                    process_adapter_message(&atspi_bus, &mut adapters, msg);
+                    drained += 1;
                 }
-                sync_bus_after_status_change(&mut atspi_bus, change, &session_bus, executor).await?;
-                sync_adapters(&mut adapters, &atspi_bus);
+                TryRecv::Empty => break,
+                TryRecv::Closed => return Ok(()),
             }
-            LoopEvent::Message(Some(message)) => {
-                process_adapter_message(&atspi_bus, &mut adapters, message).await?;
+        }
+
+        // 2. Drain any buffered `IsEnabled` `PropertiesChanged` signals on `session_bus`.
+        if status_open {
+            while let Some(sig) = session_bus.try_next_signal(status_sub) {
+            if let Ok((iface, changed, invalidated)) =
+                sig.decode_body::<(String, VarDict, Vec<String>)>()
+                && iface == A11Y_STATUS_IFACE
+            {
+                let enabled = if let Some(v) = changed.get(IS_ENABLED_PROP).and_then(Value::as_bool)
+                {
+                    Some(v)
+                } else if invalidated.iter().any(|k| k == IS_ENABLED_PROP) {
+                    read_is_enabled(&session_bus)
+                } else {
+                    None
+                };
+                if let Some(enabled) = enabled {
+                    sync_bus_enabled(&mut atspi_bus, enabled, &session_bus);
+                    sync_adapters(&mut adapters, &atspi_bus);
+                }
             }
-            LoopEvent::Message(None) => break,
+            }
+        }
+
+        // 3. Sleep in `poll(2)` across `[rx, session_bus, optional atspi_bus]` with 0% idle CPU.
+        let (session_ready, atspi_ready) = {
+            let mut sources = [
+                PollSource::read(rx.as_fd()),
+                PollSource::optional_read(status_open.then(|| session_bus.as_fd())),
+                PollSource::optional_read(atspi_bus.as_ref().map(|b| b.conn().as_fd())),
+            ];
+            poll_until(&mut sources, None)?;
+            (sources[1].is_readable(), sources[2].is_readable())
+        };
+
+        if status_open && session_ready && session_bus.pump_incoming().is_err() {
+            status_open = false;
+            atspi_bus = None;
+            sync_adapters(&mut adapters, &atspi_bus);
+        }
+        if atspi_ready
+            && let Some(bus) = &atspi_bus
+            && bus.conn().pump_incoming().is_err()
+        {
+            atspi_bus = None;
+            sync_adapters(&mut adapters, &atspi_bus);
         }
     }
-    Ok(())
 }
 
-async fn process_adapter_message(
+fn process_adapter_message(
     atspi_bus: &Option<Bus>,
     adapters: &mut Vec<AdapterEntry>,
     message: Message,
-) -> zbus::Result<()> {
+) {
     match message {
         Message::AddAdapter {
             id,
@@ -403,7 +421,7 @@ async fn process_adapter_message(
         }
         Message::RegisterInterfaces { node, interfaces } => {
             if let Some(bus) = atspi_bus {
-                bus.register_interfaces(node, interfaces).await?;
+                bus.register_interfaces(node, interfaces);
             }
         }
         Message::UnregisterInterfaces {
@@ -412,8 +430,7 @@ async fn process_adapter_message(
             interfaces,
         } => {
             if let Some(bus) = atspi_bus {
-                bus.unregister_interfaces(adapter_id, node_id, interfaces)
-                    .await?;
+                bus.unregister_interfaces(adapter_id, node_id, interfaces);
             }
         }
         Message::EmitEvent {
@@ -421,7 +438,7 @@ async fn process_adapter_message(
             event: Event::Object { target, event },
         } => {
             if let Some(bus) = atspi_bus {
-                bus.emit_object_event(adapter_id, target, event).await?;
+                bus.emit_object_event(adapter_id, target, event);
             }
         }
         Message::EmitEvent {
@@ -434,8 +451,7 @@ async fn process_adapter_message(
                 },
         } => {
             if let Some(bus) = atspi_bus {
-                bus.emit_window_event(adapter_id, target, name, event)
-                    .await?;
+                bus.emit_window_event(adapter_id, target, name, event);
             }
         }
         Message::EmitEvent {
@@ -443,7 +459,7 @@ async fn process_adapter_message(
             event: Event::Document { target, event },
         } => {
             if let Some(bus) = atspi_bus {
-                bus.emit_document_event(adapter_id, target, event).await?;
+                bus.emit_document_event(adapter_id, target, event);
             }
         }
         Message::EmitEvent {
@@ -452,7 +468,7 @@ async fn process_adapter_message(
         } => unreachable!("cache events are sent as EmitCacheAdd/EmitCacheRemove"),
         Message::EmitCacheAdd { node } => {
             if let Some(bus) = atspi_bus {
-                bus.emit_cache_add(node).await?;
+                bus.emit_cache_add(node);
             }
         }
         Message::EmitCacheRemove {
@@ -460,9 +476,8 @@ async fn process_adapter_message(
             node_id,
         } => {
             if let Some(bus) = atspi_bus {
-                bus.emit_cache_remove(adapter_id, node_id).await?;
+                bus.emit_cache_remove(adapter_id, node_id);
             }
         }
     }
-    Ok(())
 }

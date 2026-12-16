@@ -1,8 +1,8 @@
 //! `org.a11y.atspi.Text` and `org.a11y.atspi.EditableText` interfaces.
 
-use std::collections::HashMap;
-
-use zbus::{fdo, interface};
+use rune_dbus::{
+    CallContext, DbusDecode, Decoder, EncodedBody, Interface, MethodError, dbus_properties, fdo,
+};
 
 use super::super::node::PlatformNode;
 use super::super::wire::{CoordType, Error, Granularity, ScrollType};
@@ -17,161 +17,184 @@ impl TextInterface {
         Self { node }
     }
 
-    fn map_err(&self) -> impl '_ + FnOnce(Error) -> fdo::Error {
+    fn map_err(&self) -> impl '_ + FnOnce(Error) -> MethodError {
         |error| map_node_error(&self.node, error)
     }
 }
 
-#[interface(name = "org.a11y.atspi.Text")]
-impl TextInterface {
-    #[zbus(property)]
-    fn character_count(&self) -> fdo::Result<i32> {
-        self.node.character_count().map_err(self.map_err())
+impl Interface for TextInterface {
+    fn name(&self) -> &'static str {
+        "org.a11y.atspi.Text"
     }
 
-    #[zbus(property)]
-    fn caret_offset(&self) -> fdo::Result<i32> {
-        self.node.caret_offset().map_err(self.map_err())
+    dbus_properties!(
+        self,
+        get: {
+            "CharacterCount": "i" => self.node.character_count().map_err(self.map_err()),
+            "CaretOffset": "i" => self.node.caret_offset().map_err(self.map_err()),
+        }
+    );
+
+    fn expected_method_signature(&self, member: &str) -> Option<&'static str> {
+        match member {
+            "GetStringAtOffset" | "GetCharacterExtents" => Some("iu"),
+            "GetText" | "AddSelection" => Some("ii"),
+            "SetCaretOffset" | "GetAttributes" | "GetSelection" | "RemoveSelection" => Some("i"),
+            "GetAttributeValue" => Some("is"),
+            "GetDefaultAttributes" | "GetNSelections" => Some(""),
+            "GetOffsetAtPoint" | "GetRangeExtents" | "ScrollSubstringTo" => Some("iiu"),
+            "SetSelection" => Some("iii"),
+            "GetAttributeRun" => Some("ib"),
+            "ScrollSubstringToPoint" => Some("iiuii"),
+            _ => None,
+        }
     }
 
-    fn get_string_at_offset(
+    fn introspect_methods(&self, out: &mut String) {
+        out.push_str(r#"    <method name="GetStringAtOffset"><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
+    <method name="GetText"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="SetCaretOffset"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="GetAttributeValue"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="GetAttributes"><arg type="i" direction="in"/><arg type="a{ss}" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
+    <method name="GetDefaultAttributes"><arg type="a{ss}" direction="out"/></method>
+    <method name="GetCharacterExtents"><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
+    <method name="GetOffsetAtPoint"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="out"/></method>
+    <method name="GetNSelections"><arg type="i" direction="out"/></method>
+    <method name="GetSelection"><arg type="i" direction="in"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
+    <method name="AddSelection"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="RemoveSelection"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="SetSelection"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="GetRangeExtents"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
+    <method name="GetAttributeRun"><arg type="i" direction="in"/><arg type="b" direction="in"/><arg type="a{ss}" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
+    <method name="ScrollSubstringTo"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="ScrollSubstringToPoint"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+"#);
+    }
+
+    fn call(
         &self,
-        offset: i32,
-        granularity: Granularity,
-    ) -> fdo::Result<(String, i32, i32)> {
-        self.node
-            .string_at_offset(offset, granularity)
-            .map_err(self.map_err())
-    }
-
-    fn get_text(&self, start_offset: i32, end_offset: i32) -> fdo::Result<String> {
-        self.node
-            .text(start_offset, end_offset)
-            .map_err(self.map_err())
-    }
-
-    fn set_caret_offset(&self, offset: i32) -> fdo::Result<bool> {
-        self.node.set_caret_offset(offset).map_err(self.map_err())
-    }
-
-    fn get_attribute_value(&self, offset: i32, attribute_name: &str) -> fdo::Result<String> {
-        self.node
-            .text_attribute_value(offset, attribute_name)
-            .map_err(self.map_err())
-    }
-
-    fn get_attributes(
-        &self,
-        offset: i32,
-    ) -> fdo::Result<(HashMap<&'static str, String>, i32, i32)> {
-        self.node.text_attributes(offset).map_err(self.map_err())
-    }
-
-    fn get_default_attributes(&self) -> fdo::Result<HashMap<&'static str, String>> {
-        self.node
-            .default_text_attributes()
-            .map_err(self.map_err())
-    }
-
-    fn get_character_extents(
-        &self,
-        offset: i32,
-        coord_type: CoordType,
-    ) -> fdo::Result<(i32, i32, i32, i32)> {
-        let r = self
-            .node
-            .character_extents(offset, coord_type)
-            .map_err(self.map_err())?;
-        Ok((r.x, r.y, r.width, r.height))
-    }
-
-    fn get_offset_at_point(&self, x: i32, y: i32, coord_type: CoordType) -> fdo::Result<i32> {
-        self.node
-            .offset_at_point(x, y, coord_type)
-            .map_err(self.map_err())
-    }
-
-    fn get_n_selections(&self) -> fdo::Result<i32> {
-        self.node.n_selections().map_err(self.map_err())
-    }
-
-    fn get_selection(&self, selection_num: i32) -> fdo::Result<(i32, i32)> {
-        self.node.selection(selection_num).map_err(self.map_err())
-    }
-
-    fn add_selection(&self, start_offset: i32, end_offset: i32) -> fdo::Result<bool> {
-        self.node
-            .add_selection(start_offset, end_offset)
-            .map_err(self.map_err())
-    }
-
-    fn remove_selection(&self, selection_num: i32) -> fdo::Result<bool> {
-        self.node
-            .remove_selection(selection_num)
-            .map_err(self.map_err())
-    }
-
-    fn set_selection(
-        &self,
-        selection_num: i32,
-        start_offset: i32,
-        end_offset: i32,
-    ) -> fdo::Result<bool> {
-        self.node
-            .set_selection(selection_num, start_offset, end_offset)
-            .map_err(self.map_err())
-    }
-
-    fn get_range_extents(
-        &self,
-        start_offset: i32,
-        end_offset: i32,
-        coord_type: CoordType,
-    ) -> fdo::Result<(i32, i32, i32, i32)> {
-        let r = self
-            .node
-            .range_extents(start_offset, end_offset, coord_type)
-            .map_err(self.map_err())?;
-        Ok((r.x, r.y, r.width, r.height))
-    }
-
-    fn get_attribute_run(
-        &self,
-        offset: i32,
-        include_defaults: bool,
-    ) -> fdo::Result<(HashMap<&'static str, String>, i32, i32)> {
-        self.node
-            .text_attribute_run(offset, include_defaults)
-            .map_err(self.map_err())
-    }
-
-    fn scroll_substring_to(
-        &self,
-        start_offset: i32,
-        end_offset: i32,
-        scroll_type: ScrollType,
-    ) -> fdo::Result<bool> {
-        self.node
-            .scroll_substring_to(start_offset, end_offset, scroll_type)
-            .map_err(self.map_err())
-    }
-
-    fn scroll_substring_to_point(
-        &self,
-        start_offset: i32,
-        end_offset: i32,
-        coord_type: CoordType,
-        x: i32,
-        y: i32,
-    ) -> fdo::Result<bool> {
-        self.node
-            .scroll_substring_to_point(start_offset, end_offset, coord_type, x, y)
-            .map_err(self.map_err())
+        _ctx: &CallContext<'_>,
+        member: &str,
+        args: &mut Decoder<'_>,
+    ) -> fdo::Result<EncodedBody> {
+        match member {
+            "GetStringAtOffset" => {
+                let offset = args.read_i32()?;
+                let granularity = Granularity::decode(args)?;
+                let res = self.node.string_at_offset(offset, granularity).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&res)?)
+            }
+            "GetText" => {
+                let start = args.read_i32()?;
+                let end = args.read_i32()?;
+                let text = self.node.text(start, end).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(text,))?)
+            }
+            "SetCaretOffset" => {
+                let offset = args.read_i32()?;
+                let ok = self.node.set_caret_offset(offset).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "GetAttributeValue" => {
+                let offset = args.read_i32()?;
+                let attr = args.read_str()?;
+                let val = self.node.text_attribute_value(offset, attr).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(val,))?)
+            }
+            "GetAttributes" => {
+                let offset = args.read_i32()?;
+                let res = self.node.text_attributes(offset).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&res)?)
+            }
+            "GetDefaultAttributes" => {
+                let attrs = self.node.default_text_attributes().map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(attrs,))?)
+            }
+            "GetCharacterExtents" => {
+                let offset = args.read_i32()?;
+                let coord_type = CoordType::decode(args)?;
+                let r = self.node.character_extents(offset, coord_type).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(r.x, r.y, r.width, r.height))?)
+            }
+            "GetOffsetAtPoint" => {
+                let x = args.read_i32()?;
+                let y = args.read_i32()?;
+                let coord_type = CoordType::decode(args)?;
+                let off = self.node.offset_at_point(x, y, coord_type).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(off,))?)
+            }
+            "GetNSelections" => {
+                let n = self.node.n_selections().map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(n,))?)
+            }
+            "GetSelection" => {
+                let num = args.read_i32()?;
+                let sel = self.node.selection(num).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&sel)?)
+            }
+            "AddSelection" => {
+                let start = args.read_i32()?;
+                let end = args.read_i32()?;
+                let ok = self.node.add_selection(start, end).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "RemoveSelection" => {
+                let num = args.read_i32()?;
+                let ok = self.node.remove_selection(num).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "SetSelection" => {
+                let num = args.read_i32()?;
+                let start = args.read_i32()?;
+                let end = args.read_i32()?;
+                let ok = self.node.set_selection(num, start, end).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "GetRangeExtents" => {
+                let start = args.read_i32()?;
+                let end = args.read_i32()?;
+                let coord_type = CoordType::decode(args)?;
+                let r = self.node.range_extents(start, end, coord_type).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(r.x, r.y, r.width, r.height))?)
+            }
+            "GetAttributeRun" => {
+                let offset = args.read_i32()?;
+                let include_defaults = args.read_bool()?;
+                let res = self
+                    .node
+                    .text_attribute_run(offset, include_defaults)
+                    .map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&res)?)
+            }
+            "ScrollSubstringTo" => {
+                let start = args.read_i32()?;
+                let end = args.read_i32()?;
+                let scroll_type = ScrollType::decode(args)?;
+                let ok = self
+                    .node
+                    .scroll_substring_to(start, end, scroll_type)
+                    .map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "ScrollSubstringToPoint" => {
+                let start = args.read_i32()?;
+                let end = args.read_i32()?;
+                let coord_type = CoordType::decode(args)?;
+                let x = args.read_i32()?;
+                let y = args.read_i32()?;
+                let ok = self
+                    .node
+                    .scroll_substring_to_point(start, end, coord_type, x, y)
+                    .map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            other => Err(MethodError::unknown_method(other)),
+        }
     }
 }
 
-fn edit_unsupported() -> fdo::Error {
-    fdo::Error::NotSupported("editing operation is not supported".into())
+fn edit_unsupported() -> MethodError {
+    MethodError::not_supported("editing operation is not supported")
 }
 
 pub(crate) struct EditableTextInterface(PlatformNode);
@@ -181,36 +204,52 @@ impl EditableTextInterface {
         Self(node)
     }
 
-    fn map_err(&self) -> impl '_ + FnOnce(Error) -> fdo::Error {
+    fn map_err(&self) -> impl '_ + FnOnce(Error) -> MethodError {
         |error| map_node_error(&self.0, error)
     }
 }
 
-#[interface(name = "org.a11y.atspi.EditableText")]
-impl EditableTextInterface {
-    fn set_text_contents(&self, new_contents: &str) -> fdo::Result<bool> {
-        self.0
-            .set_text_contents(new_contents)
-            .map_err(self.map_err())
+impl Interface for EditableTextInterface {
+    fn name(&self) -> &'static str {
+        "org.a11y.atspi.EditableText"
     }
 
-    fn insert_text(&self, _position: i32, _text: &str, _length: i32) -> fdo::Result<bool> {
-        Err(edit_unsupported())
+    fn expected_method_signature(&self, member: &str) -> Option<&'static str> {
+        match member {
+            "SetTextContents" => Some("s"),
+            "InsertText" => Some("isi"),
+            "CopyText" | "CutText" | "DeleteText" => Some("ii"),
+            "PasteText" => Some("i"),
+            _ => None,
+        }
     }
 
-    fn copy_text(&self, _start_pos: i32, _end_pos: i32) -> fdo::Result<()> {
-        Err(edit_unsupported())
+    fn introspect_methods(&self, out: &mut String) {
+        out.push_str(r#"    <method name="SetTextContents"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="InsertText"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="CopyText"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="CutText"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="DeleteText"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="PasteText"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+"#);
     }
 
-    fn cut_text(&self, _start_pos: i32, _end_pos: i32) -> fdo::Result<bool> {
-        Err(edit_unsupported())
-    }
-
-    fn delete_text(&self, _start_pos: i32, _end_pos: i32) -> fdo::Result<bool> {
-        Err(edit_unsupported())
-    }
-
-    fn paste_text(&self, _position: i32) -> fdo::Result<bool> {
-        Err(edit_unsupported())
+    fn call(
+        &self,
+        _ctx: &CallContext<'_>,
+        member: &str,
+        args: &mut Decoder<'_>,
+    ) -> fdo::Result<EncodedBody> {
+        match member {
+            "SetTextContents" => {
+                let new_contents = args.read_str()?;
+                let ok = self.0.set_text_contents(new_contents).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "InsertText" | "CopyText" | "CutText" | "DeleteText" | "PasteText" => {
+                Err(edit_unsupported())
+            }
+            other => Err(MethodError::unknown_method(other)),
+        }
     }
 }

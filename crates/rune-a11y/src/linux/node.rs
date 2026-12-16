@@ -435,7 +435,7 @@ impl PlatformRoot {
     pub(crate) fn toolkit_version(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_version.unwrap_or_default().to_owned())) }
     pub(crate) fn id(&self) -> Result<i32> { self.resolve_app_context(|c| Ok(c.id.unwrap_or(-1))) }
 
-    pub(crate) fn set_id(&mut self, id: i32) -> Result<()> {
+    pub(crate) fn set_id(&self, id: i32) -> Result<()> {
         let app_context = self.app_context.upgrade().ok_or(Error::Defunct)?;
         app_context.write().unwrap().id = Some(id);
         Ok(())
