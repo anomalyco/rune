@@ -95,6 +95,8 @@ pub mod time;
 pub mod tok;
 pub mod tracked;
 pub mod vector;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub mod web_promise;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod win_reg;
