@@ -7,6 +7,7 @@ use crate::glyf::{GlyphScratch, apply_gvar_glyph_advances};
 use crate::latin::ShapedGlyph;
 use crate::ot::complex::{self, ComplexShaper, collect_staged_lookups, glyph_mask};
 use crate::ot::context::BufEdit;
+use crate::ot::gdef::GlyphClass;
 use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
 use crate::ot::layout::{GlyphInfo, LookupEntry, resolve_feature_value};
 use crate::ot::normalize::{compose_missing_marks, is_default_ignorable, resolve_script_tag};
@@ -73,6 +74,9 @@ pub struct ShapeBuffer {
     glyphs: Vec<GlyphInfo>,
     complex_scratch: Vec<GlyphInfo>,
     gsub_edits: Vec<BufEdit>,
+    prev_non_mark: Vec<u32>,
+    adv_prefix: Vec<(f64, f64)>,
+    attach_stack: Vec<(u32, u32, i32)>,
     output: Vec<ShapedGlyph>,
     masks: Vec<u32>,
     glyf_scratch: GlyphScratch,
@@ -87,6 +91,9 @@ impl ShapeBuffer {
             glyphs: Vec::new(),
             complex_scratch: Vec::new(),
             gsub_edits: Vec::new(),
+            prev_non_mark: Vec::new(),
+            adv_prefix: Vec::new(),
+            attach_stack: Vec::new(),
             output: Vec::new(),
             masks: Vec::new(),
             glyf_scratch: GlyphScratch::new(),
@@ -100,6 +107,9 @@ impl ShapeBuffer {
         self.glyphs.clear();
         self.complex_scratch.clear();
         self.gsub_edits.clear();
+        self.prev_non_mark.clear();
+        self.adv_prefix.clear();
+        self.attach_stack.clear();
         self.output.clear();
         self.masks.clear();
         self.next_lig_id = 1;
@@ -471,7 +481,22 @@ impl ShapePlan {
             .saturating_add(MAX_LOOKUP_OPS);
         if !self.gpos_lookups.is_empty() {
             if let Some(gpos) = font.gpos()? {
+                buf.prev_non_mark.clear();
+                try_reserve(&mut buf.prev_non_mark, buf.glyphs.len())?;
+                let mut last_non_mark = u32::MAX;
+                for (i, g) in buf.glyphs.iter().enumerate() {
+                    buf.prev_non_mark.push(last_non_mark);
+                    let cls = gdef
+                        .as_ref()
+                        .map_or(GlyphClass::Unclassified, |gd| gd.glyph_class(g.gid));
+                    if cls != GlyphClass::Mark {
+                        last_non_mark = i as u32;
+                    }
+                }
                 for &entry in &self.gpos_lookups {
+                    if gpos_budget == 0 {
+                        break;
+                    }
                     gpos.apply_lookup(
                         entry.index,
                         entry.mask,
@@ -479,7 +504,9 @@ impl ShapePlan {
                         gdef.as_ref(),
                         ivs,
                         coords,
+                        &buf.prev_non_mark,
                         &mut buf.glyphs,
+                        &mut buf.attach_stack,
                         &mut gpos_budget,
                     );
                 }
@@ -502,7 +529,12 @@ impl ShapePlan {
             }
         }
 
-        resolve_attachments(&mut buf.glyphs, is_rtl);
+        resolve_attachments(
+            &mut buf.glyphs,
+            is_rtl,
+            &mut buf.adv_prefix,
+            &mut buf.attach_stack,
+        )?;
 
         try_reserve(&mut buf.output, buf.glyphs.len())?;
         try_reserve(&mut buf.masks, buf.glyphs.len())?;
