@@ -11,8 +11,9 @@
 //!
 //! - `CoordInner::state` may invoke `check_cache` / `publish` (which briefly lock
 //!   `DevicePipelineCache::store`), never the reverse.
-//! - `InFlightFill::outcome` is a leaf lock and is never acquired while `CoordInner::state` or
-//!   `DevicePipelineCache::store` is held.
+//! - `InFlightFill::outcome` and `FillApprovalInner::state` are leaf locks and are never acquired
+//!   while `CoordInner::state` or `DevicePipelineCache::store` is held (nor while holding each
+//!   other).
 //! - GPU handles (`T`, `FillWork<T>`), thread spawns, `post_publish`, and `JoinHandle::join`
 //!   always execute outside all locks.
 
@@ -31,6 +32,9 @@ impl super::DevicePipelineCache {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+mod approval;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{
@@ -41,6 +45,7 @@ mod native {
 
     use super::super::DevicePipelineCache;
     use super::super::types::UberKey;
+    use super::approval::{FillApproval, FillApprovalGuard};
 
     /// Result of publishing a compiled fill pipeline into [`DevicePipelineCache`], distinguishing
     /// a successful write from one rejected by concurrent cache eviction or teardown so GPU
@@ -82,6 +87,7 @@ mod native {
 
     struct InFlightFill<T> {
         cancel: AtomicBool,
+        approval: Option<FillApproval>,
         #[cfg(test)]
         waiters: std::sync::atomic::AtomicUsize,
         outcome: Mutex<FillOutcome<T>>,
@@ -93,9 +99,10 @@ mod native {
             not(any(target_os = "linux", target_os = "android", test)),
             allow(dead_code)
         )]
-        fn new() -> Self {
+        fn new(approval: Option<FillApproval>) -> Self {
             Self {
                 cancel: AtomicBool::new(false),
+                approval,
                 #[cfg(test)]
                 waiters: std::sync::atomic::AtomicUsize::new(0),
                 outcome: Mutex::new(FillOutcome::Running),
@@ -206,11 +213,13 @@ mod native {
             let mut aborted_slots = Vec::new();
             let mut dropped_works = Vec::new();
             let mut dropped_entries = Vec::new();
+            let mut approvals = Vec::new();
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.shutdown = true;
                 if let Some((_, active_slot)) = &st.active {
                     active_slot.cancel.store(true, Ordering::Release);
+                    approvals.extend(active_slot.approval.iter().cloned());
                 }
                 while let Some(mut q) = st.queue.pop_front() {
                     q.slot.cancel.store(true, Ordering::Release);
@@ -221,9 +230,13 @@ mod native {
                 }
                 for (_, slot) in st.entries.drain() {
                     slot.cancel.store(true, Ordering::Release);
+                    approvals.extend(slot.approval.iter().cloned());
                     dropped_entries.push(slot);
                 }
                 self.worker_cv.notify_all();
+            }
+            for approval in approvals {
+                approval.wake_for_cancel();
             }
             drop(dropped_works);
             for slot in aborted_slots {
@@ -276,24 +289,26 @@ mod native {
             not(any(target_os = "linux", target_os = "android", test)),
             allow(dead_code)
         )]
-        fn submit(
+        fn submit_inner(
             self: &Arc<Self>,
             key: UberKey,
             check_cache: impl FnOnce() -> Option<T>,
             make_work: impl FnOnce() -> FillWork<T>,
-        ) -> bool {
+            gated: bool,
+        ) -> (bool, Option<FillApprovalGuard>) {
             let mut ready_handles = Vec::new();
             let mut cached_hit = None;
+            let mut approval_guard = None;
             let spawn_gen = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.shutdown {
-                    return false;
+                    return (false, None);
                 }
                 if let Some(cached) = check_cache() {
                     cached_hit = Some(cached);
                     None
                 } else if st.entries.contains_key(&key) {
-                    return false;
+                    return (false, None);
                 } else {
                     let mut i = 0;
                     while i < st.retired.len() {
@@ -307,8 +322,13 @@ mod native {
                         st.joining_count += ready_handles.len();
                     }
 
-                    let slot = Arc::new(InFlightFill::new());
                     let work = make_work();
+                    let approval = gated.then(|| {
+                        let (approval, guard) = FillApproval::new_pair();
+                        approval_guard = Some(guard);
+                        approval
+                    });
+                    let slot = Arc::new(InFlightFill::new(approval));
                     st.entries.insert(key, Arc::clone(&slot));
                     st.queue.push_back(QueuedFill {
                         key,
@@ -328,7 +348,7 @@ mod native {
 
             if let Some(cached) = cached_hit {
                 drop(cached);
-                return false;
+                return (false, None);
             }
 
             let reaped = ready_handles.len();
@@ -376,16 +396,17 @@ mod native {
                             }
                             self.worker_cv.notify_all();
                         }
+                        drop(approval_guard);
                         drop(dropped_works);
                         for slot in failed_slots {
                             slot.finish(None);
                         }
-                        return false;
+                        return (false, None);
                     }
                 }
             }
 
-            true
+            (true, approval_guard)
         }
 
         #[cfg_attr(
@@ -508,7 +529,24 @@ mod native {
                     publish,
                     post_publish,
                 } = work;
-                let built = build(&slot.cancel);
+                let already_rejected = slot
+                    .approval
+                    .as_ref()
+                    .is_some_and(FillApproval::is_rejected);
+                let built = if already_rejected {
+                    slot.cancel.store(true, Ordering::Release);
+                    None
+                } else {
+                    build(&slot.cancel)
+                };
+                let built = match (built, &slot.approval) {
+                    (Some(v), Some(approval)) if !approval.wait_until_decided(&slot.cancel) => {
+                        slot.cancel.store(true, Ordering::Release);
+                        drop(v);
+                        None
+                    }
+                    (built, _) => built,
+                };
 
                 let (result, drop_a, drop_b, drop_entry) = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -623,7 +661,26 @@ mod native {
             check_cache: impl FnOnce() -> Option<T>,
             make_work: impl FnOnce() -> FillWork<T>,
         ) -> bool {
-            self.inner.submit(key, check_cache, make_work)
+            let (submitted, guard) = self.inner.submit_inner(key, check_cache, make_work, false);
+            debug_assert!(guard.is_none());
+            drop(guard);
+            submitted
+        }
+
+        /// Enqueues a speculative warmup job gated by the returned [`FillApprovalGuard`].
+        /// Returns `Some(guard)` when a new job was enqueued, or `None` when `key` is already
+        /// cached, already in flight, shut down, or the worker thread failed to spawn.
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "android", test)),
+            allow(dead_code)
+        )]
+        pub(crate) fn submit_gated(
+            &self,
+            key: UberKey,
+            check_cache: impl FnOnce() -> Option<T>,
+            make_work: impl FnOnce() -> FillWork<T>,
+        ) -> Option<FillApprovalGuard> {
+            self.inner.submit_inner(key, check_cache, make_work, true).1
         }
 
         /// Waits on an in-flight warmup for `key` (or takes its completed result if already
@@ -659,68 +716,6 @@ mod native {
     }
 
     impl DevicePipelineCache {
-        /// Inserts a compiled fill pipeline into `store.fill_pipelines`, distinguishing concurrent
-        /// eviction (`FillPublishOutcome::Rejected`) from a live write
-        /// (`FillPublishOutcome::Published`) so GPU handles drop outside all locks.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        pub(crate) fn put_fill_pipeline_returning_displaced(
-            &self,
-            key: UberKey,
-            value: rune_gpu::RenderPipeline,
-        ) -> FillPublishOutcome<rune_gpu::RenderPipeline> {
-            let mut value = Some(value);
-            match self.write(|s| {
-                s.note_compiled();
-                s.fill_pipelines
-                    .insert(key, value.take().expect("value taken once"))
-            }) {
-                Some(displaced) => FillPublishOutcome::Published(displaced),
-                None => FillPublishOutcome::Rejected(
-                    value.expect("value untouched when write rejected by eviction"),
-                ),
-            }
-        }
-
-        /// Submits background `FillPass::build_pipeline` warmup for `key` onto this device's
-        /// single-flight coordinator, publishing into `fill_pipelines` and scheduling an async
-        /// disk-cache flush on completion.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        pub(crate) fn submit_fill_pipeline_warmup(
-            self: &Arc<Self>,
-            key: UberKey,
-            device: rune_gpu::Device,
-            layout: rune_gpu::PipelineLayout,
-            shader: crate::dxbc::Shaders,
-        ) {
-            let cache_check = Arc::clone(self);
-            let weak_cache = Arc::downgrade(self);
-            self.fill_coordinator.submit(
-                key,
-                || cache_check.get_fill_pipeline(key),
-                move || {
-                    let device_flush = device.clone();
-                    FillWork {
-                        build: Box::new(move |cancel| {
-                            if cancel.load(Ordering::Acquire) {
-                                return None;
-                            }
-                            crate::shader_check::checked_sync(&device, || {
-                                crate::fill::FillPass::build_pipeline(&device, &layout, &shader)
-                            })
-                            .ok()
-                        }),
-                        publish: Box::new(move |pipeline| match weak_cache.upgrade() {
-                            Some(c) => c.put_fill_pipeline_returning_displaced(key, pipeline),
-                            None => FillPublishOutcome::Rejected(pipeline),
-                        }),
-                        post_publish: Box::new(move || {
-                            super::super::flush_pipeline_cache_async(&device_flush);
-                        }),
-                    }
-                },
-            );
-        }
-
         /// Awaits any in-flight background fill-pipeline warmup for `key`, re-checking the cache
         /// if the worker published just before this call. Returns `None` if evicted or shut down.
         pub(crate) fn join_fill_pipeline(&self, key: UberKey) -> Option<rune_gpu::RenderPipeline> {
@@ -742,5 +737,14 @@ mod native {
     }
 }
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "linux", target_os = "android", test)
+))]
+pub(crate) use approval::FillApprovalGuard;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::*;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "fill_coord_tests.rs"]
+mod tests;

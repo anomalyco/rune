@@ -508,10 +508,14 @@ impl Renderer {
                         continue;
                     }
 
-                    // Build only the Windfoil uber pipeline before Frame 1; FillPass allocates its
-                    // GPU buffers lazily on the first pending outline fill (hardware Vulkan on
-                    // Linux/Android warms the R8Unorm fill PSO asynchronously in parallel).
-                    let next = match Self::build_windfoil_only(device, cx.format, cx.vertex_entry) {
+                    // Build Windfoil before Frame 1 while keeping FillPass GPU buffers lazy; on
+                    // cold Linux/Android hardware Vulkan, overlap gated fill-PSO warmup with the
+                    // main color pipeline build (warm launches warm asynchronously afterward).
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let (built_res, fill_approval) = Self::build_windfoil_for_run(device, &device_cache, uber_key, cx.format, cx.vertex_entry);
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let built_res = Self::build_windfoil_only(device, cx.format, cx.vertex_entry);
+                    let next = match built_res {
                         Ok(b) => {
                             let fill = fill::FillPass::lazy();
                             if let Some(c) = &device_cache {
@@ -524,12 +528,18 @@ impl Renderer {
                                 c.put_uber_pipeline(pipe_key, b.pipeline.clone());
                             }
                             #[cfg(any(target_os = "linux", target_os = "android"))]
+                            if let Some(g) = fill_approval { g.approve(); }
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
                             Self::warm_fill_pipeline_async(device, &device_cache, uber_key, &b);
                             let event = Event::Built { source: b.source, outlines, fill };
                             built = Some(b);
                             event
                         }
-                        Err(why) => Event::Refused(why),
+                        Err(why) => {
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            drop(fill_approval);
+                            Event::Refused(why)
+                        }
                     };
                     queue.extend(state.step(next));
                 }
@@ -548,6 +558,37 @@ impl Renderer {
         }
         built
     }
+    /// Cold-builds Windfoil on Linux/Android, launching gated `Kind::Glyph`-specialized `R8Unorm`
+    /// fill warmup ahead of the main color pipeline when hardware Vulkan has no loaded disk cache.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn build_windfoil_for_run(
+        device: &rune_gpu::Device,
+        device_cache: &Option<super::pipelines::cache::CacheHandle>,
+        uber_key: super::pipelines::cache::UberKey,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &'static str,
+    ) -> (Result<Built, String>, Option<super::pipelines::cache::fill_coord::FillApprovalGuard>) {
+        let Some(c) = device_cache.as_ref().filter(|c| {
+            let info = device.adapter_info();
+            should_build_vulkan_pinned(info.backend, info.device_type)
+                && !super::pipelines::cache::disk::has_loaded_disk_cache(device)
+                && c.get_fill_pipeline(uber_key).is_none()
+        }) else {
+            return (Self::build_windfoil_only(device, format, vertex_entry), None);
+        };
+        let bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor { label: None, entries: &windfoil_bind_entries() });
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bind_layout)], immediate_size: 0 });
+        let shader = match super::shader_check::checked_sync(device, || dxbc::Shaders::from_wgsl(device, Some("uber"), windfoil_wgsl())) {
+            Ok(s) => s,
+            Err(e) => return (Err(e.into()), None),
+        };
+        let approval = c.submit_fill_pipeline_warmup_early(uber_key, device.clone(), layout.clone(), shader.clone());
+        let res = super::shader_check::checked_sync(device, || Self::pipeline(device, &layout, &shader, format, vertex_entry, Blend::SourceOver))
+            .map(|pipeline| Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Compiled })
+            .map_err(Into::into);
+        (res, approval)
+    }
+
     /// Submits background `R8Unorm` fill-pipeline compilation on Linux/Android hardware Vulkan so
     /// the fill PSO warms concurrently alongside Frame 1 while `FillPass` GPU buffers stay lazy.
     #[cfg(any(target_os = "linux", target_os = "android"))]
