@@ -486,7 +486,7 @@ impl MetalTexture {
         let max_slices = u32::try_from(raw_slices).unwrap_or(u32::MAX);
         let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers.max(1).min(max_slices) };
         let mips = desc.mip_level_count.max(1).min(max_mips);
-        let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
+        let raw_type = raw.textureType();
         let size = texture_extent(&raw, desc.dimension, layers);
         let mtl_format = raw.pixelFormat();
         let raw = TextureRaw { raw: Some(raw), size, format: desc.format, mtl_format, view_formats: copy_view_formats(desc.view_formats),
@@ -596,18 +596,19 @@ impl MetalTexture {
             report(ErrorFilter::Validation, format!("texture view format {format:?} was not declared in view_formats"));
             return make(None, t.mtl_format, mips, layers);
         }
+        let (base_mip, mip_len) = (desc.base_mip_level as usize, mips as usize);
+        let (base_slice, slice_len) = (desc.base_array_layer as usize, layers as usize);
+        let (backing_mips, backing_slices) = mtl_texture_bounds(tex);
         let whole = view_mtl_format == t.mtl_format && raw_type == t.raw_type
-            && desc.base_mip_level == 0 && mips == t.mips
-            && desc.base_array_layer == 0 && layers == t.layers;
+            && base_mip == 0 && mips == t.mips && mip_len == backing_mips
+            && base_slice == 0 && layers == t.layers && slice_len == backing_slices;
         let raw = if whole {
             Some(tex.clone())
         } else if view_mtl_format != t.mtl_format && !tex.usage().contains(MTLTextureUsage::PixelFormatView) {
             report(ErrorFilter::Validation, format!("cannot create {format:?} texture view without PixelFormatView usage"));
             None
         } else {
-            let (raw_mips, raw_slices) = mtl_texture_bounds(tex);
-            let (base_mip, mip_len) = (desc.base_mip_level as usize, mips as usize);
-            let (base_slice, slice_len) = (desc.base_array_layer as usize, layers as usize);
+            let (raw_mips, raw_slices) = (backing_mips, backing_slices);
             if base_mip.checked_add(mip_len).is_none_or(|e| e > raw_mips)
                 || base_slice.checked_add(slice_len).is_none_or(|e| e > raw_slices)
             {
