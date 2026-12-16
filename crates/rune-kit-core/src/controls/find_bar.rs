@@ -67,6 +67,18 @@ pub enum FindBarAppearance {
     Inline,
 }
 
+/// Placement of [`FindBar`]'s `role="status"` match readout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum FindBarStatusPlacement {
+    /// Renders the match readout as a sibling beside the query input (default), after any
+    /// [`FindBar::option`] toggles and before the divider.
+    #[default]
+    Beside,
+    /// Renders the match readout inside the query [`TextInput`]'s trailing slot, before any
+    /// [`FindBar::input_trailing`] accessory.
+    InsideInput,
+}
+
 /// Formats the status text and whether it represents a "no matches" state.
 pub(crate) fn format_status(
     query: &str,
@@ -292,6 +304,7 @@ pub struct FindBar {
     edit: TextEdit,
     appearance: FindBarAppearance,
     boxed_input: bool,
+    status_placement: FindBarStatusPlacement,
     width: Option<Option<f32>>,
     control_size: ControlSize,
     state: State,
@@ -317,6 +330,7 @@ impl FindBar {
             edit: edit.clone(),
             appearance: FindBarAppearance::Floating,
             boxed_input: false,
+            status_placement: FindBarStatusPlacement::Beside,
             width: None,
             control_size: ControlSize::Regular,
             state: State::Rest,
@@ -376,6 +390,10 @@ impl FindBar {
         /// Renders the query [`TextInput`] with its framed input surface instead of `.plain()`
         /// (`false` by default).
         [set] boxed_input(on: bool) => boxed_input;
+        /// Places the `role="status"` match readout beside the query input
+        /// ([`FindBarStatusPlacement::Beside`], default) or inside the query input's trailing slot
+        /// ([`FindBarStatusPlacement::InsideInput`]).
+        [set] status_placement(placement: FindBarStatusPlacement) => status_placement;
         /// Visual variant for the Close [`IconButton`] (default [`IconButtonVariant::GhostMuted`]).
         [set] close_variant(variant: IconButtonVariant) => close_variant;
         /// Width in points; `None` fills the parent (`w_full`). Defaults to `Some(340.0)` for
@@ -529,7 +547,25 @@ impl FindBar {
         let options_key = resolve_key(self.keys.options, "options");
         let divider_key = resolve_key(self.keys.divider, "divider");
 
-        let status = format_status(&self.edit.text, self.matches, labels.status_text.as_deref());
+        let status_el = format_status(&self.edit.text, self.matches, labels.status_text.as_deref()).map(
+            |(status_str, no_matches)| {
+                let status_font = k.ty.small.features("'tnum' 1");
+                let status_color = if k.forced.is_some() {
+                    c.text_base
+                } else if no_matches {
+                    c.danger.fg
+                } else {
+                    c.text_muted
+                };
+                row()
+                    .key(status_key)
+                    .role("status")
+                    .label(status_str.clone())
+                    .px(4.0)
+                    .center_y()
+                    .child(text(status_str).key("label").font(status_font).color(status_color).a11y_hidden())
+            },
+        );
         let step_disabled = disabled || matches!(self.matches, Some((_, 0)));
         let has_enter = hooks.on_enter.is_some() || hooks.on_step.is_some();
         let has_close = hooks.on_close.is_some();
@@ -553,6 +589,15 @@ impl FindBar {
         field = apply_opt(field, self.max_len, TextInput::max_len);
         field = apply_opt(field, self.input_budget, TextInput::input_budget);
         field = apply_opt(field, self.dir, TextInput::dir);
+        let mut sibling_status = None;
+        if let Some(status_el) = status_el {
+            match self.status_placement {
+                FindBarStatusPlacement::Beside => sibling_status = Some(status_el),
+                // `TextInput::build` -> `field_shell` already dims the entire field including
+                // `trailing`, so avoid applying a second `k.disabled_dim`.
+                FindBarStatusPlacement::InsideInput => field = field.trailing_prefix(status_el),
+            }
+        }
         if let Some(mut trailing) = self.input_trailing {
             if disabled {
                 trailing = trailing.disabled(true);
@@ -653,22 +698,7 @@ impl FindBar {
             bar = bar.child(opts);
         }
 
-        if let Some((status_str, no_matches)) = status {
-            let status_font = k.ty.small.features("'tnum' 1");
-            let status_color = if k.forced.is_some() {
-                c.text_base
-            } else if no_matches {
-                c.danger.fg
-            } else {
-                c.text_muted
-            };
-            let status_el = row()
-                .key(status_key)
-                .role("status")
-                .label(status_str.clone())
-                .px(4.0)
-                .center_y()
-                .child(text(status_str).key("label").font(status_font).color(status_color).a11y_hidden());
+        if let Some(status_el) = sibling_status {
             bar = bar.child(k.disabled_dim(status_el, disabled));
         }
 
