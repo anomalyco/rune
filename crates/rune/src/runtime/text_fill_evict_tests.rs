@@ -455,12 +455,14 @@ fn ime_preedit_with_extra_selection_pins_composition_shifted_secondary_row() {
 struct PropEditorApp {
     edit: TextEdit,
     editor_w: f32,
+    align: crate::Align,
 }
 
 fn prop_editor_view(s: &PropEditorApp, _: &mut Cx<PropEditorApp>) -> El {
     let field = text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(20.0))
         .key("editor")
         .w(s.editor_w)
+        .align(s.align)
         .wrap_anywhere()
         .viewport_text_fill(true)
         .caret_blink(false)
@@ -502,7 +504,7 @@ fn mixed_proportional_note_repeat_narrow_eviction_a11y_and_rest_lifecycle() {
     assert!(doc.len() >= AUTO_VIEWPORT_FILL_MIN_BYTES);
 
     let mut rt = Runtime::with_text(
-        PropEditorApp { edit: TextEdit::new(&doc), editor_w: 720.0 },
+        PropEditorApp { edit: TextEdit::new(&doc), editor_w: 720.0, align: crate::Align::Start },
         prop_editor_view,
         (760.0, 200.0),
         Env::new(true, 1.0),
@@ -593,4 +595,47 @@ fn mixed_proportional_note_repeat_narrow_eviction_a11y_and_rest_lifecycle() {
     rt.core_mut().rest();
     assert!(!TextFlow::Paragraphs(&editor_layout(&rt, "editor")).piece_at(starts[1_050]).shaped, "rest must keep spared row evicted");
     assert!(!rt.core().text_fill_due(), "text_fill_due must stay false after rest");
+
+    // Center and End alignments must extract all waiting a11y lines without truncation and match
+    // aligned `rect[0]` / positions / widths of the drained layout bit-for-bit.
+    let aligned_doc: String = (0..120)
+        .map(|i| match i % 3 {
+            0 => format!("AV To Wa centered row {i:03} amber lantern orchard quiet harbor copper meadow"),
+            1 => format!("AVAVAVAVToToToToWaWaWaWaAVAVAVAVToToToToWaWaWaWa{i:03}AVAVAVAV"),
+            _ => format!("short {i:03} ok"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for align in [crate::Align::Center, crate::Align::End] {
+        let mut rt_al = Runtime::with_text(
+            PropEditorApp { edit: TextEdit::new(&aligned_doc), editor_w: 350.0, align },
+            prop_editor_view,
+            (389.0, 200.0),
+            Env::new(true, 1.0),
+            embedded_text(),
+        );
+        rt_al.frame(0.0);
+        let pl = editor_layout(&rt_al, "editor");
+        assert!(pl.waiting(), "{align:?}: off-screen proportional lines must remain waiting");
+        let mut drained = Rc::clone(&pl);
+        let mut drain_ts = embedded_text();
+        let _ = drain_ts.fill_paragraphs_in_place(&mut drained, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+        assert!(!drained.waiting());
+        let wait_lines = crate::a11y::text::runs::lines(TextFlow::Paragraphs(&pl), &aligned_doc, &[], 1.0, [10.0, 4.0]);
+        let drain_lines = crate::a11y::text::runs::lines(TextFlow::Paragraphs(&drained), &aligned_doc, &[], 1.0, [10.0, 4.0]);
+        assert_eq!(wait_lines.len(), drain_lines.len(), "{align:?}: a11y lines must not truncate");
+        assert_eq!(wait_lines.last().expect("last line").range.end, aligned_doc.len(), "{align:?}: must reach EOF");
+        assert!(wait_lines.iter().any(|l| l.rect[0] > 20.0), "{align:?}: expected non-zero aligned x offset");
+        for (wl, dl) in wait_lines.iter().zip(&drain_lines) {
+            assert_eq!(wl.range, dl.range, "{align:?}: range mismatch");
+            assert_eq!(wl.lengths, dl.lengths, "{align:?}: lengths mismatch");
+            assert_eq!(wl.rect.map(f32::to_bits), dl.rect.map(f32::to_bits), "{align:?}: rect mismatch for {:?}", wl.range);
+            let wp: Vec<u32> = wl.positions.iter().map(|v| v.to_bits()).collect();
+            let dp: Vec<u32> = dl.positions.iter().map(|v| v.to_bits()).collect();
+            let ww: Vec<u32> = wl.widths.iter().map(|v| v.to_bits()).collect();
+            let dw: Vec<u32> = dl.widths.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(wp, dp, "{align:?}: positions mismatch for {:?}", wl.range);
+            assert_eq!(ww, dw, "{align:?}: widths mismatch for {:?}", wl.range);
+        }
+    }
 }

@@ -6,8 +6,8 @@
 use std::ops::ControlFlow;
 
 use super::super::lazy::{FixedWrapCfg, Lazy};
-use super::super::{Affinity, Alignment, Paragraph, ParagraphLayout, Piece};
-use super::waiting::{WaitingLine, make_waiting_line, waiting_base_y};
+use super::super::{Affinity, Alignment, Flow, Paragraph, ParagraphLayout, Piece};
+use super::waiting::{WaitingLine, advance_range, line_x_offset as waiting_line_x, make_waiting_line, waiting_base_y};
 
 fn for_each_line_inner<R>(
     pl: &ParagraphLayout,
@@ -217,37 +217,41 @@ pub(super) fn range_x(
     let x0 = line_x_offset(pl, p, cfg, wl);
     let ra = sa.saturating_sub(wl.start).min(line_bytes.len());
     let rb = sb.saturating_sub(wl.start).min(line_bytes.len());
+    // Match `layout::cursor::selection::range_boxes_unclamped` (full-line `f32` advance vs `f64` cluster sum).
+    if ra == 0 && rb == line_bytes.len() {
+        return Some((x0, x0, (f64::from(x0) + f64::from(wl.line_adv)) as f32));
+    }
     let after = if wl.soft_wrap_end && rb > 0 && rb == line_bytes.len() && wl.end < lazy.content.len() {
         lazy.content.slice(wl.end..wl.end + 1).as_bytes().first().copied()
     } else {
         None
     };
-    let mut cx = x0;
+    let mut cx = f64::from(x0);
     let mut col = wl.start_col;
-    let mut xa = x0;
+    let mut xa = cx;
     for (i, &b) in line_bytes[..rb].iter().enumerate() {
         if i == ra {
             xa = cx;
         }
         let next = line_bytes.get(i + 1).copied().or(after);
-        cx += cfg.byte_advance(&lazy.ascii, b, next, &mut col);
+        cx += f64::from(cfg.byte_advance(&lazy.ascii, b, next, &mut col));
     }
     if ra == rb {
         xa = cx;
     }
-    Some((x0, xa, cx))
+    Some((x0, xa as f32, cx as f32))
 }
 
 impl ParagraphLayout {
     /// Streams visual lines of a fixed-pitch wrapped/tab waiting piece for accessibility,
     /// returning `true` when `p` was a fixed-wrap waiting piece.
     ///
-    /// Callback receives `(start, end, y, soft_wrap_end, start_col, tab_columns, mono_style, scale)`.
+    /// Callback receives `(start, end, [x, y], soft_wrap_end, start_col, tab_columns, mono_style, scale)`.
     #[doc(hidden)]
     pub fn for_each_waiting_a11y_line(
         &self,
         p: &Piece<'_>,
-        mut f: impl FnMut(usize, usize, f32, bool, u32, u8, bool, f32) -> bool,
+        mut f: impl FnMut(usize, usize, [f32; 2], bool, u32, u8, bool, f32) -> bool,
     ) -> bool {
         if p.shaped || !self.paragraphs.get(p.index).is_some_and(Paragraph::is_fixed_wrap) {
             return false;
@@ -255,12 +259,26 @@ impl ParagraphLayout {
         let Some(lazy) = self.lazy.as_deref() else { return false };
         let Some(cfg) = FixedWrapCfg::from_lazy(lazy, self.max_width, self.align) else { return false };
         if let ControlFlow::Break(()) = for_each_line_inner(self, p, lazy, cfg, |wl, _| {
-            if f(wl.start, wl.end, wl.y, wl.soft_wrap_end, wl.start_col, cfg.tab_columns, cfg.mono_style, cfg.scale) {
+            if f(wl.start, wl.end, [line_x_offset(self, p, cfg, wl), wl.y], wl.soft_wrap_end, wl.start_col, cfg.tab_columns, cfg.mono_style, cfg.scale) {
                 ControlFlow::Continue(())
             } else {
                 ControlFlow::Break(())
             }
         }) {}
         true
+    }
+
+    /// Aligned horizontal start coordinate (device px) of a single-line waiting ASCII line,
+    /// matching `flow::waiting::line_x_offset` across all alignments.
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_line_x_offset(&self, p: &Piece<'_>, words: &str) -> f32 {
+        if self.align == Alignment::Start && p.flow != Flow::Rtl {
+            return p.x + p.pad[0];
+        }
+        let Some(lazy) = self.lazy.as_deref() else { return p.x + p.pad[0] };
+        let bytes = words.as_bytes();
+        let line_adv = advance_range(&lazy.ascii, bytes, 0, bytes.len());
+        waiting_line_x(self, p, bytes, &lazy.ascii, line_adv)
     }
 }

@@ -282,6 +282,26 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
 
     let pl_just = unwrap_pl(ts_gate.layout_text(&editor_input(&clean_doc, style, false), true, 1.0, Some(165.0), Alignment::Justify, None));
     assert!(pl_just.paragraphs.iter().all(|p| !p.is_fixed_wrap()), "Justify must not defer wrapped runs");
+
+    // Regression: 6 leading spaces at 14 px Inter with tracking 0.35 must accumulate selection
+    // endpoints in f64 before casting to f32 (25.72499847 vs f32's 25.72500038).
+    let lead6_style = TextStyle::new(14.0, 400.0).lh(20.0).tracking(0.35);
+    let (lead6_doc, lead6_ranges) = build_doc(70, "\n", |i| {
+        format!("      lead6 row {i:02} AV To Wa amber lantern orchard quiet harbor")
+    });
+    let pl_l6 = unwrap_pl(ts_gate.layout_text(&editor_input(&lead6_doc, lead6_style, false), true, 1.0, Some(165.0), Alignment::Start, None));
+    let dr_l6 = drain_clone(&pl_l6);
+    let (wf6, df6) = (TextFlow::Paragraphs(&pl_l6), TextFlow::Paragraphs(&dr_l6));
+    let (s6, e6) = lead6_ranges[35];
+    assert!(!wf6.piece_at(s6).shaped, "6-leading-space wrapped row must stay deferred");
+    for (a, b) in [(s6, s6 + 6), (s6 + 6, s6 + 14), (s6, s6 + 14), (s6, e6)] {
+        let wr = wf6.range_boxes_with_lines(a, b, false);
+        let dr = df6.range_boxes_with_lines(a, b, false);
+        assert_eq!(wr.len(), dr.len(), "lead6 {a}..{b} len");
+        for (wb, db) in wr.iter().zip(&dr) {
+            assert_bb_0ulp_x(wb.0, db.0, true, &format!("lead6 {a}..{b}"));
+        }
+    }
 }
 
 #[test]
@@ -364,8 +384,17 @@ fn repeat_narrow_760_389_rebuilds_zero_offscreen_layouts_and_preserves_short_run
     assert!(!TextFlow::Paragraphs(&pl4).piece_at(ranges[750].0).shaped, "Duration::MAX must evict spared row");
     assert!(!ParagraphLayout::has_evictable_offscreen(&pl4, keep_rows, &[]));
 
+    // Unbounded eviction (`Duration::MAX`) clears `recent_narrow_width` even while shared.
+    let pl4_narrow = unwrap_pl(ts.layout_text_owned(&spec, true, 1.0, Some(389.0), Alignment::Start, Some(TextLayout::Paragraphs(pl4))));
+    let mut pl4_shared = unwrap_pl(ts.layout_text_owned(&spec, true, 1.0, Some(760.0), Alignment::Start, Some(TextLayout::Paragraphs(pl4_narrow))));
+    assert_eq!(pl4_shared.keyed.as_ref().expect("keyed").recent_narrow_width.get(), Some(389.0));
+    let held_snap = Rc::clone(&pl4_shared);
+    assert!(!ts.evict_offscreen_paragraphs_in_place(&mut pl4_shared, &doc, keep_rows, &[], Duration::MAX));
+    assert_eq!(pl4_shared.keyed.as_ref().expect("keyed").recent_narrow_width.get(), None);
+    drop(held_snap);
+
     // Content edit resets `recent_narrow_width` to `None`.
-    let pl5 = unwrap_pl(ts.layout_text_owned(&spec, true, 1.0, Some(389.0), Alignment::Start, Some(TextLayout::Paragraphs(pl4))));
+    let pl5 = unwrap_pl(ts.layout_text_owned(&spec, true, 1.0, Some(389.0), Alignment::Start, Some(TextLayout::Paragraphs(pl4_shared))));
     assert_eq!(pl5.keyed.as_ref().expect("keyed").recent_narrow_width.get(), Some(389.0));
     let mut edited = doc.clone();
     edited.insert(0, 'X');

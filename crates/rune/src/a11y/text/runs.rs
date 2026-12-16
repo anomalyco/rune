@@ -49,21 +49,21 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
     let mut y_acc = 0.0f64;
     for p in layout.pieces() {
         if !p.shaped {
-            let Some(ascii) = waiting else { break };
+            let (TextFlow::Paragraphs(pl), Some(ascii)) = (layout, waiting) else { break };
             let mut ok = true;
-            let handled = matches!(layout, TextFlow::Paragraphs(pl) if pl.for_each_waiting_a11y_line(&p, |ls, le, py, sw, col, tc, ms, ts| {
+            let handled = pl.for_each_waiting_a11y_line(&p, |ls, le, pos, sw, col, tc, ms, ts| {
                 y_acc += f64::from(ascii.height);
-                ok = push_waiting_ascii_line(content.get(ls..le).unwrap_or_default(), (ls, le), py, ascii, Some((col, tc, ms, ts)), sw, content, s, origin, &mut out);
+                ok = push_waiting_ascii_line(content.get(ls..le).unwrap_or_default(), (ls, le), pos, ascii, Some((col, tc, ms, ts)), sw, content, s, origin, &mut out);
                 ok
-            }));
+            });
             if !handled {
                 let mut at = p.start;
                 for raw in content.get(p.start..p.end).unwrap_or_default().split('\n') {
                     let words = if at + raw.len() < p.end { raw.strip_suffix('\r').unwrap_or(raw) } else { raw };
-                    let (ls, le, py) = (at, at + words.len(), y_acc.round() as f32);
+                    let (ls, le, pos) = (at, at + words.len(), [pl.waiting_line_x_offset(&p, words), y_acc.round() as f32]);
                     at += raw.len() + 1;
                     y_acc += f64::from(ascii.height);
-                    if !push_waiting_ascii_line(words, (ls, le), py, ascii, None, false, content, s, origin, &mut out) { ok = false; break; }
+                    if !push_waiting_ascii_line(words, (ls, le), pos, ascii, None, false, content, s, origin, &mut out) { ok = false; break; }
                 }
             }
             if !ok { break; }
@@ -103,12 +103,12 @@ pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, o
 
 #[allow(clippy::too_many_arguments)]
 fn push_waiting_ascii_line(
-    words: &str, (line_start, line_end): (usize, usize), py: f32, ascii: &crate::text::AsciiLine,
+    words: &str, (line_start, line_end): (usize, usize), [px, py]: [f32; 2], ascii: &crate::text::AsciiLine,
     mut tab: Option<(u32, u8, bool, f32)>, soft_wrap: bool, content: &str, s: f32, origin: [f32; 2], out: &mut Vec<Line>,
 ) -> bool {
     let n = words.len();
     let (mut lengths, mut positions, mut widths) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
-    let (mut cx, mut max_x, wb) = (0.0f32, 0.0f32, words.as_bytes());
+    let (mut cx, mut max_x, wb) = (px, 0.0f32, words.as_bytes());
     let after = soft_wrap.then(|| content.as_bytes().get(line_end).copied()).flatten();
     for (i, &b) in wb.iter().enumerate() {
         let adv = if b == b'\t' {
@@ -121,7 +121,7 @@ fn push_waiting_ascii_line(
             if let Some((col, ..)) = tab.as_mut() { *col = col.saturating_add(1); }
             ascii.exact_char_advance(b, wb.get(i + 1).copied().or(after))
         } else { return false };
-        let (vis_left, vis_w) = (cx / s, adv / s);
+        let (vis_left, vis_w) = ((cx - px) / s, adv / s);
         max_x = max_x.max(vis_left + vis_w.max(0.0));
         lengths.push(1);
         positions.push(vis_left.max(0.0));
@@ -140,7 +140,7 @@ fn push_waiting_ascii_line(
     }
     out.push(Line {
         range: line_start..(line_end + br), text: None, raw_offsets: None,
-        rect: [origin[0], origin[1] + py / s, max_x, ascii.height / s],
+        rect: [origin[0] + px / s, origin[1] + py / s, max_x, ascii.height / s],
         lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false,
     });
     true

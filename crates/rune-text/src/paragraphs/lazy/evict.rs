@@ -376,16 +376,16 @@ impl TextSystem {
         let expected_refs = 1 + usize::from(in_cache) + usize::from(in_last);
         let sc = Rc::strong_count(laid);
         let stamp = evict_stamp(laid.id, keep_rows, pinned_hash, sc);
-        if sc != expected_refs || Rc::weak_count(laid) != 0 {
-            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0))); }
-            return false;
-        }
         let (started, bounded) = (rune_core::time::now(), budget != Duration::MAX);
         if !bounded
             && let Some(k) = laid.keyed.as_ref()
             && k.recent_narrow_width.replace(None).is_some()
         {
             k.evict_state.set(None);
+        }
+        if sc != expected_refs || Rc::weak_count(laid) != 0 {
+            if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0))); }
+            return false;
         }
         let (resume_from, init_pb, init_pp) = match laid.keyed.as_ref().and_then(|k| k.evict_state.get()) {
             Some((s, c, _, _)) if s == stamp && c >= laid.paragraphs.len() => return false,

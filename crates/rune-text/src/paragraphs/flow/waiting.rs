@@ -32,7 +32,7 @@ struct RtlCluster {
 }
 
 #[inline]
-fn advance_range(ascii: &AsciiLine, line_bytes: &[u8], start: usize, end: usize) -> f32 {
+pub(super) fn advance_range(ascii: &AsciiLine, line_bytes: &[u8], start: usize, end: usize) -> f32 {
     let mut sum = 0.0f32;
     for i in start..end {
         sum += ascii.char_advance(line_bytes[i], line_bytes.get(i + 1).copied());
@@ -158,7 +158,7 @@ pub(in crate::paragraphs) fn line_nth(
     Some(make_waiting_line(line, run_start + ls, run_end, y, h, ascii, true))
 }
 
-fn line_x_offset(
+pub(super) fn line_x_offset(
     pl: &ParagraphLayout,
     p: &Piece<'_>,
     bytes: &[u8],
