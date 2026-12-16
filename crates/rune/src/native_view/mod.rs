@@ -102,7 +102,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use self::draw::NativeViewDraw;
 #[allow(unused_imports)]
 pub(crate) use self::draw::{
-    AppliedState, NativeViewStamp, clip_and_inner_frames, dedup_last_indices, present_draws,
+    AppliedState, clip_and_inner_frames, dedup_last_indices, present_draws,
     shown_matches_draws,
 };
 use self::focus::{FocusDir, FocusInbox, PlatformFocusEvent};

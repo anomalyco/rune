@@ -9,7 +9,7 @@ mod layout_macos;
 #[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 pub(crate) use layout_macos::force as force_layout;
 pub use keys::{PhysicalKeyCode, modifier_keycaps};
-pub(crate) use keys::us_char;
+#[cfg(any(test, target_arch = "wasm32", all(target_os = "windows", feature = "desktop-shell"), all(unix, not(target_os = "android"))))] pub(crate) use keys::us_char;
 mod service;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod macos;
