@@ -127,6 +127,8 @@ fn the_system_pointer_passes_without_a_script_and_is_dropped_with_one() {
     let left = WindowEvent::CursorLeft { device_id: DeviceId::dummy() };
     assert!(!drops(false, &left), "no script: the system's pointer reaches the app as today");
     assert!(drops(true, &left), "a script replays: the hidden desktop's instant leave cannot clear its hover");
+    assert!(!drops(false, &WindowEvent::CaptureLost), "no script: capture loss cancels normally");
+    assert!(drops(true, &WindowEvent::CaptureLost), "a script replays: physical capture loss cannot cancel scripted input");
     assert!(!drops(true, &WindowEvent::Focused(true)), "focus, keys and the rest still come from the system");
 }
 

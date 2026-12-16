@@ -123,11 +123,7 @@ impl OverlayCore {
                 core.native_pointer_leave(app);
             }
             WindowEvent::CaptureLost => {
-                let rt = app.rt_mut();
-                rt.cancel_pointer();
-                core.apply_cursor(rt);
-                core.dirty = true;
-                core.release_frame_hold();
+                core.dispatch_pointer(app, super::super::pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
             }
             WindowEvent::MouseWheel { delta, phase, .. } if input_enabled => {
                 #[cfg(target_os = "macos")]
