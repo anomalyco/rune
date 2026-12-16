@@ -58,6 +58,28 @@ pub(crate) fn native_view_paint_hook_registered() -> bool {
     NATIVE_VIEW_PAINT_HOOK.get().is_some()
 }
 
+impl<S: 'static> Runtime<S> {
+    /// The visible [`El::native_view`](crate::El::native_view) elements of the last built frame,
+    /// in paint order and physical pixels ([`NativeViewDraw`]).
+    ///
+    /// ```
+    /// # use rune::{Env, NativeView, Runtime, el};
+    /// let slot = NativeView::new();
+    /// let mut rt = Runtime::new(
+    ///     slot,
+    ///     |s, _| el().child(el().size(120.0, 80.0).radius(10.0).native_view(s)),
+    ///     (200.0, 200.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// let draw = &rt.native_views()[0];
+    /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 120.0, 80.0], None, 10.0));
+    /// ```
+    pub fn native_views(&self) -> &[NativeViewDraw] {
+        self.core().native_views()
+    }
+}
+
 impl RuntimeCore {
     /// Visible `El::native_view` elements of the last built frame, in paint order and physical pixels.
     #[inline]

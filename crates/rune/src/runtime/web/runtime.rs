@@ -96,21 +96,48 @@ pub(crate) fn should_accept_web_ime(
     }
 }
 
+/// When a web input event should activate the browser's editing proxy (`bridge.js::activate`)
+/// after its immediate frame commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebActivate {
+    /// Leave DOM focus alone.
+    Never,
+    /// Activate the editing proxy (or the canvas outside document mode when no field is focused).
+    Always,
+    /// Activate only when the committed frame has an editable text field focused, so a mouse
+    /// release handler that calls `Tx::focus` moves DOM focus to the proxy without disturbing
+    /// DOM focus on ordinary releases.
+    IfFieldFocused,
+}
+
+#[cfg(test)]
+impl WebActivate {
+    /// Resolves whether `sync_input` should call `activate()` for the post-frame runtime state.
+    /// Never steals DOM focus while a pop-up menu is open.
+    pub(crate) fn should_activate(self, rt: &RuntimeCore) -> bool {
+        if rt.popup_menu().is_some() {
+            return false;
+        }
+        match self {
+            Self::Never => false,
+            Self::Always => true,
+            Self::IfFieldFocused => rt.web_has_editable_focus(),
+        }
+    }
+}
+
 /// Resolves whether `sync_input` should invoke `activate()` for the post-frame runtime state,
 /// treating an active app-drawn `El::ime_cursor` like an editable field for `IfFieldFocused`
 /// while never stealing focus from an open pop-up menu.
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn should_activate_web(
-    activate: crate::input::host_events::WebActivate,
-    rt: &RuntimeCore,
-) -> bool {
+pub(crate) fn should_activate_web(activate: WebActivate, rt: &RuntimeCore) -> bool {
     if rt.popup_menu().is_some() {
         return false;
     }
     match activate {
-        crate::input::host_events::WebActivate::Never => false,
-        crate::input::host_events::WebActivate::Always => true,
-        crate::input::host_events::WebActivate::IfFieldFocused => rt.web_has_text_proxy_focus(),
+        WebActivate::Never => false,
+        WebActivate::Always => true,
+        WebActivate::IfFieldFocused => rt.web_has_text_proxy_focus(),
     }
 }
 

@@ -1,3 +1,5 @@
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use crate::runtime::web_runtime::WebActivate;
 use crate::runtime::{AppDriver, RuntimeCore};
 
 /// Host-neutral mouse button input at view point `(x, y)`.
@@ -26,17 +28,17 @@ pub(crate) enum ButtonAction {
 }
 
 /// Converts physical surface pixels into view points (dividing by `rt.input_scale()` = scale × zoom).
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[cfg(test)]
+#[inline]
 pub(crate) fn physical_point(rt: &RuntimeCore, x: f64, y: f64) -> (f32, f32) {
-    let scale = rt.input_scale();
-    (x as f32 / scale, y as f32 / scale)
+    rt.physical_point(x, y)
 }
 
 /// Converts logical window points (CSS pixels on web) into view points (dividing by `rt.zoom()`).
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
 pub(crate) fn window_point(rt: &RuntimeCore, x: f32, y: f32) -> (f32, f32) {
-    let zoom = rt.zoom();
-    (x / zoom, y / zoom)
+    rt.window_point(x, y)
 }
 
 /// Classifies a mouse button press/release, turning primary Ctrl+click into a secondary click
@@ -121,37 +123,6 @@ pub(crate) fn mouse_button_core(
         ButtonAction::OtherUp(b) => rt.button_up(app, input.x, input.y, b),
     }
     action
-}
-
-/// When a web input event should activate the browser's editing proxy (`bridge.js::activate`)
-/// after its immediate frame commits.
-#[cfg(any(target_arch = "wasm32", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WebActivate {
-    /// Leave DOM focus alone.
-    Never,
-    /// Activate the editing proxy (or the canvas outside document mode when no field is focused).
-    Always,
-    /// Activate only when the committed frame has an editable text field focused, so a mouse
-    /// release handler that calls `Tx::focus` moves DOM focus to the proxy without disturbing
-    /// DOM focus on ordinary releases.
-    IfFieldFocused,
-}
-
-#[cfg(test)]
-impl WebActivate {
-    /// Resolves whether `sync_input` should call `activate()` for the post-frame runtime state.
-    /// Never steals DOM focus while a pop-up menu is open.
-    pub(crate) fn should_activate(self, rt: &RuntimeCore) -> bool {
-        if rt.popup_menu().is_some() {
-            return false;
-        }
-        match self {
-            Self::Never => false,
-            Self::Always => true,
-            Self::IfFieldFocused => rt.web_has_editable_focus(),
-        }
-    }
 }
 
 /// Returns how a web mouse button action should activate DOM focus after its immediate frame.
