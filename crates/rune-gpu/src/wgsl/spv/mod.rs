@@ -12,6 +12,8 @@ use super::{WgslError, WgslStage};
 
 mod calls;
 mod fn_emit;
+#[cfg(test)]
+mod builtins_tests;
 use fn_emit as expr;
 
 pub(crate) const SPIRV_MAGIC: u32 = 0x0723_0203;

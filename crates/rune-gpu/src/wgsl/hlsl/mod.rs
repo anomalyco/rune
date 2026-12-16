@@ -137,6 +137,9 @@ impl<'a> HlslWriter<'a> {
              \x20   return uint2(w, h);\n\
              }\n\n",
         );
+        if module_calls_builtin(&self.module.ast, "sign") {
+            self.out.push_str(HLSL_SIGN_HELPERS);
+        }
 
         // Top-level constants
         for c in &self.module.ast.consts {
@@ -736,6 +739,7 @@ impl<'a> HlslWriter<'a> {
             "mix" if a.len() == 3 => format!("lerp({}, {}, {})", a[0], a[1], a[2]),
             "fract" if a.len() == 1 => format!("frac({})", a[0]),
             "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
+            "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
             "dpdx" if a.len() == 1 => format!("ddx({})", a[0]),
             "dpdy" if a.len() == 1 => format!("ddy({})", a[0]),
             "workgroupBarrier" => "GroupMemoryBarrierWithGroupSync()".to_owned(),

@@ -175,6 +175,9 @@ impl<'a> MslWriter<'a> {
 
     fn write_module(&mut self) -> Result<(), WgslError> {
         self.out.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
+        if module_calls_builtin(&self.module.ast, "sign") {
+            self.out.push_str(MSL_SIGN_HELPERS);
+        }
 
         // Top-level constants
         for c in &self.module.ast.consts {
@@ -228,7 +231,7 @@ impl<'a> MslWriter<'a> {
                         pad_idx += 1;
                     }
                     let (ty, emitted_size) = msl_buffer_field_type(&fl.ty, &self.msl_type_expr(&f.ty), self.module);
-                    writeln!(self.out, "    {ty} {};", f.name).ok();
+                    writeln!(self.out, "    {ty} {};", msl_ident(&f.name)).ok();
                     cursor = fl.offset + emitted_size;
                 } else {
                     let ty = self.msl_type_expr(&f.ty);
@@ -236,7 +239,7 @@ impl<'a> MslWriter<'a> {
                         .and_then(|fl| fl.binding.as_ref())
                         .map(|b| msl_field_attr(b, is_vs_in))
                         .unwrap_or_default();
-                    writeln!(self.out, "    {ty} {}{attr};", f.name).ok();
+                    writeln!(self.out, "    {ty} {}{attr};", msl_ident(&f.name)).ok();
                 }
             }
             if is_buf && let Some(sl) = layout && sl.size > cursor {
@@ -300,7 +303,7 @@ impl<'a> MslWriter<'a> {
             } else {
                 String::new()
             };
-            write!(self.out, "{ty} {}{attr}", p.name).ok();
+            write!(self.out, "{ty} {}{attr}", msl_ident(&p.name)).ok();
         }
         // Pass bound globals to both entry points (with [[buffer/texture/sampler]]) and helpers.
         for g in &self.globals {
@@ -336,7 +339,7 @@ impl<'a> MslWriter<'a> {
                     .map(|t| self.msl_type_expr(t))
                     .unwrap_or_else(|| "auto".to_owned());
                 let rhs = self.emit_expr(init);
-                writeln!(self.out, "{pad}const {ty_str} {name} = {rhs};").ok();
+                writeln!(self.out, "{pad}const {ty_str} {} = {rhs};", msl_ident(name)).ok();
             }
             Stmt::Var { name, ty, init, .. } => {
                 let ty_str = ty
@@ -345,9 +348,9 @@ impl<'a> MslWriter<'a> {
                     .unwrap_or_else(|| "auto".to_owned());
                 if let Some(init) = init {
                     let rhs = self.emit_expr(init);
-                    writeln!(self.out, "{pad}{ty_str} {name} = {rhs};").ok();
+                    writeln!(self.out, "{pad}{ty_str} {} = {rhs};", msl_ident(name)).ok();
                 } else {
-                    writeln!(self.out, "{pad}{ty_str} {name} = {{}};").ok();
+                    writeln!(self.out, "{pad}{ty_str} {} = {{}};", msl_ident(name)).ok();
                 }
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
@@ -502,9 +505,9 @@ impl<'a> MslWriter<'a> {
                     .map(|t| self.msl_type_expr(t))
                     .unwrap_or_else(|| "auto".to_owned());
                 if let Some(init) = init {
-                    format!("{ty_str} {name} = {}", self.emit_expr(init))
+                    format!("{ty_str} {} = {}", msl_ident(name), self.emit_expr(init))
                 } else {
-                    format!("{ty_str} {name} = {{}}")
+                    format!("{ty_str} {} = {{}}", msl_ident(name))
                 }
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
@@ -524,7 +527,7 @@ impl<'a> MslWriter<'a> {
             Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, _)) => format_msl_f32(*v),
-            Expr::Ident(name) => name.clone(),
+            Expr::Ident(name) => msl_ident(name),
             Expr::Unary { op, expr } => {
                 let op_s = match op {
                     UnOp::Neg => "-",
@@ -538,7 +541,7 @@ impl<'a> MslWriter<'a> {
             Expr::Binary { op, left, right } => {
                 format!("({} {} {})", self.emit_expr(left), bin_op_str(*op), self.emit_expr(right))
             }
-            Expr::Member { base, field } => format!("{}.{field}", self.emit_expr(base)),
+            Expr::Member { base, field } => format!("{}.{}", self.emit_expr(base), msl_ident(field)),
             Expr::Index { base, index } => {
                 format!("{}[{}]", self.emit_expr(base), self.emit_expr(index))
             }
@@ -584,6 +587,7 @@ impl<'a> MslWriter<'a> {
             "dpdx" if a.len() == 1 => format!("dfdx({})", a[0]),
             "dpdy" if a.len() == 1 => format!("dfdy({})", a[0]),
             "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
+            "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
             "workgroupBarrier" => "threadgroup_barrier(mem_flags::mem_threadgroup)".to_owned(),
             "storageBarrier" => "threadgroup_barrier(mem_flags::mem_device)".to_owned(),
             "select" if a.len() == 3 => format!("metal::select({}, {}, {})", a[0], a[1], a[2]),

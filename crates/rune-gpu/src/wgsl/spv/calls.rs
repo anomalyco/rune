@@ -8,18 +8,21 @@ use crate::wgsl::check::{Scalar, Type};
 use crate::wgsl::WgslError;
 
 // GLSL.std.450 instruction numbers
+const GLSL_F_ABS: u32 = 4;
+const GLSL_S_ABS: u32 = 5;
+pub(super) const GLSL_F_SIGN: u32 = 6;
+pub(super) const GLSL_S_SIGN: u32 = 7;
 const GLSL_FLOOR: u32 = 8;
 const GLSL_CEIL: u32 = 9;
 const GLSL_FRACT: u32 = 10;
 const GLSL_SIN: u32 = 13;
 const GLSL_COS: u32 = 14;
+pub(super) const GLSL_ATAN2: u32 = 25;
 const GLSL_POW: u32 = 26;
 const GLSL_EXP: u32 = 27;
 const GLSL_LOG: u32 = 28;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INV_SQRT: u32 = 32;
-const GLSL_F_ABS: u32 = 4;
-const GLSL_S_ABS: u32 = 5;
 const GLSL_F_MIN: u32 = 37;
 const GLSL_U_MIN: u32 = 38;
 const GLSL_S_MIN: u32 = 39;
@@ -257,11 +260,20 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_EXT_INST, &[f32_ty, id, self.b.glsl_ext_id, GLSL_LENGTH, a.id]);
                 return Ok(Val { id, ty: Type::Scalar(Scalar::F32) });
             }
-            "abs" | "floor" | "ceil" | "fract" | "sin" | "cos" | "exp" | "log" | "sqrt"
+            "abs" | "sign" | "floor" | "ceil" | "fract" | "sin" | "cos" | "exp" | "log" | "sqrt"
             | "inverseSqrt" | "normalize" if args.len() == 1 => {
                 let a = self.emit_expr(&args[0], None)?;
                 let inst = match callee {
                     "abs" => if is_float(&a.ty) { GLSL_F_ABS } else { GLSL_S_ABS },
+                    "sign" => match scalar_of(&a.ty) {
+                        Scalar::F32 | Scalar::F16 => GLSL_F_SIGN,
+                        Scalar::I32 => GLSL_S_SIGN,
+                        other => {
+                            return Err(WgslError::msg(format!(
+                                "SPIR-V: sign() requires float or signed integer operand, got {other:?}"
+                            )));
+                        }
+                    },
                     "floor" => GLSL_FLOOR,
                     "ceil" => GLSL_CEIL,
                     "fract" => GLSL_FRACT,
@@ -278,7 +290,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_EXT_INST, &[tid, id, self.b.glsl_ext_id, inst, a.id]);
                 return Ok(Val { id, ty: a.ty });
             }
-            "min" | "max" | "pow" if args.len() == 2 => {
+            "min" | "max" if args.len() == 2 => {
                 let a = self.emit_expr(&args[0], None)?;
                 let b = self.emit_expr(&args[1], Some(&a.ty))?;
                 let (a, b) = self.match_vec_pair(a, b)?;
@@ -288,13 +300,32 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     ("min", _) => GLSL_S_MIN,
                     ("max", Scalar::F32) => GLSL_F_MAX,
                     ("max", Scalar::U32) => GLSL_U_MAX,
-                    ("max", _) => GLSL_S_MAX,
-                    _ => GLSL_POW,
+                    _ => GLSL_S_MAX,
                 };
                 let tid = self.b.intern_type(self.b.spv_type_for(&a.ty, false)?)?;
                 let id = self.b.alloc_id();
                 push_inst(&mut self.body, OP_EXT_INST, &[tid, id, self.b.glsl_ext_id, inst, a.id, b.id]);
                 return Ok(Val { id, ty: a.ty });
+            }
+            "pow" | "atan2" if args.len() == 2 => {
+                let f32_ty = Type::Scalar(Scalar::F32);
+                let a = self.emit_expr(&args[0], Some(&f32_ty))?;
+                let b_hint = match a.ty {
+                    Type::Vec(n, _) => Type::Vec(n, Scalar::F32),
+                    _ => f32_ty.clone(),
+                };
+                let b = self.emit_expr(&args[1], Some(&b_hint))?;
+                let target = match (&a.ty, &b.ty) {
+                    (Type::Vec(n, _), _) | (_, Type::Vec(n, _)) => Type::Vec(*n, Scalar::F32),
+                    _ => f32_ty,
+                };
+                let a = self.splat_or_coerce(a, &target)?;
+                let b = self.splat_or_coerce(b, &target)?;
+                let inst = if callee == "atan2" { GLSL_ATAN2 } else { GLSL_POW };
+                let tid = self.b.intern_type(self.b.spv_type_for(&target, false)?)?;
+                let id = self.b.alloc_id();
+                push_inst(&mut self.body, OP_EXT_INST, &[tid, id, self.b.glsl_ext_id, inst, a.id, b.id]);
+                return Ok(Val { id, ty: target });
             }
             "clamp" | "mix" if args.len() == 3 => {
                 let a = self.emit_expr(&args[0], None)?;

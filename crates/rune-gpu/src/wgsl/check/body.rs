@@ -576,9 +576,19 @@ impl<'a> BodyChecker<'a> {
             "any" | "all" if arg_tys.len() == 1 => Type::Scalar(Scalar::Bool),
             "dot" | "distance" if arg_tys.len() == 2 => Type::Scalar(Scalar::F32),
             "length" | "determinant" if arg_tys.len() == 1 => Type::Scalar(Scalar::F32),
+            "sign" if arg_tys.len() == 1 => match first_ty() {
+                ty @ (Type::Scalar(Scalar::F32 | Scalar::F16 | Scalar::I32)
+                | Type::Vec(_, Scalar::F32 | Scalar::F16 | Scalar::I32)) => ty,
+                other => {
+                    return Err(WgslError::at(
+                        span,
+                        format!("sign() requires float or signed integer operand, got {other:?}"),
+                    ));
+                }
+            },
             "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "ceil" | "cos"
             | "cosh" | "degrees" | "exp" | "exp2" | "floor" | "fract" | "inverseSqrt" | "log"
-            | "log2" | "normalize" | "radians" | "round" | "saturate" | "sign" | "sin" | "sinh"
+            | "log2" | "normalize" | "radians" | "round" | "saturate" | "sin" | "sinh"
             | "sqrt" | "tan" | "tanh" | "trunc" | "dpdx" | "dpdxCoarse" | "dpdxFine" | "dpdy"
             | "dpdyCoarse" | "dpdyFine" | "fwidth" | "fwidthCoarse" | "fwidthFine"
             | "countLeadingZeros" | "countOneBits" | "countTrailingZeros" | "firstLeadingBit"
@@ -587,7 +597,17 @@ impl<'a> BodyChecker<'a> {
             {
                 first_ty()
             }
-            "atan2" | "cross" | "ldexp" | "max" | "min" | "pow" | "reflect" | "step"
+            "atan2" if arg_tys.len() == 2 => match (&arg_tys[0], &arg_tys[1]) {
+                (Type::Vec(n, s), _) | (_, Type::Vec(n, s)) => {
+                    let fs = if *s == Scalar::F16 { Scalar::F16 } else { Scalar::F32 };
+                    Type::Vec(*n, fs)
+                }
+                (Type::Scalar(Scalar::F16), _) | (_, Type::Scalar(Scalar::F16)) => {
+                    Type::Scalar(Scalar::F16)
+                }
+                _ => Type::Scalar(Scalar::F32),
+            },
+            "cross" | "ldexp" | "max" | "min" | "pow" | "reflect" | "step"
                 if arg_tys.len() == 2 =>
             {
                 first_ty()
