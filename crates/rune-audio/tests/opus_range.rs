@@ -403,7 +403,8 @@ fn toc_all_32_configs_and_metadata() {
 fn packet_codes_0_1_2_and_length_boundaries() {
     // Code 0: empty DTX frame, normal frame, and exact 1,275-byte frame.
     let toc0 = (31u8 << 3) | 0x04;
-    let dtx = OpusPacket::parse(&[toc0]).unwrap();
+    let dtx_bytes = [toc0];
+    let dtx = OpusPacket::parse(&dtx_bytes).unwrap();
     assert_eq!(dtx.toc, Toc::parse(toc0));
     assert_eq!(dtx.frame_count(), 1);
     assert_frames(&dtx, &[&[]]);
@@ -412,7 +413,8 @@ fn packet_codes_0_1_2_and_length_boundaries() {
     assert!(!dtx.has_padding);
     assert!(dtx.padding.is_empty());
 
-    let p0 = parse_packet(&[toc0, 1, 2, 3]).unwrap();
+    let p0_bytes = [toc0, 1, 2, 3];
+    let p0 = parse_packet(&p0_bytes).unwrap();
     assert_frames(&p0, &[&[1, 2, 3]]);
 
     let mut max0 = vec![0xABu8; 1 + MAX_FRAME_BYTES];
@@ -424,7 +426,8 @@ fn packet_codes_0_1_2_and_length_boundaries() {
     // Code 1: two equal frames (including DTX pair and odd-length rejection).
     let toc1 = (1u8 << 3) | 1;
     assert_frames(&parse_packet(&[toc1]).unwrap(), &[&[], &[]]);
-    let p1 = parse_packet(&[toc1, 10, 20, 30, 40]).unwrap();
+    let p1_bytes = [toc1, 10, 20, 30, 40];
+    let p1 = parse_packet(&p1_bytes).unwrap();
     assert_eq!(p1.frame_count(), 2);
     assert_eq!(p1.total_samples_48k(), 1_920);
     assert!(!p1.is_vbr);
@@ -440,7 +443,8 @@ fn packet_codes_0_1_2_and_length_boundaries() {
     // Code 2: 1-byte and 2-byte frame length encodings across boundaries.
     let toc2 = (14u8 << 3) | 2;
     assert_eq!(parse_packet(&[toc2]), Err(OpusError::TruncatedPacket));
-    let p2_zero = parse_packet(&[toc2, 0, 9, 8]).unwrap();
+    let p2_zero_bytes = [toc2, 0, 9, 8];
+    let p2_zero = parse_packet(&p2_zero_bytes).unwrap();
     assert!(p2_zero.is_vbr);
     assert_frames(&p2_zero, &[&[], &[9, 8]]);
 
@@ -501,7 +505,8 @@ fn packet_code_3_cbr_vbr_padding_and_limits() {
     // Exact 120 ms limit per frame size (and +1 rejection).
     for (cfg, max_count) in [(16u8, 48u8), (17, 24), (18, 12), (19, 6), (2, 3), (3, 2)] {
         let toc = (cfg << 3) | 3;
-        let ok = parse_packet(&[toc, max_count]).unwrap();
+        let ok_bytes = [toc, max_count];
+        let ok = parse_packet(&ok_bytes).unwrap();
         assert_eq!(ok.total_samples_48k(), 5_760);
         if max_count < 48 {
             assert_eq!(
@@ -513,7 +518,8 @@ fn packet_code_3_cbr_vbr_padding_and_limits() {
 
     // Padding indicator edge cases (RFC 6716 §3.2.5): [0], [254], [255, 0], [255, 1], [255, 255, 0].
     let toc3_20 = (31u8 << 3) | 3;
-    let pad0 = parse_packet(&[toc3_20, 0x40 | 1, 0, 7, 8]).unwrap();
+    let pad0_bytes = [toc3_20, 0x40 | 1, 0, 7, 8];
+    let pad0 = parse_packet(&pad0_bytes).unwrap();
     assert!(pad0.has_padding);
     assert!(pad0.padding.is_empty());
     assert_frames(&pad0, &[&[7, 8]]);
@@ -552,7 +558,8 @@ fn packet_code_3_cbr_vbr_padding_and_limits() {
     assert_eq!(parsed_vp.frames()[2], &[0x02u8, 0x03, 0x04][..]);
 
     // VBR with 1 frame (no length bytes) and oversized/truncated VBR/CBR frames.
-    let vbr1 = parse_packet(&[toc3_20, 0x80 | 1, 9]).unwrap();
+    let vbr1_bytes = [toc3_20, 0x80 | 1, 9];
+    let vbr1 = parse_packet(&vbr1_bytes).unwrap();
     assert_frames(&vbr1, &[&[9]]);
     assert_eq!(
         parse_packet(&[toc3_20, 0x80 | 2, 5, 1, 2]),
