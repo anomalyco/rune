@@ -25,6 +25,22 @@ pub(super) const FRAME: Duration = Duration::from_micros(16_667);
 /// the map only if `KEPT` live strips are still held.
 const KEPT: usize = 64;
 
+/// Live normalized metadata for one tab group in [`DropOntoSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GroupSnapshot {
+    pub id: String,
+    pub range: Range<usize>,
+    /// Resolved member tab IDs (explicit [`TabGroup::tab_ids`](super::TabGroup::tab_ids) when set,
+    /// otherwise the tab IDs across `range`, or empty when `range` is empty with no explicit IDs).
+    pub tab_ids: Vec<String>,
+    /// Half-open tab-slot partition `(lo_slot, hi_slot)` allowed for reorder, bounded by pinned
+    /// tabs and live [`TabBreak`](super::TabBreak) barriers.
+    pub slot_partition: (usize, usize),
+    /// Half-open group-index partition `(lo_group, hi_group)` allowed for reorder, bounded by live
+    /// [`TabBreak`](super::TabBreak) barriers.
+    pub group_partition: (usize, usize),
+}
+
 /// Latest strip metadata published on each build so in-flight drag handlers observe current tab
 /// IDs, per-tab drop-onto eligibility (including lazy `> BAND_PAST` overrides), and partition
 /// membership even if the strip mutates mid-drag.
@@ -35,7 +51,7 @@ pub(super) struct DropOntoSnapshot {
     pub partitions: Vec<(usize, usize)>,
     pub pinned: Vec<bool>,
     pub hidden: Vec<bool>,
-    pub groups: Vec<(String, Range<usize>)>,
+    pub groups: Vec<GroupSnapshot>,
     pub pinned_count: usize,
     pub tear_lone: bool,
 }
@@ -127,7 +143,7 @@ pub(super) fn publish_strip_snapshot(
     allow: Vec<bool>,
     partitions: Vec<(usize, usize)>,
     hidden: Vec<bool>,
-    groups: Vec<(String, Range<usize>)>,
+    groups: Vec<GroupSnapshot>,
     pinned_count: usize,
     tear_lone: bool,
 ) {

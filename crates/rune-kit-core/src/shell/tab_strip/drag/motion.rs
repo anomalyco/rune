@@ -159,7 +159,7 @@ impl TabDragState {
                 (Gesture::Idle { swallow_click: on_target && !grab.past_slop }, Release::TearOut { offset })
             }
             Gesture::Dragging {
-                active: ActiveDrag::Group(GroupDragActive::Reorder { id, from_unit, to_unit, from, to, to_group, tab_ids, .. }),
+                active: ActiveDrag::Group(GroupDragActive::Reorder { id, from_unit, to_unit, from, to, to_group, .. }),
                 grab,
                 ..
             } if !cancelled && from_unit != to_unit => (
@@ -167,24 +167,15 @@ impl TabDragState {
                     drop: DropState::Group { id: id.clone(), from, to },
                     swallow_click: on_target && !grab.past_slop,
                 },
-                Release::GroupReorder(Box::new(GroupReorderRelease {
-                    id,
-                    to,
-                    to_group,
-                    tab_ids: tab_ids.into_boxed_slice(),
-                })),
+                Release::GroupReorder(Box::new(GroupReorderRelease { id, to, to_group })),
             ),
             Gesture::Dragging {
-                active: ActiveDrag::Group(GroupDragActive::TearOut { id, tab_ids, offset, .. }),
+                active: ActiveDrag::Group(GroupDragActive::TearOut { id, offset, .. }),
                 grab,
                 ..
             } if !cancelled => (
                 Gesture::Idle { swallow_click: on_target && !grab.past_slop },
-                Release::GroupTearOut(Box::new(GroupTearOutRelease {
-                    id,
-                    tab_ids: tab_ids.into_boxed_slice(),
-                    offset,
-                })),
+                Release::GroupTearOut(Box::new(GroupTearOutRelease { id, offset })),
             ),
             Gesture::Dragging { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && on_target && !grab.past_slop }, Release::None),
             other => (other, Release::None),

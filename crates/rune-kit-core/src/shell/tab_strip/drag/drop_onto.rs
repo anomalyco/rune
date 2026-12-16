@@ -200,17 +200,17 @@ pub(in super::super) fn validate_drop_onto(
 pub(super) fn unpinned_units(
     count: usize,
     pinned_count: usize,
-    groups: &[(&str, Range<usize>)],
+    group_ranges: &[Range<usize>],
 ) -> (Vec<Range<usize>>, Vec<bool>, Vec<usize>) {
     let pinned = pinned_count.min(count);
     let mut ranges = Vec::new();
     let mut is_group = Vec::new();
-    let mut group_unit = vec![0; groups.len()];
+    let mut group_unit = vec![0; group_ranges.len()];
     let mut next_group = 0usize;
     let mut i = pinned;
     while i <= count {
-        while next_group < groups.len() && groups[next_group].1.start <= i {
-            let r = &groups[next_group].1;
+        while next_group < group_ranges.len() && group_ranges[next_group].start <= i {
+            let r = &group_ranges[next_group];
             let start = r.start.clamp(pinned, count);
             let end = r.end.clamp(start, count);
             group_unit[next_group] = ranges.len();
@@ -227,6 +227,68 @@ pub(super) fn unpinned_units(
         i += 1;
     }
     (ranges, is_group, group_unit)
+}
+
+/// Returns the half-open unit partition `(lo_unit, hi_unit)` containing `u_idx`, bounded by live
+/// `TabBreak` barriers (`broken[b]` marks a break before tab `b`), matching `PreparedGroups::layout`.
+pub(super) fn unit_partition_from_breaks(unit_ranges: &[Range<usize>], u_idx: usize, broken: &[bool]) -> (usize, usize) {
+    let is_barrier = |u: usize| {
+        let b = unit_ranges[u].start;
+        unit_ranges[u - 1].start < b && broken.get(b).copied().unwrap_or(false)
+    };
+    let lo = (1..=u_idx).rfind(|&u| is_barrier(u)).unwrap_or(0);
+    let hi = ((u_idx + 1)..unit_ranges.len()).find(|&u| is_barrier(u)).unwrap_or(unit_ranges.len());
+    (lo, hi)
+}
+
+/// Returns the half-open unit partition `(lo_unit, hi_unit)` containing `live_unit` (group
+/// `live_gi`) whose ungrouped tabs lie within `slot_partition` and groups within `group_partition`.
+pub(super) fn unit_partition_from_bounds(
+    unit_ranges: &[Range<usize>],
+    unit_is_group: &[bool],
+    live_unit: usize,
+    live_gi: usize,
+    slot_partition: (usize, usize),
+    group_partition: (usize, usize),
+) -> (usize, usize) {
+    let (lo_slot, hi_slot) = slot_partition;
+    let (lo_group, hi_group) = group_partition;
+    let mut lo = live_unit;
+    let mut gi = live_gi;
+    while lo > 0 {
+        let prev = lo - 1;
+        let ok = if unit_is_group[prev] {
+            if gi == 0 {
+                false
+            } else {
+                gi -= 1;
+                gi >= lo_group && gi < hi_group
+            }
+        } else {
+            let r = &unit_ranges[prev];
+            r.start >= lo_slot && r.end <= hi_slot
+        };
+        if !ok {
+            break;
+        }
+        lo = prev;
+    }
+    let mut hi = live_unit + 1;
+    let mut gi = live_gi;
+    while hi < unit_ranges.len() {
+        let ok = if unit_is_group[hi] {
+            gi += 1;
+            gi >= lo_group && gi < hi_group
+        } else {
+            let r = &unit_ranges[hi];
+            r.start >= lo_slot && r.end <= hi_slot
+        };
+        if !ok {
+            break;
+        }
+        hi += 1;
+    }
+    (lo, hi)
 }
 
 /// Revalidates a single-tab reorder release against the latest published strip snapshot.
@@ -271,29 +333,42 @@ pub(in super::super) fn validate_tab_tear_out(
 }
 
 /// Revalidates a tab-group reorder release against the latest published strip snapshot so mid-drag
-/// mutations cannot emit out-of-range indices, no-op moves, or destinations splitting another group.
+/// mutations cannot emit out-of-range indices, no-op moves, destinations splitting another group,
+/// or destinations crossing pinned tabs or a live `TabBreak` barrier.
 pub(in super::super) fn validate_group_reorder(
     snap: &DropOntoSnapshot,
     r: GroupReorderRelease,
 ) -> Option<TabGroupReorder> {
-    let live_from_group = snap.groups.iter().position(|(gid, _)| gid == &r.id)?;
-    let live_range = snap.groups[live_from_group].1.clone();
+    let live_from_group = snap.groups.iter().position(|g| g.id == r.id)?;
+    let group = &snap.groups[live_from_group];
+    let live_range = group.range.clone();
     let count = snap.ids.len();
     let pinned = snap.pinned_count.min(count);
-    if live_range.start < pinned || live_range.start > live_range.end || live_range.end > count {
+    let (lo_slot, hi_slot) = group.slot_partition;
+    let (lo_group, hi_group) = group.group_partition;
+    if live_range.start > live_range.end
+        || lo_slot < pinned
+        || live_range.start < lo_slot
+        || live_range.end > hi_slot
+        || hi_slot > count
+        || lo_group > live_from_group
+        || live_from_group >= hi_group
+        || hi_group > snap.groups.len()
+    {
         return None;
     }
     let len = live_range.len();
-    let remaining = count - len;
-    if r.to < pinned || r.to > remaining {
+    let max_to = hi_slot - len;
+    if r.to < lo_slot || r.to > max_to {
         return None;
     }
     let mut min_group = 0usize;
     let mut max_group = 0usize;
-    for (gi, (_, gr)) in snap.groups.iter().enumerate() {
+    for (gi, other) in snap.groups.iter().enumerate() {
         if gi == live_from_group {
             continue;
         }
+        let gr = &other.range;
         if gr.start < pinned || gr.start > gr.end || gr.end > count {
             return None;
         }
@@ -313,21 +388,19 @@ pub(in super::super) fn validate_group_reorder(
         }
     }
     let live_to_group = r.to_group.clamp(min_group, max_group);
+    if live_to_group < lo_group || live_to_group >= hi_group {
+        return None;
+    }
     if r.to == live_range.start && live_to_group == live_from_group {
         return None;
     }
-    let tab_ids = if live_range.is_empty() {
-        r.tab_ids.into_vec()
-    } else {
-        snap.ids[live_range.clone()].to_vec()
-    };
     Some(TabGroupReorder {
         id: r.id,
         from: live_range,
         to: r.to,
         from_group: live_from_group,
         to_group: live_to_group,
-        tab_ids,
+        tab_ids: group.tab_ids.clone(),
     })
 }
 
@@ -338,8 +411,9 @@ pub(in super::super) fn validate_group_tear_out(
     window_point: Option<[f32; 2]>,
     screen_point: Option<(i32, i32)>,
 ) -> Option<TabGroupTearOut> {
-    let live_gi = snap.groups.iter().position(|(gid, _)| gid == &t.id)?;
-    let live_range = snap.groups[live_gi].1.clone();
+    let live_gi = snap.groups.iter().position(|g| g.id == t.id)?;
+    let group = &snap.groups[live_gi];
+    let live_range = group.range.clone();
     let count = snap.ids.len();
     let pinned = snap.pinned_count.min(count);
     if live_range.start < pinned || live_range.start > live_range.end || live_range.end > count {
@@ -348,17 +422,19 @@ pub(in super::super) fn validate_group_tear_out(
     if !(t.offset[0].is_finite() && t.offset[1].is_finite()) {
         return None;
     }
-    let groups: Vec<(&str, Range<usize>)> = snap.groups.iter().map(|(id, r)| (id.as_str(), r.clone())).collect();
-    let (unit_ranges, _, _) = unpinned_units(count, pinned, &groups);
+    let ranges: Vec<Range<usize>> = snap.groups.iter().map(|g| g.range.clone()).collect();
+    let (unit_ranges, _, _) = unpinned_units(count, pinned, &ranges);
     if !snap.tear_lone && pinned + unit_ranges.len() <= 1 {
         return None;
     }
-    let tab_ids = if live_range.is_empty() {
-        t.tab_ids.into_vec()
-    } else {
-        snap.ids[live_range.clone()].to_vec()
-    };
-    Some(TabGroupTearOut { id: t.id, range: live_range, tab_ids, offset: t.offset, window_point, screen_point })
+    Some(TabGroupTearOut {
+        id: t.id,
+        range: live_range,
+        tab_ids: group.tab_ids.clone(),
+        offset: t.offset,
+        window_point,
+        screen_point,
+    })
 }
 
 /// Geometrically resolves which visible tab's middle 50% band (`[0.25, 0.75)`) contains incoming

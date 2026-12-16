@@ -24,6 +24,8 @@ pub(super) use drop_onto::{
     validate_tab_tear_out,
 };
 
+#[cfg(test)]
+pub(super) use drop_onto::{unit_partition_from_breaks, unpinned_units};
 use self::drop_onto::{DropOntoDwell, IncomingDwell, resolve_in_strip_drop_onto, step_in_strip_dwell};
 use self::incoming::Incoming;
 
@@ -259,12 +261,10 @@ pub(super) struct GroupReorderRelease {
     pub(super) id: String,
     pub(super) to: usize,
     pub(super) to_group: usize,
-    pub(super) tab_ids: Box<[String]>,
 }
 
 pub(super) struct GroupTearOutRelease {
     pub(super) id: String,
-    pub(super) tab_ids: Box<[String]>,
     pub(super) offset: [f32; 2],
 }
 

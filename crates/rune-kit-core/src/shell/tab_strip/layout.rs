@@ -380,7 +380,7 @@ impl<'a> TabStripCore<'a> {
         let prepared = PreparedGroups::prepare(std::mem::take(&mut self.groups), &slots, pinned, gap, vertical, &broken);
         let barriers: Vec<bool> = (0..=count).map(|j| broken[j] || prepared.boundaries[j]).collect();
         let snap_partitions: Vec<(usize, usize)> = (0..count).map(|i| { let r = rune_headless::tab_strip::partition_bounds(i, count, pinned, slots[i].pinned, &barriers); (r.start, r.end) }).collect();
-        let stale_drag = drag.reconcile_slots(&slots, &prepared, &snap_partitions, pinned);
+        let stale_drag = drag.reconcile_slots(&slots, &prepared, &snap_partitions, &broken, pinned);
         for (r, hr) in room.iter_mut().zip(&prepared.header_room) {
             *r += *hr;
         }
@@ -596,7 +596,7 @@ impl<'a> TabStripCore<'a> {
             });
         };
         let group_colors: Vec<Option<Color>> = prepared.groups.iter().map(|g| g.color).collect();
-        let snap_groups: Vec<(String, std::ops::Range<usize>)> = prepared.groups.iter().map(|g| (g.id.clone(), g.range.clone())).collect();
+        let snap_groups = group_layout.snapshots();
         let mut group_starts = vec![false; count + 1];
         for g in &prepared.groups {
             group_starts[g.range.start] = true;

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use rune::{Anim, Color, Direction, Drag, El, MotionIntent, Spring, Tx, col, el, row};
 
-use super::auto_scroll;
+use super::auto_scroll::{self, GroupSnapshot};
 use super::drag::{Release, TabDragState, TearOutSpec};
 use super::layout::{Strip, TabBind};
 use super::TabGroupTearMove;
@@ -274,6 +274,31 @@ impl PreparedGroups {
 pub(super) struct GroupLayout {
     pub tab_unit: Vec<Option<usize>>,
     pub lanes: Vec<GroupLane>,
+}
+
+impl GroupLayout {
+    /// Builds per-group snapshot metadata carrying live resolved member IDs and half-open slot and
+    /// group reorder partitions bounded by pinned tabs and live [`TabBreak`](super::TabBreak)s.
+    pub(super) fn snapshots(&self) -> Vec<GroupSnapshot> {
+        let Some(first) = self.lanes.first() else { return Vec::new() };
+        let units = &first.units;
+        let mut group_prefix = Vec::with_capacity(units.len() + 1);
+        group_prefix.push(0usize);
+        for u in units.iter() {
+            let next = group_prefix[group_prefix.len() - 1] + usize::from(u.group_index.is_some());
+            group_prefix.push(next);
+        }
+        self.lanes
+            .iter()
+            .map(|l| GroupSnapshot {
+                id: l.id.clone(),
+                range: l.range.clone(),
+                tab_ids: l.tab_ids.clone(),
+                slot_partition: (units[l.lo_unit].tab_range.start, units[l.hi_unit - 1].tab_range.end),
+                group_partition: (group_prefix[l.lo_unit], group_prefix[l.hi_unit]),
+            })
+            .collect()
+    }
 }
 
 /// Bind context passed from `layout` to `TabBind::bind_group_header`.

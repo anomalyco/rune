@@ -5,11 +5,19 @@ use std::ops::Range;
 use super::super::TabSlot;
 use super::super::auto_scroll::DropOntoSnapshot;
 use super::super::group::PreparedGroups;
-use super::drop_onto::unpinned_units;
+use super::drop_onto::{unit_partition_from_bounds, unit_partition_from_breaks, unpinned_units};
 use super::{
     ActiveDrag, DropOntoDwell, DropState, Gesture, GroupDragActive, Lifted, PressTarget, TabDragMode, TabDragPhase,
     TabDragState, TabGroupDragMode, TabGroupDragPhase,
 };
+
+struct GroupInfo<'a> {
+    id: &'a str,
+    range: Range<usize>,
+    tab_ids: &'a [String],
+    slot_partition: (usize, usize),
+    group_partition: (usize, usize),
+}
 
 impl TabDragState {
     /// Where a single-tab gesture stands.
@@ -125,6 +133,7 @@ impl TabDragState {
         slots: &[TabSlot<'_>],
         prepared: &PreparedGroups,
         partitions: &[(usize, usize)],
+        broken: &[bool],
         pinned_count: usize,
     ) -> bool {
         if matches!(self.gesture, Gesture::Idle { .. }) {
@@ -132,8 +141,19 @@ impl TabDragState {
         }
         let ids: Vec<&str> = slots.iter().map(|s| s.id.as_ref()).collect();
         let pinned: Vec<bool> = slots.iter().map(|s| s.pinned).collect();
-        let groups: Vec<(&str, Range<usize>)> = prepared.groups.iter().map(|g| (g.id.as_str(), g.range.clone())).collect();
-        self.reconcile(&ids, &pinned, &prepared.hidden, partitions, &groups, pinned_count)
+        let groups: Vec<GroupInfo<'_>> = prepared
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(gi, g)| GroupInfo {
+                id: g.id.as_str(),
+                range: g.range.clone(),
+                tab_ids: prepared.tab_ids[gi].as_slice(),
+                slot_partition: (0, 0),
+                group_partition: (0, 0),
+            })
+            .collect();
+        self.reconcile(&ids, &pinned, &prepared.hidden, partitions, &groups, Some(broken), pinned_count)
     }
 
     /// Reconciles an in-flight gesture against a published strip snapshot (idempotent).
@@ -142,8 +162,18 @@ impl TabDragState {
             return false;
         }
         let ids: Vec<&str> = snap.ids.iter().map(String::as_str).collect();
-        let groups: Vec<(&str, Range<usize>)> = snap.groups.iter().map(|(id, r)| (id.as_str(), r.clone())).collect();
-        self.reconcile(&ids, &snap.pinned, &snap.hidden, &snap.partitions, &groups, snap.pinned_count)
+        let groups: Vec<GroupInfo<'_>> = snap
+            .groups
+            .iter()
+            .map(|g| GroupInfo {
+                id: g.id.as_str(),
+                range: g.range.clone(),
+                tab_ids: g.tab_ids.as_slice(),
+                slot_partition: g.slot_partition,
+                group_partition: g.group_partition,
+            })
+            .collect();
+        self.reconcile(&ids, &snap.pinned, &snap.hidden, &snap.partitions, &groups, None, snap.pinned_count)
     }
 
     fn reconcile(
@@ -152,7 +182,8 @@ impl TabDragState {
         pinned_flags: &[bool],
         hidden: &[bool],
         partitions: &[(usize, usize)],
-        groups: &[(&str, Range<usize>)],
+        groups: &[GroupInfo<'_>],
+        broken: Option<&[bool]>,
         pinned_count: usize,
     ) -> bool {
         let mut reset = false;
@@ -171,7 +202,7 @@ impl TabDragState {
                 }
             }
             Gesture::Pressed { target: PressTarget::Group { id }, .. } => {
-                if !groups.iter().any(|(gid, _)| *gid == id.as_str()) { reset = true; true } else { false }
+                if !groups.iter().any(|g| g.id == id.as_str()) { reset = true; true } else { false }
             }
             Gesture::Dragging { active: ActiveDrag::Tab { id, mode }, drop_onto, .. } => {
                 match ids.iter().position(|tid| *tid == id.as_str()).filter(|&i| !hidden.get(i).copied().unwrap_or(false)) {
@@ -232,25 +263,37 @@ impl TabDragState {
                 let gid = match g {
                     GroupDragActive::Reorder { id, .. } | GroupDragActive::TearOut { id, .. } => id.as_str(),
                 };
-                match groups.iter().position(|(id, _)| *id == gid) {
+                match groups.iter().position(|info| info.id == gid) {
                     None => { reset = true; true }
                     Some(live_gi) => {
-                        let (unit_ranges, unit_is_group, group_unit) = unpinned_units(ids.len(), pinned_count, groups);
+                        let group_ranges: Vec<Range<usize>> = groups.iter().map(|info| info.range.clone()).collect();
+                        let (unit_ranges, unit_is_group, group_unit) = unpinned_units(ids.len(), pinned_count, &group_ranges);
                         let live_unit = group_unit[live_gi];
                         let live_range = unit_ranges[live_unit].clone();
+                        let live_info = &groups[live_gi];
+                        let live_tab_ids = live_info.tab_ids;
+                        let (lo_unit, hi_unit) = match broken {
+                            Some(b) => unit_partition_from_breaks(&unit_ranges, live_unit, b),
+                            None => unit_partition_from_bounds(
+                                &unit_ranges,
+                                &unit_is_group,
+                                live_unit,
+                                live_gi,
+                                live_info.slot_partition,
+                                live_info.group_partition,
+                            ),
+                        };
                         let mut dirty = false;
                         let sync_ids = |tab_ids: &mut Vec<String>, dirty: &mut bool| {
-                            if !live_range.is_empty()
-                                && (tab_ids.len() != live_range.len()
-                                    || tab_ids.iter().zip(&ids[live_range.clone()]).any(|(a, b)| a.as_str() != *b))
-                            {
-                                *tab_ids = ids[live_range.clone()].iter().map(|s| (*s).to_owned()).collect();
+                            if tab_ids.as_slice() != live_tab_ids {
+                                *tab_ids = live_tab_ids.to_vec();
                                 *dirty = true;
                             }
                         };
                         match g {
                             GroupDragActive::Reorder { from_unit, to_unit, from, to, from_group, to_group, tab_ids, .. } => {
-                                let clamped_to = (*to_unit).min(unit_ranges.len().saturating_sub(1));
+                                let max_unit = hi_unit.saturating_sub(1).max(lo_unit);
+                                let clamped_to = (*to_unit).clamp(lo_unit, max_unit);
                                 let (new_to, new_to_group) = rune_headless::tab_strip::group_reorder_destination(
                                     live_unit, clamped_to, live_gi, &live_range, &unit_ranges, &unit_is_group,
                                 );
@@ -287,7 +330,7 @@ impl TabDragState {
             Gesture::Dropping { drop, .. } => {
                 let stale = match drop {
                     DropState::Tab { from, to } => *from >= ids.len() || *to >= ids.len(),
-                    DropState::Group { id, .. } => !groups.iter().any(|(gid, _)| *gid == id.as_str()),
+                    DropState::Group { id, .. } => !groups.iter().any(|g| g.id == id.as_str()),
                 };
                 if stale { reset = true; true } else { false }
             }
