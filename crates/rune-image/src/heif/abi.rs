@@ -146,6 +146,8 @@ type ImageGetPlaneReadonlyFn =
 pub(crate) struct LibHeif {
     handle: *mut c_void,
     initialized: bool,
+    #[allow(dead_code)]
+    checked_formats: u32,
     deinit: Option<HeifDeinitFn>,
     pub(crate) have_decoder_for_format: HaveDecoderForFormatFn,
     pub(crate) context_alloc: ContextAllocFn,
@@ -269,6 +271,38 @@ pub(crate) fn map_error(err: RawHeifError) -> HeifError {
     }
 }
 
+/// Serializes `heif_release()` lifecycle assertions against concurrent `libheif` loads in the
+/// same `cargo test` process. Strictly test-only (zero production overhead).
+#[cfg(test)]
+pub(crate) fn test_lifecycle_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn has_decoder(lib: &LibHeif, compression: c_int) -> bool {
+    // SAFETY: `lib` owns a live `libheif` handle and `compression` is a valid
+    // `heif_compression_format` enumerator.
+    unsafe { (lib.have_decoder_for_format)(compression) != 0 }
+}
+
+#[cfg_attr(not(all(feature = "avif", not(any(target_vendor = "apple", target_arch = "arm")))), allow(dead_code))]
+fn format_bit(compression: c_int) -> u32 {
+    u32::try_from(compression)
+        .ok()
+        .filter(|&c| c < u32::BITS)
+        .map_or(0, |c| 1u32 << c)
+}
+
+#[cfg_attr(not(all(feature = "avif", not(any(target_vendor = "apple", target_arch = "arm")))), allow(dead_code))]
+fn no_decoder_err(compression: c_int) -> HeifError {
+    let msg = if compression == HEIF_COMPRESSION_AV1 {
+        "libheif has no AV1 decoder plugin".into()
+    } else {
+        format!("libheif has no decoder plugin for format {compression}")
+    };
+    HeifError::CodecUnavailable(msg)
+}
+
 /// Loads `libheif` on demand (reusing the resident handle when already loaded) and returns a read
 /// guard keeping the library pinned until dropped.
 pub(crate) fn load() -> Result<LibGuard, HeifError> {
@@ -292,6 +326,78 @@ pub(crate) fn load() -> Result<LibGuard, HeifError> {
                     return Err(err);
                 }
             },
+        }
+    }
+}
+
+/// Loads `libheif` on demand, preferring a candidate that advertises a decoder plugin for
+/// `compression` (for example [`HEIF_COMPRESSION_AV1`]).
+///
+/// Shares [`LIBHEIF`] and [`release`] with [`load`]. If an ABI-compatible library is loaded
+/// without `compression`, later candidates are tried first (without dropping HEVC support if the
+/// already-loaded library provides it); if none support `compression`, the first ABI-compatible
+/// fallback stays resident and `compression` is recorded in `checked_formats` so repeated calls
+/// return [`HeifError::CodecUnavailable`] without re-probing until [`release`] runs.
+#[cfg_attr(not(all(feature = "avif", not(any(target_vendor = "apple", target_arch = "arm")))), allow(dead_code))]
+pub(crate) fn load_for_format(compression: c_int) -> Result<LibGuard, HeifError> {
+    let bit = format_bit(compression);
+    loop {
+        {
+            let guard = LIBHEIF.read().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                LibState::Loaded(lib) if has_decoder(lib, compression) => {
+                    return Ok(LibGuard(guard));
+                }
+                LibState::Loaded(lib) if bit != 0 && (lib.checked_formats & bit) != 0 => {
+                    return Err(no_decoder_err(compression));
+                }
+                LibState::Failed(err) => return Err(err.clone()),
+                LibState::Unloaded | LibState::Loaded(_) => {}
+            }
+        }
+        let mut guard = LIBHEIF.write().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            LibState::Failed(err) => return Err(err.clone()),
+            LibState::Loaded(lib) => {
+                if has_decoder(lib, compression) {
+                    continue;
+                }
+                if bit != 0 && (lib.checked_formats & bit) != 0 {
+                    return Err(no_decoder_err(compression));
+                }
+                lib.checked_formats |= bit;
+                if !lib.can_release() {
+                    return Err(no_decoder_err(compression));
+                }
+                let keep_hevc = has_decoder(lib, HEIF_COMPRESSION_HEVC);
+                if let Ok(mut better) =
+                    try_load_from_names_for_format(DEFAULT_CANDIDATES, Some(compression))
+                    && has_decoder(&better, compression)
+                    && (!keep_hevc || has_decoder(&better, HEIF_COMPRESSION_HEVC))
+                {
+                    better.checked_formats |= bit;
+                    // Replaces and drops the previous handle under the write lock, matching `release`.
+                    *guard = LibState::Loaded(better);
+                    continue;
+                }
+                return Err(no_decoder_err(compression));
+            }
+            LibState::Unloaded => {
+                match try_load_from_names_for_format(DEFAULT_CANDIDATES, Some(compression)) {
+                    Ok(mut lib) => {
+                        lib.checked_formats |= bit;
+                        let supported = has_decoder(&lib, compression);
+                        *guard = LibState::Loaded(lib);
+                        if !supported {
+                            return Err(no_decoder_err(compression));
+                        }
+                    }
+                    Err(err) => {
+                        *guard = LibState::Failed(err.clone());
+                        return Err(err);
+                    }
+                }
+            }
         }
     }
 }
@@ -398,6 +504,7 @@ unsafe fn resolve_table(handle: *mut c_void) -> Result<LibHeif, String> {
         LibHeif {
             handle: ptr::null_mut(),
             initialized: false,
+            checked_formats: 0,
             deinit: None,
             have_decoder_for_format: sym_req(handle, c"heif_have_decoder_for_format")?,
             context_alloc: sym_req(handle, c"heif_context_alloc")?,
@@ -479,7 +586,16 @@ unsafe fn close_library(handle: *mut c_void) {
 
 #[cfg(unix)]
 pub(super) fn try_load_from_names(candidates: &[&CStr]) -> Result<LibHeif, HeifError> {
+    try_load_from_names_for_format(candidates, None)
+}
+
+#[cfg(unix)]
+fn try_load_from_names_for_format(
+    candidates: &[&CStr],
+    preferred_format: Option<c_int>,
+) -> Result<LibHeif, HeifError> {
     let mut last_err = String::new();
+    let mut fallback: Option<LibHeif> = None;
     for &soname in candidates {
         // SAFETY: `soname` is NUL-terminated; `RTLD_LAZY | RTLD_LOCAL` loads privately and returns
         // NULL cleanly if the library is absent.
@@ -490,7 +606,14 @@ pub(super) fn try_load_from_names(candidates: &[&CStr]) -> Result<LibHeif, HeifE
         }
         // SAFETY: `handle` is non-null from `dlopen`; closed below on error or owned by `LibHeif` on Ok.
         match unsafe { resolve_table(handle) } {
-            Ok(table) => return Ok(table),
+            Ok(table) => {
+                if preferred_format.is_none_or(|fmt| has_decoder(&table, fmt)) {
+                    return Ok(table);
+                }
+                if fallback.is_none() {
+                    fallback = Some(table);
+                }
+            }
             Err(err) => {
                 // SAFETY: `handle` came from `dlopen` above and no symbols from it are retained.
                 unsafe {
@@ -499,6 +622,9 @@ pub(super) fn try_load_from_names(candidates: &[&CStr]) -> Result<LibHeif, HeifE
                 last_err = format!("{}: {err}", soname.to_string_lossy());
             }
         }
+    }
+    if let Some(table) = fallback {
+        return Ok(table);
     }
     if last_err.is_empty() {
         last_err = "no libheif candidates configured".into();
@@ -558,7 +684,16 @@ unsafe fn close_library(handle: *mut c_void) {
 
 #[cfg(windows)]
 pub(super) fn try_load_from_names(candidates: &[&str]) -> Result<LibHeif, HeifError> {
+    try_load_from_names_for_format(candidates, None)
+}
+
+#[cfg(windows)]
+fn try_load_from_names_for_format(
+    candidates: &[&str],
+    preferred_format: Option<c_int>,
+) -> Result<LibHeif, HeifError> {
     let mut last_err = String::new();
+    let mut fallback: Option<LibHeif> = None;
     for &dll in candidates {
         let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `wide` is a NUL-terminated UTF-16 DLL name; `LoadLibraryW` returns NULL if absent.
@@ -569,7 +704,14 @@ pub(super) fn try_load_from_names(candidates: &[&str]) -> Result<LibHeif, HeifEr
         }
         // SAFETY: `handle` is non-null from `LoadLibraryW`; freed below on error or owned by `LibHeif` on Ok.
         match unsafe { resolve_table(handle) } {
-            Ok(table) => return Ok(table),
+            Ok(table) => {
+                if preferred_format.is_none_or(|fmt| has_decoder(&table, fmt)) {
+                    return Ok(table);
+                }
+                if fallback.is_none() {
+                    fallback = Some(table);
+                }
+            }
             Err(err) => {
                 // SAFETY: `handle` came from `LoadLibraryW` above and no symbols from it are retained.
                 unsafe {
@@ -578,6 +720,9 @@ pub(super) fn try_load_from_names(candidates: &[&str]) -> Result<LibHeif, HeifEr
                 last_err = format!("{dll}: {err}");
             }
         }
+    }
+    if let Some(table) = fallback {
+        return Ok(table);
     }
     if last_err.is_empty() {
         last_err = "no libheif candidates configured".into();

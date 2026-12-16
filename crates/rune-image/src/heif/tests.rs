@@ -900,6 +900,7 @@ fn pre_dlopen_budget_and_header_validation_reject_before_loading_libheif() {
 #[cfg(all(feature = "heif", any(unix, windows)))]
 #[test]
 fn heif_available_and_release_lifecycle() {
+    let _lifecycle_guard = super::abi::test_lifecycle_lock();
     let first = heif_available();
     if let Ok(guard) = super::abi::load() {
         // Non-blocking release must return false while a decode/probe holds a read lock.

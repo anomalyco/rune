@@ -47,14 +47,9 @@ pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<DecodedAv
     if bytes.is_empty() {
         return Err(BackendError::Fatal(invalid("empty AVIF input")));
     }
-    let lib = abi::load().map_err(map_heif_err)?;
-    // SAFETY: `lib` holds a read lock pinning the loaded `libheif` handle, and
-    // `HEIF_COMPRESSION_AV1` (`4`) is a valid `heif_compression_format` enumerator.
-    if unsafe { (lib.have_decoder_for_format)(HEIF_COMPRESSION_AV1) } == 0 {
-        return Err(BackendError::Unavailable(
-            "libheif has no AV1 decoder plugin".into(),
-        ));
-    }
+    #[cfg(test)]
+    let _lifecycle_guard = abi::test_lifecycle_lock();
+    let lib = abi::load_for_format(HEIF_COMPRESSION_AV1).map_err(map_heif_err)?;
 
     // SAFETY: `heif_context_alloc` returns a newly allocated context or NULL on OOM.
     let ctx_ptr = unsafe { (lib.context_alloc)() };

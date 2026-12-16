@@ -808,6 +808,8 @@ fn avif_brand_sniffing_includes_compatible_brands() {
     let mut avif_with_compat_avis = avif.clone();
     avif_with_compat_avis[16..20].copy_from_slice(b"avis");
     assert_eq!(check_limits(&avif_with_compat_avis).err().map(|e| e.0.contains("animated")), Some(true));
+    #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+    assert_eq!(super::rgba(&avif_with_compat_avis).err().map(|e| e.0.contains("animated")), Some(true));
 }
 
 #[test]

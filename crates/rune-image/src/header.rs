@@ -417,17 +417,16 @@ fn avif_kind(bytes: &[u8]) -> Option<AvifKind> {
     };
     let payload = bytes.get(hdr..end)?;
     let major = payload.get(0..4)?;
-    if major == b"avis" {
+    // Check up to 32 compatible brands, matching Chromium's AVIF sniffer; `avis` wins over `avif`
+    // (consistent with `avif::ftyp_brand`) so mixed-brand sequences route through `check_avis`.
+    let has_compat_avis = payload
+        .get(8..)
+        .is_some_and(|c| c.as_chunks::<4>().0.iter().take(32).any(|brand| brand == b"avis"));
+    if major == b"avis" || has_compat_avis {
         return Some(AvifKind::Sequence);
     }
     if major == b"avif" {
         return Some(AvifKind::Still);
-    }
-    // Check up to 32 compatible brands, matching Chromium's AVIF sniffer.
-    if payload.len() >= 12
-        && payload[8..].as_chunks::<4>().0.iter().take(32).any(|brand| brand == b"avis")
-    {
-        return Some(AvifKind::Sequence);
     }
     None
 }
