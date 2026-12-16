@@ -112,6 +112,7 @@ impl RuntimeCore {
         if let Some(i) = self.focused_index()
             && !self.subtree_exiting(i)
             && !self.node_disabled(i)
+            && self.allowed(i)
             && let Some(inp) = self.tree.nodes[i].input.as_deref()
             && inp.access.is_some()
             && inp.edit.focused
@@ -252,7 +253,25 @@ impl RuntimeCore {
             self.touch_handle_release();
             return false;
         };
-        let (selection_change, access, single, layout) = {
+        if self.node_disabled(i)
+            || !self.allowed(i)
+            || (handle == Handle::Caret && self.is_node_read_only(i))
+        {
+            self.touch_handle_release();
+            return false;
+        }
+        self.fill_text_near_node(i);
+        let (
+            selection_change,
+            access,
+            single,
+            inp_secure,
+            node_secure,
+            revealed_override,
+            overrides,
+            geometry,
+            layout,
+        ) = {
             let n = &self.tree.nodes[i];
             let Some(inp) = n.input.as_deref() else {
                 self.touch_handle_release();
@@ -262,24 +281,52 @@ impl RuntimeCore {
                 self.touch_handle_release();
                 return false;
             };
-            (inp.selection_change.clone(), access, inp.single_line, n.text_layout().cloned())
+            (
+                inp.selection_change.clone(),
+                access,
+                inp.single_line,
+                inp.edit.is_secure(),
+                n.is_secure() || self.tree.node_is_secure(i),
+                inp.revealed_override,
+                input_click::ViewEditOverrides::from_input(inp),
+                inp.geometry.clone(),
+                n.text_layout().cloned(),
+            )
         };
-        let (Some(laid), Some([tx, ty])) = (layout, self.input_text_point(i, x, y)) else {
+        let geom_point = geometry.as_ref().and_then(|_| self.input_geometry_point(i, x, y));
+        let layout_point = layout.as_ref().and_then(|_| self.input_text_point(i, x, y));
+        if geom_point.is_none() && layout_point.is_none() {
             return false;
-        };
+        }
         let s = self.env.scale;
-        let changed = {
+        let (changed, has_sel) = {
             let Some(e) = access(app.states()) else {
                 self.touch_handle_release();
                 return false;
             };
             e.set_single_line(single);
+            if inp_secure && !e.is_secure() {
+                e.set_secure(true);
+            }
+            if let Some(rev) = revealed_override {
+                e.set_revealed(rev);
+            }
             if e.preedit().is_some() {
                 return false;
             }
-            let h = input_click::hit(e, laid.view(), tx, ty, s, single);
-            let at = input_click::unit_at(e, h, Unit::Char).0;
+            let mut e = input_click::EditOverrideGuard::new(e, overrides);
+            let Some(h) = input_click::resolve_input_hit(
+                &e,
+                geometry.as_deref().zip(geom_point),
+                layout.as_ref().zip(layout_point),
+                s,
+                single,
+            ) else {
+                return false;
+            };
+            let at = input_click::unit_at(&e, h, Unit::Char).0;
             let before = (e.anchor, e.focus);
+            let prev_affinity = e.affinity;
             match handle {
                 Handle::Caret => {
                     e.set_caret(at);
@@ -287,25 +334,26 @@ impl RuntimeCore {
                 }
                 Handle::Start => {
                     let fixed = fixed.min(e.text.len());
-                    let Some(max_start) = prev_field_stop(e, fixed) else { return false };
+                    let Some(max_start) = prev_field_stop(&e, fixed) else { return false };
                     let start = at.min(max_start);
                     e.set_selection(fixed, start);
                 }
                 Handle::End => {
                     let fixed = fixed.min(e.text.len());
-                    let Some(min_end) = next_field_stop(e, fixed) else { return false };
+                    let Some(min_end) = next_field_stop(&e, fixed) else { return false };
                     let end = at.max(min_end);
                     e.set_selection(fixed, end);
                 }
             }
-            if (e.anchor, e.focus) == before {
-                false
+            if (e.anchor, e.focus) == before && e.affinity == prev_affinity {
+                (false, false)
             } else {
                 e.break_history_group();
-                true
+                (true, e.has_any_selection())
             }
         };
         if changed {
+            self.edit.caret_blink.activity();
             if let Some(f) = selection_change {
                 let mut one = self.transaction(app);
                 one.commit = one.commit.instant();
@@ -313,8 +361,14 @@ impl RuntimeCore {
                 self.latch_requests(app, &mut one);
                 merge(&mut self.frame.pending, one);
             }
+            #[cfg(any(target_os = "linux", test))]
+            if !inp_secure && !node_secure && has_sel {
+                self.primary_selection_changed();
+            }
             self.commit.dirty = true;
         }
+        #[cfg(not(any(target_os = "linux", test)))]
+        let _ = (node_secure, has_sel);
         changed
     }
 
