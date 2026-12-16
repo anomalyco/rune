@@ -308,3 +308,181 @@ fn grid_column_flow_auto_rows_negative_lines_and_baseline() {
     approx(st2.box_layout(c2).x, 0.0);
     approx(st2.box_layout(c2).y, 0.0);
 }
+
+#[test]
+fn grid_auto_width_fr_hugs_content_and_respects_expansion_space() {
+    let make_grid = |parent_w: f32,
+                     align: AlignItems,
+                     min_w: Option<f32>,
+                     max_w: Option<f32>,
+                     leaves: [(f32, f32); 2]| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut items = Vec::new();
+        for i in 0..2u32 {
+            let lm = st.begin_children();
+            let ls = LayoutStyle::rune_base(FlexDirection::Row);
+            let (leaf, _) = st.sync_node(u64::from(10 + i), 10 + i, ls, Some(1), false, lm, false);
+            let im = st.begin_children();
+            st.push_child(leaf);
+            let mut is = LayoutStyle::rune_base(FlexDirection::Row);
+            is.set_min_width(length(leaves[i as usize].0));
+            is.set_height(length(28.0));
+            is.set_flex_grow(1.0);
+            items.push(st.sync_node(u64::from(4 + i), 4 + i, is, None, false, im, false).0);
+        }
+        let gm = st.begin_children();
+        for &c in &items {
+            st.push_child(c);
+        }
+        let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+        gs.set_height(length(28.0));
+        gs.set_equal_columns(2);
+        if let Some(v) = min_w {
+            gs.set_min_width(length(v));
+        }
+        if let Some(v) = max_w {
+            gs.set_max_width(length(v));
+        }
+        let (grid, _) = st.sync_node(2, 1, gs, None, false, gm, false);
+        let rm = st.begin_children();
+        st.push_child(grid);
+        let mut rs = LayoutStyle::rune_base(FlexDirection::Column);
+        rs.set_size(Size::new(length(parent_w), length(320.0)));
+        rs.set_align_items(align);
+        let (root, _) = st.sync_node(1, 0, rs, None, false, rm, false);
+        st.finish_flatten();
+
+        st.compute_layout(root, Size::new(AvailableSpace::Definite(parent_w), AvailableSpace::Definite(320.0)), |inp, ctx, s| {
+            compute_leaf_layout(inp, s, |_, avail| {
+                let Some(idx) = ctx else { return Size::ZERO };
+                let (min_c, max_c) = leaves[idx - 10];
+                let w = match avail.width {
+                    AvailableSpace::MinContent => min_c,
+                    _ => max_c,
+                };
+                Size::new(w, 14.0)
+            })
+        });
+        (st.box_layout(grid), st.box_layout(items[0]), st.box_layout(items[1]))
+    };
+
+    // Unstretched auto-width equal_columns(2) hugs 2 * 28 = 56 inside a 640 pt column.
+    let (g, i0, i1) = make_grid(640.0, AlignItems::FLEX_START, None, None, [(28.0, 14.0), (28.0, 14.0)]);
+    approx(g.w, 56.0);
+    approx(g.h, 28.0);
+    approx(i0.w, 28.0);
+    approx(i1.w, 28.0);
+
+    // Asymmetric intrinsic max-content widths equalize to the wider item (2 * 80 = 160).
+    let (g, i0, i1) = make_grid(640.0, AlignItems::FLEX_START, None, None, [(10.0, 20.0), (15.0, 80.0)]);
+    approx(g.w, 160.0);
+    approx(i0.w, 80.0);
+    approx(i1.w, 80.0);
+
+    // Explicit max_width clamps the indefinite fr expansion.
+    let (g, i0, i1) = make_grid(640.0, AlignItems::FLEX_START, None, Some(40.0), [(10.0, 50.0), (10.0, 50.0)]);
+    approx(g.w, 40.0);
+    approx(i0.w, 20.0);
+    approx(i1.w, 20.0);
+
+    // Stretched grid has a definite inner width and still expands 1fr tracks to fill 640 pt.
+    let (g, i0, i1) = make_grid(640.0, AlignItems::STRETCH, None, None, [(28.0, 14.0), (28.0, 14.0)]);
+    approx(g.w, 640.0);
+    approx(i0.w, 320.0);
+    approx(i1.w, 320.0);
+}
+
+#[test]
+fn grid_auto_tracks_stretch_to_min_size_and_block_fr_uses_max_content() {
+    // Indefinite auto-track grid stretches auto tracks to satisfy min_width.
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let mut kids = Vec::new();
+    for i in 0..2u32 {
+        let m = st.begin_children();
+        let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+        s.set_min_width(length(40.0));
+        s.set_height(length(20.0));
+        kids.push(st.sync_node(u64::from(10 + i), 10 + i, s, None, false, m, false).0);
+    }
+    let gm = st.begin_children();
+    for &c in &kids {
+        st.push_child(c);
+    }
+    let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+    gs.set_grid_column_tracks(&[GridTrack::AUTO, GridTrack::AUTO]);
+    gs.set_min_width(length(200.0));
+    let (grid, _) = st.sync_node(2, 1, gs, None, false, gm, false);
+    let rm = st.begin_children();
+    st.push_child(grid);
+    let mut rs = LayoutStyle::rune_base(FlexDirection::Column);
+    rs.set_size(Size::new(length(640.0), length(200.0)));
+    rs.set_align_items(AlignItems::FLEX_START);
+    let (root, _) = st.sync_node(1, 0, rs, None, false, rm, false);
+    st.finish_flatten();
+
+    st.compute_layout(root, Size::new(AvailableSpace::Definite(640.0), AvailableSpace::Definite(200.0)), def_leaf);
+    approx(st.box_layout(grid).w, 200.0);
+    approx(st.box_layout(kids[0]).w, 100.0);
+    approx(st.box_layout(kids[1]).w, 100.0);
+
+    // Inline MinContent keeps fr_size = 0 while block MinContent maps to MaxContent (CSS Grid §11.7).
+    let mut st2 = LayoutStore::new();
+    st2.begin_commit();
+    let mut rows = Vec::new();
+    for i in 0..2u32 {
+        let m = st2.begin_children();
+        let s = LayoutStyle::rune_base(FlexDirection::Row);
+        rows.push(st2.sync_node(u64::from(20 + i), 20 + i, s, Some(1), false, m, false).0);
+    }
+    let gm = st2.begin_children();
+    for &c in &rows {
+        st2.push_child(c);
+    }
+    let mut gs2 = LayoutStyle::rune_base(FlexDirection::Row);
+    gs2.set_width(length(100.0));
+    gs2.set_equal_rows(2);
+    let (grid2, _) = st2.sync_node(3, 0, gs2, None, false, gm, false);
+    st2.finish_flatten();
+    st2.compute_layout(grid2, Size::new(AvailableSpace::Definite(100.0), AvailableSpace::MinContent), |inp, ctx, s| {
+        compute_leaf_layout(inp, s, |_, avail| {
+            let h = match avail.height {
+                AvailableSpace::MinContent => 10.0,
+                _ => if ctx == Some(20) { 18.0 } else { 30.0 },
+            };
+            Size::new(50.0, h)
+        })
+    });
+    approx(st2.box_layout(grid2).h, 60.0);
+    approx(st2.box_layout(rows[0]).h, 30.0);
+    approx(st2.box_layout(rows[1]).h, 30.0);
+
+    let mut st3 = LayoutStore::new();
+    st3.begin_commit();
+    let mut cols = Vec::new();
+    for i in 0..2u32 {
+        let m = st3.begin_children();
+        cols.push(st3.sync_node(u64::from(30 + i), 30 + i, LayoutStyle::rune_base(FlexDirection::Row), Some(1), false, m, false).0);
+    }
+    let gm = st3.begin_children();
+    for &c in &cols {
+        st3.push_child(c);
+    }
+    let mut gs3 = LayoutStyle::rune_base(FlexDirection::Row);
+    gs3.set_equal_columns(2);
+    let (grid3, _) = st3.sync_node(4, 0, gs3, None, false, gm, false);
+    st3.finish_flatten();
+    st3.compute_layout(grid3, Size::MIN_CONTENT, |inp, ctx, s| {
+        compute_leaf_layout(inp, s, |_, avail| {
+            let w = match avail.width {
+                AvailableSpace::MinContent => if ctx == Some(30) { 15.0 } else { 25.0 },
+                _ => 80.0,
+            };
+            Size::new(w, 20.0)
+        })
+    });
+    approx(st3.box_layout(grid3).w, 40.0);
+    approx(st3.box_layout(cols[0]).w, 15.0);
+    approx(st3.box_layout(cols[1]).w, 25.0);
+}

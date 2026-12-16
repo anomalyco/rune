@@ -168,3 +168,134 @@ fn absolute_bubbles_past_static_parent_to_relative_ancestor() {
     approx(b.x, 15.0);
     approx(b.y, 25.0);
 }
+
+#[test]
+fn oof_auto_width_clamps_before_final_layout_for_percent_descendants() {
+    let run = |max_w: Option<f32>, label_w: f32| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let lm = st.begin_children();
+        let mut ls = LayoutStyle::rune_base(FlexDirection::Row);
+        ls.set_flex_shrink(1.0);
+        ls.set_min_width(length(0.0));
+        let (label, _) = st.sync_node(10, 10, ls, Some(1), false, lm, false);
+
+        let cm = st.begin_children();
+        st.push_child(label);
+        let mut cs = LayoutStyle::rune_base(FlexDirection::Row);
+        cs.set_flex_shrink(1.0);
+        cs.set_min_width(length(0.0));
+        let (content, _) = st.sync_node(9, 9, cs, None, false, cm, false);
+
+        let sm = st.begin_children();
+        let mut ss = LayoutStyle::rune_base(FlexDirection::Row);
+        ss.set_size(Size::new(length(40.0), length(16.0)));
+        let (shortcut, _) = st.sync_node(8, 8, ss, None, false, sm, false);
+
+        let rm = st.begin_children();
+        st.push_child(content);
+        st.push_child(shortcut);
+        let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+        rs.set_height(length(28.0));
+        let (item_row, _) = st.sync_node(7, 7, rs, None, false, rm, false);
+
+        let vm = st.begin_children();
+        st.push_child(item_row);
+        let mut vs = LayoutStyle::rune_base(FlexDirection::Column);
+        vs.set_width(percent(1.0));
+        vs.set_flex_shrink(1.0);
+        vs.set_min_height(length(0.0));
+        vs.set_overflow(Overflow::Visible, Overflow::Scroll);
+        let (scroll_vp, _) = st.sync_node(6, 6, vs, None, false, vm, false);
+
+        let wm = st.begin_children();
+        st.push_child(scroll_vp);
+        let mut ws = LayoutStyle::rune_base(FlexDirection::Column);
+        ws.set_width(percent(1.0));
+        ws.set_flex_shrink(1.0);
+        ws.set_min_height(length(0.0));
+        let (scroll_wrap, _) = st.sync_node(5, 5, ws, None, false, wm, false);
+
+        let om = st.begin_children();
+        st.push_child(scroll_wrap);
+        let mut os = LayoutStyle::rune_base(FlexDirection::Column);
+        os.set_position_absolute();
+        os.set_inset(Rect { left: length(16.0), top: length(40.0), right: auto(), bottom: auto() });
+        os.set_min_width(length(160.0));
+        if let Some(mw) = max_w {
+            os.set_max_width(length(mw));
+        }
+        os.set_padding_all(4.0);
+        let (overlay, _) = st.sync_node(2, 2, os, None, false, om, false);
+
+        let root_m = st.begin_children();
+        st.push_child(overlay);
+        let mut root_s = LayoutStyle::rune_base(FlexDirection::Column);
+        root_s.set_size(Size::new(length(900.0), length(400.0)));
+        let (root, _) = st.sync_node(1, 0, root_s, None, false, root_m, false);
+        st.finish_flatten();
+
+        st.compute_layout(root, Size::new(AvailableSpace::Definite(900.0), AvailableSpace::Definite(400.0)), |inp, ctx, s| {
+            compute_leaf_layout(inp, s, |_, _| if ctx == Some(10) { Size::new(label_w, 16.0) } else { Size::ZERO })
+        });
+        (
+            st.box_layout(overlay),
+            st.box_layout(scroll_wrap),
+            st.box_layout(scroll_vp),
+            st.box_layout(label),
+            st.box_layout(shortcut),
+        )
+    };
+
+    // Clamped at max_width(220): percent wrappers resolve to 212 pt and the label shrinks to 172 pt.
+    let (ov, wrap, vp, lbl, sc) = run(Some(220.0), 500.0);
+    approx(ov.w, 220.0);
+    approx(wrap.w, 212.0);
+    approx(vp.w, 212.0);
+    approx(lbl.w, 172.0);
+    approx(sc.x, 172.0);
+    approx(sc.w, 40.0);
+
+    // Unbounded: grows to full intrinsic content width (500 + 40 + 8 = 548 pt).
+    let (ov, wrap, _, lbl, _) = run(None, 500.0);
+    approx(ov.w, 548.0);
+    approx(wrap.w, 540.0);
+    approx(lbl.w, 500.0);
+
+    // Short label: min_width(160) floors the overlay and percent wrapper resolves to 152 pt.
+    let (ov, wrap, _, lbl, _) = run(Some(220.0), 30.0);
+    approx(ov.w, 160.0);
+    approx(wrap.w, 152.0);
+    approx(lbl.w, 30.0);
+}
+
+#[test]
+fn oof_padding_floors_clamped_size_over_smaller_max_size() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let lm = st.begin_children();
+    let mut ls = LayoutStyle::rune_base(FlexDirection::Row);
+    ls.set_size(Size::new(length(5.0), length(5.0)));
+    let (leaf, _) = st.sync_node(3, 2, ls, None, false, lm, false);
+
+    let om = st.begin_children();
+    st.push_child(leaf);
+    let mut os = LayoutStyle::rune_base(FlexDirection::Column);
+    os.set_position_absolute();
+    os.set_inset(Rect { left: length(0.0), top: length(0.0), right: auto(), bottom: auto() });
+    os.set_padding_all(12.0);
+    os.set_max_width(length(10.0));
+    os.set_max_height(length(10.0));
+    let (overlay, _) = st.sync_node(2, 1, os, None, false, om, false);
+
+    let rm = st.begin_children();
+    st.push_child(overlay);
+    let mut rs = LayoutStyle::rune_base(FlexDirection::Column);
+    rs.set_size(Size::new(length(300.0), length(200.0)));
+    let (root, _) = st.sync_node(1, 0, rs, None, false, rm, false);
+    st.finish_flatten();
+
+    st.compute_layout(root, Size::new(AvailableSpace::Definite(300.0), AvailableSpace::Definite(200.0)), def_leaf);
+    approx(st.box_layout(overlay).w, 24.0);
+    approx(st.box_layout(overlay).h, 24.0);
+}

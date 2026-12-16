@@ -15,6 +15,13 @@ use crate::types::{
 use super::aspect::container_aspect_override;
 use super::{LayoutSolver, StepOutcome};
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OofPhase {
+    Ready,
+    Measuring { known: Size<Option<f32>>, avail: Size<AvailableSpace> },
+    LayingOut { final_size: Size<f32> },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct OofResumeState {
     pub(crate) container: SlotId,
@@ -28,13 +35,31 @@ pub(crate) struct OofResumeState {
     pub(crate) base: u32,
     pub(crate) cursor: u32,
     pub(crate) end: u32,
-    pub(crate) pending_known: Size<Option<f32>>,
+    pub(crate) phase: OofPhase,
     pub(crate) pending_area: Rect<f32>,
     pub(crate) pending_min: Size<Option<f32>>,
     pub(crate) pending_max: Size<Option<f32>>,
-    pub(crate) pending_pb: Size<f32>,
     pub(crate) pending_pad: Rect<f32>,
     pub(crate) pending_border: Rect<f32>,
+}
+
+#[inline]
+fn oof_layout_input(
+    run_mode: RunMode,
+    known_dimensions: Size<Option<f32>>,
+    cb_size: Size<f32>,
+    available_space: Size<AvailableSpace>,
+) -> LayoutInput {
+    LayoutInput {
+        run_mode,
+        sizing_mode: SizingMode::ContentSize,
+        axis: RequestedAxis::Both,
+        known_dimensions,
+        known_dimensions_are_definite: Size { width: true, height: true },
+        parent_size: cb_size.map(Some),
+        available_space,
+        vertical_margins_are_collapsible: Line::FALSE,
+    }
 }
 
 #[inline]
@@ -254,11 +279,10 @@ pub(crate) fn begin_oof_pass(
         base,
         cursor: base,
         end,
-        pending_known: Size::NONE,
+        phase: OofPhase::Ready,
         pending_area: Rect::ZERO,
         pending_min: Size::NONE,
         pending_max: Size::NONE,
-        pending_pb: Size::ZERO,
         pending_pad: Rect::ZERO,
         pending_border: Rect::ZERO,
     };
@@ -279,79 +303,98 @@ pub(crate) fn step_oof_pass(
     while state.cursor < state.end {
         let cand = solver.store.scratch.oof_list[state.cursor as usize];
         let child = SlotId::from_node(cand.node);
-        let mut c_out = if let Some(co) = child_out.take() {
-            co
-        } else {
-            let area = candidate_cb_area(solver, state.container, state.pos_area, child);
-            let cb_size = Size {
-                width: (area.right - area.left).max(0.0),
-                height: (area.bottom - area.top).max(0.0),
-            };
-            let cs = &solver.store.styles[child.0 as usize];
-            let pad = cs.padding().resolve_or_zero(Some(cb_size.width));
-            let border = cs.border().resolve_or_zero(Some(cb_size.width));
-            let pb = (pad + border).sum_axes();
-            let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb } else { Size::ZERO };
-            let ov = container_aspect_override(cs, cb_size.map(Some), Size::NONE, SizingMode::InherentSize);
-            let raw_size = ov.map_or_else(|| cs.size(), |o| o.size);
-            let ratio = ov.map_or_else(|| cs.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0), |o| o.aspect_ratio);
-            let min_sz = cs.min_size().maybe_resolve(cb_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj);
-            let max_sz = cs.max_size().maybe_resolve(cb_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj);
-            let mut style_sz = raw_size.maybe_resolve(cb_size).maybe_add(adj);
-            let ins = cs.inset();
-            let il = ins.left.resolve_to_option(Some(cb_size.width));
-            let ir = ins.right.resolve_to_option(Some(cb_size.width));
-            let it = ins.top.resolve_to_option(Some(cb_size.height));
-            let ib = ins.bottom.resolve_to_option(Some(cb_size.height));
-            let m = cs.margin().resolve_or_zero(Some(cb_size.width));
-            if style_sz.width.is_none() && let (Some(l), Some(r)) = (il, ir) {
-                style_sz.width = Some((cb_size.width - l - r - m.horizontal_axis_sum()).max(0.0));
-            }
-            if style_sz.height.is_none() && let (Some(t), Some(b)) = (it, ib) {
-                style_sz.height = Some((cb_size.height - t - b - m.vertical_axis_sum()).max(0.0));
-            }
-            let known = style_sz.maybe_apply_aspect_ratio(ratio).maybe_clamp(min_sz, max_sz).maybe_max(pb);
-            let avail = Size {
-                width: known
-                    .width
-                    .unwrap_or((cb_size.width - il.unwrap_or(0.0) - ir.unwrap_or(0.0) - m.horizontal_axis_sum()).max(0.0))
-                    .maybe_clamp(min_sz.width, max_sz.width),
-                height: known
-                    .height
-                    .unwrap_or((cb_size.height - it.unwrap_or(0.0) - ib.unwrap_or(0.0) - m.vertical_axis_sum()).max(0.0))
-                    .maybe_clamp(min_sz.height, max_sz.height),
-            };
-            let input = LayoutInput {
-                run_mode: RunMode::PerformLayout,
-                sizing_mode: SizingMode::ContentSize,
-                axis: RequestedAxis::Both,
-                known_dimensions: known,
-                known_dimensions_are_definite: Size {
-                    width: known.width.is_some(),
-                    height: known.height.is_some(),
-                },
-                parent_size: cb_size.map(Some),
-                available_space: avail.map(AvailableSpace::Definite),
-                vertical_margins_are_collapsible: Line::FALSE,
-            };
-            state.pending_known = known;
-            state.pending_area = area;
-            state.pending_min = min_sz;
-            state.pending_max = max_sz;
-            state.pending_pb = pb;
-            state.pending_pad = pad;
-            state.pending_border = border;
-            match solver.try_eval_immediate(child, input, false) {
-                Some(co) => co,
-                None => return StepOutcome::PushChild { slot: child, input, round_for_parent: false },
+        // Resolve indefinite axes via `ComputeSize` and clamp before `PerformLayout` so percentage
+        // descendants resolve against the final clamped border box (CSS Position 3 / Taffy 0.15).
+        let (mut c_out, size) = 'layout: loop {
+            match state.phase {
+                OofPhase::Ready => {
+                    let area = candidate_cb_area(solver, state.container, state.pos_area, child);
+                    let cb_size = Size {
+                        width: (area.right - area.left).max(0.0),
+                        height: (area.bottom - area.top).max(0.0),
+                    };
+                    let cs = &solver.store.styles[child.0 as usize];
+                    let pad = cs.padding().resolve_or_zero(Some(cb_size.width));
+                    let border = cs.border().resolve_or_zero(Some(cb_size.width));
+                    let pb = (pad + border).sum_axes();
+                    let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb } else { Size::ZERO };
+                    let ov = container_aspect_override(cs, cb_size.map(Some), Size::NONE, SizingMode::InherentSize);
+                    let raw_size = ov.map_or_else(|| cs.size(), |o| o.size);
+                    let ratio = ov.map_or_else(|| cs.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0), |o| o.aspect_ratio);
+                    let min_sz = cs
+                        .min_size()
+                        .maybe_resolve(cb_size)
+                        .maybe_apply_aspect_ratio(ratio)
+                        .maybe_add(adj)
+                        .or(pb.map(Some))
+                        .maybe_max(pb);
+                    let max_sz = cs.max_size().maybe_resolve(cb_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj);
+                    let mut style_sz = raw_size.maybe_resolve(cb_size).maybe_add(adj);
+                    let ins = cs.inset();
+                    let il = ins.left.resolve_to_option(Some(cb_size.width));
+                    let ir = ins.right.resolve_to_option(Some(cb_size.width));
+                    let it = ins.top.resolve_to_option(Some(cb_size.height));
+                    let ib = ins.bottom.resolve_to_option(Some(cb_size.height));
+                    let m = cs.margin().resolve_or_zero(Some(cb_size.width));
+                    if style_sz.width.is_none() && let (Some(l), Some(r)) = (il, ir) {
+                        style_sz.width = Some((cb_size.width - l - r - m.horizontal_axis_sum()).max(0.0));
+                    }
+                    if style_sz.height.is_none() && let (Some(t), Some(b)) = (it, ib) {
+                        style_sz.height = Some((cb_size.height - t - b - m.vertical_axis_sum()).max(0.0));
+                    }
+                    let known = style_sz.maybe_apply_aspect_ratio(ratio).maybe_clamp(min_sz, max_sz);
+                    let avail = Size {
+                        width: known
+                            .width
+                            .unwrap_or((cb_size.width - il.unwrap_or(0.0) - ir.unwrap_or(0.0) - m.horizontal_axis_sum()).max(0.0))
+                            .maybe_clamp(min_sz.width, max_sz.width),
+                        height: known
+                            .height
+                            .unwrap_or((cb_size.height - it.unwrap_or(0.0) - ib.unwrap_or(0.0) - m.vertical_axis_sum()).max(0.0))
+                            .maybe_clamp(min_sz.height, max_sz.height),
+                    }
+                    .map(AvailableSpace::Definite);
+                    state.pending_area = area;
+                    state.pending_min = min_sz;
+                    state.pending_max = max_sz;
+                    state.pending_pad = pad;
+                    state.pending_border = border;
+                    if let (Some(width), Some(height)) = (known.width, known.height) {
+                        let final_size = Size { width, height }.maybe_clamp(min_sz, max_sz);
+                        let input = oof_layout_input(RunMode::PerformLayout, final_size.map(Some), cb_size, avail);
+                        state.phase = OofPhase::LayingOut { final_size };
+                        match solver.try_eval_immediate(child, input, false) {
+                            Some(co) => break 'layout (co, final_size),
+                            None => return StepOutcome::PushChild { slot: child, input, round_for_parent: false },
+                        }
+                    }
+                    let input = oof_layout_input(RunMode::ComputeSize, known, cb_size, avail);
+                    state.phase = OofPhase::Measuring { known, avail };
+                    match solver.try_eval_immediate(child, input, false) {
+                        Some(co) => child_out = Some(co),
+                        None => return StepOutcome::PushChild { slot: child, input, round_for_parent: false },
+                    }
+                }
+                OofPhase::Measuring { known, avail } => {
+                    let measured = child_out.take().expect("oof measure output").size;
+                    let final_size = known.unwrap_or(measured).maybe_clamp(state.pending_min, state.pending_max);
+                    let cb_size = Size {
+                        width: (state.pending_area.right - state.pending_area.left).max(0.0),
+                        height: (state.pending_area.bottom - state.pending_area.top).max(0.0),
+                    };
+                    let input = oof_layout_input(RunMode::PerformLayout, final_size.map(Some), cb_size, avail);
+                    state.phase = OofPhase::LayingOut { final_size };
+                    match solver.try_eval_immediate(child, input, false) {
+                        Some(co) => break 'layout (co, final_size),
+                        None => return StepOutcome::PushChild { slot: child, input, round_for_parent: false },
+                    }
+                }
+                OofPhase::LayingOut { final_size } => {
+                    break 'layout (child_out.take().expect("oof layout output"), final_size);
+                }
             }
         };
-
-        let size = state
-            .pending_known
-            .unwrap_or(c_out.size)
-            .maybe_clamp(state.pending_min, state.pending_max)
-            .zip_map(state.pending_pb, f32::max);
+        state.phase = OofPhase::Ready;
         let area = state.pending_area;
         let cb_w = (area.right - area.left).max(0.0);
         let cb_h = (area.bottom - area.top).max(0.0);
