@@ -99,17 +99,17 @@ impl Cursor {
     pub(crate) fn indent(self, bytes: &[u8]) -> usize {
         let mut cols = self.partial_tab;
         let mut i = self.pos;
-        let mut c = self.col + self.partial_tab;
+        let mut c = self.col.saturating_add(self.partial_tab);
         while i < self.content_end {
             match bytes[i] {
                 b' ' => {
-                    cols += 1;
-                    c += 1;
+                    cols = cols.saturating_add(1);
+                    c = c.saturating_add(1);
                     i += 1;
                 }
                 b'\t' => {
                     let next = tab_stop(c);
-                    cols += next - c;
+                    cols = cols.saturating_add(next.saturating_sub(c));
                     c = next;
                     i += 1;
                 }
@@ -127,7 +127,7 @@ impl Cursor {
             if self.partial_tab > 0 {
                 let take = self.partial_tab.min(max_cols - skipped);
                 self.partial_tab -= take;
-                self.col += take;
+                self.col = self.col.saturating_add(take);
                 skipped += take;
                 continue;
             }
@@ -137,19 +137,19 @@ impl Cursor {
             match bytes[self.pos] {
                 b' ' => {
                     self.pos += 1;
-                    self.col += 1;
+                    self.col = self.col.saturating_add(1);
                     skipped += 1;
                 }
                 b'\t' => {
                     let next = tab_stop(self.col);
-                    let width = next - self.col;
+                    let width = next.saturating_sub(self.col);
                     self.pos += 1;
                     let want = max_cols - skipped;
                     if width <= want {
                         self.col = next;
                         skipped += width;
                     } else {
-                        self.col += want;
+                        self.col = self.col.saturating_add(want);
                         self.partial_tab = width - want;
                         skipped += want;
                     }
@@ -163,14 +163,14 @@ impl Cursor {
     /// Consumes all contiguous spaces and tabs from the current cursor position.
     pub(crate) fn skip_all_spaces(&mut self, bytes: &[u8]) {
         if self.partial_tab > 0 {
-            self.col += self.partial_tab;
+            self.col = self.col.saturating_add(self.partial_tab);
             self.partial_tab = 0;
         }
         while self.pos < self.content_end {
             match bytes[self.pos] {
                 b' ' => {
                     self.pos += 1;
-                    self.col += 1;
+                    self.col = self.col.saturating_add(1);
                 }
                 b'\t' => {
                     self.col = tab_stop(self.col);
@@ -185,7 +185,7 @@ impl Cursor {
     #[inline]
     pub(crate) fn advance_ascii(&mut self, count: usize) {
         self.pos += count;
-        self.col += count;
+        self.col = self.col.saturating_add(count);
     }
 
     #[inline]
@@ -478,7 +478,7 @@ pub(crate) fn match_footnote_def(src: &str, cursor: Cursor) -> Option<(&str, usi
     let after_colon = i + 2;
     // Advance by Unicode scalar count (`[`, `^`, label, `]`, `:`) rather than UTF-8 byte
     // length so a following tab snaps to the right 4-column stop (CommonMark §2.2).
-    c.col += chars + 4;
+    c.col = c.col.saturating_add(chars + 4);
     c.pos = after_colon;
     c.skip_spaces_up_to(bytes, 1);
     Some((label, def_start, c))

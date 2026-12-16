@@ -63,7 +63,7 @@ pub(crate) fn matches_end(kind: u8, line: &str) -> bool {
 pub(crate) enum TagScan {
     Matched(usize),
     NoMatch,
-    EofAngle,
+    EofAngle { saw_gt_in_quote: bool },
     EofSingleQuote,
     EofDoubleQuote,
 }
@@ -81,6 +81,7 @@ pub(crate) fn scan_open_tag_cached(
     let Some(mut i) = scan_tag_name(bytes, 1) else {
         return TagScan::NoMatch;
     };
+    let mut saw_gt_in_quote = false;
     loop {
         let ws_start = i;
         while i < bytes.len() && is_html_ws(bytes[i]) {
@@ -88,7 +89,7 @@ pub(crate) fn scan_open_tag_cached(
         }
         let had_ws = i > ws_start;
         if i >= bytes.len() {
-            return TagScan::EofAngle;
+            return TagScan::EofAngle { saw_gt_in_quote };
         }
         if bytes[i] == b'>' {
             return TagScan::Matched(i + 1);
@@ -120,7 +121,7 @@ pub(crate) fn scan_open_tag_cached(
             i += 1;
         }
         let Some(&quote) = bytes.get(i) else {
-            return TagScan::EofAngle;
+            return TagScan::EofAngle { saw_gt_in_quote };
         };
         if quote == b'\'' || quote == b'"' {
             if (quote == b'\'' && no_single_quote) || (quote == b'"' && no_double_quote) {
@@ -134,6 +135,9 @@ pub(crate) fn scan_open_tag_cached(
                     TagScan::EofDoubleQuote
                 };
             };
+            if !saw_gt_in_quote && bytes[i..i + rel].contains(&b'>') {
+                saw_gt_in_quote = true;
+            }
             i += rel + 1;
         } else {
             let val_start = i;

@@ -30,7 +30,7 @@ pub(crate) fn is_blank_slice(s: &[u8]) -> bool {
 /// Returns the next 4-column tab stop strictly after `col`.
 #[inline]
 pub(crate) const fn tab_stop(col: usize) -> usize {
-    (col & !3) + 4
+    (col & !3).saturating_add(4)
 }
 
 /// Returns `true` if `c` is Unicode whitespace per CommonMark 0.31.2 §2.1: any character
