@@ -439,6 +439,7 @@ fn render_gpu_dxbc_table(
     );
     out.push_str(&format_dxbc_entries("FLAT_ENTRIES", &flat.rows, "BuiltinDxbcEntry"));
     out.push('\n');
+    out.push_str("#[cfg(any(feature = \"uber-shaders\", test))]\n");
     out.push_str(&format_dxbc_entries("UBER_ENTRIES", &uber.rows, "BuiltinDxbcEntry"));
     out.push('\n');
     out.push_str(&format_dxbc_entries(

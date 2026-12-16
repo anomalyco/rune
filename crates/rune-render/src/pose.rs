@@ -345,6 +345,11 @@ impl Renderer {
         viewport: (u32, u32),
         plan: PosePlan,
     ) -> bool {
+        // FlatCore has no wide uber shader; reject pose arming so glyphs never draw as solid rects.
+        if matches!(self.uber, crate::variant::Uber::FlatCore) {
+            self.disarm_pose();
+            return false;
+        }
         // Direct caller entrypoint (unreachable in standard `rune` builds unless invoked
         // explicitly); internal `arm_and_draw_pose_cold` calls `arm_pose_ui_inner` behind the latch.
         rune_core::render_used::mark_retained_layer();
@@ -373,6 +378,7 @@ impl Renderer {
             || prefix.len() != plan.prefix_end as usize
             || plan.retained_start != plan.prefix_end
             || plan.retained_end as usize != prefix.len().saturating_add(retained.len())
+            || matches!(self.uber, crate::variant::Uber::FlatCore)
             || self.has_active_surfaces()
             || slices_have_pose_incompatible_markers(prefix, retained, suffix)
         {

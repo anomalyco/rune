@@ -279,6 +279,11 @@ impl Renderer {
         clear: [f32; 4],
         input: PoseArmInput<'_>,
     ) -> Option<ArmedPoseDraw> {
+        // FlatCore has no wide uber shader; reject pose arming so glyphs never draw as solid rects.
+        if matches!(self.uber, crate::variant::Uber::FlatCore) {
+            self.disarm_pose();
+            return None;
+        }
         rune_core::render_used::mark_retained_layer();
         self.arm_and_draw_pose_cold(device, queue, encoder, view, clear, input)
     }
@@ -319,7 +324,8 @@ impl Renderer {
     ) -> Option<ArmedPoseDraw> {
         // Reject pose-incompatible scroll-fade/effect/backdrop markers BEFORE clearing side tables
         // so scroll-fade-blur layers can never lose their side-table entry and silently degrade.
-        if super::slices_have_pose_incompatible_markers(input.prefix, input.retained, input.suffix)
+        if matches!(self.uber, crate::variant::Uber::FlatCore)
+            || super::slices_have_pose_incompatible_markers(input.prefix, input.retained, input.suffix)
         {
             self.disarm_pose();
             return None;

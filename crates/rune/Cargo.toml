@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -302,8 +302,8 @@ dbus = ["dep:rune-dbus", "rune-el/dbus"]
 # through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
 x11 = ["rune-window/x11", "rune-core/x11", "rune-transfer/x11"]
-# macOS and iOS: Rune's direct native Metal backend (no wgpu dependency).
-metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend"]
+# macOS and iOS: Rune's direct native Metal backend (implies `uber-shaders` until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`).
+metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend", "uber-shaders"]
 # Apple: opt-in direct native Metal backend forwarder (implies `metal-backend` and
 # `rune-render/direct-metal`).
 direct-metal = ["metal-backend", "rune-render/direct-metal"]
@@ -316,6 +316,12 @@ direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render/direct-vulkan"]
 # macOS and iOS: runtime WGSL->MSL translation via `rune_gpu::wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders from precompiled `.metallib` archives.
 metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-compiler"]
+# Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders across
+# `rune-gpu` and `rune-render`. On by default (and in `rune` unit tests via
+# `rune-render/test-hooks`); disable with `default-features = false` (such as
+# `examples/hello-400k`) so `Renderer` boots in `Uber::FlatCore` (`rect_fast` +
+# `glyph_compact_unfaded`) and lowers `Kind::Shadow` to an outset feathered `Kind::Rect`.
+uber-shaders = ["rune-gpu/uber-shaders", "rune-render/uber-shaders"]
 # Deprecated no-op compatibility aliases kept so existing manifests and CI commands continue to build
 # cleanly after retiring `wgpu`, `wgpu-hal`, and `naga`.
 gles = []

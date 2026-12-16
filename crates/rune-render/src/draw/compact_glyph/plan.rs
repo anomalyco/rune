@@ -1,7 +1,7 @@
 use super::super::classify::{COMPACT_MAX_STYLES, GlyphStyleKey, classify_glyph_instance};
 use super::{
     CompactGlyphInstance, CompactGlyphRun, CompactGlyphStyle, KIND_GLYPH_BITS, KIND_LAYER_BITS,
-    KIND_LAYER_END_BITS, MIN_COMPACT_GLYPH_RUN, StyleBlockTable,
+    EFFECTIVE_MIN_RUN, KIND_LAYER_END_BITS, StyleBlockTable,
 };
 use crate::Instance;
 
@@ -95,6 +95,9 @@ pub struct CompactGlyphPlan {
     /// Sync basis recorded by `prepare_compact_glyphs` so unchanged gray-only or short-LCD
     /// frames do not repack on every frame while `lcd_pipeline` stays `Unbuilt`.
     sync_basis: CompactSyncBasis,
+    /// Lowered `Kind::Shadow` vertex buffer retained across frames under `Uber::FlatCore`.
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    pub(crate) flat_shadows: Option<crate::draw::flat_shadows::FlatShadows>,
 }
 
 impl CompactGlyphPlan {
@@ -160,30 +163,38 @@ impl CompactGlyphPlan {
 
     #[inline]
     pub const fn matches_sync_basis(&self, effective_lcd: bool, lcd_pipeline_built: bool) -> bool {
-        matches!(
-            self.sync_basis,
-            CompactSyncBasis::Evaluated {
-                effective_lcd: e,
-                lcd_pipeline_built: b,
-            } if e == effective_lcd && b == lcd_pipeline_built
-        )
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        {
+            let _ = (effective_lcd, lcd_pipeline_built);
+            false
+        }
+        #[cfg(any(feature = "uber-shaders", test))]
+        {
+            matches!(
+                self.sync_basis,
+                CompactSyncBasis::Evaluated {
+                    effective_lcd: e,
+                    lcd_pipeline_built: b,
+                } if e == effective_lcd && b == lcd_pipeline_built
+            )
+        }
     }
 
     /// Scans `instances` in a single pass and packs every root-level (`layer_depth == 0`)
-    /// contiguous run of `>= MIN_COMPACT_GLYPH_RUN` eligible gray glyphs on the same atlas page.
+    /// contiguous run of `>= EFFECTIVE_MIN_RUN` eligible gray glyphs on the same atlas page.
     /// Reuses existing `Vec` capacities across frames.
     pub fn pack(&mut self, instances: &[Instance]) {
         self.pack_with_lcd(instances, false);
     }
 
     /// Scans `instances` in a single pass and packs every root-level or pure in-place
-    /// `Kind::Layer` contiguous run of `>= MIN_COMPACT_GLYPH_RUN` eligible gray (and, when
+    /// `Kind::Layer` contiguous run of `>= EFFECTIVE_MIN_RUN` eligible gray (and, when
     /// `allow_lcd` is true, subpixel LCD atlas) glyphs on the same atlas page.
     pub fn pack_with_lcd(&mut self, instances: &[Instance], allow_lcd: bool) {
         self.clear();
         self.packed_len = instances.len();
         self.packed_allow_lcd = allow_lcd;
-        if instances.len() < MIN_COMPACT_GLYPH_RUN {
+        if instances.len() < EFFECTIVE_MIN_RUN {
             return;
         }
         let _ = self.pack_tail(instances, 0, StyleBlockTable::new(), 0, allow_lcd, 0);
@@ -207,7 +218,7 @@ impl CompactGlyphPlan {
         first_dirty: usize,
         allow_lcd: bool,
     ) -> usize {
-        if instances.len() < MIN_COMPACT_GLYPH_RUN {
+        if instances.len() < EFFECTIVE_MIN_RUN {
             self.clear();
             self.packed_len = instances.len();
             self.packed_allow_lcd = allow_lcd;
@@ -334,7 +345,7 @@ impl CompactGlyphPlan {
             let block_base = (r.style_block as usize) * COMPACT_MAX_STYLES;
             let start_blen = if new_block { 0 } else { cur_table.len };
             if ws < cursor
-                || rlen < MIN_COMPACT_GLYPH_RUN
+                || rlen < EFFECTIVE_MIN_RUN
                 || we > instances.len()
                 || cs != running_glyphs
                 || cs + rlen > self.glyphs.len()
@@ -600,11 +611,11 @@ impl CompactGlyphPlan {
         cur_block: &mut u32,
     ) {
         let len = cand_keys.len();
-        if len < MIN_COMPACT_GLYPH_RUN {
+        if len < EFFECTIVE_MIN_RUN {
             return;
         }
         let mut rel_pos = 0usize;
-        while len - rel_pos >= MIN_COMPACT_GLYPH_RUN {
+        while len - rel_pos >= EFFECTIVE_MIN_RUN {
             let saved_glyphs = self.glyphs.len();
             let saved_styles = self.styles.len();
             let saved_block_len = table.len;
@@ -647,7 +658,7 @@ impl CompactGlyphPlan {
                 self.has_lcd_runs |= is_lcd;
                 break;
             }
-            if packed >= MIN_COMPACT_GLYPH_RUN {
+            if packed >= EFFECTIVE_MIN_RUN {
                 self.runs.push(CompactGlyphRun {
                     wide_start: wide_pos as u32,
                     wide_end: (wide_pos + packed) as u32,
@@ -661,7 +672,7 @@ impl CompactGlyphPlan {
                 self.run_inline_depth.push(inline_depth);
                 self.has_lcd_runs |= is_lcd;
                 rel_pos += packed;
-                if len - rel_pos >= MIN_COMPACT_GLYPH_RUN {
+                if len - rel_pos >= EFFECTIVE_MIN_RUN {
                     let next_base = ((*cur_block as usize) + 1) * COMPACT_MAX_STYLES;
                     self.styles.resize(next_base, CompactGlyphStyle::default());
                     *cur_block += 1;

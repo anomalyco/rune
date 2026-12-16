@@ -13,6 +13,7 @@ use super::*;
 /// idle outline texture shrinking, and `FillPass` atlas-mask rasterization.
 #[allow(clippy::type_complexity)]
 pub(crate) struct WindfoilRenderHooks {
+    #[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
     pub(crate) adopt_windfoil_for_atlas:
         fn(&mut Renderer, &rune_gpu::Device, &mut dyn GlyphAtlas) -> (bool, bool, bool),
     pub(crate) upload_outlines: fn(&mut Renderer, &rune_gpu::Device, &Staging, &mut dyn GlyphAtlas) -> bool,

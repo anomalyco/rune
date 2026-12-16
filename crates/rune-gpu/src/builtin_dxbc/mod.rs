@@ -121,10 +121,13 @@ pub fn register_builtin_dxbc_library(
 ///
 /// Flat-only binaries that never reference this call allow ThinLTO/FatLTO to dead-strip
 /// `uber_dx12.dxbc` and `UBER_ENTRIES` completely. Idempotent; no-op on non-Windows targets
-/// outside tests.
+/// or when the `uber-shaders` feature is disabled outside tests.
 #[inline]
 pub fn register_uber_dxbc_library() {
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(all(
+        any(target_os = "windows", test),
+        any(feature = "uber-shaders", test),
+    ))]
     {
         static UBER_ARCHIVE: &[u8] = include_bytes!("../shaders/uber_dx12.dxbc");
         static REGISTERED: OnceLock<()> = OnceLock::new();

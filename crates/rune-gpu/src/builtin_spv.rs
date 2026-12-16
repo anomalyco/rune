@@ -249,10 +249,13 @@ pub fn register_builtin_spv_library(
 ///
 /// Flat-only binaries that never reference this call allow ThinLTO/FatLTO to dead-strip
 /// `uber_vulkan.spv` and `UBER_ENTRIES` completely. Idempotent; no-op on non-Vulkan targets
-/// outside tests.
+/// or when the `uber-shaders` feature is disabled outside tests.
 #[inline]
 pub fn register_uber_spv_library() {
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android", test),
+        any(feature = "uber-shaders", test),
+    ))]
     {
         static UBER_ARCHIVE: &AlignedSpv<[u8]> =
             &AlignedSpv(*include_bytes!("shaders/uber_vulkan.spv"));

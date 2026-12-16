@@ -510,9 +510,9 @@ impl Renderer {
     }
 
     pub(crate) fn rotate_compact_glyphs(&mut self) {
-        if let Some(cg) = self.compact_glyphs.active_mut() {
-            cg.mark_force_recreate();
-        }
+        if let Some(cg) = self.compact_glyphs.active_mut() { cg.mark_force_recreate(); }
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        if let Some(s) = self.compact_glyphs.flat_shadows_slot_mut() { draw::flat_shadows::forget_slot(s, true); }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

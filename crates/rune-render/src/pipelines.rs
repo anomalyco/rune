@@ -102,25 +102,19 @@ impl Renderer {
         let uber_check_wake = shader_check::WakeSlot::default();
         #[cfg(target_arch = "wasm32")]
         let web_scopes = crate::host::push_web_scopes(device);
-        // The shader machine starts Classic; everywhere but macOS (whose default text keeps the
-        // Classic shader it always drew), it asks for Windfoil at once.
-        let (uber, windfoil) = if classic {
-            (variant::Uber::Classic, None)
-        } else {
-            Self::start_windfoil(device, &variant::BuildContext { format, vertex_entry, globals: &globals, stand_in: &stand_in, image_sampler: &image_sampler })
-        };
-        let (uber_key, built) = match windfoil {
-            Some(built) => (
-                cache::UberKey::Windfoil { precompiled: cache::windfoil_precompiled() },
-                Ok((built.bind_layout, built.layout, built.shader, built.pipeline)),
-            ),
-            None => {
-                let uber_key = cache::UberKey::Classic { precompiled: cache::classic_precompiled() };
-                #[cfg(any(test, feature = "test-hooks"))]
-                let refuse_classic = shader_check::refuse_classic();
-                #[cfg(not(any(test, feature = "test-hooks")))]
-                let refuse_classic = false;
-                let device_cache = (!refuse_classic).then(|| cache::for_device(device)).flatten();
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        let (uber, uber_key, built) = {
+            let _ = classic;
+            let uber_key = cache::UberKey::Classic { precompiled: false };
+            // FlatCore has no wide uber shader; reject init cleanly if the adapter cannot run the
+            // 2-group `glyph_compact_unfaded` pipeline rather than silently dropping text/shadows.
+            let built = if !crate::draw::compact_glyph::supports_compact_glyphs(device) {
+                Err(ShaderError {
+                    kind: shader_check::ShaderErrorKind::Rejected,
+                    message: "flat-core renderer requires compact glyph pipeline support (enable `uber-shaders`)".into(),
+                })
+            } else {
+                let device_cache = cache::for_device(device);
                 let pipe_key = cache::UberPipelineKey {
                     uber: uber_key,
                     format,
@@ -130,15 +124,13 @@ impl Renderer {
                 let cached_uber = device_cache.as_ref().and_then(|c| c.get_uber(uber_key));
                 let cached_pipe = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(pipe_key));
                 let built = match (cached_uber, cached_pipe) {
-                    (Some(u), Some(pipeline)) => {
-                        Ok((u.bind_layout, u.layout, u.shader, pipeline))
-                    }
+                    (Some(u), Some(pipeline)) => Ok((u.bind_layout, u.layout, u.shader, pipeline)),
                     (Some(u), None) => {
                         let mut shader = u.shader;
-                        let pipeline = shader_check::checked_sync(device, || {
+                        shader_check::checked_sync(device, || {
                             Self::build_uber_pipeline_lazy(device, uber_key, &u.layout, &mut shader, format, vertex_entry, Blend::SourceOver)
-                        });
-                        pipeline.map(|(pipeline, rebuilt)| {
+                        })
+                        .map(|(pipeline, rebuilt)| {
                             if let Some(c) = &device_cache {
                                 if rebuilt && let Some(s) = &shader {
                                     c.set_uber_shader(uber_key, s.clone());
@@ -155,9 +147,10 @@ impl Renderer {
                         });
                         let layouts = [Some(&bgl)];
                         let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(&layouts));
-                        let make_pipeline = |shader: &dxbc::Shaders| Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver);
-                        let res = metallib::uber_shader_and_pipeline(device, make_pipeline);
-                        res.map(|(shader, pipeline)| {
+                        variant::compile_flat(device, super::uber_wgsl::rect_fast(), |shader| {
+                            Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver)
+                        })
+                        .map(|(shader, pipeline)| {
                             if let Some(c) = &device_cache {
                                 c.put_uber(uber_key, cache::CachedUber {
                                     bind_layout: bgl.clone(),
@@ -171,8 +164,94 @@ impl Renderer {
                         })
                     }
                 };
-                (uber_key, built)
-            }
+                built.and_then(|(bgl, layout, shader, pipeline)| {
+                    if crate::draw::compact_glyph::CompactGlyphGpu::ensure_flat_core_pipeline(device, uber_key, &bgl, format) {
+                        Ok((bgl, layout, shader, pipeline))
+                    } else {
+                        Err(ShaderError {
+                            kind: shader_check::ShaderErrorKind::Rejected,
+                            message: format!("flat-core renderer failed to build compact glyph pipeline for {format:?} (enable `uber-shaders`)"),
+                        })
+                    }
+                })
+            };
+            (variant::Uber::FlatCore, uber_key, built)
+        };
+        #[cfg(any(feature = "uber-shaders", test))]
+        let (uber, uber_key, built) = {
+            // The shader machine starts Classic; everywhere but macOS (whose default text keeps the
+            // Classic shader it always drew), it asks for Windfoil at once.
+            let (uber, windfoil) = if classic {
+                (variant::Uber::Classic, None)
+            } else {
+                Self::start_windfoil(device, &variant::BuildContext { format, vertex_entry, globals: &globals, stand_in: &stand_in, image_sampler: &image_sampler })
+            };
+            let (uber_key, built) = match windfoil {
+                Some(built) => (
+                    cache::UberKey::Windfoil { precompiled: cache::windfoil_precompiled() },
+                    Ok((built.bind_layout, built.layout, built.shader, built.pipeline)),
+                ),
+                None => {
+                    let uber_key = cache::UberKey::Classic { precompiled: cache::classic_precompiled() };
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    let refuse_classic = shader_check::refuse_classic();
+                    #[cfg(not(any(test, feature = "test-hooks")))]
+                    let refuse_classic = false;
+                    let device_cache = (!refuse_classic).then(|| cache::for_device(device)).flatten();
+                    let pipe_key = cache::UberPipelineKey {
+                        uber: uber_key,
+                        format,
+                        vertex_entry,
+                        blend: Blend::SourceOver,
+                    };
+                    let cached_uber = device_cache.as_ref().and_then(|c| c.get_uber(uber_key));
+                    let cached_pipe = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(pipe_key));
+                    let built = match (cached_uber, cached_pipe) {
+                        (Some(u), Some(pipeline)) => {
+                            Ok((u.bind_layout, u.layout, u.shader, pipeline))
+                        }
+                        (Some(u), None) => {
+                            let mut shader = u.shader;
+                            let pipeline = shader_check::checked_sync(device, || {
+                                Self::build_uber_pipeline_lazy(device, uber_key, &u.layout, &mut shader, format, vertex_entry, Blend::SourceOver)
+                            });
+                            pipeline.map(|(pipeline, rebuilt)| {
+                                if let Some(c) = &device_cache {
+                                    if rebuilt && let Some(s) = &shader {
+                                        c.set_uber_shader(uber_key, s.clone());
+                                    }
+                                    c.put_uber_pipeline(pipe_key, pipeline.clone());
+                                }
+                                (u.bind_layout, u.layout, shader, pipeline)
+                            })
+                        }
+                        (None, _) => {
+                            let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+                                label: None,
+                                entries: &metallib::uber_bind_entries(),
+                            });
+                            let layouts = [Some(&bgl)];
+                            let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(&layouts));
+                            let make_pipeline = |shader: &dxbc::Shaders| Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver);
+                            let res = metallib::uber_shader_and_pipeline(device, make_pipeline);
+                            res.map(|(shader, pipeline)| {
+                                if let Some(c) = &device_cache {
+                                    c.put_uber(uber_key, cache::CachedUber {
+                                        bind_layout: bgl.clone(),
+                                        layout: layout.clone(),
+                                        shader: Some(shader.clone()),
+                                        source: variant::Source::Compiled,
+                                    });
+                                    c.put_uber_pipeline(pipe_key, pipeline.clone());
+                                }
+                                (bgl, layout, Some(shader), pipeline)
+                            })
+                        }
+                    };
+                    (uber_key, built)
+                }
+            };
+            (uber, uber_key, built)
         };
         #[cfg(target_arch = "wasm32")]
         if let Some(scopes) = web_scopes {
@@ -302,33 +381,43 @@ impl Renderer {
         uber: cache::UberKey,
         mut make_pipeline: impl FnMut(&dxbc::Shaders) -> T,
     ) -> (dxbc::Shaders, T) {
-        let wgsl = match uber {
-            cache::UberKey::Windfoil { precompiled } => {
-                #[cfg(target_os = "windows")]
-                if precompiled && let Some(pair) = dxbc::uber(device, &mut make_pipeline) {
-                    return pair;
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        {
+            let _ = uber;
+            let shader = dxbc::Shaders::from_flat_wgsl(device, Some("rect fast"), super::uber_wgsl::rect_fast());
+            let built = make_pipeline(&shader);
+            (shader, built)
+        }
+        #[cfg(any(feature = "uber-shaders", test))]
+        {
+            let wgsl = match uber {
+                cache::UberKey::Windfoil { precompiled } => {
+                    #[cfg(target_os = "windows")]
+                    if precompiled && let Some(pair) = dxbc::uber(device, &mut make_pipeline) {
+                        return pair;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if precompiled && let Some((m, p)) = super::windfoil_metallib::load(device, &mut make_pipeline) {
+                        return (dxbc::Shaders::one(m), p);
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    let _ = precompiled;
+                    variant::windfoil_wgsl()
                 }
-                #[cfg(target_os = "macos")]
-                if precompiled && let Some((m, p)) = super::windfoil_metallib::load(device, &mut make_pipeline) {
-                    return (dxbc::Shaders::one(m), p);
+                cache::UberKey::Classic { precompiled } => {
+                    #[cfg(target_os = "macos")]
+                    if precompiled && let Some(pair) = metallib::try_classic_uber(device, &mut make_pipeline) {
+                        return pair;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = precompiled;
+                    metallib::uber_wgsl()
                 }
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                let _ = precompiled;
-                variant::windfoil_wgsl()
-            }
-            cache::UberKey::Classic { precompiled } => {
-                #[cfg(target_os = "macos")]
-                if precompiled && let Some(pair) = metallib::try_classic_uber(device, &mut make_pipeline) {
-                    return pair;
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = precompiled;
-                metallib::uber_wgsl()
-            }
-        };
-        let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
-        let built = make_pipeline(&shader);
-        (shader, built)
+            };
+            let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
+            let built = make_pipeline(&shader);
+            (shader, built)
+        }
     }
 
     /// Builds an uber `RenderPipeline` using `*shader` when resident, or otherwise pulls a
@@ -538,6 +627,21 @@ impl Renderer {
             }
         };
         let old_format = self.format;
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        if !crate::draw::compact_glyph::CompactGlyphGpu::ensure_flat_core_pipeline(
+            device,
+            self.uber_key,
+            &self.bind_layout,
+            format,
+        ) {
+            if from_extra {
+                self.extra.push((format, next));
+            }
+            return Err(ShaderError {
+                kind: shader_check::ShaderErrorKind::Rejected,
+                message: format!("flat-core renderer failed to build compact glyph pipeline for {format:?} (enable `uber-shaders`)"),
+            });
+        }
         if !self.promote_compact_glyph_format(device, old_format, format) {
             if from_extra {
                 self.extra.push((format, next));

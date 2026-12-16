@@ -6,18 +6,25 @@ license.workspace = true
 description = "Direct GPU backends (Metal, DX12, Vulkan, WebGPU, Noop), adapter selection, and zero-dependency WGSL compiler for Rune."
 
 [features]
-default = ["metal-backend", "metal-wgsl-compiler", "wgsl-compiler"]
-# macOS and iOS: Rune's direct native Metal backend.
+default = ["metal-backend", "metal-wgsl-compiler", "uber-shaders", "wgsl-compiler"]
+# macOS and iOS: Rune's direct native Metal backend (implies `uber-shaders` until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`).
 metal-backend = [
     "dep:libc",
     "rune-objc/core-graphics",
     "rune-objc/foundation",
     "rune-objc/metal",
     "rune-objc/quartz-core",
+    "uber-shaders",
 ]
 # macOS and iOS: enable runtime WGSL->MSL translation via `rune_gpu::wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders solely from precompiled `.metallib` archives.
 metal-wgsl-compiler = ["wgsl-compiler"]
+# Precompiled full uber, pinned per-kind, LCD glyph, and blit/clear shader archives
+# (`uber_vulkan.spv` on Linux/Android, `uber_dx12.dxbc` on Windows). On by default (and in
+# unit-test builds); disable (`default-features = false`) so lean builds ship only the tiny
+# flat-core archive (`builtin_flat_{vulkan.spv,dx12.dxbc}`) and `register_uber_*_library`
+# compiles to a no-op.
+uber-shaders = []
 # Runtime WGSL compiler (`rune_gpu::wgsl`) for custom or unarchived shaders across DX12, Metal,
 # and Vulkan. Disable (`default-features = false`) on lean builds backed strictly by precompiled
 # `.dxbc`/`.metallib`/`.spv` shader archives.

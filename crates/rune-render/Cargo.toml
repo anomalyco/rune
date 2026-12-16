@@ -6,7 +6,7 @@ license.workspace = true
 description = "Window-free instanced GPU renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
 
 [features]
-default = ["media", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default"]
+default = ["media", "metal-backend", "metal-wgsl-compiler", "uber-shaders", "wgsl-compiler", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default"]
 # A measuring build's heap dumps (`procwatch`'s `alloc-sites`) also list renderer GPU pool allocations.
 alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
@@ -17,14 +17,20 @@ gles = []
 # `Renderer::{build_surfaces,prepare_surfaces,surface_texture}`). On by default; off, `rune-media`
 # is omitted from the dependency graph and native-surface renderer hooks compile out.
 media = ["dep:rune-media"]
-# macOS and iOS: interoperate with Rune's native Metal backend (precompiled native metallibs and raw device checks).
-metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend"]
+# macOS and iOS: interoperate with Rune's native Metal backend (implies `uber-shaders` until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`).
+metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "uber-shaders"]
 # Apple: opt-in direct native Metal backend (standard `target_vendor = "apple"` + `metal-backend` cfg).
 direct-metal = ["metal-backend"]
 # Windows: opt-in direct static DX12 backend, forwarded to `rune-gpu/direct-dx12`.
 direct-dx12 = ["rune-gpu/direct-dx12"]
 # Linux/Android: opt-in direct static Vulkan backend.
 direct-vulkan = []
+# Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders
+# (`uber_wgsl_gen.rs.inc` plus `rune-gpu/uber-shaders`). On by default (and in unit-test /
+# `test-hooks` builds); disable (`default-features = false`) so `Renderer` boots in
+# `Uber::FlatCore` (`rect_fast` + `glyph_compact_unfaded`) and lowers `Kind::Shadow` to an
+# outset feathered `Kind::Rect`.
+uber-shaders = ["rune-gpu/uber-shaders"]
 # Runtime WGSL shader compiler (`naga`) for custom shaders on direct native backends.
 # Off on lean direct-backend builds (`direct-metal`, `direct-dx12`, `direct-vulkan`),
 # `rune-render` emits `"b3:<64-hex>"` sentinels instead of raw WGSL source strings.
@@ -36,7 +42,7 @@ test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
 test-gpu-noop = ["rune-gpu/test-gpu-noop"]
 # Exposes internal renderer modules and counters to `rune`'s unit test suite (`[dev-dependencies]` only).
-test-hooks = ["rune-image/test-hooks", "rune-gpu/wgsl-compiler"]
+test-hooks = ["rune-image/test-hooks", "rune-gpu/wgsl-compiler", "uber-shaders"]
 # Deprecated no-op alias (wasm32 uses direct WebGPU).
 webgl = []
 # Deprecated no-op alias (Apple uses direct Metal).

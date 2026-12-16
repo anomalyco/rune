@@ -27,8 +27,16 @@ include!("uber/dxbc_pinned_hash.rs");
 #[cfg(target_os = "windows")]
 #[inline]
 fn lookup_uber_dxbc(key: &str) -> Option<&'static [u8]> {
-    rune_gpu::register_uber_shader_library();
-    rune_gpu::builtin_dxbc::lookup_builtin_dxbc_key(key)
+    #[cfg(any(feature = "uber-shaders", test))]
+    {
+        rune_gpu::register_uber_shader_library();
+        rune_gpu::builtin_dxbc::lookup_builtin_dxbc_key(key)
+    }
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    {
+        let _ = key;
+        None
+    }
 }
 
 /// Precompiled Windfoil uber vertex stage, resolved from `rune-gpu`'s lazy `uber_dx12.dxbc`.
@@ -171,6 +179,7 @@ pub(crate) fn shader_from_wgsl(
     label: Option<&str>,
     wgsl: &str,
 ) -> rune_gpu::ShaderModule {
+    #[cfg(any(feature = "uber-shaders", test))]
     rune_gpu::register_uber_shader_library();
     shader_from_flat_wgsl(device, label, wgsl)
 }

@@ -44,6 +44,14 @@ pub use plan::{CompactGlyphPlan, CompactSyncBasis};
 /// switch for 1–7 glyph labels.
 pub const MIN_COMPACT_GLYPH_RUN: usize = 8;
 
+/// Effective minimum compact glyph run length. When `uber-shaders` is disabled, the primary
+/// `Uber::FlatCore` pipeline (`rect_fast`) cannot render wide glyphs, so runs of length `>= 1`
+/// route through `glyph_compact_unfaded`.
+#[cfg(any(feature = "uber-shaders", test))]
+pub(super) const EFFECTIVE_MIN_RUN: usize = MIN_COMPACT_GLYPH_RUN;
+#[cfg(not(any(feature = "uber-shaders", test)))]
+pub(super) const EFFECTIVE_MIN_RUN: usize = 1;
+
 /// Fixed size of one dynamic uniform style block (`64 * 64 B = 4 KiB`), well below WebGL2 /
 /// GLES 3.0's 16 KiB minimum `MAX_UNIFORM_BLOCK_SIZE`.
 pub const COMPACT_STYLE_BLOCK_BYTES: u64 = (COMPACT_MAX_STYLES as u64) * COMPACT_STYLE_ENTRY_BYTES;
@@ -297,7 +305,7 @@ pub fn for_each_draw_segment(
 
 #[inline]
 fn has_compact_candidate(instances: &[Instance], lcd_only: bool) -> bool {
-    if instances.len() < MIN_COMPACT_GLYPH_RUN {
+    if instances.len() < EFFECTIVE_MIN_RUN {
         return false;
     }
     let mut inline_depth = 0usize;
@@ -317,7 +325,7 @@ fn has_compact_candidate(instances: &[Instance], lcd_only: bool) -> bool {
                     && inst.params[3] >= 0.0));
         if matches {
             run += 1;
-            if run >= MIN_COMPACT_GLYPH_RUN {
+            if run >= EFFECTIVE_MIN_RUN {
                 if inline_depth == 0 {
                     return true;
                 }
@@ -529,7 +537,7 @@ pub(super) fn scan_reclip_gap(
                 run_page = page;
                 run_lcd = is_lcd;
             }
-            if run >= MIN_COMPACT_GLYPH_RUN {
+            if run >= EFFECTIVE_MIN_RUN {
                 return false;
             }
         } else {
