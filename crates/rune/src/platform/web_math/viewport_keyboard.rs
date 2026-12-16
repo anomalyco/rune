@@ -625,6 +625,112 @@ pub(crate) fn resolve_web_surface_geometry(
     Some(WebSurfaceGeometry { physical: raw_physical, viewport, scale })
 }
 
+/// Rescales a physical pixel size recorded at `from_scale` to `to_scale`, preserving zero axes and
+/// sanitizing non-positive/non-finite scales via [`sanitize_device_scale`].
+#[inline]
+pub(crate) fn rescale_physical_size(size: (u32, u32), from_scale: f32, to_scale: f32) -> (u32, u32) {
+    let (from, to) = (sanitize_device_scale(from_scale), sanitize_device_scale(to_scale));
+    if (to - from).abs() <= 1e-6 { return size; }
+    let ratio = to as f64 / from as f64;
+    let axis = |v: u32| if v == 0 { 0 } else { (v as f64 * ratio).round().clamp(1.0, u32::MAX as f64) as u32 };
+    (axis(size.0), axis(size.1))
+}
+
+/// Resolves an `App::web_document` layout viewport height in CSS points: prefers `large_viewport`
+/// (`100lvh`), then `live_window_inner_h` (`window.innerHeight`, avoiding the canvas's own
+/// overscan-inflated height), falling back to `fallback_inner_h / fallback_scale`.
+#[inline]
+pub(crate) fn resolve_document_view_css(
+    large_viewport: f32,
+    live_window_inner_h: Option<f32>,
+    fallback_inner_h: u32,
+    fallback_scale: f32,
+) -> f32 {
+    if large_viewport.is_finite() && large_viewport > 0.0 { return large_viewport; }
+    if let Some(ih) = live_window_inner_h && ih.is_finite() && ih > 0.0 { return ih; }
+    if fallback_inner_h == 0 { 0.0 } else { fallback_inner_h as f32 / sanitize_device_scale(fallback_scale) }
+}
+
+/// Replaces stale pre-DPR axes in a host-reported physical `inner_size` when DPR changes from
+/// `prev_device_scale` to `device_scale` (e.g. a DOM `"dpr"` event preceding `ResizeObserver`).
+pub(crate) fn normalize_reported_physical_for_dpr(
+    reported: (u32, u32),
+    css_rect: Option<(f32, f32)>,
+    prev_physical: (u32, u32),
+    prev_device_scale: f32,
+    device_scale: f32,
+) -> (u32, u32) {
+    let (prev, next) = (sanitize_device_scale(prev_device_scale), sanitize_device_scale(device_scale));
+    if (next - prev).abs() <= 1e-6 { return reported; }
+    match css_rect {
+        Some((w, h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+            let fix = |got: u32, side: f32| {
+                let want_prev = (side as f64 * prev as f64).round().clamp(1.0, u32::MAX as f64);
+                let want_next = (side as f64 * next as f64).round().clamp(1.0, u32::MAX as f64);
+                if (got as f64 - want_prev).abs() < (got as f64 - want_next).abs() { want_next as u32 } else { got }
+            };
+            (fix(reported.0, w), fix(reported.1, h))
+        }
+        None if reported == prev_physical && reported.0 > 0 && reported.1 > 0 => {
+            rescale_physical_size(reported, prev, next)
+        }
+        _ => reported,
+    }
+}
+
+/// Reconciled CSS viewport and `canvas.style.height` band (CSS points) for `App::web_document`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DocumentSurfaceSync {
+    pub(crate) viewport: (f32, f32),
+    pub(crate) band_css: f32,
+}
+
+/// Whether `App::web_document` keeps a taller GPU backing store on a same-width shrink: only on
+/// visible, non-resuming touch (`hover_none`) surfaces with unchanged scale, `current.1 <= max_dim`,
+/// and shrink `< MIN_RESIZE_KB_FOCUSED` (transient mobile URL bars without `100lvh`). Desktop,
+/// zoom, DPR, covered/resuming, and large mobile shrinks resize CSS and backing store together.
+#[inline]
+pub(crate) fn should_preserve_document_surface_height(
+    current: (u32, u32),
+    next: (u32, u32),
+    prev_scale: f32,
+    next_scale: f32,
+    hover_none: bool,
+    covered_or_resuming: bool,
+    max_dim: u32,
+) -> bool {
+    let (prev, next_s) = (sanitize_device_scale(prev_scale), sanitize_device_scale(next_scale));
+    hover_none
+        && !covered_or_resuming
+        && next.0 == current.0
+        && next.1 < current.1
+        && current.1 <= max_dim.max(1)
+        && (next_s - prev).abs() <= 1e-6
+        && (current.1 - next.1) as f32 / next_s < MIN_RESIZE_KB_FOCUSED
+}
+
+/// Reconciles `geom` and `target_band` against `actual_physical` (clamped `>= 1`) so
+/// `canvas.style.height`, `set_band`, and `set_viewport` stay 1:1 without vertical squash.
+#[inline]
+pub(crate) fn reconcile_document_surface_viewport(
+    geom: WebSurfaceGeometry,
+    actual_physical: (u32, u32),
+    target_band: f32,
+) -> DocumentSurfaceSync {
+    let scale = sanitize_device_scale(geom.scale);
+    let (w_px, h_px) = (actual_physical.0.max(1), actual_physical.1.max(1));
+    if (w_px, h_px) == geom.physical {
+        let band_css = if target_band.is_finite() && target_band > 0.0 && (geom.viewport.1 - target_band).abs() <= 1.0 {
+            target_band
+        } else {
+            geom.viewport.1
+        };
+        return DocumentSurfaceSync { viewport: geom.viewport, band_css };
+    }
+    let viewport = (w_px as f32 / scale, h_px as f32 / scale);
+    DocumentSurfaceSync { viewport, band_css: viewport.1 }
+}
+
 /// Converts a winit physical pointer/touch coordinate (reported at `winit_scale`, i.e. browser
 /// `devicePixelRatio`) into Rune's physical backing-store coordinate space (`surface_scale`).
 #[inline]

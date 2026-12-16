@@ -483,3 +483,226 @@ fn pinch_pixel_budget_rounding_overshoot_and_native_max_dim_aspect_ratio_and_qua
     assert_eq!((g_lo.scale, g_lo.physical), (2.0, (1600, 1200)));
     assert_eq!((g_hi.scale, g_hi.physical), (2.25, (1800, 1350)));
 }
+
+#[test]
+fn web_document_view_css_prefers_large_viewport_then_inner_height_then_pre_dpr_fallback() {
+    use super::viewport_keyboard::resolve_document_view_css;
+
+    // 100lvh wins over window.innerHeight and the canvas's own overscan-inflated physical height.
+    assert_eq!(resolve_document_view_css(900.0, Some(844.0), 2824, 2.0), 900.0);
+    // Without 100lvh (0, negative, or non-finite), live window.innerHeight wins over canvas height.
+    assert_eq!(resolve_document_view_css(0.0, Some(844.0), 2824, 2.0), 844.0);
+    assert_eq!(resolve_document_view_css(-10.0, Some(844.0), 2824, 2.0), 844.0);
+    assert_eq!(resolve_document_view_css(f32::NAN, Some(844.0), 2824, 2.0), 844.0);
+    assert_eq!(resolve_document_view_css(f32::INFINITY, Some(844.0), 2824, 2.0), 844.0);
+    // When both viewport heights are absent, divide by the pre-DPR fallback scale (not new DPR).
+    assert_eq!(resolve_document_view_css(0.0, None, 900, 1.0), 900.0);
+    assert_eq!(resolve_document_view_css(0.0, Some(0.0), 1800, 2.0), 900.0);
+    assert_eq!(resolve_document_view_css(0.0, Some(f32::INFINITY), 900, 1.0), 900.0);
+    // Zero fallback stays zero; invalid fallback scales default safely to 1.0.
+    assert_eq!(resolve_document_view_css(0.0, None, 0, 2.0), 0.0);
+    for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(resolve_document_view_css(0.0, None, 900, bad), 900.0);
+    }
+}
+
+#[test]
+fn web_document_band_grow_shrink_grow_keeps_css_and_physical_heights_synced() {
+    use super::startup::band_css_for_view;
+    use super::viewport_keyboard::{
+        DocumentSurfaceSync, reconcile_document_surface_viewport, resolve_web_surface_geometry,
+        should_preserve_document_surface_height,
+    };
+    use super::{SurfaceHealth, WebResizeSurfaceAction, plan_web_surface_resize};
+
+    const SKIRT: f32 = 256.0;
+    let ready = SurfaceHealth::default();
+
+    let step = |current: (u32, u32),
+                css_w: f32,
+                view: f32,
+                prev_scale: f32,
+                scale: f32,
+                hover_none: bool,
+                covered: bool,
+                max_dim: u32|
+     -> (WebResizeSurfaceAction, (u32, u32), DocumentSurfaceSync, f32) {
+        let (_, target_band) = band_css_for_view(view, scale, SKIRT, max_dim);
+        let band_px = (target_band as f64 * scale as f64)
+            .round()
+            .clamp(1.0, u32::MAX as f64) as u32;
+        let geom = resolve_web_surface_geometry(
+            (current.0, band_px),
+            Some((css_w, target_band)),
+            scale,
+            1.0,
+            false,
+            max_dim,
+        )
+        .expect("document geometry");
+        let preserve = should_preserve_document_surface_height(
+            current,
+            geom.physical,
+            prev_scale,
+            geom.scale,
+            hover_none,
+            covered,
+            max_dim,
+        );
+        let action = plan_web_surface_resize(
+            rune_gpu::Backend::BrowserWebGpu,
+            current,
+            geom.physical,
+            preserve,
+            covered,
+            false,
+            ready,
+        );
+        let actual = match action {
+            WebResizeSurfaceAction::Configure { size }
+            | WebResizeSurfaceAction::DeferConfigureWhileCovered { size } => size,
+            WebResizeSurfaceAction::Keep => current,
+        };
+        let sync = reconcile_document_surface_viewport(geom, actual, target_band);
+        (action, actual, sync, geom.scale)
+    };
+
+    // Desktop grow -> shrink -> 1-px shrink -> grow at DPR 2.0: CSS & physical track together.
+    let (a0, s0, d0, k0) = step((2400, 2224), 1200.0, 1200.0, 2.0, 2.0, false, false, 8192);
+    assert_eq!(a0, WebResizeSurfaceAction::Configure { size: (2400, 3424) });
+    assert_eq!((s0, d0.band_css, d0.viewport), ((2400, 3424), 1712.0, (1200.0, 1712.0)));
+
+    let (a1, s1, d1, k1) = step(s0, 1200.0, 400.0, k0, 2.0, false, false, 8192);
+    assert_eq!(a1, WebResizeSurfaceAction::Configure { size: (2400, 1824) });
+    assert_eq!((s1, d1.band_css, d1.viewport), ((2400, 1824), 912.0, (1200.0, 912.0)));
+
+    // 1-CSS-px shrink is not swallowed by stale backing-store tolerance.
+    let (a2, s2, d2, k2) = step(s1, 1200.0, 399.0, k1, 2.0, false, false, 8192);
+    assert_eq!(a2, WebResizeSurfaceAction::Configure { size: (2400, 1822) });
+    assert_eq!((s2, d2.band_css, d2.viewport), ((2400, 1822), 911.0, (1200.0, 911.0)));
+
+    let (a3, s3, d3, _) = step(s2, 1200.0, 900.0, k2, 2.0, false, false, 8192);
+    assert_eq!(a3, WebResizeSurfaceAction::Configure { size: (2400, 2824) });
+    assert_eq!((s3, d3.band_css, d3.viewport), ((2400, 2824), 1412.0, (1200.0, 1412.0)));
+
+    // Browser zoom-in (1x -> 2x): stale 100lvh=900 spikes to (1200, 2824), then updated 100lvh=450
+    // shrinks cleanly back to (1200, 1924) instead of squashing or staying stuck at 2824.
+    let (_, zs0, zd0, zk0) = step((1200, 1412), 600.0, 900.0, 1.0, 2.0, false, false, 8192);
+    assert_eq!((zs0, zd0.band_css), ((1200, 2824), 1412.0));
+    let (za1, zs1, zd1, zk1) = step(zs0, 600.0, 450.0, zk0, 2.0, false, false, 8192);
+    assert_eq!(za1, WebResizeSurfaceAction::Configure { size: (1200, 1924) });
+    assert_eq!((zs1, zd1.band_css), ((1200, 1924), 962.0));
+    // Zoom-out (2x -> 1x) at unchanged physical width 1200 also shrinks cleanly.
+    let (za2, zs2, zd2, _) = step(zs1, 1200.0, 900.0, zk1, 1.0, false, false, 8192);
+    assert_eq!(za2, WebResizeSurfaceAction::Configure { size: (1200, 1412) });
+    assert_eq!((zs2, zd2.band_css), ((1200, 1412), 1412.0));
+
+    // max_dim clamp when view exceeds max_dim / scale keeps CSS & physical isotropically aligned.
+    let (_, cs0, cd0, ck0) = step((1000, 2000), 1000.0, 2000.0, 2.0, 2.0, false, false, 2048);
+    assert_eq!(cs0, (1024, 2048));
+    assert_eq!(cd0.band_css, 2000.0);
+    assert!((cd0.viewport.0 - 1000.0).abs() < 0.01 && (cd0.viewport.1 - 2000.0).abs() < 0.01);
+    let (_, cs1, cd1, _) = step(cs0, 1000.0, 500.0, ck0, 2.0, false, false, 2048);
+    assert_eq!((cs1, cd1.band_css), ((2000, 2024), 1012.0));
+
+    // Mobile (hover_none): minor toolbar shrink (< 100 CSS pt) keeps the swapchain AND keeps CSS
+    // band height + viewport aligned to kept.1 / scale (zero vertical squash).
+    let (ma0, ms0, md0, mk0) = step((1179, 4068), 393.0, 756.0, 3.0, 3.0, true, false, 8192);
+    assert_eq!(ma0, WebResizeSurfaceAction::Keep);
+    assert_eq!((ms0, md0.band_css, md0.viewport), ((1179, 4068), 1356.0, (393.0, 1356.0)));
+    // Exact 100 CSS pt shrink and split-screen shrink (>= 100 CSS pt) reconfigure and shrink both.
+    let (ma1, ms1, md1, _) = step(ms0, 393.0, 744.0, mk0, 3.0, true, false, 8192);
+    assert_eq!(ma1, WebResizeSurfaceAction::Configure { size: (1179, 3768) });
+    assert_eq!((ms1, md1.band_css), ((1179, 3768), 1256.0));
+    let (ma2, ms2, md2, _) = step(ms0, 393.0, 422.0, mk0, 3.0, true, false, 8192);
+    assert_eq!(ma2, WebResizeSurfaceAction::Configure { size: (1179, 2802) });
+    assert_eq!((ms2, md2.band_css), ((1179, 2802), 934.0));
+
+    // Covered WebGPU surface records the shrunk height without allocating swap buffers.
+    let (ca, cs, cd, _) = step(ms0, 393.0, 756.0, mk0, 3.0, true, true, 8192);
+    assert_eq!(ca, WebResizeSurfaceAction::DeferConfigureWhileCovered { size: (1179, 3804) });
+    assert_eq!((cs, cd.band_css), ((1179, 3804), 1268.0));
+
+    // Never preserve a backing store whose height exceeds max_dim or across a scale change, and
+    // reconcile clamps zero actual physical dimensions to >= 1 and rejects invalid target_band.
+    assert!(!should_preserve_document_surface_height((1000, 2200), (1000, 2048), 2.0, 2.0, true, false, 2048));
+    assert!(!should_preserve_document_surface_height((1200, 1924), (1200, 1900), 2.0, 1.0, true, false, 8192));
+    let tiny = resolve_web_surface_geometry((1, 1), Some((0.01, 0.01)), 1.0, 1.0, false, 1).unwrap();
+    assert_eq!(tiny.physical, (1, 1));
+    let rec_bad_band = reconcile_document_surface_viewport(tiny, (0, 0), f32::NAN);
+    assert_eq!(rec_bad_band.band_css, 1.0);
+    assert_eq!(rec_bad_band.viewport, (1.0, 1.0));
+}
+
+#[test]
+fn dpr_change_recomputes_physical_size_without_stale_pre_dpr_inner_size() {
+    use super::viewport_keyboard::{
+        normalize_reported_physical_for_dpr, rescale_physical_size, resolve_web_surface_geometry,
+        sanitize_device_scale,
+    };
+
+    let resolve_dpr = |reported: (u32, u32),
+                       css: Option<(f32, f32)>,
+                       prev_phys: (u32, u32),
+                       prev_dpr: f32,
+                       next_dpr: f32| {
+        let norm = normalize_reported_physical_for_dpr(reported, css, prev_phys, prev_dpr, next_dpr);
+        resolve_web_surface_geometry(norm, css, next_dpr, 1.0, false, 8192)
+    };
+
+    // Unchanged CSS box with stale pre-DPR inner_size: 1.0 -> 2.0 -> 1.25 -> 1.0.
+    let g_up = resolve_dpr((800, 600), Some((800.0, 600.0)), (800, 600), 1.0, 2.0).unwrap();
+    assert_eq!((g_up.physical, g_up.viewport, g_up.scale), ((1600, 1200), (800.0, 600.0), 2.0));
+
+    let g_mid = resolve_dpr((1600, 1200), Some((800.0, 600.0)), (1600, 1200), 2.0, 1.25).unwrap();
+    assert_eq!((g_mid.physical, g_mid.viewport, g_mid.scale), ((1000, 750), (800.0, 600.0), 1.25));
+
+    let g_dn = resolve_dpr((1600, 1200), Some((800.0, 600.0)), (1600, 1200), 2.0, 1.0).unwrap();
+    assert_eq!((g_dn.physical, g_dn.viewport, g_dn.scale), ((800, 600), (800.0, 600.0), 1.0));
+
+    // Small DPR delta and tiny canvas within `base.ceil() + 1` no longer stick on stale pre-DPR.
+    let g_small = resolve_dpr((100, 100), Some((100.0, 100.0)), (100, 100), 1.0, 1.02).unwrap();
+    assert_eq!(g_small.physical, (102, 102));
+    let g_tiny = resolve_dpr((2, 2), Some((2.0, 2.0)), (2, 2), 1.0, 2.0).unwrap();
+    assert_eq!(g_tiny.physical, (4, 4));
+
+    // Browser zoom (1.0 -> 1.5) where physical stays (1200, 900) and CSS shrinks to (800, 600)
+    // updates scale and viewport without double-scaling physical pixels.
+    let g_zoom = resolve_dpr((1200, 900), Some((800.0, 600.0)), (1200, 900), 1.0, 1.5).unwrap();
+    assert_eq!((g_zoom.physical, g_zoom.viewport, g_zoom.scale), ((1200, 900), (800.0, 600.0), 1.5));
+
+    // Concurrent resize + DPR change (1.0 -> 2.0) with either fresh or stale reported inner_size.
+    let g_fresh = resolve_dpr((1000, 800), Some((500.0, 400.0)), (800, 600), 1.0, 2.0).unwrap();
+    assert_eq!((g_fresh.physical, g_fresh.viewport), ((1000, 800), (500.0, 400.0)));
+    let g_stale = resolve_dpr((800, 600), Some((500.0, 400.0)), (800, 600), 1.0, 2.0).unwrap();
+    assert_eq!((g_stale.physical, g_stale.viewport), ((1000, 800), (500.0, 400.0)));
+
+    // Absent CSS rect: stale reported matching prev_physical rescales; already-updated size does not.
+    let g_none_stale = resolve_dpr((800, 600), None, (800, 600), 1.0, 2.0).unwrap();
+    assert_eq!((g_none_stale.physical, g_none_stale.viewport), ((1600, 1200), (800.0, 600.0)));
+    let g_none_fresh = resolve_dpr((1600, 1200), None, (800, 600), 1.0, 2.0).unwrap();
+    assert_eq!((g_none_fresh.physical, g_none_fresh.viewport), ((1600, 1200), (800.0, 600.0)));
+    // Zero CSS rect on a present canvas never inflates a stale reported size; (0, 0) suspends.
+    assert_eq!(normalize_reported_physical_for_dpr((800, 600), Some((0.0, 0.0)), (800, 600), 1.0, 2.0), (800, 600));
+    assert_eq!(resolve_dpr((0, 0), Some((0.0, 0.0)), (800, 600), 1.0, 2.0), None);
+    assert_eq!(resolve_dpr((0, 0), None, (0, 0), 1.0, 2.0), None);
+
+    // rescale_physical_size (used by ProbeTarget fallback) scales accurately and preserves zeros.
+    assert_eq!(rescale_physical_size((800, 600), 1.0, 2.0), (1600, 1200));
+    assert_eq!(rescale_physical_size((1600, 1200), 2.0, 1.25), (1000, 750));
+    assert_eq!(rescale_physical_size((1600, 1200), 2.0, 1.0), (800, 600));
+    assert_eq!(rescale_physical_size((800, 600), 1.0, 3.0), (2400, 1800));
+    assert_eq!(rescale_physical_size((0, 0), 1.0, 2.0), (0, 0));
+    assert_eq!(rescale_physical_size((800, 0), 1.0, 2.0), (1600, 0));
+    assert_eq!(rescale_physical_size((1, 1), 100.0, 1.0), (1, 1));
+    assert_eq!(rescale_physical_size((u32::MAX, 100), 1.0, 4.0), (u32::MAX, 400));
+
+    // Invalid DPR values fall back safely to 1.0 across all helpers.
+    for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(sanitize_device_scale(bad), 1.0);
+        assert_eq!(rescale_physical_size((800, 600), bad, 2.0), (1600, 1200));
+        assert_eq!(rescale_physical_size((1600, 1200), 2.0, bad), (800, 600));
+        let g = resolve_dpr((1600, 1200), Some((800.0, 600.0)), (1600, 1200), 2.0, bad).unwrap();
+        assert_eq!((g.physical, g.viewport, g.scale), ((800, 600), (800.0, 600.0), 1.0));
+    }
+}
