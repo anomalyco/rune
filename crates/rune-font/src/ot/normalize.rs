@@ -7,8 +7,7 @@ use crate::ot::gsub::Gsub;
 use crate::ot::layout::GlyphInfo;
 use crate::ot::shape::Direction;
 
-const MYM2: Tag = Tag::new(*b"mym2");
-const MYMR: Tag = Tag::new(*b"mymr");
+use crate::be::tags::{MYM2, MYMR};
 
 /// Returns the legacy OpenType v1 script tag for an Indic or Myanmar v2 tag, if one exists.
 #[inline]
@@ -97,7 +96,8 @@ pub(crate) fn compose_missing_marks(cmap: &Cmap<'_>, glyphs: &mut Vec<GlyphInfo>
             && let Some(si) = starter
             && (last_ccc == 0 || last_ccc < ccc)
             && (glyphs[si].gid == GlyphId::NOTDEF || g.gid == GlyphId::NOTDEF)
-            && let Some(composed) = rune_unicode::compose_canonical(glyphs[si].codepoint, g.codepoint)
+            && let Some(composed) =
+                rune_unicode::compose_canonical(glyphs[si].codepoint, g.codepoint)
             && let Some(composed_gid) = cmap.map(composed).filter(|&id| id != GlyphId::NOTDEF)
         {
             glyphs[si].codepoint = composed;
@@ -172,7 +172,7 @@ fn script_to_ot_tag(sc: rune_unicode::Script) -> Tag {
         Script::Gurmukhi => tags::GUR2,
         Script::Hiragana | Script::Katakana | Script::KatakanaOrHiragana => Tag::new(*b"kana"),
         Script::Kannada => tags::KND2,
-        Script::Lao => Tag::new(*b"lao "),
+        Script::Lao => tags::LAO,
         Script::Malayalam => tags::MLM2,
         Script::Myanmar => MYM2,
         Script::Nko => Tag::new(*b"nko "),

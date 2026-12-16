@@ -5,10 +5,9 @@ use crate::cmap::VariationGlyph;
 use crate::error::FontError;
 use crate::glyf::{GlyphScratch, apply_gvar_glyph_advances};
 use crate::latin::ShapedGlyph;
-use crate::ot::complex::{
-    self, ComplexShaper, INDIC_FINAL_STAGE, collect_staged_lookups, glyph_mask,
-};
-use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR};
+use crate::ot::complex::{self, ComplexShaper, collect_staged_lookups, glyph_mask};
+use crate::ot::context::BufEdit;
+use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
 use crate::ot::layout::{GlyphInfo, LookupEntry, resolve_feature_value};
 use crate::ot::normalize::{compose_missing_marks, is_default_ignorable, resolve_script_tag};
 use crate::ot::value::resolve_attachments;
@@ -73,6 +72,7 @@ impl FeatureSetting {
 pub struct ShapeBuffer {
     glyphs: Vec<GlyphInfo>,
     complex_scratch: Vec<GlyphInfo>,
+    gsub_edits: Vec<BufEdit>,
     output: Vec<ShapedGlyph>,
     masks: Vec<u32>,
     glyf_scratch: GlyphScratch,
@@ -86,6 +86,7 @@ impl ShapeBuffer {
         Self {
             glyphs: Vec::new(),
             complex_scratch: Vec::new(),
+            gsub_edits: Vec::new(),
             output: Vec::new(),
             masks: Vec::new(),
             glyf_scratch: GlyphScratch::new(),
@@ -98,6 +99,7 @@ impl ShapeBuffer {
     pub fn clear(&mut self) {
         self.glyphs.clear();
         self.complex_scratch.clear();
+        self.gsub_edits.clear();
         self.output.clear();
         self.masks.clear();
         self.next_lig_id = 1;
@@ -158,6 +160,7 @@ pub struct ShapePlan {
     direction: Direction,
     complex: ComplexShaper,
     has_rphf: bool,
+    has_thai_ot: bool,
     gsub_lookups: Vec<LookupEntry>,
     gpos_lookups: Vec<LookupEntry>,
     use_legacy_kern: bool,
@@ -182,11 +185,24 @@ impl ShapePlan {
         let mut gsub_lookups = Vec::new();
         if let Some(gsub) = gsub {
             if complex == ComplexShaper::Default {
-                gsub.layout
-                    .collect_lookups(script, language, is_rtl, features, coords, &mut gsub_lookups)?;
+                gsub.layout.collect_lookups(
+                    script,
+                    language,
+                    is_rtl,
+                    features,
+                    coords,
+                    &mut gsub_lookups,
+                )?;
             } else {
                 collect_staged_lookups(
-                    &gsub.layout, complex, false, script, language, is_rtl, features, coords,
+                    &gsub.layout,
+                    complex,
+                    false,
+                    script,
+                    language,
+                    is_rtl,
+                    features,
+                    coords,
                     &mut gsub_lookups,
                 )?;
             }
@@ -194,11 +210,24 @@ impl ShapePlan {
         let mut gpos_lookups = Vec::new();
         let has_gpos_kern = if let Some(gpos) = gpos {
             if complex == ComplexShaper::Default {
-                gpos.layout
-                    .collect_lookups(script, language, is_rtl, features, coords, &mut gpos_lookups)?
+                gpos.layout.collect_lookups(
+                    script,
+                    language,
+                    is_rtl,
+                    features,
+                    coords,
+                    &mut gpos_lookups,
+                )?
             } else {
                 collect_staged_lookups(
-                    &gpos.layout, complex, true, script, language, is_rtl, features, coords,
+                    &gpos.layout,
+                    complex,
+                    true,
+                    script,
+                    language,
+                    is_rtl,
+                    features,
+                    coords,
                     &mut gpos_lookups,
                 )?
             }
@@ -206,7 +235,18 @@ impl ShapePlan {
             false
         };
         let has_rphf = matches!(complex, ComplexShaper::Indic { .. })
-            && gsub_lookups.iter().any(|e| (e.mask & glyph_mask::RPHF) != 0);
+            && gsub_lookups
+                .iter()
+                .any(|e| (e.mask & glyph_mask::RPHF) != 0);
+        let has_thai_ot = matches!(complex, ComplexShaper::ThaiLao { is_lao: false })
+            && complex::thai_lao::has_ot_shaping(
+                gsub.as_ref(),
+                gpos.as_ref(),
+                script,
+                language,
+                features,
+                coords,
+            );
         let kern_enabled = resolve_feature_value(tags::KERN, false, is_rtl, features) != 0;
         let use_legacy_kern =
             kern_enabled && !has_gpos_kern && font.table_record(tags::KERN).is_some();
@@ -215,6 +255,7 @@ impl ShapePlan {
             direction,
             complex,
             has_rphf,
+            has_thai_ot,
             gsub_lookups,
             gpos_lookups,
             use_legacy_kern,
@@ -305,7 +346,9 @@ impl ShapePlan {
                 (ch, false)
             };
             let mut gid = cmap.map(mapped_ch).unwrap_or(GlyphId::NOTDEF);
-            if let Some(&(_, next_ch)) = iter.peek() && is_variation_selector(next_ch) {
+            if let Some(&(_, next_ch)) = iter.peek()
+                && is_variation_selector(next_ch)
+            {
                 if let Some(VariationGlyph::Found(vg)) = cmap.map_variant(mapped_ch, next_ch) {
                     gid = vg;
                 }
@@ -327,56 +370,40 @@ impl ShapePlan {
         let max_len = input_len
             .saturating_mul(MAX_GSUB_EXPANSION_FACTOR)
             .saturating_add(MAX_GSUB_EXPANSION_BASE);
-        let mut budget = max_len.saturating_mul(64).saturating_add(65_536);
+        let mut budget = input_len
+            .saturating_mul(1024)
+            .saturating_add(MAX_LOOKUP_OPS);
 
-        match self.complex {
-            ComplexShaper::Default => {}
-            ComplexShaper::Arabic { syriac } => complex::arabic::apply_masks(&mut buf.glyphs, syriac),
-            ComplexShaper::Hebrew => complex::hebrew::reorder_marks(&mut buf.glyphs, &mut buf.complex_scratch)?,
-            ComplexShaper::Hangul => complex::hangul::preprocess(
-                &cmap, &mut buf.glyphs, &mut buf.complex_scratch, max_len,
-            )?,
-            ComplexShaper::Indic { script, is_v2 } => complex::indic::preprocess(
-                &cmap, &mut buf.glyphs, &mut buf.complex_scratch, script, is_v2, self.has_rphf,
-                max_len,
-            )?,
-        }
-
-        if let ComplexShaper::Indic { script, .. } = self.complex {
-            if !self.gsub_lookups.is_empty() {
-                if let Some(gsub) = font.gsub()? {
-                    for &entry in self.gsub_lookups.iter().filter(|e| e.stage < INDIC_FINAL_STAGE) {
-                        gsub.apply_lookup(
-                            entry.index, entry.value, entry.only_rtlm, entry.mask,
-                            gdef.as_ref(), &mut buf.glyphs, &mut buf.next_lig_id, max_len, &mut budget,
-                        )?;
-                    }
-                    complex::indic::final_reorder(&mut buf.glyphs, script, self.has_rphf);
-                    for &entry in self.gsub_lookups.iter().filter(|e| e.stage >= INDIC_FINAL_STAGE) {
-                        gsub.apply_lookup(
-                            entry.index, entry.value, entry.only_rtlm, entry.mask,
-                            gdef.as_ref(), &mut buf.glyphs, &mut buf.next_lig_id, max_len, &mut budget,
-                        )?;
-                    }
-                }
-            } else {
-                complex::indic::final_reorder(&mut buf.glyphs, script, self.has_rphf);
-            }
-        } else if !self.gsub_lookups.is_empty() {
-            if let Some(gsub) = font.gsub()? {
-                for &entry in &self.gsub_lookups {
-                    gsub.apply_lookup(
-                        entry.index, entry.value, entry.only_rtlm, entry.mask,
-                        gdef.as_ref(), &mut buf.glyphs, &mut buf.next_lig_id, max_len, &mut budget,
-                    )?;
-                }
-            }
-        }
+        complex::preprocess(
+            self.complex,
+            &cmap,
+            &mut buf.glyphs,
+            &mut buf.complex_scratch,
+            self.has_rphf,
+            self.has_thai_ot,
+            max_len,
+        )?;
+        let gsub = if self.gsub_lookups.is_empty() {
+            None
+        } else {
+            font.gsub()?
+        };
+        complex::run_gsub(
+            self.complex,
+            gsub,
+            &self.gsub_lookups,
+            gdef.as_ref(),
+            &mut buf.glyphs,
+            &mut buf.next_lig_id,
+            &mut buf.gsub_edits,
+            self.has_rphf,
+            max_len,
+            &mut budget,
+        )?;
 
         // Hide unmapped default-ignorables (.notdef) after GSUB so shaping saw them without boxes.
-        buf.glyphs.retain(|g| {
-            !(is_default_ignorable(g.codepoint) && g.gid == GlyphId::NOTDEF)
-        });
+        buf.glyphs
+            .retain(|g| !(is_default_ignorable(g.codepoint) && g.gid == GlyphId::NOTDEF));
 
         for g in &mut buf.glyphs {
             let base = hmtx.advance(g.gid).unwrap_or(0) as f32;
@@ -403,7 +430,11 @@ impl ShapePlan {
             }
         }
 
-        let mut gpos_budget = buf.glyphs.len().saturating_mul(64).saturating_add(65_536);
+        let mut gpos_budget = buf
+            .glyphs
+            .len()
+            .saturating_mul(1024)
+            .saturating_add(MAX_LOOKUP_OPS);
         if !self.gpos_lookups.is_empty() {
             if let Some(gpos) = font.gpos()? {
                 for &entry in &self.gpos_lookups {

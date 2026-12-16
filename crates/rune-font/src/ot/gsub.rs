@@ -3,14 +3,16 @@ use alloc::vec::Vec;
 use crate::be::{GlyphId, i16_at, slice_at, tags, tail_at, try_reserve, u16_at};
 use crate::error::FontError;
 use crate::ot::context::{
-    ContextFilter, ContextMatch, match_chain_context, match_context, match_cov_backward,
-    match_cov_forward, nth_non_ignored,
+    BufEdit, ContextFilter, ContextMatch, adjust_span_end, match_chain_context, match_context,
+    match_cov_backward, match_cov_forward,
 };
 use crate::ot::gdef::Gdef;
 use crate::ot::layout::{GlyphInfo, LayoutTable, LookupHeader, coverage_index, next_glyph};
 
 /// Maximum nesting depth for contextual `GSUB`/`GPOS` lookup invocations.
 pub const MAX_NESTING_DEPTH: usize = 64;
+/// Base additive operation budget per `GSUB`/`GPOS` pass to cap hostile/cyclic lookups.
+pub const MAX_LOOKUP_OPS: usize = 65_536;
 /// Multiplier cap for `GSUB` buffer expansion (`input_len * 64 + 4096`).
 pub const MAX_GSUB_EXPANSION_FACTOR: usize = 64;
 /// Base additive cap for `GSUB` buffer expansion (`input_len * 64 + 4096`).
@@ -54,56 +56,59 @@ impl<'a> Gsub<'a> {
         gdef: Option<&Gdef<'_>>,
         glyphs: &mut Vec<GlyphInfo>,
         next_lig_id: &mut u16,
+        edits: &mut Vec<BufEdit>,
         max_len: usize,
         budget: &mut usize,
     ) -> Result<(), FontError> {
         let Some(header) = self.layout.lookup(lookup_idx) else {
             return Ok(());
         };
-        if header.subtable_count == 0 || glyphs.is_empty() {
+        if header.subtable_count == 0 || glyphs.is_empty() || *budget == 0 {
             return Ok(());
         }
         let is_reverse = header
             .subtable(0, GSUB_EXTENSION)
             .is_some_and(|(t, _)| t == GSUB_REVERSE_CHAIN);
+        let mut env = SubEnv {
+            alt_value,
+            gdef,
+            glyphs,
+            next_lig_id,
+            edits,
+            max_len,
+            budget,
+        };
         if is_reverse {
-            let mut pos = glyphs.len();
-            while pos > 0 {
+            let mut pos = env.glyphs.len();
+            while pos > 0 && *env.budget > 0 {
                 pos -= 1;
-                if (only_rtlm && !glyphs[pos].allow_rtlm)
-                    || (lookup_mask != 0 && (glyphs[pos].mask & lookup_mask) == 0)
-                    || header.should_skip(gdef, glyphs[pos].gid)
-                {
+                if skip_slot(env.glyphs[pos], only_rtlm, lookup_mask, env.gdef, &header) {
                     continue;
                 }
-                let syl = glyphs[pos].syllable;
-                let _ = self.apply_at(
-                    &header, alt_value, lookup_mask, syl, pos, glyphs.len(),
-                    gdef, glyphs, next_lig_id, max_len, budget, 0,
-                )?;
+                let filter = ContextFilter {
+                    mask: lookup_mask,
+                    syllable: env.glyphs[pos].syllable,
+                };
+                let limit = env.glyphs.len();
+                let _ = self.apply_at(&header, filter, pos, limit, 0, &mut env)?;
             }
             return Ok(());
         }
 
         let mut pos = 0usize;
-        while pos < glyphs.len() {
-            if (only_rtlm && !glyphs[pos].allow_rtlm)
-                || (lookup_mask != 0 && (glyphs[pos].mask & lookup_mask) == 0)
-                || header.should_skip(gdef, glyphs[pos].gid)
-            {
+        while pos < env.glyphs.len() && *env.budget > 0 {
+            if skip_slot(env.glyphs[pos], only_rtlm, lookup_mask, env.gdef, &header) {
                 pos += 1;
                 continue;
             }
-            let limit = glyphs.len();
-            let syl = glyphs[pos].syllable;
-            if let Some(step) = self.apply_at(
-                &header, alt_value, lookup_mask, syl, pos, limit,
-                gdef, glyphs, next_lig_id, max_len, budget, 0,
-            )? {
-                pos = step.next_pos;
-            } else {
-                pos += 1;
-            }
+            let filter = ContextFilter {
+                mask: lookup_mask,
+                syllable: env.glyphs[pos].syllable,
+            };
+            let limit = env.glyphs.len();
+            pos = self
+                .apply_at(&header, filter, pos, limit, 0, &mut env)?
+                .unwrap_or(pos + 1);
         }
         Ok(())
     }
@@ -111,52 +116,71 @@ impl<'a> Gsub<'a> {
     fn apply_at(
         &self,
         header: &LookupHeader<'a>,
-        alt_value: u32,
-        lookup_mask: u32,
-        syllable: u8,
+        mut filter: ContextFilter,
         pos: usize,
         limit: usize,
-        gdef: Option<&Gdef<'_>>,
-        glyphs: &mut Vec<GlyphInfo>,
-        next_lig_id: &mut u16,
-        max_len: usize,
-        budget: &mut usize,
         depth: usize,
-    ) -> Result<Option<SubStep>, FontError> {
-        if depth >= MAX_NESTING_DEPTH || pos >= glyphs.len() || pos >= limit || *budget == 0 {
+        env: &mut SubEnv<'_, '_>,
+    ) -> Result<Option<usize>, FontError> {
+        if depth >= MAX_NESTING_DEPTH || pos >= env.glyphs.len() || pos >= limit || *env.budget == 0
+        {
             return Ok(None);
         }
-        let active_syl = if syllable != 0 { syllable } else { glyphs[pos].syllable };
-        let filter = ContextFilter { mask: lookup_mask, syllable: active_syl };
-        if !filter.matches(glyphs[pos]) {
+        if filter.syllable == 0 {
+            filter.syllable = env.glyphs[pos].syllable;
+        }
+        if !filter.matches(env.glyphs[pos]) {
             return Ok(None);
         }
         for s in 0..header.subtable_count as usize {
+            if *env.budget == 0 {
+                return Ok(None);
+            }
             let Some((kind, sub)) = header.subtable(s, GSUB_EXTENSION) else {
                 continue;
             };
+            let track = depth > 0;
             let result = match kind {
-                GSUB_SINGLE => apply_single(sub, glyphs, pos),
-                GSUB_MULTIPLE => apply_multiple(sub, glyphs, pos, max_len)?,
-                GSUB_ALTERNATE => apply_alternate(sub, glyphs, pos, alt_value),
-                GSUB_LIGATURE => apply_ligature(sub, glyphs, pos, limit, filter, gdef, header, next_lig_id),
-                GSUB_CONTEXT => match match_context(sub, glyphs, pos, limit, filter, gdef, header) {
-                    Some(m) => Some(self.apply_context_records(
-                        m, pos, alt_value, filter, header, gdef, glyphs, next_lig_id, max_len, budget, depth,
-                    )?),
-                    None => None,
-                },
-                GSUB_CHAIN_CONTEXT => match match_chain_context(sub, glyphs, pos, limit, filter, gdef, header) {
-                    Some(m) => Some(self.apply_context_records(
-                        m, pos, alt_value, filter, header, gdef, glyphs, next_lig_id, max_len, budget, depth,
-                    )?),
-                    None => None,
-                },
-                GSUB_REVERSE_CHAIN => apply_reverse_chain(sub, glyphs, pos, gdef, header),
+                GSUB_SINGLE => apply_single(sub, env.glyphs, pos),
+                GSUB_MULTIPLE => apply_multiple(
+                    sub,
+                    env.glyphs,
+                    pos,
+                    env.max_len,
+                    track.then_some(&mut *env.edits),
+                )?,
+                GSUB_ALTERNATE => apply_alternate(sub, env.glyphs, pos, env.alt_value),
+                GSUB_LIGATURE => apply_ligature(
+                    sub,
+                    env.glyphs,
+                    pos,
+                    limit,
+                    filter,
+                    env.gdef,
+                    header,
+                    env.next_lig_id,
+                    track.then_some(&mut *env.edits),
+                )?,
+                GSUB_CONTEXT | GSUB_CHAIN_CONTEXT => {
+                    let matched = if kind == GSUB_CONTEXT {
+                        match_context(sub, env.glyphs, pos, limit, filter, env.gdef, header)
+                    } else {
+                        match_chain_context(sub, env.glyphs, pos, limit, filter, env.gdef, header)
+                    };
+                    if let Some(m) = matched {
+                        Some(self.apply_context_records(m, filter, depth, env)?)
+                    } else {
+                        None
+                    }
+                }
+                // Reverse chaining lookups cannot be nested per OpenType spec and HarfBuzz.
+                GSUB_REVERSE_CHAIN if depth == 0 => {
+                    apply_reverse_chain(sub, env.glyphs, pos, env.gdef, header)
+                }
                 _ => None,
             };
             if result.is_some() {
-                *budget = budget.saturating_sub(1);
+                *env.budget = env.budget.saturating_sub(1);
                 return Ok(result);
             }
         }
@@ -165,62 +189,81 @@ impl<'a> Gsub<'a> {
 
     fn apply_context_records(
         &self,
-        matched: ContextMatch<'a>,
-        pos: usize,
-        alt_value: u32,
+        mut matched: ContextMatch<'a>,
         filter: ContextFilter,
-        outer: &LookupHeader<'a>,
-        gdef: Option<&Gdef<'_>>,
-        glyphs: &mut Vec<GlyphInfo>,
-        next_lig_id: &mut u16,
-        max_len: usize,
-        budget: &mut usize,
         depth: usize,
-    ) -> Result<SubStep, FontError> {
+        env: &mut SubEnv<'_, '_>,
+    ) -> Result<usize, FontError> {
+        if depth == 0 {
+            env.edits.clear();
+        }
         let mut span_end = matched.match_end;
-        let orig_len = glyphs.len() as isize;
         for i in 0..matched.count {
-            let Some(seq_idx) = u16_at(matched.records, i * 4).map(|v| v as usize) else {
+            if *env.budget == 0 {
+                break;
+            }
+            // Charge every attempted record before validation so malformed records stay bounded.
+            *env.budget -= 1;
+            let (Some(seq_idx), Some(lookup_idx)) = (
+                u16_at(matched.records, i * 4).map(|v| v as usize),
+                u16_at(matched.records, i * 4 + 2),
+            ) else {
                 break;
             };
-            let Some(lookup_idx) = u16_at(matched.records, i * 4 + 2) else {
-                break;
-            };
-            let Some(target) = nth_non_ignored(glyphs, pos, span_end, seq_idx, gdef, outer) else {
+            if seq_idx >= matched.match_count {
                 continue;
-            };
+            }
+            let target = matched.positions[seq_idx] as usize;
+            if target >= env.glyphs.len() || target >= span_end {
+                continue;
+            }
             let Some(inner) = self.layout.lookup(lookup_idx) else {
                 continue;
             };
-            if target >= glyphs.len()
-                || !filter.matches(glyphs[target])
-                || inner.should_skip(gdef, glyphs[target].gid)
+            if !filter.matches(env.glyphs[target])
+                || inner.should_skip(env.gdef, env.glyphs[target].gid)
             {
                 continue;
             }
-            let before = glyphs.len() as isize;
-            let _ = self.apply_at(
-                &inner, alt_value, filter.mask, filter.syllable, target, span_end,
-                gdef, glyphs, next_lig_id, max_len, budget, depth + 1,
-            )?;
-            let delta = glyphs.len() as isize - before;
-            span_end = (span_end as isize + delta)
-                .clamp(pos as isize, glyphs.len() as isize) as usize;
+            let edit_mark = env.edits.len();
+            if self
+                .apply_at(&inner, filter, target, span_end, depth + 1, env)?
+                .is_none()
+            {
+                continue;
+            }
+            let mut overflowed = false;
+            for ei in edit_mark..env.edits.len() {
+                let edit = env.edits[ei];
+                if overflowed {
+                    adjust_span_end(&mut span_end, edit);
+                } else if !matched.apply_edit(&mut span_end, edit) {
+                    overflowed = true;
+                }
+            }
+            if overflowed {
+                break;
+            }
         }
-        let total_delta = glyphs.len() as isize - orig_len;
-        // When the entire matched span was deleted (span_end == pos), stay at `pos` for the shifted glyph.
-        let next_pos = span_end.min(glyphs.len());
-        Ok(SubStep { next_pos, _delta: total_delta })
+        if depth == 0 {
+            env.edits.clear();
+        }
+        // When the entire matched span was deleted, stay at `pos` for the shifted glyph.
+        Ok(span_end.min(env.glyphs.len()))
     }
 }
 
-#[derive(Clone, Copy)]
-struct SubStep {
-    next_pos: usize,
-    _delta: isize,
+struct SubEnv<'a, 'b> {
+    alt_value: u32,
+    gdef: Option<&'a Gdef<'b>>,
+    glyphs: &'a mut Vec<GlyphInfo>,
+    next_lig_id: &'a mut u16,
+    edits: &'a mut Vec<BufEdit>,
+    max_len: usize,
+    budget: &'a mut usize,
 }
 
-fn apply_single(sub: &[u8], glyphs: &mut [GlyphInfo], pos: usize) -> Option<SubStep> {
+fn apply_single(sub: &[u8], glyphs: &mut [GlyphInfo], pos: usize) -> Option<usize> {
     let format = u16_at(sub, 0)?;
     let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
     let cov_idx = coverage_index(cov, glyphs[pos].gid)?;
@@ -239,7 +282,7 @@ fn apply_single(sub: &[u8], glyphs: &mut [GlyphInfo], pos: usize) -> Option<SubS
         _ => return None,
     };
     glyphs[pos].gid = replacement;
-    Some(SubStep { next_pos: pos + 1, _delta: 0 })
+    Some(pos + 1)
 }
 
 fn apply_multiple(
@@ -247,23 +290,9 @@ fn apply_multiple(
     glyphs: &mut Vec<GlyphInfo>,
     pos: usize,
     max_len: usize,
-) -> Result<Option<SubStep>, FontError> {
-    if u16_at(sub, 0) != Some(1) {
-        return Ok(None);
-    }
-    let Some(cov) = u16_at(sub, 2).and_then(|o| tail_at(sub, o as usize)) else {
-        return Ok(None);
-    };
-    let Some(cov_idx) = coverage_index(cov, glyphs[pos].gid) else {
-        return Ok(None);
-    };
-    let Some(seq_count) = u16_at(sub, 4).map(|c| c as usize) else {
-        return Ok(None);
-    };
-    if cov_idx >= seq_count {
-        return Ok(None);
-    }
-    let Some(seq) = u16_at(sub, 6 + cov_idx * 2).and_then(|o| tail_at(sub, o as usize)) else {
+    edits: Option<&mut Vec<BufEdit>>,
+) -> Result<Option<usize>, FontError> {
+    let Some(seq) = format1_set(sub, glyphs[pos].gid) else {
         return Ok(None);
     };
     let Some(count) = u16_at(seq, 0).map(|c| c as usize) else {
@@ -273,21 +302,35 @@ fn apply_multiple(
         return Ok(None);
     };
     if count == 0 {
+        if let Some(edits) = edits {
+            let idx = u32::try_from(pos).map_err(|_| FontError::Overflow)?;
+            edits.try_reserve(1).map_err(|_| FontError::OutOfMemory)?;
+            edits.push(BufEdit::Remove(idx));
+        }
         glyphs.remove(pos);
-        return Ok(Some(SubStep { next_pos: pos, _delta: -1 }));
+        return Ok(Some(pos));
     }
     let extra = count - 1;
-    let new_len = glyphs.len().checked_add(extra).ok_or(FontError::ExpansionLimitExceeded)?;
+    let new_len = glyphs
+        .len()
+        .checked_add(extra)
+        .ok_or(FontError::ExpansionLimitExceeded)?;
     if new_len > max_len {
         return Err(FontError::ExpansionLimitExceeded);
     }
     let template = glyphs[pos];
     if extra > 0 {
         try_reserve(glyphs, extra)?;
-        glyphs.splice(
-            pos + 1..pos + 1,
-            core::iter::repeat_n(template, extra),
-        );
+        if let Some(edits) = edits {
+            let at = u32::try_from(pos + 1).map_err(|_| FontError::Overflow)?;
+            let count_u32 = u32::try_from(extra).map_err(|_| FontError::Overflow)?;
+            edits.try_reserve(1).map_err(|_| FontError::OutOfMemory)?;
+            edits.push(BufEdit::Insert {
+                at,
+                count: count_u32,
+            });
+        }
+        glyphs.splice(pos + 1..pos + 1, core::iter::repeat_n(template, extra));
     }
     for i in 0..count {
         if let Some(raw) = u16_at(gids_bytes, i * 2) {
@@ -295,10 +338,7 @@ fn apply_multiple(
             glyphs[pos + i].cluster = template.cluster;
         }
     }
-    Ok(Some(SubStep {
-        next_pos: pos + count,
-        _delta: extra as isize,
-    }))
+    Ok(Some(pos + count))
 }
 
 fn apply_alternate(
@@ -306,7 +346,7 @@ fn apply_alternate(
     glyphs: &mut [GlyphInfo],
     pos: usize,
     alt_value: u32,
-) -> Option<SubStep> {
+) -> Option<usize> {
     if u16_at(sub, 0) != Some(1) || alt_value == 0 {
         return None;
     }
@@ -323,7 +363,7 @@ fn apply_alternate(
         return None;
     }
     glyphs[pos].gid = GlyphId(u16_at(alt_set, 2 + pick * 2)?);
-    Some(SubStep { next_pos: pos + 1, _delta: 0 })
+    Some(pos + 1)
 }
 
 fn apply_ligature(
@@ -335,31 +375,32 @@ fn apply_ligature(
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
     next_lig_id: &mut u16,
-) -> Option<SubStep> {
-    if u16_at(sub, 0) != Some(1) {
-        return None;
-    }
-    let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
-    let cov_idx = coverage_index(cov, glyphs[pos].gid)?;
-    let set_count = u16_at(sub, 4)? as usize;
-    if cov_idx >= set_count {
-        return None;
-    }
-    let set = tail_at(sub, u16_at(sub, 6 + cov_idx * 2)? as usize)?;
-    let lig_count = u16_at(set, 0)? as usize;
+    edits: Option<&mut Vec<BufEdit>>,
+) -> Result<Option<usize>, FontError> {
+    let Some(set) = format1_set(sub, glyphs[pos].gid) else {
+        return Ok(None);
+    };
+    let Some(lig_count) = u16_at(set, 0).map(|c| c as usize) else {
+        return Ok(None);
+    };
 
     let mut matched_indices = [0usize; 64];
     for i in 0..lig_count {
         let Some(lig) = u16_at(set, 2 + i * 2).and_then(|o| tail_at(set, o as usize)) else {
             continue;
         };
-        let (Some(lig_gid), Some(comp_count)) = (u16_at(lig, 0), u16_at(lig, 2).map(|c| c as usize)) else {
+        let (Some(lig_gid), Some(comp_count)) =
+            (u16_at(lig, 0), u16_at(lig, 2).map(|c| c as usize))
+        else {
             continue;
         };
         if comp_count < 2 || comp_count > matched_indices.len() {
             continue;
         }
-        let Some(comps) = (comp_count - 1).checked_mul(2).and_then(|n| slice_at(lig, 4, n)) else {
+        let Some(comps) = (comp_count - 1)
+            .checked_mul(2)
+            .and_then(|n| slice_at(lig, 4, n))
+        else {
             continue;
         };
         matched_indices[0] = pos;
@@ -402,7 +443,11 @@ fn apply_ligature(
                 consumed[num_consumed] = (g.lig_id, total_comps);
                 num_consumed += 1;
             }
-            let count = if is_lig { g.lig_num_comps.max(1) as usize } else { 1 };
+            let count = if is_lig {
+                g.lig_num_comps.max(1) as usize
+            } else {
+                1
+            };
             total_comps = total_comps.saturating_add(count);
             comp_ends[c] = total_comps;
         }
@@ -411,14 +456,8 @@ fn apply_ligature(
         for c in 0..comp_count - 1 {
             let comp_tag = comp_ends[c].min(u8::MAX as usize) as u8;
             for g in &mut glyphs[matched_indices[c] + 1..matched_indices[c + 1]] {
-                if let Some(&(_, offset)) = consumed_slice.iter().find(|&&(id, _)| id == g.lig_id) {
-                    g.lig_id = lig_id;
-                    if g.lig_comp > 0 {
-                        g.lig_comp = offset.saturating_add(g.lig_comp as usize).min(u8::MAX as usize) as u8;
-                    }
-                } else if g.lig_id == 0 {
-                    g.lig_id = lig_id;
-                    g.lig_comp = comp_tag;
+                if !remap_lig_mark(g, consumed_slice, lig_id) && g.lig_id == 0 {
+                    (g.lig_id, g.lig_comp) = (lig_id, comp_tag);
                 }
                 g.cluster = min_cluster;
             }
@@ -426,12 +465,9 @@ fn apply_ligature(
         // Remap trailing marks immediately following `span_last` that belonged to a consumed ligature.
         if !consumed_slice.is_empty() {
             for g in &mut glyphs[span_last + 1..] {
-                if let Some(&(_, offset)) = consumed_slice.iter().find(|&&(id, _)| id == g.lig_id) {
-                    g.lig_id = lig_id;
-                    if g.lig_comp > 0 {
-                        g.lig_comp = offset.saturating_add(g.lig_comp as usize).min(u8::MAX as usize) as u8;
-                    }
-                } else if gdef.is_none_or(|gd| !gd.is_mark(g.gid)) {
+                if !remap_lig_mark(g, consumed_slice, lig_id)
+                    && gdef.is_none_or(|gd| !gd.is_mark(g.gid))
+                {
                     break;
                 }
             }
@@ -442,15 +478,21 @@ fn apply_ligature(
         glyphs[pos].lig_comp = 0;
         glyphs[pos].lig_num_comps = total_comps.min(u8::MAX as usize) as u8;
 
+        if let Some(edits) = edits {
+            edits
+                .try_reserve(comp_count - 1)
+                .map_err(|_| FontError::OutOfMemory)?;
+            for &idx in matched_indices[1..comp_count].iter().rev() {
+                let raw = u32::try_from(idx).map_err(|_| FontError::Overflow)?;
+                edits.push(BufEdit::Remove(raw));
+            }
+        }
         for &idx in matched_indices[1..comp_count].iter().rev() {
             glyphs.remove(idx);
         }
-        return Some(SubStep {
-            next_pos: pos + 1,
-            _delta: -((comp_count - 1) as isize),
-        });
+        return Ok(Some(pos + 1));
     }
-    None
+    Ok(None)
 }
 
 fn apply_reverse_chain(
@@ -459,11 +501,15 @@ fn apply_reverse_chain(
     pos: usize,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
-) -> Option<SubStep> {
+) -> Option<usize> {
     if u16_at(sub, 0) != Some(1) {
         return None;
     }
-    let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
+    let cov_off = u16_at(sub, 2)? as usize;
+    if cov_off == 0 {
+        return None;
+    }
+    let cov = tail_at(sub, cov_off)?;
     let cov_idx = coverage_index(cov, glyphs[pos].gid)?;
     let back_count = u16_at(sub, 4)? as usize;
     let back_offs = slice_at(sub, 6, back_count.checked_mul(2)?)?;
@@ -479,7 +525,57 @@ fn apply_reverse_chain(
     if !match_cov_backward(sub, back_offs, back_count, glyphs, pos, gdef, header) {
         return None;
     }
-    match_cov_forward(sub, look_offs, look_count, false, glyphs, pos, glyphs.len(), ContextFilter::NONE, gdef, header)?;
+    match_cov_forward(
+        sub,
+        look_offs,
+        look_count,
+        false,
+        glyphs,
+        pos,
+        glyphs.len(),
+        ContextFilter::NONE,
+        gdef,
+        header,
+        None,
+    )?;
     glyphs[pos].gid = replacement;
-    Some(SubStep { next_pos: pos, _delta: 0 })
+    Some(pos)
+}
+
+fn remap_lig_mark(g: &mut GlyphInfo, consumed: &[(u16, usize)], lig_id: u16) -> bool {
+    let Some(&(_, off)) = consumed.iter().find(|&&(id, _)| id == g.lig_id) else {
+        return false;
+    };
+    g.lig_id = lig_id;
+    if g.lig_comp > 0 {
+        g.lig_comp = off
+            .saturating_add(g.lig_comp as usize)
+            .min(u8::MAX as usize) as u8;
+    }
+    true
+}
+
+#[inline]
+fn skip_slot(
+    g: GlyphInfo,
+    only_rtlm: bool,
+    mask: u32,
+    gdef: Option<&Gdef<'_>>,
+    h: &LookupHeader<'_>,
+) -> bool {
+    (only_rtlm && !g.allow_rtlm)
+        || (mask != 0 && (g.mask & mask) == 0)
+        || h.should_skip(gdef, g.gid)
+}
+
+fn format1_set(sub: &[u8], gid: GlyphId) -> Option<&[u8]> {
+    if u16_at(sub, 0) != Some(1) {
+        return None;
+    }
+    let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
+    let idx = coverage_index(cov, gid)?;
+    if idx >= u16_at(sub, 4)? as usize {
+        return None;
+    }
+    tail_at(sub, u16_at(sub, 6 + idx * 2)? as usize)
 }
