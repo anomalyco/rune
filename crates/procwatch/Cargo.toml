@@ -15,7 +15,7 @@ release-gauges = []
 # builds only. Windows.
 alloc-sites = []
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [dev-dependencies]
