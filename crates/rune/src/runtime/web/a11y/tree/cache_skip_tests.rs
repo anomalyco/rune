@@ -671,7 +671,7 @@ fn web_a11y_snapshot_preserves_non_virtual_commit_signal_tier_deltas_and_zero_co
     let _ = rt.core().web_a11y_focus(&mut mirror);
     assert_eq!(mirror.focus_at.3, rt.core().tree.text_fill_gen);
 
-    assert_stamp(&mut rt, &mut mirror, "env_scale", |r, _| r.core_mut().set_env(Env::new(true, 2.0)));
+    assert_stamp(&mut rt, &mut mirror, "env_scale", |r, _| r.core_mut().env = Env::new(true, 2.0));
     assert_stamp(&mut rt, &mut mirror, "fit_anchor_offset", |r, _| {
         r.core_mut().host.set_resize_anchor(crate::ResizeAnchor::BottomLeft);
     });

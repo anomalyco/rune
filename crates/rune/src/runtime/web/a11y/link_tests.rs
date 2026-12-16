@@ -344,3 +344,181 @@ fn caret_browsing_host_preserves_individual_flow_words_without_merging() {
     assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
     assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
 }
+
+#[test]
+fn disambiguated_id_avoids_literal_suffix_collision_across_add_and_remove() {
+    struct State {
+        literal_keys: Vec<String>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = crate::col()
+            .key("root")
+            .size(400.0, 260.0)
+            .child(crate::memo("comp-a", 0u64, || {
+                crate::col()
+                    .size(200.0, 60.0)
+                    .child(
+                        crate::row()
+                            .key("tab-a")
+                            .role("tab")
+                            .label("Tab A")
+                            .focusable(true)
+                            .controls("panel")
+                            .size(80.0, 24.0),
+                    )
+                    .child(crate::col().key("panel").role("region").label("Panel A").size(120.0, 24.0))
+            }))
+            .child(
+                crate::col()
+                    .key("comp-b")
+                    .size(200.0, 40.0)
+                    .child(crate::col().key("panel").role("region").label("Panel B").size(120.0, 24.0)),
+            );
+        for lit in &s.literal_keys {
+            root = root.child(
+                crate::col()
+                    .key(lit.clone())
+                    .role("region")
+                    .label(format!("Literal {lit}"))
+                    .size(120.0, 20.0),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(State { literal_keys: Vec::new() }, view, (400.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("tab-a", true));
+    rt.frame(0.0);
+
+    let node_id = |rt: &Runtime<State>, suffix: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing node ending with {suffix}"))
+            .id
+            .0
+    };
+    let panel_a_nid = node_id(&rt, "comp-a/panel");
+    let panel_b_id = format!("panel--p{}", node_id(&rt, "comp-b/panel"));
+    let lit1 = format!("panel--p{panel_a_nid}");
+    let lit2 = format!("panel--p{panel_a_nid}-2");
+    let lit3 = format!("panel--p{panel_a_nid}-3");
+
+    let mut mirror = A11yMirror::default();
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+    let warm0: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("warm focus 0")).unwrap();
+    assert_eq!(warm0["ct"], json!(lit1));
+
+    let item_id = |rt: &Runtime<State>, suffix: &str| {
+        rt.web_a11y_items()
+            .into_iter()
+            .find(|it| it.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing item ending with {suffix}"))
+            .id
+    };
+
+    // Inserting literal `panel--p<id>` steps clean memo container `comp-a/panel` to `-2`.
+    rt.update(|s, _| s.literal_keys.push(lit1.clone()));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+    assert_eq!(item_id(&rt, "comp-a/panel").as_deref(), Some(lit2.as_str()));
+    assert_eq!(item_id(&rt, "comp-b/panel").as_deref(), Some(panel_b_id.as_str()));
+    assert_eq!(item_id(&rt, &format!("/{lit1}")).as_deref(), Some(lit1.as_str()));
+    let tab_a = rt.web_a11y_items().into_iter().find(|it| it.path.ends_with("comp-a/tab-a")).unwrap();
+    assert_eq!(tab_a.aria.controls.as_deref(), Some(lit2.as_str()));
+
+    let mut cold = A11yMirror::default();
+    let cold_focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut cold).expect("cold focus 1")).unwrap();
+    let warm_focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("warm focus 1")).unwrap();
+    assert_eq!((&cold_focus["ct"], &warm_focus["ct"]), (&json!(lit2), &json!(lit2)));
+
+    // Inserting literal `panel--p<id>-2` as well steps `comp-a/panel` to `-3`.
+    rt.update(|s, _| s.literal_keys.push(lit2.clone()));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+    assert_eq!(item_id(&rt, "comp-a/panel").as_deref(), Some(lit3.as_str()));
+
+    // Removing literal `panel--p<id>` flips `comp-a/panel` back to `panel--p<id>`.
+    rt.update(|s, _| s.literal_keys.retain(|k| k != lit1.as_str()));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+    assert_eq!(item_id(&rt, "comp-a/panel").as_deref(), Some(lit1.as_str()));
+}
+
+#[test]
+fn omitted_a11y_hidden_inert_and_secure_duplicates_do_not_disambiguate_live_anchors() {
+    fn view(hide_dup: &bool, _: &mut Cx<bool>) -> El {
+        let mut ah_dup = crate::col().key("anchor-ah").role("region").label("Dup AH").size(100.0, 20.0);
+        if *hide_dup {
+            ah_dup = ah_dup.a11y_hidden();
+        }
+        crate::col()
+            .key("root")
+            .size(400.0, 260.0)
+            .child(crate::col().key("ah-dup").child(ah_dup))
+            .child(crate::col().key("ah-live").child(crate::memo("ah-memo", 0u64, || {
+                crate::col()
+                    .size(120.0, 24.0)
+                    .child(crate::col().key("anchor-ah").role("region").label("Live AH").size(100.0, 20.0))
+            })))
+            .child(crate::col().key("in-dup").child(
+                crate::col().key("anchor-in").role("region").label("Inert").inert().size(100.0, 20.0),
+            ))
+            .child(crate::col().key("in-live").child(
+                crate::col().key("anchor-in").role("region").label("Live IN").size(100.0, 20.0),
+            ))
+            .child(crate::col().key("sec-dup").child(
+                crate::col().key("anchor-sec").role("region").label("Secret").secure().size(100.0, 20.0),
+            ))
+            .child(crate::col().key("sec-live").child(
+                crate::col().key("anchor-sec").role("region").label("Live SEC").size(100.0, 20.0),
+            ))
+    }
+
+    let mut rt = Runtime::new(true, view, (400.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+
+    let item_id = |rt: &Runtime<bool>, suffix: &str| {
+        rt.web_a11y_items()
+            .into_iter()
+            .find(|it| it.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing item ending with {suffix}"))
+            .id
+    };
+    assert_eq!(item_id(&rt, "ah-memo/anchor-ah").as_deref(), Some("anchor-ah"));
+    assert_eq!(item_id(&rt, "in-live/anchor-in").as_deref(), Some("anchor-in"));
+    assert_eq!(item_id(&rt, "sec-live/anchor-sec").as_deref(), Some("anchor-sec"));
+
+    // Exposing the `a11y_hidden` duplicate collides; hiding it again restores the bare id.
+    let ah_nid = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.path.ends_with("ah-memo/anchor-ah"))
+        .unwrap()
+        .id
+        .0;
+    let ah_disambig = format!("anchor-ah--p{ah_nid}");
+    rt.update(|h, _| *h = false);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+    assert_eq!(item_id(&rt, "ah-memo/anchor-ah").as_deref(), Some(ah_disambig.as_str()));
+
+    rt.update(|h, _| *h = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+    assert_eq!(item_id(&rt, "ah-memo/anchor-ah").as_deref(), Some("anchor-ah"));
+}

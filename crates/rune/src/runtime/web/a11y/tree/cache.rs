@@ -366,6 +366,7 @@ impl RuntimeCore {
                 if prev_r.id == n.id && prev_r.epoch == n.epoch() && (pp1 & F_NON_CONTIG) == 0
                     && !ev.gone && (pp1 & F_SUBTREE_GONE) == 0
                     && ((ev.own_flags ^ pp1) & !F_FLOW_WORD) == 0
+                    && !id_counts.is_suffix_dirty(i)
                     && (ev.own_flags & F_DYNAMIC) == 0
                     && !(rels_dirty && ((ev.own_flags | pp1) & F_HAS_RELATION) != 0)
                     && !(tree_changed && ((ev.own_flags | pp1) & F_VIRTUAL) != 0)

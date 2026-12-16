@@ -13,11 +13,11 @@ use crate::a11y::{node as a11y_node, roles};
 use crate::runtime::NodeKey;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::runtime::memo_reuse::A11yReusedSpan;
-use crate::runtime::{HashMap, Node, RuntimeCore};
+use crate::runtime::{HashMap, HashSet, Node, RuntimeCore};
 
 enum KeySlot {
     One(NodeId),
-    Many(Vec<NodeId>),
+    Many(HashSet<NodeId>),
 }
 
 impl KeySlot {
@@ -29,11 +29,15 @@ impl KeySlot {
     #[inline]
     fn push(&mut self, id: NodeId) {
         match self {
+            Self::One(first) if *first == id => {}
             Self::One(first) => {
-                let prev = *first;
-                *self = Self::Many(vec![prev, id]);
+                let mut ids = HashSet::default();
+                ids.reserve(2);
+                ids.insert(*first);
+                ids.insert(id);
+                *self = Self::Many(ids);
             }
-            Self::Many(ids) => ids.push(id),
+            Self::Many(ids) => { ids.insert(id); }
         }
     }
 
@@ -43,16 +47,13 @@ impl KeySlot {
         match self {
             Self::One(only) => *only == id,
             Self::Many(ids) => {
-                if let Some(pos) = ids.iter().position(|&x| x == id) {
-                    ids.swap_remove(pos);
-                }
-                match ids.len() {
-                    0 => true,
-                    1 => {
-                        *self = Self::One(ids[0]);
-                        false
-                    }
-                    _ => false,
+                ids.remove(&id);
+                let only = (ids.len() == 1).then(|| ids.iter().next().copied()).flatten();
+                if let Some(only) = only {
+                    *self = Self::One(only);
+                    false
+                } else {
+                    ids.is_empty()
                 }
             }
         }
@@ -72,17 +73,53 @@ impl KeySlot {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_disambiguated_key(ks: &str) -> Option<(&str, NodeId)> {
+    let (base, rest) = ks.rsplit_once("--p")?;
+    let id_str = match rest.split_once('-') {
+        Some((a, b)) if b.bytes().all(|c| c.is_ascii_digit()) && b.parse::<usize>().is_ok_and(|n| n >= 2) => a,
+        Some(_) => return None,
+        None => rest,
+    };
+    if id_str.is_empty() || !id_str.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    id_str.parse::<u64>().ok().map(|id| (base, NodeId(id)))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn push_node_dirty(core: &RuntimeCore, id: NodeId, n_nodes: usize, spatial_dirty: &mut Vec<usize>) {
+    if let Some(&idx) = core.tree.node_index.get(&id) && idx < n_nodes { spatial_dirty.push(idx); }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn dirty_disambiguated_target(
+    ks: &str, by_key: &HashMap<Rc<str>, KeySlot>, core: &RuntimeCore,
+    n_nodes: usize, spatial_dirty: &mut Vec<usize>, suffix_dirty: &mut HashSet<usize>,
+) {
+    if let Some((base, id)) = parse_disambiguated_key(ks)
+        && by_key.get(base).is_some_and(KeySlot::collides)
+        && let Some(&idx) = core.tree.node_index.get(&id) && idx < n_nodes
+        && core.tree.nodes[idx].key.as_deref() == Some(base)
+    {
+        spatial_dirty.push(idx);
+        suffix_dirty.insert(idx);
+    }
+}
+
 /// Counts of live mirrorable anchor keys (`is_anchor_id`) so colliding keys emit unique
-/// `"{key}--p{node_id}"` DOM ids in `O(1)` per lookup and `O(dirty)` per incremental sync.
+/// `"{key}--p{node_id}"` (stepping `-{n}` past matching literals) DOM ids in `O(1)` expected
+/// time per lookup and `O(dirty)` per incremental sync.
 #[derive(Default)]
 pub(in super::super) struct IdKeyCounts {
     by_key: HashMap<Rc<str>, KeySlot>,
     #[cfg(any(target_arch = "wasm32", test))]
     by_node: HashMap<NodeId, NodeKey>,
     #[cfg(any(target_arch = "wasm32", test))]
-    touched: HashMap<NodeKey, bool>,
+    touched: HashMap<NodeKey, u8>,
     #[cfg(any(target_arch = "wasm32", test))]
     old_spans: Vec<(usize, usize)>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    suffix_dirty: HashSet<usize>,
     #[cfg(any(target_arch = "wasm32", test))]
     stamp: Option<(u64, u64, u64, bool)>,
 }
@@ -101,9 +138,11 @@ impl IdKeyCounts {
         out
     }
 
-    #[inline]
-    pub(super) fn collides(&self, key: &str) -> bool {
-        self.by_key.get(key).is_some_and(KeySlot::collides)
+    #[inline] pub(super) fn collides(&self, key: &str) -> bool { self.by_key.get(key).is_some_and(KeySlot::collides) }
+    #[inline] pub(super) fn contains(&self, key: &str) -> bool { self.by_key.contains_key(key) }
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[inline] pub(super) fn is_suffix_dirty(&self, idx: usize) -> bool {
+        !self.suffix_dirty.is_empty() && self.suffix_dirty.contains(&idx)
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
@@ -126,6 +165,8 @@ impl IdKeyCounts {
         if self.touched.capacity() > n_cap { self.touched.shrink_to(0); }
         self.old_spans.clear();
         if self.old_spans.capacity() > n_cap { self.old_spans.shrink_to(0); }
+        self.suffix_dirty.clear();
+        if self.suffix_dirty.capacity() > n_cap { self.suffix_dirty.shrink_to(0); }
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
@@ -146,6 +187,7 @@ impl IdKeyCounts {
         node_spans: &[A11yReusedSpan],
         spatial_dirty: &mut Vec<usize>,
     ) {
+        self.suffix_dirty.clear();
         let all_live = core.scene.exiting().is_empty() && core.scene.len() == core.tree.nodes.len();
         let new_stamp = (commits, nodes_gen, core.scene.mutation_gen(), all_live);
         if self.stamp == Some(new_stamp) && (!can_use_prev || !tree_changed) {
@@ -196,6 +238,7 @@ impl IdKeyCounts {
             self.by_node.insert(n.id, n.key.clone());
             if can_use_prev && !prev_exact {
                 spatial_dirty.push(k);
+                self.suffix_dirty.insert(k);
             }
         }
         if can_use_prev && prev_exact {
@@ -204,11 +247,16 @@ impl IdKeyCounts {
                 let ks: &str = rc_key;
                 let was = old_by_key.get(ks).is_some_and(KeySlot::collides);
                 if slot.collides() != was {
-                    slot.for_each(|id| {
-                        if let Some(&idx) = core.tree.node_index.get(&id) && idx < n_nodes {
-                            spatial_dirty.push(idx);
-                        }
-                    });
+                    slot.for_each(|id| push_node_dirty(core, id, n_nodes, spatial_dirty));
+                }
+                if !old_by_key.contains_key(ks) {
+                    dirty_disambiguated_target(ks, &self.by_key, core, n_nodes, spatial_dirty, &mut self.suffix_dirty);
+                }
+            }
+            for rc_key in old_by_key.keys() {
+                let ks: &str = rc_key;
+                if !self.by_key.contains_key(ks) {
+                    dirty_disambiguated_target(ks, &self.by_key, core, n_nodes, spatial_dirty, &mut self.suffix_dirty);
                 }
             }
         }
@@ -259,15 +307,17 @@ impl IdKeyCounts {
             cur = ns + len;
         }
         for ni in cur..n_nodes { self.insert_new_gap_node(core, ni, &nodes[ni]); }
-        for (key, was_colliding) in self.touched.drain() {
+        for (key, prev) in self.touched.drain() {
             let Some(ks) = key.as_deref() else { continue; };
-            let Some(slot) = self.by_key.get(ks) else { continue; };
-            if slot.collides() != was_colliding {
-                slot.for_each(|id| {
-                    if let Some(&idx) = core.tree.node_index.get(&id) && idx < n_nodes {
-                        spatial_dirty.push(idx);
-                    }
-                });
+            let was_present = (prev & 1) != 0;
+            let was_colliding = (prev & 2) != 0;
+            let slot = self.by_key.get(ks);
+            let now_present = slot.is_some();
+            if let Some(slot) = slot && slot.collides() != was_colliding {
+                slot.for_each(|id| push_node_dirty(core, id, n_nodes, spatial_dirty));
+            }
+            if now_present != was_present {
+                dirty_disambiguated_target(ks, &self.by_key, core, n_nodes, spatial_dirty, &mut self.suffix_dirty);
             }
         }
         true
@@ -282,7 +332,7 @@ impl IdKeyCounts {
             None => return,
         };
         if empty { self.by_key.remove(ks); }
-        self.touched.entry(old_key).or_insert(was);
+        self.touched.entry(old_key).or_insert(1 | (u8::from(was) << 1));
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
@@ -291,9 +341,12 @@ impl IdKeyCounts {
         if let Some(slot) = self.by_key.get_mut(ks) {
             let was = slot.collides();
             slot.push(n.id);
-            self.touched.entry(n.key.clone()).or_insert(was);
+            self.touched.entry(n.key.clone()).or_insert(1 | (u8::from(was) << 1));
         } else {
             self.by_key.insert(Rc::from(ks), KeySlot::One(n.id));
+            if ks.contains("--p") {
+                self.touched.entry(n.key.clone()).or_insert(0);
+            }
         }
         self.by_node.insert(n.id, n.key.clone());
     }
@@ -377,34 +430,41 @@ impl RuntimeCore {
     pub(super) fn node_mirror_id_key<'a>(&self, k: usize, n: &'a Node) -> Option<&'a str> {
         let key = n.key.as_deref()?;
         (!n.is_moved_stub()
+            && !n.inert()
             && !n.hidden()
+            && !n.a11y.hidden
+            && n.vis.opacity > 0.01
+            && !(n.is_secure() && n.input.is_none())
+            && n.role() != "list-marker"
             && is_anchor_id(key)
             && !self.subtree_exiting(k)
             && self.scene.contains(n.id))
             .then_some(key)
     }
 
-    fn mirror_key_collides_scan(&self, j: usize, key: &str) -> bool {
-        let is_other = |k: usize| k != j && self.node_mirror_id_key(k, &self.tree.nodes[k]) == Some(key);
+    fn mirror_key_scan(&self, skip: Option<usize>, key: &str) -> bool {
+        let hit = |k: usize| skip != Some(k) && self.node_mirror_id_key(k, &self.tree.nodes[k]) == Some(key);
         if let Some(ix) = self.key_index_for(&self.tree.nodes) {
-            ix.keyed(&self.tree.nodes, key).any(is_other)
+            ix.keyed(&self.tree.nodes, key).any(hit)
         } else {
-            (0..self.tree.nodes.len()).any(is_other)
+            (0..self.tree.nodes.len()).any(hit)
         }
     }
 
     pub(super) fn mirror_node_id_with(&self, j: usize, id_counts: Option<&IdKeyCounts>) -> Option<String> {
         let n = self.tree.nodes.get(j)?;
         let key = n.key.as_deref()?;
-        if !is_anchor_id(key) {
-            return None;
-        }
+        if !is_anchor_id(key) { return None; }
         let collides = self.node_mirror_id_key(j, n).is_some()
-            && match id_counts {
-                Some(counts) => counts.collides(key),
-                None => self.mirror_key_collides_scan(j, key),
-            };
-        Some(if collides { format!("{key}--p{}", n.id.0) } else { key.to_owned() })
+            && id_counts.map_or_else(|| self.mirror_key_scan(Some(j), key), |c| c.collides(key));
+        if !collides { return Some(key.to_owned()); }
+        let mut cand = format!("{key}--p{}", n.id.0);
+        let mut n_try = 2usize;
+        while id_counts.map_or_else(|| self.mirror_key_scan(None, &cand), |c| c.contains(&cand)) {
+            cand = format!("{key}--p{}-{n_try}", n.id.0);
+            n_try += 1;
+        }
+        Some(cand)
     }
 
     fn mirror_related_id(&self, i: usize, key: Option<&str>, id_counts: Option<&IdKeyCounts>) -> Option<String> {
