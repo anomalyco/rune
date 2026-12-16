@@ -325,12 +325,13 @@ pub(super) fn infer_msl_elem_type(first: Option<&Expr>) -> String {
     }
 }
 
-pub(super) fn format_msl_f32(v: f64) -> String {
+pub(super) fn format_msl_float(v: f64, suffix: Option<char>) -> String {
+    let sfx = if suffix == Some('h') { 'h' } else { 'f' };
     let s = format!("{v}");
     if s.contains('.') || s.contains('e') || s.contains('E') {
-        format!("{s}f")
+        format!("{s}{sfx}")
     } else {
-        format!("{s}.0f")
+        format!("{s}.0{sfx}")
     }
 }
 
@@ -461,13 +462,17 @@ impl<'a> MslWriter<'a> {
         self.out.push_str("};\n\n");
     }
 
-    fn resolve_msl_uniform_type(&self, expr: &Expr) -> Option<Type> {
+    pub(super) fn resolve_msl_uniform_type(&self, expr: &Expr) -> Option<Type> {
         match expr {
-            Expr::Ident(name) if !self.locals.contains(name) => self
-                .globals
-                .iter()
-                .find(|g| g.name == *name && g.space == AddressSpace::Uniform)
-                .map(|g| g.ty.clone()),
+            Expr::Ident(name) => {
+                if let Some(local) = self.locals.get(name) {
+                    return local.clone();
+                }
+                self.globals
+                    .iter()
+                    .find(|g| g.name == *name && g.space == AddressSpace::Uniform)
+                    .map(|g| g.ty.clone())
+            }
             Expr::Member { base, field } => {
                 let Type::Struct(sn) = self.resolve_msl_uniform_type(base)? else { return None };
                 let sl = self.module.struct_layout_for(&sn, true)?;
@@ -477,10 +482,35 @@ impl<'a> MslWriter<'a> {
                 let Type::Array { elem, .. } = self.resolve_msl_uniform_type(base)? else {
                     return None;
                 };
-                Some(*elem)
+                // Wrapped elements are unwrapped via `.v` at the index expression itself.
+                if msl_uniform_array_wrap(&elem).is_some() { None } else { Some(*elem) }
             }
             _ => None,
         }
+    }
+
+    pub(super) fn msl_local_type_for_init(
+        &self,
+        ty: Option<&TypeExpr>,
+        init_uniform: Option<&Type>,
+    ) -> String {
+        if ty.is_some() {
+            match init_uniform {
+                Some(Type::Struct(sn)) if self.shared_uniform_structs.contains(sn) => {
+                    return format!("_rune_u_{sn}");
+                }
+                Some(Type::Array { elem, len: Some(n), .. }) => {
+                    if let Some((tag, _, _)) = msl_uniform_array_wrap(elem) {
+                        return format!("metal::array<{tag}, {n}>");
+                    }
+                    if let Type::Struct(sn) = &**elem && self.shared_uniform_structs.contains(sn) {
+                        return format!("metal::array<_rune_u_{sn}, {n}>");
+                    }
+                }
+                _ => {}
+            }
+        }
+        ty.map(|t| self.msl_type_expr(t)).unwrap_or_else(|| "auto".to_owned())
     }
 
     pub(super) fn is_wrapped_msl_uniform_array(&self, base: &Expr) -> bool {

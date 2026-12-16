@@ -527,6 +527,31 @@ fn cs_main() {
     assert!(!msl.source.contains("s.mats[1u].v"), "storage index must not append .v:\n{}", msl.source);
     verify_msl_with_xcrun("matrix_shared_uniform_storage", &msl.source);
 
+    let copy_src = r#"
+struct Shared { mats: array<mat3x2f, 2>, tail: f32 }
+@group(0) @binding(0) var<uniform> u: Shared;
+@group(0) @binding(1) var<storage, read> s: Shared;
+@group(0) @binding(2) var<storage, read_write> results: array<f32>;
+@compute @workgroup_size(1)
+fn cs_main() {
+    let copy = u;
+    var vcopy: Shared = u;
+    let arr = u.mats;
+    let m = u.mats[0u];
+    let scopy = s;
+    let r = copy.mats[0u] * vec3f(1.0, 2.0, 3.0) + vcopy.mats[1u] * vec3f(1.0, 0.0, 0.0)
+        + arr[0u] * vec3f(0.0, 1.0, 0.0) + m * vec3f(0.0, 0.0, 1.0) + scopy.mats[0u] * vec3f(1.0, 1.0, 1.0);
+    results[0u] = r.x;
+}
+"#;
+    let cmsl = compile_to_msl(copy_src, &MslOptions::default()).expect("compile MSL local copies");
+    assert!(cmsl.source.contains("copy.mats[0u].v"), "MSL:\n{}", cmsl.source);
+    assert!(cmsl.source.contains("_rune_u_Shared vcopy = u;"), "MSL:\n{}", cmsl.source);
+    assert!(cmsl.source.contains("vcopy.mats[1u].v"), "MSL:\n{}", cmsl.source);
+    assert!(cmsl.source.contains("arr[0u].v"), "MSL:\n{}", cmsl.source);
+    assert!(!cmsl.source.contains("scopy.mats[0u].v"), "MSL:\n{}", cmsl.source);
+    verify_msl_with_xcrun("matrix_msl_local_copies", &cmsl.source);
+
     let hlsl = compile_to_hlsl(src, &HlslOptions::default()).expect("compile shared struct HLSL");
     assert!(hlsl.source.contains("s.Load(48u)"), "storage tail read at 48:\n{}", hlsl.source);
     assert!(hlsl.source.contains("((uint)(1u) * 24u)"), "storage array stride 24:\n{}", hlsl.source);
@@ -586,10 +611,10 @@ fn cs_main() {
         parse_and_validate("enable f16; const K = 2.0h; const K2 = 3.0 * K; @compute @workgroup_size(1) fn f() { let x = mat4x4f() * K2; }").is_err(),
         "const K2 = 3.0 * K must stay f16 and reject mat4x4f() * K2"
     );
-    assert!(
-        parse_and_validate("enable f16; const K = 2.0h; @compute @workgroup_size(1) fn f() { let x = mat4x4h() * K; }").is_ok(),
-        "mat4x4h() * const f16 must validate"
-    );
+    let f16_const_src = "enable f16; const K = 2.0h; @compute @workgroup_size(1) fn f() { let x = mat4x4h() * K; }";
+    let f16_msl = compile_to_msl(f16_const_src, &MslOptions::default()).expect("mat4x4h() * const f16 MSL");
+    assert!(f16_msl.source.contains("K = 2.0h;"), "MSL must preserve h suffix:\n{}", f16_msl.source);
+    assert!(!f16_msl.source.contains("K = 2.0f;"), "MSL must not widen 2.0h to 2.0f:\n{}", f16_msl.source);
 }
 
 #[cfg(target_os = "windows")]
