@@ -231,11 +231,21 @@ impl RuntimeCore {
 
     /// A menu is about to take the mouse: press, capture and hover end now, as if the pointer
     /// left, rather than when it next moves. True when that changed anything.
+    ///
+    /// When the active touch already entered `Mode::Menu` (for example a long press that opened
+    /// this very menu), keep the contact alive so lifting it suppresses activation without a tap
+    /// and dragging can still widen a text selection into `Mode::SelectDrag`.
     pub(crate) fn release_pointer_for_popup(&mut self) -> bool {
         if self.host.popups.is_empty() || (self.pointer.pos.is_none() && !self.pointer_captured()) {
             return false;
         }
-        self.cancel_pointer();
+        if self.touch_in_menu() {
+            self.cancel_raw_touches();
+            self.cancel_gesture_arena();
+            self.cancel_pointer_keep_raw_touches();
+        } else {
+            self.cancel_pointer();
+        }
         true
     }
 

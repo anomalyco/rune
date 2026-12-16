@@ -1,0 +1,1 @@
+- Fixed touch long-press contacts being cleared out of `Mode::Menu` (and dropping hold-selection drag state) when `release_pointer_for_popup` cancels pointer state for a newly queued pop-up menu.
