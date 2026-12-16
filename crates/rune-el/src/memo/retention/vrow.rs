@@ -59,7 +59,7 @@ impl MemoCache {
                 id: e.id.clone(),
             })
             .collect();
-        items.sort_unstable_by_key(|i| (i.cold_since, i.pass, i.depth, i.sort_len));
+        rune_core::sort::small_sort_unstable_by(&mut items, super::slru::cold_evict_lt);
 
         let mut cascade: Vec<EntryKey> = Vec::new();
         while (*cold_count > max_entries || *cold_bytes > max_bytes) && !items.is_empty() {

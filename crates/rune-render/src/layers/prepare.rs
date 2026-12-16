@@ -149,11 +149,11 @@ impl Renderer {
         self.layers.tiled.park_active_to_retained();
         self.layers.plan.clear();
         self.layers.stack.clear();
-        if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { self.layers.pending_shaders.sort_unstable_by_key(|s| s.layer_instance); }
-        if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_masks.sort_unstable_by_key(|m| m.layer_instance); }
-        if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_motion_blurs.sort_unstable_by_key(|m| m.layer_instance); }
-        if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_scroll_fade_blurs.sort_unstable_by_key(|m| m.layer_instance); }
-        if !self.layers.pending_drop_shadows.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_drop_shadows.sort_unstable_by_key(|m| m.layer_instance); }
+        if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_shaders, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_masks, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_motion_blurs, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_scroll_fade_blurs, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_drop_shadows.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_drop_shadows, |a, b| a.layer_instance < b.layer_instance); }
         if use_scoped {
             #[cfg(any(test, feature = "test-hooks"))]
             { self.layers.scoped_scans += 1; }

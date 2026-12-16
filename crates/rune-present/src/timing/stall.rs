@@ -280,7 +280,7 @@ pub fn analyze_stall_trial(
         }
         worker_evictions = evicted_after.saturating_sub(window.evicted_before);
     }
-    xs.sort_unstable();
+    rune_core::sort::sort_u32(&mut xs);
     xs.dedup();
     let worker_distinct_x = xs.len() as u64;
 

@@ -165,7 +165,9 @@ fn normalize_stops(raw: &[(f32, Color)]) -> Stops {
     }
 
     if let Some(mut vec) = heap {
-        vec.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crate::sort::sort_by_u64_key_stable(&mut vec, |s| {
+            u64::from(crate::sort::f32_sort_key(s.0))
+        });
         vec.truncate(MAX_STOPS);
         Stops::Heap(vec.into_boxed_slice())
     } else {

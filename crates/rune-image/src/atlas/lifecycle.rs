@@ -367,7 +367,7 @@ impl ImageAtlas {
                 .slots.iter().filter(|(_, s)| s.page == hi)
                 .map(|(&k, s)| (k, [s.x, s.y, s.w, s.h])).collect();
             if hi_slots.is_empty() { continue; }
-            hi_slots.sort_unstable_by_key(|&(k, [x, y, w, h])| (std::cmp::Reverse(h), std::cmp::Reverse(w), y, x, k));
+            rune_core::sort::small_sort_unstable_by(&mut hi_slots, atlas_slot_pack_lt);
             let mut plan = Vec::with_capacity(hi_slots.len());
             let mut all_fit = true;
             for &(key, old @ [_, _, w, h]) in &hi_slots {
@@ -506,7 +506,7 @@ impl ImageAtlas {
             .slots.iter().filter(|(_, s)| s.page == page_idx)
             .map(|(&k, s)| (k, [s.x, s.y, s.w, s.h])).collect();
         if page_slots.is_empty() { return false; }
-        page_slots.sort_unstable_by_key(|&(k, [x, y, w, h])| (std::cmp::Reverse(h), std::cmp::Reverse(w), y, x, k));
+        rune_core::sort::small_sort_unstable_by(&mut page_slots, atlas_slot_pack_lt);
         let mut fresh = crate::shelf::Shelves::default();
         let mut placed = Vec::with_capacity(page_slots.len());
         for &(key, old @ [_, _, w, h]) in &page_slots {
@@ -755,6 +755,13 @@ impl ImageAtlas {
         let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
         if self.deferred_this_frame.capacity() > this_cap { self.deferred_this_frame.shrink_to(this_cap); }
     }
+}
+
+fn atlas_slot_pack_lt(
+    &(ka, [xa, ya, wa, ha]): &(crate::slots::SlotKey, [u32; 4]),
+    &(kb, [xb, yb, wb, hb]): &(crate::slots::SlotKey, [u32; 4]),
+) -> bool {
+    (hb, wb, ya, xa, ka) < (ha, wa, yb, xb, kb)
 }
 
 #[cfg(test)]

@@ -320,7 +320,9 @@ impl Clip {
             let jump = self.jumps[k].contains(&id);
             out.push(Change { id, name: self.name(id).to_owned(), before: b.map(|q| Shot::of(&q)), after, jump });
         });
-        out.sort_by(|a, b| b.jump.cmp(&a.jump).then_with(|| b.distance().total_cmp(&a.distance())));
+        rune_core::sort::sort_by_u64_key_stable(&mut out, |c| {
+            (u64::from(!c.jump) << 32) | u64::from(!rune_core::sort::f32_sort_key(c.distance()))
+        });
         out
     }
 
@@ -383,6 +385,7 @@ impl Clip {
         }
         if dts.is_empty() { return 1.0 / 60.0; }
         let mid = dts.len() / 2;
-        *dts.select_nth_unstable_by(mid, f64::total_cmp).1
+        rune_core::sort::small_sort_unstable_by(&mut dts, |a, b| a.total_cmp(b).is_lt());
+        dts[mid]
     }
 }
