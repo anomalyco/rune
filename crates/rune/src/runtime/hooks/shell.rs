@@ -66,7 +66,7 @@ pub(crate) fn share_registered() -> bool {
 #[inline]
 pub(crate) fn share_show_in_window(
     rt: &mut crate::runtime::RuntimeCore,
-    window: Option<&winit::window::Window>,
+    window: Option<&dyn Any>,
     wake: impl FnOnce() -> Waker,
 ) -> bool {
     let Some(h) = share_hooks() else {
@@ -79,7 +79,7 @@ pub(crate) fn share_show_in_window(
     if !rt.share_requested() {
         return false;
     }
-    (h.show_in_window)(rt, window.map(|w| w as &dyn Any), wake())
+    (h.show_in_window)(rt, window, wake())
 }
 
 /// Tears down any macOS `NSSharingServicePicker` owned by `sharing` if `SHARE_HOOK` is active.

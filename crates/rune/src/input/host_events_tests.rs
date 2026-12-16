@@ -185,7 +185,7 @@ fn web_page_wheel_scales_by_viewport_zoom_and_respects_shift_without_double_swap
     let (dx, dy) = wheel_page_delta(rt.core(), -1.0, 0.0, true);
     assert!((dx - (-350.0)).abs() < 1e-4 && dy == 0.0);
     let (dx_px, dy_px) = crate::runtime::wheel_delta(
-        MouseScrollDelta::PixelDelta(PhysicalPosition::new(-40.0, 0.0)),
+        crate::runtime::WheelScrollDelta::Pixel(-40.0, 0.0),
         1.0,
         true,
         40.0,

@@ -277,10 +277,45 @@ fn query_window_edr(
             win.and_then(|w| w.surface.as_ref())
                 .zip(gpu)
                 .and_then(|(surface, (gpu, _))| {
-                    crate::runtime::cx_edr_from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
+                    from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
                 });
         EdrSample::from_query(has_surface && gpu.is_some(), sample)
     }
+}
+
+/// Derives [`EdrHeadroom`] from a [`rune_gpu::DisplayHdrInfo`] snapshot (Apple `headroom` when
+/// populated, or Windows DXGI `max_nits / sdr_white_nits` when HDR output is active). Returns
+/// `None` when the backend reported no usable HDR or SDR signal.
+#[cfg(any(
+    test,
+    not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+fn from_display_hdr_info(info: &rune_gpu::DisplayHdrInfo) -> Option<EdrHeadroom> {
+    if let Some(h) = info.headroom
+        && (h.current.is_some() || h.potential.is_some() || h.reference.is_some())
+    {
+        let current = h.current.unwrap_or(1.0);
+        let potential = h.potential.unwrap_or(current);
+        return Some(EdrHeadroom::new(current, potential, h.reference));
+    }
+    let hdr_active = info.coarse.and_then(|c| c.high_dynamic_range);
+    if let Some(lum) = info.luminance {
+        if hdr_active == Some(false) {
+            return Some(EdrHeadroom::SDR);
+        }
+        if let (Some(max_nits), Some(sdr_nits)) = (lum.max_nits, lum.sdr_white_nits)
+            && max_nits.is_finite()
+            && sdr_nits.is_finite()
+            && max_nits > 0.0
+            && sdr_nits > 0.0
+        {
+            let ratio = max_nits / sdr_nits;
+            let potential = rune_el::runtime::cx::edr_headroom::sanitize_factor(ratio);
+            let current = if hdr_active == Some(true) { potential } else { 1.0 };
+            return Some(EdrHeadroom::new(current, potential, None));
+        }
+    }
+    (hdr_active == Some(false)).then_some(EdrHeadroom::SDR)
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

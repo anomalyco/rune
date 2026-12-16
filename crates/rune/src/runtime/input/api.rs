@@ -238,7 +238,7 @@ impl<S: 'static> Runtime<S> {
         core_mut pub fn wheel_ended(&mut self);
         core_mut pub fn fling_xy(&mut self, x: f32, y: f32, vx: f32, vy: f32);
         #[cfg(target_os = "windows")]
-        core pub(crate) fn windows_wheel_points(&self, delta: winit::event::MouseScrollDelta, shift: bool) -> (f32, f32, bool);
+        core pub(crate) fn windows_wheel_points(&self, delta: crate::runtime::WheelScrollDelta, shift: bool) -> (f32, f32, bool);
         core pub fn scroll_at_bottom(&self, key: &str) -> Option<bool>;
         /// Whether the vertical scroll viewport keyed `key` (or the nearest one containing it) is
         /// currently following its content's bottom (`stick_bottom` pinned), as of the last frame.

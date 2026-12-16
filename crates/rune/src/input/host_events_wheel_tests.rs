@@ -39,7 +39,7 @@ fn send_wheel_for_platform(
     is_win_or_linux: bool,
 ) {
     let points = 40.0;
-    let (dx, dy) = crate::runtime::wheel_delta(delta, scale, false, points);
+    let (dx, dy) = crate::runtime::wheel_delta(to_wheel_scroll_delta(delta), scale, false, points);
     let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
     let (ticks, ticks_x) = match delta {
         MouseScrollDelta::LineDelta(x, y) => (CompactOptF32::some(y), CompactOptF32::some(x)),
@@ -257,7 +257,7 @@ fn macos_host_wheel_path_eases_fractional_lines_and_keeps_trackpad_pixel_deltas_
 #[test]
 fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_direct() {
     let send_web = |rt: &mut RuntimeCore, delta: MouseScrollDelta, is_mac: bool| {
-        let (dx, dy) = crate::runtime::wheel_delta(delta, 1.0, false, 40.0);
+        let (dx, dy) = crate::runtime::wheel_delta(to_wheel_scroll_delta(delta), 1.0, false, 40.0);
         let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
         let notch = line_delta_is_notch(delta, is_mac, !is_mac);
         let input = WheelInput {
@@ -639,7 +639,7 @@ fn windows_wheel_metadata_preserves_ticks_unrouted_dy_and_page_across_shift_and_
     // 8. WHEEL_PAGESCROLL with Shift routes width (300 * 0.875 = 262.5) to dx and height (-105) to unrouted_dy.
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, shift, u32::MAX);
     // 9. Native horizontal LineDelta with identical (-50, 0) stays distinct from Shift-routed vertical and never sets page == true.
-    assert!(!rt.core().resolve_windows_wheel_points(MouseScrollDelta::LineDelta(-1.0, 0.0), u32::MAX, true).2);
+    assert!(!rt.core().resolve_windows_wheel_points(crate::runtime::WheelScrollDelta::Line(-1.0, 0.0), u32::MAX, true).2);
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(-1.0, 0.0), GesturePhase::Moved, 2.0, shift, 3);
     // 10. Explicit wheel_line override disables WHEEL_PAGESCROLL expansion (page == false).
     rt.core_mut().set_wheel_line(Some(60.0));

@@ -39,7 +39,7 @@ fn pointer_wheel_value120_and_discrete_match_wayland_window_units_and_signs() {
     })]);
 
     // Compare directly against a normal window's Linux wheel_delta for LineDelta(0.0, -1.0).
-    let win = crate::runtime::wheel_delta(winit::event::MouseScrollDelta::LineDelta(0.0, -1.0), 2.0, false, WHEEL_LINE_POINTS);
+    let win = crate::runtime::wheel_delta(crate::runtime::WheelScrollDelta::Line(0.0, -1.0), 2.0, false, WHEEL_LINE_POINTS);
     assert_eq!(win, (0.0, -WHEEL_LINE_POINTS));
 
     // Order of axis / value120 / source inside a frame does not matter; upward notch is positive dy.

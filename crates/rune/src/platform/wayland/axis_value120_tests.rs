@@ -1,7 +1,7 @@
 //! Tests and vendored-winit guards for Linux Wayland top-level `wl_pointer::axis_value120`
 //! high-resolution mouse wheel support and v7 fallback (#5055).
 
-use crate::input::host_events::{CompactOptF32, WheelInput, WheelOutcome, line_delta_is_notch, wheel_core};
+use crate::input::host_events::{CompactOptF32, WheelInput, WheelOutcome, line_delta_is_notch, to_wheel_scroll_delta, wheel_core};
 use crate::platform::layer_shell_machine::pointer as ls_pointer;
 use crate::runtime::wheel_delta;
 use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, ScrollSpec, col, el};
@@ -74,7 +74,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
 
         // Top-level Wayland winit `LineDelta` produced from `value120_to_lines`.
         let delta = MouseScrollDelta::LineDelta(0.0, value120_to_lines(v120));
-        let (dx, dy) = wheel_delta(delta, 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
+        let (dx, dy) = wheel_delta(to_wheel_scroll_delta(delta), 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
         let notch = line_delta_is_notch(delta, false, true);
 
         assert_eq!((dx, dy), (0.0, expected_dy), "value120={v120} window-point delta");
@@ -93,7 +93,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
     for (v120, expected_total) in [(15, 15.0_f64), (30, 45.0_f64), (60, 105.0_f64)] {
         let lines = value120_to_lines(v120);
         let delta = MouseScrollDelta::LineDelta(0.0, lines);
-        let (dx, dy) = wheel_delta(delta, 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
+        let (dx, dy) = wheel_delta(to_wheel_scroll_delta(delta), 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
         let notch = line_delta_is_notch(delta, false, true);
         assert!(!notch);
         assert_eq!(
@@ -125,7 +125,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
     let mut rt_notch = scroll_rt();
     let lines = value120_to_lines(120);
     let delta = MouseScrollDelta::LineDelta(0.0, lines);
-    let (dx, dy) = wheel_delta(delta, 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
+    let (dx, dy) = wheel_delta(to_wheel_scroll_delta(delta), 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
     let notch = line_delta_is_notch(delta, false, true);
     assert!(notch);
     assert_eq!(
@@ -180,7 +180,7 @@ fn wayland_v7_discrete_fallback_matches_value120_detent() {
     .expect("v7 discrete wheel effect");
 
     let delta = MouseScrollDelta::LineDelta(0.0, -1.0);
-    let (dx, dy) = wheel_delta(delta, 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
+    let (dx, dy) = wheel_delta(to_wheel_scroll_delta(delta), 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
     assert_eq!((dx, dy), (v7_wheel.dx, v7_wheel.dy));
     assert_eq!(line_delta_is_notch(delta, false, true), v7_wheel.notch);
     assert!(v7_wheel.notch && !v7_wheel.precise && v7_wheel.phase == GesturePhase::Moved);
@@ -216,7 +216,7 @@ fn wayland_horizontal_axis_value120_and_discrete_populate_ticks_x() {
         .expect("layer-shell horizontal wheel effect");
 
         let delta = MouseScrollDelta::LineDelta(value120_to_lines(v120), 0.0);
-        let (dx, dy) = wheel_delta(delta, 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
+        let (dx, dy) = wheel_delta(to_wheel_scroll_delta(delta), 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
         assert_eq!((dx, dy), (expected_dx, 0.0));
         assert_eq!((ls_wheel.dx, ls_wheel.dy), (expected_dx, 0.0));
         assert_eq!(ls_wheel.ticks, Some(0.0));
