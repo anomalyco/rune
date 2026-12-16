@@ -592,3 +592,53 @@ fn entity_semicolons_stay_intact_in_pipe_and_inline_edge_labels() {
         vec!["café", "#123456; #1234567", "#"]
     );
 }
+
+#[test]
+fn numeric_hex_colours_do_not_swallow_following_statements() {
+    let hex = |s| Some(rune::color::hex(s).unwrap());
+    let node_a = |f: &Flowchart| f.nodes.iter().find(|n| n.id == "A").unwrap();
+
+    let short = flow("flowchart LR\n  style A fill:#333; A --> B");
+    assert_eq!(edges(&short), [("A", "B")]);
+    assert_eq!(node_a(&short).style.fill, hex("#333"));
+
+    let long = flow("flowchart LR\n  style A fill:#123456; A --> B");
+    assert_eq!(edges(&long), [("A", "B")]);
+    assert_eq!(node_a(&long).style.fill, hex("#123456"));
+
+    let cls = flow("flowchart LR\n  classDef c fill:#000000,stroke:#111; A:::c --> B");
+    assert_eq!(edges(&cls), [("A", "B")]);
+    assert_eq!(node_a(&cls).style.fill, hex("#000000"));
+    assert_eq!(node_a(&cls).style.stroke, hex("#111"));
+
+    let linked = flow("flowchart LR\n  linkStyle 0 stroke:#222; A --> B");
+    assert_eq!(edges(&linked), [("A", "B")]);
+    assert_eq!(linked.edges[0].style.stroke, hex("#222"));
+
+    let labelled = flow("flowchart LR\n  style\tA fill:#333; A -->|a #59; #35;1 &amp; b| B");
+    assert_eq!(edges(&labelled), [("A", "B")]);
+    assert_eq!(node_a(&labelled).style.fill, hex("#333"));
+    assert_eq!(labelled.edges[0].label.as_deref(), Some("a ; #1 & b"));
+
+    assert_eq!(
+        crate::statements("CLASSDEF c fill:#123456; A --> B"),
+        vec!["CLASSDEF c fill:#123456", "A --> B"]
+    );
+    assert_eq!(
+        crate::statements("style A fill:#f00; stroke:#333; A --> B"),
+        vec!["style A fill:#f00", "stroke:#333", "A --> B"]
+    );
+    assert_eq!(
+        crate::statements("background-color: #1234; A --> B"),
+        vec!["background-color: #1234", "A --> B"]
+    );
+    assert_eq!(
+        crate::statements("style A&amp;B fill:#333; A --> B"),
+        vec!["style A&amp;B fill:#333", "A --> B"]
+    );
+    assert_eq!(crate::statements("Idle --> Busy : step #59; 2"), vec!["Idle --> Busy : step #59; 2"]);
+    assert_eq!(crate::statements("A -->|color:#59; #35;1| B"), vec!["A -->|color:#59; #35;1| B"]);
+    assert_eq!(crate::statements("Busy :#333; ok"), vec!["Busy :#333; ok"]);
+    assert_eq!(crate::statements("mycolor:#333; ok"), vec!["mycolor:#333; ok"]);
+    assert_eq!(crate::statements("cafécolor:#333; ok"), vec!["cafécolor:#333; ok"]);
+}
