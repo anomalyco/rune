@@ -1,0 +1,408 @@
+//! WHATWG host parsing and serialization (domains, IPv4, IPv6, and opaque hosts).
+
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use core::fmt;
+use core::net::{Ipv4Addr, Ipv6Addr};
+
+use crate::error::ParseError;
+use crate::percent::{CONTROLS, append_percent_encoded, from_hex_digit, percent_decode_str};
+
+/// Parsed URL host component.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Host<S = String> {
+    /// A DNS domain (lowercased ASCII) or opaque host (percent-encoded for non-special schemes).
+    Domain(S),
+    /// An IPv4 address host.
+    Ipv4(Ipv4Addr),
+    /// An IPv6 address host.
+    Ipv6(Ipv6Addr),
+}
+
+impl<S: AsRef<str>> Host<S> {
+    /// Converts a borrowed `Host<&str>` into an owned `Host<String>`.
+    #[must_use]
+    pub fn to_owned(&self) -> Host<String> {
+        match self {
+            Self::Domain(s) => Host::Domain(s.as_ref().to_owned()),
+            Self::Ipv4(addr) => Host::Ipv4(*addr),
+            Self::Ipv6(addr) => Host::Ipv6(*addr),
+        }
+    }
+}
+
+impl Host<String> {
+    /// Parses a host using WHATWG domain/IPv4/IPv6 rules (as for special schemes).
+    pub fn parse(input: &str) -> Result<Self, ParseError> {
+        parse_host(input, false)
+    }
+
+    /// Parses an opaque host (as for non-special schemes; bracketed literals still parse as IPv6).
+    pub fn parse_opaque(input: &str) -> Result<Self, ParseError> {
+        parse_host(input, true)
+    }
+}
+
+impl<S: AsRef<str>> fmt::Display for Host<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(s) => f.write_str(s.as_ref()),
+            Self::Ipv4(addr) => fmt::Display::fmt(addr, f),
+            Self::Ipv6(addr) => {
+                f.write_str("[")?;
+                write_ipv6(*addr, f)?;
+                f.write_str("]")
+            }
+        }
+    }
+}
+
+/// Compact internal host representation stored inside [`crate::Url`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostInternal {
+    None,
+    Domain,
+    Ipv4(Ipv4Addr),
+    Ipv6(Ipv6Addr),
+}
+
+/// Returns `true` if `byte` is a WHATWG forbidden host code point.
+#[inline]
+pub(crate) const fn is_forbidden_host_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x00 | b'\t'
+            | b'\n'
+            | b'\r'
+            | b' '
+            | b'#'
+            | b'/'
+            | b':'
+            | b'<'
+            | b'>'
+            | b'?'
+            | b'@'
+            | b'['
+            | b'\\'
+            | b']'
+            | b'^'
+            | b'|'
+    )
+}
+
+/// Returns `true` if `byte` is a WHATWG forbidden domain code point.
+#[inline]
+const fn is_forbidden_domain_byte(byte: u8) -> bool {
+    byte <= 0x1F || byte == b'%' || byte == 0x7F || is_forbidden_host_byte(byte)
+}
+
+/// Parses a WHATWG host string; when `is_opaque` is `true`, non-bracketed hosts are parsed as
+/// opaque hosts (non-special schemes).
+pub(crate) fn parse_host(input: &str, is_opaque: bool) -> Result<Host<String>, ParseError> {
+    if let Some(rest) = input.strip_prefix('[') {
+        let Some(inner) = rest.strip_suffix(']') else {
+            return Err(ParseError::InvalidIpv6Address);
+        };
+        return parse_ipv6(inner).map(Host::Ipv6);
+    }
+    if is_opaque {
+        return parse_opaque_host(input).map(Host::Domain);
+    }
+    if input.is_empty() {
+        return Err(ParseError::EmptyHost);
+    }
+    let decoded = percent_decode_str(input)
+        .decode_utf8()
+        .map_err(|_| ParseError::InvalidDomainCharacter)?;
+    if !decoded.is_ascii() {
+        return Err(ParseError::IdnaError);
+    }
+    let ascii = decoded.to_ascii_lowercase();
+    if ascii.is_empty() {
+        return Err(ParseError::EmptyHost);
+    }
+    if ascii.bytes().any(is_forbidden_domain_byte) {
+        return Err(ParseError::InvalidDomainCharacter);
+    }
+    if ends_in_a_number(&ascii) {
+        return parse_ipv4(&ascii).map(Host::Ipv4);
+    }
+    Ok(Host::Domain(ascii))
+}
+
+/// Parses a WHATWG opaque host, rejecting forbidden host bytes and percent-encoding C0/non-ASCII.
+pub(crate) fn parse_opaque_host(input: &str) -> Result<String, ParseError> {
+    if input.bytes().any(is_forbidden_host_byte) {
+        return Err(ParseError::InvalidDomainCharacter);
+    }
+    let mut out = String::with_capacity(input.len());
+    append_percent_encoded(&mut out, input.as_bytes(), CONTROLS);
+    Ok(out)
+}
+
+/// Parses a single WHATWG IPv4 number (decimal, `0x`/`0X` hex, or leading-`0` octal).
+///
+/// Saturates above `u32::MAX` to `u64::MAX` so [`ends_in_a_number`] still classifies oversized
+/// hex/octal suffixes as numeric while [`parse_ipv4`] rejects them.
+fn parse_ipv4_number(input: &str) -> Result<u64, ()> {
+    if input.is_empty() {
+        return Err(());
+    }
+    let (radix, digits) = if let Some(rest) = input
+        .strip_prefix("0x")
+        .or_else(|| input.strip_prefix("0X"))
+    {
+        (16u64, rest)
+    } else if let Some(rest) = input.strip_prefix('0') {
+        if rest.is_empty() {
+            return Ok(0);
+        }
+        (8u64, rest)
+    } else {
+        (10u64, input)
+    };
+    if digits.is_empty() {
+        return Ok(0);
+    }
+    let mut value = 0u64;
+    let mut overflow = false;
+    for byte in digits.bytes() {
+        let Some(digit) = from_hex_digit(byte) else {
+            return Err(());
+        };
+        if u64::from(digit) >= radix {
+            return Err(());
+        }
+        if !overflow {
+            value = value * radix + u64::from(digit);
+            if value > u64::from(u32::MAX) {
+                overflow = true;
+            }
+        }
+    }
+    Ok(if overflow { u64::MAX } else { value })
+}
+
+/// Returns `true` if `input` ends in a number per the WHATWG URL Standard.
+fn ends_in_a_number(input: &str) -> bool {
+    let mut trimmed = input;
+    if let Some(before_dot) = input.strip_suffix('.') {
+        if before_dot.is_empty() {
+            return false;
+        }
+        trimmed = before_dot;
+    }
+    let last = match trimmed.rsplit_once('.') {
+        Some((_, tail)) => tail,
+        None => trimmed,
+    };
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    parse_ipv4_number(last).is_ok()
+}
+
+/// Parses a WHATWG IPv4 address (1–4 dot-separated decimal/octal/hex parts, optional trailing `.`).
+pub(crate) fn parse_ipv4(input: &str) -> Result<Ipv4Addr, ParseError> {
+    let trimmed = if let Some(before_dot) = input.strip_suffix('.') {
+        if before_dot.is_empty() {
+            return Err(ParseError::InvalidIpv4Address);
+        }
+        before_dot
+    } else {
+        input
+    };
+    let mut numbers = [0u64; 4];
+    let mut count = 0usize;
+    for part in trimmed.split('.') {
+        if count == 4 {
+            return Err(ParseError::InvalidIpv4Address);
+        }
+        numbers[count] = parse_ipv4_number(part).map_err(|()| ParseError::InvalidIpv4Address)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(ParseError::InvalidIpv4Address);
+    }
+    for &n in &numbers[..count - 1] {
+        if n > 255 {
+            return Err(ParseError::InvalidIpv4Address);
+        }
+    }
+    let last = numbers[count - 1];
+    let limit = 1u64 << (8 * (5 - count));
+    if last >= limit {
+        return Err(ParseError::InvalidIpv4Address);
+    }
+    let mut ipv4 = last;
+    for (i, &n) in numbers[..count - 1].iter().enumerate() {
+        ipv4 += n << (8 * (3 - i));
+    }
+    Ok(Ipv4Addr::from(ipv4 as u32))
+}
+
+/// Parses a WHATWG IPv6 address (without surrounding `[` and `]`).
+pub(crate) fn parse_ipv6(input: &str) -> Result<Ipv6Addr, ParseError> {
+    let mut address = [0u16; 8];
+    let mut piece_index = 0usize;
+    let mut compress: Option<usize> = None;
+    let bytes = input.as_bytes();
+    let mut pointer = 0usize;
+
+    if bytes.first() == Some(&b':') {
+        if bytes.get(1) != Some(&b':') {
+            return Err(ParseError::InvalidIpv6Address);
+        }
+        pointer = 2;
+        piece_index = 1;
+        compress = Some(1);
+    }
+
+    while pointer < bytes.len() {
+        if piece_index == 8 {
+            return Err(ParseError::InvalidIpv6Address);
+        }
+        if bytes[pointer] == b':' {
+            if compress.is_some() {
+                return Err(ParseError::InvalidIpv6Address);
+            }
+            pointer += 1;
+            piece_index += 1;
+            compress = Some(piece_index);
+            continue;
+        }
+        let mut value = 0u16;
+        let mut length = 0usize;
+        while length < 4 && pointer < bytes.len() {
+            let Some(digit) = from_hex_digit(bytes[pointer]) else {
+                break;
+            };
+            value = value * 16 + u16::from(digit);
+            pointer += 1;
+            length += 1;
+        }
+        if bytes.get(pointer) == Some(&b'.') {
+            if length == 0 || piece_index > 6 {
+                return Err(ParseError::InvalidIpv6Address);
+            }
+            pointer -= length;
+            parse_ipv6_embedded_ipv4(bytes, pointer, &mut address, &mut piece_index)?;
+            break;
+        } else if bytes.get(pointer) == Some(&b':') {
+            pointer += 1;
+            if pointer == bytes.len() {
+                return Err(ParseError::InvalidIpv6Address);
+            }
+        } else if pointer < bytes.len() {
+            return Err(ParseError::InvalidIpv6Address);
+        }
+        address[piece_index] = value;
+        piece_index += 1;
+    }
+
+    if let Some(compress_idx) = compress {
+        let mut swaps = piece_index - compress_idx;
+        let mut dst = 7usize;
+        while dst != 0 && swaps > 0 {
+            address.swap(dst, compress_idx + swaps - 1);
+            dst -= 1;
+            swaps -= 1;
+        }
+    } else if piece_index != 8 {
+        return Err(ParseError::InvalidIpv6Address);
+    }
+
+    Ok(Ipv6Addr::from(address))
+}
+
+fn parse_ipv6_embedded_ipv4(
+    bytes: &[u8],
+    mut pointer: usize,
+    address: &mut [u16; 8],
+    piece_index: &mut usize,
+) -> Result<(), ParseError> {
+    let mut numbers_seen = 0usize;
+    while pointer < bytes.len() {
+        let mut ipv4_piece: Option<u32> = None;
+        if numbers_seen > 0 {
+            if bytes[pointer] == b'.' && numbers_seen < 4 {
+                pointer += 1;
+            } else {
+                return Err(ParseError::InvalidIpv6Address);
+            }
+        }
+        if pointer >= bytes.len() || !bytes[pointer].is_ascii_digit() {
+            return Err(ParseError::InvalidIpv6Address);
+        }
+        while pointer < bytes.len() && bytes[pointer].is_ascii_digit() {
+            let number = u32::from(bytes[pointer] - b'0');
+            ipv4_piece = match ipv4_piece {
+                None => Some(number),
+                Some(0) => return Err(ParseError::InvalidIpv6Address),
+                Some(prev) => Some(prev * 10 + number),
+            };
+            if ipv4_piece.unwrap_or(0) > 255 {
+                return Err(ParseError::InvalidIpv6Address);
+            }
+            pointer += 1;
+        }
+        address[*piece_index] = address[*piece_index] * 256 + ipv4_piece.unwrap_or(0) as u16;
+        numbers_seen += 1;
+        if numbers_seen == 2 || numbers_seen == 4 {
+            *piece_index += 1;
+        }
+    }
+    if numbers_seen != 4 {
+        return Err(ParseError::InvalidIpv6Address);
+    }
+    Ok(())
+}
+
+/// Formats an IPv6 address per the WHATWG URL serializer (lowercase hex, leftmost longest zero
+/// run of length `>= 2` compressed to `::`, never dotted IPv4 tail).
+pub(crate) fn write_ipv6(addr: Ipv6Addr, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let segs = addr.segments();
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut cur_start = 0usize;
+    let mut cur_len = 0usize;
+    for (i, &seg) in segs.iter().enumerate() {
+        if seg == 0 {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    let compress = if best_len > 1 {
+        Some(best_start)
+    } else {
+        None
+    };
+    let mut ignore_zero = false;
+    for (i, &seg) in segs.iter().enumerate() {
+        if ignore_zero && seg == 0 {
+            continue;
+        }
+        ignore_zero = false;
+        if compress == Some(i) {
+            f.write_str(if i == 0 { "::" } else { ":" })?;
+            ignore_zero = true;
+            continue;
+        }
+        write!(f, "{seg:x}")?;
+        if i != 7 {
+            f.write_str(":")?;
+        }
+    }
+    Ok(())
+}

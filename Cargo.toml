@@ -43,6 +43,7 @@ members = [
     "crates/rune-unicode",
     "crates/rune-unix",
     "crates/rune-update",
+    "crates/rune-url",
     "crates/rune-ref",
     "crates/rune-justify",
     "crates/rune-motion",
@@ -231,6 +232,7 @@ rune-transfer = { path = "crates/rune-transfer", default-features = false }
 rune-unicode = { path = "crates/rune-unicode" }
 rune-unix = { path = "crates/rune-unix" }
 rune-update = { path = "crates/rune-update", default-features = false }
+rune-url = { path = "crates/rune-url" }
 rune-webp = { path = "crates/rune-webp" }
 rune-win32 = { path = "crates/rune-win32" }
 rune-window = { path = "crates/rune-window", default-features = false }
