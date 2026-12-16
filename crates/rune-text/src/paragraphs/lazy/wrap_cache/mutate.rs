@@ -8,9 +8,10 @@ use std::rc::Rc;
 
 use super::super::super::TextInput;
 use super::super::{AsciiLine, FixedWrapCfg};
+use super::stage::{StagedRows, note_merge_peak};
 use super::{
     FIXED_WRAP_CACHE_MAX_BYTES, FixedWrapCache, FixedWrapRow, FixedWrapRunDigest,
-    MAX_WRAP_SHIFTS, WrapCacheStamp, WrapShiftSpan, WrapStage, payload_budget,
+    MAX_WRAP_SHIFTS, WrapCacheStamp, WrapShiftSpan, WrapStage, payload_budget, rc_box_bytes,
 };
 
 #[inline]
@@ -85,7 +86,7 @@ impl FixedWrapCache {
         old_start: usize,
         old_end: usize,
         new_end: usize,
-        mut new_rows: Vec<FixedWrapRow>,
+        mut new_rows: StagedRows,
         mut new_runs: Vec<FixedWrapRunDigest>,
         max_bytes: usize,
     ) {
@@ -128,12 +129,12 @@ impl FixedWrapCache {
         let next_run_bytes = run_cap_bytes.max(
             kept_runs.saturating_add(new_runs.len()).saturating_mul(size_of::<FixedWrapRunDigest>()),
         );
-        let (allowed_rows, next_row_bytes) = self.rows.plan_splice_budget(
-            kept_rows,
-            new_rows.len(),
-            data_budget.saturating_sub(next_run_bytes),
-            max_bytes,
-        );
+        let row_data_budget = data_budget.saturating_sub(next_run_bytes);
+        let (allowed_rows, next_row_bytes) = if r_lo == r_hi && new_rows.is_empty() {
+            (0, row_cap_bytes)
+        } else {
+            self.rows.plan_splice_budget(kept_rows, new_rows.len(), row_data_budget, max_bytes)
+        };
         new_rows.truncate(allowed_rows);
         let shift_remaining = budget
             .saturating_sub(next_row_bytes)
@@ -159,7 +160,7 @@ impl FixedWrapCache {
                 max_shift_cap,
             )
         {
-            self.rows.splice_rows(r_lo, r_hi, new_rows, max_bytes);
+            self.rows.splice_rows(r_lo, r_hi, new_rows, row_data_budget, max_bytes);
             splice_exact(&mut self.runs, d_lo, d_hi, new_runs);
             self.stamp.doc_len = new_doc_len;
             return;
@@ -186,7 +187,7 @@ impl FixedWrapCache {
                 (d.raw_start, d.raw_end) = (ns, ne);
             }
         }
-        self.rows.splice_rows(r_lo, r_hi, new_rows, max_bytes);
+        self.rows.splice_rows(r_lo, r_hi, new_rows, row_data_budget, max_bytes);
         splice_exact(&mut self.runs, d_lo, d_hi, new_runs);
         self.stamp.doc_len = new_doc_len;
     }
@@ -196,88 +197,207 @@ impl FixedWrapCache {
         self.merge_staged_with_cap(staged, cap);
     }
 
+    /// Merges sorted, disjoint `staged_runs` into `self.runs` within the combined transient budget
+    /// (taking ownership so `staged_runs` is freed before row merging begins).
+    fn merge_runs(&mut self, mut staged_runs: Vec<FixedWrapRunDigest>, staged_row_bytes: usize, budget: usize) -> bool {
+        if staged_runs.is_empty() {
+            return true;
+        }
+        if !self.runs.is_empty() && staged_runs.len() <= self.runs.len() / 8 {
+            let mut replaced = true;
+            for sd in &staged_runs {
+                let target = (sd.raw_start as usize, sd.raw_end as usize);
+                let idx = self.run_lower_bound(target.0);
+                if idx < self.runs.len() && self.run_range_at(idx) == Some(target) {
+                    self.runs[idx].pre_lines_hash = sd.pre_lines_hash;
+                } else {
+                    replaced = false;
+                    break;
+                }
+            }
+            if replaced {
+                return true;
+            }
+        }
+        if !self.materialize_shifts() {
+            return false;
+        }
+        const RUN_BYTES: usize = size_of::<FixedWrapRunDigest>();
+        let mut shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
+        let row_bytes = self.rows.allocated_bytes();
+        let max_runs = (budget / 8)
+            .min(budget.saturating_sub(shift_bytes).saturating_sub(row_bytes))
+            / RUN_BYTES;
+        if max_runs == 0 {
+            self.runs = Vec::new();
+            return true;
+        }
+        let (mut w, mut j) = (0usize, 0usize);
+        for i in 0..self.runs.len() {
+            let o = self.runs[i];
+            while j < staged_runs.len() && staged_runs[j].raw_end <= o.raw_start {
+                j += 1;
+            }
+            if j < staged_runs.len() && staged_runs[j].raw_start < o.raw_end {
+                continue;
+            }
+            self.runs[w] = o;
+            w += 1;
+        }
+        self.runs.truncate(w);
+        if self.runs.is_empty() {
+            if self.runs.capacity() > 0 {
+                self.runs = Vec::new();
+            }
+            staged_runs.truncate(max_runs);
+            if staged_runs.capacity() > staged_runs.len() {
+                staged_runs.shrink_to_fit();
+            }
+            self.runs = staged_runs;
+            return true;
+        }
+        let max_cap = self.runs.capacity().max(staged_runs.capacity());
+        let mut target = self.runs.len().saturating_add(staged_runs.len()).min(max_runs);
+        let mut use_in_place = target <= max_cap;
+        if !use_in_place {
+            if self.shifts.capacity() > 0 {
+                self.shifts = Vec::new();
+                shift_bytes = 0;
+            }
+            let base_free = budget
+                .saturating_sub(shift_bytes)
+                .saturating_sub(row_bytes)
+                .saturating_sub(staged_row_bytes);
+            let mut avail = base_free.saturating_sub(
+                self.runs.capacity().saturating_add(staged_runs.capacity()).saturating_mul(RUN_BYTES),
+            ) / RUN_BYTES;
+            if avail < target {
+                let in_place = max_cap.min(target);
+                let avail_shrunk = base_free.saturating_sub(
+                    self.runs.len().saturating_add(staged_runs.len()).saturating_mul(RUN_BYTES),
+                ) / RUN_BYTES;
+                if avail_shrunk > in_place && avail_shrunk > avail {
+                    if self.runs.capacity() > self.runs.len() {
+                        self.runs.shrink_to_fit();
+                    }
+                    if staged_runs.capacity() > staged_runs.len() {
+                        staged_runs.shrink_to_fit();
+                    }
+                    avail = base_free.saturating_sub(
+                        self.runs.capacity().saturating_add(staged_runs.capacity()).saturating_mul(RUN_BYTES),
+                    ) / RUN_BYTES;
+                }
+                let cur_in_place = self.runs.capacity().max(staged_runs.capacity()).min(target);
+                if avail < target {
+                    if avail > cur_in_place {
+                        target = avail;
+                    } else {
+                        target = cur_in_place;
+                        use_in_place = true;
+                    }
+                }
+            }
+        }
+        let (mut ko, mut kn) = (0usize, 0usize);
+        while ko + kn < target {
+            if ko < self.runs.len() && (kn == staged_runs.len() || self.runs[ko].raw_start < staged_runs[kn].raw_start) {
+                ko += 1;
+            } else {
+                kn += 1;
+            }
+        }
+        self.runs.truncate(ko);
+        staged_runs.truncate(kn);
+        let base_live = rc_box_bytes()
+            .saturating_add(shift_bytes)
+            .saturating_add(row_bytes)
+            .saturating_add(staged_row_bytes);
+        if use_in_place {
+            if target > self.runs.capacity() {
+                std::mem::swap(&mut self.runs, &mut staged_runs);
+                std::mem::swap(&mut ko, &mut kn);
+            }
+            self.runs.extend_from_slice(&staged_runs);
+            let (mut i, mut j, mut dst) = (ko, kn, target);
+            while j > 0 {
+                dst -= 1;
+                if i > 0 && self.runs[i - 1].raw_start > staged_runs[j - 1].raw_start {
+                    i -= 1;
+                    self.runs[dst] = self.runs[i];
+                } else {
+                    j -= 1;
+                    self.runs[dst] = staged_runs[j];
+                }
+            }
+            note_merge_peak(
+                base_live.saturating_add(
+                    self.runs.capacity().saturating_add(staged_runs.capacity()).saturating_mul(RUN_BYTES),
+                ),
+            );
+            if self.runs.capacity() > self.runs.len() {
+                self.runs.shrink_to_fit();
+            }
+        } else {
+            let mut merged = Vec::new();
+            merged.reserve_exact(target);
+            note_merge_peak(
+                base_live.saturating_add(
+                    self.runs.capacity()
+                        .saturating_add(staged_runs.capacity())
+                        .saturating_add(merged.capacity())
+                        .saturating_mul(RUN_BYTES),
+                ),
+            );
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < ko && j < kn {
+                if self.runs[i].raw_start < staged_runs[j].raw_start {
+                    merged.push(self.runs[i]);
+                    i += 1;
+                } else {
+                    merged.push(staged_runs[j]);
+                    j += 1;
+                }
+            }
+            if i < ko {
+                merged.extend_from_slice(&self.runs[i..ko]);
+            }
+            if j < kn {
+                merged.extend_from_slice(&staged_runs[j..kn]);
+            }
+            if merged.capacity() > merged.len() {
+                merged.shrink_to_fit();
+            }
+            self.runs = merged;
+        }
+        true
+    }
+
     pub(in crate::paragraphs::lazy) fn merge_staged_with_cap(&mut self, mut staged: WrapStage, max_bytes: usize) {
         if staged.is_empty() {
             return;
         }
-        staged.normalize();
+        staged.normalize(max_bytes, self.heap_bytes());
+        let (staged_rows, staged_runs) = staged.into_parts();
         let budget = payload_budget(max_bytes);
-        if !staged.runs.is_empty() {
-            let mut replaced = false;
-            if !self.runs.is_empty() && staged.runs.len() <= self.runs.len() / 8 {
-                replaced = true;
-                for sd in &staged.runs {
-                    let target = (sd.raw_start as usize, sd.raw_end as usize);
-                    let idx = self.run_lower_bound(target.0);
-                    if idx < self.runs.len() && self.run_range_at(idx) == Some(target) {
-                        self.runs[idx].pre_lines_hash = sd.pre_lines_hash;
-                    } else {
-                        replaced = false;
-                        break;
-                    }
-                }
-            }
-            if !replaced {
-                if !self.materialize_shifts() {
-                    return;
-                }
-                let shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
-                let row_bytes = self.rows.allocated_bytes();
-                let max_runs = (budget / 8)
-                    .min(budget.saturating_sub(shift_bytes).saturating_sub(row_bytes))
-                    / size_of::<FixedWrapRunDigest>();
-                if max_runs == 0 {
-                    self.runs = Vec::new();
-                } else if self.runs.is_empty() {
-                    staged.runs.truncate(max_runs);
-                    if staged.runs.capacity() > staged.runs.len() {
-                        staged.runs.shrink_to_fit();
-                    }
-                    self.runs = staged.runs;
-                } else {
-                    let target = self.runs.len().saturating_add(staged.runs.len()).min(max_runs);
-                    let mut merged = Vec::new();
-                    merged.reserve_exact(target);
-                    let (mut i, mut j) = (0usize, 0usize);
-                    while merged.len() < target && i < self.runs.len() && j < staged.runs.len() {
-                        let (o, n) = (self.runs[i], staged.runs[j]);
-                        if o.raw_end <= n.raw_start {
-                            merged.push(o);
-                            i += 1;
-                        } else if o.raw_start < n.raw_end {
-                            i += 1;
-                        } else {
-                            merged.push(n);
-                            j += 1;
-                        }
-                    }
-                    if merged.len() < target && i < self.runs.len() {
-                        let take = (target - merged.len()).min(self.runs.len() - i);
-                        merged.extend_from_slice(&self.runs[i..i + take]);
-                    }
-                    if merged.len() < target && j < staged.runs.len() {
-                        let take = (target - merged.len()).min(staged.runs.len() - j);
-                        merged.extend_from_slice(&staged.runs[j..j + take]);
-                    }
-                    if merged.capacity() > merged.len() {
-                        merged.shrink_to_fit();
-                    }
-                    self.runs = merged;
-                }
-            }
+        if !self.merge_runs(staged_runs, staged_rows.allocated_bytes(), budget) {
+            return;
         }
-        if !staged.rows.is_empty() {
+        if !staged_rows.is_empty() {
             let mut replaced = false;
-            if !self.rows.is_empty() && staged.rows.len() <= self.rows.len() / 8 {
+            if !self.rows.is_empty() && staged_rows.len() <= self.rows.len() / 8 {
                 replaced = true;
-                for sr in &staged.rows {
+                for j in 0..staged_rows.len() {
+                    let sr = staged_rows.get(j);
                     let target = sr.raw_start as usize;
                     let idx = self.row_lower_bound(target);
+                    let (keep, none) = (staged_rows.tag_is_keep(j), staged_rows.tag_is_none(j));
+                    let old_empty = self.rows.row_groups(idx).is_empty();
                     if let Some(existing) = self.rows.get(idx)
                         && self.row_start_at(idx) == Some(target)
                         && existing.byte_len() == sr.byte_len()
+                        && (keep || (none == old_empty))
                     {
-                        self.rows.set(idx, FixedWrapRow { raw_start: existing.raw_start, ..*sr });
+                        self.rows.set_row_keep(idx, FixedWrapRow { raw_start: existing.raw_start, ..sr });
                     } else {
                         replaced = false;
                         break;
@@ -291,7 +411,8 @@ impl FixedWrapCache {
                 let shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
                 let run_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
                 let row_budget = budget.saturating_sub(shift_bytes).saturating_sub(run_bytes);
-                self.rows.merge_sorted(staged.rows, row_budget, max_bytes);
+                note_merge_peak(self.heap_bytes().saturating_add(staged_rows.allocated_bytes()));
+                self.rows.merge_sorted(staged_rows, row_budget, max_bytes);
             }
         }
         self.prune_trailing_runs();
@@ -461,12 +582,13 @@ fn update_cache_in_place(
     let cap = staged.max_bytes.min(FIXED_WRAP_CACHE_MAX_BYTES);
     if let Some((at, t_old, t_new)) = edit {
         if !staged.is_empty() {
-            staged.normalize();
+            staged.normalize(cap, cache.heap_bytes());
         }
         if !staged.is_empty() && staged.all_inside(at, t_new) {
-            cache.apply_edit_and_insert(at, t_old, t_new, staged.rows, staged.runs, cap);
+            let (rows, runs) = staged.into_parts();
+            cache.apply_edit_and_insert(at, t_old, t_new, rows, runs, cap);
         } else {
-            cache.apply_edit_and_insert(at, t_old, t_new, Vec::new(), Vec::new(), cap);
+            cache.apply_edit_and_insert(at, t_old, t_new, StagedRows::empty(), Vec::new(), cap);
             cache.merge_staged_with_cap(staged, cap);
         }
     } else {
@@ -538,7 +660,7 @@ pub(in crate::paragraphs) fn finish_spliced_wrap_cache(
         return None;
     }
     let fw = FixedWrapCfg::from_ascii(ascii, spec.style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)?;
-    let old_stamp = WrapCacheStamp::from_cfg(old_len, style_key, epoch_start, family_features_hash, fw);
-    let new_stamp = WrapCacheStamp::from_cfg(spec.content.len(), style_key, stamped_epoch, family_features_hash, fw);
+    let old_stamp = WrapCacheStamp::from_ascii_cfg(old_len, style_key, epoch_start, family_features_hash, ascii, fw);
+    let new_stamp = WrapCacheStamp::from_ascii_cfg(spec.content.len(), style_key, stamped_epoch, family_features_hash, ascii, fw);
     finish_layout_wrap_cache(prev, Some((old_stamp, new_stamp)), Some(edit), staged)
 }

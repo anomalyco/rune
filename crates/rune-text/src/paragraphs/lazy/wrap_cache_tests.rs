@@ -430,7 +430,7 @@ fn rtl_flip_before_neutral_ascii_row_bails_out() {
     let ascii = Rc::clone(&pl_ltr.lazy.as_deref().expect("lazy").ascii);
     let style_key = pl_ltr.keyed.as_ref().expect("keyed").style_key;
     let fw = FixedWrapCfg::from_ascii(&ascii, style.family, 1.0, Some(150.0), NonZeroU8::new(4).unwrap(), false).unwrap();
-    let stamp = WrapCacheStamp::from_cfg(doc_ltr.len(), style_key, ts.text_epoch(), ts.family_features_hash, fw);
+    let stamp = WrapCacheStamp::from_ascii_cfg(doc_ltr.len(), style_key, ts.text_epoch(), ts.family_features_hash, &ascii, fw);
 
     // Direct RTL entering/forced bail-out must return false without pushing to `out`.
     for (entering, forced) in [(Flow::Rtl, None), (Flow::Ltr, Some(Flow::Rtl))] {
@@ -533,7 +533,7 @@ fn stage_and_merge_stay_bounded_under_small_cap_for_100k_tab_rows() {
     let mono = TextStyle::new(13.0, 400.0).mono().lh(18.0);
     let ascii = ts.ascii_line_with(mono, 1.0, false, &[]).expect("mono ascii");
     let cfg = FixedWrapCfg::from_ascii(&ascii, mono.family, 1.0, Some(160.0), NonZeroU8::new(4).unwrap(), false).unwrap();
-    let stamp = WrapCacheStamp::from_cfg(1_000_000, 0x55aa, 1, 0, cfg);
+    let stamp = WrapCacheStamp::from_ascii_cfg(1_000_000, 0x55aa, 1, 0, &ascii, cfg);
     let cap = 4096usize;
     let box_bytes = super::wrap_cache::rc_box_bytes();
     let max_rows = (cap - box_bytes) / 24;
@@ -635,7 +635,7 @@ fn stage_and_merge_stay_bounded_under_small_cap_for_100k_tab_rows() {
     assert_eq!(nz_cache.heap_bytes(), cap_exact);
 
     let nz_rc = Rc::new(std::cell::RefCell::new(nz_cache));
-    let stamp_after = WrapCacheStamp::from_cfg(1_000_001, 0x55aa, 1, 0, cfg);
+    let stamp_after = WrapCacheStamp::from_ascii_cfg(1_000_001, 0x55aa, 1, 0, &ascii, cfg);
     let nz_updated = super::finish_layout_wrap_cache(
         Some(nz_rc),
         Some((stamp, stamp_after)),
@@ -862,9 +862,11 @@ fn held_clone_24_run_drag_matches_sole_owner_with_zero_rescans_and_immutable_sna
         let dedup = FixedWrapCache::dedup_gauge_bytes(&snap_wcs.iter().collect::<Vec<_>>());
         assert_eq!(ts_c.paragraphs.wrap_cache_heap_bytes(), dedup, "run C step {step} dedup");
         if step == 1 {
-            let shared = snap_wcs[0].borrow().shared_chunk_count(&wc.borrow());
+            let (s0, s1) = (snap_wcs[0].borrow(), wc.borrow());
+            let (shared, g_total, g_shared) = (s0.shared_chunk_count(&s1), s0.group_block_count(), s0.shared_group_block_count(&s1));
             assert!(shared > (768 * 3) / 4, "step 1 shared chunks {shared} <= 576");
-            assert!(dedup <= 430 * 1024, "step 1 dedup bytes {dedup} > 430 KiB");
+            assert_eq!((g_total, g_shared), (768, 768), "step 1 must share 100% of GroupBlocks");
+            assert!(dedup.saturating_sub(snaps[0].2) <= 100 * 1024, "step 1 dedup delta {} > 100 KiB", dedup.saturating_sub(snaps[0].2));
         }
         if step == 2 { assert_layout_bits_eq(&pl_c, &cold_319, "runC-319"); }
         if step == steps { assert_layout_bits_eq(&pl_c, &cold_316, "runC-316"); }
@@ -945,7 +947,7 @@ fn chunk_threshold_stays_flat_on_512_replacements_and_downgrades_on_shrink() {
     let mono = TextStyle::new(13.0, 400.0).mono().lh(18.0);
     let ascii = ts.ascii_line_with(mono, 1.0, false, &[]).expect("mono ascii");
     let cfg = FixedWrapCfg::from_ascii(&ascii, mono.family, 1.0, Some(160.0), NonZeroU8::new(4).unwrap(), false).unwrap();
-    let stamp = WrapCacheStamp::from_cfg(100_000, 0x1234, 1, 0, cfg);
+    let stamp = WrapCacheStamp::from_ascii_cfg(100_000, 0x1234, 1, 0, &ascii, cfg);
     let m = FixedWrapMetrics { height: 18.0, widths: [16.0, 16.0], lines: 1, has_tab: false, w_lo: 16.0, w_hi: f32::INFINITY };
     let cap = 256 * 1024usize;
     let make = |range: std::ops::Range<usize>, w_lo: f32| {

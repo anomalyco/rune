@@ -9,7 +9,17 @@ use std::time::Duration;
 use super::super::keying::{LazyMeta, RESIZE_PROTECT_MAX_BYTES, RESIZE_PROTECT_MAX_PARAS, count_newlines, next_line_start, run_key, run_key_with_digest};
 use super::super::types::{ParagraphLayoutId, SAFE_F32_MONO_LIMIT, ShiftDelta, ShiftTable, Top2Width, spans_in};
 use super::super::*;
-use super::{AsciiLine, FixedWrapCache, FixedWrapCfg, Lazy, LazyContent, WrapCacheStamp, WrapStage, advance_waiting_y, finish_layout_wrap_cache};
+use super::{
+    AsciiLine, BreakGroupPlan, FixedWrapCache, FixedWrapCfg, GROUP_MIN_BYTES, Lazy, LazyContent,
+    MonoCellSums, WrapCacheStamp, WrapStage, advance_waiting_y, encode_break_groups,
+    finish_layout_wrap_cache, measure_break_groups,
+};
+
+struct EvictWrapStage<'a> {
+    stage: &'a mut WrapStage,
+    buf: Vec<u16>,
+    mono: MonoCellSums,
+}
 
 struct OpenRun {
     orig_idx: usize, a: usize, b: usize, y: f64, line_offset: u32,
@@ -49,7 +59,7 @@ impl OpenRun {
 struct EvictCtx<'a> {
     content: &'a str, ascii: &'a Rc<AsciiLine>, layout_spans: &'a [Span], disjoint_spans: bool,
     style_key: u64, by_line: bool, max_width: Option<f32>, fixed_wrap: Option<FixedWrapCfg>,
-    floor_fw: Option<FixedWrapCfg>, narrow_floor: Option<f32>,
+    floor_fw: Option<FixedWrapCfg>, group_plan: Option<BreakGroupPlan>, narrow_floor: Option<f32>,
     keep_rows: (f32, f32), pinned: &'a [(usize, usize)], budget: Duration, bounded: bool,
     started: rune_core::time::Instant,
 }
@@ -138,7 +148,7 @@ fn source_lines_of(p: &Paragraph, content: &str, ps: usize, pe: usize) -> usize 
     if !p.is_run() { 1 } else if !p.is_fixed_wrap() { (p.lines as usize).max(1) } else { content.as_bytes().get(ps..pe).map_or((p.lines as usize).max(1), |b| count_newlines(b) + 1) }
 }
 
-fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize, f32), stats: &mut EvictStats, old_wc: Option<(&FixedWrapCache, &WrapCacheStamp)>, wrap_stage: Option<&mut WrapStage>) -> Option<([f32; 2], u32, bool)> {
+fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize, f32), stats: &mut EvictStats, old_wc: Option<(&FixedWrapCache, &WrapCacheStamp)>, mut wrap_stage: Option<&mut EvictWrapStage<'_>>) -> Option<([f32; 2], u32, bool)> {
     if !p.is_shaped() || p.is_blank() || p.extra.is_some() || !is_outside(qy, p.height, ctx.keep_rows) || overlaps_pinned(ps, pe, ctx.pinned) || (ctx.by_line && p.flow() == Flow::Rtl) {
         return None;
     }
@@ -161,6 +171,16 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
             stats.protected_bytes += pe - ps;
             return None;
         }
+        if p.flow() == Flow::Ltr && words.len() >= GROUP_MIN_BYTES
+            && let Some(fw) = ctx.fixed_wrap
+            && let Some(plan) = ctx.group_plan
+            && let Some(ews) = wrap_stage.filter(|e| e.stage.can_stage_groups())
+            && old_wc.is_none_or(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width).is_none())
+            && encode_break_groups(plan, fw, ctx.ascii, words.as_bytes(), Flow::Ltr, false, !fw.proportional, &mut ews.buf)
+            && let Some(m) = measure_break_groups(plan, &ews.buf, fw.max_width, ctx.ascii.height, &mut ews.mono)
+        {
+            ews.stage.push_row_with_groups(ps, pe - ps, m, words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'), &ews.buf);
+        }
         return Some(([ww, ww], 1, false));
     }
     if p.flow() == Flow::Ltr
@@ -168,8 +188,12 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
     {
         let (widths, lines, fresh) = if let Some((w, l)) = old_wc.and_then(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width)) {
             (w, l, None)
-        } else if let Some(m) = fw.measure_line(ctx.ascii, words, false) {
-            (m.widths, m.lines, Some(m))
+        } else if let Some(ews) = wrap_stage.as_deref_mut()
+            && let Some((m, has_g)) = fw.measure_or_encode_groups(ctx.ascii, words, false, None, ctx.group_plan.filter(|_| ews.stage.can_stage_groups()), &mut ews.buf, &mut ews.mono)
+        {
+            (m.widths, m.lines, Some((m, has_g)))
+        } else if wrap_stage.is_none() && let Some(m) = fw.measure_line(ctx.ascii, words, false) {
+            (m.widths, m.lines, Some((m, false)))
         } else {
             return None;
         };
@@ -180,8 +204,10 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
                 (advance_waiting_y(f64::from(p.y_frac), lines, ctx.ascii.height) - f64::from(p.y_frac)) as f32
             };
             if expected_h == p.height {
-                if let (Some(ws), Some(m)) = (wrap_stage, fresh) {
-                    ws.push_row(ps, pe - ps, m, words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'));
+                if let (Some(ews), Some((m, has_g))) = (wrap_stage, fresh) {
+                    let (hl, crlf) = (words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'));
+                    if has_g { ews.stage.push_row_with_groups(ps, pe - ps, m, hl, crlf, &ews.buf); }
+                    else { ews.stage.push_row(ps, pe - ps, m, hl, crlf); }
                 }
                 return Some((widths, lines, true));
             }
@@ -227,7 +253,7 @@ fn compact_region(
     paragraphs: &mut Vec<Paragraph>, shifts: &mut ShiftTable,
     region_start: usize, region_end: usize, ctx: &EvictCtx<'_>,
     retired: &mut Vec<Paragraph>, stats: &mut EvictStats,
-    old_wc: Option<(&FixedWrapCache, &WrapCacheStamp)>, mut wrap_stage: Option<&mut WrapStage>,
+    old_wc: Option<(&FixedWrapCache, &WrapCacheStamp)>, mut wrap_stage: Option<&mut EvictWrapStage<'_>>,
 ) -> usize {
     if region_start >= region_end { return region_start; }
     let shifts_snap = shifts.clone();
@@ -257,10 +283,10 @@ fn compact_region(
                     stats.note_removed_widths(p.widths);
                     g.merge(pe, p.widths, p.lines, src_lines, p.flow(), p.is_fixed_wrap(), false);
                     evicted_flags.push(false);
-                    if g.src_lines >= RUN_LINES { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut()); } else { open = Some(g); }
+                    if g.src_lines >= RUN_LINES { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage)); } else { open = Some(g); }
                     continue;
                 }
-                flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut());
+                flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage));
             }
             if first_changed.is_none() {
                 prev_partial = (mergeable && src_lines < RUN_LINES).then(|| OpenRun::from_waiting(read, p, coords, src_lines));
@@ -285,7 +311,7 @@ fn compact_region(
             }
             if let Some(g) = open.as_ref() && !g.can_merge(bytes, ps, p.flow(), fixed_wrap, 1) {
                 let done = open.take().expect("checked Some");
-                flush_open(done, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut());
+                flush_open(done, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage));
             }
             if let Some(g) = open.as_mut() {
                 stats.begin_merge(g);
@@ -301,16 +327,16 @@ fn compact_region(
             evicted_flags.push(true);
             if open.as_ref().is_some_and(|g| g.src_lines >= RUN_LINES) {
                 let done = open.take().expect("checked Some");
-                flush_open(done, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut());
+                flush_open(done, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage));
             }
         } else {
             prev_partial = None;
-            if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut()); }
+            if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut().map(|e| &mut *e.stage)); }
             if first_changed.is_some() { push_kept(p, sh, &mut staged, &mut evicted_flags); }
         }
     }
 
-    if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.as_deref_mut()); }
+    if let Some(g) = open.take() { flush_open(g, paragraphs, &shifts_snap, ctx, &mut staged, stats, wrap_stage.map(|e| &mut *e.stage)); }
     let Some(fc) = first_changed else { return scan_end };
     let (old_len, added) = (paragraphs.len(), staged.len());
     debug_assert_eq!(evicted_flags.len(), scan_end - fc);
@@ -450,10 +476,10 @@ impl TextSystem {
         let scan_all = laid.height >= SAFE_F32_MONO_LIMIT || keep_rows.0.abs() >= SAFE_F32_MONO_LIMIT;
         let (first_cand, probe_cursor) = {
             let k = laid.keyed.as_ref().expect("checked Some");
-            let wc_stamp = fixed_wrap.filter(|_| has_no_spans).map(|fw| WrapCacheStamp::from_cfg(content.len(), k.style_key, self.shaped_epoch, self.family_features_hash, fw));
+            let wc_stamp = fixed_wrap.filter(|_| has_no_spans).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), k.style_key, self.shaped_epoch, self.family_features_hash, &ascii, fw));
             let old_wc_ref = wc_stamp.as_ref().and_then(|_| laid.lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()).and_then(|wc| wc.try_borrow().ok()));
             let old_wc = old_wc_ref.as_deref().zip(wc_stamp.as_ref());
-            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: k.spans.as_deref().unwrap_or(&[]), disjoint_spans: k.disjoint_spans, style_key: k.style_key, by_line: meta.by_line, max_width: laid.max_width, fixed_wrap, floor_fw, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
+            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: k.spans.as_deref().unwrap_or(&[]), disjoint_spans: k.disjoint_spans, style_key: k.style_key, by_line: meta.by_line, max_width: laid.max_width, fixed_wrap, floor_fw, group_plan: None, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
             let ranges = if scan_all { [(0, laid.paragraphs.len()), (0, 0)] } else { [(0, laid.partition_point_bottom_lt(keep_rows.0)), (laid.partition_point_y_le(keep_rows.1), laid.paragraphs.len())] };
             let (mut found, mut cursor) = (None, resume_from);
             'probe: for (rs, re) in ranges {
@@ -504,23 +530,24 @@ impl TextSystem {
             (std::mem::take(&mut k.shifts), k.exact_int_y, k.style_key, k.disjoint_spans, k.spans.clone().unwrap_or_else(|| Rc::from(&[][..])))
         };
         let mut retired: Vec<Paragraph> = Vec::new();
-        let mut wrap_stage = WrapStage::default();
-        let wc_stamp = fixed_wrap.filter(|_| spans_rc.is_empty()).map(|fw| WrapCacheStamp::from_cfg(content.len(), style_key, self.shaped_epoch, self.family_features_hash, fw));
+        let wc_stamp = fixed_wrap.filter(|_| spans_rc.is_empty()).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), style_key, self.shaped_epoch, self.family_features_hash, &ascii, fw));
+        let mut wrap_stage = WrapStage::for_existing(old_lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()), wc_stamp.as_ref());
+        let group_plan = fixed_wrap.and_then(|fw| BreakGroupPlan::from_ascii_cfg(&ascii, fw));
         (stats.inspected, stats.exhausted) = (0, false);
         let next_cursor = {
             let old_wc_ref = wc_stamp.as_ref().and_then(|_| old_lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()).and_then(|wc| wc.try_borrow().ok()));
             let old_wc = old_wc_ref.as_deref().zip(wc_stamp.as_ref());
-            let mut stage_opt = wc_stamp.is_some().then_some(&mut wrap_stage);
-            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: &spans_rc, disjoint_spans, style_key, by_line: meta.by_line, max_width: pl.max_width, fixed_wrap, floor_fw, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
+            let mut stage_opt = wc_stamp.is_some().then(|| EvictWrapStage { stage: &mut wrap_stage, buf: Vec::new(), mono: MonoCellSums::default() });
+            let ctx = EvictCtx { content, ascii: &ascii, layout_spans: &spans_rc, disjoint_spans, style_key, by_line: meta.by_line, max_width: pl.max_width, fixed_wrap, floor_fw, group_plan, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
             let paras = Rc::make_mut(&mut pl.paragraphs);
             let begin = if first_cand > 0 && !paras[first_cand - 1].is_shaped() { first_cand - 1 } else { first_cand };
             if scan_all {
                 let len = paras.len();
-                compact_region(paras, &mut shifts, begin, len, &ctx, &mut retired, &mut stats, old_wc, stage_opt)
+                compact_region(paras, &mut shifts, begin, len, &ctx, &mut retired, &mut stats, old_wc, stage_opt.as_mut())
             } else {
                 let above_end = shifts.partition_point(paras, |p, sh| p.y_shifted(sh) + p.height < keep_rows.0);
                 let mut cur = if first_cand < above_end {
-                    compact_region(paras, &mut shifts, begin, above_end, &ctx, &mut retired, &mut stats, old_wc, stage_opt.as_deref_mut())
+                    compact_region(paras, &mut shifts, begin, above_end, &ctx, &mut retired, &mut stats, old_wc, stage_opt.as_mut())
                 } else {
                     above_end
                 };
@@ -528,7 +555,7 @@ impl TextSystem {
                     let below_start = shifts.partition_point(paras, |p, sh| p.y_shifted(sh) <= keep_rows.1);
                     let len = paras.len();
                     let b_start = if first_cand < above_end { below_start } else { below_start.max(begin) };
-                    cur = compact_region(paras, &mut shifts, b_start.min(len), len, &ctx, &mut retired, &mut stats, old_wc, stage_opt);
+                    cur = compact_region(paras, &mut shifts, b_start.min(len), len, &ctx, &mut retired, &mut stats, old_wc, stage_opt.as_mut());
                 }
                 cur
             }

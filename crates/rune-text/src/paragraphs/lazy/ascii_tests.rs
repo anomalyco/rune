@@ -299,6 +299,7 @@ fn end_to_end_large_doc_partial_fill_drain_and_scale_change_parity() {
                 fixed_wrap: None,
                 pairs: None,
                 wrap_stage: None,
+                wrap_lookup: None,
             };
             key_paragraphs(&spec, &[], 0x55aa, true, 0, doc.len(), Flow::Ltr, None, Some(base_runs), &mut scan_ref, &mut found_ref);
             let cache = AsciiPairCache::default();
@@ -310,6 +311,7 @@ fn end_to_end_large_doc_partial_fill_drain_and_scale_change_parity() {
                 fixed_wrap: None,
                 pairs: Some(&cache),
                 wrap_stage: None,
+                wrap_lookup: None,
             };
             let _ = take_pair_table_builds();
             let _ = take_pair_delta_lookups();
@@ -456,7 +458,7 @@ fn work_counters_and_bypass_controls() {
         let ascii_wa = ts_min.ascii_line_with(style, 1.0, wrap_anywhere, &[]).expect("inter ascii");
         let prewarmed = warm_pair_cache(PAIR_TABLE_MIN_BYTES);
         let (mut scan, mut found) = (None, Vec::new());
-        let runs = Runs { ascii: &ascii_wa, max_width: Some(0.0), edit: true, eager: (EAGER_START, EAGER_END), fixed_wrap: None, pairs: Some(&prewarmed), wrap_stage: None };
+        let runs = Runs { ascii: &ascii_wa, max_width: Some(0.0), edit: true, eager: (EAGER_START, EAGER_END), fixed_wrap: None, pairs: Some(&prewarmed), wrap_stage: None, wrap_lookup: None };
         let _ = take_pair_table_builds();
         key_paragraphs(&spec_min, &[], 0x55aa, true, 0, doc.len(), Flow::Ltr, None, Some(runs), &mut scan, &mut found);
         assert_eq!(take_pair_table_builds(), 0, "prewarmed Some(0.0) probe (wrap_anywhere={wrap_anywhere}) must bypass");

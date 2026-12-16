@@ -11,17 +11,27 @@ use crate::layout::cache::CacheLease;
 use super::super::{Lazy, ParagraphLayout};
 use super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics};
 
+mod builder;
+mod groups;
+#[cfg(test)]
+mod groups_tests;
 mod mutate;
 mod rebreak;
 mod rows;
+mod stage;
 
+pub(in crate::paragraphs) use groups::{
+    BreakGroupPlan, GROUP_MIN_BYTES, MonoCellSums, encode_break_groups, measure_break_groups,
+};
 pub(in crate::paragraphs) use mutate::{finish_layout_wrap_cache, finish_spliced_wrap_cache};
-pub(in crate::paragraphs) use rebreak::try_rebreak_fixed_wrap_run;
+pub(in crate::paragraphs) use rebreak::{WrapCacheLookup, try_rebreak_fixed_wrap_run};
 #[cfg(test)]
 pub(in crate::paragraphs) use rebreak::{
-    take_wrap_cache_row_hits, take_wrap_cache_row_misses, take_wrap_cache_run_digest_hits,
-    take_wrap_cache_run_rehashes,
+    take_wrap_cache_group_hits, take_wrap_cache_row_hits, take_wrap_cache_row_misses,
+    take_wrap_cache_run_digest_hits, take_wrap_cache_run_rehashes,
 };
+#[cfg(test)]
+use stage::take_wrap_cache_merge_peak_bytes;
 
 /// Maximum source-line byte length stored in a packed [`FixedWrapRow`] (`14` bits).
 pub(in crate::paragraphs) const FIXED_WRAP_ROW_MAX_BYTES: usize = (1 << 14) - 1;
@@ -112,10 +122,15 @@ impl FixedWrapRow {
     #[inline] const fn crlf(self) -> bool { self.packed & ROW_CRLF != 0 }
     #[inline] const fn sep_len(self) -> usize { if self.crlf() { 2 } else { 1 } }
     #[inline] fn hits(self, mw: f32) -> bool { self.w_lo <= mw && mw < self.w_hi }
+    #[inline] fn bits_eq(self, o: Self) -> bool {
+        self.raw_start == o.raw_start && self.packed == o.packed
+            && self.w_lo.to_bits() == o.w_lo.to_bits() && self.w_hi.to_bits() == o.w_hi.to_bits()
+            && self.width.to_bits() == o.width.to_bits() && self.full_width.to_bits() == o.full_width.to_bits()
+    }
 }
 
 /// Intermediate `KeyHasher` state captured right before hashing `(lines, "run")` for a span-free
-/// packed `fixed_wrap` run (`src_lines >= 2`).
+/// packed waiting run (`src_lines >= 2`) whose rows are cached (`fixed_wrap` or fully cached 1-line).
 #[derive(Clone, Copy, Debug)]
 struct FixedWrapRunDigest {
     raw_start: u32,
@@ -147,126 +162,170 @@ pub(in crate::paragraphs) struct WrapCacheStamp {
     mono_style: bool,
     tab_columns: u8,
     wrap_anywhere: bool,
+    group_plan: Option<groups::BreakGroupPlanKey>,
 }
 
 impl WrapCacheStamp {
     #[inline]
-    pub(in crate::paragraphs) fn from_cfg(
+    pub(in crate::paragraphs) fn from_ascii_cfg(
         doc_len: usize,
         style_key: u64,
         shaped_epoch: u64,
         family_features_hash: u64,
+        ascii: &AsciiLine,
         cfg: FixedWrapCfg,
     ) -> Self {
         Self {
-            doc_len,
-            style_key,
-            scale_bits: cfg.scale.to_bits(),
-            shaped_epoch,
-            family_features_hash,
-            proportional: cfg.proportional,
-            mono_style: cfg.mono_style,
-            tab_columns: cfg.tab_columns,
+            doc_len, style_key, scale_bits: cfg.scale.to_bits(), shaped_epoch, family_features_hash,
+            proportional: cfg.proportional, mono_style: cfg.mono_style, tab_columns: cfg.tab_columns,
             wrap_anywhere: cfg.wrap_anywhere,
+            group_plan: groups::BreakGroupPlan::from_ascii_cfg(ascii, cfg).map(groups::BreakGroupPlan::key),
         }
     }
 }
 
-/// Pass-local staging buffer of newly measured [`FixedWrapRow`]s and [`FixedWrapRunDigest`]s in
-/// the *new* document's byte coordinates.
+/// Pass-local staging buffer of newly measured [`FixedWrapRow`]s, optional break-group words, and
+/// [`FixedWrapRunDigest`]s in the *new* document's byte coordinates.
 pub(in crate::paragraphs) struct WrapStage {
-    rows: Vec<FixedWrapRow>,
+    staged: stage::StagedRows,
     runs: Vec<FixedWrapRunDigest>,
     max_bytes: usize,
+    existing_live_bytes: usize,
 }
 
 impl Default for WrapStage {
-    #[inline]
-    fn default() -> Self {
-        Self::with_max_bytes(FIXED_WRAP_CACHE_MAX_BYTES)
-    }
+    #[inline] fn default() -> Self { Self::with_max_bytes(FIXED_WRAP_CACHE_MAX_BYTES) }
 }
 
 impl WrapStage {
     #[inline]
     pub(in crate::paragraphs) const fn with_max_bytes(max_bytes: usize) -> Self {
-        Self { rows: Vec::new(), runs: Vec::new(), max_bytes }
+        Self::with_existing_bytes(max_bytes, 0)
     }
 
     #[inline]
-    pub(in crate::paragraphs) fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.runs.is_empty()
+    pub(in crate::paragraphs) const fn with_existing_bytes(max_bytes: usize, existing_live_bytes: usize) -> Self {
+        Self { staged: stage::StagedRows::empty(), runs: Vec::new(), max_bytes, existing_live_bytes }
     }
 
     #[inline]
-    pub(in crate::paragraphs) fn push_row(
-        &mut self,
-        start: usize,
-        byte_len: usize,
-        m: FixedWrapMetrics,
-        has_letter: bool,
-        crlf: bool,
-    ) {
-        let budget = payload_budget(self.max_bytes);
-        let run_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
-        let max_row_bytes = budget.saturating_sub(run_bytes);
-        if self.rows.len().saturating_add(1).saturating_mul(size_of::<FixedWrapRow>()) > max_row_bytes {
-            return;
-        }
+    pub(in crate::paragraphs) fn for_existing(existing: Option<&Rc<RefCell<FixedWrapCache>>>, stamp: Option<&WrapCacheStamp>) -> Self {
+        let live = existing
+            .and_then(|wc| wc.try_borrow().ok())
+            .filter(|c| stamp.is_none_or(|s| c.matches_stamp(s)))
+            .map_or(0, |c| c.heap_bytes());
+        Self::with_existing_bytes(FIXED_WRAP_CACHE_MAX_BYTES, live)
+    }
+
+    #[inline] pub(in crate::paragraphs) fn is_empty(&self) -> bool { self.staged.is_empty() && self.runs.is_empty() }
+
+    #[inline]
+    fn live_base_bytes(&self) -> usize {
+        self.existing_live_bytes.max(rc_box_bytes())
+    }
+
+    #[inline]
+    fn stage_budget(&self) -> usize {
+        self.max_bytes.saturating_sub(self.live_base_bytes())
+    }
+
+    #[inline]
+    fn remaining_row_budget(&self) -> usize {
+        self.stage_budget().saturating_sub(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()))
+    }
+
+    #[inline]
+    fn row_peak_base(&self) -> usize {
+        self.live_base_bytes().saturating_add(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()))
+    }
+
+    #[inline]
+    fn note_stage_peak(&self) {
+        stage::note_merge_peak(self.row_peak_base().saturating_add(self.staged.allocated_bytes()));
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn can_stage_groups(&self) -> bool {
+        self.staged.can_stage_groups(self.remaining_row_budget(), self.max_bytes)
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn push_row(&mut self, start: usize, byte_len: usize, m: FixedWrapMetrics, has_letter: bool, crlf: bool) {
         if let Some(row) = FixedWrapRow::new(start, byte_len, m, has_letter, crlf) {
-            try_push_bounded(&mut self.rows, row, max_row_bytes);
+            let (rem, peak_base) = (self.remaining_row_budget(), self.row_peak_base());
+            self.staged.push(row, None, false, rem, self.max_bytes, peak_base);
+            self.note_stage_peak();
+        }
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn push_row_with_groups(&mut self, start: usize, byte_len: usize, m: FixedWrapMetrics, has_letter: bool, crlf: bool, words: &[u16]) {
+        if let Some(row) = FixedWrapRow::new(start, byte_len, m, has_letter, crlf) {
+            let (rem, peak_base) = (self.remaining_row_budget(), self.row_peak_base());
+            self.staged.push(row, Some(words), false, rem, self.max_bytes, peak_base);
+            self.note_stage_peak();
+        }
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn push_row_keep_groups(&mut self, start: usize, byte_len: usize, m: FixedWrapMetrics, has_letter: bool, crlf: bool) {
+        if let Some(row) = FixedWrapRow::new(start, byte_len, m, has_letter, crlf) {
+            let (rem, peak_base) = (self.remaining_row_budget(), self.row_peak_base());
+            self.staged.push(row, None, true, rem, self.max_bytes, peak_base);
+            self.note_stage_peak();
         }
     }
 
     #[inline]
     pub(in crate::paragraphs) fn push_run(&mut self, start: usize, end: usize, pre_lines_hash: u64) {
-        let budget = payload_budget(self.max_bytes);
-        let row_bytes = self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>());
-        let max_run_bytes = (budget / 8).min(budget.saturating_sub(row_bytes));
+        let budget = self.stage_budget();
+        let max_run_bytes = (payload_budget(self.max_bytes) / 8).min(budget.saturating_sub(self.staged.budget_bytes()));
         if self.runs.len().saturating_add(1).saturating_mul(size_of::<FixedWrapRunDigest>()) > max_run_bytes {
+            self.note_stage_peak();
             return;
         }
-        if start < end
-            && let (Ok(raw_start), Ok(raw_end)) = (u32::try_from(start), u32::try_from(end))
-        {
+        if start < end && let (Ok(raw_start), Ok(raw_end)) = (u32::try_from(start), u32::try_from(end)) {
             try_push_bounded(&mut self.runs, FixedWrapRunDigest { raw_start, raw_end, pre_lines_hash }, max_run_bytes);
+            self.note_stage_peak();
         }
     }
 
-    #[cfg(test)] pub(super) fn row_len(&self) -> usize { self.rows.len() }
+    #[inline]
+    fn mark(&self) -> (usize, usize, usize, usize, bool) {
+        let (a, b, c, d) = self.staged.mark();
+        (a, b, c, self.runs.len(), d)
+    }
+
+    #[inline]
+    fn rollback(&mut self, (a, b, c, runm, d): (usize, usize, usize, usize, bool)) {
+        self.staged.rollback((a, b, c, d));
+        self.runs.truncate(runm);
+    }
+
+    #[inline]
+    fn into_parts(self) -> (stage::StagedRows, Vec<FixedWrapRunDigest>) { (self.staged, self.runs) }
+
+    #[cfg(test)] pub(super) fn row_len(&self) -> usize { self.staged.len() }
     #[cfg(test)] pub(super) fn allocated_bytes(&self) -> usize {
-        self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>())
-            .saturating_add(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()))
+        self.staged.allocated_bytes().saturating_add(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()))
     }
 
-    fn normalize(&mut self) {
-        if self.rows.len() > 1 {
-            if !self.rows.is_sorted_by_key(|r| r.raw_start) {
-                self.rows.sort_by_key(|r| r.raw_start);
-            }
-            let mut w = 0usize;
-            for r in 0..self.rows.len() {
-                if r + 1 < self.rows.len() && self.rows[r].raw_start == self.rows[r + 1].raw_start {
-                    continue;
-                }
-                while w > 0 && self.rows[w - 1].end_u32() > self.rows[r].raw_start
-                {
-                    w -= 1;
-                }
-                self.rows[w] = self.rows[r];
-                w += 1;
-            }
-            self.rows.truncate(w);
-        }
+    fn normalize(&mut self, max_bytes: usize, cache_live: usize) {
+        let fixed_live = cache_live.saturating_add(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()));
+        stage::note_merge_peak(fixed_live.saturating_add(self.staged.allocated_bytes()));
+        self.staged.normalize(max_bytes.saturating_sub(fixed_live), fixed_live);
         if self.runs.len() > 1 {
             if !self.runs.is_sorted_by_key(|d| d.raw_start) {
-                self.runs.sort_by_key(|d| d.raw_start);
+                self.runs.sort_unstable_by(|a, b| {
+                    a.raw_start
+                        .cmp(&b.raw_start)
+                        .then_with(|| a.raw_end.cmp(&b.raw_end))
+                        .then_with(|| a.pre_lines_hash.cmp(&b.pre_lines_hash))
+                });
             }
             let mut w = 0usize;
             for r in 0..self.runs.len() {
-                while w > 0 && self.runs[w - 1].raw_end > self.runs[r].raw_start {
-                    w -= 1;
-                }
+                while w > 0 && self.runs[w - 1].raw_end > self.runs[r].raw_start { w -= 1; }
                 self.runs[w] = self.runs[r];
                 w += 1;
             }
@@ -275,10 +334,8 @@ impl WrapStage {
     }
 
     fn all_inside(&self, lo: usize, hi: usize) -> bool {
-        self.rows.iter().all(|r| {
-            let s = r.raw_start as usize;
-            s >= lo && s.saturating_add(r.byte_len()) <= hi
-        }) && self.runs.iter().all(|d| (d.raw_start as usize) >= lo && (d.raw_end as usize) <= hi)
+        self.staged.all_inside(lo, hi)
+            && self.runs.iter().all(|d| (d.raw_start as usize) >= lo && (d.raw_end as usize) <= hi)
     }
 }
 
@@ -381,7 +438,7 @@ impl FixedWrapCache {
     }
 
     #[inline] pub(super) fn is_empty(&self) -> bool { self.rows.is_empty() && self.runs.is_empty() }
-    #[inline] pub(super) fn matches_stamp(&self, stamp: &WrapCacheStamp) -> bool { self.stamp == *stamp }
+    #[inline] pub(in crate::paragraphs) fn matches_stamp(&self, stamp: &WrapCacheStamp) -> bool { self.stamp == *stamp }
     #[inline] pub(super) fn set_shaped_epoch(&mut self, shaped_epoch: u64) { self.stamp.shaped_epoch = shaped_epoch; }
 
     #[inline]
@@ -559,22 +616,33 @@ impl FixedWrapCache {
         r_start: usize,
         r_end: usize,
         mw: f32,
+        group_plan: Option<groups::BreakGroupPlan>,
         out: &mut Vec<(usize, usize, [f32; 2], u32, bool, usize)>,
     ) -> bool {
         if r_start >= r_end { return false; }
         let mut cursor = WrapCacheCursor::default();
+        let mut mono_sums = groups::MonoCellSums::default();
         cursor.seek_row(self, r_start);
         let (mut expect, mut vis) = (r_start, 0usize);
         while expect < r_end {
             let Some((s, row)) = cursor.current_row(self) else { return false };
-            if s != expect || !row.hits(mw) { return false; }
+            if s != expect { return false; }
             let Some(e) = s.checked_add(row.byte_len()) else { return false };
             if e > r_end { return false; }
-            let vlines = row.lines();
-            let (widths, wrapped) = if vlines == 1 && !row.has_tab() && AsciiLine::fits_one_line(row.full_width, Some(mw)) {
-                ([row.full_width, row.full_width], false)
+            let (vlines, width, full_width) = if row.hits(mw) {
+                (row.lines(), row.width, row.full_width)
+            } else if !row.has_tab()
+                && let Some(plan) = group_plan
+                && let Some(m) = groups::measure_break_groups(plan, self.rows.row_groups(cursor.row_idx), mw, 0.0, &mut mono_sums)
+            {
+                (m.lines, m.widths[0], m.widths[1])
             } else {
-                ([row.width, row.full_width], true)
+                return false;
+            };
+            let (widths, wrapped) = if vlines == 1 && !row.has_tab() && AsciiLine::fits_one_line(full_width, Some(mw)) {
+                ([full_width, full_width], false)
+            } else {
+                ([width, full_width], true)
             };
             out.push((s, e, widths, vlines, wrapped, vis));
             vis += vlines as usize;
@@ -589,21 +657,26 @@ impl FixedWrapCache {
     pub(super) fn gauge_bytes(&self) -> usize { self.lease.bytes().saturating_add(self.rows.gauge_bytes()) }
     #[cfg(test)]
     pub(super) fn dedup_gauge_bytes(caches: &[&Rc<RefCell<Self>>]) -> usize {
-        let mut seen_wc = rune_core::fx::FxHashSet::default();
-        let mut seen_lineage = rune_core::fx::FxHashSet::default();
-        let mut seen_chunks = rune_core::fx::FxHashSet::default();
+        let (mut seen_wc, mut seen_lineage) = (rune_core::fx::FxHashSet::default(), rune_core::fx::FxHashSet::default());
+        let (mut seen_chunks, mut seen_groups) = (rune_core::fx::FxHashSet::default(), rune_core::fx::FxHashSet::default());
         let mut total = 0usize;
         for wc in caches {
             if seen_wc.insert(Rc::as_ptr(wc).addr()) {
                 let c = wc.borrow();
                 total = total.saturating_add(c.lease.bytes());
-                c.rows.collect_gauge_bytes(&mut seen_lineage, &mut seen_chunks, &mut total);
+                c.rows.collect_gauge_bytes(&mut seen_lineage, &mut seen_chunks, &mut seen_groups, &mut total);
             }
         }
         total
     }
     #[cfg(test)]
     pub(super) fn shared_chunk_count(&self, other: &Self) -> usize { self.rows.shared_chunk_count(&other.rows) }
+    #[cfg(test)]
+    pub(super) fn group_block_count(&self) -> usize { self.rows.group_block_count() }
+    #[cfg(test)]
+    pub(super) fn shared_group_block_count(&self, other: &Self) -> usize { self.rows.shared_group_block_count(&other.rows) }
+    #[cfg(test)]
+    pub(super) fn row_has_groups_at(&self, idx: usize) -> bool { !self.rows.row_groups(idx).is_empty() }
     #[cfg(test)] pub(super) fn is_chunked(&self) -> bool { self.rows.is_chunked() }
     #[cfg(test)] pub(super) fn lineage_live_bytes(&self) -> Option<usize> { self.rows.lineage_live_bytes() }
     #[cfg(test)] pub(super) fn lineage_weak(&self) -> Option<std::rc::Weak<dyn std::any::Any>> { self.rows.lineage_weak() }

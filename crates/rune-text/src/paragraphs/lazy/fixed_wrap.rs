@@ -86,7 +86,7 @@ const fn norm_break_char(b: u8) -> char {
 
 /// Matches `engine::analyze::try_analyze_ascii_fast` after `replace_tabs_with_spaces`.
 #[inline]
-const fn is_soft_wrap_before(bytes: &[u8], i: usize) -> bool {
+pub(super) const fn is_soft_wrap_before(bytes: &[u8], i: usize) -> bool {
     if i == 0 {
         return false;
     }
@@ -229,18 +229,7 @@ impl FixedWrapCfg {
         self.measure_line_with_pairs(ascii, words, eligible_known, None)
     }
 
-    /// Like [`Self::measure_line`], reusing a pass-scoped exact `95 x 95` pair-advance table from
-    /// `pairs` once cumulative scanned bytes reach `PAIR_TABLE_MIN_BYTES`.
-    ///
-    /// In proportional mode, `eligible_known` is never trusted to skip `AsciiShapeTable::can_shape`.
-    pub(in crate::paragraphs) fn measure_line_with_pairs(
-        self,
-        ascii: &AsciiLine,
-        words: &str,
-        eligible_known: bool,
-        pairs: Option<&AsciiPairCache>,
-    ) -> Option<FixedWrapMetrics> {
-        let bytes = words.as_bytes();
+    fn validate_line_bytes(self, ascii: &AsciiLine, bytes: &[u8], eligible_known: bool) -> Option<bool> {
         if bytes.is_empty() {
             return None;
         }
@@ -263,7 +252,52 @@ impl FixedWrapCfg {
         {
             return None;
         }
+        Some(has_tab)
+    }
+
+    /// Like [`Self::measure_line`], reusing a pass-scoped exact `95 x 95` pair-advance table from
+    /// `pairs` once cumulative scanned bytes reach `PAIR_TABLE_MIN_BYTES`.
+    ///
+    /// In proportional mode, `eligible_known` is never trusted to skip `AsciiShapeTable::can_shape`.
+    pub(in crate::paragraphs) fn measure_line_with_pairs(
+        self,
+        ascii: &AsciiLine,
+        words: &str,
+        eligible_known: bool,
+        pairs: Option<&AsciiPairCache>,
+    ) -> Option<FixedWrapMetrics> {
+        let bytes = words.as_bytes();
+        let has_tab = self.validate_line_bytes(ascii, bytes, eligible_known)?;
         Some(self.measure_validated_bytes(ascii, bytes, has_tab, pairs))
+    }
+
+    /// Measures `words` and, when `group_plan` is `Some` for an eligible tab-free
+    /// `>= GROUP_MIN_BYTES` row, encodes break-group tokens into `group_buf` and evaluates them
+    /// in a single pass instead of running a separate byte-level measurement scan.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::paragraphs) fn measure_or_encode_groups(
+        self,
+        ascii: &AsciiLine,
+        words: &str,
+        eligible_known: bool,
+        pairs: Option<&AsciiPairCache>,
+        group_plan: Option<super::BreakGroupPlan>,
+        group_buf: &mut Vec<u16>,
+        mono_sums: &mut super::MonoCellSums,
+    ) -> Option<(FixedWrapMetrics, bool)> {
+        let bytes = words.as_bytes();
+        let has_tab = self.validate_line_bytes(ascii, bytes, eligible_known)?;
+        if !has_tab
+            && !self.wrap_anywhere
+            && bytes.len() >= super::GROUP_MIN_BYTES
+            && let Some(plan) = group_plan
+            && super::encode_break_groups(plan, self, ascii, bytes, super::super::Flow::Ltr, false, true, group_buf)
+            && let Some(m) = super::measure_break_groups(plan, group_buf, self.max_width, ascii.height, mono_sums)
+        {
+            return Some((m, true));
+        }
+        group_buf.clear();
+        Some((self.measure_validated_bytes(ascii, bytes, has_tab, pairs), false))
     }
 
     /// Measures a pre-validated printable-ASCII (plus `\t` when fixed-pitch) source line `bytes`

@@ -27,8 +27,9 @@ pub(crate) use fixed_wrap::FixedWrapCfg;
 pub(super) use fixed_wrap::PROP_WRAP_MAX_BYTES;
 pub(super) use fixed_wrap::FixedWrapMetrics;
 pub(in crate::paragraphs) use wrap_cache::{
-    FixedWrapCache, WrapCacheCursor, WrapCacheStamp, WrapStage, finish_layout_wrap_cache,
-    finish_spliced_wrap_cache, try_rebreak_fixed_wrap_run,
+    BreakGroupPlan, FixedWrapCache, GROUP_MIN_BYTES, MonoCellSums, WrapCacheCursor,
+    WrapCacheLookup, WrapCacheStamp, WrapStage, encode_break_groups, finish_layout_wrap_cache,
+    finish_spliced_wrap_cache, measure_break_groups, try_rebreak_fixed_wrap_run,
 };
 #[cfg(test)]
 pub(in crate::paragraphs) use wrap_cache::{

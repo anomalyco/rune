@@ -393,10 +393,16 @@ impl TextSystem {
         let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0) && scale.is_finite() && scale > 0.0;
         let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
         let pair_cache = lazy::AsciiPairCache::default();
-        let mut wrap_stage = lazy::WrapStage::default();
+        let mut wrap_stage = lazy::WrapStage::for_existing(
+            source.prev()
+                .filter(|p| !rebreak_first && can_fw_now && !spec.by_line && bounds.is_some() && p.shaped_epoch.get() == self.shaped_epoch)
+                .and_then(|p| p.lazy.as_deref().filter(|l| l.has_config_parity(spec, scale, style_key, forced, start_flow)))
+                .and_then(|l| l.wrap_cache.as_ref()),
+            None,
+        );
         let runs = if let Some(m) = ascii.as_ref().and_then(|a| a.as_deref()) {
             let fw = fw_cfg(m);
-            Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage) })
+            Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
         } else { None };
         let mut mid: Vec<Found> = Vec::new();
         let tail_len: usize = match tail_first_start {
@@ -414,7 +420,7 @@ impl TextSystem {
                     } else { None };
                     let tail_runs = if let Some(m) = tail_ascii {
                         let fw = fw_cfg(m);
-                        Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage) })
+                        Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
                     } else { None };
                     key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, t, content.len(), mid_flow, forced, tail_runs, &mut self.line_scan, &mut mid);
                     0
@@ -687,22 +693,26 @@ impl TextSystem {
                         return;
                     }
                     again.clear();
-                    let mut cached_ok = false;
-                    if is_fixed_wrap && is_run && can_rebreak_fw_cached
+                    let (mut cached_ok, mut wc_borrow) = (false, None);
+                    if can_rebreak_fw_cached
                         && let Some((old_a, old_b, delta)) = old_span
                         && let Some(prev_wc) = prev_wrap_cache.as_ref()
                         && let Some(m) = ascii.get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref()
                         && let Some(fw) = fw_cfg(m)
                         && let Ok(wc) = prev_wc.try_borrow()
                     {
-                        let stamp = lazy::WrapCacheStamp::from_cfg(prev_doc_len, style_key, epoch_start, family_features_hash, fw);
-                        cached_ok = lazy::try_rebreak_fixed_wrap_run(&wc, &stamp, &mut wrap_cursor, m, fw, content, old_a, old_b, delta, o_lines, o_key, from, forced, style_key, Some(&pair_cache), &mut wrap_stage, &mut again);
+                        let stamp = lazy::WrapCacheStamp::from_ascii_cfg(prev_doc_len, style_key, epoch_start, family_features_hash, m, fw);
+                        if is_run && (is_fixed_wrap || from == prev_from) {
+                            cached_ok = lazy::try_rebreak_fixed_wrap_run(&wc, &stamp, &mut wrap_cursor, m, fw, content, old_a, old_b, delta, o_lines, o_key, from, forced, style_key, Some(&pair_cache), &mut wrap_stage, &mut again);
+                        }
+                        if !cached_ok && wc.matches_stamp(&stamp) { wc_borrow = Some(wc); }
                     }
                     if !cached_ok {
                         let m = if can_defer { ascii.get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref() } else { None };
                         let rebreak_runs = if let Some(m) = m {
                             let fw = fw_cfg(m);
-                            Some(Runs { ascii: m, max_width, edit: false, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage) })
+                            let wrap_lookup = wc_borrow.as_deref().zip(old_span).filter(|_| fw.is_some()).map(|(wc, (old_a, _, _))| lazy::WrapCacheLookup::new(wc, &mut wrap_cursor, old_a, f.0));
+                            Some(Runs { ascii: m, max_width, edit: false, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup })
                         } else { None };
                         note_rebreak_run_rescan();
                         key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, f.0, f.1, from, forced, rebreak_runs, &mut ts.line_scan, &mut again);

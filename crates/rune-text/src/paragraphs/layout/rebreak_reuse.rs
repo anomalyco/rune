@@ -456,6 +456,31 @@ pub(super) struct LayoutLazyCtx<'a, 'b> {
     pub(super) tail_delta: isize,
 }
 
+/// Snaps a verified byte-level edit `raw_lo..raw_hi` (inside `at..old_t`) outward to enclosing line
+/// boundaries so `FixedWrapCache` preserves unaffected cached rows when a whole packed run rekeys.
+fn snap_wrap_edit(content: &str, at: usize, old_t: usize, new_t: usize, delta: isize, (raw_lo, raw_hi): (usize, usize)) -> (usize, usize, usize) {
+    const MAX_SCAN: usize = 16 * 1024;
+    let Some(raw_new_hi) = raw_hi.checked_add_signed(delta) else { return (at, old_t, new_t); };
+    if raw_lo < at || raw_hi > old_t || raw_lo > raw_hi || raw_new_hi > new_t || (raw_lo == raw_hi && delta == 0) {
+        return (at, old_t, new_t);
+    }
+    let bytes = content.as_bytes();
+    let mut lo = raw_lo;
+    if lo > at && bytes[lo - 1] != b'\n' {
+        let stop = at.max(lo.saturating_sub(MAX_SCAN));
+        while lo > stop && bytes[lo - 1] != b'\n' { lo -= 1; }
+        if lo > at && bytes[lo - 1] != b'\n' { lo = at; }
+    }
+    let mut hi_new = raw_new_hi;
+    if hi_new < new_t {
+        let stop = new_t.min(hi_new.saturating_add(MAX_SCAN));
+        while hi_new < stop && bytes[hi_new] != b'\n' { hi_new += 1; }
+        if hi_new < new_t && bytes[hi_new] == b'\n' { hi_new += 1; } else if hi_new < new_t { hi_new = new_t; }
+    }
+    let Some(hi_old) = old_t.checked_sub(new_t - hi_new) else { return (at, old_t, new_t); };
+    if lo <= hi_old && lo <= hi_new { (lo, hi_old, hi_new) } else { (at, old_t, new_t) }
+}
+
 /// Builds the [`super::super::Lazy`] payload for a completed `lay_out_paragraphs` pass, sharing
 /// or splicing `LazyContent` and updating or transferring the per-row `FixedWrapCache`.
 pub(super) fn finish_layout_lazy(
@@ -501,7 +526,15 @@ pub(super) fn finish_layout_lazy(
     {
         let old_t = if ctx.tail_len > 0 { source.start_byte(ctx.old_tail_start) } else { pk.doc_len };
         let new_t = if ctx.tail_len > 0 { (old_t as isize + ctx.tail_delta) as usize } else { content.len() };
-        Some((pk.doc_len, (ctx.at, old_t, new_t)))
+        let b = ctx.bounds.expect("checked is_some");
+        let ed = if (ctx.tail_len > 0 || b.tail_start == source.old_slice().len())
+            && old_t.checked_add_signed(b.byte_delta) == Some(new_t)
+        {
+            snap_wrap_edit(content, ctx.at, old_t, new_t, b.byte_delta, b.edit_old)
+        } else {
+            (ctx.at, old_t, new_t)
+        };
+        Some((pk.doc_len, ed))
     } else {
         None
     };
@@ -511,10 +544,10 @@ pub(super) fn finish_layout_lazy(
         .flatten();
     let (stamps, edit) = match fw {
         Some(fw) => {
-            let new_s = lazy::WrapCacheStamp::from_cfg(content.len(), ctx.style_key, ctx.stamped_epoch, ctx.family_features_hash, fw);
+            let new_s = lazy::WrapCacheStamp::from_ascii_cfg(content.len(), ctx.style_key, ctx.stamped_epoch, ctx.family_features_hash, &ascii, fw);
             match prev_info {
                 Some((old_doc_len, ed)) => (
-                    Some((lazy::WrapCacheStamp::from_cfg(old_doc_len, ctx.style_key, ctx.epoch_start, ctx.family_features_hash, fw), new_s)),
+                    Some((lazy::WrapCacheStamp::from_ascii_cfg(old_doc_len, ctx.style_key, ctx.epoch_start, ctx.family_features_hash, &ascii, fw), new_s)),
                     Some(ed),
                 ),
                 None => (Some((new_s, new_s)), None),

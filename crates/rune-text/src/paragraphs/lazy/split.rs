@@ -1,7 +1,7 @@
 //! Splitting packed waiting ASCII runs around the visible row band during lazy fill.
 
 use super::super::*;
-use super::{FixedWrapCfg, WrapCacheStamp, WrapStage, advance_waiting_y};
+use super::{BreakGroupPlan, FixedWrapCfg, WrapCacheStamp, WrapStage, advance_waiting_y};
 
 /// How many lines a fill takes out of a run at once, at least: those it shapes next and the rows
 /// around them. The rest stay runs, so the frames after a long paste hold a few records, not one
@@ -100,11 +100,12 @@ fn split_fixed_wrap_run(
     let base_y = f64::from(r_y) + f64::from(r.y_frac);
     let run_slice = lazy.content.slice(r_start..r_end);
     let run_str: &str = &run_slice;
-    let stamp = WrapCacheStamp::from_cfg(lazy.content.len(), lazy.style_key, shaped_epoch, family_features_hash, cfg);
+    let stamp = WrapCacheStamp::from_ascii_cfg(lazy.content.len(), lazy.style_key, shaped_epoch, family_features_hash, &lazy.ascii, cfg);
+    let group_plan = BreakGroupPlan::from_ascii_cfg(&lazy.ascii, cfg);
     // `(start, end, widths, vlines, wrapped, vis_start)` for each source line (`<= RUN_LINES`).
     let mut src: Vec<(usize, usize, [f32; 2], u32, bool, usize)> = Vec::new();
     let used_cache = lazy.wrap_cache.as_ref().is_some_and(|wc| {
-        wc.try_borrow().is_ok_and(|c| c.matches_stamp(&stamp) && c.collect_run_rows(r_start, r_end, cfg.max_width, &mut src))
+        wc.try_borrow().is_ok_and(|c| c.matches_stamp(&stamp) && c.collect_run_rows(r_start, r_end, cfg.max_width, group_plan, &mut src))
     });
     if !used_cache {
         src.clear();
@@ -137,7 +138,7 @@ fn split_fixed_wrap_run(
     let a = top.saturating_sub(room).min(n.saturating_sub(SPLIT_LINES));
     let b = (bottom + room).max(a + SPLIT_LINES).min(n);
     let mut out = Vec::with_capacity(b - a + 2);
-    let mut stage = WrapStage::default();
+    let mut stage = WrapStage::for_existing(lazy.wrap_cache.as_ref(), Some(&stamp));
     let mut y = base_y;
     let push_subrun = |out: &mut Vec<Paragraph>, slice: &[(usize, usize, [f32; 2], u32, bool, usize)], y: &mut f64, line_offset: &mut u32, stage: &mut WrapStage| {
         let mut idx = 0usize;
@@ -154,7 +155,7 @@ fn split_fixed_wrap_run(
                 widths = [widths[0].max(w[0]), widths[1].max(w[1])];
                 lines = lines.saturating_add(vl);
             }
-            let (key, pre) = if wrapped && chunk.len() >= 2 && lazy.spans.is_empty() {
+            let (key, pre) = if (wrapped || used_cache) && chunk.len() >= 2 && lazy.spans.is_empty() {
                 if let Some(pre) = lazy.wrap_cache.as_ref().and_then(|wc| wc.try_borrow().ok()?.lookup_run_digest(&stamp, start, end)) {
                     (keying::finish_plain_run_key(pre, lines), None)
                 } else {
