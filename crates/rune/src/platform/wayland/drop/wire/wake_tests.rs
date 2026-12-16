@@ -21,7 +21,8 @@ use rune_core::linux_wayland::protocol::wl_surface;
 use super::super::app_drag::{AppDragStep, Event as AdEvent};
 use super::{
     CONTROLLERS, ClipboardCmd, Controller, QueueState, WakePool, has_clipboard,
-    has_pending_wayland_events, needs_wayland_wake, send_clipboard,
+    has_pending_wayland_events, mark_display_dead, needs_wayland_wake, owns_clipboard,
+    send_clipboard,
 };
 use crate::ClipboardOffer;
 use crate::app_drag::alloc_drag_id;
@@ -31,6 +32,8 @@ use crate::platform::wayland::drag_source::mime::OfferedMime;
 use crate::platform::wayland::teardown;
 use crate::platform::wayland::wire_test_support::{push_str, push_u32, send_done, send_msg, u32_at};
 use crate::window::{FileStep, wayland_wake};
+
+static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn make_controller(display_ptr: usize) -> std::io::Result<(Controller, UnixStream)> {
     let (client, server) = UnixStream::pair()?;
@@ -142,6 +145,7 @@ fn dead_controller_with_pending_app_drag_end_or_file_step_still_reports_pending_
 #[test]
 fn dead_display_unlinks_clipboard_and_fails_queued_commands_without_timeout() -> std::io::Result<()>
 {
+    let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     const DISPLAY_PTR: usize = 0xdead_0101;
     let (mut ctrl, _server) = make_controller(DISPLAY_PTR)?;
     let _hold = ctrl.hold_clipboard(Arc::new(|| {}));
@@ -198,6 +202,141 @@ fn dead_display_unlinks_clipboard_and_fails_queued_commands_without_timeout() ->
     assert_eq!(read_rx.try_recv(), Err(TryRecvError::Disconnected));
     assert_eq!(clear_rx.try_recv(), Err(TryRecvError::Disconnected));
 
+    let (late_tx, _late_rx) = mpsc::channel();
+    assert!(!send_clipboard(ClipboardCmd::Formats { reply: late_tx }));
+    Ok(())
+}
+
+fn make_controller_with_manager(display_ptr: usize) -> std::io::Result<(Controller, UnixStream)> {
+    let (client, mut server) = UnixStream::pair()?;
+    let server_thread = std::thread::spawn(move || {
+        let mut header = [0u8; 8];
+        while server.read_exact(&mut header).is_ok() {
+            let sender = u32_at(&header, 0);
+            let word1 = u32_at(&header, 4);
+            let (size, opcode) = ((word1 >> 16) as usize, (word1 & 0xffff) as u16);
+            if size < 8 {
+                break;
+            }
+            let mut payload = vec![0u8; size - 8];
+            if server.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if sender == 1 && opcode == 1 && payload.len() >= 4 {
+                let mut p = Vec::new();
+                push_u32(&mut p, 1);
+                push_str(&mut p, "wl_data_device_manager");
+                push_u32(&mut p, 3);
+                send_msg(&mut server, u32_at(&payload, 0), wl_registry::EVT_GLOBAL_OPCODE, &p).ok();
+            } else if sender == 1 && opcode == 0 && payload.len() >= 4 {
+                send_done(&mut server, u32_at(&payload, 0), 0).ok();
+                break;
+            }
+        }
+        server
+    });
+    let conn = Connection::from_socket(client).expect("socket connection");
+    let (globals, queue) = registry_queue_init::<QueueState>(&conn).expect("registry init");
+    let server = server_thread.join().expect("mock registry thread");
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let mut state = QueueState::new(reply_tx, WakePool::default());
+    state.manager =
+        Some(globals.bind::<WlDataDeviceManager, _, _>(&queue.handle(), 3..=3, ()).expect("mgr"));
+    let ctrl = Controller {
+        display_ptr,
+        liveness: Arc::new(AtomicBool::new(true)),
+        conn,
+        globals: Some(globals),
+        queue,
+        state,
+        reply_rx,
+        clipboard_holds: Vec::new(),
+        clipboard_token: 1 << 63,
+        clipboard_rx: None,
+        display_clipboard: false,
+        clipboard_serial: None,
+        dead: false,
+    };
+    Ok((ctrl, server))
+}
+
+#[test]
+fn mark_display_dead_unlinks_clipboard_before_fire_lost() -> std::io::Result<()> {
+    let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    const DISPLAY_PTR: usize = 0xdead_0104;
+    let (mut ctrl, _server) = make_controller_with_manager(DISPLAY_PTR)?;
+    let _hold = ctrl.hold_clipboard(Arc::new(|| {}));
+    assert!(has_clipboard());
+
+    let owned_lost = Arc::new(AtomicUsize::new(0));
+    let owned_lost_cb = Arc::clone(&owned_lost);
+    let owned_saw_unlinked = Arc::new(AtomicBool::new(false));
+    let owned_saw_unlinked_cb = Arc::clone(&owned_saw_unlinked);
+    ctrl.set_test_clipboard(ClipboardOffer::new().text("owned").on_lost(move || {
+        owned_lost_cb.fetch_add(1, Ordering::AcqRel);
+        let (re_tx, _re_rx) = mpsc::channel();
+        // Querying `owns_clipboard` / `needs_wayland_wake` also verifies `CONTROLLERS` is not held.
+        let clean = !has_clipboard()
+            && !owns_clipboard()
+            && !needs_wayland_wake()
+            && !send_clipboard(ClipboardCmd::Formats { reply: re_tx });
+        owned_saw_unlinked_cb.store(clean, Ordering::Release);
+    }));
+
+    let queued_lost = Arc::new(AtomicUsize::new(0));
+    let queued_lost_cb = Arc::clone(&queued_lost);
+    let queued_saw_unlinked = Arc::new(AtomicBool::new(false));
+    let queued_saw_unlinked_cb = Arc::clone(&queued_saw_unlinked);
+    let (write_tx, write_rx) = mpsc::channel();
+    let write_cancelled = Arc::new(AtomicBool::new(false));
+    assert!(send_clipboard(ClipboardCmd::Write {
+        offer: ClipboardOffer::new().text("queued").on_lost(move || {
+            queued_lost_cb.fetch_add(1, Ordering::AcqRel);
+            let (re_tx, _re_rx) = mpsc::channel();
+            let clean = !has_clipboard()
+                && !owns_clipboard()
+                && !send_clipboard(ClipboardCmd::Formats { reply: re_tx });
+            queued_saw_unlinked_cb.store(clean, Ordering::Release);
+        }),
+        secret: false,
+        cancelled: Arc::clone(&write_cancelled),
+        reply: write_tx,
+    }));
+    let (fmt_tx, fmt_rx) = mpsc::channel();
+    assert!(send_clipboard(ClipboardCmd::Formats { reply: fmt_tx }));
+
+    CONTROLLERS.with(|map| {
+        map.borrow_mut().insert(DISPLAY_PTR, ctrl);
+    });
+    assert!(owns_clipboard());
+
+    mark_display_dead(DISPLAY_PTR);
+
+    assert!(!has_clipboard());
+    assert!(!owns_clipboard());
+    assert_eq!(owned_lost.load(Ordering::Acquire), 1);
+    assert!(
+        owned_saw_unlinked.load(Ordering::Acquire),
+        "owned offer on_lost must observe clipboard unlinked, dead, and CONTROLLERS unlocked",
+    );
+    assert_eq!(queued_lost.load(Ordering::Acquire), 1);
+    assert!(
+        queued_saw_unlinked.load(Ordering::Acquire),
+        "queued write on_lost must observe clipboard unlinked, dead, and CONTROLLERS unlocked",
+    );
+    assert!(write_cancelled.load(Ordering::Acquire));
+    assert!(matches!(write_rx.try_recv(), Ok(Err(_))));
+    assert_eq!(fmt_rx.try_recv(), Err(TryRecvError::Disconnected));
+
+    CONTROLLERS.with(|map| {
+        let mut map = map.borrow_mut();
+        let c = map.get_mut(&DISPLAY_PTR).expect("controller");
+        assert!(c.is_dead());
+        assert!(c.clipboard_rx.is_none());
+        let _ = c.hold_clipboard(Arc::new(|| {}));
+        assert!(!has_clipboard(), "dead controller must not re-link CLIPBOARD");
+        map.remove(&DISPLAY_PTR);
+    });
     let (late_tx, _late_rx) = mpsc::channel();
     assert!(!send_clipboard(ClipboardCmd::Formats { reply: late_tx }));
     Ok(())
