@@ -36,20 +36,30 @@ fn f16_to_f32(h: u16) -> f32 {
     } else {
         sign | ((exp + 112) << 23) | (mant << 13)
     };
-    f32::from_bits(bits)
+    sanitize_f16_decoded(f32::from_bits(bits))
+}
+
+#[inline]
+fn clamp_unit(v: f32) -> f32 {
+    if v.is_nan() || v <= 0.0 { 0.0 } else { v.min(1.0) }
+}
+
+#[inline]
+fn sanitize_f16_decoded(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(-65_504.0, 65_504.0) }
 }
 
 #[inline]
 fn encode_channel(v: f32, transfer: Transfer, lut: &[u8; LUT_STEPS + 1]) -> u8 {
-    let x = v.clamp(0.0, 1.0);
+    let x = clamp_unit(v);
     match transfer {
         Transfer::Srgb => (x * 255.0).round() as u8,
         Transfer::Bt709 => lut[((x * LUT_STEPS as f32).round() as usize).min(LUT_STEPS)],
-        Transfer::Linear => (rune_core::color::srgb_encode(x).clamp(0.0, 1.0) * 255.0).round() as u8,
+        Transfer::Linear => (clamp_unit(rune_core::color::srgb_encode(x)) * 255.0).round() as u8,
         Transfer::Pq | Transfer::Hlg => {
             let lin = crate::native_surface::linear(x, transfer);
             let mapped = tone_map_bt2390([lin; 3], DEFAULT_HDR_PEAK_NITS, 1.0)[0];
-            (rune_core::color::srgb_encode(mapped.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8
+            (clamp_unit(rune_core::color::srgb_encode(clamp_unit(mapped))) * 255.0).round() as u8
         }
     }
 }
@@ -57,7 +67,7 @@ fn encode_channel(v: f32, transfer: Transfer, lut: &[u8; LUT_STEPS + 1]) -> u8 {
 #[inline]
 fn encode_rgb(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut, lut: &[u8; LUT_STEPS + 1]) -> [u8; 3] {
     if matches!(transfer, Transfer::Pq | Transfer::Hlg) {
-        let clamped = rgb.map(|c| c.clamp(0.0, 1.0));
+        let clamped = rgb.map(clamp_unit);
         let lin = match transfer {
             Transfer::Pq => clamped.map(|c| crate::native_surface::linear(c, Transfer::Pq)),
             Transfer::Hlg => hlg_to_linear_edr_rgb(clamped, gamut),
@@ -66,7 +76,7 @@ fn encode_rgb(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut, lut: &[u8; L
         let mapped = tone_map_bt2390(lin, DEFAULT_HDR_PEAK_NITS, 1.0);
         let srgb_lin = gamut_to_linear_srgb(mapped, gamut);
         return srgb_lin
-            .map(|c| (rune_core::color::srgb_encode(c.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8);
+            .map(|c| (clamp_unit(rune_core::color::srgb_encode(clamp_unit(c))) * 255.0).round() as u8);
     }
     if gamut == ColorGamut::Srgb {
         return [
@@ -76,12 +86,12 @@ fn encode_rgb(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut, lut: &[u8; L
         ];
     }
     let lin = if transfer == Transfer::Linear {
-        rgb
+        rgb.map(sanitize_f16_decoded)
     } else {
-        rgb.map(|c| crate::native_surface::linear(c.clamp(0.0, 1.0), transfer))
+        rgb.map(|c| crate::native_surface::linear(clamp_unit(c), transfer))
     };
     let srgb_lin = gamut_to_linear_srgb(lin, gamut);
-    srgb_lin.map(|c| (rune_core::color::srgb_encode(c.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8)
+    srgb_lin.map(|c| (clamp_unit(rune_core::color::srgb_encode(clamp_unit(c))) * 255.0).round() as u8)
 }
 
 #[inline]
@@ -481,5 +491,75 @@ mod tests {
         assert!(alloc_rgba_out(usize::MAX / 2, 4).is_err());
         assert!(alloc_rgba_out(usize::MAX, 1).is_err());
         assert!(alloc_rgba_out(usize::MAX / 4 + 1, 1).is_err());
+    }
+
+    #[test]
+    fn tone_map_bt2390_and_rgba16f_handle_inf_and_nan_without_black_inversion() {
+        const POS_INF: u16 = 0x7c00;
+        const NEG_INF: u16 = 0xfc00;
+        const QNAN: u16 = 0x7e00;
+        const ONE: u16 = 0x3c00;
+        const ZERO: u16 = 0x0000;
+
+        let pixels = [
+            [POS_INF, POS_INF, POS_INF, ONE],
+            [QNAN, QNAN, QNAN, ONE],
+            [NEG_INF, NEG_INF, NEG_INF, ONE],
+            [POS_INF, ZERO, QNAN, ONE],
+        ];
+        let payload: Vec<u8> = pixels
+            .iter()
+            .flatten()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let expected = [
+            255, 255, 255, 255,
+            0, 0, 0, 255,
+            0, 0, 0, 255,
+            255, 0, 0, 255,
+        ];
+
+        for (transfer, gamut) in [
+            (Transfer::Linear, ColorGamut::Srgb),
+            (Transfer::Linear, ColorGamut::DisplayP3),
+            (Transfer::Linear, ColorGamut::Bt2020),
+            (Transfer::Pq, ColorGamut::Bt2020),
+            (Transfer::Hlg, ColorGamut::Bt2020),
+            (Transfer::Srgb, ColorGamut::Srgb),
+            (Transfer::Bt709, ColorGamut::Srgb),
+        ] {
+            let frame = ByteFrame {
+                width: 4,
+                height: 1,
+                format: Format::Rgba16Float,
+                color: ColorInfo { matrix: Matrix::Bt2020, transfer, gamut },
+                planes: [payload.clone(), Vec::new()],
+            };
+            let (_, _, rgba) = byte_frame_to_rgba(&frame, Orient::UP).unwrap();
+            assert_eq!(rgba, expected, "transfer={transfer:?} gamut={gamut:?}");
+        }
+
+        // Verify the oriented path also sanitizes decoded float16 channels.
+        let p3_frame = ByteFrame {
+            width: 4,
+            height: 1,
+            format: Format::Rgba16Float,
+            color: ColorInfo {
+                matrix: Matrix::Bt709,
+                transfer: Transfer::Linear,
+                gamut: ColorGamut::DisplayP3,
+            },
+            planes: [payload, Vec::new()],
+        };
+        let (_, _, flipped) = byte_frame_to_rgba(&p3_frame, Orient::FLIP_H).unwrap();
+        assert_eq!(&flipped[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&flipped[12..16], &[255, 255, 255, 255]);
+
+        // Direct `encode_rgb` and `encode_channel` handle non-finite `f32` values cleanly.
+        let lut = &*BT709_TO_SRGB;
+        assert_eq!(encode_rgb([f32::INFINITY; 3], Transfer::Linear, ColorGamut::DisplayP3, lut), [255, 255, 255]);
+        assert_eq!(encode_rgb([f32::INFINITY; 3], Transfer::Linear, ColorGamut::Bt2020, lut), [255, 255, 255]);
+        assert_eq!(encode_channel(f32::NAN, Transfer::Srgb, lut), 0);
+        assert_eq!(encode_channel(f32::INFINITY, Transfer::Srgb, lut), 255);
     }
 }

@@ -220,3 +220,18 @@ fn pack_rgba16f_clamps_out_of_f16_range_to_finite_max() {
         }
     }
 }
+
+#[test]
+fn lut3d_sample_clamps_non_finite_coordinates_cleanly() {
+    let lut = Lut3d::identity(5).expect("identity lut");
+    for mode in [LutInterpolation::Trilinear, LutInterpolation::Tetrahedral] {
+        assert_eq!(
+            lut.sample([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], mode),
+            [0.0, 1.0, 0.0],
+            "mixed non-finite mode={mode:?}"
+        );
+        assert_eq!(lut.sample([f32::INFINITY; 3], mode), [1.0, 1.0, 1.0], "+Inf mode={mode:?}");
+        assert_eq!(lut.sample([f32::NEG_INFINITY; 3], mode), [0.0, 0.0, 0.0], "-Inf mode={mode:?}");
+        assert_eq!(lut.sample([f32::NAN; 3], mode), [0.0, 0.0, 0.0], "NaN mode={mode:?}");
+    }
+}
