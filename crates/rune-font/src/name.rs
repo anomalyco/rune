@@ -452,7 +452,7 @@ impl<'a> LocalizedString<'a> {
         let raw = slice_at(name.storage, record.offset as usize, record.length as usize);
         let (data, encoding) = match (raw, record_encoding(&record)) {
             (Some(bytes), Some(enc)) => (bytes, Some(enc)),
-            _ => (&[], None),
+            _ => (&[] as &[u8], None),
         };
         Self {
             record,
