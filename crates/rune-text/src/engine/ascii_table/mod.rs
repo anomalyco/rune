@@ -211,6 +211,76 @@ impl AsciiShapeTable {
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
     }
 
+    /// Returns a test-only clone with printable-ASCII base-advance and pair-delta overrides
+    /// (dropping contextual rules, which are not `Clone`).
+    #[cfg(test)]
+    pub(crate) fn clone_with_overrides(
+        &self,
+        base_overrides: &[(u8, i32)],
+        pair_overrides: &[(u8, u8, i32)],
+    ) -> Self {
+        let mut base_x_advance = self.base_x_advance;
+        for &(b, adv) in base_overrides {
+            if matches!(b, ASCII_START..=ASCII_END) {
+                base_x_advance[usize::from(b - ASCII_START)] = adv;
+            }
+        }
+        let mut deltas = vec![0_i32; ASCII_COUNT * ASCII_COUNT];
+        for s1 in 0..ASCII_COUNT {
+            let (rights, row_deltas) = self.kern_row(s1);
+            for (&b2, &d) in rights.iter().zip(row_deltas) {
+                if matches!(b2, ASCII_START..=ASCII_END) {
+                    deltas[s1 * ASCII_COUNT + usize::from(b2 - ASCII_START)] = d;
+                }
+            }
+        }
+        for &(b1, b2, d) in pair_overrides {
+            if matches!(b1, ASCII_START..=ASCII_END) && matches!(b2, ASCII_START..=ASCII_END) {
+                deltas[usize::from(b1 - ASCII_START) * ASCII_COUNT + usize::from(b2 - ASCII_START)] = d;
+            }
+        }
+        let (mut kern_first_mask, mut kern_second_mask) = (0_u128, 0_u128);
+        let mut kern_offsets = [0_u16; ASCII_COUNT + 1];
+        let mut kern_right = Vec::new();
+        let mut kern_delta = Vec::new();
+        for s1 in 0..ASCII_COUNT {
+            kern_offsets[s1] = u16::try_from(kern_right.len()).expect("kern_right fits u16");
+            let b1 = slot_to_byte(s1);
+            for s2 in 0..ASCII_COUNT {
+                let d = deltas[s1 * ASCII_COUNT + s2];
+                if d != 0 {
+                    let b2 = slot_to_byte(s2);
+                    kern_first_mask |= 1_u128 << b1;
+                    kern_second_mask |= 1_u128 << b2;
+                    kern_right.push(b2);
+                    kern_delta.push(d);
+                }
+            }
+        }
+        kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).expect("kern_right fits u16");
+        Self {
+            eligible_mask: self.eligible_mask,
+            non_ascii_context_unsafe_mask: self.non_ascii_context_unsafe_mask,
+            edge_context_unsafe_mask: self.edge_context_unsafe_mask,
+            fallback_first_mask: self.pair_first_mask,
+            fallback_second_mask: self.pair_second_mask,
+            pair_first_mask: self.pair_first_mask,
+            pair_second_mask: self.pair_second_mask,
+            fallback_next_mask: self.fallback_next_mask,
+            context_rules: None,
+            kern_first_mask,
+            kern_second_mask,
+            glyph_id: self.glyph_id,
+            base_x_advance,
+            kern_offsets,
+            kern_right: kern_right.into_boxed_slice(),
+            kern_delta: kern_delta.into_boxed_slice(),
+            normalized_coords: self.normalized_coords.clone(),
+            segment_guard: self.segment_guard,
+            segment_pad: self.segment_pad,
+        }
+    }
+
     /// Probes all 97 ASCII slots through `harfrust` and audits OpenType tables fail-closed.
     pub fn build(
         font_data: &[u8],

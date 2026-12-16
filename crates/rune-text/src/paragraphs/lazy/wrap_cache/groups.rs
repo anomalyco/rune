@@ -10,7 +10,7 @@ use crate::layout::cache::CacheLease;
 
 use super::super::super::Flow;
 use super::super::fixed_wrap::{PROP_WRAP_MAX_BYTES, is_soft_wrap_before};
-use super::super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics, advance_waiting_y};
+use super::super::{AsciiLine, AsciiPairCache, FixedWrapCfg, FixedWrapMetrics, advance_waiting_y};
 use super::rows::CHUNK_ROWS;
 use super::stage::{GroupStage, GroupTag};
 use super::FIXED_WRAP_ROW_MAX_BYTES;
@@ -133,7 +133,7 @@ fn push_group_token(non_ws: u32, ws: u32, space_unit: u16, out: &mut Vec<u16>) -
 #[allow(clippy::too_many_arguments)]
 pub(in crate::paragraphs) fn encode_break_groups(
     plan: BreakGroupPlan, fw: FixedWrapCfg, ascii: &AsciiLine, bytes: &[u8],
-    flow: Flow, has_tab: bool, validated: bool, out: &mut Vec<u16>,
+    flow: Flow, has_tab: bool, validated: bool, pairs: Option<&AsciiPairCache>, out: &mut Vec<u16>,
 ) -> bool {
     out.clear();
     if bytes.len() < GROUP_MIN_BYTES
@@ -152,6 +152,7 @@ pub(in crate::paragraphs) fn encode_break_groups(
         _ => return false,
     };
     if fw.proportional && shape_plan.is_none() { return false; }
+    let unit_table = shape_plan.and_then(|sp| pairs.and_then(|c| c.unit_table(sp, bytes, !validated)));
     let space_unit = plan.space_unit();
     let (mut non_ws, mut ws, mut seen_ws) = (0u32, 0u32, false);
     for (i, &b) in bytes.iter().enumerate() {
@@ -162,12 +163,16 @@ pub(in crate::paragraphs) fn encode_break_groups(
         }
         let adv = match shape_plan {
             Some(sp) => {
-                let mut raw = sp.table.base_x_advance(b);
-                if sp.has_kern && let Some(&nb) = bytes.get(i + 1) {
+                let raw = if sp.has_kern && let Some(&nb) = bytes.get(i + 1) {
                     if !(0x20..0x7f).contains(&nb) { out.clear(); return false; }
-                    let Some(sum) = raw.checked_add(sp.table.pair_delta(b, nb)) else { out.clear(); return false; };
-                    raw = sum;
-                }
+                    if let Some(ut) = unit_table {
+                        ut.pair_advance(b, nb)
+                    } else {
+                        sp.table.base_x_advance(b).checked_add(sp.table.pair_delta(b, nb)).unwrap_or(0)
+                    }
+                } else {
+                    sp.table.base_x_advance(b)
+                };
                 if raw <= 0 { out.clear(); return false; }
                 raw as u32
             }

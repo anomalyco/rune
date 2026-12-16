@@ -176,7 +176,7 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
             && let Some(plan) = ctx.group_plan
             && let Some(ews) = wrap_stage.filter(|e| e.stage.can_stage_groups())
             && old_wc.is_none_or(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width).is_none())
-            && encode_break_groups(plan, fw, ctx.ascii, words.as_bytes(), Flow::Ltr, false, !fw.proportional, &mut ews.buf)
+            && encode_break_groups(plan, fw, ctx.ascii, words.as_bytes(), Flow::Ltr, false, !fw.proportional, None, &mut ews.buf)
             && let Some(m) = measure_break_groups(plan, &ews.buf, fw.max_width, ctx.ascii.height, &mut ews.mono)
         {
             ews.stage.push_row_with_groups(ps, pe - ps, m, words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'), &ews.buf);

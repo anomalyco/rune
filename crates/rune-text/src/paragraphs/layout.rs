@@ -749,6 +749,7 @@ impl TextSystem {
                 process_record(self, &mut ascii, &mut source, head_len + mid_len + m, f, Some(os));
             }
         }
+        drop(pair_cache);
         debug_assert!(!active_blocks.contains(&Block::Code) || paragraphs.len() == n);
         let (newline, blank_box) = fallback_retain::expected_blank_metrics(self, style, scale);
         let (stamped_epoch, final_primary_face) = fallback_retain::finish_build_epoch(self, epoch_start, primary_face, style);
