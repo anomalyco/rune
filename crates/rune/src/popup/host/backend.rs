@@ -110,6 +110,9 @@ pub(crate) enum BackendEvent {
     PointerLeave {
         id: PopupId,
     },
+    PointerCancel {
+        id: PopupId,
+    },
     PointerButton {
         id: PopupId,
         seat: u32,

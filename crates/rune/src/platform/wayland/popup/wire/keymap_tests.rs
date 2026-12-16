@@ -237,6 +237,44 @@ fn entered_keys_empty_clears_stale_depressed_modifiers_and_preserves_locks() {
 }
 
 #[test]
+fn entered_keys_syncs_xkb_depressed_mask_for_translation() {
+    let Some(mut km) = SeatKeymap::from_in_memory_for_test(TEST_KEYMAP, None) else {
+        return;
+    };
+    let locks = (1 << 1) | (1 << 4);
+    km.apply_modifiers(1 << 0, 0, locks, 0);
+    assert_eq!(km.translate_key(KEY_A, true, false).text.as_deref(), Some("A"));
+
+    // Empty enter clears XKB's depressed Shift immediately while keeping locked modifiers.
+    km.note_entered_keys(&[]);
+    let plain = km.translate_key(KEY_A, true, false);
+    assert_eq!(plain.text.as_deref(), Some("a"));
+    assert_eq!(plain.logical, Some(KeyEvent::from(Key::Text("a".into()))));
+    assert!(!plain.mods.shift && plain.modifier_state.caps_lock() && plain.modifier_state.num_lock());
+
+    // Latched Shift remains active for translation across an empty enter.
+    km.apply_modifiers(1 << 0, 1 << 0, 1 << 1, 0);
+    km.note_entered_keys(&[]);
+    assert_eq!(km.translate_key(KEY_A, true, false).text.as_deref(), Some("A"));
+
+    // Entered Shift updates XKB's depressed mask before `wl_keyboard.modifiers`; clearing pending
+    // restores the authoritative mask (and clears unconfirmed Shift when none was ever received).
+    km.apply_modifiers(0, 0, 0, 0);
+    km.note_entered_keys(&encode_keys(&[KEY_LEFTSHIFT]));
+    assert_eq!(km.translate_key(KEY_A, true, false).text.as_deref(), Some("A"));
+    km.clear_pending_modifiers();
+    assert_eq!(km.translate_key(KEY_A, true, false).text.as_deref(), Some("a"));
+
+    let Some(mut fresh) = SeatKeymap::from_in_memory_for_test(TEST_KEYMAP, None) else {
+        return;
+    };
+    fresh.note_entered_keys(&encode_keys(&[KEY_LEFTSHIFT]));
+    fresh.clear_pending_modifiers();
+    assert!(!fresh.has_mod_state() && !fresh.current_mods().0.shift);
+    assert_eq!(fresh.translate_key(KEY_A, true, false).text.as_deref(), Some("a"));
+}
+
+#[test]
 fn xkb_remapped_and_extended_modifiers_resolve_before_modifiers_event() {
     let Some(mut km) = SeatKeymap::from_in_memory_for_test(TEST_KEYMAP, Some(TEST_COMPOSE)) else {
         return;

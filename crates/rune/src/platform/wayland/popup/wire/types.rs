@@ -118,6 +118,11 @@ pub(crate) enum WirePopupEvent {
     PointerLeave {
         id: PopupId,
     },
+    /// Pointer capability or seat was lost while `id` held wire-side capture; clears runtime
+    /// press/drag capture without synthesizing a button-activating release.
+    PointerCancel {
+        id: PopupId,
+    },
     PointerButton {
         id: PopupId,
         seat: u32,
@@ -212,6 +217,7 @@ impl WirePopupEvent {
             | Self::Repositioned { .. }
             | Self::PopupDone { .. }
             | Self::PointerLeave { .. }
+            | Self::PointerCancel { .. }
             | Self::PointerButton { pressed: false, .. }
             | Self::OutsidePointerPress
             | Self::KeyboardFocus { focused: false, .. }

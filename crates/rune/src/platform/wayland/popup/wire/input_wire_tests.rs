@@ -797,6 +797,12 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
     );
     state.push_event(
         1,
+        WirePopupEvent::PointerCancel {
+            id: k_root.popup_id,
+        },
+    );
+    state.push_event(
+        1,
         WirePopupEvent::KeyboardFocus {
             id: k_root.popup_id,
             focused: false,
@@ -842,6 +848,9 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
         WirePopupEvent::KeyboardKey(k) if k.serial == 503 && !k.pressed
     )));
     assert!(tiered.contains(&WirePopupEvent::PointerLeave {
+        id: k_root.popup_id
+    }));
+    assert!(tiered.contains(&WirePopupEvent::PointerCancel {
         id: k_root.popup_id
     }));
     assert!(tiered.contains(&WirePopupEvent::KeyboardFocus {

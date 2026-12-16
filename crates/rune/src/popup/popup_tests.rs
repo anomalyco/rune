@@ -680,6 +680,76 @@ fn host_notifications_bounded_limits_focus_bubbling_and_default_fallback() {
     );
 }
 
+#[test]
+fn pointer_cancel_clears_runtime_capture_without_activating_button() {
+    use super::PopupAction;
+    use crate::{PointerButton, el};
+
+    let (mut host, shared) = host_with_mock();
+    let popup = host
+        .open_interactive(&PopupSpec::new(sample_placement()), |ctx| {
+            let sender = ctx.sender();
+            el().key("btn")
+                .size(120.0, 40.0)
+                .on_press(sender.on_press("run"))
+        })
+        .into_handle()
+        .expect("open_interactive");
+    let id = popup.id();
+    map_popup(
+        &mut host,
+        &shared,
+        id,
+        PopupAnchorRect::new(0.0, 0.0, 120.0, 40.0),
+        1,
+    );
+    let push = |ev| shared.borrow_mut().pending_events.push_back(ev);
+    let btn = |serial, pressed| BackendEvent::PointerButton {
+        id,
+        seat: 1,
+        serial,
+        button: PointerButton::Primary,
+        pressed,
+        x: 20.0,
+        y: 20.0,
+    };
+
+    // `PointerLeave` preserves held capture; `PointerCancel` clears it without firing `on_press`,
+    // including when a stray release arrives afterward.
+    push(BackendEvent::PointerEnter { id, x: 20.0, y: 20.0 });
+    push(btn(10, true));
+    let _ = host.poll_events();
+    assert!(host.content_pressing(id));
+    push(BackendEvent::PointerLeave { id });
+    let _ = host.poll_events();
+    assert!(host.content_pressing(id));
+    push(BackendEvent::PointerCancel { id });
+    let _ = host.poll_events();
+    assert!(!host.content_pressing(id));
+    assert_eq!(host.content_pointer(id), None);
+    assert!(host.drain_actions().is_empty());
+    push(btn(11, false));
+    let _ = host.poll_events();
+    assert!(host.drain_actions().is_empty());
+
+    // Direct `PointerCancel` while hovered clears both capture and hover, and later clicks work.
+    push(BackendEvent::PointerEnter { id, x: 20.0, y: 20.0 });
+    push(btn(12, true));
+    let _ = host.poll_events();
+    assert!(host.content_pressing(id));
+    push(BackendEvent::PointerCancel { id });
+    let _ = host.poll_events();
+    assert!(!host.content_pressing(id));
+    assert_eq!(host.content_pointer(id), None);
+    assert!(host.drain_actions().is_empty());
+
+    push(BackendEvent::PointerEnter { id, x: 20.0, y: 20.0 });
+    push(btn(13, true));
+    push(btn(14, false));
+    let _ = host.poll_events();
+    assert_eq!(host.drain_actions(), vec![PopupAction::new(id, "run")]);
+}
+
 #[path = "host_input_tests.rs"]
 mod host_input_tests;
 

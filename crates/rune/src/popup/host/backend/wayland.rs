@@ -292,6 +292,7 @@ impl PopupBackend for WaylandBackend {
                     BackendEvent::PointerMotion { id, x, y }
                 }
                 WirePopupEvent::PointerLeave { id } => BackendEvent::PointerLeave { id },
+                WirePopupEvent::PointerCancel { id } => BackendEvent::PointerCancel { id },
                 WirePopupEvent::PointerButton {
                     id,
                     seat,

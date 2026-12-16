@@ -129,6 +129,19 @@ fn step_side(held: &mut u16, side: u16, peer: u16, pressed: bool) -> bool {
     }
 }
 
+fn xkb_mod_mask(keymap: &xkb::Keymap, masks: ResolvedModMasks, key: ModKey) -> u32 {
+    let bit = |name| 1u32.checked_shl(keymap.mod_get_index(name)).unwrap_or(0);
+    match key {
+        ModKey::Shift(..) => bit("Shift"),
+        ModKey::Ctrl(..) => bit("Control"),
+        ModKey::Alt(..) => masks.alt,
+        ModKey::Super(..) => masks.super_mod,
+        ModKey::AltGraph => masks.alt_graph,
+        ModKey::Hyper(..) => masks.hyper,
+        ModKey::Meta(..) => masks.meta,
+    }
+}
+
 fn apply_mod_transition(
     (mods, ext): (Mods, KeyModifierState),
     key: ModKey,
@@ -395,8 +408,23 @@ impl SeatKeymap {
     }
 
     pub(super) fn clear_pending_modifiers(&mut self) {
-        self.pending_mods = None;
+        let had_pending = self.pending_mods.take().is_some();
         self.held_mod_sides = 0;
+        if had_pending && let Some(xkb) = &mut self.xkb {
+            let (dep, lat, lock, grp) = self
+                .mod_state
+                .map_or((0, 0, 0, 0), |m| (m.depressed, m.latched, m.locked, m.group));
+            xkb.update_mask(dep, lat, lock, 0, 0, grp);
+        }
+    }
+
+    fn sync_xkb_depressed(&mut self, depressed: u32) {
+        if let Some(xkb) = &mut self.xkb {
+            let latched = xkb.serialize_mods(xkb::xkb_state_component::XKB_STATE_MODS_LATCHED);
+            let locked = xkb.serialize_mods(xkb::xkb_state_component::XKB_STATE_MODS_LOCKED);
+            let group = self.mod_state.map_or(0, |m| m.group);
+            xkb.update_mask(depressed, latched, locked, 0, 0, group);
+        }
     }
 
     pub(super) const fn has_mod_state(&self) -> bool {
@@ -446,8 +474,12 @@ impl SeatKeymap {
     /// before the following `wl_keyboard.modifiers` event arrives.
     pub(super) fn note_entered_keys(&mut self, keys: &[u8]) {
         let had_mod_state = self.has_mod_state();
+        if had_mod_state {
+            self.sync_xkb_depressed(0);
+        }
         let mut snapshot = self.decoded_mods_with_depressed(false);
         self.held_mod_sides = 0;
+        let mut depressed = 0u32;
         let mut saw_mod = false;
         for chunk in keys.chunks_exact(4) {
             let raw_key = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -456,8 +488,14 @@ impl SeatKeymap {
                 && self.allow_mod_key(mk)
             {
                 snapshot = apply_mod_transition(snapshot, mk, true, &mut self.held_mod_sides);
+                if let Some(xkb) = &self.xkb {
+                    depressed |= xkb_mod_mask(xkb.keymap(), self.mod_masks, mk);
+                }
                 saw_mod = true;
             }
+        }
+        if depressed != 0 {
+            self.sync_xkb_depressed(depressed);
         }
         self.pending_mods = (saw_mod || had_mod_state).then_some(snapshot);
     }

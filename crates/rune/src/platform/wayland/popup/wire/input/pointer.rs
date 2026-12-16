@@ -177,31 +177,36 @@ pub(in super::super) fn apply_pointer_focus_event(
     let Some(entry) = state.seats.get_mut(&seat) else {
         return;
     };
-    match event {
+    let reset_capture_owner = match event {
         PointerFocusEvent::Reset { .. } => {
             entry.input.clear_pointer_mods();
-            // Clear held capture without synthesizing `PointerButton` releases at the last
-            // captured coordinates: neither `WirePopupEvent` nor `BackendEvent` has a
-            // `PointerCancel` variant, and a synthetic release would be routed as an ordinary
-            // button-activating click (matches `popup/x11::clear_x11_pointer_capture`).
-            let _ = entry.input.pressed_buttons.take_all();
+            // Clear held capture and emit `PointerCancel` (never a synthetic `PointerButton`
+            // release) so the popup runtime drops capture without activating a button.
+            entry
+                .input
+                .pressed_buttons
+                .take_all()
+                .map(|(cap_key, ..)| cap_key)
         }
         PointerFocusEvent::PopupDestroyed { key } => {
             entry.input.clear_pointer_mods_for(key);
             entry.input.pressed_buttons.clear_popup(key);
+            None
         }
         PointerFocusEvent::EnterPopup { key, x, y } => {
             entry.input.pressed_buttons.update_pos(key, x, y);
+            None
         }
         PointerFocusEvent::Motion { x, y } => {
             if let SeatPointerFocus::OnPopup { key, .. } = entry.input.pointer_focus {
                 entry.input.pressed_buttons.update_pos(key, x, y);
             }
+            None
         }
         PointerFocusEvent::EnterOther
         | PointerFocusEvent::LeavePopup { .. }
-        | PointerFocusEvent::LeaveOther => {}
-    }
+        | PointerFocusEvent::LeaveOther => None,
+    };
     let effects = step_pointer_focus(&mut entry.input.pointer_focus, event);
     let mut queued = Effects::none();
     for effect in effects {
@@ -212,16 +217,32 @@ pub(in super::super) fn apply_pointer_focus_event(
             other => queued.push(other),
         }
     }
+    let cancelled_owner = if matches!(event, PointerFocusEvent::Reset { emit_leave: true })
+        && let Some(cap_key) = reset_capture_owner
+        && !is_popup_done(state, cap_key)
+    {
+        state.push_event(
+            cap_key.host_id,
+            WirePopupEvent::PointerCancel {
+                id: cap_key.popup_id,
+            },
+        );
+        Some(cap_key)
+    } else {
+        None
+    };
     for effect in queued {
         match effect {
             PointerFocusEffect::Leave(key) => {
                 if let Some(entry) = state.seats.get_mut(&seat) {
                     entry.input.clear_pointer_mods_for(key);
                 }
-                state.push_event(
-                    key.host_id,
-                    WirePopupEvent::PointerLeave { id: key.popup_id },
-                );
+                if cancelled_owner != Some(key) {
+                    state.push_event(
+                        key.host_id,
+                        WirePopupEvent::PointerLeave { id: key.popup_id },
+                    );
+                }
             }
             PointerFocusEffect::Enter { key, x, y } => {
                 sync_pointer_mods(state, seat, key, false);

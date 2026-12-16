@@ -78,6 +78,10 @@ fn ptr_leave(id: PopupId) -> WirePopupEvent {
     WirePopupEvent::PointerLeave { id }
 }
 
+fn ptr_cancel(id: PopupId) -> WirePopupEvent {
+    WirePopupEvent::PointerCancel { id }
+}
+
 fn ptr_enter(id: PopupId, x: f32, y: f32) -> WirePopupEvent {
     WirePopupEvent::PointerEnter { id, x, y }
 }
@@ -517,8 +521,9 @@ fn chorded_off_popup_press_lost_release_done_and_reset_keep_capture_clean() -> s
     );
     rig.state.staged.remove(&rig.child);
 
-    // 4. `Reset { emit_leave: true }` clears held capture (single or chorded) and emits only
-    //    `PointerLeave` — never a synthetic `PointerButton` release at the last captured coord.
+    // 4. `Reset { emit_leave: true }` clears held capture (single or chorded) and emits
+    //    `PointerCancel` — never a synthetic `PointerButton` release or duplicate `PointerLeave`.
+    //    Idle hover without capture still emits `PointerLeave`.
     rig.send([
         Cmd::PtrEnter(r, 6.0, 7.0),
         Cmd::PtrButton(9, BTN_LEFT, true),
@@ -530,16 +535,24 @@ fn chorded_off_popup_press_lost_release_done_and_reset_keep_capture_clean() -> s
         3,
         PointerFocusEvent::Reset { emit_leave: true },
     );
-    assert_eq!(rig.drain(1), vec![ptr_leave(rid)]);
+    assert_eq!(rig.drain(1), vec![ptr_cancel(rid)]);
     assert_eq!(
         rig.state.seats[&3].input.pressed_buttons,
         SeatPressedButtons::None
     );
     rig.send([Cmd::PtrButton(11, BTN_LEFT, false)]);
     assert!(rig.drain(1).is_empty());
+    rig.send([Cmd::PtrEnter(r, 6.0, 7.0)]);
+    let _ = rig.drain(1);
+    apply_pointer_focus_event(
+        &mut rig.state,
+        3,
+        PointerFocusEvent::Reset { emit_leave: true },
+    );
+    assert_eq!(rig.drain(1), vec![ptr_leave(rid)]);
 
     // 5. `Reset { emit_leave: true }` after `Leave` (or while hovering `child` during capture on
-    //    `root`) clears off-popup capture without synthesizing a button release or duplicate leave.
+    //    `root`) cancels `root`'s runtime capture (plus `PointerLeave` for hovered `child`).
     rig.send([
         Cmd::PtrEnter(r, 8.0, 9.0),
         Cmd::PtrButton(12, BTN_LEFT, true),
@@ -551,7 +564,7 @@ fn chorded_off_popup_press_lost_release_done_and_reset_keep_capture_clean() -> s
         3,
         PointerFocusEvent::Reset { emit_leave: true },
     );
-    assert!(rig.drain(1).is_empty());
+    assert_eq!(rig.drain(1), vec![ptr_cancel(rid)]);
     assert_eq!(
         rig.state.seats[&3].input.pressed_buttons,
         SeatPressedButtons::None
@@ -568,7 +581,7 @@ fn chorded_off_popup_press_lost_release_done_and_reset_keep_capture_clean() -> s
         3,
         PointerFocusEvent::Reset { emit_leave: true },
     );
-    assert_eq!(rig.drain(1), vec![ptr_leave(cid)]);
+    assert_eq!(rig.drain(1), vec![ptr_cancel(rid), ptr_leave(cid)]);
     assert_eq!(
         rig.state.seats[&3].input.pressed_buttons,
         SeatPressedButtons::None
