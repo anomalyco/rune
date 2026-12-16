@@ -11,4 +11,5 @@ mod wrappers;
 pub use crate::runtime::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 pub use sys::*;
 pub use types::*;
+#[cfg(target_os = "macos")]
 pub use wrappers::*;
