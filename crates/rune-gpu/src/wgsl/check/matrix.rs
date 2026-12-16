@@ -10,50 +10,45 @@ use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
 
-fn mark_resolved_structs(ty: &Type, structs: &HashMap<&str, &StructDecl>, aliases: &HashMap<String, Type>, out: &mut HashSet<String>) {
-    match ty {
-        Type::Struct(name) => {
-            if out.insert(name.clone()) && let Some(decl) = structs.get(name.as_str()) {
-                for f in &decl.fields {
-                    mark_type_expr_structs(&f.ty, structs, aliases, out);
-                }
-            }
-        }
-        Type::Array { elem, .. } => mark_resolved_structs(elem, structs, aliases, out),
-        _ => {}
-    }
-}
-
-fn mark_type_expr_structs(te: &TypeExpr, structs: &HashMap<&str, &StructDecl>, aliases: &HashMap<String, Type>, out: &mut HashSet<String>) {
-    match te {
-        TypeExpr::Named(name) => {
-            if let Some(aliased) = aliases.get(name) {
-                mark_resolved_structs(aliased, structs, aliases, out);
-            } else if out.insert(name.clone()) && let Some(decl) = structs.get(name.as_str()) {
-                for f in &decl.fields {
-                    mark_type_expr_structs(&f.ty, structs, aliases, out);
-                }
-            }
-        }
-        TypeExpr::Template { name, args } if name == "array" => {
-            if let Some(TemplateArg::Type(elem)) = args.first() {
-                mark_type_expr_structs(elem, structs, aliases, out);
-            }
-        }
-        TypeExpr::Template { .. } => {}
-    }
-}
-
-pub(super) fn collect_space_structs(
-    ast: &Module,
-    aliases: &HashMap<String, Type>,
-    space: AddressSpace,
-) -> HashSet<String> {
-    let structs: HashMap<&str, &StructDecl> = ast.structs.iter().map(|s| (s.name.as_str(), s)).collect();
+pub(super) fn collect_space_structs(ast: &Module, space: AddressSpace) -> HashSet<String> {
+    let structs: HashMap<&str, &StructDecl> =
+        ast.structs.iter().map(|s| (s.name.as_str(), s)).collect();
+    let aliases: HashMap<&str, &TypeExpr> =
+        ast.aliases.iter().map(|a| (a.name.as_str(), &a.ty)).collect();
+    let mut visited_aliases: HashSet<&str> = HashSet::new();
+    let mut visited_structs: HashSet<&str> = HashSet::new();
     let mut out = HashSet::new();
+    let mut work: Vec<&TypeExpr> = Vec::new();
     for g in &ast.globals {
-        if g.space == space && let Some(te) = &g.ty {
-            mark_type_expr_structs(te, &structs, aliases, &mut out);
+        if g.space == space
+            && let Some(te) = &g.ty
+        {
+            work.push(te);
+        }
+    }
+    while let Some(te) = work.pop() {
+        match te {
+            TypeExpr::Named(name) => {
+                if let Some(&aliased) = aliases.get(name.as_str()) {
+                    if visited_aliases.insert(name.as_str()) {
+                        work.push(aliased);
+                    }
+                } else if let Some(&decl) = structs.get(name.as_str())
+                    && visited_structs.insert(name.as_str())
+                {
+                    out.insert(name.clone());
+                    for f in &decl.fields {
+                        work.push(&f.ty);
+                    }
+                }
+            }
+            TypeExpr::Template { args, .. } => {
+                for arg in args {
+                    if let TemplateArg::Type(inner) = arg {
+                        work.push(inner);
+                    }
+                }
+            }
         }
     }
     out
@@ -63,7 +58,8 @@ pub(super) fn resolve_ptr_type(
     ctx: &CheckCtx,
     args: &[TemplateArg],
     span: Span,
-) -> Result<Type, WgslError> {
+    depth: usize,
+) -> Result<(Type, usize), WgslError> {
     if !matches!(args.len(), 2 | 3) {
         return Err(WgslError::at(span, "ptr expects 2 or 3 template arguments"));
     }
@@ -100,11 +96,12 @@ pub(super) fn resolve_ptr_type(
     let Some(TemplateArg::Type(t)) = args.get(1) else {
         return Err(WgslError::at(span, "ptr requires a pointee type"));
     };
-    let inner = ctx.resolve_type_with_uniform(t, span, space == AddressSpace::Uniform)?;
+    let (inner, inner_depth) =
+        ctx.resolve_type_at_depth(t, span, space == AddressSpace::Uniform, depth + 1)?;
     if matches!(inner, Type::Ptr { .. }) {
         return Err(WgslError::at(span, "pointer-to-pointer types are not allowed"));
     }
-    Ok(Type::Ptr { space, inner: Box::new(inner), access })
+    Ok((Type::Ptr { space, inner: Box::new(inner), access }, inner_depth + 1))
 }
 
 pub(super) fn check_member_ty(
@@ -173,15 +170,32 @@ pub(super) fn index_result_ty(bt: Type) -> Type {
     }
 }
 
-pub(super) fn apply_uniform_array_stride(ty: Type) -> Result<Type, WgslError> {
-    match ty {
-        Type::Array { elem, len, stride } => Ok(Type::Array {
-            elem: Box::new(apply_uniform_array_stride(*elem)?),
-            len,
-            stride: checked_round_up(stride, 16)?,
-        }),
-        other => Ok(other),
+pub(super) fn apply_uniform_array_stride(
+    ctx: &CheckCtx,
+    ty: Type,
+) -> Result<Type, WgslError> {
+    let mut dims = Vec::new();
+    let mut cur = ty;
+    while let Type::Array { elem, len, .. } = cur {
+        dims.push(len);
+        cur = *elem;
     }
+    if dims.is_empty() {
+        return Ok(cur);
+    }
+    let (mut cur_size, cur_align) = ctx.size_and_align_for(&cur, true)?;
+    for len in dims.into_iter().rev() {
+        let raw_stride = checked_round_up(cur_size, cur_align)?;
+        let stride = checked_round_up(raw_stride, 16)?;
+        cur_size = match len {
+            Some(n) => stride
+                .checked_mul(n)
+                .ok_or_else(|| WgslError::msg("array byte size overflowed u32"))?,
+            None => stride,
+        };
+        cur = Type::Array { elem: Box::new(cur), len, stride };
+    }
+    Ok(cur)
 }
 
 pub(super) fn assign_to_bin(op: AssignOp) -> BinOp {
@@ -200,59 +214,108 @@ pub(super) fn assign_to_bin(op: AssignOp) -> BinOp {
     }
 }
 
-fn collect_expr_idents<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Ident(n) => out.push(n.as_str()),
-        Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => collect_expr_idents(expr, out),
-        Expr::Binary { left, right, .. } => {
-            collect_expr_idents(left, out);
-            collect_expr_idents(right, out);
+enum RefItem<'a> {
+    Expr(&'a Expr),
+    Type(&'a TypeExpr),
+    Ident(&'a str),
+}
+
+fn push_template_args<'a>(args: &'a [TemplateArg], stack: &mut Vec<RefItem<'a>>) {
+    for arg in args.iter().rev() {
+        match arg {
+            TemplateArg::Type(te) => stack.push(RefItem::Type(te)),
+            TemplateArg::Expr(e) => stack.push(RefItem::Expr(e)),
         }
-        Expr::Index { base, index } => {
-            collect_expr_idents(base, out);
-            collect_expr_idents(index, out);
-        }
-        Expr::Call { args, .. } => {
-            for a in args {
-                collect_expr_idents(a, out);
-            }
-        }
-        Expr::Lit(_) => {}
     }
 }
 
-fn visit_const<'a>(
-    decl: &'a ConstDecl,
-    map: &HashMap<&'a str, &'a ConstDecl>,
-    state: &mut HashMap<&'a str, u8>,
-) -> Result<(), WgslError> {
-    state.insert(decl.name.as_str(), 1);
-    let mut refs = Vec::new();
-    collect_expr_idents(&decl.init, &mut refs);
-    for name in refs {
-        if let Some(&dep) = map.get(name) {
-            match state.get(name).copied().unwrap_or(0) {
-                1 => {
-                    return Err(WgslError::at(
-                        decl.span,
-                        format!("cyclic constant declaration involving '{}'", decl.name),
-                    ));
+fn drain_ref_items<'a>(stack: &mut Vec<RefItem<'a>>, out: &mut Vec<&'a str>) {
+    while let Some(item) = stack.pop() {
+        match item {
+            RefItem::Ident(n) => out.push(n),
+            RefItem::Type(te) => match te {
+                TypeExpr::Named(n) => out.push(n.as_str()),
+                TypeExpr::Template { args, .. } => push_template_args(args, stack),
+            },
+            RefItem::Expr(expr) => match expr {
+                Expr::Ident(n) => out.push(n.as_str()),
+                Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+                    stack.push(RefItem::Expr(expr));
                 }
-                0 => visit_const(dep, map, state)?,
-                _ => {}
-            }
+                Expr::Binary { left, right, .. } => {
+                    stack.push(RefItem::Expr(right));
+                    stack.push(RefItem::Expr(left));
+                }
+                Expr::Index { base, index } => {
+                    stack.push(RefItem::Expr(index));
+                    stack.push(RefItem::Expr(base));
+                }
+                Expr::Call { callee, template_args, args } => {
+                    for a in args.iter().rev() {
+                        stack.push(RefItem::Expr(a));
+                    }
+                    push_template_args(template_args, stack);
+                    stack.push(RefItem::Ident(callee.as_str()));
+                }
+                Expr::Lit(_) => {}
+            },
         }
     }
-    state.insert(decl.name.as_str(), 2);
-    Ok(())
+}
+
+pub(super) fn collect_type_idents<'a>(te: &'a TypeExpr, out: &mut Vec<&'a str>) {
+    let mut stack = vec![RefItem::Type(te)];
+    drain_ref_items(&mut stack, out);
+}
+
+pub(super) fn collect_expr_idents<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    let mut stack = vec![RefItem::Expr(expr)];
+    drain_ref_items(&mut stack, out);
 }
 
 pub(super) fn detect_const_cycles(consts: &[ConstDecl]) -> Result<(), WgslError> {
-    let map: HashMap<&str, &ConstDecl> = consts.iter().map(|c| (c.name.as_str(), c)).collect();
-    let mut state: HashMap<&str, u8> = HashMap::with_capacity(consts.len());
-    for c in consts {
-        if state.get(c.name.as_str()).copied().unwrap_or(0) == 0 {
-            visit_const(c, &map, &mut state)?;
+    let mut map: HashMap<&str, usize> = HashMap::with_capacity(consts.len());
+    for (i, c) in consts.iter().enumerate() {
+        if map.insert(c.name.as_str(), i).is_some() {
+            return Err(WgslError::at(c.span, format!("duplicate const '{}'", c.name)));
+        }
+    }
+    let mut state = vec![0u8; consts.len()];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut refs: Vec<&str> = Vec::new();
+    for start in 0..consts.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((idx, done)) = stack.pop() {
+            if done {
+                state[idx] = 2;
+                continue;
+            }
+            if state[idx] != 0 {
+                continue;
+            }
+            state[idx] = 1;
+            stack.push((idx, true));
+            refs.clear();
+            if let Some(ty) = &consts[idx].ty {
+                collect_type_idents(ty, &mut refs);
+            }
+            collect_expr_idents(&consts[idx].init, &mut refs);
+            for &name in refs.iter().rev() {
+                if let Some(&dep) = map.get(name) {
+                    if state[dep] == 1 {
+                        return Err(WgslError::at(
+                            consts[idx].span,
+                            format!("cyclic constant declaration involving '{}'", consts[idx].name),
+                        ));
+                    }
+                    if state[dep] == 0 {
+                        stack.push((dep, false));
+                    }
+                }
+            }
         }
     }
     Ok(())
