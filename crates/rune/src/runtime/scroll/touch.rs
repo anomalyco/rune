@@ -71,6 +71,14 @@ fn clamp_max(max: f64) -> f64 {
 }
 
 #[inline]
+fn sanitize_axis(st: &mut ScrollState, horizontal: bool) -> (f64, f64) {
+    let (offset, max) = if horizontal { (&mut st.x.offset, &mut st.x.max) } else { (&mut st.offset, &mut st.max) };
+    *max = clamp_max(*max);
+    if !offset.is_finite() { *offset = 0.0; }
+    (*offset, *max)
+}
+
+#[inline]
 fn non_finite_stretched(value: f64, hi: f64) -> f64 {
     if value.is_nan() { 0.0 } else if value.is_sign_positive() { hi + RUBBER_DIM } else { -RUBBER_DIM }
 }
@@ -464,12 +472,9 @@ impl RuntimeCore {
         } else {
             vertical_caught.or(across_caught)
         };
-        if across_caught.is_some() && !active_horizontal && vertical_caught.is_none() {
-            *self.pointer.touch_scroll_mut() = across.map(|(id, _)| TouchScroll::Coasting {
-                id,
-                horizontal: true,
-                touch_origin: true,
-                curve: StretchCurve::Touch,
+        if let Some(c) = caught && c.horizontal != active_horizontal {
+            *self.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting {
+                id: c.id, horizontal: c.horizontal, touch_origin: true, curve: StretchCurve::Touch,
             });
         }
         let held = vertical.and_then(|id| self.touch_pan_origin(id, false).map(|o| (id, o)));
@@ -515,10 +520,10 @@ impl RuntimeCore {
             let moved = !before.is_finite() || (next - before).abs() > 1e-6;
             *offset = next;
             if p.horizontal() {
-                if st.x.max != hi { st.x.max = hi; }
+                st.x.max = hi;
                 st.x.motion = XMotion::Rest;
             } else {
-                if st.max != hi { st.max = hi; }
+                st.max = hi;
                 st.land(stick);
             }
             st.clear_fling_axis(if p.horizontal() { 0 } else { 1 });
@@ -574,14 +579,13 @@ impl RuntimeCore {
         'effects: for effect in effects {
             match effect {
                 TouchEffect::Halt(id) => {
-                    let was_snap = if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                    let was_snap = self.scroll.scrolls.get_mut(&id).is_some_and(|st| {
                         let was_snap = matches!(st.mode, ScrollMode::Glide { to: GlideTo::Snap(_), .. });
+                        if was_snap { sanitize_axis(st, false); }
                         st.halt();
                         st.clear_fling_axis(1);
                         was_snap
-                    } else {
-                        false
-                    };
+                    });
                     self.cancel_glide_reveal_for(id);
                     if was_snap && !self.pointer.touch_scroll().is_some_and(|t| t.id() == id && !t.horizontal()) {
                         self.snap_at_rest(id, false);
@@ -594,6 +598,7 @@ impl RuntimeCore {
                             || st.fling_snap[0])
                     {
                         let was_snap = matches!(st.x.motion, XMotion::Glide { snap: true, .. });
+                        if was_snap { sanitize_axis(st, true); }
                         st.x.motion = XMotion::Rest;
                         st.clear_fling_axis(0);
                         was_snap
@@ -608,14 +613,12 @@ impl RuntimeCore {
                     if self.is_touch_viewport_hidden(id) { continue; }
                     let clean_v = if velocity.is_finite() { velocity.clamp(-8000.0, 8000.0) } else { 0.0 };
                     let clamped = f64::from(clean_v);
-                    let Some(offset_vel) = self.scroll.scrolls.get(&id).map(|st| {
-                        if horizontal { st.x.toward(clamped) as f32 } else { -clamped as f32 }
+                    let Some((offset_vel, off, max)) = self.scroll.scrolls.get_mut(&id).map(|st| {
+                        let (off, max) = sanitize_axis(st, horizontal);
+                        (if horizontal { st.x.toward(clamped) as f32 } else { -clamped as f32 }, off, max)
                     }) else { continue };
                     let at_wall = !self.allows_rubber_band(id, horizontal)
-                        && self.scroll.scrolls.get(&id).is_some_and(|st| {
-                            let (off, max) = if horizontal { (st.x.offset, clamp_max(st.x.max)) } else { (st.offset, clamp_max(st.max)) };
-                            (off <= 0.0 && offset_vel < 0.0) || (off >= max && offset_vel > 0.0)
-                        });
+                        && ((off <= 0.0 && offset_vel < 0.0) || (off >= max && offset_vel > 0.0));
                     if at_wall {
                         if !horizontal {
                             let stick = self.tree.node_index.get(&id)

@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use rune_motion::NodeId;
 
-use super::{GlideTo, XMotion};
+use super::{GlideTo, ScrollMode, XMotion};
 use crate::runtime::TouchPhase;
 use crate::runtime::scroll::touch::{
     CATCH_MOMENTUM_VEL, CaughtScroll, RUBBER_DIM, StretchCurve, TouchEvent, TouchScroll,
@@ -755,4 +755,125 @@ fn non_finite_touch_pan_and_fling_velocities_never_poison_scroll_state() {
         assert_eq!(rt.scroll.scrolls[&vp].max, 0.0);
         assert!(rt.scroll.scrolls[&vp].coast().is_finite());
     }
+
+    // Snap-enabled viewports sanitize stored axis max and offset before snap_at_rest /
+    // start_snap_fling_with_stop (including StopAcross) so NaN or negative max never panics.
+    for (overscroll, horizontal, vel) in [
+        (OverscrollBehavior::Auto, false, 0.0),
+        (OverscrollBehavior::None, false, -500.0),
+        (OverscrollBehavior::Auto, true, 0.0),
+        (OverscrollBehavior::None, true, -500.0),
+    ] {
+        let mut srt = Runtime::new(
+            (overscroll, horizontal),
+            |&(overscroll, horizontal): &(OverscrollBehavior, bool), _: &mut Cx<_>| {
+                if horizontal {
+                    col().key("svp").size(300.0, 200.0).scroll_x().always_bounce_x(true)
+                        .overscroll_behavior(overscroll).scroll_snap_type(ScrollSnapType::x_mandatory())
+                        .child(row().h_full().child(el().size(600.0, 200.0).scroll_snap_align(ScrollSnapAlign::Start)))
+                } else {
+                    col().key("svp").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).always_bounce_y(true)
+                        .overscroll_behavior(overscroll).scroll_snap_type(ScrollSnapType::y_mandatory())
+                        .child(el().size(300.0, 600.0).scroll_snap_align(ScrollSnapAlign::Start))
+                }
+            },
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        srt.frame(0.0);
+        let svp = node_id(&srt, "svp");
+        for bad_max in [f64::NAN, -1e-5, -5.0, f64::INFINITY, f64::NEG_INFINITY] {
+            for bad_off in [0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                {
+                    let st = srt.scroll.scrolls.get_mut(&svp).unwrap();
+                    if horizontal { st.x.max = bad_max; st.x.offset = bad_off; } else { st.max = bad_max; st.offset = bad_off; }
+                }
+                *srt.pointer.touch_scroll_mut() = Some(TouchScroll::Dragging {
+                    id: svp, origin: 0.0, horizontal, curve: StretchCurve::Touch,
+                });
+                srt.touch_scroll_end(Some(svp), vel);
+                let st = &srt.scroll.scrolls[&svp];
+                let (off, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
+                assert_eq!(max, 0.0);
+                assert_eq!(off, 0.0);
+            }
+        }
+        if horizontal && overscroll == OverscrollBehavior::Auto {
+            {
+                let st = srt.scroll.scrolls.get_mut(&svp).unwrap();
+                st.x.max = f64::NAN;
+                st.x.offset = f64::NAN;
+                st.x.motion = XMotion::Glide { v: 40.0, aim: 300.0, direct: false, snap: true };
+            }
+            *srt.pointer.touch_scroll_mut() = None;
+            let _ = srt.core_mut().touch_scroll_start(150.0, 100.0);
+            assert_eq!(srt.scroll.scrolls[&svp].x.max, 0.0);
+            assert_eq!(srt.scroll.scrolls[&svp].x.offset, 0.0);
+        }
+    }
+}
+
+#[test]
+fn slow_horizontal_coast_transfers_ownership_to_caught_vertical_snap_glide() {
+    let mut rt = Runtime::new(
+        0usize,
+        |_: &usize, _: &mut Cx<usize>| {
+            let cards = (0..4).fold(row().h_full(), |r, i| {
+                r.child(el().key(format!("c{i}")).size(300.0, 300.0).on_press(|clicks: &mut usize| *clicks += 1))
+            });
+            col().key("page")
+                .size(300.0, 300.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_snap_type(ScrollSnapType::y_mandatory())
+                .child(col().key("strip").size(300.0, 300.0).scroll_snap_align(ScrollSnapAlign::Start).scroll_x().child(cards))
+                .child(el().key("p1").size(300.0, 300.0).scroll_snap_align(ScrollSnapAlign::Start))
+                .child(el().key("p2").size(300.0, 300.0).scroll_snap_align(ScrollSnapAlign::Start))
+        },
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let page = node_id(&rt, "page");
+    let strip = node_id(&rt, "strip");
+    assert!(rt.scroll.scrolls[&strip].x.max > 0.0);
+    assert!(rt.scroll.scrolls[&page].max > 0.0);
+
+    let arm = |rt: &mut Runtime<usize>| {
+        {
+            let st = rt.scroll.scrolls.get_mut(&strip).unwrap();
+            st.x.offset = -0.25;
+            st.x.set_coast(40.0);
+        }
+        *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting {
+            id: strip, horizontal: true, touch_origin: true, curve: StretchCurve::Touch,
+        });
+        let st = rt.scroll.scrolls.get_mut(&page).unwrap();
+        st.offset = 100.0;
+        st.mode = st.mode.to_glide_with(500.0, GlideTo::Snap(300.0), false);
+    };
+
+    arm(&mut rt);
+    let start = rt.core_mut().touch_scroll_start(150.0, 75.0);
+    assert_eq!(start.vertical, Some(page));
+    assert_eq!(start.caught, Some(CaughtScroll { id: page, horizontal: false, velocity: 500.0 }));
+    assert!(matches!(rt.pointer.touch_scroll(), Some(TouchScroll::Held { id, horizontal: false, .. }) if id == page));
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0);
+    assert_eq!(rt.scroll.scrolls[&strip].x.motion, XMotion::Rest);
+    assert_eq!(rt.scroll.scrolls[&page].coast(), 0.0);
+    assert!(!matches!(rt.scroll.scrolls[&page].mode, ScrollMode::Glide { .. }));
+
+    // Full touch down holds the vertical glide (suppressing card press) and re-snaps on lift.
+    arm(&mut rt);
+    rt.touch(1, TouchPhase::Started, 150.0, 75.0, 0.10);
+    assert!(matches!(rt.pointer.touch_scroll(), Some(TouchScroll::Held { id, horizontal: false, .. }) if id == page));
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0);
+    assert_eq!(rt.scroll.scrolls[&strip].x.motion, XMotion::Rest);
+    assert!(!matches!(rt.scroll.scrolls[&page].mode, ScrollMode::Glide { .. }));
+    rt.frame(FRAME);
+    assert!((rt.scroll.scrolls[&page].offset - 100.0).abs() < 1e-6);
+    rt.touch(1, TouchPhase::Ended, 150.0, 75.0, 0.14);
+    settle(&mut rt, 180);
+    assert_eq!(rt.state, 0);
+    assert!(rt.scroll.scrolls[&page].offset.abs() < 1e-3, "got {}", rt.scroll.scrolls[&page].offset);
+    assert!(rt.pointer.touch_scroll().is_none());
 }
