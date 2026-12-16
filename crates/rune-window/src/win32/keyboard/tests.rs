@@ -21,11 +21,11 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
 
 use crate::event::ElementState;
 use crate::keyboard::scancode::from_win32_scancode;
-use crate::keyboard::{Key, KeyCode, NamedKey, NativeKeyCode, PhysicalKey, SmolStr};
+use crate::keyboard::{Key, KeyCode, NamedKey, NativeKey, NativeKeyCode, PhysicalKey, SmolStr};
 
 use super::layout::{
     Layout, LayoutCache, ToUnicodeResult, WindowsModifiers, decode_dead_key, hkl_from_u64,
-    preserves_dead_key_state, preserves_dead_key_state_for,
+    preserves_dead_key_state, preserves_dead_key_state_for, vkey_to_non_char_key,
 };
 use super::super::encode_wide;
 use super::super::hooks::{create_standalone_hwnd, destroy_standalone_hwnd};
@@ -458,4 +458,101 @@ fn decode_dead_key_and_live_to_unicode_preserve_state() {
     };
     assert!(after_len > 0);
     assert_eq!(&buf[..(after_len as usize).min(buf.len())], expected.as_slice());
+}
+
+#[test]
+fn prepare_layout_matches_full_vk_scan_and_avoids_overallocating() {
+    let locale_id = LayoutCache::current_layout().hkl;
+    let hkl = hkl_from_u64(locale_id);
+    let mods_end = WindowsModifiers::FLAGS_END.bits();
+    let layout = LayoutCache::prepare_layout(locale_id);
+
+    let mut key_state = [0u8; 256];
+    let mut expected_keys: HashMap<WindowsModifiers, HashMap<KeyCode, Key>> =
+        HashMap::with_capacity(usize::from(mods_end));
+    let mut expected_has_alt_graph = false;
+
+    for mod_bits in 0..mods_end {
+        let mut keys_for_mod = HashMap::new();
+        let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
+        mod_state.apply_to_kbd_state(&mut key_state);
+
+        for vk in 0..256u32 {
+            // SAFETY: queries extended scancode for `vk` on the active layout.
+            let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, hkl) };
+            if scancode == 0 {
+                continue;
+            }
+            let PhysicalKey::Code(key_code) = from_win32_scancode(scancode) else { continue };
+            let vkey = vk as u16;
+            let preliminary =
+                vkey_to_non_char_key(vkey, NativeKey::Windows(vkey), locale_id, false);
+            if !matches!(preliminary, Key::Unidentified(_)) {
+                keys_for_mod.insert(key_code, preliminary);
+                continue;
+            }
+            let key = match LayoutCache::to_unicode_string(&key_state, vk, scancode, hkl) {
+                ToUnicodeResult::Str(s) => Key::Character(SmolStr::new(s)),
+                ToUnicodeResult::Dead(ch) => Key::Dead(ch),
+                ToUnicodeResult::None => {
+                    if !mod_state.intersects(WindowsModifiers::ALT | WindowsModifiers::CONTROL)
+                        && key_code == KeyCode::NumpadDivide
+                    {
+                        Key::Character(SmolStr::new("/"))
+                    } else {
+                        preliminary
+                    }
+                }
+            };
+            if !expected_has_alt_graph
+                && mod_state == (WindowsModifiers::CONTROL | WindowsModifiers::ALT)
+            {
+                if let Some(simple) = expected_keys.get(&WindowsModifiers::empty()) {
+                    if let (Some(Key::Character(plain)), Key::Character(altgr)) =
+                        (simple.get(&key_code), &key)
+                    {
+                        expected_has_alt_graph = altgr != plain;
+                    }
+                }
+            }
+            keys_for_mod.insert(key_code, key);
+        }
+        expected_keys.insert(mod_state, keys_for_mod);
+    }
+
+    if expected_has_alt_graph {
+        for mod_bits in 0..mods_end {
+            let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
+            if let Some(keys) = expected_keys.get_mut(&mod_state) {
+                if let Some(key) = keys.get_mut(&KeyCode::AltRight) {
+                    *key = Key::Named(NamedKey::AltGraph);
+                }
+            }
+        }
+    }
+
+    assert_eq!(layout.has_alt_graph, expected_has_alt_graph);
+    assert_eq!(layout.keys.len(), usize::from(mods_end));
+    assert!(layout.keys.len() <= layout.keys.capacity());
+
+    let mut total_capacity = 0usize;
+    for mod_bits in 0..mods_end {
+        let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
+        let actual = layout.keys.get(&mod_state).unwrap_or_else(|| {
+            panic!("missing modifier map for bits 0x{mod_bits:02x}");
+        });
+        let expected = &expected_keys[&mod_state];
+        assert!(actual.len() <= actual.capacity());
+        assert_eq!(actual, expected, "modifier map mismatch for bits 0x{mod_bits:02x}");
+        total_capacity += actual.capacity();
+    }
+
+    let distinct = expected_keys[&WindowsModifiers::empty()].len();
+    if distinct <= 224 {
+        assert!(
+            total_capacity < usize::from(mods_end) * 448,
+            "expected total capacity < {} for {distinct} distinct keys, got {total_capacity}",
+            usize::from(mods_end) * 448,
+        );
+    }
 }

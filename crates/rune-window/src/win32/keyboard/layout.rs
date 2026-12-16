@@ -248,14 +248,18 @@ impl LayoutCache {
 
     pub(crate) fn prepare_layout(locale_id: u64) -> Layout {
         let hkl = hkl_from_u64(locale_id);
+        let mods_end = WindowsModifiers::FLAGS_END.bits();
         let mut layout = Layout {
             hkl: locale_id,
             numlock_on_keys: HashMap::with_capacity(NUMPAD_VKEYS.len()),
             numlock_off_keys: HashMap::with_capacity(numpad_keycodes().len()),
-            keys: HashMap::new(),
+            keys: HashMap::with_capacity(usize::from(mods_end)),
             has_alt_graph: false,
         };
         let mut key_state = [0u8; 256];
+        let mut mapped = [(0u16, 0u32, KeyCode::Abort); 256];
+        let mut mapped_len = 0usize;
+        let mut distinct_keycodes = 0usize;
 
         for vk in 0..256u32 {
             // SAFETY: valid VK, map type, and HKL handle.
@@ -265,6 +269,11 @@ impl LayoutCache {
             }
             let PhysicalKey::Code(keycode) = from_win32_scancode(scancode) else { continue };
             let vkey = vk as u16;
+            if !mapped[..mapped_len].iter().any(|&(_, _, kc)| kc == keycode) {
+                distinct_keycodes += 1;
+            }
+            mapped[mapped_len] = (vkey, scancode, keycode);
+            mapped_len += 1;
             if !is_numpad_specific(vkey) && numpad_keycodes().contains(&keycode) {
                 let map_vkey = keycode_to_vkey(keycode, locale_id);
                 if map_vkey == 0 {
@@ -276,6 +285,7 @@ impl LayoutCache {
                 }
             }
         }
+        let mapped = &mapped[..mapped_len];
 
         for &vkey in &NUMPAD_VKEYS {
             let vk = u32::from(vkey);
@@ -286,20 +296,13 @@ impl LayoutCache {
             }
         }
 
-        let mods_end = WindowsModifiers::FLAGS_END.bits();
         for mod_bits in 0..mods_end {
-            let mut keys_for_mod = HashMap::with_capacity(256);
+            let mut keys_for_mod = HashMap::with_capacity(distinct_keycodes);
             let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
             mod_state.apply_to_kbd_state(&mut key_state);
 
-            for vk in 0..256u32 {
-                // SAFETY: valid VK, map type, and HKL handle.
-                let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, hkl) };
-                if scancode == 0 {
-                    continue;
-                }
-                let PhysicalKey::Code(key_code) = from_win32_scancode(scancode) else { continue };
-                let vkey = vk as u16;
+            for &(vkey, scancode, key_code) in mapped {
+                let vk = u32::from(vkey);
                 let preliminary =
                     vkey_to_non_char_key(vkey, NativeKey::Windows(vkey), locale_id, false);
                 if !matches!(preliminary, Key::Unidentified(_)) {
@@ -535,7 +538,7 @@ fn keycode_to_vkey(keycode: KeyCode, hkl: u64) -> VIRTUAL_KEY {
     }
 }
 
-fn vkey_to_non_char_key(
+pub(super) fn vkey_to_non_char_key(
     vkey: VIRTUAL_KEY,
     native_code: NativeKey,
     hkl: u64,
