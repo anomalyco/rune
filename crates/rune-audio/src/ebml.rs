@@ -129,9 +129,11 @@ impl<'a> EbmlInfo<'a> {
 pub struct EbmlPacket<'a> {
     /// Non-zero `TrackNumber` that produced this frame.
     pub track_number: u64,
-    /// Absolute timestamp in `TimestampScale` ticks.
-    pub timestamp: i64,
-    /// Absolute timestamp in nanoseconds, when representable in `i64`.
+    /// Absolute timestamp in `TimestampScale` ticks (`Some` for frame 0, advanced by the
+    /// per-frame step for laced frames `1..` when known from `BlockDuration` or
+    /// `DefaultDuration`, otherwise `None`).
+    pub timestamp: Option<i64>,
+    /// Absolute timestamp in nanoseconds, when [`Self::timestamp`] is known and fits in `i64`.
     pub timestamp_ns: Option<i64>,
     /// Unlaced frame payload bytes.
     pub data: &'a [u8],
@@ -151,7 +153,7 @@ pub struct EbmlPacket<'a> {
 struct BlockMeta {
     track_number: u64,
     timestamp: i64,
-    timestamp_ns: Option<i64>,
+    timestamp_scale: u64,
     keyframe: bool,
     invisible: bool,
     discardable: bool,
@@ -304,7 +306,8 @@ impl<'a> EbmlReader<'a> {
         &self.info.tracks
     }
 
-    /// Returns the next unlaced frame from `Cluster` blocks, or `Ok(None)` at end of segment.
+    /// Returns the next unlaced audio frame from `Cluster` blocks (skipping non-audio tracks), or
+    /// `Ok(None)` at end of segment.
     pub fn next_packet(&mut self) -> Result<Option<EbmlPacket<'a>>, AudioError> {
         if let Some(&pkt) = self.pending.get(self.pending_idx) {
             self.pending_idx += 1;
@@ -412,11 +415,11 @@ impl<'a> EbmlReader<'a> {
                             None
                         }
                         ID_SIMPLE_BLOCK => {
-                            Some(self.decode_block(payload, timestamp, true, false, None, None)?)
+                            self.decode_block(payload, timestamp, true, false, None, None)?
                         }
                         ID_BLOCK_GROUP => {
                             let (blk, has_ref, dur, disc) = parse_block_group(payload, depth)?;
-                            Some(self.decode_block(blk, timestamp, false, has_ref, dur, disc)?)
+                            self.decode_block(blk, timestamp, false, has_ref, dur, disc)?
                         }
                         _ => None,
                     };
@@ -443,7 +446,7 @@ impl<'a> EbmlReader<'a> {
         has_reference: bool,
         duration: Option<u64>,
         discard_padding: Option<i64>,
-    ) -> Result<EbmlPacket<'a>, AudioError> {
+    ) -> Result<Option<EbmlPacket<'a>>, AudioError> {
         let (track_number, tn_len) = read_vint_u64(block)?;
         if track_number == 0 {
             return Err(AudioError::InvalidChunk);
@@ -451,6 +454,15 @@ impl<'a> EbmlReader<'a> {
         if block.len() - tn_len < 3 {
             return Err(AudioError::UnexpectedEof);
         }
+        let Some(default_duration) = self
+            .info
+            .tracks
+            .iter()
+            .find(|t| t.track_number == track_number)
+            .map(|t| t.default_duration)
+        else {
+            return Ok(None);
+        };
         let rel_ts = i16::from_be_bytes([block[tn_len], block[tn_len + 1]]);
         let flags = block[tn_len + 2];
         let body = &block[tn_len + 3..];
@@ -458,13 +470,10 @@ impl<'a> EbmlReader<'a> {
         let timestamp = base
             .checked_add(i64::from(rel_ts))
             .ok_or(AudioError::InvalidChunk)?;
-        let timestamp_ns = i64::try_from(self.info.timestamp_scale)
-            .ok()
-            .and_then(|s| timestamp.checked_mul(s));
         let meta = BlockMeta {
             track_number,
             timestamp,
-            timestamp_ns,
+            timestamp_scale: self.info.timestamp_scale,
             keyframe: if is_simple {
                 (flags & 0x80) != 0
             } else {
@@ -479,11 +488,12 @@ impl<'a> EbmlReader<'a> {
         match (flags >> 1) & 0x03 {
             0 => {
                 self.count_frame()?;
-                Ok(make_packet(meta, body, 0, 1))
+                Ok(Some(make_packet(meta, body, 0, 1, None)))
             }
             1 => {
                 let (count, off) = read_xiph_sizes(body, &mut sizes)?;
-                self.emit_sized_frames(meta, &body[off..], &sizes[..count - 1])
+                self.emit_sized_frames(meta, default_duration, &body[off..], &sizes[..count - 1])
+                    .map(Some)
             }
             2 => {
                 let &n_minus_1 = body.first().ok_or(AudioError::UnexpectedEof)?;
@@ -493,11 +503,13 @@ impl<'a> EbmlReader<'a> {
                     return Err(AudioError::InvalidChunk);
                 }
                 sizes[..count - 1].fill(rest.len() / count);
-                self.emit_sized_frames(meta, rest, &sizes[..count - 1])
+                self.emit_sized_frames(meta, default_duration, rest, &sizes[..count - 1])
+                    .map(Some)
             }
             _ => {
                 let (count, off) = read_ebml_sizes(body, &mut sizes)?;
-                self.emit_sized_frames(meta, &body[off..], &sizes[..count - 1])
+                self.emit_sized_frames(meta, default_duration, &body[off..], &sizes[..count - 1])
+                    .map(Some)
             }
         }
     }
@@ -505,10 +517,13 @@ impl<'a> EbmlReader<'a> {
     fn emit_sized_frames(
         &mut self,
         meta: BlockMeta,
+        default_duration: Option<u64>,
         payload: &'a [u8],
         leading: &[usize],
     ) -> Result<EbmlPacket<'a>, AudioError> {
         let count = leading.len() + 1;
+        let step_ticks =
+            frame_step_ticks(meta.duration, default_duration, meta.timestamp_scale, count);
         if !leading.is_empty() {
             let bytes = leading.len().saturating_mul(size_of::<EbmlPacket<'_>>());
             self.limits.check_bytes(bytes)?;
@@ -519,7 +534,7 @@ impl<'a> EbmlReader<'a> {
         let mut pos = 0usize;
         let mut first = None;
         for (idx, &len) in leading.iter().enumerate() {
-            let pkt = make_packet(meta, &payload[pos..pos + len], idx, count);
+            let pkt = make_packet(meta, &payload[pos..pos + len], idx, count, step_ticks);
             pos += len;
             if idx == 0 {
                 first = Some(pkt);
@@ -527,7 +542,7 @@ impl<'a> EbmlReader<'a> {
                 self.pending.push(pkt);
             }
         }
-        let last = make_packet(meta, &payload[pos..], count - 1, count);
+        let last = make_packet(meta, &payload[pos..], count - 1, count, step_ticks);
         let out = match first {
             Some(pkt) => {
                 self.pending.push(last);
@@ -569,7 +584,47 @@ pub fn parse_xiph_laced_headers(data: &[u8]) -> Result<Vec<&[u8]>, AudioError> {
 }
 
 #[inline]
-fn make_packet(meta: BlockMeta, data: &[u8], idx: usize, count: usize) -> EbmlPacket<'_> {
+fn frame_step_ticks(
+    duration: Option<u64>,
+    default_duration_ns: Option<u64>,
+    scale: u64,
+    count: usize,
+) -> Option<i64> {
+    if count <= 1 {
+        return None;
+    }
+    let n = count as u64;
+    let ticks = duration
+        .filter(|&d| d > 0 && d % n == 0)
+        .map(|d| d / n)
+        .or_else(|| {
+            default_duration_ns
+                .filter(|&d| d > 0 && d % scale == 0)
+                .map(|d| d / scale)
+        })?;
+    i64::try_from(ticks).ok()
+}
+
+#[inline]
+fn make_packet(
+    meta: BlockMeta,
+    data: &[u8],
+    idx: usize,
+    count: usize,
+    step_ticks: Option<i64>,
+) -> EbmlPacket<'_> {
+    let timestamp = if idx == 0 {
+        Some(meta.timestamp)
+    } else {
+        step_ticks.and_then(|step| {
+            i64::try_from(idx)
+                .ok()?
+                .checked_mul(step)?
+                .checked_add(meta.timestamp)
+        })
+    };
+    let timestamp_ns =
+        timestamp.and_then(|ts| i64::try_from(meta.timestamp_scale).ok()?.checked_mul(ts));
     let duration = if idx == 0 { meta.duration } else { None };
     let discard_padding = match meta.discard_padding {
         Some(dp) if dp < 0 && idx == 0 => Some(dp),
@@ -578,8 +633,8 @@ fn make_packet(meta: BlockMeta, data: &[u8], idx: usize, count: usize) -> EbmlPa
     };
     EbmlPacket {
         track_number: meta.track_number,
-        timestamp: meta.timestamp,
-        timestamp_ns: meta.timestamp_ns,
+        timestamp,
+        timestamp_ns,
         data,
         keyframe: meta.keyframe,
         invisible: meta.invisible,

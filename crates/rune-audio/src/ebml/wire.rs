@@ -132,12 +132,11 @@ pub(super) fn parse_tracks<'a>(
                 if tracks.len() >= MAX_EBML_TRACKS {
                     return Err(AudioError::UnsupportedFormat);
                 }
-                let needed = tracks
-                    .len()
-                    .saturating_add(1)
-                    .saturating_mul(size_of::<EbmlTrack<'_>>());
+                let track_size = size_of::<EbmlTrack<'_>>();
+                let needed = tracks.len().saturating_add(1).saturating_mul(track_size);
                 limits.check_bytes(needed)?;
-                try_reserve_bounded(tracks, 1, MAX_EBML_TRACKS)?;
+                let max_tracks = MAX_EBML_TRACKS.min(limits.max_bytes / track_size);
+                try_reserve_bounded(tracks, 1, max_tracks)?;
                 tracks.push(track);
             }
         }

@@ -123,7 +123,7 @@ fn demuxes_opus_simple_block_block_group_and_unknown_sizes() {
     let p0 = reader.next_packet().unwrap().unwrap();
     assert_eq!(
         (p0.data, p0.timestamp, p0.timestamp_ns, p0.keyframe),
-        (&b"pk0"[..], 100, Some(100_000_000), true)
+        (&b"pk0"[..], Some(100), Some(100_000_000), true)
     );
     let p1 = reader.next_packet().unwrap().unwrap();
     assert_eq!(
@@ -134,12 +134,12 @@ fn demuxes_opus_simple_block_block_group_and_unknown_sizes() {
             p1.discard_padding,
             p1.keyframe
         ),
-        (&b"tail"[..], 120, Some(7), Some(13_500_000), true)
+        (&b"tail"[..], Some(120), Some(7), Some(13_500_000), true)
     );
     let p2 = reader.next_packet().unwrap().unwrap();
     assert_eq!(
         (p2.data, p2.timestamp, p2.discardable),
-        (&b"pk2"[..], 195, true)
+        (&b"pk2"[..], Some(195), true)
     );
     assert_eq!(reader.next_packet(), Ok(None));
 }
@@ -260,23 +260,23 @@ fn rejects_malformed_truncated_and_over_limit_ebml() {
     }
 
     // Negative EBML lacing delta (2 + (-5) = -3) and uneven fixed lacing.
-    let bad_ebml = elem(
-        &[0x1F, 0x43, 0xB6, 0x75],
-        &elem(&[0xA3], &block_bytes(1, 0, 0x06, b"\x02\x82\xBA12345")),
-    );
-    let mut bad_file = ebml_hdr(b"webm");
-    bad_file.extend_from_slice(&elem(&[0x18, 0x53, 0x80, 0x67], &bad_ebml));
+    let wrap_with_track = |cluster_body: &[u8]| {
+        let mut seg = elem(&[0x16, 0x54, 0xAE, 0x6B], &opus_track(1));
+        seg.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], cluster_body));
+        let mut out = ebml_hdr(b"webm");
+        out.extend_from_slice(&elem(&[0x18, 0x53, 0x80, 0x67], &seg));
+        out
+    };
+    let bad_file = wrap_with_track(&elem(
+        &[0xA3],
+        &block_bytes(1, 0, 0x06, b"\x02\x82\xBA12345"),
+    ));
     assert_eq!(
         EbmlReader::new(&bad_file).unwrap().next_packet(),
         Err(AudioError::InvalidChunk)
     );
 
-    let uneven = elem(
-        &[0x1F, 0x43, 0xB6, 0x75],
-        &elem(&[0xA3], &block_bytes(1, 0, 0x04, b"\x021234")),
-    );
-    let mut uneven_file = ebml_hdr(b"webm");
-    uneven_file.extend_from_slice(&elem(&[0x18, 0x53, 0x80, 0x67], &uneven));
+    let uneven_file = wrap_with_track(&elem(&[0xA3], &block_bytes(1, 0, 0x04, b"\x021234")));
     assert_eq!(
         EbmlReader::new(&uneven_file).unwrap().next_packet(),
         Err(AudioError::InvalidChunk)
@@ -286,16 +286,133 @@ fn rejects_malformed_truncated_and_over_limit_ebml() {
         max_frames: 0,
         ..DecodeLimits::default()
     };
-    let ok_c = elem(
-        &[0x1F, 0x43, 0xB6, 0x75],
-        &elem(&[0xA3], &block_bytes(1, 0, 0x00, b"x")),
-    );
-    let mut ok_file = ebml_hdr(b"webm");
-    ok_file.extend_from_slice(&elem(&[0x18, 0x53, 0x80, 0x67], &ok_c));
+    let ok_file = wrap_with_track(&elem(&[0xA3], &block_bytes(1, 0, 0x00, b"x")));
     assert_eq!(
         EbmlReader::with_limits(&ok_file, limits)
             .unwrap()
             .next_packet(),
         Err(AudioError::FramesExceeded { frames: 1, max: 0 })
     );
+}
+
+#[test]
+fn skips_non_audio_packets_without_consuming_max_frames() {
+    let mut video = Vec::new();
+    video.extend_from_slice(&elem(&[0xD7], &[1]));
+    video.extend_from_slice(&elem(&[0x83], &[1]));
+    video.extend_from_slice(&elem(&[0x86], b"V_VP9"));
+    let mut tracks = elem(&[0xAE], &video);
+    tracks.extend_from_slice(&opus_track(2));
+
+    let mut cluster = elem(&[0xE7], &[0]);
+    cluster.extend_from_slice(&elem(&[0xA3], &block_bytes(1, 0, 0x80, b"vid0")));
+    cluster.extend_from_slice(&elem(
+        &[0xA0],
+        &elem(&[0xA1], &block_bytes(1, 10, 0x00, b"vid1")),
+    ));
+    cluster.extend_from_slice(&elem(&[0xA3], &block_bytes(2, 20, 0x80, b"aud0")));
+    cluster.extend_from_slice(&elem(&[0xA3], &block_bytes(1, 30, 0x80, b"vid2")));
+    cluster.extend_from_slice(&elem(&[0xA3], &block_bytes(2, 40, 0x80, b"aud1")));
+
+    let mut seg = elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks);
+    seg.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+    let mut file = ebml_hdr(b"webm");
+    file.extend_from_slice(&elem(&[0x18, 0x53, 0x80, 0x67], &seg));
+
+    let limits = DecodeLimits {
+        max_frames: 2,
+        ..DecodeLimits::default()
+    };
+    let mut reader = EbmlReader::with_limits(&file, limits).unwrap();
+    let p0 = reader.next_packet().unwrap().unwrap();
+    let p1 = reader.next_packet().unwrap().unwrap();
+    assert_eq!(
+        (p0.track_number, p0.data, p0.timestamp),
+        (2, &b"aud0"[..], Some(20))
+    );
+    assert_eq!(
+        (p1.track_number, p1.data, p1.timestamp),
+        (2, &b"aud1"[..], Some(40))
+    );
+    assert_eq!(reader.next_packet(), Ok(None));
+}
+
+#[test]
+fn clamps_track_capacity_to_max_bytes_budget() {
+    let track_size = size_of::<EbmlTrack<'_>>();
+    let limits = DecodeLimits {
+        max_bytes: 3 * track_size,
+        ..DecodeLimits::default()
+    };
+    let build = |count: u8| {
+        let mut tracks = Vec::new();
+        for n in 1..=count {
+            tracks.extend_from_slice(&opus_track(n));
+        }
+        let seg = elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks);
+        let mut file = ebml_hdr(b"webm");
+        file.extend_from_slice(&elem(&[0x18, 0x53, 0x80, 0x67], &seg));
+        file
+    };
+
+    let info = probe_ebml_with_limits(&build(3), &limits).unwrap();
+    assert_eq!(info.tracks.len(), 3);
+    assert_eq!(info.tracks.capacity(), 3);
+    assert!(info.tracks.capacity() * track_size <= limits.max_bytes);
+    assert_eq!(
+        probe_ebml_with_limits(&build(4), &limits),
+        Err(AudioError::MemoryLimitExceeded {
+            needed: Some(4 * track_size),
+            max: 3 * track_size,
+        })
+    );
+}
+
+#[test]
+fn laced_frame_timestamps_advance_with_duration_or_return_none() {
+    let build = |default_dur_ns: Option<u32>, cluster_body: &[u8]| {
+        let mut t = Vec::new();
+        t.extend_from_slice(&elem(&[0xD7], &[1]));
+        t.extend_from_slice(&elem(&[0x83], &[2]));
+        t.extend_from_slice(&elem(&[0x86], b"A_OPUS"));
+        if let Some(dd) = default_dur_ns {
+            t.extend_from_slice(&elem(&[0x23, 0xE3, 0x83], &dd.to_be_bytes()));
+        }
+        let mut cluster = elem(&[0xE7], &[100]);
+        cluster.extend_from_slice(cluster_body);
+        let mut seg = elem(&[0x16, 0x54, 0xAE, 0x6B], &elem(&[0xAE], &t));
+        seg.extend_from_slice(&elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+        let mut file = ebml_hdr(b"webm");
+        file.extend_from_slice(&elem(&[0x18, 0x53, 0x80, 0x67], &seg));
+        file
+    };
+    let collect_ts = |file: &[u8]| {
+        let mut r = EbmlReader::new(file).unwrap();
+        let mut out = Vec::new();
+        while let Some(p) = r.next_packet().unwrap() {
+            out.push((p.timestamp, p.timestamp_ns));
+        }
+        out
+    };
+
+    // Known BlockDuration = 60 ticks across 3 fixed-laced frames -> 100, 120, 140.
+    let mut bg = elem(&[0xA1], &block_bytes(1, 0, 0x04, b"\x02aabbcc"));
+    bg.extend_from_slice(&elem(&[0x9B], &[60]));
+    let expected = [
+        (Some(100), Some(100_000_000)),
+        (Some(120), Some(120_000_000)),
+        (Some(140), Some(140_000_000)),
+    ];
+    assert_eq!(collect_ts(&build(None, &elem(&[0xA0], &bg))), expected);
+
+    // Known DefaultDuration = 20 ms (20_000_000 ns) on SimpleBlock -> 100, 120, 140.
+    let sb = elem(&[0xA3], &block_bytes(1, 0, 0x04, b"\x02aabbcc"));
+    assert_eq!(collect_ts(&build(Some(20_000_000), &sb)), expected);
+
+    // Unknown or non-divisible duration -> Some(100), None, None.
+    let unknown = [(Some(100), Some(100_000_000)), (None, None), (None, None)];
+    assert_eq!(collect_ts(&build(None, &sb)), unknown);
+    let mut bg_odd = elem(&[0xA1], &block_bytes(1, 0, 0x04, b"\x02aabbcc"));
+    bg_odd.extend_from_slice(&elem(&[0x9B], &[61]));
+    assert_eq!(collect_ts(&build(None, &elem(&[0xA0], &bg_odd))), unknown);
 }
