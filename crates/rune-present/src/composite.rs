@@ -340,7 +340,7 @@ pub(crate) fn splice_presented_overlay_hits_with_scratch(
             }
         }
     }
-    plan.sort_unstable_by_key(|&(slot, sample_idx, _)| (slot, sample_idx));
+    rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
 
     let mut cursor = 0usize;
     for &(slot, sample_idx, content_idx) in plan.iter() {
@@ -447,7 +447,7 @@ pub(crate) fn composite_presented_instances_with_captures(
             }
         }
     }
-    plan.sort_unstable_by_key(|&(slot, sample_idx, _)| (slot, sample_idx));
+    rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
 
     let needed = base_len.saturating_add(extra_cap);
     if out_instances.capacity() < needed {

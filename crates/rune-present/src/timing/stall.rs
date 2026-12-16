@@ -348,7 +348,7 @@ pub fn analyze_stall_trial(
             }
         }
     }
-    drawn_all.sort_unstable_by_key(|&(seq, at, _, _)| (seq, at));
+    rune_core::sort::small_sort_unstable_by(&mut drawn_all, |a, b| (a.0, a.1) < (b.0, b.1));
 
     let any_feedback = feedback
         .values()
@@ -451,7 +451,7 @@ fn median_and_range(mut values: Vec<f64>) -> (Option<f64>, Option<(f64, f64)>, u
     if n == 0 {
         return (None, None, 0);
     }
-    values.sort_unstable_by(f64::total_cmp);
+    rune_core::sort::small_sort_unstable_by(&mut values, |a, b| a.total_cmp(b).is_lt());
     let median = if n % 2 == 1 {
         values[n / 2]
     } else {

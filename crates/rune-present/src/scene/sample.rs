@@ -141,7 +141,7 @@ impl CommittedScene {
             }
         }
         let hit_order = build_hit_order(&self.layers, &samples, self.viewport);
-        frame_fences.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut frame_fences, |a, b| a < b);
         frame_fences.dedup();
         self.update_gauge();
 

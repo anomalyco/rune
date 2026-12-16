@@ -17,7 +17,7 @@ pub(crate) fn dedup_fences(fences: Arc<[ResourceFence]>) -> Arc<[ResourceFence]>
         return fences;
     }
     let mut out = fences.to_vec();
-    out.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
     out.dedup();
     Arc::from(out)
 }
@@ -59,7 +59,7 @@ impl FenceTracker {
         for (fence, _) in self.counts.drain() {
             released.push(fence);
         }
-        released.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(released, |a, b| a < b);
         released.dedup();
         if self.counts.capacity() > 64 {
             self.counts.shrink_to(16);
