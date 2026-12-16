@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use crate::feed::{
-    CheckCtx, Feed, GitHubReleasesFeed, ManifestCache, StaticJsonFeed,
+    CheckCtx, Feed, FeedOutcome, GitHubReleasesFeed, ManifestCache, StaticJsonFeed,
 };
 use crate::model::{
-    BuildChannel, InstallKind, TargetArch, TargetOs, TargetPlatform,
+    BuildChannel, InstallKind, LinuxPkgKind, TargetArch, TargetOs, TargetPlatform,
 };
 use crate::packaging::bundle_receipt::{
     FromBundleSpec, ingest_bundle_specs, load_bundle_receipt, parse_bundle_receipt_str,
@@ -307,4 +307,316 @@ fn ingest_bundle_specs_rejects_conflicting_release_versions() {
         "expected conflicting release versions error, got: {err}"
     );
     std::fs::remove_dir_all(&sb).ok();
+}
+
+fn linux_ctx<'a>(
+    transport: &'a dyn Transport,
+    arch: TargetArch,
+    preferred_targets: &'a [&'a str],
+    cache: Option<&'a ManifestCache>,
+) -> CheckCtx<'a> {
+    CheckCtx {
+        transport,
+        platform: TargetPlatform {
+            os: TargetOs::Linux,
+            arch,
+            install: InstallKind::Linux(LinuxPkgKind::AppImage),
+        },
+        current_version: "1.0.0",
+        installed_sha256: None,
+        build_channel: BuildChannel::Stable,
+        feed_channel: "stable",
+        rollout_bucket: 0,
+        preferred_targets,
+        cache,
+    }
+}
+
+#[test]
+fn linux_bundle_receipts_map_appimage_keys_preserve_overrides_and_resolve_aliases() {
+    let x64_app = b"ELF-x64-appimage";
+    let x64_deb = b"deb-x64-payload";
+    let arm64_app = b"ELF-arm64-appimage";
+    let arm64_deb = b"deb-arm64-payload";
+
+    let x64_receipt = serde_json::json!({
+        "schema": 1,
+        "app_id": "com.acme.studio",
+        "name": "Acme Studio",
+        "executable": "acme",
+        "version": "2.0.0",
+        "build_version": "2.0.0",
+        "target": "x86_64-unknown-linux-gnu",
+        "signed": false,
+        "notarized": false,
+        "artifacts": [
+            {
+                "format": "linux-dir",
+                "path": "dist/acme-2.0.0-linux-x86_64",
+                "bytes": 0,
+                "sha256": null,
+                "blake3": null
+            },
+            {
+                "format": "appimage",
+                "path": "dist/acme-2.0.0-linux-x86_64.AppImage",
+                "bytes": x64_app.len(),
+                "sha256": sha256_checksum(x64_app).to_hex(),
+                "blake3": null
+            },
+            {
+                "format": "deb",
+                "path": "dist/acme-2.0.0-linux-amd64.deb",
+                "bytes": x64_deb.len(),
+                "sha256": sha256_checksum(x64_deb).to_hex(),
+                "blake3": null
+            }
+        ]
+    })
+    .to_string();
+
+    let arm64_receipt = serde_json::json!({
+        "schema": 1,
+        "app_id": "com.acme.studio",
+        "name": "Acme Studio",
+        "executable": "acme",
+        "version": "2.0.0",
+        "build_version": "2.0.0",
+        "target": "aarch64-unknown-linux-gnu",
+        "signed": false,
+        "notarized": false,
+        "artifacts": [
+            {
+                "format": "linux-dir",
+                "path": "dist/acme-2.0.0-linux-aarch64",
+                "bytes": 0,
+                "sha256": null,
+                "blake3": null
+            },
+            {
+                "format": "appimage",
+                "path": "dist/acme-2.0.0-linux-aarch64.AppImage",
+                "bytes": arm64_app.len(),
+                "sha256": sha256_checksum(arm64_app).to_hex(),
+                "blake3": null
+            },
+            {
+                "format": "deb",
+                "path": "dist/acme-2.0.0-linux-arm64.deb",
+                "bytes": arm64_deb.len(),
+                "sha256": sha256_checksum(arm64_deb).to_hex(),
+                "blake3": null
+            }
+        ]
+    })
+    .to_string();
+
+    let mut targets = parse_bundle_receipt_str(&x64_receipt, None, None)
+        .expect("parse x64 linux receipt")
+        .targets;
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].target_key, "linux-x64-appimage");
+    assert_eq!(targets[1].target_key, "linux-x86_64-deb");
+
+    let arm64_targets = parse_bundle_receipt_str(&arm64_receipt, None, None)
+        .expect("parse arm64 linux receipt")
+        .targets;
+    assert_eq!(arm64_targets.len(), 2);
+    assert_eq!(arm64_targets[0].target_key, "linux-arm64-appimage");
+    assert_eq!(arm64_targets[1].target_key, "linux-aarch64-deb");
+    targets.extend(arm64_targets);
+
+    let kp = generate_keypair().expect("keygen");
+    let manifest_json = build_and_sign_manifest(
+        &ManifestBuildInput {
+            app: "acme".to_owned(),
+            artifact: "desktop".to_owned(),
+            channel: "stable".to_owned(),
+            sequence: 8,
+            version: "2.0.0".to_owned(),
+            rollout_percent: 100,
+            required: false,
+            notes: None,
+            targets,
+        },
+        Some(kp.secret_key()),
+    )
+    .expect("sign linux manifest");
+
+    let manifest_url = "https://releases.acme.test/stable/latest.json";
+    let mut routes = HashMap::new();
+    routes.insert(manifest_url.to_owned(), manifest_json);
+    let transport = MapTransport { routes };
+    let cache = ManifestCache::new();
+    let feed = StaticJsonFeed::new(manifest_url);
+
+    let x64_ctx = linux_ctx(
+        &transport,
+        TargetArch::X86_64,
+        &["linux-x64-appimage", "linux-x86_64-appimage"],
+        Some(&cache),
+    );
+    let FeedOutcome::Available(x64_cand) = feed.check(&x64_ctx).expect("check x64 feed") else {
+        panic!("expected FeedOutcome::Available for linux-x64-appimage");
+    };
+    assert_eq!(x64_cand.target_key, "linux-x64-appimage");
+    assert_eq!(x64_cand.offer.version, "2.0.0");
+
+    let arm64_ctx = linux_ctx(
+        &transport,
+        TargetArch::Aarch64,
+        &["linux-arm64-appimage", "linux-aarch64-appimage"],
+        Some(&cache),
+    );
+    let FeedOutcome::Available(arm64_cand) =
+        feed.check(&arm64_ctx).expect("check arm64 feed")
+    else {
+        panic!("expected FeedOutcome::Available for linux-arm64-appimage");
+    };
+    assert_eq!(arm64_cand.target_key, "linux-arm64-appimage");
+
+    assert_eq!(
+        feed.external_artifact_url(&x64_ctx, "linux-x64-appimage")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/acme-2.0.0-linux-x86_64.AppImage")
+    );
+    assert_eq!(
+        feed.external_artifact_url(&x64_ctx, "linux-x86_64-appimage")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/acme-2.0.0-linux-x86_64.AppImage")
+    );
+    assert_eq!(
+        feed.external_artifact_url(&x64_ctx, "linux-x64-deb")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/acme-2.0.0-linux-amd64.deb")
+    );
+    assert_eq!(
+        feed.external_artifact_url(&x64_ctx, "linux-x86_64-deb")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/acme-2.0.0-linux-amd64.deb")
+    );
+    assert_eq!(
+        feed.external_artifact_url(&arm64_ctx, "linux-arm64-appimage")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/acme-2.0.0-linux-aarch64.AppImage")
+    );
+    assert_eq!(
+        feed.external_artifact_url(&arm64_ctx, "linux-aarch64-appimage")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/acme-2.0.0-linux-aarch64.AppImage")
+    );
+    assert_eq!(
+        feed.external_artifact_url(&arm64_ctx, "linux-arm64-deb")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/acme-2.0.0-linux-arm64.deb")
+    );
+    assert_eq!(
+        feed.external_artifact_url(&arm64_ctx, "linux-aarch64-deb")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/acme-2.0.0-linux-arm64.deb")
+    );
+
+    // Explicit `target_key` overrides stay verbatim and exercise the reverse alias directions.
+    let override_x64 = serde_json::json!({
+        "schema": 1,
+        "target": "x86_64-unknown-linux-gnu",
+        "version": "2.0.0",
+        "artifacts": [
+            {
+                "format": "appimage",
+                "path": "dist/legacy-x64.AppImage",
+                "bytes": x64_app.len(),
+                "sha256": sha256_checksum(x64_app).to_hex(),
+                "target_key": "linux-x86_64-appimage"
+            },
+            {
+                "format": "deb",
+                "path": "dist/short-x64.deb",
+                "bytes": x64_deb.len(),
+                "sha256": sha256_checksum(x64_deb).to_hex(),
+                "target_key": "linux-x64-deb"
+            }
+        ]
+    })
+    .to_string();
+    let override_arm64 = serde_json::json!({
+        "schema": 1,
+        "target": "aarch64-unknown-linux-gnu",
+        "version": "2.0.0",
+        "artifacts": [
+            {
+                "format": "appimage",
+                "path": "dist/legacy-arm64.AppImage",
+                "bytes": arm64_app.len(),
+                "sha256": sha256_checksum(arm64_app).to_hex(),
+                "target_key": "linux-aarch64-appimage"
+            },
+            {
+                "format": "deb",
+                "path": "dist/short-arm64.deb",
+                "bytes": arm64_deb.len(),
+                "sha256": sha256_checksum(arm64_deb).to_hex(),
+                "target_key": "linux-arm64-deb"
+            }
+        ]
+    })
+    .to_string();
+
+    let mut override_targets = parse_bundle_receipt_str(&override_x64, None, None)
+        .expect("parse x64 override receipt")
+        .targets;
+    override_targets.extend(
+        parse_bundle_receipt_str(&override_arm64, None, None)
+            .expect("parse arm64 override receipt")
+            .targets,
+    );
+    let override_keys: Vec<&str> = override_targets
+        .iter()
+        .map(|t| t.target_key.as_str())
+        .collect();
+    assert_eq!(
+        override_keys,
+        [
+            "linux-x86_64-appimage",
+            "linux-x64-deb",
+            "linux-aarch64-appimage",
+            "linux-arm64-deb",
+        ]
+    );
+
+    let override_manifest = build_and_sign_manifest(
+        &ManifestBuildInput {
+            app: "acme".to_owned(),
+            artifact: "desktop".to_owned(),
+            channel: "stable".to_owned(),
+            sequence: 9,
+            version: "2.0.0".to_owned(),
+            rollout_percent: 100,
+            required: false,
+            notes: None,
+            targets: override_targets,
+        },
+        Some(kp.secret_key()),
+    )
+    .expect("sign override manifest");
+    assert_eq!(
+        feed.external_artifact_url_from_body(&override_manifest, "linux-x64-appimage")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/legacy-x64.AppImage")
+    );
+    assert_eq!(
+        feed.external_artifact_url_from_body(&override_manifest, "linux-x86_64-deb")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/short-x64.deb")
+    );
+    assert_eq!(
+        feed.external_artifact_url_from_body(&override_manifest, "linux-arm64-appimage")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/legacy-arm64.AppImage")
+    );
+    assert_eq!(
+        feed.external_artifact_url_from_body(&override_manifest, "linux-aarch64-deb")
+            .as_deref(),
+        Some("https://releases.acme.test/stable/short-arm64.deb")
+    );
 }

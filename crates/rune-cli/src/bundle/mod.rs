@@ -243,7 +243,7 @@ impl BundleFormat {
             Self::Msix => format!("windows-{canon}-msix"),
             Self::AppZip => format!("darwin-{canon}"),
             Self::Dmg => format!("darwin-{canon}-dmg"),
-            Self::AppImage => format!("linux-{canon}"),
+            Self::AppImage => format!("linux-{short}-appimage"),
             Self::TarGz => format!("linux-{canon}-tar-gz"),
             Self::Deb => format!("linux-{canon}-deb"),
         };

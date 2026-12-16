@@ -225,7 +225,11 @@ fn cli_parses_win_setup_format_shortcut_basename_and_target_keys() {
     );
     assert_eq!(
         BundleFormat::AppImage.target_key(BundleArch::X86_64).as_deref(),
-        Some("linux-x86_64")
+        Some("linux-x64-appimage")
+    );
+    assert_eq!(
+        BundleFormat::AppImage.target_key(BundleArch::Aarch64).as_deref(),
+        Some("linux-arm64-appimage")
     );
     assert_eq!(BundleFormat::WinDir.target_key(BundleArch::X86_64), None);
     assert_eq!(BundleFormat::App.target_key(BundleArch::Aarch64), None);

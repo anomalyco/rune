@@ -378,9 +378,11 @@ impl StaticJsonFeed {
     }
     /// Resolves an external download URL for `target_slug` (e.g. `"windows-x64-setup"`) from a
     /// fetched JSON manifest body (`release.targets[slug].url` for `schema: 1`, or flat
-    /// `platforms[slug].url`), with Windows setup architecture alias fallback
+    /// `platforms[slug].url`), with architecture alias fallback for Windows setup
     /// (`windows-x64-setup` <-> `windows-x86_64-setup`, `windows-arm64-setup` <->
-    /// `windows-aarch64-setup`).
+    /// `windows-aarch64-setup`) and Linux AppImage/`.deb` targets (`linux-x64-appimage` <->
+    /// `linux-x86_64-appimage`, `linux-arm64-appimage` <-> `linux-aarch64-appimage`,
+    /// `linux-x64-deb` <-> `linux-x86_64-deb`, `linux-arm64-deb` <-> `linux-aarch64-deb`).
     pub fn external_artifact_url_from_body(&self, body: &str, target_slug: &str) -> Option<String> {
         let v: Value = serde_json::from_str(body).ok()?;
         let entries = if v.get("schema").is_some() {
@@ -442,6 +444,14 @@ fn external_target_slug_candidates(target_slug: &str) -> Vec<&str> {
         "windows-x86_64-setup" => Some("windows-x64-setup"),
         "windows-arm64-setup" => Some("windows-aarch64-setup"),
         "windows-aarch64-setup" => Some("windows-arm64-setup"),
+        "linux-x64-appimage" => Some("linux-x86_64-appimage"),
+        "linux-x86_64-appimage" => Some("linux-x64-appimage"),
+        "linux-arm64-appimage" => Some("linux-aarch64-appimage"),
+        "linux-aarch64-appimage" => Some("linux-arm64-appimage"),
+        "linux-x64-deb" => Some("linux-x86_64-deb"),
+        "linux-x86_64-deb" => Some("linux-x64-deb"),
+        "linux-arm64-deb" => Some("linux-aarch64-deb"),
+        "linux-aarch64-deb" => Some("linux-arm64-deb"),
         _ => None,
     };
     if let Some(alt) = alias {
