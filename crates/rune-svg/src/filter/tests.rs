@@ -82,6 +82,15 @@ fn drop_shadow_and_blur_guard_extreme_offsets_and_non_finite_params() {
     assert!(blur::try_alloc_zeroed(isize::MAX as usize + 1).is_err());
     assert!(blur::try_alloc_zeroed(usize::MAX).is_err());
     assert!(blur::try_alloc_zeroed(0).unwrap().is_empty());
+    assert!(blur::try_new_pixmap(0, 4).is_err());
+    assert!(blur::try_new_pixmap(4, 0).is_err());
+    assert!(blur::try_new_pixmap(u32::MAX, u32::MAX).is_err());
+    assert_eq!(
+        ops::fe_flood(1, 1, [10, 20, 30, 255]).unwrap().data(),
+        [10, 20, 30, 255].as_slice()
+    );
+    assert!(ops::fe_flood(0, 4, [0; 4]).is_err());
+    assert!(ops::fe_flood(u32::MAX, u32::MAX, [0; 4]).is_err());
     assert_eq!(blur::try_clone_slice(&[1, 2, 3, 4]).unwrap(), [1, 2, 3, 4]);
 
     let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">

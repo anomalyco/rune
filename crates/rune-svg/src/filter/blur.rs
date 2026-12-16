@@ -31,6 +31,12 @@ pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, SvgError> {
     Ok(v)
 }
 
+/// Fallibly allocates a transparent `w x h` premultiplied RGBA8 `Pixmap`.
+pub(crate) fn try_new_pixmap(w: u32, h: u32) -> Result<Pixmap, SvgError> {
+    let data = try_alloc_zeroed(checked_rgba_len(w, h)?)?;
+    Pixmap::from_premul_vec(w, h, data).ok_or_else(|| SvgError::new("SVG filter buffer is empty"))
+}
+
 /// Fallibly clones `src` into a freshly allocated `Vec<u8>`, rejecting sizes above `isize::MAX`.
 pub(crate) fn try_clone_slice(src: &[u8]) -> Result<Vec<u8>, SvgError> {
     if src.len() > isize::MAX as usize {

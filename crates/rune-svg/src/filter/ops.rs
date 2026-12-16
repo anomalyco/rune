@@ -5,7 +5,7 @@ use crate::blit::pixmap::{BlendMode, Pixmap, blend_mode_pixel, premul_rgba, src_
 use crate::compile::{ColorMatrixOp, CompositeOp};
 use crate::limits::SvgError;
 
-use super::blur::{try_alloc_zeroed, try_clone_slice};
+use super::blur::{try_alloc_zeroed, try_clone_slice, try_new_pixmap};
 
 #[inline]
 fn premul_pixmap(width: u32, height: u32, data: Vec<u8>) -> Result<Pixmap, SvgError> {
@@ -103,13 +103,13 @@ pub(crate) fn fe_offset(src: &Pixmap, dx: f32, dy: f32) -> Result<Pixmap, SvgErr
 }
 
 /// `feFlood`: fills a `w x h` pixmap with `color` (straight sRGB RGBA8).
-pub(crate) fn fe_flood(w: u32, h: u32, color: [u8; 4]) -> Option<Pixmap> {
-    let mut pm = Pixmap::new(w, h)?;
+pub(crate) fn fe_flood(w: u32, h: u32, color: [u8; 4]) -> Result<Pixmap, SvgError> {
+    let mut pm = try_new_pixmap(w, h)?;
     let p = premul_rgba(color[0], color[1], color[2], color[3]);
     for px in pm.data_mut().chunks_exact_mut(4) {
         px.copy_from_slice(&p);
     }
-    Some(pm)
+    Ok(pm)
 }
 
 /// `feColorMatrix`: transforms unpremultiplied RGBA channels by a 4x5 matrix and re-premultiplies.

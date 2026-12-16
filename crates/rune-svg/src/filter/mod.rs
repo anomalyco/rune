@@ -230,8 +230,7 @@ impl<'a> FilterExecState<'a> {
                 FilterPrimKind::Image { pixmap, .. } => {
                     budget.charge_bytes(plane)?;
                     self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
-                    let mut out = Pixmap::new(w, h)
-                        .ok_or_else(|| SvgError::new("SVG filter buffer is empty"))?;
+                    let mut out = blur::try_new_pixmap(w, h)?;
                     if let Some(pm) = pixmap {
                         out.composite_pixmap(pm, 0, 0, 1.0, BlendMode::Normal);
                     }
@@ -298,8 +297,7 @@ impl<'a> FilterExecState<'a> {
                     let col = *color;
                     budget.charge_bytes(plane)?;
                     self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
-                    ops::fe_flood(w, h, col)
-                        .ok_or_else(|| SvgError::new("SVG filter buffer is empty"))?
+                    ops::fe_flood(w, h, col)?
                 }
                 FilterPrimKind::ColorMatrix { input, op } => {
                     self.ensure_input_ready(input, budget)?;
@@ -325,8 +323,7 @@ impl<'a> FilterExecState<'a> {
                     }
                     budget.charge_bytes(plane)?;
                     self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
-                    let mut out = Pixmap::new(w, h)
-                        .ok_or_else(|| SvgError::new("SVG filter buffer is empty"))?;
+                    let mut out = blur::try_new_pixmap(w, h)?;
                     for inp in inputs {
                         let layer = self.borrow_input(inp);
                         if interp == ColorInterp::LinearRgb {

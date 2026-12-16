@@ -26,6 +26,7 @@ use crate::geom::Transform;
     use crate::blit::pixmap::{BlendMode, Pixmap};
     use crate::compile::shapes::concat_tf;
     use crate::compile::{ClipPlan, CompiledSvg, DrawCmd, FillStyle, FilterPlan, MaskPlan, StrokeStyle};
+    use crate::filter::blur::try_new_pixmap;
     use crate::filter::{FilterExecState, FilterStep};
     use crate::limits::{CompileBudget, SvgError};
     use crate::path_stroke::dash::DashScratch;
@@ -545,12 +546,15 @@ use crate::geom::Transform;
                             return Err(e);
                         }
                     };
-                    let Some(pm) = Pixmap::new(width, height) else {
-                        paused_fs.release_all_extra(budget);
-                        drop(paused_fs);
-                        budget.release_bytes(charge);
-                        budget.release_bytes(pop.charged_bytes);
-                        return Err(SvgError::new("SVG filter image buffer is empty"));
+                    let pm = match try_new_pixmap(width, height) {
+                        Ok(pm) => pm,
+                        Err(e) => {
+                            paused_fs.release_all_extra(budget);
+                            drop(paused_fs);
+                            budget.release_bytes(charge);
+                            budget.release_bytes(pop.charged_bytes);
+                            return Err(e);
+                        }
                     };
                     pop.filter_state = Some(paused_fs);
                     return Ok(Some(RenderSession {
@@ -593,10 +597,10 @@ use crate::geom::Transform;
             let mw = pop.pm.width();
             let mh = pop.pm.height();
             let mcharge = budget.charge_pixmap(mw, mh)?;
-            let Some(mpm) = Pixmap::new(mw, mh) else {
+            let Ok(mpm) = try_new_pixmap(mw, mh) else {
                 budget.release_bytes(mcharge);
                 budget.release_bytes(pop.charged_bytes);
-                return Err(SvgError::new("SVG mask buffer is empty"));
+                return Err(SvgError::new("SVG mask buffer allocation failed"));
             };
             let mtf = pop.layer_tf;
             let mvp = parent_session.vp;
