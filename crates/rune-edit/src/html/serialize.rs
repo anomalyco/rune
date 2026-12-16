@@ -219,7 +219,7 @@ fn serialize_inline(
             }
         } else {
             out.push_str("<span data-pill=\"");
-            escape_html(id, out);
+            escape_html_attr(id, out);
             out.push_str("\">");
             serialize_marks(edit, m.range(), out);
             out.push_str("</span>");
@@ -255,7 +255,7 @@ fn open_mark_tag(t: &MarkTag<'_>, out: &mut String) {
     out.push_str(t.tag);
     if let Some((prefix, val)) = t.attr {
         out.push_str(prefix);
-        escape_html(val, out);
+        escape_html_attr(val, out);
         out.push('"');
     }
     out.push('>');
