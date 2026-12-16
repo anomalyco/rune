@@ -331,3 +331,85 @@ fn multi_shot_scrubbing_keeps_memory_flat_and_warms_adjacent_clips() {
     assert!(final_stats.evictions > 0);
     assert!(final_stats.cancellations > 0);
 }
+
+#[test]
+fn warmup_plan_and_timeline_clip_guard_extreme_windows_negative_preroll_and_inverted_bounds() {
+    let cap = super::warmup::MAX_WARMUP_WINDOW_FRAMES as i64;
+    let clips = [
+        TimelineClip::new(1, FrameIndex::new(-cap - 2), FrameIndex::new(-cap + 1), FrameIndex::ZERO)
+            .unwrap(),
+        TimelineClip::new(2, FrameIndex::ZERO, FrameIndex::new(1), FrameIndex::new(10)).unwrap(),
+        TimelineClip::new(3, FrameIndex::new(cap - 1), FrameIndex::new(cap + 3), FrameIndex::new(20))
+            .unwrap(),
+    ];
+    let fwd = super::warmup::build_warmup_plan(
+        FrameIndex::ZERO,
+        ScrubDirection::Forward,
+        &clips,
+        NeighborWindow::new(usize::MAX, usize::MAX, 4),
+    );
+    let fwd_frames: Vec<i64> = fwd.desired_frames.iter().map(|r| r.timeline_frame.get()).collect();
+    assert_eq!(fwd_frames, vec![0, cap - 1, cap, -cap]);
+
+    let bwd = super::warmup::build_warmup_plan(
+        FrameIndex::ZERO,
+        ScrubDirection::Backward,
+        &clips,
+        NeighborWindow::new(usize::MAX, usize::MAX, 4),
+    );
+    let bwd_frames: Vec<i64> = bwd.desired_frames.iter().map(|r| r.timeline_frame.get()).collect();
+    assert_eq!(bwd_frames, vec![0, cap - 1, -cap, cap]);
+
+    // Exact i128 offsets across negative pre-roll and clamping at i64 bounds.
+    let full_span = TimelineClip {
+        stream_id: 1,
+        timeline_start: FrameIndex::new(i64::MIN),
+        timeline_end: FrameIndex::new(i64::MAX),
+        source_start: FrameIndex::new(i64::MIN + 5),
+    };
+    assert_eq!(full_span.source_frame(FrameIndex::new(10)), Some(FrameIndex::new(15)));
+    assert_eq!(full_span.source_frame(FrameIndex::new(i64::MAX - 1)), Some(FrameIndex::new(i64::MAX)));
+    assert_eq!(full_span.source_frame(FrameIndex::new(i64::MAX)), None);
+    assert_eq!(full_span.len(), u64::MAX);
+
+    let shifted = TimelineClip { source_start: FrameIndex::new(-100), ..full_span };
+    assert_eq!(shifted.source_frame(FrameIndex::new(10)), Some(FrameIndex::new(i64::MAX - 89)));
+
+    // Inverted and empty struct literals yield zero length.
+    for (start, end) in [(10, 5), (10, 10), (i64::MAX, i64::MIN)] {
+        let clip = TimelineClip {
+            stream_id: 2,
+            timeline_start: FrameIndex::new(start),
+            timeline_end: FrameIndex::new(end),
+            source_start: FrameIndex::ZERO,
+        };
+        assert_eq!(clip.len(), 0);
+        assert!(clip.is_empty());
+        assert_eq!(clip.source_frame(FrameIndex::new(7)), None);
+    }
+
+    // Exact i128 distances break ties properly when adjacent clips sit beyond i64::MAX frames away.
+    let next_clips = [
+        TimelineClip::new(20, FrameIndex::new(100), FrameIndex::new(110), FrameIndex::ZERO).unwrap(),
+        TimelineClip::new(10, FrameIndex::new(10), FrameIndex::new(20), FrameIndex::ZERO).unwrap(),
+    ];
+    let next_plan = super::warmup::build_warmup_plan(
+        FrameIndex::new(i64::MIN + 1),
+        ScrubDirection::Forward,
+        &next_clips,
+        NeighborWindow::new(0, 0, 1),
+    );
+    assert_eq!(next_plan.warm_streams, vec![10]);
+
+    let prev_clips = [
+        TimelineClip::new(40, FrameIndex::new(-110), FrameIndex::new(-100), FrameIndex::ZERO).unwrap(),
+        TimelineClip::new(30, FrameIndex::new(-20), FrameIndex::new(-10), FrameIndex::ZERO).unwrap(),
+    ];
+    let prev_plan = super::warmup::build_warmup_plan(
+        FrameIndex::new(i64::MAX),
+        ScrubDirection::Backward,
+        &prev_clips,
+        NeighborWindow::new(0, 0, 1),
+    );
+    assert_eq!(prev_plan.warm_streams, vec![30]);
+}

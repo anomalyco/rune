@@ -177,3 +177,25 @@ fn display_geometry_normalizes_macroblock_crop_sar_and_rotations() {
         Err(FrameError::InvalidOrient(_))
     ));
 }
+
+#[test]
+fn orient_then_handles_arbitrary_i8_elements_without_overflow() {
+    const MIN_SQUARED: Orient = Orient([i8::MIN; 4]).then(Orient([i8::MIN; 4]));
+    assert_eq!(MIN_SQUARED, Orient([i8::MAX; 4]));
+
+    let all_min = Orient([i8::MIN; 4]);
+    let all_max = Orient([i8::MAX; 4]);
+    assert_eq!(all_max.then(all_max), Orient([i8::MAX; 4]));
+    assert_eq!(all_min.then(all_max), Orient([i8::MIN; 4]));
+
+    let mixed = Orient([i8::MIN, i8::MAX, 10, -10]).then(Orient([1, 0, 1, 0]));
+    assert_eq!(mixed, Orient([-1, 0, 0, 0]));
+
+    for a in ALL_ORIENTS {
+        assert_eq!(a.then(Orient::UP), a);
+        assert_eq!(Orient::UP.then(a), a);
+        for b in ALL_ORIENTS {
+            assert!(ALL_ORIENTS.contains(&a.then(b)));
+        }
+    }
+}
