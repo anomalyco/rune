@@ -544,8 +544,9 @@ fn wrapped_rtl_inline_code_pill_does_not_paint_over_trailing_period() {
     assert!(line2_glyphs.len() >= 5, "expected '.' + 'true' glyphs on line 2: {line2_glyphs:?}");
     let dot = line2_glyphs[0];
     let last_code = *line2_glyphs.last().unwrap();
+    // Allow the 1.0 px glyph-atlas AA border on `dot` (still rejects unsuppressed PAD = 6.0 / 3.5).
     assert!(
-        chip1[0] >= dot[0] + dot[2] - 0.5,
+        chip1[0] >= dot[0] + dot[2] - 1.5,
         "wrapped RTL line 2 pill painted over trailing '.': chip0={chip0:?} chip1={chip1:?} dot={dot:?}"
     );
     assert!(

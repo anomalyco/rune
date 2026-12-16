@@ -79,6 +79,21 @@ fn large_markdown_close_and_rest_returns_near_start_page_baseline() {
     let mut rt = Runtime::new(AppState { doc: None }, view, (900.0, 700.0), Env::new(true, 1.0));
     rt.frame(0.0);
     settle_exits(&mut rt);
+    // Warm process-once bold/italic Inter tables and Family::Monospace discovery before measuring
+    // the start-page baseline.
+    rt.update(|s, _| s.doc = Some("**b** *i* `m`".to_owned()));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.doc = None);
+    rt.frame(1.0 / 60.0);
+    settle_exits(&mut rt);
+    rt.rest();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        rune::__heap_trim::wait_idle();
+        rune::__heap_trim::reset_cooldown();
+        rune::__heap_trim::on_rest();
+        rune::__heap_trim::wait_idle();
+    }
     let baseline = heap();
     #[cfg(target_os = "linux")]
     let rss_start = linux_vm_rss_kib();
