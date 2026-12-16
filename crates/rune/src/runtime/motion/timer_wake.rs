@@ -73,6 +73,8 @@ pub(crate) struct FrameState {
     timer_wake: TimerWake,
     /// Whether the latest `frame_step` hit `frame::drain::MAX_POLL_ROUNDS`.
     poll_capped: bool,
+    /// `on_visible_rows*` follow-up commits run in the current `frame_step` (capped at `layout_read::PASSES`).
+    pub(in crate::runtime) visible_rows_followups: u8,
     /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
     /// the start of the follow-up compositor render so the window returns to idle automatically.
     compositor_redraw: bool,
@@ -99,6 +101,7 @@ impl FrameState {
             keyed_wake_mutations: 0,
             timer_wake: Default::default(),
             poll_capped: false,
+            visible_rows_followups: 0,
             compositor_redraw: false,
             default_ui_prepared: DefaultUiPrepared::None,
             frame_seq: 0,

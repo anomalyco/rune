@@ -288,6 +288,7 @@ fn retryable_errors_use_exponential_backoff_on_tx_clock_for_fetch_compile_and_ti
     rt.update(|s, tx| {
         assert!(s.feature.load(tx));
     });
+    rt.schedule_pending_wakes();
     assert_eq!(calls.get(), 1);
     assert!(rt.state.feature.is_loading());
     assert!(rt.state.feature.is_waiting_retry());
@@ -406,6 +407,7 @@ fn placeholder_to_failed_to_retry_to_ready_with_lazy_view_lazy_el_and_waker_brid
     rt.update(|s, tx| {
         assert!(s.feature.reload(tx));
     });
+    rt.schedule_pending_wakes();
     assert_eq!(gates.borrow().len(), 3);
     assert!(rt.state.feature.is_loading());
     assert!(rt.wake_deadline().is_some());
@@ -414,6 +416,7 @@ fn placeholder_to_failed_to_retry_to_ready_with_lazy_view_lazy_el_and_waker_brid
     rt.update(|s, tx| {
         assert!(s.feature.reset(tx));
     });
+    rt.schedule_pending_wakes();
     assert!(gates.borrow()[2].is_dropped());
     assert!(rt.state.feature.is_idle());
     assert_eq!(rt.wake_deadline(), None);
