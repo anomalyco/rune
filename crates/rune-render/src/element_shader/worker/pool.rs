@@ -86,7 +86,10 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 drop(payload);
                 return EnqueueStatus::SpawnFailed;
             }
-            if state.completed.iter().any(|c| c.key == key) {
+            if let Some(done) = state.completed.iter_mut().find(|c| c.key == key) {
+                if priority == Priority::Demand {
+                    done.priority = Priority::Demand;
+                }
                 drop(state);
                 drop(payload);
                 return EnqueueStatus::Ready;
@@ -192,6 +195,17 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
     }
 
     pub fn wait_for(&mut self, key: ElementShaderPipelineKey) -> WaitOutcome {
+        let (outcome, wake) = self.wait_for_taking_wake(key);
+        if let Some(wake) = wake {
+            wake.notify();
+        }
+        outcome
+    }
+
+    pub fn wait_for_taking_wake(
+        &mut self,
+        key: ElementShaderPipelineKey,
+    ) -> (WaitOutcome, Option<Arc<rune_core::live::Wake>>) {
         let mut removed_pending: Option<Queued<J>> = None;
         let outcome = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -214,8 +228,9 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 }
             }
         };
+        let wake = removed_pending.as_mut().and_then(|removed| removed.wake.take());
         drop(removed_pending);
-        outcome
+        (outcome, wake)
     }
 
     /// Attaches `wake` to a matching queued or in-flight compile job for `key` so completion wakes
@@ -443,7 +458,8 @@ fn run_worker_jobs<J, P, F>(
                 shared.done_cv.notify_all();
                 (None, Some(outcome))
             } else {
-                state.completed.push(CompletedJob { key: job.key, outcome });
+                let priority = active.as_ref().map_or(job.priority, |a| a.priority);
+                state.completed.push(CompletedJob { key: job.key, priority, outcome });
                 shared.done_cv.notify_all();
                 (active.and_then(|a| a.wake), None)
             }

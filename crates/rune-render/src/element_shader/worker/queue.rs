@@ -38,6 +38,7 @@ pub enum WaitOutcome {
 /// Finished compilation delivered from the worker back to the renderer's `element_shader::Cache`.
 pub struct CompletedJob<P = rune_gpu::RenderPipeline> {
     pub key: ElementShaderPipelineKey,
+    pub priority: Priority,
     pub outcome: Result<P, String>,
 }
 
@@ -119,6 +120,7 @@ impl<J, P> Drop for WorkerExitGuard<J, P> {
                 if !state.shutdown {
                     state.completed.push(CompletedJob {
                         key: active.key,
+                        priority: active.priority,
                         outcome: Err("element shader compile worker exited unexpectedly".into()),
                     });
                 }

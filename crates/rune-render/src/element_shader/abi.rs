@@ -195,8 +195,24 @@ impl ElementShaderDraw {
     /// origin-translated scaled paints) so `layer_offset` and `state_hash` stay aligned with
     /// translated layer instances.
     pub fn translate(&mut self, dx: f32, dy: f32) {
-        self.element_rect[0] += dx;
-        self.element_rect[1] += dy;
+        let mut changed = false;
+        if dx.is_finite() {
+            let next = self.element_rect[0] + dx;
+            if next.is_finite() {
+                self.element_rect[0] = next;
+                changed = true;
+            }
+        }
+        if dy.is_finite() {
+            let next = self.element_rect[1] + dy;
+            if next.is_finite() {
+                self.element_rect[1] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
         self.state_hash = hash_draw_state(
             self.spec.content_hash(),
             self.logical_size,
@@ -218,29 +234,62 @@ impl ElementShaderDraw {
         let tex = std::array::from_fn(|i| {
             let slot = self.textures[i];
             if slot.page.is_some() && (bound_mask & (1u8 << i)) != 0 {
-                ShaderTexUniform {
-                    atlas_uv: slot.atlas_uv,
-                    place_rect: slot.place_rect,
-                    size: slot.size,
-                    flags: slot.flags,
-                    _pad: 0,
-                }
+                sanitize_tex_slot(slot)
             } else {
                 ShaderTexUniform::default()
             }
         });
         UniformBlock {
-            size: self.logical_size,
-            pixel_size: [self.element_rect[2].max(1.0), self.element_rect[3].max(1.0)],
-            layer_offset: [layer_rect[0] - self.element_rect[0], layer_rect[1] - self.element_rect[1]],
-            layer_size: [layer_rect[2].max(1.0), layer_rect[3].max(1.0)],
-            scale: self.scale,
-            time: self.time,
-            param_count: self.param_count,
+            size: [finite_or(self.logical_size[0], 0.0), finite_or(self.logical_size[1], 0.0)],
+            pixel_size: [finite_min_one(self.element_rect[2]), finite_min_one(self.element_rect[3])],
+            layer_offset: [
+                finite_diff(layer_rect[0], self.element_rect[0]),
+                finite_diff(layer_rect[1], self.element_rect[1]),
+            ],
+            layer_size: [finite_min_one(layer_rect[2]), finite_min_one(layer_rect[3])],
+            scale: finite_or(self.scale, 1.0),
+            time: finite_or(self.time, 0.0),
+            param_count: self.param_count.min(MAX_SHADER_UNIFORM_FLOATS as u32),
             srgb_blend: u32::from(srgb_blend),
             params: self.params,
             tex,
         }
+    }
+}
+
+#[inline]
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline]
+fn finite_min_one(v: f32) -> f32 {
+    if v.is_finite() { v.max(1.0) } else { 1.0 }
+}
+
+#[inline]
+fn finite_diff(a: f32, b: f32) -> f32 {
+    finite_or(a - b, 0.0)
+}
+
+fn sanitize_tex_slot(slot: ElementShaderTexture) -> ShaderTexUniform {
+    let valid = slot.atlas_uv.iter().all(|v| v.is_finite())
+        && slot.place_rect.iter().all(|v| v.is_finite())
+        && slot.size.iter().all(|v| v.is_finite() && *v >= 0.0)
+        && slot.atlas_uv[2] > 0.0
+        && slot.atlas_uv[3] > 0.0
+        && slot.place_rect[2] > 0.0
+        && slot.place_rect[3] > 0.0;
+    if valid {
+        ShaderTexUniform {
+            atlas_uv: slot.atlas_uv,
+            place_rect: slot.place_rect,
+            size: slot.size,
+            flags: slot.flags,
+            _pad: 0,
+        }
+    } else {
+        ShaderTexUniform::default()
     }
 }
 

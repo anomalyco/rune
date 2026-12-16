@@ -37,6 +37,11 @@ use std::sync::{Mutex, atomic::AtomicBool};
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::pipelines::cache::ElementShaderPipelineKey;
 
+/// Sentinel error returned when the worker observes a previously cached device failure so
+/// `Cache::poll_worker` marks the entry `Broken` without emitting a duplicate diagnostic.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const CACHED_DEVICE_FAILURE: &str = "\0rune-cached-element-shader-failure";
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct CompileJob {
     pub device: rune_gpu::Device,
@@ -266,7 +271,7 @@ impl CompileWorker {
                     return Ok(cached);
                 }
                 if cache.is_element_shader_failed(job_key) {
-                    return Err("element shader previously failed to compile on this device".into());
+                    return Err(CACHED_DEVICE_FAILURE.into());
                 }
             }
             let _warm_obs = crate::build_obs::enter_warm_thread_for(job.observer_id);
@@ -290,6 +295,13 @@ impl CompileWorker {
 
     pub fn wait_for(&mut self, key: ElementShaderPipelineKey) -> WaitOutcome {
         self.core.wait_for(key)
+    }
+
+    pub fn wait_for_taking_wake(
+        &mut self,
+        key: ElementShaderPipelineKey,
+    ) -> (WaitOutcome, Option<Arc<rune_core::live::Wake>>) {
+        self.core.wait_for_taking_wake(key)
     }
 
     pub fn drain_completed(&mut self) -> Vec<CompletedJob<rune_gpu::RenderPipeline>> {
