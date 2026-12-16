@@ -507,3 +507,93 @@ fn promise_copy_rejects_source_root_and_destination_symlinks() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn initial_fulfill_and_staging_reject_symlinks_and_metadata_errors() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_test_dir("initial-symlink-reject");
+    let target_file = dir.join("target.txt");
+    let target_dir = dir.join("target-dir");
+    std::fs::write(&target_file, b"untouched").unwrap();
+    std::fs::create_dir(&target_dir).unwrap();
+
+    let file_link = dir.join("file-link.txt");
+    let dir_link = dir.join("dir-link");
+    let dangling = dir.join("dangling-link");
+    symlink(&target_file, &file_link).unwrap();
+    symlink(&target_dir, &dir_link).unwrap();
+    symlink(dir.join("nowhere"), &dangling).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let promise = PromisedFile::new("payload.txt", move |dest| {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        std::fs::write(dest, b"written")
+    });
+
+    for bad in [&file_link, &dir_link, &dangling] {
+        let err = promise.fulfill_to(bad).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+    let mut raw = dir_link.clone().into_os_string();
+    raw.push("/");
+    let dir_link_slash = PathBuf::from(raw);
+    assert_eq!(
+        promise.fulfill_to(&dir_link_slash).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput,
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&target_file).unwrap(), b"untouched");
+
+    let valid = dir.join("after-reject.txt");
+    promise.fulfill_to(&valid).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(&valid).unwrap(), b"written");
+
+    let stage_calls = Arc::new(AtomicUsize::new(0));
+    let sc1 = Arc::clone(&stage_calls);
+    let sc2 = Arc::clone(&stage_calls);
+    let sc3 = Arc::clone(&stage_calls);
+    let staged = super::promise::stage_promises_in(
+        &dir,
+        &[
+            PromisedFile::new("file-link.txt", move |dest| {
+                sc1.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(dest, b"overwrite")
+            }),
+            PromisedFile::new("dangling-link", move |dest| {
+                sc2.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(dest, b"create")
+            }),
+            PromisedFile::new("fresh.txt", move |dest| {
+                sc3.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(dest, b"ok")
+            }),
+        ],
+    );
+    assert_eq!(staged, [dir.join("fresh.txt")]);
+    assert_eq!(stage_calls.load(Ordering::SeqCst), 1);
+    assert!(std::fs::symlink_metadata(&file_link).unwrap().file_type().is_symlink());
+    assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&target_file).unwrap(), b"untouched");
+    assert_eq!(std::fs::read(dir.join("fresh.txt")).unwrap(), b"ok");
+
+    // Non-NotFound symlink_metadata errors (ENOTDIR when staging root is a file) skip without
+    // running the writer or deleting anything.
+    let err_calls = Arc::new(AtomicUsize::new(0));
+    let ec = Arc::clone(&err_calls);
+    let blocked = super::promise::stage_promises_in(
+        &target_file,
+        &[PromisedFile::new("child.txt", move |dest| {
+            ec.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(dest, b"nope")
+        })],
+    );
+    assert!(blocked.is_empty());
+    assert_eq!(err_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&target_file).unwrap(), b"untouched");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -210,6 +210,13 @@ impl PromisedFile {
     /// from the previously written file or directory rather than re-invoking the writer.
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub fn fulfill_to(&self, dest: &Path) -> io::Result<()> {
+        let normalized_dest: PathBuf = dest.components().collect();
+        if std::fs::symlink_metadata(&normalized_dest).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination is a symlink",
+            ));
+        }
         let (write, on_error) = {
             let mut guard = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -496,11 +503,16 @@ pub fn stage_promises_in(dir: &Path, promises: &[PromisedFile]) -> Vec<PathBuf> 
     let mut written = Vec::with_capacity(promises.len());
     for (promise, name) in promises.iter().zip(names) {
         let dest = dir.join(name);
-        let existed_before = std::fs::symlink_metadata(&dest).is_ok();
+        let created_here = match std::fs::symlink_metadata(&dest) {
+            Ok(m) if m.file_type().is_symlink() => continue,
+            Ok(_) => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => continue,
+        };
         match promise.fulfill_to(&dest) {
             Ok(()) => written.push(dest),
             Err(_) => {
-                if !existed_before
+                if created_here
                     && std::fs::remove_file(&dest).is_err()
                     && std::fs::symlink_metadata(&dest)
                         .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
