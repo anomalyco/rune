@@ -566,6 +566,31 @@ pub fn exe_is_inside_appdir(helper_exe: &Path, appdir: Option<&Path>) -> bool {
         .is_ok_and(|canon| inside(&canon))
 }
 
+/// Returns `true` when `parent` is `updates` or a recognized target-volume stage root beside
+/// `dest` for `uid` (the only roots accepted for helper staging, cleanup, and startup sweeps).
+fn is_accepted_helper_stage_root(
+    parent: &Path,
+    updates: &Path,
+    dest: &Path,
+    uid: u32,
+    cfg: &LinuxUpdateConfig,
+) -> bool {
+    if parent.as_os_str().is_empty() {
+        return false;
+    }
+    if parent == updates {
+        return true;
+    }
+    let accepted = receipt::accepted_target_volume_root_names(
+        &cfg.stage_root_prefix,
+        &cfg.legacy_stage_root_prefixes,
+        uid,
+    );
+    dest.parent()
+        .filter(|dp| !dp.as_os_str().is_empty())
+        .is_some_and(|dp| accepted.iter().any(|root| dp.join(root) == parent))
+}
+
 /// Copies `helper_exe` into a private `0700` executable staging directory outside `appdir` when
 /// `helper_exe` resides inside `appdir` (such as an AppImage FUSE mount that disappears once the
 /// old process exits). Returns `Ok(None)` when `helper_exe` is already outside `appdir`.
@@ -588,6 +613,7 @@ pub(super) fn stage_helper_outside_appdir(
     let uid = dirfd::effective_uid();
     let is_exec_outside = |p: &Path| !dirfd::path_is_noexec(p) && !exe_is_inside_appdir(p, Some(ad));
     let stage_root = if let Some(rp) = ready_dir.parent().filter(|p| !p.as_os_str().is_empty())
+        && is_accepted_helper_stage_root(rp, updates, dest, uid, cfg)
         && receipt::is_private_owned_dir(rp, uid)
         && is_exec_outside(rp)
     {
@@ -695,19 +721,7 @@ pub(super) fn claim_staged_helper_cleanup(
         return StagedHelperGuard::default();
     };
     let uid = dirfd::effective_uid();
-    let in_updates = parent == a.updates.as_path();
-    let in_target_vol = !in_updates && {
-        let accepted = receipt::accepted_target_volume_root_names(
-            &cfg.stage_root_prefix,
-            &cfg.legacy_stage_root_prefixes,
-            uid,
-        );
-        a.dest
-            .parent()
-            .filter(|dp| !dp.as_os_str().is_empty())
-            .is_some_and(|dp| accepted.iter().any(|root| dp.join(root) == parent))
-    };
-    if !in_updates && !in_target_vol {
+    if !is_accepted_helper_stage_root(parent, &a.updates, &a.dest, uid, cfg) {
         return StagedHelperGuard::default();
     }
     let Ok(dir) = VerifiedDir::open_private_0700(parent, uid) else {
@@ -734,24 +748,30 @@ pub(super) fn claim_staged_helper_cleanup(
     }
 }
 
-/// Returns `true` when `path` is a user-owned regular, non-symlink `.apply-helper-<pid>-<seq>`
-/// file whose originating PID has exited and that is not currently `flock`-locked.
-pub(super) fn should_sweep_staged_helper(path: &Path, name_str: &str) -> bool {
+/// Unlinks `path` when it is a user-owned regular, non-symlink `.apply-helper-<pid>-<seq>` file
+/// whose originating PID has exited and that can be exclusively `flock`-locked. Keeps the
+/// `LOCK_EX | LOCK_NB` descriptor open across `remove_file` so a concurrent supervisor cannot
+/// acquire `LOCK_SH` between the lock probe and unlink.
+pub(super) fn sweep_staged_helper_if_dead(path: &Path, name_str: &str) {
     let Some(rest) = name_str.strip_prefix(STAGED_HELPER_PREFIX) else {
-        return false;
+        return;
     };
     if !receipt::parse_pid_prefix(rest).is_some_and(|pid| !receipt::pid_alive(pid)) {
-        return false;
+        return;
     }
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    let Ok(fd) = crate::tx::sys::open(path, flags, 0) else {
-        return false;
+    let Ok(lock_fd) = crate::tx::sys::open(path, flags, 0) else {
+        return;
     };
-    let Ok(st) = crate::tx::sys::fstat(fd.as_fd()) else {
-        return false;
+    let Ok(st) = crate::tx::sys::fstat(lock_fd.as_fd()) else {
+        return;
     };
     let uid = dirfd::effective_uid();
-    crate::tx::sys::is_regular(st.st_mode)
+    if crate::tx::sys::is_regular(st.st_mode)
         && (uid == 0 || st.st_uid == uid)
-        && crate::tx::sys::try_flock(fd.as_fd(), true)
+        && crate::tx::sys::try_flock(lock_fd.as_fd(), true)
+    {
+        fs::remove_file(path).ok();
+        drop(lock_fd);
+    }
 }

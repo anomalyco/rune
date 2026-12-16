@@ -635,10 +635,7 @@ pub fn sweep_old_stages(stage_root: &Path, updates_dir: &Path) {
             continue;
         }
         if ft.is_file() {
-            let path = entry.path();
-            if super::env::should_sweep_staged_helper(&path, name_str) {
-                fs::remove_file(&path).ok();
-            }
+            super::env::sweep_staged_helper_if_dead(&entry.path(), name_str);
             continue;
         }
         if !ft.is_dir() {
