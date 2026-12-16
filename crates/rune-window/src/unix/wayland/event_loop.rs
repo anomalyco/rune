@@ -35,7 +35,7 @@ use super::output::OutputInfo;
 use super::seat::keyboard::fire_repeat_timer;
 use super::seat::serial::{register_live_display, unregister_live_display};
 use super::state::{WaylandState, WindowObjectData, should_mark_dispatched};
-use super::window::configure::PendingConfigure;
+use super::window::configure::{PendingConfigure, clamp_xdg_size};
 use super::window::{WaylandWindow, WaylandWindowState};
 use super::make_window_id;
 
@@ -187,6 +187,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             initial_configure_done: false,
             pending_configure: PendingConfigure::default(),
             last_configure: None,
+            configured_resize_size: (None, None),
             focused_seats: Vec::new(),
             entered_pointers: Vec::new(),
             active_touches: Default::default(),
@@ -562,13 +563,8 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                             if let Some(win) = self.state.borrow().windows.get(&window_id).cloned() {
                                 let mut st = win.lock().unwrap();
                                 let logical = final_phys.to_logical::<u32>(scale_factor);
-                                st.size = LogicalSize::new(logical.width.max(1), logical.height.max(1));
-                                st.xdg_surface.set_window_geometry(
-                                    0,
-                                    0,
-                                    st.size.width as i32,
-                                    st.size.height as i32,
-                                );
+                                st.size = clamp_xdg_size(logical);
+                                st.apply_window_geometry();
                                 st.apply_viewport();
                                 st.reload_opaque_region();
                             }

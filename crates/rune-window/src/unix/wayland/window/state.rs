@@ -33,7 +33,7 @@ use super::configure::{
     ActiveTouches, ConfigureOutcome, ConfirmedConfigure, PendingConfigure, XdgDecorationMode,
     XdgSizeConstraintOp, XdgSizeConstraints, clamp_u32_to_xdg_i32, clamp_xdg_extent,
     commit_pending_configure, opaque_region_rects, plan_xdg_size_constraint_ops,
-    resolve_xdg_size_constraints, xdg_window_geometry,
+    resolve_resize_bounds, resolve_xdg_size_constraints, xdg_window_geometry,
 };
 
 /// Snapshot of an entered pointer's identity and latest serials needed by window requests.
@@ -82,6 +82,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) initial_configure_done: bool,
     pub(crate) pending_configure: PendingConfigure,
     pub(crate) last_configure: Option<ConfirmedConfigure>,
+    pub(crate) configured_resize_size: (Option<u32>, Option<u32>),
 
     pub(crate) focused_seats: Vec<ObjectId>,
     pub(crate) entered_pointers: Vec<WindowPointerRef>,
@@ -242,6 +243,7 @@ impl WaylandWindowState {
     }
 
     pub(crate) fn apply_configure(&mut self) -> ConfigureOutcome {
+        let incoming_size = self.pending_configure.new_size;
         let (next, target_size, outcome) = commit_pending_configure(
             self.xdg_toplevel.version(),
             &mut self.pending_configure,
@@ -251,6 +253,8 @@ impl WaylandWindowState {
             self.min_inner_size,
             self.max_inner_size,
         );
+        self.configured_resize_size =
+            resolve_resize_bounds(next.states, incoming_size, self.configured_resize_size);
         self.last_configure = Some(next);
         self.size = target_size;
         self.apply_window_geometry();

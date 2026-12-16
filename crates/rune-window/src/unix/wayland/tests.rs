@@ -13,10 +13,11 @@ use super::cursor::parse_xcursor;
 use super::shm::rgba_to_premultiplied_argb8888;
 use super::window::configure::{
     ConfirmedConfigure, PendingConfigure, XdgDecorationMode, XdgSizeConstraintOp,
-    XdgSizeConstraints, XdgWindowStates, clamp_u32_to_xdg_i32, clamp_xdg_size,
-    commit_pending_configure, evaluate_configure, normalize_xdg_min_max, opaque_region_rects,
-    parse_wm_capabilities, plan_xdg_size_constraint_ops, resolve_configure_size,
-    resolve_xdg_size_constraints, xdg_window_geometry,
+    XdgSizeConstraints, XdgWindowStates, clamp_requested_inner_size, clamp_u32_to_xdg_i32,
+    clamp_xdg_size, commit_pending_configure, evaluate_configure, normalize_xdg_min_max,
+    opaque_region_rects, parse_wm_capabilities, plan_xdg_size_constraint_ops,
+    resolve_configure_size, resolve_resize_bounds, resolve_xdg_size_constraints,
+    xdg_window_geometry,
 };
 
 fn build_synthetic_xcursor(width: u32, height: u32, xhot: u32, yhot: u32, fill: [u8; 4]) -> Vec<u8> {
@@ -403,5 +404,154 @@ fn pending_configure_clears_new_size_across_cycles_and_obeys_compositor_axes() {
             Some(LogicalSize::new(400, 0)),
         ),
         LogicalSize::new(400, 600)
+    );
+}
+
+#[test]
+fn sizeless_configure_preserves_compositor_mandated_geometry() {
+    let min = Some(LogicalSize::new(400, 300));
+    let max = Some(LogicalSize::new(1280, 720));
+
+    // Maximized 1920x1080 with client max 1280x720 and smaller suggested_bounds.
+    let mut pending = PendingConfigure {
+        new_size: (Some(1920), Some(1080)),
+        suggested_bounds: Some((1200, 700)),
+        states: XdgWindowStates::ACTIVATED | XdgWindowStates::MAXIMIZED,
+        decoration_mode: XdgDecorationMode::Client,
+        capabilities: WaylandWmCapabilities::empty(),
+        has_capabilities: false,
+    };
+    let (c1, sz1, _) =
+        commit_pending_configure(6, &mut pending, None, true, LogicalSize::new(800, 600), min, max);
+    assert_eq!(sz1, LogicalSize::new(1920, 1080));
+    assert_eq!(pending.new_size, (None, None));
+
+    // Decoration-only configure (no new toplevel size) must preserve 1920x1080.
+    pending.decoration_mode = XdgDecorationMode::Server;
+    let (c2, sz2, _) = commit_pending_configure(6, &mut pending, Some(c1), true, sz1, min, max);
+    assert_eq!(sz2, LogicalSize::new(1920, 1080));
+
+    // Capability-only configure (no new toplevel size) must also preserve 1920x1080.
+    pending.capabilities = WaylandWmCapabilities::MAXIMIZE;
+    pending.has_capabilities = true;
+    let (c3, sz3, _) = commit_pending_configure(6, &mut pending, Some(c2), true, sz2, min, max);
+    assert_eq!(sz3, LogicalSize::new(1920, 1080));
+
+    // Partial update while maximized updates the supplied axis and preserves the omitted axis.
+    pending.new_size = (Some(2560), None);
+    let (c4, sz4, _) = commit_pending_configure(6, &mut pending, Some(c3), true, sz3, min, max);
+    assert_eq!(sz4, LogicalSize::new(2560, 1080));
+
+    // Fullscreen and tiled states preserve oversized confirmed geometry; resizing and maximized
+    // preserve undersized confirmed geometry without expanding to client min.
+    for states in [XdgWindowStates::FULLSCREEN, XdgWindowStates::TILED_LEFT] {
+        let cfg = PendingConfigure {
+            states,
+            suggested_bounds: Some((1200, 700)),
+            ..PendingConfigure::default()
+        };
+        assert_eq!(
+            resolve_configure_size(cfg, true, LogicalSize::new(1920, 1080), min, max),
+            LogicalSize::new(1920, 1080)
+        );
+    }
+    for states in [XdgWindowStates::MAXIMIZED, XdgWindowStates::RESIZING] {
+        let cfg = PendingConfigure { states, ..PendingConfigure::default() };
+        assert_eq!(
+            resolve_configure_size(cfg, true, LogicalSize::new(320, 200), min, max),
+            LogicalSize::new(320, 200)
+        );
+    }
+
+    // Leaving maximized to floating with a size-less configure re-applies client max/bounds.
+    pending.states = XdgWindowStates::ACTIVATED;
+    pending.suggested_bounds = None;
+    let (_, sz5, _) = commit_pending_configure(
+        6,
+        &mut pending,
+        Some(c4),
+        true,
+        LogicalSize::new(1920, 1080),
+        min,
+        max,
+    );
+    assert_eq!(sz5, LogicalSize::new(1280, 720));
+
+    // Oversized/zero stored extents still clamp into 1..=i32::MAX when preserving.
+    let max_cfg = PendingConfigure { states: XdgWindowStates::MAXIMIZED, ..PendingConfigure::default() };
+    assert_eq!(
+        resolve_configure_size(max_cfg, true, LogicalSize::new(u32::MAX, 0), min, max),
+        LogicalSize::new(i32::MAX as u32, 1)
+    );
+}
+
+#[test]
+fn request_inner_size_clamps_to_configured_bounds_during_resizing() {
+    let resizing = Some(ConfirmedConfigure {
+        states: XdgWindowStates::ACTIVATED | XdgWindowStates::RESIZING,
+        ..ConfirmedConfigure::default()
+    });
+    let floating = Some(ConfirmedConfigure {
+        states: XdgWindowStates::ACTIVATED,
+        ..ConfirmedConfigure::default()
+    });
+
+    // Entering RESIZING with 1000x800 sets both ceilings.
+    let b1 = resolve_resize_bounds(
+        XdgWindowStates::RESIZING,
+        (Some(1000), Some(800)),
+        (None, None),
+    );
+    assert_eq!(b1, (Some(1000), Some(800)));
+    assert_eq!(
+        clamp_requested_inner_size(LogicalSize::new(1200, 950), resizing, b1),
+        LogicalSize::new(1000, 800)
+    );
+    // Smaller requests stay intact (e.g. cell/aspect snapping), and later requests up to the
+    // compositor ceiling remain allowed.
+    assert_eq!(
+        clamp_requested_inner_size(LogicalSize::new(640, 480), resizing, b1),
+        LogicalSize::new(640, 480)
+    );
+    assert_eq!(
+        clamp_requested_inner_size(LogicalSize::new(950, 850), resizing, b1),
+        LogicalSize::new(950, 800)
+    );
+
+    // Size-less configure during RESIZING preserves the active ceiling; a newer configure updates it.
+    let b2 = resolve_resize_bounds(XdgWindowStates::RESIZING, (None, None), b1);
+    assert_eq!(b2, (Some(1000), Some(800)));
+    let b3 = resolve_resize_bounds(XdgWindowStates::RESIZING, (Some(700), Some(600)), b2);
+    assert_eq!(b3, (Some(700), Some(600)));
+    assert_eq!(
+        clamp_requested_inner_size(LogicalSize::new(900, 500), resizing, b3),
+        LogicalSize::new(700, 500)
+    );
+
+    // Partial and zero/omitted bounds clamp only non-zero axes (plus 1..=i32::MAX).
+    let partial = resolve_resize_bounds(XdgWindowStates::RESIZING, (Some(1000), None), (None, None));
+    assert_eq!(
+        clamp_requested_inner_size(LogicalSize::new(1200, 900), resizing, partial),
+        LogicalSize::new(1000, 900)
+    );
+    assert_eq!(
+        clamp_requested_inner_size(LogicalSize::new(1200, 900), resizing, (Some(0), None)),
+        LogicalSize::new(1200, 900)
+    );
+    assert_eq!(
+        clamp_requested_inner_size(LogicalSize::new(u32::MAX, 0), resizing, (Some(u32::MAX), Some(800))),
+        LogicalSize::new(i32::MAX as u32, 1)
+    );
+
+    // Exiting RESIZING clears the bounds so requests are no longer clamped.
+    let cleared = resolve_resize_bounds(XdgWindowStates::ACTIVATED, (Some(700), Some(600)), b3);
+    assert_eq!(cleared, (None, None));
+    assert_eq!(
+        clamp_requested_inner_size(LogicalSize::new(1200, 950), floating, cleared),
+        LogicalSize::new(1200, 950)
+    );
+    assert_eq!(
+        clamp_requested_inner_size(LogicalSize::new(1200, 950), floating, b3),
+        LogicalSize::new(1200, 950)
     );
 }

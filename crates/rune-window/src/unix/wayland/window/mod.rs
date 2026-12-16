@@ -36,7 +36,7 @@ use super::output::OutputInfo;
 use super::state::ActivationTokenData;
 use super::{logical_to_physical_rounded, make_window_id};
 use self::configure::{
-    ConfirmedConfigure, XdgSizeConstraints, XdgWindowStates, clamp_xdg_size,
+    ConfirmedConfigure, XdgSizeConstraints, XdgWindowStates, clamp_requested_inner_size,
     position_within_surface,
 };
 
@@ -215,7 +215,11 @@ impl WindowBackend for WaylandWindow {
         {
             return Some(logical_to_physical_rounded(st.size, st.scale_factor));
         }
-        let logical = clamp_xdg_size(size.to_logical::<u32>(st.scale_factor));
+        let logical = clamp_requested_inner_size(
+            size.to_logical::<u32>(st.scale_factor),
+            st.last_configure,
+            st.configured_resize_size,
+        );
         st.size = logical;
         if !st.resizable {
             self.sync_size_constraints(&st);

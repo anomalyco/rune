@@ -43,6 +43,20 @@ impl XdgWindowStates {
         )
     }
 
+    /// Returns whether `maximized` or `fullscreen` is active.
+    #[inline]
+    pub(crate) fn is_maximized_or_fullscreen(self) -> bool {
+        self.intersects(Self::MAXIMIZED.union(Self::FULLSCREEN))
+    }
+
+    /// Returns whether the compositor owns the window geometry or its upper bound (`maximized`,
+    /// `fullscreen`, `tiled`, or `resizing`), so omitted axes on a size-less configure preserve
+    /// the confirmed extent instead of re-applying client `min`/`max` or `suggested_bounds`.
+    #[inline]
+    pub(crate) fn preserves_omitted_size(self) -> bool {
+        self.is_maximized_or_fullscreen() || self.is_tiled() || self.contains(Self::RESIZING)
+    }
+
     pub(crate) const fn tiled_edges(self) -> WaylandTiledEdges {
         WaylandTiledEdges {
             top: self.contains(Self::TILED_TOP),
@@ -298,7 +312,7 @@ impl ConfirmedConfigure {
     /// `xdg_surface.set_window_geometry`.
     #[inline]
     pub(crate) fn is_maximized_or_fullscreen(self) -> bool {
-        self.states.intersects(XdgWindowStates::MAXIMIZED.union(XdgWindowStates::FULLSCREEN))
+        self.states.is_maximized_or_fullscreen()
     }
 
     pub(crate) fn wm_state(self, xdg_toplevel_version: u32) -> WaylandWmState {
@@ -365,13 +379,55 @@ pub(crate) fn evaluate_configure(
     ConfigureOutcome { resized, occluded }
 }
 
+/// Tracks the compositor-configured `RESIZING` upper bounds `(max_width, max_height)`.
+///
+/// Per `xdg-shell`, while `RESIZING` is set, positive configured dimensions act as maximums the
+/// client must not exceed. Omitted (`None` or `0`) axes keep the active `RESIZING` ceiling so a
+/// decoration-only or capability-only configure does not drop it; clearing `RESIZING` clears both.
+#[inline]
+pub(crate) fn resolve_resize_bounds(
+    states: XdgWindowStates,
+    new_size: (Option<u32>, Option<u32>),
+    previous_bounds: (Option<u32>, Option<u32>),
+) -> (Option<u32>, Option<u32>) {
+    if !states.contains(XdgWindowStates::RESIZING) {
+        return (None, None);
+    }
+    (
+        new_size.0.filter(|&v| v > 0).map(clamp_xdg_extent).or(previous_bounds.0),
+        new_size.1.filter(|&v| v > 0).map(clamp_xdg_extent).or(previous_bounds.1),
+    )
+}
+
+/// Clamps a client-requested logical window size into `1..=i32::MAX` and, while `RESIZING` is
+/// active, to any non-zero compositor-configured maximum axis per `xdg-shell`.
+#[inline]
+pub(crate) fn clamp_requested_inner_size(
+    requested: LogicalSize<u32>,
+    last_configure: Option<ConfirmedConfigure>,
+    configured_resize_size: (Option<u32>, Option<u32>),
+) -> LogicalSize<u32> {
+    let mut size = clamp_xdg_size(requested);
+    if last_configure.is_some_and(|c| c.states.contains(XdgWindowStates::RESIZING)) {
+        if let Some(max_w) = configured_resize_size.0.filter(|&v| v > 0) {
+            size.width = size.width.min(clamp_xdg_extent(max_w));
+        }
+        if let Some(max_h) = configured_resize_size.1.filter(|&v| v > 0) {
+            size.height = size.height.min(clamp_xdg_extent(max_h));
+        }
+    }
+    size
+}
+
 /// Resolves the target logical size for an `xdg_surface.configure` cycle.
 ///
 /// Positive compositor-supplied axes are obeyed directly (clamped only to `1..=i32::MAX`) so
 /// client `min`/`max` bounds never override or exceed `maximized`, `fullscreen`, `tiled`, or
-/// `resizing` configures and trigger `invalid_surface_state`. Omitted (`None` or `0`) axes are
-/// client-chosen: they start from `current_size` and clamp to `suggested_bounds` and the
-/// normalized size constraints.
+/// `resizing` configures and trigger `invalid_surface_state`. While the toplevel stays in one of
+/// those compositor-sized states, omitted (`None` or `0`) axes (for example on a decoration-only
+/// or capability-only configure) preserve `current_size` without re-applying `suggested_bounds` or
+/// client `min`/`max`. Otherwise, omitted axes are client-chosen and clamp to `suggested_bounds`
+/// and the normalized size constraints.
 pub(crate) fn resolve_configure_size(
     pending: PendingConfigure,
     resizable: bool,
@@ -379,6 +435,12 @@ pub(crate) fn resolve_configure_size(
     min_inner_size: Option<LogicalSize<u32>>,
     max_inner_size: Option<LogicalSize<u32>>,
 ) -> LogicalSize<u32> {
+    if pending.states.preserves_omitted_size() {
+        return LogicalSize::new(
+            clamp_xdg_extent(pending.new_size.0.filter(|&v| v > 0).unwrap_or(current_size.width)),
+            clamp_xdg_extent(pending.new_size.1.filter(|&v| v > 0).unwrap_or(current_size.height)),
+        );
+    }
     let constraints =
         resolve_xdg_size_constraints(resizable, current_size, min_inner_size, max_inner_size);
     let (bounds_w, bounds_h) = pending.suggested_bounds.unwrap_or((0, 0));
