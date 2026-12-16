@@ -24,7 +24,7 @@ use crate::unix::EventSink;
 use crate::unix::xkb;
 
 use super::connection::XConnection;
-use super::dnd::{Dnd, DndState};
+use super::dnd::{Dnd, DndDataParseError, DndState};
 use super::input::DeviceValuators;
 use super::make_window_id;
 use super::window::{X11WindowInner, X11WindowState};
@@ -42,7 +42,7 @@ pub(crate) struct X11EventProcessor {
     pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
     pub(crate) composing_windows: HashSet<u32>,
     pub(crate) ime_generations: HashMap<u32, u64>,
-    pub(crate) pressed_keys: HashSet<u8>,
+    pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) active_window: Option<u32>,
     pub(crate) device_events: DeviceEvents,
     pub(crate) events_sink: EventSink,
@@ -396,8 +396,10 @@ impl X11EventProcessor {
 
         if ev.type_ == atoms.WM_PROTOCOLS && ev.format == 32 {
             if data[0] == atoms.WM_DELETE_WINDOW {
-                self.events_sink
-                    .push_window_event(WindowEvent::CloseRequested, make_window_id(ev.window));
+                if windows.contains_key(&ev.window) {
+                    self.events_sink
+                        .push_window_event(WindowEvent::CloseRequested, make_window_id(ev.window));
+                }
                 return;
             }
             if data[0] == atoms._NET_WM_PING {
@@ -428,11 +430,18 @@ impl X11EventProcessor {
             }
         }
 
+        if ev.format != 32 || !windows.contains_key(&ev.window) {
+            return;
+        }
+
         if ev.type_ == atoms.XdndEnter {
-            self.dnd.reset();
             let source = data[0];
             let flags = data[1];
             let version = flags >> 24;
+            if version > 5 || source == x11::NONE {
+                return;
+            }
+            self.dnd.reset();
             self.dnd.version = Some(version);
             let has_type_list = (flags & 1) != 0;
             let types = if has_type_list {
@@ -444,6 +453,13 @@ impl X11EventProcessor {
             self.dnd.source_window = Some(source);
         } else if ev.type_ == atoms.XdndPosition {
             let source = data[0];
+            if self.dnd.source_window != Some(source) {
+                if source != x11::NONE {
+                    self.dnd.send_status(ev.window, source, DndState::Rejected);
+                    self.xconn.xcb().flush().ok();
+                }
+                return;
+            }
             let time = if self.dnd.version.unwrap_or(0) >= 1 { data[3] } else { x11::CURRENT_TIME };
             let wants_uri = self
                 .dnd
@@ -461,26 +477,34 @@ impl X11EventProcessor {
             }
             self.xconn.xcb().flush().ok();
         } else if ev.type_ == atoms.XdndDrop {
-            let wid = make_window_id(ev.window);
-            let (source, state) = if let Some(source) = self.dnd.source_window {
-                let state = Dnd::finish_state(self.dnd.result.as_ref());
-                if let Some(Ok(ref paths)) = self.dnd.result {
-                    for path in paths {
-                        self.events_sink
-                            .push_window_event(WindowEvent::DroppedFile(path.clone()), wid);
-                    }
+            let source = data[0];
+            if self.dnd.source_window != Some(source) {
+                if source != x11::NONE {
+                    self.dnd.send_finished(ev.window, source, DndState::Rejected);
+                    self.xconn.xcb().flush().ok();
                 }
-                (source, state)
-            } else {
-                (data[0], DndState::Rejected)
-            };
+                return;
+            }
+            let wid = make_window_id(ev.window);
+            let state = Dnd::finish_state(self.dnd.result.as_ref());
+            if let Some(Ok(ref paths)) = self.dnd.result {
+                for path in paths {
+                    self.events_sink
+                        .push_window_event(WindowEvent::DroppedFile(path.clone()), wid);
+                }
+            }
             self.dnd.send_finished(ev.window, source, state);
             self.dnd.reset();
             self.xconn.xcb().flush().ok();
         } else if ev.type_ == atoms.XdndLeave {
-            self.dnd.reset();
-            self.events_sink
-                .push_window_event(WindowEvent::HoveredFileCancelled, make_window_id(ev.window));
+            let source = data[0];
+            if self.dnd.source_window == Some(source) {
+                self.dnd.reset();
+                self.events_sink.push_window_event(
+                    WindowEvent::HoveredFileCancelled,
+                    make_window_id(ev.window),
+                );
+            }
         }
     }
 
@@ -489,21 +513,32 @@ impl X11EventProcessor {
         ev: &xproto::SelectionNotifyEvent,
         windows: &HashMap<u32, Weak<X11WindowInner>>,
     ) {
-        if ev.property != self.xconn.atoms().XdndSelection || !windows.contains_key(&ev.requestor) {
+        let atoms = self.xconn.atoms();
+        if ev.selection != atoms.XdndSelection || !windows.contains_key(&ev.requestor) {
             return;
         }
-        self.dnd.result = None;
-        if let Some(data) = self.dnd.read_data(ev.requestor) {
-            let parsed = Dnd::parse_data(&data);
-            if let Ok(ref paths) = parsed {
-                let wid = make_window_id(ev.requestor);
-                for path in paths {
-                    self.events_sink
-                        .push_window_event(WindowEvent::HoveredFile(path.clone()), wid);
-                }
-            }
-            self.dnd.result = Some(parsed);
+        if ev.property == x11::NONE {
+            self.dnd.result = Some(Err(DndDataParseError::EmptyData));
+            return;
         }
+        if ev.property != atoms.XdndSelection {
+            return;
+        }
+        let parsed = match self.dnd.read_data(ev.requestor) {
+            Some(data) => {
+                let parsed = Dnd::parse_data(&data);
+                if let Ok(ref paths) = parsed {
+                    let wid = make_window_id(ev.requestor);
+                    for path in paths {
+                        self.events_sink
+                            .push_window_event(WindowEvent::HoveredFile(path.clone()), wid);
+                    }
+                }
+                parsed
+            }
+            None => Err(DndDataParseError::EmptyData),
+        };
+        self.dnd.result = Some(parsed);
     }
 
     fn on_configure_notify(
@@ -640,3 +675,6 @@ pub(crate) fn apply_map_notify_state(
     }
     Some(X11WindowInner::apply_mapped_or_visible_state(state))
 }
+
+#[cfg(test)]
+mod tests;
