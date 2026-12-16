@@ -574,7 +574,7 @@ impl Instance {
 
     /// The pixels `[x0, y0, x1, y1)` whose centres lie in the quad `shader.wgsl` (`base_vs`) draws
     /// for this instance, within the reach of its clip and a `w × h` target. Empty (`[0; 4]`) for
-    /// records that rasterize nothing in the uber shader.
+    /// records that rasterize nothing in the uber shader, non-positive targets, or `NaN` bounds.
     #[inline]
     #[doc(hidden)]
     pub fn pixel_bounds(&self, w: i32, h: i32) -> [i32; 4] {
@@ -584,25 +584,26 @@ impl Instance {
         // A rotated glyph gets a 1 px margin for trig rounding between CPU and GPU.
         let Some((x0, y0, x1, y1)) = self.bounds_core::<false>(1.0) else { return [0; 4] };
         // Centres in [lo, hi): the rasterizer's top-left rule.
-        // `ceil(a).min(ceil(b)) == ceil(a.min(b))` for all floats (including NaN), and when
-        // `x0 >= c[0]` or `c[0] <= 0.5` the clip floor cannot exceed `ceil(x0 - 0.5).max(0.0)`.
+        // Reject empty, inverted, or `NaN` quad/clip bounds so `.max`/`.min` cannot mask `NaN`
+        // into viewport edges; infinite spans such as `[-inf, +inf]` still clamp cleanly below.
+        // `ceil(a).min(ceil(b)) == ceil(a.min(b))`, and when `x0 >= c[0]` or `c[0] <= 0.5` the
+        // clip floor cannot exceed `ceil(x0 - 0.5).max(0.0)`.
         let c = self.clip;
-        if !(c[2] > c[0] && c[3] > c[1]) {
+        if !(x1 > x0 && y1 > y0 && c[2] > c[0] && c[3] > c[1]) {
             return [0; 4];
         }
         let x0_ceil = (x0 - 0.5).ceil();
         let y0_ceil = (y0 - 0.5).ceil();
         let px0 = if x0 >= c[0] || c[0] <= 0.5 { x0_ceil } else { x0_ceil.max((c[0] - 0.5).floor()) }.max(0.0);
         let py0 = if y0 >= c[1] || c[1] <= 0.5 { y0_ceil } else { y0_ceil.max((c[1] - 0.5).floor()) }.max(0.0);
-        let px1 = (x1 - 0.5).min(c[2] + 0.5).ceil().min(w as f32);
-        let py1 = (y1 - 0.5).min(c[3] + 0.5).ceil().min(h as f32);
-        if !(px1 > px0 && py1 > py0) {
-            return [0; 4];
-        }
-        let ix0 = (px0 as i32).max(0);
-        let iy0 = (py0 as i32).max(0);
-        let ix1 = (px1 as i32).min(w);
-        let iy1 = (py1 as i32).min(h);
+        let px1 = (x1 - 0.5).min(c[2] + 0.5).ceil();
+        let py1 = (y1 - 0.5).min(c[3] + 0.5).ceil();
+        // Cast with saturating `f32 as i32` before clamping to `0..=w` / `0..=h` so rounding
+        // `w`/`h` through `f32` past `2^24` cannot drop the last column/row or exceed the target.
+        let ix0 = (px0 as i32).clamp(0, w);
+        let iy0 = (py0 as i32).clamp(0, h);
+        let ix1 = (px1 as i32).clamp(0, w);
+        let iy1 = (py1 as i32).clamp(0, h);
         if !(ix1 > ix0 && iy1 > iy0) {
             return [0; 4];
         }

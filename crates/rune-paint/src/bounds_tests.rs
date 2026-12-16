@@ -4,8 +4,8 @@ use bytemuck::Zeroable;
 
 use super::{LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, turned_bounds};
 use crate::{
-    Instance, KIND_EFFECT, KIND_LAYER, KIND_LAYER_END, KIND_RECT, LAYER_PERSPECTIVE_PARAM,
-    LayerSpec, NO_CLIP,
+    Instance, KIND_EFFECT, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, KIND_RECT,
+    LAYER_PERSPECTIVE_PARAM, LayerSpec, NO_CLIP,
 };
 
 fn all_nan(r: [f32; 4]) -> bool {
@@ -228,23 +228,54 @@ fn pixel_bounds_guards_non_positive_and_f32_rounding_overflow() {
         assert_eq!(rect.pixel_bounds(w, h), [0; 4]);
     }
 
-    let odd_hi = (1 << 24) + 3; // rounds up to 16_777_220.0 in f32
-    assert!((odd_hi as f32) as i32 > odd_hi);
+    let wide_clip = [0.0, 0.0, 20_000_000.0, 20_000_000.0];
     let huge = Instance {
         rect: [0.0, 0.0, 20_000_000.0, 20_000_000.0],
         params: [0.0, KIND_RECT, 0.0, 1.0],
-        clip: [0.0, 0.0, 20_000_000.0, 20_000_000.0],
+        clip: wide_clip,
         ..Instance::zeroed()
     };
+
+    let odd_lo = (1 << 24) + 1; // 16_777_217: rounds down to 16_777_216.0 in f32
+    assert!((odd_lo as f32) as i32 < odd_lo);
+    assert_eq!(huge.pixel_bounds(odd_lo, odd_lo), [0, 0, odd_lo, odd_lo]);
+
+    // Upright glyph (zero pad) sitting on the final column/row must not be dropped by `w as f32`.
+    let last_col = Instance {
+        rect: [16_777_216.0, 0.0, 2.0, 100.0],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        clip: wide_clip,
+        ..Instance::zeroed()
+    };
+    assert_eq!(last_col.pixel_bounds(odd_lo, odd_lo), [16_777_216, 0, odd_lo, 100]);
+
+    let last_row = Instance {
+        rect: [0.0, 16_777_216.0, 100.0, 2.0],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        clip: wide_clip,
+        ..Instance::zeroed()
+    };
+    assert_eq!(last_row.pixel_bounds(odd_lo, odd_lo), [0, 16_777_216, 100, odd_lo]);
+
+    let past_lo = Instance {
+        rect: [16_777_218.0, 0.0, 100.0, 100.0],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        clip: wide_clip,
+        ..Instance::zeroed()
+    };
+    assert_eq!(past_lo.pixel_bounds(odd_lo, odd_lo), [0; 4]);
+
+    let odd_hi = (1 << 24) + 3; // 16_777_219: rounds up to 16_777_220.0 in f32
+    assert!((odd_hi as f32) as i32 > odd_hi);
     assert_eq!(huge.pixel_bounds(odd_hi, odd_hi), [0, 0, odd_hi, odd_hi]);
 
-    let past = Instance {
+    let past_hi = Instance {
         rect: [16_777_220.0, 0.0, 100.0, 100.0],
         params: [0.0, KIND_RECT, 0.0, 1.0],
-        clip: [0.0, 0.0, 20_000_000.0, 20_000_000.0],
+        clip: wide_clip,
         ..Instance::zeroed()
     };
-    assert_eq!(past.pixel_bounds(odd_hi, odd_hi), [0; 4]);
+    assert_eq!(past_hi.pixel_bounds(odd_hi, odd_hi), [0; 4]);
 
     let near_max = i32::MAX - 1;
     let giant = Instance {
@@ -254,4 +285,45 @@ fn pixel_bounds_guards_non_positive_and_f32_rounding_overflow() {
         ..Instance::zeroed()
     };
     assert_eq!(giant.pixel_bounds(near_max, near_max), [0, 0, near_max, near_max]);
+    assert_eq!(giant.pixel_bounds(i32::MAX, i32::MAX), [0, 0, i32::MAX, i32::MAX]);
+}
+
+#[test]
+fn pixel_bounds_rejects_nan_and_clamps_infinite_bounds() {
+    let clips = [NO_CLIP, [10.0, 10.0, 200.0, 200.0]];
+    for clip in clips {
+        let base = Instance::begin_layer([10.0, 20.0, 30.0, 40.0], clip, LayerSpec::default());
+        assert_eq!(base.affine([f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]).pixel_bounds(640, 480), [0; 4]);
+        assert_eq!(base.affine([1.0, 0.0, 0.0, 1.0, f32::NAN, 0.0]).pixel_bounds(640, 480), [0; 4]);
+        assert_eq!(
+            base.affine([f32::INFINITY, f32::NEG_INFINITY, 0.0, 1.0, 0.0, 0.0])
+                .pixel_bounds(640, 480),
+            [0; 4],
+        );
+        assert_eq!(base.turned(f32::NAN, [0.0, 0.0]).pixel_bounds(640, 480), [0; 4]);
+        assert_eq!(base.turned(f32::INFINITY, [0.0, 0.0]).pixel_bounds(640, 480), [0; 4]);
+        assert_eq!(base.turned(0.5, [f32::NAN, 0.0]).pixel_bounds(640, 480), [0; 4]);
+    }
+
+    for i in 0..4 {
+        let mut r = [10.0, 20.0, 30.0, 40.0];
+        r[i] = f32::NAN;
+        let inst = Instance {
+            rect: r,
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        };
+        assert_eq!(inst.pixel_bounds(640, 480), [0; 4]);
+    }
+
+    // Overflowing affine transform maps `[-11, -11, 11, 11]` to `[-inf, -inf, +inf, +inf]`
+    // without indeterminate `0.0 * inf`; infinite spans clamp cleanly to the viewport.
+    let inf_layer = Instance::begin_layer(
+        [-10.0, -10.0, 20.0, 20.0],
+        [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY],
+        LayerSpec::default(),
+    )
+    .affine([f32::MAX, 0.0, 0.0, f32::MAX, 0.0, 0.0]);
+    assert_eq!(inf_layer.pixel_bounds(640, 480), [0, 0, 640, 480]);
 }
