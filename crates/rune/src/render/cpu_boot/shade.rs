@@ -13,7 +13,9 @@ pub(super) use image::image;
 pub(super) use image_sample::{
     ImageRow, PreparedImage, is_span_opaque, swizzle_opaque_rgba_to_bgra,
 };
-pub(super) use shadow::{SHADOW_INSIDE, inset_shadow_row, shadow_cov, shadow_row};
+#[cfg(test)]
+pub(super) use shadow::shadow_cov;
+pub(super) use shadow::{SHADOW_INSIDE, inset_shadow_row, shadow_cov_dithered, shadow_row};
 
 use rune_paint::dither::{dither_alpha, dither_gradient};
 
@@ -379,7 +381,19 @@ pub(super) fn has_sides(i: &Instance) -> bool {
 /// The colour (premultiplied, before the clip) of one of the box kinds (`KIND_RECT`,
 /// `KIND_SHADOW`, `KIND_INSET`, `KIND_GRADIENT`, `KIND_SEGMENT`, `KIND_TRIANGLE`, `KIND_DASHED`,
 /// `KIND_RADIAL`) at pixel centre `p`: the `fs` branch for its kind.
-pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2], dither: bool, srgb_blend: bool) -> [f32; 4] {
+#[inline]
+pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
+    boxes_dithered(i, kind, p, false, true)
+}
+
+/// [`boxes`] with optional element-local TPDF dithering (`srgb_blend` selects the gradient space).
+pub(super) fn boxes_dithered(
+    i: &Instance,
+    kind: Kind,
+    p: [f32; 2],
+    dither: bool,
+    srgb_blend: bool,
+) -> [f32; 4] {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let center = [i.rect[0] + half[0], i.rect[1] + half[1]];
     let local = [p[0] - i.rect[0], p[1] - i.rect[1]];

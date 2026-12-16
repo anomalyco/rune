@@ -252,7 +252,7 @@ impl Painter<'_, '_> {
                         *s
                     };
                     let c = if (oa..ob).contains(&x) {
-                        shade::shadow_cov(i, &row, px, cov, dither_shadow)
+                        shade::shadow_cov_dithered(i, &row, px, cov, dither_shadow)
                     } else {
                         let raw_px = i.fill.map(|v| v * cov);
                         if dither_shadow { dither_alpha(raw_px, [px - i.rect[0], local_y]) } else { raw_px }

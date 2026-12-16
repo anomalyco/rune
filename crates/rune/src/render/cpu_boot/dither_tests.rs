@@ -76,7 +76,7 @@ fn ref_paint(instances: &[Instance], size: (u32, u32), clear: [f32; 4], dither: 
             let py = y as f32 + 0.5;
             for x in b[0] as u32..b[2] as u32 {
                 let px = x as f32 + 0.5;
-                let col = shade::boxes(i, kind, [px, py], dither, true);
+                let col = shade::boxes_dithered(i, kind, [px, py], dither, true);
                 if col == [0.0; 4] {
                     continue;
                 }
@@ -420,4 +420,62 @@ fn integer_translation_is_grain_stable_and_stationary_shadow_does_not_smear() {
         assert!(painted.scrolled.is_some(), "step {step}: expected ScrollBlit for moving rows");
         assert_eq!(buf, paint_once(&insts, s_size, DARK_CLEAR, true, 1).0, "step {step}: stationary shadow smeared");
     }
+}
+
+#[test]
+fn fractional_origin_dithered_scroll_matches_fresh_paint() {
+    let old_y = 32.500_004_f32;
+    let new_y = old_y + 64.0;
+    assert_eq!(new_y, 96.5, "expected f32 rounding to turn 32.500004 + 64 into exact 96.5");
+    assert_ne!((64.5_f32 - old_y).floor(), (128.5_f32 - new_y).floor());
+
+    let shadow_at = |x: f32, y: f32| Instance {
+        params: [0.0, KIND_SHADOW, 4.0, 1.0],
+        ..make_inst(KIND_SHADOW, [x, y, 64.0, 64.0], [0.0, 0.0, 0.0, 0.45])
+    };
+    assert!(!scroll::dither_shift_exact(&shadow_at(16.0, new_y), &shadow_at(16.0, old_y), 0, 64));
+    let far = 16_777_216.0_f32;
+    assert_eq!(far + 1.0, far);
+    assert!(!scroll::dither_shift_exact(&shadow_at(16.0, far + 1.0), &shadow_at(16.0, far), 0, 1));
+    assert!(scroll::dither_shift_exact(&shadow_at(12.5, 96.0), &shadow_at(12.5, 32.0), 0, 64));
+    assert!(scroll::dither_shift_exact(&shadow_at(16.0, 32.0), &shadow_at(16.0, -32.0), 0, 64));
+
+    let size = (384, 320);
+    let clip = [0.0, 0.0, 384.0, 320.0];
+    let build = |offset_y: f32| -> Vec<Instance> {
+        let mut out = vec![make_inst(KIND_RECT, [0.0, 0.0, 384.0, 320.0], DARK_CLEAR)];
+        for row in 0..24u32 {
+            let y = -128.0 + row as f32 * 24.0 + offset_y;
+            let fill = [0.12 + row as f32 * 0.03, 0.20, 0.28, 1.0];
+            out.push(Instance { clip, ..make_inst(KIND_RECT, [0.0, y, 384.0, 18.0], fill) });
+        }
+        out.push(Instance { clip, ..shadow_at(16.0, old_y + offset_y) });
+        out
+    };
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let first = build(0.0);
+    painter
+        .paint(
+            &Scene::new(&first, &atlas, &images, size, DARK_CLEAR).dither(true),
+            &mut Target::new(&mut buf, size.0, size.1),
+        )
+        .expect("initial frame");
+    assert_eq!(buf, paint_once(&first, size, DARK_CLEAR, true, 1).0);
+
+    let shifted = build(64.0);
+    let painted = painter
+        .paint(
+            &Scene::new(&shifted, &atlas, &images, size, DARK_CLEAR).dither(true),
+            &mut Target::new(&mut buf, size.0, size.1),
+        )
+        .expect("scrolled frame");
+    assert_eq!(painted.scrolled.map(|(_, d)| d), Some((0, 64)), "expected dy=64 ScrollBlit");
+    assert_eq!(
+        buf,
+        paint_once(&shifted, size, DARK_CLEAR, true, 1).0,
+        "fractional-origin shadow drifted across ScrollBlit",
+    );
 }

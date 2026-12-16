@@ -294,7 +294,18 @@ pub(super) fn shadow_cutout(i: &Instance, p: [f32; 2], mut cov: f32, dither: boo
 }
 
 /// `KIND_SHADOW`'s colour at `px` given its blur `cov` there: cut by its hole, if it has one.
+#[cfg(test)]
 pub(in crate::render::cpu_boot) fn shadow_cov(
+    i: &Instance,
+    row: &ShadowRow,
+    px: f32,
+    cov: f32,
+) -> [f32; 4] {
+    shadow_cutout(i, [px, row.py], cov, false)
+}
+
+/// `KIND_SHADOW`'s colour at `px` given its blur `cov` there, with optional soft-shadow dithering.
+pub(in crate::render::cpu_boot) fn shadow_cov_dithered(
     i: &Instance,
     row: &ShadowRow,
     px: f32,

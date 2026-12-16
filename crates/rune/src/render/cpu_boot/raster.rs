@@ -580,7 +580,7 @@ impl Painter<'_, '_> {
     #[inline]
     fn pixel(&mut self, i: &Instance, kind: Kind, clip: &Clip, whole: (f32, f32), row_alpha: f32, x: u32, y: u32) {
         let p = [x as f32 + 0.5, y as f32 + 0.5];
-        let c = shade::boxes(i, kind, p, self.dither_on(), self.scene.srgb_blend);
+        let c = shade::boxes_dithered(i, kind, p, self.dither_on(), self.scene.srgb_blend);
         if c == [0.0; 4] { return; }
         let a = if p[0] >= whole.0 && p[0] <= whole.1 { row_alpha } else { clip.alpha(p) };
         self.stats.shaded_px += 1;
