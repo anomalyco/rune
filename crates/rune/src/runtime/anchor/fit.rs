@@ -27,7 +27,7 @@ pub(in crate::runtime) fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [
         return None;
     }
     let bound = (own.max(other) - 0.5).floor().max(0.0);
-    bound.is_finite().then_some(bound)
+    (bound.is_finite() && len > bound).then_some(bound)
 }
 
 /// The longest an `anchored_fit` overlay `cross_len` long may be along the cross axis inside
@@ -48,7 +48,28 @@ pub(in crate::runtime) fn cross_fit_bound(a: &Anchor, cross_len: f32, bounds: [f
     if !room.is_finite() || cross_len <= room {
         return None;
     }
-    Some(room.floor().max(0.0))
+    let bound = room.floor().max(0.0);
+    (cross_len > bound).then_some(bound)
+}
+
+/// Converts a window-space fit ceiling `bound` back into unzoomed layout points at zoom `k`,
+/// stepping down by one ULP when division rounds up so `q * k <= bound` holds on later checks.
+#[inline]
+fn unzoom_fit_bound(bound: f32, k: f32) -> Option<f32> {
+    if !bound.is_finite() || !k.is_finite() || k <= 0.0 {
+        return None;
+    }
+    let mut q = bound / k;
+    if !q.is_finite() {
+        return None;
+    }
+    if q <= 0.0 {
+        return Some(0.0);
+    }
+    if q * k > bound {
+        q = q.next_down().max(0.0);
+    }
+    Some(q)
 }
 
 /// Clamps `style`'s width ceiling to `max_w`, lowering any definite `min_width` above `max_w` so
@@ -109,15 +130,14 @@ impl Measurement<'_> {
             let a = if k == 1.0 && a.gap.is_finite() { a } else { zoomed = zoomed_gap(a, k); &zoomed };
             let vertical = matches!(a.side, Side::Top | Side::Bottom);
             let (main_len, cross_len) = if vertical { (n.local.h, n.local.w) } else { (n.local.w, n.local.h) };
+            if !main_len.is_finite() || !cross_len.is_finite() { continue; }
             let main_bound = fit_bound(a, target, main_len * k, bounds)
-                .map(|bound| bound / k)
-                .filter(|v| v.is_finite());
+                .and_then(|bound| unzoom_fit_bound(bound, k));
             let cross_bound = cross_fit_bound(a, cross_len * k, bounds)
-                .map(|bound| bound / k)
-                .filter(|v| v.is_finite());
+                .and_then(|bound| unzoom_fit_bound(bound, k));
             if main_bound.is_none() && cross_bound.is_none() { continue; }
-            let mut style = taffy.style(n.taffy).clone();
-            saved.push((i, style.clone()));
+            let orig = taffy.style(n.taffy);
+            let mut style = orig.clone();
             if let Some(bound) = main_bound {
                 if vertical {
                     clamp_max_height(&mut style, bound);
@@ -132,6 +152,8 @@ impl Measurement<'_> {
                     clamp_max_height(&mut style, bound);
                 }
             }
+            if style == *orig { continue; }
+            saved.push((i, orig.clone()));
             taffy.set_style_and_mark_ancestors(
                 n.taffy,
                 style,
@@ -254,12 +276,13 @@ impl Measurement<'_> {
             .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
         let lx = ax - px;
         let ly = ay - py;
+        let expected_target = [ax, ay, ax + w, ay + h];
+        if !lx.is_finite() || !ly.is_finite() || !rect_all_finite(expected_target) {
+            return is_suppressed(n);
+        }
         let resolved_ok = n.local.x.to_bits() == lx.to_bits()
             && n.local.y.to_bits() == ly.to_bits()
-            && n.target[0].to_bits() == ax.to_bits()
-            && n.target[1].to_bits() == ay.to_bits()
-            && n.target[2].to_bits() == (ax + w).to_bits()
-            && n.target[3].to_bits() == (ay + h).to_bits()
+            && n.target.map(f32::to_bits) == expected_target.map(f32::to_bits)
             && n.cold
                 .get()
                 .and_then(|c| c.rare.get())
@@ -303,8 +326,10 @@ impl Measurement<'_> {
             };
             let vertical = matches!(fa.side, Side::Top | Side::Bottom);
             let (main_len, cross_len) = if vertical { (h, w) } else { (w, h) };
-            if fit_bound(fa, fit_target, main_len * k, fit_bounds).is_some_and(|bound| (bound / k).is_finite())
-                || cross_fit_bound(fa, cross_len * k, fit_bounds).is_some_and(|bound| (bound / k).is_finite())
+            if fit_bound(fa, fit_target, main_len * k, fit_bounds)
+                .is_some_and(|bound| unzoom_fit_bound(bound, k).is_some())
+                || cross_fit_bound(fa, cross_len * k, fit_bounds)
+                    .is_some_and(|bound| unzoom_fit_bound(bound, k).is_some())
             {
                 return false;
             }
@@ -312,3 +337,7 @@ impl Measurement<'_> {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "fit_tests.rs"]
+mod fit_tests;
