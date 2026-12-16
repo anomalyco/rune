@@ -459,6 +459,18 @@ impl RuntimeCore {
         self.scroll.scrolls.values().any(|st| st.direct() || st.moving())
     }
 
+    /// Whether web GPU partial-damage planning should short-circuit to whole-frame rendering
+    /// because any scroll viewport is actively moving or held by a touch scroll.
+    ///
+    /// Covers active touch pan/hold, wheel ease, momentum coast, glide/jump, and the final
+    /// coast-landing snap tick while returning `false` on resting `ScrollMode::Pinned` viewports.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn web_scroll_damage_active(&self) -> bool {
+        self.scrolling()
+            || self.pointer.touch_scroll().is_some()
+            || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion)
+    }
+
     /// Whether any scroll viewport has ongoing scroll motion right now (active touch scroll,
     /// pending direct scroll, momentum coast, glide, or wheel ease). Unlike [`Self::scrolling`],
     /// this does not stay true from the one-step `hand.scrolling` latch after a scroll finishes
