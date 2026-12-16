@@ -8,7 +8,7 @@ use std::ops::Deref;
 use std::os::fd::OwnedFd;
 use std::ptr::{self, NonNull};
 
-use xkbcommon_dl::{
+use rune_xkb::{
     keysyms, xkb_keycode_t, xkb_keymap, xkb_keymap_compile_flags, xkb_keymap_format,
     xkb_keysym_t, xkb_layout_index_t,
 };
@@ -17,7 +17,7 @@ use crate::keyboard::{Key, KeyLocation, NamedKey, NativeKey};
 
 #[cfg(feature = "x11")]
 use super::xkbxh;
-use super::{Keycode, Keysym, LED_INVALID, MOD_INVALID, XkbContext, extra_symbols, xkbh};
+use super::{Keycode, Keysym, MOD_INVALID, XkbContext, xkbh};
 
 #[cfg(feature = "wayland")]
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
@@ -108,13 +108,10 @@ impl XkbKeymap {
         unsafe { (xkbh().xkb_keymap_mod_get_index)(self.keymap.as_ptr(), cname.as_ptr()) }
     }
 
-    /// Returns the LED index for `name`, or [`LED_INVALID`] when absent or unavailable.
+    /// Returns the LED index for `name`, or [`super::LED_INVALID`] when absent.
     pub fn led_get_index(&self, name: &CStr) -> u32 {
-        let Some(led_fn) = extra_symbols().and_then(|e| e.keymap_led_get_index) else {
-            return LED_INVALID;
-        };
         // SAFETY: `self.keymap` is live and `name` is NUL-terminated.
-        unsafe { led_fn(self.keymap.as_ptr(), name.as_ptr()) }
+        unsafe { (xkbh().xkb_keymap_led_get_index)(self.keymap.as_ptr(), name.as_ptr()) }
     }
 
     /// Returns the keysyms bound to `(key, layout, level)`.

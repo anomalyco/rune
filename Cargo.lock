@@ -500,15 +500,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dlib"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
-dependencies = [
- "libloading",
-]
-
-[[package]]
 name = "drag-out"
 version = "0.0.1"
 dependencies = [
@@ -2550,7 +2541,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "windows-sys",
- "xkbcommon-dl",
  "zeroize",
 ]
 
@@ -3194,10 +3184,10 @@ dependencies = [
  "objc2-foundation",
  "raw-window-handle",
  "rune-core",
+ "rune-xkb",
  "wasm-bindgen",
  "web-sys",
  "windows-sys",
- "xkbcommon-dl",
 ]
 
 [[package]]
@@ -4288,25 +4278,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "xkbcommon-dl"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d039de8032a9a8856a6be89cea3e5d12fdd82306ab7c94d74e6deab2460651c5"
-dependencies = [
- "bitflags 2.13.2",
- "dlib",
- "log",
- "once_cell",
- "xkeysym",
-]
-
-[[package]]
-name = "xkeysym"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "yoke"

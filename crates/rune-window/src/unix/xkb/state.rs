@@ -5,7 +5,7 @@
 use std::ffi::{CStr, c_char};
 use std::ptr::NonNull;
 
-use xkbcommon_dl::{
+use rune_xkb::{
     self as xkb, xkb_keycode_t, xkb_keysym_t, xkb_layout_index_t, xkb_mod_mask_t, xkb_state,
     xkb_state_component,
 };
@@ -14,9 +14,7 @@ use crate::keyboard::{ModifiersState, SmolStr};
 
 #[cfg(feature = "x11")]
 use super::xkbxh;
-use super::{
-    Keycode, Keysym, XkbKeymap, extra_symbols, make_string_with, read_utf8_snprintf, xkbh,
-};
+use super::{Keycode, Keysym, XkbKeymap, make_string_with, read_utf8_snprintf, xkbh};
 
 /// Resolved real-modifier bitmasks for virtual modifiers (`Alt`, `Super`, `Hyper`, `Meta`,
 /// `AltGraph`, `ScrollLock`) computed by forward-probing a fresh `xkb_state`.
@@ -201,13 +199,10 @@ impl XkbState {
         }
     }
 
-    /// Returns whether LED index `idx` is active (`false` if unavailable or invalid).
+    /// Returns whether LED index `idx` is active (`false` if invalid).
     pub fn led_index_is_active(&self, idx: u32) -> bool {
-        let Some(led_fn) = extra_symbols().and_then(|e| e.state_led_index_is_active) else {
-            return false;
-        };
         // SAFETY: `self.state` is live; libxkbcommon returns 1 if active, 0 if inactive, -1 if invalid.
-        unsafe { led_fn(self.state.as_ptr(), idx) == 1 }
+        unsafe { (xkbh().xkb_state_led_index_is_active)(self.state.as_ptr(), idx) == 1 }
     }
 
     /// Returns the active layout index for `key`.
