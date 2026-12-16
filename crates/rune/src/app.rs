@@ -725,3 +725,4 @@ mod memory_tests;
 mod tests;
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
 mod try_run_tests;
+pub(crate) mod shared_runtime;

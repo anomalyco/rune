@@ -1,7 +1,14 @@
 //! [`HostRuntime`]: a host window's runtime, either owned outright or sharing `S` with its
 //! peer windows through a [`SharedRuntime`].
 
-use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use std::num::NonZeroU64;
+use std::rc::Rc;
+
+use super::SharedWindowDefaults;
+use crate::runtime::shared_state::{SharedRuntime, SharedState};
+use crate::runtime::{AppDriver, Runtime, RuntimeCore, Waker};
+use crate::{SharedWindowSpec, Tx};
 
 #[cfg(debug_assertions)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

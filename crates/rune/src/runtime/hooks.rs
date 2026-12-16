@@ -27,6 +27,8 @@ mod shader;
 mod shell;
 mod virtuals;
 
+pub(crate) use super::input::app_drag::global as app_drag_global;
+
 #[cfg(target_os = "windows")]
 pub(crate) use edit::{ime_install, ime_take_layout_changed, prewarm_win32_ime};
 #[cfg(target_os = "macos")]

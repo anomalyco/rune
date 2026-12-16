@@ -263,7 +263,7 @@ fn multiple_requests_honor_last_call_and_survive_close_and_same_turn_open() {
     first.focus_window("panel-a");
     let mut second = Tx::default();
     second.focus_window("main");
-    crate::runtime::input::action::merge(&mut first, second);
+    crate::runtime::action::merge(&mut first, second);
     assert_eq!(
         first.take_cold(|c| &mut c.focus_window).map(|(_, k)| k),
         Some("main".into()),

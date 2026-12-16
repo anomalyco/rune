@@ -1,0 +1,17 @@
+//! Host-owned shared-state defaults, [`HostRuntime`], and headless multi-window and lifecycle
+//! attachments for [`crate::App`] and [`crate::Runtime`].
+//!
+//! Keeps host types (`App`, `SharedWindowSpec`, `AnyWindowSpec`, `WindowHandle`,
+//! `app::Shared`, `quit::CleanupBarrier`) out of `crate::runtime::shared_state`. Inherent
+//! `impl<S: 'static> Runtime<S>` entrypoints remain in `crate::runtime::api::host_ext` so
+//! extracting `rune-runtime` avoids `E0116` coherence violations.
+
+mod defaults;
+pub(crate) mod headless;
+pub(crate) mod headless_lifecycle;
+mod host_runtime;
+
+pub(crate) use defaults::SharedWindowDefaults;
+pub(crate) use headless::HeadlessSharedState;
+pub(crate) use headless_lifecycle::HeadlessLifecycle;
+pub(crate) use host_runtime::HostRuntime;

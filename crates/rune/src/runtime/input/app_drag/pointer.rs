@@ -1,6 +1,6 @@
 //! Pointer input for arming, moving, releasing, and cancelling an in-app drag.
 
-use crate::app_drag::ActiveAppDrag;
+use super::global::ActiveAppDrag;
 
 use super::{
     Action, AppDragAction, AppDragEffect, AppDragEvent, AppDragId, AppDragPhase, DragPayload,
@@ -18,7 +18,7 @@ impl RuntimeCore {
         );
         for effect in effects {
             if let AppDragEffect::Finish { id, source_path, outcome } = effect {
-                crate::app_drag::clear_global_if_owner(self.pointer.app_drag.window_id, id);
+                super::global::clear_global_if_owner(self.pointer.app_drag.window_id, id);
                 self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
                     path: source_path,
                     outcome,
@@ -64,8 +64,8 @@ impl RuntimeCore {
         let (grab_offset, source_size, prepared) = self.init_app_drag_preview(i, origin, &spec);
         let handoff = self.capture_app_drag_handoff(i, origin, grab_offset);
         let can_drag_out = handoff.has_drag_out();
-        let (id, source_window) = (crate::app_drag::alloc_drag_id(), self.pointer.app_drag.window_id);
-        crate::app_drag::publish_global(ActiveAppDrag {
+        let (id, source_window) = (super::global::alloc_drag_id(), self.pointer.app_drag.window_id);
+        super::global::publish_global(ActiveAppDrag {
             id, payload: payload.clone(), preview: spec.preview, source_window,
             source_path: path.to_owned(), grab_offset, source_size, can_drag_out, prepared,
         });
@@ -93,7 +93,7 @@ impl RuntimeCore {
     /// window or cross-window).
     pub(in crate::runtime::input) fn app_drag_pointer_move(&mut self, x: f32, y: f32) {
         self.pointer.app_drag.preview.set_pointer_left(false);
-        let Some(active) = crate::app_drag::peek_global() else { return };
+        let Some(active) = super::global::peek_global() else { return };
         self.queue_app_drag_hover_move(active.id, active.payload, (x, y));
     }
 
@@ -138,7 +138,7 @@ impl RuntimeCore {
         let screen = outside.then(|| self.screen_at(x, y)).flatten();
         if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
             let id = *id;
-            if crate::app_drag::take_global_if_id(id).is_some() {
+            if super::global::take_global_if_id(id).is_some() {
                 self.pointer.app_drag.handoff = None;
                 let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Release);
                 for effect in effects {
@@ -157,7 +157,7 @@ impl RuntimeCore {
             }
             return true;
         }
-        if let Some(active) = crate::app_drag::take_global() {
+        if let Some(active) = super::global::take_global() {
             self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::Drop {
                 id: active.id,
                 payload: active.payload,
@@ -183,7 +183,7 @@ impl RuntimeCore {
         }
         if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
             let id = *id;
-            let cleared = crate::app_drag::clear_global_if_owner(self.pointer.app_drag.window_id, id);
+            let cleared = super::global::clear_global_if_owner(self.pointer.app_drag.window_id, id);
             if !cleared {
                 self.app_drag_pointer_leave();
                 return false;
@@ -202,9 +202,9 @@ impl RuntimeCore {
             }
             return true;
         }
-        if escaped && let Some(active) = crate::app_drag::take_global() {
+        if escaped && let Some(active) = super::global::take_global() {
             self.app_drag_pointer_leave();
-            crate::app_drag::push_pending_end(
+            super::global::push_pending_end(
                 active.source_window,
                 active.id,
                 PayloadDragOutcome::Escaped,

@@ -1,16 +1,7 @@
 #[cfg(any(test, target_arch = "wasm32"))]
 use serde_json::{Map, Value, json};
-use crate::runtime::Runtime;
 pub use rune_el::web_image::{WebImageClip, WebImageDraw};
 pub(crate) use rune_el::web_image::{WebImage, css_fit, css_position};
-
-impl<S> Runtime<S> {
-    /// Visible [`El::web_image`] / [`El::web_image_fit`] elements from the last built frame, in
-    /// paint order and CSS pixels.
-    pub fn web_images(&self) -> &[WebImageDraw] {
-        self.core().web_images()
-    }
-}
 
 /// Rounds `v` to 0.01 CSS pixels so bridge JSON stays compact and avoids float noise.
 #[cfg(any(test, target_arch = "wasm32"))]

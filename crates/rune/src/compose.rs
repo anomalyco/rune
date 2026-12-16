@@ -639,13 +639,21 @@ pub(crate) fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<Effe
     effect_slots_in(instances).find(|slot| slot.mark == mark)
 }
 
-impl<S: 'static> Runtime<S> {
-    #[inline] pub fn effect_slots(&self) -> impl Iterator<Item = EffectSlot<'_>> { effect_slots_in(&self.instances) }
-    #[inline] pub fn effect_slot(&self, mark: u32) -> Option<EffectSlot<'_>> { find_effect_slot(&self.instances, mark) }
-}
-
 pub fn is_glyph(i: &Instance) -> bool {
     i.kind() == Some(Kind::Glyph)
+}
+
+impl<S: 'static> Frame<'_, S> {
+    /// Current Extended Dynamic Range (EDR) headroom of the display hosting this window, for
+    /// tone-mapping wide-color content inside [`Compositor::render`](crate::Compositor::render).
+    ///
+    /// Matches [`Runtime::edr_headroom`](crate::Runtime::edr_headroom) and defaults to
+    /// [`EdrHeadroom::SDR`](crate::EdrHeadroom::SDR) (`1.0`) when unavailable or in headless runs
+    /// until overridden with [`Runtime::set_edr_headroom`](crate::Runtime::set_edr_headroom).
+    #[inline(always)]
+    pub fn edr_headroom(&self) -> crate::EdrHeadroom {
+        self.rt.edr_headroom()
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -3,19 +3,6 @@ use crate::runtime::RuntimeCore;
 pub use rune_el::runtime::cx::edr_headroom::EdrHeadroom;
 use rune_el::runtime::cx::edr_headroom::sanitize_factor;
 
-impl<S> crate::compose::Frame<'_, S> {
-    /// Current Extended Dynamic Range (EDR) headroom of the display hosting this window, for
-    /// tone-mapping wide-color content inside [`Compositor::render`](crate::Compositor::render).
-    ///
-    /// Matches [`Runtime::edr_headroom`](crate::Runtime::edr_headroom) and defaults to
-    /// [`EdrHeadroom::SDR`] (`1.0`) when unavailable or in headless runs until overridden with
-    /// [`Runtime::set_edr_headroom`](crate::Runtime::set_edr_headroom).
-    #[inline(always)]
-    pub fn edr_headroom(&self) -> EdrHeadroom {
-        self.rt.edr_headroom()
-    }
-}
-
 impl RuntimeCore {
     /// Current stored [`EdrHeadroom`] for this window (`EdrHeadroom::SDR` by default).
     #[inline]

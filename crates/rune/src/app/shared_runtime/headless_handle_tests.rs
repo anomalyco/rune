@@ -207,7 +207,7 @@ fn handle_open_shared_window_hosts_secondary_and_matches_tx_semantics() {
         assert!(!w.srgb_blend(), "inherits App::srgb_blend(false)");
         assert_eq!(w.font_smoothing(), FontSmoothing::Off);
         assert!(!w.wheel_glide(), "inherits App::wheel_glide(false)");
-        assert_eq!(w.host.window_pixels, Some((320, 48)));
+        assert_eq!(w.core().window_pixels_for_test(), Some((320, 48)));
         w.frame(0.0);
         w.find("early-0").is_some()
     });
@@ -421,7 +421,7 @@ fn setup_waker_and_handle_are_thread_safe_and_cancel_cached_timer_frame() {
 
     // Baseline: resting_wake poll that changes state caches its poll so frame does not double-poll.
     rt.state.change_next_poll = true;
-    let due = rt.frame.wake_deadlines().last().copied().unwrap();
+    let due = rt.core().wake_deadlines_for_test().last().copied().unwrap();
     rt.frame.test_clock_mut().unwrap().seek(due + 1e-4);
     assert_eq!(rt.resting_wake(), Some(true));
     rt.resting_wake_frame(true);
@@ -432,7 +432,7 @@ fn setup_waker_and_handle_are_thread_safe_and_cancel_cached_timer_frame() {
     // With setup's waker fired from a background thread before frame, cached timer poll is cancelled.
     let waker = rt.state.waker.clone().expect("setup received waker");
     rt.state.change_next_poll = true;
-    let due = rt.frame.wake_deadlines().last().copied().unwrap();
+    let due = rt.core().wake_deadlines_for_test().last().copied().unwrap();
     rt.frame.test_clock_mut().unwrap().seek(due + 1e-4);
     assert_eq!(rt.resting_wake(), Some(true));
     rt.resting_wake_frame(true);

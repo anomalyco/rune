@@ -10,9 +10,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{SharedWindowDefaults, shared_window_parts};
-use crate::runtime::{Env, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx};
-use crate::{CloseResponse, SharedWindowSpec, WindowHandle};
+use super::SharedWindowDefaults;
+use crate::runtime::shared_state::shared_window_parts;
+use crate::runtime::{Env, Runtime, RuntimeCore, RuntimeHooks};
+use crate::{CloseResponse, KeyEvent, SharedWindowSpec, Tx, WindowHandle};
+pub(crate) use secondary::HeadlessSecondaryExt;
+pub(super) use secondary::HeadlessSecondaryOps;
 
 /// Bound on chained open/close/handle drain passes within one turn.
 const MAX_DRAIN_PASSES: usize = 8;
@@ -185,7 +188,7 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         }
         let hidden = !spec.options.visible;
         if hidden {
-            core.frame.live.set_visible(false);
+            core.set_live_lane_visible(false);
         }
         hooks.shared_windows = Some(Box::new(HeadlessSharedState::Secondary { mutated: false }));
         Self {
@@ -263,12 +266,52 @@ impl<S: 'static> Drop for WindowSwapGuard<'_, S> {
     }
 }
 
-impl<S: 'static> Runtime<S> {
+/// Host-side implementation of headless shared-window operations, forwarded from inherent
+/// `Runtime<S>` methods in `crate::runtime::api::host_ext`.
+pub(crate) trait HeadlessSharedExt<S: 'static> {
+    fn attach_headless_shared_windows(
+        &mut self,
+        shared: Arc<crate::app::Shared<S>>,
+        woken: Arc<AtomicBool>,
+        defaults: SharedWindowDefaults,
+        env: Env,
+        startup: Vec<(SharedWindowSpec<S>, WindowHandle)>,
+    );
+    fn drain_headless_handle_updates(&mut self);
+    #[cfg(test)]
+    fn headless_handle_woken(&self) -> bool;
+    fn shared_window_keys(&self) -> Vec<&str>;
+    fn focused_window_key(&self) -> Option<&str>;
+    fn with_window<R>(&mut self, key: &str, f: impl FnOnce(&mut Runtime<S>) -> R) -> Option<R>;
+    fn request_close_window(&mut self, key: &str) -> bool;
+    fn sync_headless_primary_focus(&mut self, focused: bool);
+    fn close_headless_shared_window_queue(&self);
+    fn drain_headless_shared_windows(&mut self);
+}
+
+pub(super) trait HeadlessSharedPriv<S: 'static> {
+    fn headless_host(&self) -> Option<&HeadlessSharedWindows<S>>;
+    fn headless_host_mut(&mut self) -> Option<&mut HeadlessSharedWindows<S>>;
+    fn with_secondary_index<R>(
+        &mut self,
+        idx: usize,
+        sync_revision: bool,
+        f: impl FnOnce(&mut Runtime<S>) -> R,
+    ) -> R;
+    fn drain_headless_handle_updates_cold(&mut self);
+    fn drain_headless_shared_windows_cold(&mut self);
+    fn sync_headless_focus(&mut self, secondary: Option<usize>, focused: bool);
+    fn blur_other_headless_windows(&mut self, keep_secondary: Option<usize>) -> bool;
+    fn drain_pending_focus_window(&mut self) -> bool;
+    fn focus_headless_window(&mut self, key: &str) -> bool;
+}
+
+impl<S: 'static> HeadlessSharedExt<S> for Runtime<S> {
     /// Attaches headless `AppHandle` delivery and shared-window hosting to a primary runtime built
     /// by [`App::headless_runtime`](crate::App::headless_runtime) and materializes any startup
     /// [`App::shared_window`](crate::App::shared_window) or
     /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) specs.
-    pub(crate) fn attach_headless_shared_windows(
+    fn attach_headless_shared_windows(
         &mut self,
         shared: Arc<crate::app::Shared<S>>,
         woken: Arc<AtomicBool>,
@@ -279,7 +322,7 @@ impl<S: 'static> Runtime<S> {
         let primary_key = self.core().window_key().unwrap_or("main").to_owned();
         let primary_open = !self.window_closed();
         let initial_network = self.network_status();
-        let initial_virtual_wall = self.core().frame.virtual_wall_now(self.core().clock);
+        let initial_virtual_wall = self.core().virtual_wall_now();
         let mut host = HeadlessSharedWindows::new(shared, woken, defaults, self.hooks.turn_scope);
         for (spec, handle) in startup {
             host.push_spec(
@@ -299,14 +342,14 @@ impl<S: 'static> Runtime<S> {
     /// Fast inline guard draining queued `AppHandle` updates and wake requests on a headless
     /// primary runtime before a frame runs. Zero-cost when no headless host is attached.
     #[inline(always)]
-    pub(crate) fn drain_headless_handle_updates(&mut self) {
+    fn drain_headless_handle_updates(&mut self) {
         if self.hooks.shared_windows.is_some() {
             self.drain_headless_handle_updates_cold();
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn headless_handle_woken(&self) -> bool {
+    fn headless_handle_woken(&self) -> bool {
         self.headless_host()
             .is_some_and(|host| host.woken.load(Ordering::Acquire))
     }
@@ -318,7 +361,7 @@ impl<S: 'static> Runtime<S> {
     ///
     /// Closed or hidden secondary windows are excluded. Always empty for a standalone
     /// [`Runtime::new`] without shared windows.
-    pub fn shared_window_keys(&self) -> Vec<&str> {
+    fn shared_window_keys(&self) -> Vec<&str> {
         match self.hooks.shared_windows.as_deref() {
             Some(HeadlessSharedState::Host(host)) => host
                 .windows
@@ -337,15 +380,15 @@ impl<S: 'static> Runtime<S> {
     /// runtimes built by [`App::headless_runtime`](crate::App::headless_runtime). For a standalone
     /// [`Runtime::new`] without shared windows, returns [`Self::window_key`] while
     /// [`Self::window_focused`] is `true`.
-    pub fn focused_window_key(&self) -> Option<&str> {
+    fn focused_window_key(&self) -> Option<&str> {
         let Some(host) = self.headless_host() else { return self.window_focused().then(|| self.window_key()).flatten() };
         let primary_key = self.core().window_key().unwrap_or("main");
         let primary_ok = !self.window_closed() && !self.quitted() && self.core().live_visible() && self.window_focused();
         if let Some(key) = host.focused_window.as_deref() {
             if key == primary_key && primary_ok { return Some(primary_key); }
-            if let Some(w) = host.windows.iter().find(|w| !w.hidden && w.key == key && w.core.host.window_focused == Some(true)) { return Some(w.key.as_str()); }
+            if let Some(w) = host.windows.iter().find(|w| !w.hidden && w.key == key && w.core.is_window_focused()) { return Some(w.key.as_str()); }
         }
-        host.windows.iter().find(|w| !w.hidden && w.core.host.window_focused == Some(true)).map(|w| w.key.as_str()).or_else(|| primary_ok.then_some(primary_key))
+        host.windows.iter().find(|w| !w.hidden && w.core.is_window_focused()).map(|w| w.key.as_str()).or_else(|| primary_ok.then_some(primary_key))
     }
 
     /// Drives the open secondary shared window keyed `key` as a plain `&mut Runtime<S>` borrowing
@@ -359,12 +402,12 @@ impl<S: 'static> Runtime<S> {
     /// [`Tx::close_window`] requests queued during `f` are drained immediately.
     ///
     /// Returns `None` when no open secondary shared window with `key` exists.
-    pub fn with_window<R>(&mut self, key: &str, f: impl FnOnce(&mut Runtime<S>) -> R) -> Option<R> {
+    fn with_window<R>(&mut self, key: &str, f: impl FnOnce(&mut Runtime<S>) -> R) -> Option<R> {
         self.drain_headless_shared_windows();
         let idx = self.headless_host()?.open_index(key)?;
-        let was_focused = self.headless_host()?.windows[idx].core.host.window_focused == Some(true);
+        let was_focused = self.headless_host()?.windows[idx].core.is_window_focused();
         let out = self.with_secondary_index(idx, true, f);
-        let now_focused = self.headless_host().and_then(|h| h.windows.get(idx)).is_some_and(|w| w.core.host.window_focused == Some(true));
+        let now_focused = self.headless_host().and_then(|h| h.windows.get(idx)).is_some_and(|w| w.core.is_window_focused());
         if was_focused != now_focused { self.sync_headless_focus(Some(idx), now_focused); }
         self.drain_headless_shared_windows();
         Some(out)
@@ -380,7 +423,7 @@ impl<S: 'static> Runtime<S> {
     /// window according to [`SharedWindowSpec::keep_running`](crate::SharedWindowSpec::keep_running),
     /// and returns `true`. Returns `false` when vetoed with [`CloseResponse::Defer`] (unless the
     /// hook itself called [`Tx::close_window`]) or when no open secondary window has `key`.
-    pub fn request_close_window(&mut self, key: &str) -> bool {
+    fn request_close_window(&mut self, key: &str) -> bool {
         self.drain_headless_shared_windows();
         let Some(idx) = self.headless_host().and_then(|h| h.open_index(key)) else {
             return false;
@@ -393,14 +436,14 @@ impl<S: 'static> Runtime<S> {
     /// Fast inline guard keeping headless multi-window focus mutually exclusive when the primary
     /// window's focus changes. Zero-cost when no headless shared-window host is attached.
     #[inline(always)]
-    pub(crate) fn sync_headless_primary_focus(&mut self, focused: bool) {
+    fn sync_headless_primary_focus(&mut self, focused: bool) {
         if self.hooks.shared_windows.is_some() { self.sync_headless_focus(None, focused); }
     }
 
     /// Closes the headless `AppHandle` shared-window open queue so any queued or subsequent
     /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) calls fail
     /// immediately with `"parent window is closed"`.
-    pub(in crate::runtime::shared_state) fn close_headless_shared_window_queue(&self) {
+    fn close_headless_shared_window_queue(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(host) = self.headless_host() {
             host.shared.close_shared_windows();
@@ -410,12 +453,14 @@ impl<S: 'static> Runtime<S> {
     /// Fast inline guard draining headless shared-window opens, closes, focus, and handle requests.
     /// Zero-cost when `self` has no headless shared-window host attached.
     #[inline(always)]
-    pub(crate) fn drain_headless_shared_windows(&mut self) {
+    fn drain_headless_shared_windows(&mut self) {
         if self.hooks.shared_windows.is_some() {
             self.drain_headless_shared_windows_cold();
         }
     }
+}
 
+impl<S: 'static> HeadlessSharedPriv<S> for Runtime<S> {
     fn headless_host(&self) -> Option<&HeadlessSharedWindows<S>> {
         match self.hooks.shared_windows.as_deref() {
             Some(HeadlessSharedState::Host(host)) => Some(host),
@@ -493,7 +538,7 @@ impl<S: 'static> Runtime<S> {
         let len = self.headless_host().map_or(0, |h| h.windows.len());
         for i in 0..len {
             if keep_secondary == Some(i) { continue; }
-            if self.headless_host().and_then(|h| h.windows.get(i)).is_some_and(|w| !w.hidden && w.core.host.window_focused == Some(true)) {
+            if self.headless_host().and_then(|h| h.windows.get(i)).is_some_and(|w| !w.hidden && w.core.is_window_focused()) {
                 changed |= self.with_secondary_index(i, true, |w| w.with_scoped_driver(|core, app| core.window_focus(app, false)));
             }
         }
@@ -528,7 +573,7 @@ impl<S: 'static> Runtime<S> {
         let mut changed = self.blur_other_headless_windows(target);
         match target {
             None if !self.window_focused() => changed |= self.with_scoped_driver(|core, app| core.window_focus(app, true)),
-            Some(idx) if self.headless_host().and_then(|h| h.windows.get(idx)).is_some_and(|w| !w.hidden && w.core.host.window_focused != Some(true)) => {
+            Some(idx) if self.headless_host().and_then(|h| h.windows.get(idx)).is_some_and(|w| !w.hidden && !w.core.is_window_focused()) => {
                 changed |= self.with_secondary_index(idx, true, |w| w.with_scoped_driver(|core, app| core.window_focus(app, true)));
             }
             _ => {}

@@ -8,6 +8,7 @@ mod a11y;
 mod clipboard;
 mod elements;
 mod frame;
+mod host_ext;
 mod keymap;
 mod motion;
 mod paint;

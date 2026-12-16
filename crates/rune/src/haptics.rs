@@ -39,27 +39,6 @@ pub(crate) fn flush_with(
 }
 
 
-impl<S: 'static> crate::Runtime<S> {
-    /// Takes the haptics handlers asked for since the last call, oldest first: for an
-    /// embedding host to play after each frame, and for headless tests to assert on.
-    ///
-    /// At most 32 requests are kept (oldest dropped first), with a 30 ms same-kind cooldown on
-    /// the runtime clock. Shown macOS windows and overlays drain and play them automatically via
-    /// `NSHapticFeedbackManager`; Android's `RuneView` drains and plays them after each drawn
-    /// frame via `View.performHapticFeedback`; Windows, Linux and Web windows drain and discard
-    /// them.
-    ///
-    /// ```
-    /// # use rune::{Env, Haptic, Runtime, el};
-    /// let mut rt = Runtime::new((), |_, _| el().size(10.0, 10.0), (10.0, 10.0), Env::default());
-    /// rt.frame(0.0);
-    /// rt.update(|_, tx| tx.haptic(Haptic::Selection));
-    /// assert_eq!(rt.take_haptics(), [Haptic::Selection]);
-    /// assert!(rt.take_haptics().is_empty());
-    /// ```
-    pub fn take_haptics(&mut self) -> Vec<Haptic> { self.core_mut().host.haptics.take() }
-}
-
 #[cfg(test)]
 #[path = "haptics_tests.rs"]
 mod tests;

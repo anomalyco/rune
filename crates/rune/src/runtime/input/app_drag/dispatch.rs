@@ -1,6 +1,6 @@
 //! Action dispatch: runs queued [`AppDragAction`]s against the source's and drop targets' handlers.
 
-use crate::app_drag::{PayloadHover, PayloadHoverPhase};
+use rune_el::app_drag::{PayloadHover, PayloadHoverPhase};
 
 use super::*;
 
@@ -24,7 +24,7 @@ impl RuntimeCore {
                 true
             }
             AppDragAction::HoverMove { id, payload, at } => {
-                if !crate::app_drag::is_global_id(id) {
+                if !super::global::is_global_id(id) {
                     return self.clear_app_drag_hover(app, tx);
                 }
                 self.update_app_drag_hover(app, id, payload, at, tx)
@@ -58,7 +58,7 @@ impl RuntimeCore {
                 if source_window == self.pointer.app_drag.window_id {
                     ran |= self.deliver_app_drag_end(app, &source_path, outcome, tx);
                 } else {
-                    crate::app_drag::push_pending_end(source_window, id, outcome);
+                    super::global::push_pending_end(source_window, id, outcome);
                 }
                 ran
             }
