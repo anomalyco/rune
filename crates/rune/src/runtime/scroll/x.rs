@@ -181,29 +181,18 @@ impl RuntimeCore {
 
 #[cfg(target_os = "windows")]
 impl RuntimeCore {
-    #[allow(unsafe_code)]
     pub(crate) fn windows_wheel_points(
         &self,
         delta: rune_window::event::MouseScrollDelta,
         shift: bool,
     ) -> (f32, f32, bool) {
-        use rune_win32::Win32::UI::WindowsAndMessaging::{
-            SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
-        };
         let rune_window::event::MouseScrollDelta::LineDelta(x, _) = delta else {
             return (0.0, 0.0, false);
         };
         let horizontal = x != 0.0;
-        let (setting, default) = if horizontal {
-            (SPI_GETWHEELSCROLLCHARS, 1u32)
-        } else {
-            (SPI_GETWHEELSCROLLLINES, 3u32)
-        };
+        let default = if horizontal { 1u32 } else { 3u32 };
         let count = WINDOWS_WHEEL_SPI_CACHE.get_or_query(horizontal, default, || {
-            let mut count = default;
-            // SAFETY: both SPI queries write one UINT into `count`.
-            (unsafe { SystemParametersInfoW(setting, 0, (&raw mut count).cast(), 0) } != 0)
-                .then_some(count)
+            crate::runtime::host_hooks::win32_wheel_scroll_chars(horizontal)
         });
         self.resolve_windows_wheel_points(delta, count, shift)
     }

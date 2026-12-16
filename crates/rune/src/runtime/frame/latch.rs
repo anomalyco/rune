@@ -95,7 +95,7 @@ impl RuntimeCore {
                 || cold.cursor_override.is_some_and(|c| c != self.pointer.cursor_override)
                 || (self.host.titlebar.caption.is_some()
                     && cold.color_scheme.is_some_and(|scheme| {
-                        let app = crate::window::app_color_scheme();
+                        let app = crate::runtime::host_hooks::app_color_scheme();
                         let next = self.host.theme_override.unwrap_or_else(|| scheme.effective_for_window(app)).is_dark(self.env.system_dark);
                         next != self.caption_dark_with_app(app)
                     }))
@@ -231,7 +231,7 @@ impl RuntimeCore {
                 self.set_pointer_mode(mode);
             }
             if self.memory_clipboard().is_some() {
-                crate::clipboard::flush_memory(self);
+                crate::runtime::host_hooks::clipboard_flush_memory(self);
             }
             self.sync_live_page_url();
             return;
@@ -296,7 +296,7 @@ impl RuntimeCore {
         if tx.take_cold(|cold| &mut cold.register_remote_notifications) {
             #[cfg(target_os = "ios")]
             if self.host.open_urls_natively {
-                crate::platform::ios::register_remote_notifications();
+                crate::runtime::host_hooks::ios_register_remote_notifications();
             }
         }
         let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
@@ -539,7 +539,7 @@ impl RuntimeCore {
             let spring = crate::window::opacity::resolve_tx_opacity_spring(tx.commit.snaps(), self.reduced_motion, tx.motion.map(MotionSource::spring), tx.color_motion);
             self.host.window_opacity = Some(crate::window::opacity::OpacityRequest::new(opacity, spring));
         }
-        crate::clipboard::flush_memory(self);
+        crate::runtime::host_hooks::clipboard_flush_memory(self);
     }
 
     /// Takes only the pending `Tx::drag_resize_window` edge from `host.window_frame` so

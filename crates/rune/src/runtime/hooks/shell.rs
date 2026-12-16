@@ -7,6 +7,9 @@
 //! worker, and OS dialog/menu/shortcut bindings automatically with zero feature-flag friction.
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use std::any::Any;
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::HookSlot;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::runtime::Waker;
@@ -15,8 +18,7 @@ use crate::runtime::Waker;
 /// `Share::new`, `Share::default`).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 struct ShareHooks {
-    show_in_window:
-        fn(&mut crate::runtime::RuntimeCore, Option<&winit::window::Window>, Waker) -> bool,
+    show_in_window: fn(&mut crate::runtime::RuntimeCore, Option<&dyn Any>, Waker) -> bool,
     #[cfg(target_os = "macos")]
     forget_native: fn(&crate::share::Sharing),
 }
@@ -28,10 +30,11 @@ static SHARE_HOOK: HookSlot<ShareHooks> = HookSlot::new();
 #[cold]
 #[inline(never)]
 fn register_share_cold() {
+    let host = crate::runtime::host_hooks::share_host();
     SHARE_HOOK.register(ShareHooks {
-        show_in_window: crate::share::show_in_window_impl,
+        show_in_window: host.show_in_window,
         #[cfg(target_os = "macos")]
-        forget_native: crate::share::macos::forget,
+        forget_native: host.forget_native,
     });
 }
 
@@ -76,7 +79,7 @@ pub(crate) fn share_show_in_window(
     if !rt.share_requested() {
         return false;
     }
-    (h.show_in_window)(rt, window, wake())
+    (h.show_in_window)(rt, window.map(|w| w as &dyn Any), wake())
 }
 
 /// Tears down any macOS `NSSharingServicePicker` owned by `sharing` if `SHARE_HOOK` is active.

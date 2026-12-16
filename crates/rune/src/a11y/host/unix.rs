@@ -4,7 +4,7 @@
 
 use rune_a11y::Rect;
 
-use super::{Actions, Activation, Deactivation};
+use crate::a11y::{Actions, Activation, Deactivation};
 
 pub(super) struct Adapter(rune_a11y::linux::Adapter);
 
@@ -21,7 +21,7 @@ impl Adapter {
 
 }
 
-impl super::tree::TreeCommitTarget for Adapter {
+impl crate::a11y::tree::TreeCommitTarget for Adapter {
     fn commit_full(
         &mut self,
         shared: &mut rune_a11y::SharedA11yTree,
@@ -59,7 +59,7 @@ impl Adapter {
 
 /// Whether AT-SPI currently reports `org.a11y.Status.ScreenReaderEnabled == true` on the Linux
 /// session bus. Returns `false` when `dbus` is disabled or `org.a11y.Bus` is unavailable.
-pub(super) fn screen_reader_active() -> bool {
+pub(in crate::a11y) fn screen_reader_active() -> bool {
     #[cfg(feature = "dbus")]
     {
         status::screen_reader_active()
@@ -71,14 +71,14 @@ pub(super) fn screen_reader_active() -> bool {
 }
 
 #[cfg(feature = "dbus")]
-pub(super) mod status {
+pub(in crate::a11y) mod status {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, Weak};
     use std::time::Duration;
 
     use rune_dbus::{Connection, Error, MatchRule, SubscriptionId, Value, VarDict};
 
-    use super::super::Shared;
+    use crate::a11y::Shared;
 
     const A11Y_BUS_DEST: &str = "org.a11y.Bus";
     const A11Y_BUS_PATH: &str = "/org/a11y/bus";
@@ -87,8 +87,8 @@ pub(super) mod status {
     const SCREEN_READER_PROP: &str = "ScreenReaderEnabled";
     const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-    pub(in super::super) const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-    pub(in super::super) const MAX_BACKOFF: Duration = Duration::from_secs(30);
+    pub(in crate::a11y) const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+    pub(in crate::a11y) const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
     static SCREEN_READER: AtomicBool = AtomicBool::new(false);
     static WATCH_STARTED: AtomicBool = AtomicBool::new(false);
@@ -118,17 +118,17 @@ pub(super) mod status {
     }
 
     /// Extracts a `bool` from a D-Bus `Value`, unwrapping nested variant layers.
-    pub(in super::super) fn decode_bool_value(value: &Value) -> Option<bool> {
+    pub(in crate::a11y) fn decode_bool_value(value: &Value) -> Option<bool> {
         value.as_bool()
     }
 
     /// Decodes a `Get("org.a11y.Status", "ScreenReaderEnabled")` reply, defaulting to `false`.
-    pub(in super::super) fn decode_screen_reader_reply(value: &Value) -> bool {
+    pub(in crate::a11y) fn decode_screen_reader_reply(value: &Value) -> bool {
         decode_bool_value(value).unwrap_or(false)
     }
 
     /// Decodes an `org.freedesktop.DBus.Properties.PropertiesChanged` map for `org.a11y.Status`.
-    pub(in super::super) fn decode_properties_changed(
+    pub(in crate::a11y) fn decode_properties_changed(
         iface: &str,
         changed: &VarDict,
     ) -> Option<bool> {
@@ -140,7 +140,7 @@ pub(super) mod status {
 
     /// Bounded exponential backoff (`1 s, 2 s, 4 s, 8 s, 16 s, 30 s, ...`) between D-Bus
     /// reconnect attempts.
-    pub(in super::super) fn reconnect_backoff(attempt: u32) -> Duration {
+    pub(in crate::a11y) fn reconnect_backoff(attempt: u32) -> Duration {
         let shift = attempt.min(5);
         let secs = INITIAL_BACKOFF.as_secs().saturating_mul(1u64 << shift);
         Duration::from_secs(secs).min(MAX_BACKOFF)
@@ -149,7 +149,7 @@ pub(super) mod status {
     /// Resolves a `Get("org.a11y.Status", "ScreenReaderEnabled")` refresh after an invalidation
     /// signal into `(screen_reader_enabled, should_reconnect)`. Failures and timeouts reset the
     /// cached state to `false` and request a reconnect so a dead bus never leaves `true` stale.
-    pub(in super::super) fn resolve_invalidation_read(
+    pub(in crate::a11y) fn resolve_invalidation_read(
         reply: Option<Result<&Value, ()>>,
     ) -> (bool, bool) {
         match reply {
@@ -159,7 +159,7 @@ pub(super) mod status {
     }
 
     /// Updates `flag` to `enabled` and returns `true` only when the value changed.
-    pub(in super::super) fn update_cached_flag(flag: &AtomicBool, enabled: bool) -> bool {
+    pub(in crate::a11y) fn update_cached_flag(flag: &AtomicBool, enabled: bool) -> bool {
         flag.swap(enabled, Ordering::AcqRel) != enabled
     }
 

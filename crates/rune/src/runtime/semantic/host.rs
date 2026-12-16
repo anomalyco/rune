@@ -108,25 +108,25 @@ impl<'a> SemanticHost<'a> {
     pub(crate) fn refresh_system_preferences(&mut self) -> bool {
         let was_dirty = self.core.commit.dirty;
         self.core
-            .set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+            .set_system_reduced_motion(crate::runtime::host_hooks::reduced_motion());
         self.core
-            .set_system_caret_blink(crate::platform::caret_blink::current());
-        let contrast = crate::platform::preferences::contrast();
+            .set_system_caret_blink(crate::runtime::host_hooks::caret_blink_current());
+        let contrast = crate::runtime::host_hooks::contrast();
         self.core.set_system_contrast(contrast);
         self.core.set_system_increased_contrast(
-            crate::platform::preferences::increased_contrast_with(contrast.is_some()),
+            crate::runtime::host_hooks::increased_contrast_with(contrast.is_some()),
         );
         self.core
-            .set_system_text_scale(crate::platform::text_scale::current());
+            .set_system_text_scale(crate::runtime::host_hooks::text_scale_current());
         self.core
-            .set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+            .set_system_reduced_transparency(crate::runtime::host_hooks::reduced_transparency());
         self.core
-            .sync_os_hour_cycle(crate::platform::hour_cycle::current());
-        self.core.set_bold_text(crate::platform::preferences::bold_text());
-        self.core.set_button_shapes(crate::platform::preferences::button_shapes());
+            .sync_os_hour_cycle(crate::runtime::host_hooks::current_hour_cycle());
+        self.core.set_bold_text(crate::runtime::host_hooks::bold_text());
+        self.core.set_button_shapes(crate::runtime::host_hooks::button_shapes());
         self.core
-            .set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
-        self.core.set_invert_colors(crate::platform::preferences::invert_colors());
+            .set_differentiate_without_color(crate::runtime::host_hooks::differentiate_without_color());
+        self.core.set_invert_colors(crate::runtime::host_hooks::invert_colors());
         !was_dirty && self.core.commit.dirty
     }
 

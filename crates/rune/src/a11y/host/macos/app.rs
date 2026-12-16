@@ -46,7 +46,7 @@ macro_rules! ns_string {
     }};
 }
 
-use super::super::Shared;
+use crate::a11y::Shared;
 use super::state::{AppAxAttr, AppAxRegistry, WindowRegistration};
 
 #[link(name = "objc", kind = "dylib")]

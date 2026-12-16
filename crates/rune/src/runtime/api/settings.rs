@@ -112,7 +112,7 @@ impl<S: 'static> Runtime<S> {
         /// Whether [`Cx::large_content_viewer_enabled`] currently reports that the iOS Large
         /// Content Viewer (`UILargeContentViewerInteraction.isEnabled`) is active.
         pub fn large_content_viewer_enabled() -> bool;
-        pub(crate) fn system_scroll_bars_state() -> crate::platform::scroll_bars::SystemScrollBars;
+        pub(crate) fn system_scroll_bars_state() -> rune_core::system_prefs::SystemScrollBars;
         /// Whether [`Cx::touch_controls`] currently reports native coarse touch controls.
         pub fn touch_controls() -> bool;
         pub fn font_families() -> (&str, &str);
@@ -431,7 +431,7 @@ impl<S: 'static> Runtime<S> {
         /// Overrides [`Cx::large_content_viewer_enabled`] for headless tests or native hosts.
         /// A change re-runs the view and its memos.
         pub fn set_large_content_viewer_enabled(enabled: bool);
-        pub(crate) fn set_system_scroll_bars_state(next: crate::platform::scroll_bars::SystemScrollBars);
+        pub(crate) fn set_system_scroll_bars_state(next: rune_core::system_prefs::SystemScrollBars);
         pub fn set_system_scroll_bars(bars: crate::ScrollBars);
         pub fn set_system_scroller_overlay(overlay: bool);
         pub fn set_system_scroller_jumps(jumps: bool);

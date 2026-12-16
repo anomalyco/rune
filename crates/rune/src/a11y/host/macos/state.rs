@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::machine::Effects;
 use crate::time::Instant;
 
-use super::super::{Inbox, Shared};
+use crate::a11y::{Inbox, Shared};
 
 /// Idle duration without incoming `NSAccessibility` queries before a `Lazy`-mode direct-view
 /// activation lease expires and deactivates the accessibility tree.
