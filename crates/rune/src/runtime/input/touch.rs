@@ -240,7 +240,6 @@ impl RuntimeCore {
     /// Whether the active touch already entered `Mode::Menu` (long press), so lifting it does
     /// nothing and must not activate DOM focus.
     #[inline]
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn touch_in_menu(&self) -> bool { self.pointer.touch.state.in_menu() }
 
     /// Whether the active touch is widening a long-press text selection (`Mode::SelectDrag`).
