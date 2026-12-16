@@ -256,19 +256,52 @@ const DOCUMENT_CANVAS_CSS: &str = "position:absolute;left:0;top:0;width:100%;dis
 const OVERLAY_CANVAS_CSS: &str = "position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;pointer-events:none";
 const FULLSCREEN_CANVAS_CSS: &str = "position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent";
 
-/// Inline properties locked on `document.documentElement` for full-window apps.
-/// Saved and restored per-property (never via `cssText`) so `:root` CSS custom properties stay intact.
-/// Keeps only `overscroll-behavior-y` locked so horizontal Back/Forward swipes keep working.
-const ROOT_LOCK_PROPS: [(&str, &str); 2] = [
-    ("overflow", "hidden"),
+/// Inline scroll/overscroll longhands locked on `document.documentElement` and `document.body` for
+/// full-window apps. Saved and restored per-longhand with priority (never via `cssText`) so
+/// independent `overflow-x`/`overflow-y`, `!important` flags, and `:root` custom properties stay
+/// intact. Only `overscroll-behavior-y` is locked; `overscroll-behavior-x` stays unlocked per #7153
+/// so horizontal Back/Forward browser navigation continues to work.
+const SCROLL_LOCK_PROPS: [(&str, &str); 3] = [
+    ("overflow-x", "hidden"),
+    ("overflow-y", "hidden"),
     ("overscroll-behavior-y", "none"),
 ];
 
-const BODY_LOCK_PROPS: [(&str, &str); 3] = [
-    ("margin", "0"),
-    ("overflow", "hidden"),
-    ("overscroll-behavior-y", "none"),
+const MARGIN_PROPS: [(&str, &str); 4] = [
+    ("margin-top", "0"),
+    ("margin-right", "0"),
+    ("margin-bottom", "0"),
+    ("margin-left", "0"),
 ];
+
+type SavedProp = (String, String);
+
+fn save_and_apply_props<const N: usize>(
+    style: &web_sys::CssStyleDeclaration,
+    props: [(&str, &str); N],
+) -> [SavedProp; N] {
+    let saved = props.map(|(name, _)| {
+        (style.get_property_value(name).unwrap_or_default(), style.get_property_priority(name))
+    });
+    for (name, value) in props {
+        style.set_property(name, value).ok();
+    }
+    saved
+}
+
+fn restore_props<const N: usize>(
+    style: &web_sys::CssStyleDeclaration,
+    props: [(&str, &str); N],
+    saved: [SavedProp; N],
+) {
+    for ((name, _), (value, priority)) in props.into_iter().zip(saved) {
+        if value.is_empty() {
+            style.remove_property(name).ok();
+        } else {
+            style.set_property_with_priority(name, &value, &priority).ok();
+        }
+    }
+}
 
 /// Applies fixed full-viewport click-through overlay styling without locking scrolling or title.
 pub(super) fn style_overlay_canvas(canvas: &web_sys::HtmlCanvasElement) {
@@ -283,8 +316,9 @@ fn document_root(document: &web_sys::Document) -> Option<web_sys::HtmlElement> {
 pub(super) struct Borrowed {
     canvas_style: Option<(web_sys::HtmlCanvasElement, String)>,
     canvas_attrs: Option<(web_sys::HtmlCanvasElement, [Option<String>; CANVAS_ATTRIBUTES.len()])>,
-    root_props: Option<[String; ROOT_LOCK_PROPS.len()]>,
-    body: Option<String>,
+    root_scroll: Option<[SavedProp; SCROLL_LOCK_PROPS.len()]>,
+    body_margin: Option<[SavedProp; MARGIN_PROPS.len()]>,
+    body_scroll: Option<[SavedProp; SCROLL_LOCK_PROPS.len()]>,
     title: Option<String>,
 }
 
@@ -299,70 +333,59 @@ impl Borrowed {
         self.canvas_attrs = Some((canvas.clone(), attributes));
     }
 
-    fn viewport(&mut self, document: &web_sys::Document) {
-        self.body = document.body().map(|body| body.style().css_text());
-        self.title = Some(document.title());
-    }
-
-    /// Styles a document-flow canvas and saves `document.body`'s inline style and title.
+    /// Styles a document-flow canvas and saves `document.body`'s inline margin longhands and title.
     pub(super) fn style_document_canvas(&mut self, canvas: &web_sys::HtmlCanvasElement, title: &str) {
         // The browser scrolls the page over a canvas that is part of the document, not fixed
         // to the screen; the bridge clips and translates it to `page.top`.
         canvas.set_attribute("tabindex", "-1").ok();
         canvas.style().set_css_text(DOCUMENT_CANVAS_CSS);
         if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-            self.viewport(&document);
+            self.title = Some(document.title());
             document.set_title(title);
             if let Some(body) = document.body() {
-                body.style().set_property("margin", "0").ok();
+                self.body_margin = Some(save_and_apply_props(&body.style(), MARGIN_PROPS));
             }
         }
     }
 
     /// Styles a full-viewport canvas and locks `document.documentElement` and `document.body`
-    /// scroll/overscroll while saving prior inline values for restoration on exit.
+    /// scroll/overscroll/margin longhands while saving prior values and priorities for exit.
     pub(super) fn style_fullscreen_canvas(&mut self, canvas: &web_sys::HtmlCanvasElement, title: &str) {
         // No border/padding: physical input and resize coordinates must match pixels.
         canvas.style().set_css_text(FULLSCREEN_CANVAS_CSS);
         let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
-        self.viewport(&document);
+        self.title = Some(document.title());
         document.set_title(title);
         if let Some(root) = document_root(&document) {
-            let style = root.style();
-            self.root_props = Some(ROOT_LOCK_PROPS.map(|(name, _)| style.get_property_value(name).unwrap_or_default()));
-            for (name, value) in ROOT_LOCK_PROPS {
-                style.set_property(name, value).ok();
-            }
+            self.root_scroll = Some(save_and_apply_props(&root.style(), SCROLL_LOCK_PROPS));
         }
         if let Some(body) = document.body() {
             let style = body.style();
-            for (name, value) in BODY_LOCK_PROPS {
-                style.set_property(name, value).ok();
-            }
+            self.body_margin = Some(save_and_apply_props(&style, MARGIN_PROPS));
+            self.body_scroll = Some(save_and_apply_props(&style, SCROLL_LOCK_PROPS));
         }
     }
 
-    /// Restores the borrowed canvas inline style, root/body styles, and document title while
-    /// keeping canvas attributes (such as `data-rune-canvas`) until [`Self::give_back`]. Calling
-    /// this before fatal `runegpufallback` dispatch ensures host fallback styles are never
-    /// clobbered when the event loop exits.
+    /// Restores the borrowed canvas inline style, root/body longhands (with priorities), and
+    /// document title while keeping canvas attributes (such as `data-rune-canvas`) until
+    /// [`Self::give_back`]. Calling this before fatal `runegpufallback` dispatch ensures host
+    /// fallback styles are never clobbered when the event loop exits.
     pub(super) fn give_back_styles(&mut self) {
         if let Some((canvas, css)) = self.canvas_style.take() {
             canvas.style().set_css_text(&css);
         }
         let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
-        if let (Some(saved), Some(root)) = (self.root_props.take(), document_root(&document)) {
-            let style = root.style();
-            for ((name, _), value) in ROOT_LOCK_PROPS.into_iter().zip(saved) {
-                if value.is_empty() {
-                    style.remove_property(name).ok();
-                } else {
-                    style.set_property(name, &value).ok();
-                }
-            }
+        if let (Some(saved), Some(root)) = (self.root_scroll.take(), document_root(&document)) {
+            restore_props(&root.style(), SCROLL_LOCK_PROPS, saved);
         }
-        if let (Some(css), Some(body)) = (self.body.take(), document.body()) {
-            body.style().set_css_text(&css);
+        if let Some(body) = document.body() {
+            let style = body.style();
+            if let Some(saved) = self.body_margin.take() {
+                restore_props(&style, MARGIN_PROPS, saved);
+            }
+            if let Some(saved) = self.body_scroll.take() {
+                restore_props(&style, SCROLL_LOCK_PROPS, saved);
+            }
         }
         if let Some(title) = self.title.take() {
             document.set_title(&title);

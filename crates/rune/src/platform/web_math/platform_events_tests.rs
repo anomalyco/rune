@@ -506,21 +506,33 @@ fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
             "{label} canvas must hide iOS tap highlight",
         );
     }
-    let lock_start = page.find("const ROOT_LOCK_PROPS").expect("page.rs missing ROOT_LOCK_PROPS");
+    let lock_start = page.find("const SCROLL_LOCK_PROPS").expect("page.rs missing SCROLL_LOCK_PROPS");
     let lock_end = lock_start
         + page[lock_start..]
             .find("pub(super) fn style_overlay_canvas")
             .expect("page.rs missing style_overlay_canvas");
     let lock_block = &page[lock_start..lock_end];
     assert!(
-        lock_block.contains("(\"overflow\", \"hidden\")")
+        lock_block.contains("(\"overflow-x\", \"hidden\")")
+            && lock_block.contains("(\"overflow-y\", \"hidden\")")
             && lock_block.contains("(\"overscroll-behavior-y\", \"none\")")
-            && !lock_block.contains("(\"overscroll-behavior\", \"none\")"),
-        "full-viewport root/body must lock overflow and only overscroll-behavior-y so horizontal Back/Forward swipes work",
+            && !lock_block.contains("(\"overflow\", \"hidden\")")
+            && !lock_block.contains("(\"overscroll-behavior\", \"none\")")
+            && !lock_block.contains("(\"overscroll-behavior-x\", \"none\")"),
+        "full-viewport root/body must lock overflow-x/overflow-y longhands and only overscroll-behavior-y so horizontal Back/Forward swipes work",
     );
+    for side in ["margin-top", "margin-right", "margin-bottom", "margin-left"] {
+        assert!(lock_block.contains(&format!("(\"{side}\", \"0\")")), "page.rs must save/apply {side} longhand");
+    }
     assert!(
-        !page.contains("root.style().set_css_text"),
-        "page.rs must not overwrite document.documentElement cssText so :root custom properties stay intact",
+        page.contains("get_property_priority") && page.contains("set_property_with_priority"),
+        "page.rs must preserve inline !important priorities when restoring root/body longhands",
+    );
+    let give_back = &page[page.find("fn give_back_styles").expect("page.rs missing give_back_styles")..];
+    assert_eq!(
+        give_back.matches("set_css_text").count(),
+        1,
+        "give_back_styles may only call set_css_text on the borrowed canvas, preserving :root/body custom properties",
     );
 }
 
