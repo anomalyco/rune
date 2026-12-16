@@ -35,7 +35,6 @@ use crate::dpi::PhysicalPosition;
 use crate::event::{
     ElementState, Force, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
 };
-use crate::window::WindowId;
 
 use crate::platform::windows::{
     Win32PenInfo, Win32PointerSample, Win32TouchInfo, hiword_i16, loword_i16,
@@ -76,16 +75,18 @@ pub(crate) unsafe fn handle_pointer_message(
                 let uncaptured =
                     capture_count_zero || window.is_null() || unsafe { GetCapture() != window };
                 if uncaptured {
-                    let released = {
+                    let lost = {
                         let mut state = userdata.window_state_lock();
                         let mouse = &mut state.mouse;
                         let mask = drain_released_move_buttons(wparam, true, &mut mouse.pressed_buttons);
-                        if mask != 0 && !capture_count_zero {
-                            mouse.capture_count = 0;
+                        if mask != 0 {
+                            mouse.clear_capture_tracking();
                         }
-                        mask
+                        mask != 0
                     };
-                    emit_synthetic_button_releases(window_id, released, userdata);
+                    if lost {
+                        userdata.send_window_event(window_id, WindowEvent::CaptureLost);
+                    }
                 }
             }
             match pointer_move_kind(window, was_inside, x, y) {
@@ -210,16 +211,18 @@ pub(crate) unsafe fn handle_pointer_message(
         }
         WM_CAPTURECHANGED => {
             let gaining = ptr::with_exposed_provenance_mut::<c_void>(lparam as usize);
-            let released = {
+            let lost = {
                 let mut state = userdata.window_state_lock();
                 let mouse = &mut state.mouse;
                 drain_capture_lost_buttons(
                     gaining == window,
                     &mut mouse.capture_count,
                     &mut mouse.pressed_buttons,
-                )
+                ) != 0
             };
-            emit_synthetic_button_releases(window_id, released, userdata);
+            if lost {
+                userdata.send_window_event(window_id, WindowEvent::CaptureLost);
+            }
             Some(ProcResult::Value(0))
         }
         WM_TOUCH => {
@@ -243,12 +246,12 @@ pub(crate) unsafe fn handle_pointer_message(
     }
 }
 
-const PRESSED_BUTTON_MAP: [(u8, u32, MouseButton); 5] = [
-    (1 << 0, MK_LBUTTON, MouseButton::Left),
-    (1 << 1, MK_RBUTTON, MouseButton::Right),
-    (1 << 2, MK_MBUTTON, MouseButton::Middle),
-    (1 << 3, MK_XBUTTON1, MouseButton::Back),
-    (1 << 4, MK_XBUTTON2, MouseButton::Forward),
+const PRESSED_BUTTON_MAP: [(u8, u32); 5] = [
+    (1 << 0, MK_LBUTTON),
+    (1 << 1, MK_RBUTTON),
+    (1 << 2, MK_MBUTTON),
+    (1 << 3, MK_XBUTTON1),
+    (1 << 4, MK_XBUTTON2),
 ];
 
 #[inline]
@@ -288,7 +291,7 @@ pub(crate) fn drain_released_move_buttons(
         return 0;
     }
     let mut released = 0u8;
-    for &(bit, mk_flag, _) in &PRESSED_BUTTON_MAP {
+    for &(bit, mk_flag) in &PRESSED_BUTTON_MAP {
         if (*pressed_buttons & bit) != 0 && (wparam & (mk_flag as usize)) == 0 {
             released |= bit;
         }
@@ -297,22 +300,16 @@ pub(crate) fn drain_released_move_buttons(
     released
 }
 
-fn emit_synthetic_button_releases(window_id: WindowId, mask: u8, userdata: &WindowData) {
-    if mask == 0 {
-        return;
-    }
-    for &(bit, _, button) in &PRESSED_BUTTON_MAP {
-        if (mask & bit) != 0 {
-            userdata.send_window_event(
-                window_id,
-                WindowEvent::MouseInput {
-                    device_id: DEVICE_ID,
-                    state: ElementState::Released,
-                    button,
-                },
-            );
-        }
-    }
+/// Returns `true` only when the capture refcount reached zero and `window` still owns thread-local
+/// Win32 mouse capture (`GetCapture() == window`), so a late release cannot drop another window's
+/// capture.
+#[inline]
+pub(crate) fn should_release_capture(
+    should_release: bool,
+    window: HWND,
+    capture_owner: HWND,
+) -> bool {
+    should_release && !window.is_null() && capture_owner == window
 }
 
 fn decode_xbutton(xbutton: u16) -> MouseButton {
@@ -356,13 +353,18 @@ unsafe fn emit_button_up(window: HWND, lparam: LPARAM, userdata: &WindowData, bu
     let _scope = PressPointScope::enter(window, x, y, None);
     let should_release = {
         let mut state = userdata.window_state_lock();
+        let had_capture = state.mouse.capture_count > 0;
         state.mouse.capture_count = state.mouse.capture_count.saturating_sub(1);
         state.mouse.pressed_buttons &= !pressed_button_bit(button);
-        state.mouse.capture_count == 0
+        had_capture && state.mouse.capture_count == 0
     };
     if should_release && !window.is_null() {
-        // SAFETY: releases mouse capture once all pressed buttons are up.
-        crate::win32::ignore(unsafe { ReleaseCapture() });
+        // SAFETY: `GetCapture` is thread-local; release only while `window` still holds capture.
+        let owner = unsafe { GetCapture() };
+        if should_release_capture(true, window, owner) {
+            // SAFETY: `window` is non-null and currently owns mouse capture on this thread.
+            crate::win32::ignore(unsafe { ReleaseCapture() });
+        }
     }
     update_modifiers(window, userdata);
     userdata.send_window_event(

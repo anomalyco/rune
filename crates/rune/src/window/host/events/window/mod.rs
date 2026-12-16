@@ -433,6 +433,7 @@ impl Host {
             }
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
             WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
+            WindowEvent::CaptureLost => self.on_capture_lost(),
             WindowEvent::Touch(touch) => self.on_touch(touch, event_loop),
             WindowEvent::MouseInput { state, button, .. }
                 if self.app.rt().diverts_pointer_input() =>

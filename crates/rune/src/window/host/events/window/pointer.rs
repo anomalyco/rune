@@ -183,6 +183,23 @@ impl Host {
         let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
     }
 
+    /// Cancels active pointer presses/drags on OS capture loss without synthesizing a button-up
+    /// click, then syncs the OS cursor and requests a redraw.
+    pub(super) fn on_capture_lost(&mut self) {
+        self.control_click = false;
+        super::super::clear_suppressed_scroll_hover(self.app.rt().residency_window_id());
+        let Some(l) = self.win.as_mut() else {
+            self.app.rt_mut().cancel_pointer();
+            return;
+        };
+        let app = &mut *self.app;
+        app.rt_mut().cancel_pointer();
+        let focused = l.window.has_focus();
+        l.apply_cursor_core(app.rt(), focused);
+        l.request_redraw();
+        let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
+    }
+
     pub(super) fn on_touch(&mut self, touch: winit::event::Touch, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {

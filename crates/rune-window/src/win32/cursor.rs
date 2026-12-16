@@ -15,7 +15,7 @@ use crate::cursor::Cursor;
 
 use super::event_loop::EventLoopThreadExecutor;
 use super::icon::{SelectedCursor, create_custom_cursor};
-use super::state::{CursorFlags, WindowState};
+use super::state::{CursorFlags, MouseProperties, WindowState};
 use super::window::pack_points;
 use super::wndproc::ProcResult;
 use super::{SendHwnd, loword, to_windows_cursor};
@@ -52,16 +52,51 @@ pub(crate) fn set_window_cursor(
         if destroyed.load(Ordering::Acquire) {
             return;
         }
-        let (flags, selected) = {
-            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.mouse.cursor_flags(), guard.mouse.selected_cursor.clone())
-        };
-        if !flags.contains(CursorFlags::IN_WINDOW) || !cursor_over_client(window.raw()) {
+        reapply_window_cursor(window.raw(), &state);
+    });
+}
+
+/// Updates `CursorFlags::HIDDEN` on the UI thread and, when restoring visibility, reapplies
+/// `selected_cursor` while eligible (`IN_WINDOW` + `WindowFromPoint` + `HTCLIENT`) so a prior
+/// `SetCursor(NULL)` does not leave the cursor invisible until the next mouse move.
+pub(crate) fn set_window_cursor_visible(
+    window: SendHwnd,
+    window_state: &Arc<Mutex<WindowState>>,
+    destroyed: &Arc<AtomicBool>,
+    thread_executor: &EventLoopThreadExecutor,
+    visible: bool,
+) {
+    if destroyed.load(Ordering::Acquire) {
+        return;
+    }
+    let (state, destroyed) = (Arc::clone(window_state), Arc::clone(destroyed));
+    thread_executor.execute_in_thread(move || {
+        if destroyed.load(Ordering::Acquire) {
             return;
         }
-        // SAFETY: runs on `window`'s UI thread while `selected` pins any owned custom `HCURSOR`.
-        unsafe { apply_hcursor(&selected, flags.contains(CursorFlags::HIDDEN)) };
+        let hwnd = window.raw();
+        let updated = MouseProperties::set_cursor_flags_unlocked(&state, hwnd, |f| {
+            f.set(CursorFlags::HIDDEN, !visible);
+        })
+        .is_ok();
+        if updated && visible {
+            reapply_window_cursor(hwnd, &state);
+        }
     });
+}
+
+/// Applies `state`'s stored cursor (or `NULL` while `CursorFlags::HIDDEN` is set) on the UI
+/// thread when `IN_WINDOW` is set and the cursor lies directly over `hwnd`'s `HTCLIENT` area.
+pub(crate) fn reapply_window_cursor(hwnd: HWND, state: &Mutex<WindowState>) {
+    let (flags, selected) = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.mouse.cursor_flags(), guard.mouse.selected_cursor.clone())
+    };
+    if !flags.contains(CursorFlags::IN_WINDOW) || !cursor_over_client(hwnd) {
+        return;
+    }
+    // SAFETY: caller runs on `hwnd`'s UI thread while `selected` pins any owned custom `HCURSOR`.
+    unsafe { apply_hcursor(&selected, flags.contains(CursorFlags::HIDDEN)) };
 }
 
 /// Returns `true` iff `WM_SETCURSOR` targets `window` itself and its `HTCLIENT` hit-test region.

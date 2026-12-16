@@ -24,7 +24,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetActiveWindow, MAPVK_VK_TO_VSC, MapVirtualKeyW, ReleaseCapture, ToUnicode,
+    EnableWindow, GetActiveWindow, GetCapture, MAPVK_VK_TO_VSC, MapVirtualKeyW, ReleaseCapture,
+    ToUnicode,
     VK_SPACE,
 };
 use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
@@ -55,7 +56,7 @@ use crate::window::{
     WindowButtons, WindowId, WindowLevel,
 };
 
-use super::cursor::set_window_cursor;
+use super::cursor::{set_window_cursor, set_window_cursor_visible};
 use super::dark_mode::try_theme;
 use super::dpi::{dpi_to_scale_factor, enable_non_client_dpi_scaling, hwnd_dpi};
 use super::event_loop::{DESTROY_MSG_ID, EventLoopThreadExecutor, Win32ActiveLoop};
@@ -67,6 +68,7 @@ use super::icon::{IconType, WinIcon, unset_for_window};
 use super::ime::ImeContext;
 use super::keyboard::KeyEventBuilder;
 use super::monitor::{available_monitors, current_monitor, primary_monitor};
+use super::pointer::should_release_capture;
 use super::state::{CursorFlags, MouseProperties, WindowAtomics, WindowFlags, WindowState};
 use super::wndproc::{WindowData, public_window_callback};
 use super::{
@@ -202,16 +204,17 @@ impl Win32Window {
             let hwnd = window.raw();
             {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.dragging {
+                if !guard.begin_os_drag_tracking() {
                     return;
                 }
-                guard.dragging = true;
             }
             let mut pos = POINT::default();
             // SAFETY: packs screen `(x, y)` BY VALUE into `LPARAM` (never a dangling `&POINTS`).
             unsafe {
                 crate::win32::ignore(GetCursorPos(&mut pos));
-                crate::win32::ignore(ReleaseCapture());
+                if should_release_capture(true, hwnd, GetCapture()) {
+                    crate::win32::ignore(ReleaseCapture());
+                }
                 let packed = pack_points(POINTS { x: pos.x as i16, y: pos.y as i16 });
                 crate::win32::ignore(PostMessageW(hwnd, WM_NCLBUTTONDOWN, wparam, packed));
             }
@@ -528,15 +531,13 @@ impl WindowBackend for Win32Window {
         rx.recv().unwrap_or(Err(ExternalError::Ignored))
     }
     fn set_cursor_visible(&self, visible: bool) {
-        if self.destroyed.load(Ordering::Acquire) { return; }
-        let (window, state, destroyed) =
-            (self.window, Arc::clone(&self.window_state), Arc::clone(&self.destroyed));
-        self.thread_executor.execute_in_thread(move || {
-            if destroyed.load(Ordering::Acquire) { return; }
-            crate::win32::ignore(MouseProperties::set_cursor_flags_unlocked(&state, window.raw(), |f| {
-                f.set(CursorFlags::HIDDEN, !visible);
-            }));
-        });
+        set_window_cursor_visible(
+            self.window,
+            &self.window_state,
+            &self.destroyed,
+            &self.thread_executor,
+            visible,
+        );
     }
     fn drag_window(&self) -> Result<(), ExternalError> {
         self.start_os_drag(HTCAPTION as usize);

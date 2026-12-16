@@ -229,6 +229,10 @@ pub enum WindowEvent {
     CursorEntered { device_id: DeviceId },
     /// Pointer left the window.
     CursorLeft { device_id: DeviceId },
+    /// Window lost OS pointer capture (or observed a missed button-up while uncaptured) while one
+    /// or more mouse buttons were tracked as held; cancels active pointer interactions instead of
+    /// synthesizing a button release.
+    CaptureLost,
     /// Mouse wheel or trackpad scroll delta.
     MouseWheel { device_id: DeviceId, delta: MouseScrollDelta, phase: TouchPhase },
     /// Mouse button pressed or released.
