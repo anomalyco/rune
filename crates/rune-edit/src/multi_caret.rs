@@ -499,22 +499,31 @@ impl TextEdit {
     }
 
     fn logical_vertical_step(&self, byte: usize, down: bool) -> Option<usize> {
-        let line_idx = self.line_of_byte(byte);
-        let line_count = 1 + count_newlines(self.text.as_bytes());
-        let target_line = if down {
-            (line_idx + 1 < line_count).then_some(line_idx + 1)?
+        let bytes = self.text.as_bytes();
+        let at = input::snap_mid_crlf(bytes, Self::clamp_char_boundary(&self.text, byte));
+        let strip_cr = |nl: usize| if nl > 0 && bytes[nl - 1] == b'\r' { nl - 1 } else { nl };
+        let cur_start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let cur_nl = self.text[at..].find('\n').map(|i| at + i);
+        let cur_end = cur_nl.map_or(bytes.len(), strip_cr);
+        let (target_start, target_end) = if down {
+            let nl = cur_nl?;
+            let start = nl + 1;
+            let end = self.text[start..]
+                .find('\n')
+                .map_or(bytes.len(), |i| strip_cr(start + i));
+            (start, end)
         } else {
-            line_idx.checked_sub(1)?
+            let prev_nl = cur_start.checked_sub(1)?;
+            let start = self.text[..prev_nl].rfind('\n').map_or(0, |i| i + 1);
+            (start, strip_cr(prev_nl))
         };
-        let cur_range = self.line_range(line_idx);
-        let char_col = self.text[cur_range.start..byte.clamp(cur_range.start, cur_range.end)].chars().count();
-        let target_range = self.line_range(target_line);
-        let target_slice = &self.text[target_range.clone()];
+        let char_col = self.text[cur_start..at.clamp(cur_start, cur_end)].chars().count();
+        let target_slice = &self.text[target_start..target_end];
         let offset = target_slice
             .char_indices()
             .nth(char_col)
             .map_or(target_slice.len(), |(i, _)| i);
-        Some(target_range.start + offset)
+        Some(target_start + offset)
     }
 
     /// Select the word under the primary caret if nothing is selected, or add a secondary
@@ -540,29 +549,55 @@ impl TextEdit {
             self.typing = Typing::Inherited;
             return true;
         }
-        let needle = &self.text[pa..pb];
+        let text = self.text.as_str();
+        let needle = &text[pa..pb];
         if needle.is_empty() {
             return false;
         }
         let forward = self.focus >= self.anchor;
-        let existing: Vec<(usize, usize)> = self.carets().into_iter().map(Caret::range).collect();
-        let overlaps_existing = |s: usize, e: usize| {
-            existing.iter().any(|&(a, b)| if a == b { s <= a && a <= e } else { s < b && a < e })
+        // `sync_invariants` kept `self.secondary` sorted and disjoint from `(pa, pb)`.
+        let mut covered = Vec::with_capacity(1 + self.secondary.len());
+        let mut primary_inserted = false;
+        for c in &self.secondary {
+            let r = c.range();
+            if !primary_inserted && (pa, pb) <= r {
+                covered.push((pa, pb));
+                primary_inserted = true;
+            }
+            covered.push(r);
+        }
+        if !primary_inserted {
+            covered.push((pa, pb));
+        }
+        // Scan `match_indices` with a single monotonic cursor over `covered` for `O(N + K)` work
+        // while keeping exact `match_indices` stepping and overlap parity with linear filtering.
+        let start_from = covered.last().map_or(pb, |&(_, b)| b);
+        let scan = |base: usize, slice: &str, mut ei: usize| {
+            for (off, _) in slice.match_indices(needle) {
+                let (s, e) = (base + off, base + off + needle.len());
+                while let Some(&(a, b)) = covered.get(ei) && (b < s || (a < b && b == s)) {
+                    ei += 1;
+                }
+                let overlaps = covered.get(ei).is_some_and(|&(a, b)| if a == b { a <= e } else { a < e });
+                if !overlaps {
+                    return Some((s, e));
+                }
+            }
+            None
         };
-        let start_from = existing.iter().map(|&(_, b)| b).max().unwrap_or(pb);
-        let found = self.text[start_from..]
-            .match_indices(needle)
-            .map(|(off, _)| (start_from + off, start_from + off + needle.len()))
-            .chain(
-                self.text[..start_from]
-                    .match_indices(needle)
-                    .map(|(off, _)| (off, off + needle.len())),
-            )
-            .find(|&(s, e)| !overlaps_existing(s, e));
+        let tail_ei = covered.len().saturating_sub(1);
+        let found = scan(start_from, &text[start_from..], tail_ei)
+            .or_else(|| scan(0, &text[..start_from], 0));
         let Some((s, e)) = found else {
             return false;
         };
         let (a, f) = if forward { (s, e) } else { (e, s) };
+        if self.marks.is_empty() && self.concealed.is_empty() && self.replacements.is_empty() {
+            let pos = self.secondary.partition_point(|c| c.range() < (s, e));
+            self.secondary.insert(pos, SecondaryCaret::new(a, f));
+            self.typing = Typing::Inherited;
+            return true;
+        }
         self.add_selection(a, f)
     }
 }
