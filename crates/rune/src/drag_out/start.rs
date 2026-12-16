@@ -54,6 +54,8 @@ fn register_drag_out_cold() {
         #[cfg(x11)]
         x11_shutdown: crate::platform::x11::drag_source::shutdown,
     });
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    crate::platform::wayland::drag_source::file_transfer::schedule_initial_check();
 }
 
 #[cfg(test)]
