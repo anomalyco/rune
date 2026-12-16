@@ -554,25 +554,26 @@ fn ios_read_prefetched_preserves_own_pills_and_falls_back_on_stale_write_gen() {
 /// and falls back to strict FIFO `Request::Read` whenever `in_flight_writes > 0`.
 #[test]
 fn ios_sync_paste_skips_worker_when_idle_and_falls_back_fifo_when_write_in_flight() {
+    #[derive(Default)]
+    struct WriteGate {
+        block: bool,
+        entered: bool,
+    }
     struct LiveBoard {
         data: Mutex<(Option<ClipboardContent>, u64)>,
         backend_reads: AtomicUsize,
-        block_write: Mutex<bool>,
-        write_entered: Mutex<bool>,
+        gate: Mutex<WriteGate>,
         cv: Condvar,
     }
     struct LiveBackend(Arc<LiveBoard>);
     impl Backend for LiveBackend {
         fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
             {
-                let mut entered = self.0.write_entered.lock().unwrap();
-                *entered = true;
+                let mut gate = self.0.gate.lock().unwrap();
+                gate.entered = true;
                 self.0.cv.notify_all();
-            }
-            {
-                let mut blocked = self.0.block_write.lock().unwrap();
-                while *blocked {
-                    blocked = self.0.cv.wait(blocked).unwrap();
+                while gate.block {
+                    gate = self.0.cv.wait(gate).unwrap();
                 }
             }
             let mut d = self.0.data.lock().unwrap();
@@ -608,8 +609,7 @@ fn ios_sync_paste_skips_worker_when_idle_and_falls_back_fifo_when_write_in_fligh
     let live = Arc::new(LiveBoard {
         data: Mutex::new((Some(ClipboardContent::new("initial")), 1)),
         backend_reads: AtomicUsize::new(0),
-        block_write: Mutex::new(false),
-        write_entered: Mutex::new(false),
+        gate: Mutex::new(WriteGate::default()),
         cv: Condvar::new(),
     });
     let live_open = Arc::clone(&live);
@@ -664,13 +664,16 @@ fn ios_sync_paste_skips_worker_when_idle_and_falls_back_fifo_when_write_in_fligh
 
     // 3. Blocked in-flight write -> in_flight_writes > 0 -> try_read_sync_with skips read_sync
     //    and queues standard FIFO Request::Read so the read observes the newly written value.
-    *live.block_write.lock().unwrap() = true;
-    *live.write_entered.lock().unwrap() = false;
+    {
+        let mut gate = live.gate.lock().unwrap();
+        gate.block = true;
+        gate.entered = false;
+    }
     slot.send_write(ClipboardWrite::new(ClipboardContent::new("after-write")), None, Some(rev_now));
     {
-        let mut entered = live.write_entered.lock().unwrap();
-        while !*entered {
-            entered = live.cv.wait(entered).unwrap();
+        let mut gate = live.gate.lock().unwrap();
+        while !gate.entered {
+            gate = live.cv.wait(gate).unwrap();
         }
     }
     assert_eq!(slot.ios_write_snapshot(), (1, 2));
@@ -692,8 +695,8 @@ fn ios_sync_paste_skips_worker_when_idle_and_falls_back_fifo_when_write_in_fligh
 
     // Unblock the write and verify strict FIFO Write -> Read ordering.
     {
-        let mut blocked = live.block_write.lock().unwrap();
-        *blocked = false;
+        let mut gate = live.gate.lock().unwrap();
+        gate.block = false;
         live.cv.notify_all();
     }
     match rx2.recv_timeout(Duration::from_secs(5)).unwrap() {
