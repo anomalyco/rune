@@ -338,7 +338,7 @@ fn execute_build(
 
     if gen_dir.is_dir() {
         walk_jvm_sources(&gen_dir, &mut kt_files, &mut java_files)?;
-        java_files.sort();
+        rune_core::sort::small_sort_unstable_by(&mut java_files, |a, b| a < b);
         java_files.dedup();
     }
 
@@ -575,7 +575,7 @@ fn dir_contains_any_file(dir: &Path) -> Result<bool, CliError> {
 fn bundle_dir_to_jar(dir: &Path, jar_path: &Path) -> Result<(), CliError> {
     let mut files = Vec::new();
     collect_all_files(dir, &mut files)?;
-    files.sort();
+    rune_core::sort::small_sort_unstable_by(&mut files, |a, b| a < b);
 
     let mut owned: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len());
     for file in files {

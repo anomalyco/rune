@@ -254,7 +254,7 @@ fn discover_widths_in_dir(dir: &Path) -> Result<Vec<u32>, CliError> {
             found.push(w);
         }
     }
-    found.sort_unstable();
+    rune_core::sort::sort_u32(&mut found);
     found.dedup();
     if found.len() > MAX_VIEWPORTS {
         return Err(CliError::new(format!(

@@ -31,7 +31,7 @@ pub(super) fn load_interactive_dir(
     let max_depth = MAX_ASSET_DEPTH.saturating_sub(1);
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     collect_interactive_files(dir, "", 1, max_depth, &mut files)?;
-    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    rune_core::sort::small_sort_unstable_by(&mut files, |a, b| a.0 < b.0);
 
     let wasm_candidates: Vec<(String, PathBuf)> = files
         .iter()
@@ -136,7 +136,7 @@ fn collect_interactive_files(
         let kind = classify_dir_entry(&entry);
         children.push((name, entry.path(), kind));
     }
-    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a.0 < b.0);
 
     for (name, path, kind) in children {
         let kind =

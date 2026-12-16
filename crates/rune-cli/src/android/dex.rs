@@ -158,7 +158,7 @@ pub(crate) fn collect_dex_files(dex_dir: &Path, dex_tool: &str) -> Result<Vec<Pa
             dex.push((order, path));
         }
     }
-    dex.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rune_core::sort::small_sort_unstable_by(&mut dex, |a, b| (a.0, &a.1) < (b.0, &b.1));
     if dex.is_empty() {
         return Err(error_fmt(format_args!(
             "`{dex_tool}` produced no `classes*.dex` files in {}",

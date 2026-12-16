@@ -539,7 +539,7 @@ fn collect_file_sizes_recursive(
         })?;
         children.push(entry.path());
     }
-    children.sort();
+    rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
     for path in children {
         let meta = fs::metadata(&path)
             .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;

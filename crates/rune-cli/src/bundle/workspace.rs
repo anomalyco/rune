@@ -187,7 +187,7 @@ fn expand_ws_member_dirs(root: &Path, pattern: &str) -> Vec<PathBuf> {
         }
         dirs = next;
     }
-    dirs.sort();
+    rune_core::sort::small_sort_unstable_by(&mut dirs, |a, b| a < b);
     dirs.dedup();
     dirs
 }

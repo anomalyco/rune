@@ -97,10 +97,8 @@ pub fn parse_split_point_sections(sections: &[&[u8]]) -> Result<Vec<SplitPoint>,
     }
 
     // Canonical deterministic ordering independent of linker section concatenation order.
-    points.sort_by(|a, b| {
-        a.logical_name
-            .cmp(&b.logical_name)
-            .then_with(|| a.symbol.cmp(&b.symbol))
+    rune_core::sort::small_sort_unstable_by(&mut points, |a, b| {
+        (&a.logical_name, &a.symbol) < (&b.logical_name, &b.symbol)
     });
     Ok(points)
 }

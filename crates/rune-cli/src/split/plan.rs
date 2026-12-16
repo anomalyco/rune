@@ -199,7 +199,7 @@ pub(crate) fn plan_cross_module_exports(
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Global(g) });
         }
     }
-    main_exports.sort_by(|a, b| a.name.cmp(&b.name));
+    rune_core::sort::small_sort_unstable_by(&mut main_exports, |a, b| a.name < b.name);
 
     let (mut used_shared, mut shared_func_names, mut shared_exports) =
         (BTreeSet::new(), BTreeMap::new(), Vec::new());
@@ -213,7 +213,7 @@ pub(crate) fn plan_cross_module_exports(
         shared_func_names.insert(f, name.clone());
         shared_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
     }
-    shared_exports.sort_by(|a, b| a.name.cmp(&b.name));
+    rune_core::sort::small_sort_unstable_by(&mut shared_exports, |a, b| a.name < b.name);
 
     ExportMaps {
         main_exports,
@@ -270,7 +270,9 @@ pub(crate) fn build_main_plan(
     }
 
     let mut imported_funcs = collect_host_func_imports(module, &host_funcs);
-    imported_funcs.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
+    rune_core::sort::small_sort_unstable_by(&mut imported_funcs, |a, b| {
+        (&a.module, &a.name, a.input_func_idx) < (&b.module, &b.name, b.input_func_idx)
+    });
     let imported_globals: Vec<PlannedGlobalImport> = (0..module.num_imported_globals)
         .filter_map(|g| {
             module.imported_global(g).map(|(imp, ty)| PlannedGlobalImport {
@@ -469,7 +471,9 @@ pub(crate) fn build_chunk_plan(
             input_type_idx: module.func_type_index(f)?,
         });
     }
-    imported_funcs.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
+    rune_core::sort::small_sort_unstable_by(&mut imported_funcs, |a, b| {
+        (&a.module, &a.name, a.input_func_idx) < (&b.module, &b.name, b.input_func_idx)
+    });
 
     let mut imported_globals: Vec<PlannedGlobalImport> = needed_globals
         .into_iter()
@@ -486,7 +490,9 @@ pub(crate) fn build_chunk_plan(
             })
         })
         .collect();
-    imported_globals.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
+    rune_core::sort::small_sort_unstable_by(&mut imported_globals, |a, b| {
+        (&a.module, &a.name, a.input_global_idx) < (&b.module, &b.name, b.input_global_idx)
+    });
 
     let import_memory = needs_memory
         .then(|| module.primary_memory_type())

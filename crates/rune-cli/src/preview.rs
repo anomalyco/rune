@@ -95,7 +95,7 @@ struct ValidatedInputs {
 fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, CliError> {
     let mut widths = args.widths.clone();
     let explicit_widths = !widths.is_empty();
-    widths.sort_unstable();
+    rune_core::sort::sort_u32(&mut widths);
     widths.dedup();
     if widths.len() > MAX_VIEWPORTS {
         return Err(usage_fmt(format_args!(

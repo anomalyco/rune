@@ -290,7 +290,9 @@ fn resolve_ndk_dir(
                 }
             }
         }
-        versions.sort_by(|a, b| cmp_version_str(&a.0, &b.0));
+        rune_core::sort::small_sort_unstable_by(&mut versions, |a, b| {
+            cmp_version_str(&a.0, &b.0).is_lt()
+        });
         if let Some((_, latest)) = versions.pop() {
             return Ok(latest);
         }
@@ -350,7 +352,7 @@ fn resolve_platform_jar(sdk_dir: &Path, compile_sdk: Option<u32>) -> Result<(u32
         }
     }
 
-    found.sort_by_key(|(api, _)| *api);
+    rune_core::sort::sort_by_u64_key_stable(&mut found, |(api, _)| u64::from(*api));
     found.pop().ok_or_else(|| {
         error_fmt(format_args!(
             "no Android SDK platform (`platforms/android-*/android.jar`) found under {}",
@@ -390,7 +392,7 @@ fn resolve_build_tools(host: HostOs, sdk_dir: &Path) -> Result<DiscoveredBuildTo
         )));
     }
 
-    dirs.sort_by(|a, b| cmp_version_str(&a.0, &b.0));
+    rune_core::sort::small_sort_unstable_by(&mut dirs, |a, b| cmp_version_str(&a.0, &b.0).is_lt());
 
     let aapt2_names = host.exe_candidates("aapt2");
     let d8_names = host.script_candidates("d8");

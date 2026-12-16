@@ -162,10 +162,10 @@ pub fn upstream_dev_rev(dir: &Path) -> UpstreamRevLookup {
         })
         .collect();
 
-    matching.sort_by_key(|&name| match name {
-        "upstream" => 0u8,
-        "origin" => 1u8,
-        _ => 2u8,
+    rune_core::sort::sort_by_u64_key_stable(&mut matching, |&name| match name {
+        "upstream" => 0,
+        "origin" => 1,
+        _ => 2,
     });
 
     for remote in matching {
