@@ -49,7 +49,19 @@ use state::{
 static POOL: OnceLock<DisplayPool<SharedGlobals>> = OnceLock::new();
 
 fn pool() -> &'static DisplayPool<SharedGlobals> {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::LayerShell,
+        mark_display_dead_pool,
+    );
     POOL.get_or_init(DisplayPool::new)
+}
+
+#[cold]
+#[inline(never)]
+fn mark_display_dead_pool(display: usize) {
+    if let Some(pool) = POOL.get() {
+        pool.close(display, SharedGlobals::mark_dead);
+    }
 }
 
 /// Shared per-display Wayland registry, `wl_compositor`, optional layer-shell and blur
@@ -258,8 +270,12 @@ impl SharedGlobals {
     /// — including any evicted/retired entry still held by a caller and any concurrent in-flight
     /// connection — so drops during error exit or after `wl_display_disconnect` never touch freed
     /// display memory.
+    #[inline]
     pub(crate) fn mark_display_dead(display: usize) {
-        pool().close(display, Self::mark_dead);
+        crate::platform::wayland::teardown::run_display_dead_hook(
+            crate::platform::wayland::teardown::DisplayDeadSlot::LayerShell,
+            display,
+        );
     }
 
     fn mark_blur_dead(&self, state: &mut GlobalsState) {

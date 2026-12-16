@@ -15,7 +15,7 @@ pub(crate) mod machine;
 pub(crate) mod wire;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use wire::{SurfacePresentation, shutdown};
+pub(crate) use wire::SurfacePresentation;
 
 #[cfg(test)]
 #[path = "presentation/tests.rs"]

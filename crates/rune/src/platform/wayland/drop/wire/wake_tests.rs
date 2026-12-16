@@ -90,6 +90,7 @@ fn dead_controller_with_pending_app_drag_end_or_file_step_still_reports_pending_
         "queued AppDragStep::End on dead controller must still report pending events",
     );
 
+    super::register_teardown();
     CONTROLLERS.with(|map| {
         map.borrow_mut().insert(DISPLAY_PTR, ctrl);
     });
@@ -305,6 +306,7 @@ fn mark_display_dead_unlinks_clipboard_before_fire_lost() -> std::io::Result<()>
     let (fmt_tx, fmt_rx) = mpsc::channel();
     assert!(send_clipboard(ClipboardCmd::Formats { reply: fmt_tx }));
 
+    super::register_teardown();
     CONTROLLERS.with(|map| {
         map.borrow_mut().insert(DISPLAY_PTR, ctrl);
     });

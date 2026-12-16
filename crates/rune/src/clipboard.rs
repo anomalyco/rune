@@ -227,6 +227,20 @@ pub fn revision() -> Option<u64> {
     rune_transfer::clipboard::revision()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn ensure_wayland_ready(include_primary: bool) {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    if let Some(display_ptr) = crate::platform::wayland::teardown::ready_display() {
+        if include_primary && crate::runtime::hooks::selection_registered() {
+            crate::platform::wayland::primary_selection::wire::ensure_for_display_ptr(display_ptr);
+        }
+        crate::platform::wayland::drop::ensure_clipboard_for_display_ptr(display_ptr);
+    }
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+    let _ = include_primary;
+}
+
 /// Writes every MIME format in `offer` to the OS clipboard in one atomic copy through the shared
 /// clipboard worker (or directly on winit's `wl_data_device` when called on the Wayland UI thread
 /// with a live input serial). Prefer [`Tx::copy_formats`](crate::Tx::copy_formats) inside UI
@@ -235,6 +249,7 @@ pub fn revision() -> Option<u64> {
 pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
     register_clipboard();
     ensure_host_hooks();
+    ensure_wayland_ready(false);
     rune_transfer::clipboard::clipboard_write_formats(offer)
 }
 
@@ -495,6 +510,7 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     fn flush_native_impl(&self, rt: &mut crate::runtime::RuntimeCore) {
         ensure_host_hooks();
+        ensure_wayland_ready(true);
         #[cfg(target_os = "linux")]
         self.flush_primary(rt);
         let pending = rt.take_clipboard_requests();

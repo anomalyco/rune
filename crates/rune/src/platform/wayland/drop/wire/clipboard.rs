@@ -159,6 +159,7 @@ fn has_data_control(display_ptr: usize) -> Option<bool> {
     }
     destroy_globals(&conn, globals);
     queue.flush().ok();
+    super::register_shutdown();
     DATA_CONTROL.with(|known| known.borrow_mut().insert(display_ptr, found));
     Some(found)
 }
@@ -189,7 +190,7 @@ pub(crate) fn ensure_clipboard_for_display(display: RawDisplayHandle) {
     ensure_clipboard_for_display_ptr(display.display.as_ptr() as usize);
 }
 
-fn ensure_clipboard_for_display_ptr(display_ptr: usize) {
+pub(crate) fn ensure_clipboard_for_display_ptr(display_ptr: usize) {
     if UNAVAILABLE_CLIPBOARD.with(|set| set.borrow().contains(&display_ptr)) {
         return;
     }
@@ -205,6 +206,7 @@ fn ensure_clipboard_for_display_ptr(display_ptr: usize) {
             }
             Entry::Vacant(entry) => {
                 let Some(mut controller) = Controller::new(display_ptr as *mut std::ffi::c_void) else {
+                    super::register_shutdown();
                     UNAVAILABLE_CLIPBOARD.with(|set| { set.borrow_mut().insert(display_ptr); });
                     return;
                 };
@@ -253,6 +255,7 @@ pub(crate) fn try_write_focused(offer: &ClipboardOffer, secret: bool) -> bool {
 /// the end of each Wayland event-loop turn from `window::wayland_wake::dispatch_pending_queues`.
 /// Serves `wl_data_source.send` and `cancelled` even after the originating overlay/window closes.
 pub(crate) fn dispatch_pending_clipboard() {
+    if !super::has_any_controller() { return; }
     CONTROLLERS.try_with(|map| {
         if let Ok(mut map) = map.try_borrow_mut() {
             for controller in map.values_mut() {
@@ -266,6 +269,7 @@ pub(crate) fn dispatch_pending_clipboard() {
 /// active outgoing or in-app drag, an owned clipboard `wl_data_source`, or an active focused
 /// clipboard watch, so `window::wayland_wake` arms `wake_on_wayland_read`.
 pub(crate) fn needs_wayland_wake() -> bool {
+    if !super::has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(Controller::needs_wayland_wake)
     }).unwrap_or(false)
@@ -275,6 +279,7 @@ pub(crate) fn needs_wayland_wake() -> bool {
 /// drop/`app_drag` steps (including terminal `AppDragStep::End` after display loss) waiting to
 /// drain.
 pub(crate) fn has_pending_wayland_events() -> bool {
+    if !super::has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(Controller::has_pending_wayland_events)
     }).unwrap_or(false)
@@ -282,6 +287,7 @@ pub(crate) fn has_pending_wayland_events() -> bool {
 
 /// Whether a live controller on this thread currently owns the Wayland clipboard selection.
 pub(crate) fn owns_clipboard() -> bool {
+    if !super::has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(|c| !c.is_dead() && c.state.clipboard.is_some())
     }).unwrap_or(false)
@@ -291,6 +297,7 @@ pub(crate) fn owns_clipboard() -> bool {
 /// after a fatal display error or once winit closes `wl_display`, unlinking and draining the
 /// clipboard before notifying callers outside `CONTROLLERS`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
+    if !super::has_any_controller() { return; }
     let abandoned = CONTROLLERS
         .try_with(|map| {
             let mut map = map.try_borrow_mut().ok()?;
@@ -338,6 +345,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for Globals {
 /// Runs clipboard commands and answers `wl_data_source.send` on the UI thread's data devices while
 /// a synchronous clipboard call (`clipboard_read_format` and kin) waits on the clipboard worker.
 pub(crate) fn pump_clipboard() {
+    if !super::has_any_controller() { return; }
     CONTROLLERS.try_with(|map| {
         if let Ok(mut map) = map.try_borrow_mut() {
             for controller in map.values_mut().filter(|c| c.clipboard_rx.is_some() || c.state.clipboard.is_some()) {
