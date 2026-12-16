@@ -89,6 +89,14 @@ pub(super) enum AssetEffect {
     AssetsFailed,
 }
 
+fn join_asset_url(base_url: &str, asset: MathAsset) -> String {
+    let file = asset.file_name();
+    let mut url = String::with_capacity(base_url.len() + file.len());
+    url.push_str(base_url);
+    url.push_str(file);
+    url
+}
+
 /// Normalizes a caller-supplied base URL: trims surrounding whitespace and ensures non-empty
 /// paths end with `'/'` so asset filenames join cleanly.
 pub(super) fn normalize_base_url(raw: &str) -> String {
@@ -134,21 +142,11 @@ impl AssetMachine {
         &self.base_url
     }
 
-    /// Returns `true` iff configuring `normalized` as the explicit base URL changes the
-    /// effective fetch URL of either asset (differing from `self.base_url` or replacing a stamped
-    /// URL that differs from `normalized + file_name`).
+    /// Returns `true` iff configuring `normalized` as the explicit base URL changes either
+    /// asset's effective fetch URL.
     pub(super) fn base_url_changes_effective_urls(&self, normalized: &str) -> bool {
-        if normalized != self.base_url.as_ref() {
-            return true;
-        }
-        if self.custom_base_url {
-            return false;
-        }
-        [MathAsset::Wasm, MathAsset::Fonts].into_iter().any(|asset| {
-            self.stamped_urls[asset.index()].as_deref().is_some_and(|stamped| {
-                stamped.strip_prefix(normalized) != Some(asset.file_name())
-            })
-        })
+        self.asset_url(MathAsset::Wasm) != join_asset_url(normalized, MathAsset::Wasm)
+            || self.asset_url(MathAsset::Fonts) != join_asset_url(normalized, MathAsset::Fonts)
     }
 
     pub(super) fn can_apply_stamped_urls(&self) -> bool {
@@ -177,11 +175,7 @@ impl AssetMachine {
         {
             return stamped.as_ref().to_owned();
         }
-        let file = asset.file_name();
-        let mut url = String::with_capacity(self.base_url.len() + file.len());
-        url.push_str(&self.base_url);
-        url.push_str(file);
-        url
+        join_asset_url(&self.base_url, asset)
     }
 
     #[cfg(test)]
@@ -263,6 +257,7 @@ impl AssetMachine {
             AssetEvent::SetBaseUrl(raw) => {
                 let normalized = normalize_base_url(&raw);
                 let url_changed = self.base_url_changes_effective_urls(&normalized);
+                self.base_url = normalized.into_boxed_str();
                 self.custom_base_url = true;
                 self.stamped_urls = [None, None];
                 if !url_changed {
@@ -271,7 +266,6 @@ impl AssetMachine {
                 let was_waiting_on_load = !self.is_failed()
                     && (matches!(self.wasm, AssetState::Loading { .. })
                         || matches!(self.fonts, AssetState::Loading { .. }));
-                self.base_url = normalized.into_boxed_str();
                 self.wasm = AssetState::Unloaded;
                 self.fonts = AssetState::Unloaded;
                 if was_waiting_on_load {
