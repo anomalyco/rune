@@ -292,7 +292,7 @@ impl<T: FromPrefsValue, const N: usize> FromPrefsValue for [T; N] {
         if items.len() != N {
             return None;
         }
-        let vec: Vec<T> = items.iter().map(T::from_prefs_value).collect()?;
+        let vec = items.iter().map(T::from_prefs_value).collect::<Option<Vec<T>>>()?;
         vec.try_into().ok()
     }
 }
