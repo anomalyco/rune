@@ -60,7 +60,7 @@ impl Handover {
         // SAFETY: COM calls on objects made here, for a window of this process.
         unsafe {
             let target = device
-                .CreateTargetForHwnd(hwnd as windows_sys::Win32::Foundation::HWND, topmost)
+                .CreateTargetForHwnd(hwnd as rune_win32::Win32::Foundation::HWND, topmost)
                 .map_err(|e| target_err(topmost, e))?;
             let root = device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
             let visual = device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
@@ -94,7 +94,7 @@ impl Handover {
         unsafe {
             let next_target = self
                 .device
-                .CreateTargetForHwnd(hwnd as windows_sys::Win32::Foundation::HWND, topmost)
+                .CreateTargetForHwnd(hwnd as rune_win32::Win32::Foundation::HWND, topmost)
                 .map_err(|e| target_err(topmost, e))?;
             self.target
                 .SetRoot(None)
@@ -167,7 +167,7 @@ impl Handover {
         // SAFETY: COM calls on our device and visuals; the handle is a live composition surface
         // handle its owner keeps open while the visual shows it.
         unsafe {
-            let surface = self.device.CreateSurfaceFromHandle(handle as windows_sys::Win32::Foundation::HANDLE).map_err(|e| com_err("CreateSurfaceFromHandle", e))?;
+            let surface = self.device.CreateSurfaceFromHandle(handle as rune_win32::Win32::Foundation::HANDLE).map_err(|e| com_err("CreateSurfaceFromHandle", e))?;
             let visual = self.device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
             visual.SetContent(&surface).map_err(|e| com_err("SetContent", e))?;
             self.root.AddVisual(&visual, false, Some(&self.visual)).map_err(|e| com_err("AddVisual", e))?;
@@ -266,7 +266,7 @@ impl Drop for Handover {
     }
 }
 
-fn load_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
+fn load_dll(name: &str) -> rune_win32::Win32::Foundation::HMODULE {
     super::load_system_dll(name)
 }
 
@@ -283,7 +283,7 @@ fn create_device_fn() -> Result<CreateDeviceFn, &'static str> {
             if lib.is_null() {
                 return Err("dcomp.dll did not load");
             }
-            let Some(create) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            let Some(create) = rune_win32::Win32::System::LibraryLoader::GetProcAddress(
                 lib,
                 c"DCompositionCreateDevice2".as_ptr().cast(),
             ) else {

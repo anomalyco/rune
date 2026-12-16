@@ -4,7 +4,9 @@ crate::link::link!("ole32.dll" "system" {
     pub fn DoDragDrop(pdataobj: *mut ::core::ffi::c_void, pdropsource: *mut ::core::ffi::c_void, dwokeffects: DROPEFFECT, pdweffect: *mut DROPEFFECT) -> crate::core::HRESULT;
     pub fn OleInitialize(pvreserved: *const ::core::ffi::c_void) -> crate::core::HRESULT;
     pub fn OleUninitialize();
+    pub fn RegisterDragDrop(hwnd: crate::Win32::Foundation::HWND, pdroptarget: *mut ::core::ffi::c_void) -> crate::core::HRESULT;
     pub fn ReleaseStgMedium(param0: *mut crate::Win32::System::Com::STGMEDIUM);
+    pub fn RevokeDragDrop(hwnd: crate::Win32::Foundation::HWND) -> crate::core::HRESULT;
 });
 
 crate::link::link!("oleaut32.dll" "system" {

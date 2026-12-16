@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use raw_window_handle::RawWindowHandle;
-use windows_sys::Win32::Foundation::{HWND, LUID};
+use rune_win32::Win32::Foundation::{HWND, LUID};
 use crate::win_com::d3d12::*;
 use crate::win_com::{DxWrapper, IDCompositionVisual, IDXGIAdapter1, IDXGIFactory4};
 

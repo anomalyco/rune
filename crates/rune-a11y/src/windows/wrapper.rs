@@ -7,7 +7,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use rune_core::com::{ComPtr, IUnknown, Variant as ComVariant};
-use windows_sys::Win32::UI::Accessibility::*;
+use rune_win32::Win32::UI::Accessibility::*;
 
 use crate::long_text::long_text;
 use crate::{

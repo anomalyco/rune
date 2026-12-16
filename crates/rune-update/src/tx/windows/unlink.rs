@@ -13,7 +13,7 @@ use std::os::windows::{
 use std::path::Path;
 use std::{io, mem, ptr};
 
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     Foundation::{ERROR_NO_MORE_FILES, GENERIC_WRITE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,

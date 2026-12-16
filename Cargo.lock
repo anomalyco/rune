@@ -673,7 +673,7 @@ version = "0.0.1"
 dependencies = [
  "rune",
  "rune-gpu",
- "windows-sys",
+ "rune-win32",
 ]
 
 [[package]]
@@ -1326,7 +1326,7 @@ version = "0.0.1"
 dependencies = [
  "libc",
  "procwatch",
- "windows-sys",
+ "rune-win32",
 ]
 
 [[package]]
@@ -2290,6 +2290,7 @@ dependencies = [
  "rune-taffy",
  "rune-text",
  "rune-transfer",
+ "rune-win32",
  "rune-window",
  "rustc-demangle",
  "serde",
@@ -2300,7 +2301,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "windows-sys",
  "zeroize",
 ]
 
@@ -2313,7 +2313,7 @@ dependencies = [
  "objc2-foundation",
  "rune-core",
  "rune-dbus",
- "windows-sys",
+ "rune-win32",
 ]
 
 [[package]]
@@ -2362,13 +2362,13 @@ dependencies = [
  "libc",
  "rune-deflate",
  "rune-motion",
+ "rune-win32",
  "serde",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
- "windows-sys",
 ]
 
 [[package]]
@@ -2461,10 +2461,10 @@ dependencies = [
  "raw-window-handle",
  "rune-core",
  "rune-staging",
+ "rune-win32",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "windows-sys",
 ]
 
 [[package]]
@@ -2501,9 +2501,9 @@ dependencies = [
  "objc2-foundation",
  "rune-core",
  "rune-json",
+ "rune-win32",
  "wasm-bindgen",
  "web-sys",
- "windows-sys",
 ]
 
 [[package]]
@@ -2525,9 +2525,9 @@ dependencies = [
  "rune-jpeg",
  "rune-svg",
  "rune-webp",
+ "rune-win32",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "windows-sys",
  "yuv",
 ]
 
@@ -2642,11 +2642,11 @@ dependencies = [
  "rune-gpu",
  "rune-image",
  "rune-staging",
+ "rune-win32",
  "symphonia",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "windows-sys",
 ]
 
 [[package]]
@@ -2677,9 +2677,9 @@ dependencies = [
  "objc2",
  "rune-core",
  "rune-dbus",
+ "rune-win32",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "windows-sys",
 ]
 
 [[package]]
@@ -2801,8 +2801,8 @@ dependencies = [
  "rune-present",
  "rune-staging",
  "rune-text",
+ "rune-win32",
  "web-sys",
- "windows-sys",
 ]
 
 [[package]]
@@ -2817,8 +2817,8 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "rune-core",
+ "rune-win32",
  "wasm-bindgen",
- "windows-sys",
 ]
 
 [[package]]
@@ -2833,11 +2833,11 @@ dependencies = [
  "procwatch",
  "rune-core",
  "rune-unicode",
+ "rune-win32",
  "spellbook",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "windows-sys",
 ]
 
 [[package]]
@@ -2891,11 +2891,11 @@ dependencies = [
  "rune-motion",
  "rune-svg",
  "rune-unicode",
+ "rune-win32",
  "serde_json",
  "skrifa",
  "wasm-bindgen",
  "web-sys",
- "windows-sys",
  "zeroize",
 ]
 
@@ -2932,10 +2932,10 @@ dependencies = [
  "rune-core",
  "rune-edit",
  "rune-image",
+ "rune-win32",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "windows-sys",
  "zeroize",
 ]
 
@@ -2966,13 +2966,13 @@ dependencies = [
  "rune-patch",
  "rune-rand",
  "rune-sha",
+ "rune-win32",
  "rustix",
  "schannel",
  "security-framework",
  "serde",
  "serde_json",
  "ureq",
- "windows-sys",
  "winresource",
  "zeroize",
  "zstd",
@@ -3005,10 +3005,10 @@ dependencies = [
  "objc2-foundation",
  "raw-window-handle",
  "rune-core",
+ "rune-win32",
  "rune-xkb",
  "wasm-bindgen",
  "web-sys",
- "windows-sys",
 ]
 
 [[package]]

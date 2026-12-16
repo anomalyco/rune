@@ -152,7 +152,7 @@ mod live {
 
     #[allow(unsafe_code)]
     fn read_highlight_colorref() -> u32 {
-        use windows_sys::Win32::Graphics::Gdi::GetSysColor;
+        use rune_win32::Win32::Graphics::Gdi::GetSysColor;
         // `COLOR_HIGHLIGHT` (13) is a read-only Win32 system colour index.
         // SAFETY: `GetSysColor` reads a standard static system colour table entry.
         unsafe { GetSysColor(13) }

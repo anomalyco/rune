@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rune_gpu::win_com::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC, IDXGIFactory1, IDXGIOutput,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use rune_win32::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+use rune_win32::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, MONITOR_DEFAULTTONEAREST,
     MonitorFromWindow,
 };
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows_sys::Win32::System::Threading::{
+use rune_win32::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use rune_win32::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 

@@ -38,6 +38,10 @@ crate::link::link!("kernel32.dll" "system" {
     pub fn WaitForThreadpoolWaitCallbacks(pwa: PTP_WAIT, fcancelpendingcallbacks: crate::core::BOOL);
 });
 
+crate::link::link!("user32.dll" "system" {
+    pub fn AttachThreadInput(idattach: u32, idattachto: u32, fattach: crate::core::BOOL) -> crate::core::BOOL;
+});
+
 pub type PROCESS_ACCESS_RIGHTS = u32;
 pub type PROCESS_NAME_FORMAT = u32;
 pub type PTIMERAPCROUTINE = Option<unsafe extern "system" fn(lpargtocompletionroutine: *const ::core::ffi::c_void, dwtimerlowvalue: u32, dwtimerhighvalue: u32)>;

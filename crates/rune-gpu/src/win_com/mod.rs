@@ -1,5 +1,5 @@
 //! First-party Windows DirectX COM vtables and `#[repr(C)]` ABI types (`DXGI`, `D3D12`,
-//! `D3D11`, `DirectComposition`) built directly over `rune_core::com` and `windows-sys`.
+//! `D3D11`, `DirectComposition`) built directly over `rune_core::com` and `rune-win32`.
 //!
 //! Shared across `rune-gpu`, `rune-media`, `rune`, and examples so DirectX interop pays zero
 //! `windows` / `windows-core` / `syn` compile cost while locking every vtable slot and
@@ -198,8 +198,8 @@ pub fn wide_nul(s: &str) -> Vec<u16> {
 
 /// Returns `true` if a Win32 `HANDLE` is null or `INVALID_HANDLE_VALUE`.
 #[inline]
-pub fn is_invalid_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
-    handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+pub fn is_invalid_handle(handle: rune_win32::Win32::Foundation::HANDLE) -> bool {
+    handle.is_null() || handle == rune_win32::Win32::Foundation::INVALID_HANDLE_VALUE
 }
 
 /// Defines a `#[repr(transparent)]` Win32 enum wrapper with `Default`, `Copy`, `Eq`, `Debug`.

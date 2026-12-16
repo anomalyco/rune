@@ -208,4 +208,22 @@ fn layout1() {
     check_default::<rune_win32::Win32::UI::WindowsAndMessaging::WNDCLASSW>();
     check_layout!(Win32::UI::WindowsAndMessaging::WNDENUMPROC);
     check_layout!(Win32::UI::WindowsAndMessaging::WNDPROC);
+    check_layout!(Win32::System::Com::APTTYPE);
+    check_layout!(Win32::System::Com::APTTYPEQUALIFIER);
+    check_layout!(Win32::System::Com::REGCLS);
+    check_layout!(Win32::UI::Shell::Common::COMDLG_FILTERSPEC);
+    check_offsets!(Win32::UI::Shell::Common::COMDLG_FILTERSPEC => pszName, pszSpec);
+    check_default::<rune_win32::Win32::UI::Shell::Common::COMDLG_FILTERSPEC>();
+    check_layout!(Win32::UI::Shell::DROPDESCRIPTION);
+    check_offsets!(Win32::UI::Shell::DROPDESCRIPTION => r#type, szMessage, szInsert);
+    check_default::<rune_win32::Win32::UI::Shell::DROPDESCRIPTION>();
+    check_layout!(Win32::UI::Shell::DROPIMAGETYPE);
+    check_layout!(Win32::UI::Shell::FILEOPENDIALOGOPTIONS);
+    check_layout!(Win32::UI::Shell::SIGDN);
+    check_layout!(Win32::UI::Shell::TBPFLAG);
+    check_layout!(Win32::UI::Shell::SHELLEXECUTEINFOW);
+    check_offsets!(Win32::UI::Shell::SHELLEXECUTEINFOW => cbSize, fMask, hwnd, lpVerb, lpFile, lpParameters, lpDirectory, nShow, hInstApp, lpIDList, lpClass, hkeyClass, dwHotKey, Anonymous, hProcess);
+    check_default::<rune_win32::Win32::UI::Shell::SHELLEXECUTEINFOW>();
+    check_layout!(Win32::UI::Shell::SHELLEXECUTEINFOW_0);
+    check_default::<rune_win32::Win32::UI::Shell::SHELLEXECUTEINFOW_0>();
 }

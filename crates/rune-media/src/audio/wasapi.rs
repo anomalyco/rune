@@ -272,12 +272,12 @@ mod win {
     use crate::win_com::wasapi::{IAudioCaptureClient, IAudioRenderClient};
     use crate::win_com::{ComResult, HResult, create_event, hr_message};
     use std::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
-    use windows_sys::Win32::Media::Audio::{
+    use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
+    use rune_win32::Win32::Media::Audio::{
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
     };
-    use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use rune_win32::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     /// Shared-mode WASAPI stream flags for event-driven auto-converted PCM streams.
     pub(crate) const SHARED_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK

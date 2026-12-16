@@ -417,7 +417,7 @@ fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;
 
-    use windows_sys::Win32::Storage::FileSystem::{
+    use rune_win32::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
         LockFileEx,
     };
@@ -437,7 +437,7 @@ fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
     };
     // SAFETY: A zeroed `OVERLAPPED` targets byte offset 0 with no event handle, which is a
     // valid all-zeros representation for synchronous `LockFileEx`.
-    let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+    let mut overlapped: rune_win32::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
     // SAFETY: `file` owns a live OS handle for the duration of the synchronous `LockFileEx`
     // call, and `overlapped` points to valid initialized stack storage.
     let ok = unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut overlapped) };

@@ -12,11 +12,11 @@ use std::sync::{Arc, RwLock, Weak};
 use rune_core::com::{
     BStr, ComInterface, ComPtr, ComResult, ComServer, Guid, HResult, base_from_slot, ffi_guard_or,
 };
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     System::{Com::SAFEARRAY, Variant::VARIANT},
     UI::Accessibility::*,
 };
-use windows_sys::core::{BOOL, BSTR};
+use rune_win32::core::{BOOL, BSTR};
 
 use crate::long_text::{
     Text, Unit, bounding_boxes, drawn_state, is_visual_line_end, long_text, spelling_in_range,

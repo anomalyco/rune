@@ -11,7 +11,7 @@
 pub(crate) fn now_ns() -> u64 {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+        use rune_win32::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
         static FREQ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let freq = *FREQ.get_or_init(|| {
             let mut f = 0i64;
@@ -58,7 +58,7 @@ pub(crate) fn now_ns() -> u64 {
 pub(crate) fn thread_cpu() -> Option<u64> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
+        use rune_win32::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
         let mut cycles = 0u64;
         // SAFETY: the pseudo-handle is valid for the calling thread; `cycles` is live and writable.
         let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };

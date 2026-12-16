@@ -6,6 +6,7 @@ crate::link::link!("user32.dll" "system" {
     pub fn AllowSetForegroundWindow(dwprocessid: u32) -> crate::core::BOOL;
     pub fn AppendMenuW(hmenu: HMENU, uflags: MENU_ITEM_FLAGS, uidnewitem: usize, lpnewitem: crate::core::PCWSTR) -> crate::core::BOOL;
     pub fn BeginDeferWindowPos(nnumwindows: i32) -> HDWP;
+    pub fn BringWindowToTop(hwnd: crate::Win32::Foundation::HWND) -> crate::core::BOOL;
     pub fn CallNextHookEx(hhk: HHOOK, ncode: i32, wparam: crate::Win32::Foundation::WPARAM, lparam: crate::Win32::Foundation::LPARAM) -> crate::Win32::Foundation::LRESULT;
     pub fn ClipCursor(lprect: *const crate::Win32::Foundation::RECT) -> crate::core::BOOL;
     pub fn CreateIcon(hinstance: crate::Win32::Foundation::HINSTANCE, nwidth: i32, nheight: i32, cplanes: u8, cbitspixel: u8, lpbandbits: *const u8, lpbxorbits: *const u8) -> HICON;

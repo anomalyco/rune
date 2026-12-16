@@ -4,17 +4,17 @@ use std::time::Duration;
 
 use rune_core::time::now;
 
-use windows_sys::Win32::Foundation::{HWND, POINTS, RECT};
-use windows_sys::Win32::UI::Input::Ime::{
+use rune_win32::Win32::Foundation::{HWND, POINTS, RECT};
+use rune_win32::Win32::UI::Input::Ime::{
     ATTR_CONVERTED, ATTR_INPUT, ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CFS_EXCLUDE,
     CFS_POINT, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR,
     IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMN_SETCANDIDATEPOS,
     IMN_SETOPENSTATUS,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     VK_2, VK_A, VK_F4, VK_F10, VK_MENU, VK_PACKET, VK_SPACE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WS_CAPTION, WS_EX_CLIENTEDGE,
     WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_SIZEBOX,
 };
@@ -368,7 +368,7 @@ fn event_loop_enforces_singleton_recreation_attempt_and_destroyed_window_rejects
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use raw_window_handle::HandleError;
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use rune_win32::Win32::System::Threading::GetCurrentThreadId;
 
     use crate::backend::WindowBackend;
     use crate::event_loop::{EventLoop, EventLoopError};
@@ -405,7 +405,7 @@ impl TestWin32Loop {
     fn new() -> Self {
         use std::rc::Rc;
         use std::sync::Arc;
-        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use rune_win32::Win32::System::Threading::GetCurrentThreadId;
 
         // SAFETY: `GetCurrentThreadId` takes no arguments.
         let thread_id = unsafe { GetCurrentThreadId() };
@@ -437,7 +437,7 @@ impl TestWin32Loop {
     }
 
     fn pump_messages(&self) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
+        use rune_win32::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         };
 
@@ -454,7 +454,7 @@ impl TestWin32Loop {
 
 impl Drop for TestWin32Loop {
     fn drop(&mut self) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        use rune_win32::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
         self.pump_messages();
         super::event_loop::close_exec_queue(&self.active.exec_tasks);
@@ -478,7 +478,7 @@ impl Drop for TestHandlerGuard<'_> {
 #[test]
 fn win32_window_creation_with_logical_size_and_reentrant_set_window_pos_never_deadlocks() {
     use std::cell::RefCell;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     };
 
@@ -535,7 +535,7 @@ fn win32_window_creation_with_logical_size_and_reentrant_set_window_pos_never_de
 #[test]
 fn windowposchanging_and_dpichanged_reenter_without_holding_window_state_lock() {
     use std::cell::Cell;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, WINDOWPOS, WM_DPICHANGED,
         WM_WINDOWPOSCHANGING,
     };
@@ -733,8 +733,8 @@ fn event_loop_runner_drains_events_buffered_during_redraw_requested_and_about_to
 fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_win32() {
     use std::cell::RefCell;
     use std::sync::Arc;
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         PostMessageW, SendMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
     };
 
@@ -819,7 +819,7 @@ fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_
 fn cursor_visibility_and_destroyed_window_grab_never_block_background_caller() {
     use std::sync::{Arc, mpsc};
     use std::thread;
-    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    use rune_win32::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
     use crate::backend::WindowBackend;
     use crate::event_loop::ExternalError;

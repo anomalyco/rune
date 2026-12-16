@@ -160,7 +160,7 @@ pub(crate) struct LinuxBlinkRaw {
 #[cfg(target_os = "windows")]
 pub(crate) fn current() -> Option<CaretBlinkTiming> {
     // SAFETY: `GetCaretBlinkTime` takes no arguments and reads the system caret blink rate.
-    let ms = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
+    let ms = unsafe { rune_win32::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
     windows_caret_blink(ms)
 }
 

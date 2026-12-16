@@ -215,14 +215,14 @@ impl MenuGuard {
     }
 
     #[cfg(all(test, target_os = "windows"))]
-    pub(super) fn attach_hwnd(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
+    pub(super) fn attach_hwnd(&mut self, hwnd: rune_win32::Win32::Foundation::HWND) {
         hooks::register_native_menu();
         self.win32_modal_turns = None;
         self.attach_hwnd_impl(hwnd);
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) fn attach_hwnd_impl(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
+    pub(super) fn attach_hwnd_impl(&mut self, hwnd: rune_win32::Win32::Foundation::HWND) {
         self.win32 = None;
         match win32::Native::new(hwnd) {
             Ok(native) => {

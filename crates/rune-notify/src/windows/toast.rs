@@ -3,8 +3,8 @@
 use std::sync::Mutex;
 
 use rune_core::com::{ComPtr, ComResult, HResult, IInspectable};
-use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use rune_win32::Win32::Foundation::FILETIME;
+use rune_win32::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
 use super::vtbl::{IToastNotification, IToastNotifier};
 use super::{

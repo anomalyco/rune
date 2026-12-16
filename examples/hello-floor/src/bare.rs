@@ -32,14 +32,14 @@ mod bare {
     use std::ptr;
 
     use rune_gpu::win_com::*;
-    use windows_sys::Win32::Foundation::*;
-    use windows_sys::core::BOOL;
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    use windows_sys::Win32::Graphics::Gdi::*;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    use windows_sys::Win32::UI::HiDpi::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    use rune_win32::Win32::Foundation::*;
+    use rune_win32::core::BOOL;
+    use rune_win32::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use rune_win32::Win32::Graphics::Gdi::*;
+    use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+    use rune_win32::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use rune_win32::Win32::UI::HiDpi::*;
+    use rune_win32::Win32::UI::WindowsAndMessaging::*;
 
     const BG: [f32; 4] = [0x1e as f32 / 255.0, 0x1e as f32 / 255.0, 0x1e as f32 / 255.0, 1.0];
 

@@ -198,7 +198,7 @@ pub fn checked_path(raw: &Path) -> Result<PathBuf, String> {
         return Err(bad());
     }
     if std::fs::symlink_metadata(&path).is_ok_and(|m| {
-        m.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        m.file_attributes() & rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
             != 0
     }) {
         return Err(bad());

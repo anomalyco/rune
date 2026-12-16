@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
-use windows_sys::Win32::{Foundation::{ERROR_ACCESS_DENIED, GetLastError, LPARAM, LRESULT, POINT, RECT, WPARAM}, UI::WindowsAndMessaging::*};
+use rune_win32::Win32::{Foundation::{ERROR_ACCESS_DENIED, GetLastError, LPARAM, LRESULT, POINT, RECT, WPARAM}, UI::WindowsAndMessaging::*};
 use crate::input::pointer_observer::{FollowMode, Observer};
 use crate::time::Instant;
 
@@ -166,11 +166,11 @@ impl Service {
             });
             let mut message = std::mem::zeroed();
             PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-            let id = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            let id = rune_win32::Win32::System::Threading::GetCurrentThreadId();
             let hook = SetWindowsHookExW(
                 WH_MOUSE_LL,
                 Some(hook),
-                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
+                rune_win32::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
                 0,
             );
             let err = if hook.is_null() { GetLastError() } else { 0 };
@@ -300,8 +300,8 @@ impl MouseWatch {
     }
 
     /// Main-thread snapshot. The hook reads no HWND, application state, or renderer locks.
-    pub fn geometry(&self, hwnd: windows_sys::Win32::Foundation::HWND, follow: FollowMode) {
-        use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors};
+    pub fn geometry(&self, hwnd: rune_win32::Win32::Foundation::HWND, follow: FollowMode) {
+        use rune_win32::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors};
         // SAFETY: `RECT` is a plain Win32 C struct for which all-zeros is a valid initial value.
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         let mut origin = POINT { x: 0, y: 0 };
@@ -310,7 +310,7 @@ impl MouseWatch {
         let canvas = [origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom];
         if !self.observer.needs_geometry(canvas, follow) { return; }
         let mut displays: Vec<[i32; 4]> = Vec::new();
-        unsafe extern "system" fn monitor(_: windows_sys::Win32::Graphics::Gdi::HMONITOR, _: windows_sys::Win32::Graphics::Gdi::HDC, rect: *mut RECT, data: LPARAM) -> i32 {
+        unsafe extern "system" fn monitor(_: rune_win32::Win32::Graphics::Gdi::HMONITOR, _: rune_win32::Win32::Graphics::Gdi::HDC, rect: *mut RECT, data: LPARAM) -> i32 {
             // SAFETY: `EnumDisplayMonitors` passes a valid `RECT` pointer and the `&mut Vec<[i32; 4]>`
             // passed as `data`, which stays alive for the synchronous enumeration.
             let (r, displays) = unsafe { (&*rect, &mut *(data as *mut Vec<[i32; 4]>)) };

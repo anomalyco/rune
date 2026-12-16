@@ -496,7 +496,7 @@ pub(crate) fn encode_outside_host(url: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn open(url: &str) -> Result<(), OpenUrlError> {
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    use rune_win32::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (verb, target) = (wide("open"), wide(url));
     // SAFETY: both strings are NUL-terminated and outlive the call; the other pointers are null.

@@ -148,9 +148,9 @@ impl WinRtAnchorSlot {
 #[cfg(target_os = "windows")]
 mod imp {
     use rune_core::com::HResult;
-    use windows_sys::Win32::Foundation::HMODULE;
-    use windows_sys::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoIncrementMTAUsage};
-    use windows_sys::Win32::System::LibraryLoader::{
+    use rune_win32::Win32::Foundation::HMODULE;
+    use rune_win32::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoIncrementMTAUsage};
+    use rune_win32::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
     };
 

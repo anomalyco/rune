@@ -1,8 +1,8 @@
 //! Keyboard and pointer access to the native window menu.
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::ClientToScreen;
+use rune_win32::Win32::UI::WindowsAndMessaging::*;
 use winit::platform::windows::WindowExtWindows;
 
 use crate::platform::win32;

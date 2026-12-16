@@ -22,9 +22,9 @@ use core::mem::size_of;
 use core::ptr;
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{HANDLE, LUID};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::Foundation::{HANDLE, LUID};
+use rune_win32::Win32::Security::SECURITY_ATTRIBUTES;
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::d3d11_interop::load_system_dll;
 use crate::win_com::{ComArg, ComResult, D3D_FEATURE_LEVEL, DxWrapper, Guid, HResult};

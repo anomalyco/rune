@@ -82,8 +82,8 @@ fn an_apps_headless_runtime_keeps_the_system_store_in_memory() {
 mod windows_unit_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
-    use windows_sys::Win32::Security::Credentials::{
+    use rune_win32::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+    use rune_win32::Win32::Security::Credentials::{
         CRED_MAX_GENERIC_TARGET_NAME_LENGTH, CRED_MAX_USERNAME_LENGTH, CREDENTIALW,
     };
 

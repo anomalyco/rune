@@ -260,7 +260,7 @@ fn icu_known_unavailable() -> bool {
 /// Resolves `icu.dll`'s break-iterator functions once from `System32`.
 fn icu() -> Option<&'static Icu> {
     ICU.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{
+        use rune_win32::Win32::System::LibraryLoader::{
             GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
         };
         let name: Vec<u16> = "icu.dll\0".encode_utf16().collect();

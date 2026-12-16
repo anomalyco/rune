@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use rune_a11y::{Action as Ak, ActionRequest, TreeId};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     OBJID_CLIENT, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS,
     WM_SETFOCUS,
 };
@@ -845,7 +845,7 @@ fn rune_a11y_windows_preserves_idle_deactivation_and_shrink() {
 
 #[test]
 fn notify_events_coalesces_structure_and_location_during_motion_and_flushes_once_on_settle() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
     };
 

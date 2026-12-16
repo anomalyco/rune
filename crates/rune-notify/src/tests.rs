@@ -193,7 +193,7 @@ fn windows_notification_setting_maps_to_permission() {
 #[test]
 fn windows_setting_error_maps_error_not_found_to_allowed() {
     use rune_core::com::HResult;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND};
+    use rune_win32::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND};
 
     assert_eq!(
         windows::permission_from_setting_error(HResult::from_win32(ERROR_NOT_FOUND)),
@@ -211,8 +211,8 @@ fn windows_setting_error_maps_error_not_found_to_allowed() {
 #[test]
 fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
     use std::ptr;
-    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
-    use windows_sys::Win32::System::Com::{
+    use rune_win32::Win32::Foundation::{S_FALSE, S_OK};
+    use rune_win32::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
     };
 
@@ -284,8 +284,8 @@ fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
 #[test]
 fn windows_mta_worker_isolates_caller_sta_and_uninitialized_threads() {
     use std::ptr;
-    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
-    use windows_sys::Win32::System::Com::{
+    use rune_win32::Win32::Foundation::{S_FALSE, S_OK};
+    use rune_win32::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
     };
 
@@ -365,8 +365,8 @@ fn windows_mta_worker_keeps_retained_winrt_toast_objects_valid_across_calls() {
     use rune_core::com::{ComPtr, ComResult};
     use std::ptr;
     use windows::IToastNotification;
-    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
-    use windows_sys::Win32::System::Com::{
+    use rune_win32::Win32::Foundation::{S_FALSE, S_OK};
+    use rune_win32::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
     };
 

@@ -12,7 +12,7 @@ use std::{
 use rune_core::com::{
     BStr, ComPtr, ComResult, HResult, IUnknown, SafeArray, Variant as ComVariant,
 };
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     Foundation::POINT,
     Graphics::Gdi::ClientToScreen,
     System::{

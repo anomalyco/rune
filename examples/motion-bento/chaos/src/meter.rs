@@ -89,8 +89,8 @@ fn cpu_seconds() -> f64 {
 /// This thread's CPU seconds, and the process's (user and system), cheaply enough for every frame.
 #[cfg(windows)]
 fn cpu_now() -> (f64, f64) {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes};
+    use rune_win32::Win32::Foundation::FILETIME;
+    use rune_win32::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes};
     let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let secs = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 * 1e-7;
     let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());

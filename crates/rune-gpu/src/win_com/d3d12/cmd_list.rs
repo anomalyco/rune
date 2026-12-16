@@ -6,7 +6,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
-use windows_sys::Win32::Foundation::RECT;
+use rune_win32::Win32::Foundation::RECT;
 
 use super::consts::*;
 use super::pso_types::D3D12_WRITEBUFFERIMMEDIATE_PARAMETER;

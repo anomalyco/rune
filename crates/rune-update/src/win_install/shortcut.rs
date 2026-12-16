@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 use rune_core::com::{
     ComInterface, ComPtr, ComResult, Guid, HResult, IUnknownVtbl, PropVariant, co_create,
 };
-use windows_sys::Win32::Foundation::PROPERTYKEY;
-use windows_sys::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::PROPERTYKEY;
+use rune_win32::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use rune_win32::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSIDFromString, COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
     STGM_READ, STGM_READWRITE,
 };
-use windows_sys::core::{BOOL, GUID, PCWSTR, PWSTR};
+use rune_win32::core::{BOOL, GUID, PCWSTR, PWSTR};
 
 const CLSID_SHELL_LINK: Guid = Guid::from_u128(0x00021401_0000_0000_c000_000000000046);
 const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {

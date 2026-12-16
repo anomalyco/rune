@@ -16,12 +16,12 @@ use crate::win_com::wasapi::{
     IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMEndpoint,
 };
 use crate::win_com::{DxWrapper, Guid, hr_message, pwstr_to_string_and_free, wide_nul};
-use windows_sys::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY, WAIT_OBJECT_0};
-use windows_sys::Win32::Media::Audio::{
+use rune_win32::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY, WAIT_OBJECT_0};
+use rune_win32::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, eCapture, eConsole,
 };
-use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree, STGM_READ};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use rune_win32::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree, STGM_READ};
+use rune_win32::Win32::System::Threading::WaitForSingleObject;
 
 /// `PKEY_Device_FriendlyName` (`{a45c254e-df1c-4efd-8020-67d146a850e0}, 14`).
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {

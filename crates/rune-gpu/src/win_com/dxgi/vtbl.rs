@@ -5,9 +5,9 @@
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 
-use windows_sys::Win32::Foundation::{HANDLE, HWND, LUID};
-use windows_sys::core::BOOL;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use rune_win32::Win32::Foundation::{HANDLE, HWND, LUID};
+use rune_win32::core::BOOL;
+use rune_win32::Win32::Security::SECURITY_ATTRIBUTES;
 
 use super::formats::DXGI_FORMAT;
 use super::types::{

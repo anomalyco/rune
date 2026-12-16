@@ -506,7 +506,7 @@ pub(super) fn keep() -> usize {
 #[allow(unsafe_code)]
 fn describe(name: &str) {
     use std::cell::RefCell;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+    use rune_win32::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
     const PREFIX: &str = "rune-task: ";
     const MAX_RETAINED_CAP: usize = 512;
     thread_local! {

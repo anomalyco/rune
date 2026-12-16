@@ -1,7 +1,7 @@
 //! Media Foundation enums, flags, and POD structs with compile-time layout assertions.
 
 use core::mem::{offset_of, size_of};
-use windows_sys::Win32::Foundation::SIZE;
+use rune_win32::Win32::Foundation::SIZE;
 
 media_enum!(pub(crate) struct MF_FILE_ACCESSMODE(pub i32););
 pub(crate) const MF_ACCESSMODE_READ: MF_FILE_ACCESSMODE = MF_FILE_ACCESSMODE(1);

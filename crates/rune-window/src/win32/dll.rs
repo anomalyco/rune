@@ -8,20 +8,20 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, RECT};
-use windows_sys::Win32::Graphics::Gdi::HMONITOR;
-use windows_sys::Win32::System::LibraryLoader::{
+use rune_win32::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, RECT};
+use rune_win32::Win32::Graphics::Gdi::HMONITOR;
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows_sys::Win32::UI::HiDpi::{
+use rune_win32::Win32::System::SystemInformation::OSVERSIONINFOW;
+use rune_win32::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, MONITOR_DPI_TYPE, PROCESS_DPI_AWARENESS,
 };
-use windows_sys::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     SYSTEM_METRICS_INDEX, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
-use windows_sys::core::{BOOL, HRESULT};
+use rune_win32::core::{BOOL, HRESULT};
 
 /// Undocumented `SetWindowCompositionAttribute` payload for dark-mode title bar tinting.
 #[repr(C)]

@@ -19,18 +19,18 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune_core::fx::FxHashMap;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::Ime::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
+use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+use rune_win32::Win32::UI::Input::Ime::{
     ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
     GCS_COMPSTR, GCS_CURSORPOS, IACE_CHILDREN, IMECHARPOSITION, IMN_CHANGECANDIDATE,
     IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED,
     IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING, ImmAssociateContextEx, ImmGetCompositionStringW,
     ImmGetContext, ImmIsIME, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR, RECONVERTSTRING,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     GetClientRect, WM_IME_COMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST, WM_IME_STARTCOMPOSITION,
     WM_INPUTLANGCHANGE,
 };
@@ -184,7 +184,7 @@ pub(crate) fn take_select(window: &winit::window::Window) -> Option<Range<usize>
 /// Whether any keyboard layout installed on this Windows session belongs to a right-to-left
 /// language, matching Chrome's `IsRTLKeyboardLayoutInstalled` (`GetKeyboardLayoutList`).
 pub(crate) fn has_rtl_keyboard_layout() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+    use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
     // SAFETY: passing (0, null) queries the count of installed keyboard layouts.
     let count = unsafe { GetKeyboardLayoutList(0, std::ptr::null_mut()) };
     if count <= 0 {

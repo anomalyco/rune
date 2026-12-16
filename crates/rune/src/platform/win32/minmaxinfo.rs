@@ -8,8 +8,8 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Foundation::LPARAM;
-use windows_sys::Win32::UI::WindowsAndMessaging::MINMAXINFO;
+use rune_win32::Win32::Foundation::LPARAM;
+use rune_win32::Win32::UI::WindowsAndMessaging::MINMAXINFO;
 
 /// The `MINMAXINFO` of one `WM_GETMINMAXINFO` message, held only as a raw pointer so no Rust
 /// reference to the buffer exists while the message is forwarded.

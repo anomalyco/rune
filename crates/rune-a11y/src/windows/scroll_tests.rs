@@ -5,7 +5,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use rune_core::com::{ComPtr, Variant as ComVariant};
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     System::Variant::{VT_BOOL, VT_R8},
     UI::Accessibility::*,
 };

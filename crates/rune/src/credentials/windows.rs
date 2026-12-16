@@ -173,8 +173,8 @@ pub(super) fn delete_account_with<O: CredOps>(
 
 #[cfg(target_os = "windows")]
 mod native {
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, GetLastError};
-    use windows_sys::Win32::Security::Credentials::{
+    use rune_win32::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, GetLastError};
+    use rune_win32::Win32::Security::Credentials::{
         CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_MAX_GENERIC_TARGET_NAME_LENGTH, CRED_MAX_USERNAME_LENGTH,
         CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,

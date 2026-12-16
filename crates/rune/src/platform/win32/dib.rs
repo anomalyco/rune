@@ -27,9 +27,9 @@ use super::layered;
 use crate::platform::win32_layered as layered;
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BitBlt, CombineRgn, CreateCompatibleDC, CreateDIBSection,
     CreateRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ,
     HRGN, RGN_ERROR, RGN_OR, RGBQUAD, ReleaseDC, SRCCOPY, SelectClipRgn, SelectObject, SetRectRgn,

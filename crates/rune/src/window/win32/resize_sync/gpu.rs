@@ -115,7 +115,7 @@ impl Drop for DragDevice {
         if !self.fence_event.is_null() {
             // SAFETY: `fence_event` is an owned Win32 event handle created by `CreateEventW`.
             unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.fence_event);
+                rune_win32::Win32::Foundation::CloseHandle(self.fence_event);
             }
             self.fence_event = std::ptr::null_mut();
         }
@@ -133,7 +133,7 @@ impl DragDevice {
         let release = create_shared_fence(&d3d12, &d3d11.device5)?;
         // SAFETY: creates an unnamed, unsignaled auto-reset Win32 event owned by `Self`.
         let fence_event = unsafe {
-            windows_sys::Win32::System::Threading::CreateEventW(
+            rune_win32::Win32::System::Threading::CreateEventW(
                 std::ptr::null(),
                 0,
                 0,
@@ -212,8 +212,8 @@ impl DragDevice {
     /// frame's `Present(0, 0)` blt has completed on the GPU.
     pub(super) fn wait_for_release(&self, value: u64) -> Result<(), String> {
         use crate::window::resize_sync::{FenceWaitOutcome, wait_for_fence_value};
-        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+        use rune_win32::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use rune_win32::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 
         const WAIT_TIMEOUT_MS: u32 = 1_000;
         let start = crate::time::now();

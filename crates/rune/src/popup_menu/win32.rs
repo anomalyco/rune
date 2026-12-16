@@ -16,10 +16,10 @@
 
 use std::{cell::{Cell, RefCell}, rc::Rc, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{HWND, POINT, RECT};
+use rune_win32::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, EndMenu, GetClientRect, GetCursorPos, GetForegroundWindow,
     IsWindow, IsWindowVisible, KillTimer, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
     SetForegroundWindow, SetTimer, TPM_LAYOUTRTL, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,

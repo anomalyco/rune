@@ -3,8 +3,8 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Foundation::{HANDLE, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use rune_win32::Win32::Foundation::{HANDLE, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use rune_win32::Win32::System::Threading::WaitForSingleObject;
 
 use crate::types;
 use crate::win_com::dxgi::*;

@@ -6,7 +6,7 @@ use std::ptr;
 
 use rune_core::com::{ComInterface, ComPtr, ComResult};
 use rune_core::fx::FxHashMap;
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 
 use super::super::acrylic::{self, AcrylicBrushKey, AcrylicRecipe, BrushChoice};
 use super::super::probe::{AcrylicBrushCache, HostAvailability};

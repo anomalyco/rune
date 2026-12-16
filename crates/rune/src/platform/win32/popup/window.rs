@@ -5,20 +5,20 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, POINT};
-use windows_sys::Win32::Graphics::Dwm::{
+use rune_win32::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, POINT};
+use rune_win32::Win32::Graphics::Dwm::{
     DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
 };
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
 use winit::platform::windows::{add_hwnd_popup_parent_hook, remove_hwnd_popup_parent_hook};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_DROPSHADOW, CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
     GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOP, IDC_ARROW, IsIconic, IsWindow,
     IsWindowVisible, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -130,9 +130,9 @@ fn ensure_popup_class(with_drop_shadow: bool) -> Option<*const u16> {
     static PLAIN: OnceLock<bool> = OnceLock::new();
     static SHADOW: OnceLock<bool> = OnceLock::new();
     let (slot, class_name, style) = if with_drop_shadow {
-        (&SHADOW, windows_sys::core::w!("RunePopupSurfaceShadow"), CS_DBLCLKS | CS_DROPSHADOW)
+        (&SHADOW, rune_win32::core::w!("RunePopupSurfaceShadow"), CS_DBLCLKS | CS_DROPSHADOW)
     } else {
-        (&PLAIN, windows_sys::core::w!("RunePopupSurface"), CS_DBLCLKS)
+        (&PLAIN, rune_win32::core::w!("RunePopupSurface"), CS_DBLCLKS)
     };
     let registered = *slot.get_or_init(|| {
         // SAFETY: `WNDCLASSEXW` is zero-initialized with `cbSize` set and uses static

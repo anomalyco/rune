@@ -5,15 +5,15 @@ use std::io;
 use std::ptr;
 use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleBitmap, DeleteObject, GetDC, ReleaseDC, SetBitmapBits,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateIcon, CreateIconIndirect, DestroyCursor, DestroyIcon, HCURSOR, HICON, ICON_BIG,
     ICON_SMALL, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LoadImageW, SendMessageW, WM_SETICON,
 };
-use windows_sys::core::PCWSTR;
+use rune_win32::core::PCWSTR;
 
 use crate::cursor::{CursorIcon, CustomCursorSource};
 use crate::dpi::PhysicalSize;

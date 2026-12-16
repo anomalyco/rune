@@ -19,12 +19,12 @@ use std::time::Duration;
 
 use rune_core::handoff::{READY_DIR_ENV, without_relaunch_drops};
 use rune_core::time::now;
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM};
+use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use crate::apply::WindowsApplyArgs;
 

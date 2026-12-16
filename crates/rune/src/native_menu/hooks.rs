@@ -37,7 +37,7 @@ struct NativeMenuVtable {
     #[cfg(not(target_arch = "wasm32"))]
     claim: fn(&mut MenuGuard),
     #[cfg(target_os = "windows")]
-    attach_hwnd: fn(&mut MenuGuard, windows_sys::Win32::Foundation::HWND),
+    attach_hwnd: fn(&mut MenuGuard, rune_win32::Win32::Foundation::HWND),
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     attach_window_linux: fn(&mut MenuGuard, &winit::window::Window, crate::runtime::Waker),
     #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
@@ -189,7 +189,7 @@ pub(super) fn claim(guard: &mut MenuGuard) {
 #[inline]
 pub(super) fn attach_hwnd(
     guard: &mut MenuGuard,
-    hwnd: windows_sys::Win32::Foundation::HWND,
+    hwnd: rune_win32::Win32::Foundation::HWND,
 ) -> bool {
     let Some(h) = NATIVE_MENU_HOOK.get() else {
         return false;

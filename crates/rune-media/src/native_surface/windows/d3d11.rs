@@ -13,7 +13,7 @@ use rune_gpu::win_com::{
     ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
     ID3D11Texture2D, ID3D12Device, ID3D12Resource, IDXGIResource1,
 };
-use windows_sys::Win32::Foundation::GENERIC_ALL;
+use rune_win32::Win32::Foundation::GENERIC_ALL;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Weak};
 

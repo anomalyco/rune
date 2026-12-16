@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+use rune_win32::Win32::System::LibraryLoader::GetModuleFileNameW;
 
 use super::{load_dll, teardown_with};
 
@@ -16,7 +16,7 @@ impl Drop for TempDll {
     }
 }
 
-fn module_path(module: windows_sys::Win32::Foundation::HMODULE) -> PathBuf {
+fn module_path(module: rune_win32::Win32::Foundation::HMODULE) -> PathBuf {
     let mut buf = [0u16; 260];
     // SAFETY: `module` is a loaded HMODULE and `buf` holds up to 260 UTF-16 code units.
     let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;

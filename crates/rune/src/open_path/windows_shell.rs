@@ -57,9 +57,9 @@ pub(super) fn dispatch_open_with_native(request: OpenWithRequest) -> Result<(), 
         .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 
-pub(super) fn build_shell_execute_info(wide_target: &[u16]) -> windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW {
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+pub(super) fn build_shell_execute_info(wide_target: &[u16]) -> rune_win32::Win32::UI::Shell::SHELLEXECUTEINFOW {
+    use rune_win32::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use rune_win32::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     debug_assert_eq!(wide_target.last(), Some(&0));
     // `SEE_MASK_NOASYNC` is required on the STA worker because it blocks on `rx.recv()` without
@@ -78,7 +78,7 @@ pub(super) fn build_shell_execute_info(wide_target: &[u16]) -> windows_sys::Win3
 fn run_windows(request: &PathRequest) -> Result<(), OpenPathError> {
     use std::os::windows::ffi::OsStrExt;
     use rune_core::com::HResult;
-    use windows_sys::Win32::UI::Shell::{
+    use rune_win32::Win32::UI::Shell::{
         ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteExW,
     };
 

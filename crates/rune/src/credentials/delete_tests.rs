@@ -63,7 +63,7 @@ fn memory_concurrent_deletes_report_true_exactly_once() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_delete_result_maps_not_found_and_errors() {
-    use windows_sys::Win32::Foundation::{
+    use rune_win32::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,
     };
 

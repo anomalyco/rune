@@ -8,8 +8,8 @@ use crate::lock::lock;
 use rune_core::time::Instant;
 use std::sync::Mutex;
 use std::time::Duration;
-use windows_sys::Win32::Graphics::Dwm::DWM_TIMING_INFO;
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use rune_win32::Win32::Graphics::Dwm::DWM_TIMING_INFO;
+use rune_win32::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 /// How long a reading of the grid (or a fallback cooldown) is trusted before it's read again.
 const FRESH: Duration = Duration::from_secs(1);

@@ -24,12 +24,12 @@ use crate::win_com::wasapi::{
     NotificationHandler, notification_client,
 };
 use crate::win_com::{Guid, HResult, hr_message};
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Media::Audio::{
+use rune_win32::Win32::Foundation::HANDLE;
+use rune_win32::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, EDataFlow, ERole, WAVEFORMATEX, eConsole, eRender,
 };
-use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
-use windows_sys::Win32::System::Threading::{SetEvent, WaitForSingleObject};
+use rune_win32::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
+use rune_win32::Win32::System::Threading::{SetEvent, WaitForSingleObject};
 
 /// Default shared-mode WASAPI endpoint buffer duration in push mode (ms).
 const DEFAULT_PUSH_BUFFER_MS: u64 = 40;

@@ -11,8 +11,8 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{HMODULE, HWND};
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::Foundation::{HMODULE, HWND};
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::win_com::{
     ComInterface, ComUnknown, DxWrapper, Guid, HResult, IDCompositionDevice, IDCompositionTarget,

@@ -18,15 +18,15 @@ use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use windows_sys::Win32::System::Variant::{
+use rune_win32::Win32::System::Variant::{
     VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_CLSID, VT_EMPTY, VT_I4, VT_I8, VT_LPWSTR, VT_R8,
     VT_UNKNOWN,
 };
 
 #[test]
 fn guid_layout_and_conversion() {
-    assert_eq!(size_of::<Guid>(), size_of::<windows_sys::core::GUID>());
-    assert_eq!(align_of::<Guid>(), align_of::<windows_sys::core::GUID>());
+    assert_eq!(size_of::<Guid>(), size_of::<rune_win32::core::GUID>());
+    assert_eq!(align_of::<Guid>(), align_of::<rune_win32::core::GUID>());
 
     let g1 = Guid::from_u128(0x0000010e_0000_0000_c000_000000000046);
     let g2 = Guid::from_values(0x0000010e, 0x0000, 0x0000, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);

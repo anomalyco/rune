@@ -29,13 +29,13 @@ local-tx = [
     "dep:objc2-app-kit",
     "dep:objc2-core-foundation",
     "dep:objc2-foundation",
-    "dep:windows-sys",
+    "dep:rune-win32",
 ]
 packaging = ["local-tx", "tar-zst", "diff", "manifest-sign"]
 electron-yaml = ["runtime", "dep:rune-base64"]
-native-dialog = ["dep:windows-sys"]
-authenticode = ["runtime", "dep:windows-sys"]
-win-install = ["dep:serde", "dep:serde_json", "dep:rune-sha", "dep:rune-deflate", "dep:rune-core", "dep:windows-sys"]
+native-dialog = ["dep:rune-win32"]
+authenticode = ["runtime", "dep:rune-win32"]
+win-install = ["dep:serde", "dep:serde_json", "dep:rune-sha", "dep:rune-deflate", "dep:rune-core", "dep:rune-win32"]
 win-resources = ["dep:winresource"]
 test-hooks = ["in-app"]
 
@@ -87,7 +87,7 @@ security-framework = { version = "3.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 schannel = { version = "0.1.31", optional = true }
-windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+rune-win32 = { workspace = true, optional = true }
 
 [lints]
 workspace = true

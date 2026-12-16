@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use rune_core::win_reg::{CURRENT_USER, LOCAL_MACHINE, RegKey};
-use windows_sys::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ};
+use rune_win32::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ};
 
 use super::product::ProductSpec;
 use super::scheme::same_path;
@@ -413,7 +413,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use rune_core::win_reg::CURRENT_USER;
-    use windows_sys::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ};
+    use rune_win32::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ};
 
     use super::{
         entry_root_under, remove_entry_if_ours_under, updates_disabled_by_policy,

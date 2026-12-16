@@ -20,11 +20,7 @@ rune = { workspace = true, default-features = true }
 
 [target.'cfg(windows)'.dependencies]
 rune-gpu = { workspace = true }
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security",
-    "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_HiDpi",
-    "Win32_UI_WindowsAndMessaging",
-] }
+rune-win32 = { workspace = true }
 
 [lints]
 workspace = true

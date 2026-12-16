@@ -50,7 +50,7 @@ pub(crate) const fn execution_state_flags(keep_awake: bool) -> u32 {
 mod imp {
     use std::sync::{Mutex, OnceLock, mpsc};
 
-    use windows_sys::Win32::System::Power::{
+    use rune_win32::Win32::System::Power::{
         ES_CONTINUOUS as WIN_ES_CONTINUOUS,
         ES_DISPLAY_REQUIRED as WIN_ES_DISPLAY_REQUIRED,
         ES_SYSTEM_REQUIRED as WIN_ES_SYSTEM_REQUIRED,

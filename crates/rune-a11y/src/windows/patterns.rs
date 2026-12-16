@@ -8,8 +8,8 @@ use core::ptr;
 use core::slice;
 
 use rune_core::com::{ComPtr, ComResult, HResult, base_from_slot, ffi_guard_or};
-use windows_sys::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
-use windows_sys::core::{BOOL, BSTR, PCWSTR};
+use rune_win32::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
+use rune_win32::core::{BOOL, BSTR, PCWSTR};
 
 use crate::{Action, ActionData, ActionRequest, Role, common_filter as filter};
 

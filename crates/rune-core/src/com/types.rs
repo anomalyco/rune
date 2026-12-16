@@ -10,15 +10,15 @@ use super::{ComPtr, ComResult, HResult, IUnknown};
 use core::fmt;
 use core::ptr::{self, NonNull};
 use core::slice;
-use windows_sys::Win32::Foundation::{SysAllocStringLen, SysFreeString, SysStringLen};
-use windows_sys::core::BSTR;
-use windows_sys::Win32::System::Com::{SAFEARRAY, SAFEARRAYBOUND};
-use windows_sys::Win32::System::Ole::{
+use rune_win32::Win32::Foundation::{SysAllocStringLen, SysFreeString, SysStringLen};
+use rune_win32::core::BSTR;
+use rune_win32::Win32::System::Com::{SAFEARRAY, SAFEARRAYBOUND};
+use rune_win32::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayCreate, SafeArrayCreateVector, SafeArrayDestroy,
     SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayPutElement,
     SafeArrayUnaccessData,
 };
-use windows_sys::Win32::System::Variant::{VARENUM, VT_I4, VT_R8, VT_UNKNOWN};
+use rune_win32::Win32::System::Variant::{VARENUM, VT_I4, VT_R8, VT_UNKNOWN};
 
 /// Owning RAII wrapper around a Win32 OLE `BSTR` (`SysAllocStringLen` / `SysFreeString`).
 #[repr(transparent)]

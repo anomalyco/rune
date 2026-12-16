@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LUID, RECT};
+use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, HWND, LUID, RECT};
 
 use crate::win_com::dxgi::*;
 use crate::win_com::{

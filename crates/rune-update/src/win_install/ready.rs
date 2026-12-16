@@ -11,10 +11,10 @@ use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use rune_win32::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 const REPARSE: u32 = 0x0400;
 /// Mirrors `tx::windows::inplace::STAGE_DRAINING_MARKER` so `win-install` builds without `local-tx`.

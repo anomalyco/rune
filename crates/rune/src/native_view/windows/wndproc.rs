@@ -11,14 +11,14 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
 use rune_core::fx::{FxBuildHasher, FxHashMap};
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::System::Threading::GetCurrentProcessId;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GW_CHILD, GW_HWNDNEXT, GetClientRect,
     GetWindow, GetWindowThreadProcessId, HTTRANSPARENT, HWND_MESSAGE, RegisterClassExW,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos, WM_CREATE,
@@ -226,12 +226,12 @@ pub(super) unsafe fn get_window_long_ptr(hwnd: HWND, index: i32) -> isize {
     #[cfg(target_pointer_width = "64")]
     // SAFETY: caller guarantees `hwnd` is a live window and `index` is a valid Win32 offset.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index)
+        rune_win32::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index)
     }
     #[cfg(target_pointer_width = "32")]
     // SAFETY: caller guarantees `hwnd` is a live window and `index` is a valid Win32 offset.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, index) as isize
+        rune_win32::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, index) as isize
     }
 }
 
@@ -241,12 +241,12 @@ pub(super) unsafe fn set_window_long_ptr(hwnd: HWND, index: i32, value: isize) -
     #[cfg(target_pointer_width = "64")]
     // SAFETY: caller guarantees `hwnd` is a live thread-owned window and `index` is valid.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, value)
+        rune_win32::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, value)
     }
     #[cfg(target_pointer_width = "32")]
     // SAFETY: caller guarantees `hwnd` is a live thread-owned window and `index` is valid.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, value as i32)
+        rune_win32::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, value as i32)
             as isize
     }
 }

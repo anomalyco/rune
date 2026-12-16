@@ -2,11 +2,11 @@
 
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use windows_sys::Win32::Foundation::{HANDLE, PROPERTYKEY};
-use windows_sys::Win32::Media::Audio::{AUDCLNT_SHAREMODE, DEVICE_STATE, EDataFlow, ERole, WAVEFORMATEX};
-use windows_sys::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows_sys::Win32::System::Com::{CLSCTX, STGM};
-use windows_sys::core::{PCWSTR, PWSTR};
+use rune_win32::Win32::Foundation::{HANDLE, PROPERTYKEY};
+use rune_win32::Win32::Media::Audio::{AUDCLNT_SHAREMODE, DEVICE_STATE, EDataFlow, ERole, WAVEFORMATEX};
+use rune_win32::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use rune_win32::Win32::System::Com::{CLSCTX, STGM};
+use rune_win32::core::{PCWSTR, PWSTR};
 
 use crate::win_com::{Guid, HResult, IUnknownVtbl};
 

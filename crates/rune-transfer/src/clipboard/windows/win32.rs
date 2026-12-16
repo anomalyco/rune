@@ -6,18 +6,18 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
-use windows_sys::Win32::System::DataExchange::{
+use rune_win32::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
+use rune_win32::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, IsClipboardFormatAvailable, OpenClipboard as Win32OpenClipboard,
     SetClipboardData,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+use rune_win32::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use rune_win32::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 use zeroize::Zeroizing;
 
 use super::{

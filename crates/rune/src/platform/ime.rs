@@ -284,7 +284,7 @@ pub(crate) const fn windows_should_cancel_ime(focused_hwnd: isize, window_hwnd: 
     window_hwnd != 0 && focused_hwnd == window_hwnd
 }
 
-/// Win32 `WM_IME_COMPOSITION` `lParam` bit flags matching `windows_sys::Win32::UI::Input::Ime`.
+/// Win32 `WM_IME_COMPOSITION` `lParam` bit flags matching `rune_win32::Win32::UI::Input::Ime`.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) const WINDOWS_GCS_COMPSTR: u32 = 0x0008;
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -306,7 +306,7 @@ pub(crate) const fn windows_composition_has_preedit_update(lparam: isize) -> boo
 }
 
 /// Win32 `WM_IME_NOTIFY` candidate notification commands and `WM_IME_REQUEST`
-/// `IMR_QUERYCHARPOSITION` matching `windows_sys::Win32::UI::Input::Ime`.
+/// `IMR_QUERYCHARPOSITION` matching `rune_win32::Win32::UI::Input::Ime`.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) const WINDOWS_IMN_CHANGECANDIDATE: u32 = 0x0003;
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -387,11 +387,11 @@ pub(crate) fn windows_ime_char_position(
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub(crate) fn cancel(window: &winit::window::Window) {
-    use windows_sys::Win32::UI::Input::Ime::{
+    use rune_win32::Win32::UI::Input::Ime::{
         CPS_CANCEL, GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
         ImmReleaseContext, NI_COMPOSITIONSTR,
     };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     let Some(hwnd) = super::win32::hwnd(window) else { return };
     // Vendored winit associates the calling thread's default shared `HIMC` (`IACE_DEFAULT`) with
     // every window, so canceling from an unfocused window drops the focused window's composition.

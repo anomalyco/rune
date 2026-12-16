@@ -1,4 +1,4 @@
-//! Native Win32 (`windows-sys`) windowing and event-loop backend for Rune.
+//! Native Win32 (`rune-win32`) windowing and event-loop backend for Rune.
 
 #![allow(unsafe_code)]
 
@@ -40,21 +40,21 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows_sys::Win32::Foundation::{HMODULE, HWND, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::System::LibraryLoader::{
+use rune_win32::Win32::Foundation::{HMODULE, HWND, POINT, RECT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::ClientToScreen;
+use rune_win32::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleHandleExW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, VK_F4};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, VK_F4};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics, GetWindowPlacement,
     GetWindowRect, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IsIconic,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
     ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWPLACEMENT,
 };
-use windows_sys::core::PCWSTR;
+use rune_win32::core::PCWSTR;
 
 use crate::cursor::CursorIcon;
 use crate::event::DeviceId;
@@ -150,12 +150,12 @@ pub(crate) unsafe fn get_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -
     #[cfg(target_pointer_width = "64")]
     {
         // SAFETY: caller ensures `hwnd` and `index` are valid for `GetWindowLongPtrW`.
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index) }
+        unsafe { rune_win32::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index) }
     }
     #[cfg(target_pointer_width = "32")]
     {
         // SAFETY: caller ensures `hwnd` and `index` are valid for `GetWindowLongW`.
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, index) as isize }
+        unsafe { rune_win32::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, index) as isize }
     }
 }
 
@@ -168,13 +168,13 @@ pub(crate) unsafe fn set_window_long(
     #[cfg(target_pointer_width = "64")]
     {
         // SAFETY: caller ensures `hwnd`, `index`, and `new_long` are valid for `SetWindowLongPtrW`.
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, new_long) }
+        unsafe { rune_win32::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, new_long) }
     }
     #[cfg(target_pointer_width = "32")]
     {
         // SAFETY: caller ensures `hwnd`, `index`, and `new_long` are valid for `SetWindowLongW`.
         unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, new_long as i32)
+            rune_win32::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, new_long as i32)
                 as isize
         }
     }

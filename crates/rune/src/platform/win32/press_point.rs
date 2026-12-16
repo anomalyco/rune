@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 use winit::platform::windows::WindowExtWindows;
 
 /// No-op: `RuneWndProc` natively records button points and `WM_MOUSEACTIVATE` verdicts.

@@ -4,9 +4,9 @@
 
 use core::ptr;
 
-use windows_sys::Win32::Foundation::{LUID, POINT, RECT};
-use windows_sys::core::BOOL;
-use windows_sys::Win32::Graphics::Gdi::HMONITOR;
+use rune_win32::Win32::Foundation::{LUID, POINT, RECT};
+use rune_win32::core::BOOL;
+use rune_win32::Win32::Graphics::Gdi::HMONITOR;
 
 use super::formats::DXGI_FORMAT;
 use crate::win_com::HResult;

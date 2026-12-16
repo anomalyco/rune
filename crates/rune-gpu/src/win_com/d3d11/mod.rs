@@ -8,9 +8,9 @@ pub use vtbl::*;
 use core::ffi::c_void;
 use core::ptr;
 
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::Foundation::{HANDLE, HMODULE};
+use rune_win32::Win32::Security::SECURITY_ATTRIBUTES;
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::d3d11_interop::load_system_dll;
 use crate::win_com::dxgi::{DXGI_FORMAT, DXGI_SAMPLE_DESC};

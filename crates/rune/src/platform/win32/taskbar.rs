@@ -18,10 +18,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use rune_core::com::{ComPtr, co_create};
 use rune_core::fx::FxHashMap;
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::Com::CLSCTX_INPROC_SERVER;
-use windows_sys::Win32::UI::Shell::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED, TBPFLAG};
-use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::System::Com::CLSCTX_INPROC_SERVER;
+use rune_win32::Win32::UI::Shell::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED, TBPFLAG};
+use rune_win32::Win32::UI::WindowsAndMessaging::HICON;
 
 use super::win_com::ComGuard;
 use super::win_com::shell::{CLSID_TASKBAR_LIST, ITaskbarList3};
@@ -50,7 +50,7 @@ impl Drop for OwnedIcon {
             // exclusively by this wrapper; `ITaskbarList3::SetOverlayIcon` copies the icon data
             // synchronously, so destroying the handle once here on eviction or drop is safe.
             unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(self.0 as HICON);
+                rune_win32::Win32::UI::WindowsAndMessaging::DestroyIcon(self.0 as HICON);
             }
         }
     }
@@ -176,7 +176,7 @@ fn run(from: Receiver<Job>) {
 /// `Informational` flashes twice (`FLASHW_TRAY`), `Critical` flashes continuously until
 /// foreground (`FLASHW_TRAY | FLASHW_TIMERNOFG`), and `None` stops flashing (`FLASHW_STOP`).
 pub(crate) const fn flash_params(attention: Option<crate::Attention>) -> (u32, u32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY};
     match attention {
         Some(crate::Attention::Informational) => (FLASHW_TRAY, 2),
         Some(crate::Attention::Critical) => (FLASHW_TRAY | FLASHW_TIMERNOFG, 0),
@@ -188,7 +188,7 @@ pub(crate) const fn flash_params(attention: Option<crate::Attention>) -> (u32, u
 /// foreground, `Critical` continuously until foreground), or stops flashing (`None`). Nothing
 /// flashes while Focus Assist (Do not disturb) holds notifications back, or for a window in front.
 pub(crate) fn flash(window: &winit::window::Window, attention: Option<crate::Attention>) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHWINFO, FlashWindowEx, GetForegroundWindow};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{FLASHWINFO, FlashWindowEx, GetForegroundWindow};
     let Some(hwnd) = super::hwnd(window) else { return };
     let (dw_flags, u_count) = flash_params(attention);
     // SAFETY: plain calls on a live window this thread owns.
@@ -202,7 +202,7 @@ pub(crate) fn flash(window: &winit::window::Window, attention: Option<crate::Att
 /// Whether the person takes notifications now: not in Focus Assist, a full-screen app, a
 /// presentation or the first hour after setup (`SHQueryUserNotificationState`).
 fn accepts_notifications() -> bool {
-    use windows_sys::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
+    use rune_win32::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
     let mut state = 0;
     // SAFETY: fills `state`.
     unsafe { SHQueryUserNotificationState(&mut state) >= 0 && state == QUNS_ACCEPTS_NOTIFICATIONS }
@@ -254,8 +254,8 @@ fn apply(
 
 /// The overlay icon for `kind` at the taskbar's small-icon size for `hwnd`'s scale.
 fn badge_icon(icons: &mut IconCache, hwnd: HWND, kind: OverlayBadgeKind) -> HICON {
-    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
+    use rune_win32::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use rune_win32::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
     // SAFETY: reads the window's scale and a system metric.
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd).max(96)) }.max(16);
     icons.get_or_draw(kind, size)
@@ -265,8 +265,8 @@ fn badge_icon(icons: &mut IconCache, hwnd: HWND, kind: OverlayBadgeKind) -> HICO
 /// (`10` reads `"9+"`) or an unnumbered red disc for [`OverlayBadgeKind::Dot`]. None when GDI
 /// can't make one (out of GDI objects or memory).
 fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<OwnedIcon> {
-    use windows_sys::Win32::Graphics::Gdi::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    use rune_win32::Win32::Graphics::Gdi::*;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
     if size <= 0 {
         return None;
     }
@@ -291,11 +291,11 @@ fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<OwnedIcon> {
             }
             let old = SelectObject(dc, text);
             let height = -(f64::from(size) * if label.len() > 1 { 0.62 } else { 0.78 }).round() as i32;
-            let font = CreateFontW(height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, windows_sys::core::w!("Segoe UI"));
+            let font = CreateFontW(height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, rune_win32::core::w!("Segoe UI"));
             let old_font = SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, 0x00FF_FFFF);
-            let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: size, bottom: size };
+            let mut rect = rune_win32::Win32::Foundation::RECT { left: 0, top: 0, right: size, bottom: size };
             DrawTextW(dc, label.as_mut_ptr(), label.len() as i32, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             GdiFlush();
             let cov: Vec<u8> = std::slice::from_raw_parts(text_bits.cast::<u8>(), n * 4).chunks_exact(4).map(|p| p[1]).collect();

@@ -9,15 +9,15 @@ use std::num::NonZeroIsize;
 use std::ptr;
 use std::rc::{Rc, Weak};
 
-use windows_sys::Win32::Foundation::{HMODULE, HWND};
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::{HMODULE, HWND};
+use rune_win32::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_DIFF, RGN_ERROR,
     SetWindowRgn,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GW_CHILD, GWL_EXSTYLE, GetParent, GetWindow,
     GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
     SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
@@ -557,7 +557,7 @@ impl Backend {
             return false;
         }
         // SAFETY: `GetFocus` queries the current thread's focused `HWND`.
-        let focused = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        let focused = unsafe { rune_win32::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
         is_hwnd_inside(focused, self.clip_hwnd, true)
     }
 }

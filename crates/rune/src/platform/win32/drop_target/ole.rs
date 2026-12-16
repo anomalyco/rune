@@ -26,19 +26,19 @@ mod win {
 
     use rune_core::com::ole::IDataObject;
     use rune_core::com::{ComPtr, ComResult, HResult};
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::Com::{
+    use rune_win32::Win32::Foundation::GlobalFree;
+    use rune_win32::Win32::System::Com::{
         DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
     };
-    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
-    use windows_sys::Win32::System::Memory::{
+    use rune_win32::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use rune_win32::Win32::System::Memory::{
         GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
-    use windows_sys::Win32::System::Ole::{
+    use rune_win32::Win32::System::Ole::{
         CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
     };
-    use windows_sys::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
-    use windows_sys::Win32::UI::Shell::{
+    use rune_win32::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
+    use rune_win32::Win32::UI::Shell::{
         CFSTR_DROPDESCRIPTION, DROPDESCRIPTION, DROPIMAGE_COPY, DROPIMAGE_INVALID, DROPIMAGE_LABEL,
         DROPIMAGE_LINK, DROPIMAGE_MOVE, DROPIMAGE_NONE, DROPIMAGE_WARNING, DROPIMAGETYPE,
         DragQueryFileW, HDROP,

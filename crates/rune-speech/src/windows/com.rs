@@ -10,9 +10,9 @@ use std::mem::size_of;
 use std::ptr;
 
 pub(super) use rune_core::com::{ComInterface, ComPtr, ComResult, Guid, HResult, IUnknownVtbl};
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
-use windows_sys::core::{PCWSTR, PWSTR};
+use rune_win32::Win32::Foundation::HANDLE;
+use rune_win32::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
+use rune_win32::core::{PCWSTR, PWSTR};
 
 // Verified against Windows SDK `um/sapi.h`:
 pub(super) const CLSID_SP_VOICE: Guid = Guid::from_u128(0x96749377_3391_11d2_9ee3_00c04f797396);

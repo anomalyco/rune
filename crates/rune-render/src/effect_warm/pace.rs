@@ -109,7 +109,7 @@ mod qos {
 pub fn lower() {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        use rune_win32::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         // SAFETY: `GetCurrentThread` returns the calling thread's pseudo-handle.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     }
@@ -134,7 +134,7 @@ pub fn lift(thread: &JoinHandle<()>) -> Lift {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+        use rune_win32::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
         // SAFETY: the worker's own handle, open as long as `thread` is.
         unsafe { SetThreadPriority(thread.as_raw_handle(), THREAD_PRIORITY_NORMAL) };
         Lift {}

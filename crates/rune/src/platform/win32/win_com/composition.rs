@@ -15,8 +15,8 @@ use rune_core::com::{
     ComInterface, ComPtr, ComResult, FreeThreaded, Guid, HResult, IInspectable, IInspectableVtbl,
     IUnknownVtbl,
 };
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::core::BOOL;
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::core::BOOL;
 
 use super::{AgileTypedEventHandler, WinColor, take_out_ptr};
 

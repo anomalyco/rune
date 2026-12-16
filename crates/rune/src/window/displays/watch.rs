@@ -406,7 +406,7 @@ impl DisplayWatch {
     }
 
     #[cfg(all(test, target_os = "windows"))]
-    pub(crate) fn test_win32_hwnd(&self) -> Option<windows_sys::Win32::Foundation::HWND> {
+    pub(crate) fn test_win32_hwnd(&self) -> Option<rune_win32::Win32::Foundation::HWND> {
         match &self.platform {
             PlatformWatch::Win32(watch) => Some(watch.hwnd()),
             PlatformWatch::None => None,

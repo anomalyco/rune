@@ -302,7 +302,7 @@ fn diff_displays_tracks_synthetic_display_ids_independently_of_names() {
 fn win32_display_watch_receives_wm_displaychange_and_coalesces() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         SPI_SETWORKAREA, SendMessageW, WM_DISPLAYCHANGE, WM_SETTINGCHANGE,
     };
 

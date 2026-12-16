@@ -336,9 +336,9 @@ impl Host {
                 // SAFETY: `hwnd` came from a live winit window; `MonitorFromWindow` is a read-only
                 // Win32 query returning the nearest monitor handle (or null).
                 unsafe {
-                    windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(
+                    rune_win32::Win32::Graphics::Gdi::MonitorFromWindow(
                         hwnd,
-                        windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                        rune_win32::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
                     ) as isize
                 }
             });

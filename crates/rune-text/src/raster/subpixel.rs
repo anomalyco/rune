@@ -347,7 +347,7 @@ mod windows_platform {
         DWRITE_FACTORY_TYPE_SHARED, IDWriteFactory, IDWriteRenderingParams, create_factory,
     };
     use rune_core::com::ComPtr;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         SPI_GETFONTSMOOTHING, SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE,
         SystemParametersInfoW,
     };

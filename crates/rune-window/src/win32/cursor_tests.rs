@@ -5,11 +5,11 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{LPARAM, WPARAM};
-use windows_sys::Win32::System::SystemServices::{
+use rune_win32::Win32::Foundation::{LPARAM, WPARAM};
+use rune_win32::Win32::System::SystemServices::{
     MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, HTLEFT, HTTOP, WM_MOUSEMOVE,
 };
 

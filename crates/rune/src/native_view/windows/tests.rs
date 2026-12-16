@@ -12,14 +12,14 @@ use std::ptr;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::{HWND, RECT};
+use rune_win32::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetWindowRgn, HGDIOBJ, RGN_ERROR, RectInRegion,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::System::Threading::GetCurrentProcessId;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE,
     GWL_STYLE, GetClientRect, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow, MSG,
     PM_REMOVE, PeekMessageW, TranslateMessage, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,

@@ -16,7 +16,7 @@ use rune_core::com::{
     ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, ffi_guard_or,
     iunknown_vtbl_for_slot,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use crate::dwrite_com::*;
 
@@ -569,7 +569,7 @@ fn locale_name(locale: Option<&str>) -> Vec<u16> {
     let mut buf = [0u16; 85];
     // SAFETY: a buffer of LOCALE_NAME_MAX_LENGTH characters.
     let n = unsafe {
-        windows_sys::Win32::Globalization::GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32)
+        rune_win32::Win32::Globalization::GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32)
     };
     if n <= 0 {
         return to_wide("en-US");
@@ -734,7 +734,7 @@ mod tests {
     use crate::fonts::locale::Language;
     use rune_core::tok::{Family, TextStyle};
     use crate::dwrite_com::to_wide;
-    use windows_sys::core::BOOL;
+    use rune_win32::core::BOOL;
 
     use super::{
         DW, default_face, default_face_path_and_index, fallback_family_files, family_files,

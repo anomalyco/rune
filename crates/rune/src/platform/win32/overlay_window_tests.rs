@@ -3,9 +3,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetForegroundWindow, GetWindowInfo, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow,
     WINDOWINFO, WM_NCACTIVATE, WS_ACTIVECAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };

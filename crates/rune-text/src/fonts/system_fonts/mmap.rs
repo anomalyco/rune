@@ -185,8 +185,8 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
     use std::ptr::NonNull;
     use std::sync::Arc;
 
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Memory::{
+    use rune_win32::Win32::Foundation::CloseHandle;
+    use rune_win32::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
         PAGE_READONLY, UnmapViewOfFile,
     };

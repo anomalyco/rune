@@ -7,14 +7,14 @@
 mod live_hwnd_tests {
     use std::cell::{Cell, RefCell};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{
+    use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use rune_win32::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+    use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+    use rune_win32::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE,
         GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, HCBT_ACTIVATE,
         HCBT_SETFOCUS, HHOOK, IsWindowVisible, IsZoomed, SW_HIDE, SW_MAXIMIZE, SW_SHOW,

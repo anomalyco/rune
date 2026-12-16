@@ -276,8 +276,8 @@ fn wait_once(_claim: bool) {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn wait(pid: u32, claim: bool) {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    use rune_win32::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use rune_win32::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
     let until = crate::time::now() + if claim { CLAIM_WAIT } else { WAIT };
     // SAFETY: a plain handle request; a process that already exited answers null. The handle is
     // closed once.
@@ -320,8 +320,8 @@ pub(crate) fn ending(pid: u32) -> bool {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn process(pid: u32) -> Option<(bool, bool)> {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE, WAIT_TIMEOUT};
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    use rune_win32::Win32::Foundation::{CloseHandle, STILL_ACTIVE, WAIT_TIMEOUT};
+    use rune_win32::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
     // SAFETY: a plain handle request; a process that already exited answers null. The handle is
     // closed once; the exit code is written into `code`.
     unsafe {

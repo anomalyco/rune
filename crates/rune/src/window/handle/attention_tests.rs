@@ -255,7 +255,7 @@ fn attention_policy_maps_winit_and_life_states() {
 #[test]
 fn win32_flash_params_map_informational_critical_and_stop() {
     use crate::platform::win32::taskbar::flash_params;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY,
     };
 

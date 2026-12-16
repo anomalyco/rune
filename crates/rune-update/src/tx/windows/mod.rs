@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, io, ptr};
 
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION,
         ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, ERROR_NOT_SUPPORTED_ON_DAX,

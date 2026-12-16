@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rune_core::time::{Instant, now};
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Graphics::Gdi::{RDW_INTERNALPAINT, RedrawWindow};
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::Graphics::Gdi::{RDW_INTERNALPAINT, RedrawWindow};
 
 use crate::dpi::PhysicalSize;
 use crate::event::{DeviceEvent, DeviceId, StartCause, Touch, WindowEvent};

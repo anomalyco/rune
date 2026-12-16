@@ -12,7 +12,7 @@ use core::num::NonZeroIsize;
 use std::ptr;
 
 use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 
 use rune_gpu::dx12::exports::{
     Adapter, CurrentSurfaceTexture, Device, Instance, Queue, RenderPassColorAttachment,

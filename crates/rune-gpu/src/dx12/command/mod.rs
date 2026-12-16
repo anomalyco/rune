@@ -25,7 +25,7 @@ use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::RECT;
+use rune_win32::Win32::Foundation::RECT;
 use crate::win_com::{SendCom, d3d12::*};
 
 use crate::dx12::device::Dx12Device;

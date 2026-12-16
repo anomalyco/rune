@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rune_a11y::windows::{HWND, LRESULT};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsIconic, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_GETOBJECT,
     WM_KILLFOCUS, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
@@ -414,7 +414,7 @@ fn notify_events(
     state: &Cell<RootWinEventState>,
     mut emit: impl FnMut(u32),
 ) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
     };
     let mut s = state.get();
@@ -498,7 +498,7 @@ impl Win32A11yHook for A11yHook {
                     lparam,
                     move || {
                         // SAFETY: `IsIconic` is a read-only Win32 query on this thread's live `HWND`.
-                        unsafe { IsIconic(hwnd as windows_sys::Win32::Foundation::HWND) != 0 }
+                        unsafe { IsIconic(hwnd as rune_win32::Win32::Foundation::HWND) != 0 }
                     },
                     crate::time::now(),
                 );
@@ -545,8 +545,8 @@ impl Adapter {
     /// at rest, root `OBJID_CLIENT` broadcasts are debounced to [`ROOT_WINEVENT_INTERVAL`] while
     /// AccessKit's targeted UIA focus/property events continue immediately.
     pub(super) fn notify(&self, changes: super::tree::Changes, motion: bool, now: crate::time::Instant) {
-        use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, OBJID_CLIENT};
+        use rune_win32::Win32::UI::Accessibility::NotifyWinEvent;
+        use rune_win32::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, OBJID_CLIENT};
         notify_events(changes, motion, now, &self.win_events, |event| {
             // SAFETY: plain notifications about a live window this thread owns.
             unsafe {

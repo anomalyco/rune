@@ -1,7 +1,7 @@
 //! Win32 pieces winit 0.30 doesn't expose, for overlays.
 
-use windows_sys::Win32::Foundation::{HWND, POINT};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use rune_win32::Win32::Foundation::{HWND, POINT};
+use rune_win32::Win32::UI::WindowsAndMessaging::*;
 use winit::platform::windows::WindowExtWindows;
 
 mod aspect_ratio;
@@ -78,7 +78,7 @@ pub(crate) use window_options::{
 /// Called only on DirectComposition error paths to add a hint — never at launch.
 #[allow(unsafe_code)]
 pub(crate) fn running_under_wine() -> bool {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use rune_win32::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     const NTDLL: [u16; 10] = [
         b'n' as u16,
         b't' as u16,
@@ -103,7 +103,7 @@ pub(crate) fn running_under_wine() -> bool {
 /// caching successful `HMODULE` handles process-wide by ASCII-lowercased filename.
 /// Rejects names containing path separators, drive prefixes, or embedded NULs.
 /// Callers must not pass the returned handle to `FreeLibrary`.
-pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
+pub(crate) fn load_system_dll(name: &str) -> rune_win32::Win32::Foundation::HMODULE {
     rune_gpu::d3d11_interop::load_system_dll(name).unwrap_or(std::ptr::null_mut())
 }
 
@@ -217,7 +217,7 @@ pub(crate) fn set_window_rect(
 /// `None` when DWM timing is unavailable.
 #[allow(unsafe_code)]
 pub(crate) fn dwm_composed_frame() -> Option<u64> {
-    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use rune_win32::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
     // SAFETY: plain out-parameter with `cbSize` set; `hwnd` must be NULL on Windows 8.1+.
     unsafe {
         let mut t: DWM_TIMING_INFO = std::mem::zeroed();
@@ -231,8 +231,8 @@ pub(crate) fn dwm_composed_frame() -> Option<u64> {
 /// periods or frequencies.
 #[allow(unsafe_code)]
 fn query_dwm_grid(now: std::time::Instant) -> Option<crate::window::poll_pace::VSyncGrid> {
-    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
-    use windows_sys::Win32::System::Performance::{
+    use rune_win32::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use rune_win32::Win32::System::Performance::{
         QueryPerformanceCounter, QueryPerformanceFrequency,
     };
     // SAFETY: plain out-parameters.
@@ -319,7 +319,7 @@ pub(crate) fn threads_summary() -> String {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "?".into());
         // SAFETY: a thread handle `for_each_own_thread` opened for querying.
-        let priority = unsafe { windows_sys::Win32::System::Threading::GetThreadPriority(thread) };
+        let priority = unsafe { rune_win32::Win32::System::Threading::GetThreadPriority(thread) };
         match seen
             .iter_mut()
             .find(|(n, p, _)| *n == name && *p == priority)
@@ -347,7 +347,7 @@ pub(crate) fn threads_summary() -> String {
 /// `floor` (a `THREAD_PRIORITY_*`); returns how many. Walks only this process's threads.
 #[allow(unsafe_code)]
 pub fn raise_threads(named: impl Fn(&str) -> bool, floor: i32) -> usize {
-    use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
+    use rune_win32::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
     let mut raised = 0;
     for_each_own_thread(|thread| {
         // SAFETY: a thread handle `for_each_own_thread` opened for querying and setting.
@@ -366,7 +366,7 @@ pub fn raise_threads(named: impl Fn(&str) -> bool, floor: i32) -> usize {
 fn unidle_d3d_threads() -> usize {
     raise_threads(
         |name| name.starts_with("D3D Background Thread"),
-        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        rune_win32::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
     )
 }
 
@@ -374,17 +374,17 @@ fn unidle_d3d_threads() -> usize {
 /// priority, walking this process's own thread list (`NtGetNextThread`). A Toolhelp snapshot lists
 /// every thread on the machine: 67-75 ms a walk on a busy one, twice per launch.
 #[allow(unsafe_code)]
-fn for_each_own_thread(mut f: impl FnMut(windows_sys::Win32::Foundation::HANDLE)) {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows_sys::Win32::System::Threading::{
+fn for_each_own_thread(mut f: impl FnMut(rune_win32::Win32::Foundation::HANDLE)) {
+    use rune_win32::Win32::Foundation::{CloseHandle, HANDLE};
+    use rune_win32::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use rune_win32::Win32::System::Threading::{
         GetCurrentProcess, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
     };
     type NextThread = unsafe extern "system" fn(HANDLE, HANDLE, u32, u32, u32, *mut HANDLE) -> i32;
     static NEXT: std::sync::OnceLock<Option<NextThread>> = std::sync::OnceLock::new();
     // SAFETY: ntdll is loaded in every process; NtGetNextThread has this signature since Vista.
     let next = *NEXT.get_or_init(|| unsafe {
-        let ntdll = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
+        let ntdll = GetModuleHandleW(rune_win32::core::w!("ntdll.dll"));
         if ntdll.is_null() {
             return None;
         }
@@ -421,9 +421,9 @@ fn for_each_own_thread(mut f: impl FnMut(windows_sys::Win32::Foundation::HANDLE)
 
 /// A thread's description (`SetThreadDescription`), if it has one.
 #[allow(unsafe_code)]
-fn thread_name(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::System::Threading::GetThreadDescription;
+fn thread_name(thread: rune_win32::Win32::Foundation::HANDLE) -> Option<String> {
+    use rune_win32::Win32::Foundation::LocalFree;
+    use rune_win32::Win32::System::Threading::GetThreadDescription;
     let mut desc = std::ptr::null_mut();
     // SAFETY: a live thread handle; the description is read to its NUL and freed with LocalFree.
     unsafe {
@@ -454,7 +454,7 @@ pub(crate) fn pointer_position() -> Option<(i32, i32)> {
 #[allow(unsafe_code)]
 fn last_error() -> String {
     // SAFETY: reads this thread's last Win32 error.
-    let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let code = unsafe { rune_win32::Win32::Foundation::GetLastError() };
     format!("Win32 error {code}")
 }
 
@@ -477,7 +477,7 @@ pub(crate) fn rect_to_work_area(
 pub(crate) fn work_area(
     monitor: &winit::monitor::MonitorHandle,
 ) -> Option<((i32, i32), (u32, u32))> {
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    use rune_win32::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
     use winit::platform::windows::MonitorHandleExtWindows;
     // SAFETY: MONITORINFO is plain data; all zeros is valid before cbSize is set.
     let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
@@ -497,10 +497,10 @@ pub(crate) fn work_area(
 /// first, so neither winit's nor a subclass runs while the process is ending.
 #[allow(unsafe_code)]
 pub(crate) fn destroy_own_windows() {
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, TRUE};
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
-    use windows_sys::core::BOOL;
+    use rune_win32::Win32::Foundation::{HWND, LPARAM, TRUE};
+    use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+    use rune_win32::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+    use rune_win32::core::BOOL;
     unsafe extern "system" fn add(hwnd: HWND, list: LPARAM) -> BOOL {
         // SAFETY: `list` is the Vec `destroy_own_windows` passes, alive for the enumeration.
         unsafe { (*(list as *mut Vec<HWND>)).push(hwnd) };
@@ -531,8 +531,8 @@ pub(crate) fn destroy_window_now(window: &winit::window::Window) {
 /// Destroys `hwnd` with the default window procedure in place, so neither winit's nor a subclass
 /// runs while the process is ending.
 #[allow(unsafe_code)]
-fn destroy(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+fn destroy(hwnd: rune_win32::Win32::Foundation::HWND) {
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, DestroyWindow, GWLP_WNDPROC, SetWindowLongPtrW,
     };
     // SAFETY: a window of this thread's; nothing of this process's uses it after.

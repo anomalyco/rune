@@ -8,21 +8,21 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
-use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, SC_SCREENSAVE};
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::Pointer::{
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+use rune_win32::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, SC_SCREENSAVE};
+use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::UI::Input::Pointer::{
     POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP,
     POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, SC_MAXIMIZE,
     SC_MINIMIZE, SC_RESTORE, SIZE_MAXHIDE, SIZE_MAXIMIZED, SIZE_MAXSHOW, SIZE_MINIMIZED,
     SIZE_RESTORED, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, TranslateMessage,
     WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SIZE, WM_SYSCOMMAND,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use crate::backend::WindowBackend;
 use crate::dpi::{LogicalSize, PhysicalPosition};

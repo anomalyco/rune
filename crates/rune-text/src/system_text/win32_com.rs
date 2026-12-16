@@ -19,7 +19,7 @@ use rune_core::com::{
     ComInterface, ComPtr, ComServer, Guid, HResult, IUnknownVtbl, ffi_guard_or,
     iunknown_vtbl_for_slot,
 };
-use windows_sys::core::{BOOL, PCWSTR};
+use rune_win32::core::{BOOL, PCWSTR};
 
 use super::{GlyphPlacement, MAX_CACHED_FACES, ShapedLine, is_valid_size};
 use crate::dwrite_com::{

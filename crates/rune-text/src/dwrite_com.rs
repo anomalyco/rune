@@ -1,6 +1,6 @@
 //! First-party `#[repr(C)]` DirectWrite COM interfaces, structs, constants, and System32 loader.
 //!
-//! Replaces `windows` / `windows-core` across `rune-text` using `rune_core::com` and `windows-sys`.
+//! Replaces `windows` / `windows-core` across `rune-text` using `rune_core::com` and `rune-win32`.
 //! Every IID, slot offset, and calling signature matches the Windows SDK `dwrite*.h` ABI with
 //! compile-time vtable slot-count assertions.
 
@@ -16,12 +16,12 @@ use core::ptr;
 use std::sync::OnceLock;
 
 use rune_core::com::{ComInterface, ComPtr, Guid, HResult, IUnknownVtbl};
-use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::Graphics::Gdi::HMONITOR;
-use windows_sys::Win32::System::LibraryLoader::{
+use rune_win32::Win32::Foundation::RECT;
+use rune_win32::Win32::Graphics::Gdi::HMONITOR;
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows_sys::core::{BOOL, PCWSTR, PWSTR};
+use rune_win32::core::{BOOL, PCWSTR, PWSTR};
 
 pub(crate) type DWRITE_FACTORY_TYPE = i32;
 pub(crate) type DWRITE_FONT_FAMILY_MODEL = i32;

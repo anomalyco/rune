@@ -1,9 +1,9 @@
 //! Dispatches non-client messages for a window with a custom titlebar.
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
+use rune_win32::Win32::UI::WindowsAndMessaging::*;
 use winit::platform::windows::Win32Next;
 
 use super::menu::{client_top_right, track_window_menu};
@@ -67,7 +67,7 @@ pub(super) unsafe fn handle_message(
             // Suppress oleacc/UIA's synthesized non-client TitleBar proxy (Rune's client tree owns
             // custom caption controls).
             WM_GETOBJECT if (lparam as i32) == OBJID_TITLEBAR => {
-                return windows_sys::Win32::Foundation::E_NOINTERFACE as LRESULT;
+                return rune_win32::Win32::Foundation::E_NOINTERFACE as LRESULT;
             }
             WM_NCHITTEST => return hit_code(hwnd, lparam, next, |point| hit_test(state, hwnd, point)),
             // The default procedure would paint the classic frame's background first.

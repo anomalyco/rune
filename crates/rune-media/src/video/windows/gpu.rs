@@ -18,7 +18,7 @@ use rune_gpu::win_com::{
     ID3D12Resource, IDXGIResource1, SendCom, hr_message,
 };
 use crate::win_com::mf::IMFDXGIDeviceManager;
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
+use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
 
 /// Pictures a player's ring holds: the few the decoder runs ahead, the one on screen, one the GPU
 /// may still be reading and a spare.

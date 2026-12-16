@@ -16,7 +16,7 @@ use rune_gpu::win_com::{
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, HResult, ID3D11Texture2D, IDXGISwapChain1,
 };
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 
 use super::gpu::{DragDevice, DragSeam, SharedDragTarget};
 use crate::platform::win32::dcomp_handover::Handover;
@@ -161,7 +161,7 @@ fn com_err(what: &str, e: HResult) -> String {
 /// Live Win32 seam borrowing the window's HWND, DirectComposition `Handover`, and drag swap
 /// chain slot for one transition.
 pub(super) struct Win32DragSeam<'a> {
-    pub(super) hwnd: windows_sys::Win32::Foundation::HWND,
+    pub(super) hwnd: rune_win32::Win32::Foundation::HWND,
     pub(super) handover: Option<&'a Handover>,
     pub(super) swap_chain: &'a mut Option<DxgiDragSwapChain>,
     pub(super) dcomp_detached: &'a mut bool,

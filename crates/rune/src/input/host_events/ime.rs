@@ -525,8 +525,8 @@ pub(crate) const fn windows_hkl_is_cjk(hkl: usize) -> bool {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn windows_active_layout_uses_ime() -> bool {
-    use windows_sys::Win32::UI::Input::Ime::ImmIsIME;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    use rune_win32::Win32::UI::Input::Ime::ImmIsIME;
+    use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
     // SAFETY: `GetKeyboardLayout(0)` queries the calling thread's active `HKL`.
     let hkl = unsafe { GetKeyboardLayout(0) };
     // SAFETY: `ImmIsIME` accepts any `HKL` returned by `GetKeyboardLayout`.

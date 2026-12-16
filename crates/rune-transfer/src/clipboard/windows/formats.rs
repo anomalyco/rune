@@ -68,7 +68,7 @@ fn register_raw(name: &str) -> u16 {
     let wide = rune_core::text::encode_wide_nul(name);
     // SAFETY: `wide` is NUL-terminated UTF-16 and outlives the call.
     unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide.as_ptr()) as u16
+        rune_win32::Win32::System::DataExchange::RegisterClipboardFormatW(wide.as_ptr()) as u16
     }
 }
 

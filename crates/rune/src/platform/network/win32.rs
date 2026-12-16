@@ -11,17 +11,17 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR, WIN32_ERROR};
-use windows_sys::Win32::NetworkManagement::IpHelper::{
+use rune_win32::Win32::Foundation::{HANDLE, NO_ERROR, WIN32_ERROR};
+use rune_win32::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, GetBestInterfaceEx, GetIfEntry2, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
     MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange, NotifyRouteChange2,
 };
-use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, MediaConnectStateConnected};
-use windows_sys::Win32::Networking::WinSock::{
+use rune_win32::Win32::NetworkManagement::Ndis::{IfOperStatusUp, MediaConnectStateConnected};
+use rune_win32::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, NL_NETWORK_CONNECTIVITY_HINT, SOCKADDR, SOCKADDR_IN,
     SOCKADDR_IN6,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+use rune_win32::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
 use crate::NetworkStatus;
 

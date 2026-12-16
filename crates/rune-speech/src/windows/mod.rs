@@ -10,13 +10,13 @@ use std::ptr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     CloseHandle, HANDLE, INVALID_HANDLE_VALUE, S_FALSE, S_OK, WAIT_FAILED,
 };
-use windows_sys::Win32::Globalization::LCIDToLocaleName;
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Globalization::LCIDToLocaleName;
+use rune_win32::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use rune_win32::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
     TranslateMessage,
 };

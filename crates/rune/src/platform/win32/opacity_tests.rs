@@ -1,4 +1,4 @@
-use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT};
+use rune_win32::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT};
 
 use super::{LayeredOpacityPlan, plan_layered_opacity};
 

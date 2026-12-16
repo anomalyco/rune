@@ -18,8 +18,8 @@ mod win {
     use rune_core::com::{BStr, ComInterface, ComPtr, ComResult, Guid, HResult, IUnknownVtbl, co_create};
     use std::sync::{Mutex, OnceLock, mpsc};
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::System::Com::{
+    use rune_win32::Win32::Foundation::HWND;
+    use rune_win32::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
     };
 
@@ -32,11 +32,11 @@ mod win {
             unsafe { CoUninitialize() };
         }
     }
-    use windows_sys::Win32::UI::Accessibility::{
+    use rune_win32::Win32::UI::Accessibility::{
         TreeScope, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
         UIA_EditControlTypeId, UIA_InvokePatternId, UIA_PATTERN_ID, UIA_ValuePatternId,
     };
-    use windows_sys::core::BSTR;
+    use rune_win32::core::BSTR;
 
     const CLSID_CUI_AUTOMATION: Guid = Guid::from_u128(0xff48dba4_60ef_4201_aa87_54103eef594e);
 

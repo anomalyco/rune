@@ -15,8 +15,8 @@ use rune_core::com::{
     ComInterface, ComPtr, ComResult, ComServer, Guid, HResult, IUnknown, IUnknownVtbl,
     base_from_slot, ffi_guard, iunknown_vtbl_for_slot,
 };
-use windows_sys::Win32::System::Com::CoCreateFreeThreadedMarshaler;
-use windows_sys::core::{BOOL, PCWSTR};
+use rune_win32::Win32::System::Com::CoCreateFreeThreadedMarshaler;
+use rune_win32::core::{BOOL, PCWSTR};
 
 use crate::Click;
 

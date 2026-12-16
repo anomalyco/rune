@@ -45,12 +45,12 @@ use rune_core::com::{
 };
 use rune_core::fx::FxHashMap;
 use rune_core::machine::Attempt;
-use windows_sys::Win32::Foundation::{HWND, POINT, POINTL};
-use windows_sys::Win32::System::Com::CLSCTX_INPROC_SERVER;
-use windows_sys::Win32::System::Ole::{
+use rune_win32::Win32::Foundation::{HWND, POINT, POINTL};
+use rune_win32::Win32::System::Com::CLSCTX_INPROC_SERVER;
+use rune_win32::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_NONE, OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop,
 };
-use windows_sys::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use rune_win32::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use winit::platform::windows::WindowExtWindows;
 
 #[cfg(test)]
@@ -274,8 +274,8 @@ fn push(hwnd: isize, token: u64, step: FileStep) -> bool {
     // Turns the loop, whose `about_to_wait` drains the step (`Host::flush_files`).
     // SAFETY: a message with no meaning to a window we own.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-            hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL, 0, 0,
+        rune_win32::Win32::UI::WindowsAndMessaging::PostMessageW(
+            hwnd as _, rune_win32::Win32::UI::WindowsAndMessaging::WM_NULL, 0, 0,
         );
     }
     true
@@ -344,8 +344,8 @@ impl Target {
         let mut p = POINT { x: pt.x, y: pt.y };
         // SAFETY: our own window, on its thread.
         let scale = unsafe {
-            windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
-            windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32 / 96.0
+            rune_win32::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
+            rune_win32::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32 / 96.0
         };
         let scale = if scale > 0.0 { scale } else { 1.0 };
         (p.x as f32 / scale, p.y as f32 / scale)

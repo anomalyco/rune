@@ -28,11 +28,11 @@ use crate::win_com::{DxWrapper, HResult, hr_message, wide_nul, wide_os_nul};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::{
+use rune_win32::Win32::Foundation::HMODULE;
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LoadLibraryExW,
 };
-use windows_sys::core::PCWSTR;
+use rune_win32::core::PCWSTR;
 
 pub(super) const IS_SUPPORTED: bool = true;
 pub(crate) use pcm::Session;

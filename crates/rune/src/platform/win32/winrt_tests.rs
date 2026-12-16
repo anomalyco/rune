@@ -190,12 +190,12 @@ fn anchor_slot_initializes_once_across_concurrent_threads() {
 #[allow(unsafe_code)]
 mod windows_live {
     use rune_core::com::HResult;
-    use windows_sys::Win32::System::Com::{
+    use rune_win32::Win32::System::Com::{
         APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, APTTYPEQUALIFIER_IMPLICIT_MTA,
         COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoFreeUnusedLibrariesEx,
         CoGetApartmentType, CoInitializeEx, CoUninitialize,
     };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::super::{ModulePinState, WINRT_PINNED_DLLS, anchor_report, ensure_anchored, new_ui_settings};
 

@@ -17,7 +17,7 @@ use crate::win_com::{
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32};
 use std::sync::{Mutex, MutexGuard};
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 /// A read-only, single-vtable agile COM `IMFByteStream` over an in-memory [`MediaStream`].
 #[repr(C)]

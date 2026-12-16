@@ -491,7 +491,7 @@ mod ops {
             ComInterface, ComPtr, Guid, HResult, IInspectableVtbl,
             winrt::{ro_get_activation_factory, with_hstring_ref},
         };
-        use windows_sys::Win32::System::Com::CoIncrementMTAUsage;
+        use rune_win32::Win32::System::Com::CoIncrementMTAUsage;
 
         #[repr(C)]
         #[allow(non_snake_case)]

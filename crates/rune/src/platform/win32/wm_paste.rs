@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 use winit::platform::windows::{
     WindowExtWindows, set_hwnd_paste_waker, take_hwnd_pending_pastes,
 };

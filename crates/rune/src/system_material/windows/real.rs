@@ -64,7 +64,7 @@ fn ensure_dispatcher_queue() -> Result<(), String> {
             if lib.is_null() {
                 return Err("CoreMessaging.dll did not load from System32");
             }
-            let Some(proc_addr) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            let Some(proc_addr) = rune_win32::Win32::System::LibraryLoader::GetProcAddress(
                 lib,
                 c"CreateDispatcherQueueController".as_ptr().cast(),
             ) else {
@@ -95,8 +95,8 @@ fn ensure_dispatcher_queue() -> Result<(), String> {
 /// Queries `DwmIsCompositionEnabled` (`dwmapi.h`). Synchronous, requires no COM init, and
 /// returns `Ok(false)` or an `HRESULT` error on Session 0 / headless runners without DWM.
 fn dwm_composition_enabled() -> Result<bool, String> {
-    use windows_sys::Win32::Graphics::Dwm::DwmIsCompositionEnabled;
-    use windows_sys::core::BOOL;
+    use rune_win32::Win32::Graphics::Dwm::DwmIsCompositionEnabled;
+    use rune_win32::core::BOOL;
     let mut enabled: BOOL = 0;
     // SAFETY: `DwmIsCompositionEnabled` writes one Win32 `BOOL` and never blocks.
     let hr = unsafe { DwmIsCompositionEnabled(&raw mut enabled) };
@@ -177,9 +177,9 @@ pub(super) fn probe_host() -> HostAvailability {
 
 /// Sets `DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &enabled, 4)`.
 fn set_dwm_host_backdrop(hwnd: isize, enabled: bool) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::HWND as SysHwnd;
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
-    use windows_sys::core::BOOL;
+    use rune_win32::Win32::Foundation::HWND as SysHwnd;
+    use rune_win32::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+    use rune_win32::core::BOOL;
     let value: BOOL = i32::from(enabled);
     // SAFETY: `hwnd` is a live top-level window owned by this thread; `value` is a 4-byte
     // Win32 `BOOL` matching documented `DWMWA_USE_HOSTBACKDROPBRUSH` (Windows 11 Build 22000+).

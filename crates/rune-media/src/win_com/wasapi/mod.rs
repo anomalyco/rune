@@ -7,11 +7,11 @@ pub(crate) use vtbl::*;
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32};
-use windows_sys::Win32::Foundation::{HANDLE, PROPERTYKEY};
-use windows_sys::Win32::Media::Audio::{AUDCLNT_SHAREMODE, DEVICE_STATE, EDataFlow, ERole, WAVEFORMATEX};
-use windows_sys::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows_sys::Win32::System::Com::{CLSCTX, CLSCTX_ALL, STGM};
-use windows_sys::core::{PCWSTR, PWSTR};
+use rune_win32::Win32::Foundation::{HANDLE, PROPERTYKEY};
+use rune_win32::Win32::Media::Audio::{AUDCLNT_SHAREMODE, DEVICE_STATE, EDataFlow, ERole, WAVEFORMATEX};
+use rune_win32::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use rune_win32::Win32::System::Com::{CLSCTX, CLSCTX_ALL, STGM};
+use rune_win32::core::{PCWSTR, PWSTR};
 
 use crate::win_com::{
     AgileComServer, ComInterface, ComPtr, ComResult, ComServer, DxWrapper, Guid, HResult,

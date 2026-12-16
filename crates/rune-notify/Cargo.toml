@@ -18,14 +18,7 @@ objc2 = { workspace = true }
 block2 = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_System_Com",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
+rune-win32 = { workspace = true }
 
 # The notification server over D-Bus on its own synchronous worker thread; uses the same
 # first-party `rune-dbus` crate as `rune`'s `dbus` feature.

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use rune_core::com::{BStr, ComPtr, ComResult, HResult, Variant as ComVariant};
 use rune_core::fx::{FxHashMap, FxHashSet};
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
     UI::Accessibility::*,
 };
@@ -69,11 +69,11 @@ pub(crate) fn resolve_uia_raise_notification_event() -> Option<UiaRaiseNotificat
         // for the process lifetime; `GetModuleHandleW` does not increment its refcount.
         // `UiaRaiseNotificationEvent` (Windows 10 1709+) matches `UiaRaiseNotificationEventFn`.
         unsafe {
-            let module = GetModuleHandleW(windows_sys::w!("uiautomationcore.dll"));
+            let module = GetModuleHandleW(rune_win32::w!("uiautomationcore.dll"));
             if module.is_null() {
                 return None;
             }
-            let proc = GetProcAddress(module, windows_sys::s!("UiaRaiseNotificationEvent"))?;
+            let proc = GetProcAddress(module, rune_win32::s!("UiaRaiseNotificationEvent"))?;
             Some(core::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 UiaRaiseNotificationEventFn,

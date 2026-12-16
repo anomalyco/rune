@@ -6,8 +6,8 @@ use std::os::windows::ffi::OsStringExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bitflags::bitflags;
-use windows_sys::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx,
     VIRTUAL_KEY, VK_ACCEPT, VK_ADD, VK_APPS, VK_ATTN, VK_BACK, VK_BROWSER_BACK,
     VK_BROWSER_FAVORITES, VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH,

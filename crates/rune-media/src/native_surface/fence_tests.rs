@@ -429,7 +429,7 @@ mod windows_fence_tests {
 
     use super::super::windows::SharedTexture;
     use super::super::*;
-    use windows_sys::Win32::System::Threading::CreateEventW;
+    use rune_win32::Win32::System::Threading::CreateEventW;
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

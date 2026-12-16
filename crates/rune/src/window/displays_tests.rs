@@ -82,7 +82,7 @@ fn primary_display_scale_prefers_primary_then_first_and_filters_invalid() {
 #[test]
 #[allow(unsafe_code)]
 fn primary_display_scale_queries_windows_before_window_and_restores_dpi_context() {
-    use windows_sys::Win32::UI::HiDpi::{AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext};
+    use rune_win32::Win32::UI::HiDpi::{AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext};
     reset();
     // SAFETY: GetThreadDpiAwarenessContext takes no arguments and returns a pseudo-handle.
     let before = unsafe { GetThreadDpiAwarenessContext() };

@@ -22,11 +22,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune_core::time::{UNIX_EPOCH, system_now};
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-use windows_sys::Win32::System::Threading::{
+use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use rune_win32::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
@@ -559,13 +559,13 @@ fn fault_sharing_violation(attempt: u32) -> Option<(std::io::Error, bool)> {
     match action {
         crate::fault::FaultAction::Fail(_) => Some((
             std::io::Error::from_raw_os_error(
-                windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
+                rune_win32::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
             ),
             true,
         )),
         crate::fault::FaultAction::RetryThenSucceed { attempts } if attempt < attempts => Some((
             std::io::Error::from_raw_os_error(
-                windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
+                rune_win32::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
             ),
             attempts > 25,
         )),

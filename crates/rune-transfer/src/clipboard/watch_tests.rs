@@ -303,7 +303,7 @@ fn mac_clipboard_watch_live_pasteboard_probe_does_not_start_worker() {
 #[test]
 #[allow(unsafe_code)]
 fn win32_clipboard_watch_receives_clipboard_update_and_stops_cleanly() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLIPBOARDUPDATE};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLIPBOARDUPDATE};
 
     let (tx, rx) = std::sync::mpsc::channel();
     let (watch, initial) = super::win32::Win32ClipboardWatch::start(Arc::new(move |rev| {

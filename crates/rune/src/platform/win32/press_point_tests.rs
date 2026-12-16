@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WS_OVERLAPPEDWINDOW,
 };
