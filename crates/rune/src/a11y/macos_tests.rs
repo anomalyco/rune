@@ -769,3 +769,158 @@ fn rune_a11y_macos_exposes_ax_language() {
         "crates/rune-a11y/src/macos/node/text.rs must attach AXLanguage to attributed strings and split style runs on language"
     );
 }
+
+#[test]
+fn focus_group_tree_emits_selected_and_expanded_state_for_macos_disclosure_gating() {
+    #[derive(Default)]
+    struct TreeState {
+        closed_expanded: bool,
+        closed_presses: usize,
+        leaf_presses: usize,
+    }
+
+    fn view(s: &TreeState, _: &mut Cx<TreeState>) -> El {
+        col().size(400.0, 320.0).child(
+            col().key("files").role("tree").label("Files").focus_group()
+                .child(
+                    row().key("dir-closed").role("treeitem").label("tests")
+                        .level(1).expanded(s.closed_expanded).focusable(true).focus_selected(false)
+                        .on_press(|s: &mut TreeState| {
+                            s.closed_expanded = !s.closed_expanded;
+                            s.closed_presses += 1;
+                        })
+                        .size(200.0, 24.0),
+                )
+                .child(
+                    row().key("dir-open").role("treeitem").label("src")
+                        .level(1).expanded(true).focusable(true).focus_selected(true)
+                        .on_press(|_: &mut TreeState| {})
+                        .size(200.0, 24.0),
+                )
+                .child(
+                    row().key("file-leaf").role("treeitem").label("main.rs")
+                        .level(2).focusable(true).focus_selected(false)
+                        .on_press(|s: &mut TreeState| s.leaf_presses += 1)
+                        .size(200.0, 24.0),
+                )
+                .child(
+                    row().key("file-static").role("treeitem").label("README.md")
+                        .level(1).focusable(true)
+                        .size(200.0, 24.0),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(TreeState::default(), view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+
+    let by_key = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing a11y node {key}"))
+    };
+
+    assert_eq!(by_key("files").role(), Role::Tree);
+
+    let closed = by_key("dir-closed");
+    assert_eq!(closed.role(), Role::TreeItem);
+    assert_eq!(closed.level(), Some(0));
+    assert_eq!(closed.is_selected(), Some(false));
+    assert_eq!(closed.is_expanded(), Some(false));
+    assert!(closed.supports_action(Ak::Focus));
+    assert!(closed.supports_action(Ak::Click));
+    assert!(closed.supports_action(Ak::Expand));
+    assert!(!closed.supports_action(Ak::Collapse));
+
+    let open = by_key("dir-open");
+    assert_eq!(open.role(), Role::TreeItem);
+    assert_eq!(open.level(), Some(0));
+    assert_eq!(open.is_selected(), Some(true));
+    assert_eq!(open.is_expanded(), Some(true));
+    assert!(open.supports_action(Ak::Focus));
+    assert!(open.supports_action(Ak::Click));
+    assert!(open.supports_action(Ak::Collapse));
+    assert!(!open.supports_action(Ak::Expand));
+
+    let leaf = by_key("file-leaf");
+    assert_eq!(leaf.role(), Role::TreeItem);
+    assert_eq!(leaf.level(), Some(1));
+    assert_eq!(leaf.is_selected(), Some(false));
+    assert_eq!(leaf.is_expanded(), None);
+    assert!(leaf.supports_action(Ak::Focus));
+    assert!(leaf.supports_action(Ak::Click));
+    assert!(!leaf.supports_action(Ak::Expand));
+    assert!(!leaf.supports_action(Ak::Collapse));
+
+    let static_leaf = by_key("file-static");
+    assert_eq!(static_leaf.role(), Role::TreeItem);
+    assert_eq!(static_leaf.level(), Some(0));
+    assert_eq!(static_leaf.is_selected(), Some(false));
+    assert_eq!(static_leaf.is_expanded(), None);
+    assert!(!static_leaf.supports_action(Ak::Click));
+
+    // Focusing an expandable row must not trigger its press/toggle handler; Expand does.
+    assert!(rt.accessibility_action("dir-closed", Ak::Focus, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.closed_presses, 0);
+    assert!(!rt.state.closed_expanded);
+    assert_eq!(rt.state.leaf_presses, 0);
+
+    assert!(rt.accessibility_action("dir-closed", Ak::Expand, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.closed_presses, 1);
+    assert!(rt.state.closed_expanded);
+}
+
+#[test]
+fn rune_a11y_macos_gates_click_selection_and_exposes_disclosure_relations() {
+    assert!(
+        MACOS_ROLES_RS
+            .contains("pub(crate) fn can_be_selected_via_click(node: &NodeRef<'_>) -> bool")
+            && MACOS_ROLES_RS.contains("node.data().is_expanded().is_none()"),
+        "crates/rune-a11y/src/macos/roles.rs must gate click selection with can_be_selected_via_click excluding expandable nodes"
+    );
+    for snippet in [
+        "if !can_be_selected_via_click(node) || node.is_selected() == Some(selected)",
+        "if !can_be_selected_via_click(node)",
+        "pub(super) fn disclosed_rows(&self) -> Option<Retained<NSArray>>",
+        "pub(super) fn disclosed_by_row(&self) -> Option<Retained<PlatformNode>>",
+    ] {
+        assert!(
+            MACOS_NODE_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node.rs must include {snippet}"
+        );
+    }
+    for snippet in [
+        "if selector == sel!(accessibilityDisclosedRows)",
+        "if selector == sel!(accessibilityDisclosedByRow)",
+        "return disclosed_by_row(node).is_some();",
+        "return can_be_selected_via_click(node);",
+    ] {
+        assert!(
+            MACOS_NODE_ACTIONS_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node/actions.rs must include {snippet}"
+        );
+    }
+    for snippet in [
+        "add_opt_retained!(b, sel!(accessibilityDisclosedRows), disclosed_rows);",
+        "add_opt_retained!(b, sel!(accessibilityDisclosedByRow), disclosed_by_row);",
+    ] {
+        assert!(
+            MACOS_NODE_CLASS_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node/class.rs must include {snippet}"
+        );
+    }
+    for snippet in [
+        "pub(crate) fn disclosed_rows<'a>(node: &NodeRef<'a>) -> Option<Vec<NodeRef<'a>>>",
+        "pub(crate) fn disclosed_by_row<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>>",
+    ] {
+        assert!(
+            MACOS_TABLE_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/table.rs must include {snippet}"
+        );
+    }
+}

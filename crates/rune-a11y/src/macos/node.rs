@@ -24,13 +24,13 @@ use crate::{
 
 use super::context::Context;
 use super::roles::{
-    NodeWrapper, Value, aria_current_str, can_be_focused, default_role_description, ns_role,
-    ns_sub_role,
+    NodeWrapper, Value, aria_current_str, can_be_focused, can_be_selected_via_click,
+    default_role_description, ns_role, ns_sub_role,
 };
 use super::table::{
-    cell_range, container_rows, disclosure_level, effective_clip_rect, is_disclosing_row,
-    is_expandable_control, is_row_visible, is_visible_rows_container, row_index, supports_rows,
-    table_header, table_headers_for_node,
+    cell_range, container_rows, disclosed_by_row, disclosed_rows, disclosure_level,
+    effective_clip_rect, is_disclosing_row, is_expandable_control, is_row_visible,
+    is_visible_rows_container, row_index, supports_rows, table_header, table_headers_for_node,
 };
 use super::{is_kind_of, ns_str_eq, ns_string, retained_array};
 
@@ -450,11 +450,7 @@ impl PlatformNode {
 
     pub(super) fn set_selected(&self, selected: bool) {
         let _ = self.resolve_action(|node, tree| {
-            if !node.is_clickable(&filter)
-                || !NodeWrapper(node).is_item_like()
-                || !node.is_selectable()
-                || node.is_selected() == Some(selected)
-            {
+            if !can_be_selected_via_click(node) || node.is_selected() == Some(selected) {
                 return None;
             }
             let (target_node, target_tree) = tree.locate_node(node.id())?;
@@ -564,6 +560,24 @@ impl PlatformNode {
         });
     }
 
+    pub(super) fn disclosed_rows(&self) -> Option<Retained<NSArray>> {
+        self.resolve_with_context(|node, _, context| {
+            let platform_nodes = disclosed_rows(node)?
+                .into_iter()
+                .map(|row| context.get_or_create_platform_node(row.id()))
+                .collect::<Vec<Retained<PlatformNode>>>();
+            Some(retained_array(&platform_nodes))
+        })
+        .flatten()
+    }
+
+    pub(super) fn disclosed_by_row(&self) -> Option<Retained<PlatformNode>> {
+        self.resolve_with_context(|node, _, context| {
+            disclosed_by_row(node).map(|row| context.get_or_create_platform_node(row.id()))
+        })
+        .flatten()
+    }
+
     pub(super) fn is_expanded(&self) -> bool {
         self.resolve(|node| {
             is_expandable_control(node) && node.data().is_expanded().unwrap_or(false)
@@ -618,10 +632,7 @@ impl PlatformNode {
 
     pub(super) fn pick(&self) -> bool {
         self.resolve_action(|node, tree| {
-            let selectable = node.is_clickable(&filter)
-                && NodeWrapper(node).is_item_like()
-                && node.is_selectable();
-            if !selectable {
+            if !can_be_selected_via_click(node) {
                 return None;
             }
             let (target_node, target_tree) = tree.locate_node(node.id())?;
@@ -746,3 +757,7 @@ impl PlatformNode {
 #[cfg(test)]
 #[path = "node_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "disclosure_tests.rs"]
+mod disclosure_tests;

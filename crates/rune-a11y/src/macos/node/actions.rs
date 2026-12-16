@@ -22,11 +22,11 @@ use crate::{Action, ActionData, ActionRequest, NodeId, NodeRef, Role, ScrollUnit
 
 use super::super::context::Context;
 use super::super::roles::{
-    NodeWrapper, SCROLL_TO_VISIBLE_ACTION, aria_current_str, scroll_page_actions,
-    supports_scroll_page_action,
+    NodeWrapper, SCROLL_TO_VISIBLE_ACTION, aria_current_str, can_be_selected_via_click,
+    scroll_page_actions, supports_scroll_page_action,
 };
 use super::super::table::{
-    cell_range, disclosure_level, is_disclosing_row, is_expandable_control,
+    cell_range, disclosed_by_row, disclosure_level, is_disclosing_row, is_expandable_control,
     is_visible_rows_container, row_index, supports_disclosing_action, supports_rows,
     supports_table_headers, table_header,
 };
@@ -283,13 +283,17 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
     if selector == sel!(setAccessibilityDisclosed:) {
         return supports_disclosing_action(node);
     }
+    if selector == sel!(accessibilityDisclosedRows) {
+        return is_disclosing_row(node);
+    }
+    if selector == sel!(accessibilityDisclosedByRow) {
+        return disclosed_by_row(node).is_some();
+    }
     if selector == sel!(isAccessibilityExpanded) {
         return is_expandable_control(node);
     }
     if selector == sel!(setAccessibilitySelected:) || selector == sel!(accessibilityPerformPick) {
-        return node.is_clickable(&filter)
-            && NodeWrapper(node).is_item_like()
-            && node.is_selectable();
+        return can_be_selected_via_click(node);
     }
     if selector == sel!(accessibilityTabs) {
         return node.role() == Role::TabList;
