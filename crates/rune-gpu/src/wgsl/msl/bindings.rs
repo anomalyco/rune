@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::helpers::entry_stage;
+use super::helpers::{entry_stage, msl_ident};
 use super::{GlobalSlot, MslBindTarget, MslOptions};
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
@@ -324,4 +324,149 @@ fn insert_local<'a>(scopes: &mut [HashSet<&'a str>], name: &'a str) {
 
 fn is_shadowed(scopes: &[HashSet<&str>], name: &str) -> bool {
     scopes.iter().rev().any(|s| s.contains(name))
+}
+
+/// Collects every identifier declared or referenced in `f` plus module-level globals, constants,
+/// overrides, structs, and functions so synthesized `_rune_loc_*` renames never collide with them.
+pub(super) fn collect_used_names(module: &ValidatedModule, f: &FnDecl) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for g in module.globals() {
+        names.insert(g.name.clone());
+    }
+    for c in &module.ast.consts {
+        names.insert(c.name.clone());
+    }
+    for o in &module.ast.overrides {
+        names.insert(o.name.clone());
+    }
+    for s in &module.ast.structs {
+        names.insert(s.name.clone());
+    }
+    for func in &module.ast.functions {
+        names.insert(func.name.clone());
+    }
+    for p in &f.params {
+        insert_name(&p.name, &mut names);
+    }
+    for stmt in &f.body {
+        collect_stmt_names(stmt, &mut names);
+    }
+    names
+}
+
+fn insert_name(name: &str, names: &mut HashSet<String>) {
+    names.insert(name.to_owned());
+    let msl = msl_ident(name);
+    if msl != name {
+        names.insert(msl);
+    }
+}
+
+fn collect_stmt_names(stmt: &Stmt, names: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Block(stmts) => {
+            for s in stmts {
+                collect_stmt_names(s, names);
+            }
+        }
+        Stmt::Let { name, init, .. } | Stmt::Const { name, init, .. } => {
+            insert_name(name, names);
+            collect_expr_names(init, names);
+        }
+        Stmt::Var { name, init, .. } => {
+            insert_name(name, names);
+            if let Some(init) = init {
+                collect_expr_names(init, names);
+            }
+        }
+        Stmt::Assign { lhs, rhs, .. } => {
+            collect_expr_names(lhs, names);
+            collect_expr_names(rhs, names);
+        }
+        Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => collect_expr_names(rhs, names),
+        Stmt::IncrDecr { lhs, .. } => collect_expr_names(lhs, names),
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                collect_expr_names(v, names);
+            }
+        }
+        Stmt::If { cond, then_body, else_body, .. } => {
+            collect_expr_names(cond, names);
+            for s in then_body {
+                collect_stmt_names(s, names);
+            }
+            if let Some(eb) = else_body {
+                for s in eb {
+                    collect_stmt_names(s, names);
+                }
+            }
+        }
+        Stmt::For { init, cond, update, body, .. } => {
+            if let Some(i) = init {
+                collect_stmt_names(i, names);
+            }
+            if let Some(c) = cond {
+                collect_expr_names(c, names);
+            }
+            if let Some(u) = update {
+                collect_stmt_names(u, names);
+            }
+            for s in body {
+                collect_stmt_names(s, names);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_expr_names(cond, names);
+            for s in body {
+                collect_stmt_names(s, names);
+            }
+        }
+        Stmt::Loop { body, continuing, .. } => {
+            for s in body {
+                collect_stmt_names(s, names);
+            }
+            if let Some(cont) = continuing {
+                for s in cont {
+                    collect_stmt_names(s, names);
+                }
+            }
+        }
+        Stmt::Switch { selector, cases, .. } => {
+            collect_expr_names(selector, names);
+            for case in cases {
+                for sel in &case.selectors {
+                    collect_expr_names(sel, names);
+                }
+                for s in &case.body {
+                    collect_stmt_names(s, names);
+                }
+            }
+        }
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+    }
+}
+
+fn collect_expr_names(expr: &Expr, names: &mut HashSet<String>) {
+    match expr {
+        Expr::Lit(_) => {}
+        Expr::Ident(name) => insert_name(name, names),
+        Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+            collect_expr_names(expr, names);
+        }
+        Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+            collect_expr_names(left, names);
+            collect_expr_names(right, names);
+        }
+        Expr::Call { callee, template_args, args } => {
+            names.insert(callee.clone());
+            for ta in template_args {
+                if let TemplateArg::Expr(e) = ta {
+                    collect_expr_names(e, names);
+                }
+            }
+            for arg in args {
+                collect_expr_names(arg, names);
+            }
+        }
+    }
 }

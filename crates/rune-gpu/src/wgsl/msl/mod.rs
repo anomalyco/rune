@@ -11,7 +11,7 @@ use super::check::{Type, ValidatedModule, parse_mat_alias, parse_mat_dims};
 mod binding_tests;
 mod bindings;
 mod helpers;
-use bindings::{ResolvedGlobals, resolve_globals};
+use bindings::{ResolvedGlobals, collect_used_names, resolve_globals};
 use helpers::*;
 use super::{WgslError, WgslStage};
 
@@ -81,6 +81,8 @@ pub(super) struct MslWriter<'a> {
     pub(super) locals: HashMap<String, Option<Type>>,
     /// Emitted parameter, global-parameter, and top-level `threadgroup` names for the active fn.
     param_names: HashSet<String>,
+    /// All module-level and active-function identifier names (plus synthesized renames) to avoid.
+    used_names: HashSet<String>,
     /// Lexical rename map (`wgsl_name -> msl_name`) for locals that shadow `param_names`.
     renames: HashMap<String, String>,
     rename_counter: usize,
@@ -152,6 +154,7 @@ impl<'a> MslWriter<'a> {
             shared_uniform_structs,
             locals: HashMap::new(),
             param_names: HashSet::new(),
+            used_names: HashSet::new(),
             renames: HashMap::new(),
             rename_counter: 0,
             continuing_stack: Vec::new(),
@@ -227,6 +230,7 @@ impl<'a> MslWriter<'a> {
     fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) -> Result<(), WgslError> {
         self.locals.clear();
         self.param_names.clear();
+        self.used_names = collect_used_names(self.module, f);
         self.renames.clear();
         self.rename_counter = 0;
         self.continuing_stack.clear();
@@ -307,7 +311,7 @@ impl<'a> MslWriter<'a> {
                 self.rename_counter += 1;
                 let candidate = format!("_rune_loc_{name}_{id}");
                 if !self.param_names.contains(&candidate)
-                    && !self.renames.values().any(|v| v == &candidate)
+                    && self.used_names.insert(candidate.clone())
                 {
                     break candidate;
                 }
@@ -315,6 +319,7 @@ impl<'a> MslWriter<'a> {
             self.renames.insert(name.to_owned(), renamed.clone());
             renamed
         } else {
+            self.used_names.insert(base.clone());
             base
         }
     }

@@ -171,6 +171,18 @@ fn fs() -> @location(0) vec4<f32> {
 }
 "#;
 
+const RENAME_COLLISION_SHADER: &str = r#"
+const _rune_loc_self_init_1: f32 = 4.0;
+@group(0) @binding(0) var<uniform> self_init: vec4<f32>;
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    let self_init = self_init;
+    let _rune_loc_self_init_0 = 1.0;
+    let _rune_loc_self_init_2 = 2.0;
+    return self_init + vec4<f32>(_rune_loc_self_init_0 + _rune_loc_self_init_1 + _rune_loc_self_init_2);
+}
+"#;
+
 const IMMEDIATES_SHADER: &str = r#"
 var<immediate> imm: vec4<f32>;
 @group(0) @binding(0) var<uniform> u: vec4<f32>;
@@ -400,6 +412,30 @@ var<workgroup> wg: array<u32, 4>;
     .expect("compile workgroup shadow");
     assert!(wg_shadow.source.contains("const auto _rune_loc_wg_0 = wg[0];"), "MSL:\n{}", wg_shadow.source);
     assert!(!wg_shadow.source.contains("const auto wg "), "MSL:\n{}", wg_shadow.source);
+
+    // Synthesized `_rune_loc_*` names skip both user locals (even declared later in the function)
+    // and module-level constants/overrides/globals with the same name.
+    let col = compile_to_msl(
+        RENAME_COLLISION_SHADER,
+        &MslOptions { entry_point: Some("fs".to_owned()), ..Default::default() },
+    )
+    .expect("compile rename collision shader");
+    let col_body = &col.source[col.source.find(") {").expect("fs body") + 3..];
+    assert!(
+        col_body.contains("const auto _rune_loc_self_init_3 = self_init;"),
+        "expected rename to skip 0, 1 (const), and 2:\n{col_body}"
+    );
+    assert_eq!(
+        col_body.matches("const auto _rune_loc_self_init_0 =").count(),
+        1,
+        "user local _rune_loc_self_init_0 must remain uniquely declared:\n{col_body}"
+    );
+    assert_eq!(
+        col_body.matches("const auto _rune_loc_self_init_2 =").count(),
+        1,
+        "user local _rune_loc_self_init_2 must remain uniquely declared:\n{col_body}"
+    );
+    assert!(!col_body.contains("const auto self_init "), "MSL:\n{col_body}");
 }
 
 #[test]
@@ -657,6 +693,14 @@ fn msl_binding_slots_compile_with_xcrun() {
         (
             "self_init_shadowing",
             SCOPE_EDGE_SHADER,
+            MslOptions {
+                entry_point: Some("fs".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
+            "rename_collision_avoidance",
+            RENAME_COLLISION_SHADER,
             MslOptions {
                 entry_point: Some("fs".to_owned()),
                 ..Default::default()
