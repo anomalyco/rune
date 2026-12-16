@@ -241,19 +241,30 @@ fn entered_keys_syncs_xkb_depressed_mask_for_translation() {
     let Some(mut km) = SeatKeymap::from_in_memory_for_test(TEST_KEYMAP, None) else {
         return;
     };
-    let locks = (1 << 1) | (1 << 4);
-    km.apply_modifiers(1 << 0, 0, locks, 0);
+    // With Caps Lock off, empty enter clears XKB's depressed Shift immediately so `a` stays `a`
+    // while Num Lock remains preserved.
+    km.apply_modifiers(1 << 0, 0, 1 << 4, 0);
     assert_eq!(km.translate_key(KEY_A, true, false).text.as_deref(), Some("A"));
-
-    // Empty enter clears XKB's depressed Shift immediately while keeping locked modifiers.
     km.note_entered_keys(&[]);
     let plain = km.translate_key(KEY_A, true, false);
     assert_eq!(plain.text.as_deref(), Some("a"));
     assert_eq!(plain.logical, Some(KeyEvent::from(Key::Text("a".into()))));
-    assert!(!plain.mods.shift && plain.modifier_state.caps_lock() && plain.modifier_state.num_lock());
+    assert!(
+        !plain.mods.shift && !plain.modifier_state.caps_lock() && plain.modifier_state.num_lock()
+    );
 
-    // Latched Shift remains active for translation across an empty enter.
-    km.apply_modifiers(1 << 0, 1 << 0, 1 << 1, 0);
+    // Locked Caps Lock (and Num Lock) stay preserved while depressed Shift clears; unconsumed
+    // Caps Lock still capitalizes `a` on XKB `TWO_LEVEL`.
+    km.apply_modifiers(1 << 0, 0, (1 << 1) | (1 << 4), 0);
+    km.note_entered_keys(&[]);
+    let locked = km.translate_key(KEY_A, true, false);
+    assert_eq!(locked.text.as_deref(), Some("A"));
+    assert!(
+        !locked.mods.shift && locked.modifier_state.caps_lock() && locked.modifier_state.num_lock()
+    );
+
+    // Latched Shift alone (no Caps Lock) remains active for translation across an empty enter.
+    km.apply_modifiers(1 << 0, 1 << 0, 0, 0);
     km.note_entered_keys(&[]);
     assert_eq!(km.translate_key(KEY_A, true, false).text.as_deref(), Some("A"));
 
