@@ -3,13 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::ast::*;
 use super::check::{Type, ValidatedModule};
 mod helpers;
+mod matrix;
 use helpers::*;
+use matrix::*;
 use super::{WgslError, WgslStage};
 
 /// Options controlling WGSL -> HLSL SM 5.1 translation.
@@ -58,11 +61,13 @@ pub(super) struct HlslWriter<'a> {
     opts: &'a HlslOptions,
     pub(super) out: String,
     pub(super) struct_names: HashSet<String>,
-    io_struct_kinds: HashMap<String, IoKind>,
-    buffer_structs: HashSet<String>,
+    pub(super) io_struct_kinds: HashMap<String, IoKind>,
+    pub(super) buffer_structs: HashSet<String>,
     /// Storage buffer globals lowered to DX12 raw `ByteAddressBuffer` / `RWByteAddressBuffer`.
     pub(super) raw_storage: HashMap<String, Type>,
     pub(super) locals: HashMap<String, String>,
+    pub(super) local_array_elems: HashMap<String, String>,
+    pub(super) const_visiting: RefCell<HashSet<String>>,
     continuing_stack: Vec<HlslLoopFrame>,
 }
 
@@ -119,11 +124,14 @@ impl<'a> HlslWriter<'a> {
             buffer_structs,
             raw_storage,
             locals: HashMap::new(),
+            local_array_elems: HashMap::new(),
+            const_visiting: RefCell::new(HashSet::new()),
             continuing_stack: Vec::new(),
         }
     }
 
     fn write_module(&mut self) -> Result<(), WgslError> {
+        self.out.push_str("#pragma pack_matrix(row_major)\n\n");
         // Helper for `textureDimensions(tex)` on 2D textures.
         self.out.push_str(
             "uint2 _rune_tex_dims_2d(Texture2D<float4> t) {\n\
@@ -140,14 +148,15 @@ impl<'a> HlslWriter<'a> {
         if module_calls_builtin(&self.module.ast, "sign") {
             self.out.push_str(HLSL_SIGN_HELPERS);
         }
+        self.write_unpack_helpers();
 
-        // Top-level constants
-        for c in &self.module.ast.consts {
+        // Top-level constants (topological order so chained consts compile in FXC)
+        for c in topo_sorted_consts(&self.module.ast.consts) {
             let ty_str = c
                 .ty
                 .as_ref()
                 .map(|t| self.hlsl_type_expr(t))
-                .unwrap_or_else(|| "float".to_owned());
+                .unwrap_or_else(|| self.infer_hlsl_expr_type(&c.init));
             let expr = self.emit_expr(&c.init);
             writeln!(self.out, "static const {ty_str} {} = {expr};", c.name).ok();
         }
@@ -156,6 +165,7 @@ impl<'a> HlslWriter<'a> {
                 .ty
                 .as_ref()
                 .map(|t| self.hlsl_type_expr(t))
+                .or_else(|| self.module.overrides.get(&o.name).map(|(t, _)| hlsl_type_from_resolved(t)))
                 .unwrap_or_else(|| "float".to_owned());
             let val = if let Some(&v) = self.opts.overrides.get(&o.name) {
                 match ty_str.as_str() {
@@ -175,66 +185,16 @@ impl<'a> HlslWriter<'a> {
             self.out.push('\n');
         }
 
+        // Wrapper element structs for `array<matCx2<T>, N>` in uniform/immediate cbuffers
+        self.write_cbuffer_mat_elem_helpers();
+
         // Structs + constructor helpers (`_ctor_Name(...)`) with exact WGSL cbuffer padding
         for s in &self.module.ast.structs {
-            let layout = self.module.struct_layout(&s.name);
-            let io_kind = self.io_struct_kinds.get(&s.name).copied();
-            let is_buf = self.buffer_structs.contains(&s.name);
-            let mut has_array_field = false;
-            writeln!(self.out, "struct {} {{", s.name).ok();
-            let mut cursor = 0u32;
-            let mut pad_idx = 0u32;
-            for (idx, f) in s.fields.iter().enumerate() {
-                let fl = layout.and_then(|sl| sl.fields.get(idx));
-                if is_buf && let Some(fl) = fl {
-                    while cursor + 4 <= fl.offset {
-                        writeln!(self.out, "    uint _pad_{pad_idx};").ok();
-                        pad_idx += 1;
-                        cursor += 4;
-                    }
-                    cursor = fl.offset + hlsl_emitted_type_size(&fl.ty, self.module);
-                }
-                if let Some(fl) = fl && let Type::Array { elem, len: Some(n), .. } = &fl.ty {
-                    has_array_field = true;
-                    let ety = hlsl_type_from_resolved(elem);
-                    writeln!(self.out, "    {ety} {}[{n}];", hlsl_ident(&f.name)).ok();
-                } else {
-                    let ty = self.hlsl_type_expr(&f.ty);
-                    let sem = fl
-                        .and_then(|fl| fl.binding.as_ref())
-                        .map(|b| hlsl_field_semantic(b, io_kind))
-                        .unwrap_or_default();
-                    writeln!(self.out, "    {ty} {}{sem};", hlsl_ident(&f.name)).ok();
-                }
-            }
-            if is_buf && let Some(sl) = layout {
-                while cursor + 4 <= sl.size {
-                    writeln!(self.out, "    uint _pad_{pad_idx};").ok();
-                    pad_idx += 1;
-                    cursor += 4;
-                }
-            }
-            self.out.push_str("};\n");
-            if !has_array_field {
-                write!(self.out, "{} _ctor_{}(", s.name, s.name).ok();
-                for (idx, f) in s.fields.iter().enumerate() {
-                    if idx > 0 {
-                        self.out.push_str(", ");
-                    }
-                    write!(self.out, "{} _a{idx}", self.hlsl_type_expr(&f.ty)).ok();
-                }
-                writeln!(self.out, ") {{").ok();
-                writeln!(self.out, "    {} _r = ({})0;", s.name, s.name).ok();
-                for (idx, f) in s.fields.iter().enumerate() {
-                    writeln!(self.out, "    _r.{} = _a{idx};", hlsl_ident(&f.name)).ok();
-                }
-                self.out.push_str("    return _r;\n}\n\n");
-            } else {
-                self.out.push('\n');
-            }
+            self.write_struct(s);
         }
 
-        // P1.5: Raw ByteAddressBuffer/RWByteAddressBuffer struct load/store helpers
+        // P1.5: Raw ByteAddressBuffer/RWByteAddressBuffer matrix and struct load/store helpers
+        self.write_raw_storage_mat_helpers();
         self.write_raw_storage_struct_helpers();
 
         // Bound globals matching `Dx12PipelineLayout` register cursors
@@ -272,13 +232,7 @@ impl<'a> HlslWriter<'a> {
             let (sp, reg) = self.opts.immediates_register.unwrap_or(cbv);
             for g in self.module.globals() {
                 if g.space == AddressSpace::Immediate {
-                    let ty = hlsl_type_from_resolved(&g.ty);
-                    writeln!(
-                        self.out,
-                        "cbuffer _Imm_{} : register(b{reg}, space{sp}) {{ {ty} {}; }};",
-                        g.name, g.name
-                    )
-                    .ok();
+                    emit_cbuffer_global(&mut self.out, "_Imm", &g.name, &g.ty, reg, sp);
                 }
             }
             cbv.0 += 1;
@@ -362,13 +316,7 @@ impl<'a> HlslWriter<'a> {
                 }
                 _ if g.space == AddressSpace::Uniform => {
                     let (sp, reg) = explicit.unwrap_or_else(|| { let c = cbv; cbv.1 += 1; c });
-                    let ty = hlsl_type_from_resolved(&g.ty);
-                    writeln!(
-                        self.out,
-                        "cbuffer _U_{} : register(b{reg}, space{sp}) {{ {ty} {}; }};",
-                        g.name, g.name
-                    )
-                    .ok();
+                    emit_cbuffer_global(&mut self.out, "_U", &g.name, &g.ty, reg, sp);
                 }
                 _ if g.space == AddressSpace::Storage => {
                     // Matches DX12 raw buffer views (`D3D12_BUFFER_{SRV,UAV}_FLAG_RAW`).
@@ -401,6 +349,7 @@ impl<'a> HlslWriter<'a> {
 
     fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) {
         self.locals.clear();
+        self.local_array_elems.clear();
         self.continuing_stack.clear();
         if stage == Some(WgslStage::Compute)
             && let Some(ep) = self.module.entry_point(&f.name)
@@ -455,9 +404,13 @@ impl<'a> HlslWriter<'a> {
                 {
                     let elem_ty = match template_args.first() {
                         Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                        _ => infer_hlsl_elem_type(args.first()),
+                        _ => args
+                            .first()
+                            .map(|e| self.infer_hlsl_expr_type(e))
+                            .unwrap_or_else(|| "float".to_owned()),
                     };
-                    self.locals.insert(name.clone(), elem_ty.clone());
+                    self.locals.remove(name);
+                    self.local_array_elems.insert(name.clone(), elem_ty.clone());
                     let elems: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
                     writeln!(
                         self.out,
@@ -473,6 +426,7 @@ impl<'a> HlslWriter<'a> {
                     .as_ref()
                     .map(|t| self.hlsl_type_expr(t))
                     .unwrap_or_else(|| self.infer_hlsl_expr_type(init));
+                self.local_array_elems.remove(name);
                 self.locals.insert(name.clone(), ty_str.clone());
                 let rhs = self.emit_expr(init);
                 writeln!(self.out, "{pad}const {ty_str} {} = {rhs};", hlsl_ident(name)).ok();
@@ -483,12 +437,18 @@ impl<'a> HlslWriter<'a> {
                 {
                     let elem_ty = match template_args.first() {
                         Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                        _ => infer_hlsl_elem_type(args.first()),
+                        _ => args
+                            .first()
+                            .map(|e| self.infer_hlsl_expr_type(e))
+                            .unwrap_or_else(|| "float".to_owned()),
                     };
+                    self.locals.remove(name);
+                    self.local_array_elems.insert(name.clone(), elem_ty.clone());
                     let elems: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
                     writeln!(
                         self.out,
-                        "{pad}{elem_ty} {name}[{}] = {{ {} }};",
+                        "{pad}{elem_ty} {}[{}] = {{ {} }};",
+                        hlsl_ident(name),
                         elems.len(),
                         elems.join(", ")
                     )
@@ -500,6 +460,7 @@ impl<'a> HlslWriter<'a> {
                     .map(|t| self.hlsl_type_expr(t))
                     .or_else(|| init.as_ref().map(|e| self.infer_hlsl_expr_type(e)))
                     .unwrap_or_else(|| "float".to_owned());
+                self.local_array_elems.remove(name);
                 self.locals.insert(name.clone(), ty_str.clone());
                 if let Some(init) = init {
                     let rhs = self.emit_expr(init);
@@ -513,9 +474,12 @@ impl<'a> HlslWriter<'a> {
                     writeln!(self.out, "{pad}{store};").ok();
                     return;
                 }
-                let l = self.emit_expr(lhs);
-                let r = self.emit_expr(rhs);
-                writeln!(self.out, "{pad}{l} {} {r};", assign_op_str(*op)).ok();
+                if let Some(split) = self.try_emit_split_mat_member_write(lhs, *op, rhs) {
+                    writeln!(self.out, "{pad}{split}").ok();
+                    return;
+                }
+                let stmt_s = self.emit_assign_expr(lhs, *op, rhs);
+                writeln!(self.out, "{pad}{stmt_s};").ok();
             }
             Stmt::PhonyAssign { rhs, .. } => {
                 let r = self.emit_expr(rhs);
@@ -658,7 +622,7 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    fn inline_simple_stmt(&self, stmt: &Stmt) -> String {
+    fn inline_simple_stmt(&mut self, stmt: &Stmt) -> String {
         match stmt {
             Stmt::Var { name, ty, init, .. } => {
                 let ty_str = ty
@@ -666,6 +630,8 @@ impl<'a> HlslWriter<'a> {
                     .map(|t| self.hlsl_type_expr(t))
                     .or_else(|| init.as_ref().map(|e| self.infer_hlsl_expr_type(e)))
                     .unwrap_or_else(|| "uint".to_owned());
+                self.local_array_elems.remove(name);
+                self.locals.insert(name.clone(), ty_str.clone());
                 if let Some(init) = init {
                     format!("{ty_str} {} = {}", hlsl_ident(name), self.emit_expr(init))
                 } else {
@@ -673,7 +639,10 @@ impl<'a> HlslWriter<'a> {
                 }
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
-                format!("{} {} {}", self.emit_expr(lhs), assign_op_str(*op), self.emit_expr(rhs))
+                if let Some(store) = self.try_emit_raw_storage_store(lhs, *op, rhs) {
+                    return store;
+                }
+                self.emit_assign_expr(lhs, *op, rhs)
             }
             Stmt::IncrDecr { lhs, incr, .. } => {
                 format!("{}{}", self.emit_expr(lhs), if *incr { "++" } else { "--" })
@@ -689,7 +658,9 @@ impl<'a> HlslWriter<'a> {
             Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, _)) => format_hlsl_f32(*v),
-            Expr::Ident(name) => hlsl_ident(name),
+            Expr::Ident(name) => {
+                self.try_emit_raw_storage_ident_load(name).unwrap_or_else(|| hlsl_ident(name))
+            }
             Expr::Unary { op, expr } => {
                 let op_s = match op {
                     UnOp::Neg => "-",
@@ -699,18 +670,22 @@ impl<'a> HlslWriter<'a> {
                 };
                 format!("({op_s}{})", self.emit_expr(expr))
             }
-            Expr::Binary { op, left, right } => {
-                format!("({} {} {})", self.emit_expr(left), bin_op_str(*op), self.emit_expr(right))
-            }
+            Expr::Binary { op, left, right } => self.emit_binary(*op, left, right),
             Expr::Member { base, field } => {
-                if let Some(load) = self.try_emit_raw_storage_member_load(base, field) {
+                if let Some(load) = self.try_emit_raw_storage_place_load(expr) {
                     return load;
+                }
+                if let Some(mat_read) = self.try_emit_split_mat_member_read(base, field) {
+                    return mat_read;
                 }
                 format!("{}.{}", self.emit_expr(base), hlsl_ident(field))
             }
             Expr::Index { base, index } => {
-                if let Some(load) = self.try_emit_raw_storage_load(base, index) {
+                if let Some(load) = self.try_emit_raw_storage_place_load(expr) {
                     return load;
+                }
+                if let Some(mat_elem) = self.try_emit_split_mat_array_read(base, index) {
+                    return mat_elem;
                 }
                 format!("{}[{}]", self.emit_expr(base), self.emit_expr(index))
             }
@@ -722,28 +697,10 @@ impl<'a> HlslWriter<'a> {
 
     fn emit_call(&self, callee: &str, template_args: &[TemplateArg], args: &[Expr]) -> String {
         let a: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
+        if let Some(builtin) = emit_hlsl_builtin_call(callee, &a) {
+            return builtin;
+        }
         match callee {
-            "textureSample" if a.len() >= 3 => format!("{}.Sample({}, {})", a[0], a[1], a[2]),
-            "textureSampleLevel" if a.len() >= 4 => {
-                format!("{}.SampleLevel({}, {}, {})", a[0], a[1], a[2], a[3])
-            }
-            "textureLoad" if a.len() >= 3 => {
-                format!("{}.Load(int3({}, {}))", a[0], a[1], a[2])
-            }
-            "textureStore" if a.len() >= 3 => format!("{}[{}] = {}", a[0], a[1], a[2]),
-            "textureDimensions" if a.len() >= 2 => {
-                format!("_rune_tex_dims_2d_lod({}, (uint)({}))", a[0], a[1])
-            }
-            "textureDimensions" if !a.is_empty() => format!("_rune_tex_dims_2d({})", a[0]),
-            "select" if a.len() == 3 => format!("(({}) ? ({}) : ({}))", a[2], a[1], a[0]),
-            "mix" if a.len() == 3 => format!("lerp({}, {}, {})", a[0], a[1], a[2]),
-            "fract" if a.len() == 1 => format!("frac({})", a[0]),
-            "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
-            "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
-            "dpdx" if a.len() == 1 => format!("ddx({})", a[0]),
-            "dpdy" if a.len() == 1 => format!("ddy({})", a[0]),
-            "workgroupBarrier" => "GroupMemoryBarrierWithGroupSync()".to_owned(),
-            "storageBarrier" => "DeviceMemoryBarrierWithGroupSync()".to_owned(),
             "bitcast" if a.len() == 1 => {
                 let target = match template_args.first() {
                     Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
@@ -761,6 +718,12 @@ impl<'a> HlslWriter<'a> {
                     return format!("_ctor_{callee}({})", a.join(", "));
                 }
                 if let Some(hlsl_ty) = self.hlsl_ctor_name(callee, template_args) {
+                    if self.struct_names.contains(&hlsl_ty) {
+                        return format!("_ctor_{hlsl_ty}({})", a.join(", "));
+                    }
+                    if a.is_empty() && is_hlsl_matrix(&hlsl_ty) {
+                        return format!("(({hlsl_ty})0)");
+                    }
                     // HLSL SM 5.1 requires a C-style cast for scalar-to-vector splat or scalar cast.
                     if a.len() == 1 {
                         return format!("(({hlsl_ty})({}))", a[0]);

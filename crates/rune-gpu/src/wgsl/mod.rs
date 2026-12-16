@@ -18,6 +18,8 @@ pub mod parser;
 pub mod spv;
 
 #[cfg(test)]
+mod matrix_tests;
+#[cfg(test)]
 mod tests;
 
 use std::fmt;

@@ -7,11 +7,19 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::ast::*;
-use super::check::{FieldBinding, Scalar, Type, ValidatedModule, round_up};
+use super::check::{
+    FieldBinding, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims, round_up,
+};
 use super::{WgslError, WgslStage};
 
 mod calls;
 mod fn_emit;
+mod matrix;
+#[cfg(test)]
+pub(crate) use matrix::{
+    DEC_COL_MAJOR, DEC_MATRIX_STRIDE, GLSL_DETERMINANT, OP_MATRIX_TIMES_MATRIX,
+    OP_MATRIX_TIMES_SCALAR, OP_MATRIX_TIMES_VECTOR, OP_TRANSPOSE, OP_VECTOR_TIMES_MATRIX,
+};
 #[cfg(test)]
 mod builtins_tests;
 use fn_emit as expr;
@@ -31,6 +39,7 @@ pub(crate) const OP_TYPE_BOOL: u16 = 20;
 pub(crate) const OP_TYPE_INT: u16 = 21;
 pub(crate) const OP_TYPE_FLOAT: u16 = 22;
 pub(crate) const OP_TYPE_VECTOR: u16 = 23;
+pub(crate) const OP_TYPE_MATRIX: u16 = 24;
 pub(crate) const OP_TYPE_IMAGE: u16 = 25;
 pub(crate) const OP_TYPE_SAMPLER: u16 = 26;
 pub(crate) const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
@@ -173,10 +182,27 @@ pub fn emit_spv(module: &ValidatedModule, opts: &SpvOptions) -> Result<Vec<u32>,
 pub(crate) enum StructLayoutMode {
     /// Function/IO struct: no `Block` and no `MemberOffset`.
     Plain,
-    /// Nested struct inside a uniform/storage block: `MemberOffset` on fields, NO `Block`.
+    /// Nested struct inside a storage/push-constant block (std430): `MemberOffset`, NO `Block`.
     NestedBlock,
-    /// Top-level uniform/storage/push-constant interface struct: `Block` + `MemberOffset`.
+    /// Top-level storage/push-constant interface struct (std430): `Block` + `MemberOffset`.
     TopBlock,
+    /// Nested struct inside a uniform block (std140): `MemberOffset`, `matCx2` split into `vec2`s.
+    NestedUniform,
+    /// Top-level uniform interface struct (std140): `Block` + `MemberOffset`, `matCx2` split.
+    TopUniform,
+}
+
+impl StructLayoutMode {
+    pub(crate) const fn is_block(self) -> bool { !matches!(self, Self::Plain) }
+    pub(crate) const fn is_top(self) -> bool { matches!(self, Self::TopBlock | Self::TopUniform) }
+    pub(crate) const fn is_uniform(self) -> bool { matches!(self, Self::NestedUniform | Self::TopUniform) }
+    pub(crate) const fn child(self) -> Self {
+        match self {
+            Self::Plain => Self::Plain,
+            Self::NestedBlock | Self::TopBlock => Self::NestedBlock,
+            Self::NestedUniform | Self::TopUniform => Self::NestedUniform,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -187,10 +213,13 @@ pub(crate) enum SpvType {
     U32,
     F32,
     Vec(u8, Scalar),
+    Mat(u8, u8, Scalar),
+    /// Non-block struct of `c` `vec2<f32>` columns for `array<matCx2, N>` inside std140 uniform buffers.
+    UniformMatCols(u8),
     Array { elem: Box<SpvType>, len: Option<u32>, stride: Option<u32> },
     Struct { name: String, mode: StructLayoutMode },
     /// Wrapper block struct for a buffer global whose WGSL type is a non-struct (e.g. `array<u32>`).
-    WrapBlock { elem: Box<SpvType>, non_writable: bool },
+    WrapBlock { elem: Box<SpvType>, non_writable: bool, uniform: bool },
     Image2dSampled,
     Image2dStorageRgba8,
     Sampler,
@@ -294,9 +323,18 @@ impl<'a> SpvBuilder<'a> {
         self.spv_type_with_mode(ty, StructLayoutMode::TopBlock)
     }
 
+    pub(crate) fn spv_type_for_sc(&self, ty: &Type, sc: u32) -> Result<SpvType, WgslError> {
+        let mode = match sc {
+            SC_UNIFORM => StructLayoutMode::NestedUniform,
+            SC_STORAGE_BUFFER | SC_PUSH_CONSTANT => StructLayoutMode::NestedBlock,
+            _ => StructLayoutMode::Plain,
+        };
+        self.spv_type_with_mode(ty, mode)
+    }
+
     pub(crate) fn spv_type_with_mode(&self, ty: &Type, mode: StructLayoutMode) -> Result<SpvType, WgslError> {
-        let in_block = mode != StructLayoutMode::Plain;
-        let child_mode = if in_block { StructLayoutMode::NestedBlock } else { StructLayoutMode::Plain };
+        let in_block = mode.is_block();
+        let child_mode = mode.child();
         Ok(match ty {
             Type::Void => SpvType::Void,
             Type::Scalar(Scalar::Bool) => SpvType::Bool,
@@ -304,6 +342,22 @@ impl<'a> SpvBuilder<'a> {
             Type::Scalar(Scalar::U32) | Type::Atomic(Scalar::U32) => SpvType::U32,
             Type::Scalar(Scalar::F32) | Type::Scalar(Scalar::F16) => SpvType::F32,
             Type::Vec(n, s) => SpvType::Vec(*n, if *s == Scalar::F16 { Scalar::F32 } else { *s }),
+            Type::Mat(c, r, s) => SpvType::Mat(*c, *r, if *s == Scalar::F16 { Scalar::F32 } else { *s }),
+            Type::Array { elem, len, stride } if mode.is_uniform() => {
+                if let Type::Mat(c, 2, _) = **elem {
+                    SpvType::Array {
+                        elem: Box::new(SpvType::UniformMatCols(c)),
+                        len: *len,
+                        stride: Some(round_up((*stride).max(u32::from(c) * 8), 16)),
+                    }
+                } else {
+                    SpvType::Array {
+                        elem: Box::new(self.spv_type_with_mode(elem, child_mode)?),
+                        len: *len,
+                        stride: Some(*stride),
+                    }
+                }
+            }
             Type::Array { elem, len, stride } => SpvType::Array {
                 elem: Box::new(self.spv_type_with_mode(elem, child_mode)?),
                 len: *len,
@@ -360,6 +414,12 @@ impl<'a> SpvBuilder<'a> {
                 push_inst(&mut self.types_consts, OP_TYPE_VECTOR, &[id, elem, u32::from(*n)]);
                 id
             }
+            SpvType::Mat(c, r, s) => {
+                let col_id = self.intern_type(SpvType::Vec(*r, *s))?;
+                let id = self.alloc_id();
+                push_inst(&mut self.types_consts, OP_TYPE_MATRIX, &[id, col_id, u32::from(*c)]);
+                id
+            }
             SpvType::Array { elem, len, stride } => {
                 let elem_id = self.intern_type((**elem).clone())?;
                 let id = if let Some(n) = len {
@@ -377,47 +437,10 @@ impl<'a> SpvBuilder<'a> {
                 }
                 id
             }
-            SpvType::Struct { name, mode } => {
-                let sl = self
-                    .module
-                    .struct_layout(name)
-                    .ok_or_else(|| WgslError::msg(format!("unknown struct '{name}'")))?
-                    .clone();
-                let in_block = *mode != StructLayoutMode::Plain;
-                let mut member_ids = Vec::with_capacity(sl.fields.len());
-                for f in &sl.fields {
-                    let mt = self.spv_type_for(&f.ty, in_block)?;
-                    member_ids.push(self.intern_type(mt)?);
-                }
-                let id = self.alloc_id();
-                let mut words = Vec::with_capacity(1 + member_ids.len());
-                words.push(id);
-                words.extend_from_slice(&member_ids);
-                push_inst(&mut self.types_consts, OP_TYPE_STRUCT, &words);
-                if *mode == StructLayoutMode::TopBlock {
-                    push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
-                }
-                if in_block {
-                    for (idx, f) in sl.fields.iter().enumerate() {
-                        push_inst(
-                            &mut self.decorations,
-                            OP_MEMBER_DECORATE,
-                            &[id, idx as u32, DEC_OFFSET, f.offset],
-                        );
-                    }
-                }
-                id
-            }
-            SpvType::WrapBlock { elem, non_writable } => {
-                let elem_id = self.intern_type((**elem).clone())?;
-                let id = self.alloc_id();
-                push_inst(&mut self.types_consts, OP_TYPE_STRUCT, &[id, elem_id]);
-                push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
-                push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, 0, DEC_OFFSET, 0]);
-                if *non_writable {
-                    push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, 0, DEC_NON_WRITABLE]);
-                }
-                id
+            SpvType::UniformMatCols(c) => self.intern_uniform_mat_cols(*c)?,
+            SpvType::Struct { name, mode } => self.intern_struct_type(name, *mode)?,
+            SpvType::WrapBlock { elem, non_writable, uniform } => {
+                self.intern_wrap_block(elem, *non_writable, *uniform)?
             }
             SpvType::Image2dSampled => {
                 let f32_id = self.intern_type(SpvType::F32)?;
@@ -524,10 +547,14 @@ impl<'a> SpvBuilder<'a> {
                 AddressSpace::Uniform => {
                     let is_struct = matches!(g.ty, Type::Struct(_));
                     if is_struct {
-                        (SC_UNIFORM, self.spv_type_top_block(&g.ty)?, false)
+                        (SC_UNIFORM, self.spv_type_with_mode(&g.ty, StructLayoutMode::TopUniform)?, false)
                     } else {
-                        let inner = self.spv_type_for(&g.ty, true)?;
-                        (SC_UNIFORM, SpvType::WrapBlock { elem: Box::new(inner), non_writable: false }, true)
+                        let inner = self.spv_type_with_mode(&g.ty, StructLayoutMode::NestedUniform)?;
+                        (
+                            SC_UNIFORM,
+                            SpvType::WrapBlock { elem: Box::new(inner), non_writable: false, uniform: true },
+                            true,
+                        )
                     }
                 }
                 AddressSpace::Immediate => {
@@ -536,13 +563,21 @@ impl<'a> SpvBuilder<'a> {
                         (SC_PUSH_CONSTANT, self.spv_type_top_block(&g.ty)?, false)
                     } else {
                         let inner = self.spv_type_for(&g.ty, true)?;
-                        (SC_PUSH_CONSTANT, SpvType::WrapBlock { elem: Box::new(inner), non_writable: false }, true)
+                        (
+                            SC_PUSH_CONSTANT,
+                            SpvType::WrapBlock { elem: Box::new(inner), non_writable: false, uniform: false },
+                            true,
+                        )
                     }
                 }
                 AddressSpace::Storage => {
                     let nw = g.access == Some(AccessMode::Read);
                     let inner = self.spv_type_for(&g.ty, true)?;
-                    (SC_STORAGE_BUFFER, SpvType::WrapBlock { elem: Box::new(inner), non_writable: nw }, true)
+                    (
+                        SC_STORAGE_BUFFER,
+                        SpvType::WrapBlock { elem: Box::new(inner), non_writable: nw, uniform: false },
+                        true,
+                    )
                 }
                 AddressSpace::Handle => {
                     let inner = self.spv_type_for(&g.ty, false)?;
@@ -589,7 +624,6 @@ impl<'a> SpvBuilder<'a> {
                 expr::emit_entry_point(self, f, stage)?;
             }
         }
-        let _ = round_up;
         Ok(())
     }
 
@@ -674,7 +708,13 @@ pub(crate) fn resolve_ast_type(module: &ValidatedModule, expr: &TypeExpr) -> Res
                 "vec4i" => Type::Vec(4, Scalar::I32),
                 "sampler" => Type::Sampler,
                 "sampler_comparison" => Type::SamplerComparison,
-                other => return Err(WgslError::msg(format!("SPIR-V: unknown type '{other}'"))),
+                other => {
+                    if let Some((c, r, _)) = parse_mat_alias(other) {
+                        Type::Mat(c, r, Scalar::F32)
+                    } else {
+                        return Err(WgslError::msg(format!("SPIR-V: unknown type '{other}'")));
+                    }
+                }
             })
         }
         TypeExpr::Template { name, args } => match name.as_str() {
@@ -688,6 +728,10 @@ pub(crate) fn resolve_ast_type(module: &ValidatedModule, expr: &TypeExpr) -> Res
                     _ => Scalar::F32,
                 };
                 Ok(Type::Vec(n, s))
+            }
+            _ if parse_mat_dims(name).is_some() => {
+                let (c, r) = parse_mat_dims(name).unwrap();
+                Ok(Type::Mat(c, r, Scalar::F32))
             }
             "array" => {
                 let elem = match args.first() {

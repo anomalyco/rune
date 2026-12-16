@@ -13,6 +13,7 @@ impl CheckCtx {
             Expr::Lit(Literal::Bool(_)) => Type::Scalar(Scalar::Bool),
             Expr::Lit(Literal::Int(_, Some('u'))) => Type::Scalar(Scalar::U32),
             Expr::Lit(Literal::Int(_, _)) => Type::Scalar(Scalar::I32),
+            Expr::Lit(Literal::Float(_, Some('h'))) => Type::Scalar(Scalar::F16),
             Expr::Lit(Literal::Float(_, _)) => Type::Scalar(Scalar::F32),
             Expr::Call { callee, template_args, .. } => {
                 if let Ok(t) = self.resolve_type(
@@ -44,7 +45,7 @@ impl CheckCtx {
             Expr::Lit(Literal::Int(v, Some('u'))) => ConstValue::U32(*v as u32),
             Expr::Lit(Literal::Int(v, Some('i'))) => ConstValue::I32(*v as i32),
             Expr::Lit(Literal::Int(v, _)) => ConstValue::AbstractInt(*v),
-            Expr::Lit(Literal::Float(v, Some('f'))) => ConstValue::F32(*v as f32),
+            Expr::Lit(Literal::Float(v, Some('f' | 'h'))) => ConstValue::F32(*v as f32),
             Expr::Lit(Literal::Float(v, _)) => ConstValue::AbstractFloat(*v),
             Expr::Ident(name) => *self.consts.get(name).ok_or_else(|| {
                 WgslError::msg(format!("non-constant identifier '{name}' in const expression"))
@@ -73,7 +74,7 @@ impl CheckCtx {
                 match callee.as_str() {
                     "u32" => ConstValue::U32(v.as_u32().unwrap_or(0)),
                     "i32" => ConstValue::I32(v.as_i32().unwrap_or(0)),
-                    "f32" => ConstValue::F32(v.as_f32().unwrap_or(0.0)),
+                    "f32" | "f16" => ConstValue::F32(v.as_f32().unwrap_or(0.0)),
                     "bool" => ConstValue::Bool(v.as_bool().unwrap_or(false)),
                     _ => return Err(WgslError::msg(format!("non-scalar const call '{callee}'"))),
                 }

@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 use super::calls::{is_float, is_handle_type};
@@ -30,6 +30,7 @@ pub(super) struct FnCtx<'a, 'b> {
     pub(super) vars: Vec<u32>,
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
+    pub(super) const_visiting: HashSet<String>,
     ret_ty: Type,
     output_sink: OutputSink,
     terminated: bool,
@@ -81,6 +82,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         vars: Vec::new(),
         body: Vec::new(),
         locals,
+        const_visiting: HashSet::new(),
         ret_ty,
         output_sink: OutputSink::None,
         terminated: false,
@@ -215,6 +217,7 @@ pub(crate) fn emit_entry_point(
         vars: Vec::new(),
         body: preload,
         locals,
+        const_visiting: HashSet::new(),
         ret_ty,
         output_sink,
         terminated: false,
@@ -290,26 +293,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             Stmt::Assign { lhs, op, rhs, .. } => {
                 let (ptr_id, dst_ty) = self.emit_lvalue(lhs)?;
                 let mut val = self.emit_expr(rhs, Some(&dst_ty))?;
-                val = self.coerce(val, &dst_ty)?;
                 if *op != AssignOp::Assign {
                     let dst_spv = self.b.intern_type(self.b.spv_type_for(&dst_ty, false)?)?;
                     let cur_id = self.b.alloc_id();
                     push_inst(&mut self.body, OP_LOAD, &[dst_spv, cur_id, ptr_id]);
-                    let bin_op = match op {
-                        AssignOp::Add => BinOp::Add,
-                        AssignOp::Sub => BinOp::Sub,
-                        AssignOp::Mul => BinOp::Mul,
-                        AssignOp::Div => BinOp::Div,
-                        AssignOp::Mod => BinOp::Mod,
-                        AssignOp::BitAnd => BinOp::BitAnd,
-                        AssignOp::BitOr => BinOp::BitOr,
-                        AssignOp::BitXor => BinOp::BitXor,
-                        AssignOp::Shl => BinOp::Shl,
-                        AssignOp::Shr => BinOp::Shr,
-                        AssignOp::Assign => unreachable!(),
-                    };
+                    let bin_op = matrix::assign_op_to_bin(*op);
                     val = self.emit_binary_vals(bin_op, Val { id: cur_id, ty: dst_ty.clone() }, val)?;
                 }
+                val = self.coerce(val, &dst_ty)?;
                 let sc = self.lvalue_storage_class(lhs);
                 let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);
                 let store_id = if is_block {
@@ -631,9 +622,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
+                    if g.storage_class == SC_UNIFORM && g.wrapped_block && let Type::Mat(c, 2, _) = g.ty {
+                        return self.load_split_uniform_mat(g.var_id, 0, c);
+                    }
                     let (ptr_id, ty) = if g.wrapped_block {
                         let zero = self.b.intern_const_u32(0)?;
-                        let inner = self.b.spv_type_for(&g.ty, true)?;
+                        let inner = self.b.spv_type_for_sc(&g.ty, g.storage_class)?;
                         let pty = self.b.intern_type(SpvType::Ptr(g.storage_class, Box::new(inner)))?;
                         let ac = self.b.alloc_id();
                         push_inst(&mut self.body, OP_ACCESS_CHAIN, &[pty, ac, g.var_id, zero]);
@@ -641,10 +635,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     } else {
                         (g.var_id, g.ty)
                     };
-                    let spv_ty = self.b.intern_type(self.b.spv_type_for(&ty, false)?)?;
-                    let id = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, ptr_id]);
-                    return Ok(Val { id, ty });
+                    return self.load_from_ptr(ptr_id, &ty, g.storage_class);
                 }
                 if let Some(&v) = self.b.opts.overrides.get(name) {
                     if let Some((ty, _)) = self.b.module.overrides.get(name) {
@@ -666,10 +657,16 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         crate::wgsl::check::ConstValue::AbstractFloat(v) => Ok(Val { id: self.b.intern_const_f32(v as f32)?, ty: Type::Scalar(Scalar::F32) }),
                     };
                 }
+                if let Some(cv) = self.try_emit_const_ident(name)? {
+                    return Ok(cv);
+                }
                 Err(WgslError::msg(format!("SPIR-V: unknown identifier '{name}'")))
             }
             Expr::Unary { op, expr } => {
                 let v = self.emit_expr(expr, hint)?;
+                if *op == UnOp::Neg && let Type::Mat(c, r, _) = v.ty {
+                    return self.emit_matrix_negate(v.id, c, r);
+                }
                 let ty_id = self.b.intern_type(self.b.spv_type_for(&v.ty, false)?)?;
                 let id = self.b.alloc_id();
                 let spv_op = match op {
@@ -685,13 +682,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let l = self.emit_expr(left, None)?;
                 let r_hint = match &l.ty {
                     Type::Scalar(_) => Some(l.ty.clone()),
-                    Type::Vec(_, s) => Some(Type::Scalar(*s)),
+                    Type::Vec(_, s) | Type::Mat(_, _, s) => Some(Type::Scalar(*s)),
                     _ => None,
                 };
                 let r = self.emit_expr(right, r_hint.as_ref())?;
                 self.emit_binary_vals(*op, l, r)
             }
             Expr::Member { base, field } => {
+                if self.lvalue_storage_class(base) == SC_UNIFORM
+                    && let Some(val) = self.try_load_uniform_member(base, field)?
+                {
+                    return Ok(val);
+                }
                 // Fast-path: load directly from global/local pointer when indexing a struct member.
                 // For nested structs in a Block storage class, copy fields into a Plain struct value
                 // so the loaded SSA value has the same Plain SPIR-V type as function parameters/locals.
@@ -750,6 +752,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let elem_ty = match &bv.ty {
                     Type::Array { elem, .. } => (**elem).clone(),
                     Type::Vec(_, s) => Type::Scalar(*s),
+                    Type::Mat(_, r, s) => Type::Vec(*r, *s),
                     other => return Err(WgslError::msg(format!("SPIR-V: cannot index {other:?}"))),
                 };
                 let b_spv = self.b.spv_type_for(&bv.ty, false)?;
