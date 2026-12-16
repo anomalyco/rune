@@ -50,7 +50,7 @@ fn default_fallback_buttons_are_keyboard_focusable_and_reload_via_enter_and_spac
     let mut rt = App::new(spec)
         .recover_panics(true)
         .headless_runtime((640.0, 400.0), Env::default());
-    rt.set_full_keyboard_access(true);
+    rt.set_full_keyboard_access(false);
     rt.frame(0.0);
 
     let elems = rt.elements();
@@ -156,7 +156,10 @@ fn caught_panic_clears_app_ime_composition_unblocks_idle_paint_and_restores_fiel
     // Queued IME actions are retained out while non-IME actions remain, and empty-preedit clears.
     let gen1 = rt.core().edit.composition_gen;
     let target = KeyboardTarget::App { path: "caret".into(), composition_gen: gen1 };
+    let key_ev = |ch: &str| KeyEvent { key: Key::Text(ch.into()), mods: Mods::default() };
     rt.core_mut().frame.queue.push(Action::Blur);
+    rt.core_mut().frame.queue.push(Action::Key { ev: key_ev("x"), repeat: false, stage: false, ime_commit: false });
+    rt.core_mut().frame.queue.push(Action::Key { ev: key_ev("s"), repeat: false, stage: false, ime_commit: true });
     rt.ime(Ime::Commit("stale".into()));
     rt.finish_composition();
     rt.core_mut().queue_keyboard_edit(target.clone(), KeyboardEdit::FinishComposition);
@@ -164,7 +167,8 @@ fn caught_panic_clears_app_ime_composition_unblocks_idle_paint_and_restores_fiel
     rt.core_mut().edit.ime_empty_preedit = true;
     rt.core_mut().edit.ime_reset = false;
     rt.update(|_, _| panic!("update boom"));
-    assert_eq!(rt.core().frame.queue.len(), 1);
+    assert_eq!(rt.core().frame.queue.len(), 2);
+    assert!(matches!(rt.core_mut().frame.queue.last_mut(), Some(Action::Key { ime_commit: false, .. })));
     assert!(!rt.core().edit.ime_empty_preedit);
     assert!(rt.core().edit.ime_reset);
     assert_eq!(rt.core().edit.composition_gen, gen1.wrapping_add(1));

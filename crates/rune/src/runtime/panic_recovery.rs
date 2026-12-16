@@ -480,7 +480,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                         .child(
                             el()
                                 .key("rune-panic-reload")
-                                .role("button").focusable(true).press_on_return()
+                                .role("button").focusable(true).press_on_return().tab_always(true)
                                 .px(14.0)
                                 .py(8.0)
                                 .radius(6.0)
@@ -495,7 +495,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                         .child(
                             el()
                                 .key("rune-panic-copy")
-                                .role("button").focusable(true).press_on_return()
+                                .role("button").focusable(true).press_on_return().tab_always(true)
                                 .px(14.0)
                                 .py(8.0)
                                 .radius(6.0)
@@ -639,7 +639,14 @@ impl RuntimeCore {
         self.kbd.clear_ime_key_up();
         let mut dropped_ime = false;
         self.frame.queue.retain(|action| {
-            let is_ime = matches!(action, Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_));
+            let is_ime = matches!(
+                action,
+                Action::Ime(_)
+                    | Action::FinishIme { .. }
+                    | Action::KeyboardEdit { .. }
+                    | Action::KeyboardClosed(_)
+                    | Action::Key { ime_commit: true, .. }
+            );
             dropped_ime |= is_ime;
             !is_ime
         });
