@@ -480,9 +480,13 @@ fn inline_html_comments_allow_double_hyphens_and_close_short_forms() {
     assert_eq!(collect_text("x <!--> foo -->", Options::empty()), "x  foo -->");
     assert_eq!(html_events("x <!---> foo -->"), vec!["<!--->"]);
     assert_eq!(collect_text("x <!---> foo -->", Options::empty()), "x  foo -->");
-    assert_eq!(html_events("x <!--<!--> y"), vec!["<!-->"]);
+    assert_eq!(html_events("x <!-- a <!-- b -->"), vec!["<!-- a <!-- b -->"]);
+    assert_eq!(html_events("x <!-- a <!-- b --> c -->"), vec!["<!-- a <!-- b -->"]);
+    assert_eq!(collect_text("x <!-- a <!-- b --> c -->", Options::empty()), "x  c -->");
+    assert_eq!(html_events("x <!--<!--> y"), vec!["<!--<!-->"]);
 
     assert!(html_events("x <!-- a -- b").is_empty());
+    assert!(html_events("x <!-- a <!-- b").is_empty());
     let repeated = format!("x <!-- {}", "--".repeat(5_000));
     assert!(html_events(&repeated).is_empty());
 }

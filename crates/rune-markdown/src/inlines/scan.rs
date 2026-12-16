@@ -231,7 +231,9 @@ pub(super) fn scan_inline_html(buf: &str, start: usize, cache: &mut FailCache) -
     }
     let rest = &bytes[start..];
     if rest.starts_with(b"<!--") {
-        // CommonMark 0.31.2 §6.6 allows `<!-->` and `<!--->` as immediate comments.
+        // CommonMark 0.31.2 §6.6: `<!-->`, `<!--->`, or `<!--` not immediately followed
+        // by `>` or `->` (both handled above), ending at the first `-->` (inner `--`
+        // and nested `<!--` are permitted).
         if rest.starts_with(b"<!-->") {
             return Some(start + 5);
         }
@@ -241,25 +243,11 @@ pub(super) fn scan_inline_html(buf: &str, start: usize, cache: &mut FailCache) -
         if start < cache.no_comment_close {
             return None;
         }
-        let body_start = start + 4;
-        let mut pos = body_start;
-        while let Some(rel) = find_bytes(&bytes[pos..], b"--") {
-            let dash = pos + rel;
-            // Allow inner `--` and `--->` per CommonMark 0.31.2 §6.6 while rejecting nested
-            // `<!--` openers (matching HTML5 §13.1.6 and preserving the existing
-            // `tests/commonmark.rs` tail-comment assertion in O(n) time).
-            if dash >= body_start + 2 && bytes[dash - 2] == b'<' && bytes[dash - 1] == b'!' {
-                let open = dash - 2;
-                cache.no_comment_close = cache.no_comment_close.max(open.saturating_sub(3));
-                return None;
-            }
-            if bytes.get(dash + 2) == Some(&b'>') {
-                return Some(dash + 3);
-            }
-            pos = dash + 1;
-        }
-        cache.no_comment_close = bytes.len();
-        return None;
+        let Some(rel) = find_bytes(&rest[4..], b"-->") else {
+            cache.no_comment_close = bytes.len();
+            return None;
+        };
+        return Some(start + 4 + rel + 3);
     }
     if rest.starts_with(b"<?") {
         if start < cache.no_pi_close {
