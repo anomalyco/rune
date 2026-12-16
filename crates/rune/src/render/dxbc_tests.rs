@@ -11,9 +11,9 @@ static HLSL: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new()
 
 struct Capture;
 
-impl log::Log for Capture {
-    fn enabled(&self, metadata: &log::Metadata) -> bool { metadata.target().starts_with("wgpu_hal") }
-    fn log(&self, record: &log::Record) {
+impl rune_log::Log for Capture {
+    fn enabled(&self, metadata: &rune_log::Metadata<'_>) -> bool { metadata.target().starts_with("wgpu_hal") }
+    fn log(&self, record: &rune_log::Record<'_>) {
         let text = record.args().to_string();
         if text.starts_with("Naga generated shader for") {
             HLSL.lock().unwrap().push((std::thread::current().id(), text));
@@ -25,8 +25,8 @@ impl log::Log for Capture {
 pub(super) fn capture() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
-        log::set_logger(&Capture).expect("no other test installs a logger");
-        log::set_max_level(log::LevelFilter::Debug);
+        rune_log::set_logger(&Capture).expect("no other test installs a logger");
+        rune_log::set_max_level(rune_log::LevelFilter::Debug);
     });
 }
 
