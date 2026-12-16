@@ -86,12 +86,14 @@ impl TextEdit {
         // spans (`Block::Heading` size/bold and `Block::Code` mono) BEFORE inline marks so inline
         // marks layer cleanly on top. Borrow `&self.text` directly when no IME preedit is active.
         let spliced: String;
-        let disp_text: &str = if self.has_display_transforms() || self.preedit().is_some() {
-            spliced = self.display().0;
-            &spliced
-        } else {
-            &self.text
-        };
+        let (disp_text, preedit_range): (&str, Option<(usize, usize)>) =
+            if self.has_display_transforms() || self.preedit().is_some() {
+                let (text, pre) = self.display();
+                spliced = text;
+                (&spliced, pre)
+            } else {
+                (&self.text, None)
+            };
         let map = self.display_map_cow();
         let display_blocks = self.display_blocks(disp_text, &map);
         let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
@@ -216,11 +218,11 @@ impl TextEdit {
 
         // If IME preedit is active, style the preedit range with `self.active_marks()` (which
         // includes any pending typing style or inherited marks at the caret).
-        if let Some((p, _)) = self.preedit()
-            && !p.is_empty()
+        if let Some((ps, pe)) = preedit_range
+            && ps < pe
         {
-            let ps = self.display_preedit_start() as u32;
-            let pe = ps + p.len() as u32;
+            let ps = ps as u32;
+            let pe = pe as u32;
             let active = self.active_marks();
             for m in active.iter().filter(|m| !m.is_pill() && !matches!(m, Mark::Link(_))) {
                 push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
