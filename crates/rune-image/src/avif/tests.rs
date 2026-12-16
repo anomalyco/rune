@@ -144,6 +144,15 @@ fn build_avif(
     primary_av1: &[u8],
     alpha: AlphaItem<'_>,
 ) -> Vec<u8> {
+    build_avif_with_prem(ispe, primary_av1, alpha, false)
+}
+
+fn build_avif_with_prem(
+    ispe: Option<(u32, u32)>,
+    primary_av1: &[u8],
+    alpha: AlphaItem<'_>,
+    premultiplied: bool,
+) -> Vec<u8> {
     let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0mif1avif");
     let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
 
@@ -210,7 +219,15 @@ fn build_avif(
         auxl.extend_from_slice(&2u16.to_be_bytes()); // from alpha item 2
         auxl.extend_from_slice(&1u16.to_be_bytes()); // reference_count = 1
         auxl.extend_from_slice(&1u16.to_be_bytes()); // to primary item 1
-        full_box(b"iref", 0, 0, &bmff_box(b"auxl", &auxl))
+        let mut iref_body = bmff_box(b"auxl", &auxl);
+        if premultiplied {
+            let mut prem = Vec::new();
+            prem.extend_from_slice(&1u16.to_be_bytes()); // from primary item 1
+            prem.extend_from_slice(&1u16.to_be_bytes()); // reference_count = 1
+            prem.extend_from_slice(&2u16.to_be_bytes()); // to alpha item 2
+            iref_body.extend_from_slice(&bmff_box(b"prem", &prem));
+        }
+        full_box(b"iref", 0, 0, &iref_body)
     } else {
         Vec::new()
     };
@@ -788,4 +805,101 @@ fn avif_decode_returns_unsupported_error_on_32bit_arm() {
     let avif = build_avif(Some((16, 16)), &seq, None);
     let err = super::rgba(&avif).unwrap_err();
     assert!(err.0.contains("32-bit ARM"), "unexpected error: {err}");
+}
+
+#[test]
+fn unpremultiply_row_zeros_transparent_rgb_rounds_translucent_and_never_overflows() {
+    let mut row = vec![
+        200, 150, 100, 0,   // transparent: zero RGB
+        12, 34, 56, 255,    // opaque: unchanged
+        1, 0, 2, 2,         // (255+1)/2=128, 0, 255
+        64, 1, 128, 128,    // 128, 2, 255
+        1, 2, 3, 100,       // 3, 5, 8
+        127, 254, 255, 254, // 128, 255, clamped 255 (max u16 numerator 65152)
+        255, 1, 0, 1,       // clamped 255, 255, 0
+        0xaa, 0xbb, 0xcc,   // trailing partial pixel: untouched
+    ];
+    super::unpremultiply_row(&mut row);
+    assert_eq!(
+        row,
+        vec![
+            0, 0, 0, 0,
+            12, 34, 56, 255,
+            128, 0, 255, 2,
+            128, 2, 255, 128,
+            3, 5, 8, 100,
+            128, 255, 255, 254,
+            255, 255, 0, 1,
+            0xaa, 0xbb, 0xcc,
+        ],
+    );
+
+    let mut empty = Vec::new();
+    super::unpremultiply_row(&mut empty);
+    assert!(empty.is_empty());
+
+    // Exhaustively match widened u32 arithmetic across every (channel, alpha) pair.
+    for a in 0u8..=255 {
+        for c in 0u8..=255 {
+            let mut px = [c, c, c, a];
+            super::unpremultiply_row(&mut px);
+            let want = match a {
+                0 => 0,
+                255 => c,
+                _ => ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8,
+            };
+            assert_eq!(px, [want, want, want, a], "c={c}, a={a}");
+        }
+    }
+}
+
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+#[test]
+fn prem_avif_container_unpremultiplies_and_zeros_transparent_rgb_end_to_end() {
+    // Pair two matching 560x359 full-range BT.601 AV1 frames so the alpha plane covers both
+    // `a == 0` pixels (under nonzero RGB) and translucent pixels where rounding differs from truncation.
+    let img_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img");
+    let color_orig = std::fs::read(img_dir.join("opencode-home-560.avif")).unwrap();
+    let alpha_orig = std::fs::read(img_dir.join("opencode-streaming-560.avif")).unwrap();
+    let (w, h, _) = super::rgba(&color_orig).unwrap();
+    let parsed_color = rune_avif_parse::read_avif(&color_orig).unwrap();
+    let parsed_alpha = rune_avif_parse::read_avif(&alpha_orig).unwrap();
+    let alpha = Some((Some((w, h)), parsed_alpha.primary_item.as_slice()));
+
+    let straight_avif = build_avif_with_prem(Some((w, h)), &parsed_color.primary_item, alpha, false);
+    let prem_avif = build_avif_with_prem(Some((w, h)), &parsed_color.primary_item, alpha, true);
+    assert!(!rune_avif_parse::read_avif(&straight_avif).unwrap().premultiplied_alpha);
+    assert!(rune_avif_parse::read_avif(&prem_avif).unwrap().premultiplied_alpha);
+
+    let (sw, sh, straight) = super::rgba(&straight_avif).unwrap();
+    let (pw, ph, prem) = super::rgba(&prem_avif).unwrap();
+    assert_eq!((sw, sh), (w, h));
+    assert_eq!((pw, ph), (w, h));
+
+    let mut saw_zero_alpha_nonzero_rgb = false;
+    let mut saw_translucent_rounding_diff = false;
+    for (s, p) in straight.as_chunks::<4>().0.iter().zip(prem.as_chunks::<4>().0) {
+        assert_eq!(p[3], s[3]);
+        let a = s[3];
+        if a == 0 {
+            if s[0] != 0 || s[1] != 0 || s[2] != 0 {
+                saw_zero_alpha_nonzero_rgb = true;
+            }
+            assert_eq!(&p[..3], &[0, 0, 0], "prem decode must zero RGB when alpha is 0");
+        } else if a < 255 {
+            let a32 = u32::from(a);
+            for c in 0..3 {
+                let trunc = (u32::from(s[c]) * 255 / a32).min(255) as u8;
+                let round = ((u32::from(s[c]) * 255 + a32 / 2) / a32).min(255) as u8;
+                if trunc != round {
+                    saw_translucent_rounding_diff = true;
+                }
+                assert_eq!(p[c], round, "c={c}, s={}, a={a}", s[c]);
+            }
+        } else {
+            assert_eq!(&p[..3], &s[..3]);
+        }
+    }
+    assert!(saw_zero_alpha_nonzero_rgb, "fixture must exercise transparent pixels with nonzero RGB");
+    assert!(saw_translucent_rounding_diff, "fixture must exercise translucent rounding vs truncation");
 }

@@ -88,6 +88,16 @@ impl std::ops::Index<usize> for RgbaPixel {
     }
 }
 
+#[inline]
+pub(crate) fn checked_pixel_offset(width: u32, height: u32, x: u32, y: u32) -> Option<usize> {
+    if x >= width || y >= height {
+        return None;
+    }
+    let pixel = u64::from(y).checked_mul(u64::from(width))?.checked_add(u64::from(x))?;
+    let byte = pixel.checked_mul(4)?;
+    usize::try_from(byte).ok()
+}
+
 impl RgbaImage {
     #[inline]
     #[allow(dead_code)]
@@ -121,9 +131,23 @@ impl RgbaImage {
     }
 
     #[inline]
+    #[track_caller]
     pub fn get_pixel(&self, x: u32, y: u32) -> RgbaPixel {
-        let off = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        RgbaPixel([self.data[off], self.data[off + 1], self.data[off + 2], self.data[off + 3]])
+        let Some(off) = checked_pixel_offset(self.width, self.height, x, y) else {
+            panic!(
+                "pixel coordinates ({x}, {y}) out of bounds for {}x{} image",
+                self.width, self.height
+            );
+        };
+        let Some(px) = off.checked_add(4).and_then(|end| self.data.get(off..end)) else {
+            panic!(
+                "pixel buffer too short ({} bytes) for coordinates ({x}, {y}) in {}x{} image",
+                self.data.len(),
+                self.width,
+                self.height
+            );
+        };
+        RgbaPixel([px[0], px[1], px[2], px[3]])
     }
 
     #[inline]

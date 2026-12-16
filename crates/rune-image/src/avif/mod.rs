@@ -114,6 +114,24 @@ pub(super) fn checked_rgba_bytes(w: usize, h: usize) -> Result<(u32, u32, usize)
     checked_rgba_bytes_with(w, h, ImageLimits::new())
 }
 
+/// Converts one premultiplied RGBA8 row to straight alpha in place, zeroing RGB on fully
+/// transparent pixels and rounding translucent channels to the nearest byte.
+#[cold]
+#[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
+pub(super) fn unpremultiply_row(row: &mut [u8]) {
+    for px in row.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 0 {
+            px[..3].fill(0);
+        } else if a < 255 {
+            let a16 = u16::from(a);
+            for ch in &mut px[..3] {
+                *ch = ((u16::from(*ch) * 255 + a16 / 2) / a16).min(255) as u8;
+            }
+        }
+    }
+}
+
 /// Validates an AVIF container and returns its declared primary `(width, height)`.
 #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "avif")), allow(dead_code))]
 pub(super) fn dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
