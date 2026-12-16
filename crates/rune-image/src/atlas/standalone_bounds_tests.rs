@@ -10,20 +10,24 @@ use super::super::{
 use crate::pixels::Pixels;
 use crate::{ColorGamut, Decoded, Mip, MipChain};
 
-fn make_standalone_photos(count: usize, w: u32, h: u32) -> Vec<Pixels> {
+fn make_decoded_mips(w: u32, h: u32) -> Arc<Decoded> {
     let mip0 = Mip {
         width: w,
         height: h,
         pixels: vec![128u8; (w as usize) * (h as usize) * 4].into_boxed_slice(),
     };
-    let decoded = Arc::new(Decoded {
+    Arc::new(Decoded {
         mips: MipChain::from_mip0(mip0),
         blocks: None,
         motion: None,
         intrinsic: None,
         gamut: ColorGamut::Srgb,
         opaque: true,
-    });
+    })
+}
+
+fn make_standalone_photos(count: usize, w: u32, h: u32) -> Vec<Pixels> {
+    let decoded = make_decoded_mips(w, h);
     (0..count)
         .map(|_| {
             let px = Pixels::new();
@@ -196,4 +200,86 @@ fn standalone_pages_at_low_indices_preserve_shelf_page_grace_and_avoid_shelf_ove
 
     assert!(reclaim.has_slot(&standalone[0], 0), "non-standalone page pressure must skip standalone");
     assert_eq!(reclaim.active_non_standalone_pages(), IMAGE_ATLAS_MAX_PAGES);
+}
+
+#[test]
+fn replaced_higher_generation_standalone_sibling_charges_newer_mip_chain() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    assert!(!atlas.gpu_budget_active());
+
+    let photo = Pixels::new();
+    photo.store_mips(make_decoded_mips(1024, 1024));
+    let small_chain = crate::mip_chain_bytes(1024, 1024);
+    let old_thumb = atlas.place(&photo, [128.0, 128.0]).expect("place 1024x1024 thumb");
+    assert_eq!(old_thumb.rect, [0, 0, 128, 128]);
+    assert_eq!(atlas.standalone_source_gpu_bytes(photo.id), small_chain);
+    atlas.end_frame();
+
+    // Replace the source with 2048x2048 and place mip 0 while the older 1024x1024 level-3 sibling
+    // remains first in `head_slots_by_source` during its grace window.
+    photo.store_mips(make_decoded_mips(2048, 2048));
+    let large_chain = crate::mip_chain_bytes(2048, 2048);
+    let new_base = atlas.place(&photo, [2048.0, 2048.0]).expect("place 2048x2048 base");
+    assert_eq!(new_base.rect, [0, 0, 2048, 2048]);
+    assert_ne!(new_base.page, old_thumb.page);
+    let old_gen = atlas.pages[old_thumb.page].standalone_meta().expect("old meta").generation;
+    let new_gen = atlas.pages[new_base.page].standalone_meta().expect("new meta").generation;
+    assert!(new_gen > old_gen);
+    assert_eq!(atlas.active_standalone_pages(), 2);
+    assert_eq!(atlas.standalone_source_gpu_bytes(photo.id), large_chain);
+    assert_eq!(atlas.total_bytes(), large_chain);
+
+    atlas.end_frame();
+    assert!(atlas.has_slot(&photo, 3), "older 1024x1024 sibling stays retained within grace");
+    assert!(atlas.has_slot(&photo, 0));
+    assert_eq!(atlas.standalone_source_gpu_bytes(photo.id), large_chain);
+    assert_eq!(atlas.total_bytes(), large_chain);
+}
+
+#[test]
+fn expired_standalone_page_clears_before_bounds_so_128_valid_photos_survive() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    assert!(!atlas.gpu_budget_active());
+
+    let (w, h) = (520u32, 8u32);
+    let per_photo = crate::mip_chain_bytes(w, h);
+    let photos = make_standalone_photos(IMAGE_ATLAS_MAX_STANDALONE_PAGES + 1, w, h);
+    assert!(photos.len() * per_photo <= IMAGE_ATLAS_MAX_BYTES);
+
+    let expired = atlas.place(&photos[0], [w as f32, h as f32]).expect("place expiring photo");
+    assert!(atlas.pages[expired.page].is_standalone_rgba());
+    atlas.end_frame();
+
+    for px in &photos[1..IMAGE_ATLAS_MAX_STANDALONE_PAGES] {
+        let placed = atlas.place(px, [w as f32, h as f32]).expect("place valid photo");
+        assert!(atlas.pages[placed.page].is_standalone_rgba());
+    }
+    atlas.end_frame();
+
+    // Advance until photos[0] expires on the next end_frame while photos[1..128] stay unshown and
+    // within grace (evictable if enforce_bounds still counted the newly empty expired page).
+    for _ in 2..UNSHOWN_GRACE_FRAMES {
+        atlas.end_frame();
+    }
+    assert!(atlas.has_slot(&photos[0], 0));
+    assert_eq!(atlas.active_standalone_pages(), IMAGE_ATLAS_MAX_STANDALONE_PAGES);
+
+    let newest = atlas
+        .place(&photos[IMAGE_ATLAS_MAX_STANDALONE_PAGES], [w as f32, h as f32])
+        .expect("place 129th photo");
+    assert!(atlas.pages[newest.page].is_standalone_rgba());
+    assert_eq!(atlas.active_standalone_pages(), IMAGE_ATLAS_MAX_STANDALONE_PAGES + 1);
+    assert!(atlas.total_bytes() <= IMAGE_ATLAS_MAX_BYTES);
+
+    atlas.end_frame();
+
+    assert!(!atlas.has_slot(&photos[0], 0), "expired photo past grace must be dropped");
+    assert!(!atlas.pages[expired.page].is_active(), "expired page must be emptied");
+    assert_eq!(atlas.active_standalone_pages(), IMAGE_ATLAS_MAX_STANDALONE_PAGES);
+    assert_eq!(atlas.total_bytes(), IMAGE_ATLAS_MAX_STANDALONE_PAGES * per_photo);
+    for (i, px) in photos.iter().enumerate().skip(1) {
+        assert!(atlas.has_slot(px, 0), "valid standalone photo {i} was unnecessarily evicted");
+    }
 }

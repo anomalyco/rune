@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use rune_core::FxHashSet;
+use rune_core::FxHashMap;
 
 use super::{
     Backing, IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS,
@@ -15,6 +15,13 @@ fn standalone_page_source_id(page: &ImagePage) -> Option<u64> {
     page.block_meta()
         .map(|m| m.source_id)
         .or_else(|| page.standalone_meta().map(|m| m.source_id))
+}
+
+fn standalone_page_generation(page: &ImagePage) -> u64 {
+    page.block_meta()
+        .map(|m| m.generation)
+        .or_else(|| page.standalone_meta().map(|m| m.generation))
+        .unwrap_or(0)
 }
 
 fn standalone_page_gpu_bytes(page: &ImagePage) -> usize {
@@ -51,6 +58,10 @@ fn standalone_page_gpu_bytes(page: &ImagePage) -> usize {
         total = total.saturating_add(level_bytes);
     }
     total
+}
+
+fn standalone_page_gpu_rank(page: &ImagePage) -> (u64, usize) {
+    (standalone_page_generation(page), standalone_page_gpu_bytes(page))
 }
 
 impl ImageAtlas {
@@ -254,7 +265,8 @@ impl ImageAtlas {
     }
 
     /// Total GPU texture bytes for standalone `source_id` across its clamped shared mip chain
-    /// (counted once per source regardless of how many mip-level pages reference it).
+    /// (counted once per source using the newest active generation, breaking ties by chain size,
+    /// matching renderer storage keyed by `source_id`).
     pub(super) fn standalone_source_gpu_bytes(&self, source_id: u64) -> usize {
         let Some(levels) = self.head_slots_by_source.get(&source_id) else {
             return 0;
@@ -263,8 +275,23 @@ impl ImageAtlas {
             .iter()
             .filter_map(|&lv| self.slots.get(&(source_id, lv)))
             .filter_map(|s| self.pages.get(s.page))
-            .find(|p| p.is_active())
-            .map_or(0, standalone_page_gpu_bytes)
+            .filter(|p| p.is_active())
+            .map(standalone_page_gpu_rank)
+            .max()
+            .map_or(0, |(_, bytes)| bytes)
+    }
+
+    fn unindexed_standalone_source_gpu_bytes(&self, source_id: u64) -> usize {
+        self.pages
+            .iter()
+            .filter(|p| {
+                p.is_active()
+                    && p.live_slots > 0
+                    && standalone_page_source_id(p) == Some(source_id)
+            })
+            .map(standalone_page_gpu_rank)
+            .max()
+            .map_or(0, |(_, bytes)| bytes)
     }
 
     pub(super) fn total_bytes(&self) -> usize {
@@ -277,24 +304,36 @@ impl ImageAtlas {
         for &source_id in self.head_slots_by_source.keys() {
             total = total.saturating_add(self.standalone_source_gpu_bytes(source_id));
         }
-        let mut unindexed: Option<FxHashSet<u64>> = None;
+        let mut unindexed: Option<FxHashMap<u64, (u64, usize)>> = None;
         for page in &self.pages {
             if page.is_active()
                 && page.live_slots > 0
                 && let Some(source_id) = standalone_page_source_id(page)
                 && !self.head_slots_by_source.contains_key(&source_id)
-                && unindexed.get_or_insert_with(FxHashSet::default).insert(source_id)
             {
-                total = total.saturating_add(standalone_page_gpu_bytes(page));
+                let rank = standalone_page_gpu_rank(page);
+                let map = unindexed.get_or_insert_with(FxHashMap::default);
+                map.entry(source_id)
+                    .and_modify(|cur| *cur = (*cur).max(rank))
+                    .or_insert(rank);
+            }
+        }
+        if let Some(map) = unindexed {
+            for (_, bytes) in map.into_values() {
+                total = total.saturating_add(bytes);
             }
         }
         total
     }
 
-    pub(super) fn enforce_bounds(&mut self, reloads: &mut Vec<Arc<crate::pixels::FrameInner>>) {
-        // Emptying a page (or removing the final head slot of a standalone source) is the only
-        // change here to tracked bytes and active counts, so update them incrementally per
-        // eviction instead of re-summing every page.
+    pub(super) fn enforce_bounds(
+        &mut self,
+        reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
+        deferred: &[bool],
+    ) {
+        // Emptying a page (or removing a head slot of a standalone source) is the only change here
+        // to tracked bytes and active counts, so update them incrementally per eviction instead of
+        // re-summing every page.
         let mut bytes = self.total_bytes();
         let mut active_non_standalone = self.active_non_standalone_pages();
         let mut active_standalone = self.active_standalone_pages();
@@ -314,7 +353,6 @@ impl ImageAtlas {
             .map(|(&k, s)| (k, s.last_frame, s.page))
             .collect();
         evictable.sort_unstable_by_key(|&(k, last, _)| (last, k));
-        let deferred = self.deferred_pages();
         for (key, _, page_idx) in evictable {
             let slot_count = self.slots.len();
             if !over(slot_count, bytes, active_non_standalone, active_standalone) {
@@ -333,7 +371,7 @@ impl ImageAtlas {
                 if self.head_slots_by_source.contains_key(&key.0) {
                     (true, self.standalone_source_gpu_bytes(key.0))
                 } else {
-                    (false, standalone_page_gpu_bytes(&self.pages[page_idx]))
+                    (false, self.unindexed_standalone_source_gpu_bytes(key.0))
                 }
             } else {
                 (false, 0)
@@ -341,16 +379,13 @@ impl ImageAtlas {
             if let Some(s) = self.remove_indexed_slot(&key) {
                 Self::collect_gpu_only_reload(&s, reloads);
                 self.pages[s.page].free_rect(s.x, s.y, s.w);
-                if is_standalone
-                    && !self.head_slots_by_source.contains_key(&key.0)
-                    && (was_indexed
-                        || !self.pages.iter().any(|p| {
-                            p.is_active()
-                                && p.live_slots > 0
-                                && standalone_page_source_id(p) == Some(key.0)
-                        }))
-                {
-                    bytes = bytes.saturating_sub(standalone_src_bytes);
+                if is_standalone {
+                    let after = if was_indexed {
+                        self.standalone_source_gpu_bytes(key.0)
+                    } else {
+                        self.unindexed_standalone_source_gpu_bytes(key.0)
+                    };
+                    bytes = bytes.saturating_sub(standalone_src_bytes).saturating_add(after);
                 }
                 if !deferred.get(s.page).copied().unwrap_or(false) && self.pages[s.page].live_slots == 0 {
                     let was_active = usize::from(self.pages[s.page].is_active());

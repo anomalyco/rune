@@ -60,15 +60,17 @@ impl ImageAtlas {
         for (key, page) in dropped {
             self.unindex_slot_kind(key, page);
         }
-        self.enforce_bounds(&mut reloads);
-        self.retain_starts();
         let deferred = self.deferred_pages();
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
         for i in 0..self.pages.len() {
-            self.pages[i].shown = std::mem::take(&mut self.pages[i].touched);
             if self.pages[i].is_active() && self.pages[i].live_slots == 0 && !held(i) {
                 self.empty_page_at(i);
             }
+        }
+        self.enforce_bounds(&mut reloads, &deferred);
+        self.retain_starts();
+        for page in &mut self.pages {
+            page.shown = std::mem::take(&mut page.touched);
         }
         let keep = self.pages.iter().enumerate()
             .rposition(|(i, page)| page.live_slots > 0 || held(i))
