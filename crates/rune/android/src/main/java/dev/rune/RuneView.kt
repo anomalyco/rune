@@ -131,6 +131,7 @@ open class RuneView @JvmOverloads constructor(
     private var a11yWakeRunnable: Runnable? = null
     private val clipboard: RuneClipboard
     private val credentials: RuneCredentials
+    private val appWidget: RuneAppWidget
     private val spellChecker: RuneSpellChecker
     private val selectionOverlay: RuneSelectionOverlay
     private val accessibilityManager: AccessibilityManager? =
@@ -326,6 +327,7 @@ open class RuneView @JvmOverloads constructor(
         RuneMediaPlayer.init(context)
         clipboard = RuneClipboard.getOrCreate(context)
         credentials = RuneCredentials.getOrCreate(context)
+        appWidget = RuneAppWidget.getOrCreate(context)
         spellChecker = RuneSpellChecker(
             context = context,
             onResult = { requestId, offsetsUtf16, lengthsUtf16, suggestionCounts, flatSuggestions ->
@@ -1940,6 +1942,9 @@ open class RuneView @JvmOverloads constructor(
 
     /** Called by Rust during [nativeInit] to bind the process-wide Keystore credential store. */
     fun getCredentials(): RuneCredentials = credentials
+
+    /** Called by Rust during [nativeInit] to bind the process-wide AppWidget refresh bridge. */
+    fun getAppWidget(): RuneAppWidget = appWidget
 
     /**
      * Called by Rust (`rune-spell` Android backend) to dispatch an asynchronous
