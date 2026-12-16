@@ -510,7 +510,7 @@ pub(super) fn finalize(raw: Vec<RawFamily>) -> Vec<InstalledFamily> {
         entries[idx].0 = lower;
     }
     for (_, family) in &mut entries {
-        family.weights.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut family.weights, |a, b| a < b);
         family.weights.dedup();
         if family.weights.is_empty() {
             family.weights.push(400);

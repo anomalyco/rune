@@ -129,7 +129,7 @@ impl LoadedFiles {
                 guard.files.values().flatten().copied().collect()
             }
         };
-        ids.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut ids, |a, b| a < b);
         ids.dedup();
         ids
     }

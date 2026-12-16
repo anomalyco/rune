@@ -132,7 +132,7 @@ fn lang_sys_lookups(lang_sys: &LangSys<'_>, fl: &FeatureList<'_>, active_tags: &
     };
     if lang_sys.required_feature_index() != 0xFFFF { add(lang_sys.required_feature_index(), true)?; }
     for fi in lang_sys.feature_indices() { add(fi.get(), false)?; }
-    lookups.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut lookups, |a, b| a < b);
     lookups.dedup();
     Some(LangSysResult { lookups, has_optional_kern, has_any_kern, has_rvrn_lookups })
 }
@@ -445,7 +445,7 @@ pub(super) fn audit_gsub(
         for rec in script.lang_sys_records() { add_ls(&rec.lang_sys(s_data).ok()?)?; }
         if let Some(dflt) = script.default_lang_sys() { add_ls(&dflt.ok()?)?; }
     }
-    active.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut active, |a, b| a < b);
     active.dedup();
 
     let lookups = ll.lookups();
@@ -593,7 +593,7 @@ pub(super) fn audit_gpos(
         let s_data = script.offset_data();
         for rec in script.lang_sys_records() { check_alt(&rec.lang_sys(s_data).ok()?)?; }
         if let Some(base_dflt) = script.default_lang_sys() { check_alt(&base_dflt.ok()?)?; }
-        active.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut active, |a, b| a < b);
         active.dedup();
     }
 

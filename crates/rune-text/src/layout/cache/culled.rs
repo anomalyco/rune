@@ -63,7 +63,7 @@ impl CulledShapeCache {
     #[inline(never)]
     fn rebase_clock(&mut self) {
         let mut order: Vec<(u32, u64)> = self.inner.iter().map(|(&k, e)| (e.used, k)).collect();
-        order.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a < b);
         for (rank, (_, k)) in order.into_iter().enumerate() {
             if let Some(e) = self.inner.get_mut(&k) {
                 e.used = (rank as u32) + 1;
@@ -117,7 +117,7 @@ impl CulledShapeCache {
 
     fn evict_lru_to(&mut self, target_bytes: usize, target_entries: usize) {
         let mut order: Vec<(u32, u64)> = self.inner.iter().map(|(&k, e)| (e.used, k)).collect();
-        order.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a < b);
         for (_, k) in order {
             if self.inner.len() <= target_entries && self.inner.heap_bytes() <= target_bytes {
                 break;

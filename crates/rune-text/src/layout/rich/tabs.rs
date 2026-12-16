@@ -109,7 +109,7 @@ pub(crate) fn mono_tab_stops_with_styles(
             )
             .filter(|&(a, b)| a < b)
             .collect();
-        merged.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut merged, |a, b| a < b);
         merged.dedup_by(|next, prev| {
             let joined = next.0 <= prev.1;
             if joined {

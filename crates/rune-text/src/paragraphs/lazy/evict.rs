@@ -103,7 +103,7 @@ impl EvictStats {
 fn normalize_pinned(pinned_bytes: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if pinned_bytes.is_empty() { return Vec::new(); }
     let mut out: Vec<(usize, usize)> = pinned_bytes.iter().map(|&(a, b)| if a <= b { (a, b) } else { (b, a) }).collect();
-    out.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
     let mut w = 0usize;
     for r in 1..out.len() {
         if out[r].0 <= out[w].1 { out[w].1 = out[w].1.max(out[r].1); } else { w += 1; out[w] = out[r]; }

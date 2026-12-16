@@ -260,7 +260,7 @@ impl TextSystem {
                     face_weights::register_blob(&mut collection, &mut family_aliases, blob, arc.as_ref())
                 }
             };
-            added.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
             registered.extend(added);
         }
 

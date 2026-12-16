@@ -1,0 +1,1 @@
+- Replace the remaining 30 non-test plain `sort_unstable()` call sites across `rune-text` with `rune_core::sort::small_sort_unstable_by(..., |a, b| a < b)`, leaving zero non-test `core::slice` sort or selection calls in `crates/rune-text/src/` without changing ordering semantics or crate dependencies.

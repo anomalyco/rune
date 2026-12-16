@@ -157,7 +157,7 @@ pub(crate) fn flatten_into<K: Ord + Copy, T: Copy>(input: &[(K, K, T)], out: &mu
         bounds.push(b);
         order.push(i);
     }
-    bounds.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut bounds, |a, b| a < b);
     bounds.dedup();
     rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| input[a].0 < input[b].0);
 

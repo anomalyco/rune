@@ -175,7 +175,7 @@ pub(super) fn merge_active_transforms<'a>(
         })
         .collect();
     if canon_c.len() > 1 {
-        canon_c.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut canon_c, |a, b| a < b);
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(canon_c.len());
         for (s, e) in canon_c {
             if let Some(last) = merged.last_mut()
@@ -201,7 +201,7 @@ pub(super) fn merge_active_transforms<'a>(
         })
         .collect();
     if canon_r.len() > 1 {
-        canon_r.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut canon_r, |a, b| a < b);
         let mut prev_end = 0usize;
         let mut first = true;
         canon_r.retain(|&(s, e, _)| {
