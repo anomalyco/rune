@@ -78,11 +78,11 @@ png = ["text-full", "rune-image/png"]
 # every icon monochrome, while browser `wasm32` rasterizes restricted colour SVG icons
 # synchronously via native Canvas 2D (`Path2D` + 2D context) driven by `rune-svg`.
 svg = ["text-full", "rune-image/svg", "rune-svg/svg"]
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor`.
-# Off by default on native targets so minimal windows omit `brotli-decompressor` (and its
+# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli`.
+# Off by default on native targets so minimal windows omit `rune-brotli` (and its
 # 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
 # enables WOFF2 decoding for fetched web fonts.
-woff2 = ["text-full", "dep:brotli-decompressor"]
+woff2 = ["text-full", "dep:rune-brotli"]
 # Opt-in `skrifa` OpenType GSUB autohint shaping (`ShaperMode::BestEffort`) for FreeType-style
 # light autohinting. Off by default across all targets (`ShaperMode::Nominal`) so binaries omit
 # `skrifa`'s autohint GSUB shaping tables while preserving TrueType hinting (`Engine::Interpreter`),
@@ -106,14 +106,14 @@ zeroize = { workspace = true, optional = true }
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
 # links it unconditionally below for fetched WOFF2 web fonts.
-brotli-decompressor = { workspace = true, optional = true }
+rune-brotli = { workspace = true, default-features = false, optional = true }
 # Optional on native and WASI targets (enabled by `embedded-sans`) for lazy inflation of bundled
 # Inter `.ttf.deflate` faces; browser `wasm32` embeds uncompressed cut-Inter faces instead.
 rune-deflate = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).
-brotli-decompressor = { workspace = true }
+rune-brotli = { workspace = true, default-features = false }
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 # Synchronous browser Canvas 2D rasterization of restricted colour SVG icons when `svg` is off.

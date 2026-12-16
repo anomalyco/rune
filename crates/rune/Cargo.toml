@@ -131,9 +131,9 @@ windows-media = ["media", "rune-media?/windows-media"]
 # default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
 # a clear message until enabled.
 ogg-audio = ["macos-media", "rune-media?/ogg-audio"]
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor` in
+# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` in
 # `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
-# native targets so minimal windows omit `brotli-decompressor` (and its 122 KB static dictionary);
+# native targets so minimal windows omit `rune-brotli` (and its 122 KB static dictionary);
 # browser `wasm32` always enables WOFF2 decoding for fetched web fonts.
 woff2 = ["rune-text/woff2"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings in `rune-image` (`from_url.js`) and
