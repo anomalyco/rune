@@ -1,7 +1,7 @@
 //! Scanline-hoisted bilinear sampling and interior-span helper for `KIND_BACKDROP_BLUR`.
 
 use super::Blurred;
-use super::super::bin::Solid;
+use super::super::bin::{EMPTY, Solid, intersect};
 use super::super::raster::{f16_bits_to_f32x4, safe_solid_radii, ulp_pad};
 use super::super::shade::{Clip, sd_rounded};
 use crate::color_matrix::ColorMatrix;
@@ -26,6 +26,97 @@ pub(in super::super) fn interior(i: &Instance) -> Option<Solid> {
         return None;
     }
     Some(Solid { edges, radii: safe_solid_radii(i.radii, edges), inset })
+}
+
+/// Conservative ULP-padded clip span guard for `Painter::backdrop`.
+///
+/// `bin::clip_span` and `bin::clip_row_span` use unpadded `0.5` and fade insets, so a pixel right
+/// on a fractional clip boundary can enter `seg.whole` or `seg.solid` even when scalar
+/// `Clip::alpha` evaluates a few ULPs below `1.0` (for example rounded clip `[3.7, 0.0, 20.0, 24.0]`
+/// with radius `4.0` at `(19.5, 10.5)`, where `sd_rounded` rounding drops `0.5 * clip_alpha * 255`
+/// below the `127.5` round-to-even midpoint from `128` to `127`). Narrowing `whole` (and the fast
+/// interior span derived from it) by `ulp_pad(clip.rect)` routes that 1-pixel boundary band
+/// through exact `Clip::alpha`.
+#[derive(Clone, Copy)]
+pub(in super::super) enum ClipGuard {
+    /// Plain rectangular clip inside the exact `f32` half-pixel range (`|c| < 2^22`):
+    /// `seg.whole` already matches `Clip::alpha` bit-for-bit.
+    Exact,
+    /// Non-finite, degenerate, or overflowing clip: always evaluate exact `Clip::alpha`.
+    AlwaysFallback,
+    /// Padded inner bounds `[x0, y0, x1, y1]` plus an optional padded rounded-clip [`Solid`].
+    Padded { bounds: [f32; 4], rounded: Option<Solid> },
+}
+
+impl ClipGuard {
+    /// Builds a guard for `clip` once per backdrop instance; `plain` is `true` iff `i.fade == [0; 4]`.
+    #[inline]
+    pub(in super::super) fn new(clip: &Clip, plain: bool) -> Self {
+        const EXACT_PLAIN_LIMIT: f32 = 4_194_304.0;
+        let edges = clip.rect;
+        if plain && edges.iter().all(|v| v.abs() < EXACT_PLAIN_LIMIT) {
+            return Self::Exact;
+        }
+        if !edges.iter().all(|v| v.is_finite())
+            || !(edges[2] - edges[0]).is_finite()
+            || !(edges[3] - edges[1]).is_finite()
+            || !(edges[2] > edges[0] && edges[3] > edges[1])
+        {
+            return Self::AlwaysFallback;
+        }
+        let inset = clip.inset();
+        let pad = ulp_pad(edges);
+        if !inset.iter().all(|v| v.is_finite()) || !pad.is_finite() {
+            return Self::AlwaysFallback;
+        }
+        let bounds = [
+            edges[0] + (inset[0] + pad),
+            edges[1] + (inset[1] + pad),
+            edges[2] - (inset[2] + pad),
+            edges[3] - (inset[3] + pad),
+        ];
+        if !bounds.iter().all(|v| v.is_finite()) {
+            return Self::AlwaysFallback;
+        }
+        let rounded = match clip.radii {
+            None => None,
+            Some(radii) => {
+                let r_inset = 0.5 + pad;
+                if !radii.iter().all(|v| v.is_finite()) || !r_inset.is_finite() {
+                    return Self::AlwaysFallback;
+                }
+                Some(Solid { edges, radii: safe_solid_radii(radii, edges), inset: r_inset })
+            }
+        };
+        Self::Padded { bounds, rounded }
+    }
+
+    /// Returns a narrowed `whole` span on scanline `py`, or `None` when `whole` needs no narrowing.
+    ///
+    /// When `faded` is `true`, the caller already evaluated `clip.vertical_alpha(py)` directly, so
+    /// vertical fade bounds are not re-applied (only horizontal bounds and any rounded corner span).
+    #[inline]
+    pub(in super::super) fn narrow(
+        self,
+        whole: (f32, f32),
+        py: f32,
+        faded: bool,
+    ) -> Option<(f32, f32)> {
+        match self {
+            Self::Exact => None,
+            Self::AlwaysFallback => Some(EMPTY),
+            Self::Padded { bounds, rounded } => {
+                if !faded && (py < bounds[1] || py > bounds[3]) {
+                    return Some(EMPTY);
+                }
+                let mut out = intersect(whole, (bounds[0], bounds[2]));
+                if let Some(solid) = rounded {
+                    out = intersect(out, solid.span(py));
+                }
+                Some(out)
+            }
+        }
+    }
 }
 
 /// Scanline-hoisted bilinear sampler over a [`Blurred`] level-0 up-chain image.

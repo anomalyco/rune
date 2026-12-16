@@ -634,3 +634,119 @@ fn backdrop_foreground_opaque_rect_culls_occluded_pixels_and_matches_oracle() {
         rep_full_almost.span_px,
     );
 }
+
+#[test]
+fn backdrop_clip_boundary_one_ulp_matches_scalar_oracle() {
+    use super::super::Scene;
+    use super::super::bin::Bins;
+    use super::super::blend::lerp_rgba;
+    use super::super::raster::{f16x4, f32x4_to_f16_bits, run_backdrop_tile_test};
+    use super::super::shade::Clip;
+    use crate::pixels::ImageAtlas;
+    use crate::render::{pack_clip_radii, pack_fade};
+    use crate::text::Atlas;
+
+    let (w, h) = (24u32, 24u32);
+    let (bw, bh) = (12u32, 12u32);
+    let black = f32x4_to_f16_bits([0.0, 0.0, 0.0, 1.0]);
+    let slot = super::BlurredSlot {
+        valid: true,
+        instance: 0,
+        blurred: super::Blurred {
+            up: super::Level {
+                w: bw,
+                h: bh,
+                px: vec![black; (bw * bh) as usize],
+                peak_px: (bw * bh) as usize,
+            },
+            place: [0.0, 0.0, w as f32, h as f32],
+        },
+    };
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let round_h = [3.7, 0.0, 20.0, 24.0];
+    let round_v = [0.0, 3.7, 24.0, 20.0];
+    let edge_up = f32::from_bits(10.5_f32.to_bits() + 1);
+    let fade_h = [edge_up, 0.0, 24.0, 24.0];
+    let fade_v = [0.0, edge_up, 24.0, 24.0];
+    let cases: &[(&str, [f32; 4], [f32; 4], [u32; 4], (u32, u32))] = &[
+        // Enclosing rect: (19, 10) sits inside unpadded `seg.solid` (fast interior span).
+        ("round-right-interior", [0.0, 0.0, 24.0, 24.0], round_h, [0, 0, 0, pack_clip_radii(round_h, [4.0; 4])], (19, 10)),
+        // Flush right edge: (19, 10) sits in `composite_edge` inside unpadded `seg.whole`.
+        ("round-right-edge", [0.0, 0.0, 20.0, 24.0], round_h, [0, 0, 0, pack_clip_radii(round_h, [4.0; 4])], (19, 10)),
+        // Transposed bottom edge: (10, 19) sits inside unpadded `seg.solid` via `c[3] - 0.5`.
+        ("round-bottom-interior", [0.0, 0.0, 24.0, 24.0], round_v, [0, 0, 0, pack_clip_radii(round_v, [4.0; 4])], (10, 19)),
+        // Linear fade edges where `c + 9.0 == 19.5` in f32 yet `(19.5 - c) / 9.0 < 1.0`.
+        ("fade-left-interior", [0.0, 0.0, 24.0, 24.0], fade_h, pack_fade([-9.0, 0.0, 0.0, 0.0], fade_h, fade_h), (19, 10)),
+        ("fade-top-interior", [0.0, 0.0, 24.0, 24.0], fade_v, pack_fade([0.0, -9.0, 0.0, 0.0], fade_v, fade_v), (10, 19)),
+    ];
+
+    for &(label, rect, clip_rect, fade, (probe_x, probe_y)) in cases {
+        let inst = Instance {
+            rect,
+            radii: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, 0.5],
+            params: [4.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+            clip: clip_rect,
+            fade,
+            ..Instance::zeroed()
+        };
+        let insts = [inst];
+        let scene = Scene::new(&insts, &atlas, &images, (w, h), [1.0; 4]);
+        let bins = Bins::of(&scene);
+        let clip = Clip::of(&inst);
+        let probe_alpha = clip.alpha([probe_x as f32 + 0.5, probe_y as f32 + 0.5]);
+        assert!(
+            probe_alpha < 1.0,
+            "{label}: probe ({probe_x}, {probe_y}) must have scalar clip.alpha < 1.0, got {probe_alpha:?}",
+        );
+
+        let mut want_bgra = vec![255u8; (w * h * 4) as usize];
+        let mut want_layer = vec![f16x4([1.0, 1.0, 1.0, 1.0]); (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let (col, cov) = super::composite(
+                    &slot.blurred, &inst, &clip, [x as f32 + 0.5, y as f32 + 0.5], None, false,
+                );
+                if cov > 0.0 {
+                    let idx = (y * w + x) as usize;
+                    if cov * 255.0 > 0.5 {
+                        lerp_rgba(&mut want_bgra[idx * 4..idx * 4 + 4], col, cov);
+                    }
+                    let d = &mut want_layer[idx];
+                    let src = f16x4(col.map(|v| v * cov));
+                    let keep = 1.0 - cov;
+                    *d = f16x4(std::array::from_fn(|ch| src[ch] + d[ch] * keep));
+                }
+            }
+        }
+        let off = ((probe_y * w + probe_x) * 4) as usize;
+        assert_eq!(
+            &want_bgra[off..off + 4],
+            &[128, 128, 128, 255],
+            "{label}: oracle at ({probe_x}, {probe_y}) must round to 128, not 127",
+        );
+
+        let mut got_bgra = vec![255u8; (w * h * 4) as usize];
+        let (rep, _) = run_backdrop_tile_test(&scene, &bins, &slot, 0, &mut got_bgra, None, 0);
+        assert!(rep.span_px > 0, "{label}: strict interior must still use the span fast path");
+        assert_eq!(
+            &got_bgra[off..off + 4],
+            &want_bgra[off..off + 4],
+            "{label}: probe ({probe_x}, {probe_y}) diverged from scalar oracle",
+        );
+        assert_eq!(got_bgra, want_bgra, "{label}: depth 0 rect diverged from scalar oracle");
+
+        let mut scratch_bgra = vec![255u8; (w * h * 4) as usize];
+        let mut got_layer = vec![f16x4([1.0, 1.0, 1.0, 1.0]); (w * h) as usize];
+        let _ = run_backdrop_tile_test(
+            &scene, &bins, &slot, 0, &mut scratch_bgra, Some(&mut got_layer), 0,
+        );
+        for (px_idx, (got, want)) in got_layer.iter().zip(&want_layer).enumerate() {
+            assert_eq!(
+                got.map(f32::to_bits),
+                want.map(f32::to_bits),
+                "{label}: depth 1 px {px_idx} diverged from scalar oracle",
+            );
+        }
+    }
+}

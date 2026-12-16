@@ -11,7 +11,7 @@ mod composite;
 
 #[cfg(test)]
 pub(super) use composite::composite;
-pub(super) use composite::{BlurredRow, interior};
+pub(super) use composite::{BlurredRow, ClipGuard, interior};
 
 use super::raster::{Exec, f16_bits_to_f32x4, f32x4_to_f16_bits};
 use crate::render::Instance;

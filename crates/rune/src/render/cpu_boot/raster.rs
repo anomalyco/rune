@@ -582,6 +582,7 @@ impl Painter<'_, '_> {
             .flatten();
         let srgb_blend = self.scene.srgb_blend;
         let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
+        let clip_guard = backdrop::ClipGuard::new(clip, i.fade == [0; 4]);
         let segs = self.segments(r, backdrop::interior(i), clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             if seg.vis.is_empty() { continue; }
@@ -599,7 +600,14 @@ impl Painter<'_, '_> {
             };
             let Some(mut row) = backdrop::BlurredRow::new(b, py) else { break };
             let qy = py - i.rect[1] - half[1];
-            let (whole, (ia, ib)) = (seg.whole, seg.solid);
+            let (whole, (ia, ib)) = match clip_guard.narrow(seg.whole, py, seg.faded) {
+                None => (seg.whole, seg.solid),
+                Some(w) => {
+                    let (ca, cb) = centres(w, r[0], r[2]);
+                    let (sa, sb) = (seg.solid.0.max(ca), seg.solid.1.min(cb));
+                    (w, if sa < sb { (sa, sb) } else { (r[2], r[2]) })
+                }
+            };
             for (va, vb) in seg.vis.iter() {
                 let left_end = ia.clamp(va, vb);
                 if va < left_end {
