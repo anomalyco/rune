@@ -104,7 +104,6 @@ impl RuntimeCore {
         let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
         if !first
             && self.commit.reuse.scale == self.env.scale
-            && self.commit.reuse.window_size == self.cx_window_size()
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
         {
             keep_epoch::preserve_unchanged_epochs(
