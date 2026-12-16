@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::{fs, io};
 
-use serde_json::{Value, json};
+use rune_json::{JsonWriter, Value};
 
 use crate::PluralCategory;
 pub use pseudo::{Pseudo, PseudoMode};
@@ -110,8 +110,9 @@ pub fn generate_with(dir: &Path, out_dir: &Path, options: Options) -> io::Result
 fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Result<()> {
     println!("cargo:rerun-if-changed={}", dir.display());
     let manifest = read_json(&dir.join("locales.json"))?;
-    let layers: Vec<&str> = manifest["layers"]
-        .as_array()
+    let layers: Vec<&str> = manifest
+        .get("layers")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -129,13 +130,20 @@ fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Resul
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(e),
                 };
-                let Value::Object(map) = value else {
+                let Some(entries) = value.as_object() else {
                     return Err(invalid(format!("{} is not a JSON object", path.display())));
                 };
-                merged.extend(map.into_iter().filter_map(|(key, value)| match value {
-                    Value::String(text) => Some((key, text)),
-                    _ => None,
-                }));
+                // Last duplicate key within a single file wins (including non-string overrides),
+                // while non-string values in a later layer leave an earlier layer's message intact.
+                let mut file_map: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+                for (key, value) in entries {
+                    file_map.insert(key.as_str(), value.as_str());
+                }
+                merged.extend(
+                    file_map
+                        .into_iter()
+                        .filter_map(|(k, v)| v.map(|t| (k.to_owned(), t.to_owned()))),
+                );
             }
             Ok(merged)
         })
@@ -278,65 +286,88 @@ struct LocaleAssets {
     spans_hash: String,
 }
 
+fn write_asset_entry(
+    writer: &mut JsonWriter<'_, String>,
+    key: &str,
+    asset: &str,
+    file: &str,
+    sha256_16: &str,
+) -> Result<(), rune_json::JsonError> {
+    writer.key(key)?;
+    writer.begin_object()?;
+    writer.field_str("asset", asset)?;
+    writer.field_str("file", file)?;
+    writer.field_str("sha256_16", sha256_16)?;
+    writer.end_object()
+}
+
 fn write_manifest(
     path: &Path,
     locales: &[Locale],
     assets: &[LocaleAssets],
     later: bool,
 ) -> io::Result<()> {
-    let entries: Vec<Value> = locales
-        .iter()
-        .zip(assets)
-        .enumerate()
-        .map(|(i, (locale, asset))| {
-            json!({
-                "id": locale.id,
-                "tag": locale.tag,
-                "embedded": !(later && i > 0),
-                "txt": {
-                    "file": asset.txt_file,
-                    "asset": asset.txt_asset,
-                    "sha256_16": asset.txt_hash,
-                },
-                "spans": {
-                    "file": asset.spans_file,
-                    "asset": asset.spans_asset,
-                    "sha256_16": asset.spans_hash,
-                },
-            })
-        })
-        .collect();
-    let doc = json!({
-        "version": 1,
-        "later": later,
-        "locales": entries,
-    });
-    let mut rendered = serde_json::to_string_pretty(&doc).map_err(|e| invalid(e.to_string()))?;
+    let mut rendered = String::new();
+    let write_res = (|| -> Result<(), rune_json::JsonError> {
+        let mut writer = JsonWriter::pretty(&mut rendered);
+        writer.begin_object()?;
+        writer.field_bool("later", later)?;
+        writer.key("locales")?;
+        writer.begin_array()?;
+        for (i, (locale, asset)) in locales.iter().zip(assets).enumerate() {
+            writer.begin_object()?;
+            writer.field_bool("embedded", !(later && i > 0))?;
+            writer.field_str("id", &locale.id)?;
+            write_asset_entry(
+                &mut writer,
+                "spans",
+                &asset.spans_asset,
+                &asset.spans_file,
+                &asset.spans_hash,
+            )?;
+            writer.field_str("tag", &locale.tag)?;
+            write_asset_entry(
+                &mut writer,
+                "txt",
+                &asset.txt_asset,
+                &asset.txt_file,
+                &asset.txt_hash,
+            )?;
+            writer.end_object()?;
+        }
+        writer.end_array()?;
+        writer.field_i64("version", 1)?;
+        writer.end_object()?;
+        writer.finish()
+    })();
+    write_res.map_err(|e| invalid(e.to_string()))?;
     rendered.push('\n');
     fs::write(path, rendered)
 }
 
 fn locales(manifest: &Value) -> io::Result<Vec<Locale>> {
-    let list = manifest["locales"]
-        .as_array()
+    let list = manifest
+        .get("locales")
+        .and_then(Value::as_array)
         .filter(|list| !list.is_empty());
     let list = list.ok_or_else(|| invalid("locales.json lists no locales".into()))?;
     list.iter()
         .map(|entry| {
-            let field = |name: &str| entry[name].as_str().map(str::to_owned);
+            let field = |name: &str| entry.get(name).and_then(Value::as_str).map(str::to_owned);
             let id = field("id").filter(|id| {
                 id.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             });
             let id = id.ok_or_else(|| {
+                let shown = rune_json::to_string(entry).unwrap_or_else(|_| format!("{entry:?}"));
                 invalid(format!(
-                    "locale entry {entry} needs an id of letters, digits, - or _"
+                    "locale entry {shown} needs an id of letters, digits, - or _"
                 ))
             })?;
             Ok(Locale {
                 tag: field("tag").unwrap_or_else(|| id.clone()),
                 label: field("label").unwrap_or_else(|| id.clone()),
-                rtl: entry["rtl"].as_bool().unwrap_or(false),
+                rtl: entry.get("rtl").and_then(Value::as_bool).unwrap_or(false),
                 id,
             })
         })
@@ -430,7 +461,7 @@ fn source_file(
 fn read_json(path: &Path) -> io::Result<Value> {
     let text = fs::read_to_string(path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-    serde_json::from_str(&text).map_err(|e| invalid(format!("{}: {e}", path.display())))
+    rune_json::parse_owned(&text).map_err(|e| invalid(format!("{}: {e}", path.display())))
 }
 
 #[cold]

@@ -15,7 +15,7 @@ pub mod generate;
 pub mod gpu;
 #[cfg(all(test, feature = "gpu"))]
 mod gpu_tests;
-mod json;
+pub mod json;
 mod layer;
 mod shader;
 mod validate;

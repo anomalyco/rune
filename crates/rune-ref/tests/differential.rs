@@ -19,7 +19,7 @@ fn check(gpu: &mut GpuRenderer, scene: &Scene, tolerance: u8) -> Result<u8, Stri
     let actual = gpu.render(scene);
     let diff = compare(scene, &cpu, &actual, tolerance);
     if diff.outlier_pixels > 0 {
-        Err(serde_json::to_string(&diff).unwrap())
+        Err(rune_ref::json::to_string(&diff).unwrap())
     } else {
         Ok(diff.max_channel)
     }
@@ -30,7 +30,7 @@ fn save(name: &str, scene: &Scene) {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("failures"));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.json"));
-    std::fs::write(&path, serde_json::to_vec_pretty(scene).unwrap()).unwrap();
+    std::fs::write(&path, rune_ref::json::to_vec_pretty(scene).unwrap()).unwrap();
     eprintln!("saved replay {}", path.display());
 }
 
@@ -117,7 +117,7 @@ fn saved_regressions() {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let scene: Scene = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let scene: Scene = rune_ref::json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         scene.validate().unwrap();
         let tol = gpu.scene_tolerance(&scene);
         assert!(check(&mut gpu, &scene, tol).is_ok(), "{}", path.display());
