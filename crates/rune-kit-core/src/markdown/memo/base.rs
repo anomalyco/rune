@@ -60,8 +60,8 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         trailing_last_line: _, justify, reveal_lines,
     } = *cfg;
     let mut h = PairHasher::new();
+    super::super::style::hash::hash_style(*s, false, &mut h);
     (
-        s,
         highlights,
         reveal.to_bits(),
         *reveal_unit,

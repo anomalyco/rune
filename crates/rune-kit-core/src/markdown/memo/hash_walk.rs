@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::super::link_icon;
 use super::super::parser::{BlockMap, Source, SpanMap};
 use super::super::render::{Flow, Lead, Renderer};
+use super::super::style::hash::f32_bits;
 use super::super::{Align, Block, Color, Family, Inline, Span, Style, TextStyle};
 use super::{
     HAS_CODE, HAS_DIFF, HAS_IMAGE, HAS_INLINE_CODE, HAS_MATH, HAS_MERMAID, HAS_OPEN_TABLE, HAS_QUOTE, HashFmt,
@@ -72,6 +73,18 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
 }
 
 impl Renderer<'_> {
+    #[inline]
+    pub(in crate::markdown) fn block_reads_text_width(&self, flags: u8, has_table: bool) -> bool {
+        has_table
+            || (flags & HAS_CODE != 0
+                && (self.code_frame.as_ref().is_some_and(|w| w.frame.is_some())
+                    || self.renderers.is_some()
+                    || super::super::renderers::has_any_global_renderer()
+                    || cfg!(feature = "math")))
+            || (flags & HAS_MERMAID != 0
+                && (self.renderers.is_some() || super::super::renderers::has_diagram_hook()))
+    }
+
     pub(in crate::markdown) fn can_memo_flags(&self, flags: u8) -> bool {
         if flags & HAS_MATH != 0 { return false; }
         if flags & HAS_CODE != 0
@@ -162,7 +175,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn hash_pre_content(&self, digest: (u64, u64), flags: u8, links: &[Rc<str>], h: &mut PairHasher) -> bool {
+    fn hash_pre_content(&self, digest: (u64, u64), flags: u8, has_table: bool, links: &[Rc<str>], h: &mut PairHasher) -> bool {
         if !self.can_memo_flags(flags) || !self.can_memo_links(!links.is_empty()) { return false; }
         digest.hash(h);
         if flags & HAS_CODE != 0 {
@@ -178,6 +191,9 @@ impl Renderer<'_> {
                     ready_gen.hash(h);
                 }
             }
+        }
+        if self.block_reads_text_width(flags, has_table) {
+            self.s.text_width.map(f32_bits).hash(h);
         }
         self.hash_pre_links(links, h);
         true
@@ -211,6 +227,7 @@ impl Renderer<'_> {
     fn hash_block_direct(&self, root_b: &Block, root_map: Option<&BlockMap>, h: &mut PairHasher) -> bool {
         enum Step<'a> { Block(&'a Block, Option<&'a BlockMap>), Len(usize) }
         let mut stack = vec![Step::Block(root_b, root_map)];
+        let mut reads_text_width = false;
         while let Some(step) = stack.pop() {
             match step {
                 Step::Len(n) => n.hash(h),
@@ -220,12 +237,14 @@ impl Renderer<'_> {
                     (Block::Heading(level, inl), _) => { (2u8, *level).hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
                     (Block::Code(code), _) => {
                         if !self.can_memo_flags(HAS_CODE) { return false; }
+                        reads_text_width |= self.block_reads_text_width(HAS_CODE, false);
                         let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
                         (3u8, self.wrap_code_default(), keys, code).hash(h);
                     }
                     (Block::Diff(src), map_opt) => { if !self.can_memo_flags(HAS_DIFF) { return false; } let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(h); }
                     (Block::Mermaid(src), _) => {
                         if !self.can_memo_flags(HAS_MERMAID) { return false; }
+                        reads_text_width |= self.block_reads_text_width(HAS_MERMAID, false);
                         (self.diagram_frame_key, super::super::renderers::diagram_generation()).hash(h);
                         #[cfg(feature = "mermaid")]
                         {
@@ -255,6 +274,7 @@ impl Renderer<'_> {
                     }
                     (Block::Table(t), _) => {
                         if t.open && self.streaming { return false; }
+                        reads_text_width = true;
                         (10u8, t.open, t.align.len(), t.head.len(), t.rows.len()).hash(h);
                         for a in &t.align { hash_align(*a, h); }
                         if !t.head.iter().all(|c| self.hash_inline_direct(c, h))
@@ -265,6 +285,9 @@ impl Renderer<'_> {
                     }
                 },
             }
+        }
+        if reads_text_width {
+            self.s.text_width.map(f32_bits).hash(h);
         }
         true
     }
@@ -277,7 +300,7 @@ impl Renderer<'_> {
         self.settled_common_digest(
             |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(h),
             |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
-                Some(p) => self.hash_pre_content(p.digest, p.flags, p.links(), h),
+                Some(p) => self.hash_pre_content(p.digest, p.flags, p.has_table(), p.links(), h),
                 None => self.hash_block_direct(b, Some(map), h),
             },
             |h| if !self.highlights.is_empty() { hash_block_map(map, h); },
@@ -293,7 +316,7 @@ impl Renderer<'_> {
         self.settled_common_digest(
             |h| (2u8, self.base_hash()).hash(h),
             |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
-                Some(p) => self.hash_pre_content(p.digest, p.flags, p.links(), h),
+                Some(p) => self.hash_pre_content(p.digest, p.flags, p.has_table(), p.links(), h),
                 None => {
                     item.len().hash(h);
                     item.iter().enumerate().all(|(j, b)| self.hash_block_direct(b, imap.get(j), h))

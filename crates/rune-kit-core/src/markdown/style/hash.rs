@@ -3,7 +3,7 @@
 use super::*;
 
 #[inline]
-fn f32_bits(x: f32) -> u32 {
+pub(in crate::markdown) fn f32_bits(x: f32) -> u32 {
     if x == 0.0 { 0 } else { x.to_bits() }
 }
 
@@ -23,9 +23,8 @@ impl<T: std::fmt::Debug> std::hash::Hash for HashFmt<T> {
     }
 }
 
-impl std::hash::Hash for MarkdownStyle {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let MarkdownStyle {
+pub(in crate::markdown) fn hash_style(s: &MarkdownStyle, include_text_width: bool, state: &mut impl std::hash::Hasher) {
+    let MarkdownStyle {
             text,
             muted,
             accent,
@@ -114,7 +113,7 @@ impl std::hash::Hash for MarkdownStyle {
             diagram,
             #[cfg(feature = "mermaid")]
             diagram_flowchart,
-        } = *self;
+    } = *s;
         (text, muted, accent, link_underline, code_bg, code_block_fill, code_block_border, quote_rule, rule).hash(state);
         (body, headings, heading_color, code_block, (code_text, plain_code_text, inline_code_text, strong_color), (shortcut_keycaps, shortcut_border), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
         (f32_bits(quote.width), f32_bits(quote.pad), quote.text).hash(state);
@@ -124,7 +123,8 @@ impl std::hash::Hash for MarkdownStyle {
         (table_outline, table_rule, table_col_rule, table_row_hover, table_shrink, table_head_fill, table_head_text, table_head_rule, table_head_weight.map(f32_bits), table_tabular, table_font).hash(state);
         ([f32_bits(table_pad[0]), f32_bits(table_pad[1])], table_flush_left, table_head_pad.map(|p| p.map(f32_bits)), table_full_width, paragraph_margin.map(f32_bits), heading_margin.map(|m| m.map(f32_bits)), image_margin.map(f32_bits), table_margin.map(f32_bits), code_margin.map(f32_bits), block_margin.map(|m| m.map(f32_bits))).hash(state);
         table_frame.map(|TableFrame { fill, ring, pad }| (fill, ring, f32_bits(pad))).hash(state);
-        (table_bar, text_width.map(f32_bits), prose_width.map(f32_bits), prose_center, f32_bits(wide_fade), f32_bits(table_fade), f32_bits(math_scale), link_icon.map(|l| l.map(f32_bits))).hash(state);
+        let hashed_text_width = if include_text_width { text_width.map(f32_bits) } else { None };
+        (table_bar, hashed_text_width, prose_width.map(f32_bits), prose_center, f32_bits(wide_fade), f32_bits(table_fade), f32_bits(math_scale), link_icon.map(|l| l.map(f32_bits))).hash(state);
         match code_bar {
             None => 0u8.hash(state),
             Some(bar) => (1u8, HashFmt(bar)).hash(state),
@@ -177,5 +177,10 @@ impl std::hash::Hash for MarkdownStyle {
         (font, f32_bits(max_width), f32_bits(min_scale), max_items, hover, hover_neighbours).hash(state);
         #[cfg(feature = "mermaid")]
         diagram_flowchart.hash(state);
+}
+
+impl std::hash::Hash for MarkdownStyle {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        hash_style(self, true, state);
     }
 }

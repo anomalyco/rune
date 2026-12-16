@@ -14,6 +14,50 @@ const SHELLS: [&str; 7] = ["bash", "sh", "shell", "zsh", "fish", "console", "ter
 /// Plain-text fence names, which [`MarkdownStyle::plain_code_text`] colours as a fence with none.
 const PLAIN_TEXT: [&str; 4] = ["text", "txt", "plain", "plaintext"];
 
+const DIFF_LINE_MEMO_TAG: u8 = 10;
+const DIFF_LINE_MEMO_MIN: usize = 32;
+
+/// Static diff line keys `"l0"`..`"l63"` to avoid `format!("l{n}")` heap allocations.
+const DIFF_LINE_KEYS: [&str; 64] = [
+    "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7",
+    "l8", "l9", "l10", "l11", "l12", "l13", "l14", "l15",
+    "l16", "l17", "l18", "l19", "l20", "l21", "l22", "l23",
+    "l24", "l25", "l26", "l27", "l28", "l29", "l30", "l31",
+    "l32", "l33", "l34", "l35", "l36", "l37", "l38", "l39",
+    "l40", "l41", "l42", "l43", "l44", "l45", "l46", "l47",
+    "l48", "l49", "l50", "l51", "l52", "l53", "l54", "l55",
+    "l56", "l57", "l58", "l59", "l60", "l61", "l62", "l63",
+];
+
+#[inline]
+fn diff_line_key(n: usize) -> std::borrow::Cow<'static, str> {
+    match DIFF_LINE_KEYS.get(n) {
+        Some(&s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(format!("l{n}")),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIFF_LINE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::markdown) fn reset_diff_line_builds() {
+    DIFF_LINE_BUILDS.set(0);
+}
+
+#[cfg(test)]
+pub(in crate::markdown) fn diff_line_builds() -> usize {
+    DIFF_LINE_BUILDS.get()
+}
+
+#[inline]
+fn note_diff_line_build() {
+    #[cfg(test)]
+    DIFF_LINE_BUILDS.set(DIFF_LINE_BUILDS.get() + 1);
+}
+
 /// Prepares `code`, `spans`, and `highlights` for rich rendering in `style`, returning
 /// `(shown_text, spans, highlights, uncopied_pad_ranges)`.
 ///
@@ -274,52 +318,75 @@ impl Renderer<'_> {
 
     /// One row per line, so added and removed lines are tinted opaquely edge to edge and text
     /// colours meet the style's active contrast floor against the painted row fill.
-    pub(in crate::markdown) fn diff(&self, src: &str, map: Option<&SpanMap>) -> El {
+    pub(in crate::markdown) fn diff(&self, src: &str, open: bool, map: Option<&SpanMap>) -> El {
         let s = &self.s;
         let all_hl = self.text_highlights_for(src, map);
         let base_fill = Color { a: 1.0, ..s.code_block_fill };
+        let row_style = |tint: Option<Color>, fg: Color| {
+            let row_fill = tint.map(|t| crate::tokens::legible::opaque_over(t, base_fill));
+            let color = crate::legible(fg, row_fill.unwrap_or(base_fill), s.text_floor);
+            (row_fill, color)
+        };
+        let hunk_style = row_style(None, s.diff_hunk);
+        let add_style = row_style(Some(s.diff_add), s.diff_add_text);
+        let remove_style = row_style(Some(s.diff_remove), s.diff_remove_text);
+        let context_style = row_style(None, s.text);
         let mut c = col().role("code").dir(rune::Direction::Ltr).w_full().py(s.code_block_pad[1]).radius(s.code_block_radius).fill(s.code_block_fill).border(0.5, s.code_block_border).border_layout();
         if self.streaming_motion {
             c = c.growth_card(s.code_block_pad[1], s.code_block_pad[1] * 2.0);
         }
         let mut line_start = 0usize;
-        let last = src.split('\n').count() - 1;
+        let last = src.bytes().filter(|&b| b == b'\n').count();
+        let memo_base = (open && all_hl.is_empty() && last >= DIFF_LINE_MEMO_MIN).then(|| self.base_hash());
         for (n, line) in src.split('\n').enumerate() {
-            let line_end = line_start + line.len();
-            let line_hl: Vec<TextHighlight> = all_hl
-                .iter()
-                .filter_map(|h| {
-                    let r = h.range();
-                    let a = r.start.max(line_start);
-                    let b = r.end.min(line_end);
-                    (a < b).then(|| h.clone().with_range((a - line_start)..(b - line_start)))
-                })
-                .collect();
-            line_start = line_end + 1;
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let header = ["@@", "diff ", "index ", "--- ", "+++ "].iter().any(|p| line.starts_with(p));
-            let (tint, color) = match line.as_bytes().first() {
-                _ if header => (None, s.diff_hunk),
-                Some(b'+') => (Some(s.diff_add), s.diff_add_text),
-                Some(b'-') => (Some(s.diff_remove), s.diff_remove_text),
-                _ => (None, s.text),
+            let line_hl = if all_hl.is_empty() {
+                Vec::new()
+            } else {
+                let line_end = line_start + line.len();
+                let hl: Vec<TextHighlight> = all_hl
+                    .iter()
+                    .filter_map(|h| {
+                        let r = h.range();
+                        let a = r.start.max(line_start);
+                        let b = r.end.min(line_end);
+                        (a < b).then(|| h.clone().with_range((a - line_start)..(b - line_start)))
+                    })
+                    .collect();
+                line_start = line_end + 1;
+                hl
             };
-            let row_fill = tint.map(|t| crate::tokens::legible::opaque_over(t, base_fill));
-            let color = crate::legible(color, row_fill.unwrap_or(base_fill), s.text_floor);
-            let shown = if line.is_empty() { " " } else { line };
-            let mut line_text = tabbed(shown, rune::text::CertifiedSpans::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap().wrap_greedy();
-            if self.wrap_anywhere {
-                line_text = line_text.wrap_anywhere();
-            }
-            let mut r = row()
-                .key(format!("l{n}"))
-                .w_full()
-                .px(s.code_block_pad[0])
-                .child(self.select(self.with_reveal(line_text).w_full()
-                    .copy_breaks(if n == 0 { 2 } else { 1 }, if n == last { 2 } else { 1 })));
-            if let Some(t) = row_fill {
-                r = r.fill(t);
-            }
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let build_row = |line_hl: Vec<TextHighlight>| {
+                note_diff_line_build();
+                let header = ["@@", "diff ", "index ", "--- ", "+++ "].iter().any(|p| line.starts_with(p));
+                let (row_fill, color) = match line.as_bytes().first() {
+                    _ if header => hunk_style,
+                    Some(b'+') => add_style,
+                    Some(b'-') => remove_style,
+                    _ => context_style,
+                };
+                let shown = if line.is_empty() { " " } else { line };
+                let mut line_text = tabbed(shown, rune::text::CertifiedSpans::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap().wrap_greedy();
+                if self.wrap_anywhere {
+                    line_text = line_text.wrap_anywhere();
+                }
+                let mut r = row()
+                    .key(diff_line_key(n))
+                    .w_full()
+                    .px(s.code_block_pad[0])
+                    .child(self.select(self.with_reveal(line_text).w_full()
+                        .copy_breaks(if n == 0 { 2 } else { 1 }, if n == last { 2 } else { 1 })));
+                if let Some(t) = row_fill {
+                    r = r.fill(t);
+                }
+                r
+            };
+            let r = if let Some(base) = memo_base.filter(|_| n < last) {
+                let digest = rune::memo::digest(&(DIFF_LINE_MEMO_TAG, base, n, line));
+                rune::memo::cached(digest, || build_row(line_hl))
+            } else {
+                build_row(line_hl)
+            };
             c = c.child(r);
         }
         c

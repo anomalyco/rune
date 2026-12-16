@@ -37,6 +37,19 @@ pub(super) const HAS_INLINE_CODE: u8 = 1 << 5;
 pub(super) const HAS_MATH: u8 = 1 << 6;
 pub(super) const HAS_DIFF: u8 = 1 << 7;
 
+const DIR_MASK: u8 = 0b11;
+const EXT_HAS_TABLE: u8 = 1 << 2;
+
+#[inline]
+fn pack_dir_meta(dir: Option<rune::Direction>, has_table: bool) -> u8 {
+    let d = match dir {
+        None => 0,
+        Some(rune::Direction::Ltr) => 1,
+        Some(rune::Direction::Rtl) => 2,
+    };
+    d | if has_table { EXT_HAS_TABLE } else { 0 }
+}
+
 const COUNT_OVERFLOW: u16 = u16::MAX;
 
 #[inline]
@@ -114,13 +127,19 @@ pub(super) struct PreItem {
     diff_n: u16,
     task_n: u16,
     pub(super) flags: u8,
-    pub(super) dir: Option<rune::Direction>,
+    /// Bits `0..2`: `Option<rune::Direction>` (`0` = None, `1` = Ltr, `2` = Rtl); bit `2`: `EXT_HAS_TABLE`.
+    dir_meta: u8,
 }
 
+/// Container payload for [`PreBlock`]. `*WithTable` variants encode whether any descendant is a
+/// table in the existing enum discriminant so `PreBlock` stays `<= 32` bytes and keeps its
+/// direct `dir` field (read by `table/plan.rs`).
 enum PreBlockExtra {
     None,
     Quote(Box<[Rc<PreBlock>]>),
+    QuoteWithTable(Box<[Rc<PreBlock>]>),
     List(Box<[PreItem]>),
+    ListWithTable(Box<[PreItem]>),
     Table(Box<PreTable>),
 }
 
@@ -165,6 +184,7 @@ impl PreItem {
         digest: (u64, u64),
         flags: u8,
         dir: Option<rune::Direction>,
+        has_table: bool,
         links: Box<[Rc<str>]>,
         (src_n, diff_n, task_n): (u32, u32, u32),
         inner: Box<[Rc<PreBlock>]>,
@@ -175,7 +195,21 @@ impl PreItem {
         } else {
             Some(Box::new(PreItemCold { links, overflow_counts }))
         };
-        Self { digest, inner, cold, src_n, diff_n, task_n, flags, dir }
+        Self { digest, inner, cold, src_n, diff_n, task_n, flags, dir_meta: pack_dir_meta(dir, has_table) }
+    }
+
+    #[inline]
+    pub(super) fn dir(&self) -> Option<rune::Direction> {
+        match self.dir_meta & DIR_MASK {
+            1 => Some(rune::Direction::Ltr),
+            2 => Some(rune::Direction::Rtl),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_table(&self) -> bool {
+        self.dir_meta & EXT_HAS_TABLE != 0
     }
 
     #[inline]
@@ -236,8 +270,8 @@ impl PreBlock {
     ) -> Self {
         let ((src_n, diff_n, task_n), overflow_counts) = pack_counts(src_n, diff_n, task_n);
         let extra = match extra {
-            PreBlockExtra::Quote(inner) if inner.is_empty() => PreBlockExtra::None,
-            PreBlockExtra::List(items) if items.is_empty() => PreBlockExtra::None,
+            PreBlockExtra::Quote(inner) | PreBlockExtra::QuoteWithTable(inner) if inner.is_empty() => PreBlockExtra::None,
+            PreBlockExtra::List(items) | PreBlockExtra::ListWithTable(items) if items.is_empty() => PreBlockExtra::None,
             other => other,
         };
         let cold = if links.is_empty() && matches!(extra, PreBlockExtra::None) && overflow_counts.is_none() {
@@ -256,7 +290,7 @@ impl PreBlock {
     #[inline]
     pub(super) fn items(&self) -> &[PreItem] {
         match self.cold.as_deref().map(|c| &c.extra) {
-            Some(PreBlockExtra::List(items)) => items,
+            Some(PreBlockExtra::List(items) | PreBlockExtra::ListWithTable(items)) => items,
             _ => &[],
         }
     }
@@ -264,7 +298,7 @@ impl PreBlock {
     #[inline]
     pub(super) fn inner(&self) -> &[Rc<PreBlock>] {
         match self.cold.as_deref().map(|c| &c.extra) {
-            Some(PreBlockExtra::Quote(inner)) => inner,
+            Some(PreBlockExtra::Quote(inner) | PreBlockExtra::QuoteWithTable(inner)) => inner,
             _ => &[],
         }
     }
@@ -275,6 +309,14 @@ impl PreBlock {
             Some(PreBlockExtra::Table(t)) => Some(t),
             _ => None,
         }
+    }
+
+    #[inline]
+    pub(super) fn has_table(&self) -> bool {
+        matches!(
+            self.cold.as_deref().map(|c| &c.extra),
+            Some(PreBlockExtra::Table(_) | PreBlockExtra::QuoteWithTable(_) | PreBlockExtra::ListWithTable(_))
+        )
     }
 
     #[inline]
@@ -339,7 +381,7 @@ impl PreBlock {
                 + if own_urls { cold.links.iter().map(|u| RC_HEADER + u.len()).sum::<usize>() } else { 0 };
             match &cold.extra {
                 PreBlockExtra::None => {}
-                PreBlockExtra::List(items) => {
+                PreBlockExtra::List(items) | PreBlockExtra::ListWithTable(items) => {
                     for it in items {
                         total += size_of::<PreItem>() + it.cold_heap_bytes();
                         for c in &it.inner {
@@ -347,7 +389,7 @@ impl PreBlock {
                         }
                     }
                 }
-                PreBlockExtra::Quote(inner) => {
+                PreBlockExtra::Quote(inner) | PreBlockExtra::QuoteWithTable(inner) => {
                     for c in inner {
                         stack.push((c, true));
                     }
@@ -488,55 +530,69 @@ fn rebuild_table_meta_with_prefixes(
     ))
 }
 
-fn fold_pre_blocks(children: &[Rc<PreBlock>], h: &mut PairHasher, init_flags: u8) -> (u8, Option<rune::Direction>, Box<[Rc<str>]>, u32, u32, u32) {
-    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) = (init_flags, None, Vec::new(), 0u32, 0u32, 0u32);
+struct FoldedBlocks {
+    flags: u8,
+    dir: Option<rune::Direction>,
+    has_table: bool,
+    links: Box<[Rc<str>]>,
+    counts: (u32, u32, u32),
+}
+
+fn fold_pre_blocks(children: &[Rc<PreBlock>], h: &mut PairHasher, init_flags: u8) -> FoldedBlocks {
+    let (mut flags, mut dir, mut has_table, mut links) = (init_flags, None, false, Vec::new());
+    let (mut src_n, mut diff_n, mut task_n) = (0u32, 0u32, 0u32);
     for cp in children {
         cp.digest.hash(h);
         flags |= cp.flags;
         dir = dir.or(cp.dir);
+        has_table |= cp.has_table();
         links.extend_from_slice(cp.links());
         src_n = src_n.saturating_add(cp.src_n());
         diff_n = diff_n.saturating_add(cp.diff_n());
         task_n = task_n.saturating_add(cp.task_n());
     }
-    (flags, dir, links.into_boxed_slice(), src_n, diff_n, task_n)
+    FoldedBlocks { flags, dir, has_table, links: links.into_boxed_slice(), counts: (src_n, diff_n, task_n) }
 }
 
 pub(super) fn rebuild_quote_meta(inner: Box<[Rc<PreBlock>]>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     (8u8, inner.len()).hash(&mut h);
-    let (flags, dir, links, src_n, diff_n, task_n) = fold_pre_blocks(&inner, &mut h, HAS_QUOTE);
-    Rc::new(PreBlock::new(h.finish128(), flags, dir, links, (src_n, diff_n, task_n), PreBlockExtra::Quote(inner)))
+    let f = fold_pre_blocks(&inner, &mut h, HAS_QUOTE);
+    let extra = if f.has_table { PreBlockExtra::QuoteWithTable(inner) } else { PreBlockExtra::Quote(inner) };
+    Rc::new(PreBlock::new(h.finish128(), f.flags, f.dir, f.links, f.counts, extra))
 }
 
 pub(super) fn rebuild_item_meta(children: Box<[Rc<PreBlock>]>) -> PreItem {
     let mut ih = PairHasher::new();
     children.len().hash(&mut ih);
-    let (flags, dir, links, src_n, diff_n, task_n) = fold_pre_blocks(&children, &mut ih, 0u8);
-    PreItem::new(ih.finish128(), flags, dir, links, (src_n, diff_n, task_n), children)
+    let f = fold_pre_blocks(&children, &mut ih, 0u8);
+    PreItem::new(ih.finish128(), f.flags, f.dir, f.has_table, f.links, f.counts, children)
 }
 
 pub(super) fn rebuild_list_meta(start: Option<u64>, items: Box<[PreItem]>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     (9u8, start, items.len()).hash(&mut h);
-    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) =
-        (0u8, None, Vec::new(), 0u32, 0u32, u32::try_from(items.len()).unwrap_or(u32::MAX));
+    let (mut flags, mut dir, mut has_table, mut links) = (0u8, None, false, Vec::new());
+    let (mut src_n, mut diff_n, mut task_n) =
+        (0u32, 0u32, u32::try_from(items.len()).unwrap_or(u32::MAX));
     for it in &items {
         it.digest.hash(&mut h);
         flags |= it.flags;
-        dir = dir.or(it.dir);
+        dir = dir.or(it.dir());
+        has_table |= it.has_table();
         links.extend_from_slice(it.links());
         src_n = src_n.saturating_add(it.src_n());
         diff_n = diff_n.saturating_add(it.diff_n());
         task_n = task_n.saturating_add(it.task_n());
     }
+    let extra = if has_table { PreBlockExtra::ListWithTable(items) } else { PreBlockExtra::List(items) };
     Rc::new(PreBlock::new(
         h.finish128(),
         flags,
         dir,
         links.into_boxed_slice(),
         (src_n, diff_n, task_n),
-        PreBlockExtra::List(items),
+        extra,
     ))
 }
 
