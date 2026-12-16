@@ -134,6 +134,9 @@ pub(crate) struct Host {
     pub(in crate::window) gpu_telemetry: Option<Box<draw::gpu_telemetry::WindowGpuTelemetry>>,
     pub(in crate::window) frame_presented: crate::frame::presented::FramePresentReports,
     pub(in crate::window) after_presented: crate::frame::after_presented::AfterPresentedTracker,
+    /// Exclusive revocable off-UI-thread Metal `PoseOnly` lease (dropped strictly before `app`, `win`, `gpu`).
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) metal_pose_lease: Option<present::lease::ActiveMetalPoseLease>,
     pub(in crate::window) wake: Waker,
     #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     pub(in crate::window) pacing_config: PacingConfig,

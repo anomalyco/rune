@@ -97,8 +97,12 @@ UI stacks ([01](research/01-gpui-zed-warp.md), [02](research/02-rust-ui-ecosyste
 Today commit, layout, default motion sampling, paint, and GPU submission run on one UI thread
 while tasks, `Latest<T>`, image decoding, media pipelines, and GPU prewarming run on background
 pools, and three narrower paths offload to workers: Android Vulkan submit/present, plain macOS
-wgpu overlay submit/present, and opt-in `El::retained_layer` sampling on `ThreadedPresenter`
-(see [`ARCHITECTURE.md`](ARCHITECTURE.md)). Splitting the general presented tree onto a dedicated
+wgpu overlay submit/present, opt-in `El::retained_layer` sampling on `ThreadedPresenter`, and on
+macOS direct Metal an opt-in single-direct-layer `PoseOnly` presentation lease
+(`RetainedLayerSpec::with_independent_present`) that keeps one opaque moving direct layer
+acquiring, encoding, and presenting while the app thread is busy (bounded to 16 pending reports
+with confirmed-only hit-testing and lock-free revocation; see [`ARCHITECTURE.md`](ARCHITECTURE.md)).
+Splitting the general presented tree onto a dedicated
 display-link render thread over a serializable command channel remains **Target**
 ([06](research/06-reactivity-animation.md)):
 
@@ -229,4 +233,4 @@ Reserved-hardware wall-clock gates remain **Target**:
 | **M5** Web (`wasm32`) | WebGPU + WebGL2 canvas host, DOM a11y mirror, sliding `<textarea>` IME, `CpuFirst`, static `--html` export ([`WEB.md`](WEB.md)) | **Built** |
 | **M6** iOS | UIKit `RuneView` shell (`platform/ios`, `ios/RuneView`, [`IOS.md`](IOS.md)), `LayerHost` `CAMetalLayer`, precompiled iOS `.metallib`, `UITextInput` + selection handles/edit menu, VoiceOver, clipboard/haptics built; magnifying loupe UI, Writing Tools, and split-process dev mode **Target** | **In progress** |
 | **M7** Android | Native `RuneView` JNI host, touch/IME/clipboard, APK tooling and CI ([`ANDROID.md`](ANDROID.md)) | **Built** |
-| **M8** Render thread & inspector | Dedicated render thread over serializable command channel (§3), rope `TextEdit`, CI perf/fuzz gates (`--inspect-socket` built in tooling builds) | **Target** |
+| **M8** Render thread & inspector | Dedicated render thread over serializable command channel (§3; opt-in macOS direct-Metal single-direct-layer `PoseOnly` presentation lease built), rope `TextEdit`, CI perf/fuzz gates (`--inspect-socket` built in tooling builds) | **Target** |

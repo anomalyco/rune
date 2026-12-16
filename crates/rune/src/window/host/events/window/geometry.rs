@@ -217,6 +217,10 @@ impl Host {
         #[cfg(target_os = "macos")]
         let pending_latency = self.stage_display_frame_latency();
         #[cfg(target_os = "macos")]
+        if self.win.as_ref().is_some_and(|l| (l.window.scale_factor() as f32 - self.app.rt().window_scale()).abs() > f32::EPSILON) {
+            self.revoke_metal_pose_lease();
+        }
+        #[cfg(target_os = "macos")]
         let mut resized = false;
         let Some(l) = self.win.as_mut() else { return };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
@@ -299,6 +303,8 @@ impl Host {
 
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
     pub(super) fn on_resized(&mut self, event_loop: &ActiveEventLoop, size: winit::dpi::PhysicalSize<u32>) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         let Some(l) = self.win.as_mut() else { return };
                 let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
@@ -457,6 +463,8 @@ impl Host {
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(super) fn on_scale_factor_changed(&mut self, event_loop: &ActiveEventLoop, scale_factor: f64) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         #[cfg(target_os = "linux")]
         if !self.wayland {
             crate::platform::text_scale::refresh_x11_dpi();

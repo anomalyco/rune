@@ -610,6 +610,35 @@ pub fn set_metal_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flig
     }
 }
 
+/// Updates the main-thread-maintained atomic occlusion flag on a native Metal surface so an
+/// off-main-thread `MetalSurfaceLease` can check occlusion without touching AppKit off-thread.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn set_metal_surface_occluded(surface: &crate::Surface<'_>, occluded: bool) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::set_surface_host_occluded(surface, occluded)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
+/// Marks whether an exclusive off-main-thread `MetalSurfaceLease` currently owns `surface`.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn set_metal_surface_off_main_lease(surface: &crate::Surface<'_>, active: bool) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::set_surface_off_main_lease(surface, active)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
 /// Takes and clears the reason behind the most recent `Timeout` returned by a native Metal
 /// `surface.get_current_texture()` call, distinguishing per-surface GPU-slot backpressure
 /// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).

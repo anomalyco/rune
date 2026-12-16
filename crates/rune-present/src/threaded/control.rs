@@ -178,6 +178,11 @@ impl ThreadedPresenter {
         self.push_control(Command::MarkDiscarded { frame_id })
     }
 
+    /// Resizes the hit-test history ring (clamped to `1..=MAX_HISTORY_CAPACITY`).
+    pub fn set_history_capacity(&self, capacity: usize) -> Result<(), SubmitError> {
+        self.push_control(Command::SetHistoryCapacity { capacity })
+    }
+
     /// Explicitly retires GPU in-flight resource fences for all frames `<= frame_id`.
     pub fn retire_gpu_frame(&self, frame_id: FrameId) -> Result<(), SubmitError> {
         self.push_control(Command::RetireGpuFrame { frame_id })

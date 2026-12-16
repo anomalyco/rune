@@ -302,6 +302,16 @@ impl PresentBridge {
         self.last_composited_frame_id
     }
 
+    /// Applies `.confirmed_only()` to `query` while [`Self::uses_confirmed_only_hits`] is `true`.
+    #[inline]
+    pub fn effective_hit_query(&self, query: &HitQuery) -> HitQuery {
+        if self.uses_confirmed_only_hits() {
+            query.confirmed_only()
+        } else {
+            *query
+        }
+    }
+
     /// Selects the exact eligible [`PresentedFrame`] shown at `query.event_time_s` together with
     /// its timestamp trust and live [`TargetRegistry`].
     pub fn select_frame_for_query(
@@ -309,6 +319,8 @@ impl PresentBridge {
         query: &HitQuery,
     ) -> Result<(Arc<PresentedFrame>, HitTimestampTrust, SelectedTargets<'_>), HitRejectReason>
     {
+        let effective = self.effective_hit_query(query);
+        let query = &effective;
         dispatch_exec!(
             &self.executor,
             p => p.select_frame_for_query(query)
@@ -330,7 +342,8 @@ impl PresentBridge {
     /// covers `query.point` above the hit retained layer.
     pub fn hit_test_presented(&self, query: &HitQuery) -> HitOutcome {
         if matches!(query.kind, PointerQueryKind::CapturedMove { .. }) {
-            return dispatch_exec!(&self.executor, p => p.hit_test(query));
+            let effective = self.effective_hit_query(query);
+            return dispatch_exec!(&self.executor, p => p.hit_test(&effective));
         }
         let (frame, trust, targets) = match self.select_frame_for_query(query) {
             Ok(v) => v,
@@ -371,12 +384,17 @@ impl PresentBridge {
         content: &RetainedLayerContent,
         event_time_s: f64,
     ) -> Option<(Vec2, Vec2, [f32; 4])> {
-        let query = HitQuery::hover(Vec2::ZERO, event_time_s);
+        let confirmed_only = self.uses_confirmed_only_hits();
+        let query = if confirmed_only {
+            HitQuery::hover(Vec2::ZERO, event_time_s).confirmed_only()
+        } else {
+            HitQuery::hover(Vec2::ZERO, event_time_s)
+        };
         let frame = self
             .select_frame_for_query(&query)
             .map(|(f, _, _)| f)
             .ok()
-            .or_else(|| self.latest_frame())?;
+            .or_else(|| (!confirmed_only).then(|| self.latest_frame()).flatten())?;
         let sample = frame.layer(content.layer_id)?;
         let content_delta = Vec2::new(
             sample.snapped_translation.x

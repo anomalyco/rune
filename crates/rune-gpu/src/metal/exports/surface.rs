@@ -149,9 +149,75 @@ impl SurfaceTexture {
 /// Concrete Metal presentation surface retaining any owned window target until AFTER
 /// `MetalSurface` (and its KVO-synchronized `CAMetalLayer`) is dropped.
 pub struct Surface<'window> {
-    pub(crate) raw: MetalSurface,
-    pub(super) bound: std::sync::Mutex<Option<Arc<MetalQueue>>>,
+    pub(crate) raw: Arc<MetalSurface>,
+    pub(super) bound: Arc<std::sync::Mutex<Option<Arc<MetalQueue>>>>,
     pub(super) _target: Option<SurfaceTarget<'window>>,
+}
+
+/// Thread-safe handle leasing `get_current_texture()` and `present()` access to a native Metal
+/// surface while its owning `Surface<'window>` retains `_target`.
+///
+/// Callers must revoke and drop all outstanding leases before reconfiguring, resizing, or
+/// dropping the owning `Surface<'window>`.
+#[cfg(direct_metal)]
+#[derive(Clone)]
+pub struct MetalSurfaceLease {
+    raw: Arc<MetalSurface>,
+    bound: Arc<std::sync::Mutex<Option<Arc<MetalQueue>>>>,
+}
+
+#[cfg(direct_metal)]
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MetalSurfaceLease>();
+};
+
+#[cfg(direct_metal)]
+impl fmt::Debug for MetalSurfaceLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MetalSurfaceLease")
+    }
+}
+
+#[cfg(direct_metal)]
+impl MetalSurfaceLease {
+    #[must_use]
+    pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
+        acquire_current_texture(&self.raw, &self.bound)
+    }
+
+    pub fn present(&self, texture: SurfaceTexture) {
+        texture.present();
+    }
+}
+
+fn acquire_current_texture(
+    raw: &MetalSurface,
+    bound: &std::sync::Mutex<Option<Arc<MetalQueue>>>,
+) -> CurrentSurfaceTexture {
+    let queue = bound.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (tex, status, output) = raw.get_current_texture_direct();
+    match (tex, status) {
+        (Some(t), crate::types::SurfaceStatus::Good) => CurrentSurfaceTexture::Success(SurfaceTexture {
+            texture: Texture::new(t),
+            suboptimal: false,
+            queue,
+            output: Some(output),
+        }),
+        (Some(t), crate::types::SurfaceStatus::Suboptimal) => {
+            CurrentSurfaceTexture::Suboptimal(SurfaceTexture {
+                texture: Texture::new(t),
+                suboptimal: true,
+                queue,
+                output: Some(output),
+            })
+        }
+        (_, crate::types::SurfaceStatus::Timeout) => CurrentSurfaceTexture::Timeout,
+        (_, crate::types::SurfaceStatus::Occluded) => CurrentSurfaceTexture::Occluded,
+        (_, crate::types::SurfaceStatus::Outdated) => CurrentSurfaceTexture::Outdated,
+        (_, crate::types::SurfaceStatus::Validation) => CurrentSurfaceTexture::Validation,
+        (_, crate::types::SurfaceStatus::Lost) | (None, _) => CurrentSurfaceTexture::Lost,
+    }
 }
 
 impl fmt::Debug for Surface<'_> {
@@ -173,8 +239,8 @@ impl Surface<'static> {
         // SAFETY: caller guarantees `ptr` is a live `CALayer` / `CAMetalLayer`.
         let mtl_layer = unsafe { super::super::surface::from_ca_layer_direct(ptr) };
         Ok(Self {
-            raw: super::super::surface::from_layer_direct(mtl_layer),
-            bound: std::sync::Mutex::new(None),
+            raw: Arc::new(super::super::surface::from_layer_direct(mtl_layer)),
+            bound: Arc::new(std::sync::Mutex::new(None)),
             _target: None,
         })
     }
@@ -228,31 +294,20 @@ impl Surface<'_> {
             Some(Arc::new(MetalQueue(device.0.shared.clone())));
     }
 
+    /// Creates a cloneable `Send + Sync` lease for off-main-thread drawable acquisition and
+    /// presentation while this `Surface<'window>` retains ownership of `_target`.
+    #[cfg(direct_metal)]
+    #[must_use]
+    pub fn lease(&self) -> MetalSurfaceLease {
+        MetalSurfaceLease {
+            raw: Arc::clone(&self.raw),
+            bound: Arc::clone(&self.bound),
+        }
+    }
+
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
-        let queue = self.bound.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let (tex, status, output) = self.raw.get_current_texture_direct();
-        match (tex, status) {
-            (Some(t), crate::types::SurfaceStatus::Good) => CurrentSurfaceTexture::Success(SurfaceTexture {
-                texture: Texture::new(t),
-                suboptimal: false,
-                queue,
-                output: Some(output),
-            }),
-            (Some(t), crate::types::SurfaceStatus::Suboptimal) => {
-                CurrentSurfaceTexture::Suboptimal(SurfaceTexture {
-                    texture: Texture::new(t),
-                    suboptimal: true,
-                    queue,
-                    output: Some(output),
-                })
-            }
-            (_, crate::types::SurfaceStatus::Timeout) => CurrentSurfaceTexture::Timeout,
-            (_, crate::types::SurfaceStatus::Occluded) => CurrentSurfaceTexture::Occluded,
-            (_, crate::types::SurfaceStatus::Outdated) => CurrentSurfaceTexture::Outdated,
-            (_, crate::types::SurfaceStatus::Validation) => CurrentSurfaceTexture::Validation,
-            (_, crate::types::SurfaceStatus::Lost) | (None, _) => CurrentSurfaceTexture::Lost,
-        }
+        acquire_current_texture(&self.raw, &self.bound)
     }
 }
 

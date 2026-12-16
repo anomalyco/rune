@@ -85,6 +85,13 @@ pub(crate) struct MetalSurface {
     /// `MTLEvent` wait) so `get_current_texture` returns `Outdated` instead of `Good` with stale
     /// dimensions or format until reconfiguration succeeds.
     needs_reconfigure: AtomicBool,
+    /// Main-thread-maintained occlusion/hidden/minimized flag read while `off_main_lease` is set
+    /// so off-main-thread acquires never touch AppKit `NSView`/`NSWindow`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) host_occluded: AtomicBool,
+    /// `true` while an exclusive off-main-thread `MetalSurfaceLease` owns drawable acquisition.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) off_main_lease: AtomicBool,
 }
 
 impl Drop for MetalSurface {
@@ -97,6 +104,8 @@ impl Drop for MetalSurface {
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         self.wake_armed.store(false, Ordering::Relaxed);
         self.needs_reconfigure.store(false, Ordering::Relaxed);
+        self.host_occluded.store(false, Ordering::Relaxed);
+        self.off_main_lease.store(false, Ordering::Relaxed);
         if let Some(cfg) = self.configured.get_mut().take() {
             cfg.shared.cancel_pace_wake(self.id);
         }
@@ -164,6 +173,8 @@ pub(super) fn from_layer_direct(layer: Retained<CAMetalLayer>) -> MetalSurface {
         wake_armed: AtomicBool::new(false),
         compact_wide_color: AtomicBool::new(false),
         needs_reconfigure: AtomicBool::new(false),
+        host_occluded: AtomicBool::new(false),
+        off_main_lease: AtomicBool::new(false),
     }
 }
 
@@ -198,6 +209,14 @@ impl MetalSurface {
 
     pub(super) fn set_compact_wide_color(&self, compact: bool) {
         self.compact_wide_color.store(compact, Ordering::Release);
+    }
+
+    pub(super) fn set_host_occluded(&self, occluded: bool) {
+        self.host_occluded.store(occluded, Ordering::Release);
+    }
+
+    pub(super) fn set_off_main_lease(&self, active: bool) {
+        self.off_main_lease.store(active, Ordering::Release);
     }
 
     pub(super) fn active_compact_wide_color(&self) -> Option<crate::CompactWideColorFormat> {
@@ -452,11 +471,17 @@ impl MetalSurface {
             Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.max_in_flight),
             None => (None, crate::types::TextureFormat::Bgra8Unorm, crate::types::TextureUsages::RENDER_ATTACHMENT, IN_FLIGHT),
         };
+        let off_main = self.off_main_lease.load(Ordering::Acquire);
         if self.is_occluded() {
             drop(layer_guard);
             return none(crate::types::SurfaceStatus::Occluded, shared);
         }
         let transaction = self.layer.presentsWithTransaction();
+        if off_main && transaction {
+            // Never commit a synchronous Core Animation transaction from a leased worker thread.
+            drop(layer_guard);
+            return none(crate::types::SurfaceStatus::Outdated, shared);
+        }
         if let Some(shared) = &shared {
             // Drop completed `CAMetalDrawable`s before asking the layer for a new one.
             shared.reap();
@@ -473,10 +498,12 @@ impl MetalSurface {
                 }
             } else if let Err(target) = shared.try_pace_surface(surface_id, max_in_flight) {
                 // Non-transactional frame: yield immediately as `Timeout` instead of stalling the
-                // AppKit main thread, while retiring the oldest in-flight frame and waking off-thread.
+                // calling thread; skip host slot-wake while the off-main-thread lease owns pacing.
                 drop(layer_guard);
                 self.last_timeout.store(TIMEOUT_SLOT_BUSY, Ordering::Release);
-                self.arm_pace_wake(shared, target);
+                if !off_main {
+                    self.arm_pace_wake(shared, target);
+                }
                 return none(crate::types::SurfaceStatus::Timeout, Some(shared.clone()));
             }
         }
@@ -488,6 +515,7 @@ impl MetalSurface {
             drop(layer_guard);
             self.last_timeout.store(TIMEOUT_NEXT_DRAWABLE_NIL, Ordering::Release);
             if !transaction
+                && !off_main
                 && let Some(shared) = &shared
                 && let Some(target) = shared.oldest_in_flight_surface(surface_id)
             {
@@ -530,6 +558,34 @@ pub fn set_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flight: u3
     #[cfg(not(direct_metal))]
     {
         let _ = (surface, max_in_flight);
+        false
+    }
+}
+
+/// Updates the main-thread-maintained atomic occlusion flag on a native Metal surface.
+pub fn set_surface_host_occluded(surface: &crate::Surface<'_>, occluded: bool) -> bool {
+    #[cfg(direct_metal)]
+    {
+        surface.raw.set_host_occluded(occluded);
+        true
+    }
+    #[cfg(not(direct_metal))]
+    {
+        let _ = (surface, occluded);
+        false
+    }
+}
+
+/// Marks whether an exclusive off-main-thread `MetalSurfaceLease` currently owns `surface`.
+pub fn set_surface_off_main_lease(surface: &crate::Surface<'_>, active: bool) -> bool {
+    #[cfg(direct_metal)]
+    {
+        surface.raw.set_off_main_lease(active);
+        true
+    }
+    #[cfg(not(direct_metal))]
+    {
+        let _ = (surface, active);
         false
     }
 }

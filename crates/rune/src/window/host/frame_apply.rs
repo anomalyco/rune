@@ -154,6 +154,7 @@ impl Host {
                 self.frame_move = Some(FrameMove::animating(anim, [frame[0], frame[1]]));
                 false
             } else {
+                self.revoke_metal_pose_lease();
                 self.frame_move = None;
                 let landed = if let Some(w) = &self.win {
                     set_window_frame(&w.window, to);

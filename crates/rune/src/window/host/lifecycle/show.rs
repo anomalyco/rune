@@ -144,6 +144,8 @@ impl Host {
                         crate::platform::x11::skip_taskbar::apply_before_remap(&w.window, true, level);
                     }
                     if let Some(w) = &mut self.win { w.show(focus); }
+                    #[cfg(target_os = "macos")]
+                    self.sync_metal_surface_host_occluded(false);
                     #[cfg(x11)]
                     if !self.wayland
                         && self.linux_window.skip_taskbar

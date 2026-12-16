@@ -102,15 +102,16 @@ impl PresentBridge {
         now_s: f64,
     ) -> Option<Arc<PresentedFrame>> {
         let scale = sanitize_scale(dpi_scale);
-        let (mut eligible_count, mut want_threaded) = (0usize, false);
+        let (mut eligible_count, mut want_threaded, mut want_independent) = (0usize, false, false);
         for cap in &self.frame_captures {
             if let CapturedLayer::Eligible { spec, .. } = cap {
                 eligible_count += 1;
                 want_threaded |= spec.prefer_threaded;
+                want_independent |= spec.independent_present;
             }
         }
         if eligible_count > 0 {
-            self.ensure_executor_mode(want_threaded);
+            self.ensure_executor_mode(want_threaded, want_independent);
         }
 
         let viewport_changed =
@@ -290,6 +291,7 @@ impl PresentBridge {
             opacity: spec.opacity,
             force_isolated: spec.force_isolated,
             pinned_for_composition: spec.pinned_for_composition,
+            independent_present: spec.independent_present,
             scroll: spec.scroll,
             last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
             resource_fences,

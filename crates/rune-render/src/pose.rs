@@ -21,7 +21,12 @@ use std::sync::atomic::Ordering;
 mod binds;
 mod chrome;
 mod encode;
+#[cfg(not(target_arch = "wasm32"))]
+mod lease;
 mod types;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use lease::PoseLeaseEncoder;
 
 use rune_present::{LayerContentKey, PosePlan, PoseSubmit, RetainedLayerId};
 use rune_text::Atlas;
@@ -406,3 +411,7 @@ impl Renderer {
 #[cfg(test)]
 #[path = "pose_tests.rs"]
 mod pose_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "pose/lease_tests.rs"]
+mod lease_tests;

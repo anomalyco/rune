@@ -309,6 +309,15 @@ impl PresenterEngine {
         discarded
     }
 
+    pub(crate) fn set_history_capacity(&mut self, capacity: usize) {
+        let cap = capacity.clamp(1, crate::types::MAX_HISTORY_CAPACITY);
+        self.config.history_capacity = cap;
+        self.history.set_capacity(cap);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.push_ring_delta(RingDelta::SetCapacity(cap));
+        self.stats.history_evictions = self.history.evictions();
+    }
+
     pub(crate) fn shutdown(&mut self) {
         self.step_and_run(PresentEvent::Shutdown);
     }

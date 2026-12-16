@@ -152,6 +152,9 @@ pub(super) fn run_worker(
                 Command::RecordGpuMs { gpu_ms } => {
                     engine.record_gpu_ms(gpu_ms);
                 }
+                Command::SetHistoryCapacity { capacity } => {
+                    engine.set_history_capacity(capacity);
+                }
                 Command::Sync { ticket } => {
                     highest_sync = Some(highest_sync.map_or(ticket, |prev| prev.max(ticket)));
                 }

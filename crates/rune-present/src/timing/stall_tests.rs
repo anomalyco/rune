@@ -20,6 +20,21 @@ fn drawn(seq: u64, base: Instant, us: u64) -> EncodedAttempt {
         at: at_us(base, us),
         outcome: FrameOutcome::Drawn,
         skipped: None,
+        present_frame_id: None,
+        drawable_seq: None,
+        translation_x_bits: None,
+    }
+}
+
+fn drawn_pose(seq: u64, base: Instant, us: u64, fid: u64, dseq: u64, x: f32) -> EncodedAttempt {
+    EncodedAttempt {
+        seq,
+        at: at_us(base, us),
+        outcome: FrameOutcome::Drawn,
+        skipped: None,
+        present_frame_id: Some(FrameId(fid)),
+        drawable_seq: Some(dseq),
+        translation_x_bits: Some(x.to_bits()),
     }
 }
 
@@ -208,30 +223,45 @@ fn separates_skipped_reasons_unknown_intermediates_and_unavailable_feedback() {
             at: at_us(base, 55_000),
             outcome: FrameOutcome::Unchanged,
             skipped: None,
+            present_frame_id: None,
+            drawable_seq: None,
+            translation_x_bits: None,
         },
         EncodedAttempt {
             seq: 3,
             at: at_us(base, 60_000),
             outcome: FrameOutcome::Skipped,
             skipped: Some(FrameSkip::Timeout),
+            present_frame_id: None,
+            drawable_seq: None,
+            translation_x_bits: None,
         },
         EncodedAttempt {
             seq: 4,
             at: at_us(base, 65_000),
             outcome: FrameOutcome::Skipped,
             skipped: Some(FrameSkip::Covered),
+            present_frame_id: None,
+            drawable_seq: None,
+            translation_x_bits: None,
         },
         EncodedAttempt {
             seq: 5,
             at: at_us(base, 70_000),
             outcome: FrameOutcome::Skipped,
             skipped: Some(FrameSkip::Surface),
+            present_frame_id: None,
+            drawable_seq: None,
+            translation_x_bits: None,
         },
         EncodedAttempt {
             seq: 6,
             at: at_us(base, 72_000),
             outcome: FrameOutcome::Skipped,
             skipped: None,
+            present_frame_id: None,
+            drawable_seq: None,
+            translation_x_bits: None,
         },
         drawn(7, base, 75_000),
         drawn(8, base, 85_000),
@@ -277,6 +307,9 @@ fn separates_skipped_reasons_unknown_intermediates_and_unavailable_feedback() {
             at: at_us(base, 60_000),
             outcome: FrameOutcome::Skipped,
             skipped: Some(FrameSkip::Timeout),
+            present_frame_id: None,
+            drawable_seq: None,
+            translation_x_bits: None,
         },
         drawn(3, base, 105_000),
     ];
@@ -434,4 +467,120 @@ fn unresolved_stage1_window_is_tracked_separately_from_verified_zero() {
     assert_eq!(all_unresolved.trials, 1);
     assert_eq!(all_unresolved.unresolved_stage1, 1);
     assert_eq!(all_unresolved.resolved_stage1_trials(), 0);
+}
+
+#[test]
+fn post_entry_changed_positive_presents_rejects_prequeued_same_pose_and_boundaries() {
+    let base = now();
+    let window = StallTrialWindow {
+        start: at_us(base, 100_000),
+        nominal_duration: Duration::from_millis(50),
+        actual_callback: Duration::from_millis(50),
+        start_s: None,
+        end_s: None,
+        evicted_before: 0,
+        evicted_after: None,
+    };
+
+    let attempts = vec![
+        drawn_pose(1, base, 80_000, 1, 1, -0.0),
+        drawn_pose(2, base, 95_000, 2, 2, 20.0),
+        drawn_pose(3, base, 100_000, 3, 3, 0.0),
+        drawn_pose(4, base, 110_000, 4, 4, 35.0),
+        drawn_pose(5, base, 118_000, 5, 5, 35.0),
+        drawn_pose(6, base, 125_000, 6, 6, 50.0),
+        drawn_pose(7, base, 132_000, 7, 7, 65.0),
+        drawn_pose(8, base, 140_000, 8, 8, 80.0),
+        drawn_pose(9, base, 150_000, 9, 9, 95.0),
+    ];
+    let feedback = HashMap::from([
+        (1, PresentFeedback::Positive(at_us(base, 90_000))),
+        (2, PresentFeedback::Positive(at_us(base, 105_000))),
+        (3, PresentFeedback::Positive(at_us(base, 112_000))),
+        (4, PresentFeedback::Positive(at_us(base, 120_000))),
+        (5, PresentFeedback::Positive(at_us(base, 128_000))),
+        (6, PresentFeedback::NoneReported),
+        (7, PresentFeedback::Positive(at_us(base, 142_000))),
+        (8, PresentFeedback::Positive(at_us(base, 150_000))),
+        (9, PresentFeedback::Positive(at_us(base, 149_000))),
+    ]);
+
+    let s = analyze_stall_trial(&window, &[], &attempts, &feedback);
+    assert_eq!(s.pre_entry_positive_presents, 1);
+    assert_eq!(s.post_entry_positive_presents, 5);
+    assert_eq!(s.post_entry_changed_positive_presents, 2);
+
+    // Signed zero normalization: -0.0 -> +0.0 is not a changed pose.
+    let zero_attempts = vec![
+        drawn_pose(1, base, 90_000, 1, 1, -0.0),
+        drawn_pose(2, base, 105_000, 2, 2, 0.0),
+    ];
+    let zero_fb = HashMap::from([
+        (1, PresentFeedback::Positive(at_us(base, 95_000))),
+        (2, PresentFeedback::Positive(at_us(base, 115_000))),
+    ]);
+    assert_eq!(
+        analyze_stall_trial(&window, &[], &zero_attempts, &zero_fb)
+            .post_entry_changed_positive_presents,
+        0
+    );
+
+    // Without any confirmed pre-entry pose, post-entry positives fail closed to 0.
+    let no_pre = vec![drawn_pose(1, base, 105_000, 1, 1, 25.0)];
+    let no_pre_fb = HashMap::from([(1, PresentFeedback::Positive(at_us(base, 115_000)))]);
+    let s_no_pre = analyze_stall_trial(&window, &[], &no_pre, &no_pre_fb);
+    assert_eq!(s_no_pre.post_entry_positive_presents, 1);
+    assert_eq!(s_no_pre.post_entry_changed_positive_presents, 0);
+
+    let arm = summarize_arm(&[s, s_no_pre]);
+    assert_eq!(arm.total_post_entry_changed_positive_presents, 2);
+}
+
+#[test]
+fn prequeued_drawable_presenting_at_or_after_start_does_not_set_baseline() {
+    let base = now();
+    let window = StallTrialWindow {
+        start: at_us(base, 100_000),
+        nominal_duration: Duration::from_millis(50),
+        actual_callback: Duration::from_millis(50),
+        start_s: None,
+        end_s: None,
+        evicted_before: 0,
+        evicted_after: None,
+    };
+
+    // Only prequeued frames (at < start) whose presentations land at/after start -> fail closed.
+    let only_prequeued = vec![
+        drawn_pose(1, base, 90_000, 1, 1, 10.0),
+        drawn_pose(2, base, 95_000, 2, 2, 20.0),
+        drawn_pose(3, base, 105_000, 3, 3, 35.0),
+    ];
+    let fb_only = HashMap::from([
+        (1, PresentFeedback::Positive(at_us(base, 100_000))),
+        (2, PresentFeedback::Positive(at_us(base, 104_000))),
+        (3, PresentFeedback::Positive(at_us(base, 115_000))),
+    ]);
+    let s_only = analyze_stall_trial(&window, &[], &only_prequeued, &fb_only);
+    assert_eq!(s_only.pre_entry_positive_presents, 2);
+    assert_eq!(s_only.post_entry_positive_presents, 1);
+    assert_eq!(s_only.post_entry_changed_positive_presents, 0);
+
+    // A prequeued frame presenting after start must not overwrite an earlier ts < start baseline:
+    // redrawing the true pre-pause pose (10.0) is rejected, while advancing to 20.0 counts once.
+    let with_true_base = vec![
+        drawn_pose(1, base, 80_000, 1, 1, 10.0),
+        drawn_pose(2, base, 95_000, 2, 2, 20.0),
+        drawn_pose(3, base, 105_000, 3, 3, 10.0),
+        drawn_pose(4, base, 112_000, 4, 4, 20.0),
+    ];
+    let fb_true = HashMap::from([
+        (1, PresentFeedback::Positive(at_us(base, 90_000))),
+        (2, PresentFeedback::Positive(at_us(base, 104_000))),
+        (3, PresentFeedback::Positive(at_us(base, 114_000))),
+        (4, PresentFeedback::Positive(at_us(base, 122_000))),
+    ]);
+    let s_true = analyze_stall_trial(&window, &[], &with_true_base, &fb_true);
+    assert_eq!(s_true.pre_entry_positive_presents, 1);
+    assert_eq!(s_true.post_entry_positive_presents, 2);
+    assert_eq!(s_true.post_entry_changed_positive_presents, 1);
 }

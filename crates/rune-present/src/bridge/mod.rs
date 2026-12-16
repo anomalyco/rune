@@ -44,6 +44,13 @@ pub use pose::{ArmAttemptEvent, ArmAttemptState, step_arm_attempt};
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
 const MAX_PENDING_HOST_FRAMES: usize = 64;
 
+/// Native callback invoked on the `ThreadedPresenter` worker thread (with zero internal presenter
+/// locks held) before waking the host. Returning `true` indicates the callback handled the frame
+/// (e.g. an active off-UI-thread Metal pose lease) and suppresses the coalesced host wake.
+#[cfg(not(target_arch = "wasm32"))]
+pub type BridgeFrameHook =
+    Arc<dyn Fn(&super::frame::PresentedFrame) -> bool + Send + Sync + 'static>;
+
 static BRIDGE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.present.bridge");
 
 struct BridgeGauge(procwatch::Lease);
@@ -94,6 +101,7 @@ struct CommittedLayerMeta {
     opacity: f32,
     force_isolated: bool,
     pinned_for_composition: bool,
+    independent_present: bool,
     scroll: Option<ScrollConfig>,
     last_scroll_impulse_seq: Option<u64>,
     resource_fences: Arc<[ResourceFence]>,
@@ -191,6 +199,9 @@ pub struct PresentBridge {
     virtual_clock: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     refresh_hz: f64,
+    history_capacity: usize,
+    host_supports_present_feedback: bool,
+    has_confirmed_frame: bool,
     viewport: PresentRect,
     dpi_scale: f32,
     scene_gen: SceneGeneration,
@@ -311,6 +322,9 @@ pub struct PresentBridge {
     /// updates in place without ever destroying or respawning the background thread.
     #[cfg(not(target_arch = "wasm32"))]
     host_waker: Arc<Mutex<Option<rune_core::Waker>>>,
+    /// Optional per-frame worker observer hook (e.g. active off-UI-thread Metal pose lease).
+    #[cfg(not(target_arch = "wasm32"))]
+    frame_hook: Arc<Mutex<Option<BridgeFrameHook>>>,
     /// Coalescing flag preventing repeated worker wakes from flooding the host event loop.
     #[cfg(not(target_arch = "wasm32"))]
     wake_pending: Arc<AtomicBool>,
@@ -338,10 +352,13 @@ impl PresentBridge {
         epoch: Instant,
     ) -> Self {
         let refresh_hz = 120.0;
-        let cfg = Self::build_config(refresh_hz, virtual_clock);
+        let history_capacity = super::types::DEFAULT_HISTORY_CAPACITY;
+        let cfg = Self::build_config(refresh_hz, virtual_clock, history_capacity);
         let scale = sanitize_scale(dpi_scale);
         #[cfg(not(target_arch = "wasm32"))]
         let host_waker = Arc::new(Mutex::new(None));
+        #[cfg(not(target_arch = "wasm32"))]
+        let frame_hook = Arc::new(Mutex::new(None));
         #[cfg(not(target_arch = "wasm32"))]
         let wake_pending = Arc::new(AtomicBool::new(false));
         let executor = Self::spawn_executor(
@@ -353,6 +370,8 @@ impl PresentBridge {
             #[cfg(not(target_arch = "wasm32"))]
             Arc::clone(&host_waker),
             #[cfg(not(target_arch = "wasm32"))]
+            Arc::clone(&frame_hook),
+            #[cfg(not(target_arch = "wasm32"))]
             Arc::clone(&wake_pending),
         );
         #[cfg(not(target_arch = "wasm32"))]
@@ -362,6 +381,9 @@ impl PresentBridge {
             epoch,
             virtual_clock,
             refresh_hz,
+            history_capacity,
+            host_supports_present_feedback: false,
+            has_confirmed_frame: false,
             viewport,
             dpi_scale: scale,
             scene_gen: SceneGeneration(0),
@@ -421,6 +443,8 @@ impl PresentBridge {
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
             host_waker,
+            #[cfg(not(target_arch = "wasm32"))]
+            frame_hook,
             #[cfg(not(target_arch = "wasm32"))]
             wake_pending,
             #[cfg(not(target_arch = "wasm32"))]
@@ -508,6 +532,72 @@ impl PresentBridge {
         self.pending_present
             .iter()
             .any(|p| p.drawable_seq.is_some())
+    }
+
+    /// Number of currently queued host drawable/frame correlations awaiting confirmation.
+    #[inline]
+    pub fn pending_present_count(&self) -> usize {
+        self.pending_present.len()
+    }
+
+    /// Highest `drawable_seq` currently awaiting scanout confirmation, if any.
+    #[inline]
+    pub fn max_pending_drawable_seq(&self) -> Option<u64> {
+        self.pending_present
+            .iter()
+            .filter_map(|p| p.drawable_seq)
+            .max()
+    }
+
+    /// Returns `true` when any live committed retained layer opted into `independent_present`.
+    #[inline]
+    pub fn has_independent_present_layer(&self) -> bool {
+        !self.contents.is_empty()
+            && self.contents.iter().any(|c| {
+                self.committed
+                    .get(&c.layer_id)
+                    .is_some_and(|m| m.independent_present)
+            })
+    }
+
+    /// Returns `true` when exactly one live retained layer exists and opted into
+    /// `independent_present`.
+    #[inline]
+    pub fn single_layer_wants_independent_present(&self) -> bool {
+        self.contents.len() == 1
+            && self
+                .committed
+                .get(&self.contents[0].layer_id)
+                .is_some_and(|m| m.independent_present)
+    }
+
+    /// Records whether the hosting window currently reports real scanout confirmation feedback.
+    #[inline]
+    pub fn set_host_supports_present_feedback(&mut self, supported: bool) {
+        self.host_supports_present_feedback = supported;
+    }
+
+    /// Returns `true` while an `independent_present` layer is live on a feedback-capable host
+    /// after Frame 1 confirms, requiring pointer and cursor hit-testing to resolve strictly
+    /// against confirmed frames (`allow_predicted_fallback = false`).
+    #[inline]
+    pub fn uses_confirmed_only_hits(&self) -> bool {
+        self.host_supports_present_feedback
+            && self.has_confirmed_frame
+            && self.has_independent_present_layer()
+    }
+
+    /// Updates cached composited/armed tracking after an off-UI-thread lease presents `frame_id`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn note_lease_frame_presented(&mut self, frame_id: FrameId, translation: Vec2) {
+        self.saved_composited_valid = false;
+        self.saved_composited_lens = None;
+        self.last_composited_frame_id = Some(frame_id);
+        if let Some(armed) = self.pose_state.armed_mut() {
+            armed.last_frame_id = frame_id;
+            armed.last_translation = translation;
+        }
     }
 
     /// Copies waiting host drawable sequences into `out` (used by Windows DXGI polling).

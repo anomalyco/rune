@@ -69,6 +69,7 @@ pub(crate) enum RingDelta {
     },
     InvalidateSurface(SurfaceGeneration),
     InvalidateDevice(DeviceGeneration),
+    SetCapacity(usize),
     DrainAll,
 }
 
@@ -253,13 +254,64 @@ impl PresentedFrameRing {
         self.slots.iter().map(RingSlot::materialize).collect()
     }
 
-    /// Pushes a newly submitted frame, evicting the oldest entry if at capacity.
+    /// Selects the lowest-priority slot index to evict: oldest `Discarded` first, then oldest
+    /// `Confirmed` strictly older than the newest `Confirmed` slot, then oldest `Submitted`.
+    /// Returns `None` only when the ring's sole slot is the newest `Confirmed` frame.
+    fn pick_eviction_index(&self) -> Option<usize> {
+        let newest_confirmed = self.slots.iter().rposition(RingSlot::is_confirmed);
+        self.slots
+            .iter()
+            .position(RingSlot::is_discarded)
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .position(|(i, s)| s.is_confirmed() && Some(i) != newest_confirmed)
+            })
+            .or_else(|| self.slots.iter().position(|s| s.status == FrameStatus::Submitted))
+    }
+
+    /// Updates the ring capacity (clamped to `1..=MAX_HISTORY_CAPACITY`), evicting lowest-priority
+    /// slots if shrinking without evicting the newest `Confirmed` slot.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        let cap = capacity.clamp(1, MAX_HISTORY_CAPACITY);
+        if cap == self.capacity {
+            return;
+        }
+        self.capacity = cap;
+        while self.slots.len() > self.capacity {
+            let Some(victim) = self.pick_eviction_index() else {
+                break;
+            };
+            self.evicted_any = true;
+            if self.slots.remove(victim).is_some() {
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        if self.slots.capacity() < self.capacity {
+            self.slots.reserve(self.capacity - self.slots.len());
+        }
+        self.update_gauge();
+    }
+
+    /// Pushes a newly submitted frame, evicting `Discarded`, then older `Confirmed` (never the
+    /// newest `Confirmed`), then `Submitted` when at capacity.
     pub fn push(&mut self, frame: Arc<PresentedFrame>) -> Option<Arc<PresentedFrame>> {
         self.current_surface_gen = self.current_surface_gen.max(frame.surface_gen);
         self.current_device_gen = self.current_device_gen.max(frame.device_gen);
         let evicted = if self.slots.len() >= self.capacity {
+            let victim = match self.pick_eviction_index() {
+                Some(idx) => Some(idx),
+                None if frame.status == FrameStatus::Confirmed && !self.slots.is_empty() => Some(0),
+                None => {
+                    // Never evict the sole newest Confirmed slot for an unconfirmed/discarded frame.
+                    self.evicted_any = true;
+                    self.evictions = self.evictions.saturating_add(1);
+                    return Some(frame);
+                }
+            };
             self.evicted_any = true;
-            let popped = self.slots.pop_front().map(|s| s.frame);
+            let popped = victim.and_then(|idx| self.slots.remove(idx)).map(|s| s.frame);
             if popped.is_some() {
                 self.evictions = self.evictions.saturating_add(1);
             }
@@ -357,6 +409,9 @@ impl PresentedFrameRing {
             }
             RingDelta::InvalidateDevice(device_gen) => {
                 self.invalidate_device(device_gen);
+            }
+            RingDelta::SetCapacity(cap) => {
+                self.set_capacity(cap);
             }
             RingDelta::DrainAll => {
                 self.clear();

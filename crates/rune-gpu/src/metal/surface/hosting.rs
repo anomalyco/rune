@@ -3,6 +3,9 @@
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::{msg_send, rc::{Retained, autoreleasepool}, runtime::{NSObject, NSObjectProtocol}, sel};
 #[cfg(target_os = "macos")]
+use std::sync::atomic::Ordering;
+
+#[cfg(target_os = "macos")]
 use objc2::{rc::Weak, runtime::ProtocolObject};
 use objc2_quartz_core::CALayer;
 #[cfg(target_os = "macos")]
@@ -40,6 +43,9 @@ impl MetalSurface {
     /// stops its display link while the app is in the background, so there is nothing to check.
     #[cfg(target_os = "macos")]
     pub(super) fn is_occluded(&self) -> bool {
+        if self.off_main_lease.load(Ordering::Acquire) {
+            return self.host_occluded.load(Ordering::Acquire);
+        }
         let Some(_mtm) = occlusion_main_thread() else {
             return false;
         };

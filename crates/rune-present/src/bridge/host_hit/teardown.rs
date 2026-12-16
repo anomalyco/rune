@@ -130,8 +130,11 @@ impl PresentBridge {
 
     /// Shuts down the active executor, joining any native presenter thread cleanly.
     pub fn shutdown(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.set_frame_hook(None);
         self.shutdown_executor_only();
         self.pending_present.clear();
+        self.has_confirmed_frame = false;
         self.open_capture = None;
         self.frame_captures.clear();
         self.drained_z_slots.clear();

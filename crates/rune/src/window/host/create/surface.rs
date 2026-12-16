@@ -16,6 +16,8 @@ impl Host {
     /// strikes, evicts `gpu_pool` when unshared or lost, invalidates text and image GPU residency
     /// for lazy re-upload on restore, and triggers `maybe_trim_heap()`.
     pub(in crate::window) fn release_live_gpu(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         self.assert_no_live_frame_texture();
         if let Some(w) = self.win.as_mut() {
             w.stop_pacing();
@@ -130,6 +132,8 @@ impl Host {
 
     #[allow(unsafe_code)]
     pub(in crate::window) fn reattach(&mut self, mode: crate::gpu::fallback::GpuMode) -> Result<(), ReattachError> {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         self.assert_no_live_frame_texture();
         if self.is_terminal_gpu_policy() {
             return Err(ReattachError::other("terminal GPU loss policy refuses device replacement"));

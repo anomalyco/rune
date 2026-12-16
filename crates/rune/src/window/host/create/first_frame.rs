@@ -287,7 +287,8 @@ impl Host {
         let has_pending_after = self.after_presented.has_pending_drawable()
             || self.app.rt().has_pending_after_presented()
             || self.app.rt().wants_present_feedback()
-            || self.app.rt().has_pending_present_confirmations();
+            || self.app.rt().has_pending_present_confirmations()
+            || self.has_metal_pose_lease_or_undrained();
         let Some(w) = self.win.as_mut() else { return };
         let has_persistent_log = self.present_log.is_some()
             || crate::window::surface::present_mode_implies_vsync(w.config.present_mode);
