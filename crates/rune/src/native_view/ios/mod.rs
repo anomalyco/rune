@@ -573,7 +573,7 @@ impl NativeViews {
             *self.dispatch.slots.borrow_mut() =
                 self.tracked.iter().map(|t| (t.id, t.weak.clone())).collect();
             if reclaim && !self.dispatch.has_pending_enter() {
-                self.schedule_focus_inner(parent, ResponderCommand::Reclaim { view: None });
+                self.schedule_focus(parent, ResponderCommand::Reclaim { view: None });
             }
             self.shown.clear();
             tx.commit();
@@ -627,7 +627,7 @@ impl NativeViews {
             inner.backend.set_inbox(weak_inbox);
             inner.backend.apply_state(prev.as_ref(), &state);
             if went_inert && !self.dispatch.has_pending_enter() {
-                self.schedule_focus_inner(parent, ResponderCommand::Reclaim { view: Some(draw.view_id) });
+                self.schedule_focus(parent, ResponderCommand::Reclaim { view: Some(draw.view_id) });
             }
             visible_clips.push(clip.as_ptr());
             seen_ids.push(draw.view_id);
@@ -651,7 +651,7 @@ impl NativeViews {
         *self.dispatch.parent.borrow_mut() =
             unsafe { Retained::retain_raw(ptr::from_ref(parent).cast_mut()) };
         if reclaim && !self.dispatch.has_pending_enter() {
-            self.schedule_focus_inner(parent, ResponderCommand::Reclaim { view: None });
+            self.schedule_focus(parent, ResponderCommand::Reclaim { view: None });
         }
 
         if visible_clips.len() > 1 && !subview_order_matches(&host, &visible_clips) {
