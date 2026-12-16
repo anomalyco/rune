@@ -1,0 +1,1 @@
+- A row arriving inside an opening group now moves the content below it smoothly instead of pushing it down by a full row when the group finishes opening.

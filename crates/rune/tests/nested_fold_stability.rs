@@ -592,3 +592,47 @@ fn folding_card_keeps_its_inset_and_only_feathers_hidden_content() {
     }
     assert!(moving.iter().all(|&ticks| ticks >= 4), "{moving:?}");
 }
+
+#[test]
+fn a_new_step_rides_the_group_while_it_is_opening() {
+    fn view(count: &usize, _: &mut Cx<usize>) -> El {
+        let spring = rune::Spring::new(0.20, 0.0);
+        let mut group = col().key("group").w_full().fold_glide(spring)
+            .child(el().w_full().h(39.0));
+        if *count > 0 {
+            let mut steps = col().key("steps").w_full().growth(GrowthSpec::default());
+            for i in 0..*count {
+                steps = steps.child(col().key(format!("step-{i}")).w_full().fold_glide(spring)
+                    .child(el().w_full().h(32.0)));
+            }
+            group = group.child(steps);
+        }
+        col().size(360.0, 440.0).scroll(ScrollSpec::stick_bottom()).child(
+            col().w_full().growth(GrowthSpec::default())
+                .child(group).child(el().key("status").w_full().h(24.0)),
+        )
+    }
+
+    // A third step arrives 13 ticks into a two-step disclosure. The group
+    // must keep opening while the step grows, not reveal it all at once.
+    let mut rt = Runtime::new(0, view, (360.0, 440.0), Env::new(true, 2.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.update(|count, tx| { *count = 2; tx.animated(); });
+    let mut last = 39.0;
+    let mut peak = (0.0_f32, 0);
+    for tick in 0..100 {
+        if tick == 13 {
+            rt.update(|count, tx| { *count = 3; tx.animated(); });
+        }
+        rt.frame(1.0 / 120.0);
+        let shown = find_el(&rt.elements(), "status").rect[1];
+        assert!(shown >= last - 0.01, "tick {tick}: {last} -> {shown}");
+        if shown - last > peak.0 { peak = (shown - last, tick); }
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        last = shown;
+    }
+    assert!((last - 135.0).abs() < 0.01, "group ended at {last}");
+    assert!(peak.0 < 8.0, "group jumped {} pt at tick {}", peak.0, peak.1);
+}

@@ -320,6 +320,28 @@ impl GrowTrack {
         remaining.abs() <= distance && self.v.abs() <= speed
     }
 
+    /// Move this fold's height coordinates by a change in its children's
+    /// unrevealed height. They own that motion; our spring keeps its distance
+    /// to the landing point and our contents keep their lift.
+    #[doc(hidden)]
+    pub fn shift_nested_height(&mut self, delta: f64) {
+        if !delta.is_finite() { return; }
+        let shift = |h: f32| (f64::from(h) + delta).max(0.0) as f32;
+        let old_h = self.h;
+        self.set_exact_h((self.exact_h() + delta).max(0.0));
+        self.target = shift(self.target);
+        match &mut self.stage {
+            Stage::Free => {}
+            Stage::StopAt(at) | Stage::RideTo(at) => *at = shift(*at),
+        }
+        let dy = self.h - old_h;
+        match &mut self.lift {
+            Lift::None => {}
+            Lift::Riding { pinned } => *pinned += dy,
+            Lift::Easing { a, b } => *a -= *b * dy,
+        }
+    }
+
     pub fn retarget(&mut self, target: f32) {
         if !target.is_finite() {
             return;
@@ -760,6 +782,8 @@ impl GrowTrack {
 
 #[cfg(test)]
 mod cadence_tests;
+#[cfg(test)]
+mod nested_tests;
 #[cfg(test)]
 mod tests;
 

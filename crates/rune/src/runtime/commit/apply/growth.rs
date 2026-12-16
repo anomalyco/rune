@@ -436,8 +436,7 @@ impl RuntimeCore {
                 // siblings below an inner fold.
                 let delta_d = cur_d - prev_d;
                 if !is_new && delta_d.abs() > 1e-6 {
-                    g.set_exact_h((g.exact_h() + delta_d).max(0.0));
-                    g.target = (f64::from(g.target) + delta_d).max(0.0) as f32;
+                    g.shift_nested_height(delta_d);
                 }
                 // Only a width/scale rewrap may shrink an active streaming row, including
                 // when fresh text arrives in the same frame as the resize.
