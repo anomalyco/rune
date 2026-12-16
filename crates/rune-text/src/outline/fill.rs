@@ -137,7 +137,7 @@ pub fn share_rows_into(fills: &[QueuedFill], scratch: &mut RowGroupsScratch) {
         let key = [f.record, f.hint, f.scale.to_bits(), f.radius.to_bits(), f.coverage, q.rect[3], f.pen[1].to_bits()];
         scratch.entries.push((key, i as u32));
     }
-    scratch.entries.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut scratch.entries, |a, b| a < b);
     let mut start = 0u32;
     let mut prev = scratch.entries[0].0;
     for &(key, idx) in &scratch.entries {

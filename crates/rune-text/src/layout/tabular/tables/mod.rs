@@ -193,7 +193,7 @@ fn collect_active_lookups(
         }
     }
 
-    lookups.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut lookups, |a, b| a < b);
     lookups.dedup();
     Some(lookups)
 }

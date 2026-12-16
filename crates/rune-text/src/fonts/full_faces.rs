@@ -614,7 +614,7 @@ impl TextSystem {
                     declared,
                 ),
             };
-            ids.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut ids, |a, b| a < b);
             for id in ids {
                 if *mode == RegisterMode::Replace
                     && self

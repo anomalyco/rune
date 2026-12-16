@@ -228,7 +228,7 @@ impl ShapeScratch {
             }
         }
         if self.no_wrap.len() > 1 {
-            self.no_wrap.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut self.no_wrap, |a, b| a < b);
             // Merge overlapping ranges, keeping touching adjacent ranges separate so a soft break
             // right at their shared boundary remains allowed.
             self.no_wrap.dedup_by(|next, prev| if next.0 < prev.1 { prev.1 = prev.1.max(next.1); true } else { false });

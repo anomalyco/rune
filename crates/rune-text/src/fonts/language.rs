@@ -345,7 +345,7 @@ fn order(names: &[Option<String>], writing: &Writing) -> Vec<usize> {
         .filter_map(|(i, name)| Some((draws(writing, name.as_deref()?)?, i)))
         .collect();
     // Each index `i` is unique, so the pair order is total: unstable is exact.
-    preferred.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut preferred, |a, b| a < b);
     let mut taken = vec![false; names.len()];
     let mut out: Vec<usize> = Vec::with_capacity(names.len());
     out.extend(preferred.into_iter().map(|(_, i)| {

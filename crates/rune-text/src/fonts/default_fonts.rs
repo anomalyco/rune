@@ -258,7 +258,7 @@ pub(crate) fn register_bundled_inter_mask(
             weight,
             faces,
         );
-        added.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
         registered.extend(added);
     }
     registered
@@ -284,7 +284,7 @@ pub(crate) fn register_web_boot_fonts_with(
     });
     for data in fonts {
         let mut added = face_weights::register_with(collection, family_aliases, data, faces);
-        added.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
         registered.extend(added);
     }
     // A web app's own fonts first: each embedded family fills in only when the app brought
@@ -304,7 +304,7 @@ pub(crate) fn register_web_boot_fonts_with(
                 faces,
             );
             if fonts.is_empty() {
-                added.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
                 registered.extend(added);
             }
         }
@@ -325,7 +325,7 @@ pub(crate) fn register_web_boot_fonts_with(
         let mut added =
             face_weights::register_with(collection, family_aliases, EMBEDDED_MONO_BYTES, faces);
         if fonts.is_empty() {
-            added.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
             registered.extend(added);
         }
     }
@@ -352,7 +352,7 @@ pub(crate) fn register_bundled_fonts(
                 weight,
                 faces,
             );
-            added.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
             registered.extend(added);
         }
         registered
@@ -427,13 +427,13 @@ pub(crate) fn register_boot_fonts_with(
                     weight,
                     faces,
                 );
-                added.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
                 registered.extend(added);
             }
         } else {
             for data in fonts {
                 let mut added = face_weights::register_with(collection, family_aliases, data, faces);
-                added.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
                 registered.extend(added);
             }
         }

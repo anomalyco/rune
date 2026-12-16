@@ -18,7 +18,7 @@ pub fn system_font_files(fragments: &[&str]) -> Vec<std::path::PathBuf> {
         .collect();
     // Every path is distinct (`walk_font_dirs` dedups them), so no two entries compare equal
     // and the unstable sort's order is the stable one's, without its merge scratch.
-    files.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut files, |a, b| a < b);
     files.into_iter().map(|(_, path)| path.clone()).collect()
 }
 

@@ -452,7 +452,7 @@ pub(crate) fn register_blob(
     let registered = collection.register_fonts(blob.clone(), None);
     aliases.record_faces(collection, blob.as_ref(), &registered);
     let mut added: Vec<FamilyId> = registered.into_iter().map(|(id, _)| id).collect();
-    added.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
     added.dedup();
     added
 }
