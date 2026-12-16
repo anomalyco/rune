@@ -191,24 +191,25 @@ pub(crate) fn parse_html_with(
 
             if !is_closing
                 && let Some(pat) = match tag {
-                    "script" => Some("</script"),
-                    "style" => Some("</style"),
-                    "head" => Some("</head"),
+                    "script" => Some(&b"</script"[..]),
+                    "style" => Some(&b"</style"[..]),
+                    "head" => Some(&b"</head"[..]),
                     _ => None,
                 }
             {
                 if !self_closing {
-                    // Skip until matching `</tag>` (case-insensitive)
+                    // Skip until matching `</tag>` (case-insensitive) on raw bytes so multi-byte
+                    // UTF-8 inside rawtext is never sliced mid-character, requiring a tag delimiter
+                    // immediately after `pat` so `</scripture>` / `</stylex>` do not close early.
                     let mut search = i;
                     let mut found = None;
-                    while search + pat.len() <= bytes.len() {
-                        if html[search..].len() >= pat.len()
-                            && html.is_char_boundary(search)
-                            && html.is_char_boundary(search + pat.len())
-                            && html[search..search + pat.len()].eq_ignore_ascii_case(pat)
+                    while search + pat.len() < bytes.len() {
+                        let after = search + pat.len();
+                        if bytes[search..after].eq_ignore_ascii_case(pat)
+                            && (matches!(bytes[after], b'>' | b'/') || bytes[after].is_ascii_whitespace())
                         {
                             // No `>` after this means none after any later match either.
-                            found = html[search + pat.len()..].find('>').map(|gt| search + pat.len() + gt + 1);
+                            found = bytes[after..].iter().position(|&b| b == b'>').map(|gt| after + gt + 1);
                             break;
                         }
                         search += 1;
