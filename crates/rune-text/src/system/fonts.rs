@@ -238,6 +238,7 @@ impl TextSystem {
             line_scan: None,
             ascii: FxHashMap::default(),
             tabular: Default::default(),
+            incremental_edit: Default::default(),
             runs: Cache::with_tracker(layout_tracker),
             generation: 0,
             shaped_epoch: 0,

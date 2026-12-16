@@ -208,20 +208,63 @@ impl Shaper {
         let char_count = analysis.char_info().len();
         self.face_buckets.begin_shape();
         self.seg_scratch.on_shape_text_start(char_count);
-        let segments = itemize_segments(text, analysis, flattened, inline_boxes);
+        let segments = itemize_segments_in(text, 0..text.len(), analysis, flattened, inline_boxes);
         let mut grew = false;
         for seg in segments {
             let style = &flattened.styles[seg.style_index as usize];
-            self.shape_segment(
+            let _ = self.shape_segment(
                 text, analysis, flattened, style, seg.style_index,
                 seg.byte_range, seg.char_range, seg.script, seg.bidi_level,
-                collection, builder, &mut grew,
+                collection, builder, &mut grew, true, None,
             );
         }
         let shrunk = self.seg_scratch.on_shape_text_end(char_count);
         if grew || shrunk || self.retained_bytes() != self.last_reported_bytes {
             self.sync_retained_bytes();
         }
+    }
+
+    /// Shapes only `win_byte_range` of `full_text` into `builder` using true pre/post context
+    /// from `full_text` and exact `whole_text = (0..full_text.len())` without touching
+    /// `SegmentedAsciiScratch`. Returns `false` to abort if an unseen face outside
+    /// `verified_faces` is selected.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_window_into(
+        &mut self,
+        full_text: &str,
+        win_byte_range: Range<usize>,
+        analysis: &Analysis,
+        default_span: &SpanInput<'_>,
+        collection: &FontCollection,
+        verified_faces: Option<&[(u64, u32)]>,
+        builder: &mut ShapedParagraphBuilder,
+    ) -> bool {
+        if win_byte_range.is_empty() { return true; }
+        self.face_buckets.begin_shape();
+        let flattened = FlattenedSpans {
+            styles: super::spans::FlattenedStyles::Single([default_span.clone()]),
+            runs: &[],
+            char_style_indices: &[],
+            has_multiple_styles: false,
+        };
+        let segments = itemize_segments_in(full_text, win_byte_range, analysis, &flattened, &[]);
+        let mut grew = false;
+        let mut ok = true;
+        for seg in segments {
+            let style = &flattened.styles[seg.style_index as usize];
+            if !self.shape_segment(
+                full_text, analysis, &flattened, style, seg.style_index,
+                seg.byte_range, seg.char_range, seg.script, seg.bidi_level,
+                collection, builder, &mut grew, false, verified_faces,
+            ) {
+                ok = false;
+                break;
+            }
+        }
+        if grew || self.retained_bytes() != self.last_reported_bytes {
+            self.sync_retained_bytes();
+        }
+        ok
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -239,7 +282,9 @@ impl Shaper {
         collection: &FontCollection,
         builder: &mut ShapedParagraphBuilder,
         grew: &mut bool,
-    ) {
+        allow_segmented_ascii: bool,
+        verified_faces: Option<&[(u64, u32)]>,
+    ) -> bool {
         let seg_text = &text[byte_range.clone()];
         let ascii_mask = (self.ascii_fast_path
             && bidi_level.is_ltr()
@@ -254,11 +299,14 @@ impl Shaper {
                     .iter()
                     .all(|&si| flattened.styles[si as usize].same_font_query_as(style));
             if uniform_font && let Some(matched) = self.select_ascii_face(collection, style, used_mask) {
+                if verified_faces.is_some_and(|vf| !vf.contains(&(matched.face.blob().id(), matched.face.index()))) {
+                    return false;
+                }
                 self.shape_single_run(
                     text, analysis, flattened, style, style_index,
-                    byte_range, char_range, script, bidi_level, matched, Some(used_mask), builder, grew,
+                    byte_range, char_range, script, bidi_level, matched, Some(used_mask), builder, grew, allow_segmented_ascii,
                 );
-                return;
+                return true;
             }
         }
 
@@ -282,6 +330,10 @@ impl Shaper {
                 collection, c_si, &c_style.families, c_style.attributes(), script, c_style.locale,
                 &self.cluster_scratch, &mut self.family_scratch, &mut self.face_buckets,
             ) else { c = g_end; continue; };
+            if verified_faces.is_some_and(|vf| !vf.contains(&(next_face.face.blob().id(), next_face.face.index()))) {
+                self.char_offsets_scratch = char_offsets;
+                return false;
+            }
             match &cur_face {
                 Some(prev) if prev.same_instance(&next_face) && prev.is_emoji == next_face.is_emoji => {}
                 Some(_) => {
@@ -290,7 +342,7 @@ impl Shaper {
                     let rs = flattened.char_style_index(rc.start);
                     self.shape_single_run(
                         text, analysis, flattened, &flattened.styles[rs as usize], rs,
-                        rb, rc, script, bidi_level, face, None, builder, grew,
+                        rb, rc, script, bidi_level, face, None, builder, grew, allow_segmented_ascii,
                     );
                     run_c_start = c;
                     cur_face = Some(next_face);
@@ -304,10 +356,11 @@ impl Shaper {
             let rs = flattened.char_style_index(rc.start);
             self.shape_single_run(
                 text, analysis, flattened, &flattened.styles[rs as usize], rs,
-                rb, rc, script, bidi_level, face, None, builder, grew,
+                rb, rc, script, bidi_level, face, None, builder, grew, allow_segmented_ascii,
             );
         }
         self.char_offsets_scratch = char_offsets;
+        true
     }
 
     fn select_ascii_face(&self, collection: &FontCollection, style: &SpanInput<'_>, used_mask: u128) -> Option<SelectedFace> {
@@ -337,6 +390,7 @@ impl Shaper {
         known_ascii_mask: Option<u128>,
         builder: &mut ShapedParagraphBuilder,
         grew: &mut bool,
+        allow_segmented_ascii: bool,
     ) {
         let direction = if bidi_level.is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight };
         let hb_script = script_to_harfrust(script);
@@ -386,7 +440,9 @@ impl Shaper {
                         self.ascii_hits += 1;
                         return;
                     }
-                    seg_plan = table.plan_segments(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, whole_text);
+                    if allow_segmented_ascii {
+                        seg_plan = table.plan_segments(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, whole_text);
+                    }
                 }
                 Some(AsciiTableState::Cold(runs)) => {
                     *runs = runs.saturating_add(1);
@@ -451,7 +507,9 @@ impl Shaper {
                         self.buffer = Some(buffer);
                         return;
                     }
-                    seg_plan = t.plan_segments(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, whole_text);
+                    if allow_segmented_ascii {
+                        seg_plan = t.plan_segments(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, whole_text);
+                    }
                 }
             }
         }
@@ -570,7 +628,13 @@ struct ItemizedSegment {
     bidi_level: BidiLevel,
 }
 
-fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<'_, '_>, inline_boxes: &[InlineBox]) -> Vec<ItemizedSegment> {
+fn itemize_segments_in(
+    text: &str,
+    byte_range: Range<usize>,
+    analysis: &Analysis,
+    flattened: &FlattenedSpans<'_, '_>,
+    inline_boxes: &[InlineBox],
+) -> Vec<ItemizedSegment> {
     let infos = analysis.char_info();
     let char_count = infos.len();
     if char_count == 0 { return Vec::new(); }
@@ -580,14 +644,15 @@ fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<
     {
         let style_index = flattened.runs.first().map_or(0, |r| r.style_index);
         return vec![ItemizedSegment {
-            byte_range: 0..text.len(), char_range: 0..char_count, style_index,
+            byte_range, char_range: 0..char_count, style_index,
             script: Script::from_bytes(*b"Latn"), bidi_level: BidiLevel::new(0),
         }];
     }
+    let slice = &text[byte_range.clone()];
     let mut out = Vec::new();
     let mut box_idx = 0_usize;
-    let mut chars = text.char_indices().enumerate().peekable();
-    let (mut seg_start_c, mut seg_start_b) = (0_usize, 0_usize);
+    let mut chars = slice.char_indices().enumerate().peekable();
+    let (mut seg_start_c, mut seg_start_b) = (0_usize, byte_range.start);
     while seg_start_c < char_count {
         let start_si = flattened.char_style_index(seg_start_c);
         let start_style = &flattened.styles[start_si as usize];
@@ -601,7 +666,8 @@ fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<
             box_idx += 1;
         }
         let (end_c, end_b) = loop {
-            let Some(&(ci, (bi, ch))) = chars.peek() else { break (char_count, text.len()) };
+            let Some(&(ci, (rel_bi, ch))) = chars.peek() else { break (char_count, byte_range.end) };
+            let bi = byte_range.start + rel_bi;
             while box_idx < inline_boxes.len() && inline_boxes[box_idx].is_transparent_overlay() {
                 box_idx += 1;
             }

@@ -58,13 +58,14 @@ mod splice_tests;
 mod tests;
 mod types;
 
-use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, lookup_edit_hint, next_line_start, with_isolates};
+use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, next_line_start, with_isolates};
 #[cfg(test)]
 use keying::reuse_bounds;
-pub(crate) use keying::LineScan;
+pub(crate) use keying::{LineScan, fx_hash_bytes, lookup_edit_hint};
 pub use keying::{common_end, common_start};
 pub use lazy::AsciiLine;
 pub(crate) use lazy::Lazy;
+pub(crate) use types::Top2Width;
 pub use types::*;
 use types::{inside, move_line_columns, no_wrap_ranges_in, pills_in, span_boxes_in, spans_in};
 

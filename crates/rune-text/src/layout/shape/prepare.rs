@@ -86,9 +86,9 @@ impl TextSystem {
     ) -> bool {
         if has_ctrl { return false; }
         let mut single: Option<(u64, u32, crate::fonts::blob::FontBlob)> = None;
-        for run in layout.lines().flat_map(|l| l.runs()) {
-            if run.font_size() <= 0.0 || crate::is_hidden_size(run.font_size()) { return false; }
-            let f = run.face();
+        for run in &layout.shaped.runs {
+            if run.font_size <= 0.0 || crate::is_hidden_size(run.font_size) { return false; }
+            let f = &layout.shaped.faces[run.face_id as usize];
             match &single {
                 Some((id, idx, _)) if *id == f.blob.id() && *idx == f.index => {}
                 Some(_) => return false,
@@ -106,32 +106,30 @@ impl TextSystem {
                     == predicted.unwrap_or(&[]))
     }
     /// Checks whether any shaped run requires `exact_spacings` (an AAT `trak` table or a
-    /// zero-size run with non-zero `base_spacing`), caching the last face ID across lines so
-    /// single-font wrapped paragraphs avoid `Rc<Trak>` clones and per-run subrange walks.
+    /// zero-size run with non-zero `base_spacing`), iterating Stage-1 `shaped.runs` (`O(R)`)
+    /// instead of wrapped visual lines (`O(L)`).
     pub(super) fn runs_need_exact_spacing(
         &mut self,
         layout: &BrokenParagraph,
         base_spacing: f32,
     ) -> bool {
         let mut last_face: Option<(u64, u32)> = None;
-        for line in layout.lines() {
-            for run in line.runs() {
-                if run.font_size() <= 0.0 {
-                    if base_spacing != 0.0 {
-                        return true;
-                    }
-                    continue;
-                }
-                let f = run.face();
-                let face = (f.blob.id(), f.index);
-                if last_face == Some(face) {
-                    continue;
-                }
-                if self.traks.has_trak(&f.blob, f.index) {
+        for run in &layout.shaped.runs {
+            if run.font_size <= 0.0 {
+                if base_spacing != 0.0 {
                     return true;
                 }
-                last_face = Some(face);
+                continue;
             }
+            let f = &layout.shaped.faces[run.face_id as usize];
+            let face = (f.blob.id(), f.index);
+            if last_face == Some(face) {
+                continue;
+            }
+            if self.traks.has_trak(&f.blob, f.index) {
+                return true;
+            }
+            last_face = Some(face);
         }
         false
     }

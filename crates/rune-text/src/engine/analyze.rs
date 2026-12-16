@@ -197,6 +197,61 @@ impl Analyzer {
         out.analyzed_text_len = Some(text.len());
     }
 
+    /// Analyzes only `win_byte_range` of `new_text` into `out` (`O(window)` work), counting only
+    /// `win_byte_range.len()` in [`Self::analyzed_bytes`] while setting `out.is_plain_ascii` to
+    /// `whole_text_is_plain_ascii` so downstream `AsciiShapeTable` checks match full-text shaping.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn analyze_window(
+        &mut self,
+        new_text: &str,
+        win_byte_range: std::ops::Range<usize>,
+        base_direction: BaseDirection,
+        mode: AnalysisMode,
+        line_break: LineBreakConfig,
+        no_wrap_ranges: &[(usize, usize)],
+        whole_text_is_plain_ascii: bool,
+        out: &mut Analysis,
+    ) {
+        let win_text = &new_text[win_byte_range];
+        self.analyze_calls = self.analyze_calls.saturating_add(1);
+        self.analyzed_bytes = self.analyzed_bytes.saturating_add(win_text.len());
+        out.clear();
+        if win_text.is_empty() {
+            if !mode.byte_order_ltr && base_direction == BaseDirection::Rtl {
+                out.paragraph_level = BidiLevel::new(1);
+            }
+            out.is_plain_ascii = whole_text_is_plain_ascii;
+            out.analyzed_text_len = None;
+            return;
+        }
+        let win_is_plain_ascii =
+            win_text.as_bytes().iter().all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'));
+        if mode.no_wrap {
+            self.analyze_no_wrap(win_text, base_direction, mode.byte_order_ltr, out);
+        } else if !(win_is_plain_ascii
+            && line_break.strictness != LineBreakStrictness::Anywhere
+            && line_break.word_break == WordBreakMode::Normal
+            && self.try_analyze_ascii_fast(
+                win_text,
+                base_direction,
+                mode.byte_order_ltr,
+                no_wrap_ranges,
+                out,
+            ))
+        {
+            self.analyze_full_icu(
+                win_text,
+                base_direction,
+                mode.byte_order_ltr,
+                line_break,
+                no_wrap_ranges,
+                out,
+            );
+        }
+        out.is_plain_ascii = whole_text_is_plain_ascii;
+        out.analyzed_text_len = None;
+    }
+
     fn analyze_no_wrap(&mut self, text: &str, base_dir: BaseDirection, byte_order_ltr: bool, out: &mut Analysis) {
         let data = UnicodeData::new();
         let mut needs_bidi = false;
@@ -407,7 +462,7 @@ fn push_dict_run(text: &str, start: usize, end: usize, lang: &'static str, sa: b
     runs.push((start, end, sa));
 }
 
-fn dict_language(script: IcuScript) -> Option<(&'static str, bool)> {
+pub(crate) fn dict_language(script: IcuScript) -> Option<(&'static str, bool)> {
     Some(match script {
         IcuScript::Thai => ("th", true),
         IcuScript::Lao => ("lo", true),

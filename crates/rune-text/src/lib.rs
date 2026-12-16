@@ -542,6 +542,8 @@ pub struct TextSystem {
     ascii: FxHashMap<u64, Option<Rc<paragraphs::AsciiLine>>>,
     /// Shaper-verified tabular-digit templates for single-line live text (`layout::tabular`).
     tabular: layout::tabular::TabularCache,
+    /// Zero-`Weak` 2-slot cache for incremental single-paragraph shaping and line breaking.
+    incremental_edit: layout::shape::incremental::IncrementalEditCache,
     runs: Cache<Rc<RunLayout>>,
     generation: u32,
     /// Incremented whenever [`Self::drop_shaped`] clears shaped caches so stale

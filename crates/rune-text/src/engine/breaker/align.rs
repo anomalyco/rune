@@ -497,8 +497,35 @@ pub fn align_lines(
     alignment: Alignment,
     options: AlignmentOptions,
 ) {
+    let len = lines.len();
+    align_line_range(
+        shaped,
+        lines,
+        line_byte_ranges,
+        line_extras,
+        0..len,
+        0,
+        default_line_width,
+        alignment,
+        options,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn align_line_range(
+    shaped: &ShapedParagraph,
+    lines: &mut [LineRecord],
+    line_byte_ranges: &[(u32, u32)],
+    line_extras: &mut Vec<LineExtra>,
+    range: std::ops::Range<usize>,
+    extra_sort_start: usize,
+    default_line_width: f32,
+    alignment: Alignment,
+    options: AlignmentOptions,
+) {
     let mut appended_unsorted = false;
-    for (line_idx, line) in lines.iter_mut().enumerate() {
+    for line_idx in range {
+        let line = &mut lines[line_idx];
         let line_byte_start = line_byte_ranges.get(line_idx).map_or(0, |&(s, _)| s);
         let is_rtl = shaped.paragraph_level_at_byte(line_byte_start).is_rtl();
         let extra_pos = line.extra_pos(line_idx as u32, line_extras);
@@ -559,9 +586,9 @@ pub fn align_lines(
         }
     }
     if appended_unsorted {
-        line_extras.sort_unstable_by_key(|e| e.line_index);
-        for (pos, ex) in line_extras.iter().enumerate() {
-            lines[ex.line_index as usize].set_extra_index(pos);
+        line_extras[extra_sort_start..].sort_unstable_by_key(|e| e.line_index);
+        for (pos, ex) in line_extras[extra_sort_start..].iter().enumerate() {
+            lines[ex.line_index as usize].set_extra_index(extra_sort_start + pos);
         }
     }
 }

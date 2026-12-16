@@ -51,6 +51,7 @@ impl TextSystem {
         key: u64,
         g: u32,
         scratch: &mut ShapeScratch,
+        prev_hint: Option<&BrokenParagraph>,
     ) -> Rc<BrokenParagraph> {
         let TextInput {
             content: text,
@@ -103,6 +104,13 @@ impl TextSystem {
         rune_core::marks::add("text.shaped", 1);
         let _shape_ns = rune_core::marks::Timed::start("text.shape_ns", true);
         let _shape_time = crate::profile::TextScope::enter();
+        if let Some(l) = self.try_layout_incremental(
+            spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id,
+            allow_keyboard_route, byte_order, base, has_indented_blocks, fit, pretty,
+            cache, no_inline_extras, plain_single, shape_key, key, g, prev_hint,
+        ) {
+            return l;
+        }
         let scan = prepare::TextScanFlags::scan(text);
         if scan.is_ascii
             && !scan.has_ctrl
@@ -117,8 +125,8 @@ impl TextSystem {
             && style.size > 0.0
             && self.script_fallbacks.is_empty()
             && let Some(l) = self.try_layout_plain_ascii(
-                spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id, byte_order, base,
-                cache, shape_key, key, g,
+                spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id,
+                allow_keyboard_route, byte_order, base, cache, shape_key, key, g,
             )
         {
             return l;
@@ -265,15 +273,38 @@ impl TextSystem {
         let default_vars = resolve_engine_variations(style, style.size, &base_axes);
         let analysis_mode = AnalysisMode { byte_order_ltr: byte_order, no_wrap: no_wrap_analysis };
 
+        let can_record_incr = keep != Keep::Secret
+            && !spec.redacted
+            && stamp_id
+            && !text.is_empty()
+            && text.len() <= incremental::MAX_INCR_TEXT_BYTES
+            && !scan.has_para_break
+            && first_tab.is_none()
+            && !scan.has_ctrl
+            && !scan.may_have_guarded_symbol
+            && spans.is_empty()
+            && flat_styles.is_empty()
+            && no_inline_extras
+            && inline_boxes.is_empty()
+            && !fit
+            && !has_indented_blocks
+            && !pretty
+            && spec.line_layouts.is_empty()
+            && spec.code_block == crate::CodeBlockLayout::DEFAULT
+            && style.size > 0.0
+            && self.script_fallbacks.is_empty()
+            && !(mono_style && !scan.is_ascii)
+            && pua_routed.is_empty();
+        let mut final_default_span: Option<incremental::OwnedDefaultSpan> = None;
         let mut arena = SpanArena::default();
         let mut engine_boxes = Vec::new();
-        let build_into = |target: &mut BrokenParagraph,
-                          engine_scratch: &mut crate::engine::EngineScratch,
-                          fonts: &Collection,
-                          aliases: &crate::fonts::aliases::FamilyAliases,
-                          arena: &mut SpanArena,
-                          engine_boxes: &mut Vec<crate::engine::InlineBox>,
-                          p: BuildPass<'_>| {
+        let mut build_into = |target: &mut BrokenParagraph,
+                              engine_scratch: &mut crate::engine::EngineScratch,
+                              fonts: &Collection,
+                              aliases: &crate::fonts::aliases::FamilyAliases,
+                              arena: &mut SpanArena,
+                              engine_boxes: &mut Vec<crate::engine::InlineBox>,
+                              p: BuildPass<'_>| {
             let BuildPass { exact, weights, fits, font_scales, bold, family_overrides, mono_quant } = p;
             arena.clear();
             let corrected = base_spacing != 0.0
@@ -410,6 +441,24 @@ impl TextSystem {
             }
             push_inline_boxes(arena, scratch, engine_boxes);
             let override_spans = arena.compose(text, &default_span);
+            if can_record_incr {
+                final_default_span = if override_spans.is_empty() {
+                    Some(incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, None))
+                } else if override_spans.len() == 1 && override_spans[0].range == (0..text.len()) {
+                    Some(incremental::OwnedDefaultSpan::from_span_input(&override_spans[0], 1, None))
+                } else if exact.is_empty()
+                    && weights.is_empty()
+                    && fits.is_empty()
+                    && font_scales.is_empty()
+                    && bold.is_empty()
+                    && family_overrides.is_empty()
+                    && mono_quant.is_empty()
+                {
+                    Some(incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, None))
+                } else {
+                    None
+                };
+            }
             engine_scratch.shaper.ascii_font_hint = None;
             let shaped = crate::fonts::web_fallback::with_platform_family_scope(
                 text, sans, mono, mono_style, spans, &scratch.resolved_styles.families,
@@ -589,10 +638,22 @@ impl TextSystem {
         if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(layout) {
             self.has_unresolved_fallback = true;
         }
-        self.finish_cold_layout(
+        drop(build_into);
+        let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id,
             plain_single && !scan.has_newline, cache, shape_key, key, g,
-        )
+        );
+        if let Some(owned_span) = final_default_span
+            && finished.shaped.para_base_levels.is_empty()
+            && finished.shaped.isolate_events.is_empty()
+            && finished.shaped.inline_boxes.is_empty()
+        {
+            self.record_incremental_slot(
+                spec, scale, max_width, keep, stamp_id, base, byte_order,
+                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, owned_span,
+            );
+        }
+        finished
     }
 
     #[allow(clippy::too_many_arguments)]
