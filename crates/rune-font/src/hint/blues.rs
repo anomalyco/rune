@@ -212,7 +212,12 @@ impl AutoHintMetrics {
             let (s_ref, s_shoot) = (z.ref_y * self.scale, z.shoot_y * self.scale);
             let has_shoot = (z.shoot_y - z.ref_y).abs() > 1e-4;
             let outward = if has_shoot {
-                (s_shoot - s_ref).abs() + BLUE_FUZZ_PX
+                let reach = (s_shoot - s_ref).abs() + BLUE_FUZZ_PX;
+                if z.active {
+                    reach.min(OVERSHOOT_CUTOFF_PX)
+                } else {
+                    reach
+                }
             } else if z.active {
                 OVERSHOOT_CUTOFF_PX
             } else {

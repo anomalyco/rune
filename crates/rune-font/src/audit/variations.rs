@@ -223,7 +223,6 @@ impl ExactSizeIterator for FeatureTableSubstitutionRecordIter<'_> {}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LayoutHeader<'a> {
-    pub tag: Tag,
     pub script_list: &'a [u8],
     pub feature_list: &'a [u8],
     pub lookup_list: &'a [u8],
@@ -254,7 +253,6 @@ impl<'a> LayoutHeader<'a> {
             None
         };
         Ok(Self {
-            tag,
             script_list,
             feature_list,
             lookup_list,

@@ -1,10 +1,8 @@
 //! `GPOS` `ValueFormat`, `ValueRecord`, and `Device`/`VariationIndex` table audit views.
 
+use super::req_subtable;
 use crate::be::{i16_at, slice_at, tags, u16_at};
 use crate::error::FontError;
-use crate::ot::value::value_record_size;
-
-use super::req_subtable;
 
 const VARIATION_INDEX_FORMAT: u16 = 0x8000;
 
@@ -44,14 +42,29 @@ impl ValueFormat {
         (self.0 & other.0) != 0
     }
 
+    /// Validates that `raw` sets no reserved upper bits (`0xFF00`).
     #[inline]
-    pub fn byte_len(self) -> usize {
-        value_record_size(self.0)
+    pub const fn from_raw(raw: u16) -> Result<Self, FontError> {
+        if (raw & !0x00FF) != 0 {
+            return Err(FontError::UnsupportedFormat);
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns the encoded byte length of a `ValueRecord`, rejecting reserved bits (`0xFF00`).
+    #[inline]
+    pub const fn byte_len(self) -> Result<usize, FontError> {
+        if (self.0 & !0x00FF) != 0 {
+            return Err(FontError::UnsupportedFormat);
+        }
+        Ok(self.0.count_ones() as usize * 2)
     }
 }
 
-/// Decoded static `GPOS` `ValueRecord` (plus raw `Offset16` device/variation-index offsets
-/// relative to the enclosing `SinglePos` or `PairPos` subtable).
+/// Decoded static `GPOS` `ValueRecord` (plus raw `Offset16` device/variation-index offsets).
+///
+/// Device/variation-index offsets are relative to the enclosing `SinglePos` or `PairPos` Format 2
+/// subtable, or to the enclosing [`super::PairSet`] (`PairSet::data()`) for `PairPos` Format 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ValueRecord {
     pub x_placement: i16,
@@ -68,13 +81,12 @@ impl ValueRecord {
     /// Parses a `ValueRecord` at `offset` in `data` with the given `format`.
     pub fn parse(data: &[u8], mut offset: usize, format: ValueFormat) -> Result<Self, FontError> {
         let err = FontError::InvalidTable(tags::GPOS);
+        let size = format.byte_len()?;
         let bits = format.0;
         if bits == 0 {
             return Ok(Self::default());
         }
-        let end = offset
-            .checked_add(format.byte_len())
-            .ok_or(FontError::Overflow)?;
+        let end = offset.checked_add(size).ok_or(FontError::Overflow)?;
         if end > data.len() {
             return Err(err);
         }

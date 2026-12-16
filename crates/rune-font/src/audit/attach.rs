@@ -61,8 +61,19 @@ struct MarkAttachHeader<'a> {
     array2_offset: u16,
 }
 
+fn validate_anchor_matrix(data: &[u8], mark_class_count: u16, tag: Tag) -> Result<(), FontError> {
+    let err = FontError::InvalidTable(tag);
+    let rows = usize::from(u16_at(data, 0).ok_or(err)?);
+    let bytes = rows
+        .checked_mul(usize::from(mark_class_count))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or(FontError::Overflow)?;
+    slice_at(data, 2, bytes).ok_or(err)?;
+    Ok(())
+}
+
 impl<'a> MarkAttachHeader<'a> {
-    fn parse(data: &'a [u8], tag: Tag) -> Result<Self, FontError> {
+    fn parse(data: &'a [u8], is_lig: bool, tag: Tag) -> Result<Self, FontError> {
         let err = FontError::InvalidTable(tag);
         if u16_at(data, 0).ok_or(err)? != 1 {
             return Err(FontError::UnsupportedFormat);
@@ -74,8 +85,22 @@ impl<'a> MarkAttachHeader<'a> {
         let mark_class_count = u16_at(data, 6).ok_or(err)?;
         let array1_offset = u16_at(data, 8).ok_or(err)?;
         let array2_offset = u16_at(data, 10).ok_or(err)?;
-        req_subtable(data, array1_offset, tag)?;
-        req_subtable(data, array2_offset, tag)?;
+        let arr1 = req_subtable(data, array1_offset, tag)?;
+        let mark_count = usize::from(u16_at(arr1, 0).ok_or(err)?);
+        let mark_bytes = mark_count.checked_mul(4).ok_or(FontError::Overflow)?;
+        slice_at(arr1, 2, mark_bytes).ok_or(err)?;
+        let arr2 = req_subtable(data, array2_offset, tag)?;
+        if is_lig {
+            let lig_count = usize::from(u16_at(arr2, 0).ok_or(err)?);
+            let lig_bytes = lig_count.checked_mul(2).ok_or(FontError::Overflow)?;
+            let offs = slice_at(arr2, 2, lig_bytes).ok_or(err)?;
+            for i in 0..lig_count {
+                let attach = req_subtable(arr2, u16_at(offs, i * 2).ok_or(err)?, tag)?;
+                validate_anchor_matrix(attach, mark_class_count, tag)?;
+            }
+        } else {
+            validate_anchor_matrix(arr2, mark_class_count, tag)?;
+        }
         Ok(Self {
             cov1,
             cov2,
@@ -92,7 +117,7 @@ pub struct MarkBasePos<'a>(MarkAttachHeader<'a>);
 
 impl<'a> AuditSubtable<'a> for MarkBasePos<'a> {
     fn parse_subtable(data: &'a [u8], tag: Tag) -> Result<Self, FontError> {
-        MarkAttachHeader::parse(data, tag).map(Self)
+        MarkAttachHeader::parse(data, false, tag).map(Self)
     }
 }
 
@@ -129,7 +154,7 @@ pub struct MarkLigPos<'a>(MarkAttachHeader<'a>);
 
 impl<'a> AuditSubtable<'a> for MarkLigPos<'a> {
     fn parse_subtable(data: &'a [u8], tag: Tag) -> Result<Self, FontError> {
-        MarkAttachHeader::parse(data, tag).map(Self)
+        MarkAttachHeader::parse(data, true, tag).map(Self)
     }
 }
 
@@ -166,7 +191,7 @@ pub struct MarkMarkPos<'a>(MarkAttachHeader<'a>);
 
 impl<'a> AuditSubtable<'a> for MarkMarkPos<'a> {
     fn parse_subtable(data: &'a [u8], tag: Tag) -> Result<Self, FontError> {
-        MarkAttachHeader::parse(data, tag).map(Self)
+        MarkAttachHeader::parse(data, false, tag).map(Self)
     }
 }
 

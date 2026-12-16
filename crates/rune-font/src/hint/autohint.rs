@@ -48,7 +48,6 @@ struct HEdge {
     is_top: bool,
     aligned: bool,
     blue_snapped: bool,
-    is_stem_top: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -63,7 +62,6 @@ struct Anchor {
     orig_y: f32,
     fitted_y: f32,
     blue_snapped: bool,
-    is_stem_top: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -168,9 +166,9 @@ fn apply_autohint(
     let mut stems = [HStem::default(); MAX_STEMS];
     let mut anchors = [Anchor::default(); MAX_EDGES];
     let n_edges = cluster_edges(&mut work.segments, &mut edges);
-    let n_stems = pair_stems(&work.segments, &mut edges[..n_edges], ppem, &mut stems);
+    let n_stems = pair_stems(&work.segments, &edges[..n_edges], ppem, &mut stems);
     align_edges_and_stems(metrics, &mut edges[..n_edges], &mut stems[..n_stems]);
-    let n_anchors = build_anchors(&edges[..n_edges], ppem, &mut anchors);
+    let n_anchors = build_anchors(&edges[..n_edges], &stems[..n_stems], ppem, &mut anchors);
     if n_anchors > 0 {
         for pt in points.iter_mut().filter(|p| p.1.is_finite()) {
             pt.1 = map_y(pt.1, &anchors[..n_anchors]);
@@ -366,7 +364,7 @@ fn edges_overlap(segments: &[HSegment], bot: usize, top: usize) -> f32 {
 
 fn pair_stems(
     segments: &[HSegment],
-    edges: &mut [HEdge],
+    edges: &[HEdge],
     ppem: f32,
     stems: &mut [HStem; MAX_STEMS],
 ) -> usize {
@@ -394,7 +392,7 @@ fn pair_stems(
         let Some((b, t)) = best_pair else {
             break;
         };
-        (used[b], used[t], edges[t].is_stem_top) = (true, true, true);
+        (used[b], used[t]) = (true, true);
         stems[count] = HStem {
             bottom: b,
             top: t,
@@ -476,44 +474,62 @@ fn interpolate_aligned(y: f32, edges: &[HEdge]) -> f32 {
     }
 }
 
-fn build_anchors(edges: &[HEdge], ppem: f32, anchors: &mut [Anchor; MAX_EDGES]) -> usize {
-    let mut n = 0usize;
-    for e in edges
-        .iter()
-        .filter(|e| e.aligned && e.orig_y.is_finite() && e.fitted_y.is_finite())
-    {
-        anchors[n] = Anchor {
-            orig_y: e.orig_y,
-            fitted_y: e.fitted_y,
-            blue_snapped: e.blue_snapped,
-            is_stem_top: e.is_stem_top,
-        };
-        n += 1;
+fn build_anchors(
+    edges: &[HEdge],
+    stems: &[HStem],
+    ppem: f32,
+    anchors: &mut [Anchor; MAX_EDGES],
+) -> usize {
+    let (mut order, mut n) = ([0u8; MAX_EDGES], 0usize);
+    for (ei, e) in edges.iter().enumerate() {
+        if e.aligned && e.orig_y.is_finite() && e.fitted_y.is_finite() {
+            order[n] = ei as u8;
+            n += 1;
+        }
     }
-    anchors[..n].sort_unstable_by(|a, b| a.orig_y.total_cmp(&b.orig_y));
-    let mut write = 0usize;
-    for read in 0..n {
-        let cur = anchors[read];
-        if write > 0 && cur.orig_y - anchors[write - 1].orig_y <= 1e-4 {
+    order[..n].sort_unstable_by(|&a, &b| {
+        edges[usize::from(a)]
+            .orig_y
+            .total_cmp(&edges[usize::from(b)].orig_y)
+    });
+    let (mut edge_to_anchor, mut write) = ([u8::MAX; MAX_EDGES], 0usize);
+    for &ei_u8 in &order[..n] {
+        let ei = usize::from(ei_u8);
+        let e = edges[ei];
+        if write > 0 && e.orig_y - anchors[write - 1].orig_y <= 1e-4 {
             let prev = &mut anchors[write - 1];
-            if cur.blue_snapped && !prev.blue_snapped {
-                (prev.fitted_y, prev.blue_snapped) = (cur.fitted_y, true);
-            } else if cur.blue_snapped == prev.blue_snapped {
-                prev.fitted_y = 0.5 * (prev.fitted_y + cur.fitted_y);
+            if e.blue_snapped && !prev.blue_snapped {
+                (prev.fitted_y, prev.blue_snapped) = (e.fitted_y, true);
+            } else if e.blue_snapped == prev.blue_snapped {
+                prev.fitted_y = 0.5 * (prev.fitted_y + e.fitted_y);
             }
-            prev.is_stem_top |= cur.is_stem_top;
+            edge_to_anchor[ei] = (write - 1) as u8;
         } else {
-            anchors[write] = cur;
+            anchors[write] = Anchor {
+                orig_y: e.orig_y,
+                fitted_y: e.fitted_y,
+                blue_snapped: e.blue_snapped,
+            };
+            edge_to_anchor[ei] = write as u8;
             write += 1;
         }
     }
+    let mut stem_bot = [u8::MAX; MAX_EDGES];
+    for s in stems {
+        let (ab, at) = (edge_to_anchor[s.bottom], edge_to_anchor[s.top]);
+        if ab != u8::MAX && at != u8::MAX && ab < at {
+            let slot = &mut stem_bot[usize::from(at)];
+            if *slot == u8::MAX || ab > *slot {
+                *slot = ab;
+            }
+        }
+    }
     for i in 1..write {
-        let gap = if anchors[i].is_stem_top && ppem >= 4.0 && !anchors[i - 1].is_stem_top {
-            1.0
-        } else {
-            0.0
-        };
-        anchors[i].fitted_y = anchors[i].fitted_y.max(anchors[i - 1].fitted_y + gap);
+        let mut y = anchors[i].fitted_y.max(anchors[i - 1].fitted_y);
+        if ppem >= 4.0 && stem_bot[i] != u8::MAX {
+            y = y.max(anchors[usize::from(stem_bot[i])].fitted_y + 1.0);
+        }
+        anchors[i].fitted_y = y;
     }
     write
 }

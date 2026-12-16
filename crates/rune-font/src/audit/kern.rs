@@ -45,6 +45,9 @@ impl<'a> KernSubtables<'a> {
             (len, cov, tuple)
         } else {
             let raw = u16_at(self.data, self.offset + 2).ok_or(err)? as usize;
+            if raw < header_len {
+                return Err(err);
+            }
             let len = if self.remaining == 1 && avail > u16::MAX as usize && raw == (avail & 0xFFFF)
             {
                 avail
@@ -361,18 +364,40 @@ impl<'a> KernFormat2<'a> {
         let err = FontError::InvalidTable(tags::KERN);
         let body = slice_at(subtable, header_len, 8).ok_or(err)?;
         let row_width = u16_at(body, 0).ok_or(err)?;
+        let rw = usize::from(row_width);
+        let body_end = header_len + 8;
         let left_off = u16_at(body, 2).ok_or(err)? as usize;
         let right_off = u16_at(body, 4).ok_or(err)? as usize;
         let array_offset = u16_at(body, 6).ok_or(err)? as usize;
-        if left_off < header_len
-            || right_off < header_len
-            || array_offset < header_len
-            || array_offset > subtable.len()
+        if rw == 0
+            || (rw & 1) != 0
+            || left_off < body_end
+            || right_off < body_end
+            || array_offset < body_end
+            || array_offset >= subtable.len()
+            || array_offset
+                .checked_add(rw)
+                .is_none_or(|end| end > subtable.len())
         {
             return Err(err);
         }
         let left_class_table = KernClassTable::parse(tail_at(subtable, left_off).ok_or(err)?)?;
         let right_class_table = KernClassTable::parse(tail_at(subtable, right_off).ok_or(err)?)?;
+        for i in 0..left_class_table.count {
+            let row = usize::from(u16_at(left_class_table.offsets, i * 2).ok_or(err)?);
+            if row != 0
+                && (row < array_offset
+                    || row.checked_add(rw).is_none_or(|end| end > subtable.len()))
+            {
+                return Err(err);
+            }
+        }
+        for i in 0..right_class_table.count {
+            let col = usize::from(u16_at(right_class_table.offsets, i * 2).ok_or(err)?);
+            if (col & 1) != 0 || col.checked_add(2).is_none_or(|end| end > rw) {
+                return Err(err);
+            }
+        }
         Ok(Self {
             subtable,
             row_width,
@@ -404,11 +429,19 @@ impl<'a> KernFormat2<'a> {
 
     /// Returns the kerning adjustment in font units for `(left, right)`, if present and in bounds.
     pub fn kerning(&self, left: GlyphId, right: GlyphId) -> Option<i16> {
+        let rw = usize::from(self.row_width);
         let left_off = usize::from(self.left_class_table.value(left)?);
-        if left_off < self.array_offset {
+        if left_off < self.array_offset
+            || left_off
+                .checked_add(rw)
+                .is_none_or(|end| end > self.subtable.len())
+        {
             return None;
         }
         let right_off = usize::from(self.right_class_table.value(right).unwrap_or(0));
+        if right_off.checked_add(2).is_none_or(|end| end > rw) {
+            return None;
+        }
         i16_at(self.subtable, left_off.checked_add(right_off)?)
     }
 }

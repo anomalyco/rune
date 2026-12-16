@@ -356,7 +356,7 @@ impl<'a, T: AuditSubtable<'a>> OptOffset16Array<'a, T> {
         if off == 0 {
             return Ok(None);
         }
-        let slice = tail_at(self.inner.parent, usize::from(off)).ok_or(err)?;
+        let slice = req_subtable(self.inner.parent, off, self.inner.tag)?;
         T::parse_subtable(slice, self.inner.tag).map(Some)
     }
 
@@ -531,10 +531,11 @@ impl<'a, T: AuditSubtable<'a>> ExactSizeIterator for SubtableIter<'a, T> {}
 #[inline]
 pub(super) fn req_subtable(parent: &[u8], offset: u16, tag: Tag) -> Result<&[u8], FontError> {
     let err = FontError::InvalidTable(tag);
-    if offset == 0 {
+    let off = usize::from(offset);
+    if off == 0 || off >= parent.len() {
         return Err(err);
     }
-    tail_at(parent, usize::from(offset)).ok_or(err)
+    tail_at(parent, off).ok_or(err)
 }
 
 #[inline]
@@ -544,6 +545,9 @@ pub(super) fn req_subtable_u32(parent: &[u8], offset: u32, tag: Tag) -> Result<&
         return Err(err);
     }
     let off = usize::try_from(offset).map_err(|_| FontError::Overflow)?;
+    if off >= parent.len() {
+        return Err(err);
+    }
     tail_at(parent, off).ok_or(err)
 }
 

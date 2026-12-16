@@ -15,8 +15,9 @@ mod layout;
 mod value;
 mod variations;
 
-use crate::be::{GlyphId, Tag, tags, u16_at, u32_at};
+use crate::be::{GlyphId, Tag, slice_at, tags, u16_at, u32_at};
 use crate::error::FontError;
+use crate::hvar::ItemVariationStore;
 use crate::sfnt::FontRef;
 
 pub(in crate::audit) use arrays::{
@@ -102,14 +103,25 @@ impl<'a> Gdef<'a> {
         if minor >= 2 {
             let mgs_off = u16_at(data, 12).ok_or(err)?;
             if mgs_off != 0 {
-                req_subtable(data, mgs_off, tags::GDEF)?;
+                let mgs = req_subtable(data, mgs_off, tags::GDEF)?;
+                if u16_at(mgs, 0).ok_or(err)? != 1 {
+                    return Err(FontError::UnsupportedFormat);
+                }
+                let count = usize::from(u16_at(mgs, 2).ok_or(err)?);
+                let len = count.checked_mul(4).ok_or(FontError::Overflow)?;
+                let offs = slice_at(mgs, 4, len).ok_or(err)?;
+                for i in 0..count {
+                    let cov_off = u32_at(offs, i * 4).ok_or(err)?;
+                    req_subtable_u32(mgs, cov_off, tags::GDEF)?;
+                }
             }
         }
         let mut has_item_var_store = false;
         if minor >= 3 {
             let ivs_off = u32_at(data, 14).ok_or(err)?;
             if ivs_off != 0 {
-                req_subtable_u32(data, ivs_off, tags::GDEF)?;
+                let ivs = req_subtable_u32(data, ivs_off, tags::GDEF)?;
+                ItemVariationStore::parse_with_tag(ivs, tags::GDEF)?;
                 has_item_var_store = true;
             }
         }

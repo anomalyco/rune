@@ -90,7 +90,23 @@ impl<'a> Coverage<'a> {
             _ => return Err(FontError::UnsupportedFormat),
         };
         let len = count.checked_mul(stride).ok_or(FontError::Overflow)?;
-        slice_at(data, 4, len).ok_or(FontError::UnexpectedEof)?;
+        let body = slice_at(data, 4, len).ok_or(FontError::UnexpectedEof)?;
+        if format == 2 {
+            let mut prev_end: Option<u16> = None;
+            for i in 0..count {
+                let base = i * 6;
+                let start = u16_at(body, base).ok_or(FontError::UnexpectedEof)?;
+                let end = u16_at(body, base + 2).ok_or(FontError::UnexpectedEof)?;
+                let start_idx = u16_at(body, base + 4).ok_or(FontError::UnexpectedEof)?;
+                if start > end || prev_end.is_some_and(|pe| start <= pe) {
+                    return Err(FontError::InvalidGlyphId);
+                }
+                if start_idx.checked_add(end - start).is_none() {
+                    return Err(FontError::Overflow);
+                }
+                prev_end = Some(end);
+            }
+        }
         Ok(Self {
             data,
             format,
@@ -161,7 +177,17 @@ impl<'a> ClassDef<'a> {
             2 => {
                 let count = usize::from(u16_at(data, 2).ok_or(FontError::UnexpectedEof)?);
                 let len = count.checked_mul(6).ok_or(FontError::Overflow)?;
-                slice_at(data, 4, len).ok_or(FontError::UnexpectedEof)?;
+                let body = slice_at(data, 4, len).ok_or(FontError::UnexpectedEof)?;
+                let mut prev_end: Option<u16> = None;
+                for i in 0..count {
+                    let base = i * 6;
+                    let start = u16_at(body, base).ok_or(FontError::UnexpectedEof)?;
+                    let end = u16_at(body, base + 2).ok_or(FontError::UnexpectedEof)?;
+                    if start > end || prev_end.is_some_and(|pe| start <= pe) {
+                        return Err(FontError::InvalidGlyphId);
+                    }
+                    prev_end = Some(end);
+                }
             }
             _ => return Err(FontError::UnsupportedFormat),
         }

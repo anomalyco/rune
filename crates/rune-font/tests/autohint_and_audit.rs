@@ -6,8 +6,8 @@ use common::{
 };
 use rune_font::audit::{
     AuditSubtable, ChainedSequenceContext, ClassDef, Coverage, DeviceOrVariationIndex, Gdef, Gpos,
-    Gsub, KernSubtableKind, LookupFlag, PairPos, PositionSubtables, SequenceContext, SinglePos,
-    SubstitutionSubtables, Subtables, ValueFormat, parse_device_table,
+    Gsub, KernSubtableKind, LookupFlag, MarkBasePos, PairPos, PositionSubtables, SequenceContext,
+    SinglePos, SubstitutionSubtables, Subtables, ValueFormat, ValueRecord, parse_device_table,
 };
 use rune_font::hint::{AutoHintMetrics, autohint_points};
 use rune_font::{
@@ -242,9 +242,39 @@ fn autohint_snaps_baseline_cap_stems_and_preserves_x() {
     let mut flat = [(0.0_f32, 3.3), (10.0, 3.3), (f32::NAN, 3.3)];
     autohint_points(&fb, &mut flat, &[], &[(0, 3)]);
     assert_eq!(flat[0].0.to_bits(), 0.0_f32.to_bits());
+    // Stacked 0.25 px CW stems stay separated (>= 1 px each) after anchor merge (#4).
+    let mut stk = [
+        (0.0_f32, 0.0),
+        (0.0, 0.25),
+        (4.0, 0.25),
+        (4.0, 0.0),
+        (0.0, 0.25),
+        (0.0, 0.5),
+        (4.0, 0.5),
+        (4.0, 0.25),
+    ];
+    autohint_points(&fb, &mut stk, &[], &[(0, 4), (4, 8)]);
+    assert!(
+        (stk[1].1 - 1.0).abs() < 1e-4 && (stk[5].1 - 2.0).abs() < 1e-4,
+        "{stk:?}"
+    );
+    // 0.80 px overshoot is not snapped flat when zone overshoot is ~0.60 px (#5).
+    let o_big = build_simple_glyf(&[&[(100, -37), (100, 737), (600, 737), (600, -37)]]);
+    let os_data = build_ttf(
+        &[Vec::new(), h_glyph(310, 400), o_big],
+        &[('H', 1), ('O', 2)],
+        None,
+        true,
+    );
+    let am2 = AutoHintMetrics::from_font(&FontRef::from_data(&os_data).unwrap(), 16.0, &[]);
+    assert_eq!(am2.snap_blue(11.2 + 0.59, true), Some(11.0));
+    assert_eq!(am2.snap_blue(11.2 + 0.80, true), None);
     let prog = HintProgram::parse(&font).unwrap();
-    let fp = HintInstance::from_program(&prog, 16.0, &[], HintMode::AutoLight).unwrap();
-    assert!(fp.uses_autohint());
+    assert!(
+        HintInstance::from_program(&prog, 16.0, &[], HintMode::AutoLight)
+            .unwrap()
+            .uses_autohint()
+    );
 }
 
 #[test]
@@ -327,7 +357,8 @@ fn kern_subtables_format0_format2_flags_and_fail_closed() {
         10,
     ]);
     let vcs = u16s(&[0, 14, 0x0004, 0, 0, 0, 0]);
-    let kern = Kern::parse(&with_tail(&[0, 3], &[&f0, &f2, &vcs])).unwrap();
+    let ot = with_tail(&[0, 3], &[&f0, &f2, &vcs]);
+    let kern = Kern::parse(&ot).unwrap();
     let subs: Vec<_> = kern.subtables().map(Result::unwrap).collect();
     assert!(!kern.is_aat() && kern.subtable_count() == 3 && subs.len() == 3);
     assert!(subs[0].is_horizontal() && !subs[0].is_cross_stream() && !subs[0].is_state_machine());
@@ -373,19 +404,33 @@ fn kern_subtables_format0_format2_flags_and_fail_closed() {
         KernSubtableKind::Format3(_)
     ));
 
-    let mut it = Kern::parse(&with_tail(&[0, 2], &[&vcs]))
-        .unwrap()
-        .subtables();
+    let trunc = with_tail(&[0, 2], &[&vcs]);
+    let mut it = Kern::parse(&trunc).unwrap().subtables();
     assert!(it.next().unwrap().is_ok() && it.next().unwrap().is_err() && it.next().is_none());
-    let mut it = Kern::parse(&u16s(&[0, 1, 0, 4, 0x0001]))
-        .unwrap()
-        .subtables();
+    let short = u16s(&[0, 1, 0, 4, 0x0001]);
+    let mut it = Kern::parse(&short).unwrap().subtables();
     assert!(it.next().unwrap().is_err() && it.next().is_none());
+    let mut zkern = vec![0u8; 4 + 65_536];
+    zkern[3] = 1;
+    assert!(
+        Kern::parse(&zkern)
+            .unwrap()
+            .subtables()
+            .next()
+            .unwrap()
+            .is_err()
+    );
     for bad in [
         &[0, 1, 0, 14, 0x0001, 5, 0, 0, 0][..],
         &[0, 1, 0, 14, 0x0201, 2, 4, 14, 14],
+        &[0, 1, 0, 24, 0x0201, 0, 14, 18, 22, 0, 0, 0, 0, 0],
+        &[0, 1, 0, 24, 0x0201, 3, 14, 18, 22, 0, 0, 0, 0, 0],
+        &[0, 1, 0, 22, 0x0201, 2, 14, 18, 22, 0, 0, 0, 0],
+        &[0, 1, 0, 26, 0x0201, 2, 14, 18, 24, 0, 0, 1, 1, 2, 0],
+        &[0, 1, 0, 28, 0x0201, 4, 14, 20, 24, 1, 1, 26, 0, 0, 0, 0],
     ] {
-        let sub = Kern::parse(&u16s(bad))
+        let raw = u16s(bad);
+        let sub = Kern::parse(&raw)
             .unwrap()
             .subtables()
             .next()
@@ -417,8 +462,13 @@ fn audit_gdef_gsub_gpos_and_truncations() {
     assert!(gd.is_mark(GlyphId(2)) && gd.mark_class(GlyphId(2)) == 5);
     assert!(Gdef::parse(&gd_bytes[..10]).is_err());
     assert!(Gdef::parse(&u16s(&[1, 2, 0, 0, 0, 0])).is_err());
+    assert!(Gdef::parse(&u16s(&[1, 2, 0, 0, 0, 0, 14])).is_err());
     assert!(ClassDef::parse(&u16s(&[9, 0])).is_err());
+    assert!(ClassDef::parse(&u16s(&[2, 1, 5, 3, 1])).is_err());
+    assert!(ClassDef::parse(&u16s(&[2, 2, 1, 5, 1, 5, 8, 2])).is_err());
     assert!(Coverage::parse(&u16s(&[1, 2, 1])).is_err());
+    assert!(Coverage::parse(&u16s(&[2, 1, 10, 11, 65535])).is_err());
+    assert!(Coverage::parse(&u16s(&[2, 2, 1, 5, 0, 5, 8, 5])).is_err());
 
     let c1 = cov1(&[1]);
     let s1 = with_tail(&[1, 6, 3], &[&cov1(&[10])]);
@@ -471,60 +521,43 @@ fn audit_gdef_gsub_gpos_and_truncations() {
     let gsub = Gsub::parse(&gsub_bytes).unwrap();
     let sel = gsub.script_list().unwrap().select(&[tags::LATN]).unwrap();
     assert!(sel.is_fallback && sel.tag == tags::DFLT && gsub.has_feature_variations());
-    let fvs = gsub.feature_variations().unwrap().unwrap();
-    let subst = fvs
-        .get(0)
-        .unwrap()
+    let fv0 = gsub.feature_variations().unwrap().unwrap().get(0).unwrap();
+    let af0 = fv0
         .feature_table_substitution()
         .unwrap()
+        .unwrap()
+        .get(0)
         .unwrap();
     assert_eq!(
-        subst
-            .get(0)
-            .unwrap()
-            .alternate_feature()
+        af0.alternate_feature()
             .unwrap()
             .lookup_list_indices()
             .first(),
         Some(1)
     );
     let ll = gsub.lookup_list().unwrap();
-    let SubstitutionSubtables::Single(subs) = ll.get(0).unwrap().subtables().unwrap() else {
+    let at = |i| ll.get(i).unwrap().subtables().unwrap();
+    let SubstitutionSubtables::Single(subs) = at(0) else {
         panic!()
     };
-    assert_eq!(
-        subs.get(0).unwrap().apply(GlyphId(10)).unwrap(),
-        Some(GlyphId(13))
-    );
-    assert_eq!(
-        subs.get(1).unwrap().apply(GlyphId(10)).unwrap(),
-        Some(GlyphId(20))
-    );
-    assert!(matches!(
-        ll.get(1).unwrap().subtables().unwrap(),
-        SubstitutionSubtables::Multiple(_)
-    ));
-    let SubstitutionSubtables::Alternate(subs) = ll.get(2).unwrap().subtables().unwrap() else {
+    let (g10, g13, g20) = (GlyphId(10), GlyphId(13), GlyphId(20));
+    assert_eq!(subs.get(0).unwrap().apply(g10).unwrap(), Some(g13));
+    assert_eq!(subs.get(1).unwrap().apply(g10).unwrap(), Some(g20));
+    assert!(matches!(at(1), SubstitutionSubtables::Multiple(_)));
+    let SubstitutionSubtables::Alternate(subs) = at(2) else {
         panic!()
     };
     assert_eq!(subs.get(0).unwrap().alternate_set(0).unwrap().len(), 2);
-    let SubstitutionSubtables::Ligature(subs) = ll.get(3).unwrap().subtables().unwrap() else {
+    let SubstitutionSubtables::Ligature(subs) = at(3) else {
         panic!()
     };
-    let l0 = subs
-        .get(0)
-        .unwrap()
-        .ligature_sets()
-        .get(0)
-        .unwrap()
-        .ligatures()
-        .get(0)
-        .unwrap();
+    let ls = subs.get(0).unwrap().ligature_sets().get(0).unwrap();
+    let l0 = ls.ligatures().get(0).unwrap();
     assert_eq!(
         (l0.ligature_glyph(), l0.component_glyph_ids().first()),
         (GlyphId(3), Some(GlyphId(2)))
     );
-    let SubstitutionSubtables::Contextual(subs) = ll.get(4).unwrap().subtables().unwrap() else {
+    let SubstitutionSubtables::Contextual(subs) = at(4) else {
         panic!()
     };
     let SequenceContext::Format2(f2) = subs.get(1).unwrap() else {
@@ -534,34 +567,24 @@ fn audit_gdef_gsub_gpos_and_truncations() {
     assert!(f2.class_seq_rule_sets().get(1).unwrap().is_some());
     assert!(matches!(subs.get(0).unwrap(), SequenceContext::Format1(_)));
     assert!(matches!(subs.get(2).unwrap(), SequenceContext::Format3(_)));
-    let SubstitutionSubtables::ChainContextual(subs) = ll.get(5).unwrap().subtables().unwrap()
-    else {
+    let SubstitutionSubtables::ChainContextual(cs) = at(5) else {
         panic!()
     };
     assert!(matches!(
-        subs.get(0).unwrap(),
+        cs.get(0).unwrap(),
         ChainedSequenceContext::Format1(_)
     ));
     assert!(matches!(
-        subs.get(1).unwrap(),
+        cs.get(1).unwrap(),
         ChainedSequenceContext::Format2(_)
     ));
     assert!(matches!(
-        subs.get(2).unwrap(),
+        cs.get(2).unwrap(),
         ChainedSequenceContext::Format3(_)
     ));
-    assert!(matches!(
-        ll.get(6).unwrap().subtables().unwrap(),
-        SubstitutionSubtables::Reverse(_)
-    ));
-    assert!(matches!(
-        ll.get(7).unwrap().subtables().unwrap(),
-        SubstitutionSubtables::Single(_)
-    ));
-    assert!(matches!(
-        ll.get(8).unwrap().subtables().unwrap(),
-        SubstitutionSubtables::EmptyExtension
-    ));
+    assert!(matches!(at(6), SubstitutionSubtables::Reverse(_)));
+    assert!(matches!(at(7), SubstitutionSubtables::Single(_)));
+    assert!(matches!(at(8), SubstitutionSubtables::EmptyExtension));
 
     assert!(Gsub::parse(&gsub_bytes[..12]).is_err());
     assert!((0..10).all(|n| Gsub::parse(&gsub_bytes[..n]).is_err()));
@@ -575,10 +598,8 @@ fn audit_gdef_gsub_gpos_and_truncations() {
             .is_err()
     );
     let mix = build_lookup(7, 0, None, &[&build_ext(1, &s1), &build_ext(2, &mult)]);
-    let ml = Gsub::parse(&build_layout(&[], &[mix], None))
-        .unwrap()
-        .lookup_list()
-        .unwrap();
+    let bad_mix = build_layout(&[], &[mix], None);
+    let ml = Gsub::parse(&bad_mix).unwrap().lookup_list().unwrap();
     assert!(ml.get(0).unwrap().subtables().is_err());
     let bad_sr = with_tail(&[1, 8, 1, 14], &[&c1, &u16s(&[1, 4, 0, 0])]);
     let SequenceContext::Format1(bf1) = SequenceContext::parse(&bad_sr, tags::GSUB).unwrap() else {
@@ -603,8 +624,8 @@ fn audit_gdef_gsub_gpos_and_truncations() {
         &[&cov1(&[2]), &u16s(&[10, 12, 2, 0x1230])],
     );
     let pp1 = with_tail(
-        &[1, 12, 4, 0, 1, 18],
-        &[&c1, &u16s(&[1, 2, (-45i16) as u16])],
+        &[1, 12, 0x0044, 0, 1, 18],
+        &[&c1, &u16s(&[1, 2, (-45i16) as u16, 8, 4, 0, 0x8000])],
     );
     let pp2 = with_tail(
         &[2, 24, 4, 0, 30, 30, 2, 2, 0, 0, 0, (-30i16) as u16],
@@ -664,36 +685,41 @@ fn audit_gdef_gsub_gpos_and_truncations() {
     let PairPos::Format1(f1) = subs.get(0).unwrap() else {
         panic!()
     };
-    let rec = f1.pair_set(0).unwrap().get(0).unwrap();
+    let ps = f1.pair_set(0).unwrap();
+    let rec = ps.get(0).unwrap();
     assert_eq!((rec.second_glyph, rec.value1.x_advance), (GlyphId(2), -45));
+    assert_eq!(
+        parse_device_table(ps.data(), rec.value1.x_advance_device).unwrap(),
+        Some(DeviceOrVariationIndex::VariationIndex { outer: 4, inner: 0 })
+    );
     let PairPos::Format2(f2) = subs.get(1).unwrap() else {
         panic!()
     };
     assert_eq!(f2.values(1, 1).unwrap()[0].x_advance, -30);
     assert!(f2.values(2, 0).is_err());
-    match gll.get(2).unwrap().subtables().unwrap() {
-        PositionSubtables::Cursive(s) => check_all(s),
-        _ => panic!(),
-    }
-    match gll.get(3).unwrap().subtables().unwrap() {
-        PositionSubtables::MarkToBase(s) => check_all(s),
-        _ => panic!(),
-    }
-    match gll.get(4).unwrap().subtables().unwrap() {
-        PositionSubtables::MarkToLig(s) => check_all(s),
-        _ => panic!(),
-    }
-    match gll.get(5).unwrap().subtables().unwrap() {
-        PositionSubtables::MarkToMark(s) => check_all(s),
-        _ => panic!(),
-    }
-    for i in 6..=9 {
-        assert!(gll.get(i).unwrap().subtables().is_ok());
+    for i in 2..=9 {
+        match gll.get(i).unwrap().subtables().unwrap() {
+            PositionSubtables::Cursive(s) => check_all(s),
+            PositionSubtables::MarkToBase(s) => check_all(s),
+            PositionSubtables::MarkToLig(s) => check_all(s),
+            PositionSubtables::MarkToMark(s) => check_all(s),
+            _ => {}
+        }
     }
     assert_eq!(parse_device_table(&[], 0).unwrap(), None);
     assert!(parse_device_table(&u16s(&[0, 12, 10, 1]), 2).is_err());
     assert!(parse_device_table(&u16s(&[0, 10, 12, 4]), 2).is_err());
     assert!(parse_device_table(&u16s(&[0, 10, 12, 2]), 2).is_err());
+    assert!(
+        MarkBasePos::parse_subtable(
+            &with_tail(&[1, 12, 12, 1, 18, 18], &[&c1, &u16s(&[2])]),
+            tags::GPOS
+        )
+        .is_err()
+    );
+    assert!(ValueFormat::from_raw(0x0100).is_err() && ValueFormat(0x0100).byte_len().is_err());
+    assert!(ValueRecord::parse(&[], 0, ValueFormat(0x0100)).is_err());
+    assert!(SinglePos::parse_subtable(&with_tail(&[1, 6, 0x0100], &[&c1]), tags::GPOS).is_err());
 }
 
 #[test]

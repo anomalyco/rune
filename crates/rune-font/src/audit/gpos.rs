@@ -192,7 +192,7 @@ impl<'a> AuditSubtable<'a> for SinglePos<'a> {
         let fmt = u16_at(data, 0).ok_or(err)?;
         let coverage = Coverage::parse(req_subtable(data, u16_at(data, 2).ok_or(err)?, tag)?)
             .map_err(|_| err)?;
-        let value_format = ValueFormat(u16_at(data, 4).ok_or(err)?);
+        let value_format = ValueFormat::from_raw(u16_at(data, 4).ok_or(err)?)?;
         match fmt {
             1 => Ok(Self::Format1 {
                 data,
@@ -203,7 +203,7 @@ impl<'a> AuditSubtable<'a> for SinglePos<'a> {
             2 => {
                 let value_count = u16_at(data, 6).ok_or(err)?;
                 let len = usize::from(value_count)
-                    .checked_mul(value_format.byte_len())
+                    .checked_mul(value_format.byte_len()?)
                     .ok_or(FontError::Overflow)?;
                 slice_at(data, 8, len).ok_or(err)?;
                 Ok(Self::Format2 {
@@ -253,7 +253,7 @@ impl<'a> SinglePos<'a> {
             } => match coverage.get(gid) {
                 None => Ok(None),
                 Some(ci) if ci < value_count => {
-                    let off = 8 + usize::from(ci) * value_format.byte_len();
+                    let off = 8 + usize::from(ci) * value_format.byte_len()?;
                     ValueRecord::parse(data, off, value_format).map(Some)
                 }
                 Some(_) => Err(FontError::InvalidTable(tags::GPOS)),
@@ -305,8 +305,8 @@ impl<'a> PairPosFormat1<'a> {
         let err = FontError::InvalidTable(tag);
         let coverage = Coverage::parse(req_subtable(data, u16_at(data, 2).ok_or(err)?, tag)?)
             .map_err(|_| err)?;
-        let vf1 = ValueFormat(u16_at(data, 4).ok_or(err)?);
-        let vf2 = ValueFormat(u16_at(data, 6).ok_or(err)?);
+        let vf1 = ValueFormat::from_raw(u16_at(data, 4).ok_or(err)?)?;
+        let vf2 = ValueFormat::from_raw(u16_at(data, 6).ok_or(err)?)?;
         let count = u16_at(data, 8).ok_or(err)?;
         let offsets = u16_array_at(data, 10, count, tag)?;
         Ok(Self {
@@ -352,8 +352,8 @@ impl<'a> PairPosFormat1<'a> {
         let off = u16_at(self.offsets, index * 2).ok_or(err)?;
         let ps = req_subtable(self.data, off, tags::GPOS)?;
         let count = usize::from(u16_at(ps, 0).ok_or(err)?);
-        let sz1 = self.vf1.byte_len();
-        let sz2 = self.vf2.byte_len();
+        let sz1 = self.vf1.byte_len()?;
+        let sz2 = self.vf2.byte_len()?;
         let stride = 2usize
             .checked_add(sz1)
             .and_then(|v| v.checked_add(sz2))
@@ -361,6 +361,7 @@ impl<'a> PairPosFormat1<'a> {
         let records =
             slice_at(ps, 2, count.checked_mul(stride).ok_or(FontError::Overflow)?).ok_or(err)?;
         Ok(PairSet {
+            data: ps,
             records,
             count,
             stride,
@@ -374,6 +375,7 @@ impl<'a> PairPosFormat1<'a> {
 /// Validated `PairSet` record array for a single first glyph.
 #[derive(Clone, Copy, Debug)]
 pub struct PairSet<'a> {
+    data: &'a [u8],
     records: &'a [u8],
     count: usize,
     stride: usize,
@@ -391,6 +393,13 @@ pub struct PairValueRecord {
 }
 
 impl<'a> PairSet<'a> {
+    /// Returns the raw `PairSet` slice used as the base for `ValueRecord` device/variation-index
+    /// offsets inside this set (per OpenType `PairPos` Format 1).
+    #[inline]
+    pub const fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
     #[inline]
     pub const fn len(&self) -> usize {
         self.count
@@ -462,16 +471,18 @@ impl<'a> PairPosFormat2<'a> {
         let err = FontError::InvalidTable(tag);
         let coverage = Coverage::parse(req_subtable(data, u16_at(data, 2).ok_or(err)?, tag)?)
             .map_err(|_| err)?;
-        let vf1 = ValueFormat(u16_at(data, 4).ok_or(err)?);
-        let vf2 = ValueFormat(u16_at(data, 6).ok_or(err)?);
+        let vf1 = ValueFormat::from_raw(u16_at(data, 4).ok_or(err)?)?;
+        let vf2 = ValueFormat::from_raw(u16_at(data, 6).ok_or(err)?)?;
         let cd1 = ClassDef::parse(req_subtable(data, u16_at(data, 8).ok_or(err)?, tag)?)
             .map_err(|_| err)?;
         let cd2 = ClassDef::parse(req_subtable(data, u16_at(data, 10).ok_or(err)?, tag)?)
             .map_err(|_| err)?;
         let c1_count = u16_at(data, 12).ok_or(err)?;
         let c2_count = u16_at(data, 14).ok_or(err)?;
-        let sz1 = vf1.byte_len();
-        let cell_size = sz1.checked_add(vf2.byte_len()).ok_or(FontError::Overflow)?;
+        let sz1 = vf1.byte_len()?;
+        let cell_size = sz1
+            .checked_add(vf2.byte_len()?)
+            .ok_or(FontError::Overflow)?;
         let total = usize::from(c1_count)
             .checked_mul(usize::from(c2_count))
             .and_then(|cells| cells.checked_mul(cell_size))
