@@ -1,8 +1,11 @@
 //! Pure unit tests for Win32 `WM_SETCURSOR` targeting, cursor visibility restore, capture release
 //! guards, OS-drag handoff, and held-button capture/move recovery.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::io;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use rune_win32::Win32::Foundation::{LPARAM, WPARAM};
@@ -20,6 +23,10 @@ use super::cursor::{handle_set_cursor, should_handle_set_cursor};
 use super::pointer::{
     drain_capture_lost_buttons, drain_released_move_buttons, pressed_button_bit,
     should_release_capture,
+};
+use super::state::cursor_sync::{
+    ClipOwnerRegistry, OsCursorOps, adjust_hide_counter, reconcile_os_cursor,
+    release_for_destroy_with_ops, set_cursor_flags_with_ops,
 };
 use super::state::{
     CursorFlags, MouseProperties, OsCursorSyncPlan, WindowFlags, WindowState, plan_os_cursor_sync,
@@ -372,4 +379,296 @@ fn os_cursor_sync_plan_releases_and_restores_clip_across_focus_move_hide_and_mul
     MouseProperties::sync_os_cursor_for_window(&state, ptr::null_mut(), true);
     assert!(state.lock().unwrap().mouse.cursor_flags().is_empty());
     MouseProperties::release_os_cursor_for_destroy(&state);
+}
+
+struct MockCursorState {
+    client_rect: io::Result<super::state::RectTuple>,
+    cursor_pos: io::Result<(i32, i32)>,
+    os_clip: Option<super::state::RectTuple>,
+    get_clip_err: Option<io::ErrorKind>,
+    set_clip_err: Option<io::ErrorKind>,
+    set_clip_calls: Vec<Option<super::state::RectTuple>>,
+    get_clip_calls: usize,
+    hide_count: Cell<usize>,
+    show_cursor_calls: Vec<bool>,
+    on_set_clip: Option<Box<dyn FnOnce(&MockCursorOps)>>,
+    reenter_before_apply: bool,
+}
+
+struct MockCursorOps {
+    registry: ClipOwnerRegistry,
+    inner: RefCell<MockCursorState>,
+}
+
+impl MockCursorOps {
+    fn new(rect: super::state::RectTuple) -> Self {
+        Self {
+            registry: ClipOwnerRegistry::new(),
+            inner: RefCell::new(MockCursorState {
+                client_rect: Ok(rect),
+                cursor_pos: Ok((rect.0, rect.1)),
+                os_clip: None,
+                get_clip_err: None,
+                set_clip_err: None,
+                set_clip_calls: Vec::new(),
+                get_clip_calls: 0,
+                hide_count: Cell::new(0),
+                show_cursor_calls: Vec::new(),
+                on_set_clip: None,
+                reenter_before_apply: false,
+            }),
+        }
+    }
+}
+
+impl OsCursorOps for MockCursorOps {
+    fn get_client_rect(&self) -> io::Result<super::state::RectTuple> {
+        match &self.inner.borrow().client_rect {
+            Ok(r) => Ok(*r),
+            Err(e) => Err(io::Error::from(e.kind())),
+        }
+    }
+
+    fn get_cursor_pos(&self) -> io::Result<(i32, i32)> {
+        match &self.inner.borrow().cursor_pos {
+            Ok(p) => Ok(*p),
+            Err(e) => Err(io::Error::from(e.kind())),
+        }
+    }
+
+    fn get_cursor_clip(&self) -> io::Result<super::state::RectTuple> {
+        let mut s = self.inner.borrow_mut();
+        s.get_clip_calls += 1;
+        if let Some(kind) = s.get_clip_err {
+            return Err(io::Error::from(kind));
+        }
+        Ok(s.os_clip.unwrap_or((-32000, -32000, 32000, 32000)))
+    }
+
+    fn set_cursor_clip(&self, rect: Option<super::state::RectTuple>) -> io::Result<()> {
+        let (hook, before, err_kind) = {
+            let mut s = self.inner.borrow_mut();
+            s.set_clip_calls.push(rect);
+            let before = s.reenter_before_apply;
+            let err_kind = s.set_clip_err;
+            if !before && err_kind.is_none() {
+                s.os_clip = rect;
+            }
+            (s.on_set_clip.take(), before, err_kind)
+        };
+        if let Some(cb) = hook {
+            cb(self);
+        }
+        if let Some(kind) = err_kind {
+            return Err(io::Error::from(kind));
+        }
+        if before {
+            self.inner.borrow_mut().os_clip = rect;
+        }
+        Ok(())
+    }
+
+    fn adjust_thread_hide(&self, delta: i8) {
+        let s = self.inner.borrow();
+        let mut calls = Vec::new();
+        adjust_hide_counter(&s.hide_count, delta, |hidden| calls.push(hidden));
+        drop(s);
+        self.inner.borrow_mut().show_cursor_calls.extend(calls);
+    }
+}
+
+fn focused_visible_state() -> Mutex<WindowState> {
+    let mut ws = WindowState::new(&WindowAttributes::default(), 1.0, Theme::Light, None);
+    ws.set_window_flags_in_place(|f| f.insert(WindowFlags::VISIBLE));
+    ws.set_active(true);
+    ws.set_focused(true);
+    Mutex::new(ws)
+}
+
+#[test]
+fn os_cursor_sync_negative_1x1_and_extreme_bounds_stay_inside_rect() {
+    let locked = CursorFlags::GRABBED | CursorFlags::LOCKED;
+    let hidden_grab = CursorFlags::GRABBED | CursorFlags::HIDDEN;
+    for rect in [(-1, -1, 0, 0), (-5, -5, -4, -4), (i32::MIN, i32::MIN, i32::MIN + 1, i32::MIN + 1)]
+    {
+        for flags in [locked, hidden_grab] {
+            let plan = plan_os_cursor_sync(flags, true, true, None, false, Some(rect), None);
+            assert_eq!(plan.next_clip, Some(rect), "flags={flags:?} rect={rect:?}");
+        }
+    }
+    let extreme = (i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+    let plan = plan_os_cursor_sync(hidden_grab, true, true, None, false, Some(extreme), None);
+    assert_eq!(plan.next_clip, Some((-1, -1, 0, 0)));
+}
+
+#[test]
+fn os_cursor_sync_owner_token_and_thread_hide_refcount_prevent_multi_window_clobber() {
+    let shared = (100, 100, 500, 500);
+    let ops = MockCursorOps::new(shared);
+    let win_a = Rc::new(focused_visible_state());
+    let win_b = Rc::new(focused_visible_state());
+    let id_a = win_a.lock().unwrap().mouse.os_clip_owner_id;
+    let id_b = win_b.lock().unwrap().mouse.os_clip_owner_id;
+    assert_ne!(id_a, 0);
+    assert_ne!(id_b, 0);
+    assert_ne!(id_a, id_b);
+
+    let all = CursorFlags::GRABBED | CursorFlags::HIDDEN | CursorFlags::IN_WINDOW;
+    set_cursor_flags_with_ops(&win_a, &ops.registry, &ops, |f| *f = all).unwrap();
+    assert_eq!(ops.registry.owner(), id_a);
+    assert_eq!(ops.inner.borrow().hide_count.get(), 1);
+    assert_eq!(ops.inner.borrow().show_cursor_calls, vec![true]);
+
+    // Window B grabs the exact same rect and also hides: ShowCursor is not called again (1 -> 2).
+    set_cursor_flags_with_ops(&win_b, &ops.registry, &ops, |f| *f = all).unwrap();
+    assert_eq!(ops.registry.owner(), id_b);
+    assert_eq!(ops.inner.borrow().os_clip, Some((300, 300, 301, 301)));
+    assert_eq!(ops.inner.borrow().hide_count.get(), 2);
+    assert_eq!(ops.inner.borrow().show_cursor_calls, vec![true]);
+
+    // Destroying Window A must not clobber B's identical clip or unhide the cursor while B hides.
+    let calls_before = ops.inner.borrow().set_clip_calls.len();
+    release_for_destroy_with_ops(&win_a, &ops.registry, &ops);
+    release_for_destroy_with_ops(&win_a, &ops.registry, &ops); // WM_NCDESTROY idempotence
+    assert_eq!(ops.inner.borrow().set_clip_calls.len(), calls_before);
+    assert_eq!(ops.registry.owner(), id_b);
+    assert_eq!(ops.inner.borrow().os_clip, Some((300, 300, 301, 301)));
+    assert_eq!(ops.inner.borrow().hide_count.get(), 1);
+    assert_eq!(ops.inner.borrow().show_cursor_calls, vec![true]);
+
+    // Releasing Window B clears both the clip and the last hide count (1 -> 0).
+    release_for_destroy_with_ops(&win_b, &ops.registry, &ops);
+    release_for_destroy_with_ops(&win_b, &ops.registry, &ops);
+    assert_eq!(ops.registry.owner(), 0);
+    assert_eq!(ops.inner.borrow().os_clip, None);
+    assert_eq!(ops.inner.borrow().hide_count.get(), 0);
+    assert_eq!(ops.inner.borrow().show_cursor_calls, vec![true, false]);
+}
+
+#[test]
+fn os_cursor_sync_error_paths_preserve_owner_and_restore_visibility() {
+    let rect = (10, 20, 210, 220);
+    let ops = MockCursorOps::new(rect);
+    let win = focused_visible_state();
+    let id = win.lock().unwrap().mouse.os_clip_owner_id;
+    let center = (110, 120, 111, 121);
+
+    set_cursor_flags_with_ops(&win, &ops.registry, &ops, |f| {
+        *f = CursorFlags::GRABBED | CursorFlags::HIDDEN | CursorFlags::IN_WINDOW;
+    })
+    .unwrap();
+    assert_eq!(ops.inner.borrow().os_clip, Some(center));
+    assert_eq!(ops.inner.borrow().hide_count.get(), 1);
+
+    // Failed GetClipCursor still releases when this window owns the clip.
+    ops.inner.borrow_mut().get_clip_err = Some(io::ErrorKind::PermissionDenied);
+    set_cursor_flags_with_ops(&win, &ops.registry, &ops, |f| f.remove(CursorFlags::GRABBED))
+        .unwrap();
+    assert_eq!(ops.inner.borrow().os_clip, None);
+    assert_eq!(ops.registry.owner(), 0);
+    ops.inner.borrow_mut().get_clip_err = None;
+
+    // Re-acquire, then fail ClipCursor(None) during hide/minimize: owner stays tracked AND
+    // ShowCursor visibility restoration still runs.
+    set_cursor_flags_with_ops(&win, &ops.registry, &ops, |f| f.insert(CursorFlags::GRABBED))
+        .unwrap();
+    ops.inner.borrow_mut().set_clip_err = Some(io::ErrorKind::PermissionDenied);
+    win.lock().unwrap().set_window_flags_in_place(|f| f.insert(WindowFlags::MINIMIZED));
+    assert!(reconcile_os_cursor(&win, &ops.registry, &ops).is_err());
+    assert_eq!(win.lock().unwrap().mouse.os_clip_rect, Some(center));
+    assert_eq!(ops.registry.owner(), id);
+    assert!(!win.lock().unwrap().mouse.os_hidden_applied);
+    assert_eq!(ops.inner.borrow().hide_count.get(), 0);
+    assert_eq!(*ops.inner.borrow().show_cursor_calls.last().unwrap(), false);
+
+    // Destroy with failing ClipCursor(None) still releases owner token and does not double-dec.
+    release_for_destroy_with_ops(&win, &ops.registry, &ops);
+    assert_eq!(ops.registry.owner(), 0);
+    assert_eq!(win.lock().unwrap().mouse.os_clip_rect, None);
+    assert_eq!(ops.inner.borrow().hide_count.get(), 0);
+
+    // Failed grab acquire rolls back GRABBED | LOCKED without reverting HIDDEN | IN_WINDOW.
+    let win2 = focused_visible_state();
+    assert!(
+        set_cursor_flags_with_ops(&win2, &ops.registry, &ops, |f| {
+            *f = CursorFlags::GRABBED | CursorFlags::LOCKED | CursorFlags::HIDDEN | CursorFlags::IN_WINDOW;
+        })
+        .is_err()
+    );
+    assert_eq!(
+        win2.lock().unwrap().mouse.cursor_flags(),
+        CursorFlags::HIDDEN | CursorFlags::IN_WINDOW,
+    );
+    assert_eq!(win2.lock().unwrap().mouse.os_clip_rect, None);
+    assert!(win2.lock().unwrap().mouse.os_hidden_applied);
+    assert_eq!(ops.inner.borrow().hide_count.get(), 1);
+}
+
+#[test]
+fn os_cursor_sync_external_clip_replacement_is_not_clobbered() {
+    let rect = (0, 0, 200, 200);
+    let external = (500, 500, 900, 900);
+    let ops = MockCursorOps::new(rect);
+    let win = focused_visible_state();
+
+    set_cursor_flags_with_ops(&win, &ops.registry, &ops, |f| f.insert(CursorFlags::GRABBED))
+        .unwrap();
+    ops.inner.borrow_mut().os_clip = Some(external);
+    let calls_before = ops.inner.borrow().set_clip_calls.len();
+    set_cursor_flags_with_ops(&win, &ops.registry, &ops, |f| f.remove(CursorFlags::GRABBED))
+        .unwrap();
+    assert_eq!(ops.inner.borrow().set_clip_calls.len(), calls_before);
+    assert_eq!(ops.inner.borrow().os_clip, Some(external));
+    assert_eq!(ops.registry.owner(), 0);
+}
+
+#[test]
+fn os_cursor_sync_reentrant_destroy_during_clip_reconciles_without_leak() {
+    for reenter_before_apply in [false, true] {
+        let old_rect = (0, 0, 100, 100);
+        let new_rect = (50, 50, 250, 250);
+        let ops = MockCursorOps::new(old_rect);
+        let win = Rc::new(focused_visible_state());
+        set_cursor_flags_with_ops(&win, &ops.registry, &ops, |f| {
+            *f = CursorFlags::GRABBED | CursorFlags::HIDDEN | CursorFlags::IN_WINDOW;
+        })
+        .unwrap();
+        assert_eq!(ops.inner.borrow().hide_count.get(), 1);
+
+        // Move window while reentrantly destroying it mid-ClipCursor.
+        let win_hook = Rc::clone(&win);
+        {
+            let mut s = ops.inner.borrow_mut();
+            s.client_rect = Ok(new_rect);
+            s.reenter_before_apply = reenter_before_apply;
+            s.on_set_clip = Some(Box::new(move |hook_ops| {
+                release_for_destroy_with_ops(&win_hook, &hook_ops.registry, hook_ops);
+            }));
+        }
+        win.lock().unwrap().mouse.bump_os_cursor_gen();
+        reconcile_os_cursor(&win, &ops.registry, &ops).unwrap();
+
+        let ws = win.lock().unwrap();
+        assert!(ws.mouse.os_cursor_destroyed);
+        assert_eq!(ws.mouse.os_clip_rect, None);
+        assert!(!ws.mouse.os_hidden_applied);
+        assert!(ws.mouse.cursor_flags().is_empty());
+        assert_eq!(ops.registry.owner(), 0);
+        assert_eq!(ops.inner.borrow().os_clip, None);
+        assert_eq!(ops.inner.borrow().hide_count.get(), 0);
+        assert_eq!(ops.inner.borrow().show_cursor_calls, vec![true, false]);
+    }
+
+    // Reentrant focus loss (generation bump without destroy) during acquire releases the clip.
+    let ops = MockCursorOps::new((0, 0, 200, 200));
+    let win = Rc::new(focused_visible_state());
+    let win_hook = Rc::clone(&win);
+    ops.inner.borrow_mut().on_set_clip = Some(Box::new(move |_| {
+        win_hook.lock().unwrap().set_focused(false);
+    }));
+    set_cursor_flags_with_ops(&win, &ops.registry, &ops, |f| f.insert(CursorFlags::GRABBED))
+        .unwrap();
+    assert_eq!(ops.registry.owner(), 0);
+    assert_eq!(ops.inner.borrow().os_clip, None);
+    assert_eq!(win.lock().unwrap().mouse.os_clip_rect, None);
 }
