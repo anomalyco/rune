@@ -77,33 +77,50 @@ pub(super) struct Contact {
 const MAX_EXTRA_CONTACTS: usize = 12;
 
 /// Inline set of additional active touch finger IDs beyond the tracked primary finger so
-/// multi-touch suppression and `touching()` stay active until every finger lifts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// multi-touch suppression and `touching()` stay active until every finger lifts. One reserved
+/// slot (`MAX_EXTRA_CONTACTS + 1`) keeps a snapshotted primary distinct alongside 12 extras, and
+/// `overflow` stores exact IDs beyond that so stray lifts cannot exit [`TouchState::Draining`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ExtraContacts {
-    ids: [u64; MAX_EXTRA_CONTACTS],
+    ids: [u64; MAX_EXTRA_CONTACTS + 1],
     len: u8,
+    #[allow(clippy::box_collection, reason = "8-byte cold spill avoids widening ExtraContacts for <= 13 contacts")]
+    overflow: Option<Box<Vec<u64>>>,
 }
 
 impl ExtraContacts {
     #[inline]
-    pub(super) fn is_empty(&self) -> bool { self.len == 0 }
+    pub(super) fn is_empty(&self) -> bool { self.len == 0 && self.overflow.is_none() }
 
     #[inline]
-    pub(super) fn insert(&mut self, id: u64) {
+    pub(super) fn insert(&mut self, id: u64) { self.insert_within(id, MAX_EXTRA_CONTACTS); }
+
+    /// Inserts into full inline capacity (including the slot reserved for a snapshotted primary).
+    #[inline]
+    pub(super) fn insert_draining(&mut self, id: u64) { self.insert_within(id, MAX_EXTRA_CONTACTS + 1); }
+
+    #[inline]
+    fn insert_within(&mut self, id: u64, cap: usize) {
         let len = usize::from(self.len);
-        if self.ids[..len].contains(&id) || len >= MAX_EXTRA_CONTACTS { return; }
-        self.ids[len] = id;
-        self.len += 1;
+        if self.ids[..len].contains(&id) || self.overflow.as_deref().is_some_and(|v| v.contains(&id)) { return; }
+        if len < cap { self.ids[len] = id; self.len += 1; return; }
+        self.overflow.get_or_insert_default().push(id);
     }
 
     #[inline]
     pub(super) fn remove(&mut self, id: u64) -> bool {
         let len = usize::from(self.len);
-        let Some(pos) = self.ids[..len].iter().position(|&x| x == id) else { return false };
-        let last = len - 1;
-        self.ids[pos] = self.ids[last];
-        self.ids[last] = 0;
-        self.len -= 1;
+        if let Some(pos) = self.ids[..len].iter().position(|&x| x == id) {
+            let last = len - 1;
+            self.ids[pos] = self.ids[last];
+            self.ids[last] = 0;
+            self.len -= 1;
+            return true;
+        }
+        let Some(ov) = self.overflow.as_deref_mut() else { return false };
+        let Some(pos) = ov.iter().position(|&x| x == id) else { return false };
+        ov.swap_remove(pos);
+        if ov.is_empty() { self.overflow = None; }
         true
     }
 }
@@ -209,7 +226,7 @@ impl Mode {
 }
 
 /// A single tracked finger and its pan-velocity history.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Finger {
     pub(super) id: u64,
     pub(super) origin: (f32, f32),
@@ -228,7 +245,7 @@ pub(super) struct Finger {
 
 /// Whole touchscreen contact lifecycle, stepped by [`step_touch`].
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) enum TouchState {
     #[default]
     Idle,
@@ -293,7 +310,7 @@ impl TouchState {
 
     pub(super) fn cancel_all(&mut self) -> Effects<TouchEffect> {
         match std::mem::take(self) {
-            Self::Single(f) => step_single_end(f, f.pos, f.at, true),
+            Self::Single(f) => { let (pos, at) = (f.pos, f.at); step_single_end(f, pos, at, true) }
             Self::TwoFinger(tf) => step_two_finger_end(tf, tf.first.id, tf.first.pos, true)
                 .map_or_else(Effects::none, |(_, e)| e),
             Self::Idle | Self::PostPinch(_) | Self::Draining(_) => Effects::none(),
@@ -304,7 +321,7 @@ impl TouchState {
     /// this state, returns the initial midpoint to query handlers at.
     #[inline]
     pub(super) fn second_down_midpoint(&self, id: u64, pos: (f32, f32)) -> Option<(f32, f32)> {
-        match *self {
+        match self {
             Self::Single(f) if f.id != id && f.mode.pinch_eligible() => Some(midpoint(f.pos, pos)),
             Self::PostPinch(c) if c.id != id => Some(midpoint(c.pos, pos)),
             Self::Idle | Self::Single(_) | Self::TwoFinger(_) | Self::PostPinch(_) | Self::Draining(_) => None,
@@ -316,7 +333,7 @@ impl TouchState {
     /// so the caller can supply read-only `SlopResolution` facts to `TouchInput::Move`.
     #[inline]
     pub(super) fn single_slop_query(&self, id: u64, pos: (f32, f32)) -> Option<((f32, f32), bool, Option<NodeId>)> {
-        let Self::Single(f) = *self else { return None };
+        let Self::Single(f) = self else { return None };
         if f.id != id { return None; }
         let (scroll, edge) = match f.mode {
             Mode::Pending { scroll, edge, .. } | Mode::Caught { scroll, edge, .. } => (scroll, edge),
@@ -335,7 +352,7 @@ impl TouchState {
     /// origin so `touch.rs` can supply `SlopResolution::select_drag`.
     #[inline]
     pub(super) fn single_menu_select_query(&self, id: u64, pos: (f32, f32)) -> bool {
-        let Self::Single(f) = *self else { return false };
+        let Self::Single(f) = self else { return false };
         f.id == id && f.mode == Mode::Menu && (pos.0 - f.origin.0).hypot(pos.1 - f.origin.1) > TOUCH_SLOP
     }
 }
@@ -417,7 +434,7 @@ pub(super) fn wrap_deg(deg: f32) -> f32 {
 
 /// Pure transition function for touchscreen contact state.
 pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<TouchEffect> {
-    match (*state, input) {
+    match (std::mem::take(state), input) {
         (TouchState::Idle, TouchInput::StartSingle { id, pos, time, mode }) => {
             let vel = crate::runtime::scroll_trackpad::VelocityTrack::new(time, 0.0);
             *state = TouchState::Single(Finger {
@@ -481,7 +498,7 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
             Effects::none()
         }
         (TouchState::Draining(mut extra), TouchInput::SecondDown { id, .. }) => {
-            extra.insert(id);
+            extra.insert_draining(id);
             *state = TouchState::Draining(extra);
             Effects::none()
         }
@@ -500,14 +517,13 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
             *state = TouchState::PostPinch(c);
             effects
         }
-        (TouchState::Single(f), TouchInput::End { id, pos, time, cancelled }) if f.id == id => {
-            *state = if f.extra.is_empty() { TouchState::Idle } else { TouchState::Draining(f.extra) };
+        (TouchState::Single(mut f), TouchInput::End { id, pos, time, cancelled }) if f.id == id => {
+            *state = if f.extra.is_empty() { TouchState::Idle } else { TouchState::Draining(std::mem::take(&mut f.extra)) };
             step_single_end(f, pos, time, cancelled)
         }
         (TouchState::Single(mut f), TouchInput::End { id, .. }) if f.id != id => {
-            if f.extra.remove(id) {
-                *state = TouchState::Single(f);
-            }
+            f.extra.remove(id);
+            *state = TouchState::Single(f);
             Effects::none()
         }
         (TouchState::TwoFinger(tf), TouchInput::End { id, pos, cancelled, .. }) => {
@@ -515,6 +531,7 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
                 *state = TouchState::PostPinch(remaining);
                 effects
             } else {
+                *state = TouchState::TwoFinger(tf);
                 Effects::none()
             }
         }
@@ -543,7 +560,7 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
             *state = TouchState::Single(f);
             Effects::none()
         }
-        _ => Effects::none(),
+        (prev, _) => { *state = prev; Effects::none() }
     }
 }
 

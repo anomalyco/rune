@@ -370,7 +370,7 @@ impl RuntimeCore {
         let down_time = self.pointer.touch.down_time;
         let path = self.tree.nodes[ai].path.clone();
         let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, true) };
-        self.pointer.note_button_down(crate::PointerButton::Primary);
+        self.pointer.note_primary_down(true);
         let mut held = capture::Held::new(path.to_string(), down, crate::PointerButton::Primary, at, now, false, None)
             .drag_handler(Some(handler))
             .velocity(self.start_drag_velocity(true));

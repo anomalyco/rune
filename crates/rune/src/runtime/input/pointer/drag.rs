@@ -4,31 +4,67 @@ use super::*;
 
 impl RuntimeCore {
     pub(crate) fn cancel_pointer(&mut self) {
+        let _ = self.cancel_pointer_unended();
+    }
+
+    /// Like [`Self::cancel_pointer`], returning any phased gesture owners left `Owned` after
+    /// `cancel_touch_contacts(false)` (no `Ended` was synthesized because the touch contacts had
+    /// already lifted or the gesture came from a trackpad).
+    pub(in crate::runtime) fn cancel_pointer_unended(&mut self) -> Option<Box<capture::GestureOwners>> {
+        self.cancel_touch_contacts(false);
         self.cancel_raw_touches();
         self.cancel_gesture_arena();
+        let owners = &self.pointer.gesture_owners;
+        let has_owned = matches!(owners.magnify, capture::GestureOwner::Owned(_))
+            || matches!(owners.rotate, capture::GestureOwner::Owned(_))
+            || matches!(owners.touch_wheel, capture::GestureOwner::Owned(_));
+        let unended = has_owned.then(|| Box::new(std::mem::take(&mut self.pointer.gesture_owners)));
         self.cancel_pointer_keep_raw_touches();
+        unended
     }
 
     /// Cancels single-pointer / gesture capture without disturbing unrelated per-finger
     /// [`El::on_touch`](crate::El::on_touch) contacts (used by `TouchEffect::CancelPointer`).
     pub(in crate::runtime) fn cancel_pointer_keep_raw_touches(&mut self) {
-        // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.release_pointer_lock();
+        self.cancel_pointer_gestures();
+        self.pointer.clear_buttons_down();
+        self.pointer.gesture_owners.clear();
+        self.pointer_leave();
+        self.drag_files_leave();
+    }
+
+    /// Cancels active press, drag, hold, titlebar, autoscroll, selection-handle, secondary, and
+    /// tint capture without clearing `buttons_down`, `gesture_owners`, `pointer.pos`, pointer
+    /// lock, or file-drag hover (used when cancelling touch contacts for a modal opening).
+    pub(in crate::runtime) fn cancel_pointer_gestures(&mut self) {
+        // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.cancel_touch_hold();
         self.cancel_long_press();
         self.host.titlebar.clear();
         self.pointer.autoscroll_cancel();
         self.cancel_drag();
         self.drop_drag_out_request();
+        self.release_handle_drag();
         self.edit.clear_input_click();
         self.edit.selectable.presses.clear();
         self.drop_press();
         self.pointer.clear_secondary();
         self.pointer.clear_tint();
-        self.pointer.clear_buttons_down();
-        self.pointer.gesture_owners.clear();
-        self.pointer_leave();
-        self.drag_files_leave();
+    }
+
+    /// Releases any active selection-handle drag (host-driven or runtime field/selectable).
+    pub(in crate::runtime) fn release_handle_drag(&mut self) {
+        match &self.edit.handle_drag {
+            crate::runtime::selection::touch_ui::HandleDrag::Idle => {}
+            crate::runtime::selection::touch_ui::HandleDrag::Host(_) => {
+                self.virtual_selection_edge_scroll_stop();
+            }
+            crate::runtime::selection::touch_ui::HandleDrag::Field(_)
+            | crate::runtime::selection::touch_ui::HandleDrag::Selectable { .. } => {
+                self.touch_handle_release();
+            }
+        }
     }
 
     /// End a held drag without a drop: its handler hears `Phase::Up` with [`Drag::cancelled`]
@@ -330,3 +366,7 @@ fn matching_virtual_row_index(v: &crate::el::virtual_list::VirtualList, rest: &s
 #[cfg(test)]
 #[path = "drag_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cancel_touch_modal_tests.rs"]
+mod cancel_touch_modal_tests;

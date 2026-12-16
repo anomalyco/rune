@@ -193,12 +193,13 @@ impl RuntimeCore {
             ended,
             &mut self.pointer.drags_open,
         );
-        let queue = self.hold_files(queue, ran || self.commit.dirty);
+        let mut queue = self.hold_files(queue, ran || self.commit.dirty);
         // Something besides a checked live-only event wants this frame's commit, so a change
         // it makes isn't the live-only handler's.
         #[cfg(debug_assertions)]
         let mut ran_other = ran;
         let mut handler_ran = false;
+        let cancel_seq = self.pointer.cancel_pointer_seq;
         let mut drag_cancelled = self.flush_cancel_pointer(
             app,
             &mut tx,
@@ -209,6 +210,13 @@ impl RuntimeCore {
             #[cfg(debug_assertions)]
             &mut ran_other,
         );
+        if self.pointer.cancel_pointer_seq != cancel_seq {
+            let mut unended = self.pointer.cancelled_gesture_owners.take();
+            queue.retain_mut(|a| match a {
+                Action::Gesture(chain, g) => g.retain_after_cancel(chain, unended.as_deref_mut()),
+                _ => true,
+            });
+        }
         // A host settle (an uncover, a restore, a shown window) lands the tree the frame began
         // with, before this frame's input runs. The input's own commit below then animates, so
         // a dialog the first press closes still plays its exit.

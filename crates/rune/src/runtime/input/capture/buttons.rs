@@ -91,3 +91,15 @@ impl Secondary {
         matches!(self, Self::Held { .. } | Self::DismissRepost { .. })
     }
 }
+
+impl super::PointerState {
+    #[inline]
+    pub(in crate::runtime) fn note_primary_down(&mut self, touch: bool) {
+        self.buttons_down |= if touch { Self::BTN_TOUCH_PRIMARY } else { Self::BTN_PRIMARY };
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn note_primary_up(&mut self, touch: bool) {
+        self.buttons_down &= if touch { !Self::BTN_TOUCH_PRIMARY } else { !Self::BTN_PRIMARY };
+    }
+}

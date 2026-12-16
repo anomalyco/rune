@@ -164,6 +164,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
         let mut pending_actions = queue.into_deque();
+        let mut cancel_seq = self.pointer.cancel_pointer_seq;
         let _input_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Input);
         while let Some(queued) = pending_actions.pop_front() {
@@ -475,6 +476,14 @@ impl RuntimeCore {
                 if self.commit.panic.caught_in_frame() {
                     break;
                 }
+                if self.pointer.cancel_pointer_seq != cancel_seq {
+                    cancel_seq = self.pointer.cancel_pointer_seq;
+                    let mut unended = self.pointer.cancelled_gesture_owners.take();
+                    pending_actions.retain_mut(|q| match &mut q.action {
+                        Action::Gesture(chain, g) => g.retain_after_cancel(chain, unended.as_deref_mut()),
+                        _ => true,
+                    });
+                }
             }
             self.run_pick_reads(app, tx);
             if self.commit.panic.caught_in_frame() {
@@ -492,6 +501,14 @@ impl RuntimeCore {
             );
             if self.commit.panic.caught_in_frame() {
                 break;
+            }
+            if self.pointer.cancel_pointer_seq != cancel_seq {
+                cancel_seq = self.pointer.cancel_pointer_seq;
+                let mut unended = self.pointer.cancelled_gesture_owners.take();
+                pending_actions.retain_mut(|q| match &mut q.action {
+                    Action::Gesture(chain, g) => g.retain_after_cancel(chain, unended.as_deref_mut()),
+                    _ => true,
+                });
             }
         }
     }
@@ -606,6 +623,7 @@ impl RuntimeCore {
                     #[cfg(debug_assertions)]
                     c.ran_other,
                 );
+                c.rt.pointer.cancelled_gesture_owners = None;
                 if !c.rt.frame.queue.is_empty() && !c.rt.files_held() {
                     *c.frame_had_input |= c.rt.frame.queue.has_input();
                     let ended: Vec<_> = c.rt.pointer.drag_ends.borrow_mut().drain(..).collect();
