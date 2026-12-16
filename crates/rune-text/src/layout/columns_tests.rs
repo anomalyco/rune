@@ -589,3 +589,169 @@ fn constrained_dp_solves_three_column_widows_and_non_greedy_heights() {
         assert!(span_height(&var6, col.start, col.end) <= 80.0);
     }
 }
+
+#[test]
+fn constrained_dp_caps_extreme_column_line_product_without_overflow_or_hang() {
+    let n_over = 513usize;
+    let bounds: Vec<(f32, f32)> = (0..n_over).map(|i| (i as f32 * 10.0, (i + 1) as f32 * 10.0)).collect();
+    let para = vec![(0, n_over); n_over];
+    assert!(n_over * n_over > MAX_CONSTRAINED_DP_CELLS);
+    assert_eq!(dp_partition(&bounds, &para, n_over, 100.0, false, 2, 2, true), None);
+    assert_eq!(dp_partition(&bounds, &para, 512, 100.0, false, 2, 2, false), None);
+    assert_eq!(dp_partition(&bounds, &para, usize::MAX, 100.0, false, 2, 2, false), None);
+    assert_eq!(dp_partition(&bounds, &para, 0, 100.0, false, 2, 2, true), None);
+    assert_eq!(dp_partition(&[], &[], 2, 100.0, false, 2, 2, true), None);
+
+    assert_eq!(
+        partition_sequential_constrained(&bounds, &para, n_over, Some(20.0), 2, 2),
+        partition_sequential(&bounds, n_over, Some(20.0)),
+    );
+    assert_eq!(
+        partition_balanced_constrained(&bounds, &para, n_over, 2, 2),
+        partition_balanced(&bounds, n_over),
+    );
+
+    // Exact cap (512 * 512 == 262_144) remains eligible and reconstructs losslessly via `Vec<u32>`.
+    let n_exact = 512usize;
+    let para_exact = vec![(0, n_exact); n_exact];
+    let exact = dp_partition(&bounds[..n_exact], &para_exact, n_exact + 1, 10.0, false, 1, 1, true)
+        .expect("exact cap should run DP");
+    assert_eq!(exact.len(), n_exact);
+    assert_eq!(exact.first(), Some(&(0..1)));
+    assert_eq!(exact.last(), Some(&((n_exact - 1)..n_exact)));
+}
+
+#[test]
+fn column_layout_sanitizes_non_finite_scale_width_and_hit_x() {
+    let cfg = TextColumns::new(3, 12.0);
+    let zero_gap = TextColumns::new(2, 0.0);
+    let huge_gap = TextColumns::new(3, f32::MAX);
+
+    assert_eq!(ColumnLayout::column_width_for(None, cfg, 1.0), None);
+    assert_eq!(ColumnLayout::column_width_for(Some(f32::INFINITY), cfg, 1.0), None);
+    assert_eq!(ColumnLayout::column_width_for(Some(f32::INFINITY), TextColumns::SINGLE, 1.0), None);
+    for w in [f32::NAN, f32::NEG_INFINITY, -20.0, 0.0] {
+        assert_eq!(ColumnLayout::column_width_for(Some(w), cfg, 1.0), Some(0.0));
+        assert_eq!(ColumnLayout::column_width_for(Some(w), TextColumns::SINGLE, 1.0), Some(0.0));
+    }
+    for bad_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -4.0] {
+        assert_eq!(ColumnLayout::column_width_for(Some(324.0), cfg, bad_scale), Some(100.0));
+    }
+    assert_eq!(ColumnLayout::column_width_for(Some(200.0), zero_gap, f32::INFINITY), Some(100.0));
+    assert_eq!(ColumnLayout::column_width_for(Some(f32::MAX), huge_gap, f32::MAX), Some(0.0));
+
+    let mut ts = TextSystem::default();
+    let laid = ts.layout_rich(PROSE, &[], body(), 1.0, Some(180.0));
+    let built_bad = ColumnLayout::build(laid.clone(), cfg, f32::NAN, Some(f32::INFINITY), None);
+    assert_eq!(built_bad.gap_px, 12.0);
+    assert_eq!(built_bad.col_width, laid.full_width());
+    assert!(built_bad.width.is_finite() && built_bad.full_width.is_finite());
+
+    let built_neg = ColumnLayout::build(laid.clone(), cfg, -2.0, Some(f32::NAN), None);
+    assert_eq!(built_neg.gap_px, 12.0);
+    assert_eq!(built_neg.col_width, 0.0);
+    assert!(built_neg.width.is_finite() && built_neg.full_width.is_finite());
+
+    let built_zero_inf = ColumnLayout::build(laid.clone(), zero_gap, f32::INFINITY, Some(200.0), None);
+    assert_eq!(built_zero_inf.gap_px, 0.0);
+    assert_eq!(built_zero_inf.col_width, 100.0);
+
+    let built_huge = ColumnLayout::build(laid.clone(), huge_gap, f32::MAX, Some(f32::MAX), None);
+    assert_eq!(built_huge.gap_px, f32::MAX);
+    assert!(built_huge.col_width.is_finite() && built_huge.width.is_finite() && built_huge.full_width.is_finite());
+    assert!(built_huge.columns.iter().all(|c| c.x.is_finite() && c.col_width.is_finite()));
+
+    let ltr = ColumnLayout::build(laid, TextColumns::new(2, 16.0), 1.0, Some(400.0), None);
+    assert_eq!(ltr.columns.len(), 2);
+    assert!(ltr.columns[0].x < ltr.columns[1].x);
+    assert_eq!(ltr.column_for_x(f32::NEG_INFINITY), Some(&ltr.columns[0]));
+    assert_eq!(ltr.column_for_x(f32::INFINITY), Some(&ltr.columns[1]));
+    assert_eq!(ltr.column_for_x(f32::NAN), Some(&ltr.columns[0]));
+
+    let rtl = ts.layout_columns(
+        PROSE,
+        &[],
+        body(),
+        1.0,
+        Some(344.0),
+        None,
+        TextColumns::new(2, 24.0),
+        RichLayoutOptions::new().direction(Direction::Rtl),
+    );
+    assert_eq!(rtl.columns.len(), 2);
+    assert!(rtl.columns[1].x < rtl.columns[0].x);
+    assert_eq!(rtl.column_for_x(f32::NEG_INFINITY), Some(&rtl.columns[1]));
+    assert_eq!(rtl.column_for_x(f32::INFINITY), Some(&rtl.columns[0]));
+    assert_eq!(rtl.column_for_x(f32::NAN), Some(&rtl.columns[0]));
+}
+
+#[test]
+fn column_entry_points_sanitize_invalid_scale_before_shaping() {
+    let check = |label: &str, bad: f32, got: &ColumnLayout, want: &ColumnLayout| {
+        assert!(
+            got.col_width.is_finite()
+                && got.gap_px.is_finite()
+                && got.width.is_finite()
+                && got.full_width.is_finite()
+                && got.height.is_finite(),
+            "{label} ({bad}): non-finite column layout bounds",
+        );
+        assert_eq!(got.col_width, want.col_width, "{label} ({bad}): col_width");
+        assert_eq!(got.gap_px, want.gap_px, "{label} ({bad}): gap_px");
+        assert_eq!(got.width, want.width, "{label} ({bad}): width");
+        assert_eq!(got.full_width, want.full_width, "{label} ({bad}): full_width");
+        assert_eq!(got.height, want.height, "{label} ({bad}): height");
+        assert_eq!(got.columns, want.columns, "{label} ({bad}): columns");
+        assert!(
+            got.columns.iter().all(|c| {
+                c.x.is_finite()
+                    && c.y_offset.is_finite()
+                    && c.col_width.is_finite()
+                    && c.height.is_finite()
+            }),
+            "{label} ({bad}): non-finite column slice",
+        );
+        let glyphs = |cl: &ColumnLayout| {
+            let mut out = Vec::new();
+            for line in cl.layout.lines() {
+                for run in line.glyph_runs() {
+                    for g in run.positioned_glyphs() {
+                        assert!(
+                            g.x.is_finite() && g.y.is_finite() && g.advance.is_finite(),
+                            "{label} ({bad}): non-finite glyph {g:?}",
+                        );
+                        out.push((g.id, g.x.to_bits(), g.y.to_bits(), g.advance.to_bits()));
+                    }
+                }
+            }
+            out
+        };
+        let got_glyphs = glyphs(got);
+        assert!(!got_glyphs.is_empty(), "{label} ({bad}): expected shaped glyphs");
+        assert_eq!(got_glyphs, glyphs(want), "{label} ({bad}): glyphs");
+    };
+
+    let cfg = TextColumns::new(2, 20.0);
+    let bad_scales = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -2.0];
+
+    let mut ts = TextSystem::default();
+    let bad_cols = bad_scales.map(|s| {
+        ts.layout_columns(PROSE, &[], body(), s, Some(340.0), None, cfg, RichLayoutOptions::new())
+    });
+    let want_cols =
+        ts.layout_columns(PROSE, &[], body(), 1.0, Some(340.0), None, cfg, RichLayoutOptions::new());
+    for (s, got) in bad_scales.into_iter().zip(&bad_cols) {
+        check("layout_columns", s, got, &want_cols);
+    }
+
+    let mut ts_spec = TextSystem::default();
+    let spec = TextInput::plain(PROSE, &[], body());
+    let bad_spec = bad_scales.map(|s| {
+        ts_spec.layout_text_columns(&spec, cfg, s, Some(340.0), Some(340.0), None, 0, Alignment::Start)
+    });
+    let want_spec =
+        ts_spec.layout_text_columns(&spec, cfg, 1.0, Some(340.0), Some(340.0), None, 0, Alignment::Start);
+    for (s, got) in bad_scales.into_iter().zip(&bad_spec) {
+        check("layout_text_columns", s, got, &want_spec);
+    }
+}

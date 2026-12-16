@@ -18,6 +18,12 @@ use rune_core::tok::TextStyle;
 /// `1/64`-px `spec_height` quantization and point-to-device roundtrips never push a line that
 /// measured inside the column box into the next column.
 const SEQUENTIAL_SLACK_PX: f64 = 1.0 / 32.0;
+const MAX_CONSTRAINED_DP_CELLS: usize = 262_144;
+#[inline] fn sanitize_scale(s: f32) -> f32 { if s.is_finite() && s > 0.0 { s } else { 1.0 } }
+#[inline] fn sanitize_width(w: Option<f32>) -> Option<f32> {
+    match w { Some(v) if v.is_nan() || v <= 0.0 => Some(0.0), Some(v) if v.is_finite() => Some(v), _ => None }
+}
+#[inline] fn clamp_nonneg(v: f32) -> f32 { if v.is_nan() || v <= 0.0 { 0.0 } else { v.min(f32::MAX) } }
 
 /// How wrapped lines distribute across columns in multi-column text flow
 /// ([`TextColumns`], `El::text_columns_with`).
@@ -207,13 +213,14 @@ impl ColumnLayout {
     /// Per-column wrap width (in device px) for container width `max_width` (in device px).
     #[inline]
     pub fn column_width_for(max_width: Option<f32>, config: TextColumns, scale: f32) -> Option<f32> {
-        let w = max_width?;
+        let w = sanitize_width(max_width)?;
         if !config.is_active() {
             return Some(w);
         }
         let n = config.count() as f32;
-        let gap_px = config.gap() * scale;
-        Some(((w - gap_px * (n - 1.0)) / n).max(0.0))
+        let gap_px = clamp_nonneg(config.gap() * sanitize_scale(scale));
+        let gutters = clamp_nonneg(gap_px * (n - 1.0));
+        Some(((w - gutters) / n).max(0.0))
     }
 
     /// Partitions all visual lines of `layout` into columns per `config`.
@@ -243,13 +250,14 @@ impl ColumnLayout {
     ) -> Self {
         let count = config.count().max(1);
         let n_f = count as f32;
-        let gap_px = if count > 1 { config.gap() * scale } else { 0.0 };
-        let gutters = gap_px * (n_f - 1.0);
+        let (scale, max_width) = (sanitize_scale(scale), sanitize_width(max_width));
+        let gap_px = if count > 1 { clamp_nonneg(config.gap() * scale) } else { 0.0 };
+        let gutters = clamp_nonneg(gap_px * (n_f - 1.0));
         // Parley shapes a synthetic space for "" to hold strut metrics; treat contentless
         // layouts as zero-width so empty multi-column text never reports synthetic space + gutters.
         let has_content = super::line_metrics::layout_has_content(&layout);
-        let lfw = if has_content { layout.full_width() } else { 0.0 };
-        let lw = if has_content { layout.width() } else { 0.0 };
+        let lfw = if has_content { clamp_nonneg(layout.full_width()) } else { 0.0 };
+        let lw = if has_content { clamp_nonneg(layout.width()) } else { 0.0 };
         let col_w = match max_width {
             Some(w) => ((w - gutters) / n_f).max(0.0),
             None => lfw,
@@ -289,7 +297,7 @@ impl ColumnLayout {
             }
         };
         let rtl = layout.is_rtl();
-        let stride = col_w + gap_px;
+        let stride = clamp_nonneg(col_w + gap_px);
         let mut columns = Vec::with_capacity(ranges.len());
         let mut max_col_h = 0.0f32;
         for (ci, lines) in ranges.into_iter().enumerate() {
@@ -297,11 +305,7 @@ impl ColumnLayout {
             let bot = bounds[lines.end - 1].1;
             let h = (bot - top).max(0.0);
             max_col_h = max_col_h.max(h);
-            let x = if rtl {
-                (count - 1 - ci) as f32 * stride
-            } else {
-                ci as f32 * stride
-            };
+            let x = clamp_nonneg((if rtl { count - 1 - ci } else { ci }) as f32 * stride);
             let (mut bs, mut be) = (usize::MAX, 0usize);
             for li in lines.clone() {
                 if let Some(line) = layout.get(li) {
@@ -327,7 +331,7 @@ impl ColumnLayout {
         let width = if columns.is_empty() || (columns.len() == 1 && lw == 0.0) {
             0.0
         } else {
-            n_f * lw + gutters
+            clamp_nonneg(n_f * lw + gutters)
         };
         let full_width = if columns.is_empty() || (columns.len() == 1 && lfw == 0.0) {
             0.0
@@ -336,7 +340,7 @@ impl ColumnLayout {
                 Some(_) => col_w.max(lfw),
                 None => lfw,
             };
-            n_f * track_w + gutters
+            clamp_nonneg(n_f * track_w + gutters)
         };
         Self {
             layout,
@@ -400,6 +404,15 @@ impl ColumnLayout {
     pub fn column_for_x(&self, x: f32) -> Option<&ColumnSlice> {
         if self.columns.is_empty() {
             return None;
+        }
+        if !x.is_finite() {
+            return if x.is_nan() {
+                Some(&self.columns[0])
+            } else if x.is_sign_negative() {
+                self.columns.iter().min_by(|a, b| a.x.total_cmp(&b.x))
+            } else {
+                self.columns.iter().max_by(|a, b| a.x.total_cmp(&b.x))
+            };
         }
         if let Some(hit) = self
             .columns
@@ -551,9 +564,7 @@ fn dp_partition(
 ) -> Option<Vec<Range<usize>>> {
     let len = bounds.len();
     let cols = count.min(len);
-    if cols == 0 {
-        return None;
-    }
+    let cells = cols.checked_mul(len).filter(|&c| c > 0 && c <= MAX_CONSTRAINED_DP_CELLS)?;
 
     let mut valid_start = vec![false; len + 1];
     for (i, (&(p_start, p_end), slot)) in para.iter().zip(&mut valid_start[..len]).enumerate() {
@@ -587,7 +598,8 @@ fn dp_partition(
     let mut cur_reach = vec![false; len + 1];
     let mut prev_good = vec![usize::MAX; len + 1];
     let mut prev_good_ok = vec![usize::MAX; len + 1];
-    let mut next = if reconstruct { vec![0usize; cols * len] } else { Vec::new() };
+    // `cols >= 1` and `cells <= MAX_CONSTRAINED_DP_CELLS < u32::MAX` guarantee `len <= u32::MAX`.
+    let mut next = if reconstruct { vec![0u32; cells] } else { Vec::new() };
 
     for rem in 1..=cols {
         let mut last_good = usize::MAX;
@@ -637,7 +649,7 @@ fn dp_partition(
             if chosen > 0 {
                 cur_reach[s] = true;
                 if reconstruct {
-                    next[row_off + s] = chosen;
+                    next[row_off + s] = chosen as u32;
                 }
             }
         }
@@ -657,7 +669,7 @@ fn dp_partition(
         if s >= len {
             break;
         }
-        let e = next[(rem - 1) * len + s];
+        let e = next[(rem - 1) * len + s] as usize;
         debug_assert!(e > s && e <= len);
         out.push(s..e);
         s = e;
@@ -699,6 +711,9 @@ fn partition_balanced_constrained(
     widows: usize,
 ) -> Vec<Range<usize>> {
     let len = bounds.len();
+    if count.min(len).checked_mul(len).is_none_or(|c| c > MAX_CONSTRAINED_DP_CELLS) {
+        return partition_balanced(bounds, count);
+    }
     let mut lo = (0..len)
         .map(|i| span_height(bounds, i, i + 1))
         .fold(0.0f64, f64::max);
@@ -731,6 +746,7 @@ impl TextSystem {
         columns: TextColumns,
         options: RichLayoutOptions,
     ) -> Rc<ColumnLayout> {
+        let scale = sanitize_scale(scale);
         let col_w = ColumnLayout::column_width_for(max_width, columns, scale);
         let input = TextInput {
             mono_tab_columns: options.mono_tab_columns_value(),
@@ -759,6 +775,7 @@ impl TextSystem {
         max_lines: usize,
         align: Alignment,
     ) -> Rc<ColumnLayout> {
+        let scale = sanitize_scale(scale);
         let col_w = ColumnLayout::column_width_for(break_width, columns, scale);
         let layout = self.layout_for_spec(spec, scale, col_w, align);
         Rc::new(ColumnLayout::build_clamped(
