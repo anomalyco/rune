@@ -102,7 +102,7 @@ fn rect_and_atlas_glyph_scroll_votes_stay_unchanged() {
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
     let mut image_hashes = Vec::new();
     Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes, atlas_resets: 0 };
+    let prev = Prev { bins: Bins::of(&old_scene), flags: old_scene.flags(), instances: old_insts, image_hashes, atlas_resets: 0 };
     for i in &prev.instances {
         let mut moved = *i;
         moved.translate_geometry(0.0, -24.0);
@@ -179,7 +179,7 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
     let mut image_hashes = Vec::new();
     Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes, atlas_resets: 0 };
+    let prev = Prev { bins: Bins::of(&old_scene), flags: old_scene.flags(), instances: old_insts, image_hashes, atlas_resets: 0 };
 
     let new_insts = build(-24.0);
     let new_scene = Scene::new(&new_insts, &atlas, &images, size, [0.0; 4]);
@@ -806,6 +806,7 @@ fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() 
     let burst_old = build(240, 0.0);
     let burst_prev = Prev {
         bins: Bins::of(&Scene::new(&burst_old, &atlas, &images, size, [0.0; 4])),
+        flags: Scene::new(&burst_old, &atlas, &images, size, [0.0; 4]).flags(),
         instances: burst_old,
         image_hashes: Vec::new(), atlas_resets: 0,
     };
@@ -833,6 +834,7 @@ fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() 
     let small_old = build(24, 0.0);
     let small_prev = Prev {
         bins: Bins::of(&Scene::new(&small_old, &atlas, &images, size, [0.0; 4])),
+        flags: Scene::new(&small_old, &atlas, &images, size, [0.0; 4]).flags(),
         instances: small_old,
         image_hashes: Vec::new(), atlas_resets: 0,
     };
@@ -869,4 +871,115 @@ fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() 
     assert!(scratch.retained_bytes() > 0);
     scratch.release_all();
     assert_eq!(scratch.retained_bytes(), 0);
+}
+
+#[test]
+fn scrolled_isolated_render_layers_and_clipped_tall_layers_keep_scroll_blit_and_pixel_parity() {
+    use crate::render::LayerSpec;
+
+    let (size, clip) = ((384u32, 320u32), [0.0, 32.0, 384.0, 320.0]);
+    let (stride, atlas, images) = (size.0 as usize * 4, Atlas::new(), ImageAtlas::default());
+    let build = |scroll_y: f32, card_opacity: f32| -> Vec<Instance> {
+        let mut out = parity_list_scene(size, clip, scroll_y);
+        // 1. Tall scrolled `Show::Render` layer whose bounds stay clamped to `clip` on both ends.
+        out.push(Instance::begin_layer([20.0, -120.0 - scroll_y, 120.0, 900.0], clip, LayerSpec { opacity: 0.85, ..LayerSpec::default() }));
+        for row in 0..24u32 {
+            let y = -100.0 + row as f32 * 36.0 - scroll_y;
+            out.push(box_inst([28.0, y, 80.0, 20.0], [0.2 + (row % 5) as f32 * 0.15, 0.7, 0.4, 0.9], clip));
+        }
+        out.push(Instance::end_layer());
+        // 2. Stationary in-place `Show::Render` wrapper with scrolling children inside.
+        out.push(Instance::begin_layer([160.0, 32.0, 80.0, 288.0], clip, LayerSpec { opacity: 0.75, ..LayerSpec::default() }));
+        for row in 0..24u32 {
+            let y = 38.0 + row as f32 * 36.0 - scroll_y;
+            out.push(box_inst([168.0, y, 64.0, 20.0], [0.85, 0.35 + (row % 4) as f32 * 0.15, 0.25, 1.0], clip));
+        }
+        out.push(Instance::end_layer());
+        // 3. Per-item scrolled `Show::Render` cards whose `LayerEnd` bytes are identical each frame.
+        for row in 0..24u32 {
+            let y = 40.0 + row as f32 * 36.0 - scroll_y;
+            out.push(Instance::begin_layer([260.0, y, 100.0, 24.0], clip, LayerSpec { opacity: card_opacity, ..LayerSpec::default() }));
+            out.push(box_inst([260.0, y, 100.0, 24.0], [0.3, 0.4 + (row % 5) as f32 * 0.1, 0.9, 1.0], clip));
+            out.push(Instance::end_layer());
+        }
+        out
+    };
+    let (mut painter, bytes) = (CpuPainter::new(2), stride * size.1 as usize);
+    let (mut cpu_buf, mut blit_surface, mut present_surface) = (vec![0u8; bytes], vec![0u8; bytes], vec![0u8; bytes]);
+    for (step, (scroll_y, opacity)) in [(180.0, 0.7), (196.0, 0.7), (212.0, 0.7), (196.0, 0.7), (180.0, 0.45)].into_iter().enumerate() {
+        let insts = build(scroll_y, opacity);
+        let p = painter.paint(&Scene::new(&insts, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).expect("paint");
+        let plan = painter.upload_plan_for(&p, size, stride);
+        if (1..=3).contains(&step) {
+            assert!(plan.blit.is_some(), "step {step}: scrolled isolated layers must keep scroll blit");
+            assert!(p.dirty_tiles <= 12, "step {step}: expected only exposed edge tiles dirty, got {}", p.dirty_tiles);
+        } else if step == 4 {
+            assert!(p.dirty_tiles >= 16, "step {step}: changed layer opacity must repaint card tiles");
+        }
+        apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan.present_rects);
+        let expected = reference_frame(&insts, size, stride);
+        assert_eq!(cpu_buf, expected, "step {step}: cpu_buf diverged");
+        assert_eq!(blit_surface, expected, "step {step}: blit_surface diverged");
+        assert_eq!(present_surface, expected, "step {step}: present_surface diverged");
+    }
+}
+
+#[test]
+fn inline_cutout_image_keeps_scroll_clean_across_sibling_atlas_upload_and_repaints_on_own_mutation() {
+    use crate::render::LayerSpec;
+    use crate::render::cpu_boot::bin::Show;
+
+    let (size, clip) = ((384u32, 320u32), [0.0, 32.0, 384.0, 320.0]);
+    let stride = size.0 as usize * 4;
+    let (atlas, mut images) = (Atlas::new(), ImageAtlas::default());
+    let slot = images.place(&crate::Pixels::from_rgba(8, 8, [255, 0, 0, 255].repeat(64)), [32.0, 32.0]).expect("place avatar");
+    let build = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = parity_list_scene(size, clip, scroll_y);
+        let y = 360.0 - scroll_y;
+        let mut open = Instance::begin_layer([128.0, y, 32.0, 32.0], clip, LayerSpec::default());
+        open.radii = [144.0, y + 16.0, 4.0, 6.0];
+        out.push(open);
+        out.push(Instance { rect: [128.0, y, 32.0, 32.0], fill: [1.0; 4], uv: slot.rect.map(|v| v as f32), clip, params: [slot.page as f32, KIND_IMAGE, 0.0, 1.0], ..Instance::zeroed() });
+        out.push(Instance::end_layer());
+        out
+    };
+    let f0 = build(180.0);
+    let bins0 = Bins::of(&Scene::new(&f0, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true));
+    assert!(bins0.layers.iter().any(|l| matches!(l.show, Show::InlineCutout(_))));
+    let (mut painter, bytes) = (CpuPainter::new(2), stride * size.1 as usize);
+    let (mut cpu_buf, mut blit_surface, mut present_surface) = (vec![0u8; bytes], vec![0u8; bytes], vec![0u8; bytes]);
+    let mut dirty = [0usize; 3];
+    for (step, scroll_y) in [180.0, 196.0, 212.0].into_iter().enumerate() {
+        if step == 1 {
+            let gen_before = images.pages[slot.page].content_gen();
+            let sibling = images.place(&crate::Pixels::from_rgba(8, 8, [0, 255, 0, 255].repeat(64)), [32.0, 32.0]).expect("place sibling");
+            assert_eq!(sibling.page, slot.page);
+            assert_ne!(images.pages[slot.page].content_gen(), gen_before);
+        } else if step == 2 {
+            let page = &mut images.pages[slot.page];
+            let pw = page.width as usize;
+            let data = page.data_mut();
+            for y in slot.rect[1] as usize..(slot.rect[1] + slot.rect[3]) as usize {
+                for x in slot.rect[0] as usize..(slot.rect[0] + slot.rect[2]) as usize {
+                    data[(y * pw + x) * 4..][..4].copy_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let insts = build(scroll_y);
+        let scene = Scene::new(&insts, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true);
+        let p = painter.paint(&scene, &mut Target::new(&mut cpu_buf, size.0, size.1)).expect("paint");
+        dirty[step] = p.dirty_tiles;
+        let plan = painter.upload_plan_for(&p, size, stride);
+        if step >= 1 { assert!(plan.blit.is_some(), "step {step}: expected scroll blit"); }
+        apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan.present_rects);
+        let mut expected = vec![0u8; stride * size.1 as usize];
+        paint(&scene, &mut Target::new(&mut expected, size.0, size.1), 1).expect("reference paint");
+        assert_eq!(cpu_buf, expected, "step {step}: cpu_buf diverged");
+        assert_eq!(blit_surface, expected, "step {step}: blit_surface diverged");
+        assert_eq!(present_surface, expected, "step {step}: present_surface diverged");
+    }
+    assert_eq!(dirty[1], 6, "sibling atlas upload must leave scrolled inline-cutout image tiles clean");
+    assert!(dirty[2] > dirty[1], "mutating inline-cutout image's own texels must repaint its tiles");
 }

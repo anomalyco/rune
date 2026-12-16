@@ -97,6 +97,12 @@ const fn next_generation(current: u64) -> u64 {
     if next == 0 { 1 } else { next }
 }
 
+/// Whether two scenes share every switch that alters rasterized pixels (`fade_stops` by bits).
+#[inline]
+pub(super) fn same_render_flags(a: super::Flags, b: super::Flags) -> bool {
+    a.dither == b.dither && a.lcd == b.lcd && a.srgb_blend == b.srgb_blend && a.fade_stops == b.fade_stops
+}
+
 /// What a frame painted.
 #[derive(Clone, Debug, Default)]
 pub struct Painted {
@@ -377,21 +383,22 @@ impl CpuPainter {
         super::check_target(scene, target)?;
         let start = crate::time::now();
         // Try the bounded localized-patch fast path (unchanged, recolour, or local leaf update).
-        if self.flags == Some(scene.flags())
+        let scene_flags = scene.flags();
+        if self.flags == Some(scene_flags)
             && let Some(p) = self.localized_patch(scene, target, start, effect_hook.as_deref_mut())
         {
             return Ok(p);
         }
         if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
-        let dither_changed = self.flags.is_some_and(|f| f.dither != scene.dither);
-        self.flags = Some(scene.flags());
+        let render_flags_changed = self.flags.is_some_and(|f| !same_render_flags(f, scene_flags));
+        self.flags = Some(scene_flags);
         let wide = Threads { pool: &self.pool, extra: self.pool.threads() - 1 };
         self.spare_bins.refill_with_cache(scene, &mut self.bins_scratch, Some((&mut self.layer_cache, &mut self.image_stamps, &wide)));
         let binned = crate::time::now();
         damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next, &mut self.flats, &mut self.image_stamps, &wide);
         self.peak_flats = self.peak_flats.max(self.flats.len());
-        // Pixels stay where they were only in rows as far apart as before (and with the same dither flag).
-        if self.stride != target.stride || dither_changed { self.hashes.clear(); }
+        // Pixels stay reusable only with the same stride and raster-affecting scene flags.
+        if self.stride != target.stride || render_flags_changed { self.hashes.clear(); }
         self.dirty.clear();
         let all = self.hashes.is_empty();
         let resized = self.size != scene.size;
@@ -531,6 +538,7 @@ impl CpuPainter {
                 std::mem::swap(&mut prev.bins, &mut self.spare_bins);
                 scroll::Prev::collect_image_hashes(scene, &self.image_stamps, &mut prev.image_hashes);
                 prev.atlas_resets = scene.atlas_resets;
+                prev.flags = scene_flags;
             }
             None => {
                 let mut image_hashes = Vec::new();
@@ -540,6 +548,7 @@ impl CpuPainter {
                     bins: std::mem::take(&mut self.spare_bins),
                     image_hashes,
                     atlas_resets: scene.atlas_resets,
+                    flags: scene_flags,
                 });
             }
         }
