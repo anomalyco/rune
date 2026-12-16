@@ -52,6 +52,14 @@ fn is_auto_or_fixed_lpa(d: LengthPercentageAuto) -> bool {
 }
 
 #[inline]
+fn is_auto_fixed_or_percent_lpa(d: LengthPercentageAuto) -> bool {
+    let raw = d.into_raw();
+    raw.tag() == CompactLength::AUTO_TAG
+        || (matches!(raw.tag(), CompactLength::LENGTH_TAG | CompactLength::PERCENT_TAG)
+            && raw.value().is_finite())
+}
+
+#[inline]
 fn rect_is_fixed_lp(r: Rect<LengthPercentage>) -> bool {
     is_fixed_lp(r.left) && is_fixed_lp(r.right) && is_fixed_lp(r.top) && is_fixed_lp(r.bottom)
 }
@@ -88,25 +96,86 @@ fn is_ancestor_or_eq(nodes: &[Node], anc: usize, mut node: usize) -> bool {
     node == anc
 }
 
-fn is_independent_ancestor(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> bool {
+/// Returns `true` when `idx` (with mounted style `st`) sits outside Flex/Grid baseline alignment
+/// (`AlignItemsKeyword::Baseline` across `align_self`, `justify_self`, `align_items`, and
+/// `justify_items`, including `safe`/`unsafe` modifiers) along its ancestor chain up to root `0`,
+/// stopping baseline propagation at `Contain::LAYOUT` or out-of-flow ancestors. When
+/// `reject_hidden` is `true`, also returns `false` if any ancestor has `Display::None`. Returns
+/// `false` if `idx` or any visited ancestor link is missing or unmounted.
+pub(in crate::runtime) fn outside_baseline_alignment(
+    taffy: &LayoutEngine,
+    nodes: &[Node],
+    idx: usize,
+    st: &CompactStyle,
+    reject_hidden: bool,
+) -> bool {
     let Some(n) = nodes.get(idx) else {
         return false;
     };
+    let mut baseline_live = !st.contain().suppresses_baseline() && !st.position().is_out_of_flow();
+    if baseline_live
+        && (st.align_self().is_some_and(is_baseline) || st.justify_self().is_some_and(is_baseline))
+    {
+        return false;
+    }
+    let mut prev = idx;
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        if !baseline_live && !reject_hidden {
+            break;
+        }
+        if p >= prev {
+            return false;
+        }
+        let Some(pn) = nodes.get(p) else {
+            return false;
+        };
+        let Some(pst) = taffy.mounted_style(pn.id.0, pn.taffy) else {
+            return false;
+        };
+        if reject_hidden && pst.display() == Display::None {
+            return false;
+        }
+        if baseline_live {
+            if is_baseline(pst.align_items()) || is_baseline(pst.justify_items()) {
+                return false;
+            }
+            if pst.contain().suppresses_baseline() || pst.position().is_out_of_flow() {
+                baseline_live = false;
+            } else if pst.align_self().is_some_and(is_baseline)
+                || pst.justify_self().is_some_and(is_baseline)
+            {
+                return false;
+            }
+        }
+        prev = p;
+        cur = pn.parent();
+    }
+    true
+}
+
+/// Returns `true` when `idx`'s outer border-box size cannot change from descendant updates and its
+/// position and baseline cannot shift enclosing ancestors or siblings. Percentage box-model fields
+/// (`padding`, `border`, `margin`, `inset`, `gap`, `min_size`, `max_size`) are permitted here
+/// because they resolve against the real parent during full-tree layout while leaving a definite
+/// `BorderBox` outer size invariant.
+fn has_invariant_outer_box(
+    taffy: &LayoutEngine,
+    nodes: &[Node],
+    idx: usize,
+    n: &Node,
+    st: &CompactStyle,
+) -> bool {
     if n.virtual_list() || n.virtual_items() || n.deferred_offscreen() {
         return false;
     }
     if n.cold.get().is_some_and(|c| c.aspect_fit.is_some() || c.growth.is_some() || c.sticky.is_some()) {
         return false;
     }
-    let Some(st) = taffy.mounted_style(n.id.0, n.taffy) else {
-        return false;
-    };
-    // Reject `Display::None` (hidden) and `Display::Block` (whose top/bottom margins can collapse
-    // with a block parent, whereas `compute_subtree_layout` disables vertical margin collapsing).
-    // Require `Position::Relative` or `Position::Absolute` so the subroot forms a positioned
-    // containing block for `Absolute` descendants (`Static` does not, while `Fixed` and `Sticky`
-    // anchor to the viewport or scroll ancestor).
-    if matches!(st.display(), Display::None | Display::Block)
+    // Require `Position::Relative` or `Position::Absolute` so `idx` forms a positioned containing
+    // block for `Absolute` descendants (`Static` does not, while `Fixed` and `Sticky` anchor to
+    // the viewport or scroll ancestor).
+    if st.display() == Display::None
         || !matches!(st.position(), Position::Relative | Position::Absolute)
         || st.box_sizing() != BoxSizing::BorderBox
         || st.aspect_ratio().is_some()
@@ -119,22 +188,12 @@ fn is_independent_ancestor(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> 
     {
         return false;
     }
-    // `compute_subtree_layout` solves the subroot as a synthetic root whose `parent_size` equals
-    // its own border box rather than its real parent's inner box, so reject percentage or
-    // intrinsic box-model lengths on the subroot.
     let min_sz = st.min_size();
     let max_sz = st.max_size();
-    let gap = st.gap();
-    if !rect_is_fixed_lp(st.padding())
-        || !rect_is_fixed_lp(st.border())
-        || !rect_is_auto_or_fixed_lpa(st.margin())
-        || !rect_is_auto_or_fixed_lpa(st.inset())
-        || !is_auto_or_fixed_lpa(min_sz.width)
-        || !is_auto_or_fixed_lpa(min_sz.height)
-        || !is_auto_or_fixed_lpa(max_sz.width)
-        || !is_auto_or_fixed_lpa(max_sz.height)
-        || !is_fixed_lp(gap.width)
-        || !is_fixed_lp(gap.height)
+    if !is_auto_fixed_or_percent_lpa(min_sz.width)
+        || !is_auto_fixed_or_percent_lpa(min_sz.height)
+        || !is_auto_fixed_or_percent_lpa(max_sz.width)
+        || !is_auto_fixed_or_percent_lpa(max_sz.height)
     {
         return false;
     }
@@ -171,8 +230,8 @@ fn is_independent_ancestor(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> 
             }
         }
     }
-    // Under a flex parent, shrinking with an automatic minimum size on a non-scroll axis queries
-    // the subroot's `min-content`, so shrinking interior text can allow the subroot to shrink.
+    // Under a flex parent, shrinking with an automatic (or cyclic percentage) minimum size on a
+    // non-scroll axis queries `min-content`, so shrinking interior text can allow `idx` to shrink.
     if st.flex_shrink() != 0.0
         && let Some(pst) = parent_st
         && pst.display() == Display::Flex
@@ -180,49 +239,52 @@ fn is_independent_ancestor(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> 
         let is_row = matches!(pst.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
         let main_min = if is_row { min_sz.width } else { min_sz.height };
         let main_ov = if is_row { st.overflow().x } else { st.overflow().y };
-        if main_min.is_auto() && !main_ov.is_scroll_container() {
+        if main_min.into_raw().tag() != CompactLength::LENGTH_TAG && !main_ov.is_scroll_container() {
             return false;
         }
     }
-    // Walk the full ancestor chain up to root `0` so multi-level flex/grid/block baseline
-    // alignment (including `safe`/`unsafe` variants) and hidden ancestors are never bypassed.
-    let mut baseline_live = !st.contain().suppresses_baseline() && !st.position().is_out_of_flow();
-    if baseline_live
-        && (st.align_self().is_some_and(is_baseline) || st.justify_self().is_some_and(is_baseline))
+    outside_baseline_alignment(taffy, nodes, idx, st, true)
+}
+
+#[inline]
+fn is_snap_boundary(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> bool {
+    let Some(n) = nodes.get(idx) else {
+        return false;
+    };
+    let Some(st) = taffy.mounted_style(n.id.0, n.taffy) else {
+        return false;
+    };
+    has_invariant_outer_box(taffy, nodes, idx, n, st)
+}
+
+fn is_independent_ancestor(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> bool {
+    let Some(n) = nodes.get(idx) else {
+        return false;
+    };
+    let Some(st) = taffy.mounted_style(n.id.0, n.taffy) else {
+        return false;
+    };
+    // `compute_subtree_layout` solves the subroot as a synthetic root whose `parent_size` equals
+    // its own border box rather than its real parent's inner box (and disables vertical margin
+    // collapsing), so reject `Display::Block` and any percentage or intrinsic box-model lengths.
+    let min_sz = st.min_size();
+    let max_sz = st.max_size();
+    let gap = st.gap();
+    if st.display() == Display::Block
+        || !rect_is_fixed_lp(st.padding())
+        || !rect_is_fixed_lp(st.border())
+        || !rect_is_auto_or_fixed_lpa(st.margin())
+        || !rect_is_auto_or_fixed_lpa(st.inset())
+        || !is_auto_or_fixed_lpa(min_sz.width)
+        || !is_auto_or_fixed_lpa(min_sz.height)
+        || !is_auto_or_fixed_lpa(max_sz.width)
+        || !is_auto_or_fixed_lpa(max_sz.height)
+        || !is_fixed_lp(gap.width)
+        || !is_fixed_lp(gap.height)
     {
         return false;
     }
-    let mut prev = idx;
-    let mut cur = n.parent();
-    while let Some(p) = cur {
-        if p >= prev {
-            return false;
-        }
-        let Some(pn) = nodes.get(p) else {
-            return false;
-        };
-        let Some(pst) = taffy.mounted_style(pn.id.0, pn.taffy) else {
-            return false;
-        };
-        if pst.display() == Display::None {
-            return false;
-        }
-        if baseline_live {
-            if is_baseline(pst.align_items()) || is_baseline(pst.justify_items()) {
-                return false;
-            }
-            if pst.contain().suppresses_baseline() || pst.position().is_out_of_flow() {
-                baseline_live = false;
-            } else if pst.align_self().is_some_and(is_baseline)
-                || pst.justify_self().is_some_and(is_baseline)
-            {
-                return false;
-            }
-        }
-        prev = p;
-        cur = pn.parent();
-    }
-    true
+    has_invariant_outer_box(taffy, nodes, idx, n, st)
 }
 
 /// Returns `true` when external `El::span_y_of` node `i` (outside `cur..sub_end`) resolves its
@@ -647,7 +709,7 @@ pub(super) fn snap_reflow_chain(
                 land(scene, j);
             }
         }
-        if anc == 0 || is_independent_ancestor(taffy, nodes, anc) {
+        if anc == 0 || is_snap_boundary(taffy, nodes, anc) {
             break;
         }
         cur = nodes[anc].parent();

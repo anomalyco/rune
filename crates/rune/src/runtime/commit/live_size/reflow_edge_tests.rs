@@ -927,3 +927,67 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
         }
     }
 }
+
+#[test]
+fn fixed_size_centered_wrapped_label_reflows_under_multilevel_baseline() {
+    struct S { status: LiveText, grid: bool }
+    const NEXT: &str = "First line wrapping onto a second line and a third line inside the centered box";
+    fn build(grid: bool, label: &str, live: Option<&LiveText>) -> El {
+        let mut lbl = text(label).key("lbl").size(120.0, 100.0).wrap().align_y(Align::Center)
+            .font(TextStyle::new(13.0, 400.0).lh(18.0)).color(INK);
+        if let Some(lt) = live { lbl = lbl.live_text_reflow(lt); }
+        let wrap = col().key("wrap").child(lbl);
+        let sib = text("Ref").key("sib").font(TextStyle::new(13.0, 400.0).lh(18.0)).color(INK);
+        (if grid { el().equal_columns(2) } else { row() })
+            .size(400.0, 140.0).items_baseline().gap(8.0).child(wrap).child(sib)
+    }
+    for grid in [false, true] {
+        let status = LiveText::new("Hi");
+        let mut rt = Runtime::new(S { status: status.clone(), grid }, |s: &S, _| build(s.grid, "Hi", Some(&s.status)), (400.0, 140.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (sib0, commits0) = (rect_of(&rt, "sib"), rt.stats.commits);
+        assert!(status.set_instant(NEXT));
+        rt.frame(DT);
+        assert_eq!(rt.stats.commits, commits0);
+        assert!((rect_of(&rt, "sib")[1] - sib0[1]).abs() > 5.0, "grid={grid} sibling must shift");
+        let mut ref_rt = Runtime::new(grid, |g: &bool, _| build(*g, NEXT, None), (400.0, 140.0), Env::new(true, 1.0));
+        ref_rt.frame(0.0);
+        for k in ["wrap", "lbl", "sib"] { assert_rect_eq(rect_of(&rt, k), rect_of(&ref_rt, k), k); }
+    }
+}
+
+#[test]
+fn snap_reflow_chain_stops_at_definite_pct_padding_container() {
+    struct S { status: LiveText, expanded: bool }
+    const NEXT: &str = "Agent inspecting";
+    fn build(label: &str, live: Option<&LiveText>, expanded: bool) -> El {
+        let mut lbl = text(label).key("lbl").font(TextStyle::new(13.0, 400.0)).color(INK);
+        if let Some(lt) = live { lbl = lbl.live_text_reflow(lt); }
+        let fast = Spring::snappy(0.25, 0.0);
+        let mut slot = row().key("slot").size(280.0, 140.0).gap(8.0)
+            .child(row().key("pill").px(6.0).fill(PILL_BG).motion(fast).child(lbl))
+            .child(el().key("badge").size(16.0, 16.0).fill(BADGE).motion(fast));
+        let p = LengthPercentage::percent(0.1);
+        slot.style.modify_cold(|s| s.padding = Rect { left: p, right: p, top: p, bottom: p });
+        let other = el().key("other").w(if expanded { 220.0 } else { 80.0 }).h(40.0).fill(BADGE).motion(Spring::new(0.6, 0.0));
+        col().size(500.0, 200.0).child(slot).child(other)
+    }
+    let status = LiveText::new("Hi");
+    let mut rt = Runtime::new(S { status: status.clone(), expanded: false }, |s: &S, _| build("Hi", Some(&s.status), s.expanded), (500.0, 200.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    assert_eq!(probe_reflow_subroot(&rt, "lbl"), None);
+    rt.update(|s, tx| { s.expanded = true; tx.animated(); });
+    assert!(rt.frame(DT));
+    let (other_id, badge_id) = (find_node(&rt, "other").id, find_node(&rt, "badge").id);
+    let moving = |r: &Runtime<S>, id| r.core().scene.store().is_animating(id, rune_motion::prop::FRAME);
+    assert!(moving(&rt, other_id));
+    let commits0 = rt.stats.commits;
+    assert!(status.set_instant(NEXT) && rt.frame(DT) && rt.stats.commits == commits0);
+    assert!(moving(&rt, other_id) && !moving(&rt, badge_id));
+    let mut ref_rt = Runtime::new((), |_: &(), _| build(NEXT, None, true), (500.0, 200.0), Env::new(true, 1.0));
+    ref_rt.frame(0.0);
+    for k in ["slot", "pill", "badge"] { assert_rect_eq(rect_of(&rt, k), rect_of(&ref_rt, k), k); }
+    assert!(status.set("Hi") && rt.frame(DT) && moving(&rt, badge_id));
+    assert!(status.set_instant("Hi") && rt.frame(DT) && moving(&rt, other_id) && !moving(&rt, badge_id));
+}

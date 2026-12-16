@@ -11,7 +11,7 @@ use super::*;
 mod indices;
 mod reflow;
 pub(in crate::runtime) use indices::LiveSizeScratch;
-pub(in crate::runtime) use reflow::{LiveTextReflow, is_fixed_length};
+pub(in crate::runtime) use reflow::{LiveTextReflow, is_fixed_length, outside_baseline_alignment};
 
 /// Upper clamp (logical points) for `El::live_width` and `El::live_height`, keeping `f32`
 /// arithmetic accurate even at 4× display scale without overflowing Taffy or pixel snapping.
