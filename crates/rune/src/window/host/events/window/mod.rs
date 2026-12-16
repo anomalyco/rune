@@ -18,6 +18,9 @@ mod geometry_tests;
 #[path = "ime_tests.rs"]
 mod ime_tests;
 mod pointer;
+#[cfg(test)]
+#[path = "pointer_tests.rs"]
+mod pointer_tests;
 
 /// Whether `handle_window_event` defers `note_input_now`, `timer_frame.no_longer_quiet`, and
 /// `loop_frame.touched` until the event's handler confirms a redraw is needed.
@@ -430,6 +433,7 @@ impl Host {
             }
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
             WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
+            WindowEvent::CaptureLost => self.on_capture_lost(),
             WindowEvent::Touch(touch) => self.on_touch(touch, event_loop),
             WindowEvent::MouseInput { state, button, .. }
                 if self.app.rt().diverts_pointer_input() =>

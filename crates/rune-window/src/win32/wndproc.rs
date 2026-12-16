@@ -20,9 +20,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Input::Ime::ISC_SHOWUICOMPOSITIONWINDOW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_USERDATA,
-    GetMenu, HTCAPTION, HTCLIENT, LoadCursorW, MNC_CLOSE, NCCALCSIZE_PARAMS,
-    PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED,
-    SIZE_RESTORED, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_SHOWWINDOW, SetCursor, WINDOWPOS, WM_CHAR,
+    GetMenu, HTCAPTION, MNC_CLOSE, NCCALCSIZE_PARAMS, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_HIDEWINDOW, SWP_NOMOVE,
+    SWP_SHOWWINDOW, WINDOWPOS, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY,
@@ -40,6 +40,7 @@ use crate::event::{DeviceEvent, DeviceId, Ime, WindowEvent};
 use crate::keyboard::ModifiersState;
 use crate::window::WindowId;
 
+use super::cursor::handle_set_cursor;
 use super::dpi::{handle_dpichanged, handle_getminmaxinfo, handle_sizing};
 use super::event_loop::{
     DEFERRED_ACTION_MSG_ID, DESTROY_MSG_ID, EXEC_MSG_ID, EventLoopRunnerShared, InternalEvent,
@@ -48,7 +49,6 @@ use super::event_loop::{
 };
 use super::fullscreen::{handle_windowposchanging, set_skip_taskbar};
 use super::hooks::{self, RecurseDepthGuard, WindowHooks};
-use super::icon::SelectedCursor;
 use super::ime::{ImeContext, handle_ime_composition};
 use super::keyboard::KeyEventBuilder;
 use super::keyboard::layout::LayoutCache;
@@ -59,7 +59,7 @@ use super::state::{ImeState, WindowAtomics, WindowFlags, WindowState};
 use super::window::InitData;
 use super::{
     DEVICE_ID, get_window_long, hiword, hwnd_to_window_id, is_maximized, loword, set_window_long,
-    should_def_window_proc_syskeydown, to_windows_cursor,
+    should_def_window_proc_syskeydown,
 };
 
 /// Result returned by a `RuneWndProc` handler arm.
@@ -568,27 +568,7 @@ pub(crate) unsafe fn public_window_callback_inner(
                 };
             }
             WM_SETCURSOR => {
-                let selected = {
-                    let state = userdata.window_state_lock();
-                    (u32::from(loword(lparam as u32)) == HTCLIENT)
-                        .then(|| state.mouse.selected_cursor.clone())
-                };
-                if let Some(cursor) = selected {
-                    let hcursor = match cursor {
-                        SelectedCursor::Named(icon) => {
-                            // SAFETY: loads a stock system cursor resource.
-                            { let h = unsafe { LoadCursorW(ptr::null_mut(), to_windows_cursor(icon)) }; (!h.is_null()).then_some(h) }
-                        }
-                        SelectedCursor::Custom(raii) => Some(raii.as_raw_handle()),
-                    };
-                    if let Some(hc) = hcursor {
-                        // SAFETY: applies cursor handle for the client area.
-                        let _ = unsafe { SetCursor(hc) };
-                    }
-                    result = ProcResult::Value(0);
-                } else {
-                    result = ProcResult::DefWindowProc(wparam);
-                }
+                result = handle_set_cursor(window, wparam, lparam, &userdata.window_state);
             }
             WM_GETMINMAXINFO => {
                 // SAFETY: `lparam` addresses a live `MINMAXINFO` struct.

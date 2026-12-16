@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 use crate::{
-    Cx, El, Env, Ime, Key, KeyModifierState, Modifier, Mods, PhysicalInput, PhysicalKeyCode,
+    Cursor, Cx, El, Env, Ime, Key, KeyModifierState, Modifier, Mods, PhysicalInput, PhysicalKeyCode,
     RetainedRegion, Runtime, TextEdit, TextStyle, Tx, col, el, memo, region, text, text_input,
 };
 
@@ -711,4 +711,59 @@ fn cx_window_focused_duplicate_retained_region_preserves_second_builder_read() {
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.views.get(), 3, "focus loss must rebuild duplicate retained region reader");
     assert_eq!(rt.state.second_seen.get(), Some(false));
+}
+
+#[test]
+fn window_focus_false_when_already_unfocused_cancels_active_pointer_and_restores_cursor() {
+    #[derive(Default)]
+    struct State {
+        app_focus: Vec<bool>,
+        el_focus: Vec<bool>,
+        presses: usize,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("root")
+            .size(120.0, 80.0)
+            .cursor(Cursor::Pointer)
+            .on_window_focus(|s: &mut State, f, _| s.el_focus.push(f))
+            .on_press(|s: &mut State, _: &mut Tx| s.presses += 1)
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.hooks.on_focus = Some(|s, f, _| s.app_focus.push(f));
+    rt.frame(0.0);
+
+    rt.window_focus(true);
+    rt.frame(0.0);
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert_eq!(rt.state.app_focus, [true, false]);
+    assert_eq!(rt.state.el_focus, [true, false]);
+
+    // Start a pointer press while already unfocused so the element holds capture and cursor.
+    rt.pointer_move(40.0, 40.0);
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.0);
+    assert!(rt.pressing());
+    assert!(rt.core().any_button_down());
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+
+    // A second blur cancels the active pointer interaction and restores the default cursor
+    // without re-firing focus callbacks.
+    let changed = {
+        let (core, mut app) = rt.split_mut();
+        core.window_focus(&mut app, false)
+    };
+    assert!(!changed, "window was already unfocused");
+    assert!(!rt.pressing());
+    assert!(!rt.core().any_button_down());
+    assert!(!rt.core().has_active_pointer_interaction());
+    assert_eq!(rt.pointer(), None);
+    assert_eq!(rt.cursor(), Cursor::Default);
+
+    rt.pointer_up(40.0, 40.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.presses, 0, "cancelled press must not fire on_press");
+    assert_eq!(rt.state.app_focus, [true, false]);
+    assert_eq!(rt.state.el_focus, [true, false]);
 }

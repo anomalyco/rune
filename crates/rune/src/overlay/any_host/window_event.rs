@@ -122,6 +122,9 @@ impl OverlayCore {
             WindowEvent::CursorLeft { .. } if input_enabled => {
                 core.native_pointer_leave(app);
             }
+            WindowEvent::CaptureLost => {
+                core.dispatch_pointer(app, super::super::pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
+            }
             WindowEvent::MouseWheel { delta, phase, .. } if input_enabled => {
                 #[cfg(target_os = "macos")]
                 if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))

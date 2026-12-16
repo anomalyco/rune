@@ -190,6 +190,7 @@ pub(in crate::window) fn is_system_pointer(event: &WindowEvent) -> bool {
         WindowEvent::CursorMoved { .. }
             | WindowEvent::CursorEntered { .. }
             | WindowEvent::CursorLeft { .. }
+            | WindowEvent::CaptureLost
             | WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. }
             | WindowEvent::Touch(_)

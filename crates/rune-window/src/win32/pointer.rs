@@ -7,9 +7,12 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::System::SystemServices::{
+    MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2,
+};
 use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP,
@@ -59,7 +62,33 @@ pub(crate) unsafe fn handle_pointer_message(
             let y = i32::from(get_y_lparam(lparam as u32));
             let position = PhysicalPosition::new(f64::from(x), f64::from(y));
 
-            let was_inside = userdata.window_state_lock().mouse.cursor_flags().contains(CursorFlags::IN_WINDOW);
+            let (was_inside, has_pressed, capture_count_zero) = {
+                let state = userdata.window_state_lock();
+                (
+                    state.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW),
+                    state.mouse.pressed_buttons != 0,
+                    state.mouse.capture_count == 0,
+                )
+            };
+            if has_pressed {
+                // SAFETY: `GetCapture` is a thread-local query with no preconditions.
+                let uncaptured =
+                    capture_count_zero || window.is_null() || unsafe { GetCapture() != window };
+                if uncaptured {
+                    let lost = {
+                        let mut state = userdata.window_state_lock();
+                        let mouse = &mut state.mouse;
+                        let mask = drain_released_move_buttons(wparam, true, &mut mouse.pressed_buttons);
+                        if mask != 0 {
+                            mouse.clear_capture_tracking();
+                        }
+                        mask != 0
+                    };
+                    if lost {
+                        userdata.send_window_event(window_id, WindowEvent::CaptureLost);
+                    }
+                }
+            }
             match pointer_move_kind(window, was_inside, x, y) {
                 PointerMoveKind::Enter => {
                     crate::win32::ignore(MouseProperties::set_cursor_flags_unlocked(
@@ -182,8 +211,17 @@ pub(crate) unsafe fn handle_pointer_message(
         }
         WM_CAPTURECHANGED => {
             let gaining = ptr::with_exposed_provenance_mut::<c_void>(lparam as usize);
-            if gaining != window {
-                userdata.window_state_lock().mouse.capture_count = 0;
+            let lost = {
+                let mut state = userdata.window_state_lock();
+                let mouse = &mut state.mouse;
+                drain_capture_lost_buttons(
+                    gaining == window,
+                    &mut mouse.capture_count,
+                    &mut mouse.pressed_buttons,
+                ) != 0
+            };
+            if lost {
+                userdata.send_window_event(window_id, WindowEvent::CaptureLost);
             }
             Some(ProcResult::Value(0))
         }
@@ -208,6 +246,72 @@ pub(crate) unsafe fn handle_pointer_message(
     }
 }
 
+const PRESSED_BUTTON_MAP: [(u8, u32); 5] = [
+    (1 << 0, MK_LBUTTON),
+    (1 << 1, MK_RBUTTON),
+    (1 << 2, MK_MBUTTON),
+    (1 << 3, MK_XBUTTON1),
+    (1 << 4, MK_XBUTTON2),
+];
+
+#[inline]
+pub(crate) const fn pressed_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+        MouseButton::Back => 1 << 3,
+        MouseButton::Forward => 1 << 4,
+        MouseButton::Other(_) => 0,
+    }
+}
+
+/// Clears `capture_count` and drains tracked held buttons when capture moves off this window.
+#[inline]
+pub(crate) fn drain_capture_lost_buttons(
+    same_window: bool,
+    capture_count: &mut u32,
+    pressed_buttons: &mut u8,
+) -> u8 {
+    if same_window {
+        return 0;
+    }
+    *capture_count = 0;
+    mem::take(pressed_buttons)
+}
+
+/// Drains tracked buttons whose `MK_*BUTTON` flag is clear in `WM_MOUSEMOVE` while uncaptured.
+#[inline]
+pub(crate) fn drain_released_move_buttons(
+    wparam: WPARAM,
+    uncaptured: bool,
+    pressed_buttons: &mut u8,
+) -> u8 {
+    if !uncaptured || *pressed_buttons == 0 {
+        return 0;
+    }
+    let mut released = 0u8;
+    for &(bit, mk_flag) in &PRESSED_BUTTON_MAP {
+        if (*pressed_buttons & bit) != 0 && (wparam & (mk_flag as usize)) == 0 {
+            released |= bit;
+        }
+    }
+    *pressed_buttons &= !released;
+    released
+}
+
+/// Returns `true` only when the capture refcount reached zero and `window` still owns thread-local
+/// Win32 mouse capture (`GetCapture() == window`), so a late release cannot drop another window's
+/// capture.
+#[inline]
+pub(crate) fn should_release_capture(
+    should_release: bool,
+    window: HWND,
+    capture_owner: HWND,
+) -> bool {
+    should_release && !window.is_null() && capture_owner == window
+}
+
 fn decode_xbutton(xbutton: u16) -> MouseButton {
     match xbutton {
         1 => MouseButton::Back,
@@ -230,6 +334,7 @@ unsafe fn emit_button_down(
     {
         let mut state = userdata.window_state_lock();
         state.mouse.capture_count = state.mouse.capture_count.saturating_add(1);
+        state.mouse.pressed_buttons |= pressed_button_bit(button);
     }
     if !window.is_null() {
         // SAFETY: retains mouse capture after releasing `window_state_lock`.
@@ -248,12 +353,18 @@ unsafe fn emit_button_up(window: HWND, lparam: LPARAM, userdata: &WindowData, bu
     let _scope = PressPointScope::enter(window, x, y, None);
     let should_release = {
         let mut state = userdata.window_state_lock();
+        let had_capture = state.mouse.capture_count > 0;
         state.mouse.capture_count = state.mouse.capture_count.saturating_sub(1);
-        state.mouse.capture_count == 0
+        state.mouse.pressed_buttons &= !pressed_button_bit(button);
+        had_capture && state.mouse.capture_count == 0
     };
     if should_release && !window.is_null() {
-        // SAFETY: releases mouse capture once all pressed buttons are up.
-        crate::win32::ignore(unsafe { ReleaseCapture() });
+        // SAFETY: `GetCapture` is thread-local; release only while `window` still holds capture.
+        let owner = unsafe { GetCapture() };
+        if should_release_capture(true, window, owner) {
+            // SAFETY: `window` is non-null and currently owns mouse capture on this thread.
+            crate::win32::ignore(unsafe { ReleaseCapture() });
+        }
     }
     update_modifiers(window, userdata);
     userdata.send_window_event(

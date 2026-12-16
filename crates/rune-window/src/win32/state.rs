@@ -77,6 +77,7 @@ bitflags! {
 pub(crate) struct MouseProperties {
     pub(crate) selected_cursor: SelectedCursor,
     pub(crate) capture_count: u32,
+    pub(crate) pressed_buttons: u8,
     cursor_flags: CursorFlags,
     pub(crate) last_position: Option<PhysicalPosition<f64>>,
 }
@@ -84,6 +85,13 @@ pub(crate) struct MouseProperties {
 impl MouseProperties {
     pub(crate) fn cursor_flags(&self) -> CursorFlags {
         self.cursor_flags
+    }
+
+    /// Clears tracked mouse-capture refcount and held-button bits.
+    #[inline]
+    pub(crate) fn clear_capture_tracking(&mut self) {
+        self.capture_count = 0;
+        self.pressed_buttons = 0;
     }
 
     pub(crate) fn set_cursor_flags_unlocked<F>(
@@ -206,6 +214,19 @@ pub(crate) struct WindowState {
 }
 
 impl WindowState {
+    /// Marks an OS move/size drag as active and clears mouse capture/button tracking before
+    /// `ReleaseCapture()` so the synchronous `WM_CAPTURECHANGED` does not emit `CaptureLost`
+    /// ahead of the balancing `WM_LBUTTONUP` posted by `WM_EXITSIZEMOVE`.
+    #[inline]
+    pub(crate) fn begin_os_drag_tracking(&mut self) -> bool {
+        if self.dragging {
+            return false;
+        }
+        self.dragging = true;
+        self.mouse.clear_capture_tracking();
+        true
+    }
+
     pub(crate) fn new(
         attributes: &WindowAttributes,
         scale_factor: f64,
@@ -217,6 +238,7 @@ impl WindowState {
             mouse: MouseProperties {
                 selected_cursor: SelectedCursor::default(),
                 capture_count: 0,
+                pressed_buttons: 0,
                 cursor_flags: CursorFlags::empty(),
                 last_position: None,
             },
