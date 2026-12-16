@@ -236,3 +236,40 @@ pub(super) fn step_post_pinch_move(c: &mut Contact, id: u64, pos: (f32, f32)) ->
     if c.id == id && finite_point(pos) { c.pos = pos; }
     Effects::none()
 }
+
+impl super::ExtraContacts {
+    #[inline]
+    pub(super) fn contains(&self, id: u64) -> bool {
+        let len = usize::from(self.len);
+        self.ids[..len].contains(&id)
+            || self.overflow.as_deref().is_some_and(|v| v.contains(&id))
+    }
+}
+
+impl super::TouchState {
+    #[inline]
+    pub(in crate::runtime::input) fn has_contact(&self, id: u64) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Single(f) => f.id == id || f.extra.contains(id),
+            Self::TwoFinger(tf) => tf.first.id == id || tf.second.id == id,
+            Self::PostPinch(c) => c.id == id,
+            Self::Draining(extra) => extra.contains(id),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime::input) fn contact_pos(&self, id: u64) -> Option<(f32, f32)> {
+        match self {
+            Self::Single(f) if f.id == id => Some(f.pos),
+            Self::TwoFinger(tf) if tf.first.id == id => Some(tf.first.pos),
+            Self::TwoFinger(tf) if tf.second.id == id => Some(tf.second.pos),
+            Self::PostPinch(c) if c.id == id => Some(c.pos),
+            Self::Idle
+            | Self::Single(_)
+            | Self::TwoFinger(_)
+            | Self::PostPinch(_)
+            | Self::Draining(_) => None,
+        }
+    }
+}

@@ -431,6 +431,9 @@ fn drive_android_stack(
         match effect {
             Effect::AttachSurface { viewport, scale } => st.set_viewport(*viewport, *scale),
             Effect::SetActive(active) => st.set_host_focused(*active),
+            Effect::Touch { id, phase, x, y, time_secs, telemetry } => {
+                st.touch_with_telemetry(*id, *phase, *x, *y, *time_secs, *telemetry);
+            }
             Effect::PointerHover { x, y, telemetry } => st.pointer_hover(*x, *y, *telemetry),
             Effect::PointerMove { x, y, telemetry } => st.pointer_move(*x, *y, *telemetry),
             Effect::PointerButton { x, y, button, pressed, telemetry } => {
@@ -790,4 +793,194 @@ fn android_surface_loss_mid_mouse_drag_cancels_pointer_capture_and_recovers() {
     assert!(destroy_fx.contains(&Effect::PointerCancel), "Destroy mid-drag must emit PointerCancel");
     assert!(destroy_fx.contains(&Effect::Shutdown));
     assert_eq!(machine.mouse_buttons, 0);
+}
+
+#[test]
+fn android_finger_and_stylus_touch_share_logical_coordinates_and_scaled_contact_size_at_2x_zoom() {
+    use std::sync::{Arc, Mutex};
+    use super::machine::{Event, State};
+    use super::stack::PageStack;
+    use super::touch::{RawAndroidTouchTelemetry, TOOL_TYPE_FINGER, TOOL_TYPE_STYLUS};
+    use crate::el::{PointerEvent, PointerKind, Tx};
+    use crate::{App, AppSpec, WindowSpec};
+
+    #[derive(Default)]
+    struct Log { presses: Vec<Option<PointerEvent>>, moves: Vec<PointerEvent> }
+    #[derive(Default)]
+    struct AppS { log: Arc<Mutex<Log>> }
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let log_init = Arc::clone(&log);
+    let app = App::new(AppSpec::new("ZoomTouch", (360.0, 640.0), AppS::default, |_, cx: &mut Cx<AppS>| {
+        cx.zoom(2.0);
+        col().size(180.0, 320.0)
+            .child(el().key("top").size(180.0, 80.0).hit())
+            .child(
+                el().key("target").size(180.0, 100.0).hit()
+                    .on_pointer_move_local(|s: &mut AppS, ev: PointerEvent, _| s.log.lock().unwrap().moves.push(ev))
+                    .on_press(|s: &mut AppS, tx: &mut Tx| s.log.lock().unwrap().presses.push(tx.press_point())),
+            )
+    }))
+    .init(move || AppS { log: log_init });
+
+    let mut stack = PageStack::new(Arc::new(|| {}));
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+
+    let (mut machine, scale) = (State::default(), 2.0f32);
+    drive_android_stack(&mut machine, &mut stack, Event::Started);
+    drive_android_stack(&mut machine, &mut stack, Event::Resumed);
+    drive_android_stack(&mut machine, &mut stack, Event::SurfaceCreated { width_px: 720, height_px: 1280, scale, dark: true });
+    stack.step_top_frame(0.0);
+    assert_eq!(stack.top_runtime_core().unwrap().zoom(), 2.0);
+
+    let touch_ev = |action, id, x_dp, y_dp, t, telemetry| Event::Touch {
+        action, flags: 0, pointer_id: id, x_px: x_dp * scale, y_px: y_dp * scale, time_ms: t, telemetry,
+    };
+
+    // Finger tap at window dp (120, 220) -> logical (60, 110), local (60, 30); contact 48x32 px -> 24x16 dp -> 8x12 view pt.
+    let finger_tel = RawAndroidTouchTelemetry {
+        tool_type: TOOL_TYPE_FINGER, pressure: 0.6, touch_major_px: 48.0, touch_minor_px: 32.0, ..Default::default()
+    };
+    drive_android_stack(&mut machine, &mut stack, touch_ev(ACTION_DOWN, 3, 120.0, 220.0, 10, finger_tel));
+    drive_android_stack(&mut machine, &mut stack, touch_ev(ACTION_UP, 3, 120.0, 220.0, 20, finger_tel));
+    stack.step_top_frame(1.0 / 60.0);
+    let finger = log.lock().unwrap().presses.pop().flatten().expect("finger press_point");
+    assert_eq!((finger.pointer_kind(), finger.pointer_id(), finger.touch()), (PointerKind::Touch, 3, true));
+    assert_eq!((finger.window_x, finger.window_y, finger.x, finger.y), (60.0, 110.0, 60.0, 30.0));
+    let [fw, fh] = finger.metrics().and_then(|m| m.contact_size).expect("finger contact_size");
+    assert!((fw - 8.0).abs() < 1e-3 && (fh - 12.0).abs() < 1e-3, "got ({fw}, {fh})");
+
+    // Stylus hover + tap at the same window dp (120, 220) -> logical (60, 110), local (60, 30); contact 24x16 px -> 4x6 view pt.
+    let stylus_tel = RawAndroidTouchTelemetry {
+        tool_type: TOOL_TYPE_STYLUS, pressure: 0.75, touch_major_px: 24.0, touch_minor_px: 16.0, ..Default::default()
+    };
+    drive_android_stack(&mut machine, &mut stack, touch_ev(ACTION_HOVER_MOVE, 7, 120.0, 220.0, 480, stylus_tel));
+    stack.step_top_frame(1.0 / 60.0);
+    let hover = *log.lock().unwrap().moves.last().expect("stylus hover move");
+    assert_eq!((hover.pointer_kind(), hover.touch()), (PointerKind::Pen, false));
+    assert_eq!((hover.window_x, hover.window_y, hover.x, hover.y), (60.0, 110.0, 60.0, 30.0));
+
+    drive_android_stack(&mut machine, &mut stack, touch_ev(ACTION_DOWN, 7, 120.0, 220.0, 500, stylus_tel));
+    drive_android_stack(&mut machine, &mut stack, touch_ev(ACTION_UP, 7, 120.0, 220.0, 520, stylus_tel));
+    stack.step_top_frame(1.0 / 60.0);
+    let stylus = log.lock().unwrap().presses.pop().flatten().expect("stylus press_point");
+    assert_eq!((stylus.pointer_kind(), stylus.pointer_id(), stylus.touch()), (PointerKind::Pen, 7, false));
+    assert_eq!((stylus.window_x, stylus.window_y, stylus.x, stylus.y), (60.0, 110.0, 60.0, 30.0));
+    let [sw, sh] = stylus.metrics().and_then(|m| m.contact_size).expect("stylus contact_size");
+    assert!((sw - 4.0).abs() < 1e-3 && (sh - 6.0).abs() < 1e-3, "got ({sw}, {sh})");
+    let core = stack.top_runtime_core().unwrap();
+    assert!(!core.touching() && !core.pressing());
+}
+
+#[test]
+fn android_touch_stylus_mouse_and_wheel_honor_custom_pointer_map_and_off_plane_release() {
+    use std::sync::{Arc, Mutex};
+    use super::machine::{Event, State};
+    use super::stack::PageStack;
+    use super::touch::{BUTTON_PRIMARY, RawAndroidScroll, RawAndroidTouchTelemetry, TOOL_TYPE_FINGER, TOOL_TYPE_STYLUS};
+    use crate::el::{Cursor, Drag, Phase, PointerEvent, PointerKind, Tx};
+    use crate::{App, AppSpec, WheelEvent, WindowSpec};
+
+    #[derive(Default)]
+    struct Log { hovered: bool, presses: Vec<(PointerKind, (f32, f32))>, wheels: Vec<(f32, f32)>, drags: Vec<(PointerKind, Phase, bool)> }
+    #[derive(Default)]
+    struct AppS { log: Arc<Mutex<Log>> }
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let log_init = Arc::clone(&log);
+    let app = App::new(AppSpec::new("MapInput", (360.0, 640.0), AppS::default, |_, _| {
+        col().size(200.0, 300.0)
+            .child(
+                el().key("btn").size(100.0, 100.0).hit().cursor(Cursor::Pointer)
+                    .on_hover_change(|s: &mut AppS, h, _| s.log.lock().unwrap().hovered = h)
+                    .on_press(|s: &mut AppS, tx: &mut Tx| {
+                        let p: PointerEvent = tx.press_point().expect("press_point");
+                        s.log.lock().unwrap().presses.push((p.pointer_kind(), (p.window_x, p.window_y)));
+                    })
+                    .on_wheel(|s: &mut AppS, ev: WheelEvent, _| { s.log.lock().unwrap().wheels.push((ev.x, ev.y)); true }),
+            )
+            .child(
+                el().key("drag").size(100.0, 100.0).hit()
+                    .on_drag(|s: &mut AppS, d: &mut Drag, _| s.log.lock().unwrap().drags.push((d.pointer_kind(), d.phase, d.cancelled()))),
+            )
+    }))
+    .init(move || AppS { log: log_init })
+    .map_pointer(|_: &AppS, (x, y)| (x >= 100.0 && y >= 50.0).then_some((x - 100.0, y - 50.0)));
+
+    let mut stack = PageStack::new(Arc::new(|| {}));
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+
+    let (mut machine, scale) = (State::default(), 2.0f32);
+    let mouse_ev = |a, b, x, y, t| mouse_touch_ev(scale, a, b, x, y, t);
+    let contact_ev = |action, id, tool_type, x_dp, y_dp, t| Event::Touch {
+        action, flags: 0, pointer_id: id, x_px: x_dp * scale, y_px: y_dp * scale, time_ms: t,
+        telemetry: RawAndroidTouchTelemetry { tool_type, ..Default::default() },
+    };
+    drive_android_stack(&mut machine, &mut stack, Event::Started);
+    drive_android_stack(&mut machine, &mut stack, Event::Resumed);
+    drive_android_stack(&mut machine, &mut stack, Event::SurfaceCreated { width_px: 720, height_px: 1280, scale, dark: true });
+    stack.step_top_frame(0.0);
+
+    // Mouse hover and wheel map (140, 90) -> (40, 40) and leave/drop off-plane (20, 90).
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_HOVER_MOVE, 0, 140.0, 90.0, 10));
+    stack.step_top_frame(1.0 / 60.0);
+    assert!(log.lock().unwrap().hovered && stack.top_cursor() == Cursor::Pointer);
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_HOVER_MOVE, 0, 20.0, 90.0, 20));
+    stack.step_top_frame(1.0 / 60.0);
+    assert!(!log.lock().unwrap().hovered && stack.top_runtime_core().unwrap().pointer().is_none());
+
+    for (x_dp, y_dp) in [(140.0, 90.0), (20.0, 90.0)] {
+        drive_android_stack(&mut machine, &mut stack, Event::Scroll(RawAndroidScroll {
+            x_px: x_dp * scale, y_px: y_dp * scale, h_scroll: 0.0, v_scroll: -1.0,
+            h_factor_px: 64.0 * scale, v_factor_px: 64.0 * scale, meta_state: 0,
+        }));
+    }
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(log.lock().unwrap().wheels, [(40.0, 40.0)]);
+
+    // Mouse press off-plane is ignored; drag released off-plane ends cleanly; btn press released off-plane does not click.
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_DOWN, BUTTON_PRIMARY, 20.0, 90.0, 30));
+    assert!(!stack.top_runtime_core().unwrap().pressing());
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_UP, 0, 20.0, 90.0, 35));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_DOWN, BUTTON_PRIMARY, 140.0, 190.0, 40));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_MOVE, BUTTON_PRIMARY, 160.0, 200.0, 45));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_MOVE, BUTTON_PRIMARY, 20.0, 90.0, 50));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_UP, 0, 20.0, 90.0, 55));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_DOWN, BUTTON_PRIMARY, 140.0, 90.0, 60));
+    drive_android_stack(&mut machine, &mut stack, mouse_ev(ACTION_UP, 0, 20.0, 90.0, 65));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(log.lock().unwrap().drags.last(), Some(&(PointerKind::Mouse, Phase::Up, false)));
+    assert!(log.lock().unwrap().presses.is_empty());
+    let core = stack.top_runtime_core().unwrap();
+    assert!(!core.pressing() && !core.pointer_captured() && core.pointer().is_none());
+
+    // Stylus tap maps to (40, 40); stylus press released off-plane releases cleanly without clicking.
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_DOWN, 2, TOOL_TYPE_STYLUS, 140.0, 90.0, 100));
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_UP, 2, TOOL_TYPE_STYLUS, 140.0, 90.0, 120));
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_DOWN, 2, TOOL_TYPE_STYLUS, 140.0, 90.0, 200));
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_MOVE, 2, TOOL_TYPE_STYLUS, 20.0, 90.0, 210));
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_UP, 2, TOOL_TYPE_STYLUS, 20.0, 90.0, 220));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(log.lock().unwrap().presses, [(PointerKind::Pen, (40.0, 40.0))]);
+    let core = stack.top_runtime_core().unwrap();
+    assert!(!core.pressing() && !core.pointer_captured());
+
+    // Untracked off-plane finger lift does not cancel the active primary finger; tracked off-plane lift cancels cleanly.
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_DOWN, 5, TOOL_TYPE_FINGER, 140.0, 90.0, 300));
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_POINTER_DOWN | (1 << 8), 9, TOOL_TYPE_FINGER, 20.0, 90.0, 310));
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_POINTER_UP | (1 << 8), 9, TOOL_TYPE_FINGER, 20.0, 90.0, 320));
+    assert!(stack.top_runtime_core().unwrap().touching(), "untracked off-plane lift must not cancel active finger");
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_UP, 5, TOOL_TYPE_FINGER, 140.0, 90.0, 330));
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_DOWN, 6, TOOL_TYPE_FINGER, 140.0, 90.0, 400));
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_MOVE, 6, TOOL_TYPE_FINGER, 20.0, 90.0, 410));
+    assert!(stack.top_runtime_core().unwrap().touching());
+    drive_android_stack(&mut machine, &mut stack, contact_ev(ACTION_UP, 6, TOOL_TYPE_FINGER, 20.0, 90.0, 420));
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(log.lock().unwrap().presses, [(PointerKind::Pen, (40.0, 40.0)), (PointerKind::Touch, (40.0, 40.0))]);
+    let core = stack.top_runtime_core().unwrap();
+    assert!(!core.touching() && !core.pressing() && !core.pointer_captured());
 }
