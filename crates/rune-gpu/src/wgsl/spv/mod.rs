@@ -27,6 +27,8 @@ pub(crate) use matrix::{
 mod builtins_tests;
 #[cfg(test)]
 mod soundness_tests;
+#[cfg(test)]
+mod texture_tests;
 use fn_emit as expr;
 
 pub(crate) const SPIRV_MAGIC: u32 = 0x0723_0203;

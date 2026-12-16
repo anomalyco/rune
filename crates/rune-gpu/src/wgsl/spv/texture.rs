@@ -7,7 +7,6 @@
 
 use super::calls::parse_vec_ctor;
 use super::fn_emit::{FnCtx, LocalSlot};
-use super::matrix::eval_switch_selector;
 use super::{
     OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_IMAGE_FETCH, OP_IMAGE_QUERY_SIZE,
     OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD,
@@ -15,14 +14,29 @@ use super::{
     SpvBuilder, SpvType, Val, push_inst,
 };
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{Expr, TypeExpr};
-use crate::wgsl::check::{Scalar, Type, ValidatedModule};
+use crate::wgsl::ast::{BinOp, Expr, Literal, TypeExpr, UnOp};
+use crate::wgsl::check::{ConstValue, Scalar, Type, ValidatedModule};
 
+const MAX_CONST_DEPTH: usize = 64;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_IMAGE_GATHER: u16 = 96;
 const IMG_OP_LOD: u32 = 0x02;
 const IMG_OP_CONST_OFFSET: u32 = 0x08;
 const IMG_OP_SAMPLE: u32 = 0x40;
+
+#[derive(Clone, Copy)]
+pub(super) enum LocalConst {
+    I32(i32),
+    Vec2I32([i32; 2]),
+}
+
+fn non_const_offset_err() -> WgslError {
+    WgslError::msg("SPIR-V: texture offset must be a constant vec2<i32>")
+}
+
+fn const_depth_err() -> WgslError {
+    WgslError::msg("SPIR-V: constant texture offset exceeded maximum resolution depth")
+}
 
 pub(crate) fn spv_sampled_scalar(s: Scalar) -> Scalar {
     match s {
@@ -60,37 +74,6 @@ fn sampled_image_spv_type(ty: &Type) -> SpvType {
         SpvType::SampledImage2dArray(scalar)
     } else {
         SpvType::SampledImage2d(scalar)
-    }
-}
-
-fn eval_const_vec2_i32(module: &ValidatedModule, expr: &Expr, depth: usize) -> Option<[i32; 2]> {
-    if depth > module.ast.consts.len() {
-        return None;
-    }
-    match expr {
-        Expr::Ident(name) => {
-            let decl = module.ast.consts.iter().find(|c| c.name == *name)?;
-            eval_const_vec2_i32(module, &decl.init, depth + 1)
-        }
-        Expr::Call { callee, template_args, args } => {
-            let (2, scalar_opt) = parse_vec_ctor(callee, template_args, module)? else {
-                return None;
-            };
-            if !matches!(scalar_opt, None | Some(Scalar::I32)) {
-                return None;
-            }
-            let eval_i = |e: &Expr| eval_switch_selector(module, e, true).ok().map(|v| v as i32);
-            match args.as_slice() {
-                [] => Some([0, 0]),
-                [a] => {
-                    let v = eval_i(a)?;
-                    Some([v, v])
-                }
-                [a, b] => Some([eval_i(a)?, eval_i(b)?]),
-                _ => None,
-            }
-        }
-        _ => None,
     }
 }
 
@@ -178,9 +161,188 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
     }
 
+    pub(super) fn eval_local_const(&self, expr: &Expr) -> Option<LocalConst> {
+        if let Ok(v) = self.resolve_const_vec2_i32(expr) {
+            Some(LocalConst::Vec2I32(v))
+        } else if let Ok(v) = self.resolve_const_i32(expr, false, 0) {
+            Some(LocalConst::I32(v))
+        } else {
+            None
+        }
+    }
+
+    fn resolve_const_vec2_i32<'e>(&'e self, mut expr: &'e Expr) -> Result<[i32; 2], WgslError> {
+        let mut from_module = false;
+        for depth in 0..MAX_CONST_DEPTH {
+            match expr {
+                Expr::Ident(name) => {
+                    if !from_module && let Some(slot) = self.locals.get(name) {
+                        return match slot {
+                            LocalSlot::Const { cval: Some(LocalConst::Vec2I32(v)), .. } => Ok(*v),
+                            _ => Err(non_const_offset_err()),
+                        };
+                    }
+                    let Some(decl) = self.b.module.ast.consts.iter().find(|c| c.name == *name)
+                    else {
+                        return Err(non_const_offset_err());
+                    };
+                    expr = &decl.init;
+                    from_module = true;
+                }
+                Expr::Call { callee, template_args, args } => {
+                    let Some((2, scalar_opt)) =
+                        parse_vec_ctor(callee, template_args, self.b.module)
+                    else {
+                        return Err(non_const_offset_err());
+                    };
+                    if !matches!(scalar_opt, None | Some(Scalar::I32)) {
+                        return Err(non_const_offset_err());
+                    }
+                    return match args.as_slice() {
+                        [] => Ok([0, 0]),
+                        [a] => {
+                            let v = self.resolve_const_i32(a, from_module, depth)?;
+                            Ok([v, v])
+                        }
+                        [a, b] => Ok([
+                            self.resolve_const_i32(a, from_module, depth)?,
+                            self.resolve_const_i32(b, from_module, depth)?,
+                        ]),
+                        _ => Err(non_const_offset_err()),
+                    };
+                }
+                _ => return Err(non_const_offset_err()),
+            }
+        }
+        Err(const_depth_err())
+    }
+
+    fn resolve_const_i32(
+        &self,
+        root: &Expr,
+        from_module: bool,
+        base_depth: usize,
+    ) -> Result<i32, WgslError> {
+        enum Task<'t> {
+            Eval(&'t Expr, bool, usize),
+            Neg,
+            BitNot,
+            Bin(BinOp),
+            CastI32,
+        }
+        let mut tasks = vec![Task::Eval(root, from_module, base_depth)];
+        let mut vals: Vec<i64> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Eval(expr, in_mod, depth) => {
+                    if depth >= MAX_CONST_DEPTH {
+                        return Err(const_depth_err());
+                    }
+                    match expr {
+                        Expr::Lit(Literal::Int(v, Some('u'))) => {
+                            vals.push(i64::from(u32::try_from(*v).map_err(|_| non_const_offset_err())?));
+                        }
+                        Expr::Lit(Literal::Int(v, Some('i'))) => {
+                            vals.push(i64::from(i32::try_from(*v).map_err(|_| non_const_offset_err())?));
+                        }
+                        Expr::Lit(Literal::Int(v, None)) => vals.push(*v),
+                        Expr::Ident(name) => {
+                            if !in_mod && let Some(slot) = self.locals.get(name) {
+                                let LocalSlot::Const { cval: Some(LocalConst::I32(v)), .. } = slot
+                                else {
+                                    return Err(non_const_offset_err());
+                                };
+                                vals.push(i64::from(*v));
+                                continue;
+                            }
+                            let v = self
+                                .b
+                                .module
+                                .const_i32(name)
+                                .map(i64::from)
+                                .or_else(|| self.b.module.const_u32(name).map(i64::from))
+                                .or_else(|| match self.b.module.const_value(name)? {
+                                    ConstValue::AbstractInt(v) => Some(v),
+                                    _ => None,
+                                })
+                                .ok_or_else(non_const_offset_err)?;
+                            vals.push(v);
+                        }
+                        Expr::Unary { op: UnOp::Neg, expr: inner } => {
+                            if matches!(inner.as_ref(), Expr::Lit(Literal::Int(_, Some('u'))))
+                                || matches!(
+                                    inner.as_ref(),
+                                    Expr::Ident(n)
+                                        if matches!(
+                                            self.b.module.const_value(n),
+                                            Some(ConstValue::U32(_))
+                                        ) && (in_mod || !self.locals.contains_key(n))
+                                )
+                            {
+                                return Err(non_const_offset_err());
+                            }
+                            tasks.push(Task::Neg);
+                            tasks.push(Task::Eval(inner, in_mod, depth + 1));
+                        }
+                        Expr::Unary { op: UnOp::BitNot, expr: inner } => {
+                            tasks.push(Task::BitNot);
+                            tasks.push(Task::Eval(inner, in_mod, depth + 1));
+                        }
+                        Expr::Binary { op, left, right } => {
+                            tasks.push(Task::Bin(*op));
+                            tasks.push(Task::Eval(right, in_mod, depth + 1));
+                            tasks.push(Task::Eval(left, in_mod, depth + 1));
+                        }
+                        Expr::Call { callee, args, .. } if args.len() == 1 && callee == "i32" => {
+                            tasks.push(Task::CastI32);
+                            tasks.push(Task::Eval(&args[0], in_mod, depth + 1));
+                        }
+                        _ => return Err(non_const_offset_err()),
+                    }
+                }
+                Task::Neg => {
+                    let v = vals.pop().ok_or_else(non_const_offset_err)?;
+                    vals.push(v.checked_neg().ok_or_else(non_const_offset_err)?);
+                }
+                Task::BitNot => {
+                    let v = vals.pop().ok_or_else(non_const_offset_err)?;
+                    vals.push(!v);
+                }
+                Task::CastI32 => {
+                    let v = vals.pop().ok_or_else(non_const_offset_err)?;
+                    vals.push(i64::from(i32::try_from(v).map_err(|_| non_const_offset_err())?));
+                }
+                Task::Bin(op) => {
+                    let r = vals.pop().ok_or_else(non_const_offset_err)?;
+                    let l = vals.pop().ok_or_else(non_const_offset_err)?;
+                    let out = match op {
+                        BinOp::Add => l.checked_add(r),
+                        BinOp::Sub => l.checked_sub(r),
+                        BinOp::Mul => l.checked_mul(r),
+                        BinOp::Div => l.checked_div(r),
+                        BinOp::Mod => l.checked_rem(r),
+                        BinOp::BitAnd => Some(l & r),
+                        BinOp::BitOr => Some(l | r),
+                        BinOp::BitXor => Some(l ^ r),
+                        BinOp::Shl => {
+                            u32::try_from(r).ok().filter(|&s| s < 32).and_then(|s| l.checked_shl(s))
+                        }
+                        BinOp::Shr => {
+                            u32::try_from(r).ok().filter(|&s| s < 32).and_then(|s| l.checked_shr(s))
+                        }
+                        _ => None,
+                    }
+                    .ok_or_else(non_const_offset_err)?;
+                    vals.push(out);
+                }
+            }
+        }
+        let [v] = vals.as_slice() else { return Err(non_const_offset_err()) };
+        i32::try_from(*v).map_err(|_| non_const_offset_err())
+    }
+
     fn emit_const_offset_2d(&mut self, expr: &Expr) -> Result<u32, WgslError> {
-        let [x, y] = eval_const_vec2_i32(self.b.module, expr, 0)
-            .ok_or_else(|| WgslError::msg("SPIR-V: texture offset must be a constant vec2<i32>"))?;
+        let [x, y] = self.resolve_const_vec2_i32(expr)?;
         let vec_ty = self.b.intern_type(SpvType::Vec(2, Scalar::I32))?;
         let cx = self.b.intern_const_i32(x)?;
         let cy = self.b.intern_const_i32(y)?;

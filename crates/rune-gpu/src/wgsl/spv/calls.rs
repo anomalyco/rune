@@ -246,8 +246,21 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_EXT_INST, &[f32_ty, id, self.b.glsl_ext_id, GLSL_LENGTH, a.id]);
                 return Ok(Val { id, ty: Type::Scalar(Scalar::F32) });
             }
-            "abs" | "sign" | "floor" | "ceil" | "round" | "fract" | "sin" | "cos" | "exp" | "log"
-            | "sqrt" | "inverseSqrt" | "normalize" if args.len() == 1 => {
+            "round" if args.len() == 1 => {
+                let f32_ty = Type::Scalar(Scalar::F32);
+                let a = self.emit_expr(&args[0], Some(&f32_ty))?;
+                let target_ty = match a.ty {
+                    Type::Vec(n, _) => Type::Vec(n, Scalar::F32),
+                    _ => f32_ty,
+                };
+                let a = self.splat_or_coerce(a, &target_ty)?;
+                let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
+                let id = self.b.alloc_id();
+                push_inst(&mut self.body, OP_EXT_INST, &[tid, id, self.b.glsl_ext_id, GLSL_ROUND_EVEN, a.id]);
+                return Ok(Val { id, ty: target_ty });
+            }
+            "abs" | "sign" | "floor" | "ceil" | "fract" | "sin" | "cos" | "exp" | "log" | "sqrt"
+            | "inverseSqrt" | "normalize" if args.len() == 1 => {
                 let a = self.emit_expr(&args[0], None)?;
                 let inst = match callee {
                     "abs" => if is_float(&a.ty) { GLSL_F_ABS } else { GLSL_S_ABS },
@@ -262,7 +275,6 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     },
                     "floor" => GLSL_FLOOR,
                     "ceil" => GLSL_CEIL,
-                    "round" => GLSL_ROUND_EVEN,
                     "fract" => GLSL_FRACT,
                     "sin" => GLSL_SIN,
                     "cos" => GLSL_COS,
