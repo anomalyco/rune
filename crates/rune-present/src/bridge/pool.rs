@@ -14,6 +14,7 @@ use rune_motion::NodeId;
 use rune_paint::Instance;
 
 use super::commit::FallbackEntry;
+use super::latch::used;
 use super::{FallbackPose, PresentBridge};
 use crate::content::{
     MAX_OVERLAY_OCCLUDERS, RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding,
@@ -452,6 +453,15 @@ impl PresentBridge {
     /// capacity for at least `min_cap` instances (short-circuits to empty when `min_cap == 0`).
     #[inline]
     pub fn take_pooled_instance_arc(&mut self, min_cap: usize) -> Arc<Vec<Instance>> {
+        if !used() {
+            return Arc::new(Vec::new());
+        }
+        self.take_pooled_instance_arc_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_instance_arc_cold(&mut self, min_cap: usize) -> Arc<Vec<Instance>> {
         self.capture_pool.pools.instances.take(min_cap)
     }
 
@@ -459,36 +469,90 @@ impl PresentBridge {
     /// capacity for at least `min_cap` marks (short-circuits to empty when `min_cap == 0`).
     #[inline]
     pub fn take_pooled_mark_arc(&mut self, min_cap: usize) -> Arc<Vec<u32>> {
+        if !used() {
+            return Arc::new(Vec::new());
+        }
+        self.take_pooled_mark_arc_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_mark_arc_cold(&mut self, min_cap: usize) -> Arc<Vec<u32>> {
         self.capture_pool.pools.marks.take(min_cap)
     }
 
     /// Pops a recycled `RetainedTargetBinding` vector with capacity for at least `min_cap` entries.
     #[inline]
     pub fn take_pooled_targets(&mut self, min_cap: usize) -> Vec<RetainedTargetBinding> {
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_targets_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_targets_cold(&mut self, min_cap: usize) -> Vec<RetainedTargetBinding> {
         self.capture_pool.pools.targets.take(min_cap)
     }
 
     /// Pops a recycled wheel-target vector with capacity for at least `min_cap` entries.
     #[inline]
     pub fn take_pooled_wheel_targets(&mut self, min_cap: usize) -> Vec<WheelTarget> {
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_wheel_targets_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_wheel_targets_cold(&mut self, min_cap: usize) -> Vec<WheelTarget> {
         self.capture_pool.pools.wheel_targets.take(min_cap)
     }
 
     /// Pops a recycled help-target vector with capacity for at least `min_cap` entries.
     #[inline]
     pub fn take_pooled_help_targets(&mut self, min_cap: usize) -> Vec<HelpTarget> {
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_help_targets_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_help_targets_cold(&mut self, min_cap: usize) -> Vec<HelpTarget> {
         self.capture_pool.pools.help_targets.take(min_cap)
     }
 
     /// Pops a recycled local `.hit()` overlay vector with capacity for at least `min_cap` entries.
     #[inline]
     pub fn take_pooled_overlay_local_rects(&mut self, min_cap: usize) -> Vec<PresentRect> {
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_overlay_local_rects_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_overlay_local_rects_cold(&mut self, min_cap: usize) -> Vec<PresentRect> {
         self.capture_pool.pools.overlay_local_rects.take(min_cap)
     }
 
     /// Pops a warm higher-z overlay occluder vector (bounded to `MAX_OVERLAY_OCCLUDERS`).
     #[inline]
     pub fn take_pooled_overlay_occluders(&mut self) -> Vec<PresentRect> {
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_overlay_occluders_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_overlay_occluders_cold(&mut self) -> Vec<PresentRect> {
         self.capture_pool
             .pools
             .overlay_occluders
@@ -499,6 +563,9 @@ impl PresentBridge {
     #[doc(hidden)]
     #[inline]
     pub fn pooled_instance_arc_count(&self) -> usize {
+        if !used() {
+            return 0;
+        }
         self.capture_pool.pools.instances.len()
     }
 }

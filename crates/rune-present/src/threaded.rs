@@ -185,7 +185,36 @@ impl ThreadedPresenter {
 
     /// Spawns a presenter thread with an explicit [`ThreadedPacing`] mode and optional
     /// per-frame observer callback.
+    #[inline]
     pub fn spawn_with(
+        config: PresenterConfig,
+        viewport: PresentRect,
+        dpi_scale: f32,
+        pacing: ThreadedPacing,
+        on_frame: Option<FrameObserver>,
+    ) -> io::Result<Self> {
+        rune_core::render_used::mark_retained_layer();
+        Self::spawn_with_inner(config, viewport, dpi_scale, pacing, on_frame)
+    }
+
+    /// Non-latching counterpart to [`Self::spawn_with`] for internal `PresentBridge` callers
+    /// already running under an active `RETAINED_LAYER` latch.
+    #[inline]
+    pub(crate) fn spawn_with_latched(
+        config: PresenterConfig,
+        viewport: PresentRect,
+        dpi_scale: f32,
+        pacing: ThreadedPacing,
+        on_frame: Option<FrameObserver>,
+    ) -> io::Result<Self> {
+        debug_assert!(
+            rune_core::render_used::retained_layer_used(),
+            "ThreadedPresenter::spawn_with_latched called without mark_retained_layer()"
+        );
+        Self::spawn_with_inner(config, viewport, dpi_scale, pacing, on_frame)
+    }
+
+    fn spawn_with_inner(
         config: PresenterConfig,
         viewport: PresentRect,
         dpi_scale: f32,
@@ -267,7 +296,16 @@ impl ThreadedPresenter {
     }
 
     /// Signals shutdown, releases all resource fences, and joins the presenter thread cleanly.
+    #[inline]
     pub fn shutdown(&mut self) {
+        if rune_core::render_used::retained_layer_used() {
+            self.shutdown_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shutdown_cold(&mut self) {
         {
             let mut guard = lock_unpoisoned(&self.inbox.state);
             guard.shutdown = true;
@@ -280,6 +318,7 @@ impl ThreadedPresenter {
 }
 
 impl Drop for ThreadedPresenter {
+    #[inline]
     fn drop(&mut self) {
         self.shutdown();
     }

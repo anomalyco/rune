@@ -12,6 +12,7 @@ use rune_motion::Vec2;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::BridgeFrameHook;
+use super::latch::used;
 use super::{Executor, PresentBridge};
 use crate::frame::PresenterConfig;
 use crate::geom::PresentRect;
@@ -66,7 +67,7 @@ impl PresentBridge {
                     w();
                 }
             });
-            if let Ok(threaded) = ThreadedPresenter::spawn_with(
+            if let Ok(threaded) = ThreadedPresenter::spawn_with_latched(
                 cfg,
                 viewport,
                 dpi_scale,
@@ -87,12 +88,26 @@ impl PresentBridge {
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub fn threaded_spawn_count(&self) -> u64 {
+        if !used() {
+            return 0;
+        }
         self.threaded_spawn_count
     }
 
     /// Forces the native worker channel closed to test dead-worker inline recovery (tests only).
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub fn shutdown_worker_for_test(&mut self) {
+        if !used() {
+            return;
+        }
+        self.shutdown_worker_for_test_cold();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    fn shutdown_worker_for_test_cold(&mut self) {
         if let Executor::Threaded(t) = &mut self.executor {
             t.shutdown();
         }
@@ -101,6 +116,9 @@ impl PresentBridge {
     /// Returns `true` when backed by the native dedicated-thread `ThreadedPresenter`.
     #[inline]
     pub fn is_threaded(&self) -> bool {
+        if !used() {
+            return false;
+        }
         match &self.executor {
             Executor::Inline(_) => false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -111,6 +129,15 @@ impl PresentBridge {
     /// Background presenter thread wakeup count (`0` for `InlinePresenter`).
     #[inline]
     pub fn worker_wakeups(&self) -> u64 {
+        if !used() {
+            return 0;
+        }
+        self.worker_wakeups_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn worker_wakeups_cold(&self) -> u64 {
         match &self.executor {
             Executor::Inline(_) => 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -121,6 +148,15 @@ impl PresentBridge {
     /// Number of currently pinned resource lifetime fences inside the executor.
     #[inline]
     pub(crate) fn active_fence_count(&self) -> usize {
+        if !used() {
+            return 0;
+        }
+        self.active_fence_count_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn active_fence_count_cold(&self) -> usize {
         match &self.executor {
             Executor::Inline(p) => p.active_fence_count(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -131,6 +167,12 @@ impl PresentBridge {
     /// Returns `true` when the presenter still has active spring motion or unclamped scroll momentum.
     #[inline]
     pub fn is_animating(&self) -> bool {
+        used() && self.is_animating_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_animating_cold(&self) -> bool {
         match &self.executor {
             Executor::Inline(p) => !p.is_idle(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -140,7 +182,18 @@ impl PresentBridge {
 
     /// Next required host wake deadline, or `None` when settled (zero idle wakeups).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
     pub fn next_wake_deadline(&self) -> Option<Instant> {
+        if !used() {
+            return None;
+        }
+        self.next_wake_deadline_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn next_wake_deadline_cold(&self) -> Option<Instant> {
         match &self.executor {
             Executor::Inline(p) => {
                 let due_s = p.next_wake_time()?;
@@ -157,7 +210,18 @@ impl PresentBridge {
     /// Installs the native window host's waker in place inside the shared `Mutex` slot without
     /// destroying or respawning an already-running `ThreadedPresenter`.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub fn attach_host_waker(&mut self, waker: &rune_core::Waker) {
+        if !used() {
+            return;
+        }
+        self.attach_host_waker_cold(waker);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    fn attach_host_waker_cold(&mut self, waker: &rune_core::Waker) {
         let mut slot = self.host_waker.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(Arc::clone(waker));
@@ -170,13 +234,27 @@ impl PresentBridge {
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub fn clear_wake_pending(&self) {
+        if !used() {
+            return;
+        }
         self.wake_pending.store(false, Ordering::Release);
     }
 
     /// Installs or clears the native worker-thread per-frame observer hook without respawning
     /// `ThreadedPresenter`, dropping any previously installed hook strictly outside the lock.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub fn set_frame_hook(&mut self, hook: Option<BridgeFrameHook>) {
+        if !used() {
+            return;
+        }
+        self.set_frame_hook_cold(hook);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    fn set_frame_hook_cold(&mut self, hook: Option<BridgeFrameHook>) {
         let prev = {
             let mut slot = self.frame_hook.lock().unwrap_or_else(|e| e.into_inner());
             core::mem::replace(&mut *slot, hook)
@@ -186,7 +264,11 @@ impl PresentBridge {
 
     /// Updates observed display refresh rate (`hz`) for future snapshots/rebuilds.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
     pub fn set_refresh_hz(&mut self, hz: f64) {
+        if !used() {
+            return;
+        }
         if hz.is_finite() && hz > 0.0 && (hz - self.refresh_hz).abs() > 0.5 {
             self.refresh_hz = hz.clamp(1.0, 1000.0);
         }
@@ -195,18 +277,40 @@ impl PresentBridge {
     /// Checks whether the native swap-chain configure generation changed and invalidates the
     /// presenter surface generation when it did.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
     pub fn sync_surface_swap_gen(&mut self, swap_gen: u64) {
+        if !used() {
+            return;
+        }
+        self.sync_surface_swap_gen_cold(swap_gen);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn sync_surface_swap_gen_cold(&mut self, swap_gen: u64) {
         if let Some(prev) = self.last_surface_swap_gen
             && prev != swap_gen
         {
-            self.notify_surface_changed();
+            self.notify_surface_changed_cold();
         }
         self.last_surface_swap_gen = Some(swap_gen);
     }
 
     /// Invalidates the current presentation surface and requests a fresh authoritative snapshot.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
     pub fn notify_surface_changed(&mut self) {
+        if !used() {
+            return;
+        }
+        self.notify_surface_changed_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn notify_surface_changed_cold(&mut self) {
         self.surface_gen = self.surface_gen.next();
         self.needs_snapshot = true;
         self.pending_present.clear();
@@ -226,7 +330,18 @@ impl PresentBridge {
 
     /// Invalidates the graphics device on GPU loss and requests a fresh authoritative snapshot.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
     pub fn notify_device_lost(&mut self) {
+        if !used() {
+            return;
+        }
+        self.notify_device_lost_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn notify_device_lost_cold(&mut self) {
         self.device_gen = self.device_gen.next();
         self.needs_snapshot = true;
         self.pending_present.clear();

@@ -1,6 +1,7 @@
 //! Single-layer GPU pose arming validation on [`PresentBridge`].
 
 use super::super::PresentBridge;
+use super::super::latch::used;
 use crate::composite::sample_outer_clip_px;
 use crate::frame::PresentedFrame;
 use crate::pose::{
@@ -12,7 +13,23 @@ use crate::types::{CompositingMode, sanitize_scale};
 impl PresentBridge {
     /// Validates whether the current committed scene can arm the single-layer GPU pose-only fast
     /// path, returning the initial arming [`PosePlan`] and [`ArmedPoseLayer`] on success.
+    #[inline]
     pub fn plan_arm_single_layer(
+        &self,
+        frame: &PresentedFrame,
+        target_size_px: [u32; 2],
+        atlas_epoch: u64,
+        binding_epoch: u64,
+    ) -> Result<(ArmedPoseLayer, PosePlan), PoseRejectReason> {
+        if !used() {
+            return Err(PoseRejectReason::NoArmedLayer);
+        }
+        self.plan_arm_single_layer_cold(frame, target_size_px, atlas_epoch, binding_epoch)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn plan_arm_single_layer_cold(
         &self,
         frame: &PresentedFrame,
         target_size_px: [u32; 2],

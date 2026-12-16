@@ -99,7 +99,7 @@ impl RuntimeCore {
             .present
             .get_or_insert_with(|| {
                 let epoch = wall_start.unwrap_or_else(crate::time::now);
-                Box::new(PresentBridge::new(
+                Box::new(PresentBridge::new_latched(
                     vp,
                     scale,
                     virtual_clock,
