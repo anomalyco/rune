@@ -10,12 +10,10 @@
 //! its rows, active glides, and active or coasting touch scrolls.
 
 use super::*;
-use crate::el::virtual_list::VirtualList;
+use crate::el::virtual_list::{SelectBudget, VirtualList, VirtualListUndo};
 
 const SIZE_EPS: f32 = 1e-3;
 const DELTA_EPS: f64 = 1e-6;
-/// Minimum mounted span ceiling (points) matching `VirtualList`'s default pinned-row floor.
-const PINNED_FLOOR_MIN_PX: f64 = 1200.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -162,7 +160,7 @@ pub(super) struct PreMeasureScrollGeom {
 /// Whether a settled virtual list whose scrollport geometry changed during a windowed pass now
 /// targets a different row range than the one mounted before layout.
 fn needs_resized_window_retry(
-    v: &VirtualList,
+    v: &mut VirtualList,
     prev: PreMeasureScrollGeom,
     off: f64,
     pinned: bool,
@@ -184,62 +182,26 @@ fn needs_resized_window_retry(
         || (v.viewport_end_inset - prev.end_inset).abs() > SIZE_EPS
         || (v.top - prev.top).abs() > eps
         || (tail - prev.tail).abs() > eps;
-    geom_changed && target_settled_row_range(v, off, pinned) != v.mounted_row_range()
+    if !geom_changed {
+        return false;
+    }
+    let cur = v.mounted_row_range();
+    target_settled_row_range(v, off, pinned) != cur
 }
 
-/// Mirrors `VirtualList::select_with` under `SelectBudget::None` to compute the settled row range
-/// for `v`'s updated scrollport geometry without mutating `v`.
-fn target_settled_row_range(v: &VirtualList, off: f64, pinned: bool) -> std::ops::Range<usize> {
-    let rows = v.row_count();
-    let max = v.camera_max_offset();
-    let passed = v.passed() || (!v.sole_scroll_child && off >= v.extent());
-    let offset = if pinned { max } else if passed { off } else { off.min(max) };
-    let (mut start, end) = v.overscan(offset);
-    let vp = f64::from(v.viewport);
-    let overscan_vp = f64::from(v.overscan_vp());
-    if pinned {
-        let floor = v.pinned_rows();
-        let min_start = end.saturating_sub(floor);
-        if floor > 0 && start > min_start {
-            let gap = f64::from(v.gap_val());
-            let est = f64::from(v.estimate_val());
-            let max_px = (vp * (1.0 + overscan_vp)).max(PINNED_FLOOR_MIN_PX);
-            let mut mounted_px = if start < end {
-                (v.row_end(end) - v.prefix(start)).max(0.0)
-            } else {
-                0.0
-            };
-            let extents = v.extent_index();
-            while start > min_start {
-                let r = start - 1;
-                let step = extents.extent_of(r).unwrap_or(est) + if start < end { gap } else { 0.0 };
-                if mounted_px + step > max_px {
-                    break;
-                }
-                mounted_px += step;
-                start = r;
-            }
-        }
-    }
-    let (mut lo, mut hi) = (start, end);
-    if start < end {
-        let overscan_px = vp * overscan_vp;
-        for i in v.drawn.iter().filter_map(|k| v.index_of(k)) {
-            if v.is_sticky_header(i) {
-                continue;
-            }
-            let r = v.row_of_item(i);
-            if r < start && v.prefix(start) - v.prefix(r) <= overscan_px {
-                lo = lo.min(r);
-            }
-            if r >= end && v.row_end(r + 1) - v.row_end(end) <= overscan_px {
-                hi = hi.max(r + 1);
-            }
-        }
-    }
-    let lo = lo.min(rows);
-    let hi = hi.clamp(lo, rows);
-    lo..hi
+/// Probes `VirtualList::select_with` under `SelectBudget::None` for `v`'s updated scrollport
+/// geometry and restores `v` via [`VirtualListUndo`], matching `select_with` (including
+/// `expand_for_undershoot` against private `measured` heights) while preserving `layout_gen`.
+pub(super) fn target_settled_row_range(
+    v: &mut VirtualList,
+    off: f64,
+    pinned: bool,
+) -> std::ops::Range<usize> {
+    let undo = VirtualListUndo::capture(v);
+    v.select_with(off, pinned, SelectBudget::None, false);
+    let range = v.mounted_row_range();
+    undo.restore(v);
+    range
 }
 
 /// Read-only inputs to [`ResizeProportions::confirm`].

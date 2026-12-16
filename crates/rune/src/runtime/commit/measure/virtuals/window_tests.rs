@@ -812,3 +812,42 @@ fn sibling_resize_preserves_relayout_hysteresis_and_deferred_overscan_budgets() 
     assert!(!v3.has_deferred_overscan_fill());
     assert_eq!(v3.range, 152..200);
 }
+
+#[test]
+fn target_settled_row_range_matches_eager_undershoot_and_restores_state() {
+    use crate::el::virtual_list::{SelectBudget, VirtualList};
+
+    let mut v = VirtualList::default();
+    v.indexed = true;
+    v.sole_scroll_child = true;
+    v.viewport = 100.0;
+    v.set_estimate(100.0);
+    v.set_overscan(Some((1.0, 0.5)));
+    v.set_fill_mode(crate::VirtualFill::Eager);
+    let _ = v.set_keys((0..50usize).map(|i| format!("r-{i}")).collect(), 1, None);
+    v.select_with(0.0, false, SelectBudget::None, true);
+    v.commit_mounted();
+    v.set_height("r-0", 20.0);
+    v.set_height("r-1", 20.0);
+    v.viewport = 120.0;
+
+    let raw = v.overscan(0.0);
+    let snapshot = |v: &VirtualList| {
+        (
+            v.range.clone(),
+            v.before_f64.to_bits(),
+            v.after_f64.to_bits(),
+            v.layout_gen(),
+            v.anchor.as_ref().map(|(k, o)| (k.as_str().to_owned(), o.to_bits())),
+            v.anchor_offset.map(f64::to_bits),
+        )
+    };
+    let before = snapshot(&v);
+    let probed = super::super::resize_proportion::target_settled_row_range(&mut v, 0.0, false);
+    assert_eq!(snapshot(&v), before, "probe must restore mutated VirtualList fields");
+    assert_eq!(probed, 0..13, "expected eager undershoot projection past {raw:?}");
+    assert!(probed.end > raw.1, "expected eager undershoot expansion past {raw:?}, got {probed:?}");
+    v.select_with(0.0, false, SelectBudget::None, false);
+    assert_eq!(probed, v.mounted_row_range());
+    assert_ne!(v.layout_gen(), before.3);
+}
