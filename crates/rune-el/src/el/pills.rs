@@ -452,7 +452,7 @@ impl El {
     }
 
     #[doc(hidden)] pub fn drop_widget_children(&mut self, mut ords: Vec<usize>) {
-        ords.sort_unstable();
+        rune_core::sort::sort_usize(&mut ords);
         ords.dedup();
         let mut removed = false;
         for ord in ords.into_iter().rev() {

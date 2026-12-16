@@ -542,7 +542,7 @@ impl El {
         headers: impl IntoIterator<Item = (usize, u8)>,
     ) -> Self {
         let mut entries: Vec<(usize, u8)> = headers.into_iter().collect();
-        entries.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a < b);
         entries.dedup_by_key(|h| h.0);
         self.cold_mut().virtual_sticky_headers = (!entries.is_empty()).then(|| Rc::from(entries));
         self

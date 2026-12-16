@@ -53,7 +53,7 @@ impl El {
                 }
             }
             if added && i.spellcheck_skip.len() > 1 {
-                i.spellcheck_skip.sort_unstable();
+                rune_core::sort::sort_u32_pairs(&mut i.spellcheck_skip);
                 i.spellcheck_skip.dedup_by(|next, prev| {
                     if next.0 <= prev.1 {
                         prev.1 = prev.1.max(next.1);

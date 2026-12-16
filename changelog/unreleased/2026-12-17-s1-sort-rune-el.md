@@ -1,0 +1,1 @@
+- Replace the remaining 15 non-test slice sort call sites across 13 `crates/rune-el/src/` modules with shared `rune_core::sort` helpers (`sort_usize`, `sort_u32_pairs`, `small_sort_unstable_by`) to eliminate per-closure `ipnsort` monomorphizations without changing ordering semantics or crate dependencies.

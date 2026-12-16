@@ -229,7 +229,7 @@ pub struct IntersectionEntry {
         out.push(0.0);
         return out;
     }
-    out.sort_unstable_by(f32::total_cmp);
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a.total_cmp(b).is_lt());
     out.dedup_by(|a, b| a.to_bits() == b.to_bits());
     out
 }
