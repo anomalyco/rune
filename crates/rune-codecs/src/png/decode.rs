@@ -1,0 +1,585 @@
+//! PNG decoder entrypoints, fused RGBA8/RGB8 reconstruction, and row-by-row streaming reader.
+
+use alloc::vec::Vec;
+
+use rune_deflate::InflateScratch;
+
+use crate::error::try_alloc_zeroed;
+use crate::{AlphaMode, CodecError, DecodeLimits};
+
+use super::adam7::{pass_dimensions, scatter_row_bytes, scatter_row_native};
+use super::chunks::{ChunkIter, inflate_spans, parse_ihdr, parse_png};
+use super::filter::unfilter_row;
+use super::pixel::{PaletteLut, expand_row_rgb8, expand_row_rgba8};
+use super::{DecodedPng, DecodedPngRaw, InterlaceMethod, PngHeader, PngInfo};
+
+/// Parses only the PNG signature and `IHDR` chunk (with CRC-32 verification) in `O(1)` time.
+pub fn read_header(bytes: &[u8]) -> Result<PngHeader, CodecError> {
+    let mut iter = ChunkIter::new(bytes)?;
+    let first = iter.next_chunk()?.ok_or(CodecError::MissingData)?;
+    if &first.kind != b"IHDR" {
+        return Err(CodecError::InvalidHeader);
+    }
+    parse_ihdr(first.data(bytes))
+}
+
+/// Parses the PNG header and all metadata chunks (including pre- and post-`IDAT` `eXIf` and
+/// decompressed `iCCP`), verifying chunk CRCs without decompressing `IDAT`.
+pub fn read_info(bytes: &[u8], limits: DecodeLimits) -> Result<PngInfo, CodecError> {
+    let mut scratch = InflateScratch::new();
+    Ok(parse_png(bytes, limits, &mut scratch, false)?.info)
+}
+
+/// Decodes a PNG image into straight-alpha packed RGBA8 (`width * height * 4` bytes).
+pub fn decode_rgba8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPng, CodecError> {
+    decode_with_alpha(bytes, limits, AlphaMode::Straight)
+}
+
+/// Decodes a PNG image directly into premultiplied-alpha packed RGBA8 (`width * height * 4` bytes)
+/// using a fused single-pass scanline pipeline.
+pub fn decode_premultiplied_rgba8(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<DecodedPng, CodecError> {
+    decode_with_alpha(bytes, limits, AlphaMode::Premultiplied)
+}
+
+/// Decodes a PNG image into packed RGBA8 using the requested [`AlphaMode`].
+pub fn decode_with_alpha(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    alpha: AlphaMode,
+) -> Result<DecodedPng, CodecError> {
+    let mut scratch = InflateScratch::new();
+    decode_with_scratch(bytes, limits, alpha, &mut scratch)
+}
+
+/// Decodes a PNG image into packed RGBA8 while reusing a caller-owned [`InflateScratch`].
+pub fn decode_with_scratch(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    alpha: AlphaMode,
+    scratch: &mut InflateScratch,
+) -> Result<DecodedPng, CodecError> {
+    let parsed = parse_png(bytes, limits, scratch, false)?;
+    let palette = PaletteLut::from_info(&parsed.info, alpha)?;
+    let mut concat = Vec::new();
+    let pixels = decode_frame_rgba8(
+        bytes,
+        &parsed.idat_spans,
+        &parsed.info,
+        palette.as_ref(),
+        parsed.info.width,
+        parsed.info.height,
+        limits,
+        alpha,
+        scratch,
+        &mut concat,
+    )?;
+    Ok(DecodedPng { info: parsed.info, pixels })
+}
+
+/// Decodes an opaque PNG image directly into packed RGB8 (`width * height * 3` bytes).
+///
+/// Returns [`CodecError::UnsupportedFormat`] if the image carries an alpha channel or `tRNS`.
+pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPng, CodecError> {
+    let mut scratch = InflateScratch::new();
+    let parsed = parse_png(bytes, limits, &mut scratch, false)?;
+    if !parsed.info.is_opaque() {
+        return Err(CodecError::UnsupportedFormat);
+    }
+    let header = parsed.info.header();
+    let (w, h) = (header.width, header.height);
+    let out_len = limits.check_image_bytes(w, h, 3)?;
+    let expected_raw_u64 = header.filtered_bytes(w, h).ok_or(CodecError::MemoryLimitExceeded {
+        needed: None,
+        max: limits.max_bytes,
+    })?;
+    let expected_raw = limits.check_bytes(expected_raw_u64)?;
+    let palette = PaletteLut::from_info(&parsed.info, AlphaMode::Straight)?;
+    let mut concat = Vec::new();
+    let mut inflated =
+        inflate_spans(bytes, &parsed.idat_spans, expected_raw, limits, &mut scratch, &mut concat)?;
+    drop(concat);
+
+    let pixels = reconstruct_rgb8(&header, palette.as_ref(), w, h, out_len, limits, &mut inflated)?;
+    Ok(DecodedPng { info: parsed.info, pixels })
+}
+
+/// Decodes a PNG image into unfiltered, de-interlaced bytes in its native color type and bit depth
+/// (16-bit samples remain big-endian; sub-byte samples remain MSB-first packed).
+pub fn decode_raw(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPngRaw, CodecError> {
+    let mut scratch = InflateScratch::new();
+    let parsed = parse_png(bytes, limits, &mut scratch, false)?;
+    let header = parsed.info.header();
+    let (w, h) = (header.width, header.height);
+    limits.check_dimensions(w, h)?;
+    let row_bytes_u64 = header.row_bytes(w).ok_or(CodecError::MemoryLimitExceeded {
+        needed: None,
+        max: limits.max_bytes,
+    })?;
+    let row_bytes = limits.check_bytes(row_bytes_u64)?;
+    let out_len_u64 = row_bytes_u64
+        .checked_mul(u64::from(h))
+        .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: limits.max_bytes })?;
+    let out_len = limits.check_bytes(out_len_u64)?;
+    let expected_raw_u64 = header.filtered_bytes(w, h).ok_or(CodecError::MemoryLimitExceeded {
+        needed: None,
+        max: limits.max_bytes,
+    })?;
+    let expected_raw = limits.check_bytes(expected_raw_u64)?;
+
+    let mut concat = Vec::new();
+    let mut inflated =
+        inflate_spans(bytes, &parsed.idat_spans, expected_raw, limits, &mut scratch, &mut concat)?;
+    drop(concat);
+
+    let bpp = header.filter_bpp();
+    let pixels = match header.interlace {
+        InterlaceMethod::None => {
+            let src_stride = row_bytes + 1;
+            let mut prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+            let mut cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+            for y in 0..(h as usize) {
+                let s = y * src_stride;
+                let filter = inflated[s];
+                let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
+                unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
+                let d = y * row_bytes;
+                inflated[d..d + row_bytes].copy_from_slice(&cur_row);
+                core::mem::swap(&mut prev_row, &mut cur_row);
+            }
+            inflated.truncate(out_len);
+            inflated
+        }
+        InterlaceMethod::Adam7 => {
+            let mut out = try_alloc_zeroed(out_len, limits.max_bytes)?;
+            let mut prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+            let mut cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+            let mut offset = 0usize;
+            for pass in 0..7 {
+                let (pw, ph) = pass_dimensions(pass, w, h);
+                if pw == 0 || ph == 0 {
+                    continue;
+                }
+                let prb = header.row_bytes(pw).ok_or(CodecError::InvalidDimensions)? as usize;
+                let stride = prb + 1;
+                for py in 0..ph {
+                    let filter = inflated[offset];
+                    let prev = if py == 0 { &[][..] } else { &prev_row[..prb] };
+                    unfilter_row(
+                        filter,
+                        bpp,
+                        prev,
+                        &inflated[offset + 1..offset + stride],
+                        &mut cur_row[..prb],
+                    )?;
+                    scatter_row_native(
+                        pass,
+                        py,
+                        pw,
+                        w,
+                        row_bytes,
+                        header.color_type,
+                        header.bit_depth,
+                        &cur_row[..prb],
+                        &mut out,
+                    );
+                    core::mem::swap(&mut prev_row, &mut cur_row);
+                    offset += stride;
+                }
+            }
+            out
+        }
+    };
+    Ok(DecodedPngRaw { info: parsed.info, pixels })
+}
+
+/// Shared frame decoder used by still PNG decode and [`super::ApngDecoder`].
+pub(crate) fn decode_frame_rgba8(
+    bytes: &[u8],
+    spans: &[(usize, usize)],
+    info: &PngInfo,
+    palette: Option<&PaletteLut>,
+    w: u32,
+    h: u32,
+    limits: DecodeLimits,
+    alpha: AlphaMode,
+    scratch: &mut InflateScratch,
+    concat_buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, CodecError> {
+    let header = info.header();
+    let out_len = limits.check_image_bytes(w, h, 4)?;
+    let expected_raw_u64 = header.filtered_bytes(w, h).ok_or(CodecError::MemoryLimitExceeded {
+        needed: None,
+        max: limits.max_bytes,
+    })?;
+    let expected_raw = limits.check_bytes(expected_raw_u64)?;
+    let mut inflated = inflate_spans(bytes, spans, expected_raw, limits, scratch, concat_buf)?;
+
+    let row_bytes = limits.check_bytes(
+        header
+            .row_bytes(w)
+            .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: limits.max_bytes })?,
+    )?;
+    let bpp = header.filter_bpp();
+    let dst_row_bytes = (w as usize) * 4;
+
+    match header.interlace {
+        InterlaceMethod::None => {
+            let src_stride = row_bytes + 1;
+            let mut prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+            let mut cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+
+            // When `src_stride >= dst_row_bytes` (RGBA8, RGBA16, RGB16, LA16), each output row
+            // lands strictly at or before the consumed input row, avoiding a second frame buffer.
+            if src_stride >= dst_row_bytes {
+                for y in 0..(h as usize) {
+                    let s = y * src_stride;
+                    let filter = inflated[s];
+                    let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
+                    unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
+                    let d = y * dst_row_bytes;
+                    expand_row_rgba8(
+                        info.color_type,
+                        info.bit_depth,
+                        info.trns.as_ref(),
+                        palette,
+                        w as usize,
+                        alpha,
+                        &cur_row,
+                        &mut inflated[d..d + dst_row_bytes],
+                    )?;
+                    core::mem::swap(&mut prev_row, &mut cur_row);
+                }
+                inflated.truncate(out_len);
+                if inflated.capacity() > out_len.saturating_add(out_len >> 2) {
+                    inflated.shrink_to_fit();
+                }
+                Ok(inflated)
+            } else {
+                let mut out = try_alloc_zeroed(out_len, limits.max_bytes)?;
+                for y in 0..(h as usize) {
+                    let s = y * src_stride;
+                    let filter = inflated[s];
+                    let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
+                    unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
+                    let d = y * dst_row_bytes;
+                    expand_row_rgba8(
+                        info.color_type,
+                        info.bit_depth,
+                        info.trns.as_ref(),
+                        palette,
+                        w as usize,
+                        alpha,
+                        &cur_row,
+                        &mut out[d..d + dst_row_bytes],
+                    )?;
+                    core::mem::swap(&mut prev_row, &mut cur_row);
+                }
+                Ok(out)
+            }
+        }
+        InterlaceMethod::Adam7 => {
+            let mut out = try_alloc_zeroed(out_len, limits.max_bytes)?;
+            let mut prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+            let mut cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+            let mut row_rgba = try_alloc_zeroed(dst_row_bytes, limits.max_bytes)?;
+            let mut offset = 0usize;
+            for pass in 0..7 {
+                let (pw, ph) = pass_dimensions(pass, w, h);
+                if pw == 0 || ph == 0 {
+                    continue;
+                }
+                let prb = header.row_bytes(pw).ok_or(CodecError::InvalidDimensions)? as usize;
+                let stride = prb + 1;
+                let row_out_len = (pw as usize) * 4;
+                for py in 0..ph {
+                    let filter = inflated[offset];
+                    let prev = if py == 0 { &[][..] } else { &prev_row[..prb] };
+                    unfilter_row(
+                        filter,
+                        bpp,
+                        prev,
+                        &inflated[offset + 1..offset + stride],
+                        &mut cur_row[..prb],
+                    )?;
+                    expand_row_rgba8(
+                        info.color_type,
+                        info.bit_depth,
+                        info.trns.as_ref(),
+                        palette,
+                        pw as usize,
+                        alpha,
+                        &cur_row[..prb],
+                        &mut row_rgba[..row_out_len],
+                    )?;
+                    scatter_row_bytes(pass, py, pw, w, 4, &row_rgba[..row_out_len], &mut out);
+                    core::mem::swap(&mut prev_row, &mut cur_row);
+                    offset += stride;
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn reconstruct_rgb8(
+    header: &PngHeader,
+    palette: Option<&PaletteLut>,
+    w: u32,
+    h: u32,
+    out_len: usize,
+    limits: DecodeLimits,
+    inflated: &mut Vec<u8>,
+) -> Result<Vec<u8>, CodecError> {
+    let row_bytes = limits.check_bytes(
+        header
+            .row_bytes(w)
+            .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: limits.max_bytes })?,
+    )?;
+    let bpp = header.filter_bpp();
+    let dst_row_bytes = (w as usize) * 3;
+    let mut prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+    let mut cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+
+    match header.interlace {
+        InterlaceMethod::None => {
+            let src_stride = row_bytes + 1;
+            if src_stride >= dst_row_bytes {
+                for y in 0..(h as usize) {
+                    let s = y * src_stride;
+                    let filter = inflated[s];
+                    let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
+                    unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
+                    let d = y * dst_row_bytes;
+                    expand_row_rgb8(
+                        header.color_type,
+                        header.bit_depth,
+                        palette,
+                        w as usize,
+                        &cur_row,
+                        &mut inflated[d..d + dst_row_bytes],
+                    )?;
+                    core::mem::swap(&mut prev_row, &mut cur_row);
+                }
+                let mut out = core::mem::take(inflated);
+                out.truncate(out_len);
+                if out.capacity() > out_len.saturating_add(out_len >> 2) {
+                    out.shrink_to_fit();
+                }
+                Ok(out)
+            } else {
+                let mut out = try_alloc_zeroed(out_len, limits.max_bytes)?;
+                for y in 0..(h as usize) {
+                    let s = y * src_stride;
+                    let filter = inflated[s];
+                    let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
+                    unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
+                    let d = y * dst_row_bytes;
+                    expand_row_rgb8(
+                        header.color_type,
+                        header.bit_depth,
+                        palette,
+                        w as usize,
+                        &cur_row,
+                        &mut out[d..d + dst_row_bytes],
+                    )?;
+                    core::mem::swap(&mut prev_row, &mut cur_row);
+                }
+                Ok(out)
+            }
+        }
+        InterlaceMethod::Adam7 => {
+            let mut out = try_alloc_zeroed(out_len, limits.max_bytes)?;
+            let mut row_rgb = try_alloc_zeroed(dst_row_bytes, limits.max_bytes)?;
+            let mut offset = 0usize;
+            for pass in 0..7 {
+                let (pw, ph) = pass_dimensions(pass, w, h);
+                if pw == 0 || ph == 0 {
+                    continue;
+                }
+                let prb = header.row_bytes(pw).ok_or(CodecError::InvalidDimensions)? as usize;
+                let stride = prb + 1;
+                let row_out_len = (pw as usize) * 3;
+                for py in 0..ph {
+                    let filter = inflated[offset];
+                    let prev = if py == 0 { &[][..] } else { &prev_row[..prb] };
+                    unfilter_row(
+                        filter,
+                        bpp,
+                        prev,
+                        &inflated[offset + 1..offset + stride],
+                        &mut cur_row[..prb],
+                    )?;
+                    expand_row_rgb8(
+                        header.color_type,
+                        header.bit_depth,
+                        palette,
+                        pw as usize,
+                        &cur_row[..prb],
+                        &mut row_rgb[..row_out_len],
+                    )?;
+                    scatter_row_bytes(pass, py, pw, w, 3, &row_rgb[..row_out_len], &mut out);
+                    core::mem::swap(&mut prev_row, &mut cur_row);
+                    offset += stride;
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Row-by-row streaming decoder for non-interlaced PNG images (avoids allocating a full expanded
+/// output frame buffer, useful for streaming downsamplers).
+#[derive(Debug)]
+pub struct PngRowReader {
+    info: PngInfo,
+    inflated: Vec<u8>,
+    prev_row: Vec<u8>,
+    cur_row: Vec<u8>,
+    palette_straight: Option<PaletteLut>,
+    palette_premul: Option<PaletteLut>,
+    row_bytes: usize,
+    bpp: usize,
+    next_y: usize,
+}
+
+impl PngRowReader {
+    /// Opens a non-interlaced PNG for row-by-row decoding under `limits`.
+    ///
+    /// Returns [`CodecError::UnsupportedFormat`] for Adam7-interlaced PNGs.
+    pub fn new(bytes: &[u8], limits: DecodeLimits) -> Result<Self, CodecError> {
+        let mut scratch = InflateScratch::new();
+        let parsed = parse_png(bytes, limits, &mut scratch, false)?;
+        if parsed.info.interlaced() {
+            return Err(CodecError::UnsupportedFormat);
+        }
+        let header = parsed.info.header();
+        let (w, h) = (header.width, header.height);
+        let row_bytes = limits.check_bytes(
+            header
+                .row_bytes(w)
+                .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: limits.max_bytes })?,
+        )?;
+        let expected_raw = limits.check_bytes(
+            header
+                .filtered_bytes(w, h)
+                .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: limits.max_bytes })?,
+        )?;
+        let palette_straight = PaletteLut::from_info(&parsed.info, AlphaMode::Straight)?;
+        let palette_premul = PaletteLut::from_info(&parsed.info, AlphaMode::Premultiplied)?;
+        let mut concat = Vec::new();
+        let inflated =
+            inflate_spans(bytes, &parsed.idat_spans, expected_raw, limits, &mut scratch, &mut concat)?;
+        let prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+        let cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
+        Ok(Self {
+            bpp: header.filter_bpp(),
+            info: parsed.info,
+            inflated,
+            prev_row,
+            cur_row,
+            palette_straight,
+            palette_premul,
+            row_bytes,
+            next_y: 0,
+        })
+    }
+
+    /// Returns parsed PNG metadata.
+    #[inline]
+    pub fn info(&self) -> &PngInfo {
+        &self.info
+    }
+
+    /// Returns the native unfiltered row width in bytes.
+    #[inline]
+    pub const fn raw_row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    fn advance_unfiltered(&mut self) -> Result<bool, CodecError> {
+        if self.next_y >= self.info.height as usize {
+            return Ok(false);
+        }
+        let stride = self.row_bytes + 1;
+        let s = self.next_y * stride;
+        let filter = self.inflated[s];
+        let prev = if self.next_y == 0 { &[][..] } else { self.prev_row.as_slice() };
+        unfilter_row(filter, self.bpp, prev, &self.inflated[s + 1..s + stride], &mut self.cur_row)?;
+        self.next_y += 1;
+        Ok(true)
+    }
+
+    /// Decodes the next scanline into `out` (`width * 4` bytes) as RGBA8.
+    ///
+    /// Returns `Ok(false)` once all rows have been read.
+    pub fn next_row_rgba8(&mut self, alpha: AlphaMode, out: &mut [u8]) -> Result<bool, CodecError> {
+        let expected = (self.info.width as usize).checked_mul(4).ok_or(CodecError::InvalidDimensions)?;
+        if out.len() != expected {
+            return Err(CodecError::InvalidBufferLength { expected, actual: out.len() });
+        }
+        if !self.advance_unfiltered()? {
+            return Ok(false);
+        }
+        let lut = match alpha {
+            AlphaMode::Straight => self.palette_straight.as_ref(),
+            AlphaMode::Premultiplied => self.palette_premul.as_ref(),
+        };
+        expand_row_rgba8(
+            self.info.color_type,
+            self.info.bit_depth,
+            self.info.trns.as_ref(),
+            lut,
+            self.info.width as usize,
+            alpha,
+            &self.cur_row,
+            out,
+        )?;
+        core::mem::swap(&mut self.prev_row, &mut self.cur_row);
+        Ok(true)
+    }
+
+    /// Decodes the next scanline of an opaque PNG into `out` (`width * 3` bytes) as RGB8.
+    ///
+    /// Returns [`CodecError::UnsupportedFormat`] if the image is not opaque, or `Ok(false)` at EOF.
+    pub fn next_row_rgb8(&mut self, out: &mut [u8]) -> Result<bool, CodecError> {
+        if !self.info.is_opaque() {
+            return Err(CodecError::UnsupportedFormat);
+        }
+        let expected = (self.info.width as usize).checked_mul(3).ok_or(CodecError::InvalidDimensions)?;
+        if out.len() != expected {
+            return Err(CodecError::InvalidBufferLength { expected, actual: out.len() });
+        }
+        if !self.advance_unfiltered()? {
+            return Ok(false);
+        }
+        expand_row_rgb8(
+            self.info.color_type,
+            self.info.bit_depth,
+            self.palette_straight.as_ref(),
+            self.info.width as usize,
+            &self.cur_row,
+            out,
+        )?;
+        core::mem::swap(&mut self.prev_row, &mut self.cur_row);
+        Ok(true)
+    }
+
+    /// Reads the next unfiltered native scanline into `out` ([`Self::raw_row_bytes`] bytes).
+    pub fn next_row_raw(&mut self, out: &mut [u8]) -> Result<bool, CodecError> {
+        if out.len() != self.row_bytes {
+            return Err(CodecError::InvalidBufferLength {
+                expected: self.row_bytes,
+                actual: out.len(),
+            });
+        }
+        if !self.advance_unfiltered()? {
+            return Ok(false);
+        }
+        out.copy_from_slice(&self.cur_row);
+        core::mem::swap(&mut self.prev_row, &mut self.cur_row);
+        Ok(true)
+    }
+}

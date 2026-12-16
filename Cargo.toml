@@ -4,6 +4,7 @@ members = [
     "crates/rune",
     "crates/rune-a11y",
     "crates/rune-cli",
+    "crates/rune-codecs",
     "crates/rune-core",
     "crates/rune-dbus",
     "crates/rune-deflate",
@@ -149,6 +150,7 @@ license = "MIT"
 procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
 rune-a11y = { path = "crates/rune-a11y" }
+rune-codecs = { path = "crates/rune-codecs" }
 rune-core = { path = "crates/rune-core", default-features = false }
 rune-dbus = { path = "crates/rune-dbus" }
 rune-deflate = { path = "crates/rune-deflate" }

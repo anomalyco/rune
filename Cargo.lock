@@ -2594,6 +2594,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-codecs"
+version = "0.1.0"
+dependencies = [
+ "rune-deflate",
+]
+
+[[package]]
 name = "rune-core"
 version = "0.0.1"
 dependencies = [
