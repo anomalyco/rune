@@ -240,7 +240,7 @@ fn map_artifact_target_key(
         "msix" => format!("windows-{arch_canon}-msix"),
         "app-zip" => format!("darwin-{arch_canon}"),
         "dmg" => format!("darwin-{arch_canon}-dmg"),
-        "appimage" => format!("linux-{arch_canon}"),
+        "appimage" => format!("linux-{arch_short}-appimage"),
         "tar-gz" => format!("linux-{arch_canon}-tar-gz"),
         "deb" => format!("linux-{arch_canon}-deb"),
         "tar-zst" => {
