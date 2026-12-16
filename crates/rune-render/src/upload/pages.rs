@@ -18,6 +18,46 @@ pub(super) struct GlyphPageSync {
     pub(super) pre_pages: [(u64, u64, bool); 8],
 }
 
+/// Computes `(y0, byte_range)` for rows `y0..y1` of a tightly packed `width × height` texture
+/// with `block` bytes per row element, returning `None` on zero dimensions, overflow, or an empty
+/// clamped range.
+#[inline]
+pub(crate) fn checked_row_byte_range(
+    width: u32,
+    height: u32,
+    block: u32,
+    data_len: usize,
+    (y0, y1): (u32, u32),
+) -> Option<(u32, std::ops::Range<usize>)> {
+    if width == 0 || height == 0 || block == 0 {
+        return None;
+    }
+    let width_usize = usize::try_from(width).ok()?;
+    let block_usize = usize::try_from(block).ok()?;
+    let stride = width_usize.checked_mul(block_usize)?;
+    let avail_rows = u32::try_from(data_len / stride).unwrap_or(u32::MAX);
+    let y1 = y1.min(height).min(avail_rows);
+    if y1 <= y0 {
+        return None;
+    }
+    let start = usize::try_from(y0).ok()?.checked_mul(stride)?;
+    let end = usize::try_from(y1).ok()?.checked_mul(stride)?;
+    if end > data_len {
+        return None;
+    }
+    Some((y0, start..end))
+}
+
+/// Rounds `rows` up to the next power of two and clamps to `min_rows..=ATLAS_SIZE` without
+/// overflowing `u32::next_power_of_two` for inputs above `1 << 31`.
+#[inline]
+pub(crate) fn checked_atlas_rows_pow2(rows: u32, min_rows: u32) -> u32 {
+    let floor = min_rows.min(ATLAS_SIZE);
+    rows.checked_next_power_of_two()
+        .unwrap_or(ATLAS_SIZE)
+        .clamp(floor, ATLAS_SIZE)
+}
+
 impl Renderer {
     /// Writes rows `y0..y1` of `texture` from its tightly packed CPU copy `data`.
     pub fn write_rows(
@@ -26,16 +66,13 @@ impl Renderer {
         data: &[u8],
         (y0, y1): (u32, u32),
     ) {
-        if y1 <= y0 {
+        let block = texture.format().block_copy_size(None).unwrap_or(0);
+        let Some((y0, bytes)) =
+            checked_row_byte_range(texture.width(), texture.height(), block, data.len(), (y0, y1))
+        else {
             return;
-        }
-        let row = texture.width() * texture.format().block_copy_size(None).unwrap_or(1);
-        let max_y = (data.len() / row as usize) as u32;
-        let y1 = y1.min(max_y);
-        if y1 <= y0 {
-            return;
-        }
-        staging.write_texture_rows(texture, y0, &data[(y0 * row) as usize..(y1 * row) as usize]);
+        };
+        staging.write_texture_rows(texture, y0, &data[bytes]);
     }
 
     /// Writes rectangle `(x0, y0, x1, y1)` of `texture` from its full-width CPU copy `data`. A
@@ -49,25 +86,72 @@ impl Renderer {
         scratch: &mut Vec<u8>,
     ) {
         let width = texture.width();
-        let block = texture.format().block_copy_size(None).unwrap_or(1) as usize;
-        let stride = width as usize * block;
-        let (y0, y1) = (y0, y1.min((data.len() / stride) as u32));
+        let height = texture.height();
+        let block = texture.format().block_copy_size(None).unwrap_or(0);
+        if width == 0 || height == 0 || block == 0 {
+            return;
+        }
+        let (Some(width_usize), Some(block_usize)) =
+            (usize::try_from(width).ok(), usize::try_from(block).ok())
+        else {
+            return;
+        };
+        let Some(stride) = width_usize.checked_mul(block_usize) else {
+            return;
+        };
+        let avail_rows = u32::try_from(data.len() / stride).unwrap_or(u32::MAX);
+        let y1 = y1.min(height).min(avail_rows);
         let (x0, x1) = (x0.min(width), x1.min(width));
         if y1 <= y0 || x1 <= x0 {
             return;
         }
-        let row = (x1 - x0) as usize * block;
-        let bytes = row * (y1 - y0) as usize;
-        if (x0 == 0 && x1 == width) || bytes > RECT_GATHER_MAX {
+        if x0 == 0 && x1 == width {
             return Self::write_rows(staging, texture, data, (y0, y1));
         }
+        let rect_w = x1 - x0;
+        let rect_h = y1 - y0;
+        let Some(row) = usize::try_from(rect_w)
+            .ok()
+            .and_then(|w| w.checked_mul(block_usize))
+        else {
+            return;
+        };
+        let Some(bytes) = usize::try_from(rect_h)
+            .ok()
+            .and_then(|h| row.checked_mul(h))
+        else {
+            return;
+        };
+        if bytes > isize::MAX as usize {
+            return;
+        }
+        if bytes > RECT_GATHER_MAX {
+            return Self::write_rows(staging, texture, data, (y0, y1));
+        }
+        let Some(x_off) = usize::try_from(x0)
+            .ok()
+            .and_then(|x| x.checked_mul(block_usize))
+        else {
+            return;
+        };
         scratch.clear();
         scratch.reserve(bytes);
         for y in y0..y1 {
-            let at = y as usize * stride + x0 as usize * block;
-            scratch.extend_from_slice(&data[at..at + row]);
+            let Some(at) = usize::try_from(y)
+                .ok()
+                .and_then(|y| y.checked_mul(stride))
+                .and_then(|base| base.checked_add(x_off))
+            else {
+                scratch.clear();
+                return;
+            };
+            let Some(end) = at.checked_add(row).filter(|&end| end <= data.len()) else {
+                scratch.clear();
+                return;
+            };
+            scratch.extend_from_slice(&data[at..end]);
         }
-        staging.write_texture_rect(texture, x0, y0, x1 - x0, y1 - y0, scratch);
+        staging.write_texture_rect(texture, x0, y0, rect_w, rect_h, scratch);
     }
 
     /// Uploads pending writes for glyph atlas `page` into `texture`, draining flat `page.data`
@@ -130,8 +214,8 @@ impl Renderer {
         let mut existing_atlas_changed = atlas_changed;
         let rows = atlas.page_rows(0);
         if rows > self.atlas.height() {
-            self.submit_fills();
-            let height = rows.next_power_of_two().clamp(ATLAS_PAGE0_START_ROWS, ATLAS_SIZE);
+            let _ = self.submit_pending_fills_synchronized();
+            let height = checked_atlas_rows_pow2(rows, ATLAS_PAGE0_START_ROWS);
             let grown = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, height));
             let old = std::mem::replace(&mut self.atlas, grown);
             if self.can_copy_grown_atlas_page(atlas, 0, &old, staging_lost) {
@@ -147,7 +231,7 @@ impl Renderer {
             && self.atlas.height() > ATLAS_PAGE0_START_ROWS
         {
             // Emptied shelf-managed page 0: shrink straight back to `ATLAS_PAGE0_START_ROWS` on all backends (zero `COPY_SRC`).
-            self.submit_fills();
+            let _ = self.submit_pending_fills_synchronized();
             self.atlas = self.new_atlas_texture(device, ATLAS_PAGE0_START_ROWS).into();
             self.uploads.set_atlas_page_state(0, (0, 0));
             self.rebind_all(device);
@@ -185,9 +269,7 @@ impl Renderer {
         }
         for index in 0..atlas.overflow_page_count() {
             let page_rows = atlas.page_rows(index + 1);
-            let needed = page_rows
-                .next_power_of_two()
-                .clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            let needed = checked_atlas_rows_pow2(page_rows, ATLAS_START_ROWS);
             let mut created = false;
             if index >= self.atlas_pages.len() {
                 let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, needed));
@@ -210,7 +292,7 @@ impl Renderer {
                 atlas_changed = true;
                 created = true;
             } else if needed > self.atlas_pages[index].0.height() {
-                self.submit_fills();
+                let _ = self.submit_pending_fills_synchronized();
                 let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, needed));
                 let bind = Self::bind_group(
                     device,
@@ -239,7 +321,7 @@ impl Renderer {
                 && self.uploads.external_atlas_rows(index + 1) == 0
                 && self.atlas_pages[index].0.height() > ATLAS_START_ROWS
             {
-                self.submit_fills();
+                let _ = self.submit_pending_fills_synchronized();
                 let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, ATLAS_START_ROWS));
                 let bind = Self::bind_group(
                     device,
@@ -285,3 +367,7 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pages_tests.rs"]
+mod pages_tests;

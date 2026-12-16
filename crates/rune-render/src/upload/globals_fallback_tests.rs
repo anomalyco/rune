@@ -28,6 +28,8 @@ fn globals_fallback_offset_targets_trailing_projection_slot() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu {
+    use std::sync::atomic::Ordering;
+
     use bytemuck::Zeroable as _;
     use rune_image::pixels::ImageAtlas;
     use rune_text::Atlas;
@@ -427,5 +429,105 @@ mod gpu {
             RED_RGBA,
             "scaled backdrop crop composite must zero blit_globals trailing fallback projection",
         );
+    }
+
+    fn windfoil_gpu_fill_renderer(device: &rune_gpu::Device) -> Option<Renderer> {
+        let Ok(mut renderer) = Renderer::try_create(device, OFFSCREEN_FORMAT, false) else {
+            return None;
+        };
+        if !matches!(renderer.uber, crate::variant::Uber::Windfoil { .. }) {
+            return None;
+        }
+        renderer.is_software_adapter = false;
+        renderer.cpu_atlas_fills = false;
+        renderer.allow_atlas_t2t_copy = false;
+        renderer.atlas = renderer.new_atlas_texture(device, crate::ATLAS_PAGE0_START_ROWS).into();
+        renderer.rebind_all(device);
+        Some(renderer)
+    }
+
+    fn stage_sample_windfoil_fills(renderer: &Renderer, sample: &str) -> rune_text::TextSystem {
+        let mut text = rune_text::TextSystem::default();
+        let _respect = text.set_respect_user_font_smoothing(false);
+        text.set_font_smoothing(rune_text::FontSmoothing::WindfoilChromium);
+        renderer.attach_text(&mut text.atlas);
+        let layout = text.layout_rich(sample, &[], rune_core::TextStyle::new(16.0, 400.0), 1.0, None);
+        let mut quads = Vec::new();
+        text.begin_frame();
+        text.glyphs_in_lines_cached(&layout, 0..layout.len(), [4.0, 24.0], 1.0, false, &mut quads);
+        assert!(!quads.is_empty());
+        assert!(text.atlas.has_pending_fills());
+        text
+    }
+
+    #[test]
+    fn submit_uploads_with_pending_fills_leaves_zero_unsubmitted_sync_and_survives_resend() {
+        let Some((device, queue)) = test_gpu() else { return };
+        let Some(mut renderer) = windfoil_gpu_fill_renderer(&device) else { return };
+        let size = (64u32, 64u32);
+        let inst = [solid_rect([0.0, 0.0, size.0 as f32, size.1 as f32], RED_FILL)];
+        let target = Offscreen::new(&device, size.0, size.1);
+        poison_fallback_slot(&device, &queue, &renderer.globals);
+
+        let mut text = stage_sample_windfoil_fills(&renderer, "Submit fills sync");
+        renderer.prepare(&device, &queue, &mut text.atlas, &inst, size);
+        assert!(renderer.fills.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert!(renderer.uploads.globals_fallback_zeroed());
+        assert!(!renderer.uploads.globals_fallback_sync.has_unsubmitted());
+
+        renderer.submit_uploads();
+        assert!(renderer.fills.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(renderer.uploads.globals_fallback_confirmed());
+        assert!(!renderer.uploads.globals_fallback_sync.has_unsubmitted());
+        assert!(!renderer.uploads.unsubmitted_flush.load(Ordering::Acquire));
+
+        let pixels = render_and_read(&device, &queue, &renderer, &target);
+        assert_eq!(pixel_at(&pixels, size.0, 32, 32), RED_RGBA);
+
+        renderer.resend_uploads(&mut text.atlas);
+        assert!(!renderer.uploads.globals_fallback_zeroed());
+        assert!(!renderer.uploads.globals_fallback_confirmed());
+        assert!(!renderer.uploads.globals_fallback_sync.has_unsubmitted());
+        let writes_before = renderer.uploads.globals_fallback_writes;
+        poison_fallback_slot(&device, &queue, &renderer.globals);
+        renderer.prepare(&device, &queue, &mut text.atlas, &inst, size);
+        assert_eq!(renderer.uploads.globals_fallback_writes, writes_before + 1);
+        let after_resend = render_and_read(&device, &queue, &renderer, &target);
+        assert!(renderer.uploads.globals_fallback_confirmed());
+        assert!(!renderer.uploads.globals_fallback_sync.has_unsubmitted());
+        assert_eq!(pixel_at(&after_resend, size.0, 32, 32), RED_RGBA);
+    }
+
+    #[test]
+    fn undrawn_prepare_with_fills_then_atlas_grow_preserves_unsubmitted_flush_false() {
+        const ICON: rune_text::Icon = rune_text::Icon {
+            name: "box",
+            view: 16.0,
+            body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"#,
+        };
+
+        let Some((device, queue)) = test_gpu() else { return };
+        let Some(mut renderer) = windfoil_gpu_fill_renderer(&device) else { return };
+        let viewport = (512u32, 96u32);
+        let mut text = stage_sample_windfoil_fills(&renderer, "Undrawn fill batch");
+
+        renderer.prepare(&device, &queue, &mut text.atlas, &[], viewport);
+        assert!(renderer.fills.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert!(!renderer.uploads.unsubmitted_flush.load(Ordering::Acquire));
+
+        let grow_icon = if crate::ATLAS_PAGE0_START_ROWS >= 1024 { 1030 } else { 300 };
+        text.begin_frame();
+        assert!(text.icon_quad(&ICON, grow_icon, [0.0, 0.0]).is_some());
+        assert!(text.atlas.page_rows(0) > crate::ATLAS_PAGE0_START_ROWS);
+
+        renderer.prepare(&device, &queue, &mut text.atlas, &[], viewport);
+        assert!(renderer.atlas.height() >= crate::ATLAS_PAGE0_START_ROWS * 2);
+        assert!(!renderer.uploads.unsubmitted_flush.load(Ordering::Acquire));
+        assert!(!renderer.uploads.globals_fallback_sync.has_unsubmitted());
+        assert!(renderer.uploads.globals_fallback_confirmed());
+
+        renderer.submit_uploads();
+        assert!(!renderer.uploads.unsubmitted_flush.load(Ordering::Acquire));
+        assert!(!renderer.uploads.globals_fallback_sync.has_unsubmitted());
     }
 }

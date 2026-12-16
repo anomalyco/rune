@@ -176,19 +176,60 @@ impl Renderer {
         }
     }
 
-    /// Submits pending uploads (and atlas fills) ahead of commands already recorded.
-    pub fn submit_uploads(&self) {
+    /// Submits any staged atlas fills (and the staging writes preceding them) on a dedicated
+    /// encoder, claiming any staged globals fallback write before calling [`Self::submit_fills`]
+    /// so `flush_uploads` still copies the staged bytes into the encoder without recording an
+    /// unconfirmed `EncodeTracker` token for the immediately submitted encoder.
+    ///
+    /// Restores `unsubmitted_flush` to its prior value on return (callers such as
+    /// [`Self::submit_uploads`] then clear it to `false`), and resets globals fallback tracking
+    /// if submission unwinds. Returns `true` when pending fills were present.
+    pub(crate) fn submit_pending_fills_synchronized(&self) -> bool {
+        struct FillSubmitGuard<'a> {
+            uploads: &'a Uploads,
+            prev_unsubmitted: bool,
+            claimed_fallback: bool,
+            committed: bool,
+        }
+        impl Drop for FillSubmitGuard<'_> {
+            fn drop(&mut self) {
+                if self.committed {
+                    if self.claimed_fallback {
+                        self.uploads.confirm_flushed_fills_globals_fallback();
+                    }
+                    self.uploads
+                        .unsubmitted_flush
+                        .store(self.prev_unsubmitted, Ordering::Release);
+                } else if self.claimed_fallback {
+                    self.uploads.reset_globals_fallback();
+                }
+            }
+        }
         if self
             .fills
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+            .is_none()
         {
-            let had_staged_fallback = self.uploads.has_staged_globals_fallback();
-            self.submit_fills();
-            if had_staged_fallback {
-                self.uploads.confirm_flushed_fills_globals_fallback();
-            }
+            return false;
+        }
+        let prev_unsubmitted = self.uploads.unsubmitted_flush.load(Ordering::Acquire);
+        let claimed_fallback =
+            self.uploads.staging.is_some() && self.uploads.take_staged_globals_fallback();
+        let mut guard = FillSubmitGuard {
+            uploads: &self.uploads,
+            prev_unsubmitted,
+            claimed_fallback,
+            committed: false,
+        };
+        self.submit_fills();
+        guard.committed = true;
+        true
+    }
+
+    /// Submits pending uploads (and atlas fills) ahead of commands already recorded.
+    pub fn submit_uploads(&self) {
+        if self.submit_pending_fills_synchronized() {
             self.uploads
                 .unsubmitted_flush
                 .store(false, Ordering::Release);
@@ -276,7 +317,7 @@ impl Renderer {
     pub fn instance_buffer(device: &rune_gpu::Device, capacity: usize) -> rune_gpu::Buffer {
         device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("instances"),
-            size: (capacity * std::mem::size_of::<Instance>()) as u64,
+            size: (capacity as u64).saturating_mul(std::mem::size_of::<Instance>() as u64),
             usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -481,6 +522,7 @@ impl Renderer {
         super::report_pinned();
         let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel)
             || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0;
+        let _ = self.submit_pending_fills_synchronized();
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
         #[cfg(target_arch = "wasm32")]
