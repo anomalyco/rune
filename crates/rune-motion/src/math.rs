@@ -68,7 +68,13 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
 #[inline(always)]
 #[allow(clippy::approx_constant)]
 fn reduce_pio2(x: f32) -> (u32, f32) {
+    if !x.is_finite() {
+        return (0, 0.0);
+    }
     if FUSED {
+        if x.abs() > 1e5 {
+            return reduce_pio2_wide(x);
+        }
         // Two-part Cody–Waite in f32; exact enough with fused steps for |q| < 2^20.
         const HI: f32 = 1.570_796_4; // f32 nearest π/2
         const LO: f32 = -4.371_139e-8; // π/2 − HI
@@ -76,14 +82,29 @@ fn reduce_pio2(x: f32) -> (u32, f32) {
         let r = fma(-q, LO, fma(-q, HI, x));
         (q as i32 as u32, r)
     } else {
-        // No FMA: reduce in f64, where the products are exact enough.
-        const PIO2_HI: f64 = 1.570_796_326_734_125_6;
-        const PIO2_LO: f64 = 6.077_100_506_506_192e-11;
-        let xd = x as f64;
-        let q = (xd * core::f64::consts::FRAC_2_PI).round();
-        let r = ((xd - q * PIO2_HI) - q * PIO2_LO) as f32;
-        (q as i64 as u32, r)
+        reduce_pio2_f64(x)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn reduce_pio2_wide(x: f32) -> (u32, f32) {
+    reduce_pio2_f64(x)
+}
+
+#[inline(always)]
+#[allow(clippy::approx_constant)]
+fn reduce_pio2_f64(x: f32) -> (u32, f32) {
+    // Reduce in f64, folding huge angles modulo TAU first so `q` stays well within `i64`.
+    const PIO2_HI: f64 = 1.570_796_326_734_125_6;
+    const PIO2_LO: f64 = 6.077_100_506_506_192e-11;
+    let mut xd = f64::from(x);
+    if xd.abs() > 1e12 {
+        xd = xd.rem_euclid(core::f64::consts::TAU);
+    }
+    let q = (xd * core::f64::consts::FRAC_2_PI).round();
+    let r = ((xd - q * PIO2_HI) - q * PIO2_LO) as f32;
+    (q as i64 as u32, r)
 }
 
 #[cfg(test)]

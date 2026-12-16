@@ -79,7 +79,7 @@ pub(crate) fn proportional_tween(
     x: f32,
     target: f32,
 ) -> (f32, f32) {
-    if duration <= 0.0 || duration.is_nan() {
+    if !duration.is_finite() || duration <= 0.0 {
         return (0.0, target);
     }
     if in_flight {
@@ -133,11 +133,14 @@ impl Layer {
 
     /// A spring layer that never ends; for one-off sampling where no settle bound is needed.
     pub fn spring_unbounded(s: Spring, t0: f64, offset: f32, v0: f32) -> Layer {
-        if offset == 0.0 && v0 == 0.0 {
+        if !t0.is_finite() || !offset.is_finite() || !v0.is_finite() || (offset == 0.0 && v0 == 0.0) {
             return Layer::REST;
         }
         let omega = s.omega();
         let zeta = s.zeta();
+        if !omega.is_finite() || omega <= 0.0 || !zeta.is_finite() || zeta <= 0.0 {
+            return Layer::REST;
+        }
         let a = offset;
         let (kind, c) = if (zeta - 1.0).abs() < 1e-4 {
             let b = v0 + omega * a;
@@ -160,22 +163,33 @@ impl Layer {
             let c2 = (r1 * f64::from(a) - f64::from(v0)) * inv_diff;
             (Kind::Over, [c1 as f32, c2 as f32, r1 as f32, r2 as f32, 0.0, 0.0])
         };
+        if !c.iter().all(|v| v.is_finite()) {
+            return Layer::REST;
+        }
         Layer { t0, end: f64::INFINITY, c, kind, easing: Easing::Linear }
     }
 
     /// `velocity` is the motion carried in from before the tween; it fades out by the end.
     pub fn tween(duration: f32, easing: Easing, t0: f64, offset: f32, velocity: f32) -> Layer {
-        if duration <= 0.0 || duration.is_nan() || (offset == 0.0 && velocity == 0.0) {
+        if !t0.is_finite()
+            || !duration.is_finite()
+            || duration <= 0.0
+            || !offset.is_finite()
+            || !velocity.is_finite()
+            || (offset == 0.0 && velocity == 0.0)
+        {
             return Layer::REST;
         }
-        let inv = 1.0 / duration;
-        if !inv.is_finite() {
+        let dur = f64::from(duration).min(MAX_SETTLE);
+        let dur_f32 = dur as f32;
+        let inv = 1.0 / dur_f32;
+        if inv <= 0.0 || !inv.is_finite() {
             return Layer::REST;
         }
         Layer {
             t0,
-            end: t0 + duration as f64,
-            c: [offset, duration, inv, velocity, 0.0, 0.0],
+            end: t0 + dur,
+            c: [offset, dur_f32, inv, velocity, 0.0, 0.0],
             kind: Kind::Tween,
             easing,
         }
@@ -184,10 +198,13 @@ impl Layer {
     /// Exponential decay with rate `k` (1/s). The lane's target is the projected rest point
     /// `x + v/k`, and the offset starts at `−v/k`.
     pub fn decay(k: f32, t0: f64, v0: f32, eps: Eps) -> Layer {
-        if v0 == 0.0 {
+        if !t0.is_finite() || !k.is_finite() || k <= 0.0 || !v0.is_finite() || v0 == 0.0 {
             return Layer::REST;
         }
         let a = -v0 / k;
+        if !a.is_finite() {
+            return Layer::REST;
+        }
         let mut layer = Layer { t0, end: 0.0, c: [a, k, 0.0, 0.0, 0.0, 0.0], kind: Kind::Decay, easing: Easing::Linear };
         let mut tau = (f64::from(a.abs()) / f64::from(eps.pos)).ln();
         if eps.vel.is_finite() {
@@ -200,15 +217,28 @@ impl Layer {
 
     /// Cubic Hermite from `(offset, v0)` to `(0, v1)` over `duration`: C¹ keyframe splines.
     pub fn hermite(duration: f32, t0: f64, offset: f32, v0: f32, v1: f32) -> Layer {
-        if duration <= 0.0 {
+        if !t0.is_finite()
+            || !duration.is_finite()
+            || duration <= 0.0
+            || !offset.is_finite()
+            || !v0.is_finite()
+            || !v1.is_finite()
+            || (offset == 0.0 && v0 == 0.0 && v1 == 0.0)
+        {
             return Layer::REST;
         }
-        let d = duration;
-        let a = offset;
-        let b = v0;
-        let cc = (-3.0 * a - (2.0 * b + v1) * d) / (d * d);
-        let dd = (2.0 * a + (v1 + b) * d) / (d * d * d);
-        Layer { t0, end: t0 + d as f64, c: [a, b, cc, dd, d, 0.0], kind: Kind::Poly, easing: Easing::Linear }
+        let d = f64::from(duration).min(MAX_SETTLE);
+        let a = f64::from(offset);
+        let b = f64::from(v0);
+        let v1d = f64::from(v1);
+        let d2 = d * d;
+        let cc = ((-3.0 * a - (2.0 * b + v1d) * d) / d2) as f32;
+        let dd = ((2.0 * a + (v1d + b) * d) / (d2 * d)) as f32;
+        let df = d as f32;
+        if !(cc.is_finite() && dd.is_finite() && (2.0 * cc).is_finite() && (3.0 * dd).is_finite() && df > 0.0) {
+            return Layer::REST;
+        }
+        Layer { t0, end: t0 + d, c: [offset, v0, cc, dd, df, 0.0], kind: Kind::Poly, easing: Easing::Linear }
     }
 
     /// `(offset, velocity)` at absolute time `now`. Physics layers return exactly `(0, 0)` once

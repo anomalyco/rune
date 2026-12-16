@@ -49,13 +49,22 @@ impl Clock {
     /// Animation time for a host timestamp, without advancing.
     pub fn time_at(&self, host: f64) -> f64 {
         match self.source {
-            Source::Host { anchor: Some(anchor) } if !self.paused => self.base + (host - anchor) * self.scale,
+            Source::Host { anchor: Some(anchor) } if !self.paused => {
+                if !host.is_finite() {
+                    return self.now;
+                }
+                let t = self.base + (host - anchor) * self.scale;
+                if t.is_finite() { t } else { self.now }
+            }
             _ => self.base,
         }
     }
 
     /// Advances to the frame presented at host time `host` and returns τ.
     pub fn frame(&mut self, host: f64) -> f64 {
+        if !host.is_finite() {
+            return self.now;
+        }
         if let Source::Host { anchor: anchor @ None } = &mut self.source {
             *anchor = Some(host);
         }
@@ -87,6 +96,9 @@ impl Clock {
 
     /// Jumps to τ = `t` (scrubbing, deterministic tests).
     pub fn seek(&mut self, t: f64) {
+        if !t.is_finite() {
+            return;
+        }
         self.base = t;
         self.now = t;
         if let Source::Host { anchor } = &mut self.source {
@@ -96,8 +108,10 @@ impl Clock {
 
     /// Slow motion (< 1) or fast-forward (> 1), clamped to [0.02, 4]. Re-anchors at `host`.
     pub fn set_scale(&mut self, scale: f64, host: f64) {
-        let scale = scale.clamp(0.02, 4.0);
-        if let Source::Host { anchor: Some(_) } = self.source {
+        let scale = if scale.is_nan() { self.scale } else { scale.clamp(0.02, 4.0) };
+        if host.is_finite()
+            && let Source::Host { anchor: Some(_) } = self.source
+        {
             self.base = self.time_at(host);
             self.source = Source::Host { anchor: Some(host) };
         }
@@ -106,18 +120,22 @@ impl Clock {
 
     pub fn pause(&mut self, host: f64) {
         if !self.paused {
-            self.base = self.time_at(host);
+            self.base = if host.is_finite() { self.time_at(host) } else { self.now };
             self.paused = true;
         }
     }
 
     pub fn resume(&mut self, host: f64) {
-        if self.paused {
-            self.paused = false;
-            if let Source::Host { anchor } = &mut self.source {
-                *anchor = Some(host);
-            }
+        if !self.paused {
+            return;
         }
+        if let Source::Host { anchor } = &mut self.source {
+            if !host.is_finite() {
+                return;
+            }
+            *anchor = Some(host);
+        }
+        self.paused = false;
     }
 
     pub fn now(&self) -> f64 {
@@ -189,13 +207,18 @@ impl ManualClock {
 
     /// Jumps to τ = `t` (scrubbing, deterministic tests).
     pub fn seek(&mut self, t: f64) {
+        if !t.is_finite() {
+            return;
+        }
         self.base = t;
         self.now = t;
     }
 
     /// Slow motion (< 1) or fast-forward (> 1), clamped to [0.02, 4].
     pub fn set_scale(&mut self, scale: f64) {
-        self.scale = scale.clamp(0.02, 4.0);
+        if !scale.is_nan() {
+            self.scale = scale.clamp(0.02, 4.0);
+        }
     }
 
     pub fn pause(&mut self) {

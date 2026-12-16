@@ -41,6 +41,8 @@ mod keyframes;
 mod layer;
 mod looping;
 pub mod math;
+#[cfg(test)]
+mod numerical_tests;
 mod playback;
 mod props;
 mod rate;

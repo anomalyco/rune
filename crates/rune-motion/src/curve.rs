@@ -106,7 +106,7 @@ impl Decay {
 
     #[inline]
     pub(crate) fn k(self) -> f32 {
-        self.rate.max(1e-3)
+        self.sanitized_rate() as f32
     }
 
     /// Sanitized decay rate `k` in `1/s` (`f64`), falling back to [`Self::IOS_NORMAL`] on
