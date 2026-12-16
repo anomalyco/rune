@@ -20,6 +20,9 @@ pub const STATE_FILE_ENV: &str = "RUNE_DEV_STATE_FILE";
 pub const STATE_CONTROL_ENV: &str = "RUNE_DEV_STATE_CONTROL";
 
 const DEFAULT_SAVE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound passed to `SO_RCVTIMEO` (`i32::MAX` ms, ~24.8 days) so `Duration::MAX`
+/// stays within platform socket-option limits.
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(i32::MAX as u64 / 1000);
 
 /// Maximum line length (including trailing newline) accepted on loopback `rune dev` control sockets.
 pub(crate) const MAX_CONTROL_LINE_BYTES: usize = 4096;
@@ -213,8 +216,8 @@ impl DevStateHandoff {
                             "control line read timed out",
                         ));
                     };
-                    r.get_ref().set_read_timeout(Some(rem)).ok();
-                    Ok(())
+                    r.get_ref()
+                        .set_read_timeout(Some(rem.min(MAX_SOCKET_TIMEOUT)))
                 },
             );
             if let Ok(Some(reply)) = reply
