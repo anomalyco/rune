@@ -106,6 +106,8 @@ pub struct Cache {
     pub empty_view: rune_gpu::TextureView,
     pub entries: Vec<CacheEntry>,
     pub stamp: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    device_cache: Option<super::pipelines::cache::WeakCache>,
 }
 
 impl Cache {
@@ -131,6 +133,8 @@ impl Cache {
             empty_view: base.empty_view,
             entries: Vec::new(),
             stamp: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            device_cache: device_cache.as_ref().map(super::pipelines::cache::CacheHandle::downgrade),
         }
     }
 
@@ -145,9 +149,7 @@ impl Cache {
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| !is_checking_state(&e.state))
-                .min_by_key(|(_, e)| e.last_used)
-                .or_else(|| self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used))
+                .min_by_key(|(_, e)| (match e.state { CompileState::Broken => 0u8, CompileState::Working(_) => 1, _ => 2 }, e.last_used))
                 .map(|(i, _)| i);
             if let Some(oldest) = victim {
                 self.entries.swap_remove(oldest);
@@ -366,8 +368,8 @@ impl Cache {
             return PipelineStatus::Broken;
         }
 
-        match worker.wait_for(key) {
-            worker::WaitOutcome::Settled => {
+        let stolen_wake = match worker.wait_for_taking_wake(key) {
+            (worker::WaitOutcome::Settled, _) => {
                 let _ = self.poll_worker(worker);
                 if let Some(entry) = self.entries.iter_mut().find(|e| e.hash == hash) {
                     entry.last_used = stamp;
@@ -390,11 +392,13 @@ impl Cache {
                     self.upsert_local(hash, stamp, CompileState::Broken);
                     return PipelineStatus::Broken;
                 }
+                None
             }
-            worker::WaitOutcome::CompileLocally | worker::WaitOutcome::NotTracked => {}
-        }
-
-        self.compile_sync_and_store(device, spec, device_cache.as_deref(), key, stamp)
+            (worker::WaitOutcome::CompileLocally | worker::WaitOutcome::NotTracked, wake) => wake,
+        };
+        let status = self.compile_sync_and_store(device, spec, device_cache.as_deref(), key, stamp);
+        if let Some(wake) = stolen_wake { wake.notify(); }
+        status
     }
 
     /// Queues `spec` for speculative low-priority background compilation without marking it as a
@@ -464,11 +468,16 @@ impl Cache {
             let stamp = self.stamp;
             match job.outcome {
                 Ok(pipeline) => {
-                    self.upsert_local(hash, stamp, CompileState::Working(pipeline));
+                    let skip_local = job.priority == worker::Priority::Prewarm
+                        && self.entries.len() >= MAX_SHADER_PIPELINES
+                        && !self.entries.iter().any(|e| e.hash == hash || matches!(e.state, CompileState::Broken))
+                        && self.device_cache.as_ref().and_then(super::pipelines::cache::WeakCache::upgrade)
+                            .is_some_and(|c| c.element_shader_status(job.key) == ShaderStatus::Ready);
+                    if !skip_local { self.upsert_local(hash, stamp, CompileState::Working(pipeline)); }
                     settled = true;
                 }
                 Err(why) => {
-                    report_compile_error(&why);
+                    if why != worker::CACHED_DEVICE_FAILURE { report_compile_error(&why); }
                     self.upsert_local(hash, stamp, CompileState::Broken);
                     settled = true;
                 }
@@ -773,26 +782,4 @@ fn report_compile_error(why: &str) {
 }
 
 #[cfg(test)]
-mod diagnostic_tests {
-    use std::sync::{Arc, Mutex};
-    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
-    use super::report_compile_error;
-
-    #[test]
-    fn report_compile_error_emits_shader_element_failed_diagnostic() {
-        let tid = std::thread::current().id();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let _guard = tap_diagnostics(move |diag| {
-            if std::thread::current().id() == tid {
-                rune_core::sync::lock_unpoisoned(&sink).push(diag.clone());
-            }
-        });
-
-        report_compile_error("invalid wgsl syntax");
-
-        let list = rune_core::sync::lock_unpoisoned(&seen);
-        assert_eq!((list.len(), list[0].subsystem(), list[0].severity(), list[0].code(), list[0].window()), (1, DiagnosticSubsystem::Shader, DiagnosticSeverity::Error, DiagnosticCode::ShaderElementFailed, None));
-        assert!(list[0].message().contains("invalid wgsl syntax"));
-    }
-}
+mod tests;
