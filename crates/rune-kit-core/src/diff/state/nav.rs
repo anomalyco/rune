@@ -154,12 +154,12 @@ impl DiffState {
 
     /// The scroll viewport's rect.
     pub(crate) fn set_viewport(&self, r: [f32; 4]) {
-        self.view_w.set(r[2]);
+        self.view_w.set(if r[2].is_finite() && r[2] > 0.0 { r[2] } else { 0.0 });
     }
 
     /// The height the view draws a code line at, so row estimates match what it lays out.
     pub(crate) fn set_line_height(&self, h: f32) {
-        self.line_h.set(if h > 0.0 { h } else { LINE_H });
+        self.line_h.set(if h.is_finite() && h > 0.0 { h } else { LINE_H });
     }
 
     /// Explicit file header band height from the view, or `None` to use `HEADER_H * text_scale`.
@@ -172,7 +172,7 @@ impl DiffState {
     }
 
     pub(crate) fn set_text_scale(&self, s: f32) {
-        self.text_scale.set(s);
+        self.text_scale.set(if s.is_finite() && s > 0.0 { s } else { 1.0 });
     }
 
     pub(crate) fn set_view_scope(&self, root: &str, rows_parent: &str) {
@@ -219,14 +219,35 @@ impl DiffState {
 
     /// The row reached by moving `y` points vertically from the top of row `from`.
     pub(crate) fn row_from(&self, from: u32, mut y: f32) -> Option<u32> {
-        let mut r = usize::try_from(from).ok()?.min(self.rows.len().checked_sub(1)?);
-        while y < 0.0 && r > 0 {
-            r -= 1;
-            y += self.estimate(r);
+        if y.is_nan() {
+            return None;
         }
-        while r + 1 < self.rows.len() {
+        let last = self.rows.len().checked_sub(1)?;
+        let mut r = usize::try_from(from).ok()?.min(last);
+        if y == f32::NEG_INFINITY {
+            return Some(0);
+        }
+        if y == f32::INFINITY {
+            return Some(last as u32);
+        }
+        // Hidden file headers (`header_height(0.0)`) intentionally have zero height and consume
+        // zero vertical distance; non-finite, negative, or zero non-header estimates break
+        // immediately so malformed scales cannot poison `y` into a runaway scan.
+        let traversable = |row: usize, h: f32| {
+            h.is_finite() && (h > 0.0 || (h == 0.0 && matches!(self.rows[row], Row::File(_))))
+        };
+        while y < 0.0 && r > 0 {
+            let prev = r - 1;
+            let h = self.estimate(prev);
+            if !traversable(prev, h) {
+                break;
+            }
+            r = prev;
+            y += h;
+        }
+        while r < last {
             let h = self.estimate(r);
-            if y < h {
+            if !traversable(r, h) || y < h {
                 break;
             }
             y -= h;

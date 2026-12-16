@@ -253,12 +253,12 @@ impl Editing {
     /// The field's text changed: take it into the lines. A line break typed or pasted into it
     /// breaks the line there. True when the text changed.
     pub(crate) fn sync(&mut self) -> bool {
-        let text = self.field.text.clone();
         self.goal = None;
+        if self.field.text == self.current() {
+            return false;
+        }
+        let text = self.field.text.clone();
         if !text.contains(['\n', '\r']) {
-            if text == self.current() {
-                return false;
-            }
             self.record(true);
             let i = self.line as usize - 1;
             self.lines[i] = text;
@@ -290,15 +290,11 @@ impl Editing {
 
     /// Line `self.line` becomes the lines of `text`, the caret at its byte `caret`.
     fn replace_line(&mut self, text: &str, caret: usize) {
-        let caret = floor_char(text, caret);
-        let before = &text[..caret];
-        let down = before.matches('\n').count() as u32;
-        let at = caret - before.rfind('\n').map_or(0, |i| i + 1);
+        let (pieces, down, at) = split_edit_breaks(text, caret);
         let i = self.line as usize - 1;
-        let pieces: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned()).collect();
         self.lines.splice(i..=i, pieces);
         self.typing = None;
-        self.go(self.line + down, at);
+        self.go(self.line.saturating_add(down), at);
     }
 
     /// A key typed in the field, before the field sees it.
@@ -505,6 +501,40 @@ impl Editing {
         self.goal = None;
         self.go(s.line, s.caret);
     }
+}
+
+/// Splits `text` on `\r\n` (2-byte break), `\n`, and bare `\r` (1-byte breaks), returning the
+/// resulting lines plus `(down, at)`: the 0-based line offset and UTF-8 byte column for `caret`.
+/// A `caret` landing between `\r` and `\n` advances to column `0` of the following line.
+fn split_edit_breaks(text: &str, caret: usize) -> (Vec<String>, u32, usize) {
+    let caret = floor_char(text, caret);
+    let bytes = text.as_bytes();
+    let mut pieces = Vec::new();
+    let mut line_start = 0usize;
+    let mut down = 0u32;
+    let mut at = caret;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let brk_len = match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => 2,
+            b'\r' | b'\n' => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        pieces.push(text[line_start..i].to_owned());
+        let next_start = i + brk_len;
+        if i < caret {
+            down = down.saturating_add(1);
+            at = caret.saturating_sub(next_start);
+        }
+        line_start = next_start;
+        i = next_start;
+    }
+    pieces.push(text[line_start..].to_owned());
+    let at = pieces.get(down as usize).map_or(0, |line| floor_char(line, at));
+    (pieces, down, at)
 }
 
 /// `text`'s lines without their breaks, the break it uses, and whether its last line has one.

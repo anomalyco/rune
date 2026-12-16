@@ -2,7 +2,7 @@
 
 use rune::{Color, Cursor, TextHighlight, icon, rich, text};
 
-use super::marks::RowHighlights;
+use super::marks::{RowHighlights, clamp_char_range};
 use super::spans::{LineSurface, layer, tabbed};
 use super::*;
 use crate::tokens::legible::opaque_over;
@@ -47,6 +47,81 @@ pub(crate) fn shaped_unwrapped_line(line: &str) -> Cow<'_, str> {
         shown.push('…');
     }
     Cow::Owned(shown)
+}
+
+pub(super) fn code_spans<'a>(
+    l: &Look,
+    st: &DiffState,
+    f: usize,
+    c: &Cell<'a>,
+    src: Side,
+    n: u32,
+    highlights: Vec<TextHighlight>,
+    row_fill: Color,
+) -> (Color, Cow<'a, str>, Vec<rune::Span>, Vec<TextHighlight>, Vec<Range<usize>>) {
+    let (display_raw, mut truncated) = truncate_shaped_line(c.text);
+    let syntax: Vec<(Range<usize>, Color)> = st
+        .highlights_for(f, src, n, c.text)
+        .into_iter()
+        .filter_map(|(r, p)| clamp_char_range(display_raw, r).map(|r| (r, l.syntax.paint(p))))
+        .collect();
+    let word = l.tints(c.kind).map(|t| t.word);
+    let surface = LineSurface {
+        line_fill: row_fill,
+        base_ink: l.text,
+        word_fill: word,
+        contrast_floor: l.text_floor,
+    };
+    let words: Vec<Range<usize>> = if word.is_some() {
+        c.changes.iter().filter_map(|r| clamp_char_range(display_raw, r.clone())).collect()
+    } else {
+        Vec::new()
+    };
+    let (line_ink, spans) = layer(display_raw.len(), &syntax, &words, surface);
+    let (mut shown, mut spans, mut highlights, mut pads) = tabbed(display_raw, spans, highlights, st.wraps());
+    if shown.len() > MAX_SHAPED_LINE_BYTES {
+        let cut = shown.floor_char_boundary(MAX_SHAPED_LINE_BYTES);
+        match &mut shown {
+            Cow::Borrowed(s) => *s = &s[..cut],
+            Cow::Owned(s) => s.truncate(cut),
+        }
+        truncated = true;
+        let cut_u32 = cut as u32;
+        spans.retain_mut(|sp| {
+            if sp.start >= cut_u32 {
+                return false;
+            }
+            sp.end = sp.end.min(cut_u32);
+            sp.start < sp.end
+        });
+        highlights = highlights
+            .into_iter()
+            .filter_map(|h| {
+                let r = h.range();
+                if r.start >= cut {
+                    return None;
+                }
+                let end = r.end.min(cut);
+                (r.start < end).then(|| h.with_range(r.start..end))
+            })
+            .collect();
+        pads.retain_mut(|p| {
+            if p.start >= cut {
+                return false;
+            }
+            p.end = p.end.min(cut);
+            p.start < p.end
+        });
+    }
+    if truncated {
+        let ellipsis_start = shown.len();
+        shown.to_mut().push('…');
+        let mut sp = rune::Span::new(ellipsis_start, shown.len());
+        sp.color = Some(l.muted);
+        spans.push(sp);
+        pads.push(ellipsis_start..shown.len());
+    }
+    (line_ink, shown, spans, highlights, pads)
 }
 
 impl View {
@@ -247,89 +322,8 @@ impl View {
             (Side::New, _, Some(n)) => (Side::New, n),
             _ => c.source(),
         };
-        let (display_raw, mut truncated) = truncate_shaped_line(c.text);
-        let syntax: Vec<(Range<usize>, Color)> = st
-            .highlights_for(f, src, n, c.text)
-            .into_iter()
-            .filter_map(|(r, p)| {
-                if r.start >= display_raw.len() {
-                    return None;
-                }
-                let end = r.end.min(display_raw.len());
-                (r.start < end).then(|| (r.start..end, l.syntax.paint(p)))
-            })
-            .collect();
-        let word = l.tints(c.kind).map(|t| t.word);
-        let surface = LineSurface {
-            line_fill: row_fill,
-            base_ink: l.text,
-            word_fill: word,
-            contrast_floor: l.text_floor,
-        };
-        let clamped_words: Vec<Range<usize>>;
-        let words: &[Range<usize>] = match word {
-            None => &[],
-            Some(_) if !truncated => c.changes,
-            Some(_) => {
-                clamped_words = c
-                    .changes
-                    .iter()
-                    .filter_map(|r| {
-                        if r.start >= display_raw.len() {
-                            return None;
-                        }
-                        let end = r.end.min(display_raw.len());
-                        (r.start < end).then_some(r.start..end)
-                    })
-                    .collect();
-                &clamped_words
-            }
-        };
-        let (line_ink, spans) = layer(display_raw.len(), &syntax, words, surface);
+        let (line_ink, shown, spans, highlights, pads) = code_spans(l, st, f, c, src, n, highlights, row_fill);
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
-        let (mut shown, mut spans, mut highlights, mut pads) = tabbed(display_raw, spans, highlights, st.wraps());
-        if shown.len() > MAX_SHAPED_LINE_BYTES {
-            let cut = shown.floor_char_boundary(MAX_SHAPED_LINE_BYTES);
-            match &mut shown {
-                Cow::Borrowed(s) => *s = &s[..cut],
-                Cow::Owned(s) => s.truncate(cut),
-            }
-            truncated = true;
-            let cut_u32 = cut as u32;
-            spans.retain_mut(|sp| {
-                if sp.start >= cut_u32 {
-                    return false;
-                }
-                sp.end = sp.end.min(cut_u32);
-                sp.start < sp.end
-            });
-            highlights = highlights
-                .into_iter()
-                .filter_map(|h| {
-                    let r = h.range();
-                    if r.start >= cut {
-                        return None;
-                    }
-                    let end = r.end.min(cut);
-                    (r.start < end).then(|| h.with_range(r.start..end))
-                })
-                .collect();
-            pads.retain_mut(|p| {
-                if p.start >= cut {
-                    return false;
-                }
-                p.end = p.end.min(cut);
-                p.start < p.end
-            });
-        }
-        if truncated {
-            let ellipsis_start = shown.len();
-            shown.to_mut().push('…');
-            let mut sp = rune::Span::new(ellipsis_start, shown.len());
-            sp.color = Some(l.muted);
-            spans.push(sp);
-            pads.push(ellipsis_start..shown.len());
-        }
         let mut t = rich(shown, spans).font(l.font).color(line_ink).key("text");
         if !highlights.is_empty() {
             t = t.text_highlights(highlights);
