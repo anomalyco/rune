@@ -9,10 +9,10 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-#[cfg(feature = "json")]
-use zeroize::Zeroizing;
 
 use rune_core::color::Color;
+#[cfg(feature = "json")]
+use rune_core::zeroize::Zeroizing;
 use rune_text::Link;
 
 mod amend;
