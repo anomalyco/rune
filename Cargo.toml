@@ -66,6 +66,7 @@ members = [
     "crates/rune-win32",
     "crates/rune-window",
     "crates/rune-xkb",
+    "crates/rune-zstd",
     "themes/opencode",
     "examples/android-gallery",
     "examples/android-hello",
@@ -226,6 +227,7 @@ rune-webp = { path = "crates/rune-webp" }
 rune-win32 = { path = "crates/rune-win32" }
 rune-window = { path = "crates/rune-window", default-features = false }
 rune-xkb = { path = "crates/rune-xkb" }
+rune-zstd = { path = "crates/rune-zstd" }
 rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
