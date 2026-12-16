@@ -402,7 +402,7 @@ impl FrameHost for MockWebTextFillHost {
             WebPresentedRecord::Clear => self.last_presented = None,
         }
         self.frame_cap.note_presented(self.step_at, submitted);
-        for event in rest::after_draw_events(self.step_at, false) {
+        for event in rest::after_draw_events(submitted.max(self.step_at), false) {
             self.step_rest(event);
         }
         for id in self.rt.core_mut().take_after_presented() {

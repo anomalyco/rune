@@ -157,8 +157,9 @@ impl WebFrameHost<'_> {
         if active {
             Presented::clear_valid(&mut self.r.last_presented);
             self.r.frame_cap.note_unchanged_active(now);
+            let rest_now = crate::time::now().max(now);
             let mut rest_redraw = false;
-            for event in rest::after_draw_events(now, false) {
+            for event in rest::after_draw_events(rest_now, false) {
                 rest_redraw |= self.r.step_rest(event);
             }
             let urgent_now = urgent_redraw

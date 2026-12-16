@@ -657,7 +657,8 @@ impl FrameHost for WebFrameHost<'_> {
         if self.drawn {
             if !pure_reclaim {
                 self.r.frame_cap.note_presented(now, submitted);
-                for event in crate::window::rest::after_draw_events(now, false) {
+                let present_now = crate::time::now().max(submitted).max(now);
+                for event in crate::window::rest::after_draw_events(present_now, false) {
                     rest_redraw |= self.r.step_rest(event);
                 }
             }
