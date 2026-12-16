@@ -128,17 +128,28 @@ impl<S: 'static> FitDoubleClick<S> {
             return;
         }
         let count = (self.len)(s);
+        if !self.is_live(s) {
+            return;
+        }
         if count > FULL_SCAN_LIMIT
             && let Some(rows_path) = target.rows_path.clone()
         {
             let scroll_y = Rc::new(std::cell::Cell::new(None::<f32>));
             let sy_write = scroll_y.clone();
+            let scroll_get_mut = self.get_mut.clone();
+            let scroll_get = self.get.clone();
             tx.live_only();
-            tx.read_scroll_offset(rows_path.as_ref(), move |_: &mut S, pos, tx: &mut Tx| {
+            tx.read_scroll_offset(rows_path.as_ref(), move |s: &mut S, pos, tx: &mut Tx| {
+                if scroll_get_mut(s).is_none() || scroll_get(s).is_none() {
+                    return;
+                }
                 sy_write.set(pos.map(|p| p.offset[1]));
                 tx.live_only();
             });
             tx.read_anchor(rows_path.as_ref(), move |s: &mut S, anchor, tx: &mut Tx| {
+                if (self.get_mut)(s).is_none() || (self.get)(s).is_none() {
+                    return;
+                }
                 self.apply(s, &left, &target, anchor.as_ref().map(|(id, _)| id.as_str()), scroll_y.get(), tx);
             });
         } else {

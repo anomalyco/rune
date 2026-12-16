@@ -375,6 +375,9 @@ fn mid_drag_resize_and_reorder_replacement_and_removal() {
 fn key_treegrid_chevron_toggle_and_virtual_columns_focus_teardown() {
     struct TreeApp {
         dialog: Option<Dialog>,
+        swap_on_key: Option<Option<Dialog>>,
+        watch_id: u64,
+        declined: StdCell<usize>,
         toggles: usize,
         selects: usize,
         opens: usize,
@@ -389,14 +392,35 @@ fn key_treegrid_chevron_toggle_and_virtual_columns_focus_teardown() {
 
     fn tree_view(s: &TreeApp, _: &mut Cx<TreeApp>) -> El {
         let k = Kit::neutral(true);
-        let root = col().size(W, H);
+        // Swap `dialog` inside `on_key_preview` (same key turn, no intervening commit) so the
+        // focused table's retired `on_key` lens actually runs and declines.
+        let root = col().size(W, H).on_key_preview(|s: &mut TreeApp, _, _| {
+            if let Some(next) = s.swap_on_key.take() {
+                s.dialog = next;
+            }
+            false
+        });
         let Some(d) = &s.dialog else {
             return root;
         };
         let expected = d.slot_id;
         let t = Table::new_opt(
-            move |s: &TreeApp| s.dialog.as_ref().filter(|d| d.slot_id == expected).map(|d| &d.table),
-            move |s: &mut TreeApp| s.dialog.as_mut().filter(|d| d.slot_id == expected).map(|d| &mut d.table),
+            move |s: &TreeApp| {
+                let matched = s.dialog.as_ref().filter(|d| d.slot_id == expected).map(|d| &d.table);
+                if matched.is_none() && expected == s.watch_id {
+                    s.declined.set(s.declined.get() + 1);
+                }
+                matched
+            },
+            move |s: &mut TreeApp| {
+                if !s.dialog.as_ref().is_some_and(|d| d.slot_id == expected) {
+                    if expected == s.watch_id {
+                        s.declined.set(s.declined.get() + 1);
+                    }
+                    return None;
+                }
+                s.dialog.as_mut().map(|d| &mut d.table)
+            },
             |s: &TreeApp| s.dialog.as_ref().unwrap().rows.len(),
             |s: &TreeApp, i| Cow::Borrowed(s.dialog.as_ref().unwrap().rows[i].as_str()),
         )
@@ -416,7 +440,16 @@ fn key_treegrid_chevron_toggle_and_virtual_columns_focus_teardown() {
     }
 
     let mut rt = Runtime::new(
-        TreeApp { dialog: Some(selected_dialog(1)), toggles: 0, selects: 0, opens: 0, unhandled: Vec::new() },
+        TreeApp {
+            dialog: Some(selected_dialog(1)),
+            swap_on_key: None,
+            watch_id: 1,
+            declined: StdCell::new(0),
+            toggles: 0,
+            selects: 0,
+            opens: 0,
+            unhandled: Vec::new(),
+        },
         tree_view,
         (W, H),
         Env::new(true, 1.0),
@@ -435,37 +468,47 @@ fn key_treegrid_chevron_toggle_and_virtual_columns_focus_teardown() {
     rt.update(|s, _| s.dialog = None);
     rt.pointer_up(cx, cy);
     settle(&mut rt, 4);
+    assert!(rt.state.declined.get() > 0, "retired gen-1 lens must run on chevron press");
     assert_eq!(rt.state.toggles, 0);
 
-    // Same-turn Right (tree expand) after generation replacement returns false and skips on_toggle.
+    // Same-turn Right (tree expand) replaced in on_key_preview (2 -> 3) skips on_toggle.
     rt.update(|s, _| s.dialog = Some(selected_dialog(2)));
     settle(&mut rt, 2);
     rt.update(|_, tx| tx.focus("opt-tbl", false));
     settle(&mut rt, 2);
-    rt.update(|s, _| s.dialog = Some(selected_dialog(3)));
+    rt.state.watch_id = 2;
+    rt.state.declined.set(0);
+    rt.state.swap_on_key = Some(Some(selected_dialog(3)));
     rt.key(key_ev(Key::Right));
     settle(&mut rt, 4);
+    assert!(rt.state.declined.get() > 0, "retired gen-2 lens must decline on Key::Right");
     assert_eq!(rt.state.toggles, 0);
     assert_eq!(rt.state.unhandled, vec![Key::Right]);
 
-    // Same-turn Down after removal returns false and skips on_select.
+    // Same-turn Down removed in on_key_preview (3 -> None) skips on_select.
     rt.update(|_, tx| tx.focus("opt-tbl", false));
     settle(&mut rt, 2);
-    rt.update(|s, _| s.dialog = None);
+    rt.state.watch_id = 3;
+    rt.state.declined.set(0);
+    rt.state.swap_on_key = Some(None);
     rt.key(key_ev(Key::Down));
     settle(&mut rt, 4);
+    assert!(rt.state.declined.get() > 0, "retired gen-3 lens must decline on Key::Down");
     assert_eq!(rt.state.selects, 0);
     assert_eq!(rt.state.unhandled, vec![Key::Right, Key::Down]);
 
-    // Same-turn Enter after replacement returns false and skips on_open.
+    // Same-turn Enter replaced in on_key_preview (4 -> 5) skips on_open.
     rt.update(|s, _| s.dialog = Some(selected_dialog(4)));
     settle(&mut rt, 2);
     rt.update(|_, tx| tx.focus("opt-tbl", false));
     settle(&mut rt, 2);
-    rt.update(|s, _| s.dialog = Some(selected_dialog(5)));
+    rt.state.watch_id = 4;
+    rt.state.declined.set(0);
+    rt.state.swap_on_key = Some(Some(selected_dialog(5)));
     rt.key(key_ev(Key::Enter));
     settle(&mut rt, 4);
     rt.frame(0.3);
+    assert!(rt.state.declined.get() > 0, "retired gen-4 lens must decline on Key::Enter");
     assert_eq!(rt.state.opens, 0);
     assert_eq!(rt.state.unhandled, vec![Key::Right, Key::Down, Key::Enter]);
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
@@ -551,7 +594,9 @@ fn fit_double_click_deferred_anchor_mid_callback_dismissal_and_reset_fallback() 
     struct FitApp {
         dialog: Option<Dialog>,
         active: StdCell<bool>,
-        drop_after_first_len: StdCell<bool>,
+        arm_mut_after_len: StdCell<Option<usize>>,
+        mut_countdown: StdCell<Option<usize>>,
+        declined: StdCell<usize>,
         len_calls: StdCell<usize>,
         fit_on_dc: bool,
         with_hook: bool,
@@ -574,16 +619,25 @@ fn fit_double_click_deferred_anchor_mid_callback_dismissal_and_reset_fallback() 
                 s.dialog.as_ref().filter(|d| d.slot_id == expected).map(|d| &d.table)
             },
             move |s: &mut FitApp| {
-                if !s.active.get() {
+                if let Some(rem) = s.mut_countdown.get() {
+                    if rem == 0 {
+                        s.active.set(false);
+                        s.mut_countdown.set(None);
+                    } else {
+                        s.mut_countdown.set(Some(rem - 1));
+                    }
+                }
+                if !s.active.get() || !s.dialog.as_ref().is_some_and(|d| d.slot_id == expected) {
+                    s.declined.set(s.declined.get() + 1);
                     return None;
                 }
-                s.dialog.as_mut().filter(|d| d.slot_id == expected).map(|d| &mut d.table)
+                s.dialog.as_mut().map(|d| &mut d.table)
             },
             |s: &FitApp| {
                 assert!(s.active.get(), "len called while state absent");
                 s.len_calls.set(s.len_calls.get() + 1);
-                if s.drop_after_first_len.replace(false) {
-                    s.active.set(false);
+                if let Some(n) = s.arm_mut_after_len.take() {
+                    s.mut_countdown.set(Some(n));
                 }
                 s.dialog.as_ref().unwrap().rows.len()
             },
@@ -625,7 +679,9 @@ fn fit_double_click_deferred_anchor_mid_callback_dismissal_and_reset_fallback() 
             FitApp {
                 dialog: Some(Dialog::new(1, rows)),
                 active: StdCell::new(true),
-                drop_after_first_len: StdCell::new(false),
+                arm_mut_after_len: StdCell::new(None),
+                mut_countdown: StdCell::new(None),
+                declined: StdCell::new(0),
                 len_calls: StdCell::new(0),
                 fit_on_dc,
                 with_hook,
@@ -659,17 +715,24 @@ fn fit_double_click_deferred_anchor_mid_callback_dismissal_and_reset_fallback() 
     assert_eq!((rt.state.fits, rt.state.fit_withs, rt.state.resize_ends), (0, 0, 0));
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 
-    // > 128 rows: dropped between run() and deferred tx.read_anchor -> apply() bails in apply().
-    let mut rt = make_rt(200, true, true, true, DismissAt::Never);
-    let (hx, hy) = handle_center(&rt);
-    rt.state.len_calls.set(0);
-    rt.state.drop_after_first_len.set(true);
-    double_click(&mut rt, hx, hy);
-    rt.frame(0.0);
-    rt.frame(0.3);
-    assert_eq!(rt.state.len_calls.get(), 1);
-    assert_eq!((rt.state.fits, rt.state.fit_withs, rt.state.resize_ends), (0, 0, 0));
-    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+    // > 128 rows: invalidated right after len() (0), before read_scroll_offset (1), and before
+    // read_anchor (2) — each bails before tx.live_only() / apply() with zero warnings.
+    for countdown in [0, 1, 2] {
+        let mut rt = make_rt(200, true, true, true, DismissAt::Never);
+        let (hx, hy) = handle_center(&rt);
+        rt.state.len_calls.set(0);
+        rt.state.declined.set(0);
+        rt.state.arm_mut_after_len.set(Some(countdown));
+        double_click(&mut rt, hx, hy);
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.state.mut_countdown.get().is_none(), "countdown={countdown} not consumed");
+        assert!(!rt.state.active.get(), "countdown={countdown} did not deactivate");
+        assert!(rt.state.declined.get() >= 1, "countdown={countdown} lens must decline");
+        assert_eq!(rt.state.len_calls.get(), 1, "countdown={countdown}");
+        assert_eq!((rt.state.fits, rt.state.fit_withs, rt.state.resize_ends), (0, 0, 0), "countdown={countdown}");
+        assert!(rt.live_only_warnings().is_empty(), "countdown={countdown}: {:?}", rt.live_only_warnings());
+    }
 
     // Mid-callback dismissal in on_column_fit skips on_column_fit_with and on_column_resize_end.
     let mut rt = make_rt(4, true, true, true, DismissAt::OnFit);
@@ -718,5 +781,89 @@ fn fit_double_click_deferred_anchor_mid_callback_dismissal_and_reset_fallback() 
     rt.frame(0.0);
     rt.frame(0.3);
     assert_eq!(rt.state.dialog.as_ref().unwrap().table.column_width("name"), Some(140.0));
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}
+
+#[test]
+fn declining_get_mut_after_row_id_preserves_table_state_without_default_overwrite() {
+    struct App {
+        dialog: Dialog,
+        active: StdCell<bool>,
+        drop_on_row_id: StdCell<bool>,
+        selects: usize,
+        unhandled: Vec<Key>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let t = Table::new_opt(
+            |s: &App| if s.active.get() { Some(&s.dialog.table) } else { None },
+            |s: &mut App| if s.active.get() { Some(&mut s.dialog.table) } else { None },
+            |s: &App| s.dialog.rows.len(),
+            |s: &App, i| {
+                if s.drop_on_row_id.replace(false) {
+                    s.active.set(false);
+                }
+                Cow::Borrowed(s.dialog.rows[i].as_str())
+            },
+        )
+        .key("opt-tbl")
+        .column(TableColumn::new("name", "Name").width(200.0).sortable())
+        .cell(|s: &App, i, _| Cell::text(s.dialog.rows[i].clone()))
+        .on_select(|s: &mut App, _, _| s.selects += 1)
+        .build(s, &k)
+        .h(H);
+        col().size(W, H).child(t)
+    }
+
+    let mut dialog = Dialog::new(1, 3);
+    dialog.table.set_column_width("name", 180.0);
+    dialog.table.set_sort("name", SortDir::Ascending);
+    dialog.table.select("r0");
+    let mut rt = Runtime::new(
+        App {
+            dialog,
+            active: StdCell::new(true),
+            drop_on_row_id: StdCell::new(false),
+            selects: 0,
+            unhandled: Vec::new(),
+        },
+        view,
+        (W, H),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(|s, ev, _| {
+        s.unhandled.push(ev.key.clone());
+        true
+    });
+    settle(&mut rt, 4);
+
+    // Row click where row_id invalidates the binding before get_mut(s) runs must keep TableState intact.
+    let (rx, ry) = center(find_one(&rt, "r1", |e| e.role == "row" && e.key.as_deref() == Some("r1")).rect);
+    rt.state.drop_on_row_id.set(true);
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.active.get());
+    assert_eq!(rt.state.selects, 0);
+    assert_eq!(rt.state.dialog.table.column_width("name"), Some(180.0));
+    assert_eq!(rt.state.dialog.table.sort(), Some(("name", SortDir::Ascending)));
+    assert_eq!(rt.state.dialog.table.cursor(), Some("r0"));
+
+    // Restore, focus, and press Down where row_id invalidates the binding before get_mut(s) runs.
+    rt.update(|s, _| s.active.set(true));
+    settle(&mut rt, 2);
+    rt.update(|_, tx| tx.focus("opt-tbl", false));
+    settle(&mut rt, 2);
+    rt.state.drop_on_row_id.set(true);
+    rt.key(key_ev(Key::Down));
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    assert!(!rt.state.active.get());
+    assert_eq!(rt.state.selects, 0);
+    assert_eq!(rt.state.unhandled, vec![Key::Down]);
+    assert_eq!(rt.state.dialog.table.column_width("name"), Some(180.0));
+    assert_eq!(rt.state.dialog.table.sort(), Some(("name", SortDir::Ascending)));
+    assert_eq!(rt.state.dialog.table.cursor(), Some("r0"));
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }

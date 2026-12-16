@@ -91,6 +91,9 @@ pub struct StageZoom {
     zoom: Cell<f32>,
     pan: Cell<[f32; 2]>,
     gesture: StageGesture,
+    /// Whether this `StageZoom` observed the matching `Phase::Down` of the current drag; prevents
+    /// an orphaned `Phase::Up` after a same-key rebuild from toggling zoom on a fresh state.
+    pressed: bool,
     /// What the last view measured.
     geom: Cell<Geom>,
     /// Last positive container size observed by [`Stage::build_auto`].
@@ -113,6 +116,7 @@ impl Default for StageZoom {
             zoom: Cell::new(1.0),
             pan: Cell::new([0.0, 0.0]),
             gesture: StageGesture::Idle,
+            pressed: false,
             geom: Cell::new(Geom { fit: 1.0, size: [0.0; 2], natural: [1.0; 2] }),
             auto_size: None,
             live_pan: Live::new([0.0, 0.0]),
@@ -336,10 +340,26 @@ impl StageZoom {
             }
         };
         match d.phase {
-            Phase::Down => { self.run(StageEvent::PointerDown { zoomed: self.zoomed(), at }, tx); }
-            Phase::Move => { self.run(StageEvent::PointerMoved { at }, tx); }
-            Phase::Up if d.cancelled() => { self.run(StageEvent::PointerCancel, tx); }
+            Phase::Down => {
+                self.pressed = true;
+                self.run(StageEvent::PointerDown { zoomed: self.zoomed(), at }, tx);
+            }
+            Phase::Move => {
+                if !self.pressed {
+                    return;
+                }
+                self.run(StageEvent::PointerMoved { at }, tx);
+            }
+            Phase::Up if d.cancelled() => {
+                if !std::mem::take(&mut self.pressed) {
+                    return;
+                }
+                self.run(StageEvent::PointerCancel, tx);
+            }
             Phase::Up => {
+                if !std::mem::take(&mut self.pressed) {
+                    return;
+                }
                 self.run(StageEvent::PointerUp, tx);
                 if self.run(StageEvent::Click, tx).is_some() {
                     if self.zoom.get() != 1.0 { self.reset(tx) } else { self.zoom_at(self.inv_fit(), at, tx) }

@@ -349,6 +349,8 @@ fn stage_new_opt_some_parity_and_same_turn_replacement_on_press_release() {
     struct App {
         slot: Option<OptSlot>,
         fallback: StageZoom,
+        watch_id: u64,
+        declined: usize,
     }
 
     fn view(s: &App, _: &mut rune::Cx<App>) -> El {
@@ -358,8 +360,14 @@ fn stage_new_opt_some_parity_and_same_turn_replacement_on_press_release() {
         };
         let stage = Stage::new_opt(
             move |s: &mut App| {
-                let id = expected?;
-                s.slot.as_mut().filter(|slot| slot.slot_id == id).map(|slot| &mut slot.zoom)
+                let matches = expected.is_some_and(|id| s.slot.as_ref().is_some_and(|st| st.slot_id == id));
+                if !matches {
+                    if expected == Some(s.watch_id) {
+                        s.declined += 1;
+                    }
+                    return None;
+                }
+                s.slot.as_mut().map(|slot| &mut slot.zoom)
             },
             [1600.0, 1200.0],
             el().key("stage-picture").fill(rune::Color::WHITE),
@@ -369,7 +377,7 @@ fn stage_new_opt_some_parity_and_same_turn_replacement_on_press_release() {
     }
 
     let mut rt = rune::Runtime::new(
-        App { slot: Some(opt_slot(1)), fallback: StageZoom::new() },
+        App { slot: Some(opt_slot(1)), fallback: StageZoom::new(), watch_id: 0, declined: 0 },
         view,
         (400.0, 300.0),
         rune::Env::new(true, 1.0),
@@ -388,23 +396,43 @@ fn stage_new_opt_some_parity_and_same_turn_replacement_on_press_release() {
     assert_eq!(rt.state.slot.as_ref().unwrap().zoom.scale(), 1.0);
     rt.frame(1.0);
 
-    // Same-key same-turn generation replacement between press and release leaves the new slot at 1.0.
+    // 1. Same-turn replacement before commit: retired gen-1 lens executes and declines.
+    rt.state.watch_id = 1;
+    rt.state.declined = 0;
     rt.pointer_down(200.0, 150.0);
     rt.update(|s, _| s.slot = Some(opt_slot(2)));
     rt.pointer_up(200.0, 150.0);
     rt.frame(1.0 / 60.0);
     rt.frame(0.3);
+    assert!(rt.state.declined > 0, "retired gen-1 lens must run and decline before commit");
     assert_eq!(rt.state.slot.as_ref().unwrap().slot_id, 2);
     assert_eq!(rt.state.slot.as_ref().unwrap().zoom.scale(), 1.0);
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 
-    // Same-turn Option removal between press and release exits cleanly without live_only warnings.
+    // 2. Same-key rebuild between press and release refreshes the held drag handler to gen 3;
+    // releasing the orphaned drag must NOT trigger a zoom-toggle click on gen 3's fresh StageZoom.
     rt.frame(1.0);
+    rt.pointer_down(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.slot = Some(opt_slot(3)));
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    assert_eq!(rt.state.slot.as_ref().unwrap().slot_id, 3);
+    assert_eq!(rt.state.slot.as_ref().unwrap().zoom.scale(), 1.0);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+    // 3. Same-turn Option removal between press and release exits cleanly without live_only warnings.
+    rt.frame(1.0);
+    rt.state.watch_id = 3;
+    rt.state.declined = 0;
     rt.pointer_down(200.0, 150.0);
     rt.update(|s, _| s.slot = None);
     rt.pointer_up(200.0, 150.0);
     rt.frame(1.0 / 60.0);
     rt.frame(0.3);
+    assert!(rt.state.declined > 0, "retired gen-3 lens must run and decline on removal");
     assert!(rt.state.slot.is_none());
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
@@ -413,6 +441,8 @@ fn stage_new_opt_some_parity_and_same_turn_replacement_on_press_release() {
 fn stage_new_opt_replacement_and_removal_mid_pan_drag() {
     struct App {
         slot: Option<OptSlot>,
+        watch_id: u64,
+        declined: usize,
     }
 
     fn view(s: &App, _: &mut rune::Cx<App>) -> El {
@@ -422,7 +452,15 @@ fn stage_new_opt_replacement_and_removal_mid_pan_drag() {
         };
         let expected = slot.slot_id;
         let stage = Stage::new_opt(
-            move |s: &mut App| s.slot.as_mut().filter(|st| st.slot_id == expected).map(|st| &mut st.zoom),
+            move |s: &mut App| {
+                if !s.slot.as_ref().is_some_and(|st| st.slot_id == expected) {
+                    if expected == s.watch_id {
+                        s.declined += 1;
+                    }
+                    return None;
+                }
+                s.slot.as_mut().map(|st| &mut st.zoom)
+            },
             [1600.0, 1200.0],
             el().key("stage-picture").fill(rune::Color::WHITE),
         )
@@ -431,7 +469,7 @@ fn stage_new_opt_replacement_and_removal_mid_pan_drag() {
     }
 
     let mut rt = rune::Runtime::new(
-        App { slot: Some(opt_slot_zoomed(1, 2.0)) },
+        App { slot: Some(opt_slot_zoomed(1, 2.0)), watch_id: 1, declined: 0 },
         view,
         (400.0, 300.0),
         rune::Env::new(true, 1.0),
@@ -447,9 +485,15 @@ fn stage_new_opt_replacement_and_removal_mid_pan_drag() {
     assert!(rt.state.slot.as_ref().unwrap().zoom.panning());
     assert!(rt.state.slot.as_ref().unwrap().zoom.offset()[0] > 0.0);
 
-    // Replace with generation 2 on the same keys mid-drag; retired cancel/release must not write gen 2.
+    // Same-turn replacement before commit: queued Phase::Move invokes retired gen-1 declining lens.
+    rt.state.declined = 0;
     rt.update(|s, _| s.slot = Some(opt_slot(2)));
+    rt.pointer_move(240.0, 170.0);
     rt.frame(1.0 / 60.0);
+    assert!(rt.state.declined > 0, "retired gen-1 lens must run on queued move before commit");
+
+    // The frame above committed gen 2 on the same keys, refreshing the held drag handler to gen 2;
+    // subsequent move and release must not pan or toggle zoom on gen 2's fresh StageZoom.
     rt.pointer_move(250.0, 175.0);
     rt.frame(1.0 / 60.0);
     rt.pointer_up(250.0, 175.0);
@@ -475,6 +519,8 @@ fn stage_new_opt_replacement_and_removal_mid_pan_drag() {
     rt.frame(1.0 / 60.0);
     rt.pointer_move(220.0, 160.0);
     rt.frame(1.0 / 60.0);
+    rt.state.watch_id = 2;
+    rt.state.declined = 0;
     rt.update(|s, _| s.slot = None);
     rt.frame(1.0 / 60.0);
     rt.pointer_move(240.0, 170.0);
@@ -482,6 +528,7 @@ fn stage_new_opt_replacement_and_removal_mid_pan_drag() {
     rt.pointer_up(240.0, 170.0);
     rt.frame(1.0 / 60.0);
     rt.frame(0.3);
+    assert!(rt.state.declined > 0, "retired gen-2 lens must decline on cancelled drag after removal");
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
 

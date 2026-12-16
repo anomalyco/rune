@@ -283,32 +283,28 @@ impl<S: 'static> TableBind for TableHandlers<S> {
                 row_tree,
             );
             if spec.interactive_grid
-                && let Some(get_mut) = get_mut.clone()
+                && let (Some(get), Some(get_mut)) = (get.clone(), get_mut.clone())
             {
                 let sel = sel.clone();
                 let (len_at, id_at) = (len.clone(), row_id.clone());
                 r = r.on_press(move |s: &mut S, tx: &mut Tx| {
-                    if get_mut(s).is_none() {
-                        return;
-                    }
-                    let (len, row_id) = (&len_at, &id_at);
-                    let n = len(s);
-                    if i >= n {
-                        return;
-                    }
                     let mods = tx.mods();
-                    // Row ids borrow `s`; work on a copy of the state's selection, then store it.
+                    let plan = {
+                        let s_ref: &S = &*s;
+                        let Some(st) = get(s_ref) else {
+                            return;
+                        };
+                        let n = len_at(s_ref);
+                        if i >= n {
+                            return;
+                        }
+                        st.plan_click(i, n, mods, &|j| id_at(s_ref, j))
+                    };
                     let Some(slot) = get_mut(s) else {
                         return;
                     };
-                    let mut st = std::mem::take(slot);
-                    st.click(i, n, mods, &|j| row_id(s, j));
-                    let Some(slot) = get_mut(s) else {
-                        return;
-                    };
-                    *slot = st;
+                    let id = slot.apply_click(i, mods, plan);
                     if let Some(f) = &sel {
-                        let id = row_id(s, i).into_owned();
                         f(s, &id, tx);
                     }
                 });
@@ -385,53 +381,54 @@ impl<S: 'static> TableBind for TableHandlers<S> {
     }
 
     fn bind_root_key(&self, root: El, table_key: String, wide_scroll: Option<(String, f32)>) -> El {
-        let Some(get_mut) = self.get_mut.clone() else {
+        let (Some(get), Some(get_mut)) = (self.get.clone(), self.get_mut.clone()) else {
             return root;
         };
         let (len, row_id) = (self.len.clone(), self.row_id.clone());
         let (on_select, on_open) = (self.on_select.clone(), self.on_open.clone());
-        let tree_ctx = self.row_nesting.clone().zip(self.get.clone()).map(|(nesting, get)| TreeKeyCtx {
-            get, get_mut: get_mut.clone(), len: len.clone(), row_id: row_id.clone(),
+        let tree_ctx = self.row_nesting.clone().map(|nesting| TreeKeyCtx {
+            get: get.clone(), get_mut: get_mut.clone(), len: len.clone(), row_id: row_id.clone(),
             table_key: table_key.clone(), nesting, on_select: on_select.clone(), on_toggle: self.on_toggle.clone(),
         });
         root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            if get_mut(s).is_none() {
-                return false;
-            }
             if let Some(ctx) = &tree_ctx && tree::handle_tree_key(s, ev, ctx, tx) {
                 return true;
             }
-            if let Some((vp, total_w)) = &wide_scroll
-                && get_mut(s).is_some_and(|st| st.handle_horizontal_key(ev, vp, *total_w, tx))
-            {
-                return true;
+            if let Some((vp, total_w)) = &wide_scroll {
+                let Some(st) = get_mut(s) else {
+                    return false;
+                };
+                if st.handle_horizontal_key(ev, vp, *total_w, tx) {
+                    return true;
+                }
             }
-            if get_mut(s).is_none() {
-                return false;
-            }
-            let n = len(s);
+            let key_repeat = tx.key_repeat();
+            let plan = {
+                let s_ref: &S = &*s;
+                let Some(st) = get(s_ref) else {
+                    return false;
+                };
+                let n = len(s_ref);
+                st.plan_key(ev, n, key_repeat, &|j| row_id(s_ref, j))
+            };
             let Some(slot) = get_mut(s) else {
                 return false;
             };
-            let mut st = std::mem::take(slot);
-            let out = st.handle_key(ev, n, &|j| row_id(s, j), &table_key, tx);
-            let cursor = st.cursor.clone();
-            let Some(slot) = get_mut(s) else {
-                return false;
-            };
-            *slot = st;
+            let (out, scroll_id) = slot.apply_key(plan);
+            if let Some(id) = scroll_id {
+                tx.scroll_into_view_in(table_key.clone(), id);
+            }
             match out {
                 KeyOutcome::Ignored => false,
                 KeyOutcome::Handled => true,
-                KeyOutcome::Moved => {
-                    if let (Some(f), Some(id)) = (&on_select, cursor) {
+                KeyOutcome::Moved(id) => {
+                    if let Some(f) = &on_select {
                         f(s, &id, tx);
                     }
                     true
                 }
-                KeyOutcome::Open(r) => {
+                KeyOutcome::Open(id) => {
                     if let Some(f) = &on_open {
-                        let id = row_id(s, r).into_owned();
                         f(s, &id, tx);
                     }
                     true
