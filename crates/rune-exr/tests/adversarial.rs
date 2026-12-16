@@ -1,0 +1,367 @@
+use rune_exr::{
+    Box2i, Chromaticities, Compression, EXR_MAGIC, EncodeOptions, ExrError, ExrLimits, LineOrder,
+    decode_display_f32, decode_info, decode_rgba_f16, decode_rgba_f32, encode_rgba_f16,
+    encode_rgba_f32, encode_rgba_f32_with_options, is_exr,
+};
+
+fn push_attr(out: &mut Vec<u8>, name: &str, kind: &str, value: &[u8]) {
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    out.extend_from_slice(kind.as_bytes());
+    out.push(0);
+    out.extend_from_slice(&(value.len() as i32).to_le_bytes());
+    out.extend_from_slice(value);
+}
+
+fn box2i_bytes(x0: i32, y0: i32, x1: i32, y1: i32) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&x0.to_le_bytes());
+    b[4..8].copy_from_slice(&y0.to_le_bytes());
+    b[8..12].copy_from_slice(&x1.to_le_bytes());
+    b[12..16].copy_from_slice(&y1.to_le_bytes());
+    b
+}
+
+fn chlist_bytes(channels: &[(&str, i32, i32, i32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &(name, ptype, xs, ys) in channels {
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&ptype.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&xs.to_le_bytes());
+        out.extend_from_slice(&ys.to_le_bytes());
+    }
+    out.push(0);
+    out
+}
+
+fn minimal_header(
+    flags: u32,
+    data: (i32, i32, i32, i32),
+    disp: (i32, i32, i32, i32),
+    compression: u8,
+    line_order: u8,
+    chlist: &[u8],
+    extra: &[(&str, &str, &[u8])],
+) -> Vec<u8> {
+    let mut out = EXR_MAGIC.to_vec();
+    out.extend_from_slice(&flags.to_le_bytes());
+    push_attr(&mut out, "channels", "chlist", chlist);
+    push_attr(&mut out, "compression", "compression", &[compression]);
+    push_attr(&mut out, "dataWindow", "box2i", &box2i_bytes(data.0, data.1, data.2, data.3));
+    push_attr(&mut out, "displayWindow", "box2i", &box2i_bytes(disp.0, disp.1, disp.2, disp.3));
+    push_attr(&mut out, "lineOrder", "lineOrder", &[line_order]);
+    push_attr(&mut out, "pixelAspectRatio", "float", &1.0f32.to_le_bytes());
+    push_attr(&mut out, "screenWindowCenter", "v2f", &[0u8; 8]);
+    push_attr(&mut out, "screenWindowWidth", "float", &1.0f32.to_le_bytes());
+    for &(n, k, v) in extra {
+        push_attr(&mut out, n, k, v);
+    }
+    out.push(0);
+    out
+}
+
+fn with_single_chunk(mut hdr: Vec<u8>, y: i32, payload: &[u8]) -> Vec<u8> {
+    let off = (hdr.len() + 8) as u64;
+    hdr.extend_from_slice(&off.to_le_bytes());
+    hdr.extend_from_slice(&y.to_le_bytes());
+    hdr.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+    hdr.extend_from_slice(payload);
+    hdr
+}
+
+#[test]
+fn bad_magic_and_every_truncation_prefix_fail_cleanly() {
+    assert!(!is_exr(&[]));
+    assert!(!is_exr(&[0x76, 0x2f, 0x31]));
+    assert!(!is_exr(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(decode_info(&[], ExrLimits::default()), Err(ExrError::UnexpectedEof));
+    assert_eq!(decode_info(&[0x76, 0x2f], ExrLimits::default()), Err(ExrError::UnexpectedEof));
+    assert_eq!(decode_info(b"\x89PNG\r\n\x1a\n", ExrLimits::default()), Err(ExrError::InvalidSignature));
+
+    let px = vec![0.5f32; 8 * 4 * 4];
+    for comp in [Compression::None, Compression::Rle, Compression::Zips, Compression::Zip] {
+        let valid = encode_rgba_f32(8, 4, &px, comp).unwrap();
+        for cut in 0..valid.len() {
+            assert!(
+                decode_rgba_f32(&valid[..cut], ExrLimits::default()).is_err(),
+                "{comp:?} truncated at {cut}/{} must fail",
+                valid.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn version_flags_and_part_type_rejections() {
+    let ch = chlist_bytes(&[("Y", 1, 1, 1)]);
+    let lim = ExrLimits::default();
+    assert_eq!(decode_info(&minimal_header(1, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedVersion(1)));
+    assert_eq!(decode_info(&minimal_header(3, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedVersion(3)));
+    assert_eq!(decode_info(&minimal_header(2 | 0x0100, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
+    assert_eq!(decode_info(&minimal_header(2 | 0x2000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
+    assert_eq!(decode_info(&minimal_header(2 | 0x0200 | 0x0800, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
+    assert_eq!(decode_info(&minimal_header(2 | 0x0200 | 0x1000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
+    assert_eq!(decode_info(&minimal_header(2 | 0x0200, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedTiled));
+    assert_eq!(decode_info(&minimal_header(2 | 0x0800, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedDeep));
+    assert_eq!(decode_info(&minimal_header(2 | 0x1000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedMultipart));
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[("type", "string", b"tiledimage")]), lim), Err(ExrError::UnsupportedTiled));
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[("type", "string", b"deepscanline")]), lim), Err(ExrError::UnsupportedDeep));
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[("type", "string", b"unknown")]), lim), Err(ExrError::InvalidHeader));
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 2, &ch, &[]), lim), Err(ExrError::InvalidHeader));
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 99, 0, &ch, &[]), lim), Err(ExrError::UnsupportedCompression(99)));
+}
+
+#[test]
+fn overflow_windows_and_limits_enforced() {
+    let ch = chlist_bytes(&[("Y", 1, 1, 1)]);
+    let lim = ExrLimits::default();
+
+    // i32::MIN..=i32::MAX has span 2^32 (overflows u32).
+    assert_eq!(
+        decode_info(&minimal_header(2, (i32::MIN, 0, i32::MAX, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim),
+        Err(ExrError::InvalidDimensions)
+    );
+    assert_eq!(
+        decode_info(&minimal_header(2, (0, 0, 0, 0), (0, i32::MIN, 0, i32::MAX), 0, 0, &ch, &[]), lim),
+        Err(ExrError::InvalidDimensions)
+    );
+    // Inverted windows.
+    assert_eq!(
+        decode_info(&minimal_header(2, (5, 0, 4, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim),
+        Err(ExrError::InvalidDimensions)
+    );
+    assert_eq!(
+        decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 5, 0, 4), 0, 0, &ch, &[]), lim),
+        Err(ExrError::InvalidDimensions)
+    );
+
+    // Spoofed tiny displayWindow hiding huge dataWindow.
+    let spoofed = minimal_header(2, (0, 0, 19_999, 19_999), (0, 0, 7, 7), 0, 0, &ch, &[]);
+    assert!(matches!(decode_info(&spoofed, lim), Err(ExrError::DimensionsExceeded { .. })));
+
+    // Pixel and byte limits.
+    let valid = encode_rgba_f32(8, 4, &vec![0.0; 128], Compression::None).unwrap();
+    let tight_w = ExrLimits { max_width: 7, ..lim };
+    assert!(matches!(decode_rgba_f32(&valid, tight_w), Err(ExrError::DimensionsExceeded { .. })));
+    let tight_px = ExrLimits { max_pixels: 31, ..lim };
+    assert!(matches!(decode_rgba_f32(&valid, tight_px), Err(ExrError::PixelsExceeded { .. })));
+    let tight_b = ExrLimits { max_bytes: 8 * 4 * 16 - 1, ..lim };
+    assert!(matches!(decode_rgba_f32(&valid, tight_b), Err(ExrError::MemoryLimitExceeded { .. })));
+    let tight_h = ExrLimits { max_header_bytes: 32, ..lim };
+    assert_eq!(decode_info(&valid, tight_h), Err(ExrError::HeaderTooLarge { max: 32 }));
+    let tiny_h = ExrLimits { max_header_bytes: 4, ..lim };
+    assert_eq!(decode_info(&valid, tiny_h), Err(ExrError::HeaderTooLarge { max: 4 }));
+
+    // Channel limit.
+    let tight_c = ExrLimits { max_channels: 3, ..lim };
+    assert_eq!(decode_info(&valid, tight_c), Err(ExrError::ChannelsExceeded { max: 3 }));
+
+    // Header attribute with size = i32::MAX fails immediately without reading past max_header_bytes.
+    let mut bomb_attr = EXR_MAGIC.to_vec();
+    bomb_attr.extend_from_slice(&2u32.to_le_bytes());
+    bomb_attr.extend_from_slice(b"junk\0bytes\0");
+    bomb_attr.extend_from_slice(&i32::MAX.to_le_bytes());
+    assert!(matches!(decode_info(&bomb_attr, lim), Err(ExrError::HeaderTooLarge { .. })));
+
+    // Negative attribute size.
+    let mut neg_attr = EXR_MAGIC.to_vec();
+    neg_attr.extend_from_slice(&2u32.to_le_bytes());
+    neg_attr.extend_from_slice(b"junk\0bytes\0");
+    neg_attr.extend_from_slice(&(-5i32).to_le_bytes());
+    assert_eq!(decode_info(&neg_attr, lim), Err(ExrError::InvalidHeader));
+}
+
+#[test]
+fn malformed_channels_attributes_and_long_name_bounds() {
+    let lim = ExrLimits::default();
+    let ok_ch = chlist_bytes(&[("Y", 1, 1, 1)]);
+
+    // Empty chlist, duplicate channel, bad pixel type, zero sampling, trailing byte.
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &[0], &[]), lim), Err(ExrError::InvalidHeader));
+    let dup = chlist_bytes(&[("Y", 1, 1, 1), ("Y", 1, 1, 1)]);
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &dup, &[]), lim), Err(ExrError::InvalidHeader));
+    let bad_pt = chlist_bytes(&[("Y", 9, 1, 1)]);
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &bad_pt, &[]), lim), Err(ExrError::InvalidHeader));
+    let bad_samp = chlist_bytes(&[("Y", 1, 0, 1)]);
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &bad_samp, &[]), lim), Err(ExrError::InvalidHeader));
+    let mut trailing = ok_ch.clone();
+    trailing.push(0);
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &trailing, &[]), lim), Err(ExrError::InvalidHeader));
+
+    // Subsampled channel rejected on decode.
+    let sub = chlist_bytes(&[("Y", 1, 2, 1)]);
+    let sub_exr = with_single_chunk(minimal_header(2, (0, 0, 1, 0), (0, 0, 1, 0), 0, 0, &sub, &[]), 0, &[0, 0]);
+    assert_eq!(decode_rgba_f32(&sub_exr, lim), Err(ExrError::UnsupportedSubsampling));
+
+    // Missing RGB/Y (only Z).
+    let z_ch = chlist_bytes(&[("Z", 2, 1, 1)]);
+    let z_exr = with_single_chunk(minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &z_ch, &[]), 0, &[0; 4]);
+    assert_eq!(decode_rgba_f32(&z_exr, lim), Err(ExrError::MissingChannels));
+
+    // Duplicate known attribute, wrong chunkCount, non-finite chromaticities.
+    let dup_attr = minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ok_ch, &[("compression", "compression", &[0])]);
+    assert_eq!(decode_info(&dup_attr, lim), Err(ExrError::InvalidHeader));
+
+    let bad_cc = with_single_chunk(
+        minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ok_ch, &[("chunkCount", "int", &2i32.to_le_bytes())]),
+        0,
+        &[0, 0],
+    );
+    assert_eq!(decode_rgba_f32(&bad_cc, lim), Err(ExrError::InvalidHeader));
+
+    let mut nan_chr = [0u8; 32];
+    nan_chr[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let bad_chr = minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ok_ch, &[("chromaticities", "chromaticities", &nan_chr)]);
+    assert_eq!(decode_info(&bad_chr, lim), Err(ExrError::InvalidHeader));
+
+    // 32-byte attribute name without long-names flag vs 256-byte name with long-names flag.
+    let n32 = "a".repeat(32);
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ok_ch, &[(&n32, "string", b"x")]), lim), Err(ExrError::InvalidHeader));
+    assert!(decode_info(&minimal_header(2 | 0x0400, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ok_ch, &[(&n32, "string", b"x")]), lim).is_ok());
+    let n256 = "a".repeat(256);
+    assert_eq!(decode_info(&minimal_header(2 | 0x0400, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ok_ch, &[(&n256, "string", b"x")]), lim), Err(ExrError::InvalidHeader));
+
+    // Unsupported compression on decode fails before allocating pixel buffer.
+    let dwaa = with_single_chunk(minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 8, 0, &ok_ch, &[]), 0, &[0]);
+    assert_eq!(decode_rgba_f32(&dwaa, lim), Err(ExrError::UnsupportedCompression(8)));
+    assert_eq!(decode_rgba_f16(&dwaa, lim), Err(ExrError::UnsupportedCompression(8)));
+    assert_eq!(decode_display_f32(&dwaa, lim), Err(ExrError::UnsupportedCompression(8)));
+}
+
+#[test]
+fn corrupt_offsets_chunks_rle_zlib_bomb_and_piz() {
+    let lim = ExrLimits::default();
+    let ch = chlist_bytes(&[("Y", 1, 1, 1)]);
+
+    // Offset pointing into header, negative packed_size, oversized packed_size, short NONE, wrong y.
+    let hdr = minimal_header(2, (0, 0, 1, 0), (0, 0, 1, 0), 0, 0, &ch, &[]); // 4 raw bytes
+    let mut bad_off = hdr.clone();
+    bad_off.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(decode_rgba_f32(&bad_off, lim), Err(ExrError::InvalidData));
+
+    let mut neg_sz = hdr.clone();
+    let off = (neg_sz.len() + 8) as u64;
+    neg_sz.extend_from_slice(&off.to_le_bytes());
+    neg_sz.extend_from_slice(&0i32.to_le_bytes());
+    neg_sz.extend_from_slice(&(-1i32).to_le_bytes());
+    assert_eq!(decode_rgba_f32(&neg_sz, lim), Err(ExrError::InvalidData));
+
+    assert_eq!(decode_rgba_f32(&with_single_chunk(hdr.clone(), 1, &[0; 4]), lim), Err(ExrError::InvalidData));
+    assert_eq!(decode_rgba_f32(&with_single_chunk(hdr.clone(), 0, &[0; 3]), lim), Err(ExrError::InvalidData));
+    assert_eq!(decode_rgba_f32(&with_single_chunk(hdr, 0, &[0; 5]), lim), Err(ExrError::InvalidData));
+
+    // Corrupt RLE chunks (4 raw bytes expected, packed < 4).
+    let rle_hdr = minimal_header(2, (0, 0, 1, 0), (0, 0, 1, 0), 1, 0, &ch, &[]);
+    assert!(decode_rgba_f32(&with_single_chunk(rle_hdr.clone(), 0, &[0xFE, 1]), lim).is_err()); // truncated literal
+    assert!(decode_rgba_f32(&with_single_chunk(rle_hdr.clone(), 0, &[0x05]), lim).is_err()); // truncated repeat
+    assert!(decode_rgba_f32(&with_single_chunk(rle_hdr.clone(), 0, &[0x05, 0]), lim).is_err()); // repeat 6 > 4
+    assert!(decode_rgba_f32(&with_single_chunk(rle_hdr, 0, &[0x01, 0]), lim).is_err()); // short 2 < 4
+
+    // Zlib decompression bomb: a 32 KiB zero zlib stream (~50 bytes compressed) stuffed into a
+    // 512-pixel (1024-byte) ZIPS chunk must fail before expanding past 1024 bytes.
+    let big_hdr = minimal_header(2, (0, 0, 511, 0), (0, 0, 511, 0), 2, 0, &ch, &[]);
+    let bomb_exr_128k = encode_rgba_f16(256, 256, &vec![0u16; 256 * 256 * 4], Compression::Zip).unwrap();
+    // Extract the compressed payload of the first chunk (represents 256*16*4*2 = 32 KiB of zeros).
+    let mut p = 8usize;
+    while bomb_exr_128k[p] != 0 {
+        while bomb_exr_128k[p] != 0 { p += 1; }
+        p += 1;
+        while bomb_exr_128k[p] != 0 { p += 1; }
+        p += 1;
+        let sz = i32::from_le_bytes(bomb_exr_128k[p..p + 4].try_into().unwrap()) as usize;
+        p += 4 + sz;
+    }
+    let chunk_off = u64::from_le_bytes(bomb_exr_128k[p + 1..p + 9].try_into().unwrap()) as usize;
+    let chunk_sz = i32::from_le_bytes(bomb_exr_128k[chunk_off + 4..chunk_off + 8].try_into().unwrap()) as usize;
+    let zlib_32k = &bomb_exr_128k[chunk_off + 8..chunk_off + 8 + chunk_sz];
+    assert!(zlib_32k.len() < 1024);
+    assert!(matches!(
+        decode_rgba_f16(&with_single_chunk(big_hdr.clone(), 0, zlib_32k), lim),
+        Err(ExrError::MemoryLimitExceeded { .. })
+    ));
+
+    // Trailing garbage after a valid zlib stream.
+    let small_valid = encode_rgba_f16(128, 1, &vec![0u16; 128 * 4], Compression::Zips).unwrap();
+    let mut sp = 8usize;
+    while small_valid[sp] != 0 {
+        while small_valid[sp] != 0 { sp += 1; }
+        sp += 1;
+        while small_valid[sp] != 0 { sp += 1; }
+        sp += 1;
+        let sz = i32::from_le_bytes(small_valid[sp..sp + 4].try_into().unwrap()) as usize;
+        sp += 4 + sz;
+    }
+    let soff = u64::from_le_bytes(small_valid[sp + 1..sp + 9].try_into().unwrap()) as usize;
+    let ssz = i32::from_le_bytes(small_valid[soff + 4..soff + 8].try_into().unwrap()) as usize;
+    let mut with_trail = small_valid[..soff + 4].to_vec();
+    with_trail.extend_from_slice(&((ssz + 1) as i32).to_le_bytes());
+    with_trail.extend_from_slice(&small_valid[soff + 8..soff + 8 + ssz]);
+    with_trail.push(0xAA);
+    assert_eq!(decode_rgba_f16(&with_trail, lim), Err(ExrError::TrailingData));
+
+    // Corrupt zlib header.
+    assert!(decode_rgba_f16(&with_single_chunk(big_hdr, 0, &[0x00, 0x00, 0x00, 0x00]), lim).is_err());
+
+    // Corrupt PIZ payloads.
+    let piz_hdr = minimal_header(2, (0, 0, 31, 0), (0, 0, 31, 0), 4, 0, &ch, &[]); // 64 raw bytes
+    // max_nz == 8192 (out of bounds).
+    let mut bad_piz = Vec::new();
+    bad_piz.extend_from_slice(&0u16.to_le_bytes());
+    bad_piz.extend_from_slice(&8192u16.to_le_bytes());
+    assert_eq!(decode_rgba_f16(&with_single_chunk(piz_hdr.clone(), 0, &bad_piz), lim), Err(ExrError::InvalidData));
+    // Truncated PIZ header.
+    assert!(decode_rgba_f16(&with_single_chunk(piz_hdr.clone(), 0, &[0, 0]), lim).is_err());
+    // Valid empty bitmap, im > i_m.
+    let mut bad_im = Vec::new();
+    bad_im.extend_from_slice(&8192u16.to_le_bytes());
+    bad_im.extend_from_slice(&0u16.to_le_bytes());
+    bad_im.extend_from_slice(&20u32.to_le_bytes());
+    bad_im.extend_from_slice(&10u32.to_le_bytes());
+    bad_im.extend_from_slice(&5u32.to_le_bytes());
+    bad_im.extend_from_slice(&0u32.to_le_bytes());
+    bad_im.extend_from_slice(&0u32.to_le_bytes());
+    bad_im.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(decode_rgba_f16(&with_single_chunk(piz_hdr.clone(), 0, &bad_im), lim), Err(ExrError::InvalidData));
+    // Incomplete/odd Huffman sum (2 symbols of length 2 -> sum = 2, then 1 odd at i=1).
+    let mut bad_huf = Vec::new();
+    bad_huf.extend_from_slice(&8192u16.to_le_bytes());
+    bad_huf.extend_from_slice(&0u16.to_le_bytes());
+    bad_huf.extend_from_slice(&23u32.to_le_bytes());
+    bad_huf.extend_from_slice(&0u32.to_le_bytes()); // im = 0
+    bad_huf.extend_from_slice(&1u32.to_le_bytes()); // i_m = 1
+    bad_huf.extend_from_slice(&2u32.to_le_bytes()); // table_len = 2
+    bad_huf.extend_from_slice(&8u32.to_le_bytes()); // n_bits = 8
+    bad_huf.extend_from_slice(&0u32.to_le_bytes());
+    // Two 6-bit lengths = 2, 2 -> 000010_000010_0000 = 0x08, 0x20.
+    bad_huf.extend_from_slice(&[0x08, 0x20, 0x00]);
+    assert_eq!(decode_rgba_f16(&with_single_chunk(piz_hdr, 0, &bad_huf), lim), Err(ExrError::InvalidData));
+
+    // Invalid encode options & unsupported encode compressions.
+    assert_eq!(encode_rgba_f32(0, 4, &[], Compression::None), Err(ExrError::InvalidDimensions));
+    assert_eq!(encode_rgba_f32(2, 2, &[0.0; 12], Compression::None), Err(ExrError::InvalidBufferLength { expected: 16, actual: 12 }));
+    assert_eq!(encode_rgba_f32(1, 1, &[0.0; 4], Compression::Piz), Err(ExrError::UnsupportedCompression(4)));
+    assert_eq!(
+        encode_rgba_f32_with_options(1, 1, &[0.0; 4], &EncodeOptions { line_order: LineOrder::RandomY, ..EncodeOptions::default() }),
+        Err(ExrError::InvalidEncodeOptions)
+    );
+    assert_eq!(
+        encode_rgba_f32_with_options(1, 1, &[0.0; 4], &EncodeOptions { pixel_aspect_ratio: 0.0, ..EncodeOptions::default() }),
+        Err(ExrError::InvalidEncodeOptions)
+    );
+    assert_eq!(
+        encode_rgba_f32_with_options(2, 1, &[0.0; 8], &EncodeOptions { data_window_origin: [i32::MAX, 0], ..EncodeOptions::default() }),
+        Err(ExrError::InvalidDimensions)
+    );
+    assert_eq!(
+        encode_rgba_f32_with_options(1, 1, &[0.0; 4], &EncodeOptions { display_window: Some(Box2i::new(5, 0, 4, 0)), ..EncodeOptions::default() }),
+        Err(ExrError::InvalidDimensions)
+    );
+    let mut bad_c = Chromaticities::REC709;
+    bad_c.white_x = f32::INFINITY;
+    assert_eq!(
+        encode_rgba_f32_with_options(1, 1, &[0.0; 4], &EncodeOptions { chromaticities: Some(bad_c), ..EncodeOptions::default() }),
+        Err(ExrError::InvalidEncodeOptions)
+    );
+}
