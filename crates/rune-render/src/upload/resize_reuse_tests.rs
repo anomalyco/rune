@@ -19,6 +19,7 @@ use crate::{
 
 use super::super::block_hash::{
     BLOCK, ConsumerFirstDirty, diff_shadow_with, diff_with_shadow_from_occ_spans, same,
+    write_patched_slots_tracked,
 };
 use super::super::occlude::Occlusion;
 use super::super::prefix::{
@@ -419,6 +420,27 @@ fn root_quad_resize_preserves_batch_from_and_bounded_occlusion() {
     occ_m.ensure_for_test(&modal_scene);
     assert_eq!(occ_m.occluded_by(0), Some(5));
     assert_occ_parity(&occ_m, &modal_scene, "slot 0 shrinks back under modal 5");
+
+    // Patched span: glyph gamma-only change (`params[3]`) after a root-quad resize must set
+    // `rebatch` and record `first_batch_changed` at the glyph slot (bitwise 4-word `params` check).
+    let mut patched_next = base.clone();
+    patched_next[0].rect[3] = 740.0;
+    patched_next[4].params[3] = 1.8;
+    let mut patched_held = base.clone();
+    let mut scratch = Vec::new();
+    let mut p_tracked = ConsumerFirstDirty::new(true, patched_held.len(), patched_next.len());
+    let p_diff = write_patched_slots_tracked(
+        &mut patched_held,
+        &mut scratch,
+        &patched_next,
+        &[0, 4],
+        true,
+        Some(&scopes),
+        &mut p_tracked,
+        |_, _| {},
+    );
+    assert!(p_diff.rebatch, "glyph gamma-only change in patched span must trigger rebatch");
+    assert_eq!(p_tracked.first_batch_changed, Some(4));
 
     // Modal placed after Layer fence 10 (k = 50) must NOT occlude slot 0.
     let mut fenced_scene = base;

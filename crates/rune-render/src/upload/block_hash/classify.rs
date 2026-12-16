@@ -31,6 +31,13 @@ const fn is_effect_record(inst: &Instance) -> bool {
 }
 
 #[inline]
+fn batch_key_changed(old: &Instance, new: &Instance) -> bool {
+    bytemuck::cast::<[f32; 4], u128>(old.params) != bytemuck::cast::<[f32; 4], u128>(new.params)
+        || (matches!(new.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph))
+            && RunKind::of(old) != RunKind::of(new))
+}
+
+#[inline]
 const fn can_skip_slot_compare(
     outcome: &DiffOutcome,
     scopes: &[(u32, u32)],
@@ -87,13 +94,7 @@ pub(super) fn classify_patched_span_tracked(
             outcome.layer_structure_changed = true;
         }
         let need_batch = !outcome.rebatch || tracked.as_deref().is_some_and(|t| t.needs_batch(idx));
-        if need_batch
-            && (h.params[1] != i.params[1]
-                || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
-                || (i.kind() == Some(Kind::Glyph) && h.params[2] != i.params[2])
-                || (matches!(i.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph))
-                    && RunKind::of(h) != RunKind::of(i)))
-        {
+        if need_batch && batch_key_changed(h, i) {
             outcome.rebatch = true;
             if let Some(t) = tracked.as_deref_mut() {
                 t.note_batch(idx);
@@ -154,7 +155,6 @@ pub(in crate::upload) fn classify_shadow_span_tracked(
     if done_for(outcome, tracked.as_deref(), span.start) {
         return SpanImageScan::Unknown;
     }
-    let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
     let mut scan = SpanImageScan::ProvenNone;
     for (offset, (h, i)) in held[span.clone()]
         .iter()
@@ -166,11 +166,7 @@ pub(in crate::upload) fn classify_shadow_span_tracked(
             outcome.layer_structure_changed = true;
         }
         let need_batch = !outcome.rebatch || tracked.as_deref().is_some_and(|t| t.needs_batch(idx));
-        if need_batch
-            && (params(h) != params(i)
-                || (matches!(i.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph))
-                    && RunKind::of(h) != RunKind::of(i)))
-        {
+        if need_batch && batch_key_changed(h, i) {
             outcome.rebatch = true;
             if let Some(t) = tracked.as_deref_mut() {
                 t.note_batch(idx);

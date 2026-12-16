@@ -12,6 +12,16 @@ fn clip_non_empty(c: [f32; 4]) -> bool {
     c.iter().all(|v| v.is_finite()) && c[2] > c[0] && c[3] > c[1]
 }
 
+#[inline]
+fn rect_covers(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
+}
+
+#[inline]
+fn floor_ceil_rect(c: [f32; 4]) -> [f32; 4] {
+    [c[0].floor(), c[1].floor(), c[2].ceil(), c[3].ceil()]
+}
+
 impl Renderer {
     fn all_active_formats_satisfy(
         &self,
@@ -327,13 +337,18 @@ impl Renderer {
         {
             return false;
         }
-        let vp_clip = [0.0, 0.0, viewport.0 as f32, viewport.1 as f32];
+        // Match `scan_layer_instance`'s `.max(-l.support)` with `support == 0.0` (`-0.0`).
+        let old_vp_clip = [-0.0, -0.0, layers.viewport.0 as f32, layers.viewport.1 as f32];
+        let vp_clip = [-0.0, -0.0, viewport.0 as f32, viewport.1 as f32];
         let mut any_clip_changed = false;
+        let mut all_vis_exact = true;
         // Preorder DFS guarantees `parent < child`, so one parent-first pass computes effective
         // clips in `O(#layers)` with zero heap allocation up to 64 layers.
         const INLINE_CLIP_STACK: usize = 64;
         let mut eff_stack = [NO_CLIP; INLINE_CLIP_STACK];
         let mut eff_overflow: Vec<[f32; 4]> = Vec::new();
+        let mut vis_stack = [[0.0; 4]; INLINE_CLIP_STACK];
+        let mut vis_overflow: Vec<[f32; 4]> = Vec::new();
         for (i, l) in layers.plan.iter().enumerate() {
             if (l.end as usize) < check_from {
                 continue;
@@ -392,14 +407,59 @@ impl Renderer {
             // child unions. Requiring `inst.rect` itself to intersect `eff` guarantees `vis` is
             // non-empty, so `prepare_layers_inner` would keep `Disposition::Inline` (never `Skip`).
             let r = inst.rect;
+            let r_box = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
             if !r.iter().all(|v| v.is_finite())
                 || !(r[2] > 0.0 && r[3] > 0.0)
-                || !(r[0] + r[2] > eff[0] && r[0] < eff[2] && r[1] + r[3] > eff[1] && r[1] < eff[3])
+                || !(r_box[2] > eff[0]
+                    && r_box[0] < eff[2]
+                    && r_box[3] > eff[1]
+                    && r_box[1] < eff[3])
             {
                 return false;
             }
+            let exact_vis = if l.free
+                || l.cache.is_some()
+                || l.support != 0.0
+                || !r_box[2].is_finite()
+                || !r_box[3].is_finite()
+            {
+                None
+            } else if rect_covers(r_box, eff) {
+                let v = floor_ceil_rect(eff);
+                clip_non_empty(v).then_some(v)
+            } else if (l.end as usize) < first_changed {
+                let old_eff = intersect_clip(intersect_clip(l.clip, l.limit), old_vp_clip);
+                let integral = eff.iter().all(|v| v.fract() == 0.0)
+                    && old_eff.iter().all(|v| v.fract() == 0.0);
+                let preserved = integral
+                    && (eff[0] >= old_eff[0] || l.vis[0] > old_eff[0])
+                    && (eff[1] >= old_eff[1] || l.vis[1] > old_eff[1])
+                    && (eff[2] <= old_eff[2] || l.vis[2] < old_eff[2])
+                    && (eff[3] <= old_eff[3] || l.vis[3] < old_eff[3]);
+                preserved
+                    .then(|| intersect_clip(l.vis, eff))
+                    .filter(|&v| clip_non_empty(v))
+            } else {
+                None
+            };
+            if let Some(v) = exact_vis {
+                if i < INLINE_CLIP_STACK {
+                    vis_stack[i] = v;
+                } else {
+                    let idx = i - INLINE_CLIP_STACK;
+                    if vis_overflow.len() <= idx {
+                        vis_overflow.resize(idx + 1, [0.0; 4]);
+                    }
+                    vis_overflow[idx] = v;
+                }
+            } else {
+                all_vis_exact = false;
+            }
         }
-        if any_clip_changed {
+        if (any_clip_changed || viewport_changed) && !all_vis_exact {
+            return false;
+        }
+        if any_clip_changed || viewport_changed {
             for i in 0..self.layers.plan.len() {
                 let l = self.layers.plan[i];
                 if (l.end as usize) < check_from {
@@ -413,8 +473,15 @@ impl Renderer {
                         intersect_clip(pl.clip, pl.limit)
                     }
                 };
+                let vis = if i < INLINE_CLIP_STACK {
+                    vis_stack[i]
+                } else {
+                    vis_overflow[i - INLINE_CLIP_STACK]
+                };
                 self.layers.plan[i].clip = clip;
                 self.layers.plan[i].limit = limit;
+                self.layers.plan[i].vis = vis;
+                self.layers.plan[i].edges = vis;
             }
         }
         if viewport_changed {
