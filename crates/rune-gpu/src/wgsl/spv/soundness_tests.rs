@@ -9,7 +9,8 @@ use super::builtins_tests::for_each_spv_inst;
 use super::matrix::OP_CONSTANT_NULL;
 use super::{
     DEC_ARRAY_STRIDE, DEC_OFFSET, OP_ACCESS_CHAIN, OP_COMPOSITE_CONSTRUCT, OP_CONSTANT,
-    OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_LABEL, OP_LOAD, OP_LOOP_MERGE,
+    OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_F_UNORD_NOT_EQUAL, OP_LABEL, OP_LOAD,
+    OP_LOOP_MERGE,
     OP_MEMBER_DECORATE, OP_STORE, OP_TYPE_POINTER, OP_VARIABLE, SC_FUNCTION, SC_STORAGE_BUFFER,
     SC_UNIFORM, SpvOptions,
 };
@@ -344,15 +345,15 @@ const B_H1 = bool(0.5h);
 const B_HNEG0 = bool(-0.0h);
 const B_AI = bool(7);
 const B_AI0 = bool(0);
-const B_NAN = bool(0.0 / 0.0);
-const B_NANF = bool(0.0f / 0.0f);
 const B_ZERO = bool();
 
 @group(0) @binding(0) var<storage, read_write> out: vec4<f32>;
 
 @compute @workgroup_size(1)
 fn cs_main() {
-    out = vec4f(f32(B_U1), f32(B_NEG0), f32(B_NAN), f32(B_ZERO));
+    var z: f32 = 0.0;
+    let b_nan = bool(z / z);
+    out = vec4f(f32(B_U1), f32(B_NEG0), f32(b_nan), f32(B_ZERO));
 }
 "#;
     let module = parse_and_validate(src).expect("const bool casts must validate");
@@ -372,8 +373,6 @@ fn cs_main() {
         ("B_HNEG0", false),
         ("B_AI", true),
         ("B_AI0", false),
-        ("B_NAN", true),
-        ("B_NANF", true),
         ("B_ZERO", false),
     ] {
         assert_eq!(module.const_bool(name), Some(expected), "const {name} folded incorrectly");
@@ -381,11 +380,13 @@ fn cs_main() {
 
     let spv = compile_to_spv(src, &SpvOptions::default())
         .expect("const bool casts shader must compile to SPIR-V");
-    let (mut has_true, mut has_false) = (false, false);
+    let (mut has_true, mut has_false, mut has_funord_ne) = (false, false, false);
     for_each_spv_inst(&spv, |op, _| {
         has_true |= op == OP_CONSTANT_TRUE;
         has_false |= op == OP_CONSTANT_FALSE;
+        has_funord_ne |= op == OP_F_UNORD_NOT_EQUAL;
     });
     assert!(has_true && has_false, "expected both OpConstantTrue and OpConstantFalse");
+    assert!(has_funord_ne, "runtime bool(z / z) must emit OpFUnordNotEqual for NaN semantics");
     verify_spirv_with_spirv_val("const_bool_casts_fold", &spv);
 }
