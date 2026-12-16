@@ -24,7 +24,7 @@ pub(crate) fn record_last(at: Instant) { LAST.with(|c| c.set(Some(at))); }
 /// (native file drag-and-drop steps, Wayland layer-shell input, browser DOM input), stamped now
 /// and recorded for [`last_input`].
 pub(crate) fn arrived_now() -> Scope {
-    let now = crate::time::now();
+    let now = crate::time::turn_now();
     record_last(now);
     scope(Some(now))
 }
@@ -95,7 +95,7 @@ pub(crate) fn arrived(event: &winit::event::WindowEvent) -> Option<Scope> {
     if let Some(given) = person_input(event) {
         crate::marks::first_input(given);
     }
-    let now = crate::time::now();
+    let now = crate::time::turn_now();
     LAST.with(|c| c.set(Some(now)));
     Some(scope(Some(native(kind).unwrap_or(now))))
 }
