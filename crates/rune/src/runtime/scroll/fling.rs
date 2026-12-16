@@ -150,8 +150,14 @@ fn wall_impact(pos: f64, target: f64, v: f32, dt64: f64, brake: CoastBrake) -> (
             if t_stop <= 0.0 {
                 return (0.0, 0.0);
             }
-            let u = 1.0 - (1.0 - (2.0 * dist) / (v64 * t_stop)).max(0.0).sqrt();
-            let t_hit = (u * t_stop).clamp(0.0, dt64);
+            let q = (2.0 * dist) / (v64 * t_stop);
+            let root = (1.0 - q).max(0.0).sqrt();
+            let (u, t_hit) = if q >= 1.0 {
+                (1.0, t_stop.clamp(0.0, dt64))
+            } else {
+                let denom = 1.0 + root;
+                ((q / denom).clamp(0.0, 1.0), ((2.0 * dist) / (v64 * denom)).clamp(0.0, dt64))
+            };
             (t_hit, (v64 * (1.0 - u)) as f32)
         }
     }
@@ -275,7 +281,7 @@ pub(in crate::runtime) fn step_elastic_coast_with_stop(
                         }
                     } else {
                         let (t_hit, v_hit) = wall_impact(pos, target, v, rem, active_brake);
-                        if t_hit > 0.0 {
+                        if t_hit > 0.0 || pos != target {
                             saw_momentum = true;
                         }
                         let post_dt = (rem - t_hit).max(0.0) as f32;
@@ -305,9 +311,9 @@ pub(in crate::runtime) fn step_elastic_coast_with_stop(
             }
         }
         *offset = pos;
-        if saw_momentum {
+        if saw_momentum && before == start_edge {
             crate::ScrollSource::Momentum
-        } else if saw_edge_return {
+        } else if before != start_edge || saw_edge_return {
             crate::ScrollSource::EdgeReturn
         } else {
             crate::ScrollSource::None

@@ -863,3 +863,42 @@ fn tx_fling_subframe_boundary_split_invariance_and_overscroll_none() {
     assert_eq!(unit, 0.0);
     assert!(umoving && uv == -1.0, "exact wall hit at |v_hit| == 1.0 must stay active (got {uv})");
 }
+
+#[test]
+fn linear_wall_impact_avoids_cancellation_and_preserves_edge_return_source() {
+    // Near-zero linear decel (q ~ 1e-17): rationalized root preserves exact 6.67 ms impact time.
+    let dt = 1.0_f32 / 60.0;
+    let mut off = 20.0_f64;
+    let (v, moving, src, moved) = step_elastic_coast(
+        &mut off,
+        -3000.0,
+        1000.0,
+        dt,
+        true,
+        false,
+        CoastBrake::Linear { decel: 1e-12, shared_t_stop: None },
+    );
+    let (expected_off, expected_v) =
+        scroll_touch::rebound(0.0, -3000.0, 0.0, (f64::from(dt) - 20.0 / 3000.0) as f32);
+    assert!(moving && moved && src == ScrollSource::Momentum);
+    assert!(
+        (off - expected_off).abs() < 1e-3 && (off + 26.08).abs() < 0.02,
+        "expected ~{expected_off:.4} pt (not -39.59 pt from cancellation), got {off:.4}"
+    );
+    assert!((v - expected_v).abs() < 1e-2, "expected v ~ {expected_v:.2}, got {v:.2}");
+
+    // Starting overscrolled keeps ScrollSource::EdgeReturn even when crossing into [0.0, max].
+    let mut inward = -5.0_f64;
+    let (iv, imoving, isrc, _) =
+        step_elastic_coast(&mut inward, 3000.0, 1000.0, dt, true, false, CoastBrake::Touch);
+    assert!(imoving && inward > 0.0 && isrc == ScrollSource::EdgeReturn, "got off={inward} src={isrc:?}");
+    let (_, _, next_src, _) =
+        step_elastic_coast(&mut inward, iv, 1000.0, dt, true, false, CoastBrake::Touch);
+    assert_eq!(next_src, ScrollSource::Momentum);
+
+    // Overscrolled double-split across a tiny max still keeps ScrollSource::EdgeReturn.
+    let mut tiny = -5.0_f64;
+    let (_, tmoving, tsrc, _) =
+        step_elastic_coast(&mut tiny, 3000.0, 5.0, dt, true, false, CoastBrake::Touch);
+    assert!(tmoving && tiny > 5.0 && tsrc == ScrollSource::EdgeReturn, "got off={tiny} src={tsrc:?}");
+}
