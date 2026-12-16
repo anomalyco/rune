@@ -209,12 +209,17 @@ impl WindowBackend for WaylandWindow {
 
     fn request_inner_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
         let mut st = self.state.lock().unwrap();
-        let Some(logical) = accept_requested_inner_size(
+        let (floating_target, accepted) = accept_requested_inner_size(
             size.to_logical::<u32>(st.scale_factor),
             st.initial_configure_done,
             st.last_configure,
             st.configured_resize_size,
-        ) else {
+            st.resizable,
+            st.min_inner_size,
+            st.max_inner_size,
+        );
+        st.floating_size = floating_target;
+        let Some(logical) = accepted else {
             return Some(logical_to_physical_rounded(st.size, st.scale_factor));
         };
         st.size = logical;

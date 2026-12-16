@@ -191,12 +191,9 @@ impl InspectBridge {
             return;
         };
         let before_frame = host.presented_frame();
-        let scale = host.app.rt().window_scale();
         host.inspect.resize_from = None;
-        if let Some(w) = &host.win {
-            let _ = crate::window::chrome::request_inner_size(&w.window, (width, height));
-        }
-        host.app.rt_mut().set_viewport((width, height), scale);
+        host.request_live_inspect_resize((width, height), false);
+        let (width, height) = host.app.rt().window_viewport();
         request_inspect_host_redraw(host);
         if await_frame && (host.shown_win().is_some() || host.can_offscreen_render()) {
             let fallback = self.fallback_instant_for(host, now);

@@ -315,8 +315,16 @@ fn pending_configure_clears_new_size_across_cycles_and_obeys_compositor_axes() {
         capabilities: WaylandWmCapabilities::empty(),
         has_capabilities: false,
     };
-    let (c1, sz1, out1) =
-        commit_pending_configure(6, &mut pending, None, true, LogicalSize::new(800, 600), min, max);
+    let (c1, sz1, out1) = commit_pending_configure(
+        6,
+        &mut pending,
+        None,
+        true,
+        LogicalSize::new(800, 600),
+        LogicalSize::new(800, 600),
+        min,
+        max,
+    );
     assert_eq!(sz1, LogicalSize::new(1000, 650));
     assert!(out1.resized);
     assert_eq!(pending.new_size, (None, None));
@@ -330,6 +338,7 @@ fn pending_configure_clears_new_size_across_cycles_and_obeys_compositor_axes() {
         &mut pending,
         Some(c1),
         true,
+        LogicalSize::new(640, 480),
         LogicalSize::new(640, 480),
         min,
         max,
@@ -346,6 +355,7 @@ fn pending_configure_clears_new_size_across_cycles_and_obeys_compositor_axes() {
         &mut pending,
         Some(c2),
         true,
+        LogicalSize::new(1600, 200),
         LogicalSize::new(1600, 200),
         min,
         max,
@@ -368,19 +378,33 @@ fn pending_configure_clears_new_size_across_cycles_and_obeys_compositor_axes() {
             ..PendingConfigure::default()
         };
         assert_eq!(
-            resolve_configure_size(cfg, true, LogicalSize::new(800, 600), min, max),
+            resolve_configure_size(
+                cfg,
+                true,
+                LogicalSize::new(800, 600),
+                LogicalSize::new(800, 600),
+                min,
+                max,
+            ),
             LogicalSize::new(1920, 1080),
             "must obey larger compositor axis for {states:?}"
         );
         let smaller = PendingConfigure { new_size: (Some(320), Some(200)), ..cfg };
         assert_eq!(
-            resolve_configure_size(smaller, true, LogicalSize::new(800, 600), min, max),
+            resolve_configure_size(
+                smaller,
+                true,
+                LogicalSize::new(800, 600),
+                LogicalSize::new(800, 600),
+                min,
+                max,
+            ),
             LogicalSize::new(320, 200),
             "must obey smaller compositor axis for {states:?}"
         );
     }
 
-    // Confirmed maximized/fullscreen blocks conflicting client-initiated resize.
+    // Confirmed maximized/fullscreen state predicate remains distinct from floating/tiled.
     assert!(ConfirmedConfigure { states: XdgWindowStates::MAXIMIZED, ..c2 }.is_maximized_or_fullscreen());
     assert!(ConfirmedConfigure { states: XdgWindowStates::FULLSCREEN, ..c2 }.is_maximized_or_fullscreen());
     assert!(!ConfirmedConfigure { states: XdgWindowStates::ACTIVATED, ..c2 }.is_maximized_or_fullscreen());
@@ -392,7 +416,14 @@ fn pending_configure_clears_new_size_across_cycles_and_obeys_compositor_axes() {
         ..PendingConfigure::default()
     };
     assert_eq!(
-        resolve_configure_size(huge, true, LogicalSize::new(800, u32::MAX), None, None),
+        resolve_configure_size(
+            huge,
+            true,
+            LogicalSize::new(800, u32::MAX),
+            LogicalSize::new(800, u32::MAX),
+            None,
+            None,
+        ),
         LogicalSize::new(i32::MAX as u32, i32::MAX as u32)
     );
     // Inverted min/max on a client-chosen configure clamps min down to max.
@@ -401,6 +432,7 @@ fn pending_configure_clears_new_size_across_cycles_and_obeys_compositor_axes() {
         resolve_configure_size(
             client_chosen,
             true,
+            LogicalSize::new(600, 600),
             LogicalSize::new(600, 600),
             Some(LogicalSize::new(800, 200)),
             Some(LogicalSize::new(400, 0)),
@@ -423,29 +455,33 @@ fn sizeless_configure_preserves_compositor_mandated_geometry() {
         capabilities: WaylandWmCapabilities::empty(),
         has_capabilities: false,
     };
+    let floating = LogicalSize::new(800, 600);
     let (c1, sz1, _) =
-        commit_pending_configure(6, &mut pending, None, true, LogicalSize::new(800, 600), min, max);
+        commit_pending_configure(6, &mut pending, None, true, floating, floating, min, max);
     assert_eq!(sz1, LogicalSize::new(1920, 1080));
     assert_eq!(pending.new_size, (None, None));
 
-    // Decoration-only configure (no new toplevel size) must preserve 1920x1080.
+    // Decoration-only configure (no new toplevel size) must preserve 1920x1080, not `floating`.
     pending.decoration_mode = XdgDecorationMode::Server;
-    let (c2, sz2, _) = commit_pending_configure(6, &mut pending, Some(c1), true, sz1, min, max);
+    let (c2, sz2, _) =
+        commit_pending_configure(6, &mut pending, Some(c1), true, sz1, floating, min, max);
     assert_eq!(sz2, LogicalSize::new(1920, 1080));
 
     // Capability-only configure (no new toplevel size) must also preserve 1920x1080.
     pending.capabilities = WaylandWmCapabilities::MAXIMIZE;
     pending.has_capabilities = true;
-    let (c3, sz3, _) = commit_pending_configure(6, &mut pending, Some(c2), true, sz2, min, max);
+    let (c3, sz3, _) =
+        commit_pending_configure(6, &mut pending, Some(c2), true, sz2, floating, min, max);
     assert_eq!(sz3, LogicalSize::new(1920, 1080));
 
     // Partial update while maximized updates the supplied axis and preserves the omitted axis.
     pending.new_size = (Some(2560), None);
-    let (c4, sz4, _) = commit_pending_configure(6, &mut pending, Some(c3), true, sz3, min, max);
+    let (c4, sz4, _) =
+        commit_pending_configure(6, &mut pending, Some(c3), true, sz3, floating, min, max);
     assert_eq!(sz4, LogicalSize::new(2560, 1080));
 
     // Fullscreen and tiled states preserve oversized confirmed geometry; resizing and maximized
-    // preserve undersized confirmed geometry without expanding to client min.
+    // preserve undersized confirmed geometry without expanding to client min or `floating`.
     for states in [XdgWindowStates::FULLSCREEN, XdgWindowStates::TILED_LEFT] {
         let cfg = PendingConfigure {
             states,
@@ -453,19 +489,20 @@ fn sizeless_configure_preserves_compositor_mandated_geometry() {
             ..PendingConfigure::default()
         };
         assert_eq!(
-            resolve_configure_size(cfg, true, LogicalSize::new(1920, 1080), min, max),
+            resolve_configure_size(cfg, true, LogicalSize::new(1920, 1080), floating, min, max),
             LogicalSize::new(1920, 1080)
         );
     }
     for states in [XdgWindowStates::MAXIMIZED, XdgWindowStates::RESIZING] {
         let cfg = PendingConfigure { states, ..PendingConfigure::default() };
         assert_eq!(
-            resolve_configure_size(cfg, true, LogicalSize::new(320, 200), min, max),
+            resolve_configure_size(cfg, true, LogicalSize::new(320, 200), floating, min, max),
             LogicalSize::new(320, 200)
         );
     }
 
-    // Leaving maximized to floating with a size-less configure re-applies client max/bounds.
+    // Leaving maximized to floating with a size-less configure re-applies client max/bounds to an
+    // oversized floating size.
     pending.states = XdgWindowStates::ACTIVATED;
     pending.suggested_bounds = None;
     let (_, sz5, _) = commit_pending_configure(
@@ -473,6 +510,7 @@ fn sizeless_configure_preserves_compositor_mandated_geometry() {
         &mut pending,
         Some(c4),
         true,
+        LogicalSize::new(1920, 1080),
         LogicalSize::new(1920, 1080),
         min,
         max,
@@ -482,7 +520,7 @@ fn sizeless_configure_preserves_compositor_mandated_geometry() {
     // Oversized/zero stored extents still clamp into 1..=i32::MAX when preserving.
     let max_cfg = PendingConfigure { states: XdgWindowStates::MAXIMIZED, ..PendingConfigure::default() };
     assert_eq!(
-        resolve_configure_size(max_cfg, true, LogicalSize::new(u32::MAX, 0), min, max),
+        resolve_configure_size(max_cfg, true, LogicalSize::new(u32::MAX, 0), floating, min, max),
         LogicalSize::new(i32::MAX as u32, 1)
     );
 }
@@ -561,15 +599,27 @@ fn request_inner_size_clamps_to_configured_bounds_during_resizing() {
 #[test]
 fn scale_factor_override_preserves_maximized_and_clamps_resizing() {
     let apply_override = |current: LogicalSize<u32>,
+                          floating: LogicalSize<u32>,
                           override_phys: PhysicalSize<u32>,
                           scale: f64,
                           configured: bool,
                           last: Option<ConfirmedConfigure>,
                           resize_bounds: (Option<u32>, Option<u32>)| {
         let requested = override_phys.to_logical::<u32>(scale);
-        let logical = accept_requested_inner_size(requested, configured, last, resize_bounds)
-            .unwrap_or(current);
-        (logical, logical_to_physical_rounded(logical, scale))
+        let (floating_target, accepted) = accept_requested_inner_size(
+            requested,
+            configured,
+            last,
+            resize_bounds,
+            true,
+            None,
+            None,
+        );
+        let (logical, next_floating) = match accepted {
+            Some(sz) => (sz, floating_target),
+            None => (current, floating),
+        };
+        (logical, next_floating, logical_to_physical_rounded(logical, scale))
     };
 
     let maximized = Some(ConfirmedConfigure {
@@ -580,23 +630,29 @@ fn scale_factor_override_preserves_maximized_and_clamps_resizing() {
         states: XdgWindowStates::ACTIVATED | XdgWindowStates::FULLSCREEN,
         ..ConfirmedConfigure::default()
     });
+    let tiled = Some(ConfirmedConfigure {
+        states: XdgWindowStates::ACTIVATED | XdgWindowStates::TILED_LEFT,
+        ..ConfirmedConfigure::default()
+    });
     let resizing = Some(ConfirmedConfigure {
         states: XdgWindowStates::ACTIVATED | XdgWindowStates::RESIZING,
         ..ConfirmedConfigure::default()
     });
 
-    // Maximized and fullscreen ignore conflicting scale-factor overrides once configured.
-    for state in [maximized, fullscreen] {
+    // Maximized, fullscreen, and tiled ignore conflicting scale-factor overrides once configured
+    // without overwriting the latched floating size.
+    for state in [maximized, fullscreen, tiled] {
         assert_eq!(
             apply_override(
                 LogicalSize::new(1920, 1080),
+                LogicalSize::new(720, 540),
                 PhysicalSize::new(1600, 1200),
                 2.0,
                 true,
                 state,
                 (None, None),
             ),
-            (LogicalSize::new(1920, 1080), PhysicalSize::new(3840, 2160))
+            (LogicalSize::new(1920, 1080), LogicalSize::new(720, 540), PhysicalSize::new(3840, 2160))
         );
     }
 
@@ -604,18 +660,20 @@ fn scale_factor_override_preserves_maximized_and_clamps_resizing() {
     assert_eq!(
         apply_override(
             LogicalSize::new(900, 700),
+            LogicalSize::new(800, 600),
             PhysicalSize::new(2400, 1900),
             2.0,
             true,
             resizing,
             (Some(1000), Some(800)),
         ),
-        (LogicalSize::new(1000, 800), PhysicalSize::new(2000, 1600))
+        (LogicalSize::new(1000, 800), LogicalSize::new(1200, 950), PhysicalSize::new(2000, 1600))
     );
 
     // Pre-initial-configure override still accepts and clamps into 1..=i32::MAX.
     assert_eq!(
         apply_override(
+            LogicalSize::new(800, 600),
             LogicalSize::new(800, 600),
             PhysicalSize::new(u32::MAX, 0),
             1.0,
@@ -623,6 +681,116 @@ fn scale_factor_override_preserves_maximized_and_clamps_resizing() {
             maximized,
             (None, None),
         ),
-        (LogicalSize::new(i32::MAX as u32, 1), PhysicalSize::new(i32::MAX as u32, 1))
+        (
+            LogicalSize::new(i32::MAX as u32, 1),
+            LogicalSize::new(i32::MAX as u32, 1),
+            PhysicalSize::new(i32::MAX as u32, 1),
+        )
     );
+}
+
+#[test]
+fn request_inner_size_rejects_tiled_maximized_fullscreen_and_latches_floating_size() {
+    let min = Some(LogicalSize::new(400, 300));
+    let max = Some(LogicalSize::new(1280, 900));
+    let ls = LogicalSize::new;
+    for states in [
+        XdgWindowStates::MAXIMIZED,
+        XdgWindowStates::FULLSCREEN,
+        XdgWindowStates::TILED_LEFT,
+        XdgWindowStates::TILED_RIGHT,
+        XdgWindowStates::TILED_TOP,
+        XdgWindowStates::TILED_BOTTOM,
+        XdgWindowStates::TILED_LEFT | XdgWindowStates::TILED_RIGHT,
+        XdgWindowStates::TILED_LEFT | XdgWindowStates::RESIZING,
+    ] {
+        let cfg = ConfirmedConfigure { states: XdgWindowStates::ACTIVATED | states, ..Default::default() };
+        assert!(!cfg.is_floating(), "{states:?} must not be floating");
+        assert_eq!(accept_requested_inner_size(ls(720, 540), true, Some(cfg), (None, None), true, min, max), (ls(720, 540), None));
+        assert_eq!(accept_requested_inner_size(ls(200, 1400), true, Some(cfg), (None, None), true, min, max), (ls(400, 900), None));
+    }
+
+    // Returning to floating with omitted or zero axes restores the latched floating size.
+    let max_cfg = ConfirmedConfigure { states: XdgWindowStates::ACTIVATED | XdgWindowStates::MAXIMIZED, ..Default::default() };
+    let mut pending = PendingConfigure { states: XdgWindowStates::ACTIVATED, ..Default::default() };
+    let (next, sz, out) = commit_pending_configure(6, &mut pending, Some(max_cfg), true, ls(1920, 1080), ls(720, 540), min, max);
+    assert!(next.is_floating() && out.resized && sz == ls(720, 540));
+
+    pending.new_size = (Some(0), Some(0));
+    assert_eq!(commit_pending_configure(6, &mut pending, Some(max_cfg), true, ls(1920, 1080), ls(720, 540), min, max).1, ls(720, 540));
+
+    // Partial floating configure supplies one axis and resolves the omitted axis from floating_size.
+    pending.new_size = (Some(1000), None);
+    assert_eq!(commit_pending_configure(6, &mut pending, Some(max_cfg), true, ls(1920, 1080), ls(720, 540), min, max).1, ls(1000, 540));
+
+    // Fixed-size (`!resizable`) untiling restores its latched floating size, not tiled size.
+    assert_eq!(commit_pending_configure(6, &mut pending, Some(max_cfg), false, ls(960, 1080), ls(640, 480), min, max).1, ls(640, 480));
+
+    // Pre-initial-configure updates both floating target and accepted size without rejecting.
+    assert_eq!(accept_requested_inner_size(ls(200, 1400), false, Some(max_cfg), (None, None), true, min, max), (ls(400, 900), Some(ls(400, 900))));
+}
+
+#[test]
+fn floating_interactive_resizing_updates_floating_size_while_tiled_resizing_preserves_it() {
+    let ls = LogicalSize::new;
+    // Floating `ACTIVATED | RESIZING` updates `floating_size`; subsequent `(0, 0)` keeps it.
+    let mut floating = ls(640, 640);
+    let mut pending = PendingConfigure {
+        new_size: (Some(900), Some(700)),
+        states: XdgWindowStates::ACTIVATED | XdgWindowStates::RESIZING,
+        ..Default::default()
+    };
+    let (c1, sz1, _) = commit_pending_configure(6, &mut pending, None, true, floating, floating, None, None);
+    assert!(c1.is_floating() && c1.states.preserves_omitted_size() && sz1 == ls(900, 700));
+    if c1.is_floating() { floating = sz1; }
+    assert_eq!(floating, ls(900, 700));
+    assert_eq!(
+        accept_requested_inner_size(ls(1200, 950), true, Some(c1), (Some(1000), Some(800)), true, None, None),
+        (ls(1200, 950), Some(ls(1000, 800)))
+    );
+    pending.new_size = (Some(0), Some(0));
+    pending.states = XdgWindowStates::ACTIVATED;
+    assert_eq!(commit_pending_configure(6, &mut pending, Some(c1), true, sz1, floating, None, None).1, ls(900, 700));
+
+    // Tiled `TILED_LEFT | RESIZING` leaves `floating_size` intact; subsequent `(0, 0)` restores it.
+    let mut tiled_floating = ls(640, 640);
+    let mut tiled_pending = PendingConfigure {
+        new_size: (Some(900), Some(700)),
+        states: XdgWindowStates::TILED_LEFT | XdgWindowStates::RESIZING,
+        ..Default::default()
+    };
+    let (c3, sz3, _) = commit_pending_configure(6, &mut tiled_pending, None, true, tiled_floating, tiled_floating, None, None);
+    assert!(!c3.is_floating() && sz3 == ls(900, 700));
+    if c3.is_floating() { tiled_floating = sz3; }
+    assert_eq!(tiled_floating, ls(640, 640));
+    tiled_pending.new_size = (Some(0), Some(0));
+    tiled_pending.states = XdgWindowStates::ACTIVATED;
+    assert_eq!(commit_pending_configure(6, &mut tiled_pending, Some(c3), true, sz3, tiled_floating, None, None).1, ls(640, 640));
+}
+
+#[test]
+fn request_inner_size_clamps_to_normalized_min_max_on_resizable_windows_and_allows_fixed_self_resize() {
+    let ls = LogicalSize::new;
+    let max_i32 = i32::MAX as u32;
+    let floating = Some(ConfirmedConfigure { states: XdgWindowStates::ACTIVATED, ..Default::default() });
+    let tiled = Some(ConfirmedConfigure { states: XdgWindowStates::ACTIVATED | XdgWindowStates::TILED_LEFT, ..Default::default() });
+    let min = Some(ls(400, 300));
+    let max_unbounded_h = Some(ls(1280, 0));
+
+    // Resizable clamps to normalized (min, max) while treating max == 0 as unbounded.
+    assert_eq!(accept_requested_inner_size(ls(200, 100), true, floating, (None, None), true, min, max_unbounded_h), (ls(400, 300), Some(ls(400, 300))));
+    assert_eq!(accept_requested_inner_size(ls(2000, 5000), true, floating, (None, None), true, min, max_unbounded_h), (ls(1280, 5000), Some(ls(1280, 5000))));
+    assert_eq!(accept_requested_inner_size(ls(0, u32::MAX), true, floating, (None, None), true, min, max_unbounded_h), (ls(400, max_i32), Some(ls(400, max_i32))));
+
+    // Inverted bounds normalize by clamping min down to max.
+    let (inv_min, inv_max) = (Some(ls(800, 500)), Some(ls(400, 300)));
+    assert_eq!(accept_requested_inner_size(ls(600, 400), true, floating, (None, None), true, inv_min, inv_max), (ls(400, 300), Some(ls(400, 300))));
+    assert_eq!(accept_requested_inner_size(ls(200, 200), true, floating, (None, None), true, inv_min, inv_max), (ls(400, 300), Some(ls(400, 300))));
+
+    // Fixed-size (`!resizable`) allows self-resize outside min/max (only clamping 1..=i32::MAX).
+    let max = Some(ls(1280, 720));
+    assert_eq!(accept_requested_inner_size(ls(200, 150), true, floating, (None, None), false, min, max), (ls(200, 150), Some(ls(200, 150))));
+    assert_eq!(accept_requested_inner_size(ls(1600, 900), true, floating, (None, None), false, min, max), (ls(1600, 900), Some(ls(1600, 900))));
+    assert_eq!(accept_requested_inner_size(ls(0, u32::MAX), true, floating, (None, None), false, min, max), (ls(1, max_i32), Some(ls(1, max_i32))));
+    assert_eq!(accept_requested_inner_size(ls(1600, 900), true, tiled, (None, None), false, min, max), (ls(1600, 900), None));
 }

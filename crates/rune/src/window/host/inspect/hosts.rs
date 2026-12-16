@@ -555,17 +555,12 @@ impl Host {
         active_drag_out: &mut Option<SyntheticDragOut>,
     ) -> Result<(), String> {
         if let Kind::Resize(dw, dh) = ev.kind {
-            let win = self.win.as_ref();
-            apply_live_inspect_resize(
-                self.app.rt_mut(),
+            let target = plan_live_inspect_resize(
+                self.app.rt().window_viewport(),
                 &mut self.inspect.resize_from,
                 (dw, dh),
-                |target| {
-                    if let Some(w) = win {
-                        let _ = crate::window::chrome::request_inner_size(&w.window, target);
-                    }
-                },
             );
+            self.request_live_inspect_resize(target, true);
             return Ok(());
         }
         let key = self.native_handle.key();
@@ -670,33 +665,64 @@ impl Host {
         request_inspect_host_redraw(self);
         true
     }
+
+    /// Requests a live inspector resize to `target` logical points.
+    ///
+    /// When the platform commits the resize synchronously (Wayland, returning `Some(phys)`), routes
+    /// `phys` through `Self::apply_immediate_resize` so the drawable surface and runtime viewport
+    /// stay aligned. Falls back to `rt.set_viewport(target, scale)` only when `request_inner_size`
+    /// returns `None` (async platforms or no live window).
+    pub(super) fn request_live_inspect_resize(&mut self, target: (f32, f32), redraw: bool) {
+        let applied = self
+            .win
+            .as_ref()
+            .and_then(|w| crate::window::chrome::request_inner_size(&w.window, target));
+        #[cfg(not(target_os = "macos"))]
+        if let Some(phys) = applied {
+            self.apply_immediate_resize(phys, redraw);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let _ = (applied, redraw);
+        let scale = self.app.rt().window_scale();
+        self.app.rt_mut().set_viewport(target, scale);
+    }
 }
 
-/// Applies one scripted `Kind::Resize(dw, dh)` step onto a live inspect-socket window runtime.
+/// Computes the clamped logical target size `[1.0, MAX_RESIZE_DIMENSION]` for one scripted
+/// `Kind::Resize(dw, dh)` step.
 ///
 /// `eased_input::resize` emits `(0, 0)` on the opening step followed by cumulative offsets from
-/// that starting size. Captures the current logical viewport into `resize_from` on `(0, 0)` (or
-/// lazily when a non-zero offset arrives without a preceding anchor), clamps the target size to
-/// `[1.0, MAX_RESIZE_DIMENSION]`, forwards the target to `request_size`, and updates `rt`'s
-/// viewport immediately.
-pub(super) fn apply_live_inspect_resize(
-    rt: &mut crate::runtime::RuntimeCore,
+/// that starting size. Captures `current_viewport` into `resize_from` on `(0, 0)` (or lazily when
+/// a non-zero offset arrives without a preceding anchor).
+pub(super) fn plan_live_inspect_resize(
+    current_viewport: (f32, f32),
     resize_from: &mut Option<(f32, f32)>,
     (dw, dh): (f32, f32),
-    request_size: impl FnOnce((f32, f32)),
-) {
+) -> (f32, f32) {
     let from = if (dw, dh) == (0.0, 0.0) {
-        let current = rt.window_viewport();
-        *resize_from = Some(current);
-        current
+        *resize_from = Some(current_viewport);
+        current_viewport
     } else {
-        *resize_from.get_or_insert_with(|| rt.window_viewport())
+        *resize_from.get_or_insert(current_viewport)
     };
     let clamp_axis = |base: f32, delta: f32| {
         let sum = if delta.is_nan() { base } else { base + delta };
         sum.clamp(1.0, MAX_RESIZE_DIMENSION)
     };
-    let target = (clamp_axis(from.0, dw), clamp_axis(from.1, dh));
+    (clamp_axis(from.0, dw), clamp_axis(from.1, dh))
+}
+
+/// Applies one scripted `Kind::Resize(dw, dh)` step onto a live inspect-socket window runtime when
+/// the platform commits resizes asynchronously (no immediate physical size returned).
+#[cfg(test)]
+pub(super) fn apply_live_inspect_resize(
+    rt: &mut crate::runtime::RuntimeCore,
+    resize_from: &mut Option<(f32, f32)>,
+    delta: (f32, f32),
+    request_size: impl FnOnce((f32, f32)),
+) {
+    let target = plan_live_inspect_resize(rt.window_viewport(), resize_from, delta);
     let scale = rt.window_scale();
     request_size(target);
     rt.set_viewport(target, scale);

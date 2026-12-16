@@ -402,3 +402,59 @@ fn live_inspect_offscreen_fallback_advances_or_disarms_without_busy_loop() {
     // disarms completely to `None` so the event loop sleeps until the wait's own deadline.
     assert_eq!(next_offscreen_fallback_at(false, t2), None);
 }
+
+#[test]
+fn live_inspect_resize_applies_immediate_wayland_surface_and_clamped_viewport() {
+    use super::plan_live_inspect_resize;
+    use crate::window::host::stepping::apply_immediate_resize;
+
+    // Pure anchor and clamping behavior of `plan_live_inspect_resize`.
+    let mut resize_from = None;
+    assert_eq!(plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (0.0, 0.0)), (800.0, 600.0));
+    assert_eq!(resize_from, Some((800.0, 600.0)));
+    assert_eq!(plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (200.0, 100.0)), (1000.0, 700.0));
+    assert_eq!(plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (f32::NAN, -1000.0)), (800.0, 1.0));
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (MAX_RESIZE_DIMENSION + 500.0, 0.0)),
+        (MAX_RESIZE_DIMENSION, 600.0)
+    );
+    resize_from = None;
+    assert_eq!(plan_live_inspect_resize((1000.0, 700.0), &mut resize_from, (50.0, -25.0)), (1050.0, 675.0));
+    assert_eq!(resize_from, Some((1000.0, 700.0)));
+
+    // Synchronous Wayland commit (`Some(phys)`) at 1.25x updates drawable and viewport together.
+    let mut rt = new_runtime((1000.0, 700.0), 1.25);
+    let mut surface = (1250u32, 875u32);
+    let mut frame_move = None;
+    let mut anchor = Some((1000.0, 700.0));
+    let target = plan_live_inspect_resize(rt.core().window_viewport(), &mut anchor, (-100.0, -99.0));
+    assert_eq!(target, (900.0, 601.0));
+    let changed = apply_immediate_resize(rt.core_mut(), &mut frame_move, (1125, 751), 1.25, |next| {
+        let resized = surface != next;
+        surface = next;
+        (resized, surface)
+    });
+    assert!(changed);
+    assert_eq!(surface, (1125, 751));
+    assert_eq!(rt.core().window_viewport(), (900.0, 600.8));
+
+    // When Wayland rejects/clamps a resize (e.g. tiled/maximized returning unchanged `phys`),
+    // both surface and viewport stay at the committed size rather than drifting to `target`.
+    let clamped_target = plan_live_inspect_resize(rt.core().window_viewport(), &mut anchor, (-300.0, -200.0));
+    assert_eq!(clamped_target, (700.0, 500.0));
+    let changed = apply_immediate_resize(rt.core_mut(), &mut frame_move, (1125, 751), 1.25, |next| {
+        let resized = surface != next;
+        surface = next;
+        (resized, surface)
+    });
+    assert!(!changed);
+    assert_eq!(surface, (1125, 751));
+    assert_eq!(rt.core().window_viewport(), (900.0, 600.8));
+
+    // Asynchronous platforms (`None`) still fall back to updating `rt` directly without touching `surface`.
+    let mut requested = None;
+    apply_live_inspect_resize(rt.core_mut(), &mut anchor, (-300.0, -200.0), |t| requested = Some(t));
+    assert_eq!(requested, Some((700.0, 500.0)));
+    assert_eq!(surface, (1125, 751));
+    assert_eq!(rt.core().window_viewport(), (700.0, 500.0));
+}

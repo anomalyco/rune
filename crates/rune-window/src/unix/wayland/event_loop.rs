@@ -171,6 +171,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             icon_manager: state.toplevel_icon_manager.clone(),
             toplevel_icon: None,
             size: initial_size,
+            floating_size: initial_size,
             min_inner_size: attrs.min_inner_size.map(|s| s.to_logical::<u32>(1.0)),
             max_inner_size: attrs.max_inner_size.map(|s| s.to_logical::<u32>(1.0)),
             scale_factor: 1.0,
@@ -564,12 +565,17 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                             if let Some(win) = self.state.borrow().windows.get(&window_id).cloned() {
                                 let mut st = win.lock().unwrap();
                                 let logical = final_phys.to_logical::<u32>(scale_factor);
-                                if let Some(accepted) = accept_requested_inner_size(
+                                let (floating_target, accepted) = accept_requested_inner_size(
                                     logical,
                                     st.initial_configure_done,
                                     st.last_configure,
                                     st.configured_resize_size,
-                                ) {
+                                    st.resizable,
+                                    st.min_inner_size,
+                                    st.max_inner_size,
+                                );
+                                if let Some(accepted) = accepted {
+                                    st.floating_size = floating_target;
                                     st.size = accepted;
                                     st.apply_window_geometry();
                                     st.apply_viewport();

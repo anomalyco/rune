@@ -64,6 +64,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
 
     pub(crate) size: LogicalSize<u32>,
+    pub(crate) floating_size: LogicalSize<u32>,
     pub(crate) min_inner_size: Option<LogicalSize<u32>>,
     pub(crate) max_inner_size: Option<LogicalSize<u32>>,
     pub(crate) scale_factor: f64,
@@ -250,6 +251,7 @@ impl WaylandWindowState {
             self.last_configure,
             self.resizable,
             self.size,
+            self.floating_size,
             self.min_inner_size,
             self.max_inner_size,
         );
@@ -257,6 +259,9 @@ impl WaylandWindowState {
             resolve_resize_bounds(next.states, incoming_size, self.configured_resize_size);
         self.last_configure = Some(next);
         self.size = target_size;
+        if next.is_floating() {
+            self.floating_size = target_size;
+        }
         self.apply_window_geometry();
         self.apply_viewport();
         self.reload_opaque_region();
