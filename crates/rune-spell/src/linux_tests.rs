@@ -366,3 +366,40 @@ fn manifest_gates_rune_hunspell_behind_hunspell_feature() {
         "rune must not force rune-spell/hunspell unconditionally on wasm32 when default-features = false"
     );
 }
+
+#[test]
+fn hunspell_compoundrule_ordinals_and_everyday_typo_suggestions() {
+    let ord_aff = b"SET UTF-8\nCOMPOUNDMIN 1\nONLYINCOMPOUND c\nCOMPOUNDRULE 2\nCOMPOUNDRULE n*1t\nCOMPOUNDRULE n*mp\n";
+    let ord_dic = b"7\n0/nm\n0th/pt\n1/n1\n1st/p\n1th/tc\n2/nm\n2nd/p\n";
+    let ord = hunspell::parse(ord_aff, ord_dic).expect("parse ordinal dict");
+    for valid in ["1st", "2nd", "11th", "21st", "22nd", "100th"] {
+        assert!(ord.check(valid), "expected valid ordinal: {valid}");
+    }
+    for invalid in ["1th", "11st", "21th"] {
+        assert!(!ord.check(invalid), "expected invalid ordinal: {invalid}");
+    }
+
+    let sug_aff = b"SET UTF-8\nTRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'\n";
+    let sug_dic = b"6\ntomorrow\ndisappoint\nrestaurant\nrhythm\nbridge\nWednesday\n";
+    let sug = hunspell::parse(sug_aff, sug_dic).expect("parse suggestion dict");
+    for (typo, expected) in [
+        ("tommorow", "tomorrow"),
+        ("dissapoint", "disappoint"),
+        ("restaraunt", "restaurant"),
+        ("rythym", "rhythm"),
+        ("brigde", "bridge"),
+        ("wednsday", "Wednesday"),
+    ] {
+        let got = hunspell::suggest(&[&sug], typo);
+        assert!(got.iter().any(|s| s == expected), "expected {expected:?} for {typo:?}, got {got:?}");
+    }
+    assert!(hunspell::suggest(&[&sug], "zzzzzz").is_empty());
+
+    let dir = TempDir::new("ngram-8885");
+    dir.write("en_US.aff", sug_aff);
+    dir.write("en_US.dic", sug_dic);
+    let backend = LinuxBackend::with_dirs(vec![dir.path().to_path_buf()], vec!["en-US".into()]);
+    let active = vec!["en-US".to_owned()];
+    assert!(backend.suggest(1, &active, "tommorow", || 1).iter().any(|s| s == "tomorrow"));
+    assert!(backend.suggest(1, &active, "rythym", || 1).iter().any(|s| s == "rhythm"));
+}

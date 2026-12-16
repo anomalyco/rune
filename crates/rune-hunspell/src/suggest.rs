@@ -1,5 +1,8 @@
-//! Bounded Hunspell suggestion generation (`REP`, `MAP`, `KEY`, `TRY` 1-edits, space splits)
+//! Bounded Hunspell suggestion generation (`REP`, `MAP`, `KEY`, `TRY` 1-edits, extended edits,
+//! space splits, and n-gram fallback)
 //! with `ICONV`/`OCONV`, deduplication, and `NOSUGGEST`/`FORBIDDENWORD`/`KEEPCASE` filtering.
+
+mod ngram;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -33,6 +36,7 @@ struct SuggestCtx<'a> {
     adapt: CaseAdapt,
     probes: usize,
     map_steps: usize,
+    has_single_word: bool,
     out: &'a mut Vec<String>,
 }
 
@@ -65,6 +69,7 @@ impl Dictionary {
             adapt: CaseAdapt::None,
             probes: MAX_SUGGEST_PROBES,
             map_steps: MAX_MAP_STEPS,
+            has_single_word: false,
             out,
         };
 
@@ -114,6 +119,14 @@ impl Dictionary {
                     self.suggest_pass(&conv, &mut ctx);
                 }
             }
+        }
+
+        if !ctx.has_single_word
+            && self.aff.max_ngram_sugs > 0
+            && ctx.out.len() < MAX_SUGGESTIONS
+            && conv.chars().nth(MAX_SUGGEST_CHARS).is_none()
+        {
+            self.ngram_suggest(&conv, kind, &mut ctx);
         }
     }
 
@@ -175,8 +188,24 @@ impl Dictionary {
             }
         }
 
-        // 6. Two-word space splits.
-        self.split_suggest(word, &chars, &mut buf, ctx);
+        // 6. Bounded non-adjacent transpositions, character moves, and doubled-pair collapses.
+        self.long_transpose_suggest(word, &chars, &mut buf, ctx);
+        if ctx.is_done() {
+            return;
+        }
+        self.move_char_suggest(word, &chars, &mut buf, ctx);
+        if ctx.is_done() {
+            return;
+        }
+        self.double_two_chars_suggest(word, &chars, &mut buf, ctx);
+        if ctx.is_done() {
+            return;
+        }
+
+        // 7. Two-word space splits (when allowed).
+        if !self.aff.no_split_sugs {
+            self.split_suggest(word, &chars, &mut buf, ctx);
+        }
     }
 
     fn rep_suggest(&self, word: &str, buf: &mut String, ctx: &mut SuggestCtx<'_>) {
@@ -412,6 +441,117 @@ impl Dictionary {
         }
     }
 
+    fn long_transpose_suggest(
+        &self,
+        word: &str,
+        chars: &[(usize, char)],
+        buf: &mut String,
+        ctx: &mut SuggestCtx<'_>,
+    ) {
+        let n = chars.len();
+        for i in 0..n {
+            let (bi, ci) = chars[i];
+            let ei = bi + ci.len_utf8();
+            let max_j = (i + 4).min(n.saturating_sub(1));
+            for j in (i + 2)..=max_j {
+                let (bj, cj) = chars[j];
+                if ci == cj {
+                    continue;
+                }
+                buf.clear();
+                buf.push_str(&word[..bi]);
+                buf.push(cj);
+                buf.push_str(&word[ei..bj]);
+                buf.push(ci);
+                buf.push_str(&word[bj + cj.len_utf8()..]);
+                self.try_candidate(buf, ctx);
+                if ctx.is_done() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn move_char_suggest(
+        &self,
+        word: &str,
+        chars: &[(usize, char)],
+        buf: &mut String,
+        ctx: &mut SuggestCtx<'_>,
+    ) {
+        let n = chars.len();
+        for i in 0..n {
+            let (bi, ci) = chars[i];
+            let ei = bi + ci.len_utf8();
+            if i >= 2 {
+                let min_t = i.saturating_sub(4);
+                for t in (min_t..=(i - 2)).rev() {
+                    let (bt, _) = chars[t];
+                    buf.clear();
+                    buf.push_str(&word[..bt]);
+                    buf.push(ci);
+                    buf.push_str(&word[bt..bi]);
+                    buf.push_str(&word[ei..]);
+                    if buf.as_str() != word {
+                        self.try_candidate(buf, ctx);
+                        if ctx.is_done() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let max_t = (i + 4).min(n.saturating_sub(1));
+            for t in (i + 2)..=max_t {
+                let (bt, ct) = chars[t];
+                let et = bt + ct.len_utf8();
+                buf.clear();
+                buf.push_str(&word[..bi]);
+                buf.push_str(&word[ei..et]);
+                buf.push(ci);
+                buf.push_str(&word[et..]);
+                if buf.as_str() != word {
+                    self.try_candidate(buf, ctx);
+                    if ctx.is_done() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn double_two_chars_suggest(
+        &self,
+        word: &str,
+        chars: &[(usize, char)],
+        buf: &mut String,
+        ctx: &mut SuggestCtx<'_>,
+    ) {
+        let n = chars.len();
+        for span in [2usize, 3] {
+            if n < span * 2 {
+                continue;
+            }
+            for i in 0..=(n - span * 2) {
+                let b0 = chars[i].0;
+                let b1 = chars[i + span].0;
+                let b2 = if i + span * 2 < n {
+                    chars[i + span * 2].0
+                } else {
+                    word.len()
+                };
+                if word[b0..b1] == word[b1..b2] {
+                    buf.clear();
+                    buf.push_str(&word[..b1]);
+                    buf.push_str(&word[b2..]);
+                    self.try_candidate(buf, ctx);
+                    if ctx.is_done() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     fn split_suggest(
         &self,
         word: &str,
@@ -486,15 +626,20 @@ impl Dictionary {
         any
     }
 
-    fn emit_suggestion(&self, cand: &str, ctx: &mut SuggestCtx<'_>) {
+    fn emit_suggestion(&self, cand: &str, ctx: &mut SuggestCtx<'_>) -> bool {
         let Some(converted) = self.aff.oconv.apply(cand) else {
-            return;
+            return false;
         };
         if converted.as_ref() == ctx.raw_input {
-            return;
+            return false;
         }
         if !ctx.out.iter().any(|existing| existing.as_str() == converted.as_ref()) {
+            if !converted.contains(' ') {
+                ctx.has_single_word = true;
+            }
             ctx.out.push(converted.into_owned());
+            return true;
         }
+        false
     }
 }

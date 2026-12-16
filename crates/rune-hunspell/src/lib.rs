@@ -10,10 +10,11 @@
 //!   by their first (`PFX`) or last (`SFX`) UTF-8 byte for fast stripping.
 //! - Checking supports `ICONV`, capitalization folding (honoring `KEEPCASE`), `FORBIDDENWORD`,
 //!   `NEEDAFFIX`, 1- and 2-fold `PFX`/`SFX` stripping with cross-product, continuation flags, and
-//!   `CIRCUMFIX`, `BREAK` splitting, and bounded `COMPOUND` checking.
-//! - Suggestions support `REP`, `MAP`, `KEY`, `TRY` 1-edit operations (delete, transpose,
-//!   replace, insert), two-word space splits, `OCONV`, deduplication, and `NOSUGGEST` /
-//!   `FORBIDDENWORD` filtering.
+//!   `CIRCUMFIX`, `BREAK` splitting, and bounded `COMPOUND` / `COMPOUNDRULE` checking.
+//! - Suggestions support `REP`, `MAP`, `KEY`, `TRY` 1-edit operations (delete, adjacent/long
+//!   transpose, character move, doubled-pair collapse, replace, insert), two-word space splits
+//!   (honoring `NOSPLITSUGS`), bounded n-gram fallback (honoring `MAXNGRAMSUGS`, `MAXDIFF`, and
+//!   `ONLYMAXDIFF`), `OCONV`, deduplication, and `NOSUGGEST` / `FORBIDDENWORD` filtering.
 
 #![no_std]
 #![forbid(unsafe_code)]

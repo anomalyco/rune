@@ -16,6 +16,12 @@ pub(crate) const MAX_REP_RULES: usize = 65_536;
 pub(crate) const MAX_MAP_GROUPS: usize = 4_096;
 /// Maximum number of `BREAK` rules.
 pub(crate) const MAX_BREAK_RULES: usize = 1_024;
+/// Maximum number of `COMPOUNDRULE` patterns.
+pub(crate) const MAX_COMPOUND_RULES: usize = 4_096;
+/// Maximum total number of compiled atoms across all `COMPOUNDRULE` patterns.
+pub(crate) const MAX_COMPOUND_RULE_ATOMS: usize = 65_536;
+/// Maximum number of atoms in a single `COMPOUNDRULE` pattern.
+pub(crate) const MAX_COMPOUND_ATOMS_PER_RULE: usize = 256;
 /// Maximum UTF-8 byte length of an expanded `ICONV`/`OCONV` output or checked word.
 pub(crate) const MAX_WORD_BYTES: usize = 4_096;
 /// Maximum number of distinct deduplicated flag sets (fits in `u16`).
