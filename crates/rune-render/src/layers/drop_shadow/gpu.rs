@@ -5,7 +5,7 @@ use std::hash::Hasher;
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::pipelines::{DropShadowPipelines, make_accum_texture, make_r8_texture};
 use super::{
@@ -43,8 +43,8 @@ pub(super) fn can_hit_cached_blur(
 }
 
 #[inline]
-pub(super) fn can_park_sync(sync: &TargetEncodeSync, allow_park: bool) -> bool {
-    allow_park && !sync_busy(sync)
+pub(super) fn can_park_sync(sync: &TargetEncodeSync, borrowed_read: bool, allow_park: bool) -> bool {
+    allow_park && !borrowed_read && !sync_busy(sync)
 }
 
 /// Content-based key for a cached `R8Unorm` blurred-alpha texture. Translation-invariant whenever
@@ -75,6 +75,8 @@ pub(super) struct CachedAlphaBlur {
     pub(super) out_bind: Option<(u64, rune_gpu::BindGroup)>,
     /// Cached single-blur composite `@group(1)` (`blur0 = self.view`, `blur1..3 = dummy`).
     pub(super) single_composite_bind: Option<(u64, rune_gpu::BindGroup)>,
+    /// Set if sampled from a caller-owned pass without a tracked encoder: drop instead of parking on eviction.
+    pub(super) borrowed_read: AtomicBool,
 }
 
 impl CachedAlphaBlur {
@@ -109,14 +111,15 @@ pub(super) enum CompositeBindRef {
     Zero,
     /// Exactly 1 blurred slot: reuses `cache[cache_idx].single_composite_bind`.
     Single(usize),
-    /// 2..=4 blurred slots: owned bind group for this frame.
-    Multi(rune_gpu::BindGroup),
+    /// 2..=4 blurred slots (or accum final): owned bind group plus sampled blur cache indices.
+    Multi { bind: rune_gpu::BindGroup, cache_indices: [Option<usize>; MAX_DROP_SHADOW_BLUR_SLOTS] },
 }
 
 /// One painter-order accumulation batch (up to 4 distinct sigmas) for layers with >4 distinct sigmas.
 pub(super) struct AccumBatch {
     pub(super) comp_uniform_idx: usize,
     pub(super) comp_bind: rune_gpu::BindGroup,
+    pub(super) cache_indices: [Option<usize>; MAX_DROP_SHADOW_BLUR_SLOTS],
 }
 
 /// Scratch RGBA shadow-accumulation target used only when a layer has >4 distinct non-zero sigmas.
@@ -126,6 +129,7 @@ pub(super) struct DropShadowAccum {
     pub(super) used: [f32; 2],
     pub(super) batches: Vec<AccumBatch>,
     pub(super) encode_sync: Arc<TargetEncodeSync>,
+    pub(super) borrowed_read: AtomicBool,
 }
 
 pub struct ActiveDropShadow {
@@ -146,6 +150,9 @@ pub struct DropShadowState {
     pub(super) work_r8: Option<WorkR8>,
     pub active: Vec<ActiveDropShadow>,
     pub(super) scratch: DropShadowScratch,
+    pub(super) borrowed_read_pending: AtomicBool,
+    clock: u64,
+    last_layer_stamp: u64,
     last_blur_gen: u64,
     last_comp_gen: u64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -164,6 +171,18 @@ impl DropShadowState {
     }
 
     #[inline]
+    pub(super) fn advance_clock(&mut self, layer_stamp: u64, force_advance: bool) -> u64 {
+        let layer_advanced = layer_stamp > self.last_layer_stamp;
+        self.last_layer_stamp = self.last_layer_stamp.max(layer_stamp);
+        self.clock = if force_advance || layer_advanced {
+            self.clock.saturating_add(1).max(layer_stamp)
+        } else {
+            self.clock.max(layer_stamp)
+        };
+        self.clock
+    }
+
+    #[inline]
     fn has_unsubmitted_work(&self) -> bool {
         self.cache.iter().any(|e| sync_busy(&e.encode_sync))
             || self.work_r8.as_ref().is_some_and(|w| sync_busy(&w.encode_sync))
@@ -171,7 +190,8 @@ impl DropShadowState {
     }
 
     pub fn release_targets(&mut self) {
-        if self.has_unsubmitted_work() && let Some(p) = self.pipelines.as_mut() {
+        let borrowed = self.borrowed_read_pending.swap(false, Ordering::AcqRel);
+        if (self.has_unsubmitted_work() || borrowed) && let Some(p) = self.pipelines.as_mut() {
             p.mark_rotate_pending();
         }
         self.active = Vec::new();
@@ -277,7 +297,9 @@ impl DropShadowState {
                 && (dead_unconfirmed || current_stamp.saturating_sub(e.last_used) > BLUR_CACHE_GRACE_FRAMES);
             if expired {
                 let old = self.cache.swap_remove(i);
-                if can_park_sync(&old.encode_sync, allow_park) { self.park_r8(old.texture, old.view, current_stamp); }
+                if can_park_sync(&old.encode_sync, old.borrowed_read.load(Ordering::Acquire), allow_park) {
+                    self.park_r8(old.texture, old.view, current_stamp);
+                }
             } else {
                 i += 1;
             }
@@ -290,7 +312,9 @@ impl DropShadowState {
             else { break; };
             let old = self.cache.swap_remove(victim);
             total_bytes = total_bytes.saturating_sub(old.bytes());
-            if can_park_sync(&old.encode_sync, allow_park) { self.park_r8(old.texture, old.view, current_stamp); }
+            if can_park_sync(&old.encode_sync, old.borrowed_read.load(Ordering::Acquire), allow_park) {
+                self.park_r8(old.texture, old.view, current_stamp);
+            }
         }
     }
 
@@ -450,35 +474,71 @@ impl Renderer {
         }
     }
 
+    /// Advances idle reclamation on kept non-shadow frames that bypass `prepare_drop_shadows`.
+    #[inline]
+    pub(in crate::layers) fn tick_drop_shadow_idle(&mut self) {
+        if !self.layers.drop_shadow.has_targets()
+            || !self.layers.drop_shadow.active.is_empty()
+            || !self.layers.pending_drop_shadows.is_empty()
+        {
+            return;
+        }
+        self.tick_drop_shadow_idle_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tick_drop_shadow_idle_cold(&mut self) {
+        self.layers.encode_tracker.prune_finished();
+        let rotate_in_flight = self.take_drop_shadow_in_flight();
+        let layer_stamp = self.layers.frame_stamp;
+        let ds = &mut self.layers.drop_shadow;
+        let stamp = ds.advance_clock(layer_stamp, true);
+        ds.trim_cache(stamp, false);
+        let _ = ds.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
+        ds.spare_accum.clear();
+        ds.trim_idle_work(stamp, rotate_in_flight);
+        if rotate_in_flight && let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); }
+        if !ds.has_targets() { ds.scratch.clear_and_shrink(); }
+    }
+
+    #[inline]
+    fn take_drop_shadow_in_flight(&self) -> bool {
+        self.layers.drop_shadow.borrowed_read_pending.swap(false, Ordering::AcqRel)
+            || self.uploads.unsubmitted_flush.load(Ordering::Acquire)
+            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0
+            || self.layers.drop_shadow.has_unsubmitted_work()
+    }
+
     /// Prepares cached/fresh `R8Unorm` blur targets and uploads dynamic uniform blocks for all
     /// visible `LAYER_DROP_SHADOW_PARAM` layers in the current frame.
     pub fn prepare_drop_shadows(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, instances: &[Instance]) {
         self.layers.encode_tracker.prune_finished();
-        let rotate_in_flight = self.uploads.unsubmitted_flush.load(Ordering::Acquire)
-            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0
-            || self.layers.drop_shadow.has_unsubmitted_work();
-        let stamp = self.layers.frame_stamp;
+        let rotate_in_flight = self.take_drop_shadow_in_flight();
+        let stamp = self.layers.drop_shadow.advance_clock(self.layers.frame_stamp, false);
         let allow_spare = !rotate_in_flight;
         let mut active = std::mem::take(&mut self.layers.drop_shadow.active);
         for mut a in active.drain(..) {
-            if let Some(acc) = a.accum.take() && can_park_sync(&acc.encode_sync, allow_spare) {
+            if let Some(acc) = a.accum.take()
+                && can_park_sync(&acc.encode_sync, acc.borrowed_read.load(Ordering::Acquire), allow_spare)
+            {
                 self.layers.drop_shadow.park_accum(acc.texture, acc.view, stamp);
             }
             self.layers.drop_shadow.scratch.recycle_blur_jobs(a.blur_jobs);
         }
         self.layers.drop_shadow.active = active;
-        self.layers.drop_shadow.trim_cache(stamp, allow_spare);
-        let _ = self.layers.drop_shadow.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
-
         let has_any = self.layers.plan.iter().enumerate().any(|(i, l)| {
             l.drop_shadow.is_some()
                 && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. } | Disposition::Cached { .. }))
         });
+        self.layers.drop_shadow.trim_cache(stamp, allow_spare && has_any);
+        let _ = self.layers.drop_shadow.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
         if !has_any || self.max_texture_dim == 0 || self.layers.drop_shadow.pipelines.is_none() {
             let ds = &mut self.layers.drop_shadow;
             ds.spare_accum.clear();
             ds.trim_idle_work(stamp, rotate_in_flight);
             if rotate_in_flight && let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); }
+            if !has_any && !ds.has_targets() { ds.scratch.clear_and_shrink(); }
             return;
         }
         let (lost_gen, error_gen, device_lost) = (
@@ -516,8 +576,8 @@ impl Renderer {
                 if !(pad.is_finite() && padded[0].is_finite() && padded[1].is_finite() && padded[0] > 0.0 && padded[1] > 0.0
                     && raw_reduced[0].is_finite() && raw_reduced[1].is_finite() && raw_reduced[0] > 0.0 && raw_reduced[1] > 0.0)
                 { layer_valid = false; break; }
-                let reduced = [raw_reduced[0].min(max_dim as f32), raw_reduced[1].min(max_dim as f32)];
-                let Some(want) = checked_bucket_r8(reduced, max_dim) else { layer_valid = false; break; };
+                let Some(want) = checked_bucket_r8(raw_reduced, max_dim) else { layer_valid = false; break; };
+                let reduced = raw_reduced;
                 let scale = [padded[0] / reduced[0], padded[1] / reduced[1]];
                 if !(scale[0].is_finite() && scale[1].is_finite() && scale[0] > 0.0 && scale[1] > 0.0) { layer_valid = false; break; }
                 all_blur_map[slot] = [pad, 1.0 / scale[0], 1.0 / scale[1], 0.0];
@@ -541,6 +601,7 @@ impl Renderer {
                 ds.cache.push(CachedAlphaBlur {
                     texture, view, key, encode_sync: Arc::new(TargetEncodeSync::default()),
                     last_used: stamp, lost_gen, error_gen, out_bind: None, single_composite_bind: None,
+                    borrowed_read: AtomicBool::new(false),
                 });
                 all_cache_indices[slot] = Some(cache_idx);
                 layer_work = merge_work(layer_work, want);
@@ -599,7 +660,7 @@ impl Renderer {
             let force_new = rotate_in_flight || ds.work_r8.as_ref().is_some_and(|w| sync_busy(&w.encode_sync));
             let fits = ds.work_r8.as_ref().is_some_and(|w| r8_dims_fit([w.texture.width(), w.texture.height()], want_work));
             if force_new || !fits {
-                if let Some(old) = ds.work_r8.take() && can_park_sync(&old.encode_sync, allow_spare) {
+                if let Some(old) = ds.work_r8.take() && can_park_sync(&old.encode_sync, false, allow_spare) {
                     ds.park_r8(old.texture, old.view, stamp);
                 }
                 let (texture, view) = ds.alloc_r8(device, want_work, allow_spare);
@@ -640,12 +701,13 @@ impl Renderer {
                 let cache = &self.layers.drop_shadow.cache;
                 let batches = batch_slice.iter().map(|b| {
                     let views = std::array::from_fn(|slot| b.cache_indices[slot].map_or(&pipes.dummy_view, |ci| &cache[ci].view));
-                    AccumBatch { comp_uniform_idx: b.comp_uniform_idx, comp_bind: pipes.make_composite_bind(device, views) }
+                    AccumBatch { comp_uniform_idx: b.comp_uniform_idx, comp_bind: pipes.make_composite_bind(device, views), cache_indices: b.cache_indices }
                 }).collect();
-                let comp_bind = CompositeBindRef::Multi(pipes.make_composite_bind(
-                    device, [&view, &pipes.dummy_view, &pipes.dummy_view, &pipes.dummy_view],
-                ));
-                (comp_bind, Some(DropShadowAccum { texture, view, used: acc_spec.used, batches, encode_sync: Arc::new(TargetEncodeSync::default()) }))
+                let comp_bind = CompositeBindRef::Multi {
+                    bind: pipes.make_composite_bind(device, [&view, &pipes.dummy_view, &pipes.dummy_view, &pipes.dummy_view]),
+                    cache_indices: [None; MAX_DROP_SHADOW_BLUR_SLOTS],
+                };
+                (comp_bind, Some(DropShadowAccum { texture, view, used: acc_spec.used, batches, encode_sync: Arc::new(TargetEncodeSync::default()), borrowed_read: AtomicBool::new(false) }))
             } else {
                 let comp_bind = match item.distinct_count {
                     0 => {
@@ -670,7 +732,7 @@ impl Renderer {
                         let pipes = self.layers.drop_shadow.pipelines.as_ref().unwrap();
                         let cache = &self.layers.drop_shadow.cache;
                         let views = std::array::from_fn(|slot| item.blur_cache_indices[slot].map_or(&pipes.dummy_view, |ci| &cache[ci].view));
-                        CompositeBindRef::Multi(pipes.make_composite_bind(device, views))
+                        CompositeBindRef::Multi { bind: pipes.make_composite_bind(device, views), cache_indices: item.blur_cache_indices }
                     }
                 };
                 (comp_bind, None)

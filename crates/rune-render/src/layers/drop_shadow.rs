@@ -98,10 +98,14 @@ pub(super) fn r8_dims_fit(have: [u32; 2], want: [u32; 2]) -> bool {
 
 #[inline]
 pub(super) fn checked_viewport(used: [f32; 2], target_size: [u32; 2]) -> Option<[f32; 2]> {
-    if target_size[0] == 0 || target_size[1] == 0 || !used[0].is_finite() || !used[1].is_finite() || used[0] <= 0.0 || used[1] <= 0.0 {
+    if target_size[0] == 0 || target_size[1] == 0
+        || !used[0].is_finite() || !used[1].is_finite()
+        || used[0] <= 0.0 || used[1] <= 0.0
+        || used[0] > target_size[0] as f32 || used[1] > target_size[1] as f32
+    {
         return None;
     }
-    Some([used[0].min(target_size[0] as f32), used[1].min(target_size[1] as f32)])
+    Some(used)
 }
 
 #[inline]
@@ -594,7 +598,7 @@ pub(super) fn build_composite_plan(
     if !(acc_lo[0].is_finite() && acc_lo[1].is_finite() && acc_hi[0].is_finite() && acc_hi[1].is_finite()) { return None; }
     let acc_span = [(acc_hi[0] - acc_lo[0]).max(1.0), (acc_hi[1] - acc_lo[1]).max(1.0)];
     if !(acc_span[0].is_finite() && acc_span[1].is_finite()) { return None; }
-    let acc_used = [acc_span[0].min(max_dim as f32), acc_span[1].min(max_dim as f32)];
+    let acc_used = acc_span;
     checked_bucket_r8(acc_used, max_dim)?;
     let acc_scale = [acc_span[0] / acc_used[0], acc_span[1] / acc_used[1]];
     if !(acc_scale[0].is_finite() && acc_scale[1].is_finite() && acc_scale[0] > 0.0 && acc_scale[1] > 0.0) { return None; }
@@ -685,13 +689,8 @@ pub(super) fn compute_content_bounds(
                     plan_cursor += 1;
                 }
                 let parent_hidden = stack.last().is_some_and(|s| s.hidden);
-                let mut bounds = [
-                    inst.rect[0],
-                    inst.rect[1],
-                    inst.rect[0] + inst.rect[2],
-                    inst.rect[1] + inst.rect[3],
-                ];
-                let mut has_bounds = bounds[2] > bounds[0] && bounds[3] > bounds[1];
+                let mut bounds = [inst.rect[0], inst.rect[1], inst.rect[0] + inst.rect[2], inst.rect[1] + inst.rect[3]];
+                let mut has_bounds = bounds.iter().all(|v| v.is_finite()) && bounds[2] > bounds[0] && bounds[3] > bounds[1];
                 let (clip, grow, reach, turn, hidden) = if let Some(cl) = cl {
                     if let Some(ds_i) = cl.drop_shadow
                         && let Some(cd) = pending_drop_shadows.get(ds_i)
@@ -711,7 +710,7 @@ pub(super) fn compute_content_bounds(
                     let rx = cl.motion_blur_reach[0].ceil();
                     let ry = cl.motion_blur_reach[1].ceil();
                     let [dsl, dst, dsr, dsb] = cl.drop_shadow_reach.map(f32::ceil);
-                    let empty_clip = !(cl.clip[2] > cl.clip[0] && cl.clip[3] > cl.clip[1]);
+                    let empty_clip = !cl.clip.iter().all(|v| v.is_finite()) || !(cl.clip[2] > cl.clip[0] && cl.clip[3] > cl.clip[1]);
                     let hidden = parent_hidden
                         || cl.opacity == 0.0
                         || empty_clip
@@ -719,7 +718,7 @@ pub(super) fn compute_content_bounds(
                     (cl.clip, grow, [rx + dsl, ry + dst, rx + dsr, ry + dsb], cl.turn, hidden)
                 } else {
                     let turn = inst.layer_transform();
-                    let empty_clip = !(inst.clip[2] > inst.clip[0] && inst.clip[3] > inst.clip[1]);
+                    let empty_clip = !inst.clip.iter().all(|v| v.is_finite()) || !(inst.clip[2] > inst.clip[0] && inst.clip[3] > inst.clip[1]);
                     let hidden = parent_hidden
                         || inst.fill[3] <= 0.0
                         || empty_clip
@@ -733,12 +732,11 @@ pub(super) fn compute_content_bounds(
                 if scope.hidden || !scope.has_bounds {
                     continue;
                 }
-                let mut b = [
-                    scope.bounds[0] - scope.grow,
-                    scope.bounds[1] - scope.grow,
-                    scope.bounds[2] + scope.grow,
-                    scope.bounds[3] + scope.grow,
-                ];
+                if !scope.grow.is_finite() || !scope.reach.iter().all(|v| v.is_finite()) || !scope.clip.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let mut b = [scope.bounds[0] - scope.grow, scope.bounds[1] - scope.grow, scope.bounds[2] + scope.grow, scope.bounds[3] + scope.grow];
+                if !b.iter().all(|v| v.is_finite()) { continue; }
                 let [rl, rt, rr, rb] = scope.reach;
                 if scope.turn.is_none() {
                     b = [
@@ -764,7 +762,12 @@ pub(super) fn compute_content_bounds(
                 }
             }
             _ => {
-                if stack.last().is_some_and(|s| s.hidden) {
+                if stack.last().is_some_and(|s| s.hidden)
+                    || !inst.rect.iter().all(|v| v.is_finite())
+                    || !inst.clip.iter().all(|v| v.is_finite())
+                    || !inst.params[..3].iter().all(|v| v.is_finite())
+                    || (inst.uv[2] < 0.0 && !inst.uv.iter().all(|v| v.is_finite()))
+                {
                     continue;
                 }
                 let (x0, y0, x1, y1) = inst.layer_bounds_non_scope();

@@ -347,7 +347,10 @@ fn dimension_and_viewport_guards_fail_closed() {
     assert_eq!(checked_viewport([f32::INFINITY, 10.0], [64, 64]), None);
     assert_eq!(checked_viewport([10.0, 10.0], [0, 64]), None);
     assert_eq!(checked_viewport([10.0, 10.0], [64, 0]), None);
-    assert_eq!(checked_viewport([200.0, 30.0], [128, 64]), Some([128.0, 30.0]));
+    assert_eq!(checked_viewport([200.0, 30.0], [128, 64]), None);
+    assert_eq!(checked_viewport([30.0, 65.0], [128, 64]), None);
+    assert_eq!(checked_viewport([128.0, 64.0], [128, 64]), Some([128.0, 64.0]));
+    assert_eq!(checked_viewport([100.0, 30.0], [128, 64]), Some([100.0, 30.0]));
 
     assert!(r8_dims_fit([64, 64], [64, 64]));
     assert!(r8_dims_fit([128, 64], [64, 64]));
@@ -367,6 +370,7 @@ fn dimension_and_viewport_guards_fail_closed() {
         ([0.0, 0.0, f32::INFINITY, 64.0], [0.0, 0.0], 256),
         ([f32::MAX, 0.0, f32::MAX, 64.0], [0.0, 0.0], 256),
         ([0.0, 0.0, 64.0, 64.0], [f32::INFINITY, 0.0], 256),
+        ([0.0, 0.0, 300.0, 64.0], [0.0, 0.0], 256),
     ] {
         assert!(build_composite_plan(
             &draw6, rect, origin, cap, distinct6, &map6,
@@ -376,13 +380,26 @@ fn dimension_and_viewport_guards_fail_closed() {
     }
     assert!(comp_u.is_empty() && batches.is_empty());
 
-    // `compute_content_bounds` ignores non-finite instance rects.
+    // `compute_content_bounds` ignores non-finite rects, params, and uv before `layer_bounds_non_scope`.
     let draw = sample_draw(&[4.0]);
-    let plan = vec![make_layer(0, 3, None)];
+    let mut nan_grow = rect_inst([20.0, 20.0, 10.0, 10.0]);
+    nan_grow.params[2] = f32::NAN;
+    let mut inf_rot = rect_inst([20.0, 20.0, 10.0, 10.0]);
+    inf_rot.params[0] = f32::INFINITY;
+    let mut nan_uv = rect_inst([20.0, 20.0, 10.0, 10.0]);
+    nan_uv.uv = [f32::NAN, 0.0, -1.0, 1.0];
+    let mut bad_child_layer = make_layer(5, 7, Some(0));
+    bad_child_layer.blur = f32::NAN;
+    let plan = vec![make_layer(0, 8, None), bad_child_layer];
     let instances = vec![
         Instance::begin_layer([16.0, 16.0, 64.0, 48.0], NO_CLIP, Default::default()),
         rect_inst([f32::NAN, f32::NAN, 100.0, 100.0]),
         rect_inst([f32::INFINITY, 0.0, 10.0, 10.0]),
+        nan_grow,
+        inf_rot,
+        Instance::begin_layer([f32::NAN, 0.0, 10.0, 10.0], NO_CLIP, Default::default()),
+        nan_uv,
+        Instance::end_layer(),
         Instance::end_layer(),
     ];
     let mut stack = Vec::new();
@@ -395,16 +412,31 @@ fn target_encode_sync_guards_cache_hit_and_parking() {
     let sync = TargetEncodeSync::default();
     assert!(!can_hit_cached_blur(&sync, 0, 0, 0, 0, false));
     assert!(!can_hit_cached_blur(&sync, 0, 0, 0, 0, true));
-    assert!(can_park_sync(&sync, true));
-    assert!(!can_park_sync(&sync, false));
+    assert!(can_park_sync(&sync, false, true));
+    assert!(!can_park_sync(&sync, false, false));
+    assert!(!can_park_sync(&sync, true, true));
 
     sync.on_record(1);
     assert!(!can_hit_cached_blur(&sync, 0, 0, 0, 0, false));
-    assert!(!can_park_sync(&sync, true));
+    assert!(!can_park_sync(&sync, false, true));
 
     let read_sync = TargetEncodeSync::default();
     read_sync.on_read();
-    assert!(!can_park_sync(&read_sync, true));
+    assert!(!can_park_sync(&read_sync, false, true));
+}
+
+#[test]
+fn drop_shadow_clock_advances_on_kept_frames_without_layer_stamp_progress() {
+    let mut ds = super::DropShadowState::default();
+    assert_eq!(ds.advance_clock(1, false), 1);
+    assert_eq!(ds.advance_clock(1, false), 1);
+    assert_eq!(ds.advance_clock(2, false), 2);
+    // Kept-layer ticks advance even when `layers.frame_stamp` stays frozen at 2.
+    assert_eq!(ds.advance_clock(2, true), 3);
+    assert_eq!(ds.advance_clock(2, true), 4);
+    // Next real prepare frame (layer_stamp 2 -> 3) still advances by 1 past clock=4.
+    assert_eq!(ds.advance_clock(3, false), 5);
+    assert_eq!(ds.advance_clock(3, false), 5);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -437,7 +469,6 @@ fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idle() {
-    use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use super::LAYER_DROP_SHADOW_PARAM;
 
@@ -498,18 +529,66 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     assert!(renderer.layers.drop_shadow.spare_r8.is_empty());
     drop((enc1, enc2));
 
-    // Explicit `has_unsubmitted_readers()` rotates even when `unsubmitted_flush == false` and `outstanding_encoders == 0`.
-    renderer.uploads.unsubmitted_flush.store(false, Ordering::Release);
-    let entry_sync = renderer.layers.drop_shadow.cache.first().map(|e| Arc::clone(&e.encode_sync));
-    if let Some(sync) = entry_sync {
-        let mut enc3 = device.create_command_encoder(&Default::default());
-        renderer.layers.encode_tracker.record_reader(&mut enc3, sync);
-        let staging = renderer.uploads.staging(&device, &queue);
-        renderer.prepare_drop_shadows(&device, &staging, &instances);
-        let (bg5, cg5, bb5, cb5, wt5) = snap(&renderer);
-        assert!(bg5 != bg4 && cg5 != cg4 && bb5 != bb4 && cb5 != cb4 && wt5 != wt4);
-        drop((enc3, bb5, cb5, wt5));
+    // Submit one frame so the blur entry is confirmed, then exercise the real production
+    // `encode_drop_shadow_blurs` reader-recording path on a cache hit without `flush_uploads`.
+    renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
+    let mut enc_sub = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_sub, &view, [0.0, 0.0, 0.0, 1.0]);
+    let _ = renderer.submit(&queue, enc_sub);
+    let _ = rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely());
+    renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
+    let ci = renderer.layers.drop_shadow.cache.iter().position(|e| e.encode_sync.is_confirmed()).expect("confirmed blur");
+    assert!(renderer.layers.drop_shadow.active[0].blur_jobs.is_empty(), "expected cache hit");
+    assert_eq!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire), 0);
+    assert!(!renderer.uploads.unsubmitted_flush.load(Ordering::Acquire));
+    let (cg_hit, cb_hit) = {
+        let p = renderer.layers.drop_shadow.pipelines.as_ref().unwrap();
+        (p.comp_slab_gen, p.comp_uniforms.clone_handle())
+    };
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    let mut recorded = Vec::new();
+    let target0 = renderer.layers.targets[0].as_ref().expect("layer target");
+    renderer.encode_drop_shadow_blurs(&mut enc3, 0, target0, &mut recorded);
+    assert!(renderer.layers.drop_shadow.cache[ci].encode_sync.has_unsubmitted_readers());
+    let staging_hit = renderer.uploads.staging(&device, &queue);
+    renderer.prepare_drop_shadows(&device, &staging_hit, &instances);
+    {
+        let ds = &renderer.layers.drop_shadow;
+        let p = ds.pipelines.as_ref().unwrap();
+        assert!(p.comp_slab_gen != cg_hit && p.comp_uniforms.clone_handle() != cb_hit);
+        assert!(p.blur_rotate_pending && ds.work_r8.is_none() && ds.spare_r8.is_empty());
     }
+    drop((enc3, cb_hit));
+    assert!(!renderer.layers.drop_shadow.cache[ci].encode_sync.has_unsubmitted_readers());
+
+    // Separate borrowed-pass encoder (`draw_range`) also rotates uniforms and blocks parking.
+    let (cg_b, cb_b) = {
+        let p = renderer.layers.drop_shadow.pipelines.as_ref().unwrap();
+        (p.comp_slab_gen, p.comp_uniforms.clone_handle())
+    };
+    let mut enc4 = device.create_command_encoder(&Default::default());
+    {
+        let mut rpass = enc4.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: Some("borrowed drop shadow read"),
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &view, depth_slice: None, resolve_target: None,
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        renderer.draw_range(&mut rpass, crate::OFFSCREEN_FORMAT, 0..instances.len() as u32);
+    }
+    assert!(renderer.layers.drop_shadow.borrowed_read_pending.load(Ordering::Acquire));
+    assert!(renderer.layers.drop_shadow.cache[ci].borrowed_read.load(Ordering::Acquire));
+    let staging_b = renderer.uploads.staging(&device, &queue);
+    renderer.prepare_drop_shadows(&device, &staging_b, &instances);
+    {
+        let ds = &renderer.layers.drop_shadow;
+        let p = ds.pipelines.as_ref().unwrap();
+        assert!(p.comp_slab_gen != cg_b && p.comp_uniforms.clone_handle() != cb_b);
+        assert!(!ds.borrowed_read_pending.load(Ordering::Acquire));
+    }
+    drop((enc4, cb_b, bg4, cg4));
 
     // Deferred rotation on empty blur frames rotates on the next non-empty write.
     {
@@ -521,39 +600,58 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
         assert!(replaced_next && !p.blur_rotate_pending && p.blur_uniforms.clone_handle() != prev_buf);
     }
 
-    // External pipeline drop + rebuild advances generations past prior values (never aliases `1`).
+    // External pipeline drop + rebuild advances generations past prior values (never aliases `1`)
+    // and rebuilds cached single-blur composite bind groups against the new composite slab generation.
     let prev_max_gen = renderer.layers.drop_shadow.pipelines.as_ref().map_or(0, |p| p.blur_slab_gen.max(p.comp_slab_gen));
     renderer.layers.drop_shadow.pipelines = None;
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
-    let (bg_re, cg_re, bb_re, cb_re, wt_re) = snap(&renderer);
+    let (bg_re, cg_re) = {
+        let p = renderer.layers.drop_shadow.pipelines.as_ref().expect("rebuilt pipelines");
+        (p.blur_slab_gen, p.comp_slab_gen)
+    };
     assert!(bg_re > prev_max_gen && cg_re > prev_max_gen);
+    assert_eq!(renderer.layers.drop_shadow.cache[ci].single_composite_bind.as_ref().map(|(g, _)| *g), Some(cg_re));
 
-    // Zero `max_texture_dim` fails closed inside `prepare_drop_shadows` without allocating targets.
+    // Zero and oversized dimensions fail closed inside `prepare_drop_shadows` without allocating.
     let orig_dim = renderer.max_texture_dim;
-    renderer.layers.drop_shadow.release_targets();
-    renderer.max_texture_dim = 0;
-    let staging_zero = renderer.uploads.staging(&device, &queue);
-    renderer.prepare_drop_shadows(&device, &staging_zero, &instances);
-    assert!(renderer.layers.drop_shadow.active.is_empty() && !renderer.layers.drop_shadow.has_targets());
+    for cap in [0u32, 16u32] {
+        renderer.layers.drop_shadow.release_targets();
+        renderer.max_texture_dim = cap;
+        let staging_cap = renderer.uploads.staging(&device, &queue);
+        renderer.prepare_drop_shadows(&device, &staging_cap, &instances);
+        assert!(renderer.layers.drop_shadow.active.is_empty() && !renderer.layers.drop_shadow.has_targets());
+    }
     renderer.max_texture_dim = orig_dim;
 
-    // Idle `work_r8` is retained below `WORK_R8_IDLE_FRAMES` and reclaimed at the threshold.
+    // Idle reclaim triggers via `Renderer::prepare` even when an unchanged non-shadow layer plan
+    // bypasses `prepare_drop_shadows` and leaves `layers.frame_stamp` frozen.
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
     assert!(renderer.layers.drop_shadow.work_r8.is_some());
-    renderer.layers.plan.clear();
-    renderer.layers.planner.dispositions.clear();
-    let staging = renderer.uploads.staging(&device, &queue);
-    for _ in 0..(WORK_R8_IDLE_FRAMES - 1) {
-        renderer.layers.frame_stamp += 1;
-        renderer.prepare_drop_shadows(&device, &staging, &[]);
+    renderer.set_layer_drop_shadows(&[]);
+    let plain_instances = [
+        Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, Default::default()),
+        rect_inst([4.0, 4.0, 32.0, 32.0]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare(&device, &queue, &mut atlas, &plain_instances, vp);
+    assert!(!renderer.layers.plan.is_empty());
+    assert!(renderer.layers.drop_shadow.work_r8.is_some());
+    renderer.layers.spare.clear();
+    let prepares_after_b = renderer.layers.prepares;
+    let stamp_after_b = renderer.layers.frame_stamp;
+    for _ in 0..(WORK_R8_IDLE_FRAMES - 2) {
+        renderer.prepare(&device, &queue, &mut atlas, &plain_instances, vp);
     }
     assert!(renderer.layers.drop_shadow.work_r8.is_some());
-    renderer.layers.frame_stamp += 1;
-    renderer.prepare_drop_shadows(&device, &staging, &[]);
+    renderer.prepare(&device, &queue, &mut atlas, &plain_instances, vp);
     assert!(renderer.layers.drop_shadow.work_r8.is_none());
+    assert!(!renderer.layers.drop_shadow.has_targets());
+    assert_eq!(renderer.layers.drop_shadow.scratch.heap_bytes(), 0);
+    assert_eq!(renderer.layers.prepares, prepares_after_b);
+    assert_eq!(renderer.layers.frame_stamp, stamp_after_b);
 
     // `release_targets` shrinks scratch capacity back to 0 bytes.
     renderer.layers.drop_shadow.release_targets();
     assert_eq!(renderer.layers.drop_shadow.scratch.heap_bytes(), 0);
-    drop((bb1, cb1, wt1, bb2, cb2, wt2, bb3, cb3, wt3, bb4, cb4, wt4, bb_re, cb_re, wt_re));
+    drop((bb1, cb1, wt1, bb2, cb2, wt2, bb3, cb3, wt3, bb4, cb4, wt4));
 }
