@@ -42,7 +42,7 @@ pub(super) const JUSTIFY_WHOLE_ROWS: u8 = 1 << 7;
 pub(super) const BASE_LEN_TAGS: u16 = 0b0000_1010_1010_1010;
 pub(super) const ALIGN_SELF_NONE: u8 = 0xFF;
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn encode_dim_2bit(tag: u8) -> Option<u16> {
     match tag {
         CompactLength::LENGTH_TAG => Some(0),
@@ -53,7 +53,7 @@ pub(super) const fn encode_dim_2bit(tag: u8) -> Option<u16> {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn unpack_dim_2bit(bits: u32, code: u16) -> Dimension {
     match code & 0b11 {
         0 => Dimension::length(f32::from_bits(bits)),
@@ -63,7 +63,7 @@ pub(super) fn unpack_dim_2bit(bits: u32, code: u16) -> Dimension {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn unpack_lpa_2bit(bits: u32, code: u16) -> LengthPercentageAuto {
     match code & 0b11 {
         0 => LengthPercentageAuto::length(f32::from_bits(bits)),
@@ -72,13 +72,13 @@ pub(super) fn unpack_lpa_2bit(bits: u32, code: u16) -> LengthPercentageAuto {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn unpack_lp(bits: u32, is_pct: bool) -> LengthPercentage {
     let v = f32::from_bits(bits);
     if is_pct { LengthPercentage::percent(v) } else { LengthPercentage::length(v) }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn encode_display(d: Display) -> u8 {
     match d {
         Display::Flex => DISP_FLEX,
@@ -89,7 +89,7 @@ pub(super) const fn encode_display(d: Display) -> u8 {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn decode_display(mode: u8) -> Display {
     match mode & MODE_DISPLAY_MASK {
         DISP_FLEX => Display::Flex,
@@ -100,7 +100,7 @@ pub(super) const fn decode_display(mode: u8) -> Display {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn encode_position(p: Position) -> Option<u8> {
     match p {
         Position::Static => Some(0),
@@ -110,7 +110,7 @@ pub(super) const fn encode_position(p: Position) -> Option<u8> {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn decode_position(mode: u8, extra: Option<&ColdStyle>) -> Position {
     match (mode & MODE_POS_MASK) >> MODE_POS_SHIFT {
         0 => Position::Static,
@@ -120,12 +120,12 @@ pub(super) fn decode_position(mode: u8, extra: Option<&ColdStyle>) -> Position {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn pack_align_items(a: AlignItems) -> u8 {
     ((a.safety as u8) << 4) | (a.keyword as u8)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn unpack_align_items(b: u8) -> AlignItems {
     let safety = match (b >> 4) & 0b11 {
         0 => AlignmentSafety::Default,
@@ -147,7 +147,7 @@ pub(super) const fn unpack_align_items(b: u8) -> AlignItems {
     AlignItems { keyword, safety }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn pack_align_self(a: Option<AlignSelf>) -> u8 {
     match a {
         Some(v) => pack_align_items(v),
@@ -155,17 +155,17 @@ pub(super) const fn pack_align_self(a: Option<AlignSelf>) -> u8 {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn unpack_align_self(b: u8) -> Option<AlignSelf> {
     if b == ALIGN_SELF_NONE { None } else { Some(unpack_align_items(b)) }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn pack_align_content(a: AlignContent) -> u8 {
     ((a.safety as u8) << 4) | (a.keyword as u8)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn unpack_align_content(b: u8) -> AlignContent {
     let safety = match (b >> 4) & 0b11 {
         0 => AlignmentSafety::Default,
@@ -187,12 +187,12 @@ pub(super) const fn unpack_align_content(b: u8) -> AlignContent {
     AlignContent { keyword, safety }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn encode_overflow(o: Overflow) -> u8 {
     o as u8
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn decode_overflow(b: u8) -> Overflow {
     match b & 0b11 {
         0 => Overflow::Visible,
@@ -202,12 +202,12 @@ pub(super) const fn decode_overflow(b: u8) -> Overflow {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn encode_wrap(w: FlexWrap) -> u8 {
     w as u8
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn decode_wrap(box_flags: u8) -> FlexWrap {
     match (box_flags >> 2) & 0b11 {
         0 => FlexWrap::NoWrap,
@@ -216,12 +216,12 @@ pub(super) const fn decode_wrap(box_flags: u8) -> FlexWrap {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn encode_dir(d: FlexDirection) -> u8 {
     d as u8
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn decode_dir(b: u8) -> FlexDirection {
     match b & 0b11 {
         0 => FlexDirection::Row,
@@ -231,12 +231,12 @@ pub(super) const fn decode_dir(b: u8) -> FlexDirection {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn pack_box_flags(dir: FlexDirection, wrap: FlexWrap, ox: Overflow, oy: Overflow) -> u8 {
     encode_dir(dir) | (encode_wrap(wrap) << 2) | (encode_overflow(ox) << 4) | (encode_overflow(oy) << 6)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn rect_is_auto_lpa(r: &Rect<LengthPercentageAuto>) -> bool {
     r.left.is_auto() && r.right.is_auto() && r.top.is_auto() && r.bottom.is_auto()
 }

@@ -179,7 +179,7 @@ impl LayoutStore {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn debug_assert_soa_len(&self) {
         let n = self.meta.len();
         debug_assert_eq!(self.styles.len(), n);
@@ -192,12 +192,12 @@ impl LayoutStore {
         debug_assert_eq!(self.slot_keys.len(), n);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn dense_key_cap(&self) -> usize {
         self.meta.capacity().saturating_mul(2).max(256)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn key_get(&self, key: u64) -> Option<u32> {
         if let Ok(k) = usize::try_from(key)
             && let Some(&s) = self.dense_by_key.get(k)
@@ -287,22 +287,22 @@ impl LayoutStore {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn last_computed_nodes(&self) -> usize {
         self.last_computed
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn reset_computed_nodes(&mut self) {
         self.total_computed = 0;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn total_computed_nodes(&self) -> usize {
         self.total_computed
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn supports_subtree_layout(&self) -> bool {
         true
     }

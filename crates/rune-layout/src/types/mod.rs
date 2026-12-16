@@ -14,40 +14,40 @@ use core::ops::{BitAnd, BitOr, BitOrAssign};
 pub struct NodeId(u64);
 
 impl NodeId {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn raw(self) -> u64 {
         self.0
     }
 }
 
 impl From<NodeId> for u64 {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(id: NodeId) -> Self {
         id.0
     }
 }
 
 impl From<u64> for NodeId {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(id: u64) -> Self {
         Self(id)
     }
 }
 
 impl From<usize> for NodeId {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(id: usize) -> Self {
         Self(id as u64)
     }
 }
 
 impl From<NodeId> for usize {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(id: NodeId) -> Self {
         id.0 as usize
     }
@@ -87,12 +87,12 @@ pub enum Position {
 }
 
 impl Position {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_out_of_flow(self) -> bool {
         matches!(self, Self::Absolute | Self::Fixed)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_positioned(self) -> bool {
         !matches!(self, Self::Static)
     }
@@ -110,7 +110,7 @@ pub enum Overflow {
 }
 
 impl Overflow {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_scroll_container(self) -> bool {
         matches!(self, Self::Hidden | Self::Scroll)
     }
@@ -135,7 +135,7 @@ pub enum Direction {
 }
 
 impl Direction {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_rtl(self) -> bool {
         matches!(self, Self::Rtl)
     }
@@ -167,32 +167,32 @@ impl Contain {
     pub const CONTENT: Self = Self(Self::LAYOUT.0 | Self::PAINT.0 | Self::STYLE.0);
     pub const STRICT: Self = Self(Self::SIZE.0 | Self::CONTENT.0);
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_bits_truncate(bits: u8) -> Self {
         Self(bits & Self::STRICT.0)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn suppresses_baseline(self) -> bool {
         self.contains(Self::LAYOUT)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn contains_scrollable_overflow(self) -> bool {
         self.contains(Self::PAINT)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn establishes_containing_block(self) -> bool {
         self.contains(Self::LAYOUT) || self.contains(Self::PAINT)
     }
@@ -200,16 +200,16 @@ impl Contain {
 
 impl BitOr for Contain {
     type Output = Self;
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
 }
 impl BitOrAssign for Contain {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
 }
 impl BitAnd for Contain {
     type Output = Self;
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) }
 }
 
@@ -263,22 +263,22 @@ impl AlignItems {
     pub const BASELINE: Self = Self::new(AlignItemsKeyword::Baseline);
     pub const STRETCH: Self = Self::new(AlignItemsKeyword::Stretch);
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new(keyword: AlignItemsKeyword) -> Self {
         Self { keyword, safety: AlignmentSafety::Default }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn safe(keyword: AlignItemsKeyword) -> Self {
         Self { keyword, safety: AlignmentSafety::Safe }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_safe(self) -> bool {
         matches!(self.safety, AlignmentSafety::Safe)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn resolve_self_relative(
         self,
         item_dir: Direction,
@@ -337,22 +337,22 @@ impl AlignContent {
     pub const SPACE_EVENLY: Self = Self::new(AlignContentKeyword::SpaceEvenly);
     pub const SPACE_AROUND: Self = Self::new(AlignContentKeyword::SpaceAround);
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new(keyword: AlignContentKeyword) -> Self {
         Self { keyword, safety: AlignmentSafety::Default }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn safe(keyword: AlignContentKeyword) -> Self {
         Self { keyword, safety: AlignmentSafety::Safe }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn keyword(self) -> AlignContentKeyword {
         self.keyword
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_safe(self) -> bool {
         matches!(self.safety, AlignmentSafety::Safe)
     }
@@ -370,17 +370,17 @@ pub enum FlexDirection {
 }
 
 impl FlexDirection {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_row(self) -> bool {
         matches!(self, Self::Row | Self::RowReverse)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_column(self) -> bool {
         matches!(self, Self::Column | Self::ColumnReverse)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_reverse(self) -> bool {
         matches!(self, Self::RowReverse | Self::ColumnReverse)
     }
@@ -408,12 +408,12 @@ pub enum GridAutoFlow {
 }
 
 impl GridAutoFlow {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_row(self) -> bool {
         matches!(self, Self::Row | Self::RowDense)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_dense(self) -> bool {
         matches!(self, Self::RowDense | Self::ColumnDense)
     }

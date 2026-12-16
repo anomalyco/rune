@@ -27,7 +27,7 @@ impl LayoutStore {
         self.dirty_child_positions.clear();
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn dirty_child_positions_start(&self, child_mark: u32) -> usize {
         let mut start = self.dirty_child_positions.len();
         while start > 0 && self.dirty_child_positions[start - 1] >= child_mark {
@@ -55,12 +55,12 @@ impl LayoutStore {
         self.visited_existing = 0;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn begin_children(&self) -> usize {
         self.child_scratch.len()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn push_child(&mut self, child: SlotId) {
         let pos = self.child_scratch.len();
         self.child_scratch.push(child.0);

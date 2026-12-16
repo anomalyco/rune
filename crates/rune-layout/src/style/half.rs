@@ -9,7 +9,7 @@
 pub(crate) const ONE_F16: u16 = 0x3C00;
 
 /// Packs raw `f32` bits into an IEEE-754 `f16` iff [`unpack_f16_bits`] recovers the exact same bits.
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) const fn pack_f16_bits_exact(bits: u32) -> Option<u16> {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let abs = bits & 0x7FFF_FFFF;
@@ -27,13 +27,13 @@ pub(crate) const fn pack_f16_bits_exact(bits: u32) -> Option<u16> {
 }
 
 /// Packs an `f32` into an IEEE-754 `f16` iff it round-trips bit-exactly.
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) const fn pack_f16_exact(v: f32) -> Option<u16> {
     pack_f16_bits_exact(v.to_bits())
 }
 
 /// Unpacks a `u16` produced by [`pack_f16_bits_exact`] back to exact raw `f32` bits.
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) const fn unpack_f16_bits(h: u16) -> u32 {
     let sign = ((h as u32) & 0x8000) << 16;
     let abs = (h & 0x7FFF) as u32;
@@ -45,7 +45,7 @@ pub(crate) const fn unpack_f16_bits(h: u16) -> u32 {
 }
 
 /// Unpacks a `u16` produced by [`pack_f16_exact`] back to its exact `f32` value.
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) const fn unpack_f16(h: u16) -> f32 {
     f32::from_bits(unpack_f16_bits(h))
 }

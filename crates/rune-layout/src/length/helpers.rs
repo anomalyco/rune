@@ -8,25 +8,25 @@ use super::{Dimension, LengthPercentage, LengthPercentageAuto};
 macro_rules! impl_resolve_scalar {
     ($ty:ty) => {
         impl MaybeResolve<Option<f32>, Option<f32>> for $ty {
-            #[inline(always)]
+            #[cfg_attr(not(feature = "size-lean"), inline(always))]
             fn maybe_resolve(self, context: Option<f32>) -> Option<f32> {
                 self.into_raw().resolve_to_option(context)
             }
         }
         impl MaybeResolve<f32, Option<f32>> for $ty {
-            #[inline(always)]
+            #[cfg_attr(not(feature = "size-lean"), inline(always))]
             fn maybe_resolve(self, context: f32) -> Option<f32> {
                 self.into_raw().resolve_to_option(Some(context))
             }
         }
         impl ResolveOrZero<Option<f32>, f32> for $ty {
-            #[inline(always)]
+            #[cfg_attr(not(feature = "size-lean"), inline(always))]
             fn resolve_or_zero(self, context: Option<f32>) -> f32 {
                 self.into_raw().resolve_or_zero(context)
             }
         }
         impl ResolveOrZero<f32, f32> for $ty {
-            #[inline(always)]
+            #[cfg_attr(not(feature = "size-lean"), inline(always))]
             fn resolve_or_zero(self, context: f32) -> f32 {
                 self.into_raw().resolve_or_zero(Some(context))
             }
@@ -41,7 +41,7 @@ impl_resolve_scalar!(Dimension);
 impl<T: MaybeResolve<Option<f32>, Option<f32>>> MaybeResolve<Size<Option<f32>>, Size<Option<f32>>>
     for Size<T>
 {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn maybe_resolve(self, context: Size<Option<f32>>) -> Size<Option<f32>> {
         Size {
             width: self.width.maybe_resolve(context.width),
@@ -53,7 +53,7 @@ impl<T: MaybeResolve<Option<f32>, Option<f32>>> MaybeResolve<Size<Option<f32>>, 
 impl<T: MaybeResolve<Option<f32>, Option<f32>>> MaybeResolve<Size<f32>, Size<Option<f32>>>
     for Size<T>
 {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn maybe_resolve(self, context: Size<f32>) -> Size<Option<f32>> {
         Size {
             width: self.width.maybe_resolve(Some(context.width)),
@@ -63,7 +63,7 @@ impl<T: MaybeResolve<Option<f32>, Option<f32>>> MaybeResolve<Size<f32>, Size<Opt
 }
 
 impl<T: ResolveOrZero<Option<f32>, f32>> ResolveOrZero<Size<Option<f32>>, Size<f32>> for Size<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn resolve_or_zero(self, context: Size<Option<f32>>) -> Size<f32> {
         Size {
             width: self.width.resolve_or_zero(context.width),
@@ -73,7 +73,7 @@ impl<T: ResolveOrZero<Option<f32>, f32>> ResolveOrZero<Size<Option<f32>>, Size<f
 }
 
 impl<T: ResolveOrZero<Option<f32>, f32>> ResolveOrZero<Option<f32>, Rect<f32>> for Rect<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn resolve_or_zero(self, context: Option<f32>) -> Rect<f32> {
         Rect {
             left: self.left.resolve_or_zero(context),
@@ -151,53 +151,53 @@ pub use LayoutMinContent as TaffyMinContent;
 pub use LayoutZero as TaffyZero;
 
 impl FromLength for LengthPercentage {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_length(v: f32) -> Self { Self::length(v) }
 }
 impl FromLength for LengthPercentageAuto {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_length(v: f32) -> Self { Self::length(v) }
 }
 impl FromLength for Dimension {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_length(v: f32) -> Self { Self::length(v) }
 }
 impl FromLength for GridTrack {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_length(v: f32) -> Self { Self::fixed(v) }
 }
 impl FromLength for GridTemplateComponent {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_length(v: f32) -> Self { Self::Single(GridTrack::fixed(v)) }
 }
 
 impl FromPercent for LengthPercentage {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_percent(v: f32) -> Self { Self::percent(v) }
 }
 impl FromPercent for LengthPercentageAuto {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_percent(v: f32) -> Self { Self::percent(v) }
 }
 impl FromPercent for Dimension {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_percent(v: f32) -> Self { Self::percent(v) }
 }
 impl FromPercent for GridTrack {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_percent(v: f32) -> Self { Self::percent(v) }
 }
 impl FromPercent for GridTemplateComponent {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_percent(v: f32) -> Self { Self::Single(GridTrack::percent(v)) }
 }
 
 impl FromFr for GridTrack {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_fr(v: f32) -> Self { Self::fr(v) }
 }
 impl FromFr for GridTemplateComponent {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from_fr(v: f32) -> Self { Self::Single(GridTrack::fr(v)) }
 }
 
@@ -259,7 +259,7 @@ impl LayoutMaxContent for GridTrack {
 }
 
 impl LayoutFitContent for Dimension {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn fit_content(arg: LengthPercentage) -> Self {
         if arg.into_raw().is_percent() {
             Self::fit_content_percent(arg.into_raw().value())
@@ -269,7 +269,7 @@ impl LayoutFitContent for Dimension {
     }
 }
 impl LayoutFitContent for GridTrack {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn fit_content(arg: LengthPercentage) -> Self {
         if arg.into_raw().is_percent() {
             Self::fit_content_percent(arg.into_raw().value())
@@ -279,21 +279,21 @@ impl LayoutFitContent for GridTrack {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub fn length<T: FromLength>(v: f32) -> T { T::from_length(v) }
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub fn percent<T: FromPercent>(v: f32) -> T { T::from_percent(v) }
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub fn fr<T: FromFr>(v: f32) -> T { T::from_fr(v) }
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub fn flex<T: FromFr>(v: f32) -> T { T::from_fr(v) }
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub fn zero<T: LayoutZero>() -> T { T::ZERO }
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub fn auto<T: LayoutAuto>() -> T { T::AUTO }
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub fn min_content<T: LayoutMinContent>() -> T { T::MIN_CONTENT }
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub fn max_content<T: LayoutMaxContent>() -> T { T::MAX_CONTENT }
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub fn fit_content<T: LayoutFitContent>(arg: LengthPercentage) -> T { T::fit_content(arg) }

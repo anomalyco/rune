@@ -65,7 +65,7 @@ const _: () = assert!(core::mem::size_of::<LayoutStyle>() <= 48);
 const _: () = assert!(core::mem::size_of::<LayoutStyle>() == 48);
 
 impl Clone for LayoutStyle {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn clone(&self) -> Self {
         if self.extra.is_none() {
             Self { extra: None, ..self.copy_hot() }
@@ -76,7 +76,7 @@ impl Clone for LayoutStyle {
 }
 
 impl Default for LayoutStyle {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn default() -> Self {
         Self {
             size_vals: [0; 2],
@@ -98,7 +98,7 @@ impl Default for LayoutStyle {
 }
 
 impl LayoutStyle {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn copy_hot(&self) -> Self {
         Self {
             size_vals: self.size_vals,
@@ -125,7 +125,7 @@ impl LayoutStyle {
     }
 
     /// Base element style used by Rune (`Display::Flex`, `Position::Relative`, `flex_shrink: 0.0`).
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn rune_base(dir: FlexDirection) -> Self {
         Self {
             size_vals: [0; 2],
@@ -145,7 +145,7 @@ impl LayoutStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn inline_pad_raw(&self) -> ([u32; 4], u8) {
         (
             [
@@ -158,12 +158,12 @@ impl LayoutStyle {
         )
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn bm(&self) -> Option<&BoxModelStyle> {
         self.extra.as_deref().map(ColdStyle::bm)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn grid_style(&self) -> Option<&GridStyle> {
         self.extra.as_deref().and_then(ColdStyle::grid)
     }
@@ -249,7 +249,7 @@ impl LayoutStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn apply_inline_resume(&mut self, r: cold::InlineResume) {
         self.flex_grow_f16 = r.flex_grow_f16;
         self.flex_shrink_f16 = r.flex_shrink_f16;
@@ -259,48 +259,48 @@ impl LayoutStyle {
             | if r.basis_zero { MODE_BASIS_ZERO } else { 0 };
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn display(&self) -> Display { decode_display(self.mode_flags) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_hidden(&self) -> bool { (self.mode_flags & MODE_DISPLAY_MASK) >= DISP_NONE_WAS_FLEX }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn box_generation_mode(&self) -> BoxGenerationMode {
         if self.is_hidden() { BoxGenerationMode::None } else { BoxGenerationMode::Normal }
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn position(&self) -> Position { decode_position(self.mode_flags, self.extra.as_deref()) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn flex_direction(&self) -> FlexDirection { decode_dir(self.box_flags) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn flex_wrap(&self) -> FlexWrap { decode_wrap(self.box_flags) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn overflow(&self) -> Point<Overflow> {
         Point { x: decode_overflow(self.box_flags >> 4), y: decode_overflow(self.box_flags >> 6) }
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn box_sizing(&self) -> BoxSizing { self.bm().map_or(BoxSizing::BorderBox, BoxModelStyle::box_sizing) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn direction(&self) -> Direction { self.bm().map_or(Direction::Ltr, BoxModelStyle::direction) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn text_align(&self) -> TextAlign { self.bm().map_or(TextAlign::Auto, BoxModelStyle::text_align) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn contain(&self) -> Contain { self.bm().map_or(Contain::NONE, BoxModelStyle::contain) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn aspect_ratio(&self) -> Option<f32> { self.bm().and_then(BoxModelStyle::aspect_ratio) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn order(&self) -> i32 { self.bm().map_or(0, BoxModelStyle::order) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn scrollbar_width(&self) -> f32 { self.bm().map_or(0.0, BoxModelStyle::scrollbar_width) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn is_table(&self) -> bool { self.bm().is_some_and(|b| (b.misc_flags & MISC_IS_TABLE) != 0) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn is_replaced(&self) -> bool { self.bm().is_some_and(|b| (b.misc_flags & MISC_IS_REPLACED) != 0) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn is_compressible_replaced(&self) -> bool {
         self.bm().is_some_and(|b| (b.misc_flags & (MISC_IS_REPLACED | MISC_IS_COMP_REPLACED)) != 0)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn size(&self) -> Size<Dimension> {
         let mut w = unpack_dim_2bit(self.size_vals[IDX_SIZE_W], self.len_tags);
         let mut h = unpack_dim_2bit(self.size_vals[IDX_SIZE_H], self.len_tags >> 2);
@@ -315,7 +315,7 @@ impl LayoutStyle {
         Size { width: w, height: h }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn min_size(&self) -> Size<LengthPercentageAuto> {
         let mut w = unpack_lpa_2bit(unpack_f16_bits(self.f16_vals[F16_MIN_W]), self.len_tags >> 4);
         let mut h = unpack_lpa_2bit(unpack_f16_bits(self.f16_vals[F16_MIN_H]), self.len_tags >> 6);
@@ -330,7 +330,7 @@ impl LayoutStyle {
         Size { width: w, height: h }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn max_size(&self) -> Size<LengthPercentageAuto> {
         let mut w = unpack_lpa_2bit(unpack_f16_bits(self.f16_vals[F16_MAX_W]), self.len_tags >> 8);
         let mut h = unpack_lpa_2bit(unpack_f16_bits(self.f16_vals[F16_MAX_H]), self.len_tags >> 10);
@@ -345,7 +345,7 @@ impl LayoutStyle {
         Size { width: w, height: h }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn padding(&self) -> Rect<LengthPercentage> {
         if let Some(ov) = self.bm().and_then(|b| b.overflow.as_deref())
             && (ov.present & OV_PAD) != 0
@@ -361,7 +361,7 @@ impl LayoutStyle {
     }
 
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn margin(&self) -> Rect<LengthPercentageAuto> {
         self.bm().map_or(Rect {
             left: LengthPercentageAuto::ZERO,
@@ -371,7 +371,7 @@ impl LayoutStyle {
         }, BoxModelStyle::margin)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn inset(&self) -> Rect<LengthPercentageAuto> {
         self.bm().map_or(Rect {
             left: LengthPercentageAuto::AUTO,
@@ -381,7 +381,7 @@ impl LayoutStyle {
         }, BoxModelStyle::inset)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn border(&self) -> Rect<LengthPercentage> {
         self.bm().map_or(Rect {
             left: LengthPercentage::ZERO,
@@ -391,7 +391,7 @@ impl LayoutStyle {
         }, BoxModelStyle::border)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn gap(&self) -> Size<LengthPercentage> {
         if let Some(ov) = self.bm().and_then(|b| b.overflow.as_deref())
             && (ov.present & OV_GAP) != 0
@@ -404,17 +404,17 @@ impl LayoutStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn flex_grow(&self) -> f32 {
         self.bm().map_or_else(|| unpack_f16(self.flex_grow_f16), |b| b.flex_grow)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn flex_shrink(&self) -> f32 {
         self.bm().map_or_else(|| unpack_f16(self.flex_shrink_f16), |b| b.flex_shrink)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn flex_basis(&self) -> Dimension {
         if let Some(bm) = self.bm() {
             bm.flex_basis()
@@ -425,47 +425,47 @@ impl LayoutStyle {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn align_items(&self) -> AlignItems { unpack_align_items(self.align_items_u8) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn align_self(&self) -> Option<AlignSelf> { unpack_align_self(self.align_self_u8) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn justify_content(&self) -> JustifyContent { unpack_align_content(self.justify_content_u8) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn align_content(&self) -> AlignContent { unpack_align_content(self.align_content_u8) }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn justify_items(&self) -> JustifyItems {
         self.bm().map_or(AlignItems::NORMAL, |b| unpack_align_items(b.justify_items_u8))
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn justify_self(&self) -> Option<JustifySelf> {
         self.bm().and_then(|b| unpack_align_self(b.justify_self_u8))
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn grid_auto_flow(&self) -> GridAutoFlow {
         self.bm().map_or(GridAutoFlow::Row, BoxModelStyle::grid_auto_flow)
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn grid_row(&self) -> Line<GridPlacement> {
         self.bm().map_or(AUTO_GRID_LINE, |b| b.grid_row)
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn grid_column(&self) -> Line<GridPlacement> {
         self.bm().map_or(AUTO_GRID_LINE, |b| b.grid_column)
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn whole_rows(&self) -> bool { (self.justify_content_u8 & JUSTIFY_WHOLE_ROWS) != 0 }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn whole_rows_column(&self) -> bool {
         self.whole_rows()
             && matches!(self.display(), Display::Flex)
             && matches!(self.flex_direction(), FlexDirection::Column)
             && ((self.box_flags >> 2) & 0b11) == 0
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_inline_only(&self) -> bool { self.extra.is_none() }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn ignores_parent_width(&self) -> bool {
         let t = self.len_tags;
         let inline_ok = (t & 0b11) != 1
@@ -478,7 +478,7 @@ impl LayoutStyle {
         self.bm().is_none_or(BoxModelStyle::ignores_parent_width)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn ignores_parent_height(&self) -> bool {
         let t = self.len_tags;
         let inline_ok =

@@ -10,17 +10,17 @@ use super::slot::{BoxLayout, MUTATED_BIT, SlotChildIter, SlotId};
 use super::{LayoutStore, ParkedSlotLayout, UNMOUNTED, invalidate_uniform_grid_ancestor};
 
 impl LayoutStore {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn live_count(&self) -> usize {
         self.dense_live + self.sparse_by_key.len()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn style(&self, id: SlotId) -> &LayoutStyle {
         &self.styles[id.0 as usize]
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn child_ids(&self, id: SlotId) -> SlotChildIter<'_> {
         let m = self.meta[id.0 as usize];
         let start = m.child_start as usize;
@@ -29,7 +29,7 @@ impl LayoutStore {
     }
 
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn slot_owns_key(&self, key: u64, slot: SlotId) -> bool {
         if key != 0 {
             self.slot_keys.get(slot.0 as usize).copied() == Some(key)
@@ -51,7 +51,7 @@ impl LayoutStore {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn mark_box_written(&mut self, idx: usize) {
         if !self.boxes_clean_since_apply {
             return;
@@ -69,12 +69,12 @@ impl LayoutStore {
         self.boxes_clean_since_apply = true;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn boxes_clean_since_apply(&self) -> bool {
         self.boxes_clean_since_apply
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn is_box_written(&self, slot: SlotId) -> bool {
         if !self.boxes_clean_since_apply {
             return true;
@@ -85,7 +85,7 @@ impl LayoutStore {
             .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn clear_box_layout(&mut self, idx: usize) {
         self.boxes[idx] = BoxLayout::ZERO;
         if !self.uniform_grids.is_empty() {
@@ -94,7 +94,7 @@ impl LayoutStore {
         self.mark_box_written(idx);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_box_layout(&mut self, idx: usize, l: &Layout) {
         let next = BoxLayout::from_layout(l);
         if !self.boxes[idx].bit_eq(&next) {
@@ -129,17 +129,17 @@ impl LayoutStore {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn box_layout(&self, id: SlotId) -> BoxLayout {
         self.boxes[id.0 as usize]
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn layout(&self, id: SlotId) -> BoxLayout {
         self.boxes[id.0 as usize]
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn inset(&self, id: SlotId) -> [f32; 4] {
         self.boxes[id.0 as usize].inset
     }
@@ -159,7 +159,7 @@ impl LayoutStore {
         self.retain_grid_info = retain;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn retain_grid_info(&self) -> bool {
         self.retain_grid_info
     }
@@ -172,17 +172,17 @@ impl LayoutStore {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn first_baseline(&self, id: SlotId) -> Option<f32> {
         self.caches[id.0 as usize].final_first_baseline()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_first_baseline(&mut self, id: SlotId, baseline: Option<f32>) {
         self.caches[id.0 as usize].set_final_first_baseline(baseline);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn has_cached_layout(&self, id: SlotId) -> bool {
         self.caches.get(id.0 as usize).is_some_and(|c| !c.is_empty())
     }

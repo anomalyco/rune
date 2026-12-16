@@ -48,7 +48,7 @@ pub(crate) struct UniformResumeState {
     pub(super) oof_candidates: OofCandidates,
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn is_valid_uniform_child(cs: &LayoutStyle) -> bool {
     is_uniform_grid_child(cs)
         && !cs.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
