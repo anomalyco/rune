@@ -81,18 +81,19 @@ impl Lazy {
         }
     }
     #[inline]
+    fn unique_wrap_cache(lazy: &Option<Rc<Self>>) -> Option<&Rc<std::cell::RefCell<wrap_cache::FixedWrapCache>>> {
+        let lz = lazy.as_ref().filter(|l| Rc::strong_count(l) == 1 && Rc::weak_count(l) == 0)?;
+        lz.wrap_cache.as_ref().filter(|w| Rc::strong_count(w) == 1 && Rc::weak_count(w) == 0)
+    }
+    #[inline]
     pub(super) fn roll_shaped_epoch(lazy: &Option<Rc<Self>>, shaped_epoch: u64) {
-        if let Some(wc) = lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref())
-            && let Ok(mut cache) = wc.try_borrow_mut()
-        {
-            cache.set_shaped_epoch(shaped_epoch);
+        if let Some(wc) = Self::unique_wrap_cache(lazy) && let Ok(mut c) = wc.try_borrow_mut() {
+            c.set_shaped_epoch(shaped_epoch);
         }
     }
     #[inline]
     pub(super) fn trim_idle_wrap_cache(lazy: &Option<Rc<Self>>, unpinned: bool) -> bool {
-        let Some(wc) = lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()) else { return false };
-        if Rc::strong_count(wc) != 1 || Rc::weak_count(wc) != 0 { return false; }
-        wc.try_borrow_mut().is_ok_and(|mut cache| cache.trim_idle(unpinned))
+        Self::unique_wrap_cache(lazy).is_some_and(|wc| wc.try_borrow_mut().is_ok_and(|mut c| c.trim_idle(unpinned)))
     }
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -128,6 +129,7 @@ struct FillMeta<'a> {
     has_widgets: bool,
     prev_metrics: Option<(types::Top2Width, types::Top2Width, bool)>,
     primary_face: Option<fallback_retain::PrimaryFace>,
+    lazy_unique: bool,
 }
 
 struct FillOutcome {
@@ -434,7 +436,7 @@ impl TextSystem {
             line_layouts: &laid.line_layouts,
             has_widgets: !laid.line_widgets.is_empty(),
             prev_metrics: laid.keyed.as_ref().map(|k| (k.width_top2, k.full_width_top2, k.exact_int_y)),
-            primary_face: laid.keyed.as_ref().and_then(|k| k.primary_face),
+            primary_face: laid.keyed.as_ref().and_then(|k| k.primary_face), lazy_unique: false,
         };
         let out = self.fill_paragraphs_core(&mut paragraphs, &mut shifts, &lazy, meta, budget, rows, reach);
         let new_id = types::ParagraphLayoutId::next();
@@ -517,7 +519,7 @@ impl TextSystem {
             line_layouts: &pl.line_layouts,
             has_widgets: !pl.line_widgets.is_empty(),
             prev_metrics: pl.keyed.as_ref().map(|k| (k.width_top2, k.full_width_top2, k.exact_int_y)),
-            primary_face: pl.keyed.as_ref().and_then(|k| k.primary_face),
+            primary_face: pl.keyed.as_ref().and_then(|k| k.primary_face), lazy_unique: Rc::strong_count(&lazy) == 1 && Rc::weak_count(&lazy) == 0,
         };
         let out = self.fill_paragraphs_core(Rc::make_mut(&mut pl.paragraphs), &mut shifts, &lazy, meta, budget, rows, reach);
         let new_id = types::ParagraphLayoutId::next();
@@ -605,7 +607,7 @@ impl TextSystem {
             if paragraphs[k].is_run() {
                 let old_para_len = paragraphs.len();
                 let old_widths = paragraphs[k].widths;
-                let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.family_features_hash);
+                let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.family_features_hash, meta.lazy_unique);
                 let added = lines.len();
                 debug_assert!(added >= 1);
                 update_top2_for_replace(&mut w_top2, old_widths[0], lines.iter().map(|q| q.widths[0]));

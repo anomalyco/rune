@@ -12,7 +12,8 @@ use crate::layout::cache::{CACHES_GAUGE, Entry};
 
 use super::super::*;
 use super::{
-    FixedWrapCfg, WrapCacheCursor, WrapCacheStamp, WrapStage, take_wrap_cache_row_hits,
+    FixedWrapCache, FixedWrapCfg, FixedWrapMetrics, WrapCacheCursor, WrapCacheStamp, WrapStage,
+    take_wrap_cache_row_hits,
     take_wrap_cache_row_misses, take_wrap_cache_run_digest_hits, take_wrap_cache_run_rehashes,
     try_rebreak_fixed_wrap_run,
 };
@@ -524,4 +525,173 @@ fn heap_bytes_cap_gauge_dedup_and_idle_rest_trim() {
     assert!(after_rest <= before_rest);
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert_eq!(after_rest, 0, "web/mobile IdleRest must clear unpinned wrap_cache");
+}
+
+#[test]
+fn stage_and_merge_stay_bounded_under_small_cap_for_100k_tab_rows() {
+    let mut ts = local_text_system();
+    let mono = TextStyle::new(13.0, 400.0).mono().lh(18.0);
+    let ascii = ts.ascii_line_with(mono, 1.0, false, &[]).expect("mono ascii");
+    let cfg = FixedWrapCfg::from_ascii(&ascii, mono.family, 1.0, Some(160.0), NonZeroU8::new(4).unwrap(), false).unwrap();
+    let stamp = WrapCacheStamp::from_cfg(1_000_000, 0x55aa, 1, 0, cfg);
+    let cap = 4096usize;
+    let box_bytes = super::wrap_cache::rc_box_bytes();
+    let max_rows = (cap - box_bytes) / 24;
+    let m = FixedWrapMetrics { height: 18.0, widths: [16.0, 16.0], lines: 1, has_tab: true, w_lo: 16.0, w_hi: f32::INFINITY };
+
+    let mut stage = WrapStage::with_max_bytes(cap);
+    for i in 0..100_000usize {
+        stage.push_row(i * 2, 1, m, false, false);
+        if i % 512 == 511 {
+            stage.push_run((i - 511) * 2, i * 2 + 1, i as u64);
+        }
+    }
+    assert!(stage.row_len() > 0 && stage.row_len() <= max_rows, "stage rows must stay capped (got {})", stage.row_len());
+    assert!(box_bytes + stage.allocated_bytes() <= cap, "stage allocation must stay <= cap");
+
+    let mut cache = FixedWrapCache::empty_with_stamp(stamp);
+    cache.merge_staged(stage);
+    assert!(cache.heap_bytes() <= cap, "merged cache heap_bytes {} > {cap}", cache.heap_bytes());
+    assert_eq!(cache.gauge_bytes(), cache.heap_bytes());
+    assert!(cache.row_count() <= max_rows);
+
+    let mut stage2 = WrapStage::with_max_bytes(cap);
+    for i in 0..100_000usize {
+        stage2.push_row(300_000 + i * 2, 1, m, false, false);
+    }
+    assert!(box_bytes + stage2.allocated_bytes() <= cap);
+    cache.merge_staged(stage2);
+    assert!(cache.heap_bytes() <= cap, "second merge heap_bytes {} > {cap}", cache.heap_bytes());
+    assert_eq!(cache.gauge_bytes(), cache.heap_bytes());
+    assert!(cache.row_count() <= max_rows);
+
+    // Merging a larger stage under a tighter explicit cap also bounds merged allocation.
+    let mut stage3 = WrapStage::with_max_bytes(64 * 1024);
+    for i in 0..2_000usize {
+        stage3.push_row(600_000 + i * 2, 1, m, false, false);
+    }
+    cache.merge_staged_with_cap(stage3, cap);
+    assert!(cache.heap_bytes() <= cap, "tight-cap merge heap_bytes {} > {cap}", cache.heap_bytes());
+    assert_eq!(cache.gauge_bytes(), cache.heap_bytes());
+    assert!(cache.row_count() <= max_rows);
+}
+
+#[test]
+fn shared_outer_lazy_blocks_in_place_split_and_idle_trim() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let doc = build_doc(300, "\n", |i| {
+        format!("row {i:03} AV To amber lantern orchard quiet harbor copper meadow signal drift")
+    });
+    let spec = editor_input(&doc, style);
+
+    let mut ts = local_text_system();
+    let mut pl = unwrap_pl(ts.layout_text_owned(&spec, true, 1.0, Some(220.0), Alignment::Start, None));
+    let snap = Rc::clone(&pl);
+    let (snap_wc_ptr, snap_runs_before, snap_rows_before) = {
+        let wc = snap.lazy.as_deref().and_then(|l| l.wrap_cache.as_ref()).expect("wc");
+        assert_eq!(Rc::strong_count(wc), 1, "inner wrap_cache Rc must start with strong_count == 1");
+        (Rc::as_ptr(wc), wc.borrow().run_count(), wc.borrow().row_snapshot())
+    };
+    let mid_y = pl.height * 0.5;
+    assert!(ts.fill_paragraphs_in_place(&mut pl, Duration::MAX, (mid_y, mid_y + 20.0), 0.0).is_some());
+    assert!(pl.paragraphs.len() > snap.paragraphs.len(), "fill must split the packed run");
+    {
+        let wc_after = snap.lazy.as_deref().and_then(|l| l.wrap_cache.as_ref()).expect("snap wc");
+        assert_eq!(Rc::as_ptr(wc_after), snap_wc_ptr);
+        assert_eq!(wc_after.borrow().run_count(), snap_runs_before, "shared outer Rc<Lazy> must prevent in-place split mutation");
+        assert_eq!(wc_after.borrow().row_snapshot(), snap_rows_before);
+    }
+
+    // Distinct ParagraphLayout sharing the same outer Rc<Lazy> (inner wc strong_count == 1) blocks idle trim.
+    let mut ts2 = local_text_system();
+    let pl_a = unwrap_pl(ts2.layout_text(&spec, true, 1.0, Some(220.0), Alignment::Start, None));
+    let mut pl_c = Rc::new((*pl_a).clone());
+    {
+        let lz = pl_c.lazy.as_ref().expect("lazy");
+        let wc = lz.wrap_cache.as_ref().expect("wc");
+        assert_eq!(Rc::strong_count(lz), 2);
+        assert_eq!(Rc::strong_count(wc), 1);
+        wc.borrow_mut().reserve_slack_for_test(2048);
+    }
+    assert!(!ts2.trim_idle_paragraph_layout(&mut pl_c), "shared outer Rc<Lazy> must block trim_idle_paragraph_layout");
+    drop(pl_a);
+    ts2.last_paragraphs = None;
+    ts2.paragraphs.clear();
+    assert!(ts2.trim_idle_paragraph_layout(&mut pl_c), "dropping sibling Rc<Lazy> must unblock idle trim");
+}
+
+#[test]
+fn shared_cache_only_wrap_cache_trims_and_empty_rc_box_is_accounted() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let doc = build_doc(300, "\n", |i| {
+        format!("row {i:03} AV To amber lantern orchard quiet harbor copper meadow signal drift")
+    });
+    let spec = editor_input(&doc, style);
+
+    // 1. Two cached ParagraphLayouts sharing one wrap_cache Rc (distinct Rc<Lazy>): blocked while
+    // externally pinned, trimmed once both owners are cache-only.
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text(&spec, true, 1.0, Some(220.0), Alignment::Start, None));
+    let pl_other = Rc::new(pl.with_span_proof(pl.disjoint_spans, pl.span_proof));
+    ts.paragraphs.insert(0xfeed_face_0001, Entry::new(pl_other, ts.generation, 1, pl.whole));
+    let inflated = {
+        let wc = pl.lazy.as_deref().and_then(|l| l.wrap_cache.as_ref()).expect("wc");
+        assert_eq!(Rc::strong_count(wc), 2);
+        wc.borrow_mut().reserve_slack_for_test(4096);
+        let bytes = wc.borrow().heap_bytes();
+        assert_eq!(wc.borrow().gauge_bytes(), bytes);
+        bytes
+    };
+    ts.last_paragraphs = None;
+    assert_eq!(ts.paragraphs.wrap_cache_heap_bytes(), inflated);
+
+    // While `pl` is externally held, `trim_idle_unpinned` must not mutate the shared cache.
+    ts.paragraphs.trim_idle_unpinned();
+    assert_eq!(ts.paragraphs.wrap_cache_heap_bytes(), inflated, "externally pinned sibling must block unpinned trim");
+
+    // Once `pl` is dropped, both cached entries are cache-only -> shared wrap_cache trims cleanly.
+    drop(pl);
+    ts.paragraphs.trim_idle_unpinned();
+    let after = ts.paragraphs.wrap_cache_heap_bytes();
+    assert!(after < inflated, "shared cache-only wrap_cache must trim (before={inflated}, after={after})");
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!(after, 0, "web/mobile unpinned trim must drop shared empty wrap_cache Rc to None");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        let e = ts.paragraphs.get(&0xfeed_face_0001).expect("cached entry");
+        let wc = e.value.lazy.as_deref().and_then(|l| l.wrap_cache.as_ref()).expect("wc");
+        assert_eq!(wc.borrow().gauge_bytes(), after);
+    }
+
+    // 2. Two cached ParagraphLayouts sharing the exact same outer Rc<Lazy> (inner wc strong_count == 1).
+    let mut ts_lz = local_text_system();
+    let pl_lz = unwrap_pl(ts_lz.layout_text(&spec, true, 1.0, Some(220.0), Alignment::Start, None));
+    let pl_lz2 = Rc::new((*pl_lz).clone());
+    ts_lz.paragraphs.insert(0xfeed_face_0002, Entry::new(pl_lz2, ts_lz.generation, 1, pl_lz.whole));
+    let inflated_lz = {
+        let wc = pl_lz.lazy.as_deref().and_then(|l| l.wrap_cache.as_ref()).expect("wc");
+        wc.borrow_mut().reserve_slack_for_test(4096);
+        wc.borrow().heap_bytes()
+    };
+    ts_lz.last_paragraphs = None;
+    drop(pl_lz);
+    ts_lz.paragraphs.trim_idle_unpinned();
+    assert!(ts_lz.paragraphs.wrap_cache_heap_bytes() < inflated_lz, "cache-only shared outer Rc<Lazy> must trim");
+
+    // 3. Empty live Rc<RefCell<FixedWrapCache>> reports exact Rc box bytes; trim drops it to None (0 B).
+    let mut ts_e = local_text_system();
+    let mut pl_e = unwrap_pl(ts_e.layout_text(&spec, true, 1.0, Some(220.0), Alignment::Start, None));
+    ts_e.last_paragraphs = None;
+    ts_e.paragraphs.clear();
+    let box_bytes = super::wrap_cache::rc_box_bytes();
+    assert!(box_bytes > 0);
+    {
+        let wc_e = pl_e.lazy.as_deref().and_then(|l| l.wrap_cache.as_ref()).expect("wc");
+        wc_e.borrow_mut().clear_for_test();
+        assert_eq!(wc_e.borrow().heap_bytes(), box_bytes, "empty live Rc<RefCell<FixedWrapCache>> must charge Rc box bytes");
+        assert_eq!(wc_e.borrow().gauge_bytes(), box_bytes);
+    }
+    assert!(ts_e.trim_idle_paragraph_layout(&mut pl_e), "trim must release empty wrap_cache Rc to None");
+    assert!(!pl_e.has_wrap_cache());
+    assert_eq!(pl_e.wrap_cache_accounting(), None);
 }

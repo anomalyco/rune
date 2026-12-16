@@ -10,8 +10,20 @@ use super::super::super::TextInput;
 use super::super::{AsciiLine, FixedWrapCfg};
 use super::{
     COW_MAX_BYTES, FIXED_WRAP_CACHE_MAX_BYTES, FixedWrapCache, FixedWrapRow, FixedWrapRunDigest,
-    MAX_WRAP_SHIFTS, WrapCacheStamp, WrapShiftSpan, WrapStage,
+    MAX_WRAP_SHIFTS, WrapCacheStamp, WrapShiftSpan, WrapStage, payload_budget,
 };
+
+#[inline]
+fn splice_exact<T>(vec: &mut Vec<T>, lo: usize, hi: usize, insert: Vec<T>) {
+    if lo == hi && insert.is_empty() {
+        return;
+    }
+    let new_len = vec.len() - (hi - lo) + insert.len();
+    if new_len > vec.capacity() {
+        vec.reserve_exact(new_len - vec.len());
+    }
+    vec.splice(lo..hi, insert);
+}
 
 impl FixedWrapCache {
     fn row_head_end(&self, old_start: usize, old_doc_len: usize, delta: isize) -> usize {
@@ -84,8 +96,9 @@ impl FixedWrapCache {
         old_start: usize,
         old_end: usize,
         new_end: usize,
-        new_rows: Vec<FixedWrapRow>,
-        new_runs: Vec<FixedWrapRunDigest>,
+        mut new_rows: Vec<FixedWrapRow>,
+        mut new_runs: Vec<FixedWrapRunDigest>,
+        max_bytes: usize,
     ) {
         let old_doc_len = self.stamp.doc_len;
         let Some(delta) = isize::try_from(new_end).ok().and_then(|n| n.checked_sub(isize::try_from(old_end).ok()?)) else {
@@ -109,6 +122,16 @@ impl FixedWrapCache {
             self.stamp.doc_len = new_doc_len;
             return;
         }
+        let data_budget = payload_budget(max_bytes).saturating_sub(
+            self.shifts.len().saturating_add(2).min(MAX_WRAP_SHIFTS).saturating_mul(size_of::<WrapShiftSpan>()),
+        );
+        let kept_runs = self.runs.len() - (d_hi - d_lo);
+        let max_runs = (data_budget / 8) / size_of::<FixedWrapRunDigest>();
+        new_runs.truncate(max_runs.saturating_sub(kept_runs));
+        let kept_rows = self.rows.len() - (r_hi - r_lo);
+        let run_bytes = kept_runs.saturating_add(new_runs.len()).saturating_mul(size_of::<FixedWrapRunDigest>());
+        let max_rows = data_budget.saturating_sub(run_bytes) / size_of::<FixedWrapRow>();
+        new_rows.truncate(max_rows.saturating_sub(kept_rows));
         let can_lazy = old_doc_len <= i32::MAX as usize && new_doc_len <= i32::MAX as usize;
         if can_lazy
             && let Ok(delta_i32) = i32::try_from(delta)
@@ -125,12 +148,8 @@ impl FixedWrapCache {
                 delta_i32,
             )
         {
-            if r_lo != r_hi || !new_rows.is_empty() {
-                self.rows.splice(r_lo..r_hi, new_rows);
-            }
-            if d_lo != d_hi || !new_runs.is_empty() {
-                self.runs.splice(d_lo..d_hi, new_runs);
-            }
+            splice_exact(&mut self.rows, r_lo, r_hi, new_rows);
+            splice_exact(&mut self.runs, d_lo, d_hi, new_runs);
             self.shifts = next_shifts;
             self.stamp.doc_len = new_doc_len;
             return;
@@ -160,20 +179,80 @@ impl FixedWrapCache {
                 (d.raw_start, d.raw_end) = (ns, ne);
             }
         }
-        if r_lo != r_hi || !new_rows.is_empty() {
-            self.rows.splice(r_lo..r_hi, new_rows);
-        }
-        if d_lo != d_hi || !new_runs.is_empty() {
-            self.runs.splice(d_lo..d_hi, new_runs);
-        }
+        splice_exact(&mut self.rows, r_lo, r_hi, new_rows);
+        splice_exact(&mut self.runs, d_lo, d_hi, new_runs);
         self.stamp.doc_len = new_doc_len;
     }
 
-    pub(in crate::paragraphs::lazy) fn merge_staged(&mut self, mut staged: WrapStage) {
+    pub(in crate::paragraphs::lazy) fn merge_staged(&mut self, staged: WrapStage) {
+        let cap = staged.max_bytes.min(FIXED_WRAP_CACHE_MAX_BYTES);
+        self.merge_staged_with_cap(staged, cap);
+    }
+
+    pub(in crate::paragraphs::lazy) fn merge_staged_with_cap(&mut self, mut staged: WrapStage, max_bytes: usize) {
         if staged.is_empty() {
             return;
         }
         staged.normalize();
+        let budget = payload_budget(max_bytes);
+        if !staged.runs.is_empty() {
+            let mut replaced = false;
+            if !self.runs.is_empty() && staged.runs.len() <= self.runs.len() / 8 {
+                replaced = true;
+                for sd in &staged.runs {
+                    let target = (sd.raw_start as usize, sd.raw_end as usize);
+                    let idx = self.run_lower_bound(target.0);
+                    if idx < self.runs.len() && self.run_range_at(idx) == Some(target) {
+                        self.runs[idx].pre_lines_hash = sd.pre_lines_hash;
+                    } else {
+                        replaced = false;
+                        break;
+                    }
+                }
+            }
+            if !replaced {
+                if !self.materialize_shifts() {
+                    return;
+                }
+                let max_runs = (budget / 8) / size_of::<FixedWrapRunDigest>();
+                if self.runs.is_empty() {
+                    staged.runs.truncate(max_runs);
+                    if staged.runs.capacity() > max_runs {
+                        staged.runs.shrink_to_fit();
+                    }
+                    self.runs = staged.runs;
+                } else {
+                    let target = self.runs.len().saturating_add(staged.runs.len()).min(max_runs);
+                    let mut merged = Vec::new();
+                    merged.reserve_exact(target);
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while merged.len() < target && i < self.runs.len() && j < staged.runs.len() {
+                        let (o, n) = (self.runs[i], staged.runs[j]);
+                        if o.raw_end <= n.raw_start {
+                            merged.push(o);
+                            i += 1;
+                        } else if o.raw_start < n.raw_end {
+                            i += 1;
+                        } else {
+                            merged.push(n);
+                            j += 1;
+                        }
+                    }
+                    if merged.len() < target && i < self.runs.len() {
+                        let take = (target - merged.len()).min(self.runs.len() - i);
+                        merged.extend_from_slice(&self.runs[i..i + take]);
+                    }
+                    if merged.len() < target && j < staged.runs.len() {
+                        let take = (target - merged.len()).min(staged.runs.len() - j);
+                        merged.extend_from_slice(&staged.runs[j..j + take]);
+                    }
+                    if merged.capacity() > merged.len() {
+                        merged.shrink_to_fit();
+                    }
+                    self.runs = merged;
+                }
+            }
+        }
         if !staged.rows.is_empty() {
             let mut replaced = false;
             if !self.rows.is_empty() && staged.rows.len() <= self.rows.len() / 8 {
@@ -196,68 +275,50 @@ impl FixedWrapCache {
                 if !self.materialize_shifts() {
                     return;
                 }
-                let max_cap = FIXED_WRAP_CACHE_MAX_BYTES / size_of::<FixedWrapRow>();
-                let mut merged = Vec::with_capacity((self.rows.len() + staged.rows.len()).min(max_cap));
-                let (mut i, mut j) = (0usize, 0usize);
-                while i < self.rows.len() && j < staged.rows.len() {
-                    let (o, n) = (self.rows[i], staged.rows[j]);
-                    let o_end = o.raw_start.saturating_add(o.byte_len() as u32);
-                    let n_end = n.raw_start.saturating_add(n.byte_len() as u32);
-                    if o_end <= n.raw_start {
-                        merged.push(o);
-                        i += 1;
-                    } else if o.raw_start < n_end {
-                        i += 1;
-                    } else {
-                        merged.push(n);
-                        j += 1;
+                let run_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
+                let max_rows = budget.saturating_sub(run_bytes) / size_of::<FixedWrapRow>();
+                if self.rows.is_empty() {
+                    staged.rows.truncate(max_rows);
+                    if staged.rows.capacity() > max_rows {
+                        staged.rows.shrink_to_fit();
                     }
+                    self.rows = staged.rows;
+                } else {
+                    let target = self.rows.len().saturating_add(staged.rows.len()).min(max_rows);
+                    let mut merged = Vec::new();
+                    merged.reserve_exact(target);
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while merged.len() < target && i < self.rows.len() && j < staged.rows.len() {
+                        let (o, n) = (self.rows[i], staged.rows[j]);
+                        let o_end = o.raw_start.saturating_add(o.byte_len() as u32);
+                        let n_end = n.raw_start.saturating_add(n.byte_len() as u32);
+                        if o_end <= n.raw_start {
+                            merged.push(o);
+                            i += 1;
+                        } else if o.raw_start < n_end {
+                            i += 1;
+                        } else {
+                            merged.push(n);
+                            j += 1;
+                        }
+                    }
+                    if merged.len() < target && i < self.rows.len() {
+                        let take = (target - merged.len()).min(self.rows.len() - i);
+                        merged.extend_from_slice(&self.rows[i..i + take]);
+                    }
+                    if merged.len() < target && j < staged.rows.len() {
+                        let take = (target - merged.len()).min(staged.rows.len() - j);
+                        merged.extend_from_slice(&staged.rows[j..j + take]);
+                    }
+                    if merged.capacity() > merged.len() {
+                        merged.shrink_to_fit();
+                    }
+                    self.rows = merged;
                 }
-                merged.extend_from_slice(&self.rows[i..]);
-                merged.extend_from_slice(&staged.rows[j..]);
-                self.rows = merged;
             }
         }
-        if !staged.runs.is_empty() {
-            let mut replaced = false;
-            if !self.runs.is_empty() && staged.runs.len() <= self.runs.len() / 8 {
-                replaced = true;
-                for sd in &staged.runs {
-                    let target = (sd.raw_start as usize, sd.raw_end as usize);
-                    let idx = self.run_lower_bound(target.0);
-                    if idx < self.runs.len() && self.run_range_at(idx) == Some(target) {
-                        self.runs[idx].pre_lines_hash = sd.pre_lines_hash;
-                    } else {
-                        replaced = false;
-                        break;
-                    }
-                }
-            }
-            if !replaced {
-                if !self.materialize_shifts() {
-                    return;
-                }
-                let max_cap = FIXED_WRAP_CACHE_MAX_BYTES / size_of::<FixedWrapRunDigest>();
-                let mut merged = Vec::with_capacity((self.runs.len() + staged.runs.len()).min(max_cap));
-                let (mut i, mut j) = (0usize, 0usize);
-                while i < self.runs.len() && j < staged.runs.len() {
-                    let (o, n) = (self.runs[i], staged.runs[j]);
-                    if o.raw_end <= n.raw_start {
-                        merged.push(o);
-                        i += 1;
-                    } else if o.raw_start < n.raw_end {
-                        i += 1;
-                    } else {
-                        merged.push(n);
-                        j += 1;
-                    }
-                }
-                merged.extend_from_slice(&self.runs[i..]);
-                merged.extend_from_slice(&staged.runs[j..]);
-                self.runs = merged;
-            }
-        }
-        self.enforce_cap(FIXED_WRAP_CACHE_MAX_BYTES);
+        self.prune_trailing_runs();
+        self.enforce_cap(max_bytes);
         self.sync_gauge();
     }
 }
@@ -361,21 +422,22 @@ fn update_cache_in_place(
     edit: Option<(usize, usize, usize)>,
     mut staged: WrapStage,
 ) {
+    let cap = staged.max_bytes.min(FIXED_WRAP_CACHE_MAX_BYTES);
     if let Some((at, t_old, t_new)) = edit {
         if !staged.is_empty() {
             staged.normalize();
         }
         if !staged.is_empty() && staged.all_inside(at, t_new) {
-            cache.apply_edit_and_insert(at, t_old, t_new, staged.rows, staged.runs);
+            cache.apply_edit_and_insert(at, t_old, t_new, staged.rows, staged.runs, cap);
         } else {
-            cache.apply_edit_and_insert(at, t_old, t_new, Vec::new(), Vec::new());
-            cache.merge_staged(staged);
+            cache.apply_edit_and_insert(at, t_old, t_new, Vec::new(), Vec::new(), cap);
+            cache.merge_staged_with_cap(staged, cap);
         }
     } else {
-        cache.merge_staged(staged);
+        cache.merge_staged_with_cap(staged, cap);
     }
     cache.stamp = new_stamp;
-    cache.enforce_cap(FIXED_WRAP_CACHE_MAX_BYTES);
+    cache.enforce_cap(cap);
     cache.sync_gauge();
 }
 

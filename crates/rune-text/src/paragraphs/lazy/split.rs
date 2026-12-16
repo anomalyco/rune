@@ -22,12 +22,13 @@ pub(super) fn split_run(
     rows: (f32, f32),
     shaped_epoch: u64,
     family_features_hash: u64,
+    lazy_unique: bool,
 ) -> Vec<Paragraph> {
     let r = &paragraphs[k];
     if r.is_fixed_wrap()
         && let Some(cfg) = FixedWrapCfg::from_lazy(lazy, max_width, align)
     {
-        return split_fixed_wrap_run(lazy, cfg, r, sh, rows, shaped_epoch, family_features_hash);
+        return split_fixed_wrap_run(lazy, cfg, r, sh, rows, shaped_epoch, family_features_hash, lazy_unique);
     }
     let (r_start, r_end, r_y, mut line_offset) = r.resolved_coords(sh);
     let run_slice = lazy.content.slice(r_start..r_end);
@@ -82,6 +83,7 @@ pub(super) fn split_run(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn split_fixed_wrap_run(
     lazy: &Lazy,
     cfg: FixedWrapCfg,
@@ -90,6 +92,7 @@ fn split_fixed_wrap_run(
     rows: (f32, f32),
     shaped_epoch: u64,
     family_features_hash: u64,
+    lazy_unique: bool,
 ) -> Vec<Paragraph> {
     let (r_start, r_end, r_y, mut line_offset) = r.resolved_coords(sh);
     let h = lazy.ascii.height;
@@ -180,7 +183,8 @@ fn split_fixed_wrap_run(
         y = advance_waiting_y(y, vlines, h);
     }
     push_subrun(&mut out, &src[b..], &mut y, &mut line_offset, &mut stage);
-    if !stage.is_empty()
+    if lazy_unique
+        && !stage.is_empty()
         && let Some(wc) = lazy.wrap_cache.as_ref()
         && std::rc::Rc::strong_count(wc) == 1
         && std::rc::Rc::weak_count(wc) == 0
