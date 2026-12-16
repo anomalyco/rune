@@ -1,10 +1,16 @@
 //! Zero-dependency, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` audio decoder, container
-//! prober, and Ogg demuxer.
+//! prober, and Ogg/EBML demuxer.
 //!
 //! # Capabilities
 //!
-//! - **Format probing ([`probe`]):** Magic-byte detection for `WAV`/`RF64`, native `FLAC`, `Ogg`,
-//!   `MP3` (`ID3` or raw MPEG Layer III frame sync), and ISO BMFF `MP4`/`M4A` (`ftyp`).
+//! - **Format probing ([`probe`]):** Magic-byte detection for `WAV`/`RF64`, `AIFF`/`AIFC`, native
+//!   `FLAC`, `Ogg`, `EBML` (Matroska/WebM), `MP3` (`ID3` or raw MPEG Layer III frame sync), and
+//!   ISO BMFF `MP4`/`M4A` (`ftyp`).
+//! - **AIFF / AIFF-C ([`aiff`]):** IFF `FORM`/`AIFF` and `AIFC` (`NONE`, `twos`, `sowt`) signed
+//!   8/16/24/32-bit PCM, `fl32`/`FL32` 32-bit IEEE 754 float, and 80-bit IEEE 754 extended sample
+//!   rates, decoded directly to interleaved `f32` in `[-1.0, 1.0]`.
+//! - **EBML / Matroska / WebM ([`ebml`]):** Read-only audio demuxer (`Info`, `Tracks`, `Cluster`,
+//!   `SimpleBlock`, and `BlockGroup`/`Block`) with none, Xiph, fixed-size, and EBML lacing.
 //! - **WAV / RF64 ([`wav`]):** RIFF `WAVE` and EBU Tech 3306 `RF64` (`ds64`), unsigned 8-bit and
 //!   signed 16/24/32-bit PCM, 32/64-bit IEEE 754 float, ITU-T G.711 A-law and µ-law,
 //!   `WAVE_FORMAT_EXTENSIBLE`, odd-length chunk pad skipping, and out-of-order `data`/`fmt ` chunks,
@@ -28,12 +34,34 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod aiff;
+pub mod ebml;
 pub mod error;
 pub mod flac;
 pub mod ogg;
 pub mod probe;
 pub mod wav;
 
+pub use aiff::AiffEncoding;
+pub use aiff::AiffInfo;
+pub use aiff::decode_aiff;
+pub use aiff::decode_aiff_into;
+pub use aiff::decode_aiff_with_limits;
+pub use aiff::parse_extended_f80;
+pub use aiff::probe_aiff;
+pub use ebml::DEFAULT_TIMESTAMP_SCALE;
+pub use ebml::EBML_MAGIC;
+pub use ebml::EbmlCodec;
+pub use ebml::EbmlInfo;
+pub use ebml::EbmlPacket;
+pub use ebml::EbmlReader;
+pub use ebml::EbmlTrack;
+pub use ebml::MAX_EBML_DEPTH;
+pub use ebml::MAX_EBML_LACED_FRAMES;
+pub use ebml::MAX_EBML_TRACKS;
+pub use ebml::parse_xiph_laced_headers;
+pub use ebml::probe_ebml;
+pub use ebml::probe_ebml_with_limits;
 pub use error::AudioError;
 pub use error::DEFAULT_MAX_BYTES;
 pub use error::DEFAULT_MAX_CHANNELS;
@@ -158,11 +186,12 @@ impl DecodedAudio {
     }
 }
 
-/// Probes container metadata for WAV/RF64, FLAC, and Ogg (Opus, Vorbis, FLAC) streams without
-/// decoding sample frames.
+/// Probes container metadata for WAV/RF64, AIFF/AIFF-C, FLAC, Ogg (Opus, Vorbis, FLAC), and
+/// EBML (Matroska/WebM) streams without decoding sample frames.
 pub fn probe_info(bytes: &[u8]) -> Result<AudioInfo, AudioError> {
     match probe(bytes) {
         AudioFormat::Wav => Ok(wav::probe_wav(bytes)?.to_audio_info()),
+        AudioFormat::Aiff => Ok(aiff::probe_aiff(bytes)?.to_audio_info()),
         AudioFormat::Flac => Ok(flac::probe_flac(bytes)?.to_audio_info()),
         AudioFormat::Ogg => {
             let ogg = ogg::probe_ogg(bytes)?;
@@ -179,19 +208,31 @@ pub fn probe_info(bytes: &[u8]) -> Result<AudioInfo, AudioError> {
                 total_frames,
             })
         }
+        AudioFormat::Ebml => {
+            let ebml = ebml::probe_ebml(bytes)?;
+            let track = ebml.default_track().ok_or(AudioError::MissingData)?;
+            Ok(AudioInfo {
+                format: AudioFormat::Ebml,
+                sample_rate: track.sample_rate,
+                channels: track.channels,
+                bits_per_sample: track.bit_depth,
+                total_frames: None,
+            })
+        }
         AudioFormat::Mp3 | AudioFormat::Mp4 | AudioFormat::Unknown => {
             Err(AudioError::UnsupportedFormat)
         }
     }
 }
 
-/// Detects the format and decodes WAV/RF64 or native FLAC audio to interleaved `f32` samples in
-/// `[-1.0, 1.0]` using [`DecodeLimits::default`].
+/// Detects the format and decodes WAV/RF64, AIFF/AIFF-C, or native FLAC audio to interleaved `f32`
+/// samples in `[-1.0, 1.0]` using [`DecodeLimits::default`].
 pub fn decode(bytes: &[u8]) -> Result<DecodedAudio, AudioError> {
     decode_with_limits(bytes, &DecodeLimits::default())
 }
 
-/// Detects the format and decodes WAV/RF64 or native FLAC audio while enforcing `limits`.
+/// Detects the format and decodes WAV/RF64, AIFF/AIFF-C, or native FLAC audio while enforcing
+/// `limits`.
 pub fn decode_with_limits(
     bytes: &[u8],
     limits: &DecodeLimits,
@@ -201,8 +242,8 @@ pub fn decode_with_limits(
     Ok(DecodedAudio { info, samples })
 }
 
-/// Detects the format and decodes WAV/RF64 or native FLAC audio into `out`, clearing any previous
-/// contents and reusing capacity when sufficient.
+/// Detects the format and decodes WAV/RF64, AIFF/AIFF-C, or native FLAC audio into `out`,
+/// clearing any previous contents and reusing capacity when sufficient.
 pub fn decode_into(
     bytes: &[u8],
     limits: &DecodeLimits,
@@ -210,14 +251,17 @@ pub fn decode_into(
 ) -> Result<AudioInfo, AudioError> {
     match probe(bytes) {
         AudioFormat::Wav => Ok(wav::decode_wav_into(bytes, limits, out)?.to_audio_info()),
+        AudioFormat::Aiff => Ok(aiff::decode_aiff_into(bytes, limits, out)?.to_audio_info()),
         AudioFormat::Flac => {
             let flac_info = flac::decode_flac_into(bytes, limits, out)?;
             let mut info = flac_info.to_audio_info();
             info.total_frames = Some((out.len() / usize::from(flac_info.channels)) as u64);
             Ok(info)
         }
-        AudioFormat::Ogg | AudioFormat::Mp3 | AudioFormat::Mp4 | AudioFormat::Unknown => {
-            Err(AudioError::UnsupportedFormat)
-        }
+        AudioFormat::Ebml
+        | AudioFormat::Ogg
+        | AudioFormat::Mp3
+        | AudioFormat::Mp4
+        | AudioFormat::Unknown => Err(AudioError::UnsupportedFormat),
     }
 }
