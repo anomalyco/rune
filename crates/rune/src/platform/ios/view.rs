@@ -7,10 +7,8 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadMarker, msg_send};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use rune_objc::foundation::NSThread;
+use rune_objc::{AnyObject, CGRect, Retained, YES, ivar_ptr_mut, msg_send};
 
 use crate::app::App;
 use crate::platform::main_queue;
@@ -88,7 +86,7 @@ pub(super) struct ViewInner {
     pacer: TargetPacer,
     haptics: HapticEngine,
     pub(super) native_views: crate::native_view::ios::NativeViews,
-    observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    observers: Vec<Retained<AnyObject>>,
     network_monitor: Option<crate::platform::network::apple::AppleNetworkWatch>,
     scroll_top: top::ScrollToTopSentinel,
     active_picker: Option<ActiveModalPicker>,
@@ -117,20 +115,23 @@ struct ViewCell {
 const STATE_IVAR: &std::ffi::CStr = c"_runeState";
 
 unsafe fn cell_ptr(view: &AnyObject) -> *mut ViewCell {
-    let Some(ivar) = view.class().instance_variable(STATE_IVAR) else {
+    // SAFETY: `_runeState` was registered as `*mut c_void` on `RuneView`.
+    let Some(slot) =
+        (unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(view).cast_mut(), STATE_IVAR) })
+    else {
         return ptr::null_mut();
     };
-    // SAFETY: `_runeState` was registered as `*mut c_void` on `RuneView`; `load_ptr` reads the
-    // `UnsafeCell`-backed ivar directly without creating an intermediate reference.
-    let raw: *mut c_void = unsafe { ivar.load_ptr::<*mut c_void>(view).read() };
-    raw.cast::<ViewCell>()
+    // SAFETY: `slot` points to the initialized `*mut c_void` ivar.
+    unsafe { slot.read() }.cast::<ViewCell>()
 }
 
-unsafe fn set_cell_ptr(view: &AnyObject, ptr: *mut ViewCell) {
-    if let Some(ivar) = view.class().instance_variable(STATE_IVAR) {
-        // SAFETY: `_runeState` was registered as `*mut c_void` on `RuneView`; `load_ptr` writes
-        // directly to the ivar slot without forming an exclusive `&mut AnyObject` reference.
-        unsafe { ivar.load_ptr::<*mut c_void>(view).write(ptr.cast::<c_void>()) };
+unsafe fn set_cell_ptr(view: &AnyObject, value: *mut ViewCell) {
+    // SAFETY: `_runeState` was registered as `*mut c_void` on `RuneView`.
+    if let Some(slot) =
+        unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(view).cast_mut(), STATE_IVAR) }
+    {
+        // SAFETY: `slot` writes directly to the ivar slot without forming `&mut AnyObject`.
+        unsafe { slot.write(value.cast::<c_void>()) };
     }
 }
 
@@ -151,7 +152,7 @@ pub(super) unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<A
         return None;
     }
     // SAFETY: `view` is a live, non-deallocating `RuneView *` on the main thread.
-    unsafe { Retained::retain(view) }
+    unsafe { Retained::retain_raw(view) }
 }
 
 pub(super) unsafe fn query_text_session<R>(
@@ -268,7 +269,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     let view: Retained<AnyObject> = unsafe {
         let allocated: *mut AnyObject = msg_send![cls, alloc];
         let raw: *mut AnyObject = msg_send![allocated, initWithFrame: frame];
-        Retained::from_raw(raw)
+        Retained::from_retained(raw)
             .unwrap_or_else(|| panic!("rune: [RuneView initWithFrame:] returned nil"))
     };
     let slot = WakeSlot::new(&view);
@@ -382,8 +383,8 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // already alias `view`.
     unsafe {
         set_cell_ptr(&view, cell);
-        let _: () = msg_send![&*view, setMultipleTouchEnabled: true];
-        let _: () = msg_send![&*view, setOpaque: true];
+        let _: () = msg_send![&*view, setMultipleTouchEnabled: YES];
+        let _: () = msg_send![&*view, setOpaque: YES];
     }
     view
 }
@@ -401,16 +402,10 @@ pub fn view<S: 'static>(spec: AppSpec<S>) -> *mut c_void {
 /// Like [`view`], taking a configured [`App`] (with compositor, color scheme, or `AppHandle`).
 pub fn view_app<S: 'static>(app: App<S>) -> *mut c_void {
     assert!(
-        MainThreadMarker::new().is_some(),
+        NSThread::is_main_thread(),
         "rune::ios::view must be called on the UIKit main thread"
     );
-    let frame = CGRect {
-        origin: CGPoint { x: 0.0, y: 0.0 },
-        size: CGSize {
-            width: 0.0,
-            height: 0.0,
-        },
-    };
+    let frame = CGRect::default();
     let view = create_rune_view(BoxedApp::new(app), frame);
     Retained::into_raw(view).cast::<c_void>()
 }
@@ -445,7 +440,7 @@ pub(super) unsafe fn dispatch_wake(view: *mut c_void) {
 
 /// Pauses frame rendering on a `RuneView` (must be called on the main thread).
 pub(super) unsafe fn dispatch_pause(view: *mut c_void) {
-    if view.is_null() || MainThreadMarker::new().is_none() {
+    if view.is_null() || !NSThread::is_main_thread() {
         return;
     }
     // SAFETY: main-thread call on a live `RuneView`.
@@ -454,7 +449,7 @@ pub(super) unsafe fn dispatch_pause(view: *mut c_void) {
 
 /// Resumes frame rendering on a `RuneView` (must be called on the main thread).
 pub(super) unsafe fn dispatch_resume(view: *mut c_void) {
-    if view.is_null() || MainThreadMarker::new().is_none() {
+    if view.is_null() || !NSThread::is_main_thread() {
         return;
     }
     // SAFETY: main-thread call on a live `RuneView`.
@@ -469,7 +464,7 @@ pub(super) unsafe fn dispatch_resume(view: *mut c_void) {
 /// # Safety
 /// `view` must be null or a live `RuneView *` returned by [`view`] / [`view_app`] on the main thread.
 pub unsafe fn set_display_features(view: *mut c_void, features: &[crate::DisplayFeature]) {
-    if view.is_null() || MainThreadMarker::new().is_none() {
+    if view.is_null() || !NSThread::is_main_thread() {
         return;
     }
     // SAFETY: main-thread call on a live `RuneView`.
@@ -483,7 +478,7 @@ pub unsafe fn set_display_features(view: *mut c_void, features: &[crate::Display
 
 /// Forwards a bottom software-keyboard overlap inset in points into `Cx::keyboard_inset()`.
 pub(super) unsafe fn dispatch_keyboard_inset(view: *mut c_void, points: f32) {
-    if view.is_null() || MainThreadMarker::new().is_none() {
+    if view.is_null() || !NSThread::is_main_thread() {
         return;
     }
     // SAFETY: main-thread call on a live `RuneView`.
@@ -492,7 +487,7 @@ pub(super) unsafe fn dispatch_keyboard_inset(view: *mut c_void, points: f32) {
 
 /// Forwards a memory warning into a `RuneView` (must be called on the main thread).
 pub(super) unsafe fn dispatch_memory_warning(view: *mut c_void) {
-    if view.is_null() || MainThreadMarker::new().is_none() {
+    if view.is_null() || !NSThread::is_main_thread() {
         return;
     }
     // SAFETY: main-thread call on a live `RuneView`.
@@ -501,7 +496,7 @@ pub(super) unsafe fn dispatch_memory_warning(view: *mut c_void) {
 
 /// Triggers a status-bar-style scroll-to-top on a `RuneView` (must be called on the main thread).
 pub(super) unsafe fn dispatch_scroll_to_top(view: *mut c_void) {
-    if view.is_null() || MainThreadMarker::new().is_none() {
+    if view.is_null() || !NSThread::is_main_thread() {
         return;
     }
     // SAFETY: main-thread call on a live `RuneView`.
@@ -522,7 +517,7 @@ pub(super) unsafe fn read_view_system_chrome(view: &AnyObject) -> crate::SystemC
 
 /// Reads the current [`crate::SystemChrome`] for C FFI callers on the main thread.
 pub(super) unsafe fn read_system_chrome(view: *mut c_void) -> crate::SystemChrome {
-    if view.is_null() || MainThreadMarker::new().is_none() {
+    if view.is_null() || !NSThread::is_main_thread() {
         return crate::SystemChrome::default();
     }
     // SAFETY: caller guarantees `view` is a live `RuneView *` on the main thread.
@@ -534,7 +529,7 @@ pub(super) unsafe fn destroy_view(view: *mut c_void) {
     if view.is_null() {
         return;
     }
-    let on_main = MainThreadMarker::new().is_some();
+    let on_main = NSThread::is_main_thread();
     debug_assert!(on_main, "rune_ios_view_destroy must be called on the main thread");
     if !can_destroy_view_on_current_thread(true, on_main) {
         return;
@@ -542,7 +537,7 @@ pub(super) unsafe fn destroy_view(view: *mut c_void) {
     // SAFETY: caller transfers ownership of the +1 retained `RuneView *` on the verified main
     // thread. Holding the `Retained` across `step_view_retained` guarantees `view` stays alive
     // until `Destroy` (or its deferral) returns, then releases the caller's +1 reference.
-    let Some(view) = (unsafe { Retained::from_raw(view.cast::<AnyObject>()) }) else {
+    let Some(view) = (unsafe { Retained::from_retained(view.cast::<AnyObject>()) }) else {
         return;
     };
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.

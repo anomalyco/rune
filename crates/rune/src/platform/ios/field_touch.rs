@@ -405,10 +405,7 @@ pub(crate) fn step_field_touch(
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit {
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+    use rune_objc::{AnyObject, CGFloat, CGPoint, CGRect, CGSize, NO, Retained, YES, lookup_class, msg_send};
 
     use crate::runtime::selection::touch_ui::HandleAnchor;
 
@@ -421,23 +418,18 @@ mod uikit {
 
     impl HandleIndicator {
         unsafe fn new(parent: &AnyObject) -> Option<Self> {
-            let view_cls = AnyClass::get(c"UIView")?;
-            let zero = CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize {
-                    width: 0.0,
-                    height: 0.0,
-                },
-            };
+            let view_cls = lookup_class(c"UIView")?;
+            let zero = CGRect::default();
             let make_subview = || -> Option<Retained<AnyObject>> {
                 let alloc: *mut AnyObject = unsafe { msg_send![view_cls, alloc] };
                 let raw: *mut AnyObject = unsafe { msg_send![alloc, initWithFrame: zero] };
-                let v = unsafe { Retained::from_raw(raw)? };
+                // SAFETY: `raw` is null or a +1 owned `UIView` from `initWithFrame:`.
+                let v = unsafe { Retained::from_retained(raw)? };
                 unsafe {
-                    let _: () = msg_send![&*v, setUserInteractionEnabled: false];
-                    let _: () = msg_send![&*v, setHidden: true];
-                    let _: () = msg_send![&*v, setIsAccessibilityElement: false];
-                    let _: () = msg_send![parent, addSubview: &*v];
+                    let _: () = msg_send![&*v, setUserInteractionEnabled: NO];
+                    let _: () = msg_send![&*v, setHidden: YES];
+                    let _: () = msg_send![&*v, setIsAccessibilityElement: NO];
+                    let _: () = msg_send![parent, addSubview: v.as_ptr()];
                 }
                 Some(v)
             };
@@ -456,8 +448,8 @@ mod uikit {
         unsafe fn apply(&self, parent: &AnyObject, anchor: Option<HandleAnchor>, dot_at_top: bool) {
             let Some(a) = anchor.filter(|a| a.visible) else {
                 unsafe {
-                    let _: () = msg_send![&*self.stem, setHidden: true];
-                    let _: () = msg_send![&*self.dot, setHidden: true];
+                    let _: () = msg_send![&*self.stem, setHidden: YES];
+                    let _: () = msg_send![&*self.dot, setHidden: YES];
                 }
                 return;
             };
@@ -496,10 +488,10 @@ mod uikit {
                 }
                 let _: () = msg_send![&*self.stem, setFrame: stem_rect];
                 let _: () = msg_send![&*self.dot, setFrame: dot_rect];
-                let _: () = msg_send![&*self.stem, setHidden: false];
-                let _: () = msg_send![&*self.dot, setHidden: false];
-                let _: () = msg_send![parent, bringSubviewToFront: &*self.stem];
-                let _: () = msg_send![parent, bringSubviewToFront: &*self.dot];
+                let _: () = msg_send![&*self.stem, setHidden: NO];
+                let _: () = msg_send![&*self.dot, setHidden: NO];
+                let _: () = msg_send![parent, bringSubviewToFront: self.stem.as_ptr()];
+                let _: () = msg_send![parent, bringSubviewToFront: self.dot.as_ptr()];
             }
         }
 

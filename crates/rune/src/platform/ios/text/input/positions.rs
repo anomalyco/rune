@@ -7,11 +7,12 @@ use std::ffi::CStr;
 use std::ptr;
 use std::sync::OnceLock;
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-use objc2::{msg_send, sel};
+use rune_objc::{
+    AnyObject, BOOL, Class, NO, Retained, Sel, YES, from_objc_bool, ivar_ptr_mut, msg_send,
+    objc_bool, sel,
+};
 
-use crate::platform::ios::host::objc::rune_subclass;
+use crate::platform::ios::host::objc::{add_method, rune_subclass};
 use crate::platform::ios::text::session::SessionId;
 
 // ── RuneTextPosition (`UITextPosition` subclass) ────────────────────────────────────────────
@@ -19,18 +20,15 @@ use crate::platform::ios::text::session::SessionId;
 const POS_SESSION_IVAR: &CStr = c"_runeSessionId";
 const POS_OFFSET_IVAR: &CStr = c"_runeOffset";
 
-fn rune_text_position_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+fn rune_text_position_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
     rune_subclass(&CLASS, c"RuneTextPosition", c"UITextPosition", |builder| {
-        builder.add_ivar::<u64>(POS_SESSION_IVAR);
-        builder.add_ivar::<usize>(POS_OFFSET_IVAR);
-        // SAFETY: method signatures match `NSObject` (`isEqual:`, `hash`).
+        // SAFETY: ivar and method signatures match `NSObject` (`isEqual:`, `hash`).
         unsafe {
-            builder.add_method(
-                sel!(isEqual:),
-                pos_is_equal as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
-            );
-            builder.add_method(sel!(hash), pos_hash as extern "C" fn(*mut AnyObject, Sel) -> usize);
+            builder.add_ivar::<u64>(POS_SESSION_IVAR, c"Q");
+            builder.add_ivar::<usize>(POS_OFFSET_IVAR, c"Q");
+            add_method!(builder, sel!(isEqual:), c"B@:@", pos_is_equal => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> BOOL);
+            add_method!(builder, sel!(hash), c"Q@:", pos_hash => extern "C-unwind" fn(*mut AnyObject, Sel) -> usize);
         }
     })
 }
@@ -41,15 +39,14 @@ unsafe fn read_position(obj: *mut AnyObject) -> Option<(SessionId, usize)> {
     }
     let cls = rune_text_position_class();
     // SAFETY: `obj` is a non-null Objective-C object on the main thread.
-    let is_kind: Bool = unsafe { msg_send![obj, isKindOfClass: cls] };
-    if !is_kind.as_bool() {
+    let is_kind: BOOL = unsafe { msg_send![obj, isKindOfClass: ptr::from_ref(cls)] };
+    if !from_objc_bool(is_kind) {
         return None;
     }
-    let sid_ivar = cls.instance_variable(POS_SESSION_IVAR)?;
-    let off_ivar = cls.instance_variable(POS_OFFSET_IVAR)?;
     // SAFETY: `obj` is verified to be an instance of `RuneTextPosition`.
-    let sid = unsafe { *sid_ivar.load::<u64>(&*obj) };
-    let offset = unsafe { *off_ivar.load::<usize>(&*obj) };
+    let sid = unsafe { ivar_ptr_mut::<u64>(obj, POS_SESSION_IVAR)?.read() };
+    // SAFETY: `obj` is verified to be an instance of `RuneTextPosition`.
+    let offset = unsafe { ivar_ptr_mut::<usize>(obj, POS_OFFSET_IVAR)?.read() };
     Some((SessionId(sid), offset))
 }
 
@@ -62,35 +59,40 @@ unsafe fn make_position(session_id: SessionId, offset: usize) -> Option<Retained
     let cls = rune_text_position_class();
     // SAFETY: `UITextPosition` inherits `NSObject.new`.
     let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
-    let obj = unsafe { Retained::from_raw(raw)? };
-    if let Some(ivar) = cls.instance_variable(POS_SESSION_IVAR) {
-        // SAFETY: `obj` is a freshly allocated `RuneTextPosition`.
-        unsafe { *ivar.load_mut::<u64>(&mut *Retained::as_ptr(&obj).cast_mut()) = session_id.0 };
+    // SAFETY: `raw` is null or a +1 owned instance from `+new`.
+    let obj = unsafe { Retained::from_retained(raw)? };
+    let obj_ptr = obj.as_ptr();
+    // SAFETY: `obj` is a freshly allocated `RuneTextPosition`.
+    if let Some(slot) = unsafe { ivar_ptr_mut::<u64>(obj_ptr, POS_SESSION_IVAR) } {
+        // SAFETY: `slot` points to the exclusively owned `u64` ivar on `obj`.
+        unsafe { slot.write(session_id.0) };
     }
-    if let Some(ivar) = cls.instance_variable(POS_OFFSET_IVAR) {
-        unsafe { *ivar.load_mut::<usize>(&mut *Retained::as_ptr(&obj).cast_mut()) = offset };
+    // SAFETY: `obj` is a freshly allocated `RuneTextPosition`.
+    if let Some(slot) = unsafe { ivar_ptr_mut::<usize>(obj_ptr, POS_OFFSET_IVAR) } {
+        // SAFETY: `slot` points to the exclusively owned `usize` ivar on `obj`.
+        unsafe { slot.write(offset) };
     }
     Some(obj)
 }
 
 pub(super) unsafe fn return_position(session_id: SessionId, offset: usize) -> *mut AnyObject {
-    // SAFETY: `Retained::autorelease_return` returns an autoreleased (+0) object per Cocoa ABI.
-    unsafe { make_position(session_id, offset) }.map_or(ptr::null_mut(), Retained::autorelease_return)
+    // SAFETY: `Retained::autorelease` returns an autoreleased (+0) object per Cocoa ABI.
+    unsafe { make_position(session_id, offset) }.map_or(ptr::null_mut(), Retained::autorelease)
 }
 
-extern "C" fn pos_is_equal(this: *mut AnyObject, _cmd: Sel, other: *mut AnyObject) -> Bool {
+extern "C-unwind" fn pos_is_equal(this: *mut AnyObject, _cmd: Sel, other: *mut AnyObject) -> BOOL {
     if this == other {
-        return Bool::YES;
+        return YES;
     }
     // SAFETY: main-thread `NSObject` equality check.
     let (Some(a), Some(b)) = (unsafe { read_position(this) }, unsafe { read_position(other) })
     else {
-        return Bool::NO;
+        return NO;
     };
-    Bool::new(a == b)
+    objc_bool(a == b)
 }
 
-extern "C" fn pos_hash(this: *mut AnyObject, _cmd: Sel) -> usize {
+extern "C-unwind" fn pos_hash(this: *mut AnyObject, _cmd: Sel) -> usize {
     // SAFETY: `this` is a live `RuneTextPosition`.
     let Some((sid, off)) = (unsafe { read_position(this) }) else {
         return 0;
@@ -104,34 +106,19 @@ const RANGE_SESSION_IVAR: &CStr = c"_runeSessionId";
 const RANGE_START_IVAR: &CStr = c"_runeStart";
 const RANGE_END_IVAR: &CStr = c"_runeEnd";
 
-fn rune_text_range_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+fn rune_text_range_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
     rune_subclass(&CLASS, c"RuneTextRange", c"UITextRange", |builder| {
-        builder.add_ivar::<u64>(RANGE_SESSION_IVAR);
-        builder.add_ivar::<usize>(RANGE_START_IVAR);
-        builder.add_ivar::<usize>(RANGE_END_IVAR);
-        // SAFETY: method signatures match `UITextRange` and `NSObject`.
+        // SAFETY: ivar and method signatures match `UITextRange` and `NSObject`.
         unsafe {
-            builder.add_method(
-                sel!(isEmpty),
-                range_is_empty as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-            );
-            builder.add_method(
-                sel!(start),
-                range_start as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-            );
-            builder.add_method(
-                sel!(end),
-                range_end as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-            );
-            builder.add_method(
-                sel!(isEqual:),
-                range_is_equal as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
-            );
-            builder.add_method(
-                sel!(hash),
-                range_hash as extern "C" fn(*mut AnyObject, Sel) -> usize,
-            );
+            builder.add_ivar::<u64>(RANGE_SESSION_IVAR, c"Q");
+            builder.add_ivar::<usize>(RANGE_START_IVAR, c"Q");
+            builder.add_ivar::<usize>(RANGE_END_IVAR, c"Q");
+            add_method!(builder, sel!(isEmpty), c"B@:", range_is_empty => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+            add_method!(builder, sel!(start), c"@@:", range_start => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+            add_method!(builder, sel!(end), c"@@:", range_end => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+            add_method!(builder, sel!(isEqual:), c"B@:@", range_is_equal => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> BOOL);
+            add_method!(builder, sel!(hash), c"Q@:", range_hash => extern "C-unwind" fn(*mut AnyObject, Sel) -> usize);
         }
     })
 }
@@ -142,17 +129,16 @@ unsafe fn read_range(obj: *mut AnyObject) -> Option<(SessionId, usize, usize)> {
     }
     let cls = rune_text_range_class();
     // SAFETY: `obj` is a non-null Objective-C object on the main thread.
-    let is_kind: Bool = unsafe { msg_send![obj, isKindOfClass: cls] };
-    if !is_kind.as_bool() {
+    let is_kind: BOOL = unsafe { msg_send![obj, isKindOfClass: ptr::from_ref(cls)] };
+    if !from_objc_bool(is_kind) {
         return None;
     }
-    let sid_ivar = cls.instance_variable(RANGE_SESSION_IVAR)?;
-    let start_ivar = cls.instance_variable(RANGE_START_IVAR)?;
-    let end_ivar = cls.instance_variable(RANGE_END_IVAR)?;
     // SAFETY: `obj` is verified to be an instance of `RuneTextRange`.
-    let sid = unsafe { *sid_ivar.load::<u64>(&*obj) };
-    let start = unsafe { *start_ivar.load::<usize>(&*obj) };
-    let end = unsafe { *end_ivar.load::<usize>(&*obj) };
+    let sid = unsafe { ivar_ptr_mut::<u64>(obj, RANGE_SESSION_IVAR)?.read() };
+    // SAFETY: `obj` is verified to be an instance of `RuneTextRange`.
+    let start = unsafe { ivar_ptr_mut::<usize>(obj, RANGE_START_IVAR)?.read() };
+    // SAFETY: `obj` is verified to be an instance of `RuneTextRange`.
+    let end = unsafe { ivar_ptr_mut::<usize>(obj, RANGE_END_IVAR)?.read() };
     Some((SessionId(sid), start, end))
 }
 
@@ -177,16 +163,23 @@ unsafe fn make_range(
     let cls = rune_text_range_class();
     // SAFETY: `UITextRange` inherits `NSObject.new`.
     let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
-    let obj = unsafe { Retained::from_raw(raw)? };
-    let ptr = Retained::as_ptr(&obj).cast_mut();
-    if let Some(ivar) = cls.instance_variable(RANGE_SESSION_IVAR) {
-        unsafe { *ivar.load_mut::<u64>(&mut *ptr) = session_id.0 };
+    // SAFETY: `raw` is null or a +1 owned instance from `+new`.
+    let obj = unsafe { Retained::from_retained(raw)? };
+    let obj_ptr = obj.as_ptr();
+    // SAFETY: `obj` is a freshly allocated `RuneTextRange`.
+    if let Some(slot) = unsafe { ivar_ptr_mut::<u64>(obj_ptr, RANGE_SESSION_IVAR) } {
+        // SAFETY: `slot` points to the exclusively owned `u64` ivar on `obj`.
+        unsafe { slot.write(session_id.0) };
     }
-    if let Some(ivar) = cls.instance_variable(RANGE_START_IVAR) {
-        unsafe { *ivar.load_mut::<usize>(&mut *ptr) = a };
+    // SAFETY: `obj` is a freshly allocated `RuneTextRange`.
+    if let Some(slot) = unsafe { ivar_ptr_mut::<usize>(obj_ptr, RANGE_START_IVAR) } {
+        // SAFETY: `slot` points to the exclusively owned `usize` ivar on `obj`.
+        unsafe { slot.write(a) };
     }
-    if let Some(ivar) = cls.instance_variable(RANGE_END_IVAR) {
-        unsafe { *ivar.load_mut::<usize>(&mut *ptr) = b };
+    // SAFETY: `obj` is a freshly allocated `RuneTextRange`.
+    if let Some(slot) = unsafe { ivar_ptr_mut::<usize>(obj_ptr, RANGE_END_IVAR) } {
+        // SAFETY: `slot` points to the exclusively owned `usize` ivar on `obj`.
+        unsafe { slot.write(b) };
     }
     Some(obj)
 }
@@ -196,44 +189,52 @@ pub(super) unsafe fn return_range(
     start: usize,
     end: usize,
 ) -> *mut AnyObject {
-    unsafe { make_range(session_id, start, end) }.map_or(ptr::null_mut(), Retained::autorelease_return)
+    // SAFETY: `Retained::autorelease` returns an autoreleased (+0) object per Cocoa ABI.
+    unsafe { make_range(session_id, start, end) }.map_or(ptr::null_mut(), Retained::autorelease)
 }
 
-extern "C" fn range_is_empty(this: *mut AnyObject, _cmd: Sel) -> Bool {
+extern "C-unwind" fn range_is_empty(this: *mut AnyObject, _cmd: Sel) -> BOOL {
     // SAFETY: `this` is a live `RuneTextRange`.
     let Some((_, start, end)) = (unsafe { read_range(this) }) else {
-        return Bool::YES;
+        return YES;
     };
-    Bool::new(start == end)
+    objc_bool(start == end)
 }
 
-extern "C" fn range_start(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn range_start(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     // SAFETY: `this` is a live `RuneTextRange`.
     let Some((sid, start, _)) = (unsafe { read_range(this) }) else {
         return ptr::null_mut();
     };
+    // SAFETY: `return_position` returns a nullable autoreleased `RuneTextPosition *`.
     unsafe { return_position(sid, start) }
 }
 
-extern "C" fn range_end(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn range_end(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     // SAFETY: `this` is a live `RuneTextRange`.
     let Some((sid, _, end)) = (unsafe { read_range(this) }) else {
         return ptr::null_mut();
     };
+    // SAFETY: `return_position` returns a nullable autoreleased `RuneTextPosition *`.
     unsafe { return_position(sid, end) }
 }
 
-extern "C" fn range_is_equal(this: *mut AnyObject, _cmd: Sel, other: *mut AnyObject) -> Bool {
+extern "C-unwind" fn range_is_equal(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    other: *mut AnyObject,
+) -> BOOL {
     if this == other {
-        return Bool::YES;
+        return YES;
     }
+    // SAFETY: main-thread `NSObject` equality check.
     let (Some(a), Some(b)) = (unsafe { read_range(this) }, unsafe { read_range(other) }) else {
-        return Bool::NO;
+        return NO;
     };
-    Bool::new(a == b)
+    objc_bool(a == b)
 }
 
-extern "C" fn range_hash(this: *mut AnyObject, _cmd: Sel) -> usize {
+extern "C-unwind" fn range_hash(this: *mut AnyObject, _cmd: Sel) -> usize {
     let Some((sid, start, end)) = (unsafe { read_range(this) }) else {
         return 0;
     };

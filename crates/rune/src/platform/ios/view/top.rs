@@ -19,13 +19,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, Sel};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use rune_objc::{
+    AnyObject, BOOL, CGFloat, CGPoint, CGRect, CGSize, Class, NO, Retained, Sel, YES, lookup_class,
+    msg_send, sel,
+};
 
 use crate::platform::ios::display_link::WakeSlot;
-use crate::platform::ios::host::objc::rune_subclass;
+use crate::platform::ios::host::objc::{
+    add_boxed_ivars_slot, add_method, alloc_init_with_ivars, dealloc_boxed_ivars, read_boxed_ivars,
+    responds_to, rune_subclass,
+};
 use crate::platform::ios::machine::Event;
 
 use super::step_view_retained;
@@ -33,8 +36,8 @@ use super::step_view_retained;
 /// `UIScrollViewContentInsetAdjustmentNever` (iOS 11+).
 const CONTENT_INSET_ADJUSTMENT_NEVER: isize = 2;
 
-fn scroll_to_top_view_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+fn scroll_to_top_view_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
     rune_subclass(
         &CLASS,
         c"RuneIosScrollToTopView",
@@ -43,75 +46,92 @@ fn scroll_to_top_view_class() -> &'static AnyClass {
             // SAFETY: method encoding and signature match `UIView.pointInside:withEvent:`
             // (`BOOL (*)(id, SEL, CGPoint, UIEvent *)`).
             unsafe {
-                builder.add_method(
+                add_method!(
+                    builder,
                     sel!(pointInside:withEvent:),
-                    point_inside_with_event
-                        as extern "C" fn(*mut AnyObject, Sel, CGPoint, *mut AnyObject) -> Bool,
+                    c"B@:{CGPoint=dd}@",
+                    point_inside_with_event => extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint, *mut AnyObject) -> BOOL
                 );
             }
         },
     )
 }
 
-extern "C" fn point_inside_with_event(
+extern "C-unwind" fn point_inside_with_event(
     _this: *mut AnyObject,
     _cmd: Sel,
     _point: CGPoint,
     _event: *mut AnyObject,
-) -> Bool {
-    Bool::NO
+) -> BOOL {
+    NO
 }
 
 struct ScrollToTopIvars {
     slot: Arc<WakeSlot>,
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "RuneIosScrollToTopDelegate"]
-    #[ivars = ScrollToTopIvars]
-    struct ScrollToTopDelegate;
-
-    impl ScrollToTopDelegate {
-        #[unsafe(method(scrollViewShouldScrollToTop:))]
-        fn scroll_view_should_scroll_to_top(&self, scroll_view: *mut AnyObject) -> Bool {
-            let keep_scroll_view = if scroll_view.is_null() {
-                None
-            } else {
-                // SAFETY: UIKit invokes `UIScrollViewDelegate` on the main thread with a live
-                // sentinel `UIScrollView *`. Retaining it across `step_view_retained` keeps it
-                // valid even if the scroll-to-top callback tears down the view.
-                unsafe { Retained::retain(scroll_view) }
-            };
-            let caught = catch_unwind(AssertUnwindSafe(|| {
-                if let Some(view) = self.ivars().slot.upgrade() {
-                    // SAFETY: UIKit invokes `UIScrollViewDelegate` on the main thread with a
-                    // strongly retained live `RuneView`.
-                    unsafe { step_view_retained(&view, Event::ScrollToTop) };
-                }
-            }));
-            if caught.is_err() {
-                eprintln!("rune: RuneIosScrollToTopDelegate scrollViewShouldScrollToTop: panicked");
-            }
-            if let Some(sv) = keep_scroll_view {
-                // SAFETY: `sv` is a strongly retained live sentinel `UIScrollView` on the main
-                // thread; re-asserting `contentOffset.y = 1.0` keeps it armed for future taps.
-                unsafe {
-                    let _: () = msg_send![&*sv, setContentOffset: CGPoint { x: 0.0, y: 1.0 }];
-                }
-            }
-            // Return NO so UIKit leaves the sentinel's `contentOffset.y = 1` armed for future taps.
-            Bool::NO
+extern "C-unwind" fn scroll_view_should_scroll_to_top(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    scroll_view: *mut AnyObject,
+) -> BOOL {
+    let keep_scroll_view = if scroll_view.is_null() {
+        None
+    } else {
+        // SAFETY: UIKit invokes `UIScrollViewDelegate` on the main thread with a live
+        // sentinel `UIScrollView *`. Retaining it across `step_view_retained` keeps it
+        // valid even if the scroll-to-top callback tears down the view.
+        unsafe { Retained::retain_raw(scroll_view) }
+    };
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `this` is a live `RuneIosScrollToTopDelegate` on UIKit's main thread.
+        if let Some(ivars) = unsafe { read_boxed_ivars::<ScrollToTopIvars>(this) }
+            && let Some(view) = ivars.slot.upgrade()
+        {
+            // SAFETY: UIKit invokes `UIScrollViewDelegate` on the main thread with a
+            // strongly retained live `RuneView`.
+            unsafe { step_view_retained(&view, Event::ScrollToTop) };
+        }
+    }));
+    if caught.is_err() {
+        eprintln!("rune: RuneIosScrollToTopDelegate scrollViewShouldScrollToTop: panicked");
+    }
+    if let Some(sv) = keep_scroll_view {
+        // SAFETY: `sv` is a strongly retained live sentinel `UIScrollView` on the main
+        // thread; re-asserting `contentOffset.y = 1.0` keeps it armed for future taps.
+        unsafe {
+            let _: () = msg_send![&*sv, setContentOffset: CGPoint { x: 0.0, y: 1.0 }];
         }
     }
-);
+    // Return NO so UIKit leaves the sentinel's `contentOffset.y = 1` armed for future taps.
+    NO
+}
 
-impl ScrollToTopDelegate {
-    fn new(slot: Arc<WakeSlot>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(ScrollToTopIvars { slot });
-        // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance.
-        unsafe { msg_send![super(this), init] }
-    }
+fn scroll_to_top_delegate_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    rune_subclass(&CLASS, c"RuneIosScrollToTopDelegate", c"NSObject", |builder| {
+        add_boxed_ivars_slot(builder);
+        // SAFETY: method signatures match `UIScrollViewDelegate` and `NSObject.dealloc`.
+        unsafe {
+            add_method!(
+                builder,
+                sel!(scrollViewShouldScrollToTop:),
+                c"B@:@",
+                scroll_view_should_scroll_to_top => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> BOOL
+            );
+            add_method!(
+                builder,
+                sel!(dealloc),
+                c"v@:",
+                dealloc_boxed_ivars::<ScrollToTopIvars> => unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+            );
+        }
+    })
+}
+
+fn new_scroll_to_top_delegate(slot: Arc<WakeSlot>) -> Option<Retained<AnyObject>> {
+    // SAFETY: `scroll_to_top_delegate_class` registers `IVARS_SLOT` and `dealloc_boxed_ivars`.
+    unsafe { alloc_init_with_ivars(scroll_to_top_delegate_class(), ScrollToTopIvars { slot }) }
 }
 
 /// Owns the transparent sentinel `RuneIosScrollToTopView` and its `UIScrollViewDelegate` attached
@@ -119,13 +139,13 @@ impl ScrollToTopDelegate {
 #[derive(Default)]
 pub(super) struct ScrollToTopSentinel {
     scroll_view: Option<Retained<AnyObject>>,
-    _delegate: Option<Retained<ScrollToTopDelegate>>,
+    _delegate: Option<Retained<AnyObject>>,
 }
 
 impl ScrollToTopSentinel {
     /// Creates and attaches the sentinel `RuneIosScrollToTopView` as a subview of `view`.
     pub(super) unsafe fn attach(view: &AnyObject, slot: Arc<WakeSlot>, width: f32) -> Self {
-        if AnyClass::get(c"UIScrollView").is_none() {
+        if lookup_class(c"UIScrollView").is_none() {
             return Self::default();
         }
         let sv_cls = scroll_to_top_view_class();
@@ -142,31 +162,29 @@ impl ScrollToTopSentinel {
         let scroll_view: Option<Retained<AnyObject>> = unsafe {
             let alloc: *mut AnyObject = msg_send![sv_cls, alloc];
             let raw: *mut AnyObject = msg_send![alloc, initWithFrame: frame];
-            Retained::from_raw(raw)
+            Retained::from_retained(raw)
         };
         let Some(scroll_view) = scroll_view else {
             return Self::default();
         };
-        let delegate = ScrollToTopDelegate::new(slot);
+        let Some(delegate) = new_scroll_to_top_delegate(slot) else {
+            return Self::default();
+        };
         // SAFETY: all selectors are standard UIKit `UIView` / `UIScrollView` properties.
-        // `userInteractionEnabled` stays `true` so UIKit's `-[UIScrollView _scrollToTopIfPossible:]`
+        // `userInteractionEnabled` stays `YES` so UIKit's `-[UIScrollView _scrollToTopIfPossible:]`
         // accepts the sentinel while `RuneIosScrollToTopView`'s `pointInside:withEvent:` returns
         // `NO` so hit-testing skips it for all touches, Apple Pencil input, and hover.
         unsafe {
-            let _: () = msg_send![&*scroll_view, setScrollsToTop: true];
-            let _: () = msg_send![&*scroll_view, setScrollEnabled: true];
-            let _: () = msg_send![&*scroll_view, setBounces: false];
-            let _: () = msg_send![&*scroll_view, setShowsVerticalScrollIndicator: false];
-            let _: () = msg_send![&*scroll_view, setShowsHorizontalScrollIndicator: false];
-            let _: () = msg_send![&*scroll_view, setUserInteractionEnabled: true];
-            let _: () = msg_send![&*scroll_view, setOpaque: false];
+            let _: () = msg_send![&*scroll_view, setScrollsToTop: YES];
+            let _: () = msg_send![&*scroll_view, setScrollEnabled: YES];
+            let _: () = msg_send![&*scroll_view, setBounces: NO];
+            let _: () = msg_send![&*scroll_view, setShowsVerticalScrollIndicator: NO];
+            let _: () = msg_send![&*scroll_view, setShowsHorizontalScrollIndicator: NO];
+            let _: () = msg_send![&*scroll_view, setUserInteractionEnabled: YES];
+            let _: () = msg_send![&*scroll_view, setOpaque: NO];
             let _: () = msg_send![&*scroll_view, setBackgroundColor: ptr::null::<AnyObject>()];
-            let _: () = msg_send![&*scroll_view, setAccessibilityElementsHidden: true];
-            let has_adj: bool = msg_send![
-                &*scroll_view,
-                respondsToSelector: sel!(setContentInsetAdjustmentBehavior:)
-            ];
-            if has_adj {
+            let _: () = msg_send![&*scroll_view, setAccessibilityElementsHidden: YES];
+            if responds_to(scroll_view.as_ptr(), sel!(setContentInsetAdjustmentBehavior:)) {
                 let _: () = msg_send![
                     &*scroll_view,
                     setContentInsetAdjustmentBehavior: CONTENT_INSET_ADJUSTMENT_NEVER
@@ -180,8 +198,8 @@ impl ScrollToTopSentinel {
                 &*scroll_view,
                 setContentOffset: CGPoint { x: 0.0, y: 1.0 }
             ];
-            let _: () = msg_send![&*scroll_view, setDelegate: &*delegate];
-            let _: () = msg_send![view, addSubview: &*scroll_view];
+            let _: () = msg_send![&*scroll_view, setDelegate: delegate.as_ptr()];
+            let _: () = msg_send![view, addSubview: scroll_view.as_ptr()];
         }
         Self {
             scroll_view: Some(scroll_view),
@@ -223,8 +241,8 @@ impl ScrollToTopSentinel {
             ];
             let window: *mut AnyObject = msg_send![&**scroll_view, window];
             if !window.is_null() {
-                let _: () = msg_send![&**scroll_view, setScrollsToTop: false];
-                let _: () = msg_send![&**scroll_view, setScrollsToTop: true];
+                let _: () = msg_send![&**scroll_view, setScrollsToTop: NO];
+                let _: () = msg_send![&**scroll_view, setScrollsToTop: YES];
             }
         }
     }
@@ -502,10 +520,11 @@ mod tests {
     #[test]
     #[ignore = "run on the UIKit main thread (e.g. XCTest host or main-thread test runner)"]
     fn sentinel_accepts_status_bar_taps_without_stealing_hit_testing() {
-        let _mtm = objc2::MainThreadMarker::new().expect(
+        assert!(
+            rune_objc::foundation::NSThread::is_main_thread(),
             "run UIKit tests on the main thread (e.g. XCTest host or main-thread test runner)",
         );
-        objc2::rc::autoreleasepool(|_| {
+        rune_objc::autoreleasepool(|| {
             let frame = CGRect {
                 origin: CGPoint { x: 0.0, y: 0.0 },
                 size: CGSize {
@@ -513,12 +532,12 @@ mod tests {
                     height: 844.0,
                 },
             };
-            let window_cls = AnyClass::get(c"UIWindow").expect("UIWindow class available on iOS");
+            let window_cls = lookup_class(c"UIWindow").expect("UIWindow class available on iOS");
             // SAFETY: `UIWindow.alloc.initWithFrame:` returns a +1 retained instance on main thread.
             let window: Retained<AnyObject> = unsafe {
                 let alloc: *mut AnyObject = msg_send![window_cls, alloc];
                 let raw: *mut AnyObject = msg_send![alloc, initWithFrame: frame];
-                Retained::from_raw(raw).expect("UIWindow initWithFrame: returned nil")
+                Retained::from_retained(raw).expect("UIWindow initWithFrame: returned nil")
             };
 
             let attach_calls = Arc::new(AtomicUsize::new(0));
@@ -560,9 +579,9 @@ mod tests {
                 // Perturb sentinel state before window attachment so attaching to `UIWindow` proves
                 // `did_move_to_window` -> `sync_window` re-arms `contentOffset` and toggles
                 // `scrollsToTop` back to `YES`.
-                let _: () = msg_send![&*sv, setScrollsToTop: false];
+                let _: () = msg_send![&*sv, setScrollsToTop: NO];
                 let _: () = msg_send![&*sv, setContentOffset: CGPoint { x: 0.0, y: 0.0 }];
-                let _: () = msg_send![&*window, addSubview: &*view.0];
+                let _: () = msg_send![&*window, addSubview: view.0.as_ptr()];
 
                 assert_eq!(
                     attach_calls.load(Ordering::SeqCst),
@@ -572,19 +591,19 @@ mod tests {
                 let sv_window: *mut AnyObject = msg_send![&*sv, window];
                 assert_eq!(
                     sv_window,
-                    Retained::as_ptr(&window).cast_mut(),
+                    window.as_ptr(),
                     "sentinel must be attached to the hosting UIWindow"
                 );
 
-                let user_interaction: Bool = msg_send![&*sv, isUserInteractionEnabled];
+                let user_interaction: BOOL = msg_send![&*sv, isUserInteractionEnabled];
                 assert!(
-                    user_interaction.as_bool(),
+                    rune_objc::from_objc_bool(user_interaction),
                     "sentinel must have userInteractionEnabled = YES so UIKit accepts status-bar taps"
                 );
 
-                let scrolls_to_top: Bool = msg_send![&*sv, scrollsToTop];
+                let scrolls_to_top: BOOL = msg_send![&*sv, scrollsToTop];
                 assert!(
-                    scrolls_to_top.as_bool(),
+                    rune_objc::from_objc_bool(scrolls_to_top),
                     "didMoveToWindow -> sync_window must re-enable scrollsToTop = YES on UIWindow"
                 );
 
@@ -595,10 +614,10 @@ mod tests {
                     armed_offset.y
                 );
 
-                let inside: Bool =
+                let inside: BOOL =
                     msg_send![&*sv, pointInside: pt, withEvent: ptr::null::<AnyObject>()];
                 assert!(
-                    !inside.as_bool(),
+                    !rune_objc::from_objc_bool(inside),
                     "sentinel pointInside:(10, 0.5) must return NO so touches and hover pass through"
                 );
 
@@ -606,15 +625,15 @@ mod tests {
                     msg_send![&*view.0, hitTest: pt, withEvent: ptr::null::<AnyObject>()];
                 assert_eq!(
                     hit,
-                    Retained::as_ptr(&view.0).cast_mut(),
+                    view.0.as_ptr(),
                     "hitTest:(10, 0.5) must return RuneView rather than the sentinel"
                 );
 
-                let sv_ptr = Retained::as_ptr(&sv).cast_mut();
+                let sv_ptr = sv.as_ptr();
                 for tap in 1..=2 {
-                    let should: Bool = msg_send![&*delegate, scrollViewShouldScrollToTop: sv_ptr];
+                    let should: BOOL = msg_send![&*delegate, scrollViewShouldScrollToTop: sv_ptr];
                     assert!(
-                        !should.as_bool(),
+                        !rune_objc::from_objc_bool(should),
                         "tap {tap}: scrollViewShouldScrollToTop: must return NO"
                     );
                     assert_eq!(

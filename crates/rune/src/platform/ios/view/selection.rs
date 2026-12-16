@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use objc2::runtime::AnyObject;
+use rune_objc::AnyObject;
 
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::edit_actions::EditAction;

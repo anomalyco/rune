@@ -7,17 +7,22 @@ use std::cell::RefCell;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use rune_objc::foundation::{NSArray, NSString, NSThread, NSURL};
+use rune_objc::{
+    AnyObject, BOOL, Class, NO, Retained, Sel, YES, autoreleasepool, from_objc_bool, lookup_class,
+    msg_send, objc_bool, sel,
+};
 
 use crate::file_dialog::{DialogAnswer, DialogOutcome, FileDialogKind, FileHandle, FileHandleProvider};
 
 use super::display_link::WakeSlot;
+use super::host::objc::{
+    add_boxed_ivars_slot, add_method, alloc_init_with_ivars, dealloc_boxed_ivars, read_boxed_ivars,
+    rune_subclass,
+};
 use super::picker::{ContentTypeSpec, IosPickRequest, error_outcome, paths_outcome};
 use super::view::deliver_file_dialog_answer;
 
@@ -43,26 +48,24 @@ unsafe impl Sync for SecurityScopedGuard {}
 impl SecurityScopedGuard {
     /// Starts security-scoped access on `url` (when needed) and extracts its local filesystem path.
     fn acquire(url: Retained<NSURL>) -> Option<Self> {
-        if !url.isFileURL() {
+        if !url.is_file_url() {
             return None;
         }
         // SAFETY: `url` is a live retained `NSURL`; `startAccessingSecurityScopedResource` is safe
-        // to call on any file URL and returns `NO` for URLs already inside the app's sandbox.
-        let active: Bool = unsafe { msg_send![&*url, startAccessingSecurityScopedResource] };
-        let path_str = url.path()?.to_string();
+        // to call on any file URL and returns `false` for URLs already inside the app's sandbox.
+        let active = unsafe { url.start_accessing_security_scoped_resource() };
+        let path_str = url.path()?.to_string_utf8();
         if path_str.is_empty() {
-            if active.as_bool() {
-                // SAFETY: matches the `YES` returned above.
-                unsafe {
-                    let _: () = msg_send![&*url, stopAccessingSecurityScopedResource];
-                }
+            if active {
+                // SAFETY: matches the `true` returned above.
+                unsafe { url.stop_accessing_security_scoped_resource() };
             }
             return None;
         }
         Some(Self {
             url,
             path: PathBuf::from(path_str),
-            active: active.as_bool(),
+            active,
         })
     }
 
@@ -74,10 +77,8 @@ impl SecurityScopedGuard {
 impl Drop for SecurityScopedGuard {
     fn drop(&mut self) {
         if self.active {
-            // SAFETY: balanced 1:1 with `startAccessingSecurityScopedResource` returning `YES`.
-            unsafe {
-                let _: () = msg_send![&*self.url, stopAccessingSecurityScopedResource];
-            }
+            // SAFETY: balanced 1:1 with `startAccessingSecurityScopedResource` returning `true`.
+            unsafe { self.url.stop_accessing_security_scoped_resource() };
         }
     }
 }
@@ -145,61 +146,19 @@ struct PickerCallbackState {
     temp_dir: Option<PathBuf>,
 }
 
-#[derive(Default)]
 struct PickerDelegateIvars {
     state: RefCell<Option<PickerCallbackState>>,
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RuneIosDocumentPickerDelegate"]
-    #[ivars = PickerDelegateIvars]
-    struct DocumentPickerDelegate;
-
-    impl DocumentPickerDelegate {
-        #[unsafe(method(documentPicker:didPickDocumentsAtURLs:))]
-        fn did_pick_documents(&self, _controller: *mut AnyObject, urls: *mut AnyObject) {
-            let Some(cb) = self.ivars().state.borrow_mut().take() else {
-                return;
-            };
-            cleanup_temp_dir(cb.temp_dir.as_deref());
-            // SAFETY: UIKit delivers an `NSArray<NSURL *> *` on the main thread.
-            let guards = unsafe { extract_security_scoped_urls(urls) };
-            let (outcome, path_guards) = build_outcome(cb.multiple, cb.handles, guards);
-            deliver_to_slot(&cb.slot, cb.id, outcome, path_guards);
-        }
-
-        #[unsafe(method(documentPickerWasCancelled:))]
-        fn was_cancelled(&self, _controller: *mut AnyObject) {
-            self.finish_cancelled();
-        }
-
-        #[unsafe(method(presentationControllerDidDismiss:))]
-        fn presentation_did_dismiss(&self, _controller: *mut AnyObject) {
-            self.finish_cancelled();
-        }
-    }
-);
-
-impl DocumentPickerDelegate {
-    fn new(mtm: MainThreadMarker, state: PickerCallbackState) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(PickerDelegateIvars {
-            state: RefCell::new(Some(state)),
-        });
-        // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance on the main thread.
-        unsafe { msg_send![super(this), init] }
-    }
-
+impl PickerDelegateIvars {
     fn disarm(&self) {
-        let cb = self.ivars().state.borrow_mut().take();
-        if let Some(cb) = cb {
+        if let Some(cb) = self.state.borrow_mut().take() {
             cleanup_temp_dir(cb.temp_dir.as_deref());
         }
     }
 
     fn finish_cancelled(&self) {
-        let Some(cb) = self.ivars().state.borrow_mut().take() else {
+        let Some(cb) = self.state.borrow_mut().take() else {
             return;
         };
         cleanup_temp_dir(cb.temp_dir.as_deref());
@@ -212,29 +171,114 @@ impl DocumentPickerDelegate {
     }
 }
 
+extern "C-unwind" fn picker_did_pick_documents(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _controller: *mut AnyObject,
+    urls: *mut AnyObject,
+) {
+    // SAFETY: `this` is a live `RuneIosDocumentPickerDelegate` on UIKit's main thread.
+    let Some(ivars) = (unsafe { read_boxed_ivars::<PickerDelegateIvars>(this) }) else {
+        return;
+    };
+    let Some(cb) = ivars.state.borrow_mut().take() else {
+        return;
+    };
+    cleanup_temp_dir(cb.temp_dir.as_deref());
+    // SAFETY: UIKit delivers an `NSArray<NSURL *> *` on the main thread.
+    let guards = unsafe { extract_security_scoped_urls(urls) };
+    let (outcome, path_guards) = build_outcome(cb.multiple, cb.handles, guards);
+    deliver_to_slot(&cb.slot, cb.id, outcome, path_guards);
+}
+
+extern "C-unwind" fn picker_was_cancelled(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _controller: *mut AnyObject,
+) {
+    // SAFETY: `this` is a live `RuneIosDocumentPickerDelegate` on UIKit's main thread.
+    if let Some(ivars) = unsafe { read_boxed_ivars::<PickerDelegateIvars>(this) } {
+        ivars.finish_cancelled();
+    }
+}
+
+fn document_picker_delegate_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    rune_subclass(&CLASS, c"RuneIosDocumentPickerDelegate", c"NSObject", |builder| {
+        add_boxed_ivars_slot(builder);
+        // SAFETY: method signatures match `UIDocumentPickerDelegate`,
+        // `UIAdaptivePresentationControllerDelegate`, and `NSObject.dealloc`.
+        unsafe {
+            add_method!(
+                builder,
+                sel!(documentPicker:didPickDocumentsAtURLs:),
+                c"v@:@@",
+                picker_did_pick_documents => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
+            );
+            add_method!(
+                builder,
+                sel!(documentPickerWasCancelled:),
+                c"v@:@",
+                picker_was_cancelled => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+            );
+            add_method!(
+                builder,
+                sel!(presentationControllerDidDismiss:),
+                c"v@:@",
+                picker_was_cancelled => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+            );
+            add_method!(
+                builder,
+                sel!(dealloc),
+                c"v@:",
+                dealloc_boxed_ivars::<PickerDelegateIvars> => unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+            );
+        }
+    })
+}
+
+fn new_document_picker_delegate(state: PickerCallbackState) -> Option<Retained<AnyObject>> {
+    // SAFETY: `document_picker_delegate_class` registers `IVARS_SLOT` and `dealloc_boxed_ivars`.
+    unsafe {
+        alloc_init_with_ivars(
+            document_picker_delegate_class(),
+            PickerDelegateIvars {
+                state: RefCell::new(Some(state)),
+            },
+        )
+    }
+}
+
 /// Retains a presented `UIDocumentPickerViewController` and its weak-referenced delegate until
 /// dismissal or `RuneView` teardown.
 pub(super) struct ActivePicker {
     pub(super) id: u64,
-    delegate: Retained<DocumentPickerDelegate>,
+    delegate: Retained<AnyObject>,
     picker: Retained<AnyObject>,
 }
 
 impl ActivePicker {
     /// Whether the picker delegate has not yet delivered its one-shot pick or cancel callback.
     pub(super) fn is_pending(&self) -> bool {
-        self.delegate.ivars().state.borrow().is_some()
+        // SAFETY: `self.delegate` is a live `RuneIosDocumentPickerDelegate` on the main thread.
+        unsafe { read_boxed_ivars::<PickerDelegateIvars>(self.delegate.as_ptr()) }
+            .is_some_and(|ivars| ivars.state.borrow().is_some())
     }
 
     /// Disarms delegate callbacks, removes any temporary export folder, and dismisses the sheet if
     /// it is still presented.
     pub(super) fn dismiss_and_cleanup(self) {
-        self.delegate.disarm();
+        // SAFETY: `self.delegate` is a live `RuneIosDocumentPickerDelegate` on the main thread.
+        if let Some(ivars) =
+            unsafe { read_boxed_ivars::<PickerDelegateIvars>(self.delegate.as_ptr()) }
+        {
+            ivars.disarm();
+        }
         // SAFETY: main-thread UIKit dismissal of a live `UIDocumentPickerViewController`.
         unsafe {
             let _: () = msg_send![
                 &*self.picker,
-                dismissViewControllerAnimated: Bool::NO,
+                dismissViewControllerAnimated: NO,
                 completion: ptr::null::<AnyObject>()
             ];
         }
@@ -295,12 +339,12 @@ unsafe fn extract_security_scoped_urls(urls: *mut AnyObject) -> Vec<SecurityScop
         return Vec::new();
     }
     // SAFETY: `urls` is an `NSArray<NSURL *> *` passed by UIKit on the main thread.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let count: usize = msg_send![urls, count];
         let mut out = Vec::with_capacity(count);
         for idx in 0..count {
             let raw: *mut NSURL = msg_send![urls, objectAtIndex: idx];
-            if let Some(url) = Retained::retain(raw)
+            if let Some(url) = Retained::retain_raw(raw)
                 && let Some(guard) = SecurityScopedGuard::acquire(url)
             {
                 out.push(guard);
@@ -330,57 +374,61 @@ fn create_save_placeholder(suggested_name: &str) -> Result<(PathBuf, PathBuf), S
     Ok((dir, file_path))
 }
 
-unsafe fn resolve_ut_types(specs: &[ContentTypeSpec]) -> Option<Retained<NSArray<AnyObject>>> {
-    let ut_cls = AnyClass::get(c"UTType")?;
+unsafe fn resolve_ut_types(specs: &[ContentTypeSpec]) -> Option<Retained<NSArray>> {
+    let ut_cls = lookup_class(c"UTType")?;
     let mut resolved: Vec<Retained<AnyObject>> = Vec::with_capacity(specs.len().max(1));
     for spec in specs {
         // SAFETY: `UTType` class factory methods return autoreleased `UTType *` or nil.
-        let ut: Option<Retained<AnyObject>> = unsafe {
+        let raw: *mut AnyObject = unsafe {
             match spec {
                 ContentTypeSpec::Identifier(id) => {
                     let s = NSString::from_str(id);
-                    msg_send![ut_cls, typeWithIdentifier: &*s]
+                    msg_send![ut_cls, typeWithIdentifier: s.as_objc_ptr()]
                 }
                 ContentTypeSpec::Extension(ext) => {
                     let s = NSString::from_str(ext);
-                    msg_send![ut_cls, typeWithFilenameExtension: &*s]
+                    msg_send![ut_cls, typeWithFilenameExtension: s.as_objc_ptr()]
                 }
                 ContentTypeSpec::MimeType(mime) => {
                     let s = NSString::from_str(mime);
-                    msg_send![ut_cls, typeWithMIMEType: &*s]
+                    msg_send![ut_cls, typeWithMIMEType: s.as_objc_ptr()]
                 }
             }
         };
-        if let Some(ut) = ut {
+        // SAFETY: retains the returned `UTType *` if non-null.
+        if let Some(ut) = unsafe { Retained::retain_raw(raw) } {
             resolved.push(ut);
         }
     }
     if resolved.is_empty() {
         let fallback_id = NSString::from_str("public.item");
         // SAFETY: `public.item` is a built-in UniformTypeIdentifiers base type on iOS 14+.
-        let fallback: Option<Retained<AnyObject>> =
-            unsafe { msg_send![ut_cls, typeWithIdentifier: &*fallback_id] };
-        if let Some(ut) = fallback {
+        let raw: *mut AnyObject =
+            unsafe { msg_send![ut_cls, typeWithIdentifier: fallback_id.as_objc_ptr()] };
+        // SAFETY: retains the returned `UTType *` if non-null.
+        if let Some(ut) = unsafe { Retained::retain_raw(raw) } {
             resolved.push(ut);
         }
     }
     if resolved.is_empty() {
         return None;
     }
-    Some(NSArray::from_retained_slice(&resolved))
+    let ptrs: Vec<*const AnyObject> = resolved.iter().map(|u| u.as_ptr().cast_const()).collect();
+    // SAFETY: every pointer in `ptrs` is kept alive and non-null by `resolved`.
+    Some(unsafe { NSArray::from_ptrs(&ptrs) })
 }
 
 /// Walks the `UIResponder` chain from `view`, falling back to `view.window.rootViewController`,
 /// then advances through any already-presented view controllers to find the topmost presenter.
 pub(super) unsafe fn presenting_view_controller(view: &AnyObject) -> Option<*mut AnyObject> {
-    let vc_cls = AnyClass::get(c"UIViewController")?;
+    let vc_cls = lookup_class(c"UIViewController")?;
     // SAFETY: responder-chain and window queries run on the UIKit main thread.
     unsafe {
         let mut candidate: *mut AnyObject = ptr::null_mut();
         let mut responder: *mut AnyObject = msg_send![view, nextResponder];
         while !responder.is_null() {
-            let is_vc: Bool = msg_send![responder, isKindOfClass: vc_cls];
-            if is_vc.as_bool() {
+            let is_vc: BOOL = msg_send![responder, isKindOfClass: ptr::from_ref(vc_cls)];
+            if from_objc_bool(is_vc) {
                 candidate = responder;
                 break;
             }
@@ -400,8 +448,8 @@ pub(super) unsafe fn presenting_view_controller(view: &AnyObject) -> Option<*mut
             if presented.is_null() {
                 break;
             }
-            let dismissing: Bool = msg_send![presented, isBeingDismissed];
-            if dismissing.as_bool() {
+            let dismissing: BOOL = msg_send![presented, isBeingDismissed];
+            if from_objc_bool(dismissing) {
                 break;
             }
             candidate = presented;
@@ -418,19 +466,19 @@ pub(super) unsafe fn present_picker(
     slot: Arc<WakeSlot>,
     req: IosPickRequest,
 ) -> Result<ActivePicker, DialogOutcome> {
-    let Some(mtm) = MainThreadMarker::new() else {
+    if !NSThread::is_main_thread() {
         return Err(error_outcome(
             "iOS document picker must be presented on the main thread",
         ));
-    };
+    }
     // SAFETY: verified main thread; UIKit classes and selectors match iOS 15+ contracts.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let Some(presenter) = presenting_view_controller(view) else {
             return Err(error_outcome(
                 "no iOS view controller available to present document picker",
             ));
         };
-        let Some(picker_cls) = AnyClass::get(c"UIDocumentPickerViewController") else {
+        let Some(picker_cls) = lookup_class(c"UIDocumentPickerViewController") else {
             return Err(error_outcome("UIDocumentPickerViewController unavailable"));
         };
 
@@ -442,15 +490,16 @@ pub(super) unsafe fn present_picker(
                 let alloc: *mut AnyObject = msg_send![picker_cls, alloc];
                 let raw: *mut AnyObject = msg_send![
                     alloc,
-                    initForOpeningContentTypes: &*ut_array,
-                    asCopy: Bool::NO
+                    initForOpeningContentTypes: ut_array.as_ptr(),
+                    asCopy: NO
                 ];
-                let Some(picker) = Retained::from_raw(raw) else {
+                let Some(picker) = Retained::from_retained(raw) else {
                     return Err(error_outcome(
                         "UIDocumentPickerViewController initialization failed",
                     ));
                 };
-                let _: () = msg_send![&*picker, setAllowsMultipleSelection: Bool::new(req.multiple)];
+                let _: () =
+                    msg_send![&*picker, setAllowsMultipleSelection: objc_bool(req.multiple)];
                 (picker, None)
             }
             FileDialogKind::Save => {
@@ -460,15 +509,16 @@ pub(super) unsafe fn present_picker(
                     cleanup_temp_dir(Some(&dir));
                     return Err(error_outcome("iOS save placeholder path is not valid UTF-8"));
                 };
-                let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path_str), false);
-                let urls = NSArray::from_retained_slice(&[url]);
+                let url =
+                    NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), false);
+                let urls = NSArray::from_ptrs(&[url.as_objc_ptr().cast_const()]);
                 let alloc: *mut AnyObject = msg_send![picker_cls, alloc];
                 let raw: *mut AnyObject = msg_send![
                     alloc,
-                    initForExportingURLs: &*urls,
-                    asCopy: Bool::NO
+                    initForExportingURLs: urls.as_ptr(),
+                    asCopy: NO
                 ];
-                let Some(picker) = Retained::from_raw(raw) else {
+                let Some(picker) = Retained::from_retained(raw) else {
                     cleanup_temp_dir(Some(&dir));
                     return Err(error_outcome(
                         "UIDocumentPickerViewController export initialization failed",
@@ -482,29 +532,30 @@ pub(super) unsafe fn present_picker(
             && let Some(dir_str) = dir.to_str()
             && !dir_str.is_empty()
         {
-            let dir_url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir_str), true);
-            let _: () = msg_send![&*picker, setDirectoryURL: &*dir_url];
+            let dir_url =
+                NSURL::file_url_with_path_is_directory(&NSString::from_str(dir_str), true);
+            let _: () = msg_send![&*picker, setDirectoryURL: dir_url.as_ptr()];
         }
 
-        let delegate = DocumentPickerDelegate::new(
-            mtm,
-            PickerCallbackState {
-                id: req.id,
-                multiple: req.multiple,
-                handles: req.handles,
-                slot,
-                temp_dir,
-            },
-        );
-        let _: () = msg_send![&*picker, setDelegate: &*delegate];
+        let Some(delegate) = new_document_picker_delegate(PickerCallbackState {
+            id: req.id,
+            multiple: req.multiple,
+            handles: req.handles,
+            slot,
+            temp_dir: temp_dir.clone(),
+        }) else {
+            cleanup_temp_dir(temp_dir.as_deref());
+            return Err(error_outcome("UIDocumentPickerViewController delegate init failed"));
+        };
+        let _: () = msg_send![&*picker, setDelegate: delegate.as_ptr()];
         let pres: *mut AnyObject = msg_send![&*picker, presentationController];
         if !pres.is_null() {
-            let _: () = msg_send![pres, setDelegate: &*delegate];
+            let _: () = msg_send![pres, setDelegate: delegate.as_ptr()];
         }
         let _: () = msg_send![
             presenter,
-            presentViewController: &*picker,
-            animated: Bool::YES,
+            presentViewController: picker.as_ptr(),
+            animated: YES,
             completion: ptr::null::<AnyObject>()
         ];
         Ok(ActivePicker {

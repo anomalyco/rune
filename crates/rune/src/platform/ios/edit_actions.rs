@@ -30,10 +30,10 @@ pub(crate) fn from_selector_name(name: &str) -> Option<EditAction> {
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit {
-    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-    use objc2::{msg_send, sel};
+    use rune_objc::{AnyObject, BOOL, ClassBuilder, NO, Sel, lookup_class, msg_send_super, objc_bool, sel};
 
     use super::{EditAction, from_selector_name};
+    use crate::platform::ios::host::objc::add_method;
     use crate::platform::ios::view::{dispatch_edit_action, query_can_perform};
 
     /// Registers `canPerformAction:withSender:`, `copy:`, `cut:`, `paste:`, `selectAll:`, `undo:`,
@@ -44,97 +44,81 @@ mod uikit {
     pub(in crate::platform::ios) unsafe fn register_methods(builder: &mut ClassBuilder) {
         // SAFETY: all method encodings and signatures match UIKit's `UIResponder` ABI contracts.
         unsafe {
-            builder.add_method(
+            add_method!(
+                builder,
                 sel!(canPerformAction:withSender:),
-                can_perform_action
-                    as extern "C" fn(*mut AnyObject, Sel, Sel, *mut AnyObject) -> Bool,
+                c"B@::@",
+                can_perform_action => extern "C-unwind" fn(*mut AnyObject, Sel, Sel, *mut AnyObject) -> BOOL
             );
-            builder.add_method(
-                sel!(copy:),
-                edit_copy as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-            );
-            builder.add_method(
-                sel!(cut:),
-                edit_cut as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-            );
-            builder.add_method(
-                sel!(paste:),
-                edit_paste as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-            );
-            builder.add_method(
-                sel!(selectAll:),
-                edit_select_all as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-            );
-            builder.add_method(
-                sel!(undo:),
-                edit_undo as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-            );
-            builder.add_method(
-                sel!(redo:),
-                edit_redo as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-            );
+            add_method!(builder, sel!(copy:), c"v@:@", edit_copy => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            add_method!(builder, sel!(cut:), c"v@:@", edit_cut => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            add_method!(builder, sel!(paste:), c"v@:@", edit_paste => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            add_method!(builder, sel!(selectAll:), c"v@:@", edit_select_all => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            add_method!(builder, sel!(undo:), c"v@:@", edit_undo => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+            add_method!(builder, sel!(redo:), c"v@:@", edit_redo => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
         }
     }
 
-    extern "C" fn can_perform_action(
+    extern "C-unwind" fn can_perform_action(
         this: *mut AnyObject,
         _cmd: Sel,
         action: Sel,
         sender: *mut AnyObject,
-    ) -> Bool {
+    ) -> BOOL {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if this.is_null() {
-                return Bool::NO;
+                return NO;
             }
             if action == sel!(runeMenuCommand:) {
+                // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
                 // SAFETY: UIKit calls `canPerformAction:withSender:` on the main thread.
-                return Bool::new(unsafe {
-                    crate::native_menu::ios::can_perform_menu_command(sender)
+                return objc_bool(unsafe {
+                    crate::native_menu::ios::can_perform_menu_command(sender.cast())
                 });
             }
             if let Some(edit_action) = action.name().to_str().ok().and_then(from_selector_name) {
                 // SAFETY: UIKit calls `canPerformAction:withSender:` on the main thread with a live `RuneView`.
                 let allowed = unsafe { query_can_perform(this, edit_action) };
-                return Bool::new(allowed);
+                return objc_bool(allowed);
             }
             // SAFETY: forward unrecognized selectors to `UIView`'s superclass implementation.
             unsafe {
-                if let Some(superclass) = AnyClass::get(c"UIView") {
-                    msg_send![super(&*this, superclass), canPerformAction: action, withSender: sender]
+                if let Some(superclass) = lookup_class(c"UIView") {
+                    msg_send_super![this, superclass, canPerformAction: action, withSender: sender]
                 } else {
-                    Bool::NO
+                    NO
                 }
             }
         }))
-        .unwrap_or(Bool::NO)
+        .unwrap_or(NO)
     }
 
-    extern "C" fn edit_copy(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    extern "C-unwind" fn edit_copy(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         // SAFETY: UIKit delivers `copy:` on the main thread to a live `RuneView`.
         unsafe { dispatch_edit_action(this, EditAction::Copy) };
     }
 
-    extern "C" fn edit_cut(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    extern "C-unwind" fn edit_cut(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         // SAFETY: UIKit delivers `cut:` on the main thread to a live `RuneView`.
         unsafe { dispatch_edit_action(this, EditAction::Cut) };
     }
 
-    extern "C" fn edit_paste(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    extern "C-unwind" fn edit_paste(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         // SAFETY: UIKit delivers `paste:` on the main thread to a live `RuneView`.
         unsafe { dispatch_edit_action(this, EditAction::Paste) };
     }
 
-    extern "C" fn edit_select_all(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    extern "C-unwind" fn edit_select_all(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         // SAFETY: UIKit delivers `selectAll:` on the main thread to a live `RuneView`.
         unsafe { dispatch_edit_action(this, EditAction::SelectAll) };
     }
 
-    extern "C" fn edit_undo(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    extern "C-unwind" fn edit_undo(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         // SAFETY: UIKit delivers `undo:` on the main thread to a live `RuneView`.
         unsafe { dispatch_edit_action(this, EditAction::Undo) };
     }
 
-    extern "C" fn edit_redo(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    extern "C-unwind" fn edit_redo(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         // SAFETY: UIKit delivers `redo:` on the main thread to a live `RuneView`.
         unsafe { dispatch_edit_action(this, EditAction::Redo) };
     }

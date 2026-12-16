@@ -7,15 +7,13 @@
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use block2::RcBlock;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{MainThreadMarker, msg_send};
-use objc2_foundation::{
-    NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSObjectProtocol,
-    NSString, NSSystemClockDidChangeNotification,
+use rune_objc::foundation::{
+    NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSString,
+    NSSystemClockDidChangeNotification, NSThread,
 };
+use rune_objc::{AnyObject, RcBlock, Retained, msg_send};
 
+use crate::platform::ios::host::objc::read_nsstring_if_kind;
 use crate::platform::main_queue;
 
 use super::super::display_link::WakeSlot;
@@ -29,13 +27,13 @@ use super::tint::read_view_accent;
 unsafe extern "C" {
     // SAFETY: immutable, non-null `NSNotificationName` (`NSString * const`) constants exported by
     // UIKit since iOS 8.0 (Rune targets iOS 15.0+).
-    static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: &'static NSString;
-    static UIAccessibilityReduceTransparencyStatusDidChangeNotification: &'static NSString;
-    static UIAccessibilityBoldTextStatusDidChangeNotification: &'static NSString;
-    static UIAccessibilityButtonShapesEnabledStatusDidChangeNotification: &'static NSString;
-    static UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification: &'static NSString;
-    static UIAccessibilityInvertColorsStatusDidChangeNotification: &'static NSString;
-    static UILargeContentViewerInteractionEnabledStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: *const AnyObject;
+    static UIAccessibilityReduceTransparencyStatusDidChangeNotification: *const AnyObject;
+    static UIAccessibilityBoldTextStatusDidChangeNotification: *const AnyObject;
+    static UIAccessibilityButtonShapesEnabledStatusDidChangeNotification: *const AnyObject;
+    static UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification: *const AnyObject;
+    static UIAccessibilityInvertColorsStatusDidChangeNotification: *const AnyObject;
+    static UILargeContentViewerInteractionEnabledStatusDidChangeNotification: *const AnyObject;
 }
 
 /// Reads the live iOS Reduce Motion setting (`UIAccessibilityIsReduceMotionEnabled`).
@@ -88,8 +86,7 @@ pub(super) unsafe fn read_view_text_scale(view: &AnyObject) -> f32 {
         let traits: *mut AnyObject = msg_send![view, traitCollection];
         if !traits.is_null() {
             let category: *mut AnyObject = msg_send![traits, preferredContentSizeCategory];
-            if let Some(category) = category.as_ref().and_then(|o| o.downcast_ref::<NSString>()) {
-                let name = category.to_string();
+            if let Some(name) = category.as_ref().and_then(|o| read_nsstring_if_kind(o)) {
                 if let Some(scale) = lifecycle::content_size_category_to_text_scale(&name) {
                     return scale;
                 }
@@ -224,16 +221,14 @@ unsafe fn deliver_notification(view: &Retained<AnyObject>, kind: LifecycleNotifi
 
 /// Registers UIKit lifecycle, memory-warning, Reduce Motion, and Dynamic Type observers on
 /// `NSNotificationCenter.defaultCenter` forwarding into `RuneView`.
-pub(super) unsafe fn register_observers(
-    slot: Arc<WakeSlot>,
-) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
-    let center = NSNotificationCenter::defaultCenter();
+pub(super) unsafe fn register_observers(slot: Arc<WakeSlot>) -> Vec<Retained<AnyObject>> {
+    let center = NSNotificationCenter::default_center();
     let mut tokens = Vec::with_capacity(OBSERVED_NOTIFICATIONS.len());
     for &(name, kind) in OBSERVED_NOTIFICATIONS {
         let slot_cb = Arc::clone(&slot);
         let block = RcBlock::new(move |_: NonNull<NSNotification>| {
             match lifecycle::classify_observer_dispatch(
-                MainThreadMarker::new().is_some(),
+                NSThread::is_main_thread(),
                 slot_cb.is_alive(),
             ) {
                 lifecycle::ObserverDispatch::DeliverImmediate => {
@@ -254,72 +249,59 @@ pub(super) unsafe fn register_observers(
                 lifecycle::ObserverDispatch::DropDead => {}
             }
         });
-        let ns_name_owned;
-        let ns_name: &NSString = match kind {
-            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 8.0+).
-            LifecycleNotification::IncreasedContrastChanged => unsafe {
-                UIAccessibilityDarkerSystemColorsStatusDidChangeNotification
-            },
-            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 8.0+).
-            LifecycleNotification::ReducedTransparencyChanged => unsafe {
-                UIAccessibilityReduceTransparencyStatusDidChangeNotification
-            },
-            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 8.0+).
-            LifecycleNotification::BoldTextChanged => unsafe {
-                UIAccessibilityBoldTextStatusDidChangeNotification
-            },
-            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 14.0+).
-            LifecycleNotification::ButtonShapesChanged => unsafe {
-                UIAccessibilityButtonShapesEnabledStatusDidChangeNotification
-            },
-            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 13.0+).
-            LifecycleNotification::DifferentiateWithoutColorChanged => unsafe {
-                UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification
-            },
-            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 4.0+).
-            LifecycleNotification::InvertColorsChanged => unsafe {
-                UIAccessibilityInvertColorsStatusDidChangeNotification
-            },
-            // SAFETY: immutable Foundation `NSNotificationName` global (runtime string value is
-            // `kCFLocaleCurrentLocaleDidChangeNotification`, not the symbol name).
-            LifecycleNotification::LocaleChanged => unsafe {
-                NSCurrentLocaleDidChangeNotification
-            },
-            // SAFETY: immutable Foundation `NSNotificationName` global.
-            LifecycleNotification::SystemClockChanged => unsafe {
-                NSSystemClockDidChangeNotification
-            },
-            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 13.0+).
-            LifecycleNotification::LargeContentViewerEnabledChanged => unsafe {
-                UILargeContentViewerInteractionEnabledStatusDidChangeNotification
-            },
-            _ => {
-                ns_name_owned = NSString::from_str(name);
-                &ns_name_owned
+        // SAFETY: immutable UIKit/Foundation `NSNotificationName` globals (`NSString * const`).
+        let global_name: Option<*const AnyObject> = unsafe {
+            match kind {
+                LifecycleNotification::IncreasedContrastChanged => {
+                    Some(UIAccessibilityDarkerSystemColorsStatusDidChangeNotification)
+                }
+                LifecycleNotification::ReducedTransparencyChanged => {
+                    Some(UIAccessibilityReduceTransparencyStatusDidChangeNotification)
+                }
+                LifecycleNotification::BoldTextChanged => {
+                    Some(UIAccessibilityBoldTextStatusDidChangeNotification)
+                }
+                LifecycleNotification::ButtonShapesChanged => {
+                    Some(UIAccessibilityButtonShapesEnabledStatusDidChangeNotification)
+                }
+                LifecycleNotification::DifferentiateWithoutColorChanged => {
+                    Some(UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification)
+                }
+                LifecycleNotification::InvertColorsChanged => {
+                    Some(UIAccessibilityInvertColorsStatusDidChangeNotification)
+                }
+                LifecycleNotification::LocaleChanged => Some(NSCurrentLocaleDidChangeNotification),
+                LifecycleNotification::SystemClockChanged => {
+                    Some(NSSystemClockDidChangeNotification)
+                }
+                LifecycleNotification::LargeContentViewerEnabledChanged => {
+                    Some(UILargeContentViewerInteractionEnabledStatusDidChangeNotification)
+                }
+                _ => None,
             }
+        };
+        let Some(ns_name) = (match global_name {
+            // SAFETY: `raw` is null or an immutable UIKit/Foundation `NSString *` global.
+            Some(raw) => unsafe { NSString::retain_ptr(raw) },
+            None => Some(NSString::from_str(name)),
+        }) else {
+            continue;
         };
         // SAFETY: `block` captures only `Send + Sync` state (`Arc<WakeSlot>` and `Copy` enum) and
         // hops to the main queue when fired off-main; nil object/queue delivers synchronously and
         // the returned token is removed on teardown.
-        tokens.push(unsafe {
-            center.addObserverForName_object_queue_usingBlock(Some(ns_name), None, None, &block)
-        });
+        tokens.push(unsafe { center.add_observer_for_name(Some(&ns_name), None, None, &block) });
     }
     tokens
 }
 
 /// Removes all notification tokens previously returned by [`register_observers`].
-pub(super) unsafe fn remove_observers(
-    observers: &mut Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
-) {
+pub(super) unsafe fn remove_observers(observers: &mut Vec<Retained<AnyObject>>) {
     if observers.is_empty() {
         return;
     }
-    let center = NSNotificationCenter::defaultCenter();
+    let center = NSNotificationCenter::default_center();
     for token in observers.drain(..) {
-        // SAFETY: each `token` was returned by `addObserverForName:object:queue:usingBlock:`.
-        unsafe {
-            center.removeObserver((*token).as_ref());
-        }
+        center.remove_observer(&token);
     }
 }

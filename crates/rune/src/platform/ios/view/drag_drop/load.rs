@@ -7,11 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use block2::RcBlock;
-use objc2::msg_send;
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
-use objc2_foundation::{NSArray, NSData, NSError, NSItemProvider, NSString, NSURL};
+use rune_objc::foundation::{NSArray, NSData, NSError, NSItemProvider, NSString, NSURL};
+use rune_objc::{AnyObject, RcBlock, Retained, autoreleasepool, msg_send};
 
 use rune_transfer::drag_out::{DragOperation, DragOperations};
 
@@ -188,7 +185,7 @@ impl Drop for ScopeStop<'_> {
         if self.active {
             // SAFETY: paired 1:1 with `startAccessingSecurityScopedResource` returning `true`.
             unsafe {
-                self.url.stopAccessingSecurityScopedResource();
+                self.url.stop_accessing_security_scoped_resource();
             }
         }
     }
@@ -209,17 +206,17 @@ unsafe fn copy_provider_file(
     }
     // SAFETY: Foundation guarantees `url` is null or a live `NSURL *` during the completion block.
     let url_ref = unsafe { url.as_ref() }?;
-    if !url_ref.isFileURL() {
+    if !url_ref.is_file_url() {
         return None;
     }
     // SAFETY: balanced 1:1 by `ScopeStop::drop`.
-    let active = unsafe { url_ref.startAccessingSecurityScopedResource() };
+    let active = unsafe { url_ref.start_accessing_security_scoped_resource() };
     let _scope = ScopeStop {
         url: url_ref,
         active,
     };
     let path_ns = url_ref.path()?;
-    let path_str = path_ns.to_string();
+    let path_str = path_ns.to_string_utf8();
     if path_str.is_empty() {
         return None;
     }
@@ -249,7 +246,7 @@ unsafe fn read_bounded_data<R>(
         if data_ref.is_empty() || data_ref.len() > max_bytes {
             return None;
         }
-        data_ref.as_bytes_unchecked()
+        data_ref.as_bytes()
     };
     f(bytes)
 }
@@ -266,8 +263,9 @@ pub(super) unsafe fn start_drop_batch(
     commit: DropCommit,
 ) -> Option<Arc<DropBatch>> {
     // SAFETY: `session` is a live `UIDropSession` on the main thread.
-    let items: Option<Retained<NSArray<AnyObject>>> = unsafe { msg_send![session, items] };
-    let items = items?;
+    let items_raw: *mut NSArray = unsafe { msg_send![session, items] };
+    // SAFETY: retains the returned `NSArray *` if non-null.
+    let items = unsafe { Retained::retain_raw(items_raw) }?;
     let count = items.count().min(MAX_DROP_ITEMS);
     if count == 0 {
         return None;
@@ -275,11 +273,14 @@ pub(super) unsafe fn start_drop_batch(
 
     let mut work: Vec<(Retained<NSItemProvider>, DropItemPlan)> = Vec::with_capacity(count);
     for idx in 0..count {
-        let drag_item = items.objectAtIndex(idx);
-        // SAFETY: `UIDragItem.itemProvider` returns its `NSItemProvider *`.
-        let provider: Option<Retained<NSItemProvider>> =
-            unsafe { msg_send![&*drag_item, itemProvider] };
-        let Some(provider) = provider else {
+        let Some(drag_item) = items.object_at_index(idx) else {
+            continue;
+        };
+        // SAFETY: `UIDragItem.itemProvider` returns its autoreleased `NSItemProvider *`.
+        let provider_raw: *mut NSItemProvider =
+            unsafe { msg_send![drag_item.as_ptr(), itemProvider] };
+        // SAFETY: retains the returned `NSItemProvider *` if non-null.
+        let Some(provider) = (unsafe { Retained::retain_raw(provider_raw) }) else {
             continue;
         };
         if let Some(plan) = super::classify_item_provider(&provider) {
@@ -291,7 +292,7 @@ pub(super) unsafe fn start_drop_batch(
     }
 
     let batch = DropBatch::new(slot, commit, work.len());
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         for (idx, (provider, plan)) in work.into_iter().enumerate() {
             match plan.kind {
                 DropItemKind::File { type_id, ext } => {
@@ -302,7 +303,7 @@ pub(super) unsafe fn start_drop_batch(
                             return;
                         }
                         let loaded = catch_unwind(AssertUnwindSafe(|| {
-                            autoreleasepool(|_| {
+                            autoreleasepool(|| {
                                 // SAFETY: Foundation passes valid or null `url`/`error` pointers.
                                 unsafe {
                                     copy_provider_file(
@@ -324,7 +325,7 @@ pub(super) unsafe fn start_drop_batch(
                     let ns_type = NSString::from_str(&type_id);
                     // SAFETY: `completion` captures only `Send` state; Foundation runs it off-main.
                     let progress = unsafe {
-                        provider.loadFileRepresentationForTypeIdentifier_completionHandler(
+                        provider.load_file_representation(
                             &ns_type,
                             &completion,
                         )
@@ -341,7 +342,7 @@ pub(super) unsafe fn start_drop_batch(
                             return;
                         }
                         let file_loaded = catch_unwind(AssertUnwindSafe(|| {
-                            autoreleasepool(|_| {
+                            autoreleasepool(|| {
                                 // SAFETY: Foundation passes valid or null `url`/`error` pointers.
                                 unsafe {
                                     copy_provider_file(
@@ -369,7 +370,7 @@ pub(super) unsafe fn start_drop_batch(
                                     return;
                                 }
                                 let loaded = catch_unwind(AssertUnwindSafe(|| {
-                                    autoreleasepool(|_| {
+                                    autoreleasepool(|| {
                                         // SAFETY: Foundation passes valid or null `data`/`data_err`.
                                         unsafe {
                                             read_bounded_data(
@@ -400,7 +401,7 @@ pub(super) unsafe fn start_drop_batch(
                         // SAFETY: `NSItemProvider` is thread-safe and `data_completion` is `Send`.
                         let progress = unsafe {
                             fallback_provider
-                                .loadDataRepresentationForTypeIdentifier_completionHandler(
+                                .load_data_representation(
                                     &ns_fb_type,
                                     &data_completion,
                                 )
@@ -410,7 +411,7 @@ pub(super) unsafe fn start_drop_batch(
                     let ns_type = NSString::from_str(&type_id);
                     // SAFETY: `completion` is copied by Foundation and run off the main thread.
                     let progress = unsafe {
-                        provider.loadFileRepresentationForTypeIdentifier_completionHandler(
+                        provider.load_file_representation(
                             &ns_type,
                             &completion,
                         )
@@ -424,7 +425,7 @@ pub(super) unsafe fn start_drop_batch(
                             return;
                         }
                         let loaded = catch_unwind(AssertUnwindSafe(|| {
-                            autoreleasepool(|_| {
+                            autoreleasepool(|| {
                                 // SAFETY: Foundation passes valid or null `data`/`error` pointers.
                                 unsafe {
                                     read_bounded_data(
@@ -447,7 +448,7 @@ pub(super) unsafe fn start_drop_batch(
                     let ns_type = NSString::from_str(UTI_URL);
                     // SAFETY: `completion` captures only `Send` state.
                     let progress = unsafe {
-                        provider.loadDataRepresentationForTypeIdentifier_completionHandler(
+                        provider.load_data_representation(
                             &ns_type,
                             &completion,
                         )
@@ -461,7 +462,7 @@ pub(super) unsafe fn start_drop_batch(
                             return;
                         }
                         let loaded = catch_unwind(AssertUnwindSafe(|| {
-                            autoreleasepool(|_| {
+                            autoreleasepool(|| {
                                 // SAFETY: Foundation passes valid or null `data`/`error` pointers.
                                 unsafe {
                                     read_bounded_data(
@@ -484,7 +485,7 @@ pub(super) unsafe fn start_drop_batch(
                     let ns_type = NSString::from_str(&type_id);
                     // SAFETY: `completion` captures only `Send` state.
                     let progress = unsafe {
-                        provider.loadDataRepresentationForTypeIdentifier_completionHandler(
+                        provider.load_data_representation(
                             &ns_type,
                             &completion,
                         )

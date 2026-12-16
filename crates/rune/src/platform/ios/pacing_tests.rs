@@ -37,7 +37,7 @@ fn display_link_uses_linked_ns_run_loop_common_modes_constant() {
         );
     }
     assert!(
-        src.contains("static NSRunLoopCommonModes: &'static NSString;"),
+        src.contains("static NSRunLoopCommonModes: *const AnyObject;"),
         "display_link.rs must link Foundation's NSRunLoopCommonModes extern static"
     );
     assert!(

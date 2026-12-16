@@ -122,12 +122,11 @@ mod native {
     use std::ptr;
     use std::sync::{Mutex, OnceLock};
 
-    use block2::Block;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, Sel};
-    use objc2::{ClassType, MainThreadMarker, msg_send, sel};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::{NSBundle, NSDictionary, NSString};
+    use rune_objc::foundation::{NSBundle, NSString, NSThread};
+    use rune_objc::{
+        AnyObject, BOOL, Block, CGPoint, CGRect, CGSize, Class, NO, Retained, Sel, YES, class,
+        from_objc_bool, ivar_ptr_mut, lookup_class, msg_send, msg_send_super, objc_bool, sel,
+    };
 
     use crate::app::App;
     use crate::platform::ios::chrome;
@@ -136,9 +135,9 @@ mod native {
     use crate::platform::ios::remote_notification;
     use crate::platform::ios::view::create_rune_view;
 
-    use super::objc::rune_subclass;
+    use super::objc::{add_method, is_kind_of, lookup_protocol, rune_subclass};
     use super::{AppLaunchStep, take_for_app_launch};
-    use scene::{RuneSceneDelegate, scene_configuration_for_session};
+    use scene::{rune_scene_delegate_class, scene_configuration_for_session};
 
     #[link(name = "UIKit", kind = "framework")]
     unsafe extern "C" {
@@ -169,9 +168,10 @@ mod native {
 
     fn has_scene_manifest() -> bool {
         let key = NSString::from_str("UIApplicationSceneManifest");
-        NSBundle::mainBundle()
-            .objectForInfoDictionaryKey(&key)
-            .is_some_and(|val| val.downcast_ref::<NSDictionary>().is_some())
+        NSBundle::main_bundle()
+            .object_for_info_dictionary_key(&key)
+            // SAFETY: `val` is a live retained Foundation object from `Info.plist`.
+            .is_some_and(|val| unsafe { is_kind_of(&val, class!(NSDictionary)) })
     }
 
     const DELEGATE_STATE_IVAR: &CStr = c"_runeAppDelegateState";
@@ -182,18 +182,23 @@ mod native {
     }
 
     unsafe fn delegate_state_ptr(obj: &AnyObject) -> *mut AppDelegateState {
-        let Some(ivar) = obj.class().instance_variable(DELEGATE_STATE_IVAR) else {
+        // SAFETY: `_runeAppDelegateState` is registered as `*mut c_void` on `RuneIosAppDelegate`.
+        let Some(slot) = (unsafe {
+            ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DELEGATE_STATE_IVAR)
+        }) else {
             return ptr::null_mut();
         };
-        // SAFETY: `_runeAppDelegateState` is registered as `*mut c_void` on `RuneIosAppDelegate`.
-        let raw: *mut c_void = unsafe { ivar.load_ptr::<*mut c_void>(obj).read() };
-        raw.cast::<AppDelegateState>()
+        // SAFETY: `slot` points to the initialized `*mut c_void` ivar.
+        unsafe { slot.read() }.cast::<AppDelegateState>()
     }
 
-    unsafe fn set_delegate_state_ptr(obj: &AnyObject, ptr: *mut AppDelegateState) {
-        if let Some(ivar) = obj.class().instance_variable(DELEGATE_STATE_IVAR) {
-            // SAFETY: `_runeAppDelegateState` is registered as `*mut c_void` on `RuneIosAppDelegate`.
-            unsafe { ivar.load_ptr::<*mut c_void>(obj).write(ptr.cast::<c_void>()) };
+    unsafe fn set_delegate_state_ptr(obj: &AnyObject, value: *mut AppDelegateState) {
+        // SAFETY: `_runeAppDelegateState` is registered as `*mut c_void` on `RuneIosAppDelegate`.
+        if let Some(slot) = unsafe {
+            ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DELEGATE_STATE_IVAR)
+        } {
+            // SAFETY: `slot` points to the `*mut c_void` ivar.
+            unsafe { slot.write(value.cast::<c_void>()) };
         }
     }
 
@@ -213,111 +218,35 @@ mod native {
     /// `UIApplicationDelegate` so UIKit invokes `buildMenuWithBuilder:`, `validateCommand:`,
     /// `canPerformAction:withSender:`, and `runeMenuCommand:` on it in addition to app-lifecycle
     /// delegate callbacks.
-    fn app_delegate_objc_class() -> &'static AnyClass {
-        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    fn app_delegate_objc_class() -> &'static Class {
+        static CLASS: OnceLock<&'static Class> = OnceLock::new();
         rune_subclass(&CLASS, c"RuneIosAppDelegate", c"UIResponder", |builder| {
-            builder.add_ivar::<*mut c_void>(DELEGATE_STATE_IVAR);
-            if let Some(proto) = AnyProtocol::get(c"UIApplicationDelegate") {
+            if let Some(proto) = lookup_protocol(c"UIApplicationDelegate") {
                 let _added = builder.add_protocol(proto);
             }
-            // SAFETY: all method encodings and signatures match UIKit's `UIResponder` and
+            // SAFETY: all ivar/method encodings and signatures match UIKit's `UIResponder` and
             // `UIApplicationDelegate` Objective-C ABI contracts.
             unsafe {
-                builder.add_method(
-                    sel!(window),
-                    app_delegate_window as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-                );
-                builder.add_method(
-                    sel!(setWindow:),
-                    app_delegate_set_window as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-                );
-                builder.add_method(
-                    sel!(application:didFinishLaunchingWithOptions:),
-                    app_delegate_did_finish_launching
-                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> Bool,
-                );
-                builder.add_method(
-                    sel!(application:configurationForConnectingSceneSession:options:),
-                    app_delegate_config_for_scene
-                        as extern "C" fn(
-                            *mut AnyObject,
-                            Sel,
-                            *mut AnyObject,
-                            *mut AnyObject,
-                            *mut AnyObject,
-                        ) -> *mut AnyObject,
-                );
-                builder.add_method(
-                    sel!(application:openURL:options:),
-                    app_delegate_open_url
-                        as extern "C" fn(
-                            *mut AnyObject,
-                            Sel,
-                            *mut AnyObject,
-                            *mut AnyObject,
-                            *mut AnyObject,
-                        ) -> Bool,
-                );
-                builder.add_method(
-                    sel!(application:continueUserActivity:restorationHandler:),
-                    app_delegate_continue_user_activity
-                        as extern "C" fn(
-                            *mut AnyObject,
-                            Sel,
-                            *mut AnyObject,
-                            *mut AnyObject,
-                            *mut AnyObject,
-                        ) -> Bool,
-                );
-                builder.add_method(
-                    sel!(application:didRegisterForRemoteNotificationsWithDeviceToken:),
-                    app_delegate_did_register_remote_notifications
-                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
-                );
-                builder.add_method(
-                    sel!(application:didFailToRegisterForRemoteNotificationsWithError:),
-                    app_delegate_did_fail_remote_notifications
-                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
-                );
-                builder.add_method(
-                    sel!(application:didReceiveRemoteNotification:fetchCompletionHandler:),
-                    app_delegate_did_receive_remote_notification
-                        as extern "C" fn(
-                            *mut AnyObject,
-                            Sel,
-                            *mut AnyObject,
-                            *mut AnyObject,
-                            *mut Block<dyn Fn(usize)>,
-                        ),
-                );
-                builder.add_method(
-                    sel!(buildMenuWithBuilder:),
-                    app_delegate_build_menu as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-                );
-                builder.add_method(
-                    sel!(validateCommand:),
-                    app_delegate_validate_command
-                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-                );
-                builder.add_method(
-                    sel!(canPerformAction:withSender:),
-                    app_delegate_can_perform_action
-                        as extern "C" fn(*mut AnyObject, Sel, Sel, *mut AnyObject) -> Bool,
-                );
-                builder.add_method(
-                    sel!(runeMenuCommand:),
-                    app_delegate_perform_menu_command
-                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-                );
-                builder.add_method(
-                    sel!(dealloc),
-                    app_delegate_dealloc as extern "C" fn(*mut AnyObject, Sel),
-                );
+                builder.add_ivar::<*mut c_void>(DELEGATE_STATE_IVAR, c"^v");
+                add_method!(builder, sel!(window), c"@@:", app_delegate_window => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+                add_method!(builder, sel!(setWindow:), c"v@:@", app_delegate_set_window => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+                add_method!(builder, sel!(application:didFinishLaunchingWithOptions:), c"B@:@@", app_delegate_did_finish_launching => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> BOOL);
+                add_method!(builder, sel!(application:configurationForConnectingSceneSession:options:), c"@@:@@@", app_delegate_config_for_scene => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject) -> *mut AnyObject);
+                add_method!(builder, sel!(application:openURL:options:), c"B@:@@@", app_delegate_open_url => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject) -> BOOL);
+                add_method!(builder, sel!(application:continueUserActivity:restorationHandler:), c"B@:@@@?", app_delegate_continue_user_activity => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject) -> BOOL);
+                add_method!(builder, sel!(application:didRegisterForRemoteNotificationsWithDeviceToken:), c"v@:@@", app_delegate_did_register_remote_notifications => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject));
+                add_method!(builder, sel!(application:didFailToRegisterForRemoteNotificationsWithError:), c"v@:@@", app_delegate_did_fail_remote_notifications => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject));
+                add_method!(builder, sel!(application:didReceiveRemoteNotification:fetchCompletionHandler:), c"v@:@@@?", app_delegate_did_receive_remote_notification => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut Block<dyn Fn(usize)>));
+                add_method!(builder, sel!(buildMenuWithBuilder:), c"v@:@", app_delegate_build_menu => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+                add_method!(builder, sel!(validateCommand:), c"v@:@", app_delegate_validate_command => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+                add_method!(builder, sel!(canPerformAction:withSender:), c"B@::@", app_delegate_can_perform_action => extern "C-unwind" fn(*mut AnyObject, Sel, Sel, *mut AnyObject) -> BOOL);
+                add_method!(builder, sel!(runeMenuCommand:), c"v@:@", app_delegate_perform_menu_command => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+                add_method!(builder, sel!(dealloc), c"v@:", app_delegate_dealloc => extern "C-unwind" fn(*mut AnyObject, Sel));
             }
         })
     }
 
-    extern "C" fn app_delegate_window(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+    extern "C-unwind" fn app_delegate_window(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if this.is_null() {
                 return ptr::null_mut();
@@ -332,18 +261,23 @@ mod native {
                 .window
                 .borrow()
                 .as_ref()
-                .map_or(ptr::null_mut(), |w| Retained::as_ptr(w) as *mut AnyObject)
+                .map_or(ptr::null_mut(), Retained::as_ptr)
         }))
         .unwrap_or(ptr::null_mut())
     }
 
-    extern "C" fn app_delegate_set_window(this: *mut AnyObject, _cmd: Sel, window: *mut AnyObject) {
+    extern "C-unwind" fn app_delegate_set_window(
+        this: *mut AnyObject,
+        _cmd: Sel,
+        window: *mut AnyObject,
+    ) {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if this.is_null() {
                 return;
             }
             // SAFETY: `this` is a live `RuneIosAppDelegate` and `window` is a valid `UIWindow *` or nil.
-            let (state, retained) = unsafe { (ensure_delegate_state(&*this), Retained::retain(window)) };
+            let (state, retained) =
+                unsafe { (ensure_delegate_state(&*this), Retained::retain_raw(window)) };
             // SAFETY: `state` lives until `app_delegate_dealloc` on the main thread.
             let old_window = std::mem::replace(&mut *unsafe { &*state }.window.borrow_mut(), retained);
             drop(old_window);
@@ -354,40 +288,40 @@ mod native {
         }
     }
 
-    extern "C" fn app_delegate_did_finish_launching(
+    extern "C-unwind" fn app_delegate_did_finish_launching(
         this: *mut AnyObject,
         _cmd: Sel,
         _app: *mut AnyObject,
         _options: *mut AnyObject,
-    ) -> Bool {
+    ) -> BOOL {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if this.is_null() {
-                return Bool::NO;
+                return NO;
             }
             let pending = match take_for_app_launch(&PENDING_APP, has_scene_manifest()) {
-                AppLaunchStep::DeferToScene => return Bool::YES,
+                AppLaunchStep::DeferToScene => return YES,
                 AppLaunchStep::LegacyWindow(pending) => pending,
             };
             let Some(MainThreadApp(app)) = pending else {
                 settle_incoming();
-                return Bool::YES;
+                return YES;
             };
             // SAFETY: running on UIKit's main thread inside `didFinishLaunchingWithOptions:`.
             unsafe {
                 let bounds = main_screen_bounds();
-                let Some(window_cls) = AnyClass::get(c"UIWindow") else {
+                let Some(window_cls) = lookup_class(c"UIWindow") else {
                     settle_incoming();
-                    return Bool::NO;
+                    return NO;
                 };
                 let window_alloc: *mut AnyObject = msg_send![window_cls, alloc];
                 let window_raw: *mut AnyObject = msg_send![window_alloc, initWithFrame: bounds];
-                let Some(window) = Retained::from_raw(window_raw) else {
+                let Some(window) = Retained::from_retained(window_raw) else {
                     settle_incoming();
-                    return Bool::NO;
+                    return NO;
                 };
                 if attach_root_rune_view(&window, app, bounds).is_none() {
                     settle_incoming();
-                    return Bool::NO;
+                    return NO;
                 }
                 let state = ensure_delegate_state(&*this);
                 let window_to_show = window.clone();
@@ -396,12 +330,12 @@ mod native {
                 let _: () = msg_send![&*window_to_show, makeKeyAndVisible];
             }
             settle_incoming();
-            Bool::YES
+            YES
         }))
-        .unwrap_or(Bool::NO)
+        .unwrap_or(NO)
     }
 
-    extern "C" fn app_delegate_config_for_scene(
+    extern "C-unwind" fn app_delegate_config_for_scene(
         _this: *mut AnyObject,
         _cmd: Sel,
         _app: *mut AnyObject,
@@ -409,41 +343,40 @@ mod native {
         _options: *mut AnyObject,
     ) -> *mut AnyObject {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scene_configuration_for_session(session)
-                .map_or(ptr::null_mut(), Retained::autorelease_return)
+            scene_configuration_for_session(session).map_or(ptr::null_mut(), Retained::autorelease)
         }))
         .unwrap_or(ptr::null_mut())
     }
 
-    extern "C" fn app_delegate_open_url(
+    extern "C-unwind" fn app_delegate_open_url(
         _this: *mut AnyObject,
         _cmd: Sel,
         _app: *mut AnyObject,
         url: *mut AnyObject,
         _options: *mut AnyObject,
-    ) -> Bool {
+    ) -> BOOL {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: UIKit delivers a live `NSURL *` on the main thread.
-            Bool::new(unsafe { links::handle_nsurl(url) })
+            objc_bool(unsafe { links::handle_nsurl(url) })
         }))
-        .unwrap_or(Bool::NO)
+        .unwrap_or(NO)
     }
 
-    extern "C" fn app_delegate_continue_user_activity(
+    extern "C-unwind" fn app_delegate_continue_user_activity(
         _this: *mut AnyObject,
         _cmd: Sel,
         _app: *mut AnyObject,
         activity: *mut AnyObject,
         _restoration_handler: *mut AnyObject,
-    ) -> Bool {
+    ) -> BOOL {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: UIKit delivers a live `NSUserActivity *` on the main thread.
-            Bool::new(unsafe { links::handle_user_activity(activity) })
+            objc_bool(unsafe { links::handle_user_activity(activity) })
         }))
-        .unwrap_or(Bool::NO)
+        .unwrap_or(NO)
     }
 
-    extern "C" fn app_delegate_did_register_remote_notifications(
+    extern "C-unwind" fn app_delegate_did_register_remote_notifications(
         _this: *mut AnyObject,
         _cmd: Sel,
         _app: *mut AnyObject,
@@ -459,7 +392,7 @@ mod native {
         }
     }
 
-    extern "C" fn app_delegate_did_fail_remote_notifications(
+    extern "C-unwind" fn app_delegate_did_fail_remote_notifications(
         _this: *mut AnyObject,
         _cmd: Sel,
         _app: *mut AnyObject,
@@ -475,7 +408,7 @@ mod native {
         }
     }
 
-    extern "C" fn app_delegate_did_receive_remote_notification(
+    extern "C-unwind" fn app_delegate_did_receive_remote_notification(
         _this: *mut AnyObject,
         _cmd: Sel,
         _app: *mut AnyObject,
@@ -498,7 +431,7 @@ mod native {
         }
     }
 
-    extern "C" fn app_delegate_build_menu(
+    extern "C-unwind" fn app_delegate_build_menu(
         this: *mut AnyObject,
         _cmd: Sel,
         builder: *mut AnyObject,
@@ -509,16 +442,18 @@ mod native {
             }
             // SAFETY: `this` is a live `RuneIosAppDelegate` subclassing `UIResponder` on the main thread.
             unsafe {
-                if let Some(superclass) = AnyClass::get(c"UIResponder") {
-                    let has_super: bool = msg_send![
+                if let Some(superclass) = lookup_class(c"UIResponder") {
+                    let has_super: BOOL = msg_send![
                         superclass,
                         instancesRespondToSelector: sel!(buildMenuWithBuilder:)
                     ];
-                    if has_super {
-                        let _: () = msg_send![super(&*this, superclass), buildMenuWithBuilder: builder];
+                    if from_objc_bool(has_super) {
+                        let _: () =
+                            msg_send_super![this, superclass, buildMenuWithBuilder: builder];
                     }
                 }
-                crate::native_menu::ios::build_menu_with_builder(builder);
+                // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
+                crate::native_menu::ios::build_menu_with_builder(builder.cast());
             }
         }))
         .is_err()
@@ -527,7 +462,7 @@ mod native {
         }
     }
 
-    extern "C" fn app_delegate_validate_command(
+    extern "C-unwind" fn app_delegate_validate_command(
         this: *mut AnyObject,
         _cmd: Sel,
         command: *mut AnyObject,
@@ -538,16 +473,17 @@ mod native {
             }
             // SAFETY: `this` is a live `RuneIosAppDelegate` subclassing `UIResponder` on the main thread.
             unsafe {
-                if let Some(superclass) = AnyClass::get(c"UIResponder") {
-                    let has_super: bool = msg_send![
+                if let Some(superclass) = lookup_class(c"UIResponder") {
+                    let has_super: BOOL = msg_send![
                         superclass,
                         instancesRespondToSelector: sel!(validateCommand:)
                     ];
-                    if has_super {
-                        let _: () = msg_send![super(&*this, superclass), validateCommand: command];
+                    if from_objc_bool(has_super) {
+                        let _: () = msg_send_super![this, superclass, validateCommand: command];
                     }
                 }
-                let _handled = crate::native_menu::ios::handle_validate_command(command);
+                // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
+                let _handled = crate::native_menu::ios::handle_validate_command(command.cast());
             }
         }))
         .is_err()
@@ -556,51 +492,54 @@ mod native {
         }
     }
 
-    extern "C" fn app_delegate_can_perform_action(
+    extern "C-unwind" fn app_delegate_can_perform_action(
         this: *mut AnyObject,
         _cmd: Sel,
         action: Sel,
         sender: *mut AnyObject,
-    ) -> Bool {
+    ) -> BOOL {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if this.is_null() {
-                return Bool::NO;
+                return NO;
             }
             if action == sel!(runeMenuCommand:) {
+                // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
                 // SAFETY: UIKit calls `canPerformAction:withSender:` on the main thread.
-                return Bool::new(unsafe {
-                    crate::native_menu::ios::can_perform_menu_command(sender)
+                return objc_bool(unsafe {
+                    crate::native_menu::ios::can_perform_menu_command(sender.cast())
                 });
             }
             // SAFETY: forward unrecognized selectors to `UIResponder`'s superclass implementation.
             unsafe {
-                if let Some(superclass) = AnyClass::get(c"UIResponder") {
-                    let has_super: bool = msg_send![
+                if let Some(superclass) = lookup_class(c"UIResponder") {
+                    let has_super: BOOL = msg_send![
                         superclass,
                         instancesRespondToSelector: sel!(canPerformAction:withSender:)
                     ];
-                    if has_super {
-                        return msg_send![
-                            super(&*this, superclass),
+                    if from_objc_bool(has_super) {
+                        return msg_send_super![
+                            this,
+                            superclass,
                             canPerformAction: action,
                             withSender: sender
                         ];
                     }
                 }
-                Bool::NO
+                NO
             }
         }))
-        .unwrap_or(Bool::NO)
+        .unwrap_or(NO)
     }
 
-    extern "C" fn app_delegate_perform_menu_command(
+    extern "C-unwind" fn app_delegate_perform_menu_command(
         _this: *mut AnyObject,
         _cmd: Sel,
         sender: *mut AnyObject,
     ) {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
             // SAFETY: UIKit delivers `runeMenuCommand:` on the main thread with a live `UICommand *`.
-            unsafe { crate::native_menu::ios::handle_perform_command(sender) };
+            unsafe { crate::native_menu::ios::handle_perform_command(sender.cast()) };
         }))
         .is_err()
         {
@@ -608,7 +547,7 @@ mod native {
         }
     }
 
-    extern "C" fn app_delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
+    extern "C-unwind" fn app_delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
         if this.is_null() {
             return;
         }
@@ -629,8 +568,8 @@ mod native {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: forward teardown to `UIResponder`'s `dealloc` on the main thread.
             unsafe {
-                if let Some(superclass) = AnyClass::get(c"UIResponder") {
-                    let _: () = msg_send![super(&*this, superclass), dealloc];
+                if let Some(superclass) = lookup_class(c"UIResponder") {
+                    let _: () = msg_send_super![this, superclass, dealloc];
                 }
             }
         }))
@@ -653,14 +592,14 @@ mod native {
         unsafe {
             let vc = chrome::new_root_view_controller(initial_chrome)?;
             let rune_view = create_rune_view(app, bounds);
-            let () = msg_send![&*vc, setView: &*rune_view];
-            let () = msg_send![window, setRootViewController: &*vc];
+            let () = msg_send![&*vc, setView: rune_view.as_ptr()];
+            let () = msg_send![window, setRootViewController: vc.as_ptr()];
             Some(rune_view)
         }
     }
 
     unsafe fn main_screen_bounds() -> CGRect {
-        if let Some(screen_cls) = AnyClass::get(c"UIScreen") {
+        if let Some(screen_cls) = lookup_class(c"UIScreen") {
             // SAFETY: `UIScreen.mainScreen.bounds` is a standard main-thread UIKit query.
             let screen: *mut AnyObject = unsafe { msg_send![screen_cls, mainScreen] };
             if !screen.is_null() {
@@ -693,7 +632,7 @@ mod native {
     ///
     /// `UNUserNotificationCenter.delegate` is untouched and remains free for the app to own.
     pub fn app_delegate_class() -> *const c_void {
-        (app_delegate_objc_class() as *const AnyClass).cast::<c_void>()
+        ptr::from_ref(app_delegate_objc_class()).cast::<c_void>()
     }
 
     /// Starts UIKit's `UIApplicationMain` event loop hosting `app` in a full-screen `RuneView`.
@@ -701,7 +640,7 @@ mod native {
     /// Starts `embed::prewarm()` before `BoxedApp::new` (`init`) and `UIApplicationMain` unless
     /// opted out via `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or a caller-supplied `App::with_gpu`.
     pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
-        if MainThreadMarker::new().is_none() {
+        if !NSThread::is_main_thread() {
             return Err("rune: iOS apps must call rune::run / App::run on the main thread".into());
         }
         let env_cpu_first = crate::env::var("RUNE_CPU_FIRST");
@@ -717,18 +656,12 @@ mod native {
         *crate::sync::lock_unpoisoned(&PENDING_APP) = Some(MainThreadApp(BoxedApp::new(app)));
         // Force class + protocol registration before UIKit looks up delegate classes by name.
         let _app_cls = app_delegate_objc_class();
-        let _scene_cls = RuneSceneDelegate::class();
+        let _scene_cls = rune_scene_delegate_class();
         let delegate_name = NSString::from_str("RuneIosAppDelegate");
         // SAFETY: called on the main thread with null principal class (default `UIApplication`) and
         // our registered `RuneIosAppDelegate` class name.
-        let status = unsafe {
-            UIApplicationMain(
-                0,
-                ptr::null_mut(),
-                ptr::null(),
-                (&*delegate_name as *const NSString).cast::<AnyObject>(),
-            )
-        };
+        let status =
+            unsafe { UIApplicationMain(0, ptr::null_mut(), ptr::null(), delegate_name.as_objc_ptr()) };
         if status == 0 {
             Ok(())
         } else {
