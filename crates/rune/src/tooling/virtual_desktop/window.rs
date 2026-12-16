@@ -91,6 +91,8 @@ pub(crate) trait Member {
     fn clipboard_change_hook(&mut self) {}
     /// Applies mid-run host accessibility preference overrides if live.
     fn apply_prefs(&mut self, _prefs: crate::tooling::LivePrefs) {}
+    /// Attaches a shared headless in-memory clipboard unless the runtime already installed one.
+    fn use_clipboard(&mut self, _clipboard: &crate::clipboard::MemoryClipboard) {}
     /// Shows it in front with the keyboard, as the default reopen.
     fn reopen(&mut self) -> Changes;
     /// Runs `App::on_close_request` and closes the window unless it defers.

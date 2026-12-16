@@ -16,7 +16,16 @@ pub(super) fn poll_hidden_window(win: &mut HostedWindow, clock: &mut FrameClock,
         clock.hold(now);
     }
     win.app.with_driver(&mut |rt, app| {
-        rt.hidden_wake(app);
+        if rt.has_pending_clipboard() || rt.stale() {
+            rt.hidden_timer_frame(app);
+            let wake_clock = rt.polled_at();
+            rt.drain_hidden_input(app, wake_clock);
+        } else {
+            rt.hidden_wake(app);
+        }
+        if rt.has_pending_input() {
+            rt.hidden_timer_frame(app);
+        }
     });
 }
 
@@ -30,6 +39,7 @@ pub(super) fn window_needs_immediate_render(win: &HostedWindow) -> bool {
         || win.inspect.woken
         || win.inspect.host.has_pending_virtual_dt()
         || rt.has_pending_input()
+        || rt.has_pending_clipboard()
         || rt.has_pending_frame_captures()
         || rt.stale()
 }

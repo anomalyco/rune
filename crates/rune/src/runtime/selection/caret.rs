@@ -716,6 +716,28 @@ impl RuntimeCore {
         self.edit.clipboard()
     }
 
+    /// Whether this runtime has any queued or in-flight clipboard write, clear, paste, or async
+    /// read/format callback that has not yet settled.
+    #[cfg_attr(
+        any(
+            target_arch = "wasm32",
+            not(any(feature = "tooling", feature = "devtools", feature = "hot", all(debug_assertions, feature = "json"), test))
+        ),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn has_pending_clipboard(&self) -> bool {
+        self.copy_request.is_some()
+            || self.edit.clear_secret_request
+            || !self.edit.clipboard_read_requests.is_empty()
+            || self.edit.paste_queue.has_pending()
+            || !self.edit.clipboard_reads.is_empty()
+            || !self.edit.primary_reads.is_empty()
+            || !self.edit.clipboard_formats_reads.is_empty()
+            || !self.edit.clipboard_format_reads.is_empty()
+            || !self.edit.copy_image_callbacks.is_empty()
+    }
+
     /// Takes and clears outbound general clipboard and primary-selection read requests in FIFO
     /// order without copying or reallocating.
     #[inline]

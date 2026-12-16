@@ -27,6 +27,12 @@ impl Member for Window {
     fn visible(&self) -> bool { self.life.shown() }
     fn finished(&self) -> bool { self.life.finished() }
     fn enable_key_warnings(&mut self) { self.app.rt_mut().enable_key_warnings(); }
+    fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        let rt = self.app.rt_mut();
+        if !rt.has_memory_clipboard() {
+            rt.use_clipboard(clipboard);
+        }
+    }
     fn run_on_ready(&mut self) -> bool {
         let Some(mut ready) = self.on_ready.take() else { return false };
         let handle = self.handle.clone().unwrap_or_else(|| WindowHandle::new(&self.key));

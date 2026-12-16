@@ -70,6 +70,7 @@ impl HostedWindow {
             && !rt.animating
             && !rt.stale()
             && !rt.has_pending_input()
+            && !rt.has_pending_clipboard()
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_after_presented()
             && !self.inspect.host.has_pending_virtual_dt()

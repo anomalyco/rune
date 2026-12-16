@@ -319,12 +319,17 @@ impl MobileInspectBridge {
                 host.request_redraw();
                 let final_frame = host.presented_frame(&out.final_key);
                 if await_frame && host.is_shown(&out.final_key) {
+                    let touched_keys = out
+                        .touched
+                        .iter()
+                        .filter_map(|&idx| keys.get(idx).cloned())
+                        .collect();
                     self.push_wait(
                         out.final_key,
                         WaitCondition { frame: Some(final_frame.saturating_add(1)), ..Default::default() },
                         now,
                         timeout,
-                        PendingKind::InputAck { dispatched: out.dispatched },
+                        PendingKind::InputAck { dispatched: out.dispatched, touched_keys },
                         reply,
                     );
                 } else {

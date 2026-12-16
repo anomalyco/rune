@@ -290,3 +290,115 @@ fn live_inspect_resize_clamps_bounds_handles_lazy_anchor_and_os_rounding() {
     assert_eq!(inspect.resize_from, Some((500.0, 400.0)));
     assert_eq!(rt.core().window_viewport(), (MAX_RESIZE_DIMENSION, 1.0));
 }
+
+#[test]
+fn live_inspect_async_clipboard_settlement_redraw_touch_and_offscreen_wait() {
+    use super::super::PendingKind;
+    use super::super::offscreen::OFFSCREEN_FALLBACK_DELAY;
+    use super::{fallback_instant_for_state, mark_inspect_surface_dirty};
+    use crate::tooling::inspect_socket::protocol::WaitCondition;
+    use crate::window::surface::{LoopFrame, TimerFrame, TouchKind};
+
+    let mut rt = Runtime::new(
+        Option::<Vec<u8>>::None,
+        |_: &Option<Vec<u8>>, _: &mut Cx<Option<Vec<u8>>>| crate::el().key("root").w_full().h_full(),
+        (320.0, 200.0),
+        Env { scale: 1.0, system_dark: false },
+    );
+    rt.frame(0.0);
+
+    // Live desktop windows start with no memory clipboard so OS clipboard reads stay intact.
+    assert!(!rt.core().has_memory_clipboard());
+    assert!(!rt.core().has_pending_clipboard());
+    assert!(PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+    assert!(PendingKind::ActionAck { action: "click", revision: 1 }.is_settled(rt.core()));
+
+    // Queue an async clipboard format read without a memory clipboard (simulating OS worker I/O).
+    rt.update(|_, tx| {
+        tx.read_clipboard_format("application/x-live", |s: &mut Option<Vec<u8>>, data, _| {
+            *s = data;
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().has_pending_clipboard());
+    assert!(!PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+    assert!(!PendingKind::ActionAck { action: "click", revision: 1 }.is_settled(rt.core()));
+    assert!(PendingKind::Wait.is_settled(rt.core()));
+
+    // Mirror Host::is_inspect_idle(): idle wait must not match while clipboard work is pending.
+    let idle_cond = WaitCondition { idle: true, ..Default::default() };
+    let simulated_host_idle = !rt.core().has_pending_clipboard()
+        && !rt.core().has_pending_input()
+        && !rt.core().stale();
+    assert!(!simulated_host_idle);
+    assert!(!idle_cond.matches(rt.core(), 1, simulated_host_idle));
+
+    // Draining outbound requests to the OS worker keeps the pending callback active until settled.
+    let reqs = rt.take_clipboard_read_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(rt.core().has_pending_clipboard());
+    assert!(!PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+
+    // Delivering the reply queues the callback for the next frame; InputAck stays parked until drawn.
+    assert!(rt.complete_clipboard_format_read(reqs[0].id, Some(b"live-bytes".to_vec())));
+    assert!(rt.core().has_pending_clipboard());
+    assert!(rt.core().has_pending_input());
+    assert!(!PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+
+    // Next frame executes the callback and clears pending clipboard/input/stale state.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.as_deref(), Some(&b"live-bytes"[..]));
+    assert!(!rt.core().has_pending_clipboard());
+    assert!(!rt.core().has_pending_input());
+    assert!(!rt.core().stale());
+    assert!(PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+    assert!(PendingKind::ActionAck { action: "click", revision: 1 }.is_settled(rt.core()));
+    assert!(idle_cond.matches(rt.core(), 2, true));
+
+    // Live inspector redraws must clear quiet timer state and mark LoopFrame touched.
+    let mut timer_frame = TimerFrame::default();
+    timer_frame.asked_quiet_app();
+    let mut loop_frame = LoopFrame::default();
+    assert!(loop_frame.is_untouched());
+    mark_inspect_surface_dirty(&mut timer_frame, &mut loop_frame);
+    assert!(!timer_frame.take_quiet(), "inspector redraw must clear quiet timer state");
+    assert_eq!(loop_frame.take_touch(), TouchKind::Other);
+
+    // Offscreen Wait fallback arms for non-frame waits (e.g. idle/key/text) whenever offscreen is available.
+    let now = crate::time::now();
+    assert!(idle_cond.frame.is_none());
+    assert_eq!(fallback_instant_for_state(false, true, now), None);
+    assert_eq!(fallback_instant_for_state(true, true, now), Some(now));
+    assert_eq!(
+        fallback_instant_for_state(true, false, now),
+        now.checked_add(OFFSCREEN_FALLBACK_DELAY),
+    );
+}
+
+#[test]
+fn live_inspect_offscreen_fallback_advances_or_disarms_without_busy_loop() {
+    use super::super::offscreen::OFFSCREEN_FALLBACK_DELAY;
+    use super::{fallback_instant_for_state, next_offscreen_fallback_at};
+
+    let t0 = crate::time::now();
+    // An occluded window arms an immediate first fallback attempt at `t0`.
+    let mut fallback_at = fallback_instant_for_state(true, true, t0);
+    assert_eq!(fallback_at, Some(t0));
+
+    // When a due fallback attempt fails while offscreen rendering is still available (e.g. 0x0
+    // transient size), `fallback_at` must advance strictly into the future instead of staying
+    // expired at `t0` in a busy loop.
+    fallback_at = next_offscreen_fallback_at(true, t0);
+    let t1 = fallback_at.expect("still-available offscreen backs off by OFFSCREEN_FALLBACK_DELAY");
+    assert_eq!(t1, t0 + OFFSCREEN_FALLBACK_DELAY);
+    assert!(t1 > t0, "backoff instant must be strictly after now");
+
+    // Repeated due attempts keep advancing strictly forward, never sticking at `<= now`.
+    let t2 = next_offscreen_fallback_at(true, t1).expect("second backoff instant");
+    assert_eq!(t2, t1 + OFFSCREEN_FALLBACK_DELAY);
+    assert!(t2 > t1);
+
+    // When offscreen rendering becomes unavailable (e.g. GPU lost or released), `fallback_at`
+    // disarms completely to `None` so the event loop sleeps until the wait's own deadline.
+    assert_eq!(next_offscreen_fallback_at(false, t2), None);
+}

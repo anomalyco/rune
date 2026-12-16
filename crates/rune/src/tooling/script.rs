@@ -8,41 +8,11 @@
 
 use super::*;
 
-/// `{"text": …, "html": …, "rtf": …, "png": "path/to/image.png"}`, each optional, as another
-/// app's clipboard would hold. When `allow_file_io` is false (used by `--inspect-socket` parsing),
-/// `png` file paths are refused without touching the filesystem.
-fn paste_content(e: &Value, allow_file_io: bool) -> Result<crate::ClipboardContent, String> {
-    let mut content = crate::ClipboardContent::new(e["text"].as_str().unwrap_or(""));
-    if let Some(html) = e["html"].as_str() { content = content.with_html(html); }
-    if let Some(rtf) = e["rtf"].as_str() { content = content.with_rtf(rtf); }
-    if let Some(png_val) = e.get("png") && !png_val.is_null() {
-        if !allow_file_io {
-            return Err("paste \"png\" file paths are not allowed during --inspect-socket input parsing".into());
-        }
-        let Some(path) = png_val.as_str() else {
-            return Err("paste \"png\" must be a file path string".into());
-        };
-        let bytes = read_bounded_paste_png(path)?;
-        let image = crate::ClipboardImage::from_png(bytes)
-            .ok_or_else(|| format!("paste png {path}: not a PNG, or over clipboard::MAX_IMAGE_BYTES"))?;
-        content = content.with_image(image);
-    }
-    Ok(content)
-}
-
-fn read_bounded_paste_png(path: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let max = crate::clipboard::MAX_IMAGE_BYTES;
-    let file = std::fs::File::open(path).map_err(|err| format!("paste png {path}: {err}"))?;
-    let mut buf = Vec::new();
-    file.take((max as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|err| format!("paste png {path}: {err}"))?;
-    if buf.len() > max {
-        return Err(format!("paste png {path}: over clipboard::MAX_IMAGE_BYTES ({max} bytes)"));
-    }
-    Ok(buf)
-}
+#[path = "script/payloads.rs"]
+mod payloads;
+#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_imports))]
+pub(crate) use payloads::{parse_prefer_event, parse_text_scale_event};
+use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_content};
 
 /// The longest moment a script may name: a day. A finite `1e300` would otherwise reach a
 /// `Duration::from_secs_f64` or ask for an unbounded run.
@@ -275,6 +245,11 @@ pub(crate) fn try_parse_script_bounded(
             out.push(Ev { t, kind: Kind::Shortcut(shortcut), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if let Some(clip) = e.get("clipboard") && !clip.is_null() {
+            eased_input::check_event_budget(out.len(), 1, max_events)?;
+            out.push(Ev { t, kind: Kind::Clipboard(parse_clipboard_payload(clip, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if !e["paste"].is_null() {
             eased_input::check_event_budget(out.len(), 1, max_events)?;
             let paste = if e["paste"].is_string() { serde_json::json!({ "text": e["paste"] }) } else { e["paste"].clone() };
@@ -463,6 +438,10 @@ pub(crate) fn try_parse_script_bounded(
                 gesture_at(&mut out, &pos);
                 out.push(Ev { t, kind: Kind::SmartMagnify, pos });
             }
+            "clipboard" => {
+                eased_input::check_event_budget(out.len(), 1, max_events)?;
+                out.push(Ev { t, kind: Kind::Clipboard(paste_content(&e, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
+            }
             "paste" => {
                 eased_input::check_event_budget(out.len(), 1, max_events)?;
                 out.push(Ev { t, kind: Kind::Paste(paste_content(&e, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
@@ -626,162 +605,6 @@ fn script_secs(v: &Value, key: &str, default: f64) -> Result<f64, String> {
         return Err(format!("a script's \"{key}\" must be between 0 and {MAX_SCRIPT_SECS} seconds: {secs}"));
     }
     Ok(secs)
-}
-
-fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput), String> {
-    let obj = spec.as_object().ok_or_else(|| "service must be a JSON object with \"message\"".to_owned())?;
-    let message = obj.get("message").and_then(Value::as_str).filter(|s| !s.is_empty())
-        .ok_or_else(|| "service needs a non-empty \"message\" string".to_owned())?.to_owned();
-    let opt_str = |key: &str| -> Result<Option<String>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(_) => Err(["service.", key, " must be a string"].concat()),
-        }
-    };
-    let opt_str_vec = |key: &str| -> Result<Vec<String>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Array(arr)) => arr.iter()
-                .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| ["service.", key, " entries must be strings"].concat()))
-                .collect(),
-            Some(_) => Err(["service.", key, " must be an array of strings"].concat()),
-        }
-    };
-    let image = match obj.get("image") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(arr)) => Some(arr.iter().map(|v| {
-            v.as_u64().and_then(|n| u8::try_from(n).ok())
-                .ok_or_else(|| "service.image entries must be byte integers 0..=255".to_owned())
-        }).collect::<Result<Vec<u8>, _>>()?),
-        Some(_) => return Err("service.image must be an array of byte integers".to_owned()),
-    };
-    let input = crate::ServiceInput {
-        text: opt_str("text")?,
-        urls: opt_str_vec("urls")?,
-        files: opt_str_vec("files")?.into_iter().map(std::path::PathBuf::from).collect(),
-        image,
-        user_data: opt_str("user_data")?,
-    };
-    Ok((message, input))
-}
-
-fn parse_share(spec: &Value) -> Result<crate::SharedContent, String> {
-    if let Some(text) = spec.as_str() {
-        if text.is_empty() {
-            return Err("share text string must be non-empty".to_owned());
-        }
-        return Ok(crate::SharedContent::new().with_text(text));
-    }
-    let obj = spec
-        .as_object()
-        .ok_or_else(|| "share must be a non-empty string or a JSON object".to_owned())?;
-    for key in obj.keys() {
-        if !matches!(key.as_str(), "text" | "subject" | "html" | "mime" | "files") {
-            return Err(format!("unknown share key {key:?}; expected text, subject, html, mime, or files"));
-        }
-    }
-    let opt_str = |key: &str| -> Result<Option<String>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) => Ok((!s.is_empty()).then(|| s.clone())),
-            Some(_) => Err(["share.", key, " must be a string"].concat()),
-        }
-    };
-    let mut files = Vec::new();
-    match obj.get("files") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(arr)) => {
-            for entry in arr {
-                if let Some(path) = entry.as_str() {
-                    if path.is_empty() {
-                        return Err("share.files path entries must be non-empty strings".to_owned());
-                    }
-                    files.push(crate::FileHandle::from_path(path));
-                } else if let Some(file_obj) = entry.as_object() {
-                    for fkey in file_obj.keys() {
-                        if !matches!(fkey.as_str(), "name" | "bytes" | "text" | "mime") {
-                            return Err(format!("unknown share.files entry key {fkey:?}"));
-                        }
-                    }
-                    let name = file_obj
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| "share.files object entries need a non-empty \"name\" string".to_owned())?;
-                    let bytes = match (file_obj.get("bytes"), file_obj.get("text")) {
-                        (Some(_), Some(_)) => {
-                            return Err("share.files object entry cannot set both \"bytes\" and \"text\"".to_owned());
-                        }
-                        (Some(Value::Array(raw)), None) => raw
-                            .iter()
-                            .map(|v| {
-                                v.as_u64()
-                                    .and_then(|n| u8::try_from(n).ok())
-                                    .ok_or_else(|| "share.files.bytes entries must be byte integers 0..=255".to_owned())
-                            })
-                            .collect::<Result<Vec<u8>, _>>()?,
-                        (Some(_), None) => return Err("share.files.bytes must be an array of byte integers".to_owned()),
-                        (None, Some(Value::String(s))) => s.as_bytes().to_vec(),
-                        (None, Some(_)) => return Err("share.files.text must be a string".to_owned()),
-                        (None, None) => Vec::new(),
-                    };
-                    let mut handle = crate::FileHandle::from_bytes(name, bytes);
-                    match file_obj.get("mime") {
-                        None | Some(Value::Null) => {}
-                        Some(Value::String(mime)) => {
-                            if !mime.is_empty() {
-                                handle = handle.with_mime(mime.as_str());
-                            }
-                        }
-                        Some(_) => return Err("share.files.mime must be a string".to_owned()),
-                    }
-                    files.push(handle);
-                } else {
-                    return Err("share.files entries must be path strings or {name, bytes|text, mime?} objects".to_owned());
-                }
-            }
-        }
-        Some(_) => return Err("share.files must be an array".to_owned()),
-    }
-    let mut content = crate::SharedContent::new();
-    if let Some(text) = opt_str("text")? { content = content.with_text(text); }
-    if let Some(subject) = opt_str("subject")? { content = content.with_subject(subject); }
-    if let Some(html) = opt_str("html")? { content = content.with_html(html); }
-    if let Some(mime) = opt_str("mime")? { content = content.with_mime(mime); }
-    content = content.with_files(files);
-    if content.is_empty() {
-        return Err("share must include at least one of text, subject, html, or files".to_owned());
-    }
-    Ok(content)
-}
-
-pub(crate) fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
-    let obj = spec.as_object().ok_or_else(|| {
-        "prefer must be a JSON object with boolean keys reduce_motion, reduce_transparency, or increase_contrast".to_owned()
-    })?;
-    let mut prefs = PreferPrefs::default();
-    for (key, value) in obj {
-        let slot = match key.as_str() {
-            "reduce_motion" => &mut prefs.reduce_motion,
-            "reduce_transparency" => &mut prefs.reduce_transparency,
-            "increase_contrast" => &mut prefs.increase_contrast,
-            other => return Err(format!(
-                "unknown prefer key {other:?}; expected reduce_motion, reduce_transparency, or increase_contrast"
-            )),
-        };
-        *slot = Some(value.as_bool().ok_or_else(|| ["prefer.", key.as_str(), " must be a boolean"].concat())?);
-    }
-    Ok(prefs)
-}
-
-pub(crate) fn parse_text_scale_event(spec: &Value) -> Result<f32, String> {
-    let raw = spec.as_f64().ok_or_else(|| "text_scale must be a finite number above 0".to_owned())?;
-    if !raw.is_finite() || raw <= 0.0 {
-        return Err(format!("text_scale must be a finite number above 0: {raw}"));
-    }
-    crate::platform::text_scale::sanitize(raw as f32)
-        .ok_or_else(|| format!("text_scale must be a finite number above 0: {raw}"))
 }
 
 fn parse_wait_s(v: Option<&Value>) -> Result<Option<f64>, String> {
