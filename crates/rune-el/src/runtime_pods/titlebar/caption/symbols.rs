@@ -10,9 +10,9 @@ use crate::el::el;
                 target_os = "windows",
                 all(
                     unix,
-                    not(target_os = "macos"),
-                    not(target_os = "ios"),
+                    not(target_vendor = "apple"),
                     not(target_os = "android"),
+                    not(target_family = "wasm"),
                 ),
             ),
             feature = "desktop-shell",
@@ -30,9 +30,9 @@ use crate::{Color, El};
             target_os = "windows",
             all(
                 unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
+                not(target_vendor = "apple"),
                 not(target_os = "android"),
+                not(target_family = "wasm"),
             ),
         ),
         feature = "desktop-shell",
@@ -53,9 +53,9 @@ use super::super::CaptionButton;
                 target_os = "windows",
                 all(
                     unix,
-                    not(target_os = "macos"),
-                    not(target_os = "ios"),
+                    not(target_vendor = "apple"),
                     not(target_os = "android"),
+                    not(target_family = "wasm"),
                 ),
             ),
             feature = "desktop-shell",
@@ -73,9 +73,9 @@ const CLOSE_GLYPH_SCALE: f32 = 1.4;
                 target_os = "windows",
                 all(
                     unix,
-                    not(target_os = "macos"),
-                    not(target_os = "ios"),
+                    not(target_vendor = "apple"),
                     not(target_os = "android"),
+                    not(target_family = "wasm"),
                 ),
             ),
             feature = "desktop-shell",
@@ -103,7 +103,7 @@ pub const fn uses_vector_symbols(
 /// The symbol, laid out in device pixels so its strokes land on whole pixels: `scale` is device
 /// pixels per view point, `window` per window point, which sizes the glyph.
 ///
-/// Lean builds outside Windows or non-Apple/Android Unix desktop targets with `desktop-shell`,
+/// Lean builds outside Windows or non-Apple/Android/Wasm Unix desktop targets with `desktop-shell`,
 /// `headless`, and tests emit flat `el()` / `text()` primitives via `symbol_el_flat` so
 /// `titlebar::frame` never constructs a `Shape` (keeping `USED_VECTOR` unlatched so LTO can strip
 /// `VectorHooks`).
@@ -120,9 +120,9 @@ pub fn symbol_el(
                 target_os = "windows",
                 all(
                     unix,
-                    not(target_os = "macos"),
-                    not(target_os = "ios"),
+                    not(target_vendor = "apple"),
                     not(target_os = "android"),
+                    not(target_family = "wasm"),
                 ),
             ),
             feature = "desktop-shell",
@@ -182,9 +182,9 @@ pub fn symbol_el(
                 target_os = "windows",
                 all(
                     unix,
-                    not(target_os = "macos"),
-                    not(target_os = "ios"),
+                    not(target_vendor = "apple"),
                     not(target_os = "android"),
+                    not(target_family = "wasm"),
                 ),
             ),
             feature = "desktop-shell",
@@ -207,9 +207,9 @@ pub fn symbol_el(
                 target_os = "windows",
                 all(
                     unix,
-                    not(target_os = "macos"),
-                    not(target_os = "ios"),
+                    not(target_vendor = "apple"),
                     not(target_os = "android"),
+                    not(target_family = "wasm"),
                 ),
             ),
             feature = "desktop-shell",
@@ -293,9 +293,9 @@ pub fn symbol_el_flat(
             target_os = "windows",
             all(
                 unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
+                not(target_vendor = "apple"),
                 not(target_os = "android"),
+                not(target_family = "wasm"),
             ),
         ),
         feature = "desktop-shell",
@@ -338,9 +338,9 @@ fn restore(g: f32, s: f32, (scale, window): (f32, f32), ink: Color) -> Shape {
             target_os = "windows",
             all(
                 unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
+                not(target_vendor = "apple"),
                 not(target_os = "android"),
+                not(target_family = "wasm"),
             ),
         ),
         feature = "desktop-shell",
@@ -366,9 +366,9 @@ fn quad(x: f32, y: f32, w: f32, h: f32, pt: f32) -> Vec<[f32; 2]> {
             target_os = "windows",
             all(
                 unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
+                not(target_vendor = "apple"),
                 not(target_os = "android"),
+                not(target_family = "wasm"),
             ),
         ),
         feature = "desktop-shell",

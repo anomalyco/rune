@@ -218,6 +218,7 @@ jobs:
           cargo check -p rune-kit --no-default-features --tests
           cargo check -p rune --no-default-features --lib --tests
           cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
+          cargo check --no-default-features --features desktop-shell -p rune-el -p rune --lib
           cargo check --locked -p rune-update --no-default-features --lib
           cargo clippy -p rune-perf-monitor --features ui --all-targets --no-deps -- -D warnings
           cargo clippy -p rune-kit-core --all-targets --no-deps -- -D warnings

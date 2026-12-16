@@ -11,9 +11,9 @@ fn no_transition_sets_transition_none() {
 fn uses_vector_symbols_truth_table_and_vector_shape() {
     use rune_el::runtime_pods::titlebar::caption::uses_vector_symbols;
 
-    // Windows and non-Apple/Android Unix (e.g. Linux) with `desktop-shell` emit vector symbols.
+    // Windows and non-Apple/Android/Wasm Unix (e.g. Linux) with `desktop-shell` emit vector symbols.
     assert!(uses_vector_symbols(true, true, false, false));
-    // macOS, iOS, Android, and wasm32 with `desktop-shell` (no `headless`) keep flat symbols.
+    // Apple Unix targets, Android, and Wasm (incl. emscripten) keep flat symbols without `headless`.
     assert!(!uses_vector_symbols(false, true, false, false));
     // Lean builds without `desktop-shell` or `headless` keep flat symbols on every platform.
     assert!(!uses_vector_symbols(true, false, false, false));
@@ -49,9 +49,9 @@ fn uses_vector_symbols_truth_table_and_vector_shape() {
         target_os = "windows",
         all(
             unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
+            not(target_vendor = "apple"),
             not(target_os = "android"),
+            not(target_family = "wasm"),
         ),
     ));
     assert!(uses_vector_symbols(
@@ -100,6 +100,58 @@ fn uses_vector_symbols_truth_table_and_vector_shape() {
             "{button:?} max={maximized}: vector symbol_el must carry a Shape",
         );
     }
+}
+
+#[test]
+fn caption_symbol_cfg_gate_contract() {
+    const SYMBOLS_RS: &str =
+        include_str!("../../../../rune-el/src/runtime_pods/titlebar/caption/symbols.rs");
+    const CAPTION_RS: &str =
+        include_str!("../../../../rune-el/src/runtime_pods/titlebar/caption.rs");
+
+    let compact = |src: &str| {
+        src.lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace(",)", ")")
+    };
+
+    let unix_desktop = r#"all(unix,not(target_vendor="apple"),not(target_os="android"),not(target_family="wasm"))"#;
+    let desktop_shell_gate =
+        format!(r#"all(any(target_os="windows",{unix_desktop}),feature="desktop-shell")"#);
+    let vec_arm = format!(r#"#[cfg(any({desktop_shell_gate},feature="headless",test))]"#);
+    let flat_arm = format!(r#"#[cfg(not(any({desktop_shell_gate},feature="headless",test)))]"#);
+    let flat_item = format!(
+        r#"#[cfg(any(not(any({desktop_shell_gate},feature="headless")),feature="test-support",test))]"#
+    );
+
+    let symbols = compact(SYMBOLS_RS);
+    let caption = compact(CAPTION_RS);
+
+    assert!(symbols.contains(r#"not(target_vendor="apple")"#));
+    assert!(symbols.contains(r#"not(target_family="wasm")"#));
+    assert!(symbols.contains(unix_desktop));
+    for (name, src) in [("symbols.rs", &symbols), ("caption.rs", &caption)] {
+        assert!(
+            !src.contains(r#"all(target_os="windows",feature="desktop-shell")"#),
+            "{name} must not re-narrow the desktop-shell gate to Windows-only",
+        );
+        assert!(
+            !src.contains(r#"not(target_os="macos")"#) && !src.contains(r#"not(target_os="ios")"#),
+            "{name} must exclude Apple targets via target_vendor = \"apple\"",
+        );
+        assert_eq!(
+            src.matches("#[cfg(").count(),
+            src.matches(&desktop_shell_gate).count(),
+            "{name} has a #[cfg] gate out of sync with the desktop-shell predicate",
+        );
+    }
+    assert_eq!(symbols.matches(&vec_arm).count(), 5);
+    assert_eq!(symbols.matches(&flat_arm).count(), 1);
+    assert_eq!(symbols.matches(&flat_item).count(), 4);
+    assert_eq!(caption.matches(&flat_item).count(), 1);
 }
 
 #[test]
