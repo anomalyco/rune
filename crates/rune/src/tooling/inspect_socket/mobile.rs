@@ -98,18 +98,20 @@ pub(crate) trait MobileInspectHost {
 
 pub(super) enum PendingKind {
     Wait,
-    InputAck { dispatched: usize },
+    InputAck { dispatched: usize, touched_keys: Vec<String> },
     ActionAck { action: &'static str, revision: u64 },
     ClockAdvance { advanced: f64 },
     WindowAppearance,
 }
 
+fn is_mobile_runtime_settled(rt: &RuntimeCore) -> bool {
+    !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
+}
+
 impl PendingKind {
     fn is_settled(&self, rt: &RuntimeCore) -> bool {
         match self {
-            Self::InputAck { .. } | Self::ActionAck { .. } => {
-                !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
-            }
+            Self::InputAck { .. } | Self::ActionAck { .. } => is_mobile_runtime_settled(rt),
             Self::Wait | Self::ClockAdvance { .. } | Self::WindowAppearance => true,
         }
     }
@@ -209,13 +211,32 @@ impl MobileInspectBridge {
                 );
                 continue;
             };
-            if is_match {
+            let all_touched_settled = if is_match
+                && let PendingKind::InputAck { touched_keys, .. } = &item.kind
+            {
+                let mut ok = true;
+                for key in touched_keys {
+                    if key == &item.window || !host.is_shown(key) {
+                        continue;
+                    }
+                    if host.with_rt(key, is_mobile_runtime_settled) == Some(false) {
+                        ok = false;
+                    }
+                }
+                if !ok {
+                    host.request_redraw();
+                }
+                ok
+            } else {
+                true
+            };
+            if is_match && all_touched_settled {
                 match item.kind {
                     PendingKind::Wait => item.reply.send_ok(json!({
                         "frame": frame, "window": item.window, "idle": idle,
                         "matched": true, "offscreen": false,
                     })),
-                    PendingKind::InputAck { dispatched } => item.reply.send_ok(json!({
+                    PendingKind::InputAck { dispatched, .. } => item.reply.send_ok(json!({
                         "frame": frame, "window": item.window, "dispatched": dispatched,
                         "presented": true, "offscreen": false,
                     })),

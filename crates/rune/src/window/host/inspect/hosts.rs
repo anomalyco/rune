@@ -255,6 +255,38 @@ pub(super) fn fallback_instant_for_state(
     }
 }
 
+/// Computes the next offscreen fallback instant after a due fallback attempt so an unavailable or
+/// failing offscreen render never leaves an expired `Instant` armed in a busy loop.
+pub(super) fn next_offscreen_fallback_at(
+    can_offscreen: bool,
+    now: crate::time::Instant,
+) -> Option<crate::time::Instant> {
+    if !can_offscreen {
+        return None;
+    }
+    now.checked_add(super::offscreen::OFFSCREEN_FALLBACK_DELAY)
+}
+
+/// Collects unique live window keys touched by an `input` batch, always including `final_idx`.
+pub(super) fn touched_host_keys(
+    hosts: &[Option<Box<dyn AnyHost>>],
+    touched: &[usize],
+    final_idx: usize,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(touched.len().saturating_add(1));
+    for &idx in touched.iter().chain(std::iter::once(&final_idx)) {
+        if let Some(h) = hosts.get(idx).and_then(|s| s.as_deref()).and_then(|s| s.as_inspect_host_ref())
+            && !h.life.finished()
+        {
+            let key = h.native_handle.key();
+            if !keys.iter().any(|existing| existing == key) {
+                keys.push(key.to_owned());
+            }
+        }
+    }
+    keys
+}
+
 /// Wakes a live window host for a synthetic inspector mutation, clearing any frame hold and
 /// marking its surface non-quiet and touched so the next draw cannot be skipped as a quiet no-op.
 pub(super) fn request_inspect_host_redraw(h: &mut Host) {
@@ -325,18 +357,98 @@ pub(super) fn seed_live_inspect_clipboard(
     }
 }
 
+pub(super) fn is_runtime_settled(rt: &crate::runtime::RuntimeCore) -> bool {
+    !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
+}
+
 impl super::PendingKind {
     pub(super) fn is_settled(&self, rt: &crate::runtime::RuntimeCore) -> bool {
         match self {
-            Self::InputAck { .. } | Self::ActionAck { .. } => {
-                !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
-            }
+            Self::InputAck { .. } | Self::ActionAck { .. } => is_runtime_settled(rt),
             Self::Wait
             | Self::ClockAdvance { .. }
             | Self::WindowResize { .. }
             | Self::WindowAppearance => true,
         }
     }
+}
+
+/// Checks whether `target_key` (and every still-open touched window for multi-window `InputAck`)
+/// has settled pending clipboard, input, and commit work, requesting redraws on any window still
+/// pending.
+pub(super) fn pending_item_settled(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    target_key: &str,
+    kind: &super::PendingKind,
+) -> bool {
+    let mut settled = match find_host_by_key_mut(hosts, target_key) {
+        Some(h) => {
+            let ok = kind.is_settled(h.app.rt());
+            if !ok && (h.shown_win().is_some() || h.can_offscreen_render()) {
+                request_inspect_host_redraw(h);
+            }
+            ok
+        }
+        None => false,
+    };
+    if let super::PendingKind::InputAck { touched_keys, .. } = kind {
+        for key in touched_keys {
+            if key == target_key {
+                continue;
+            }
+            let Some(h) = find_host_by_key_mut(hosts, key) else { continue };
+            if !(h.shown_win().is_some() || h.can_offscreen_render()) {
+                continue;
+            }
+            if !is_runtime_settled(h.app.rt()) {
+                request_inspect_host_redraw(h);
+                settled = false;
+            }
+        }
+    }
+    settled
+}
+
+/// Attempts an offscreen fallback frame for `target_key` (when `!cond_matched` or unsettled) and
+/// any other still-unsettled touched windows in an `InputAck` batch. Returns `(rendered_any,
+/// can_offscreen_any)` so the caller advances `fallback_at` cleanly without busy-looping.
+pub(super) fn run_inspect_offscreen_fallback(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    target_key: &str,
+    cond_matched: bool,
+    kind: &super::PendingKind,
+    offscreen: &mut super::offscreen::OffscreenFallbackCache,
+    now: crate::time::Instant,
+) -> (bool, bool) {
+    let mut rendered_any = false;
+    let mut can_offscreen_any = false;
+    if let Some(h) = find_host_by_key_mut(hosts, target_key)
+        && (!cond_matched || !kind.is_settled(h.app.rt()))
+        && h.can_offscreen_render()
+    {
+        if super::offscreen::render_inspect_offscreen_frame(h, offscreen, now) {
+            rendered_any = true;
+        }
+        can_offscreen_any = h.can_offscreen_render();
+    }
+    if let super::PendingKind::InputAck { touched_keys, .. } = kind {
+        for key in touched_keys {
+            if key == target_key {
+                continue;
+            }
+            let Some(h) = find_host_by_key_mut(hosts, key) else { continue };
+            if is_runtime_settled(h.app.rt()) {
+                continue;
+            }
+            if h.can_offscreen_render() {
+                if super::offscreen::render_inspect_offscreen_frame(h, offscreen, now) {
+                    rendered_any = true;
+                }
+                can_offscreen_any |= h.can_offscreen_render();
+            }
+        }
+    }
+    (rendered_any, can_offscreen_any)
 }
 
 pub(super) struct HostWindowSet<'a> {

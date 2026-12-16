@@ -49,6 +49,7 @@ pub(super) struct PacedBatch {
     deadline: Option<Instant>,
     timeout_secs: f64,
     cur_window: String,
+    touched_keys: Vec<String>,
     dispatched: usize,
     await_frame: bool,
     active_drag_out: Option<SyntheticDragOut>,
@@ -388,6 +389,7 @@ impl InspectBridge {
             deadline: now.checked_add(timeout),
             timeout_secs: timeout.as_secs_f64(),
             cur_window: initial_key,
+            touched_keys: Vec::new(),
             dispatched: 0,
             await_frame,
             active_drag_out: None,
@@ -483,6 +485,12 @@ impl InspectBridge {
                 batch.dispatched += 1;
             }
 
+            for &idx in &touched {
+                let key = host_ref_at(hosts, idx).native_handle.key();
+                if !batch.touched_keys.iter().any(|k| k == key) {
+                    batch.touched_keys.push(key.to_owned());
+                }
+            }
             if !touched.is_empty() {
                 request_inspect_redraws(hosts, &touched, None, false);
             }
@@ -515,7 +523,10 @@ impl InspectBridge {
                         now,
                         remaining,
                         fallback,
-                        PendingKind::InputAck { dispatched: batch.dispatched },
+                        PendingKind::InputAck {
+                            dispatched: batch.dispatched,
+                            touched_keys: batch.touched_keys,
+                        },
                         reply,
                     );
                 } else {

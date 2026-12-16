@@ -730,3 +730,124 @@ fn headless_inspect_scripted_clipboard_drives_formats_format_and_read_clipboard(
     assert_eq!(guard.plain, "hello");
     assert!(guard.html.as_deref().is_some_and(|h| h.contains("<b>hi</b>") && !h.contains("<script>")));
 }
+
+#[test]
+fn headless_inspect_multi_window_batch_waits_for_earlier_touched_window_clipboard() {
+    #[derive(Default)]
+    struct MultiLog {
+        pasted: Vec<Option<String>>,
+    }
+
+    struct MultiWin {
+        log: Arc<Mutex<MultiLog>>,
+    }
+
+    thread_local! {
+        static MULTI_LOG: RefCell<Option<Arc<Mutex<MultiLog>>>> = const { RefCell::new(None) };
+    }
+
+    fn init_win() -> MultiWin {
+        MultiWin {
+            log: MULTI_LOG.with(|slot| slot.borrow().clone().expect("multi log initialized")),
+        }
+    }
+
+    fn on_key(_: &mut MultiWin, ev: &crate::KeyEvent, tx: &mut crate::Tx) -> bool {
+        if ev.key == crate::Key::Command('v') {
+            tx.read_clipboard_format("application/x-multi", |s: &mut MultiWin, data, _| {
+                let val = data.map(|b| String::from_utf8_lossy(&b).into_owned());
+                s.log.lock().unwrap().pasted.push(val);
+            });
+            return true;
+        }
+        false
+    }
+
+    fn view(s: &MultiWin, _: &mut Cx<MultiWin>) -> El {
+        let mut root = col().size(200.0, 100.0).child(el().key("canvas").size(200.0, 80.0));
+        if let Some(Some(val)) = s.log.lock().unwrap().pasted.last() {
+            root = root.child(el().key(format!("pasted:{val}")).size(20.0, 20.0));
+        }
+        root
+    }
+
+    let _opened = OpenedGuard::new();
+    let args = Args::parse_from(["--scale", "1"].map(String::from).into());
+    let desktop = try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+    let log = Arc::new(Mutex::new(MultiLog::default()));
+
+    let make_win = |key: &'static str, selected: bool| {
+        MULTI_LOG.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&log)));
+        let mut spec = AppSpec::new(key, (200.0, 100.0), init_win, view);
+        spec.on_key = Some(on_key);
+        let mut w = HostedWindow::from_app(
+            key.into(),
+            App::new(spec),
+            WindowOptions::default(),
+            None,
+            !selected,
+            &args,
+            selected,
+            selected,
+            1.0,
+            true,
+            wake.clone(),
+        )
+        .expect("build multi window");
+        MULTI_LOG.with(|slot| *slot.borrow_mut() = None);
+        step_cpu_frame(&mut w, 0.0);
+        w
+    };
+
+    let mut pool = WindowPool::new(
+        vec![make_win("main", true), make_win("secondary", false)],
+        &args,
+        &desktop,
+        1.0,
+        true,
+        wake,
+    )
+    .unwrap();
+    let now = crate::time::now();
+    let mut clocks = vec![FrameClock::new(now), FrameClock::new(now)];
+    let mut bridge = HeadlessInspectBridge::for_test(None);
+
+    // One single batch seeds clipboard + sends ⌘V to "main", then switches to "secondary" and moves.
+    let rx = send_rpc(
+        &mut bridge,
+        &mut pool,
+        &mut clocks,
+        r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"window":"main","awaitFrame":true,"events":[{"clipboard":{"text":"t","formats":{"application/x-multi":"cross-batch"}}},{"type":"key","name":"v","cmd":true},{"window":"secondary","type":"move","x":10,"y":10}]}}"#,
+        now,
+    );
+
+    // Even once the final window ("secondary") presents and rests, InputAck must wait for "main".
+    step_cpu_frame(&mut pool.windows[1], 1.0 / 60.0);
+    assert!(pool.windows[1].is_inspect_idle());
+    bridge.poll_waits(&mut pool, now);
+    assert!(
+        rx.try_recv().is_err(),
+        "InputAck must not settle while earlier touched window \"main\" still has pending input/clipboard",
+    );
+    assert!(pool.windows[0].inspect.redraw, "poll_waits must request redraw on unsettled touched window");
+
+    // Frame 1 on "main" runs on_key -> read_clipboard_format -> callback still queued for frame 2.
+    step_cpu_frame(&mut pool.windows[0], 1.0 / 60.0);
+    assert!(!pool.windows[0].inspect.redraw);
+    bridge.poll_waits(&mut pool, now);
+    assert!(
+        rx.try_recv().is_err(),
+        "InputAck must stay parked until \"main\" runs its clipboard callback on frame 2",
+    );
+    assert!(pool.windows[0].inspect.redraw);
+
+    // Frame 2 on "main" executes the callback and commits; now all touched windows are settled.
+    step_cpu_frame(&mut pool.windows[0], 1.0 / 60.0);
+    bridge.poll_waits(&mut pool, now);
+    let resp = rx.try_recv().expect("InputAck settles once every touched window settles");
+    assert_eq!(resp["result"]["window"], "secondary");
+    assert_eq!(resp["result"]["presented"], true);
+    assert_eq!(log.lock().unwrap().pasted, vec![Some("cross-batch".to_owned())]);
+    assert!(pool.windows[0].app.rt().live_named(None, "pasted:cross-batch").is_some());
+}

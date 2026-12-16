@@ -34,18 +34,43 @@ use super::live::{HeadlessRecording, check_headless_batch_input_denied};
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
 pub(super) enum PendingKind {
     Wait,
-    InputAck { dispatched: usize },
+    InputAck { dispatched: usize, touched_keys: Vec<String> },
     ActionAck { action: &'static str, revision: u64 },
     ClockAdvance { advanced: f64 },
     WindowResize { width: f32, height: f32 },
     WindowAppearance,
 }
 
+fn is_runtime_settled(rt: &crate::runtime::RuntimeCore) -> bool {
+    !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
+}
+
 impl PendingKind {
-    fn is_settled(&self, rt: &crate::runtime::RuntimeCore) -> bool {
+    fn is_settled(&self, pool: &mut WindowPool, idx: usize) -> bool {
         match self {
-            Self::InputAck { .. } | Self::ActionAck { .. } => {
-                !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
+            Self::ActionAck { .. } => {
+                let settled = is_runtime_settled(pool.windows[idx].app.rt());
+                if !settled && pool.windows[idx].visible() {
+                    pool.windows[idx].inspect.redraw = true;
+                }
+                settled
+            }
+            Self::InputAck { touched_keys, .. } => {
+                let mut settled = is_runtime_settled(pool.windows[idx].app.rt());
+                if !settled && pool.windows[idx].visible() {
+                    pool.windows[idx].inspect.redraw = true;
+                }
+                for key in touched_keys {
+                    let Some(t_idx) = find_window_index(pool, key) else { continue };
+                    if t_idx == idx || !pool.windows[t_idx].visible() {
+                        continue;
+                    }
+                    if !is_runtime_settled(pool.windows[t_idx].app.rt()) {
+                        pool.windows[t_idx].inspect.redraw = true;
+                        settled = false;
+                    }
+                }
+                settled
             }
             Self::Wait
             | Self::ClockAdvance { .. }
@@ -157,17 +182,19 @@ impl HeadlessInspectBridge {
                 );
                 continue;
             };
-            let win = &pool.windows[idx];
-            let frame = win.inspect.presented_frame;
-            let idle = win.is_inspect_idle();
-            if item.condition.matches(win.app.rt(), frame, idle)
-                && item.kind.is_settled(win.app.rt())
-            {
+            let (frame, idle, cond_matched) = {
+                let win = &pool.windows[idx];
+                let frame = win.inspect.presented_frame;
+                let idle = win.is_inspect_idle();
+                (frame, idle, item.condition.matches(win.app.rt(), frame, idle))
+            };
+            if cond_matched && item.kind.is_settled(pool, idx) {
+                let win = &pool.windows[idx];
                 match item.kind {
                     PendingKind::Wait => item.reply.send_ok(json!({
                         "frame": frame, "window": item.window, "idle": idle, "matched": true,
                     })),
-                    PendingKind::InputAck { dispatched } => item.reply.send_ok(json!({
+                    PendingKind::InputAck { dispatched, .. } => item.reply.send_ok(json!({
                         "frame": frame, "window": item.window,
                         "dispatched": dispatched, "presented": true,
                     })),
@@ -470,7 +497,10 @@ impl HeadlessInspectBridge {
                                 WaitCondition { frame: Some(final_frame.saturating_add(1)), ..Default::default() },
                                 now,
                                 timeout,
-                                PendingKind::InputAck { dispatched: out.dispatched },
+                                PendingKind::InputAck {
+                                    dispatched: out.dispatched,
+                                    touched_keys: out.touched_keys,
+                                },
                                 reply,
                             );
                         } else {

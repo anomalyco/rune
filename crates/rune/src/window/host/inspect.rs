@@ -34,14 +34,15 @@ use hosts::{
     HostWindowSet, attach_live_inspect_clipboard, check_batch_input_denied,
     dispatch_overlay_inspect_batch, find_host_by_key_mut, find_overlay_by_key_mut,
     find_overlay_by_key_ref, find_overlay_with_file_dialog_mut, host_ref_at,
-    is_file_dialog_only_batch, request_inspect_host_redraw, request_inspect_redraws,
-    resolve_host_index, resolve_host_mut, send_window_not_found, summarize_windows,
+    is_file_dialog_only_batch, next_offscreen_fallback_at, pending_item_settled,
+    request_inspect_host_redraw, request_inspect_redraws, resolve_host_index, resolve_host_mut,
+    run_inspect_offscreen_fallback, send_window_not_found, summarize_windows, touched_host_keys,
 };
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
 pub(super) enum PendingKind {
     Wait,
-    InputAck { dispatched: usize },
+    InputAck { dispatched: usize, touched_keys: Vec<String> },
     ActionAck { action: &'static str, revision: u64 },
     ClockAdvance { advanced: f64 },
     WindowResize { width: f32, height: f32 },
@@ -154,7 +155,13 @@ impl InspectBridge {
         }
         let pending = std::mem::take(&mut self.waits);
         for mut item in pending {
-            let Some(host) = find_host_by_key_mut(hosts, &item.window) else {
+            let Some((mut frame, mut idle, mut cond_matched)) =
+                find_host_by_key_mut(hosts, &item.window).map(|host| {
+                    let frame = host.presented_frame();
+                    let idle = host.is_inspect_idle();
+                    (frame, idle, item.condition.matches(host.app.rt(), frame, idle))
+                })
+            else {
                 item.reply.send_err(
                     ERR_WINDOW,
                     format!("window {:?} closed while waiting", item.window),
@@ -162,24 +169,27 @@ impl InspectBridge {
                 );
                 continue;
             };
-            let mut frame = host.presented_frame();
-            let mut idle = host.is_inspect_idle();
             let mut used_offscreen = false;
-            let mut ready = item.condition.matches(host.app.rt(), frame, idle)
-                && item.kind.is_settled(host.app.rt());
-            if !ready
-                && item.fallback_at.is_some_and(|fb| now >= fb)
-                && host.can_offscreen_render()
-                && offscreen::render_inspect_offscreen_frame(host, &mut self.offscreen, now)
-            {
-                used_offscreen = true;
-                frame = host.presented_frame();
-                idle = host.is_inspect_idle();
-                ready = item.condition.matches(host.app.rt(), frame, idle)
-                    && item.kind.is_settled(host.app.rt());
-                item.fallback_at = now.checked_add(offscreen::OFFSCREEN_FALLBACK_DELAY);
+            let mut ready = cond_matched && pending_item_settled(hosts, &item.window, &item.kind);
+            if !ready && item.fallback_at.is_some_and(|fb| now >= fb) {
+                let (rendered, can_offscreen) = run_inspect_offscreen_fallback(
+                    hosts,
+                    &item.window,
+                    cond_matched,
+                    &item.kind,
+                    &mut self.offscreen,
+                    now,
+                );
+                used_offscreen = rendered;
+                item.fallback_at = next_offscreen_fallback_at(can_offscreen, now);
+                if let Some(host) = find_host_by_key_mut(hosts, &item.window) {
+                    frame = host.presented_frame();
+                    idle = host.is_inspect_idle();
+                    cond_matched = item.condition.matches(host.app.rt(), frame, idle);
+                }
+                ready = cond_matched && pending_item_settled(hosts, &item.window, &item.kind);
             }
-            if ready {
+            if ready && let Some(host) = find_host_by_key_mut(hosts, &item.window) {
                 match item.kind {
                     PendingKind::Wait => item.reply.send_ok(json!({
                         "frame": frame,
@@ -188,7 +198,7 @@ impl InspectBridge {
                         "matched": true,
                         "offscreen": used_offscreen,
                     })),
-                    PendingKind::InputAck { dispatched } => item.reply.send_ok(json!({
+                    PendingKind::InputAck { dispatched, .. } => item.reply.send_ok(json!({
                         "frame": frame,
                         "window": item.window,
                         "dispatched": dispatched,
@@ -594,6 +604,7 @@ impl InspectBridge {
                     }
                     Ok(out) => {
                         request_inspect_redraws(hosts, &out.touched, Some(out.final_idx), false);
+                        let touched_keys = touched_host_keys(hosts, &out.touched, out.final_idx);
                         let final_h = host_ref_at(hosts, out.final_idx);
                         let final_frame = final_h.presented_frame();
                         if await_frame && (final_h.shown_win().is_some() || final_h.can_offscreen_render()) {
@@ -604,7 +615,7 @@ impl InspectBridge {
                                 now,
                                 timeout,
                                 fallback,
-                                PendingKind::InputAck { dispatched: out.dispatched },
+                                PendingKind::InputAck { dispatched: out.dispatched, touched_keys },
                                 reply,
                             );
                         } else {
