@@ -19,6 +19,131 @@ use windows_sys::Win32::UI::Accessibility::{
 };
 use windows_sys::core::{BOOL, BSTR, PCWSTR};
 
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use rune_core::com::{ComServer, base_from_slot, ffi_guard, iunknown_vtbl_for_slot};
+use windows_sys::Win32::System::Com::CoCreateFreeThreadedMarshaler;
+
+/// `IAgileObject` zero-method marker IID signaling STA/MTA free-threaded agility.
+pub(crate) const IID_IAGILE_OBJECT: Guid =
+    Guid::from_u128(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90);
+/// `IMarshal` IID delegated to the lazily aggregated free-threaded marshaler.
+pub(crate) const IID_IMARSHAL: Guid = Guid::from_u128(0x00000003_0000_0000_c000_000000000046);
+
+/// Extension of [`ComServer`] for COM objects that aggregate Windows' free-threaded marshaler
+/// (matching `windows::core::implement` STA-to-MTA agility).
+///
+/// # Safety
+/// - `Self` must satisfy [`ComServer`] and be safe to invoke concurrently from any apartment.
+/// - `ftm_slot` must point to an `AtomicPtr<c_void>` initialized to null and released in `Drop`
+///   via [`drop_ftm`].
+pub(crate) unsafe trait AgileComServer: ComServer {
+    fn ftm_slot(&self) -> &AtomicPtr<c_void>;
+}
+
+/// Releases a lazily aggregated free-threaded marshaler during `Drop` after refcount reached 0.
+///
+/// Stabilizes `refs` to a non-dropping sentinel before invoking the FTM's non-delegating `Release`
+/// so a re-entrant `AddRef`/`Release` on the controlling outer `IUnknown` cannot observe
+/// `prev == 1` and double-free the enclosing COM object.
+pub(crate) fn drop_ftm(ftm: &mut AtomicPtr<c_void>, refs: &AtomicU32) {
+    let raw = *ftm.get_mut();
+    if !raw.is_null() {
+        *ftm.get_mut() = ptr::null_mut();
+        refs.store(1 << 30, Ordering::Relaxed);
+        // SAFETY: `raw` is the owned non-delegating `IUnknown` returned by
+        // `CoCreateFreeThreadedMarshaler` for this object.
+        unsafe {
+            let unk = &*(*raw.cast::<*const IUnknownVtbl>());
+            (unk.Release)(raw);
+        }
+    }
+}
+
+/// # Safety
+/// `outer` must be the canonical slot-0 controlling `IUnknown` of a live COM object owning `slot`;
+/// `riid` and `ppv` must be valid non-null pointers.
+unsafe fn query_ftm(
+    outer: *mut c_void,
+    slot: &AtomicPtr<c_void>,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HResult {
+    let mut ftm = slot.load(Ordering::Acquire);
+    if ftm.is_null() {
+        let mut created = ptr::null_mut();
+        // SAFETY: `outer` is the live canonical slot-0 controlling `IUnknown`.
+        let hr = HResult(unsafe { CoCreateFreeThreadedMarshaler(outer, &mut created) });
+        if hr.is_err() {
+            return hr;
+        }
+        if created.is_null() {
+            return HResult::E_OUTOFMEMORY;
+        }
+        match slot.compare_exchange(ptr::null_mut(), created, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => ftm = created,
+            Err(existing) => {
+                // SAFETY: `created` is a duplicate non-delegating FTM `IUnknown` owned uniquely
+                // by this call after losing the initialization race.
+                unsafe {
+                    let unk = &*(*created.cast::<*const IUnknownVtbl>());
+                    (unk.Release)(created);
+                }
+                ftm = existing;
+            }
+        }
+    }
+    // SAFETY: `ftm` is the aggregated FTM's non-delegating `IUnknown` cached for `outer`'s
+    // lifetime; its `QueryInterface(IID_IMarshal)` delegates `AddRef` directly to `outer` once.
+    unsafe {
+        let unk = &*(*ftm.cast::<*const IUnknownVtbl>());
+        (unk.QueryInterface)(ftm, riid, ppv)
+    }
+}
+
+/// Builds an [`IUnknownVtbl`] for vtable slot `SLOT` of an [`AgileComServer`], delegating
+/// `IID_IMarshal` directly to the lazily aggregated free-threaded marshaler (without double
+/// `AddRef`ing the outer object) and forwarding all other IIDs to [`iunknown_vtbl_for_slot`].
+pub(crate) const fn agile_iunknown_vtbl_for_slot<T: AgileComServer, const SLOT: usize>()
+-> IUnknownVtbl {
+    let base_vtbl = iunknown_vtbl_for_slot::<T, SLOT>();
+
+    unsafe extern "system" fn qi<T: AgileComServer, const SLOT: usize>(
+        this: *mut c_void,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HResult {
+        if ppv.is_null() {
+            return HResult::E_POINTER;
+        }
+        if !this.is_null() && !riid.is_null() {
+            // SAFETY: `riid` was checked non-null and points to the caller's `Guid`.
+            if unsafe { *riid } == IID_IMARSHAL {
+                // SAFETY: `ppv` was checked non-null; zero before delegating to the FTM.
+                unsafe { ppv.write(ptr::null_mut()) };
+                return ffi_guard(|| {
+                    // SAFETY: `this` is a non-null slot-`SLOT` pointer inside a live `T`.
+                    let base = unsafe { base_from_slot::<T, SLOT>(this) };
+                    // SAFETY: `base` is valid for the duration of this `QueryInterface` call.
+                    let slot = unsafe { (*base).ftm_slot() };
+                    // SAFETY: `base` is canonical slot 0; `riid` and `ppv` were checked non-null.
+                    let hr = unsafe { query_ftm(base.cast(), slot, riid, ppv) };
+                    hr.ok()
+                });
+            }
+        }
+        // SAFETY: Delegates `IUnknown`, `IAgileObject`, all provider IIDs, and null checks to
+        // `rune_core::com::iunknown_vtbl_for_slot`.
+        unsafe { (iunknown_vtbl_for_slot::<T, SLOT>().QueryInterface)(this, riid, ppv) }
+    }
+
+    IUnknownVtbl {
+        QueryInterface: qi::<T, SLOT>,
+        AddRef: base_vtbl.AddRef,
+        Release: base_vtbl.Release,
+    }
+}
+
 macro_rules! uia_interface {
     ($name:ident, $vtbl:ident, $iid:expr, $slots:expr, { $($field:ident : $ty:ty),* $(,)? }) => {
         pub(crate) struct $name;
@@ -406,6 +531,24 @@ pub(crate) mod test_client {
     use super::*;
     use core::ptr;
     use rune_core::com::{BStr, ComPtr, ComResult, IUnknown, Variant};
+
+    pub(crate) struct IAgileObject;
+    // SAFETY: `IAgileObject` is a zero-method marker interface derived from `IUnknown`.
+    unsafe impl ComInterface for IAgileObject {
+        type Vtbl = IUnknownVtbl;
+        const IID: Guid = IID_IAGILE_OBJECT;
+    }
+
+    pub(crate) struct IMarshal;
+    // SAFETY: `IMarshal` begins with `IUnknownVtbl` at offset 0 (tests only inspect QI/identity/refcount).
+    unsafe impl ComInterface for IMarshal {
+        type Vtbl = IUnknownVtbl;
+        const IID: Guid = IID_IMARSHAL;
+    }
+
+    pub(crate) unsafe fn value_set_value(el: &ComPtr<IValueProvider>, raw: PCWSTR) -> ComResult<()> {
+        unsafe { (el.vtbl().SetValue)(el.as_raw(), raw) }.ok()
+    }
 
     pub(crate) unsafe fn provider_options(
         el: &ComPtr<IRawElementProviderSimple>,

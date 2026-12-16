@@ -20,8 +20,18 @@ mod win {
     use std::time::Duration;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoInitializeEx,
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
     };
+
+    struct CoGuard;
+
+    impl Drop for CoGuard {
+        fn drop(&mut self) {
+            // SAFETY: Balances the successful `CoInitializeEx` (`S_OK` / `S_FALSE`) on this
+            // thread after every COM interface pointer bound after this guard has dropped.
+            unsafe { CoUninitialize() };
+        }
+    }
     use windows_sys::Win32::UI::Accessibility::{
         TreeScope, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
         UIA_EditControlTypeId, UIA_InvokePatternId, UIA_PATTERN_ID, UIA_ValuePatternId,
@@ -251,9 +261,15 @@ mod win {
                     }).expect("window handle")).ok();
                 });
                 let hwnd = rx.recv_timeout(Duration::from_secs(5)).expect("hwnd");
-                // SAFETY: COM on this worker thread, multithreaded.
+                // SAFETY: Initializes COM on this worker thread as multithreaded.
+                let init_hr = HResult(unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) });
+                assert!(
+                    init_hr == HResult::S_OK || init_hr == HResult::S_FALSE,
+                    "CoInitializeEx failed: {init_hr}"
+                );
+                let _co_guard = CoGuard;
+                // SAFETY: COM is initialized on this thread for the lifetime of `_co_guard`.
                 let uia: ComPtr<IUIAutomation> = unsafe {
-                    let _ = CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32);
                     co_create(&CLSID_CUI_AUTOMATION, CLSCTX_INPROC_SERVER).expect("CUIAutomation")
                 };
                 // The first query activates the tree; it fills in within a turn.

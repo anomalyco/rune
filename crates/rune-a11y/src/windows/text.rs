@@ -6,12 +6,11 @@
 
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicPtr, AtomicU32};
 use std::sync::{Arc, RwLock, Weak};
 
 use rune_core::com::{
     BStr, ComInterface, ComPtr, ComResult, ComServer, Guid, HResult, base_from_slot, ffi_guard_or,
-    iunknown_vtbl_for_slot,
 };
 use windows_sys::Win32::{
     System::{Com::SAFEARRAY, Variant::VARIANT},
@@ -27,7 +26,10 @@ use crate::{
     A11yTree, Action, ActionData, ActionRequest, NodeId, NodeRef, ScrollHint, TextSelection,
 };
 
-use super::com::{IRawElementProviderSimple, ITextRangeProvider, ITextRangeProviderVtbl};
+use super::com::{
+    AgileComServer, IID_IAGILE_OBJECT, IRawElementProviderSimple, ITextRangeProvider,
+    ITextRangeProviderVtbl, agile_iunknown_vtbl_for_slot, drop_ftm,
+};
 use super::context::Context;
 use super::node::com_out_ptr;
 use super::text_move::{
@@ -55,6 +57,7 @@ const _: () = {
 pub(crate) struct PlatformRangeCom {
     vtbl: *const ITextRangeProviderVtbl,
     refs: AtomicU32,
+    ftm: AtomicPtr<c_void>,
     inner: PlatformRange,
 }
 
@@ -67,12 +70,31 @@ unsafe impl ComServer for PlatformRangeCom {
     }
 
     unsafe fn query_interface(this: *mut Self, iid: &Guid) -> Option<*mut c_void> {
-        if *iid == ITextRangeProvider::IID { Some(this.cast()) } else { None }
+        if *iid == ITextRangeProvider::IID || *iid == IID_IAGILE_OBJECT {
+            Some(this.cast())
+        } else {
+            None
+        }
+    }
+}
+
+// SAFETY: `PlatformRange` is `Send + Sync`, `refs` is atomic, and `ftm` is initialized to null and
+// released in `Drop` via `drop_ftm`.
+unsafe impl AgileComServer for PlatformRangeCom {
+    #[inline]
+    fn ftm_slot(&self) -> &AtomicPtr<c_void> {
+        &self.ftm
+    }
+}
+
+impl Drop for PlatformRangeCom {
+    fn drop(&mut self) {
+        drop_ftm(&mut self.ftm, &self.refs);
     }
 }
 
 static PLATFORM_RANGE_VTBL: ITextRangeProviderVtbl = ITextRangeProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformRangeCom, 0>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformRangeCom, 0>(),
     Clone: range_clone,
     Compare: range_compare,
     CompareEndpoints: range_compare_endpoints,
@@ -118,6 +140,7 @@ impl PlatformRange {
         let raw = Box::into_raw(Box::new(PlatformRangeCom {
             vtbl: &PLATFORM_RANGE_VTBL,
             refs: AtomicU32::new(1),
+            ftm: AtomicPtr::new(ptr::null_mut()),
             inner: self,
         }))
         .cast::<c_void>();
@@ -569,52 +592,67 @@ impl Clone for PlatformRange {
     }
 }
 
+/// # Safety
+/// `*this` must be a non-null slot-0 pointer to a live `PlatformRangeCom` that remains alive for
+/// the duration of the returned borrow.
 #[inline]
-unsafe fn range_self<'a>(this: *mut c_void) -> &'a PlatformRange {
-    // SAFETY: Caller verified `this` is a non-null slot-0 `PlatformRangeCom` pointer.
-    unsafe { &(*base_from_slot::<PlatformRangeCom, 0>(this)).inner }
+unsafe fn range_self(this: &*mut c_void) -> &PlatformRange {
+    // SAFETY: Caller verified `*this` is a non-null slot-0 `PlatformRangeCom` pointer.
+    unsafe { &(*base_from_slot::<PlatformRangeCom, 0>(*this)).inner }
 }
 
-/// Checked 1-instruction static-vtable-pointer downcast rejecting any foreign
+/// Checked 1-instruction static-vtable-pointer downcast rejecting null and any foreign
 /// `ITextRangeProvider` implementation with `E_INVALIDARG`.
-fn downcast_range<'a>(other: *mut c_void) -> ComResult<&'a PlatformRange> {
-    if other.is_null() {
+///
+/// # Safety
+/// If `*other` is non-null, it must point to a valid live COM interface whose first word is a
+/// readable vtable pointer and remain alive for the duration of the returned borrow.
+unsafe fn downcast_range(other: &*mut c_void) -> ComResult<&PlatformRange> {
+    let raw = *other;
+    if raw.is_null() {
         return Err(invalid_arg());
     }
-    // SAFETY: `other` is a non-null COM interface pointer whose first word is its vtable pointer.
-    let vtbl = unsafe { *other.cast::<*const ITextRangeProviderVtbl>() };
+    // SAFETY: Caller guarantees non-null `raw` is a live COM interface pointer.
+    let vtbl = unsafe { *raw.cast::<*const ITextRangeProviderVtbl>() };
     if !ptr::eq(vtbl, &raw const PLATFORM_RANGE_VTBL) {
         return Err(invalid_arg());
     }
-    // SAFETY: Matching `PLATFORM_RANGE_VTBL` proves `other` points to a live `PlatformRangeCom`.
-    Ok(unsafe { &(*other.cast::<PlatformRangeCom>()).inner })
+    // SAFETY: Matching `PLATFORM_RANGE_VTBL` proves `raw` points to a live `PlatformRangeCom`.
+    Ok(unsafe { &(*raw.cast::<PlatformRangeCom>()).inner })
 }
 
 // ---------------------------------------------------------------------------
 // ITextRangeProvider COM thunks (all unwind-guarded)
 // ---------------------------------------------------------------------------
 
+/// # Safety
+/// Non-null `this` must be a live `PlatformRangeCom` slot-0 pointer; non-null `ret_val` must be
+/// aligned and valid for writes of `T`.
 #[inline]
-unsafe fn range_out<T>(
+unsafe fn range_out<T: Copy>(
     this: *mut c_void,
     ret_val: *mut T,
     init: T,
     f: impl FnOnce(&PlatformRange) -> ComResult<T>,
 ) -> HResult {
-    com_out_ptr(this, ret_val, init, || {
-        // SAFETY: `com_out_ptr` verified `this` is non-null; caller guarantees it is a live `PlatformRangeCom`.
-        f(unsafe { range_self(this) })
-    })
+    let body = || {
+        // SAFETY: `com_out_ptr` checked `this` non-null; caller guarantees it is live.
+        f(unsafe { range_self(&this) })
+    };
+    // SAFETY: Caller guarantees non-null `ret_val` is aligned and writable for `T`.
+    unsafe { com_out_ptr(this, ret_val, init, body) }
 }
 
+/// # Safety
+/// Non-null `this` must be a live `PlatformRangeCom` slot-0 pointer.
 #[inline]
 unsafe fn range_void(this: *mut c_void, f: impl FnOnce(&PlatformRange) -> ComResult<()>) -> HResult {
     if this.is_null() {
         return HResult::E_POINTER;
     }
     ffi_guard_or(element_not_available(), || {
-        // SAFETY: `this` was checked non-null; caller guarantees it is a live `PlatformRangeCom`.
-        f(unsafe { range_self(this) })
+        // SAFETY: `this` was checked non-null; caller guarantees it is live.
+        f(unsafe { range_self(&this) })
     })
 }
 
@@ -624,13 +662,13 @@ unsafe extern "system" fn range_clone(this: *mut c_void, ret_val: *mut *mut c_vo
 }
 
 unsafe extern "system" fn range_compare(this: *mut c_void, other: *mut c_void, ret_val: *mut BOOL) -> HResult {
-    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
-    unsafe {
-        range_out(this, ret_val, 0, |me| {
-            let other = downcast_range(other)?;
-            Ok(i32::from(me.context.ptr_eq(&other.context) && *me.read_state() == *other.read_state()))
-        })
-    }
+    let body = |me: &PlatformRange| {
+        // SAFETY: COM caller guarantees non-null `other` is a valid live `ITextRangeProvider`.
+        let other = unsafe { downcast_range(&other) }?;
+        Ok(i32::from(me.context.ptr_eq(&other.context) && *me.read_state() == *other.read_state()))
+    };
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer and `ret_val` is writable when non-null.
+    unsafe { range_out(this, ret_val, 0, body) }
 }
 
 unsafe extern "system" fn range_compare_endpoints(
@@ -640,12 +678,13 @@ unsafe extern "system" fn range_compare_endpoints(
     other_endpoint: TextPatternRangeEndpoint,
     ret_val: *mut i32,
 ) -> HResult {
-    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
-    unsafe {
-        range_out(this, ret_val, 0, |me| {
-            me.compare_endpoints(endpoint, downcast_range(other)?, other_endpoint)
-        })
-    }
+    let body = |me: &PlatformRange| {
+        // SAFETY: COM caller guarantees non-null `other` is a valid live `ITextRangeProvider`.
+        let other = unsafe { downcast_range(&other) }?;
+        me.compare_endpoints(endpoint, other, other_endpoint)
+    };
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer and `ret_val` is writable when non-null.
+    unsafe { range_out(this, ret_val, 0, body) }
 }
 
 unsafe extern "system" fn range_expand_to_enclosing_unit(this: *mut c_void, unit: TextUnit) -> HResult {
@@ -656,13 +695,15 @@ unsafe extern "system" fn range_expand_to_enclosing_unit(this: *mut c_void, unit
 unsafe extern "system" fn range_find_attribute(
     this: *mut c_void, _id: UIA_TEXTATTRIBUTE_ID, _value: VARIANT, _backward: BOOL, ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut()))
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
 }
 
 unsafe extern "system" fn range_find_text(
     this: *mut c_void, _text: BSTR, _backward: BOOL, _ignore_case: BOOL, ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut()))
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
 }
 
 unsafe extern "system" fn range_get_attribute_value(
@@ -708,8 +749,13 @@ unsafe extern "system" fn range_move_endpoint_by_unit(
 unsafe extern "system" fn range_move_endpoint_by_range(
     this: *mut c_void, endpoint: TextPatternRangeEndpoint, other: *mut c_void, other_endpoint: TextPatternRangeEndpoint,
 ) -> HResult {
+    let body = |me: &PlatformRange| {
+        // SAFETY: COM caller guarantees non-null `other` is a valid live `ITextRangeProvider`.
+        let other = unsafe { downcast_range(&other) }?;
+        me.move_endpoint_by_range(endpoint, other, other_endpoint)
+    };
     // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
-    unsafe { range_void(this, |me| me.move_endpoint_by_range(endpoint, downcast_range(other)?, other_endpoint)) }
+    unsafe { range_void(this, body) }
 }
 
 unsafe extern "system" fn range_select(this: *mut c_void) -> HResult {
@@ -734,5 +780,6 @@ unsafe extern "system" fn range_get_children(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || safe_array_from_com_slice(&[]))
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || safe_array_from_com_slice(&[])) }
 }

@@ -7,12 +7,12 @@
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
 use rune_core::com::{
     ComInterface, ComPtr, ComResult, ComServer, Guid, HResult, IUnknown, base_from_slot,
-    ffi_guard_or, iunknown_vtbl_for_slot,
+    ffi_guard_or,
 };
 use windows_sys::Win32::{
     System::{Com::SAFEARRAY, Variant::VARIANT},
@@ -77,6 +77,7 @@ pub(crate) struct PlatformNodeCom {
     pub(crate) vtbl_table_item: *const ITableItemProviderVtbl,    // SLOT 16
     pub(crate) vtbl_table: *const ITableProviderVtbl,             // SLOT 17
     pub(crate) refs: AtomicU32,
+    pub(crate) ftm: AtomicPtr<c_void>,
     pub(crate) inner: PlatformNode,
 }
 
@@ -95,7 +96,9 @@ unsafe impl ComServer for PlatformNodeCom {
         // sub-vtable pointer via `&raw mut` requires no intermediate reference.
         let ptr: *mut c_void = unsafe {
             match *iid {
-                IRawElementProviderSimple::IID => (&raw mut (*this).vtbl_simple).cast(),
+                IRawElementProviderSimple::IID | IID_IAGILE_OBJECT => {
+                    (&raw mut (*this).vtbl_simple).cast()
+                }
                 IRawElementProviderFragment::IID => (&raw mut (*this).vtbl_fragment).cast(),
                 IRawElementProviderFragmentRoot::IID => (&raw mut (*this).vtbl_fragment_root).cast(),
                 IToggleProvider::IID => (&raw mut (*this).vtbl_toggle).cast(),
@@ -117,6 +120,21 @@ unsafe impl ComServer for PlatformNodeCom {
             }
         };
         Some(ptr)
+    }
+}
+
+// SAFETY: `PlatformNode` is `Send + Sync`, `refs` is atomic, and `ftm` is initialized to null and
+// released in `Drop` via `drop_ftm`.
+unsafe impl AgileComServer for PlatformNodeCom {
+    #[inline]
+    fn ftm_slot(&self) -> &AtomicPtr<c_void> {
+        &self.ftm
+    }
+}
+
+impl Drop for PlatformNodeCom {
+    fn drop(&mut self) {
+        drop_ftm(&mut self.ftm, &self.refs);
     }
 }
 
@@ -153,6 +171,7 @@ impl PlatformNodeHandle {
             vtbl_table_item: &patterns::VTBL_TABLE_ITEM,
             vtbl_table: &patterns::VTBL_TABLE,
             refs: AtomicU32::new(1),
+            ftm: AtomicPtr::new(ptr::null_mut()),
             inner,
         }));
         // SAFETY: `Box::into_raw` never returns null.
@@ -376,10 +395,14 @@ impl PlatformNode {
     }
 }
 
-/// Checks `ret_val` non-null (zeroing it with `init`) and `this` non-null, then runs `body`
-/// inside `ffi_guard_or(element_not_available(), ...)`.
+/// Checks `ret_val` non-null (zeroing it with `init`) and `this` non-null, then runs `f` inside
+/// `ffi_guard_or(element_not_available(), ...)`.
+///
+/// # Safety
+/// If `ret_val` is non-null, it must be properly aligned and valid for writes of `T` for the
+/// duration of this call.
 #[inline]
-pub(crate) fn com_out_ptr<T>(
+pub(crate) unsafe fn com_out_ptr<T: Copy>(
     this: *mut c_void,
     ret_val: *mut T,
     init: T,
@@ -388,15 +411,15 @@ pub(crate) fn com_out_ptr<T>(
     if ret_val.is_null() {
         return HResult::E_POINTER;
     }
-    // SAFETY: `ret_val` was checked non-null; initialize before any fallible work.
-    unsafe { *ret_val = init };
+    // SAFETY: Caller guarantees non-null `ret_val` is aligned and writable for `T`.
+    unsafe { ret_val.write(init) };
     if this.is_null() {
         return HResult::E_POINTER;
     }
     ffi_guard_or(element_not_available(), || {
         let val = f()?;
-        // SAFETY: `ret_val` was checked non-null.
-        unsafe { *ret_val = val };
+        // SAFETY: Caller guarantees non-null `ret_val` is aligned and writable for `T`.
+        unsafe { ret_val.write(val) };
         Ok(())
     })
 }
@@ -406,7 +429,7 @@ pub(crate) fn com_out_ptr<T>(
 // ---------------------------------------------------------------------------
 
 static VTBL_SIMPLE: IRawElementProviderSimpleVtbl = IRawElementProviderSimpleVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 0>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 0>(),
     ProviderOptions: simple_provider_options,
     GetPatternProvider: simple_get_pattern_provider,
     GetPropertyValue: simple_get_property_value,
@@ -417,7 +440,8 @@ unsafe extern "system" fn simple_provider_options(
     this: *mut c_void,
     ret_val: *mut ProviderOptions,
 ) -> HResult {
-    com_out_ptr(this, ret_val, 0, || Ok(ProviderOptions_ServerSideProvider))
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, 0, || Ok(ProviderOptions_ServerSideProvider)) }
 }
 
 unsafe extern "system" fn simple_get_pattern_provider(
@@ -425,7 +449,7 @@ unsafe extern "system" fn simple_get_pattern_provider(
     pattern_id: UIA_PATTERN_ID,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 0 of a live `PlatformNodeCom`.
         let base = unsafe { base_from_slot::<PlatformNodeCom, 0>(this) };
         // SAFETY: `base` is valid for the duration of this COM call.
@@ -435,7 +459,9 @@ unsafe extern "system" fn simple_get_pattern_provider(
             return Ok(base.cast());
         }
         Ok(ptr::null_mut())
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn simple_get_property_value(
@@ -443,7 +469,7 @@ unsafe extern "system" fn simple_get_property_value(
     property_id: UIA_PROPERTY_ID,
     ret_val: *mut VARIANT,
 ) -> HResult {
-    com_out_ptr(this, ret_val, VARIANT::default(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 0 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 0>(this)).inner };
         node.resolve_with_tree_and_context(|node, tree, context| {
@@ -490,14 +516,16 @@ unsafe extern "system" fn simple_get_property_value(
             }
             Ok(result.into_raw())
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, VARIANT::default(), body) }
 }
 
 unsafe extern "system" fn simple_host_raw_element_provider(
     this: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 0 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 0>(this)).inner };
         node.with_tree_and_context(|tree, context| {
@@ -509,7 +537,9 @@ unsafe extern "system" fn simple_host_raw_element_provider(
             HResult(unsafe { UiaHostProviderFromHwnd(context.hwnd.0, &mut out) }).ok()?;
             Ok(out)
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 // ---------------------------------------------------------------------------
@@ -517,7 +547,7 @@ unsafe extern "system" fn simple_host_raw_element_provider(
 // ---------------------------------------------------------------------------
 
 static VTBL_FRAGMENT: IRawElementProviderFragmentVtbl = IRawElementProviderFragmentVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 1>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 1>(),
     Navigate: fragment_navigate,
     GetRuntimeId: fragment_get_runtime_id,
     BoundingRectangle: fragment_bounding_rectangle,
@@ -531,7 +561,7 @@ unsafe extern "system" fn fragment_navigate(
     direction: NavigateDirection,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 1 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 1>(this)).inner };
         node.resolve_with_context(|node, context| {
@@ -559,14 +589,16 @@ unsafe extern "system" fn fragment_navigate(
                 None => Ok(ptr::null_mut()),
             }
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn fragment_get_runtime_id(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 1 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 1>(this)).inner };
         let Some(node_id) = node.node_id else {
@@ -574,14 +606,16 @@ unsafe extern "system" fn fragment_get_runtime_id(
         };
         let tree_id = node.with_tree_and_context(|tree, _| Ok(tree.tree_id()))?;
         safe_array_from_i32_slice(&runtime_id_from_node_id(tree_id, node_id))
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn fragment_bounding_rectangle(
     this: *mut c_void,
     ret_val: *mut UiaRect,
 ) -> HResult {
-    com_out_ptr(this, ret_val, UiaRect::default(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 1 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 1>(this)).inner };
         node.resolve_with_context(|node, context| {
@@ -598,14 +632,17 @@ unsafe extern "system" fn fragment_bounding_rectangle(
                 }
             }))
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, UiaRect::default(), body) }
 }
 
 unsafe extern "system" fn fragment_get_embedded_fragment_roots(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut()))
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
 }
 
 unsafe extern "system" fn fragment_set_focus(this: *mut c_void) -> HResult {
@@ -623,7 +660,7 @@ unsafe extern "system" fn fragment_root(
     this: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 1 of a live `PlatformNodeCom`.
         let base = unsafe { base_from_slot::<PlatformNodeCom, 1>(this) };
         // SAFETY: `base` is valid for the duration of this COM call.
@@ -643,7 +680,9 @@ unsafe extern "system" fn fragment_root(
                     .into_raw())
             }
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 // ---------------------------------------------------------------------------
@@ -652,7 +691,7 @@ unsafe extern "system" fn fragment_root(
 
 static VTBL_FRAGMENT_ROOT: IRawElementProviderFragmentRootVtbl =
     IRawElementProviderFragmentRootVtbl {
-        base: iunknown_vtbl_for_slot::<PlatformNodeCom, 2>(),
+        base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 2>(),
         ElementProviderFromPoint: froot_element_provider_from_point,
         GetFocus: froot_get_focus,
     };
@@ -663,7 +702,7 @@ unsafe extern "system" fn froot_element_provider_from_point(
     y: f64,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 2 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 2>(this)).inner };
         node.resolve_with_context(|node, context| {
@@ -675,14 +714,16 @@ unsafe extern "system" fn froot_element_provider_from_point(
                 None => Ok(ptr::null_mut()),
             }
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn froot_get_focus(
     this: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 2 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 2>(this)).inner };
         node.with_tree_and_context(|tree, context| {
@@ -695,5 +736,7 @@ unsafe extern "system" fn froot_get_focus(
             }
             Ok(ptr::null_mut())
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }

@@ -768,3 +768,50 @@ fn platform_node_com_enforces_identity_law_and_shared_text2_slot() {
     let _ = assert_identity::<ITableItemProvider>(&simple, &canonical_unk);
     let _ = assert_identity::<ITableProvider>(&simple, &canonical_unk);
 }
+#[test]
+fn platform_node_com_supports_agile_object_and_free_threaded_marshaler() {
+    use rune_core::com::IUnknown;
+
+    let ctx = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
+    let handle = ctx.get_or_create_platform_node(NodeId(0)).unwrap();
+    let simple = handle.to_simple();
+    let canonical_unk: ComPtr<IUnknown> = simple.cast().unwrap();
+    let before_refs = handle.com_ref_count();
+
+    let agile: ComPtr<test_client::IAgileObject> = simple.cast().unwrap();
+    assert_eq!(agile.as_raw(), canonical_unk.as_raw());
+    assert_eq!(handle.com_ref_count(), before_refs + 1);
+    drop(agile);
+    assert_eq!(handle.com_ref_count(), before_refs);
+
+    // Query IMarshal from slot 0 and from a secondary slot (Fragment); verify single AddRef,
+    // canonical COM identity through the aggregated FTM, and clean Release back to baseline.
+    let marshal0: ComPtr<test_client::IMarshal> = simple.cast().unwrap();
+    assert_eq!(handle.com_ref_count(), before_refs + 1);
+    let marshal_unk: ComPtr<IUnknown> = marshal0.cast().unwrap();
+    assert_eq!(marshal_unk.as_raw(), canonical_unk.as_raw());
+    assert_eq!(handle.com_ref_count(), before_refs + 2);
+    drop(marshal_unk);
+
+    let frag: ComPtr<IRawElementProviderFragment> = simple.cast().unwrap();
+    let marshal1: ComPtr<test_client::IMarshal> = frag.cast().unwrap();
+    assert_eq!(marshal0.as_raw(), marshal1.as_raw(), "cached FTM pointer must be reused");
+    assert_eq!(handle.com_ref_count(), before_refs + 3);
+    drop((marshal0, marshal1, frag));
+    assert_eq!(handle.com_ref_count(), before_refs);
+
+    // ValueProvider::SetValue rejects null and unpaired-surrogate UTF-16 with E_INVALIDARG
+    // and accepts valid UTF-16.
+    let val_prov: ComPtr<super::com::IValueProvider> = simple.cast().unwrap();
+    let bad_surrogate: [u16; 2] = [0xD800, 0];
+    let ok_wide: [u16; 4] = [b'o' as u16, b'k' as u16, b'!' as u16, 0];
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe {
+        assert_eq!(test_client::value_set_value(&val_prov, ptr::null()), Err(HResult::E_INVALIDARG));
+        assert_eq!(
+            test_client::value_set_value(&val_prov, bad_surrogate.as_ptr()),
+            Err(HResult::E_INVALIDARG)
+        );
+        test_client::value_set_value(&val_prov, ok_wide.as_ptr()).unwrap();
+    }
+}

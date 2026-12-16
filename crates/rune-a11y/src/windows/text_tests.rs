@@ -631,3 +631,30 @@ fn foreign_range_and_cross_context_long_range_return_invalid_arg_and_safe_array_
     }
     assert!(com_obj.is_reference_count_one(), "SafeArray::drop must release COM ref");
 }
+
+#[test]
+fn platform_range_com_supports_agile_object_and_free_threaded_marshaler() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_value("hello");
+    field.set_text_selection(TextSelection {
+        anchor: WeakPosition { node: NodeId(1), character_index: 0 },
+        focus: WeakPosition { node: NodeId(1), character_index: 0 },
+    });
+    let ctx = make_context(vec![(NodeId(0), root), (NodeId(1), field)]);
+    let range = PlatformRange::new_long(&Arc::downgrade(&ctx), NodeId(1), 0, 5).into_com();
+    let canonical_unk: ComPtr<IUnknown> = range.cast().unwrap();
+    assert_eq!(canonical_unk.as_raw(), range.as_raw());
+
+    let agile: ComPtr<test_client::IAgileObject> = range.cast().unwrap();
+    assert_eq!(agile.as_raw(), canonical_unk.as_raw());
+    drop(agile);
+
+    let marshal0: ComPtr<test_client::IMarshal> = range.cast().unwrap();
+    let marshal1: ComPtr<test_client::IMarshal> = range.cast().unwrap();
+    assert_eq!(marshal0.as_raw(), marshal1.as_raw(), "cached FTM pointer must be reused");
+    let marshal_unk: ComPtr<IUnknown> = marshal0.cast().unwrap();
+    assert_eq!(marshal_unk.as_raw(), canonical_unk.as_raw());
+    drop((marshal_unk, marshal0, marshal1, canonical_unk, range));
+}

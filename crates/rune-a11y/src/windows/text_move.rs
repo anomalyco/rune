@@ -332,7 +332,9 @@ impl super::node::PlatformNode {
         })
     }
 
-    pub(crate) fn text_get_caret_range(
+    /// # Safety
+    /// If `is_active` is non-null, it must be properly aligned and valid for writes of `BOOL`.
+    pub(crate) unsafe fn text_get_caret_range(
         &self,
         is_active: *mut BOOL,
     ) -> ComResult<ComPtr<ITextRangeProvider>> {

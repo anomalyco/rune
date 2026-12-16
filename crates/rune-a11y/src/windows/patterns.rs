@@ -7,9 +7,7 @@ use core::ffi::c_void;
 use core::ptr;
 use core::slice;
 
-use rune_core::com::{
-    ComPtr, ComResult, HResult, base_from_slot, ffi_guard_or, iunknown_vtbl_for_slot,
-};
+use rune_core::com::{ComPtr, ComResult, HResult, base_from_slot, ffi_guard_or};
 use windows_sys::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
 use windows_sys::core::{BOOL, BSTR, PCWSTR};
 
@@ -27,10 +25,13 @@ use super::util::{
 };
 use super::wrapper::{NodeWrapper, enqueue_property_change, long_value_unchanged};
 
+/// # Safety
+/// `*this` must be a non-null slot-`SLOT` interface pointer inside a live `PlatformNodeCom` that
+/// remains alive for the duration of the returned borrow.
 #[inline]
-unsafe fn node_at_slot<'a, const SLOT: usize>(this: *mut c_void) -> &'a PlatformNode {
-    // SAFETY: Caller verified `this` is a non-null slot-`SLOT` pointer inside a live `PlatformNodeCom`.
-    unsafe { &(*base_from_slot::<PlatformNodeCom, SLOT>(this)).inner }
+unsafe fn node_at_slot<const SLOT: usize>(this: &*mut c_void) -> &PlatformNode {
+    // SAFETY: Caller verified `*this` is a non-null slot-`SLOT` pointer inside a live `PlatformNodeCom`.
+    unsafe { &(*base_from_slot::<PlatformNodeCom, SLOT>(*this)).inner }
 }
 
 fn read_pattern_prop<T>(
@@ -51,22 +52,26 @@ fn read_pattern_prop<T>(
 macro_rules! prop_getter {
     ($fn_name:ident, $slot:literal, $pattern_id:ident, $getter:ident, bool) => {
         unsafe extern "system" fn $fn_name(this: *mut c_void, ret_val: *mut BOOL) -> HResult {
-            com_out_ptr(this, ret_val, 0, || {
+            let body = || {
                 // SAFETY: `this` is non-null slot `$slot` of a live `PlatformNodeCom`.
-                read_pattern_prop(unsafe { node_at_slot::<$slot>(this) }, $pattern_id, |w| {
+                read_pattern_prop(unsafe { node_at_slot::<$slot>(&this) }, $pattern_id, |w| {
                     i32::from(w.$getter())
                 })
-            })
+            };
+            // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+            unsafe { com_out_ptr(this, ret_val, 0, body) }
         }
     };
     ($fn_name:ident, $slot:literal, $pattern_id:ident, $getter:ident, $out_ty:ty) => {
         unsafe extern "system" fn $fn_name(this: *mut c_void, ret_val: *mut $out_ty) -> HResult {
-            com_out_ptr(this, ret_val, Default::default(), || {
+            let body = || {
                 // SAFETY: `this` is non-null slot `$slot` of a live `PlatformNodeCom`.
-                read_pattern_prop(unsafe { node_at_slot::<$slot>(this) }, $pattern_id, |w| {
+                read_pattern_prop(unsafe { node_at_slot::<$slot>(&this) }, $pattern_id, |w| {
                     w.$getter()
                 })
-            })
+            };
+            // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+            unsafe { com_out_ptr(this, ret_val, Default::default(), body) }
         }
     };
 }
@@ -79,7 +84,7 @@ macro_rules! void_thunk {
             }
             ffi_guard_or(element_not_available(), || {
                 // SAFETY: `this` is non-null slot `$slot` of a live `PlatformNodeCom`.
-                let $node = unsafe { node_at_slot::<$slot>(this) };
+                let $node = unsafe { node_at_slot::<$slot>(&this) };
                 $body
             })
         }
@@ -195,7 +200,7 @@ impl NodeWrapper<'_> {
 
 // Slot 3: IToggleProvider
 pub(crate) static VTBL_TOGGLE: IToggleProviderVtbl = IToggleProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 3>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 3>(),
     Toggle: toggle_toggle,
     ToggleState: toggle_state,
 };
@@ -204,14 +209,14 @@ prop_getter!(toggle_state, 3, UIA_TogglePatternId, toggle_state, ToggleState);
 
 // Slot 4: IInvokeProvider
 pub(crate) static VTBL_INVOKE: IInvokeProviderVtbl = IInvokeProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 4>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 4>(),
     Invoke: invoke_invoke,
 };
 void_thunk!(invoke_invoke, 4, |n| n.click());
 
 // Slot 5: IValueProvider
 pub(crate) static VTBL_VALUE: IValueProviderVtbl = IValueProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 5>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 5>(),
     SetValue: value_set_value,
     Value: value_get_value,
     IsReadOnly: value_is_read_only,
@@ -221,29 +226,28 @@ unsafe extern "system" fn value_set_value(this: *mut c_void, value: PCWSTR) -> H
     if this.is_null() {
         return HResult::E_POINTER;
     }
+    if value.is_null() {
+        return HResult::E_INVALIDARG;
+    }
     ffi_guard_or(element_not_available(), || {
+        let mut len = 0usize;
+        // SAFETY: COM passes a valid NUL-terminated UTF-16 `PCWSTR` to `SetValue`.
+        while unsafe { *value.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `value` points to `len` readable UTF-16 code units.
+        let text = String::from_utf16(unsafe { slice::from_raw_parts(value, len) })
+            .map_err(|_| HResult::E_INVALIDARG)?;
         // SAFETY: `this` is non-null slot 5 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<5>(this) }.do_action(|| {
-            let text = if value.is_null() {
-                String::new()
-            } else {
-                let mut len = 0usize;
-                // SAFETY: COM passes a valid NUL-terminated UTF-16 `PCWSTR` to `SetValue`.
-                while unsafe { *value.add(len) } != 0 {
-                    len += 1;
-                }
-                // SAFETY: `value` points to `len` readable UTF-16 code units.
-                String::from_utf16_lossy(unsafe { slice::from_raw_parts(value, len) })
-            };
-            (Action::SetValue, Some(ActionData::Value(text.into())))
-        })
+        unsafe { node_at_slot::<5>(&this) }
+            .do_action(move || (Action::SetValue, Some(ActionData::Value(text.into()))))
     })
 }
 
 unsafe extern "system" fn value_get_value(this: *mut c_void, ret_val: *mut BSTR) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 5 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<5>(this) }.resolve_with_context(|node, context| {
+        unsafe { node_at_slot::<5>(&this) }.resolve_with_context(|node, context| {
             if !node.is_root() {
                 context.mark_tree_traversed();
             }
@@ -251,13 +255,15 @@ unsafe extern "system" fn value_get_value(this: *mut c_void, ret_val: *mut BSTR)
             let mut wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
             Ok(wrapper.value().to_bstr()?.into_raw())
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null(), body) }
 }
 prop_getter!(value_is_read_only, 5, UIA_ValuePatternId, is_read_only, bool);
 
 // Slot 6: IRangeValueProvider
 pub(crate) static VTBL_RANGE_VALUE: IRangeValueProviderVtbl = IRangeValueProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 6>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 6>(),
     SetValue: range_set_value,
     Value: range_value,
     IsReadOnly: range_is_read_only,
@@ -273,7 +279,7 @@ unsafe extern "system" fn range_set_value(this: *mut c_void, value: f64) -> HRes
     }
     ffi_guard_or(element_not_available(), || {
         // SAFETY: `this` is non-null slot 6 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<6>(this) }
+        unsafe { node_at_slot::<6>(&this) }
             .do_action(|| (Action::SetValue, Some(ActionData::NumericValue(value))))
     })
 }
@@ -286,7 +292,7 @@ prop_getter!(range_small_change, 6, UIA_RangeValuePatternId, numeric_value_step,
 
 // Slot 7: IScrollProvider
 pub(crate) static VTBL_SCROLL: IScrollProviderVtbl = IScrollProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 7>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 7>(),
     Scroll: scroll_scroll,
     SetScrollPercent: scroll_set_scroll_percent,
     HorizontalScrollPercent: scroll_horizontal_scroll_percent,
@@ -307,7 +313,7 @@ unsafe extern "system" fn scroll_scroll(
     }
     ffi_guard_or(element_not_available(), || {
         // SAFETY: `this` is non-null slot 7 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<7>(this) }.scroll(h, v)
+        unsafe { node_at_slot::<7>(&this) }.scroll(h, v)
     })
 }
 
@@ -317,7 +323,7 @@ unsafe extern "system" fn scroll_set_scroll_percent(this: *mut c_void, h: f64, v
     }
     ffi_guard_or(element_not_available(), || {
         // SAFETY: `this` is non-null slot 7 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<7>(this) }.set_scroll_percent(h, v)
+        unsafe { node_at_slot::<7>(&this) }.set_scroll_percent(h, v)
     })
 }
 prop_getter!(scroll_horizontal_scroll_percent, 7, UIA_ScrollPatternId, horizontal_scroll_percent, f64);
@@ -329,7 +335,7 @@ prop_getter!(scroll_vertically_scrollable, 7, UIA_ScrollPatternId, is_vertically
 
 // Slot 8: IScrollItemProvider
 pub(crate) static VTBL_SCROLL_ITEM: IScrollItemProviderVtbl = IScrollItemProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 8>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 8>(),
     ScrollIntoView: scroll_item_scroll_into_view,
 };
 void_thunk!(scroll_item_scroll_into_view, 8, |n| {
@@ -340,7 +346,7 @@ void_thunk!(scroll_item_scroll_into_view, 8, |n| {
 
 // Slot 9: ISelectionItemProvider
 pub(crate) static VTBL_SELECTION_ITEM: ISelectionItemProviderVtbl = ISelectionItemProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 9>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 9>(),
     Select: sel_item_select,
     AddToSelection: sel_item_add_to_selection,
     RemoveFromSelection: sel_item_remove_from_selection,
@@ -352,34 +358,38 @@ void_thunk!(sel_item_add_to_selection, 9, |n| n.set_selected(true));
 void_thunk!(sel_item_remove_from_selection, 9, |n| n.set_selected(false));
 
 unsafe extern "system" fn sel_item_is_selected(this: *mut c_void, ret_val: *mut BOOL) -> HResult {
-    com_out_ptr(this, ret_val, 0, || {
+    let body = || {
         // SAFETY: `this` is non-null slot 9 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<9>(this) }.resolve(|node| {
+        unsafe { node_at_slot::<9>(&this) }.resolve(|node| {
             let mut buffer = StringBuffer::acquire();
             let wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
             Ok(i32::from(wrapper.is_selected()))
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, 0, body) }
 }
 
 unsafe extern "system" fn sel_item_selection_container(
     this: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 9 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<9>(this) }.resolve_with_context(|node, context| {
+        unsafe { node_at_slot::<9>(&this) }.resolve_with_context(|node, context| {
             match node.selection_container(&filter) {
                 Some(c) => Ok(context.get_or_create_platform_node(c.id())?.into_simple().into_raw()),
                 None => Err(HResult::E_FAIL),
             }
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 // Slot 10: ISelectionProvider
 pub(crate) static VTBL_SELECTION: ISelectionProviderVtbl = ISelectionProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 10>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 10>(),
     GetSelection: sel_get_selection,
     CanSelectMultiple: sel_can_select_multiple,
     IsSelectionRequired: sel_is_selection_required,
@@ -389,16 +399,18 @@ unsafe extern "system" fn sel_get_selection(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 10 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<10>(this) }.resolve_with_context(|node, context| {
+        unsafe { node_at_slot::<10>(&this) }.resolve_with_context(|node, context| {
             let mut selection = Vec::new();
             for item in node.items(&filter).filter(|i| i.is_selected() == Some(true)) {
                 selection.push(context.get_or_create_platform_node(item.id())?.into_unknown());
             }
             safe_array_from_com_slice(&selection)
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 prop_getter!(sel_can_select_multiple, 10, UIA_SelectionPatternId, is_multiselectable, bool);
 prop_getter!(sel_is_selection_required, 10, UIA_SelectionPatternId, is_required, bool);
@@ -406,7 +418,7 @@ prop_getter!(sel_is_selection_required, 10, UIA_SelectionPatternId, is_required,
 // Slot 11: ITextProvider2 (inherits ITextProvider; serves both IIDs)
 pub(crate) static VTBL_TEXT2: ITextProvider2Vtbl = ITextProvider2Vtbl {
     base: ITextProviderVtbl {
-        base: iunknown_vtbl_for_slot::<PlatformNodeCom, 11>(),
+        base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 11>(),
         GetSelection: text_get_selection,
         GetVisibleRanges: text_get_visible_ranges,
         RangeFromChild: text_range_from_child,
@@ -422,17 +434,20 @@ unsafe extern "system" fn text_get_selection(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<11>(this) }.text_get_selection()
-    })
+        unsafe { node_at_slot::<11>(&this) }.text_get_selection()
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn text_get_visible_ranges(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut()))
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
 }
 
 unsafe extern "system" fn text_range_from_child(
@@ -440,7 +455,8 @@ unsafe extern "system" fn text_range_from_child(
     _child: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || Err(not_implemented()))
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Err(not_implemented())) }
 }
 
 unsafe extern "system" fn text_range_from_point(
@@ -448,32 +464,38 @@ unsafe extern "system" fn text_range_from_point(
     point: UiaPoint,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`.
-        let node = unsafe { node_at_slot::<11>(this) };
+        let node = unsafe { node_at_slot::<11>(&this) };
         Ok(node.text_range_from_point(&point)?.into_raw())
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn text_document_range(
     this: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`.
-        let node = unsafe { node_at_slot::<11>(this) };
+        let node = unsafe { node_at_slot::<11>(&this) };
         Ok(node.text_document_range()?.into_raw())
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn text_supported_selection(
     this: *mut c_void,
     ret_val: *mut SupportedTextSelection,
 ) -> HResult {
-    com_out_ptr(this, ret_val, 0, || {
+    let body = || {
         // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<11>(this) }.text_supported_selection()
-    })
+        unsafe { node_at_slot::<11>(&this) }.text_supported_selection()
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, 0, body) }
 }
 
 unsafe extern "system" fn text_range_from_annotation(
@@ -481,7 +503,8 @@ unsafe extern "system" fn text_range_from_annotation(
     _annotation: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || Err(not_supported()))
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Err(not_supported())) }
 }
 
 unsafe extern "system" fn text_get_caret_range(
@@ -489,17 +512,21 @@ unsafe extern "system" fn text_get_caret_range(
     is_active: *mut BOOL,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`.
-        let node = unsafe { node_at_slot::<11>(this) };
-        Ok(node.text_get_caret_range(is_active)?.into_raw())
-    })
+        let node = unsafe { node_at_slot::<11>(&this) };
+        // SAFETY: COM caller provides a valid aligned writable `is_active` out-pointer when non-null.
+        let range = unsafe { node.text_get_caret_range(is_active) }?;
+        Ok(range.into_raw())
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 // Slot 12: IExpandCollapseProvider
 pub(crate) static VTBL_EXPAND_COLLAPSE: IExpandCollapseProviderVtbl =
     IExpandCollapseProviderVtbl {
-        base: iunknown_vtbl_for_slot::<PlatformNodeCom, 12>(),
+        base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 12>(),
         Expand: expand_expand,
         Collapse: expand_collapse,
         ExpandCollapseState: expand_state,
@@ -510,7 +537,7 @@ prop_getter!(expand_state, 12, UIA_ExpandCollapsePatternId, expand_collapse_stat
 
 // Slot 13: IWindowProvider
 pub(crate) static VTBL_WINDOW: IWindowProviderVtbl = IWindowProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 13>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 13>(),
     SetVisualState: win_set_visual_state,
     Close: win_close,
     WaitForInputIdle: win_wait_for_input_idle,
@@ -542,7 +569,8 @@ unsafe extern "system" fn win_visual_state(this: *mut c_void, out: *mut WindowVi
     if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
 }
 unsafe extern "system" fn win_interaction_state(this: *mut c_void, out: *mut WindowInteractionState) -> HResult {
-    com_out_ptr(this, out, 0, || Ok(WindowInteractionState_ReadyForUserInteraction))
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Ok(WindowInteractionState_ReadyForUserInteraction)) }
 }
 unsafe extern "system" fn win_is_topmost(this: *mut c_void, out: *mut BOOL) -> HResult {
     if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
@@ -550,7 +578,7 @@ unsafe extern "system" fn win_is_topmost(this: *mut c_void, out: *mut BOOL) -> H
 
 // Slot 14: IGridItemProvider
 pub(crate) static VTBL_GRID_ITEM: IGridItemProviderVtbl = IGridItemProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 14>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 14>(),
     Row: grid_item_row,
     Column: grid_item_column,
     RowSpan: grid_item_row_span,
@@ -566,20 +594,22 @@ unsafe extern "system" fn grid_item_containing_grid(
     this: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 14 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<14>(this) }.resolve_with_context(|node, context| {
+        unsafe { node_at_slot::<14>(&this) }.resolve_with_context(|node, context| {
             match containing_grid(&node) {
                 Some(g) => Ok(context.get_or_create_platform_node(g.id())?.into_simple().into_raw()),
                 None => Err(HResult::E_FAIL),
             }
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 // Slot 15: IGridProvider
 pub(crate) static VTBL_GRID: IGridProviderVtbl = IGridProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 15>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 15>(),
     GetItem: grid_get_item,
     RowCount: grid_row_count,
     ColumnCount: grid_column_count,
@@ -591,9 +621,9 @@ unsafe extern "system" fn grid_get_item(
     column: i32,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 15 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<15>(this) }.resolve_with_context(|node, context| {
+        unsafe { node_at_slot::<15>(&this) }.resolve_with_context(|node, context| {
             let (Ok(row), Ok(column)) = (usize::try_from(row), usize::try_from(column)) else {
                 return Err(HResult::E_INVALIDARG);
             };
@@ -602,14 +632,16 @@ unsafe extern "system" fn grid_get_item(
                 None => Err(HResult::E_INVALIDARG),
             }
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 prop_getter!(grid_row_count, 15, UIA_GridPatternId, grid_row_count, i32);
 prop_getter!(grid_column_count, 15, UIA_GridPatternId, grid_column_count, i32);
 
 // Slot 16: ITableItemProvider
 pub(crate) static VTBL_TABLE_ITEM: ITableItemProviderVtbl = ITableItemProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 16>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 16>(),
     GetRowHeaderItems: table_item_get_row_header_items,
     GetColumnHeaderItems: table_item_get_column_header_items,
 };
@@ -618,29 +650,33 @@ unsafe extern "system" fn table_item_get_row_header_items(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 16 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<16>(this) }.resolve_with_context(|node, context| {
+        unsafe { node_at_slot::<16>(&this) }.resolve_with_context(|node, context| {
             providers_safe_array(context, cell_row_headers(&node).into_iter().map(|n| n.id()))
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn table_item_get_column_header_items(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 16 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<16>(this) }.resolve_with_context(|node, context| {
+        unsafe { node_at_slot::<16>(&this) }.resolve_with_context(|node, context| {
             providers_safe_array(context, cell_column_headers(&node).into_iter().map(|n| n.id()))
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 // Slot 17: ITableProvider
 pub(crate) static VTBL_TABLE: ITableProviderVtbl = ITableProviderVtbl {
-    base: iunknown_vtbl_for_slot::<PlatformNodeCom, 17>(),
+    base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 17>(),
     GetRowHeaders: table_get_row_headers,
     GetColumnHeaders: table_get_column_headers,
     RowOrColumnMajor: table_row_or_column_major,
@@ -650,23 +686,27 @@ unsafe extern "system" fn table_get_row_headers(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 17 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<17>(this) }.resolve_with_context(|node, context| {
+        unsafe { node_at_slot::<17>(&this) }.resolve_with_context(|node, context| {
             providers_safe_array(context, table_headers(&node, Role::RowHeader).into_iter().map(|n| n.id()))
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn table_get_column_headers(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    com_out_ptr(this, ret_val, ptr::null_mut(), || {
+    let body = || {
         // SAFETY: `this` is non-null slot 17 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<17>(this) }.resolve_with_context(|node, context| {
+        unsafe { node_at_slot::<17>(&this) }.resolve_with_context(|node, context| {
             providers_safe_array(context, table_headers(&node, Role::ColumnHeader).into_iter().map(|n| n.id()))
         })
-    })
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 prop_getter!(table_row_or_column_major, 17, UIA_TablePatternId, table_row_or_column_major, RowOrColumnMajor);
