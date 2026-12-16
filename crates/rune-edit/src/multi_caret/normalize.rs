@@ -108,9 +108,8 @@ impl TextEdit {
                 affinity: c.affinity,
             });
         }
-        entries.sort_unstable_by_key(|e| {
-            let (s, end) = e.range();
-            (s, end, !e.primary, e.order)
+        rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| {
+            (a.range(), !a.primary, a.order) < (b.range(), !b.primary, b.order)
         });
         let mut merged: Vec<Entry> = Vec::with_capacity(entries.len());
         for cur in entries {

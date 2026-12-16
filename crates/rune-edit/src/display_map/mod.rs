@@ -241,7 +241,9 @@ impl DisplayMap {
         if sorted.is_empty() {
             return Self::identity(model_len);
         }
-        sorted.sort_unstable_by_key(|(r, dlen, is_pre)| (r.start, r.end, *is_pre, *dlen > 0));
+        rune_core::sort::small_sort_unstable_by(&mut sorted, |(ra, da, pa), (rb, db, pb)| {
+            (ra.start, ra.end, *pa, *da > 0) < (rb.start, rb.end, *pb, *db > 0)
+        });
         let mut spans: Vec<DisplaySpan> = Vec::with_capacity(sorted.len());
         let mut preedit_span = None;
         let mut model_pos = 0usize;
@@ -352,7 +354,7 @@ pub(crate) fn canonicalize_concealed(
     if out.len() <= 1 {
         return out;
     }
-    out.sort_unstable_by_key(|r| (r.start, r.end));
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| (a.start, a.end) < (b.start, b.end));
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(out.len());
     for r in out {
         if let Some(last) = merged.last_mut()
@@ -406,13 +408,33 @@ pub(crate) fn canonicalize_replacements<S: Into<String>>(
     sort_drop_overlaps(out)
 }
 
-/// Sorts non-empty replacement ranges stably by `(start, end)` and drops, in place, each entry
-/// overlapping the last kept one, keeping touching non-overlapping entries distinct.
-fn sort_drop_overlaps(mut out: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>, String)> {
+/// Sorts non-empty replacement ranges stably by `(start, end)` and drops each entry overlapping the
+/// last kept one, keeping touching non-overlapping entries distinct.
+pub(super) fn sort_drop_overlaps<T>(mut out: Vec<(Range<usize>, T)>) -> Vec<(Range<usize>, T)> {
     if out.len() <= 1 {
         return out;
     }
-    out.sort_by_key(|(r, _)| (r.start, r.end));
+    if !out.is_sorted_by_key(|(r, _)| (r.start, r.end)) {
+        // Pair with original index so `(start, end)` stays stable on 64-bit offsets without
+        // pulling in `driftsort`.
+        let mut keyed: Vec<(usize, Range<usize>, T)> = out
+            .into_iter()
+            .enumerate()
+            .map(|(i, (r, v))| (i, r, v))
+            .collect();
+        rune_core::sort::small_sort_unstable_by(&mut keyed, |a, b| {
+            (a.1.start, a.1.end, a.0) < (b.1.start, b.1.end, b.0)
+        });
+        let mut kept_end = 0;
+        let mut kept = Vec::with_capacity(keyed.len());
+        for (_, r, v) in keyed {
+            if r.start >= kept_end {
+                kept_end = r.end;
+                kept.push((r, v));
+            }
+        }
+        return kept;
+    }
     let mut kept_end = 0;
     out.retain(|(r, _)| {
         let keep = r.start >= kept_end;

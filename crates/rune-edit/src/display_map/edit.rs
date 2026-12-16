@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use super::{
     DisplayMap, canonicalize_concealed, canonicalize_replacements, is_canonical_concealed,
-    is_canonical_replacements,
+    is_canonical_replacements, sort_drop_overlaps,
 };
 use crate::TextEdit;
 
@@ -136,7 +136,7 @@ fn canonical_replacement_refs<'a>(
     replacements: &'a [(Range<usize>, String)],
 ) -> Vec<(Range<usize>, &'a str)> {
     let len = text.len();
-    let mut out: Vec<(Range<usize>, &'a str)> = replacements
+    let out: Vec<(Range<usize>, &'a str)> = replacements
         .iter()
         .filter_map(|(r, rep)| {
             let s = text.floor_char_boundary(r.start.min(len));
@@ -144,19 +144,7 @@ fn canonical_replacement_refs<'a>(
             (s < e).then_some((s..e, rep.as_str()))
         })
         .collect();
-    if out.len() <= 1 {
-        return out;
-    }
-    out.sort_by_key(|(r, _)| (r.start, r.end));
-    let mut kept_end = 0usize;
-    out.retain(|(r, _)| {
-        let keep = r.start >= kept_end;
-        if keep {
-            kept_end = r.end;
-        }
-        keep
-    });
-    out
+    sort_drop_overlaps(out)
 }
 
 fn owned_replacement(entry: &(Range<usize>, String)) -> (&Range<usize>, &str) {

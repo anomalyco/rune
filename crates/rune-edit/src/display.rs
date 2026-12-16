@@ -416,7 +416,7 @@ impl TextEdit {
                 .copied()
                 .filter(|&idx| idx > 0 && (idx as usize) < model_lines)
                 .collect();
-            sb.sort_unstable();
+            rune_core::sort::sort_u32(&mut sb);
             sb.dedup();
             std::borrow::Cow::Owned(sb)
         };
