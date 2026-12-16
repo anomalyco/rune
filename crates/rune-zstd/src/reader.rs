@@ -72,6 +72,7 @@ enum StreamPhase {
     },
     DrainingFinal,
     Done,
+    Failed(io::ErrorKind, Option<ZstdError>),
 }
 
 enum Step {
@@ -87,10 +88,16 @@ fn is_transient(err: &io::Error) -> bool {
     )
 }
 
+#[inline]
+fn overread_err() -> io::Error {
+    io::Error::other("underlying reader returned more bytes than requested")
+}
+
 fn fill_exact<R: Read>(reader: &mut R, buf: &mut [u8], filled: &mut usize) -> io::Result<()> {
     while *filled < buf.len() {
         match reader.read(&mut buf[*filled..]) {
             Ok(0) => return Err(ZstdError::UnexpectedEof.into()),
+            Ok(n) if n > buf.len() - *filled => return Err(overread_err()),
             Ok(n) => *filled += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -108,6 +115,7 @@ fn fill_magic<R: Read>(
         match reader.read(&mut buf[*filled..]) {
             Ok(0) if *filled == 0 => return Ok(None),
             Ok(0) => return Err(ZstdError::UnexpectedEof.into()),
+            Ok(n) if n > 4 - *filled => return Err(overread_err()),
             Ok(n) => *filled += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -122,6 +130,7 @@ fn skip_some<R: Read>(reader: &mut R, remaining: &mut u32) -> io::Result<()> {
         let take = (*remaining as usize).min(discard.len());
         match reader.read(&mut discard[..take]) {
             Ok(0) => return Err(ZstdError::UnexpectedEof.into()),
+            Ok(n) if n > take => return Err(overread_err()),
             Ok(n) => *remaining -= n as u32,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -151,7 +160,8 @@ fn compact_window(window: &mut Vec<u8>, read_pos: &mut usize, window_size: u64) 
 ///
 /// Transient [`io::ErrorKind::Interrupted`] reads are retried automatically, and
 /// [`io::ErrorKind::WouldBlock`] preserves the exact decoding phase and partial-read buffer so
-/// callers can retry [`Read::read`] without losing data.
+/// callers can retry [`Read::read`] without losing data. Non-transient errors latch so subsequent
+/// reads keep failing instead of returning EOF.
 pub struct Decoder<R> {
     reader: R,
     limits: DecodeLimits,
@@ -248,6 +258,10 @@ impl<R: Read> Decoder<R> {
                 self.phase = StreamPhase::Done;
                 Ok(Step::Eof)
             }
+            StreamPhase::Failed(kind, zerr) => Err(match *zerr {
+                Some(err) => io::Error::new(*kind, err),
+                None => io::Error::new(*kind, "Zstandard decoder failed"),
+            }),
             StreamPhase::BetweenFrames {
                 counts,
                 magic,
@@ -481,7 +495,11 @@ impl<R: Read> Read for Decoder<R> {
                 Ok(Step::Eof) => return Ok(0),
                 Err(err) if is_transient(&err) => return Err(err),
                 Err(err) => {
-                    self.phase = StreamPhase::Done;
+                    let zerr = err
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<ZstdError>())
+                        .copied();
+                    self.phase = StreamPhase::Failed(err.kind(), zerr);
                     self.window.clear();
                     self.read_pos = 0;
                     return Err(err);

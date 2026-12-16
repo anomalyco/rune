@@ -204,7 +204,7 @@ impl FseTable {
             ((v >> shift) & ((1u64 << n) - 1)) as u32
         };
         if total_bits < 4 {
-            return Err(ZstdError::UnexpectedEof);
+            return Err(ZstdError::InvalidFseTable);
         }
         let mut bit_pos = 0usize;
         let accuracy_log = (peek(bit_pos, 4) as u8) + 5;
@@ -222,7 +222,7 @@ impl FseTable {
             if prev_zero {
                 loop {
                     if bit_pos + 2 > total_bits {
-                        return Err(ZstdError::UnexpectedEof);
+                        return Err(ZstdError::InvalidFseTable);
                     }
                     let rep = peek(bit_pos, 2) as usize;
                     bit_pos += 2;
@@ -256,7 +256,7 @@ impl FseTable {
                 }
             };
             if bit_pos > total_bits {
-                return Err(ZstdError::UnexpectedEof);
+                return Err(ZstdError::InvalidFseTable);
             }
             let prob = value - 1;
             remaining -= if prob == -1 { 1 } else { prob };
@@ -276,7 +276,7 @@ impl FseTable {
         }
         let consumed = bit_pos.div_ceil(8);
         if consumed > input.len() {
-            return Err(ZstdError::UnexpectedEof);
+            return Err(ZstdError::InvalidFseTable);
         }
         Ok((Self::from_probs(&probs[..count], accuracy_log)?, consumed))
     }
@@ -410,7 +410,7 @@ pub(crate) struct RevBitReader<'a> {
 impl<'a> RevBitReader<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Result<Self, ZstdError> {
         let Some(&last) = data.last() else {
-            return Err(ZstdError::UnexpectedEof);
+            return Err(ZstdError::MalformedBitstream);
         };
         if last == 0 {
             return Err(ZstdError::MalformedBitstream);
@@ -434,7 +434,7 @@ impl<'a> RevBitReader<'a> {
             return Ok(0);
         }
         if n_usize > self.bit_pos {
-            return Err(ZstdError::UnexpectedEof);
+            return Err(ZstdError::MalformedBitstream);
         }
         let lo = self.bit_pos - n_usize;
         self.bit_pos = lo;

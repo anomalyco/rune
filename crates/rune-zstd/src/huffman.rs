@@ -102,13 +102,13 @@ impl HuffTable {
     /// and total header bytes consumed.
     pub(crate) fn read(input: &[u8]) -> Result<(Self, usize), ZstdError> {
         let Some(&header) = input.first() else {
-            return Err(ZstdError::UnexpectedEof);
+            return Err(ZstdError::InvalidHuffmanTable);
         };
         if header >= 128 {
             let count = usize::from(header - 127);
             let byte_len = count.div_ceil(2);
             let Some(body) = input.get(1..1 + byte_len) else {
-                return Err(ZstdError::UnexpectedEof);
+                return Err(ZstdError::InvalidHuffmanTable);
             };
             let mut weights = [0u8; 128];
             for i in 0..count {
@@ -123,15 +123,19 @@ impl HuffTable {
             return Err(ZstdError::InvalidHuffmanTable);
         }
         let Some(body) = input.get(1..1 + comp_len) else {
-            return Err(ZstdError::UnexpectedEof);
+            return Err(ZstdError::InvalidHuffmanTable);
         };
         let (fse, used) = FseTable::read(body, MAX_FSE_WEIGHT_SYM, MAX_FSE_WEIGHT_LOG)?;
         let Some(stream) = body.get(used..) else {
-            return Err(ZstdError::UnexpectedEof);
+            return Err(ZstdError::InvalidHuffmanTable);
         };
-        let mut br = RevBitReader::new(stream)?;
-        let mut s1 = br.read_bits(fse.accuracy_log)? as usize;
-        let mut s2 = br.read_bits(fse.accuracy_log)? as usize;
+        let mut br = RevBitReader::new(stream).map_err(|_| ZstdError::InvalidHuffmanTable)?;
+        let mut s1 = br
+            .read_bits(fse.accuracy_log)
+            .map_err(|_| ZstdError::InvalidHuffmanTable)? as usize;
+        let mut s2 = br
+            .read_bits(fse.accuracy_log)
+            .map_err(|_| ZstdError::InvalidHuffmanTable)? as usize;
         let mut weights = [0u8; MAX_EXPLICIT_WEIGHTS];
         let mut len = 0usize;
         loop {
@@ -150,7 +154,10 @@ impl HuffTable {
                 len += 1;
                 break;
             }
-            s1 = usize::from(e1.baseline) + br.read_bits(e1.nb_bits)? as usize;
+            let extra1 = br
+                .read_bits(e1.nb_bits)
+                .map_err(|_| ZstdError::InvalidHuffmanTable)? as usize;
+            s1 = usize::from(e1.baseline) + extra1;
 
             let e2 = *fse.entries.get(s2).ok_or(ZstdError::InvalidHuffmanTable)?;
             if len >= MAX_EXPLICIT_WEIGHTS {
@@ -167,7 +174,10 @@ impl HuffTable {
                 len += 1;
                 break;
             }
-            s2 = usize::from(e2.baseline) + br.read_bits(e2.nb_bits)? as usize;
+            let extra2 = br
+                .read_bits(e2.nb_bits)
+                .map_err(|_| ZstdError::InvalidHuffmanTable)? as usize;
+            s2 = usize::from(e2.baseline) + extra2;
         }
         Ok((Self::from_weights(&weights[..len])?, 1 + comp_len))
     }
@@ -216,6 +226,9 @@ impl HuffTable {
         let s1 = usize::from(u16::from_le_bytes([streams[0], streams[1]]));
         let s2 = usize::from(u16::from_le_bytes([streams[2], streams[3]]));
         let s3 = usize::from(u16::from_le_bytes([streams[4], streams[5]]));
+        if s1 == 0 || s2 == 0 || s3 == 0 {
+            return Err(ZstdError::InvalidLiterals);
+        }
         let p0 = 6usize;
         let p1 = p0.checked_add(s1).ok_or(ZstdError::InvalidLiterals)?;
         let p2 = p1.checked_add(s2).ok_or(ZstdError::InvalidLiterals)?;
