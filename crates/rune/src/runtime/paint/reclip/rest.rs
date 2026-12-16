@@ -561,7 +561,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
         );
     }
     ps.gradient_glyphs.rest();
-    ps.fast.rest(tree);
+    ps.fast.rest(idle_rest, tree);
     let live_side = (ps.inh_clips.len(), ps.inh_cold.len(), live_sticky_frames, ps.inh_mods.len());
     ps.keep.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, live_side, idle_rest);
 }

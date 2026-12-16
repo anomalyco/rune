@@ -200,11 +200,22 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
     rt.frame(1.0 / 60.0);
     assert!(rt.core().paint.fast.idle_stamp.is_some(), "idle_stamp arms on steady frame");
 
-    // 1. ColdTrim with no reclaimable idle page leaves `cycles.paint` and `commit.dirty` untouched.
+    // 1. ColdTrim and active `trim_unused` with no reclaimable idle page leave `cycles.paint`,
+    // `idle_stamp`, and `commit.dirty` untouched so quiet follow-up frames skip rebuilding.
     let paint_cycle_before_noop = rt.paint_count();
+    let skips_before_noop = rt.core().paint.fast.idle_build_skips;
     rt.core_mut().trim_after_view_close();
     assert_eq!(rt.paint_count(), paint_cycle_before_noop);
+    assert!(rt.core().paint.fast.idle_stamp.is_some(), "no-op ColdTrim must preserve IdlePaintStamp");
     assert!(!rt.core().commit.dirty);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_count(), paint_cycle_before_noop);
+    assert_eq!(rt.core().paint.fast.idle_build_skips, skips_before_noop + 1);
+    rt.core_mut().trim_unused();
+    assert!(rt.core().paint.fast.idle_stamp.is_some(), "active trim_unused must preserve IdlePaintStamp");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_count(), paint_cycle_before_noop);
+    assert_eq!(rt.core().paint.fast.idle_build_skips, skips_before_noop + 2);
 
     // 2. Open an overflow page (`page 1`), drain dirty rects, let 2 builds mark page 1 `Use::Idle`.
     assert!(rt.text.icon_quad(&BIG_ICON, 1030, [0.0, 0.0]).is_some());
@@ -257,4 +268,7 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().paint.fast.idle_build_skips, skips_before_rest);
     assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    rt.core_mut().rest();
+    assert!(rt.core().paint.fast.idle_stamp.is_none(), "idle rest must clear IdlePaintStamp");
 }

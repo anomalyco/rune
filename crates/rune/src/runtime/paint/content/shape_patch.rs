@@ -211,15 +211,26 @@ impl PaintFastState {
         self.upload_prefix.invalidate();
     }
 
-    pub(in crate::runtime) fn rest(&mut self, tree: &types::TreeState) {
-        self.idle_stamp = None;
+    /// Preserves a still-valid `idle_stamp` (and its headless tracking slices) on active trims
+    /// (`!idle_rest`) so quiet follow-up frames—including incremental paragraph-retirement drains—
+    /// still take `IdleBuildSkip::Skipped`. Explicit invalidations such as idle atlas page reclaim
+    /// call [`Self::invalidate_idle`] before trimming.
+    pub(in crate::runtime) fn rest(&mut self, idle_rest: bool, tree: &types::TreeState) {
+        if idle_rest {
+            self.idle_stamp = None;
+        }
         self.upload_prefix.invalidate();
         self.pending_shape_slot = None;
         self.shape_slots.retain(|id, _| tree.node_index.contains_key(id));
         self.painted_revs.retain(|id, _| tree.node_index.contains_key(id));
         crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
-        crate::runtime::rest::shrink_clear(&mut self.headless_pixels, 16);
-        crate::runtime::rest::shrink_clear(&mut self.headless_shape_revs, 16);
+        if self.idle_stamp.is_some() && self.headless_geom_only {
+            crate::runtime::rest::shrink_vec(&mut self.headless_pixels, 16);
+            crate::runtime::rest::shrink_vec(&mut self.headless_shape_revs, 16);
+        } else {
+            crate::runtime::rest::shrink_clear(&mut self.headless_pixels, 16);
+            crate::runtime::rest::shrink_clear(&mut self.headless_shape_revs, 16);
+        }
     }
 
     pub(in crate::runtime) fn release_hidden(&mut self) {
