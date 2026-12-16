@@ -2,8 +2,12 @@
 //! Runs on the main thread without opening a window, activating AppKit, or touching a GPU; the VFR
 //! suite and three shards of the CFR table run at the same time in copies of this binary.
 
+mod common;
+
 #[cfg(not(target_os = "macos"))]
-fn main() {}
+fn main() {
+    let _ = common::should_run_test("step_after_seek_macos", false);
+}
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -331,14 +335,24 @@ fn main() {
         }
     }
 
-    enable_playback();
-
     let cfr_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
     match Shard::from_env() {
-        Some(Shard::Vfr) => return vfr_suite(&cfr_path),
-        Some(Shard::Cfr(shard)) => return cfr_suite(&cfr_path, shard),
+        Some(Shard::Vfr) => {
+            enable_playback();
+            return vfr_suite(&cfr_path);
+        }
+        Some(Shard::Cfr(shard)) => {
+            enable_playback();
+            return cfr_suite(&cfr_path, shard);
+        }
         None => {}
     }
+
+    if !common::should_run_test("step_after_seek_macos", true) {
+        return;
+    }
+
+    enable_playback();
     // Cargo runs test binaries one at a time, so the rest of the suite runs alongside this
     // process in copies of this binary, each with a main thread and run loop of its own: the VFR
     // clip in one, and the CFR table — the whole critical path on its own — split across the

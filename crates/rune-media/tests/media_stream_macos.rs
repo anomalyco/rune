@@ -1,8 +1,12 @@
 //! Off-screen AVFoundation verification of `MediaSource::Stream`: a WAV synthesized in memory is
 //! probed and played straight from its bytes, with no temporary file and accurate duration/state.
 
+mod common;
+
 #[cfg(not(target_os = "macos"))]
-fn main() {}
+fn main() {
+    let _ = common::should_run_test("media_stream_macos", false);
+}
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -57,6 +61,10 @@ fn main() {
         let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
+    }
+
+    if !common::should_run_test("media_stream_macos", true) {
+        return;
     }
 
     let before = decoded_audio_files();

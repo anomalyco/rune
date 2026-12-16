@@ -5,8 +5,12 @@
 //!
 //! Runs on the main thread without opening a window, activating AppKit, or touching a GPU.
 
+mod common;
+
 #[cfg(not(target_os = "macos"))]
-fn main() {}
+fn main() {
+    let _ = common::should_run_test("two_players_macos", false);
+}
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -48,6 +52,10 @@ fn main() {
             pump(0.005);
             pull(v, wake);
         }
+    }
+
+    if !common::should_run_test("two_players_macos", true) {
+        return;
     }
 
     enable_playback();
