@@ -59,7 +59,7 @@ fn assert_full_parity(actual: &ParagraphLayout, expected: &ParagraphLayout, samp
     assert_eq!(actual.height.to_bits(), expected.height.to_bits(), "{label}: height");
     assert_eq!(actual.width.to_bits(), expected.width.to_bits(), "{label}: width");
     assert_eq!(actual.full_width.to_bits(), expected.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in actual.paragraphs.iter().zip(expected.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in actual.resolved_paragraphs().zip(expected.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -490,7 +490,7 @@ fn assert_lines_and_selection_parity(
     sel_ranges: &[(usize, usize)],
     label: &str,
 ) {
-    for (i, (a, b)) in actual.paragraphs.iter().zip(expected.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in actual.resolved_paragraphs().zip(expected.resolved_paragraphs()).enumerate() {
         let la: Vec<_> = a.layout.lines().map(|l| l.text_range()).collect();
         let lb: Vec<_> = b.layout.lines().map(|l| l.text_range()).collect();
         assert_eq!(la, lb, "{label}: para {i} line ranges");

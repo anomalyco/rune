@@ -6,8 +6,8 @@ use std::rc::Rc;
 use crate::{Alignment, BrokenParagraph};
 
 use super::super::types::{
-    Paragraph, ParagraphLayout, no_wrap_ranges_in, recycle_paragraph_vec, shaped, span_boxes_in,
-    span_styles_in, spans_in,
+    Paragraph, ParagraphLayout, ShiftDelta, ShiftTable, no_wrap_ranges_in, recycle_paragraph_vec,
+    shaped, span_boxes_in, span_styles_in, spans_in,
 };
 use crate::layout::cache::Cache;
 use crate::{Block, Family, Flow, LineLayout, LineWidgetRun, PlacedLineWidget, Span, TextInput};
@@ -237,6 +237,25 @@ impl<'a> RebreakSource<'a> {
             Self::Borrowed { prev } => prev.map_or(&[][..], |p| p.paragraphs.as_slice()),
             Self::Owned { old_vec, .. } => old_vec.as_slice(),
         }
+    }
+
+    #[inline]
+    pub(super) fn shifts_cloned(&self) -> ShiftTable {
+        self.prev()
+            .and_then(|p| p.keyed.as_ref())
+            .map_or(ShiftTable::Empty, |k| k.shifts.clone())
+    }
+
+    #[inline]
+    pub(super) fn start_byte(&self, idx: usize) -> usize {
+        let sh = self.prev().map_or(ShiftDelta::ZERO, |p| p.shift_at(idx));
+        self.old_slice()[idx].start_shifted(sh)
+    }
+
+    #[inline]
+    pub(super) fn end_byte(&self, idx: usize) -> usize {
+        let sh = self.prev().map_or(ShiftDelta::ZERO, |p| p.shift_at(idx));
+        self.old_slice()[idx].end_shifted(sh)
     }
 
     /// Takes a uniquely owned shaped row `Rc<BrokenParagraph>` out of `old_vec[oi]` for in-place

@@ -119,17 +119,11 @@ fn flow_box_text_bytes(
             crate::text::custom_fragment_byte_range(c, line_idx, a, b, bb.x0 as f32, bb.x1 as f32)
         }
         crate::text::TextFlow::Paragraphs(pl) => {
-            let n = pl.paragraphs.len();
-            let (mut lo, mut hi) = (0usize, n);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if pl.paragraph_line_offset(mid) <= line_idx { lo = mid + 1; } else { hi = mid; }
-            }
-            let Some(pi) = lo.checked_sub(1) else { return a..b };
-            let local_li = line_idx.saturating_sub(pl.paragraph_line_offset(pi));
-            let p = &pl.paragraphs[pi];
-            let piece = flow.piece_at(p.start_byte());
-            let next_start = pl.paragraphs.get(pi + 1).map(|q| q.start_byte());
+            let Some(pi) = pl.partition_point_line_offset_le(line_idx).checked_sub(1) else { return a..b };
+            let Some(p) = pl.paragraph(pi) else { return a..b };
+            let local_li = line_idx.saturating_sub(p.line_offset as usize);
+            let piece = pl.piece_of(pi);
+            let next_start = pl.paragraph_start_byte(pi + 1);
             let includes_nl = next_start.is_some() && a <= p.end_byte() && p.end_byte() < b;
             let nl_end = next_start.map_or(p.end_byte(), |ns| ns.min(b));
             if piece.is_blank() {

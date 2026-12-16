@@ -397,7 +397,7 @@ fn editor_width_sweep_reversal_and_insert_transfer_owned_paragraphs_in_place() {
     let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
         panic!("expected ParagraphLayout");
     };
-    assert_eq!(pl.paragraphs[0].end as usize, lines[0].len() + 1, "insert(\"q\") must extend row 0");
+    assert_eq!(pl.paragraph(0).unwrap().end as usize, lines[0].len() + 1, "insert(\"q\") must extend row 0");
     assert_eq!(
         std::rc::Rc::as_ptr(&pl.paragraphs[1].layout),
         row1_ptr,

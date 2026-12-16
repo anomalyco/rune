@@ -1,7 +1,7 @@
 //! Selection boxes and line extents in device coordinates.
 
 use super::{
-    BlockLine, BoundingBox, BreakReason, BrokenParagraph, Flow, LineView, Paragraph, ParagraphLayout, Piece, PositionedItem, TextFlow, cursor,
+    BlockLine, BoundingBox, BreakReason, BrokenParagraph, Flow, LineView, ParagraphLayout, Piece, PositionedItem, TextFlow, cursor,
     is_hidden_size, range_boxes,
 };
 
@@ -296,16 +296,17 @@ impl TextFlow<'_> {
                 span
             }
             TextFlow::Paragraphs(pl) => {
-                let lo = pl.paragraphs.partition_point(|q| q.end_byte() < start || (q.end_byte() == start && q.start < q.end));
-                let hi = pl.paragraphs.partition_point(|q| q.start_byte() < end);
+                let lo = pl.partition_point_line_span_lo(start);
+                let hi = pl.partition_point_start_byte_lt(end);
                 if lo >= hi {
                     return None;
                 }
-                let para_span = |k: usize, q: &Paragraph| -> (f32, f32) {
-                    if !q.is_shaped() || q.start == q.end {
+                let para_span = |k: usize| -> (f32, f32) {
+                    let q = pl.paragraph(k).expect("k < len");
+                    if !q.is_shaped() || q.is_blank() {
                         return (q.y, q.y + q.height);
                     }
-                    let piece = Piece::of_paragraph(k, q, pl.disjoint_spans, pl.nowrap_rtl_width());
+                    let piece = pl.piece_of(k);
                     let Some((sa, sb)) = piece.clip(start, end) else {
                         return (q.y, q.y + q.height);
                     };
@@ -325,8 +326,8 @@ impl TextFlow<'_> {
                         None => (q.y, q.y + q.height),
                     }
                 };
-                let (top, bot0) = para_span(lo, &pl.paragraphs[lo]);
-                let bot = if hi - 1 == lo { bot0 } else { para_span(hi - 1, &pl.paragraphs[hi - 1]).1 };
+                let (top, bot0) = para_span(lo);
+                let bot = if hi - 1 == lo { bot0 } else { para_span(hi - 1).1 };
                 Some((top, bot.max(top)))
             }
         }

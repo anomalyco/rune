@@ -332,7 +332,7 @@ fn shared_blank_paragraphs_charge_layouts_gauge_once_and_leave_zero_detached_on_
     };
     assert_eq!(pl1.paragraphs.len(), 102);
     let blank_rc = Rc::clone(&pl1.paragraphs[1].layout);
-    for p in &pl1.paragraphs[1..] {
+    for p in pl1.resolved_paragraphs().skip(1) {
         assert_eq!(p.start, p.end);
         assert!(Rc::ptr_eq(&blank_rc, &p.layout), "all blank separators must share one Rc");
     }

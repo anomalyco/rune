@@ -87,8 +87,7 @@ fn assert_line27_retained(
     label: &str,
 ) {
     let p = pl
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == start && p.end_byte() == end && p.is_shaped())
         .unwrap_or_else(|| panic!("{label}: line 27 must remain shaped at {start}..{end}"));
     assert!(
@@ -114,7 +113,7 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
     assert_eq!(inc.height.to_bits(), cold.height.to_bits(), "{label}: height");
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -183,8 +182,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
         assert!(pl0.waiting(), "{label}: lines outside 25..=30 stay waiting");
 
         let line27_rc = pl0
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
             .expect("filled line 27")
             .layout
@@ -192,7 +190,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
         let snapshot_rev1 = pl0.clone();
         let snap_id = snapshot_rev1.id();
         let snap_line0_key = snapshot_rev1.paragraphs[0].key;
-        let snap_line0_range = (snapshot_rev1.paragraphs[0].start, snapshot_rev1.paragraphs[0].end);
+        let snap_line0_range = { let p0 = snapshot_rev1.paragraph(0).unwrap(); (p0.start, p0.end) };
 
         // Register rev 3 with `last_edit: 2 -> 3` (skipping layout at rev 2).
         ParagraphLayout::note_edit_hint(
@@ -230,8 +228,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
         assert!(pl3.waiting(), "{label}: offscreen waiting runs must stay deferred");
 
         let reused_27 = pl3
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s + 2 && p.end_byte() == l27_e + 2 && p.is_shaped())
             .expect("line 27 must remain shaped at shifted bytes +2");
         assert!(
@@ -242,7 +239,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
         // Held rev 1 snapshot stays completely immutable.
         assert_eq!(snapshot_rev1.id(), snap_id);
         assert_eq!(snapshot_rev1.paragraphs[0].key, snap_line0_key);
-        assert_eq!((snapshot_rev1.paragraphs[0].start, snapshot_rev1.paragraphs[0].end), snap_line0_range);
+        assert_eq!({ let p0 = snapshot_rev1.paragraph(0).unwrap(); (p0.start, p0.end) }, snap_line0_range);
 
         // Drain on isolated `TextSystem` and verify metrics + glyphs + caret + hit parity.
         let filled_inc = drain_isolated(&pl3);
@@ -287,8 +284,7 @@ fn revision_jump_preserves_utf8_crlf_bidi_direction_flips_and_spans() {
         .expect("fill around line 32");
     let (l32_s, l32_e) = ranges[32];
     let line32_rc = pl
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == l32_s && p.end_byte() == l32_e && p.is_shaped())
         .expect("filled line 32")
         .layout
@@ -324,8 +320,7 @@ fn revision_jump_preserves_utf8_crlf_bidi_direction_flips_and_spans() {
     assert_eq!(ts.shaped - shaped_before, 1, "shared UTF-8 lead byte backoff must reshape only line 0");
     assert!(pl_utf8.waiting());
     let l32_after_utf8 = pl_utf8
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == l32_s && p.end_byte() == l32_e && p.is_shaped())
         .expect("line 32 after utf8 burst");
     assert!(Rc::ptr_eq(&l32_after_utf8.layout, &line32_rc), "line 32 Rc must survive UTF-8 revision jump");
@@ -368,8 +363,7 @@ fn revision_jump_preserves_utf8_crlf_bidi_direction_flips_and_spans() {
     assert!(pl_flip.waiting(), "converged direction flip must keep offscreen runs deferred");
     let shift = prefix_rtl.len();
     let l32_after_flip = pl_flip
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == l32_s + shift && p.end_byte() == l32_e + shift && p.is_shaped())
         .expect("line 32 after converged RTL flip");
     assert!(Rc::ptr_eq(&l32_after_flip.layout, &line32_rc), "line 32 Rc must survive converged RTL flip");
@@ -497,8 +491,7 @@ fn ime_preedit_lifecycle_retains_filled_paragraphs_and_snapshot_before_refill() 
         assert!(pl0.waiting(), "{label}: offscreen lines outside 25..=30 must stay waiting");
 
         let line27_rc = pl0
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
             .expect("filled line 27")
             .layout
@@ -506,7 +499,7 @@ fn ime_preedit_lifecycle_retains_filled_paragraphs_and_snapshot_before_refill() 
         let snapshot_rev1 = pl0.clone();
         let snap_id = snapshot_rev1.id();
         let snap_line0_key = snapshot_rev1.paragraphs[0].key;
-        let snap_line0_range = (snapshot_rev1.paragraphs[0].start, snapshot_rev1.paragraphs[0].end);
+        let snap_line0_range = { let p0 = snapshot_rev1.paragraph(0).unwrap(); (p0.start, p0.end) };
 
         // 1. Start preedit "n" at byte 3 (display text has no EditHint).
         keying::clear_edit_hints();
@@ -573,7 +566,7 @@ fn ime_preedit_lifecycle_retains_filled_paragraphs_and_snapshot_before_refill() 
         assert_line27_retained(&pl_next, l27_s + hi_len + 1, l27_e + hi_len + 1, &line27_rc, &format!("{label}/post-commit-key"));
         assert_eq!(snapshot_rev1.id(), snap_id);
         assert_eq!(snapshot_rev1.paragraphs[0].key, snap_line0_key);
-        assert_eq!((snapshot_rev1.paragraphs[0].start, snapshot_rev1.paragraphs[0].end), snap_line0_range);
+        assert_eq!({ let p0 = snapshot_rev1.paragraph(0).unwrap(); (p0.start, p0.end) }, snap_line0_range);
         assert_full_parity(
             &drain_isolated(&pl_next),
             &cold_drained(&doc_next, &[], style, scale, max_w),
@@ -600,8 +593,7 @@ fn ime_preedit_lifecycle_retains_filled_paragraphs_and_snapshot_before_refill() 
             .fill_paragraphs_in_place(&mut pl_c0, std::time::Duration::MAX, (25.5 * lh_c, 30.5 * lh_c), 0.0)
             .expect("partial fill cancel branch");
         let line27_c_rc = pl_c0
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
             .expect("filled line 27 cancel branch")
             .layout
@@ -691,8 +683,7 @@ fn unhinted_display_transitions_preserve_prepared_lines_across_scripts_combining
         .expect("partial fill around line 27");
     assert!(pl.waiting(), "offscreen runs outside 25..=30 must stay waiting");
     let line27_rc = pl
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
         .expect("filled bold line 27")
         .layout
@@ -738,8 +729,7 @@ fn unhinted_display_transitions_preserve_prepared_lines_across_scripts_combining
     assert!(pl.waiting());
     assert_line27_retained(&pl, l27_s + shift, l27_e + shift, &line27_rc, "unhinted-hebrew-rtl");
     let l27_after_heb = pl
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == l27_s + shift && p.end_byte() == l27_e + shift)
         .expect("line 27 after Hebrew flip");
     assert_eq!(l27_after_heb.flow(), Flow::Ltr, "line 27 must keep Flow::Ltr after converged RTL flip");
@@ -808,8 +798,7 @@ fn unhinted_display_transitions_preserve_prepared_lines_across_scripts_combining
     let pl_wrap = relayout_with_mode(&mut ts, &wrap_spec, scale, max_w, pl, true, "wrap-anywhere-negative");
     assert!(ts.shaped - shaped_before > 2, "wrap_anywhere change must reject reuse and rebuild eager lines");
     let wrap_l27 = pl_wrap
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == l27_s + shift && p.end_byte() == l27_e + shift && p.is_shaped())
         .expect("spanned line 27 must be eagerly shaped under wrap_anywhere");
     assert!(!Rc::ptr_eq(&wrap_l27.layout, &line27_rc), "wrap_anywhere change must not reuse prior Rc<BrokenParagraph>");

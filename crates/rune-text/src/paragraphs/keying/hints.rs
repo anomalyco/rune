@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use super::super::types::Top2Width;
+use super::super::types::{ShiftTable, Top2Width};
 use super::super::{Flow, ParagraphLayout, Span};
 
 /// Fast 64-bit FxHash matching `rune_edit::secure::fx_hash_bytes` to verify document identity
@@ -242,6 +242,7 @@ pub(crate) struct Keyed {
     /// True when every paragraph boundary `y` is an exact integer below `2^24`, so
     /// `f64::from(ps[k].y)` matches the cumulative `f64` sum of `ps[..k]` bit-for-bit.
     pub(in crate::paragraphs) exact_int_y: bool,
+    pub(in crate::paragraphs) shifts: ShiftTable,
     pub(in crate::paragraphs) primary_face: Option<super::super::fallback_retain::PrimaryFace>,
     pub(in crate::paragraphs) unclean_shaped: u32,
     pub(in crate::paragraphs) cost_units: std::cell::Cell<u32>,
@@ -310,6 +311,7 @@ impl Keyed {
             width_top2,
             full_width_top2,
             exact_int_y,
+            shifts: ShiftTable::Empty,
             primary_face: None,
             unclean_shaped: 0,
             cost_units: std::cell::Cell::new(0),
@@ -361,6 +363,11 @@ impl Keyed {
         self.width_top2 = width_top2;
         self.full_width_top2 = full_width_top2;
         self.exact_int_y = exact_int_y;
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn set_shifts(&mut self, shifts: ShiftTable) {
+        self.shifts = shifts;
     }
 
     #[inline]

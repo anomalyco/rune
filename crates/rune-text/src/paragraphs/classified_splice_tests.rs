@@ -104,7 +104,7 @@ fn assert_layouts_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label
     assert_eq!(inc.height.to_bits(), cold.height.to_bits(), "{label}: height");
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -140,9 +140,9 @@ fn assert_pre_fill_invariants(pl: &ParagraphLayout, cold: &ParagraphLayout, labe
     }
     assert_eq!(pl.total_visual_lines(), cold.total_visual_lines(), "{label}: pre-fill total_visual_lines");
     let mut ci = 0usize;
-    for (pi, p) in pl.paragraphs.iter().enumerate() {
+    for (pi, p) in pl.resolved_paragraphs().enumerate() {
         if p.is_shaped() {
-            let c = &cold.paragraphs[ci];
+            let c = cold.paragraph(ci).unwrap();
             assert_eq!((p.start, p.end), (c.start, c.end), "{label}: shaped para {pi} range");
             assert_eq!(p.line_offset, c.line_offset, "{label}: shaped para {pi} line_offset");
             assert_eq!(p.flow(), c.flow(), "{label}: shaped para {pi} flow");
@@ -150,8 +150,8 @@ fn assert_pre_fill_invariants(pl: &ParagraphLayout, cold: &ParagraphLayout, labe
             ci += 1;
         } else {
             let span = p.lines as usize;
-            let first = &cold.paragraphs[ci];
-            let last = &cold.paragraphs[ci + span - 1];
+            let first = cold.paragraph(ci).unwrap();
+            let last = cold.paragraph(ci + span - 1).unwrap();
             assert_eq!((p.start, p.end), (first.start, last.end), "{label}: waiting para {pi} range");
             assert_eq!(p.line_offset, first.line_offset, "{label}: waiting para {pi} line_offset");
             assert_eq!(p.flow(), last.flow(), "{label}: waiting para {pi} flow");
@@ -553,7 +553,7 @@ fn deferred_classified_splice_partial_fill_edit_drain_undo_redo_and_snapshots() 
 
         // Partial fill of `steps` waiting lines (with an external snapshot held on `steps == 4`).
         let lh = pl1.waiting_ascii().expect("ascii").height;
-        let run_y = pl1.paragraphs.iter().find(|p| !p.is_shaped()).expect("waiting run").y;
+        let run_y = pl1.resolved_paragraphs().find(|p| !p.is_shaped()).expect("waiting run").y;
         let held_snap = (steps == 4).then(|| pl1.clone());
         let rows = (run_y + 0.25 * lh, run_y + (steps as f32 - 0.75) * lh);
         let _ = ts.fill_paragraphs_in_place(&mut pl1, std::time::Duration::MAX, rows, 0.0);
@@ -565,7 +565,7 @@ fn deferred_classified_splice_partial_fill_edit_drain_undo_redo_and_snapshots() 
         assert_pre_fill_invariants(&pl1, &cold1, &format!("steps-{steps}-after-fill"));
 
         // Follow-up edit before full drain (on a waiting line if still waiting, else a shaped line).
-        let edit_at = pl1.paragraphs.iter().find(|p| !p.is_shaped()).unwrap_or(&pl1.paragraphs[120]).end_byte();
+        let edit_at = pl1.resolved_paragraphs().find(|p| !p.is_shaped()).unwrap_or_else(|| pl1.paragraph(120).unwrap()).end_byte();
         let doc2 = splice_str(&doc1, edit_at, edit_at, "!");
         let cold2 = cold_settled(&doc2, &[], style, scale, max_w);
         let h2 = note_splice_edit(&doc2, model, 2, h1, edit_at, 0, 1);
