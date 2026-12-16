@@ -621,7 +621,9 @@ pub(crate) fn scan_candidate_libraries(
         }
         // Deterministic ordering within each directory across filesystems. Names in one directory
         // are unique, so the unstable sort is exact; a UTF-8 `OsStr` orders as its `str` bytes.
-        matching_files.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
+        rune_core::sort::small_sort_unstable_by(&mut matching_files, |a, b| {
+            a.file_name() < b.file_name()
+        });
 
         for manifest_path in matching_files {
             if stats.manifests_read >= MAX_MANIFEST_FILES {

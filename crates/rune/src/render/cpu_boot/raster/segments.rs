@@ -209,11 +209,11 @@ impl Painter<'_, '_> {
         }
         if self.occ.len() > MAX_TILE_OCCLUDERS {
             let area = |o: &Occluder| (o.r[2] - o.r[0]) * (o.r[3] - o.r[1]);
-            self.occ.select_nth_unstable_by(MAX_TILE_OCCLUDERS, |a, b| {
-                area(b).cmp(&area(a)).then_with(|| b.n.cmp(&a.n))
+            rune_core::sort::small_sort_unstable_by(self.occ, |a, b| {
+                (area(b), b.n) < (area(a), a.n)
             });
             self.occ.truncate(MAX_TILE_OCCLUDERS);
-            self.occ.sort_unstable_by_key(|o| o.n);
+            rune_core::sort::small_sort_unstable_by(self.occ, |a, b| a.n < b.n);
         }
         if !self.occ.is_empty() {
             self.occ_row_mask.resize(self.occ.len(), 0);
@@ -305,7 +305,7 @@ impl Painter<'_, '_> {
             clip_breaks(&o.clip, &mut breaks);
         }
         breaks.retain(|&b| b >= r[1] && b <= r[3]);
-        breaks.sort_unstable();
+        rune_core::sort::sort_u32(&mut breaks);
         breaks.dedup();
         for w in breaks.windows(2) {
             let (ya, yb) = (w[0], w[1]);

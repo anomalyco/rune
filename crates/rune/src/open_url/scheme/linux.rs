@@ -319,7 +319,7 @@ pub(super) fn resolve_default_desktop_id(
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|n| is_valid_desktop_id(n))
             .collect();
-        names.sort();
+        rune_core::sort::small_sort_unstable_by(&mut names, |a, b| a < b);
         for name in names {
             if !seen.insert(name.clone()) || removed.contains(&name) {
                 continue;
