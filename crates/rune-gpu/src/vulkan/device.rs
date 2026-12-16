@@ -493,6 +493,7 @@ impl VulkanDevice {
                 view_components: vk::ComponentMapping::default(),
                 subresource_states: Mutex::new(vec![init_state; subresources]),
                 last_used_serial: AtomicU64::new(0),
+                swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         };
@@ -573,6 +574,7 @@ impl VulkanDevice {
                 view_components,
                 subresource_states: Mutex::new(vec![init_state; subresources]),
                 last_used_serial: AtomicU64::new(0),
+                swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         }

@@ -2,8 +2,11 @@
 //! clamping and state machine, mutable alias view-format resolution, and surface mode selectors.
 
 use super::super::vk_ffi as vk;
-use super::super::{VulkanError, texture_format_to_vk};
-use crate::types::{CompositeAlphaMode, PresentMode, SurfaceColorSpace, TextureFormat};
+use super::super::{VulkanError, texture_format_to_vk, texture_usage_to_vk};
+use crate::types::{
+    CompositeAlphaMode, PresentMode, SurfaceColorSpace, SurfaceConfiguration, TextureFormat,
+    TextureUsages,
+};
 
 /// Clamps a `[left, top, right, bottom]` pixel rectangle to `extent`, returning `None` if empty.
 #[must_use]
@@ -197,25 +200,39 @@ pub fn select_pre_transform(
     }
 }
 
+/// Selects a single-bit swapchain `compositeAlpha` (`VUID-VkSwapchainCreateInfoKHR-compositeAlpha-01280`).
 pub(super) fn select_composite_alpha(
     requested: CompositeAlphaMode,
     supported: vk::CompositeAlphaFlagsKHR,
 ) -> vk::CompositeAlphaFlagsKHR {
     let pref = match requested {
-        CompositeAlphaMode::Opaque => vk::CompositeAlphaFlagsKHR::OPAQUE,
-        CompositeAlphaMode::PreMultiplied => vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
-        CompositeAlphaMode::PostMultiplied => vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
-        CompositeAlphaMode::Inherit => vk::CompositeAlphaFlagsKHR::INHERIT,
-        CompositeAlphaMode::Auto => {
-            if supported.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) { vk::CompositeAlphaFlagsKHR::OPAQUE }
-            else if supported.contains(vk::CompositeAlphaFlagsKHR::INHERIT) { vk::CompositeAlphaFlagsKHR::INHERIT }
-            else { vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED }
-        }
+        CompositeAlphaMode::Opaque => Some(vk::CompositeAlphaFlagsKHR::OPAQUE),
+        CompositeAlphaMode::PreMultiplied => Some(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED),
+        CompositeAlphaMode::PostMultiplied => Some(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED),
+        CompositeAlphaMode::Inherit => Some(vk::CompositeAlphaFlagsKHR::INHERIT),
+        CompositeAlphaMode::Auto => None,
     };
-    if supported.contains(pref) { pref }
-    else if supported.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) { vk::CompositeAlphaFlagsKHR::OPAQUE }
-    else if supported.contains(vk::CompositeAlphaFlagsKHR::INHERIT) { vk::CompositeAlphaFlagsKHR::INHERIT }
-    else { vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED }
+    if let Some(flag) = pref {
+        if supported.contains(flag) {
+            return flag;
+        }
+    }
+    for candidate in [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+    ] {
+        if supported.contains(candidate) {
+            return candidate;
+        }
+    }
+    let raw = supported.as_raw();
+    if raw == 0 {
+        vk::CompositeAlphaFlagsKHR::OPAQUE
+    } else {
+        vk::CompositeAlphaFlagsKHR::from_raw(raw & raw.wrapping_neg())
+    }
 }
 
 pub(super) const fn surface_color_space_to_vk(cs: SurfaceColorSpace) -> vk::ColorSpaceKHR {
@@ -227,4 +244,119 @@ pub(super) const fn surface_color_space_to_vk(cs: SurfaceColorSpace) -> vk::Colo
         SurfaceColorSpace::Bt2100Pq => vk::ColorSpaceKHR::HDR10_ST2084_EXT,
         SurfaceColorSpace::Bt2100Hlg => vk::ColorSpaceKHR::HDR10_HLG_EXT,
     }
+}
+
+/// Validates `(format, color_space)` against the surface's reported `VkSurfaceFormatKHR` list
+/// (`VUID-VkSwapchainCreateInfoKHR-imageFormat-01273`).
+pub(super) fn resolve_swapchain_surface_format(
+    format: TextureFormat,
+    color_space: SurfaceColorSpace,
+    supported: &[vk::SurfaceFormatKHR],
+) -> Result<vk::SurfaceFormatKHR, VulkanError> {
+    let vk_format = texture_format_to_vk(format);
+    if vk_format == vk::Format::UNDEFINED {
+        return Err(VulkanError::Unsupported("surface format is not supported on Vulkan"));
+    }
+    let requested_cs = surface_color_space_to_vk(color_space);
+    if let [only] = supported {
+        if only.format == vk::Format::UNDEFINED {
+            let resolved_cs =
+                if color_space == SurfaceColorSpace::Auto { only.color_space } else { requested_cs };
+            return Ok(vk::SurfaceFormatKHR { format: vk_format, color_space: resolved_cs });
+        }
+    }
+    if color_space == SurfaceColorSpace::Auto {
+        return supported
+            .iter()
+            .copied()
+            .find(|sf| sf.format == vk_format && sf.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .or_else(|| supported.iter().copied().find(|sf| sf.format == vk_format))
+            .ok_or(VulkanError::Unsupported("surface does not support requested format"));
+    }
+    supported
+        .iter()
+        .copied()
+        .find(|sf| sf.format == vk_format && sf.color_space == requested_cs)
+        .ok_or(VulkanError::Unsupported("surface does not support requested format and color space"))
+}
+
+/// Validates that `usage` is non-empty, contains only supported surface flags, and maps strictly
+/// within `supported` (`VUID-VkSwapchainCreateInfoKHR-imageUsage-01275`).
+pub(super) fn resolve_swapchain_image_usage(
+    usage: TextureUsages,
+    format: TextureFormat,
+    supported: vk::ImageUsageFlags,
+) -> Result<vk::ImageUsageFlags, VulkanError> {
+    if usage.is_empty() {
+        return Err(VulkanError::InvalidArgument("surface usage must not be empty"));
+    }
+    if !TextureUsages::all().contains(usage) {
+        return Err(VulkanError::InvalidArgument("surface usage contains unknown bits"));
+    }
+    let allowed = TextureUsages::COPY_SRC
+        | TextureUsages::COPY_DST
+        | TextureUsages::TEXTURE_BINDING
+        | TextureUsages::STORAGE_BINDING
+        | TextureUsages::RENDER_ATTACHMENT;
+    if !allowed.contains(usage) {
+        return Err(VulkanError::Unsupported("surface usage contains unsupported flags"));
+    }
+    let vk_usage = texture_usage_to_vk(usage, format);
+    if vk_usage.is_empty() || !supported.contains(vk_usage) {
+        return Err(VulkanError::Unsupported("surface does not support requested texture usage"));
+    }
+    Ok(vk_usage)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SwapchainCreatePlan {
+    pub(super) create_info: vk::SwapchainCreateInfoKHR,
+    pub(super) view_formats: Option<Vec<vk::Format>>,
+}
+
+/// Validates and assembles `VkSwapchainCreateInfoKHR` (plus optional alias format list).
+pub(super) fn plan_swapchain_create(
+    surface: vk::SurfaceKHR,
+    config: &SurfaceConfiguration,
+    caps: &vk::SurfaceCapabilitiesKHR,
+    formats: &[vk::SurfaceFormatKHR],
+    modes: &[vk::PresentModeKHR],
+    supports_mutable: bool,
+    old_swapchain: vk::SwapchainKHR,
+) -> Result<Option<SwapchainCreatePlan>, VulkanError> {
+    let view_formats =
+        resolve_swapchain_view_formats(config.format, &config.view_formats, supports_mutable)?;
+    let surface_format =
+        resolve_swapchain_surface_format(config.format, config.color_space, formats)?;
+    let image_usage =
+        resolve_swapchain_image_usage(config.usage, config.format, caps.supported_usage_flags)?;
+    let Some(image_extent) = compute_swapchain_extent(config.width, config.height, caps)? else {
+        return Ok(None);
+    };
+    let desired = config.desired_maximum_frame_latency.saturating_add(1).max(caps.min_image_count);
+    let min_image_count =
+        if caps.max_image_count > 0 { desired.min(caps.max_image_count) } else { desired };
+    let flags = if view_formats.is_some() {
+        vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT
+    } else {
+        vk::SwapchainCreateFlagsKHR::empty()
+    };
+    let create_info = vk::SwapchainCreateInfoKHR {
+        flags,
+        surface,
+        min_image_count,
+        image_format: surface_format.format,
+        image_color_space: surface_format.color_space,
+        image_extent,
+        image_array_layers: 1,
+        image_usage,
+        image_sharing_mode: vk::SharingMode::EXCLUSIVE,
+        pre_transform: select_pre_transform(caps.supported_transforms, caps.current_transform),
+        composite_alpha: select_composite_alpha(config.alpha_mode, caps.supported_composite_alpha),
+        present_mode: select_present_mode(config.present_mode, modes),
+        clipped: vk::TRUE,
+        old_swapchain,
+        ..Default::default()
+    };
+    Ok(Some(SwapchainCreatePlan { create_info, view_formats }))
 }

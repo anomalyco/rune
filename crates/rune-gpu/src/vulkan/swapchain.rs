@@ -21,7 +21,7 @@ pub use self::policy::{
     PresentRects, PresentRectsMode, clamp_present_rect, select_pre_transform, select_present_mode,
 };
 pub(crate) use self::policy::{compute_swapchain_extent, resolve_swapchain_view_formats};
-use self::policy::{normalize_suboptimal, select_composite_alpha, surface_color_space_to_vk};
+use self::policy::{normalize_suboptimal, plan_swapchain_create};
 
 pub(crate) struct BinarySemSlot {
     pub(crate) raw: vk::Semaphore,
@@ -345,63 +345,44 @@ impl VulkanSwapchain {
         if !device.instance.raw.has_surface() {
             return Err(VulkanError::Unsupported("VK_KHR_surface"));
         }
+        let (inst, phd) = (&device.instance.raw, device.physical_device);
+        // SAFETY: `phd` and `surface` belong to `device.instance`, and `graphics_queue_family` is valid on `phd`.
+        let (caps, formats, modes) = unsafe {
+            let can_present = inst
+                .get_physical_device_surface_support(phd, device.graphics_queue_family, surface)
+                .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceSupportKHR", e))?;
+            if !can_present {
+                return Err(VulkanError::Unsupported("graphics queue family does not support presenting to surface"));
+            }
+            (
+                inst.get_physical_device_surface_capabilities(phd, surface)
+                    .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?,
+                inst.get_physical_device_surface_formats(phd, surface)
+                    .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?,
+                inst.get_physical_device_surface_present_modes(phd, surface)
+                    .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?,
+            )
+        };
         let supports_mutable = device.has_image_format_list
             && device.enabled_extensions.contains(&vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME);
-        let vk_view_formats =
-            resolve_swapchain_view_formats(config.format, &config.view_formats, supports_mutable)?;
-        // SAFETY: `device.physical_device` and `surface` belong to `device.instance`.
-        let caps = unsafe { device.instance.raw.get_physical_device_surface_capabilities(device.physical_device, surface) }
-            .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
-        let Some(extent) = compute_swapchain_extent(config.width, config.height, &caps)? else {
-            return Ok(None);
-        };
-        // SAFETY: `device.physical_device` and `surface` belong to `device.instance`.
-        let modes = unsafe { device.instance.raw.get_physical_device_surface_present_modes(device.physical_device, surface) }
-            .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
-
-        let vk_format = super::texture_format_to_vk(config.format);
-        let desired = config.desired_maximum_frame_latency.saturating_add(1).max(caps.min_image_count);
-        let min_image_count = if caps.max_image_count > 0 { desired.min(caps.max_image_count) } else { desired };
-
-        let mut image_usage = super::texture_usage_to_vk(config.usage, config.format) & caps.supported_usage_flags;
-        if image_usage.is_empty() { image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT; }
-
         let old_handle = old
             .filter(|o| Arc::ptr_eq(&o.generation.device, device))
             .map_or(vk::SwapchainKHR::null(), |o| o.generation.raw);
-
-        let flags = if vk_view_formats.is_some() {
-            vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT
-        } else {
-            vk::SwapchainCreateFlagsKHR::empty()
+        let Some(mut plan) =
+            plan_swapchain_create(surface, config, &caps, &formats, &modes, supports_mutable, old_handle)?
+        else {
+            return Ok(None);
         };
-        let mut create_info = vk::SwapchainCreateInfoKHR {
-            flags,
-            surface,
-            min_image_count,
-            image_format: vk_format,
-            image_color_space: surface_color_space_to_vk(config.color_space),
-            image_extent: extent,
-            image_array_layers: 1,
-            image_usage,
-            image_sharing_mode: vk::SharingMode::EXCLUSIVE,
-            pre_transform: select_pre_transform(caps.supported_transforms, caps.current_transform),
-            composite_alpha: select_composite_alpha(config.alpha_mode, caps.supported_composite_alpha),
-            present_mode: select_present_mode(config.present_mode, &modes),
-            clipped: vk::TRUE,
-            old_swapchain: old_handle,
-            ..Default::default()
-        };
+        let (extent, vk_format) = (plan.create_info.image_extent, plan.create_info.image_format);
         let mut format_list = vk::ImageFormatListCreateInfo::default();
-        if let Some(formats) = &vk_view_formats {
-            format_list.view_format_count = formats.len() as u32;
-            format_list.p_view_formats = formats.as_ptr();
-            // SAFETY: `create_info`, `format_list`, and `vk_view_formats` stay live across `vkCreateSwapchainKHR`.
-            unsafe { vk::push_next(&mut create_info, &mut format_list) };
+        if let Some(vf) = &plan.view_formats {
+            format_list.view_format_count = vf.len() as u32;
+            format_list.p_view_formats = vf.as_ptr();
+            // SAFETY: `plan.create_info`, `format_list`, and `plan.view_formats` stay live across `vkCreateSwapchainKHR`.
+            unsafe { vk::push_next(&mut plan.create_info, &mut format_list) };
         }
-
-        // SAFETY: `create_info` and any chained `format_list` reference live handles/slices on `device`.
-        let raw = unsafe { device.raw.create_swapchain(&create_info) }
+        // SAFETY: `plan.create_info` and any chained `format_list` reference live handles/slices on `device`.
+        let raw = unsafe { device.raw.create_swapchain(&plan.create_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSwapchainKHR", e))?;
         let mut guard = SwapchainBuildGuard { device, raw, views: Vec::new(), semaphores: Vec::new() };
 

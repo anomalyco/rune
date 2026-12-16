@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use crate::types::{
     BufferDescriptor, BufferUsages, CommandEncoderDescriptor, CompositeAlphaMode, DeviceDescriptor,
     ErrorFilter, Extent3d, InstanceDescriptor, Origin3d, PollType, PresentMode,
-    RequestAdapterOptions, SurfaceConfiguration, SurfaceStatus, TexelCopyBufferInfo,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDimension, TextureFormat,
-    TextureUsages,
+    RequestAdapterOptions, SurfaceConfiguration, SurfaceStatus,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use super::super::device::VulkanDeviceShared;
@@ -16,6 +16,10 @@ use super::super::surface::{VulkanSurface, VulkanSurfaceHandle};
 use super::super::sync::{RetainedObject, SubmitSignal};
 use super::super::vk_ffi as vk;
 use super::super::{VulkanError, lock_unpoison};
+use super::policy::{
+    plan_swapchain_create, resolve_swapchain_image_usage, resolve_swapchain_surface_format,
+    select_composite_alpha,
+};
 use super::{
     AcquireOutcome, BinarySemSlot, PresentRects, SwapchainGeneration, SwapchainState,
     VulkanSurfaceTexture, VulkanSwapchain, compute_swapchain_extent,
@@ -838,4 +842,139 @@ fn failed_present_respects_vk_queue_present_semaphore_semantics() {
     }
 
     device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
+}
+
+#[test]
+fn select_composite_alpha_and_surface_format_and_usage_policy_matrix() {
+    use crate::types::{CompositeAlphaMode as A, SurfaceColorSpace as SCS, TextureFormat as TF, TextureUsages as TU};
+    use crate::vulkan::vk_ffi::{ColorSpaceKHR as CS, CompositeAlphaFlagsKHR as CA, Format as F, ImageUsageFlags as U};
+
+    // Composite alpha: `POST_MULTIPLIED` fallback, lowest set bit for unknown bits, `OPAQUE` on empty.
+    assert_eq!(select_composite_alpha(A::Auto, CA::OPAQUE | CA::INHERIT | CA::POST_MULTIPLIED), CA::OPAQUE);
+    assert_eq!(select_composite_alpha(A::Auto, CA::INHERIT | CA::POST_MULTIPLIED), CA::INHERIT);
+    assert_eq!(select_composite_alpha(A::Auto, CA::PRE_MULTIPLIED | CA::POST_MULTIPLIED), CA::PRE_MULTIPLIED);
+    for req in [A::Auto, A::Opaque, A::PreMultiplied, A::PostMultiplied, A::Inherit] {
+        assert_eq!(select_composite_alpha(req, CA::POST_MULTIPLIED), CA::POST_MULTIPLIED);
+    }
+    assert_eq!(select_composite_alpha(A::Auto, CA::from_raw(0b11_0000)), CA::from_raw(0b01_0000));
+    assert_eq!(select_composite_alpha(A::Opaque, CA::from_raw(1 << 31)), CA::from_raw(1 << 31));
+    assert_eq!(select_composite_alpha(A::Auto, CA::empty()), CA::OPAQUE);
+
+    // Surface format: `UNDEFINED` wildcard, `Auto` preferring sRGB then HDR first match, exact match.
+    let sf = |format, color_space| vk::SurfaceFormatKHR { format, color_space };
+    let wc = [sf(F::UNDEFINED, CS::SRGB_NONLINEAR)];
+    assert_eq!(resolve_swapchain_surface_format(TF::Bgra8UnormSrgb, SCS::Auto, &wc).unwrap(), sf(F::B8G8R8A8_SRGB, CS::SRGB_NONLINEAR));
+    assert_eq!(resolve_swapchain_surface_format(TF::Rgba16Float, SCS::ExtendedSrgbLinear, &wc).unwrap(), sf(F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT));
+    let sup = [sf(F::B8G8R8A8_SRGB, CS::DISPLAY_P3_NONLINEAR_EXT), sf(F::B8G8R8A8_SRGB, CS::SRGB_NONLINEAR), sf(F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT)];
+    assert_eq!(resolve_swapchain_surface_format(TF::Bgra8UnormSrgb, SCS::Auto, &sup).unwrap(), sf(F::B8G8R8A8_SRGB, CS::SRGB_NONLINEAR));
+    assert_eq!(resolve_swapchain_surface_format(TF::Rgba16Float, SCS::Auto, &sup).unwrap(), sf(F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT));
+    assert_eq!(resolve_swapchain_surface_format(TF::Rgba16Float, SCS::ExtendedSrgbLinear, &sup).unwrap(), sf(F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT));
+    assert!(matches!(resolve_swapchain_surface_format(TF::Rgba16Float, SCS::Srgb, &sup), Err(VulkanError::Unsupported(_))));
+    assert!(matches!(resolve_swapchain_surface_format(TF::Rgb10a2Unorm, SCS::Auto, &sup), Err(VulkanError::Unsupported(_))));
+    assert!(matches!(resolve_swapchain_surface_format(TF::Bgra8UnormSrgb, SCS::Auto, &[]), Err(VulkanError::Unsupported(_))));
+
+    // Image usage: reject empty, unknown, unmapped, and unsupported surface usage bits.
+    assert!(matches!(resolve_swapchain_image_usage(TU::empty(), TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT), Err(VulkanError::InvalidArgument(_))));
+    assert!(matches!(resolve_swapchain_image_usage(TU::from_bits_retain(1 << 31), TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT), Err(VulkanError::InvalidArgument(_))));
+    for bad in [TU::TRANSIENT_ATTACHMENT, TU::STORAGE_ATOMIC, TU::RENDER_ATTACHMENT | TU::STORAGE_ATOMIC] {
+        assert!(matches!(resolve_swapchain_image_usage(bad, TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT | U::STORAGE), Err(VulkanError::Unsupported(_))));
+    }
+    assert!(matches!(resolve_swapchain_image_usage(TU::RENDER_ATTACHMENT | TU::COPY_SRC, TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT), Err(VulkanError::Unsupported(_))));
+    assert_eq!(resolve_swapchain_image_usage(TU::RENDER_ATTACHMENT | TU::COPY_DST, TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT | U::TRANSFER_DST).unwrap(), U::COLOR_ATTACHMENT | U::TRANSFER_DST);
+
+    // End-to-end plan builder.
+    let mut cfg = make_test_surface_config();
+    (cfg.format, cfg.color_space, cfg.alpha_mode, cfg.usage) = (TF::Rgba16Float, SCS::Auto, A::Auto, TU::RENDER_ATTACHMENT | TU::COPY_DST);
+    let caps = vk::SurfaceCapabilitiesKHR {
+        min_image_count: 2, max_image_count: 3,
+        current_extent: vk::Extent2D { width: 640, height: 480 },
+        min_image_extent: vk::Extent2D { width: 1, height: 1 },
+        max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
+        supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
+        current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
+        supported_composite_alpha: CA::POST_MULTIPLIED,
+        supported_usage_flags: U::COLOR_ATTACHMENT | U::TRANSFER_DST,
+        ..Default::default()
+    };
+    let s_raw = vk::SurfaceKHR::from_raw(0x88);
+    let plan = plan_swapchain_create(s_raw, &cfg, &caps, &sup, &[vk::PresentModeKHR::FIFO], false, vk::SwapchainKHR::from_raw(0x99)).unwrap().expect("plan");
+    assert_eq!((plan.create_info.image_format, plan.create_info.image_color_space, plan.create_info.composite_alpha, plan.create_info.image_usage, plan.create_info.min_image_count),
+        (F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT, CA::POST_MULTIPLIED, U::COLOR_ATTACHMENT | U::TRANSFER_DST, 3));
+    assert_eq!((plan.create_info.old_swapchain, plan.view_formats.is_none()), (vk::SwapchainKHR::from_raw(0x99), true));
+    let min_caps = vk::SurfaceCapabilitiesKHR { current_extent: vk::Extent2D { width: 0, height: 0 }, ..caps };
+    assert!(plan_swapchain_create(s_raw, &cfg, &min_caps, &sup, &[vk::PresentModeKHR::FIFO], false, vk::SwapchainKHR::null()).unwrap().is_none());
+}
+
+#[test]
+fn cloned_swapchain_texture_and_view_pin_generation_and_reject_post_present_views() {
+    let Some((device, _queue)) = try_open_device() else { return };
+    let shared = &device.0.shared;
+    let mut cfg = make_test_surface_config();
+    cfg.usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+    let backing = device.create_texture(&exports::TextureDescriptor {
+        label: Some("swapchain_lifetime_backing"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: cfg.format, usage: cfg.usage, view_formats: &[],
+    });
+    let img = backing.raw.as_ref().expect("backing texture").raw();
+    let handle = Arc::new(VulkanSurfaceHandle::new_for_test(vk::SurfaceKHR::from_raw(0x5A21), |_| {}));
+    let exp_surf = exports::Surface::new(VulkanSurface::new_for_test(Arc::clone(&shared.instance), handle), None);
+    let vf: Arc<[TextureFormat]> = Arc::from(cfg.view_formats.as_slice());
+    *lock_unpoison(&exp_surf.inner.bound_device) = Some((device.0.clone(), cfg.usage, Arc::clone(&vf)));
+    let surf_gen = exp_surf.inner.swapchain_gen.load(Ordering::Acquire);
+
+    let mut st = make_test_surface_texture(shared, img);
+    (st.acquire_consumed, st.present_signaled, st.presented) = (true, true, true);
+    let weak_gen = Arc::downgrade(&st.generation);
+    let exports::CurrentSurfaceTexture::Success(frame) = exp_surf.finish_acquired_texture(surf_gen, device.0.clone(), cfg.usage, Arc::clone(&vf), st) else { panic!("expected Success") };
+    let cloned_tex = frame.texture.clone();
+    let view_live = frame.texture.create_view(&TextureViewDescriptor::default());
+    assert!(view_live.raw.is_some());
+
+    // Re-entrant acquire and duplicate `finish_acquired_texture` reject with `Validation`.
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    assert!(matches!(exp_surf.get_current_texture(), exports::CurrentSurfaceTexture::Validation));
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
+    let dup_st = make_test_surface_texture(shared, vk::Image::from_raw(0x7099));
+    let dup_gen = Arc::clone(&dup_st.generation);
+    assert!(submit_binary_semaphore_op(shared, None, Some(dup_st.acquire_semaphore())) > 0);
+    let dup_scope = device.push_error_scope(ErrorFilter::Validation);
+    assert!(matches!(exp_surf.finish_acquired_texture(surf_gen, device.0.clone(), cfg.usage, Arc::clone(&vf), dup_st), exports::CurrentSurfaceTexture::Validation));
+    assert!(rune_core::task::block_on(dup_scope.pop()).is_some());
+    assert!(lock_unpoison(&dup_gen.acquire_semaphores[0]).previously_used_serial > 0 && dup_gen.needs_recreate.load(Ordering::Acquire));
+    assert!(lock_unpoison(&shared.active_surfaces).contains_key(&img));
+
+    // Present clears liveness; cloned texture rejects new views while pinning `SwapchainGeneration`.
+    frame.present();
+    assert!(lock_unpoison(&exp_surf.inner.live_frame).is_none());
+    let raw_cloned = cloned_tex.raw.as_ref().expect("raw texture");
+    assert!(matches!(raw_cloned.create_view(&TextureViewDescriptor::default()), Err(VulkanError::InvalidArgument(_))));
+    let s1 = submit_binary_semaphore_op(shared, None, None);
+    raw_cloned.inner.mark_used(s1);
+    assert!(weak_gen.upgrade().expect("pinned").last_used_serial.load(Ordering::Acquire) >= s1);
+    drop(cloned_tex);
+    let pinned_gen = weak_gen.upgrade().expect("view pins generation");
+    assert_eq!(Arc::strong_count(&pinned_gen), 2);
+    let s2 = submit_binary_semaphore_op(shared, None, None);
+    view_live.raw.as_ref().unwrap().inner.texture.as_ref().unwrap().last_used_serial.store(s2, Ordering::Release);
+    drop(view_live);
+    assert_eq!(Arc::strong_count(&pinned_gen), 1);
+    assert!(pinned_gen.last_used_serial.load(Ordering::Acquire) >= s2);
+    drop(pinned_gen);
+    assert!(weak_gen.upgrade().is_none());
+
+    // `Drop` and `unconfigure` also clear `frame_live` so subsequent `create_view` calls fail.
+    for uncfg in [false, true] {
+        let mut s = make_test_surface_texture(shared, img);
+        (s.acquire_consumed, s.presented) = (true, true);
+        let exports::CurrentSurfaceTexture::Success(f) = exp_surf.finish_acquired_texture(surf_gen, device.0.clone(), cfg.usage, Arc::clone(&vf), s) else { panic!("expected Success") };
+        let t = f.texture.clone();
+        if uncfg { exp_surf.unconfigure(); } else { drop(f); }
+        assert!(lock_unpoison(&exp_surf.inner.live_frame).is_none());
+        assert!(matches!(t.raw.as_ref().unwrap().create_view(&TextureViewDescriptor::default()), Err(VulkanError::InvalidArgument(_))));
+    }
+    drop(exp_surf);
+    device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
+    drop(backing);
 }
