@@ -518,22 +518,18 @@ impl crate::el::SharedWindowRequest {
     }
 }
 
-impl Tx {
-    /// Opens a secondary native window sharing this window's app state `S`, with its own
-    /// view function, retained tree, focus, clocks, and accessibility tree.
-    ///
-    /// The window starts at the end of the turn. Mutating `S` in either window automatically
-    /// marks the other dirty and wakes it for the next frame. Closing the secondary window drops
-    /// only that window without dropping `S` or closing the primary window, so the same key can
-    /// be opened again later. Its key must differ from every currently open window's key.
-    ///
-    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
-    pub fn open_shared_window<S: 'static>(&mut self, spec: SharedWindowSpec<S>) -> WindowHandle {
-        let handle = WindowHandle::new(&spec.key);
+impl<S: 'static> crate::el::SharedWindowOpen for SharedWindowSpec<S> {
+    type Handle = WindowHandle;
+
+    fn into_shared_window_open(self) -> (WindowHandle, Option<crate::el::SharedWindowRequest>) {
+        let handle = WindowHandle::new(&self.key);
         #[cfg(not(target_arch = "wasm32"))]
-        self.cold_mut().shared_windows.push(crate::el::SharedWindowRequest::new(spec, handle.clone()));
+        let request = Some(crate::el::SharedWindowRequest::new(self, handle.clone()));
         #[cfg(target_arch = "wasm32")]
-        let _ = spec;
-        handle
+        let request = {
+            let _ = self;
+            None
+        };
+        (handle, request)
     }
 }

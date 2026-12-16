@@ -275,7 +275,7 @@ impl<'a> DropInfo<'a> {
 }
 
 pub(crate) type DropFilesFn = Rc<dyn Fn(crate::states::States<'_>, &[std::path::PathBuf], &mut Tx)>;
-pub(crate) type DropFileHandlesFn = Rc<dyn Fn(crate::states::States<'_>, &[crate::FileHandle], &mut Tx)>;
+pub(crate) type DropFileHandlesFn = Rc<dyn Fn(crate::states::States<'_>, &[rune_transfer::FileHandle], &mut Tx)>;
 pub(crate) type DropTextFn = Rc<dyn Fn(crate::states::States<'_>, &str, &mut Tx)>;
 
 /// [`El::on_drop_files`], [`El::on_drop_file_handles`], [`El::on_drop_text`],
@@ -310,7 +310,7 @@ impl DropSpec {
     pub(crate) fn takes_drop(&self) -> bool {
         self.on_drop.is_some() || self.on_drop_handles.is_some()
     }
-    /// Whether this element accepts cross-target [`FileHandle`](crate::FileHandle) drops.
+    /// Whether this element accepts cross-target [`FileHandle`](rune_transfer::FileHandle) drops.
     pub(crate) fn takes_handle_drop(&self) -> bool {
         self.on_drop_handles.is_some()
     }
@@ -341,8 +341,8 @@ impl DropSpec {
     /// handle's path when present, or its file name otherwise.
     pub(crate) fn split_handles(
         &self,
-        handles: &[crate::FileHandle],
-    ) -> (Vec<crate::FileHandle>, Vec<crate::FileHandle>) {
+        handles: &[rune_transfer::FileHandle],
+    ) -> (Vec<rune_transfer::FileHandle>, Vec<rune_transfer::FileHandle>) {
         if handles.is_empty() { return (Vec::new(), Vec::new()); }
         if !self.takes_handle_drop() { return (Vec::new(), handles.to_vec()); }
         handles.iter().cloned().partition(|h| {
@@ -370,21 +370,21 @@ impl DropSpec {
 impl El {
     #[inline(never)]
     fn set_on_drop_files_inner(mut self, f: DropFilesFn) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.handlers.drop.get_or_insert_default().on_drop = Some(f);
         self
     }
 
     #[inline(never)]
     fn set_on_drop_file_handles_inner(mut self, f: DropFileHandlesFn) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.handlers.drop.get_or_insert_default().on_drop_handles = Some(f);
         self
     }
 
     #[inline(never)]
     fn set_on_drop_text_inner(mut self, f: DropTextFn) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.handlers.drop.get_or_insert_default().on_drop_text = Some(f);
         self
     }
@@ -477,15 +477,15 @@ impl El {
         self.set_on_drop_files_inner(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)))
     }
     /// Take files dropped on this element from another app on every target (macOS, Windows,
-    /// Wayland, X11, and web) as platform-neutral [`FileHandle`](crate::FileHandle) values.
+    /// Wayland, X11, and web) as platform-neutral [`FileHandle`](rune_transfer::FileHandle) values.
     ///
     /// On desktop hosts each handle wraps the dropped local path (so
-    /// [`FileHandle::path`](crate::FileHandle::path) is `Some`). On the web each handle wraps the
-    /// browser `File` (with [`FileHandle::name`](crate::FileHandle::name),
-    /// [`FileHandle::extension`](crate::FileHandle::extension),
-    /// [`FileHandle::mime`](crate::FileHandle::mime),
-    /// [`FileHandle::size`](crate::FileHandle::size), async
-    /// [`FileHandle::read`](crate::FileHandle::read), and `js_file()`), and a hit-tested drop
+    /// [`FileHandle::path`](rune_transfer::FileHandle::path) is `Some`). On the web each handle wraps the
+    /// browser `File` (with [`FileHandle::name`](rune_transfer::FileHandle::name),
+    /// [`FileHandle::extension`](rune_transfer::FileHandle::extension),
+    /// [`FileHandle::mime`](rune_transfer::FileHandle::mime),
+    /// [`FileHandle::size`](rune_transfer::FileHandle::size), async
+    /// [`FileHandle::read`](rune_transfer::FileHandle::read), and `js_file()`), and a hit-tested drop
     /// target takes precedence over
     /// focused text-field file paste.
     ///
@@ -505,7 +505,7 @@ impl El {
     ///     .accepts_extensions(&["png", "jpg"])
     ///     .on_drop_hover(|s: &mut App, over, _| s.over = over);
     /// ```
-    pub fn on_drop_file_handles<S: 'static>(self, f: impl Fn(&mut S, &[crate::FileHandle], &mut Tx) + 'static) -> Self {
+    pub fn on_drop_file_handles<S: 'static>(self, f: impl Fn(&mut S, &[rune_transfer::FileHandle], &mut Tx) + 'static) -> Self {
         self.set_on_drop_file_handles_inner(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)))
     }
     /// Take plain text dropped on this element from another app (such as a selection dragged out
@@ -610,10 +610,10 @@ impl El {
         self.set_on_drop_rejected_inner(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)))
     }
     /// Cross-target counterpart to [`El::on_drop_rejected`] delivering rejected files as
-    /// [`FileHandle`](crate::FileHandle) values on both desktop and web. Stops a drag carrying
+    /// [`FileHandle`](rune_transfer::FileHandle) values on both desktop and web. Stops a drag carrying
     /// none of the files this element accepts instead of passing it to an enclosing target or
     /// focused text field.
-    pub fn on_drop_rejected_file_handles<S: 'static>(self, f: impl Fn(&mut S, &[crate::FileHandle], &mut Tx) + 'static) -> Self {
+    pub fn on_drop_rejected_file_handles<S: 'static>(self, f: impl Fn(&mut S, &[rune_transfer::FileHandle], &mut Tx) + 'static) -> Self {
         self.set_on_drop_rejected_handles_inner(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)))
     }
     /// [`El::on_drop_hover`] for a drag this element stops but takes none of (see

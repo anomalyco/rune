@@ -448,7 +448,7 @@ impl RuntimeCore {
 pub(crate) struct VideoHooks {
     pub(in crate::runtime) paint_surface: fn(
         paint::content::video::SurfacePaintCtx<'_>,
-        &crate::NativeSurface,
+        &rune_core::hosted_surface::HostedSurface,
         paint::content::video::SurfaceLeafArgs,
         crate::video::Clock,
         &mut u64,
@@ -461,7 +461,7 @@ pub(crate) struct VideoHooks {
         crate::video::Clock,
         &mut u64,
     ),
-    pub(in crate::runtime) fold_unpulled: fn(u64, &crate::NativeSurface) -> u64,
+    pub(in crate::runtime) fold_unpulled: fn(u64, &rune_core::hosted_surface::HostedSurface) -> u64,
     pub(in crate::runtime) has_pull_video: fn(&[crate::native_surface::SurfaceDraw]) -> bool,
     pub(in crate::runtime) inspect_videos:
         fn(&[types::Node]) -> HashMap<String, crate::video::Snapshot>,
@@ -566,7 +566,7 @@ pub(crate) fn enable_video_playback() {
 #[inline]
 pub(in crate::runtime) fn paint_surface_leaf(
     ctx: paint::content::video::SurfacePaintCtx<'_>,
-    surface: &crate::NativeSurface,
+    surface: &rune_core::hosted_surface::HostedSurface,
     args: paint::content::video::SurfaceLeafArgs,
     video_clock: crate::video::Clock,
     video_signature: &mut u64,
@@ -605,7 +605,7 @@ pub(in crate::runtime) fn snapshot_surface_leaf(
 #[inline]
 pub(in crate::runtime) fn fold_unpulled_video(
     signature: u64,
-    surface: &crate::NativeSurface,
+    surface: &rune_core::hosted_surface::HostedSurface,
 ) -> u64 {
     let Some(h) = video() else {
         debug_assert!(

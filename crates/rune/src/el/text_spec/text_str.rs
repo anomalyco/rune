@@ -221,7 +221,7 @@ impl TextStr {
 
     /// Retained heap bytes deduplicating shared `Rc<str>` allocations through `seen`.
     #[inline]
-    pub(crate) fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
+    pub(crate) fn retained_bytes(&self, seen: &mut rune_core::HashSet<usize>) -> usize {
         match self {
             Self::Static(_) | Self::Inline(_) => 0,
             Self::Owned(b) => b.len(),

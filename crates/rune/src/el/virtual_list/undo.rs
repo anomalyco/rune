@@ -13,7 +13,7 @@ use std::rc::Rc;
 use super::heights::HeightsCache;
 use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, PinnedHeaders, RowKey, RowKeySet, StickyIndex, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
-use crate::runtime::HashSet;
+use rune_core::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;
 
 /// Per-list rollback entry stored in `VirtualSpliceCheckpoint`.

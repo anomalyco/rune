@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use crate::el::{Handlers, HandlersMid, HandlersRare};
-use crate::runtime::HashSet;
+use rune_core::HashSet;
 
 /// Matches `memo::built::seal::CLOSURE_BOX_BYTES` (whose re-export in `built.rs` is `#[cfg(test)]`).
 const SEALED_CLOSURE_BOX_BYTES: usize = 64;

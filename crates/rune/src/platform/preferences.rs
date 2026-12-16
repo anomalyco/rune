@@ -129,26 +129,21 @@ pub(crate) fn reduced_motion() -> bool {
 /// Default double-click interval (milliseconds) when the desktop reports none.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const DEFAULT_DOUBLE_CLICK_MS: u32 = 500;
-/// Default double-click interval (seconds) when the platform reports none or headless.
-pub(crate) const DEFAULT_DOUBLE_CLICK_SECS: f64 = 0.5;
-/// Sane OS bounds for a double-click interval in seconds (matching `50..=5000` ms).
-pub(crate) const MIN_DOUBLE_CLICK_SECS: f64 = 0.05;
-pub(crate) const MAX_DOUBLE_CLICK_SECS: f64 = 5.0;
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(feature = "dbus"))
+    ))
+))]
+pub(crate) use rune_core::system_prefs::DEFAULT_DOUBLE_CLICK_SECS;
+pub(crate) use rune_core::system_prefs::sanitize_double_click_interval;
 /// Bounds for a Linux desktop's reported double-click interval (milliseconds).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MIN_DOUBLE_CLICK_MS: u32 = 50;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MAX_DOUBLE_CLICK_MS: u32 = 5000;
-
-/// Sanitizes a double-click interval in seconds: finite values in `0.05..=5.0` s pass through,
-/// while NaN, infinite, non-positive, or out-of-range values fall back to `0.5` s.
-pub(crate) fn sanitize_double_click_interval(secs: f64) -> f64 {
-    if secs.is_finite() && (MIN_DOUBLE_CLICK_SECS..=MAX_DOUBLE_CLICK_SECS).contains(&secs) {
-        secs
-    } else {
-        DEFAULT_DOUBLE_CLICK_SECS
-    }
-}
 
 /// Clamps a positive millisecond double-click interval to `MIN_DOUBLE_CLICK_MS..=MAX_DOUBLE_CLICK_MS`,
 /// returning `None` for zero.
@@ -417,26 +412,7 @@ pub(crate) fn invert_colors() -> bool {
     { false }
 }
 
-/// The colours a system contrast theme asks every app to paint with (Windows' Contrast themes,
-/// CSS `forced-colors`' system colours), in linear sRGB as Rune's colours are.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SystemContrast {
-    /// A window's ground (`Canvas`, `COLOR_WINDOW`).
-    pub window: crate::Color,
-    /// Text on it (`CanvasText`, `COLOR_WINDOWTEXT`).
-    pub text: crate::Color,
-    /// A selection, a focus ring, a checked control (`Highlight`, `COLOR_HIGHLIGHT`).
-    pub highlight: crate::Color,
-    /// Text on [`Self::highlight`] (`HighlightText`, `COLOR_HIGHLIGHTTEXT`).
-    pub highlight_text: crate::Color,
-    /// Disabled text (`GrayText`, `COLOR_GRAYTEXT`).
-    pub disabled: crate::Color,
-    /// A button's face and text (`ButtonFace`, `ButtonText`).
-    pub button: crate::Color,
-    pub button_text: crate::Color,
-    /// A link (`LinkText`, `COLOR_HOTLIGHT`).
-    pub link: crate::Color,
-}
+pub use rune_core::system_prefs::SystemContrast;
 
 /// The system's contrast theme, when one is on (Windows: Settings > Accessibility > Contrast
 /// themes). Read when a window or overlay opens and when Windows says its settings or colours changed.

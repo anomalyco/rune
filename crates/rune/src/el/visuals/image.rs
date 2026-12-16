@@ -9,7 +9,7 @@ impl El {
     /// side from the image's aspect ratio, updating when the image decodes or changes shape;
     /// [`aspect_ratio`](Self::aspect_ratio) overrides it.
     pub fn pixels(mut self, pixels: &crate::pixels::Pixels) -> Self {
-        rune_render::upload::register_block_image(); let cold = self.vis.cold_mut();
+        rune_core::render_used::mark_block_image(); let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());
         cold.pixels_fit = None;
         cold.pixels_wrap = None;
@@ -25,7 +25,7 @@ impl El {
     /// `Env::scale`, and the `_clamped` variants for drags) with [`SurfacePlace`](crate::SurfacePlace)
     /// to map element-local pointer coordinates back to source pixels with the same snapping.
     pub fn pixels_fit(mut self, pixels: &crate::pixels::Pixels, fit: crate::SurfaceFit) -> Self {
-        rune_render::upload::register_block_image(); let cold = self.vis.cold_mut();
+        rune_core::render_used::mark_block_image(); let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());
         cold.pixels_fit = Some(fit);
         cold.pixels_wrap = None;
@@ -61,7 +61,7 @@ impl El {
         rect: [f32; 4],
         wrap: crate::PixelsWrap,
     ) -> Self {
-        rune_render::upload::register_block_image(); let cold = self.vis.cold_mut();
+        rune_core::render_used::mark_block_image(); let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());
         cold.pixels_fit = None;
         cold.pixels_wrap = Some((rect, wrap));
@@ -140,9 +140,22 @@ impl El {
     /// place [`Orient::upright`](crate::native_surface::Orient::upright) inside the node, so size
     /// the element to the upright dimensions (swapped for quarter turns) to avoid bars or cropping.
     #[cfg(feature = "media")]
-    pub fn native_surface(mut self, surface: &crate::NativeSurface, fit: crate::SurfaceFit) -> Self {
+    pub fn native_surface(
+        self,
+        surface: &(impl rune_core::hosted_surface::AsHostedSurface + ?Sized),
+        fit: crate::SurfaceFit,
+    ) -> Self {
+        self.native_surface_inner(surface.to_hosted_surface(), fit)
+    }
+
+    #[cfg(feature = "media")]
+    fn native_surface_inner(
+        mut self,
+        surface: rune_core::hosted_surface::HostedSurface,
+        fit: crate::SurfaceFit,
+    ) -> Self {
         crate::el::used::mark_video();
-        self.vis.cold_mut().surface = Some((surface.clone(), fit));
+        self.vis.cold_mut().surface = Some((surface, fit));
         self
     }
 
@@ -187,7 +200,11 @@ impl El {
     /// display link while it plays; a paused video draws no frames of its own. Audio players
     /// need no element.
     #[cfg(feature = "media")]
-    pub fn video(self, video: &crate::Player, fit: crate::SurfaceFit) -> Self {
-        self.native_surface(video.surface(), fit)
+    pub fn video(
+        self,
+        video: &(impl rune_core::hosted_surface::AsHostedVideo + ?Sized),
+        fit: crate::SurfaceFit,
+    ) -> Self {
+        self.native_surface_inner(video.to_hosted_video_surface(), fit)
     }
 }

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use super::RowKey;
-use crate::runtime::HashMap;
+use rune_core::HashMap;
 
 /// Random-access view over a row-key sequence (`[RowKey]`, `Vec<RowKey>`, or `VecDeque<RowKey>`).
 pub(super) trait KeyLookup {

@@ -33,7 +33,7 @@ macro_rules! impl_erased_handler_debug {
 
 macro_rules! impl_erased_handler_tail {
     (@reg mutable) => {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
     };
     (@reg readonly) => {};
     (@ $mode:ident $State:ident $ro:literal $article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
@@ -140,7 +140,7 @@ impl TxHandler {
     /// type mismatch. Use [`Self::try_new`] to silently skip instead.
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
     }
 
@@ -149,7 +149,7 @@ impl TxHandler {
     /// [`El::on_focus_lost`](crate::El::on_focus_lost)).
     #[inline]
     pub fn try_new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(move |s, tx| {
             if let Some(s) = s.cast::<S>() {
                 f(s, tx);
@@ -187,7 +187,7 @@ impl EditLens {
     /// the returned borrow lifetime to `&mut S`.
     #[inline]
     pub fn new<S: 'static>(f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s))))))
     }
 
@@ -200,7 +200,7 @@ impl EditLens {
     pub fn new_opt<S: 'static>(
         f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
     ) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(edit_fn(move |s| f(downcast::<S>(s)))))
     }
 
@@ -208,7 +208,7 @@ impl EditLens {
     /// borrow to `StateAccess<'a>`.
     #[inline]
     pub fn from_erased(f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut TextEdit + 'static) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s))))))
     }
 
@@ -218,7 +218,7 @@ impl EditLens {
     pub fn from_erased_opt(
         f: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut TextEdit> + 'static,
     ) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(edit_fn(move |s| f(StateAccess::new(s)))))
     }
 
@@ -293,7 +293,7 @@ impl SecretEditLens {
         f: impl for<'a> Fn(&'a mut S) -> &'a mut SecretInput + 'static,
     ) -> Self {
         crate::el::used::mark_edit();
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s)).as_secure_edit_mut()))))
     }
 
@@ -308,7 +308,7 @@ impl SecretEditLens {
         f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut SecretInput> + 'static,
     ) -> Self {
         crate::el::used::mark_edit();
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(edit_fn(move |s| f(downcast::<S>(s)).map(SecretInput::as_secure_edit_mut))))
     }
 
@@ -319,7 +319,7 @@ impl SecretEditLens {
         f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut SecretInput + 'static,
     ) -> Self {
         crate::el::used::mark_edit();
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s)).as_secure_edit_mut()))))
     }
 
@@ -330,7 +330,7 @@ impl SecretEditLens {
         f: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut SecretInput> + 'static,
     ) -> Self {
         crate::el::used::mark_edit();
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(edit_fn(move |s| {
             f(StateAccess::new(s)).map(SecretInput::as_secure_edit_mut)
         })))
@@ -359,7 +359,7 @@ impl PhysicalInputHandler {
     /// state type mismatch (matching [`El::on_physical_input`](crate::El::on_physical_input)).
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &PhysicalInput, &mut Tx) -> bool + 'static) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         Self(Rc::new(move |s, event, tx| {
             s.cast::<S>().is_some_and(|s| f(s, event, tx))
         }))

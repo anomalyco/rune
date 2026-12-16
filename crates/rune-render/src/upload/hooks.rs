@@ -113,26 +113,48 @@ fn register_block_image_cold() {
 
 #[inline(always)]
 pub(crate) fn image_upload() -> Option<&'static ImageUploadHooks> {
-    IMAGE_UPLOAD_HOOK.get()
+    if let Some(h) = IMAGE_UPLOAD_HOOK.get() {
+        return Some(h);
+    }
+    if rune_core::render_used::block_image_used() {
+        register_image_upload_cold();
+        return IMAGE_UPLOAD_HOOK.get();
+    }
+    None
 }
 
 #[inline(always)]
 pub(crate) fn block_image() -> Option<&'static BlockImageHooks> {
-    BLOCK_IMAGE_HOOK.get()
+    if let Some(h) = BLOCK_IMAGE_HOOK.get() {
+        return Some(h);
+    }
+    if rune_core::render_used::block_image_used() {
+        register_block_image_from_latch_cold();
+        return BLOCK_IMAGE_HOOK.get();
+    }
+    None
 }
 
-/// Test-only inspection of whether `IMAGE_UPLOAD_HOOK` has been registered.
+#[cold]
+#[inline(never)]
+fn register_block_image_from_latch_cold() {
+    register_block_image();
+}
+
+/// Test-only inspection of whether `IMAGE_UPLOAD_HOOK` has been registered (including via the
+/// `rune_core::render_used::block_image_used` latch).
 #[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 pub fn image_upload_registered() -> bool {
-    IMAGE_UPLOAD_HOOK.get().is_some()
+    image_upload().is_some()
 }
 
-/// Test-only inspection of whether `BLOCK_IMAGE_HOOK` has been registered.
+/// Test-only inspection of whether `BLOCK_IMAGE_HOOK` has been registered (including via the
+/// `rune_core::render_used::block_image_used` latch).
 #[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 pub fn block_image_registered() -> bool {
-    BLOCK_IMAGE_HOOK.get().is_some()
+    block_image().is_some()
 }
 
 /// Routes `Renderer::upload_images_inner`: fast-exits when both atlas and renderer hold zero

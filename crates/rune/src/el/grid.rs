@@ -235,7 +235,7 @@ pub(crate) struct Grid {
 }
 
 impl GridRow {
-    fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
+    fn retained_bytes(&self, seen: &mut rune_core::HashSet<usize>) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(self.line.retained_bytes(seen).saturating_sub(std::mem::size_of::<TextSpec>()))
             .saturating_add(self.cells.capacity().saturating_mul(std::mem::size_of::<GridCell>()))
@@ -270,7 +270,7 @@ impl Grid {
     /// (excluding the enclosing `Rc` header).
     pub(crate) fn retained_bytes(&self) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
-        let mut seen = crate::runtime::HashSet::default();
+        let mut seen = rune_core::HashSet::default();
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(self.rows.capacity().saturating_mul(std::mem::size_of::<Rc<GridRow>>()));
         for row in &self.rows {

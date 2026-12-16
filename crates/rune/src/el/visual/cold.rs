@@ -78,7 +78,7 @@ impl DerefMut for VisualCold {
 #[derive(Clone, Debug)]
 pub struct VisualRare {
     #[cfg(feature = "media")]
-    pub surface: Option<(crate::NativeSurface, crate::SurfaceFit)>,
+    pub surface: Option<(rune_core::hosted_surface::HostedSurface, crate::SurfaceFit)>,
     /// Where a surface or `pixels_fit` image sits in the rect (`El::surface_anchor`, `El::surface_unscaled`).
     pub(crate) surface_place: crate::SurfacePlace,
     /// Bottom colour of a vertical border gradient whose top is `border` (`El::border_gradient`).

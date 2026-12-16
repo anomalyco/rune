@@ -9,7 +9,7 @@ use crate::live::{Live, Source};
 use crate::pixels::Pixels;
 use crate::SurfaceFit;
 
-pub use rune_render::{
+pub use rune_paint::{
     MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending,
     ShaderSpec, ShaderStatus,
 };
@@ -308,7 +308,7 @@ pub struct ElementShader {
 impl ElementShader {
     /// Creates an element shader from a [`ShaderSpec`] or WGSL fragment source string.
     pub fn new(spec: impl Into<ShaderSpec>) -> Self {
-        crate::el::used::mark_shader(); rune_render::element_shader::register_element_shader_render(); rune_render::layers::register_layer_effects();
+        crate::el::used::mark_shader(); rune_core::render_used::mark_element_shader(); rune_core::render_used::mark_layer_effects();
         Self {
             spec: spec.into(),
             uniforms: ShaderUniforms::new(),
@@ -322,7 +322,7 @@ impl ElementShader {
     /// (`t_tex0`..`t_tex3`, up to [`MAX_SHADER_TEXTURES`]), stretched across the element's `0..1`
     /// UV space like [`El::pixels`]. Slots pushed past capacity are ignored.
     pub fn texture(mut self, pixels: &Pixels) -> Self {
-        rune_render::upload::register_block_image(); if self.textures.len() < MAX_SHADER_TEXTURES {
+        rune_core::render_used::mark_block_image(); if self.textures.len() < MAX_SHADER_TEXTURES {
             self.textures.push(ShaderTexture { pixels: pixels.clone(), fit: None });
         }
         self
@@ -335,7 +335,7 @@ impl ElementShader {
     /// and respecting the element's [`El::surface_anchor`], [`El::surface_unscaled`], and
     /// [`El::image_filter`]. Slots pushed past capacity are ignored.
     pub fn texture_fit(mut self, pixels: &Pixels, fit: SurfaceFit) -> Self {
-        rune_render::upload::register_block_image(); if self.textures.len() < MAX_SHADER_TEXTURES {
+        rune_core::render_used::mark_block_image(); if self.textures.len() < MAX_SHADER_TEXTURES {
             self.textures.push(ShaderTexture { pixels: pixels.clone(), fit: Some(fit) });
         }
         self
@@ -523,7 +523,7 @@ impl El {
     /// # let _ = card;
     /// ```
     pub fn shader(mut self, shader: ElementShader) -> Self {
-        crate::el::used::mark_shader(); rune_render::element_shader::register_element_shader_render(); rune_render::layers::register_layer_effects();
+        crate::el::used::mark_shader(); rune_core::render_used::mark_element_shader(); rune_core::render_used::mark_layer_effects();
         self.vis.cold_mut().shader = Some(Rc::new(shader));
         self
     }

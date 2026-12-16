@@ -16,7 +16,7 @@ use super::*;
 pub const LAYER_MASK_PARAM: f32 = 4.0;
 
 /// Maximum `(position, alpha)` stops supported by a linear alpha mask.
-pub const MAX_MASK_STOPS: usize = 16;
+pub use rune_paint::MAX_MASK_STOPS;
 
 
 /// Per-layer linear-gradient alpha mask record emitted beside `Runtime::instances`.

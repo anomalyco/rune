@@ -49,11 +49,15 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
 /// [`crate::native_surface::SurfaceDraw`] onto `ctx.surfaces`.
 pub(in crate::runtime) fn paint_surface_leaf(
     ctx: SurfacePaintCtx<'_>,
-    surface: &crate::NativeSurface,
+    surface: &rune_core::hosted_surface::HostedSurface,
     args: SurfaceLeafArgs,
     video_clock: crate::video::Clock,
     video_signature: &mut u64,
 ) {
+    let Some(surface) = surface.downcast_ref::<crate::NativeSurface>() else {
+        debug_assert!(false, "HostedSurface did not contain rune_media::NativeSurface");
+        return;
+    };
     let [rx, ry, w, h] = args.rect;
     let drawn_px = drawn_pixel_size(w, h);
     if let Some(pulled) = surface.pull_video(video_clock, ctx.waker, drawn_px) {
@@ -105,6 +109,10 @@ pub(in crate::runtime) fn snapshot_surface_leaf(
     let Some((surface, _)) = &rt.tree.nodes[i].vis.surface else {
         return;
     };
+    let Some(surface) = surface.downcast_ref::<crate::NativeSurface>() else {
+        debug_assert!(false, "HostedSurface did not contain rune_media::NativeSurface");
+        return;
+    };
     let (w, h, now) = dims;
     let drawn_px = drawn_pixel_size(w, h);
     if let Some(pulled) = surface.pull_video(video_clock, rt.frame.live.waker(), drawn_px) {
@@ -129,7 +137,14 @@ pub(in crate::runtime) fn snapshot_surface_leaf(
 
 /// Folds an unpulled (off-screen/culled) video surface into the frame's video signature.
 #[inline]
-pub(in crate::runtime) fn fold_unpulled(signature: u64, surface: &crate::NativeSurface) -> u64 {
+pub(in crate::runtime) fn fold_unpulled(
+    signature: u64,
+    surface: &rune_core::hosted_surface::HostedSurface,
+) -> u64 {
+    let Some(surface) = surface.downcast_ref::<crate::NativeSurface>() else {
+        debug_assert!(false, "HostedSurface did not contain rune_media::NativeSurface");
+        return signature;
+    };
     crate::video::fold_unpulled(signature, surface)
 }
 
@@ -148,7 +163,7 @@ pub(in crate::runtime) fn inspect_videos(
         .filter_map(|n| {
             Some((
                 n.path.to_string(),
-                n.vis.surface.as_ref()?.0.video()?.snapshot(),
+                n.vis.surface.as_ref()?.0.downcast_ref::<crate::NativeSurface>()?.video()?.snapshot(),
             ))
         })
         .collect()

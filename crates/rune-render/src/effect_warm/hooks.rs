@@ -91,16 +91,32 @@ pub fn register_for_effects(effects: PrewarmEffects) {
     }
 }
 
-/// Returns the registered effect-warm hooks, or `None` if no prewarm entrypoint has run.
+/// Returns the registered effect-warm hooks, lazily initializing them when
+/// `rune_core::render_used::effect_warm_used` is latched, or `None` if no prewarm entrypoint has
+/// run.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub(crate) fn get() -> Option<&'static EffectWarmHooks> {
-    EFFECT_WARM_HOOK.get()
+    if let Some(h) = EFFECT_WARM_HOOK.get() {
+        return Some(h);
+    }
+    if rune_core::render_used::effect_warm_used() {
+        register_effect_warm_cold();
+        return EFFECT_WARM_HOOK.get();
+    }
+    None
 }
 
 #[inline]
 pub(crate) fn is_registered() -> bool {
-    EFFECT_WARM_HOOK.get().is_some()
+    if EFFECT_WARM_HOOK.get().is_some() {
+        return true;
+    }
+    if rune_core::render_used::effect_warm_used() {
+        register_effect_warm_cold();
+        return EFFECT_WARM_HOOK.get().is_some();
+    }
+    false
 }
 
 impl crate::Renderer {
