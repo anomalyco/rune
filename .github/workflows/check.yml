@@ -1,11 +1,24 @@
 name: check
 
-# Fast Linux (workspace + wasm32/WebGL) and Windows MSVC compile checks on pull requests.
-# Heavy test suites, feature-matrix loops, and motion audits run on the 2-hourly sharded cron
-# in linux-windows-tests.yml and macos-tests.yml.
+# Fast parallel Linux (native workspace), Web/Wasm (WebGPU, WebGL2, companion crates, guests),
+# and Windows MSVC compile checks on pull requests, with path-filtered `dev` pushes and a
+# 12-hourly schedule warming the read-only `Swatinem/rust-cache` shared keys. Heavy test suites,
+# feature-matrix loops, and motion audits run on the 2-hourly sharded cron in
+# linux-windows-tests.yml and macos-tests.yml.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [dev]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "rust-toolchain.toml"
+      - "tools/**/rust-toolchain.toml"
+      - ".cargo/config.toml"
+      - ".github/workflows/check.yml"
+  schedule:
+    - cron: "17 */12 * * *"
   workflow_dispatch:
 
 permissions:
@@ -22,33 +35,60 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env:
-      # Scoped to native Linux so wasm32-unknown-unknown targets never receive -fuse-ld=mold.
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v5
-      - name: Install mold linker
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
       - name: Rust toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check
+          shared-key: check-linux
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       - name: Check workspace (lib, bins, tests, unified feature set)
         run: >-
           cargo check --workspace --lib --bins --tests
           --features rune/speech,rune/hot,rune/test-support,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
-      - name: Check Web/Wasm targets (WebGPU, WebGL2, companion crates, guest modules)
+
+  wasm-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-wasm
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+      # Unify the `dev` wasm32 checks so `procwatch/release-gauges` and `web-sys` features match
+      # across `rune` (default-features off; library-only crate) and its 6 companion crates without
+      # repeatedly re-typechecking the shared dependency graph. Only `rune-spell` (`hunspell`) and
+      # `rune-update` (`runtime,in-app,net,tar-zst,delta,ed25519`) define a `default` feature.
+      - name: Check unified Web/Wasm dev targets (WebGPU + companion crates)
+        run: >-
+          cargo check --locked
+          -p rune -p rune-perf-monitor -p rune-highlights -p rune-mermaid -p rune-spell -p rune-speech -p rune-update
+          --no-default-features
+          --features rune-perf-monitor/ui,rune-spell/default,rune-update/default
+          --target wasm32-unknown-unknown --lib
+      # Keep the exact same 7-crate feature set plus `rune/webgl` so upstream `.rmeta` artifacts
+      # (including `procwatch` and `web-sys`) are reused instead of rebuilt.
+      - name: Check unified Web/Wasm dev targets (WebGL2 + companion crates)
+        run: >-
+          cargo check --locked
+          -p rune -p rune-perf-monitor -p rune-highlights -p rune-mermaid -p rune-spell -p rune-speech -p rune-update
+          --no-default-features
+          --features rune-perf-monitor/ui,rune-spell/default,rune-update/default,rune/webgl
+          --target wasm32-unknown-unknown --lib
+      # Preserve `!debug_assertions` plus `procwatch` (without `release-gauges`) and `rune-spell`
+      # default-off compilation via the `.cargo/config.toml` alias.
+      - name: Check WebGL2 release target
+        run: cargo check-webgl --release
+      - name: Check companion crates with no default features
+        run: cargo check --locked -p rune-spell -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
+      - name: Check standalone Wasm guest workspaces
         run: |
-          cargo check-wasm
-          cargo check-webgl
-          cargo check-webgl --release
-          cargo check --locked -p rune-perf-monitor --features ui --target wasm32-unknown-unknown --lib
-          cargo check --locked -p rune-highlights -p rune-mermaid -p rune-spell -p rune-speech -p rune-update --target wasm32-unknown-unknown --lib
-          cargo check --locked -p rune-spell -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
           cargo check --locked --manifest-path tools/mermaid-wasm/Cargo.toml --target wasm32-unknown-unknown --lib
           cargo check --locked --manifest-path tools/spell-wasm/Cargo.toml --target wasm32-unknown-unknown --lib
 
@@ -62,6 +102,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows-check
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       - name: Check core Windows crates (lib, bins, tests, unified feature set)
         run: >-

@@ -1,11 +1,23 @@
 name: clippy
 
-# Fast workspace-wide and Web/Wasm Clippy lints on pull requests enforcing [workspace.lints.clippy]
-# deny lints. Extra feature-matrix Clippy loops run on the 2-hourly sharded cron in
-# linux-windows-tests.yml.
+# Fast parallel workspace-wide and Web/Wasm Clippy lints on pull requests enforcing
+# [workspace.lints.clippy] deny lints, with path-filtered `dev` pushes and a 12-hourly schedule
+# warming the read-only `Swatinem/rust-cache` shared keys. Extra feature-matrix Clippy loops run
+# on the 2-hourly sharded cron in linux-windows-tests.yml.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [dev]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "rust-toolchain.toml"
+      - "tools/**/rust-toolchain.toml"
+      - ".cargo/config.toml"
+      - ".github/workflows/clippy.yml"
+  schedule:
+    - cron: "29 */12 * * *"
   workflow_dispatch:
 
 permissions:
@@ -22,25 +34,32 @@ jobs:
   clippy:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env:
-      # Scoped to native Linux so wasm32-unknown-unknown lints never receive -fuse-ld=mold.
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v5
-      - name: Install mold linker
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
       - name: Rust toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: clippy
+          shared-key: clippy-linux
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       - name: Clippy workspace (all targets, no-deps)
         run: cargo clippy --workspace --all-targets --no-deps
+
+  clippy-wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy-wasm
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
       # Enforce only wasm32/WebGL2 disallowed_methods and disallowed_types here; native
-      # `cargo clippy --workspace --all-targets` above enforces all workspace lints, and
+      # `cargo clippy --workspace --all-targets` in `clippy` enforces all workspace lints, and
       # pre-existing `platform/web/*` `let_underscore_must_use` cleanup is tracked separately.
       - name: Clippy wasm32 and WebGL2 disallowed APIs
         run: |
