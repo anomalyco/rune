@@ -179,7 +179,7 @@ rune-alloc = { path = "crates/rune-alloc" }
 rune-audio = { path = "crates/rune-audio" }
 rune-avif-parse = { path = "crates/rune-avif-parse" }
 rune-base64 = { path = "crates/rune-base64" }
-rune-brotli = { path = "crates/rune-brotli" }
+rune-brotli = { path = "crates/rune-brotli", default-features = false }
 rune-codecs = { path = "crates/rune-codecs" }
 rune-core = { path = "crates/rune-core", default-features = false }
 rune-dbus = { path = "crates/rune-dbus" }
@@ -246,7 +246,6 @@ rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
 block2 = "0.6"
-brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }

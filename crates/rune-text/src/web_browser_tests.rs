@@ -55,7 +55,7 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
             "wasm32 dependency `{dep}` must be optional: {line}"
         );
     }
-    let non_optional = "brotli-decompressor = {";
+    let non_optional = "rune-brotli = {";
     let line = browser_section
         .lines()
         .find(|l| l.trim_start().starts_with(non_optional))

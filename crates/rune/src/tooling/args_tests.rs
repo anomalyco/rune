@@ -792,10 +792,10 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
         !text_default.contains("\"woff2\""),
         "crates/rune-text/Cargo.toml default must keep `woff2` opt-in on native targets: {text_default}"
     );
-    assert!(text.contains("woff2 = [\"dep:brotli-decompressor\"]"));
+    assert!(text.contains("woff2 = [\"text-full\", \"dep:rune-brotli\"]"));
     assert!(
-        text.contains("brotli-decompressor = { workspace = true, optional = true }"),
-        "crates/rune-text/Cargo.toml must keep brotli-decompressor optional on non-browser targets"
+        text.contains("rune-brotli = { workspace = true, default-features = false, optional = true }"),
+        "crates/rune-text/Cargo.toml must keep rune-brotli optional on non-browser targets"
     );
 }
 
