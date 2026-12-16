@@ -80,6 +80,16 @@ impl Lexers {
     }
 
     #[inline]
+    pub(in crate::syntax) fn clear_last_provisional(&mut self) {
+        self.last_provisional = false;
+    }
+
+    #[cfg(test)]
+    pub(in crate::syntax) fn set_last_provisional_for_test(&mut self, v: bool) {
+        self.last_provisional = v;
+    }
+
+    #[inline]
     fn sync_web_generation(&mut self) {
         let ready_gen = rune_highlights::web_ready_generation();
         if ready_gen != self.web_gen {
@@ -303,6 +313,7 @@ impl Lexers {
             return out.clone();
         }
         let (tokens, provisional) = self.whole.highlight_checked(lang, code);
+        self.last_provisional = provisional;
         let mut out_vec = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
         let mut capped = false;
         push_highlights(&mut out_vec, &mut capped, &tokens);
@@ -329,9 +340,15 @@ impl Lexers {
 
     fn with_multiline_stream<T>(&mut self, lang: Lang, code: &str, f: impl FnOnce(&mut CachedStream) -> T) -> Option<T> {
         self.sync_web_generation();
+        self.last_provisional = false;
         if let Some(i) = self.find_stream(lang, code) {
             self.streams[i].update_continuing(code);
+            let faulted = self.streams[i].is_faulted();
+            self.last_provisional = faulted;
             let out = f(&mut self.streams[i]);
+            if faulted {
+                self.streams.remove(i);
+            }
             self.evict_streams();
             return Some(out);
         }
@@ -351,11 +368,21 @@ impl Lexers {
                 self.streams[i..].rotate_left(1);
             }
             self.streams[back].reset(code);
-            f(&mut self.streams[back])
+            let faulted = self.streams[back].is_faulted();
+            self.last_provisional = faulted;
+            let out = f(&mut self.streams[back]);
+            if faulted {
+                self.streams.pop();
+            }
+            out
         } else {
             let mut cs = CachedStream::from_code(lang, code);
+            let faulted = cs.is_faulted();
+            self.last_provisional = faulted;
             let out = f(&mut cs);
-            self.streams.push(cs);
+            if !faulted {
+                self.streams.push(cs);
+            }
             out
         };
         self.evict_streams();
