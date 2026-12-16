@@ -39,7 +39,7 @@ pub(crate) fn with_decoded_copy_pixels<R>(decoded: &Decoded, f: impl FnOnce(Copy
         let (width, height, rgba) = blocks.decode_level_straight_rgba(0, decoded.gamut, true)?;
         return Some(f(CopyPixels::Straight { width, height, bytes: Cow::Owned(rgba) }));
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
     if decoded.intrinsic.is_none()
         && let Some(web) = decoded.mips.web_bitmap()
         && let Some((width, height, rgba)) = web.read_unmaterialized_straight_rgba()
@@ -66,7 +66,7 @@ pub(crate) fn decoded_to_rgba(decoded: &Decoded) -> Option<(u32, u32, Vec<u8>)> 
     if let Some(blocks) = decoded.blocks.as_deref() {
         return blocks.decode_level_straight_rgba(0, decoded.gamut, true);
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
     if decoded.intrinsic.is_none()
         && let Some(web) = decoded.mips.web_bitmap()
         && let Some(rgba) = web.read_unmaterialized_straight_rgba()
@@ -269,7 +269,7 @@ impl Image {
             if let Some(blocks) = decoded.blocks.as_deref() {
                 return blocks.decode_level_straight_rgba(0, decoded.gamut, false);
             }
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
             if let Some(web) = decoded.mips.web_bitmap()
                 && let Some(rgba) = web.read_unmaterialized_straight_rgba()
             {

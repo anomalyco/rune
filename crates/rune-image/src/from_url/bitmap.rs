@@ -21,7 +21,12 @@ const PNG_MAX_CHUNK_LEN: usize = 0x7FFF_FFFF;
 #[cfg_attr(
     not(any(
         test,
-        all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")
+        all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            feature = "web-browser",
+            not(target_feature = "atomics"),
+        )
     )),
     allow(dead_code)
 )]
@@ -168,10 +173,20 @@ fn bmp_proven_opaque(bytes: &[u8]) -> bool {
     compression == 0 && matches!(bpp, 1 | 4 | 8 | 24)
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    feature = "web-browser",
+    not(target_feature = "atomics"),
+))]
 pub(crate) use web::WebBitmap;
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    feature = "web-browser",
+    not(target_feature = "atomics"),
+))]
 mod web {
     use std::any::Any;
     use std::num::NonZeroU32;
@@ -308,6 +323,13 @@ mod web {
                 return None;
             }
             Some(arr.to_vec())
+        }
+
+        /// Returns `true` while the registered `ImageBitmap` is still live in the owning realm and
+        /// `mip0` has not been materialized yet (zero JS calls or staging-canvas allocation).
+        #[inline]
+        pub(crate) fn has_live_bitmap(&self) -> bool {
+            self.full.get().is_none() && self.bitmap_id().is_some()
         }
 
         /// Returns a boxed `wasm_bindgen::JsValue` (`ImageBitmap` or GPU-accelerated clamped

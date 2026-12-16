@@ -307,17 +307,23 @@ impl Renderer {
             }
         }
 
+        if !upload.has_external_gpu_source() {
+            return ExternalUpload::Unavailable;
+        }
+        // Create the destination texture before acquiring the external source so a synchronous JS
+        // throw from `createTexture` under `panic = "abort"` never leaves a staging canvas behind.
+        let texture = Self::external_standalone_image_texture(device, width, height, gpu_mips);
         let Some(raw_source) = upload.take_external_gpu_source(width, height) else {
             return ExternalUpload::Unavailable;
         };
-        // Bind the guard before `raw_source` so `raw_source` drops first and the temporary clamped
-        // staging canvas is always reset on every early return, error, or unwind.
+        // Bind the guard before `raw_source` so `raw_source` drops first on early return; also
+        // release explicitly right after the `catch`-wrapped copy so cleanup runs even under
+        // `panic = "abort"` (where JS throws do not unwind Rust `Drop` handlers).
         let release_guard = ReleaseGuard(upload);
         let raw_source = raw_source;
         let Some(source) = rune_gpu::ExternalImageSource::from_any_js(&*raw_source) else {
             return ExternalUpload::Unavailable;
         };
-        let texture = Self::external_standalone_image_texture(device, width, height, gpu_mips);
         let color_space = match gamut {
             rune_image::ColorGamut::DisplayP3 => rune_gpu::PredefinedColorSpace::DisplayP3,
             _ => rune_gpu::PredefinedColorSpace::Srgb,
@@ -326,29 +332,31 @@ impl Renderer {
         crate::upload::worker::note_texture_write();
         // `WebBitmap` is only created for provably opaque images (`A == 1.0`), where browser
         // `copyExternalImageToTexture` premultiplication matches linear-light premultiplication.
-        if queue
-            .try_copy_external_image_to_texture(
-                &rune_gpu::CopyExternalImageSourceInfo {
-                    source,
-                    origin: rune_gpu::Origin2d::ZERO,
-                    flip_y: false,
-                },
-                rune_gpu::CopyExternalImageDestInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: rune_gpu::Origin3d::ZERO,
-                    aspect: rune_gpu::TextureAspect::All,
-                    color_space,
-                    premultiplied_alpha: true,
-                },
-                rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            )
-            .is_err()
-        {
+        let copy_res = queue.try_copy_external_image_to_texture(
+            &rune_gpu::CopyExternalImageSourceInfo {
+                source,
+                origin: rune_gpu::Origin2d::ZERO,
+                flip_y: false,
+            },
+            rune_gpu::CopyExternalImageDestInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: rune_gpu::Origin3d::ZERO,
+                aspect: rune_gpu::TextureAspect::All,
+                color_space,
+                premultiplied_alpha: true,
+            },
+            rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        drop(raw_source);
+        upload.release_external_gpu_source();
+        std::mem::forget(release_guard);
+        if let Err(err) = copy_res {
+            web_sys::console::warn_1(
+                &format!("rune: copyExternalImageToTexture failed: {err}").into(),
+            );
             return ExternalUpload::Failed;
         }
-        drop(raw_source);
-        drop(release_guard);
         if gpu_mips > 1 {
             let needs_init = self
                 .uploads

@@ -27,7 +27,7 @@ pub(crate) struct MipChain {
     mip1: Option<Mip>,
     _base_lease: procwatch::Lease,
     sub: OnceLock<(Box<[Mip]>, procwatch::Lease)>,
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
     web: Option<Box<crate::from_url::bitmap::WebBitmap>>,
     single_level: bool,
 }
@@ -39,7 +39,7 @@ impl MipChain {
             mip1: None,
             _base_lease: procwatch::Lease::empty(&IMAGE_CACHES_GAUGE),
             sub: OnceLock::new(),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
             web: None,
             single_level: true,
         }
@@ -52,7 +52,7 @@ impl MipChain {
             mip1: None,
             _base_lease: lease,
             sub: OnceLock::new(),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
             web: None,
             single_level: false,
         }
@@ -66,7 +66,7 @@ impl MipChain {
             mip1: None,
             _base_lease: lease,
             sub: OnceLock::new(),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
             web: None,
             single_level: true,
         }
@@ -80,7 +80,7 @@ impl MipChain {
             mip1: Some(mip1),
             _base_lease: lease,
             sub: OnceLock::new(),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
             web: None,
             single_level: false,
         }
@@ -100,14 +100,14 @@ impl MipChain {
             mip1: None,
             _base_lease: lease,
             sub,
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
             web: None,
             single_level: false,
         }
     }
 
     /// Lazy browser `ImageBitmap`-backed mip chain with zero upfront CPU pixel allocation.
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
     pub(crate) fn from_web_bitmap(bitmap: crate::from_url::bitmap::WebBitmap) -> Self {
         let single_level = bitmap.is_single_level();
         Self {
@@ -120,7 +120,7 @@ impl MipChain {
         }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
     #[inline]
     pub(crate) fn web_bitmap(&self) -> Option<&crate::from_url::bitmap::WebBitmap> {
         self.web.as_deref()
@@ -129,7 +129,7 @@ impl MipChain {
     /// Base mip-0 dimensions without materializing lazy CPU pixels.
     #[inline]
     pub(crate) fn base_size(&self) -> Option<[u32; 2]> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
         if let Some(web) = &self.web {
             let [w, h] = web.size();
             return (w > 0 && h > 0).then_some([w, h]);
@@ -155,7 +155,7 @@ impl MipChain {
 
     #[inline]
     pub(crate) fn first(&self) -> Option<&Mip> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
         if self.web.is_some() {
             return self.get(0);
         }
@@ -187,7 +187,7 @@ impl MipChain {
     /// CPU pixel bytes currently allocated by this mip chain (eager levels plus materialized tail).
     #[inline]
     pub(crate) fn materialized_bytes(&self) -> usize {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
         if let Some(web) = &self.web {
             return web.materialized_bytes();
         }
@@ -205,7 +205,7 @@ impl MipChain {
 
     /// Borrows mip `level` zero-copy, lazily generating deferred sub-mips on first access.
     pub(crate) fn get(&self, level: usize) -> Option<&Mip> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
         if let Some(web) = &self.web {
             return web.get_mip(level);
         }

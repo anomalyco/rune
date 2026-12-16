@@ -46,6 +46,22 @@ impl StandaloneUpload {
         Some((mip.width, mip.height, mip.pixels.as_ref()))
     }
 
+    /// Returns `true` when this standalone upload currently holds a live external `ImageBitmap`
+    /// that can be acquired after destination texture creation without pre-allocating a staging
+    /// canvas.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[inline]
+    pub fn has_external_gpu_source(&self) -> bool {
+        #[cfg(all(feature = "web-browser", not(target_feature = "atomics")))]
+        {
+            self.decoded.mips.web_bitmap().is_some_and(|w| w.has_live_bitmap())
+        }
+        #[cfg(not(all(feature = "web-browser", not(target_feature = "atomics"))))]
+        {
+            false
+        }
+    }
+
     /// Returns a boxed `JsValue` (`ImageBitmap`, or a temporary GPU-accelerated scaled canvas when
     /// clamped below mip 0) for `Queue::copy_external_image_to_texture` without reading pixels back
     /// to CPU memory. Call [`Self::release_external_gpu_source`] immediately after the copy.
@@ -55,11 +71,11 @@ impl StandaloneUpload {
         target_w: u32,
         target_h: u32,
     ) -> Option<Box<dyn std::any::Any>> {
-        #[cfg(feature = "web-browser")]
+        #[cfg(all(feature = "web-browser", not(target_feature = "atomics")))]
         {
             self.decoded.mips.web_bitmap()?.take_external_gpu_source(target_w, target_h)
         }
-        #[cfg(not(feature = "web-browser"))]
+        #[cfg(not(all(feature = "web-browser", not(target_feature = "atomics"))))]
         {
             let _ = (target_w, target_h);
             None
@@ -69,7 +85,7 @@ impl StandaloneUpload {
     /// Releases any temporary clamped canvas allocated by [`Self::take_external_gpu_source`].
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub fn release_external_gpu_source(&self) {
-        #[cfg(feature = "web-browser")]
+        #[cfg(all(feature = "web-browser", not(target_feature = "atomics")))]
         if let Some(web) = self.decoded.mips.web_bitmap() {
             web.release_external_gpu_source();
         }
@@ -480,7 +496,7 @@ impl ImageAtlas {
         let meta = page.standalone_meta()?;
         let (decoded, _) = self.find_standalone_decoded(index)?;
         let level = meta.mip_level as usize;
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
         if let Some(web) = decoded.mips.web_bitmap()
             && decoded.mips.mip_dimensions(level) == Some((page.width, page.height))
             && let Some(rgba) = web.read_scaled_premul_rgba(level, page.width, page.height)

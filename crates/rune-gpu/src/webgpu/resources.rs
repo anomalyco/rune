@@ -23,7 +23,8 @@ use crate::types::{
 
 use super::bindings::{
     GpuBuffer, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
-    build_extent_3d, build_origin_2d, build_origin_3d, hot, js_error_message, js_obj, set_atom,
+    build_extent_3d, build_origin_2d, build_origin_3d, console_warn, hot, js_error_message, js_obj,
+    set_atom,
     set_bool, set_cached_str, set_f64, set_label, set_prop, set_u32, wasm_memory_buffer,
 };
 use super::cache::{Atom, texture_aspect_atom, with_atom, with_cached_str};
@@ -567,7 +568,9 @@ impl WebGpuQueue {
     /// Uploads a `VideoFrame`, `ImageBitmap`, `HtmlCanvasElement`, `OffscreenCanvas`, or
     /// `HtmlVideoElement` directly into `destination` with zero CPU pixel copy.
     pub fn copy_external_image_to_texture(&self, source: &CopyExternalImageSourceInfo, destination: CopyExternalImageDestInfo<&WebGpuTexture>, copy_size: Extent3d) {
-        self.try_copy_external_image_to_texture(source, destination, copy_size).ok();
+        if let Err(err) = self.try_copy_external_image_to_texture(source, destination, copy_size) {
+            console_warn(&format!("rune-gpu: copyExternalImageToTexture failed: {err}"));
+        }
     }
 
     /// Like [`Self::copy_external_image_to_texture`], returning `Err` instead of trapping when the

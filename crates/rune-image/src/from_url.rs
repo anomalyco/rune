@@ -69,6 +69,7 @@ extern "C" {
     #[wasm_bindgen(js_name = closeBitmap)]
     fn close_bitmap(id: u32);
     /// Reads straight-alpha sRGB RGBA8 bytes from live `ImageBitmap` `id` at `(out_w, out_h)`.
+    #[cfg_attr(target_feature = "atomics", allow(dead_code))]
     #[wasm_bindgen(catch, js_name = readBitmapRgba)]
     fn read_bitmap_rgba(
         id: u32,
@@ -77,6 +78,7 @@ extern "C" {
     ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
     /// Returns live `ImageBitmap` `id` directly when `(target_w, target_h)` matches its size, or a
     /// temporary GPU-accelerated 2D canvas blitted to `(target_w, target_h)` when clamped.
+    #[cfg_attr(target_feature = "atomics", allow(dead_code))]
     #[wasm_bindgen(catch, js_name = acquireBitmapGpuSource)]
     fn acquire_bitmap_gpu_source(
         id: u32,
@@ -84,6 +86,7 @@ extern "C" {
         target_h: u32,
     ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
     /// Releases any temporary clamped canvas allocated by `acquireBitmapGpuSource`.
+    #[cfg_attr(target_feature = "atomics", allow(dead_code))]
     #[wasm_bindgen(js_name = releaseBitmapGpuSource)]
     fn release_bitmap_gpu_source();
     /// Resolves to `[session, frameCount, repetitionCount]` via WebCodecs `ImageDecoder`, or
@@ -496,11 +499,17 @@ pub(super) async fn decode_and_land_in_browser(
     if !keep_going() {
         return None;
     }
-    // Restrict the zero-readback `ImageBitmap` fast path strictly to provably opaque stills:
-    // Rune's `Mip` contract uses linear-light premultiplication (`srgb_encode(C_linear * A)`),
-    // whereas browser `copyExternalImageToTexture` premultiplies in encoded sRGB (darkening
-    // translucent pixels). When `A == 1.0` everywhere the two are identical.
+    // Restrict the zero-readback `ImageBitmap` fast path to provably opaque stills on
+    // single-realm (`not(target_feature = "atomics")`) wasm32:
+    // - Rune's `Mip` contract uses linear-light premultiplication (`srgb_encode(C_linear * A)`),
+    //   whereas browser `copyExternalImageToTexture` premultiplies in encoded sRGB (identical only
+    //   when `A == 1.0` everywhere).
+    // - Under `+atomics`, each Web Worker owns an independent JS `liveBitmaps` module realm, so
+    //   disabling `allowBitmap` avoids leaking bitmaps dropped on another worker.
+    #[cfg(not(target_feature = "atomics"))]
     let proven_opaque = bitmap::header_proven_opaque(bytes);
+    #[cfg(target_feature = "atomics")]
+    let proven_opaque = false;
     let max_source_side = if max_raster_px.is_some() { limits.max_source_side() } else { limits.max_side() };
     let (rw, rh) = resize_target.unwrap_or((0, 0));
     let still = match browser_still_reply(
@@ -523,26 +532,35 @@ pub(super) async fn decode_and_land_in_browser(
     };
     match still {
         StillReply::Bitmap(w, h, id) => {
-            if !proven_opaque {
+            #[cfg(target_feature = "atomics")]
+            {
+                let _ = (w, h);
                 close_bitmap(id.get());
-                return Some(Err(ImageError(format!("{label}: bitmap fast path requires proven-opaque image"))));
+                return Some(Err(ImageError(format!("{label}: bitmap fast path is disabled with wasm atomics"))));
             }
-            // Wrap immediately so dropping on cancellation or budget failure closes the bitmap.
-            let web_bitmap = bitmap::WebBitmap::new(w, h, id, !limits.mips());
-            if !keep_going() {
-                return None;
+            #[cfg(not(target_feature = "atomics"))]
+            {
+                if !proven_opaque {
+                    close_bitmap(id.get());
+                    return Some(Err(ImageError(format!("{label}: bitmap fast path requires proven-opaque image"))));
+                }
+                // Wrap immediately so dropping on cancellation or budget failure closes the bitmap.
+                let web_bitmap = bitmap::WebBitmap::new(w, h, id, !limits.mips());
+                if !keep_going() {
+                    return None;
+                }
+                if w == 0 || h == 0 || !limits.fits(w, h, 4) {
+                    return Some(Err(ImageError(format!("{label}: exceeds pixel budget"))));
+                }
+                Some(Ok(Decoded {
+                    mips: crate::MipChain::from_web_bitmap(web_bitmap),
+                    blocks: None,
+                    motion: None,
+                    intrinsic: None,
+                    gamut: crate::ColorGamut::Srgb,
+                    opaque: true,
+                }))
             }
-            if w == 0 || h == 0 || !limits.fits(w, h, 4) {
-                return Some(Err(ImageError(format!("{label}: exceeds pixel budget"))));
-            }
-            Some(Ok(Decoded {
-                mips: crate::MipChain::from_web_bitmap(web_bitmap),
-                blocks: None,
-                motion: None,
-                intrinsic: None,
-                gamut: crate::ColorGamut::Srgb,
-                opaque: true,
-            }))
         }
         StillReply::Rgba(w, h, rgba) => {
             if !keep_going() {

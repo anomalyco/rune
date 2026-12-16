@@ -105,6 +105,8 @@ extern "C" {
     );
     #[wasm_bindgen(method, catch, js_name = copyExternalImageToTexture)]
     pub fn copy_external_image_to_texture(this: &GpuQueue, source: &Object, destination: &Object, copy_size: &Object) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_namespace = console, js_name = warn)]
+    pub(crate) fn console_warn(msg: &str);
 
     #[derive(Clone, Debug)]
     #[wasm_bindgen(js_name = GPUCanvasContext)]
