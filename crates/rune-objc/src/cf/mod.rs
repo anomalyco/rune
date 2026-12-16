@@ -1,6 +1,7 @@
 //! Minimal `CoreFoundation` ABI types, RAII [`CfRef`], common container and
 //! scalar bindings, and a toll-free bridged [`NSString`] helper.
 
+mod objects;
 mod string;
 mod sys;
 mod values;
@@ -82,6 +83,21 @@ impl<T> CfRef<T> {
     pub fn into_raw(self) -> *const T {
         let this = ManuallyDrop::new(self);
         this.ptr.as_ptr().cast_const()
+    }
+
+    /// Casts this owned pointer to another CoreFoundation type without changing
+    /// its retain count.
+    ///
+    /// # Safety
+    ///
+    /// The underlying object must be a valid instance of `U`. If `U: RefType`,
+    /// its pointer must satisfy [`RefType`]'s borrowing invariant.
+    #[inline]
+    pub unsafe fn cast<U>(self) -> CfRef<U> {
+        let this = ManuallyDrop::new(self);
+        CfRef {
+            ptr: this.ptr.cast::<U>(),
+        }
     }
 
     /// Returns this object's CoreFoundation runtime type ID (`CFGetTypeID`).

@@ -8,7 +8,7 @@ use core::ptr::{self, NonNull};
 use crate::cf::NSString;
 use crate::retained::Retained;
 
-#[cfg(any(feature = "quartz-core", feature = "metal"))]
+#[cfg(any(feature = "foundation", feature = "quartz-core", feature = "metal"))]
 use super::RefType;
 use super::{AnyObject, Class, Imp, Sel, msg_send_fn, msg_send_super_fn, objc_super};
 
@@ -163,12 +163,12 @@ unsafe impl Receiver for &NSString {
 /// Implementors must represent valid Objective-C object instances (never
 /// `AnyObject`, `Class`, `Retained<T>`, or `NSString`) whose pointer is
 /// ABI-compatible with `*mut AnyObject`.
-#[cfg(any(feature = "quartz-core", feature = "metal"))]
+#[cfg(any(feature = "foundation", feature = "quartz-core", feature = "metal"))]
 pub(crate) unsafe trait ObjcObject: RefType {}
 
-#[cfg(any(feature = "quartz-core", feature = "metal"))]
+#[cfg(any(feature = "foundation", feature = "quartz-core", feature = "metal"))]
 impl<T: ObjcObject> sealed::Sealed for &T {}
-#[cfg(any(feature = "quartz-core", feature = "metal"))]
+#[cfg(any(feature = "foundation", feature = "quartz-core", feature = "metal"))]
 // SAFETY: Shared reference to a live concrete Objective-C object wrapper.
 unsafe impl<T: ObjcObject> Receiver for &T {
     #[inline]
@@ -177,9 +177,9 @@ unsafe impl<T: ObjcObject> Receiver for &T {
     }
 }
 
-#[cfg(any(feature = "quartz-core", feature = "metal"))]
+#[cfg(any(feature = "foundation", feature = "quartz-core", feature = "metal"))]
 impl<T: ObjcObject> sealed::Sealed for &mut T {}
-#[cfg(any(feature = "quartz-core", feature = "metal"))]
+#[cfg(any(feature = "foundation", feature = "quartz-core", feature = "metal"))]
 // SAFETY: Exclusive reference to a live concrete Objective-C object wrapper.
 unsafe impl<T: ObjcObject> Receiver for &mut T {
     #[inline]

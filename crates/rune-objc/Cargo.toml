@@ -3,12 +3,15 @@ name = "rune-objc"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Zero-dependency, minimal Objective-C runtime, Clang block ABI, CoreFoundation, and Apple graphics/Metal bindings."
+description = "Zero-dependency, minimal Objective-C runtime, Clang block ABI, CoreFoundation, and opt-in Apple framework bindings."
 publish = false
 
 [features]
 default = []
+foundation = []
 core-graphics = []
+core-text = []
+core-video = []
 io-surface = []
 quartz-core = []
 metal = []

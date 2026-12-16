@@ -10,6 +10,10 @@ pub type CFTypeID = usize;
 pub type CFHashCode = usize;
 /// CoreFoundation signed index and count (`CFIndex`).
 pub type CFIndex = isize;
+/// CoreFoundation bitfield option flags (`CFOptionFlags`).
+pub type CFOptionFlags = usize;
+/// UTF-16 code unit (`UniChar`).
+pub type UniChar = u16;
 /// CoreFoundation boolean scalar (`MacTypes.h` `Boolean`, `unsigned char`).
 pub type Boolean = u8;
 /// CoreFoundation string encoding tag (`CFStringEncoding`).
@@ -64,6 +68,59 @@ impl CFRange {
     pub const fn new(location: CFIndex, length: CFIndex) -> Self {
         Self { location, length }
     }
+}
+
+/// Path style passed to `CFURL` path helpers (`CFURLPathStyle`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CFURLPathStyle(pub CFIndex);
+
+#[allow(non_upper_case_globals)]
+impl CFURLPathStyle {
+    /// POSIX slash-separated path (`kCFURLPOSIXPathStyle`).
+    pub const CFURLPOSIXPathStyle: Self = Self(0);
+    /// Legacy HFS colon-separated path (`kCFURLHFSPathStyle`).
+    pub const CFURLHFSPathStyle: Self = Self(1);
+    /// Windows backslash-separated path (`kCFURLWindowsPathStyle`).
+    pub const CFURLWindowsPathStyle: Self = Self(2);
+}
+
+/// Callback retaining `CFAllocatorContext.info`.
+pub type CFAllocatorRetainCallBack =
+    Option<unsafe extern "C-unwind" fn(*const c_void) -> *const c_void>;
+/// Callback releasing `CFAllocatorContext.info`.
+pub type CFAllocatorReleaseCallBack = Option<unsafe extern "C-unwind" fn(*const c_void)>;
+/// Callback copying a description of `CFAllocatorContext.info`.
+pub type CFAllocatorCopyDescriptionCallBack =
+    Option<unsafe extern "C-unwind" fn(*const c_void) -> CFStringRef>;
+/// Callback allocating memory for a custom `CFAllocator`.
+pub type CFAllocatorAllocateCallBack =
+    Option<unsafe extern "C-unwind" fn(CFIndex, CFOptionFlags, *mut c_void) -> *mut c_void>;
+/// Callback reallocating memory for a custom `CFAllocator`.
+pub type CFAllocatorReallocateCallBack = Option<
+    unsafe extern "C-unwind" fn(*mut c_void, CFIndex, CFOptionFlags, *mut c_void) -> *mut c_void,
+>;
+/// Callback deallocating memory for a custom `CFAllocator`.
+pub type CFAllocatorDeallocateCallBack =
+    Option<unsafe extern "C-unwind" fn(*mut c_void, *mut c_void)>;
+/// Callback reporting the preferred allocation size for a custom `CFAllocator`.
+pub type CFAllocatorPreferredSizeCallBack =
+    Option<unsafe extern "C-unwind" fn(CFIndex, CFOptionFlags, *mut c_void) -> CFIndex>;
+
+/// Configuration structure passed to [`CFAllocatorCreate`] (`CFAllocatorContext`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+#[allow(non_snake_case)]
+pub struct CFAllocatorContext {
+    pub version: CFIndex,
+    pub info: *mut c_void,
+    pub retain: CFAllocatorRetainCallBack,
+    pub release: CFAllocatorReleaseCallBack,
+    pub copyDescription: CFAllocatorCopyDescriptionCallBack,
+    pub allocate: CFAllocatorAllocateCallBack,
+    pub reallocate: CFAllocatorReallocateCallBack,
+    pub deallocate: CFAllocatorDeallocateCallBack,
+    pub preferredSize: CFAllocatorPreferredSizeCallBack,
 }
 
 macro_rules! opaque_cf_struct {
@@ -126,9 +183,29 @@ opaque_cf_type! {
     /// Opaque `CFRunLoop`.
     pub struct CFRunLoop;
 }
+opaque_cf_type! {
+    /// Opaque `CFURL`.
+    pub struct CFURL;
+}
+opaque_cf_type! {
+    /// Opaque `CFAttributedString`.
+    pub struct CFAttributedString;
+}
+opaque_cf_type! {
+    /// Opaque `CFSet`.
+    pub struct CFSet;
+}
+opaque_cf_type! {
+    /// Opaque `CFError`.
+    pub struct CFError;
+}
 opaque_cf_struct! {
     /// Opaque callback table for `CFArrayCreate` (passed via `&raw const kCFTypeArrayCallBacks`).
     pub struct CFArrayCallBacks;
+}
+opaque_cf_struct! {
+    /// Opaque callback table for `CFSetCreate` (passed via `&raw const kCFTypeSetCallBacks`).
+    pub struct CFSetCallBacks;
 }
 opaque_cf_struct! {
     /// Opaque key callback table for `CFDictionaryCreate`.
@@ -149,6 +226,10 @@ pub type CFDataRef = *const CFData;
 pub type CFBooleanRef = *const CFBoolean;
 pub type CFRunLoopRef = *const CFRunLoop;
 pub type CFRunLoopMode = CFStringRef;
+pub type CFURLRef = *const CFURL;
+pub type CFAttributedStringRef = *const CFAttributedString;
+pub type CFSetRef = *const CFSet;
+pub type CFErrorRef = *const CFError;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -157,6 +238,7 @@ unsafe extern "C" {
     pub static kCFBooleanTrue: CFBooleanRef;
     pub static kCFBooleanFalse: CFBooleanRef;
     pub static kCFTypeArrayCallBacks: CFArrayCallBacks;
+    pub static kCFTypeSetCallBacks: CFSetCallBacks;
     pub static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
     pub static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
     pub static kCFRunLoopDefaultMode: CFStringRef;
@@ -236,9 +318,60 @@ unsafe extern "C-unwind" {
 
     pub fn CFDataGetTypeID() -> CFTypeID;
     pub fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+    pub fn CFDataCreateWithBytesNoCopy(
+        allocator: CFAllocatorRef,
+        bytes: *const u8,
+        length: CFIndex,
+        bytes_deallocator: CFAllocatorRef,
+    ) -> CFDataRef;
     pub fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
     pub fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
     pub fn CFDataGetBytes(the_data: CFDataRef, range: CFRange, buffer: *mut u8);
+
+    pub fn CFAllocatorCreate(
+        allocator: CFAllocatorRef,
+        context: *mut CFAllocatorContext,
+    ) -> CFAllocatorRef;
+
+    pub fn CFURLGetTypeID() -> CFTypeID;
+    pub fn CFURLCreateWithFileSystemPath(
+        allocator: CFAllocatorRef,
+        file_path: CFStringRef,
+        path_style: CFURLPathStyle,
+        is_directory: Boolean,
+    ) -> CFURLRef;
+    pub fn CFURLCreateFromFileSystemRepresentation(
+        allocator: CFAllocatorRef,
+        buffer: *const u8,
+        buf_len: CFIndex,
+        is_directory: Boolean,
+    ) -> CFURLRef;
+    pub fn CFURLCopyFileSystemPath(an_url: CFURLRef, path_style: CFURLPathStyle) -> CFStringRef;
+    pub fn CFURLGetString(an_url: CFURLRef) -> CFStringRef;
+
+    pub fn CFAttributedStringGetTypeID() -> CFTypeID;
+    pub fn CFAttributedStringCreate(
+        alloc: CFAllocatorRef,
+        string: CFStringRef,
+        attributes: CFDictionaryRef,
+    ) -> CFAttributedStringRef;
+    pub fn CFAttributedStringGetString(a_str: CFAttributedStringRef) -> CFStringRef;
+    pub fn CFAttributedStringGetLength(a_str: CFAttributedStringRef) -> CFIndex;
+
+    pub fn CFSetGetTypeID() -> CFTypeID;
+    pub fn CFSetCreate(
+        allocator: CFAllocatorRef,
+        values: *const *const c_void,
+        num_values: CFIndex,
+        call_backs: *const CFSetCallBacks,
+    ) -> CFSetRef;
+    pub fn CFSetGetCount(the_set: CFSetRef) -> CFIndex;
+    pub fn CFSetContainsValue(the_set: CFSetRef, value: *const c_void) -> Boolean;
+
+    pub fn CFErrorGetTypeID() -> CFTypeID;
+    pub fn CFErrorGetDomain(err: CFErrorRef) -> CFStringRef;
+    pub fn CFErrorGetCode(err: CFErrorRef) -> CFIndex;
+    pub fn CFErrorCopyDescription(err: CFErrorRef) -> CFStringRef;
 
     pub fn CFRunLoopGetTypeID() -> CFTypeID;
     pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;

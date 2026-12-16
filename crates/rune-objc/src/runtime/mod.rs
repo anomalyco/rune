@@ -10,9 +10,9 @@ use core::marker::{PhantomData, PhantomPinned};
 use core::mem;
 use core::ptr::{self, NonNull};
 
-#[cfg(any(feature = "quartz-core", feature = "metal"))]
+#[cfg(any(feature = "foundation", feature = "quartz-core", feature = "metal"))]
 pub(crate) use dispatch::ObjcObject;
-pub use dispatch::{MsgArgs, Receiver, __send_msg, __send_msg_super};
+pub use dispatch::{__send_msg, __send_msg_super, MsgArgs, Receiver};
 
 /// Marker making opaque Objective-C / CoreFoundation structs `!Send`, `!Sync`,
 /// `!Unpin`, and `!Freeze` (interior-mutable behind shared references).
@@ -316,6 +316,43 @@ pub type CGPoint = NSPoint;
 pub type CGSize = NSSize;
 /// CoreGraphics alias for [`NSRect`].
 pub type CGRect = NSRect;
+
+/// Two-dimensional affine transformation matrix (`CGAffineTransform`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct CGAffineTransform {
+    pub a: CGFloat,
+    pub b: CGFloat,
+    pub c: CGFloat,
+    pub d: CGFloat,
+    pub tx: CGFloat,
+    pub ty: CGFloat,
+}
+
+impl CGAffineTransform {
+    /// The identity transform (`a = 1, d = 1`, all other entries `0`).
+    pub const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+
+    /// Creates a new affine transform matrix.
+    #[inline]
+    pub const fn new(
+        a: CGFloat,
+        b: CGFloat,
+        c: CGFloat,
+        d: CGFloat,
+        tx: CGFloat,
+        ty: CGFloat,
+    ) -> Self {
+        Self { a, b, c, d, tx, ty }
+    }
+}
 
 /// Contiguous range (`NSRange`).
 #[repr(C)]
