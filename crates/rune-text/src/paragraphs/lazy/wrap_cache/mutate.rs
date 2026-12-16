@@ -122,12 +122,14 @@ impl FixedWrapCache {
             self.stamp.doc_len = new_doc_len;
             return;
         }
-        let shift_bytes = self.shifts.capacity()
-            .max(self.shifts.len().saturating_add(2))
-            .saturating_mul(size_of::<WrapShiftSpan>());
-        let data_budget = payload_budget(max_bytes).saturating_sub(shift_bytes);
+        let budget = payload_budget(max_bytes);
         let row_cap_bytes = self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>());
         let run_cap_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
+        let shift_cap_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
+        let want_shift_bytes = self.shifts.capacity()
+            .max(self.shifts.len().saturating_add(2).min(MAX_WRAP_SHIFTS))
+            .saturating_mul(size_of::<WrapShiftSpan>());
+        let data_budget = budget.saturating_sub(want_shift_bytes);
         let kept_runs = self.runs.len() - (d_hi - d_lo);
         let max_runs = (data_budget / 8)
             .min(data_budget.saturating_sub(row_cap_bytes))
@@ -139,11 +141,21 @@ impl FixedWrapCache {
         );
         let max_rows = data_budget.saturating_sub(next_run_bytes) / size_of::<FixedWrapRow>();
         new_rows.truncate(max_rows.saturating_sub(kept_rows));
+        let next_row_bytes = row_cap_bytes.max(
+            kept_rows.saturating_add(new_rows.len()).saturating_mul(size_of::<FixedWrapRow>()),
+        );
+        let shift_remaining = budget
+            .saturating_sub(next_row_bytes)
+            .saturating_sub(next_run_bytes)
+            .saturating_sub(shift_cap_bytes);
+        let max_shift_cap = self.shifts.capacity()
+            .saturating_add(shift_remaining / size_of::<WrapShiftSpan>())
+            .min(MAX_WRAP_SHIFTS);
         let can_lazy = old_doc_len <= i32::MAX as usize && new_doc_len <= i32::MAX as usize;
         if can_lazy
             && let Ok(delta_i32) = i32::try_from(delta)
-            && let Some(next_shifts) = try_splice_shifts(
-                &self.shifts,
+            && try_splice_shifts(
+                &mut self.shifts,
                 self.rows.len(),
                 self.runs.len(),
                 r_lo,
@@ -153,11 +165,11 @@ impl FixedWrapCache {
                 d_hi,
                 new_runs.len(),
                 delta_i32,
+                max_shift_cap,
             )
         {
             splice_exact(&mut self.rows, r_lo, r_hi, new_rows);
             splice_exact(&mut self.runs, d_lo, d_hi, new_runs);
-            self.shifts = next_shifts;
             self.stamp.doc_len = new_doc_len;
             return;
         }
@@ -347,11 +359,18 @@ impl FixedWrapCache {
     pub(in crate::paragraphs::lazy) fn row_capacity(&self) -> usize {
         self.rows.capacity()
     }
+
+    #[cfg(test)]
+    pub(in crate::paragraphs::lazy) fn shift_capacity(&self) -> usize {
+        self.shifts.capacity()
+    }
 }
+
+const MAX_SHIFT_BUF: usize = MAX_WRAP_SHIFTS + 2;
 
 #[allow(clippy::too_many_arguments)]
 fn try_splice_shifts(
-    shifts: &[WrapShiftSpan],
+    shifts: &mut Vec<WrapShiftSpan>,
     old_rows_len: usize,
     old_runs_len: usize,
     r_lo: usize,
@@ -361,27 +380,39 @@ fn try_splice_shifts(
     d_hi: usize,
     d_ins: usize,
     delta: i32,
-) -> Option<Vec<WrapShiftSpan>> {
+    max_shift_cap: usize,
+) -> bool {
     if shifts.is_empty() && delta == 0 {
-        return Some(Vec::new());
+        return true;
     }
     let new_rows_len = old_rows_len - (r_hi - r_lo) + r_ins;
     let new_runs_len = old_runs_len - (d_hi - d_lo) + d_ins;
-    let r_diff = isize::try_from(r_ins).ok()?.checked_sub(isize::try_from(r_hi - r_lo).ok()?)?;
-    let d_diff = isize::try_from(d_ins).ok()?.checked_sub(isize::try_from(d_hi - d_lo).ok()?)?;
-    let (r_lo_u, d_lo_u) = (u32::try_from(r_lo).ok()?, u32::try_from(d_lo).ok()?);
-    let (r_new_hi_u, d_new_hi_u) = (u32::try_from(r_lo + r_ins).ok()?, u32::try_from(d_lo + d_ins).ok()?);
-    let mut out = Vec::new();
-    out.reserve_exact(shifts.len().saturating_add(2));
-    let push = |out: &mut Vec<WrapShiftSpan>, fr: u32, fd: u32, db: i32| -> bool {
-        if let Some(last) = out.last_mut() {
+    let (Some(r_diff), Some(d_diff)) = (
+        isize::try_from(r_ins).ok().and_then(|v| v.checked_sub(isize::try_from(r_hi - r_lo).ok()?)),
+        isize::try_from(d_ins).ok().and_then(|v| v.checked_sub(isize::try_from(d_hi - d_lo).ok()?)),
+    ) else {
+        return false;
+    };
+    let (Ok(r_lo_u), Ok(d_lo_u), Ok(r_new_hi_u), Ok(d_new_hi_u)) = (
+        u32::try_from(r_lo),
+        u32::try_from(d_lo),
+        u32::try_from(r_lo + r_ins),
+        u32::try_from(d_lo + d_ins),
+    ) else {
+        return false;
+    };
+    let mut buf = [WrapShiftSpan { from_row: 0, from_run: 0, d_byte: 0 }; MAX_SHIFT_BUF];
+    let mut len = 0usize;
+    let mut push = |fr: u32, fd: u32, db: i32| -> bool {
+        if len > 0 {
+            let last = &mut buf[len - 1];
             if fr < last.from_row || fd < last.from_run {
                 return false;
             }
             if last.from_row == fr && last.from_run == fd {
                 last.d_byte = db;
-                if out.len() >= 2 && out[out.len() - 2].d_byte == db {
-                    out.pop();
+                if len >= 2 && buf[len - 2].d_byte == db {
+                    len -= 1;
                 }
                 return true;
             }
@@ -389,49 +420,78 @@ fn try_splice_shifts(
                 return true;
             }
         }
-        out.push(WrapShiftSpan { from_row: fr, from_run: fd, d_byte: db });
+        if len >= MAX_SHIFT_BUF {
+            return false;
+        }
+        buf[len] = WrapShiftSpan { from_row: fr, from_run: fd, d_byte: db };
+        len += 1;
         true
     };
     let mut d_base = 0i32;
-    for &s in shifts {
+    for &s in shifts.iter() {
         let (fr, fd) = (s.from_row as usize, s.from_run as usize);
         if (fr < r_lo && fd > d_lo) || (fd < d_lo && fr > r_lo) {
-            return None;
+            return false;
         }
-        if fr <= r_lo && fd <= d_lo && (fr < r_lo || fd < d_lo) && !push(&mut out, s.from_row, s.from_run, s.d_byte) {
-            return None;
+        if fr <= r_lo && fd <= d_lo && (fr < r_lo || fd < d_lo) && !push(s.from_row, s.from_run, s.d_byte) {
+            return false;
         }
         if fr <= r_hi && fd <= d_hi {
             d_base = s.d_byte;
         }
     }
-    if (r_ins > 0 || d_ins > 0) && !push(&mut out, r_lo_u, d_lo_u, 0) {
-        return None;
+    if (r_ins > 0 || d_ins > 0) && !push(r_lo_u, d_lo_u, 0) {
+        return false;
     }
-    if !push(&mut out, r_new_hi_u, d_new_hi_u, d_base.checked_add(delta)?) {
-        return None;
+    let Some(tail_d) = d_base.checked_add(delta) else {
+        return false;
+    };
+    if !push(r_new_hi_u, d_new_hi_u, tail_d) {
+        return false;
     }
-    for &s in shifts {
+    for &s in shifts.iter() {
         let (fr, fd) = (s.from_row as usize, s.from_run as usize);
         if fr > r_hi || fd > d_hi {
             if fr < r_hi || fd < d_hi {
-                return None;
+                return false;
             }
-            let nfr = u32::try_from(fr.checked_add_signed(r_diff)?).ok()?;
-            let nfd = u32::try_from(fd.checked_add_signed(d_diff)?).ok()?;
-            let ndb = s.d_byte.checked_add(delta)?;
-            if !push(&mut out, nfr, nfd, ndb) {
-                return None;
+            let (Some(nfr), Some(nfd), Some(ndb)) = (
+                fr.checked_add_signed(r_diff).and_then(|v| u32::try_from(v).ok()),
+                fd.checked_add_signed(d_diff).and_then(|v| u32::try_from(v).ok()),
+                s.d_byte.checked_add(delta),
+            ) else {
+                return false;
+            };
+            if !push(nfr, nfd, ndb) {
+                return false;
             }
         }
     }
-    while out.first().is_some_and(|s| s.d_byte == 0) {
-        out.remove(0);
+    let mut start = 0usize;
+    while start < len && buf[start].d_byte == 0 {
+        start += 1;
     }
-    while out.last().is_some_and(|s| (s.from_row as usize) >= new_rows_len && (s.from_run as usize) >= new_runs_len) {
-        out.pop();
+    while len > start
+        && (buf[len - 1].from_row as usize) >= new_rows_len
+        && (buf[len - 1].from_run as usize) >= new_runs_len
+    {
+        len -= 1;
     }
-    (out.len() <= MAX_WRAP_SHIFTS).then_some(out)
+    let final_len = len - start;
+    if final_len > MAX_WRAP_SHIFTS {
+        return false;
+    }
+    if final_len > shifts.capacity() {
+        if final_len > max_shift_cap {
+            return false;
+        }
+        shifts.clear();
+        shifts.reserve_exact(final_len);
+    } else {
+        shifts.clear();
+    }
+    shifts.extend_from_slice(&buf[start..len]);
+    true
 }
 
 fn fresh_from_staged(stamp: WrapCacheStamp, staged: WrapStage) -> Option<Rc<RefCell<FixedWrapCache>>> {

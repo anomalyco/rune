@@ -620,6 +620,39 @@ fn stage_and_merge_stay_bounded_under_small_cap_for_100k_tab_rows() {
     assert!(updated.borrow().heap_bytes() <= cap_plus_one);
     assert_eq!(updated.borrow().run_count(), 0);
     assert!(updated.borrow().run_capacity() <= 1);
+
+    // Nonzero edit delta (+1 byte) on a cache full of rows with shifts.capacity() == 0 must
+    // materialize shifts in place with zero allocation and shift downstream row offsets accurately.
+    let mut nz_stage = WrapStage::with_max_bytes(cap_exact);
+    for i in 0..max_rows {
+        nz_stage.push_row(2 + i * 2, 1, m, false, false);
+    }
+    let mut nz_cache = FixedWrapCache::empty_with_stamp(stamp);
+    nz_cache.merge_staged_with_cap(nz_stage, cap_exact);
+    let before_snap = nz_cache.row_snapshot();
+    assert_eq!(before_snap.len(), max_rows);
+    assert_eq!(nz_cache.shift_capacity(), 0);
+    assert_eq!(nz_cache.heap_bytes(), cap_exact);
+
+    let nz_rc = Rc::new(std::cell::RefCell::new(nz_cache));
+    let stamp_after = WrapCacheStamp::from_cfg(1_000_001, 0x55aa, 1, 0, cfg);
+    let nz_updated = super::finish_layout_wrap_cache(
+        Some(nz_rc),
+        Some((stamp, stamp_after)),
+        Some((0, 0, 1)),
+        WrapStage::with_max_bytes(cap_exact),
+    )
+    .expect("updated nonzero-delta cache");
+    {
+        let c = nz_updated.borrow();
+        assert_eq!(c.shift_capacity(), 0, "full-of-rows nonzero edit must not allocate WrapShiftSpan");
+        assert_eq!(c.shift_count(), 0);
+        assert_eq!(c.run_capacity(), 0);
+        assert!(c.heap_bytes() <= cap_exact, "heap_bytes {} > {cap_exact}", c.heap_bytes());
+        assert_eq!(c.gauge_bytes(), c.heap_bytes());
+        let expected: Vec<_> = before_snap.iter().map(|&(s, l, n)| (s + 1, l, n)).collect();
+        assert_eq!(c.row_snapshot(), expected, "downstream row offsets must shift by +1 in place");
+    }
 }
 
 #[test]
