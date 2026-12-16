@@ -11,8 +11,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use rune_base64::STANDARD;
 
 use crate::model::{
     Checksum, DeliveryMode, Payload, TargetArch, TargetOs, UpdateError, UpdateOffer,

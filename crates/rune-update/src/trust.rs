@@ -458,8 +458,7 @@ pub fn verify_signature_strict(
         not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
     ))]
     {
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD;
+        use rune_base64::STANDARD;
 
         if public_keys.is_empty() {
             return Err(UpdateError::verification(
@@ -590,8 +589,7 @@ pub fn public_key_from_secret(secret_key: &[u8; 32]) -> [u8; 32] {
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 pub fn sign_message(secret_key: &[u8; 32], message: &[u8]) -> String {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
+    use rune_base64::STANDARD;
 
     STANDARD.encode(crate::ed25519::sign_message(secret_key, message))
 }

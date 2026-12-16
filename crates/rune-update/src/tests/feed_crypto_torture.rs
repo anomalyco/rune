@@ -10,8 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use rune_base64::STANDARD;
 use sha2::{Digest as _, Sha256, Sha512};
 
 use super::loopback_server::{FaultBehavior, LoopbackFaultServer};

@@ -3138,7 +3138,6 @@ version = "0.1.0"
 name = "rune-update"
 version = "0.0.1"
 dependencies = [
- "base64",
  "bidiff",
  "bipatch",
  "block2",
@@ -3148,6 +3147,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-foundation",
+ "rune-base64",
  "rune-core",
  "rune-deflate",
  "rustix",

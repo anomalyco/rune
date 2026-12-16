@@ -17,7 +17,7 @@ net = ["runtime", "dep:ureq", "dep:libc", "dep:schannel", "dep:security-framewor
 tar-zst = ["runtime", "dep:zstd"]
 delta = ["runtime", "dep:bipatch", "dep:zstd"]
 diff = ["delta", "dep:bidiff", "zstd?/zstdmt"]
-ed25519 = ["runtime", "dep:base64"]
+ed25519 = ["runtime", "dep:rune-base64"]
 ed25519-sign = ["ed25519", "dep:zeroize"]
 manifest-sign = ["ed25519-sign", "dep:getrandom", "dep:zeroize"]
 local-tx = [
@@ -32,7 +32,7 @@ local-tx = [
     "dep:windows-sys",
 ]
 packaging = ["local-tx", "tar-zst", "diff", "manifest-sign"]
-electron-yaml = ["runtime", "dep:base64"]
+electron-yaml = ["runtime", "dep:rune-base64"]
 native-dialog = ["dep:windows-sys"]
 authenticode = ["runtime", "dep:windows-sys"]
 win-install = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:rune-deflate", "dep:rune-core", "dep:windows-sys"]
@@ -60,10 +60,10 @@ serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
-base64 = { version = "0.23", optional = true }
 bidiff = { version = "1.0.0", optional = true }
 bipatch = { version = "1.0.0", optional = true }
 getrandom = { version = "0.4", optional = true }
+rune-base64 = { workspace = true, optional = true }
 rune-deflate = { workspace = true, default-features = false, optional = true }
 sha2 = { version = "0.10", optional = true }
 ureq = { version = "3", default-features = false, optional = true }
