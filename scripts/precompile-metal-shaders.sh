@@ -146,7 +146,7 @@ if ! RUNE_GPU_BACKEND=metal RUNE_DISABLE_METALLIB=1 RUNE_METAL_CAPTURE="$cap" ca
 fi
 
 process_capture() {
-python3 - "$cap" "$1" <<'PY'
+python3 - "$cap" "$1" "$builtin_only" <<'PY'
 import pathlib, shutil, subprocess, sys
 
 cap = pathlib.Path(sys.argv[1])
@@ -424,10 +424,50 @@ staged_outputs.append((
     f"{len(buckets['core_ios']['rows'])} pipelines)",
 ))
 
+staged_rs = [str(staged) for staged, _, _ in staged_outputs if staged.suffix == ".rs"]
+rustfmt = shutil.which("rustfmt")
+if rustfmt and staged_rs:
+    subprocess.run([rustfmt, "--edition", "2024", *staged_rs], check=True)
+
+if sys.argv[3] == "0":
+    tmp = cap.parent
+    staged_outputs.extend([
+        (tmp / "uber_native.metallib", pathlib.Path("crates/rune-render/src/shaders/uber_native.metallib"), (tmp / "uber_native.msg").read_text().rstrip("\n")),
+        (tmp / "metallib_hash.rs", pathlib.Path("crates/rune-render/src/uber/metallib_hash.rs"), ""),
+        (tmp / "uber_windfoil_native.metallib", pathlib.Path("crates/rune-render/src/shaders/uber_windfoil_native.metallib"), ""),
+        (tmp / "windfoil_hash.rs", pathlib.Path("crates/rune-render/src/uber/windfoil_hash.rs"), "wrote crates/rune-render/src/shaders/uber_windfoil.metallib and uber_windfoil_native.metallib"),
+    ])
+
+backup = cap / "backup"
+backups = []
 for staged, dest, message in staged_outputs:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(staged), str(dest))
-    print(message)
+    bak = None
+    if dest.exists() or dest.is_symlink():
+        bak = backup / dest
+        bak.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(dest), str(bak), follow_symlinks=False)
+    backups.append((staged, dest, message, bak))
+
+moved = []
+try:
+    for staged, dest, _, bak in backups:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        moved.append((dest, bak))
+        shutil.move(str(staged), str(dest))
+except BaseException:
+    for dest, bak in reversed(moved):
+        try:
+            if bak is not None:
+                shutil.move(str(bak), str(dest))
+            elif dest.exists() or dest.is_symlink():
+                dest.unlink()
+        except OSError as err:
+            print(f"warning: failed to restore {dest}: {err}", file=sys.stderr)
+    raise
+shutil.rmtree(backup, ignore_errors=True)
+for _, _, message, _ in backups:
+    if message:
+        print(message)
 PY
 }
 
@@ -445,21 +485,3 @@ for target in "macosx:$native_flags" "iphoneos:$ios_flags" "iphonesimulator:$sim
 done
 
 process_capture emit
-
-if [ "$builtin_only" -eq 0 ]; then
-    mv -f "$tmp/uber_native.metallib" crates/rune-render/src/shaders/uber_native.metallib
-    mv -f "$tmp/metallib_hash.rs" crates/rune-render/src/uber/metallib_hash.rs
-    mv -f "$tmp/uber_windfoil_native.metallib" crates/rune-render/src/shaders/uber_windfoil_native.metallib
-    mv -f "$tmp/windfoil_hash.rs" crates/rune-render/src/uber/windfoil_hash.rs
-    cat "$tmp/uber_native.msg"
-    echo "wrote crates/rune-render/src/shaders/uber_windfoil.metallib and uber_windfoil_native.metallib"
-fi
-
-if command -v rustfmt >/dev/null 2>&1; then
-    rustfmt --edition 2024 \
-        crates/rune-gpu/src/metal/builtin_table.rs \
-        crates/rune-gpu/src/metal/effects_table.rs \
-        crates/rune-fx/src/metal_table.rs \
-        crates/rune-light/src/metal_table.rs \
-        crates/rune-media/src/native_surface/metal_table.rs
-fi
