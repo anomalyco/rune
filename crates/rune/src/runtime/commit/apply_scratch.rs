@@ -215,6 +215,7 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) exit_parent_map: HashMap<usize, usize>,
     /// Reusable `(old_parent_idx, rank) -> next_live_id` map for multi-parent `plan_exit_slots`.
     pub(in crate::runtime) exit_next_by_parent: HashMap<(usize, (i16, u8)), NodeId>,
+    pub(in crate::runtime) departing_glides: crate::runtime::motion::tracks::DepartingGlides,
 }
 
 /// Registered virtual-list ownership for a scroll viewport (`scroll_path`), populated at commit.
@@ -284,6 +285,10 @@ impl CommitState {
     pub(crate) fn unseen_sweep_runs(&self) -> u64 {
         self.apply_scratch.unseen.sweep_runs
     }
+    #[cfg(test)] #[inline] pub(crate) fn unseen_visited_nodes(&self) -> u64 { self.apply_scratch.unseen.visited_nodes }
+    #[cfg(test)] #[inline] pub(crate) fn old_finder_map_builds(&self) -> usize { self.apply_scratch.old_finder.map_builds() }
+    #[cfg(test)] #[inline] pub(crate) fn old_finder_indexed_nodes(&self) -> u64 { self.apply_scratch.old_finder.indexed_nodes() }
+    #[cfg(test)] #[inline] pub(crate) fn unseen_last_old_at(&self, i: usize) -> Option<usize> { self.apply_scratch.unseen.olds.get(i).copied().flatten() }
 
     #[cfg(test)]
     #[inline]
@@ -372,16 +377,13 @@ impl ApplyScratch {
         self.next_summary.rest_clear();
         shrink_set(&mut self.entering_ids, 16);
         crate::runtime::rest::shrink_map(&mut self.virtual_scroll_owners, 16);
-        self.exit_live_slots.clear();
-        crate::runtime::rest::shrink_map(&mut self.exit_live_slots, 16);
-        self.exit_slots_prev.clear();
-        crate::runtime::rest::shrink_map(&mut self.exit_slots_prev, 16);
+        self.exit_live_slots.clear(); crate::runtime::rest::shrink_map(&mut self.exit_live_slots, 16);
+        self.exit_slots_prev.clear(); crate::runtime::rest::shrink_map(&mut self.exit_slots_prev, 16);
         shrink_clear(&mut self.exit_slot_parents, 16);
         shrink_clear(&mut self.exit_next_ranked, 16);
-        self.exit_parent_map.clear();
-        crate::runtime::rest::shrink_map(&mut self.exit_parent_map, 16);
-        self.exit_next_by_parent.clear();
-        crate::runtime::rest::shrink_map(&mut self.exit_next_by_parent, 16);
+        self.exit_parent_map.clear(); crate::runtime::rest::shrink_map(&mut self.exit_parent_map, 16);
+        self.exit_next_by_parent.clear(); crate::runtime::rest::shrink_map(&mut self.exit_next_by_parent, 16);
+        self.departing_glides.clear(); crate::runtime::rest::shrink_map(&mut self.departing_glides, 16);
     }
 
     pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
@@ -429,6 +431,7 @@ impl ApplyScratch {
             + self.exit_next_ranked.capacity() * size_of::<((i16, u8), NodeId)>()
             + self.exit_parent_map.capacity() * (size_of::<(usize, usize)>() + 1)
             + self.exit_next_by_parent.capacity() * (size_of::<((usize, (i16, u8)), NodeId)>() + 1)
+            + self.departing_glides.capacity() * (size_of::<(NodeId, crate::runtime::motion::tracks::DepartingGlide)>() + 1)
             + self.prev_summary.estimated_bytes()
             + self.next_summary.estimated_bytes()
     }

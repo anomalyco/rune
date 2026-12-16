@@ -653,7 +653,7 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
     assert!(old_nodes[span_start + 1].is_moved_stub());
     assert!(!old_nodes[span_start + input_rel].is_moved_stub());
     let span = [ReusedSpan { new_start: 0, old_start: span_start, len: span_len, same_path: true, moved: false }];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &span);
+    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &span, &mut Default::default());
     assert!(old_nodes[span_start..span_start + span_len].iter().all(|n| !n.is_moved_stub()));
     assert_eq!(old_nodes[span_start + 1].path.as_ptr() as usize, old_sib_ptr);
     assert_eq!(old_nodes[span_start + input_rel].epoch, old_input_epoch, "cloned input kept intact in old_nodes");

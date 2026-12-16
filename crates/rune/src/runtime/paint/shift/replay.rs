@@ -185,7 +185,7 @@ pub(super) fn rebase_shifted_metadata(
     let (has_sticky, has_mods, row_dy_empty) = (rt.tree.has_sticky, !rt.paint.keep.inh_mods.is_empty(), rt.paint.row_dy.is_empty());
     let use_shifted_cold_cache = plan.has_scroll_err && (plan.flags & HAS_NON_UNIFORM_SCROLL_CHILD) == 0
         && row_dy_empty && !has_hover && !shift_round && !plan.group_rect_moved && !plan.fade_origin_changed
-        && !has_self_contain && !(plan.ddx != 0.0 && plan.contain_x_shifted);
+        && !plan.growth_bottom_changed && !has_self_contain && !(plan.ddx != 0.0 && plan.contain_x_shifted);
     let shift_cold_key = if use_shifted_cold_cache { shifted_cold_cache_key(plan) } else { [0; 6] };
     let fast_clean_child_key = !has_clip && !has_layer && !has_hover && !has_round
         && !plan.group_rect_moved && !plan.fade_origin_changed && plan.contain == 0
@@ -275,7 +275,7 @@ pub(super) fn rebase_shifted_metadata(
             };
             let shift_contain_x = plan.ddx != 0.0 && (plan.contain_x_shifted || d < self_contain_end);
             let shift_node_round = shift_round && d < round_end;
-            if has_hover || shift_node_round || plan.group_rect_moved || plan.fade_origin_changed || shift_contain_x || cold_opt.is_some() {
+            if has_hover || shift_node_round || plan.group_rect_moved || plan.fade_origin_changed || plan.growth_bottom_changed || shift_contain_x || cold_opt.is_some() {
                 let mut cold = cold_opt.unwrap_or_else(|| if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] });
                 if has_hover || plan.group_rect_moved {
                     let n = &nodes[idx];
@@ -288,7 +288,13 @@ pub(super) fn rebase_shifted_metadata(
                         if pc == 0 { inh::DEFAULT_GROUP_RECT } else { paint.inh_cold[pc as usize - 1].group_rect }
                     };
                 }
-                if plan.fade_origin_changed { (cold.fade_origin, cold.paint_fade_origin) = (plan.outer_fade_origin, plan.outer_paint_fade_origin); }
+                if plan.fade_origin_changed {
+                    for e in 0..4 {
+                        if cold.fade[e] != 0.0 { cold.fade_origin[e] = plan.outer_fade_origin[e]; }
+                        if cold.paint_fade[e] != 0.0 { cold.paint_fade_origin[e] = plan.outer_paint_fade_origin[e]; }
+                    }
+                }
+                if plan.growth_bottom_changed { cold.growth_bottom = plan.outer_growth_bottom; }
                 if shift_contain_x {
                     cold.snap_steady[0] = shift_offset(cold.snap_steady[0], plan.ddx, s, pow2);
                     cold.snap_contain[0] = shift_offset(cold.snap_contain[0], plan.ddx, s, pow2);
@@ -382,6 +388,7 @@ pub(super) fn rebase_shifted_metadata(
             ps.inh_base = plan.inh_base;
             (root_origin_id, plan.inh_full)
         } else {
+            ps.inh_base ^= plan.growth_bottom_base_xor;
             let pr = parent_idx.unwrap();
             let (o_new, full) = if !plan.has_scroll_err {
                 let prev_origin = resolve_shift_origin(&k.prev_shift_origins, ps.origin_id);

@@ -564,7 +564,7 @@ impl CommitState {
         mut measured: Measured,
         retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
-        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused);
+        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused, &mut self.apply_scratch.departing_glides);
         measured.nodes.clear();
         *spare_nodes = measured.nodes;
         if let Some(mut pending) = measured.memo_flattened {
@@ -626,7 +626,7 @@ impl RuntimeCore {
         }
         self.note_drawn_rows();
         self.capture_resize_proportions(tx); self.capture_reflow_caret(tx);
-        self.commit.apply_scratch.released_layouts.clear();
+        self.commit.apply_scratch.released_layouts.clear(); self.commit.apply_scratch.departing_glides.clear();
         self.edit.selectable.unfroze_dirty = false;
         self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);

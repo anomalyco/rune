@@ -106,6 +106,50 @@ impl BitVec {
         self.words[idx >> 6] |= u64::from(val) << (idx & 63);
     }
 
+    /// True when every bit in `0..self.len` is `1` (word-at-a-time scan).
+    #[inline]
+    pub(in crate::runtime) fn all_ones(&self) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        let full = self.len >> 6;
+        if self.words[..full].iter().any(|&w| w != u64::MAX) {
+            return false;
+        }
+        let rem = self.len & 63;
+        rem == 0 || self.words[full] == ((1u64 << rem) - 1)
+    }
+
+    /// True when every bit in `0..self.len` is `0` (word-at-a-time scan).
+    #[inline]
+    pub(in crate::runtime) fn all_zeros(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    /// True when any bit in `start..end` is `1` (word-at-a-time scan).
+    #[inline]
+    pub(in crate::runtime) fn any_in_range(&self, start: usize, end: usize) -> bool {
+        let end = end.min(self.len);
+        if start >= end {
+            return false;
+        }
+        let first_word = start >> 6;
+        let last_word = (end - 1) >> 6;
+        let lo_mask = !0u64 << (start & 63);
+        let hi_shift = end & 63;
+        let hi_mask = if hi_shift == 0 { !0u64 } else { (1u64 << hi_shift) - 1 };
+        if first_word == last_word {
+            return (self.words[first_word] & lo_mask & hi_mask) != 0;
+        }
+        if (self.words[first_word] & lo_mask) != 0 {
+            return true;
+        }
+        if self.words[first_word + 1..last_word].iter().any(|&w| w != 0) {
+            return true;
+        }
+        (self.words[last_word] & hi_mask) != 0
+    }
+
     #[inline]
     pub(in crate::runtime) fn iter_ones(&self) -> BitVecOnes<'_> {
         BitVecOnes { words: &self.words, word_idx: 0, cur: 0 }

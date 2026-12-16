@@ -64,6 +64,7 @@ fn compute_child_layout(
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
     released: Option<&mut text_layout::ReleasedTextMap>,
+    departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) {
     if let Some(released) = released {
         text_layout::compute_layout_with_trailing_live(
@@ -88,6 +89,7 @@ fn compute_child_layout(
             text,
             scale,
             trailing_sizes,
+            departing_glides,
         );
     }
 }
@@ -106,9 +108,10 @@ pub(in crate::runtime) fn measure_auto_line_widgets_mut(
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
+    departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) -> bool {
     let len = nodes.len();
-    measure_auto_line_widgets_in_range(taffy, nodes, tables, text, scale, trailing_sizes, None, 0..len)
+    measure_auto_line_widgets_in_range(taffy, nodes, tables, text, scale, trailing_sizes, None, departing_glides, 0..len)
 }
 
 /// Like [`measure_auto_line_widgets_mut`], recording released text layouts on re-measured leaves
@@ -132,6 +135,7 @@ pub(in crate::runtime) fn measure_auto_line_widgets_recording(
         scale,
         trailing_sizes,
         Some(released),
+        None,
         0..len,
     )
 }
@@ -148,6 +152,7 @@ pub(in crate::runtime) fn reconcile_detached_auto_widgets(
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
     mut released: Option<&mut text_layout::ReleasedTextMap>,
+    mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
     child_idx: usize,
     sub_end: usize,
     room: Size<AvailableSpace>,
@@ -169,6 +174,7 @@ pub(in crate::runtime) fn reconcile_detached_auto_widgets(
             scale,
             trailing_sizes,
             released.as_deref_mut(),
+            departing_glides.as_deref_mut(),
             range.clone(),
         ) {
             break;
@@ -183,6 +189,7 @@ pub(in crate::runtime) fn reconcile_detached_auto_widgets(
             scale,
             trailing_sizes,
             released.as_deref_mut(),
+            departing_glides.as_deref_mut(),
         );
     }
 }
@@ -196,6 +203,7 @@ fn measure_auto_line_widgets_in_range(
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
     mut released: Option<&mut text_layout::ReleasedTextMap>,
+    mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
     range: Range<usize>,
 ) -> bool {
     if range.is_empty() {
@@ -248,6 +256,7 @@ fn measure_auto_line_widgets_in_range(
                     scale,
                     trailing_sizes,
                     released.as_deref_mut(),
+                    departing_glides.as_deref_mut(),
                 );
                 reconcile_detached_auto_widgets(
                     taffy,
@@ -257,6 +266,7 @@ fn measure_auto_line_widgets_in_range(
                     scale,
                     trailing_sizes,
                     released.as_deref_mut(),
+                    departing_glides.as_deref_mut(),
                     child_idx,
                     sub_end,
                     room,

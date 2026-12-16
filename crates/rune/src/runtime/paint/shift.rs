@@ -78,8 +78,6 @@ impl Default for ShiftRec {
     }
 }
 
-
-
 /// Local paint-loop facts for node `i` passed into `keep_painted`.
 #[derive(Clone, Copy)]
 pub(in crate::runtime) struct ShiftNode {
@@ -95,6 +93,8 @@ pub(in crate::runtime) struct ShiftNode {
     pub(in crate::runtime) hover_owner: bool,
     pub(in crate::runtime) group_hidden: bool,
     pub(in crate::runtime) effective_opacity: f32,
+    pub(in crate::runtime) unclamped_r3: f32,
+    pub(in crate::runtime) sc: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -144,6 +144,9 @@ pub(super) struct ShiftPlan {
     pub(super) edge_clipped: bool,
     pub(super) origin_rebase_y: f32,
     pub(super) snap_shift_int_delta: i64,
+    pub(super) outer_growth_bottom: Option<f32>,
+    pub(super) growth_bottom_changed: bool,
+    pub(super) growth_bottom_base_xor: u64,
 }
 
 #[inline(always)]
@@ -235,9 +238,19 @@ pub(super) fn plan(
     let r = k.prev[o];
     let sr = k.prev_shift[o];
     let sr_origin = k.prev_origin_of(sr);
-    if sr.inh_base != inh_base {
-        return None;
-    }
+    let old_parent = rt.tree.nodes[i].parent().map(|p| k.old[p] as usize);
+    let (pinh_clip, pinh_paint_clip) = pinh_clips;
+    let (old_outer_clip, old_outer_paint_clip, old_entering_cold) = match old_parent {
+        Some(po) => {
+            let ph = k.inh[po];
+            let (pc_c, pc_pc) = k.prev_inh_clips_of(&ph);
+            let oc = ph.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
+            (pc_c, pc_pc, oc)
+        }
+        None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT),
+    };
+    let (growth_bottom_changed, growth_bottom_base_xor) =
+        contain::match_growth_bottom_base(sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom)?;
     let pmod = rt.paint.inh_mod_of(pinh);
     if pmod.scale != 1.0
         || pcold.anchor != pcold.anchor_to
@@ -335,17 +348,6 @@ pub(super) fn plan(
     {
         return None;
     }
-    let old_parent = rt.tree.nodes[i].parent().map(|p| k.old[p] as usize);
-    let (pinh_clip, pinh_paint_clip) = pinh_clips;
-    let (old_outer_clip, old_outer_paint_clip, old_entering_cold) = match old_parent {
-        Some(po) => {
-            let ph = k.inh[po];
-            let (pc_c, pc_pc) = k.prev_inh_clips_of(&ph);
-            let oc = ph.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-            (pc_c, pc_pc, oc)
-        }
-        None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT),
-    };
     let (old_group_rect, old_fade_origin, old_paint_fade_origin) = (
         old_entering_cold.group_rect,
         old_entering_cold.fade_origin,
@@ -390,7 +392,7 @@ pub(super) fn plan(
     if !group_rect_rigid && (pcold.group_hidden || (sr.flags & INNER_GROUP_HIDDEN) != 0) {
         return None;
     }
-    if ddx == 0.0 && ddy == 0.0 && origin_rebase_y == 0.0 && !clip_changed && !group_rect_moved && !fade_origin_changed {
+    if ddx == 0.0 && ddy == 0.0 && origin_rebase_y == 0.0 && !clip_changed && !group_rect_moved && !fade_origin_changed && !growth_bottom_changed {
         return None;
     }
     // Scroll offsets (`st.drawn`, `st.drawn_x`) sit on the 1/64 px grid; outside compensated
@@ -472,6 +474,14 @@ pub(super) fn plan(
         return None;
     }
 
+    if growth_bottom_changed {
+        if !contain::growth_bottom_shift_ok(
+            sr, old_entering_cold.growth_bottom, old_cold.growth_bottom, pcold.growth_bottom,
+            old_paint_fade_origin[3], pcold.paint_fade_origin[3], rt.paint.row_mask_at(i) < 0.0, ddy_px, shift_y,
+        ) { return None; }
+    } else if (old_entering_cold.growth_bottom.is_some() || pcold.growth_bottom.is_some())
+        && !contain::growth_bottom_bounds_ok(sr, old_entering_cold.growth_bottom, pcold.growth_bottom, ddy_px, shift_y)
+    { return None; }
     let contain_plan = contain::verify_shift(
         rt, sr, sr_origin, pinh, pcold, old_entering_cold, old_h.rigid[0],
         (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
@@ -587,6 +597,9 @@ pub(super) fn plan(
         edge_clipped,
         origin_rebase_y,
         snap_shift_int_delta,
+        outer_growth_bottom: pcold.growth_bottom,
+        growth_bottom_changed,
+        growth_bottom_base_xor,
     })
 }
 

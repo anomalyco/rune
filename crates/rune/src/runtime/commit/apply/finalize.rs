@@ -291,6 +291,7 @@ impl RuntimeCore {
             scratch.next_summary.warm_mount_whole(next_summary.mount_whole.len());
         }
         scratch.prev_summary = next_summary;
+        scratch.departing_glides.clear();
         scratch.last_apply_scene_gen = Some(self.scene.mutation_gen());
         self.commit.apply_scratch = scratch;
         let had_reused = !memo_reused.is_empty();

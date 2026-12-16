@@ -10,6 +10,26 @@ enum Path {
     Append { dx: f32 },
 }
 
+/// Pre-commit layout snapshot of a moved `WrapGlide`-eligible text node, recorded lazily right
+/// before measurement or text layout drops/overwrites it so `ReusedSpan::moved` stays `true`.
+pub(in crate::runtime) type DepartingGlide =
+    (Rc<BrokenParagraph>, crate::TextStyle, Align);
+pub(in crate::runtime) type DepartingGlides = rune_core::fx::FxHashMap<NodeId, DepartingGlide>;
+
+/// Records `n`'s current `glide_layout` before a commit pass drops or overwrites it. Keeps the
+/// earliest snapshot per `NodeId` across multi-pass measurement retries.
+#[inline]
+pub(in crate::runtime) fn record_departing_glide(glides: &mut DepartingGlides, n: &Node) {
+    if n.vis.reflow_motion
+        && let Some(layout) = n.glide_layout()
+        && let Some(spec) = n.text_spec()
+    {
+        glides
+            .entry(n.id)
+            .or_insert_with(|| (layout.clone(), spec.style.clone(), spec.align));
+    }
+}
+
 pub(in crate::runtime) struct WrapGlide {
     target: Rc<BrokenParagraph>,
     path: Path,
@@ -80,21 +100,47 @@ fn clusters(l: &BrokenParagraph, bytes: usize, mut visit: impl FnMut(usize, [f32
 }
 
 impl MotionState {
-    pub(in crate::runtime) fn track_wrap(&mut self, n: &Node, old: Option<&Node>, frame: MRect, scale: f32, incoming: bool) {
+    pub(in crate::runtime) fn track_wrap(
+        &mut self,
+        n: &Node,
+        old: Option<&Node>,
+        frame: MRect,
+        scale: f32,
+        incoming: bool,
+        departing_glides: &DepartingGlides,
+    ) {
         let prev = self.wrap_glides.remove(&n.id);
         let Some(old) = old else { return };
-        let (Some(source), Some(target)) = (old.glide_layout(), n.glide_layout()) else { return };
-        let (Some(before), Some(spec)) = (old.text_spec(), n.text_spec()) else { return };
-        let (a, b) = (before.content_str(), spec.content_str());
-        if before.style != spec.style || before.align != spec.align || (a != b && !(incoming && b.starts_with(a))) { return; }
-        let end = [n.local.w, n.local.h];
-        let mut prev = match prev.filter(|g| Rc::ptr_eq(source, &g.target)) {
-            Some(g) if g.matches(n) => {
-                self.wrap_glides.insert(n.id, g);
+        if let Some(g) = prev.as_ref() && g.matches(n) {
+            self.wrap_glides.insert(n.id, prev.unwrap());
+            return;
+        }
+        let Some(target) = n.glide_layout() else { return };
+        let Some(spec) = n.text_spec() else { return };
+        let b = spec.content_str();
+        let (source, a) = if let Some(src) = old.glide_layout() {
+            let Some(before) = old.text_spec() else { return };
+            if before.style != spec.style || before.align != spec.align { return; }
+            let a = before.content_str();
+            if a != b && !(incoming && b.starts_with(a)) { return; }
+            (src, a)
+        } else if old.is_moved_stub() {
+            if let Some((src, style, align)) = departing_glides.get(&n.id) {
+                if *style != spec.style || *align != spec.align { return; }
+                (src, b)
+            } else if prev.as_ref().is_some_and(|g| Rc::ptr_eq(target, &g.target)) {
+                (target, b)
+            } else {
+                if n.vis.glide_wrap && spec.align == Align::Start {
+                    self.reflow_widths.remove(&n.id);
+                }
                 return;
             }
-            g => g,
+        } else {
+            return;
         };
+        let end = [n.local.w, n.local.h];
+        let mut prev = prev.filter(|g| Rc::ptr_eq(source, &g.target));
         let mut cuts = prev.as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.cuts));
         if a != b { cuts.push(a.len() as u32); }
         let single = source.len() == 1 && target.len() == 1;

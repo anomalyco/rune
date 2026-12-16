@@ -266,8 +266,9 @@ pub(in crate::runtime) fn measure_trailing_children_mut(
     tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
+    departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) -> Vec<(usize, [f32; 2])> {
-    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, None)
+    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, None, departing_glides)
 }
 
 /// Like [`measure_trailing_children_mut`], recording released leaves for in-place `live_size`.
@@ -279,7 +280,7 @@ pub(in crate::runtime) fn measure_trailing_children_recording(
     scale: f32,
     released: &mut text_layout::ReleasedTextMap,
 ) -> Vec<(usize, [f32; 2])> {
-    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, Some(released))
+    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, Some(released), None)
 }
 
 fn measure_trailing_children_mut_inner(
@@ -289,6 +290,7 @@ fn measure_trailing_children_mut_inner(
     text: &mut TextSystem,
     scale: f32,
     mut released: Option<&mut text_layout::ReleasedTextMap>,
+    mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) -> Vec<(usize, [f32; 2])> {
     let mut sizes = collect_trailing_parents(nodes);
     if sizes.is_empty() {
@@ -303,7 +305,7 @@ fn measure_trailing_children_mut_inner(
             if let Some(released) = released.as_deref_mut() {
                 text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &sizes[k + 1..], released);
             } else {
-                text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, tables, text, scale, &sizes[k + 1..]);
+                text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, tables, text, scale, &sizes[k + 1..], departing_glides.as_deref_mut());
             }
             let l = taffy.box_layout(child_taffy);
             [l.w.max(0.0), l.h.max(0.0)]

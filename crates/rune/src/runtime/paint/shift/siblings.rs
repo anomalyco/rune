@@ -83,12 +83,12 @@ pub(in crate::runtime::paint::keep) fn copy_shifted_or_siblings(
     let (prev_vp, cur_vp) = (k.prev_vp, k.vp);
     let vp_edges = super::super::reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
     let clip_edges = super::super::reclip::changed_edges(plan.old_outer_clip, plan.outer_clip, plan.old_outer_paint_clip, plan.outer_paint_clip);
-    let (old_group_rect, old_fade_origin, old_paint_fade_origin) = match k.inh.get(k.old[parent] as usize) {
+    let (old_group_rect, old_fade_origin, old_paint_fade_origin, old_growth_bottom) = match k.inh.get(k.old[parent] as usize) {
         Some(&ph) => {
             let oc = ph.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-            (oc.group_rect, oc.fade_origin, oc.paint_fade_origin)
+            (oc.group_rect, oc.fade_origin, oc.paint_fade_origin, oc.growth_bottom)
         }
-        None => (inh::DEFAULT_GROUP_RECT, NO_CLIP, NO_CLIP),
+        None => (inh::DEFAULT_GROUP_RECT, NO_CLIP, NO_CLIP, None),
     };
     let fade_edges = super::super::reclip::fade_origin_changed_edges(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
     let check_edges = clip_edges | fade_edges | vp_edges;
@@ -146,7 +146,10 @@ pub(in crate::runtime::paint::keep) fn copy_shifted_or_siblings(
             || next_end > n
             || (r_next.end as usize - next_o) != (next_end - next)
             || r_next_inst[0] != inst_hi
-            || sr_next.inh_base != plan.inh_base
+            || (sr_next.inh_base ^ plan.growth_bottom_base_xor) != plan.inh_base
+            || (plan.growth_bottom_changed && rt.paint.row_mask_at(next) >= 0.0)
+            || ((old_growth_bottom.is_some() || plan.outer_growth_bottom.is_some())
+                && !contain::growth_bottom_bounds_ok(sr_next, old_growth_bottom, plan.outer_growth_bottom, plan.ddy_px, plan.shift_y))
             || sr_next.contain != 0
             || (sr_next.flags & HAS_OUTLINE_GLYPH) != 0
             || k.prev_origin_of(sr_next).map(f32::to_bits) != first_origin_bits

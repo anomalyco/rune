@@ -399,9 +399,9 @@ pub(super) fn apply_hairline_and_growth_card_cold(
     s: f32,
     r: &mut [f32; 4],
     r_exact: &mut [f32; 4],
-) -> (f32, bool) {
+) -> (f32, bool, f32) {
     let Some(cold) = n.vis.cold.get() else {
-        return (1.0, false);
+        return (1.0, false, r[3]);
     };
     let hairline_alpha = if cold.hairline {
         let (hr, a) = pixel_snap::hairline(*r, r_paint_exact);
@@ -410,6 +410,7 @@ pub(super) fn apply_hairline_and_growth_card_cold(
     } else {
         1.0
     };
+    let unclamped_r3 = r[3];
     if let Some([inset_b, min_h]) = cold.growth_card
         && !n.instant_changes()
         && let Some(gb) = growth_bottom
@@ -419,9 +420,9 @@ pub(super) fn apply_hairline_and_growth_card_cold(
             r[3] = target_b;
             r_exact[3] = target_b;
         }
-        return (hairline_alpha, gb >= r[1]);
+        return (hairline_alpha, gb >= r[1], unclamped_r3);
     }
-    (hairline_alpha, false)
+    (hairline_alpha, false, unclamped_r3)
 }
 
 #[cold]

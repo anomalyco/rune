@@ -37,7 +37,7 @@ impl Measurement<'_> {
                 copy.clear_run_layout();
                 copy.clear_tabular_layout();
                 nodes.push(copy);
-            } else if slot.has_table_overflow() || slot.glide_layout().is_some() {
+            } else if slot.has_table_overflow() {
                 let mut n = Node::clone_moved(slot);
                 n.set_virtual_mount(false);
                 nodes.push(n);
@@ -120,7 +120,7 @@ impl Measurement<'_> {
             Some(text_epoch),
         );
         if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move(&nodes) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             reused.clear();
             self.memo.reused_scratch = reused;
             nodes.clear();
@@ -380,7 +380,7 @@ impl Measurement<'_> {
             let mut trailing_sizes = if has_trailing == Some(false) {
                 Vec::new()
             } else {
-                let sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
+                let sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale, Some(self.departing_glides));
                 if has_trailing.is_none() {
                     has_trailing = Some(!sizes.is_empty());
                 }
@@ -388,7 +388,7 @@ impl Measurement<'_> {
             };
             {
                 let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
-                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
                 // If synchronous fallback registration (e.g. a prewarmed CJK/script cache hit)
                 // advanced `text_epoch` mid-pass, earlier text leaves and reused memos were
                 // measured in the old fonts; re-dirty text leaves and re-measure in the new fonts.
@@ -398,9 +398,9 @@ impl Measurement<'_> {
                     text_epoch = now_epoch;
                     dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
                     if has_trailing != Some(false) {
-                        trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
+                        trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale, Some(self.departing_glides));
                     }
-                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
                 }
                 let mut solve_room = room;
                 if self.content_sizing.fits_width()
@@ -413,7 +413,7 @@ impl Measurement<'_> {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
                 }
                 // `aspect_fit` elements laid out filling their room; fix each at the largest box
                 // at its ratio inside it and lay out again, so siblings and alignment follow.
@@ -429,17 +429,17 @@ impl Measurement<'_> {
                     has_aspect_fit = refit;
                 }
                 if refit {
-                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
                 }
                 // Auto-height `El::line_widget` children measure at their enclosing text field's
                 // resolved content width and feed the measured height back into paragraph gaps on
                 // the same frame.
                 if has_auto_line_widgets != Some(false) {
                     for _ in 0..3 {
-                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes, Some(self.departing_glides)) {
                             break;
                         }
-                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
                     }
                 }
             }
@@ -469,13 +469,13 @@ impl Measurement<'_> {
             let fit_ran = place_summary.has_above_fit
                 && self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles);
             if fit_ran {
-                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
                 if has_auto_line_widgets != Some(false) {
                     for _ in 0..3 {
-                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes, Some(self.departing_glides)) {
                             break;
                         }
-                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
                     }
                 }
                 applied_culls = eager_scroll_cull::mark_deferred_rows(
@@ -544,7 +544,7 @@ impl Measurement<'_> {
                     carried
                 };
                 if kept_valid {
-                    if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
+                    if has_inline { inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides); }
                     continue;
                 }
                 let reflow_relaid = reflow.is_some();
@@ -555,7 +555,7 @@ impl Measurement<'_> {
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                         if reused_old.is_some() { bumped_reused_epoch = true; }
                         if has_inline {
-                            inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                            inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides);
                             if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
                         }
                         continue;
@@ -566,6 +566,7 @@ impl Measurement<'_> {
                         bumped_reused_epoch = true;
                     }
                 } else {
+                    tracks::record_departing_glide(self.departing_glides, &nodes[i]);
                     text_layout::release_non_paragraph_layout(&mut nodes[i]);
                 }
                 lay_out_text(text, &mut nodes[i], self.tables, w, scale);
@@ -574,7 +575,7 @@ impl Measurement<'_> {
                     if reused_old.is_some() { bumped_reused_epoch = true; }
                 }
                 if has_inline {
-                    inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                    inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides);
                     if reflow_relaid {
                         inline::bump_inline_descendant_epochs(&mut nodes, i);
                         if reused_old.is_some() { bumped_reused_epoch = true; }

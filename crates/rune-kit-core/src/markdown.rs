@@ -490,6 +490,8 @@ mod streaming_chunk_tests;
 #[cfg(test)]
 mod streaming_motion_tests;
 #[cfg(test)]
+mod streaming_table_perf_tests;
+#[cfg(test)]
 mod style_tests;
 #[cfg(test)]
 mod table_tests;

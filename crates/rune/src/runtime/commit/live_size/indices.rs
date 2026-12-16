@@ -334,7 +334,7 @@ pub(super) fn measure_auto_line_widgets(
             released,
         )
     } else {
-        inline::measure_auto_line_widgets_mut(taffy, nodes, tables, text, scale, trailing_sizes)
+        inline::measure_auto_line_widgets_mut(taffy, nodes, tables, text, scale, trailing_sizes, None)
     }
 }
 

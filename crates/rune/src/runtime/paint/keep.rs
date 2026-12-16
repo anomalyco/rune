@@ -321,6 +321,7 @@ pub(super) use inh::inh_key;
 pub(super) use inh::inh_keys;
 pub(super) use scan::inh_keys_for;
 pub(super) use shift::inh_key_from_base;
+pub(in crate::runtime::paint) use shift::contain::mix_growth_bottom;
 
 impl RuntimeCore {
     /// Whether this paint copies what it can, from the window's shared state, and if so which
