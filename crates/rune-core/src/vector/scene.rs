@@ -308,13 +308,23 @@ impl VectorGroup {
                 }
                 range_wake = Some(end);
             } else {
-                if t > end + f32_time_eps(end) {
+                let start_eps = f32_time_eps(start);
+                let end_eps = f32_time_eps(end);
+                if t > end + end_eps {
                     return TrackActivity::HoldUntil(end);
                 }
-                if t <= start + f32_time_eps(start) {
+                if t + end_eps >= end {
+                    return TrackActivity::Changing;
+                }
+                if t + start_eps < start {
                     return TrackActivity::Static;
                 }
-                range_wake = Some(start);
+                if start > 0.0 {
+                    if t <= start + start_eps {
+                        return TrackActivity::Changing;
+                    }
+                    range_wake = Some(start);
+                }
             }
         }
         let mut act = self
