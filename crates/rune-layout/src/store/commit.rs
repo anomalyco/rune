@@ -6,10 +6,13 @@ use crate::style::LayoutStyle;
 use crate::types::Display;
 
 use super::slot::{
-    BoxLayout, CHILD_LEN_MASK, COMMIT_DIRTY_BIT, HAS_CTX_BIT, MUTATED_BIT, SlotId, SlotMeta,
-    reserve_quarter_octave,
+    ANCESTORS_STALE_BIT, BoxLayout, CHILD_LEN_MASK, COMMIT_DIRTY_BIT, HAS_CTX_BIT, MUTATED_BIT,
+    SlotId, SlotMeta, reserve_quarter_octave,
 };
-use super::{CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent};
+use super::{
+    CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent, attach_children,
+    detach_children,
+};
 
 pub(super) enum ReconcileMode<'a> {
     Live { force_measure_dirty: bool },
@@ -264,6 +267,19 @@ impl LayoutStore {
                 &self.curr_children[old_start..old_start + old_len as usize] != new_kids
             }
         };
+        if kids_changed {
+            let old_arena = if first_visit {
+                self.prev_children.as_slice()
+            } else {
+                self.curr_children.as_slice()
+            };
+            detach_children(&mut self.parents, old_arena, s, old_start, old_len as usize);
+        }
+        if child_len > 0
+            && let Some(new_kids) = self.child_scratch.get(child_mark..)
+        {
+            attach_children(&mut self.parents, s, new_kids);
+        }
         let child_start = if child_len == 0 {
             self.curr_children.len() as u32
         } else if !first_visit && !kids_changed {
@@ -299,18 +315,24 @@ impl LayoutStore {
             }
         };
         let was_mutated = self.meta[idx].has_mutated();
+        let ancestors_stale = self.meta[idx].has_ancestors_stale();
         let was_commit_dirty = self.meta[idx].is_commit_dirty();
         let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
         let track_grids = !self.uniform_grids.is_empty();
 
-        let (dirty, now_commit_dirty) = match mode {
+        let (dirty, now_commit_dirty, now_ancestors_stale) = match mode {
             ReconcileMode::Live { .. } => {
-                let dirty = style_changed || kids_changed || measure_changed || children_dirty;
+                let dirty = style_changed
+                    || kids_changed
+                    || measure_changed
+                    || children_dirty
+                    || ancestors_stale
+                    || (was_mutated && self.caches[idx].is_empty());
                 if dirty {
                     self.caches[idx]
                         .clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
                 }
-                (dirty, was_commit_dirty || (dirty && track_grids))
+                (dirty, was_commit_dirty || (dirty && track_grids), false)
             }
             ReconcileMode::Parked(warm) => {
                 if track_grids {
@@ -341,7 +363,7 @@ impl LayoutStore {
                         .clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
                     true
                 };
-                (dirty, was_commit_dirty || track_grids)
+                (dirty, was_commit_dirty || track_grids, ancestors_stale && !dirty)
             }
         };
 
@@ -350,7 +372,8 @@ impl LayoutStore {
             len_and_flags: child_len
                 | if has_measure { HAS_CTX_BIT } else { 0 }
                 | if now_mutated { MUTATED_BIT } else { 0 }
-                | if now_commit_dirty { COMMIT_DIRTY_BIT } else { 0 },
+                | if now_commit_dirty { COMMIT_DIRTY_BIT } else { 0 }
+                | if now_ancestors_stale { ANCESTORS_STALE_BIT } else { 0 },
         };
         if now_mutated && !was_mutated {
             self.mutated_slots.push(s);
@@ -365,6 +388,7 @@ impl LayoutStore {
                     || style_changed
                     || kids_changed
                     || measure_changed
+                    || ancestors_stale
                     || slot_display != Display::Grid
                     || child_len == 0
                 {
@@ -481,6 +505,7 @@ impl LayoutStore {
             self.born_commit[idx] = self.commit_gen;
             self.node_idx[idx] = node_idx;
             self.slot_keys[idx] = key;
+            self.parents[idx] = UNMOUNTED;
         } else {
             reserve_quarter_octave(&mut self.meta, 1);
             reserve_quarter_octave(&mut self.styles, 1);
@@ -491,6 +516,7 @@ impl LayoutStore {
             reserve_quarter_octave(&mut self.born_commit, 1);
             reserve_quarter_octave(&mut self.node_idx, 1);
             reserve_quarter_octave(&mut self.slot_keys, 1);
+            reserve_quarter_octave(&mut self.parents, 1);
             self.meta.push(meta);
             self.styles.push(style);
             self.caches.push(cache);
@@ -500,6 +526,13 @@ impl LayoutStore {
             self.born_commit.push(self.commit_gen);
             self.node_idx.push(node_idx);
             self.slot_keys.push(key);
+            self.parents.push(UNMOUNTED);
+        }
+        if child_len > 0
+            && let Some(end) = (child_start as usize).checked_add(child_len as usize)
+            && let Some(kids) = self.curr_children.get(child_start as usize..end)
+        {
+            attach_children(&mut self.parents, s, kids);
         }
         reserve_quarter_octave(&mut self.curr_live_slots, 1);
         self.curr_live_slots.push(s);

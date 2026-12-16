@@ -6,7 +6,9 @@ use crate::cache::{CompactCache, NO_OVERFLOW};
 use crate::style::LayoutStyle;
 use crate::types::DetailedLayoutInfo;
 
-use super::slot::{BoxLayout, MUTATED_BIT, SlotId, SlotMeta, reserve_quarter_octave};
+use super::slot::{
+    ANCESTORS_STALE_BIT, BoxLayout, MUTATED_BIT, SlotId, SlotMeta, reserve_quarter_octave,
+};
 use super::tables::{
     KeyMap, PtrSet, detailed_grid_info_bytes, hash_set_bytes, key_map_bytes, key_map_usable_cap,
     remap_key_map, shrink_key_map,
@@ -33,7 +35,7 @@ impl LayoutStore {
     fn drain_mutated_slots(&mut self) {
         for idx in self.mutated_slots.drain(..) {
             if let Some(m) = self.meta.get_mut(idx as usize) {
-                m.len_and_flags &= !MUTATED_BIT;
+                m.len_and_flags &= !(MUTATED_BIT | ANCESTORS_STALE_BIT);
             }
         }
         self.committed_free_len = self.free.len();
@@ -78,6 +80,7 @@ impl LayoutStore {
         let mut new_born = Vec::with_capacity(cap);
         let mut new_node_idx = Vec::with_capacity(cap);
         let mut new_slot_keys = Vec::with_capacity(cap);
+        let mut new_parents = Vec::with_capacity(cap);
         let mut new_live_slots = Vec::with_capacity(cap);
         let mut new_zero_key_slot = None;
         let new_dense_cap = new_meta.capacity().saturating_mul(2).max(256);
@@ -110,6 +113,7 @@ impl LayoutStore {
             new_born.push(store.born_commit[oi]);
             new_node_idx.push(me);
             new_slot_keys.push(key);
+            new_parents.push(store.parents[oi]);
             new_live_slots.push(new_s);
             if key == 0 {
                 new_zero_key_slot = Some(new_s);
@@ -146,6 +150,11 @@ impl LayoutStore {
         for c in &mut self.curr_children {
             *c = remap_table.get(*c as usize).copied().unwrap_or(UNMOUNTED);
         }
+        for p in &mut new_parents {
+            if *p != UNMOUNTED {
+                *p = remap_table.get(*p as usize).copied().unwrap_or(UNMOUNTED);
+            }
+        }
         self.mutated_slots.retain_mut(|old_s| {
             if let Some(&new_s) = remap_table.get(*old_s as usize) && new_s != UNMOUNTED {
                 *old_s = new_s;
@@ -172,6 +181,7 @@ impl LayoutStore {
         self.born_commit = new_born;
         self.node_idx = new_node_idx;
         self.slot_keys = new_slot_keys;
+        self.parents = new_parents;
         self.curr_live_slots = new_live_slots;
         self.prev_live_slots.clear();
         self.zero_key_slot = new_zero_key_slot;
@@ -199,6 +209,7 @@ impl LayoutStore {
         shrink_vec(&mut self.born_commit, idle_rest, cap);
         shrink_vec(&mut self.node_idx, idle_rest, cap);
         shrink_vec(&mut self.slot_keys, idle_rest, cap);
+        shrink_vec(&mut self.parents, idle_rest, cap);
     }
 
     fn trim_auxiliary_buffers(&mut self, idle_rest: bool, already_remapped: bool) {
@@ -320,6 +331,7 @@ impl LayoutStore {
             self.born_commit.clear();
             self.node_idx.clear();
             self.slot_keys.clear();
+            self.parents.clear();
             self.dense_by_key.clear();
             self.free.clear();
             self.mutated_slots.clear();
@@ -364,6 +376,7 @@ impl LayoutStore {
             self.born_commit.truncate(n);
             self.node_idx.truncate(n);
             self.slot_keys.truncate(n);
+            self.parents.truncate(n);
             let committed_len = self.committed_free_len.min(self.free.len());
             let mut kept_committed = 0usize;
             let mut idx = 0usize;
@@ -410,7 +423,7 @@ impl LayoutStore {
             + size_of::<CompactCache>()
             + size_of::<BoxLayout>()
             + size_of::<u64>() * 2
-            + size_of::<u32>() * 3;
+            + size_of::<u32>() * 4;
         let inline_buffer_bytes = self.meta.capacity() * size_of::<SlotMeta>()
             + self.styles.capacity() * size_of::<LayoutStyle>()
             + self.caches.capacity() * size_of::<CompactCache>()
@@ -422,6 +435,7 @@ impl LayoutStore {
             + (self.cache_overflow.capacity()
                 + self.born_commit.capacity()
                 + self.node_idx.capacity()
+                + self.parents.capacity()
                 + self.prev_children.capacity()
                 + self.curr_children.capacity()
                 + self.child_scratch.capacity()

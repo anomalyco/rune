@@ -6,7 +6,7 @@ use crate::geom::Size;
 use crate::style::LayoutStyle;
 use crate::types::{ClearState, DetailedGridInfo, DetailedLayoutInfo, Display, Layout};
 
-use super::slot::{BoxLayout, MUTATED_BIT, SlotChildIter, SlotId};
+use super::slot::{ANCESTORS_STALE_BIT, BoxLayout, MUTATED_BIT, SlotChildIter, SlotId};
 use super::{LayoutStore, ParkedSlotLayout, UNMOUNTED, invalidate_uniform_grid_ancestor};
 
 impl LayoutStore {
@@ -89,7 +89,7 @@ impl LayoutStore {
     pub(crate) fn clear_box_layout(&mut self, idx: usize) {
         self.boxes[idx] = BoxLayout::ZERO;
         if !self.uniform_grids.is_empty() {
-            self.uniform_grids.clear();
+            self.uniform_grids.remove(&(idx as u64));
         }
         self.mark_box_written(idx);
     }
@@ -221,7 +221,9 @@ impl LayoutStore {
             self.uniform_grids.remove(&(id.0 as u64));
         }
         self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+        let mut had_ancestors = false;
         for anc in ancestors {
+            had_ancestors = true;
             let ai = anc.0 as usize;
             let was_empty = matches!(
                 self.caches[ai].clear(&mut self.cache_overflow[ai], &mut self.cache_overflows),
@@ -233,6 +235,9 @@ impl LayoutStore {
                 break;
             }
         }
+        if !had_ancestors {
+            self.meta[idx].len_and_flags |= ANCESTORS_STALE_BIT;
+        }
         self.mark_box_written(idx);
     }
 
@@ -243,7 +248,9 @@ impl LayoutStore {
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
             self.grid_infos.remove(&(id.0 as u64));
         }
-        self.uniform_grids.clear();
+        if !self.uniform_grids.is_empty() {
+            self.uniform_grids.remove(&(id.0 as u64));
+        }
         self.caches[idx]
             .invalidate_for_style_restore(&mut self.cache_overflow[idx], &mut self.cache_overflows);
         self.mark_box_written(idx);
