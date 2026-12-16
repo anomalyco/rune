@@ -2225,8 +2225,10 @@ dep_path = pathlib.Path(sys.argv[1])
 dest_dir = pathlib.Path(sys.argv[2])
 root_dir = sys.argv[3]
 
-BLOB_REF_RE = re.compile(r"^(?:.+/)?i18n/[^/]+\.(?:txt|spans)$")
-RS_REF_RE = re.compile(r"^(?:.+/)?i18n\.rs$")
+OUT_DIR_PREFIX = r"(?:.+/)?build/[^/]+/out"
+BLOB_REF_RE = re.compile(rf"^{OUT_DIR_PREFIX}/(?:.+/)?i18n/[^/]+\.(?:txt|spans)$")
+MANIFEST_REF_RE = re.compile(rf"^{OUT_DIR_PREFIX}/(?:.+/)?i18n/manifest\.json$")
+RS_REF_RE = re.compile(rf"^{OUT_DIR_PREFIX}/i18n\.rs$")
 LOCALE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 SHA16_RE = re.compile(r"^[0-9a-f]{16}$")
 HASHED_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+\.[0-9a-f]{16}\.(?:txt|spans)$")
@@ -2245,7 +2247,7 @@ for raw_line in dep_path.read_text(encoding="utf-8", errors="surrogateescape").s
         tok = tok.replace("\x1c", " ")
         if tok.endswith(":"):
             tok = tok[:-1]
-        if BLOB_REF_RE.fullmatch(tok):
+        if BLOB_REF_RE.fullmatch(tok) or MANIFEST_REF_RE.fullmatch(tok):
             cand = tok.rsplit("/", 1)[0]
         elif RS_REF_RE.fullmatch(tok):
             cand = tok[:-3]
@@ -2528,6 +2530,24 @@ if keep_n > 0:
     updated_history = {"current": current_chunks, "retained": cleaned_gens}
 
 to_prune = [rel for rel in sorted(prev_entries) if rel not in new_set and rel not in retained_set]
+
+if any(rel.startswith("i18n/") for rel in new_files) or any(rel.startswith("i18n/") for rel in to_prune):
+    out_i18n = out_dir / "i18n"
+    if out_i18n.is_symlink():
+        sys.exit(f"refusing symlinked i18n output directory: {out_i18n}")
+    if out_i18n.exists() and not out_i18n.is_dir():
+        sys.exit(f"refusing non-directory i18n output path: {out_i18n}")
+
+for rel in new_files:
+    if not rel.startswith("i18n/"):
+        continue
+    dst = out_dir / rel
+    if rel not in prev_entries and (dst.exists() or dst.is_symlink()):
+        sys.exit(
+            f"refusing to overwrite untracked existing file {dst}: "
+            f"not tracked in .rune-web-build-manifest"
+        )
+
 tracked_files = sorted(new_set | retained_set)
 next_manifest.write_text("".join(f"{rel}\n" for rel in tracked_files), encoding="utf-8", newline="\n")
 
@@ -2613,6 +2633,7 @@ build_once() {
         else
             build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         fi
+        copy_i18n_blobs "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
     if $split; then
         if [[ ! -f "$script_dir/web-chunk-loader.mjs" ]]; then
