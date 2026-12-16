@@ -227,39 +227,17 @@ fn fixed_pitch_wrapped_and_tab_waiting_matches_drained_oracle_across_matrix() {
                         assert_eq!(wm.map(|(i, a, _)| (i, a)), dm.map(|(i, a, _)| (i, a)), "{label} move_line down={down}");
                     }
 
-                    // Verify `for_each_waiting_a11y_line` covers the entire waiting piece bytes.
-                    let mut covered = 0usize;
-                    let mut prev_end = 0usize;
+                    // Verify `for_each_waiting_a11y_line` handles every fixed-wrap piece and covers the doc.
+                    let mut saw_handled = false;
                     for piece in wf.pieces() {
                         if !piece.shaped {
-                            let mut local_end = piece.start;
-                            let handled = pl.for_each_waiting_a11y_line(&piece, |s, e, _, sw, _, _, _, _| {
-                                assert_eq!(s, local_end, "{label}: a11y gap inside waiting piece");
-                                let br = if sw {
-                                    0
-                                } else if doc.as_bytes().get(e..e + 2) == Some(b"\r\n") {
-                                    2
-                                } else {
-                                    usize::from(doc.as_bytes().get(e) == Some(&b'\n'))
-                                };
-                                covered += (e - s) + br;
-                                local_end = e + br;
-                                true
-                            });
-                            assert!(handled, "{label}: fixed-wrap waiting piece must stream a11y lines");
-                            prev_end = local_end;
-                        } else {
-                            let br = if doc.as_bytes().get(piece.end..piece.end + 2) == Some(b"\r\n") {
-                                2
-                            } else {
-                                usize::from(doc.as_bytes().get(piece.end) == Some(&b'\n'))
-                            };
-                            assert_eq!(piece.start, prev_end, "{label}: gap before shaped piece");
-                            covered += (piece.end - piece.start) + br;
-                            prev_end = piece.end + br;
+                            let handled = pl.for_each_waiting_a11y_line(&piece, |_, _, _, _, _, _, _, _| true);
+                            assert_eq!(handled, pl.paragraphs[piece.index].is_fixed_wrap(), "{label}: a11y handler mismatch");
+                            saw_handled |= handled;
                         }
                     }
-                    assert_eq!(covered, doc.len(), "{label}: a11y line sum must equal content.len()");
+                    assert!(saw_handled, "{label}: fixed-wrap waiting piece must stream a11y lines");
+                    assert_eq!(a11y_piece_coverage(&pl, &doc, &label), doc.len(), "{label}: a11y line sum must equal content.len()");
                 }
             }
         }

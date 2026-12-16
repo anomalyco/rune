@@ -5,7 +5,7 @@ use super::*;
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const INTER_SEMI: &[u8] = include_bytes!("../../../rune/assets/Inter-SemiBold.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
-const WRAP_PAD: &str = "amber lantern orchard harbor copper meadow signal drift";
+const WRAP_PAD: &str = "amber lantern orchard harbor copper meadow signal drift café";
 
 fn local_text_system() -> TextSystem {
     TextSystem::new_local(&[INTER, INTER_SEMI, PLEX], ("Inter", "IBM Plex Mono"))
@@ -251,7 +251,7 @@ fn classified_splice_fallback_controls_short_ascii_limits_and_bidi_crlf() {
     }
 
     // 2. 65-break wrapped paste (<= 16 KiB) and 40-break >16 KiB wrapped paste must fall back.
-    let big_pad = "amber lantern orchard harbor ".repeat(15);
+    let big_pad = "amber lantern orchard café ".repeat(15);
     for (label, paste, model) in [
         ("over-64-breaks", wrapped_paste(splice::CLASSIFIED_SPLICE_MAX_NEWLINES + 1, "\n", WRAP_PAD), 76380u64),
         ("over-16kib-bytes", wrapped_paste(40, "\n", &big_pad), 76381u64),

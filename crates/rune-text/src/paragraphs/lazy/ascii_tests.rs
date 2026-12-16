@@ -171,6 +171,7 @@ fn exhaustive_pair_matrix_and_negative_zero_match_zero_ulp() {
             box_bounds: base_ascii.box_bounds,
             caret_bounds: base_ascii.caret_bounds,
             kern: Some(AsciiKern { table: Arc::clone(&kern.table), px_scale }),
+            shape_plan: None,
             fixed_pitch: false,
             empty: Rc::clone(&base_ascii.empty),
         };

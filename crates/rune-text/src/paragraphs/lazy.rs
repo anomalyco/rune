@@ -13,12 +13,14 @@ mod evict;
 mod fixed_wrap;
 mod split;
 pub use ascii::AsciiLine;
-use ascii::AsciiKern;
+use ascii::{AsciiKern, AsciiShapePlan};
 pub(super) use ascii::{AsciiPairCache, advance_waiting_y, printable, printable_or_tab, tab_advance};
 #[cfg(test)]
-pub(super) use ascii::take_pair_table_builds;
+pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds};
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
 pub(super) use fixed_wrap::FixedWrapCfg;
+#[cfg(test)]
+pub(super) use fixed_wrap::PROP_WRAP_MAX_BYTES;
 
 /// What shapes the paragraphs a long paste left waiting ([`TextSystem::fill_paragraphs`]). A
 /// waiting paragraph is plain printable ASCII that fits on one line, so its height is the
@@ -250,9 +252,8 @@ impl TextSystem {
         let base_in = TextInput { wrap_anywhere, element_features, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain("", &[], style) };
         self.engine_scratch.shaper.clear_last_ascii_table();
         let l = self.layout_input(&TextInput { content: &sample, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
-        let kern = self.engine_scratch.shaper.take_last_ascii_table()
-            .filter(|(table, px_scale)| table.has_any_kerning() && px_scale.is_finite() && *px_scale > 0.0)
-            .map(|(table, px_scale)| AsciiKern { table, px_scale });
+        let raw_table = self.engine_scratch.shaper.take_last_ascii_table()
+            .filter(|(_, px_scale)| px_scale.is_finite() && *px_scale > 0.0);
         let empty = self.layout_input(&base_in, scale, None, Alignment::Start, Keep::Owned);
         let measured = (|| {
             let line = l.lines().next().filter(|_| l.lines().count() == 1)?;
@@ -261,13 +262,28 @@ impl TextSystem {
             let caret_bounds = [m.block_min_coord.min(m.content_block_min_coord), m.block_max_coord.max(m.content_block_max_coord)];
             let mut runs = line.runs();
             let run = runs.next().filter(|_| runs.next().is_none())?;
-            let mut advance = [f32::NAN; 95];
+            let kern = raw_table.as_ref()
+                .filter(|(table, _)| table.has_any_kerning())
+                .map(|(table, px_scale)| AsciiKern { table: std::sync::Arc::clone(table), px_scale: *px_scale });
+            let mut plan = raw_table
+                .filter(|_| l.shaped.span_preserve_ws(0))
+                .and_then(|(table, px_scale)| {
+                    let sm = l.shaped.span_metrics.first()?;
+                    AsciiShapePlan::new(table, px_scale, sm.letter_spacing, sm.word_spacing)
+                });
+            let (mut advance, mut plan_ok, mut seen, sb) = ([f32::NAN; 95], plan.is_some(), 0usize, sample.as_bytes());
             for cluster in run.clusters() {
                 let r = cluster.text_range();
-                let b = *sample.as_bytes().get(r.start)?;
+                let b = *sb.get(r.start)?;
                 if r.len() != 1 || !(0x20..0x7f).contains(&b) { return None; }
-                advance[(b - 0x20) as usize] = cluster.advance();
+                let adv = cluster.advance();
+                advance[(b - 0x20) as usize] = adv;
+                if plan_ok && let Some(p) = plan.as_ref() {
+                    plan_ok = adv.to_bits() == p.char_advance(b, sb.get(r.start + 1).copied()).to_bits();
+                }
+                seen += 1;
             }
+            if !plan_ok || seen != sb.len() { plan = None; }
             if let Some(k) = kern.as_ref() {
                 for b in 0x21u8..0x7f {
                     advance[(b - 0x20) as usize] -= (k.table.pair_delta(b, b' ') as f32) * k.px_scale;
@@ -275,7 +291,9 @@ impl TextSystem {
             }
             advance.iter().all(|a| a.is_finite()).then(|| {
                 let (widest, narrowest) = (advance.iter().copied().fold(0.0, f32::max), advance.iter().copied().fold(f32::INFINITY, f32::min));
-                Rc::new(AsciiLine { advance, widest, height: l.height(), box_bounds, caret_bounds, kern, fixed_pitch: (widest - narrowest).abs() <= 1e-4, empty })
+                let fixed_pitch = (widest - narrowest).abs() <= 1e-4;
+                let shape_plan = plan.filter(|p| (!fixed_pitch || kern.is_some()) && p.all_advances_positive());
+                Rc::new(AsciiLine { advance, widest, height: l.height(), box_bounds, caret_bounds, kern, shape_plan, fixed_pitch, empty })
             })
         })();
         let at_cap = self.ascii.len() >= 512;

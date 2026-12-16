@@ -1,0 +1,1 @@
+- Perf(text): add 0-ULP self-verified proportional `AsciiShapeTable` deferred wrapping, disjoint single-line vs wrapped waiting runs, and a bounded (`64 KiB` / `1,024` paragraphs) resize eviction floor for wide `!can_shape` paragraphs cleared on edit or `trim_unused()`/`rest()`, eliminating repeat-narrow off-screen layout rebuilds (Part of #7351).

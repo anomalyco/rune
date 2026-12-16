@@ -359,9 +359,9 @@ impl ParagraphLayout {
         self.span_proof
     }
 
-    /// Character advances for waiting start-aligned ASCII paragraphs (`a11y::text::lines`).
+    /// Character advances for waiting ASCII paragraphs (`a11y::text::lines`).
     pub fn waiting_ascii(&self) -> Option<&AsciiLine> {
-        self.lazy.as_deref().filter(|_| self.align == Alignment::Start).map(|l| &*l.ascii)
+        self.lazy.as_deref().map(|l| &*l.ascii)
     }
 
     /// Widest line width (device px) when this layout is unwrapped (`max_width.is_none()`),

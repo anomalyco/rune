@@ -258,12 +258,12 @@ fn multi_run_mixed_widths_skip_fitting_runs_and_split_only_overflowing_run() {
     let pl1 = relayout(&mut ts, &spec, true, scale, Some(220.0), Alignment::Start, pl0, false, "mixed-220");
     assert_eq!(layout::take_rebreak_run_rescans(), 1, "only Run 1 containing the wide line may rescan at 220 px");
     let after_runs = pl1.paragraphs.iter().filter(|p| !p.is_shaped() && p.is_run()).count();
-    assert_eq!(after_runs, 4, "overflowing Run 1 must split into two subruns around shaped line 700");
+    assert_eq!(after_runs, 5, "overflowing Run 1 must split into disjoint single-line and wrapped subruns around line 700");
     let wide_p = pl1
         .resolved_paragraphs()
         .find(|p| p.start_byte() == ranges[700].0 && p.end_byte() == ranges[700].1)
-        .expect("line 700 must be its own shaped paragraph after Run 1 splits");
-    assert!(wide_p.is_shaped() && wide_p.layout.len() >= 2, "line 700 must shape and wrap at 220 px");
+        .expect("line 700 must split into its own waiting record after Run 1 splits");
+    assert!(!wide_p.is_shaped() && wide_p.is_fixed_wrap() && wide_p.lines >= 2, "line 700 must defer as a wrapped waiting run at 220 px");
 
     let cold = cold_drained(&spec, true, scale, Some(220.0), Alignment::Start);
     assert_eq!(pl1.height.to_bits(), cold.height.to_bits(), "mixed-220 pre-fill height");
