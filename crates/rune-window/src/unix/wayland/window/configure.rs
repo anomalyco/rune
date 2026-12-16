@@ -1,7 +1,7 @@
 //! Pure-Rust Wayland `xdg_toplevel` configure state, occlusion transitions, opaque-region cutouts,
 //! pointer-warp bounds checks, and active-touch interactive serial tracking.
 
-use bitflags::bitflags;
+use rune_alloc::bitflags;
 
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::window::{WaylandTiledEdges, WaylandWmCapabilities, WaylandWmState};
@@ -16,7 +16,7 @@ pub(crate) enum XdgDecorationMode {
 
 bitflags! {
     /// `xdg_toplevel::State` bitmask accumulated during an `xdg_toplevel.configure` event.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
     pub(crate) struct XdgWindowStates: u16 {
         const MAXIMIZED = 1 << 0;
         const FULLSCREEN = 1 << 1;
@@ -29,6 +29,8 @@ bitflags! {
         const SUSPENDED = 1 << 8;
     }
 }
+
+crate::impl_flags_debug!(XdgWindowStates);
 
 impl XdgWindowStates {
     pub(crate) const fn is_tiled(self) -> bool {

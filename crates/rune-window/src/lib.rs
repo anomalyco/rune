@@ -79,6 +79,54 @@ macro_rules! diag_log {
 #[allow(unused_imports)]
 pub(crate) use diag_log;
 
+/// Formats a bitmask body matching `bitflags` 2's `Debug` output (`A | B`, `A | 0x80`, or `0x0`).
+pub(crate) fn fmt_flags_body(
+    f: &mut ::core::fmt::Formatter<'_>,
+    raw: u64,
+    iter: impl Iterator<Item = (&'static str, u64)>,
+) -> ::core::fmt::Result {
+    let mut written = false;
+    let mut remaining = raw;
+    for (flag, bits) in iter {
+        if written {
+            f.write_str(" | ")?;
+        }
+        f.write_str(flag)?;
+        remaining &= !bits;
+        written = true;
+    }
+    if !written || remaining != 0 {
+        if written {
+            f.write_str(" | ")?;
+        }
+        write!(f, "{remaining:#x}")?;
+    }
+    Ok(())
+}
+
+macro_rules! impl_flags_debug {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl ::core::fmt::Debug for $ty {
+                fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                    struct Body($ty);
+                    impl ::core::fmt::Debug for Body {
+                        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                            $crate::fmt_flags_body(
+                                f,
+                                u64::from(self.0.bits()),
+                                self.0.iter_names().map(|(n, b)| (n, u64::from(b.bits()))),
+                            )
+                        }
+                    }
+                    f.debug_tuple(::core::stringify!($ty)).field(&Body(*self)).finish()
+                }
+            }
+        )+
+    };
+}
+pub(crate) use impl_flags_debug;
+
 /// Compatibility module re-exporting [`ApplicationHandler`](crate::event_loop::ApplicationHandler).
 pub mod application {
     pub use crate::event_loop::ApplicationHandler;

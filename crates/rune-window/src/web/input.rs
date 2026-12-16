@@ -4,7 +4,7 @@ use std::any::Any;
 use std::cell::{Cell, OnceCell};
 use std::rc::{Rc, Weak};
 
-use bitflags::bitflags;
+use rune_alloc::bitflags;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
@@ -38,7 +38,7 @@ fn begin_batch(core: &Weak<RunnerCore>) -> Option<EventBatchGuard> {
 
 bitflags! {
     /// W3C Pointer Events `buttons` bitmask.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) struct ButtonsState: u16 {
         const LEFT    = 0b00001;
         const RIGHT   = 0b00010;
@@ -47,6 +47,8 @@ bitflags! {
         const FORWARD = 0b10000;
     }
 }
+
+crate::impl_flags_debug!(ButtonsState);
 
 const STANDARD_BUTTON_BITS: [(ButtonsState, MouseButton); 5] = [
     (ButtonsState::LEFT, MouseButton::Left),

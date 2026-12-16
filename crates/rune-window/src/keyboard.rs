@@ -10,7 +10,7 @@ pub use smol_str::SmolStr;
 
 use std::fmt;
 
-use bitflags::bitflags;
+use rune_alloc::bitflags;
 
 use crate::event::ElementState;
 
@@ -413,7 +413,7 @@ bitflags! {
     ///
     /// Bit layout preserves Rune's 10-modifier model including lock keys (`CAPS_LOCK`,
     /// `NUM_LOCK`, `SCROLL_LOCK`), `ALT_GRAPH`, `HYPER`, and distinct Linux `XKB_META`.
-    #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct ModifiersState: u32 {
         /// Shift modifier.
         const SHIFT = 0b100;
@@ -512,7 +512,7 @@ pub enum ModifiersKeyState {
 
 bitflags! {
     /// Sided modifier key press metadata carried by [`Modifiers`].
-    #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct ModifiersKeys: u8 {
         const LSHIFT = 1 << 0;
         const RSHIFT = 1 << 1;
@@ -524,6 +524,8 @@ bitflags! {
         const RSUPER = 1 << 7;
     }
 }
+
+crate::impl_flags_debug!(ModifiersState, ModifiersKeys);
 
 /// Snapshot of keyboard modifier flags plus optional left/right modifier key states.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]

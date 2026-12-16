@@ -15,8 +15,8 @@ x11 = ["rune-core/x11", "dep:rune-unix", "rune-xkb/x11"]
 web = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 
 [dependencies]
-bitflags = "2"
 raw-window-handle = "0.6"
+rune-alloc = { workspace = true }
 rune-core = { workspace = true }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies]
