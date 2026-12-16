@@ -1,0 +1,372 @@
+//! Hunspell `.aff` data model and indexed affix, conversion, replacement, and break tables.
+
+mod parse;
+
+use alloc::borrow::Cow;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::condition::Condition;
+use crate::condition::ConditionPool;
+use crate::error::MAX_WORD_BYTES;
+use crate::flags::Flag;
+use crate::flags::FlagMode;
+use crate::flags::has_opt_flag;
+
+pub(crate) use parse::parse_aff;
+
+/// Default minimum compound-part length in Unicode scalar values (per Hunspell spec).
+pub(super) const DEFAULT_COMPOUND_MIN: usize = 3;
+
+/// Position of a word piece during compound validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompoundPos {
+    /// Complete word outside a compound; rejects `ONLYINCOMPOUND`.
+    Standalone,
+    /// Leading part of a compound word.
+    Begin,
+    /// Interior part of a compound word (3+ parts).
+    Middle,
+    /// Trailing part of a compound word.
+    End,
+}
+
+/// Anchor for a `BREAK` pattern (`pattern`, `^pattern`, or `pattern$`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BreakAnchor {
+    Anywhere,
+    Start,
+    End,
+}
+
+/// Single `BREAK` splitting rule.
+#[derive(Clone, Debug)]
+pub(crate) struct BreakRule {
+    pub(crate) anchor: BreakAnchor,
+    pub(crate) pattern: Box<str>,
+}
+
+/// Single `ICONV` or `OCONV` substitution pair.
+///
+/// A trailing `_` in the `.aff` pattern is stripped and recorded as `anchor_end = true`
+/// (matching Hunspell and `spellbook` end-of-word anchoring).
+#[derive(Clone, Debug)]
+pub(super) struct ConvRule {
+    pub(super) from: Box<str>,
+    pub(super) to: Box<str>,
+    pub(super) anchor_end: bool,
+}
+
+/// Longest-match `ICONV` / `OCONV` substitution table with a 256-bit first-byte filter.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConvTable {
+    rules: Box<[ConvRule]>,
+    first_byte: [u64; 4],
+}
+
+impl ConvTable {
+    pub(super) fn from_rules(rules: Vec<ConvRule>) -> Self {
+        let mut first_byte = [0u64; 4];
+        for rule in &rules {
+            if let Some(&b) = rule.from.as_bytes().first() {
+                first_byte[usize::from(b >> 6)] |= 1u64 << (b & 63);
+            }
+        }
+        Self {
+            rules: rules.into_boxed_slice(),
+            first_byte,
+        }
+    }
+
+    #[inline]
+    fn has_first_byte(&self, b: u8) -> bool {
+        (self.first_byte[usize::from(b >> 6)] & (1u64 << (b & 63))) != 0
+    }
+
+    /// Applies greedy longest-match conversion to `input`.
+    ///
+    /// Returns `None` if expanding rules would exceed [`MAX_WORD_BYTES`].
+    pub(crate) fn apply<'a>(&self, input: &'a str) -> Option<Cow<'a, str>> {
+        if self.rules.is_empty() || !input.bytes().any(|b| self.has_first_byte(b)) {
+            return Some(Cow::Borrowed(input));
+        }
+        let bytes = input.as_bytes();
+        let mut out: Option<String> = None;
+        let mut i = 0usize;
+        while i < input.len() {
+            let tail = &input[i..];
+            if self.has_first_byte(bytes[i]) {
+                let mut best: Option<&ConvRule> = None;
+                for rule in self.rules.iter() {
+                    let matched = if rule.anchor_end {
+                        tail == &*rule.from
+                    } else {
+                        tail.starts_with(&*rule.from)
+                    };
+                    if matched
+                        && best.is_none_or(|b| {
+                            rule.from.len() > b.from.len()
+                                || (rule.from.len() == b.from.len() && rule.anchor_end && !b.anchor_end)
+                        })
+                    {
+                        best = Some(rule);
+                    }
+                }
+                if let Some(rule) = best {
+                    let buf = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(input.len());
+                        s.push_str(&input[..i]);
+                        s
+                    });
+                    if buf.len().saturating_add(rule.to.len()) > MAX_WORD_BYTES {
+                        return None;
+                    }
+                    buf.push_str(&rule.to);
+                    i += rule.from.len();
+                    continue;
+                }
+            }
+            let Some(ch) = tail.chars().next() else {
+                break;
+            };
+            if let Some(buf) = out.as_mut() {
+                if buf.len().saturating_add(ch.len_utf8()) > MAX_WORD_BYTES {
+                    return None;
+                }
+                buf.push(ch);
+            }
+            i += ch.len_utf8();
+        }
+        Some(match out {
+            Some(s) => Cow::Owned(s),
+            None => Cow::Borrowed(input),
+        })
+    }
+}
+
+/// Single `REP` suggestion replacement rule (`_` already expanded to `' '`).
+#[derive(Clone, Debug)]
+pub(crate) struct RepRule {
+    pub(crate) from: Box<str>,
+    pub(crate) to: Box<str>,
+    pub(crate) anchor_start: bool,
+    pub(crate) anchor_end: bool,
+}
+
+/// Compact `PFX` or `SFX` rule referencing `AffixData`'s string arena and `FlagSetPool`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AffixRule {
+    pub(crate) flag: Flag,
+    pub(crate) strip_off: u32,
+    pub(crate) strip_len: u16,
+    pub(crate) add_off: u32,
+    pub(crate) add_len: u16,
+    pub(crate) cont_flags: u16,
+    pub(crate) cross: bool,
+    pub(crate) cond: Condition,
+}
+
+/// Affix rules indexed by the first (`PFX`) or last (`SFX`) UTF-8 byte of `add`.
+///
+/// Bucket `256` holds rules with an empty `add` string.
+#[derive(Clone, Debug)]
+pub(crate) struct AffixTable {
+    rules: Box<[AffixRule]>,
+    buckets: Box<[(u32, u32)]>,
+}
+
+impl AffixTable {
+    pub(super) fn build(mut rules: Vec<AffixRule>, strings: &str, is_prefix: bool) -> Self {
+        if rules.is_empty() {
+            return Self {
+                rules: Box::new([]),
+                buckets: Box::new([]),
+            };
+        }
+        rules.sort_unstable_by_key(|r| bucket_of(*r, strings, is_prefix));
+        let mut buckets = vec![(0u32, 0u32); 257];
+        let mut start = 0usize;
+        while start < rules.len() {
+            let b = bucket_of(rules[start], strings, is_prefix);
+            let mut end = start + 1;
+            while end < rules.len() && bucket_of(rules[end], strings, is_prefix) == b {
+                end += 1;
+            }
+            buckets[b] = (start as u32, end as u32);
+            start = end;
+        }
+        Self {
+            rules: rules.into_boxed_slice(),
+            buckets: buckets.into_boxed_slice(),
+        }
+    }
+
+    /// Returns `(matching_edge_byte_rules, empty_add_rules)`.
+    #[inline]
+    pub(crate) fn candidates(&self, edge_byte: Option<u8>) -> (&[AffixRule], &[AffixRule]) {
+        if self.rules.is_empty() {
+            return (&[], &[]);
+        }
+        let primary = match edge_byte {
+            Some(b) => self.bucket(usize::from(b)),
+            None => &[],
+        };
+        (primary, self.bucket(256))
+    }
+
+    #[inline]
+    fn bucket(&self, idx: usize) -> &[AffixRule] {
+        let (start, end) = self.buckets[idx];
+        &self.rules[start as usize..end as usize]
+    }
+}
+
+#[inline]
+fn bucket_of(rule: AffixRule, strings: &str, is_prefix: bool) -> usize {
+    if rule.add_len == 0 {
+        return 256;
+    }
+    let start = rule.add_off as usize;
+    let end = start + usize::from(rule.add_len);
+    let bytes = &strings.as_bytes()[start..end];
+    let b = if is_prefix {
+        bytes[0]
+    } else {
+        bytes[bytes.len() - 1]
+    };
+    usize::from(b)
+}
+
+/// Optional semantic flag IDs declared by single-flag `.aff` directives.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SpecialFlags {
+    pub(crate) nosuggest: Option<Flag>,
+    pub(crate) forbidden: Option<Flag>,
+    pub(crate) keepcase: Option<Flag>,
+    pub(crate) needaffix: Option<Flag>,
+    pub(crate) circumfix: Option<Flag>,
+    pub(crate) onlyincompound: Option<Flag>,
+    pub(crate) compound_flag: Option<Flag>,
+    pub(crate) compound_begin: Option<Flag>,
+    pub(crate) compound_middle: Option<Flag>,
+    pub(crate) compound_end: Option<Flag>,
+}
+
+/// Parsed, immutable Hunspell affix configuration.
+#[derive(Clone, Debug)]
+pub(crate) struct AffixData {
+    pub(crate) flag_mode: FlagMode,
+    pub(crate) try_chars: Box<str>,
+    pub(crate) key_layout: Box<str>,
+    pub(crate) wordchars: Box<str>,
+    pub(crate) special: SpecialFlags,
+    pub(crate) compound_min: usize,
+    pub(crate) fullstrip: bool,
+    pub(crate) has_pfx_cont: bool,
+    pub(crate) has_sfx_cont: bool,
+    pub(crate) breaks: Box<[BreakRule]>,
+    pub(crate) iconv: ConvTable,
+    pub(crate) oconv: ConvTable,
+    pub(crate) rep: Box<[RepRule]>,
+    pub(crate) map_groups: Box<[Box<[Box<str>]>]>,
+    strings: Box<str>,
+    pub(crate) conditions: ConditionPool,
+    pub(crate) prefixes: AffixTable,
+    pub(crate) suffixes: AffixTable,
+}
+
+impl AffixData {
+    #[inline]
+    pub(crate) fn table(&self, is_prefix: bool) -> &AffixTable {
+        if is_prefix {
+            &self.prefixes
+        } else {
+            &self.suffixes
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rule_strip(&self, rule: AffixRule) -> &str {
+        let start = rule.strip_off as usize;
+        &self.strings[start..start + usize::from(rule.strip_len)]
+    }
+
+    #[inline]
+    pub(crate) fn rule_add(&self, rule: AffixRule) -> &str {
+        let start = rule.add_off as usize;
+        &self.strings[start..start + usize::from(rule.add_len)]
+    }
+
+    #[inline]
+    pub(crate) fn is_forbidden(&self, flags: &[Flag]) -> bool {
+        has_opt_flag(flags, self.special.forbidden)
+    }
+
+    #[inline]
+    pub(crate) fn is_nosuggest(&self, flags: &[Flag]) -> bool {
+        has_opt_flag(flags, self.special.nosuggest)
+    }
+
+    #[inline]
+    pub(crate) fn is_keepcase(&self, flags: &[Flag]) -> bool {
+        has_opt_flag(flags, self.special.keepcase)
+    }
+
+    #[inline]
+    pub(crate) fn is_needaffix(&self, flags: &[Flag]) -> bool {
+        has_opt_flag(flags, self.special.needaffix)
+    }
+
+    #[inline]
+    pub(crate) fn is_circumfix(&self, flags: &[Flag]) -> bool {
+        has_opt_flag(flags, self.special.circumfix)
+    }
+
+    #[inline]
+    pub(crate) fn is_onlyincompound(&self, flags: &[Flag]) -> bool {
+        has_opt_flag(flags, self.special.onlyincompound)
+    }
+
+    #[inline]
+    pub(crate) const fn has_compound(&self) -> bool {
+        self.special.compound_flag.is_some()
+            || self.special.compound_begin.is_some()
+            || self.special.compound_middle.is_some()
+            || self.special.compound_end.is_some()
+    }
+
+    #[inline]
+    fn has_compound_role(&self, flags: &[Flag], pos: CompoundPos) -> bool {
+        let role = match pos {
+            CompoundPos::Standalone => return false,
+            CompoundPos::Begin => self.special.compound_begin,
+            CompoundPos::Middle => self.special.compound_middle,
+            CompoundPos::End => self.special.compound_end,
+        };
+        has_opt_flag(flags, self.special.compound_flag) || has_opt_flag(flags, role)
+    }
+
+    #[inline]
+    pub(crate) fn compound_ok_multi(
+        &self,
+        a: &[Flag],
+        b: &[Flag],
+        c: &[Flag],
+        pos: CompoundPos,
+    ) -> bool {
+        match pos {
+            CompoundPos::Standalone => {
+                !self.is_onlyincompound(a)
+                    && !self.is_onlyincompound(b)
+                    && !self.is_onlyincompound(c)
+            }
+            CompoundPos::Begin | CompoundPos::Middle | CompoundPos::End => {
+                self.has_compound_role(a, pos)
+                    || self.has_compound_role(b, pos)
+                    || self.has_compound_role(c, pos)
+            }
+        }
+    }
+}

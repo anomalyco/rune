@@ -1,0 +1,572 @@
+//! Integration and conformance tests for `rune-hunspell`.
+
+use rune_hunspell::Dictionary;
+use rune_hunspell::FlagMode;
+use rune_hunspell::HunspellError;
+use rune_hunspell::MAX_SUGGESTIONS;
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+#[test]
+fn dictionary_is_send_and_sync() {
+    assert_send_sync::<Dictionary>();
+}
+
+#[test]
+fn flag_mode_short_default_and_explicit() {
+    let aff = "SET UTF-8\n# leading comment\nSFX S Y 1\nSFX S 0 s .\nSFX # Y 1\nSFX # 0 er .\n";
+    let dic = "2\ncat/S\nwork/#\n";
+    let dict = Dictionary::new(aff, dic).expect("parse short dict");
+    assert_eq!(dict.flag_mode(), FlagMode::Short);
+    assert_eq!(dict.len(), 2);
+    assert!(!dict.is_empty());
+    assert!(dict.check("cat"));
+    assert!(dict.check("cats"));
+    assert!(dict.check("work"));
+    assert!(dict.check("worker"));
+    assert!(!dict.check("cater"));
+
+    let explicit = Dictionary::new("FLAG short\nSFX A Y 1\nSFX A 0 s .\n", "1\ndog/A\n")
+        .expect("parse explicit short");
+    assert_eq!(explicit.flag_mode(), FlagMode::Short);
+    assert!(explicit.check("dogs"));
+}
+
+#[test]
+fn flag_mode_long_valid_and_odd_rejected() {
+    let aff = "FLAG long\nPFX UN Y 1\nPFX UN 0 un .\nSFX PL Y 1\nSFX PL 0 s .\n";
+    let dic = "1\nkind/UNPL\n";
+    let dict = Dictionary::new(aff, dic).expect("parse long dict");
+    assert_eq!(dict.flag_mode(), FlagMode::Long);
+    assert!(dict.check("kind"));
+    assert!(dict.check("unkind"));
+    assert!(dict.check("kinds"));
+    assert!(dict.check("unkinds"));
+
+    let bad = Dictionary::new("FLAG long\n", "1\nkind/ABC\n");
+    assert!(matches!(bad, Err(HunspellError::InvalidFlag { line: 2 })));
+}
+
+#[test]
+fn flag_mode_num_valid_and_invalid() {
+    let aff = "FLAG num\nSFX 100 Y 1\nSFX 100 0 ed .\nSFX 65535 Y 1\nSFX 65535 0 ing .\n";
+    let dic = "1\nwalk/100,65535\n";
+    let dict = Dictionary::new(aff, dic).expect("parse num dict");
+    assert_eq!(dict.flag_mode(), FlagMode::Num);
+    assert!(dict.check("walk"));
+    assert!(dict.check("walked"));
+    assert!(dict.check("walking"));
+
+    assert!(matches!(
+        Dictionary::new("FLAG num\n", "1\nwalk/65536\n"),
+        Err(HunspellError::InvalidFlag { line: 2 })
+    ));
+    assert!(matches!(
+        Dictionary::new("FLAG num\n", "1\nwalk/1,,2\n"),
+        Err(HunspellError::InvalidFlag { line: 2 })
+    ));
+}
+
+#[test]
+fn flag_mode_utf8_non_ascii_flags() {
+    let aff = "SET UTF-8\nFLAG UTF-8\nSFX é Y 1\nSFX é 0 s .\nPFX λ Y 1\nPFX λ 0 re .\n";
+    let dic = "1\nplay/éλ\n";
+    let dict = Dictionary::new(aff, dic).expect("parse utf8 dict");
+    assert_eq!(dict.flag_mode(), FlagMode::Utf8);
+    assert!(dict.check("play"));
+    assert!(dict.check("plays"));
+    assert!(dict.check("replay"));
+    assert!(dict.check("replays"));
+}
+
+#[test]
+fn header_validation_bom_crlf_and_unknown_directives() {
+    assert_eq!(Dictionary::new("", "").unwrap_err(), HunspellError::MissingWordCount);
+    assert_eq!(
+        Dictionary::new("", "not-a-count\nhello\n").unwrap_err(),
+        HunspellError::InvalidWordCount
+    );
+    assert!(matches!(
+        Dictionary::new("FLAG bogus\n", "0\n"),
+        Err(HunspellError::InvalidFlagMode { line: 1 })
+    ));
+
+    // UTF-8 BOM, CRLF, approximate word count, unknown directives, and morph fields.
+    let aff = "\u{FEFF}SET UTF-8\r\nLANG en_US\r\nWORDCHARS 0123456789'\r\nSFX S Y 1\r\nSFX S 0 s .\r\n";
+    let dic = "\u{FEFF}99\r\nhello\tpo:interj\r\ncat/S po:noun\r\nNew York\r\n";
+    let dict = Dictionary::new(aff, dic).expect("parse bom crlf");
+    assert_eq!(dict.len(), 3);
+    assert_eq!(dict.wordchars(), "0123456789'");
+    assert!(dict.check("hello"));
+    assert!(dict.check("cats"));
+    assert!(dict.check("New York"));
+    assert!(!dict.check(""));
+
+    let empty = Dictionary::new("", "0\n").expect("empty dict");
+    assert!(empty.is_empty());
+    assert!(!empty.check("anything"));
+}
+
+#[test]
+fn affix_conditions_strip_and_fullstrip() {
+    let aff = "\
+SFX S Y 3
+SFX S y ies [^aeiou]y
+SFX S 0 s [aeiou]y
+SFX S 0 es [sxz]
+SFX D Y 1
+SFX D 0 -x [a-b]
+SFX F Y 1
+SFX F ab xy ab
+";
+    let dic = "6\ncity/S\nboy/S\nbox/S\nfoo-/D\nfoo_/D\nab/F\n";
+    let dict = Dictionary::new(aff, dic).expect("parse cond dict");
+    assert!(dict.check("cities"));
+    assert!(!dict.check("citys"));
+    assert!(dict.check("boys"));
+    assert!(!dict.check("boies"));
+    assert!(dict.check("boxes"));
+    // `-` inside `[a-b]` is literal per Hunspell spec.
+    assert!(dict.check("foo--x"));
+    assert!(!dict.check("foo_-x"));
+    // Full-word stripping is disabled unless FULLSTRIP is declared.
+    assert!(!dict.check("xy"));
+
+    let full = Dictionary::new(&format!("FULLSTRIP\n{aff}"), dic).expect("parse fullstrip");
+    assert!(full.check("xy"));
+}
+
+#[test]
+fn cross_product_twofold_and_circumfix() {
+    let aff = "\
+CIRCUMFIX X
+NEEDAFFIX !
+PFX U Y 1
+PFX U 0 un .
+PFX R N 1
+PFX R 0 re .
+SFX S Y 1
+SFX S 0 s .
+SFX A Y 1
+SFX A e ion/S! e
+PFX P Y 1
+PFX P 0 super/U .
+PFX L Y 1
+PFX L 0 leg/X .
+SFX B Y 1
+SFX B 0 bb/LX .
+";
+    let dic = "5\nkind/US\ndo/RS\ncreate/A\nhero/P\nnagy/B!\n";
+    let dict = Dictionary::new(aff, dic).expect("parse affix dict");
+
+    // Cross-product Y vs N.
+    assert!(dict.check("unkind"));
+    assert!(dict.check("kinds"));
+    assert!(dict.check("unkinds"));
+    assert!(dict.check("redo"));
+    assert!(dict.check("dos"));
+    assert!(!dict.check("redos"));
+
+    // 2-fold SFX+SFX where inner suffix carries NEEDAFFIX.
+    assert!(dict.check("create"));
+    assert!(!dict.check("creation"));
+    assert!(dict.check("creations"));
+
+    // 2-fold PFX+PFX continuation.
+    assert!(dict.check("superhero"));
+    assert!(dict.check("unsuperhero"));
+
+    // Circumfix + stem NEEDAFFIX: only paired prefix + suffix is valid.
+    assert!(!dict.check("nagy"));
+    assert!(!dict.check("legnagy"));
+    assert!(!dict.check("nagybb"));
+    assert!(dict.check("legnagybb"));
+
+    // Cross-product NEEDAFFIX/CIRCUMFIX parity with spellbook:
+    // - Stem with both flags succeeds when one affix has NEEDAFFIX and the outer affix does not.
+    // - Paired circumfixes never bypass NEEDAFFIX on an outer affix (or when both carry it).
+    let need_aff = "\
+CIRCUMFIX X
+NEEDAFFIX !
+PFX U Y 1
+PFX U 0 un .
+SFX A Y 1
+SFX A 0 able/! .
+PFX L Y 1
+PFX L 0 leg/X! .
+SFX B Y 1
+SFX B 0 bb/LX .
+SFX C Y 1
+SFX C 0 bb/X! .
+SFX D Y 1
+SFX D 0 bb/X .
+";
+    let need_dic = "4\ndo/UA\nnagy/B\nkicsi/LC\njo/LD\n";
+    let nd = Dictionary::new(need_aff, need_dic).expect("parse needaffix cross");
+    assert!(!nd.check("doable"));
+    assert!(nd.check("undoable"));
+    assert!(!nd.check("legnagybb")); // outer circumfix L requires an extra affix; stem lacks L
+    assert!(!nd.check("legkicsibb")); // both circumfix halves carry NEEDAFFIX
+    assert!(nd.check("legjobb")); // stem carries L and D; outer D (no NEEDAFFIX) satisfies L
+}
+
+#[test]
+fn case_folding_keepcase_and_unicode() {
+    let aff = "KEEPCASE K\n";
+    let dic = "6\nhello\nParis\nUSA\nstrict/K\nExact/K\n\u{00FC}ber\n";
+    let dict = Dictionary::new(aff, dic).expect("parse case dict");
+
+    assert!(dict.check("hello"));
+    assert!(dict.check("Hello"));
+    assert!(dict.check("HELLO"));
+    assert!(!dict.check("hELLO"));
+
+    assert!(!dict.check("paris"));
+    assert!(dict.check("Paris"));
+    assert!(dict.check("PARIS"));
+
+    assert!(!dict.check("usa"));
+    assert!(!dict.check("Usa"));
+    assert!(dict.check("USA"));
+
+    // KEEPCASE blocks case-folded matches while keeping exact matches valid.
+    assert!(dict.check("strict"));
+    assert!(!dict.check("Strict"));
+    assert!(!dict.check("STRICT"));
+    assert!(dict.check("Exact"));
+    assert!(!dict.check("EXACT"));
+
+    // Unicode case folding.
+    assert!(dict.check("\u{00FC}ber"));
+    assert!(dict.check("\u{00DC}ber"));
+    assert!(dict.check("\u{00DC}BER"));
+}
+
+#[test]
+fn forbiddenword_and_needaffix_and_pseudoroot() {
+    let aff = "\
+FORBIDDENWORD !
+NEEDAFFIX ?
+SFX S Y 1
+SFX S 0 s .
+SFX F Y 1
+SFX F 0 bad/! .
+";
+    let dic = "6\nman/S\nmans/!\nbound/?S\ngood/F\nwell\nwell-well/!\n";
+    let dict = Dictionary::new(aff, dic).expect("parse forbidden dict");
+
+    assert!(dict.check("man"));
+    assert!(!dict.check("mans"));
+    assert!(!dict.check("Mans"));
+    assert!(!dict.check("MANS"));
+    assert!(!dict.check("bound"));
+    assert!(dict.check("bounds"));
+    assert!(!dict.check("goodbad"));
+    // FORBIDDENWORD on the whole hyphenated form blocks BREAK splitting.
+    assert!(!dict.check("well-well"));
+
+    // Legacy PSEUDOROOT alias.
+    let alias = Dictionary::new("PSEUDOROOT ?\nSFX S Y 1\nSFX S 0 s .\n", "1\nstem/?S\n")
+        .expect("parse pseudoroot");
+    assert!(!alias.check("stem"));
+    assert!(alias.check("stems"));
+}
+
+#[test]
+fn compound_rules_positions_min_and_onlyincompound() {
+    let aff = "\
+COMPOUNDFLAG C
+COMPOUNDBEGIN B
+COMPOUNDMIDDLE M
+COMPOUNDEND E
+ONLYINCOMPOUND X
+FORBIDDENWORD !
+COMPOUNDMIN 3
+SFX S Y 1
+SFX S 0 s .
+";
+    let dic = "10\nfoot/CS\nball/C\nwork/XB\nmid/M\nshop/E\nab/C\ncde/C\nfootball/!\nbook/CS\nshelf/C\n";
+    let dict = Dictionary::new(aff, dic).expect("parse compound dict");
+
+    assert!(dict.check("ballfoot"));
+    assert!(!dict.check("football")); // FORBIDDENWORD overrides compound
+    assert!(dict.check("bookshelf"));
+    assert!(dict.check("booksshelf"));
+
+    // ONLYINCOMPOUND rejected standalone, allowed inside compound.
+    assert!(!dict.check("work"));
+    assert!(dict.check("workshop"));
+    assert!(dict.check("workmidshop"));
+    assert!(dict.check("workmidmidshop"));
+    assert!(!dict.check("workmidmidmidshop")); // capped at 4 parts
+    assert!(!dict.check("shopwork"));
+    assert!(!dict.check("workmid"));
+
+    // COMPOUNDMIN 3 rejects 2-char leading part `ab`.
+    assert!(!dict.check("abcde"));
+
+    let min2 = Dictionary::new("COMPOUNDFLAG C\nCOMPOUNDMIN 2\n", "2\nab/C\ncde/C\n")
+        .expect("parse min2");
+    assert!(min2.check("abcde"));
+}
+
+#[test]
+fn iconv_and_oconv_roundtrip() {
+    let aff = "\
+TRY '
+ICONV 3
+ICONV \u{2019} '
+ICONV \u{FB01} fi
+ICONV \u{FB01}x FIX
+OCONV 1
+OCONV ' \u{2019}
+";
+    let dic = "3\ndon't\nfind\nFIX\n";
+    let dict = Dictionary::new(aff, dic).expect("parse conv dict");
+
+    assert!(dict.check("don\u{2019}t"));
+    assert!(dict.check("\u{FB01}nd"));
+    // Longest-match picks `\u{FB01}x` -> `FIX` before `\u{FB01}` -> `fi`.
+    assert!(dict.check("\u{FB01}x"));
+
+    let mut out = Vec::new();
+    dict.suggest("dont", &mut out);
+    assert!(out.iter().any(|s| s == "don\u{2019}t"), "got {out:?}");
+
+    // Trailing `_` in ICONV/OCONV acts as a word-end anchor (not a literal underscore).
+    let anc_aff = "\
+TRY abcdefghijklmnopqrstuvwxyz
+ICONV 3
+ICONV \u{03C3}_ \u{03C2}
+ICONV s_ z
+ICONV _ ignored
+OCONV 1
+OCONV z_ \u{03C2}
+";
+    let anc_dic = "4\ncaz\nsat\nlo\u{03C2}\nzoo\n";
+    let ad = Dictionary::new(anc_aff, anc_dic).expect("parse anchored conv");
+    assert!(ad.check("cas")); // trailing `s` -> `z`
+    assert!(!ad.check("cas_")); // trailing `_` is an anchor, not literal
+    assert!(ad.check("sat")); // leading `s` is NOT rewritten to `z`
+    assert!(ad.check("lo\u{03C3}")); // Greek trailing sigma -> final sigma
+    ad.suggest("ca", &mut out);
+    assert!(out.iter().any(|s| s == "ca\u{03C2}"), "got {out:?}");
+    ad.suggest("zo", &mut out);
+    assert!(out.iter().any(|s| s == "zoo"), "got {out:?}");
+    assert!(!out.iter().any(|s| s == "\u{03C2}oo"), "got {out:?}");
+}
+
+#[test]
+fn suggestions_rep_map_key_try_split_case_and_nosuggest() {
+    let aff = "\
+TRY esianrtolcdugmphbyfvkwz
+KEY qwertyuiop|asdfghjkl|zxcvbnm
+NOSUGGEST N
+FORBIDDENWORD !
+KEEPCASE K
+REP 4
+REP ph f
+REP alot a_lot
+REP ^teh$ the
+REP tion$ shun
+MAP 2
+MAP e\u{00E9}
+MAP (ss)\u{00DF}
+";
+    let dic = "\
+17
+hello
+world
+the
+a
+lot
+fish
+shun
+caf\u{00E9}
+r\u{00E9}sum\u{00E9}
+stra\u{00DF}e
+Paris
+USA
+badword/N
+nope/!
+strict/K
+cat
+bat
+";
+    let dict = Dictionary::new(aff, dic).expect("parse suggest dict");
+    let mut out = Vec::new();
+
+    // REP inline and multi-word.
+    dict.suggest("phish", &mut out);
+    assert_eq!(out.first().map(String::as_str), Some("fish"), "got {out:?}");
+
+    // `out` must be cleared between calls.
+    dict.suggest("alot", &mut out);
+    assert!(out.iter().any(|s| s == "a lot"), "got {out:?}");
+    assert!(!out.iter().any(|s| s == "fish"));
+
+    // MAP single, multi-position, and parenthesized multi-char.
+    dict.suggest("cafe", &mut out);
+    assert_eq!(out.first().map(String::as_str), Some("caf\u{00E9}"), "got {out:?}");
+    dict.suggest("resume", &mut out);
+    assert!(out.iter().any(|s| s == "r\u{00E9}sum\u{00E9}"), "got {out:?}");
+    dict.suggest("strasse", &mut out);
+    assert!(out.iter().any(|s| s == "stra\u{00DF}e"), "got {out:?}");
+
+    // KEY adjacent neighbor substitution (`g` -> `h`).
+    dict.suggest("gello", &mut out);
+    assert!(out.iter().any(|s| s == "hello"), "got {out:?}");
+
+    // TRY 1-edit: insert, delete, transpose, replace.
+    dict.suggest("helo", &mut out);
+    assert!(out.iter().any(|s| s == "hello"), "got {out:?}");
+    dict.suggest("helllo", &mut out);
+    assert!(out.iter().any(|s| s == "hello"), "got {out:?}");
+    dict.suggest("teh", &mut out);
+    assert!(out.iter().any(|s| s == "the"), "got {out:?}");
+    dict.suggest("xat", &mut out);
+    assert!(out.iter().any(|s| s == "cat") && out.iter().any(|s| s == "bat"), "got {out:?}");
+
+    // Space split two-word suggestion.
+    dict.suggest("helloworld", &mut out);
+    assert!(out.iter().any(|s| s == "hello world"), "got {out:?}");
+
+    // Case adaptation & case-only fixes.
+    dict.suggest("Helo", &mut out);
+    assert!(out.iter().any(|s| s == "Hello"), "got {out:?}");
+    dict.suggest("TEH", &mut out);
+    assert!(out.iter().any(|s| s == "THE"), "got {out:?}");
+    dict.suggest("paris", &mut out);
+    assert_eq!(out.first().map(String::as_str), Some("Paris"), "got {out:?}");
+    dict.suggest("usa", &mut out);
+    assert_eq!(out.first().map(String::as_str), Some("USA"), "got {out:?}");
+    dict.suggest("Strict", &mut out);
+    assert_eq!(out.first().map(String::as_str), Some("strict"), "got {out:?}");
+
+    // NOSUGGEST is accepted by `check` but omitted from `suggest`.
+    assert!(dict.check("badword"));
+    dict.suggest("badwrd", &mut out);
+    assert!(!out.iter().any(|s| s == "badword"), "got {out:?}");
+
+    // FORBIDDENWORD omitted from `suggest`.
+    dict.suggest("nop", &mut out);
+    assert!(!out.iter().any(|s| s == "nope"), "got {out:?}");
+}
+
+#[test]
+fn suggestions_are_deduplicated_and_capped() {
+    let aff = "TRY abcdefghijklmnopqrstuvwxyz\n";
+    let mut dic = String::from("26\n");
+    for b in b'a'..=b'z' {
+        dic.push(char::from(b));
+        dic.push_str("at\n");
+    }
+    let dict = Dictionary::new(aff, &dic).expect("parse cap dict");
+    let mut out = Vec::new();
+    dict.suggest("9at", &mut out);
+    assert_eq!(out.len(), MAX_SUGGESTIONS);
+    let mut unique = out.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), out.len());
+}
+
+#[test]
+fn break_default_disabled_and_custom() {
+    let dic = "3\nself\ndriving\nfact\n";
+    let def = Dictionary::new("", dic).expect("default break");
+    assert!(def.check("Self-driving"));
+    assert!(def.check("-self-"));
+    assert!(!def.check("self--driving"));
+    assert!(def.check("self-driving-fact"));
+
+    let disabled = Dictionary::new("BREAK 0\n", dic).expect("break 0");
+    assert!(!disabled.check("self-driving"));
+
+    let custom = Dictionary::new("BREAK 1\nBREAK --\n", dic).expect("custom break");
+    assert!(custom.check("self--driving"));
+    assert!(!custom.check("self-driving"));
+
+    // FORBIDDENWORD pieces are preserved across BREAK recursion and not re-split into valid parts.
+    let fdic = "4\nwell\nknown\nfact\nwell-known/!\n";
+    let fb = Dictionary::new("FORBIDDENWORD !\n", fdic).expect("forbidden break");
+    assert!(!fb.check("well-known"));
+    assert!(!fb.check("-well-known"));
+    assert!(!fb.check("well-known-"));
+    assert!(!fb.check("fact-well-known"));
+    assert!(!fb.check("fact-well-known-"));
+    assert!(fb.check("fact-known"));
+    let multi = Dictionary::new("FORBIDDENWORD !\nBREAK 2\nBREAK /\nBREAK -\n", "4\na\nb\nc\na-b/!\n")
+        .expect("multi break");
+    assert!(!multi.check("a-b/c"));
+}
+
+#[test]
+fn add_word_escapes_flags_homonyms_and_validation() {
+    let aff = "TRY abcdefghijklmnopqrstuvwxyz\nSFX S Y 1\nSFX S 0 s .\nSFX D Y 1\nSFX D 0 ed .\n";
+    let mut dict = Dictionary::new(aff, "2\nlead/S\nlead/D\n").expect("parse homonyms");
+    assert!(dict.check("leads"));
+    assert!(dict.check("leaded"));
+
+    dict.add("widget/S").expect("add flagged");
+    assert!(dict.check("widget"));
+    assert!(dict.check("widgets"));
+    // Duplicate add is idempotent.
+    let len_before = dict.len();
+    dict.add("widget/S").expect("add duplicate");
+    assert_eq!(dict.len(), len_before);
+
+    // Homonym add merges extra affix flag.
+    dict.add("widget/D").expect("add homonym");
+    assert!(dict.check("widgeted"));
+
+    // Escaped `/` and `\` match `rune-spell::hunspell::escape_dic_word`.
+    dict.add(r"a\/b").expect("add escaped slash");
+    dict.add(r"a\\b").expect("add escaped backslash");
+    assert!(dict.check("a/b"));
+    assert!(dict.check(r"a\b"));
+    assert!(!dict.check("a"));
+
+    // Learned word participates in suggestions.
+    let mut out = Vec::new();
+    dict.suggest("widgt", &mut out);
+    assert!(out.iter().any(|s| s == "widget"), "got {out:?}");
+
+    assert_eq!(dict.add("").unwrap_err(), HunspellError::EmptyWord);
+    assert_eq!(dict.add("   ").unwrap_err(), HunspellError::EmptyWord);
+    assert_eq!(dict.add("a\nb").unwrap_err(), HunspellError::InvalidWord);
+}
+
+#[test]
+fn malformed_rules_and_bounds_do_not_panic() {
+    assert!(matches!(
+        Dictionary::new("SFX S Y 1\nSFX S 0 s [abc\n", "0\n"),
+        Err(HunspellError::InvalidCondition { .. })
+    ));
+    assert!(matches!(
+        Dictionary::new("SFX S Y 1\nSFX S 0 s []\n", "0\n"),
+        Err(HunspellError::InvalidCondition { .. })
+    ));
+    assert!(matches!(
+        Dictionary::new("MAP 1\nMAP (ss\n", "0\n"),
+        Err(HunspellError::InvalidMap { .. })
+    ));
+    // Huge declared REP count must not pre-allocate and OOM when file ends cleanly.
+    let huge = Dictionary::new("REP 999999999\n", "1\nhello\n").expect("bounded rep");
+    let long = "a".repeat(10_000);
+    assert!(!huge.check(&long));
+    let mut out = Vec::new();
+    huge.suggest(&long, &mut out);
+    assert!(out.is_empty());
+
+    // Long input (> 64 chars) skips MAP, and oversized MAP expansions still consume budget cleanly.
+    let big_alt = "b".repeat(5_000);
+    let map_aff = format!("MAP 1\nMAP a({big_alt})\n");
+    let map_dict = Dictionary::new(&map_aff, "1\nhello\n").expect("bounded map");
+    let over64 = "a".repeat(200);
+    map_dict.suggest(&over64, &mut out);
+    assert!(out.is_empty());
+    let at64 = "a".repeat(64);
+    map_dict.suggest(&at64, &mut out);
+    assert!(out.is_empty());
+}
