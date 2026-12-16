@@ -3,7 +3,7 @@
 use std::fmt::Display;
 use std::io::Write as _;
 
-use serde_json::Value;
+use rune_json::{JsonError, JsonWriter, Value, write_escaped_str};
 
 use crate::manifest::{BundleDiffSummary, PreviewManifest, ScenarioMetadata, ViewportAssets};
 
@@ -27,9 +27,16 @@ impl PreviewManifest {
         j
     }
 
-    /// Serializes the manifest to a deterministic `serde_json::Value`.
+    /// Serializes the manifest to a deterministic [`Value`].
     pub fn to_json_value(&self) -> Value {
-        serde_json::from_slice(&self.render_json().buf).unwrap_or(Value::Null)
+        let rendered = self.render_json();
+        if rendered.err.is_some() {
+            return Value::Null;
+        }
+        std::str::from_utf8(&rendered.buf)
+            .ok()
+            .and_then(|s| rune_json::parse_owned(s).ok())
+            .unwrap_or(Value::Null)
     }
 
     /// Serializes the manifest as deterministic pretty-printed JSON with a trailing newline.
@@ -50,7 +57,7 @@ struct PrettyJson {
     buf: Vec<u8>,
     depth: usize,
     need_comma: bool,
-    err: Option<serde_json::Error>,
+    err: Option<JsonError>,
 }
 
 impl PrettyJson {
@@ -110,9 +117,7 @@ impl PrettyJson {
     }
 
     fn write_str(&mut self, s: &str) {
-        if let Err(e) = serde_json::to_writer(&mut self.buf, s) {
-            self.err.get_or_insert(e);
-        }
+        write_escaped_str(&mut self.buf, s);
     }
 
     fn write_int(&mut self, v: impl Display) {
@@ -122,7 +127,7 @@ impl PrettyJson {
     fn write_f64(&mut self, v: f64) {
         if !v.is_finite() {
             self.buf.extend_from_slice(b"null");
-        } else if let Err(e) = serde_json::to_writer(&mut self.buf, &v) {
+        } else if let Err(e) = JsonWriter::compact(&mut self.buf).f64(v) {
             self.err.get_or_insert(e);
         }
     }

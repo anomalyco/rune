@@ -1,6 +1,6 @@
 //! Bounded manifest parsing for [`PreviewManifest`].
 
-use serde_json::{Map, Value};
+use rune_json::Node;
 
 use crate::manifest::{
     ActionStep, AssetRole, BundleDiffSummary, CapabilitiesSpec, GitMetadata, HandoffMeasurement,
@@ -17,9 +17,9 @@ impl PreviewManifest {
                 raw.len()
             )));
         }
-        let val: Value =
-            serde_json::from_str(raw).map_err(|e| read_err(format_args!("invalid preview manifest JSON: {e}")))?;
-        let obj = as_object(&val, "manifest")?;
+        let doc = rune_json::parse(raw)
+            .map_err(|e| read_err(format_args!("invalid preview manifest JSON: {e}")))?;
+        let obj = as_object(doc.root(), "manifest")?;
         let manifest = Self {
             format: req_str(obj, "format")?,
             schema_version: req_u32(obj, "schema_version")?,
@@ -55,9 +55,12 @@ fn read_err(args: std::fmt::Arguments<'_>) -> String {
     std::fmt::format(args)
 }
 
-fn as_object<'a>(val: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>, String> {
-    val.as_object()
-        .ok_or_else(|| read_err(format_args!("{ctx} must be a JSON object")))
+fn as_object<'a>(val: Node<'a>, ctx: &str) -> Result<Node<'a>, String> {
+    if val.is_object() {
+        Ok(val)
+    } else {
+        Err(read_err(format_args!("{ctx} must be a JSON object")))
+    }
 }
 
 #[cold]
@@ -78,7 +81,7 @@ fn out_of_range_err(key: &str, ty: &str, n: u64) -> String {
     format!("field '{key}' out of {ty} range: {n}")
 }
 
-fn req_obj<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Map<String, Value>, String> {
+fn req_obj<'a>(obj: Node<'a>, key: &str) -> Result<Node<'a>, String> {
     let val = obj
         .get(key)
         .ok_or_else(|| read_err(format_args!("missing required field '{key}'")))?;
@@ -86,32 +89,33 @@ fn req_obj<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Map<String,
 }
 
 /// Parses every element of the array at `key` with `parse(index, element)`.
-fn vec_of<T>(
-    obj: &Map<String, Value>,
+fn vec_of<'a, T>(
+    obj: Node<'a>,
     key: &str,
-    parse: impl Fn(usize, &Value) -> Result<T, String>,
+    parse: impl Fn(usize, Node<'a>) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
-    let arr = req(obj, key, "array", Value::as_array)?;
-    arr.iter().enumerate().map(|(i, item)| parse(i, item)).collect()
+    let arr = req(obj, key, "array", Node::iter_array)?;
+    arr.enumerate().map(|(i, item)| parse(i, item)).collect()
 }
 
 /// Parses the object array at `key`, labelling element errors `{prefix}{key}[i]`.
-fn obj_vec<T>(
-    obj: &Map<String, Value>,
+fn obj_vec<'a, T>(
+    obj: Node<'a>,
     prefix: &str,
     key: &str,
-    parse: impl Fn(&Map<String, Value>) -> Result<T, String>,
+    parse: impl Fn(Node<'a>) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
     vec_of(obj, key, |i, v| {
         // Label the element only on failure: no per-element `format!` on the success path.
-        let item = v
-            .as_object()
-            .ok_or_else(|| read_err(format_args!("{prefix}{key}[{i}] must be a JSON object")))?;
-        parse(item)
+        if v.is_object() {
+            parse(v)
+        } else {
+            Err(read_err(format_args!("{prefix}{key}[{i}] must be a JSON object")))
+        }
     })
 }
 
-fn str_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+fn str_vec(obj: Node<'_>, key: &str) -> Result<Vec<String>, String> {
     vec_of(obj, key, |i, v| {
         v.as_str()
             .map(str::to_owned)
@@ -120,75 +124,76 @@ fn str_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
 }
 
 fn req<'a, T>(
-    obj: &'a Map<String, Value>,
+    obj: Node<'a>,
     key: &str,
     kind: &str,
-    get: impl FnOnce(&'a Value) -> Option<T>,
+    get: impl FnOnce(Node<'a>) -> Option<T>,
 ) -> Result<T, String> {
     obj.get(key)
         .and_then(get)
         .ok_or_else(|| missing_field_err(kind, key))
 }
 
-fn req_str(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
+fn req_str(obj: Node<'_>, key: &str) -> Result<String, String> {
     req(obj, key, "string", |v| v.as_str().map(str::to_owned))
 }
 
 fn opt<'a, T>(
-    obj: &'a Map<String, Value>,
+    obj: Node<'a>,
     key: &str,
     kind: &str,
-    get: impl FnOnce(&'a Value) -> Option<T>,
+    get: impl FnOnce(Node<'a>) -> Option<T>,
 ) -> Result<Option<T>, String> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
         Some(v) => get(v)
             .map(Some)
             .ok_or_else(|| nullable_field_err(key, kind)),
     }
 }
 
-fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+fn opt_str(obj: Node<'_>, key: &str) -> Result<Option<String>, String> {
     opt(obj, key, "a string", |v| v.as_str().map(str::to_owned))
 }
 
-fn req_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, String> {
-    req(obj, key, "boolean", Value::as_bool)
+fn req_bool(obj: Node<'_>, key: &str) -> Result<bool, String> {
+    req(obj, key, "boolean", Node::as_bool)
 }
 
-fn req_u64(obj: &Map<String, Value>, key: &str) -> Result<u64, String> {
-    req(obj, key, "unsigned-integer", Value::as_u64)
+fn req_u64(obj: Node<'_>, key: &str) -> Result<u64, String> {
+    req(obj, key, "unsigned-integer", Node::as_u64)
 }
 
-fn req_i64(obj: &Map<String, Value>, key: &str) -> Result<i64, String> {
-    req(obj, key, "integer", Value::as_i64)
+fn req_i64(obj: Node<'_>, key: &str) -> Result<i64, String> {
+    req(obj, key, "integer", Node::as_i64)
 }
 
-fn req_u32(obj: &Map<String, Value>, key: &str) -> Result<u32, String> {
+fn req_u32(obj: Node<'_>, key: &str) -> Result<u32, String> {
     let n = req_u64(obj, key)?;
     u32::try_from(n).map_err(|_| out_of_range_err(key, "u32", n))
 }
 
-fn req_usize(obj: &Map<String, Value>, key: &str) -> Result<usize, String> {
+fn req_usize(obj: Node<'_>, key: &str) -> Result<usize, String> {
     let n = req_u64(obj, key)?;
     usize::try_from(n).map_err(|_| out_of_range_err(key, "usize", n))
 }
 
-fn opt_usize(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
-    opt(obj, key, "an unsigned integer", Value::as_u64)?
+fn opt_usize(obj: Node<'_>, key: &str) -> Result<Option<usize>, String> {
+    opt(obj, key, "an unsigned integer", Node::as_u64)?
         .map(|n| usize::try_from(n).map_err(|_| out_of_range_err(key, "usize", n)))
         .transpose()
 }
 
-fn req_f64(obj: &Map<String, Value>, key: &str) -> Result<f64, String> {
-    req(obj, key, "numeric", Value::as_f64)
+fn req_f64(obj: Node<'_>, key: &str) -> Result<f64, String> {
+    req(obj, key, "numeric", Node::as_f64)
 }
 
-fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
-    opt(obj, key, "a number", Value::as_f64)
+fn opt_f64(obj: Node<'_>, key: &str) -> Result<Option<f64>, String> {
+    opt(obj, key, "a number", Node::as_f64)
 }
 
-fn scenario_from_json(obj: &Map<String, Value>) -> Result<ScenarioMetadata, String> {
+fn scenario_from_json(obj: Node<'_>) -> Result<ScenarioMetadata, String> {
     let git_obj = req_obj(obj, "git")?;
     let scale_f64 = req_f64(obj, "scale")?;
     Ok(ScenarioMetadata {
@@ -211,7 +216,7 @@ fn scenario_from_json(obj: &Map<String, Value>) -> Result<ScenarioMetadata, Stri
     })
 }
 
-fn viewport_from_json(obj: &Map<String, Value>) -> Result<ViewportAssets, String> {
+fn viewport_from_json(obj: Node<'_>) -> Result<ViewportAssets, String> {
     Ok(ViewportAssets {
         width_px: req_u32(obj, "width_px")?,
         height_px: req_u32(obj, "height_px")?,
@@ -228,7 +233,7 @@ fn viewport_from_json(obj: &Map<String, Value>) -> Result<ViewportAssets, String
     })
 }
 
-fn action_from_json(obj: &Map<String, Value>) -> Result<ActionStep, String> {
+fn action_from_json(obj: Node<'_>) -> Result<ActionStep, String> {
     Ok(ActionStep {
         index: req_usize(obj, "index")?,
         t_secs: req_f64(obj, "t_secs")?,
@@ -238,7 +243,7 @@ fn action_from_json(obj: &Map<String, Value>) -> Result<ActionStep, String> {
     })
 }
 
-fn vp_diff_from_json(obj: &Map<String, Value>) -> Result<ViewportDiffStats, String> {
+fn vp_diff_from_json(obj: Node<'_>) -> Result<ViewportDiffStats, String> {
     let sample_changes = str_vec(obj, "sample_changes")?;
     Ok(ViewportDiffStats {
         width_px: req_u32(obj, "width_px")?,
@@ -261,7 +266,7 @@ fn vp_diff_from_json(obj: &Map<String, Value>) -> Result<ViewportDiffStats, Stri
     })
 }
 
-fn diff_from_json(obj: &Map<String, Value>) -> Result<BundleDiffSummary, String> {
+fn diff_from_json(obj: Node<'_>) -> Result<BundleDiffSummary, String> {
     let viewports = obj_vec(obj, "diff.", "viewports", vp_diff_from_json)?;
     Ok(BundleDiffSummary {
         has_baseline: req_bool(obj, "has_baseline")?,
@@ -275,7 +280,7 @@ fn diff_from_json(obj: &Map<String, Value>) -> Result<BundleDiffSummary, String>
     })
 }
 
-fn handoff_from_json(obj: &Map<String, Value>) -> Result<HandoffMeasurement, String> {
+fn handoff_from_json(obj: Node<'_>) -> Result<HandoffMeasurement, String> {
     Ok(HandoffMeasurement {
         viewport_width_px: req_u32(obj, "viewport_width_px")?,
         font_pack_id: req_str(obj, "font_pack_id")?,
@@ -286,7 +291,7 @@ fn handoff_from_json(obj: &Map<String, Value>) -> Result<HandoffMeasurement, Str
     })
 }
 
-fn capabilities_from_json(obj: &Map<String, Value>) -> Result<CapabilitiesSpec, String> {
+fn capabilities_from_json(obj: Node<'_>) -> Result<CapabilitiesSpec, String> {
     Ok(CapabilitiesSpec {
         static_no_js: req_bool(obj, "static_no_js")?,
         baseline_comparison: req_bool(obj, "baseline_comparison")?,
@@ -301,7 +306,7 @@ fn capabilities_from_json(obj: &Map<String, Value>) -> Result<CapabilitiesSpec, 
     })
 }
 
-fn interactive_from_json(obj: &Map<String, Value>) -> Result<InteractiveSpec, String> {
+fn interactive_from_json(obj: Node<'_>) -> Result<InteractiveSpec, String> {
     Ok(InteractiveSpec {
         entry_js: req_str(obj, "entry_js")?,
         wasm_asset: req_str(obj, "wasm_asset")?,
@@ -315,7 +320,7 @@ fn interactive_from_json(obj: &Map<String, Value>) -> Result<InteractiveSpec, St
     })
 }
 
-fn security_from_json(obj: &Map<String, Value>) -> Result<SecurityPolicy, String> {
+fn security_from_json(obj: Node<'_>) -> Result<SecurityPolicy, String> {
     let recommended_headers = obj_vec(obj, "security.", "recommended_headers", |h| {
         Ok((req_str(h, "name")?, req_str(h, "value")?))
     })?;
@@ -329,7 +334,7 @@ fn security_from_json(obj: &Map<String, Value>) -> Result<SecurityPolicy, String
     })
 }
 
-fn asset_from_json(obj: &Map<String, Value>) -> Result<HashedAsset, String> {
+fn asset_from_json(obj: Node<'_>) -> Result<HashedAsset, String> {
     Ok(HashedAsset {
         path: req_str(obj, "path")?,
         blake3: req_str(obj, "blake3")?,
