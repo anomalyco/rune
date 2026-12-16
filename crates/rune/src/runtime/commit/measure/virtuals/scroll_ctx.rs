@@ -523,3 +523,24 @@ pub(super) fn warn_virtual_once(key_warnings: &mut Option<Vec<String>>, site: St
         }
     }
 }
+
+pub(super) struct HintedIter<I> {
+    pub(super) iter: I,
+    pub(super) remaining: usize,
+}
+
+impl<I: Iterator> Iterator for HintedIter<I> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.iter.next()?;
+        self.remaining = self.remaining.saturating_sub(1);
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}

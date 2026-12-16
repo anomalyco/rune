@@ -652,3 +652,202 @@ fn frame0_prefix_bootstrap_scroll_into_view_and_center_hydrate_beyond_prefix_onl
         assert!(vv.range.contains(&500), "versioned row 500 must be mounted: {:?}", vv.range);
     }
 }
+
+#[test]
+fn sibling_resize_preserves_relayout_hysteresis_and_deferred_overscan_budgets() {
+    fn settle<S: 'static>(rt: &mut Runtime<S>) {
+        rt.frame(0.0);
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
+                break;
+            }
+        }
+    }
+
+    fn pinned_relayout_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                100,
+                20.0,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), _| el().w_full().h(20.0),
+            )
+            .virtual_overscan(0.5, 0.25);
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("vp")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec::stick_bottom())
+                    .child(rows),
+            )
+            .child(el().w_full().h(40.0))
+    }
+
+    let mut pinned = Runtime::new((), pinned_relayout_view, (300.0, 440.0), Env::new(true, 1.0));
+    settle(&mut pinned);
+    let (rebuilds0, relayouts0) = (pinned.stats.rebuilds, pinned.stats.relayouts);
+    pinned.set_viewport((300.0, 360.0), 1.0);
+    pinned.frame(1.0 / 60.0);
+    assert_eq!(pinned.stats.rebuilds, rebuilds0, "pure viewport shrink must stay on Relayout");
+    assert_eq!(pinned.stats.relayouts, relayouts0 + 1);
+    let vp = pinned.core().commit.virtuals.values().next().expect("pinned list");
+    assert!((vp.viewport - 320.0).abs() < 0.5);
+    assert_eq!(vp.range, 70..100, "Relayout hysteresis keeps the existing overscan range");
+
+    fn unpinned_relayout_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                20.0,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), _| el().w_full().h(20.0),
+            )
+            .virtual_overscan(1.0, 0.5);
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("vp")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(rows),
+            )
+            .child(el().w_full().h(40.0))
+    }
+
+    let mut unpinned = Runtime::new((), unpinned_relayout_view, (300.0, 440.0), Env::new(true, 1.0));
+    unpinned.frame(0.0);
+    unpinned.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 1000.0));
+    settle(&mut unpinned);
+    let (rebuilds0, relayouts0) = (unpinned.stats.rebuilds, unpinned.stats.relayouts);
+    unpinned.set_viewport((300.0, 360.0), 1.0);
+    unpinned.frame(1.0 / 60.0);
+    assert_eq!(unpinned.stats.rebuilds, rebuilds0, "unpinned Relayout must stay within hysteresis");
+    assert_eq!(unpinned.stats.relayouts, relayouts0 + 1);
+    let vu = unpinned.core().commit.virtuals.values().next().expect("unpinned list");
+    assert_eq!(vu.range, 30..90);
+
+    struct Deferred {
+        tab: u8,
+        footer: f32,
+    }
+
+    fn deferred_view(s: &Deferred, _: &mut Cx<Deferred>) -> El {
+        if s.tab == 0 {
+            return col().key("empty").w_full().h_full();
+        }
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                20.0,
+                |_: &Deferred, i| Cow::Owned(format!("r-{i}")),
+                |_: &Deferred, _| el().w_full().h(20.0),
+            )
+            .virtual_overscan(2.0, 1.75);
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("vp")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec::stick_bottom())
+                    .child(rows),
+            )
+            .child(el().w_full().h(s.footer))
+    }
+
+    let mut deferred = Runtime::new(
+        Deferred { tab: 0, footer: 0.0 },
+        deferred_view,
+        (300.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    deferred.frame(0.0);
+    deferred.update(|s, tx| {
+        s.tab = 1;
+        tx.settle();
+    });
+    let anim1 = deferred.frame(1.0 / 120.0);
+    let v1 = deferred.core().commit.virtuals.values().next().expect("deferred list");
+    assert!(anim1 && v1.has_deferred_overscan_fill(), "fresh pinned tab must defer overscan");
+    assert!(v1.range.len() <= 24, "expected viewport-first mount, got {:?}", v1.range);
+
+    deferred.update(|s, _| s.footer = 80.0);
+    let anim2 = deferred.frame(1.0 / 120.0);
+    let v2 = deferred.core().commit.virtuals.values().next().expect("deferred list after resize");
+    assert!((v2.viewport - 320.0).abs() < 0.5);
+    assert!(anim2 && v2.has_deferred_overscan_fill(), "sibling resize must keep deferred fill active");
+    assert!(
+        v2.range.len() < 40,
+        "sibling resize must stay within PinnedFill budget (full target is 48 rows), got {:?}",
+        v2.range,
+    );
+
+    for _ in 0..30 {
+        if !deferred.frame(1.0 / 120.0) && deferred.wake_deadline().is_none() {
+            break;
+        }
+    }
+    let v3 = deferred.core().commit.virtuals.values().next().expect("settled list");
+    assert!(!v3.has_deferred_overscan_fill());
+    assert_eq!(v3.range, 152..200);
+}
+
+#[test]
+fn target_settled_row_range_matches_eager_undershoot_and_restores_state() {
+    use crate::el::virtual_list::{SelectBudget, VirtualList};
+
+    let mut v = VirtualList::default();
+    v.indexed = true;
+    v.sole_scroll_child = true;
+    v.viewport = 100.0;
+    v.set_estimate(100.0);
+    v.set_overscan(Some((1.0, 0.5)));
+    v.set_fill_mode(crate::VirtualFill::Eager);
+    let _ = v.set_keys((0..50usize).map(|i| format!("r-{i}")).collect(), 1, None);
+    v.select_with(0.0, false, SelectBudget::None, true);
+    v.commit_mounted();
+    v.set_height("r-0", 20.0);
+    v.set_height("r-1", 20.0);
+    v.viewport = 120.0;
+
+    let raw = v.overscan(0.0);
+    let snapshot = |v: &VirtualList| {
+        (
+            v.range.clone(),
+            v.before_f64.to_bits(),
+            v.after_f64.to_bits(),
+            v.layout_gen(),
+            v.anchor.as_ref().map(|(k, o)| (k.as_str().to_owned(), o.to_bits())),
+            v.anchor_offset.map(f64::to_bits),
+        )
+    };
+    let before = snapshot(&v);
+    let probed = super::super::resize_proportion::target_settled_row_range(&mut v, 0.0, false);
+    assert_eq!(snapshot(&v), before, "probe must restore mutated VirtualList fields");
+    assert_eq!(probed, 0..13, "expected eager undershoot projection past {raw:?}");
+    assert!(probed.end > raw.1, "expected eager undershoot expansion past {raw:?}, got {probed:?}");
+    v.select_with(0.0, false, SelectBudget::None, false);
+    assert_eq!(probed, v.mounted_row_range());
+    assert_ne!(v.layout_gen(), before.3);
+}

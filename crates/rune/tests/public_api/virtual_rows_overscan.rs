@@ -1,7 +1,12 @@
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
 
-use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, col, memo, row, text};
+use rune::{
+    Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, Tracked, col, el, memo, region, row,
+    text,
+};
 
 const ROW_H: f32 = 22.0;
 const VIEW_H: f32 = 600.0;
@@ -645,4 +650,266 @@ fn pinned_virtual_rows_with_small_overscan_handles_append_scroll_up_return_and_g
         e.key.as_deref().is_some_and(|k| k.starts_with('r') && k[1..].bytes().all(|b| b.is_ascii_digit()))
     }).count();
     assert_eq!(eager_mounted, 12, "eager virtualize pinned list with (0.5, 0.25) mounts 12 rows, got {eager_mounted}");
+}
+
+fn settle_resize_frames<S: 'static>(rt: &mut Runtime<S>) {
+    rt.frame(0.0);
+    for _ in 0..120 {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
+            break;
+        }
+    }
+}
+
+fn mounted_row_window<S: 'static>(rt: &Runtime<S>, prefix: &str) -> (f32, Range<usize>) {
+    let nodes = rt.elements();
+    let height = nodes
+        .iter()
+        .find(|e| e.key.as_deref() == Some("viewport"))
+        .expect("viewport node")
+        .target[3];
+    let mut rows: Vec<usize> = nodes
+        .iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.key.as_deref()?.strip_prefix(prefix)?.parse().ok())
+        .collect();
+    rows.sort_unstable();
+    assert!(!rows.is_empty(), "expected mounted rows with prefix {prefix:?}");
+    let range = rows[0]..rows[0] + rows.len();
+    assert_eq!(rows, range.clone().collect::<Vec<_>>(), "mounted rows must be contiguous");
+    (height, range)
+}
+
+#[test]
+fn pinned_and_unpinned_virtual_rows_follow_sibling_resize_in_same_commit() {
+    fn pinned_view(footer: &f32, _: &mut Cx<f32>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                100,
+                20.0,
+                |_: &f32, i| Cow::Owned(format!("row-{i}")),
+                |_: &f32, _| el().w_full().h(20.0),
+            )
+            .virtual_overscan(0.5, 0.25);
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("viewport")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec::stick_bottom())
+                    .child(rows),
+            )
+            .child(el().w_full().h(*footer))
+    }
+
+    let mut pinned = Runtime::new(0.0_f32, pinned_view, (300.0, 400.0), Env::new(false, 1.0));
+    settle_resize_frames(&mut pinned);
+    assert_eq!(pinned.scroll_at_bottom("viewport"), Some(true));
+    assert_eq!(mounted_row_window(&pinned, "row-"), (400.0, 70..100));
+
+    for (footer, first) in [(80.0_f32, 76), (0.0, 70)] {
+        pinned.update(|f, _| *f = footer);
+        pinned.frame(0.0);
+        assert_eq!(pinned.scroll_at_bottom("viewport"), Some(true));
+        let resized = mounted_row_window(&pinned, "row-");
+        let commits_after = pinned.stats.commits;
+        pinned.frame(1.0 / 60.0);
+        assert_eq!(pinned.stats.commits, commits_after, "no follow-up commit after footer={footer}");
+        pinned.update(|_, _| {});
+        pinned.frame(0.0);
+        assert_eq!(resized, mounted_row_window(&pinned, "row-"));
+        assert_eq!(resized, (400.0 - footer, first..100));
+    }
+
+    fn unpinned_view(footer: &f32, _: &mut Cx<f32>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                20.0,
+                |_: &f32, i| Cow::Owned(format!("row-{i}")),
+                |_: &f32, _| el().w_full().h(20.0),
+            )
+            .virtual_overscan(1.0, 0.5);
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("viewport")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(rows),
+            )
+            .child(el().w_full().h(*footer))
+    }
+
+    let mut unpinned = Runtime::new(0.0_f32, unpinned_view, (300.0, 400.0), Env::new(false, 1.0));
+    unpinned.frame(0.0);
+    unpinned.update(|_, tx| tx.scroll_to_instant("viewport", 0.0, 1000.0));
+    settle_resize_frames(&mut unpinned);
+    assert_eq!(mounted_row_window(&unpinned, "row-"), (400.0, 30..90));
+
+    for (footer, want) in [(100.0_f32, 35..80), (0.0, 30..90)] {
+        unpinned.update(|f, _| *f = footer);
+        unpinned.frame(0.0);
+        let resized = mounted_row_window(&unpinned, "row-");
+        let commits_after = unpinned.stats.commits;
+        unpinned.frame(1.0 / 60.0);
+        assert_eq!(unpinned.stats.commits, commits_after, "no follow-up commit after footer={footer}");
+        unpinned.update(|_, _| {});
+        unpinned.frame(0.0);
+        assert_eq!(resized, mounted_row_window(&unpinned, "row-"));
+        assert_eq!(resized, (400.0 - footer, want));
+    }
+}
+
+#[test]
+fn pinned_region_memo_and_default_floor_follow_sibling_resize_in_same_commit() {
+    struct MemoApp {
+        footer: Tracked<f32>,
+    }
+
+    fn memo_view(s: &MemoApp, _: &mut Cx<MemoApp>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .child(region("pane", || {
+                let rows = col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        100,
+                        20.0,
+                        |_: &MemoApp, i| Cow::Owned(format!("row-{i}")),
+                        |_: &MemoApp, _| el().w_full().h(20.0),
+                    )
+                    .virtual_overscan(0.5, 0.25);
+                col()
+                    .key("viewport")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec::stick_bottom())
+                    .child(rows)
+            }))
+            .child(region("footer", || el().w_full().h(*s.footer)))
+    }
+
+    let mut memo_rt = Runtime::new(
+        MemoApp { footer: Tracked::new(0.0) },
+        memo_view,
+        (300.0, 400.0),
+        Env::new(false, 1.0),
+    );
+    settle_resize_frames(&mut memo_rt);
+    assert_eq!(mounted_row_window(&memo_rt, "row-"), (400.0, 70..100));
+
+    for (footer, first) in [(80.0_f32, 76), (0.0, 70)] {
+        memo_rt.update(|s, _| *s.footer = footer);
+        memo_rt.frame(0.0);
+        let resized = mounted_row_window(&memo_rt, "row-");
+        memo_rt.update(|_, _| {});
+        memo_rt.frame(0.0);
+        assert_eq!(resized, mounted_row_window(&memo_rt, "row-"));
+        assert_eq!(resized, (400.0 - footer, first..100));
+    }
+
+    struct FloorApp {
+        footer: f32,
+        row_h: f32,
+        views: Rc<Cell<usize>>,
+    }
+
+    fn floor_view(s: &FloorApp, _: &mut Cx<FloorApp>) -> El {
+        s.views.set(s.views.get() + 1);
+        let row_h = s.row_h;
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                row_h,
+                |_: &FloorApp, i| Cow::Owned(format!("row-{i}")),
+                move |_: &FloorApp, _| el().w_full().h(row_h),
+            );
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("viewport")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec::stick_bottom())
+                    .child(rows),
+            )
+            .child(el().w_full().h(s.footer))
+    }
+
+    // Tall 50 pt rows: default 1200 pt floor clamps 400 pt and 300 pt to 24 rows (176..200) with no
+    // retry pass, while expanding to 500 pt mounts 30 rows (1500 pt, 170..200) in the same commit.
+    let tall_views = Rc::new(Cell::new(0));
+    let mut tall = Runtime::new(
+        FloorApp { footer: 100.0, row_h: 50.0, views: Rc::clone(&tall_views) },
+        floor_view,
+        (300.0, 500.0),
+        Env::new(false, 1.0),
+    );
+    settle_resize_frames(&mut tall);
+    assert_eq!(mounted_row_window(&tall, "row-"), (400.0, 176..200));
+
+    let calls_before = tall_views.get();
+    tall.update(|s, _| s.footer = 200.0);
+    tall.frame(0.0);
+    assert_eq!(tall_views.get(), calls_before + 1, "clamped 1200 pt floor must skip retry pass");
+    assert_eq!(mounted_row_window(&tall, "row-"), (300.0, 176..200));
+
+    tall.update(|s, _| s.footer = 0.0);
+    tall.frame(0.0);
+    let expanded = mounted_row_window(&tall, "row-");
+    tall.update(|_, _| {});
+    tall.frame(0.0);
+    assert_eq!(expanded, mounted_row_window(&tall, "row-"));
+    assert_eq!(expanded, (500.0, 170..200));
+
+    // Compact 20 pt rows: default 32-row floor (640 pt) clamps 200 pt and 100 pt to 168..200, while
+    // expanding to 300 pt mounts 45 rows (900 pt, 155..200) in the same commit.
+    let compact_views = Rc::new(Cell::new(0));
+    let mut compact = Runtime::new(
+        FloorApp { footer: 100.0, row_h: 20.0, views: Rc::clone(&compact_views) },
+        floor_view,
+        (300.0, 300.0),
+        Env::new(false, 1.0),
+    );
+    settle_resize_frames(&mut compact);
+    assert_eq!(mounted_row_window(&compact, "row-"), (200.0, 168..200));
+
+    let calls_before = compact_views.get();
+    compact.update(|s, _| s.footer = 200.0);
+    compact.frame(0.0);
+    assert_eq!(compact_views.get(), calls_before + 1, "clamped 32-row floor must skip retry pass");
+    assert_eq!(mounted_row_window(&compact, "row-"), (100.0, 168..200));
+
+    compact.update(|s, _| s.footer = 0.0);
+    compact.frame(0.0);
+    let expanded = mounted_row_window(&compact, "row-");
+    compact.update(|_, _| {});
+    compact.frame(0.0);
+    assert_eq!(expanded, mounted_row_window(&compact, "row-"));
+    assert_eq!(expanded, (300.0, 155..200));
 }

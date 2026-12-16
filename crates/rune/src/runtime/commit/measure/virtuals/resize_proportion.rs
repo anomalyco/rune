@@ -10,7 +10,7 @@
 //! its rows, active glides, and active or coasting touch scrolls.
 
 use super::*;
-use crate::el::virtual_list::VirtualList;
+use crate::el::virtual_list::{SelectBudget, VirtualList, VirtualListUndo};
 
 const SIZE_EPS: f32 = 1e-3;
 const DELTA_EPS: f64 = 1e-6;
@@ -74,6 +74,8 @@ pub(super) fn finish_measured(
 ) -> bool {
     let forced = pass.forced();
     let allow_eager_overscan_retry = matches!(pass, Pass::First | Pass::Retry { n: ..=6 });
+    let allow_window_retry = allow_eager_overscan_retry && input.windowed_pass && !input.hold_windows;
+    let prev_geom = input.prev_geom;
     let nodes = input.nodes;
     let list_idx = input.list_idx;
     let scroll_idx = input.scroll_idx;
@@ -112,13 +114,16 @@ pub(super) fn finish_measured(
                     && v.indexed
                     && v.fill_mode() == crate::el::VirtualFill::Eager
                     && v.unfilled(off, pinned) > 0)
+                || needs_resized_window_retry(v, prev_geom, off, pinned, allow_window_retry)
         }
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
                 nodes, list_idx, scroll_idx, motion, v, off, false, mode,
             );
-            v.viewport_uncovered(off, pinned) || (!forced && v.needs_window(off, pinned))
+            v.viewport_uncovered(off, pinned)
+                || (!forced && v.needs_window(off, pinned))
+                || needs_resized_window_retry(v, prev_geom, off, pinned, allow_window_retry)
         }
         AfterLayout::Retry => true,
     }
@@ -143,6 +148,62 @@ pub(super) struct PredictInput<'a> {
     pub nodes: &'a [Node],
 }
 
+/// Scrollport geometry captured before `measure_one_virtual` writes the pass's laid-out values.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreMeasureScrollGeom {
+    pub viewport: f32,
+    pub end_inset: f32,
+    pub top: f64,
+    pub tail: f64,
+}
+
+/// Whether a settled virtual list whose scrollport geometry changed during a windowed pass now
+/// targets a different row range than the one mounted before layout.
+fn needs_resized_window_retry(
+    v: &mut VirtualList,
+    prev: PreMeasureScrollGeom,
+    off: f64,
+    pinned: bool,
+    allow_window_retry: bool,
+) -> bool {
+    if !allow_window_retry
+        || v.row_count() == 0
+        || !v.viewport.is_finite()
+        || v.viewport <= 0.0
+        || v.has_deferred_overscan_fill()
+        || v.has_unhydrated_prefix()
+        || v.fill_mode() == crate::el::VirtualFill::Lazy
+    {
+        return false;
+    }
+    let tail = if v.nested || !v.sole_scroll_child { v.tail } else { 0.0 };
+    let eps = f64::from(SIZE_EPS);
+    let geom_changed = (v.viewport - prev.viewport).abs() > SIZE_EPS
+        || (v.viewport_end_inset - prev.end_inset).abs() > SIZE_EPS
+        || (v.top - prev.top).abs() > eps
+        || (tail - prev.tail).abs() > eps;
+    if !geom_changed {
+        return false;
+    }
+    let cur = v.mounted_row_range();
+    target_settled_row_range(v, off, pinned) != cur
+}
+
+/// Probes `VirtualList::select_with` under `SelectBudget::None` for `v`'s updated scrollport
+/// geometry and restores `v` via [`VirtualListUndo`], matching `select_with` (including
+/// `expand_for_undershoot` against private `measured` heights) while preserving `layout_gen`.
+pub(super) fn target_settled_row_range(
+    v: &mut VirtualList,
+    off: f64,
+    pinned: bool,
+) -> std::ops::Range<usize> {
+    let undo = VirtualListUndo::capture(v);
+    v.select_with(off, pinned, SelectBudget::None, false);
+    let range = v.mounted_row_range();
+    undo.restore(v);
+    range
+}
+
 /// Read-only inputs to [`ResizeProportions::confirm`].
 pub(super) struct ConfirmInput<'a> {
     pub committing: bool,
@@ -159,6 +220,9 @@ pub(super) struct ConfirmInput<'a> {
     pub first: bool,
     pub reduced_motion: bool,
     pub viewport: (f32, f32),
+    pub windowed_pass: bool,
+    pub hold_windows: bool,
+    pub prev_geom: PreMeasureScrollGeom,
 }
 
 impl ResizeProportions {

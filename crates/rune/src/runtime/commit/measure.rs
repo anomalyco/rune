@@ -346,7 +346,7 @@ impl Measurement<'_> {
         self.kept_lists.clear();
         self.virtual_culled.clear();
         self.virtual_inputs.clear();
-        self.windowed.clear();
+        self.windowed.clear(); self.windowed_pass = false;
         self.virtual_items.clear_staged();
         self.retained.clear_staged();
     }

@@ -10,7 +10,7 @@ mod window;
 
 pub(in crate::runtime) use scroll_ctx::ScrollCtx;
 pub(in crate::runtime) use scroll_ctx::collect_virtual_inputs;
-use scroll_ctx::{AxisScrollCtx, OwnedAxisScrollCtx, WindowedList, windowed_lists};
+use scroll_ctx::{AxisScrollCtx, HintedIter, OwnedAxisScrollCtx, WindowedList, windowed_lists};
 
 thread_local! {
     /// Per-pass uniform definite cell height `(grid_node_id, commits, height_bits)` recorded by
@@ -65,6 +65,7 @@ impl Measurement<'_> {
             resize_proportions: self.resize_proportions, touch_scroll: self.touch_scroll, pass: self.pass,
             committing: self.committing, motion: self.motion, commits: self.commits, reduced_motion: self.reduced_motion,
             viewport: self.viewport, scrollport_ends: HashMap::default(), uniform_grid_hint,
+            windowed_pass: self.windowed_pass, hold_windows: self.hold_windows,
         };
         if virtuals.len() == 1 {
             let Some(path) = virtuals.keys().next() else { return false };
@@ -111,6 +112,7 @@ impl Measurement<'_> {
         if !el.flags.has(ElFlags::HAS_VIRTUAL) {
             return;
         }
+        self.windowed_pass = true;
         let (flow, _) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el));
         let path = node_path(parent, el.key.as_deref(), index);
         let el_instant = scroll.el_instant(el);
@@ -519,6 +521,8 @@ struct MeasureVirtualCtx<'a, 'b> {
     viewport: (f32, f32),
     scrollport_ends: HashMap<(usize, bool), f64>,
     uniform_grid_hint: Option<(NodeId, u64, u32)>,
+    windowed_pass: bool,
+    hold_windows: bool,
 }
 
 fn measure_one_virtual(
@@ -622,6 +626,12 @@ fn measure_one_virtual(
         scroll_ins[3]
     }.max(0.0);
     let v = virtuals.get_mut(path).expect("virtual list");
+    let prev_geom = resize_proportion::PreMeasureScrollGeom {
+        viewport: v.viewport,
+        end_inset: v.viewport_end_inset,
+        top: v.top,
+        tail: if v.nested || !v.sole_scroll_child { v.tail } else { 0.0 },
+    };
     v.viewport = vp_ext;
     v.viewport_end_inset = vp_end_inset;
     v.top = top;
@@ -638,29 +648,9 @@ fn measure_one_virtual(
             committing: ctx.committing, nodes, list_idx: ci, scroll_idx: si, list_path: path,
             held, owned, anchor_owned, tx: ctx.tx, touch_scroll: *ctx.touch_scroll,
             motion: ctx.motion, first: ctx.commits == 0, reduced_motion: ctx.reduced_motion, viewport: ctx.viewport,
+            windowed_pass: ctx.windowed_pass, hold_windows: ctx.hold_windows, prev_geom,
         },
     )
-}
-
-struct HintedIter<I> {
-    iter: I,
-    remaining: usize,
-}
-
-impl<I: Iterator> Iterator for HintedIter<I> {
-    type Item = I::Item;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        let item = self.iter.next()?;
-        self.remaining = self.remaining.saturating_sub(1);
-        Some(item)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
 }
 
 fn unmounted_pinned_indices(v: &crate::el::virtual_list::VirtualList) -> Vec<usize> {

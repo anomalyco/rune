@@ -66,7 +66,7 @@ macro_rules! measurement {
             defaults: $core.commit.defaults.clone(),
             titlebar: $core.titlebar_set(),
             commits: $core.commit.commits,
-            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None,
+            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None, windowed_pass: false,
             $($rest)*
         }
     };

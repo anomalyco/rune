@@ -122,6 +122,8 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) kept_lists: Vec<(String, Vec<bool>)>,
     /// Active `RetainedRegion` splice rollback journal (`None` outside virtual splices).
     pub(in crate::runtime::commit) splice_undo: Option<retained::VirtualSpliceCheckpoint>,
+    /// True once `window_tree_axis` visits a subtree containing a virtual list this pass.
+    pub(in crate::runtime::commit) windowed_pass: bool,
     pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
     pub(in crate::runtime) caret_read: bool,
     pub(in crate::runtime) window_size_read: cx::WindowSizeRead,
