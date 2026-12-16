@@ -79,8 +79,12 @@ pub(super) fn emit<'a>(
                         collect_children(&arena, first_child, &mut children);
                         let alert = if options.contains(Options::ENABLE_GFM) {
                             children
-                                .first()
-                                .and_then(|&first_id| strip_blockquote_alert(src, &mut arena[first_id]))
+                                .iter()
+                                .copied()
+                                .find(|&c| !matches!(arena[c].kind, NodeKind::Removed))
+                                .and_then(|first_id| {
+                                    strip_blockquote_alert(src, &mut arena[first_id])
+                                })
                         } else {
                             None
                         };
@@ -203,31 +207,16 @@ pub(super) fn emit<'a>(
                         out.push((Event::End(TagEnd::CodeBlock), range));
                     }
                     NodeKind::HtmlBlock { lines, .. } => {
-                        let bytes = src.as_bytes();
                         out.push((Event::Start(Tag::HtmlBlock), range.clone()));
                         for line in lines {
-                            // Normalize CRLF to LF by emitting content and `\n` separately
-                            // (skipping `\r"), matching `pulldown-cmark` 0.13.
-                            if line.nl_end == line.end + 2
-                                && bytes[line.end] == b'\r'
-                                && bytes[line.end + 1] == b'\n'
-                            {
-                                if line.start < line.end {
-                                    out.push((
-                                        Event::Html(replace_nul(&src[line.start..line.end])),
-                                        line.start..line.end,
-                                    ));
-                                }
-                                out.push((
-                                    Event::Html(Cow::Borrowed("\n")),
-                                    line.end + 1..line.nl_end,
-                                ));
-                            } else if line.start < line.nl_end {
-                                out.push((
-                                    Event::Html(replace_nul(&src[line.start..line.nl_end])),
-                                    line.start..line.nl_end,
-                                ));
-                            }
+                            emit_normalized_line(
+                                src,
+                                line.start,
+                                line.end,
+                                line.nl_end,
+                                Event::Html,
+                                &mut out,
+                            );
                         }
                         out.push((Event::End(TagEnd::HtmlBlock), range));
                     }
@@ -288,20 +277,40 @@ fn collect_children(arena: &[Node<'_>], mut cur: Option<NodeId>, out: &mut Vec<N
     }
 }
 
-fn emit_code_line<'a>(src: &'a str, cl: CodeLine, out: &mut Vec<(Event<'a>, Range<usize>)>) {
+/// Emits a raw line `src[start..nl_end]` (content `start..end`, line ending `end..nl_end`),
+/// normalizing CRLF and standalone CR to a separate `Cow::Borrowed("\n")` event (skipping
+/// `\r` in CRLF to match `pulldown-cmark` 0.13) without allocating when `U+0000` is absent.
+fn emit_normalized_line<'a>(
+    src: &'a str,
+    start: usize,
+    end: usize,
+    nl_end: usize,
+    wrap: fn(Cow<'a, str>) -> Event<'a>,
+    out: &mut Vec<(Event<'a>, Range<usize>)>,
+) {
     let bytes = src.as_bytes();
-    let has_nl = cl.nl_end > cl.end;
-    let is_lf = cl.nl_end == cl.end + 1 && bytes.get(cl.end) == Some(&b'\n');
-    let range_end = if has_nl { cl.nl_end } else { cl.end };
-    if cl.virtual_spaces == 0 && (!has_nl || is_lf) {
-        if cl.start < range_end {
-            out.push((
-                Event::Text(replace_nul(&src[cl.start..range_end])),
-                cl.start..range_end,
-            ));
+    if nl_end > end && bytes[end] == b'\r' {
+        if start < end {
+            out.push((wrap(replace_nul(&src[start..end])), start..end));
         }
+        let nl_start = if nl_end == end + 2 && bytes[end + 1] == b'\n' {
+            end + 1
+        } else {
+            end
+        };
+        out.push((wrap(Cow::Borrowed("\n")), nl_start..nl_end));
+    } else if start < nl_end {
+        out.push((wrap(replace_nul(&src[start..nl_end])), start..nl_end));
+    }
+}
+
+fn emit_code_line<'a>(src: &'a str, cl: CodeLine, out: &mut Vec<(Event<'a>, Range<usize>)>) {
+    if cl.virtual_spaces == 0 {
+        emit_normalized_line(src, cl.start, cl.end, cl.nl_end, Event::Text, out);
         return;
     }
+    let has_nl = cl.nl_end > cl.end;
+    let range_end = if has_nl { cl.nl_end } else { cl.end };
     let extra = usize::from(cl.virtual_spaces);
     let mut owned = String::with_capacity(extra + (cl.end - cl.start) + usize::from(has_nl));
     for _ in 0..extra {
@@ -375,8 +384,8 @@ type HeadingAttrs<'a> = (
     Vec<(Cow<'a, str>, Option<Cow<'a, str>>)>,
 );
 
-fn strip_heading_attrs<'a>(src: &'a str, lines: &mut [SpanLine]) -> HeadingAttrs<'a> {
-    let Some(last) = lines.last_mut() else {
+fn strip_heading_attrs<'a>(src: &'a str, lines: &mut Vec<SpanLine>) -> HeadingAttrs<'a> {
+    let Some(&last) = lines.last() else {
         return (None, Vec::new(), Vec::new());
     };
     let bytes = src.as_bytes();
@@ -421,6 +430,12 @@ fn strip_heading_attrs<'a>(src: &'a str, lines: &mut [SpanLine]) -> HeadingAttrs
         return (None, Vec::new(), Vec::new());
     }
     let (_, new_end) = trim_span(bytes, s, open);
-    last.end = new_end;
+    if new_end == s {
+        // Drop a standalone attribute line (e.g. a multi-line Setext heading) so inline
+        // parsing does not emit a spurious trailing `SoftBreak` or `HardBreak`.
+        lines.pop();
+    } else if let Some(last_mut) = lines.last_mut() {
+        last_mut.end = new_end;
+    }
     (id, classes, attrs)
 }

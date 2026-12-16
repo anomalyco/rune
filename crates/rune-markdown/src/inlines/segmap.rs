@@ -224,7 +224,7 @@ impl<'a> SegMap<'a> {
     }
 
     /// Borrows `buf[buf_start..buf_end]` directly from `src` when it lies within a single
-    /// 1-to-1 identity segment.
+    /// 1-to-1 identity segment, or returns a static `"\n"` for a normalized line ending.
     pub(crate) fn try_borrow(&self, buf_start: usize, buf_end: usize) -> Option<&'a str> {
         if buf_start >= buf_end {
             return Some("");
@@ -234,9 +234,15 @@ impl<'a> SegMap<'a> {
         }
         let idx = self.segments.partition_point(|s| s.buf_end <= buf_start);
         let seg = self.segments.get(idx)?;
-        if seg.identity && buf_start >= seg.buf_start && buf_end <= seg.buf_end {
-            let off = buf_start - seg.buf_start;
-            Some(&self.src[seg.src_start + off..seg.src_start + off + (buf_end - buf_start)])
+        if buf_start >= seg.buf_start && buf_end <= seg.buf_end {
+            if seg.identity {
+                let off = buf_start - seg.buf_start;
+                Some(&self.src[seg.src_start + off..seg.src_start + off + (buf_end - buf_start)])
+            } else if &self.buf[buf_start..buf_end] == "\n" {
+                Some("\n")
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -341,8 +347,13 @@ impl<'a> SegMap<'a> {
                     let e = s + (hi - lo);
                     out.push((Event::Text(replace_nul(&self.src[s..e])), s..e));
                 } else {
-                    let owned = replace_nul(&self.buf[lo..hi]).into_owned();
-                    out.push((Event::Text(Cow::Owned(owned)), seg.src_start..seg.src_end));
+                    let slice = &self.buf[lo..hi];
+                    let cow = if slice == "\n" {
+                        Cow::Borrowed("\n")
+                    } else {
+                        Cow::Owned(replace_nul(slice).into_owned())
+                    };
+                    out.push((Event::Text(cow), seg.src_start..seg.src_end));
                 }
             }
             idx += 1;
