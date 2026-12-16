@@ -15,41 +15,29 @@ use super::gpu::{Device, hr_err_cold};
 use super::machine::{LayerColorSpace, layer_input_space};
 use super::mf::{self, Picture};
 use crate::native_surface::Orient;
-use std::collections::VecDeque;
-use std::mem::ManuallyDrop;
-use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::win_com::d3d11_video::{
+    D3D11_TEX2D_VPIV, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+};
 use rune_gpu::win_com::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
     DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN,
-    DXGI_PRESENT, DXGI_SAMPLE_DESC, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_PRESENT, DXGI_RATIONAL, DXGI_SAMPLE_DESC, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO, DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, DxWrapper, HResult,
-    ID3D11Texture2D, IDXGIDevice, IDXGIFactoryMedia, IDXGISwapChain3,
+    ID3D11DeviceContext4, ID3D11Texture2D, IDXGIDevice, IDXGIFactoryMedia, IDXGISwapChain3,
+    SendCom,
 };
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_TEX2D_VPIV, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Resource as WinD3d11Resource, ID3D11VideoContext1,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_TYPE as WinColorSpace, DXGI_RATIONAL as WinRational,
-};
-use windows::core::{IUnknown as WinUnknown, Interface as WinInterface};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, RECT};
 
 type CreateSurfaceHandle = unsafe extern "system" fn(u32, *const core::ffi::c_void, *mut HANDLE) -> HResult;
-
-#[cold]
-#[inline(never)]
-fn win_err_cold(what: &str, err: &windows::core::Error) -> String {
-    format!("{what}: {}", err.message())
-}
 
 fn create_surface_handle_fn() -> Result<CreateSurfaceHandle, &'static str> {
     static CREATE_SURFACE_HANDLE: OnceLock<Result<CreateSurfaceHandle, &'static str>> =
@@ -89,7 +77,9 @@ pub(super) struct Layer {
     /// The swap chain's buffers: `size` with even sides.
     buffer: (u32, u32),
     video: ID3D11VideoDevice,
-    context: ID3D11VideoContext1,
+    /// Shared immediate-context lock serializing `ID3D11VideoContext1` calls with `Ring`.
+    context_lock: Arc<Mutex<SendCom<ID3D11DeviceContext4>>>,
+    context: SendCom<ID3D11VideoContext1>,
     processor: Option<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, ID3D11VideoProcessorOutputView)>,
     /// Input views of the decoder's textures, by texture and array slice.
     inputs: VecDeque<(usize, u32, ID3D11VideoProcessorInputView)>,
@@ -142,14 +132,16 @@ impl Layer {
             }
             let handle_guard = SurfaceHandleGuard(raw_handle);
             let swap = swap_chain(&device, handle_guard.0, buffer)?;
-            let dev_raw = device.device.as_raw();
-            let video: ID3D11VideoDevice = WinUnknown::from_raw_borrowed(&dev_raw).ok_or("no video processor")?.cast().map_err(|_| "no video processor")?;
-            let context: ID3D11VideoContext1 = {
+            let video: ID3D11VideoDevice = device.device.cast().map_err(|_| "no video processor")?;
+            let context: SendCom<ID3D11VideoContext1> = {
                 let ctx = crate::lock::lock(&device.context);
-                let ctx_raw = ctx.as_raw();
-                WinUnknown::from_raw_borrowed(&ctx_raw).ok_or("no video processor")?.cast().map_err(|_| "no video processor")?
+                let vc: ID3D11VideoContext1 = ctx.cast().map_err(|_| "no video processor")?;
+                // SAFETY: `device.context` is multithread-protected and every call on `vc` holds
+                // `self.context_lock` (the same `Arc<Mutex<...>>` guarding the immediate context).
+                SendCom::from_wrapper(vc)
             };
-            Ok(Layer { id: next_id(), swap, handle: handle_guard.into_raw(), size, buffer, video, context, processor: None, inputs: VecDeque::new(), picture })
+            let context_lock = Arc::clone(&device.context);
+            Ok(Layer { id: next_id(), swap, handle: handle_guard.into_raw(), size, buffer, video, context_lock, context, processor: None, inputs: VecDeque::new(), picture })
         }
     }
 
@@ -186,12 +178,8 @@ impl Layer {
             None => {
                 let mut desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC { FourCC: 0, ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, ..Default::default() };
                 desc.Anonymous.Texture2D = D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: index };
-                let mut view = None;
                 // SAFETY: a view of a live decoder texture on this device.
-                let tex_raw = texture.as_raw();
-                let tex_win = unsafe { WinD3d11Resource::from_raw_borrowed(&tex_raw) }.ok_or("video input")?;
-                unsafe { self.video.CreateVideoProcessorInputView(tex_win, enumerator, &desc, Some(&mut view)) }.map_err(|e| win_err_cold("video input", &e))?;
-                let view = view.ok_or("video input")?;
+                let view = unsafe { self.video.CreateVideoProcessorInputView(texture, enumerator, &desc) }.map_err(|e| hr_err_cold("video input", &e))?;
                 // A decoder cycles a handful of textures; a new decoder's are new keys.
                 if self.inputs.len() >= 32 {
                     self.inputs.pop_front();
@@ -200,12 +188,12 @@ impl Layer {
                 view
             }
         };
-        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(Some(input)), ..Default::default() };
-        // SAFETY: one enabled stream whose input view and output view are live on this device.
-        let done = unsafe { self.context.VideoProcessorBlt(processor, output, 0, std::slice::from_ref(&stream)) };
-        // SAFETY: drops the reference the stream took above, once.
-        unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
-        done.map_err(|e| win_err_cold("scale picture", &e))
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM { Enable: 1, pInputSurface: input.as_raw(), ..Default::default() };
+        let _ctx_guard = crate::lock::lock(&self.context_lock);
+        // SAFETY: one enabled stream whose input view and output view are live on this device;
+        // `input` remains alive on this stack frame across `VideoProcessorBlt`.
+        unsafe { self.context.VideoProcessorBlt(processor, output, 0, &[stream]) }
+            .map_err(|e| hr_err_cold("scale picture", &e))
     }
 
     /// Shows the last blitted picture at the display's next refresh.
@@ -219,7 +207,7 @@ impl Layer {
     /// to each present's next buffer).
     fn processor(&self) -> Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, ID3D11VideoProcessorOutputView), String> {
         let (x, y, w, h) = self.picture.crop;
-        let rate = WinRational { Numerator: (1.0 / self.picture.frame().max(1e-3)).round() as u32, Denominator: 1 };
+        let rate = DXGI_RATIONAL { Numerator: (1.0 / self.picture.frame().max(1e-3)).round() as u32, Denominator: 1 };
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
@@ -232,26 +220,24 @@ impl Layer {
         };
         // SAFETY: video processor setup on this device; the buffer is the swap chain's own.
         unsafe {
-            let enumerator = self.video.CreateVideoProcessorEnumerator(&desc).map_err(|e| win_err_cold("video processor", &e))?;
-            let processor = self.video.CreateVideoProcessor(&enumerator, 0).map_err(|e| win_err_cold("video processor", &e))?;
+            let enumerator = self.video.CreateVideoProcessorEnumerator(&desc).map_err(|e| hr_err_cold("video processor", &e))?;
+            let processor = self.video.CreateVideoProcessor(&enumerator, 0).map_err(|e| hr_err_cold("video processor", &e))?;
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(|e| hr_err_cold("video layer buffer", &e))?;
             let out = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default() };
-            let mut output = None;
-            let buf_raw = buffer.as_raw();
-            let buf_win = WinD3d11Resource::from_raw_borrowed(&buf_raw).ok_or("video output")?;
-            self.video.CreateVideoProcessorOutputView(buf_win, &enumerator, &out, Some(&mut output)).map_err(|e| win_err_cold("video output", &e))?;
+            let output = self.video.CreateVideoProcessorOutputView(&buffer, &enumerator, &out).map_err(|e| hr_err_cold("video output", &e))?;
+            let _ctx_guard = crate::lock::lock(&self.context_lock);
             let c = &self.context;
             c.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             // No denoising, edge enhancement or other "improvements": the picture as decoded.
             c.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            c.VideoProcessorSetStreamColorSpace1(&processor, 0, WinColorSpace(input_space(&self.picture).0));
-            c.VideoProcessorSetOutputColorSpace1(&processor, WinColorSpace(OUTPUT_COLOR_SPACE.0));
+            c.VideoProcessorSetStreamColorSpace1(&processor, 0, input_space(&self.picture));
+            c.VideoProcessorSetOutputColorSpace1(&processor, OUTPUT_COLOR_SPACE);
             let source = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
             let target = RECT { left: 0, top: 0, right: self.buffer.0 as i32, bottom: self.buffer.1 as i32 };
             c.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&source));
             c.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&target));
             c.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target));
-            Ok((enumerator, processor, output.ok_or("video output")?))
+            Ok((enumerator, processor, output))
         }
     }
 }

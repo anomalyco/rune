@@ -631,6 +631,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
     );
 
     let mut bridge = D3d11FrameBridge::new(&d3d11.device).expect("D3d11FrameBridge");
+    let d3d11_ctx: ID3D11DeviceContext = d3d11.context.cast().expect("ID3D11DeviceContext");
     let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut renderer = SurfaceRenderer::new(&device, OFFSCREEN_FORMAT);
     let surface = NativeSurface::new();
@@ -639,7 +640,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
         let r = released.clone();
         let frame = bridge
             .import_slice_rect(
-                &d3d11.context,
+                &d3d11_ctx,
                 &non_shared,
                 (seq % 4) as u32,
                 [0, 0, 12, 12],

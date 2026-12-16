@@ -56,9 +56,9 @@ wgpu-metal-fallback = []
 # (`Thumbnails`), WASAPI audio output/input (`AudioOutput`, `AudioInputStream`), and microphone
 # recording (`Recorder`) via Media Foundation and WASAPI. Off (for example with
 # `default-features = false` for `NativeSurface`-only D3D11/D3D12 consumers),
-# `Win32_Media_MediaFoundation` and `Win32_Media_Audio` bindings are omitted and those operations
-# report unsupported cleanly. No effect on other platforms.
-windows-media = ["windows/Win32_Media_Audio", "windows/Win32_Media_MediaFoundation"]
+# first-party Media Foundation, WASAPI, and D3D11 video COM bindings are omitted and those
+# operations report unsupported cleanly. No effect on other platforms.
+windows-media = []
 
 [dependencies]
 bytemuck = { workspace = true }
@@ -96,12 +96,9 @@ objc2-io-surface = { version = "0.3", default-features = false, features = ["std
 objc2-metal = { workspace = true, features = ["std", "MTLAllocation", "MTLDevice", "MTLEvent", "MTLPixelFormat", "MTLResource", "MTLTexture"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 # The video pass's precompiled DX12 bytecode (`native_surface::dxbc`): the WGSL's hash, and the driver's answer.
-# D3D12 shared textures (`native_surface::windows`), Media Foundation, D3D11 and WASAPI (`video::windows`):
-# COM interfaces only; their DLLs load on the first clip through `GetProcAddress`, so the import table gains nothing.
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
-# `#[windows::core::implement]` (WASAPI `IMMNotificationClient`) names this crate.
-windows-core = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_System_Performance"] }
+# Flat Win32 C types, constants, and functions; COM interfaces for D3D/DXGI live in
+# `rune_gpu::win_com` and Media Foundation / WASAPI / D3D11 video live in `crate::win_com`.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_System_Variant"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 # Raw Vulkan external memory/semaphore interop (`native_surface::linux` dmabufs and

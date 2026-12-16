@@ -17,7 +17,7 @@ use rune_gpu::win_com::{
     ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D, ID3D12Device, ID3D12Fence,
     ID3D12Resource, IDXGIResource1, SendCom, hr_message,
 };
-use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
+use crate::win_com::mf::IMFDXGIDeviceManager;
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
 
 /// Pictures a player's ring holds: the few the decoder runs ahead, the one on screen, one the GPU
@@ -104,9 +104,7 @@ impl Device {
     pub(super) fn manager(&self, lib: &mf::Library) -> Result<IMFDXGIDeviceManager, String> {
         let (manager, token) = lib.device_manager()?;
         // SAFETY: hands the manager a reference to the live device.
-        let raw_dev = self.device.as_raw();
-        let unk = unsafe { <windows::core::IUnknown as windows::core::Interface>::from_raw_borrowed(&raw_dev) }.ok_or("null D3D11 device")?;
-        unsafe { manager.ResetDevice(unk, token) }.map_err(|e| e.message())?;
+        unsafe { manager.ResetDevice(&self.device, token) }.map_err(hr_message)?;
         Ok(manager)
     }
 }

@@ -429,7 +429,7 @@ mod windows_fence_tests {
 
     use super::super::windows::SharedTexture;
     use super::super::*;
-    use ::windows::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::System::Threading::CreateEventW;
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -454,9 +454,10 @@ mod windows_fence_tests {
         assert_eq!(named.try_is_signaled(), None);
 
         // SAFETY: creates an unnamed Win32 event handle immediately wrapped into `OwnedHandle`.
-        let raw_ev = unsafe { CreateEventW(None, true, false, None) }.unwrap();
+        let raw_ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!raw_ev.is_null(), "CreateEventW returned null");
         // SAFETY: `raw_ev` is a uniquely owned valid Win32 handle returned by `CreateEventW`.
-        let owned = unsafe { OwnedHandle::from_raw_handle(raw_ev.0) };
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw_ev) };
         let by_handle = ProducerFence::from_d3d12_handle(owned, 99).unwrap();
         assert_eq!(by_handle.value(), Some(99));
         assert_eq!(by_handle.wait_mode(), FenceWaitMode::GpuOrDefer);

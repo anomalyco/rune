@@ -1,12 +1,12 @@
 use super::super::super::playout::{Playout, ramp_frames};
 use super::*;
 use crate::audio::wasapi::WasapiSampleFormat;
-use windows::Win32::Foundation::{E_FAIL, WAIT_OBJECT_0};
-use windows::Win32::Media::Audio::{
+use windows_sys::Win32::Foundation::{E_FAIL, WAIT_OBJECT_0};
+use windows_sys::Win32::Media::Audio::{
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED,
     AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
 };
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 const SOUND: Sound = Sound { channels: 1, rate: 1000 };
 
@@ -126,33 +126,33 @@ fn clock_set_and_queue_flush_signal_registered_wake_event_immediately() {
 #[test]
 fn rebind_hresult_recognizes_wasapi_endpoint_invalidation_codes() {
     use crate::audio::wasapi::{E_NOTFOUND, WasapiErrorKind, classify_wasapi_hresult};
-    use windows::core::HRESULT;
+    use crate::win_com::HResult;
 
-    assert!(is_rebind_hresult(AUDCLNT_E_DEVICE_INVALIDATED));
-    assert!(is_rebind_hresult(AUDCLNT_E_ENDPOINT_CREATE_FAILED));
-    assert!(is_rebind_hresult(AUDCLNT_E_SERVICE_NOT_RUNNING));
-    assert!(is_rebind_hresult(AUDCLNT_E_RESOURCES_INVALIDATED));
-    assert!(is_rebind_hresult(HRESULT(E_NOTFOUND)));
-    assert!(!is_rebind_hresult(E_FAIL));
+    assert!(is_rebind_hresult(HResult(AUDCLNT_E_DEVICE_INVALIDATED)));
+    assert!(is_rebind_hresult(HResult(AUDCLNT_E_ENDPOINT_CREATE_FAILED)));
+    assert!(is_rebind_hresult(HResult(AUDCLNT_E_SERVICE_NOT_RUNNING)));
+    assert!(is_rebind_hresult(HResult(AUDCLNT_E_RESOURCES_INVALIDATED)));
+    assert!(is_rebind_hresult(HResult(E_NOTFOUND)));
+    assert!(!is_rebind_hresult(HResult(E_FAIL)));
 
     assert_eq!(
-        classify_wasapi_hresult(AUDCLNT_E_DEVICE_INVALIDATED.0),
+        classify_wasapi_hresult(AUDCLNT_E_DEVICE_INVALIDATED),
         WasapiErrorKind::DeviceInvalidated
     );
     assert_eq!(
-        classify_wasapi_hresult(AUDCLNT_E_SERVICE_NOT_RUNNING.0),
+        classify_wasapi_hresult(AUDCLNT_E_SERVICE_NOT_RUNNING),
         WasapiErrorKind::ServiceNotRunning
     );
     assert_eq!(
-        classify_wasapi_hresult(AUDCLNT_E_ENDPOINT_CREATE_FAILED.0),
+        classify_wasapi_hresult(AUDCLNT_E_ENDPOINT_CREATE_FAILED),
         WasapiErrorKind::EndpointCreateFailed
     );
     assert_eq!(
-        classify_wasapi_hresult(AUDCLNT_E_RESOURCES_INVALIDATED.0),
+        classify_wasapi_hresult(AUDCLNT_E_RESOURCES_INVALIDATED),
         WasapiErrorKind::DeviceInvalidated
     );
     assert_eq!(classify_wasapi_hresult(E_NOTFOUND), WasapiErrorKind::EndpointNotFound);
-    assert_eq!(classify_wasapi_hresult(E_FAIL.0), WasapiErrorKind::Other);
+    assert_eq!(classify_wasapi_hresult(E_FAIL), WasapiErrorKind::Other);
 }
 
 #[test]

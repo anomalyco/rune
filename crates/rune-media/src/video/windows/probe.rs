@@ -7,7 +7,8 @@ use super::super::{MediaSource, Meta};
 use super::mf::{self, Decode};
 use super::still::ComGuard;
 use rune_image::ColorGamut;
-use windows::Win32::Media::MediaFoundation::{
+use crate::win_com::hr_message;
+use crate::win_com::mf::{
     IMFMediaSource, IMFSourceReader, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
     MFMediaType_Video, MFVideoFormat_NV12,
 };
@@ -31,7 +32,7 @@ pub(in crate::video) fn probe_info(source: &MediaSource, headers: &[(String, Str
     }
     let target = mf::Target::from_source(source)?;
     // Reverse declaration drop order: `reader` -> `media_source.Shutdown()` -> `_com`.
-    let _com = ComGuard::enter();
+    let _com = ComGuard::init_mta()?;
     let lib = mf::library()?;
     let media_source = SourceGuard(lib.resolve(&target)?);
     let reader = mf::create_raw_reader(lib, &media_source.0, Decode::Cpu)?;
@@ -74,13 +75,13 @@ fn probe_video_picture(lib: &mf::Library, reader: &IMFSourceReader, index: u32) 
     // SAFETY: `reader` is a live `IMFSourceReader` uniquely owned by this thread; negotiating
     // NV12 parses stream headers for containers that omit `MF_MT_FRAME_SIZE`.
     unsafe {
-        reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
+        reader.SetStreamSelection(index, true).map_err(hr_message)?;
         let wanted = lib.media_type()?;
-        wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message())?;
-        wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.message())?;
+        wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(hr_message)?;
+        wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(hr_message)?;
         reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| mf::no_decoder(e, "video"))?;
         mf::cap_decoder_threads(reader, index);
-        let current = reader.GetCurrentMediaType(index).map_err(|e| e.message())?;
+        let current = reader.GetCurrentMediaType(index).map_err(hr_message)?;
         mf::picture(&current)
     }
 }
