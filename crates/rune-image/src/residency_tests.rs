@@ -94,7 +94,7 @@ fn finish_simulated_gpu_uploads(atlas: &mut ImageAtlas) {
                 atlas.finish_block_upload(idx, up);
             }
         } else if matches!(atlas.pages[idx].tail_meta(), Some(TailPageMeta::Block { .. })) {
-            let _wrote = atlas.drain_block_tail_uploads(idx, false, true, |_, _, _, _, _| {});
+            let _wrote = atlas.drain_block_tail_uploads(idx, false, true, |_, _, _, _, _| true, |_, _, _, _, _| true);
         } else {
             atlas.drain_page_uploads(idx, false, |_, _, _, _, _| {});
         }

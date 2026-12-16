@@ -8,7 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
-use super::{GpuHeadControl, ManagedHeadTexture, PinnedBudgetAtlases, pinned};
+use rune_image::BlockFormat;
+
+use super::{
+    GpuHeadControl, ManagedHeadTexture, MipGroupProbe, OwnedMipGroupControl, OwnedMipGroupLease,
+    PinnedBudgetAtlases, checked_block_phys_dims, checked_block_write_layout,
+    checked_rgba_write_layout, max_mip_level_count, pinned,
+};
 
 /// `!Send + !Sync` mock GPU texture verifying every destroy and drop executes strictly on its
 /// owning thread.
@@ -443,4 +449,158 @@ fn pinned_concurrent_workers_lock_free_push_and_drain() {
     assert_eq!(destroyed.load(Ordering::Acquire), total / 2);
     assert_eq!(dropped.load(Ordering::Acquire), total);
     assert_eq!(inbox_ref.unwrap().pending_count(), 0);
+}
+
+#[test]
+fn checked_copy_layouts_reject_invalid_astc_zero_dims_u32_max_overflow_and_short_slices() {
+    assert_eq!(max_mip_level_count(0, 0), 0);
+    assert_eq!(max_mip_level_count(0, 16), 0);
+    assert_eq!(max_mip_level_count(16, 0), 0);
+    assert_eq!(max_mip_level_count(1, 1), 1);
+    assert_eq!(max_mip_level_count(2, 1), 2);
+    assert_eq!(max_mip_level_count(4, 4), 3);
+    assert_eq!(max_mip_level_count(8, 4), 4);
+    assert_eq!(max_mip_level_count(u32::MAX, 1), 32);
+
+    for invalid in [
+        BlockFormat::Astc { w: 0, h: 0 },
+        BlockFormat::Astc { w: 0, h: 4 },
+        BlockFormat::Astc { w: 3, h: 3 },
+        BlockFormat::Astc { w: 7, h: 7 },
+        BlockFormat::Astc { w: 16, h: 16 },
+    ] {
+        assert_eq!(checked_block_phys_dims(invalid, 4, 4, 8192), None);
+        assert_eq!(checked_block_write_layout(invalid, 4, 4, 8192, 1024), None);
+    }
+
+    assert_eq!(checked_block_phys_dims(BlockFormat::Bc7, 0, 4, 8192), None);
+    assert_eq!(checked_block_phys_dims(BlockFormat::Bc7, 4, 0, 8192), None);
+    assert_eq!(checked_block_phys_dims(BlockFormat::Bc7, u32::MAX, 4, u32::MAX), None);
+    assert_eq!(checked_block_phys_dims(BlockFormat::Bc7, 4, u32::MAX, u32::MAX), None);
+    assert_eq!(
+        checked_block_phys_dims(BlockFormat::Astc { w: 12, h: 12 }, u32::MAX, 12, u32::MAX),
+        None
+    );
+    assert_eq!(checked_block_phys_dims(BlockFormat::Astc { w: 12, h: 12 }, 13, 12, 16), None);
+    assert_eq!(checked_block_phys_dims(BlockFormat::Bc7, 1, 1, 8), Some((4, 4)));
+    assert_eq!(checked_block_phys_dims(BlockFormat::Astc { w: 6, h: 6 }, 13, 7, 64), Some((18, 12)));
+
+    // Block row-byte overflow (`(0xFFFF_FFFC / 4) * 16` overflows `u32`).
+    assert_eq!(
+        checked_block_write_layout(BlockFormat::Bc7, u32::MAX - 3, 4, u32::MAX, usize::MAX),
+        None
+    );
+    assert_eq!(checked_block_write_layout(BlockFormat::Bc7, 8, 8, 64, 63), None);
+    assert_eq!(checked_block_write_layout(BlockFormat::Bc7, 8, 8, 64, 64), Some((8, 8, 32, 2)));
+    assert_eq!(
+        checked_block_write_layout(BlockFormat::Astc { w: 6, h: 6 }, 13, 7, 64, 95),
+        None
+    );
+    assert_eq!(
+        checked_block_write_layout(BlockFormat::Astc { w: 6, h: 6 }, 13, 7, 64, 96),
+        Some((18, 12, 48, 2))
+    );
+
+    assert_eq!(checked_rgba_write_layout(0, 4, 64, 64), None);
+    assert_eq!(checked_rgba_write_layout(4, 0, 64, 64), None);
+    assert_eq!(checked_rgba_write_layout(65, 1, 64, 1024), None);
+    assert_eq!(checked_rgba_write_layout(0x4000_0000, 1, u32::MAX, usize::MAX), None);
+    assert_eq!(checked_rgba_write_layout(u32::MAX, 1, u32::MAX, usize::MAX), None);
+    assert_eq!(checked_rgba_write_layout(0x3FFF_FFFF, 0xFFFF_FFFF, u32::MAX, 16), None);
+    assert_eq!(checked_rgba_write_layout(8, 4, 64, 127), None);
+    assert_eq!(checked_rgba_write_layout(8, 4, 64, 128), Some(32));
+    assert_eq!(checked_rgba_write_layout(8, 4, 64, 256), Some(32));
+}
+
+#[test]
+fn owned_mip_group_lease_disarms_on_sibling_mip_growth_and_releases_all_on_budget_evict() {
+    struct ProbeState {
+        destroyed: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+        #[cfg(not(target_arch = "wasm32"))]
+        volatile: Arc<AtomicBool>,
+    }
+    fn make_probe() -> (MipGroupProbe, ProbeState) {
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        #[cfg(not(target_arch = "wasm32"))]
+        let volatile = Arc::new(AtomicBool::new(false));
+        let probe = MipGroupProbe {
+            destroyed: Arc::clone(&destroyed),
+            dropped: Arc::clone(&dropped),
+            #[cfg(not(target_arch = "wasm32"))]
+            volatile: Arc::clone(&volatile),
+        };
+        (
+            probe,
+            ProbeState {
+                destroyed,
+                dropped,
+                #[cfg(not(target_arch = "wasm32"))]
+                volatile,
+            },
+        )
+    }
+
+    let group = OwnedMipGroupControl::new(true);
+    let (p0, s0) = make_probe();
+    assert_eq!(group.upsert_probe_for_test(0, p0, 100), 100);
+    let lease0 = OwnedMipGroupLease::new(Arc::clone(&group));
+
+    // Growing the group with sibling mip 1 disarms lease0 before replacing the attachment.
+    let (p1, s1) = make_probe();
+    assert_eq!(group.upsert_probe_for_test(1, p1, 40), 140);
+    assert_eq!((group.mip_count_for_test(), group.total_bytes_for_test()), (2, 140));
+    let lease1 = OwnedMipGroupLease::new(Arc::clone(&group));
+    lease0.disarm_for_replace();
+
+    // Superseded lease callbacks are no-ops and leave both sibling mips live and non-volatile.
+    lease0.release();
+    assert!(!lease0.set_volatile());
+    assert!(!lease0.make_non_volatile());
+    assert!(!lease0.purge_empty_for_test());
+    assert_eq!((s0.destroyed.load(Ordering::Acquire), s0.dropped.load(Ordering::Acquire)), (0, 0));
+    assert_eq!((s1.destroyed.load(Ordering::Acquire), s1.dropped.load(Ordering::Acquire)), (0, 0));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert!(!s0.volatile.load(Ordering::Acquire) && !s1.volatile.load(Ordering::Acquire));
+        assert!(lease1.set_volatile());
+        assert!(s0.volatile.load(Ordering::Acquire) && s1.volatile.load(Ordering::Acquire));
+        assert!(lease1.make_non_volatile());
+        assert!(!s0.volatile.load(Ordering::Acquire) && !s1.volatile.load(Ordering::Acquire));
+    }
+
+    // Replacing mip 0 destroys only the displaced mip 0 entry; sibling mip 1 stays alive.
+    let (p0b, s0b) = make_probe();
+    assert_eq!(group.upsert_probe_for_test(0, p0b, 120), 160);
+    assert_eq!((s0.destroyed.load(Ordering::Acquire), s0.dropped.load(Ordering::Acquire)), (1, 1));
+    assert_eq!((s0b.destroyed.load(Ordering::Acquire), s1.destroyed.load(Ordering::Acquire)), (0, 0));
+
+    // Removing mip 1 drops its handle without destroying mip 1 or sibling mip 0.
+    assert_eq!(group.remove_mip(1), (true, Some(120)));
+    assert_eq!(group.remove_mip(9), (false, Some(120)));
+    assert_eq!((s1.destroyed.load(Ordering::Acquire), s1.dropped.load(Ordering::Acquire)), (0, 1));
+    assert_eq!(s0b.destroyed.load(Ordering::Acquire), 0);
+
+    // Real eviction through the active lease destroys every remaining mip in the group.
+    let (p2, s2) = make_probe();
+    assert_eq!(group.upsert_probe_for_test(2, p2, 25), 145);
+    lease1.release();
+    lease1.release();
+    assert_eq!((s0b.destroyed.load(Ordering::Acquire), s0b.dropped.load(Ordering::Acquire)), (1, 1));
+    assert_eq!((s2.destroyed.load(Ordering::Acquire), s2.dropped.load(Ordering::Acquire)), (1, 1));
+    assert_eq!(group.mip_count_for_test(), 0);
+    assert_eq!(group.remove_mip(0), (false, None));
+
+    // Non-purgeable group returns false from set_volatile, true from make_non_volatile while live.
+    let group2 = OwnedMipGroupControl::new(false);
+    let (p3, s3) = make_probe();
+    assert_eq!(group2.upsert_probe_for_test(0, p3, 64), 64);
+    let lease2 = OwnedMipGroupLease::new(Arc::clone(&group2));
+    assert!(!lease2.set_volatile());
+    assert!(lease2.make_non_volatile());
+    assert_eq!(group2.remove_mip(0), (true, None));
+    assert_eq!((s3.destroyed.load(Ordering::Acquire), s3.dropped.load(Ordering::Acquire)), (0, 1));
+    assert!(!lease2.make_non_volatile());
 }

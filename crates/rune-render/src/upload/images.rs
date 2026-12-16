@@ -60,6 +60,7 @@ impl Renderer {
             self.uploads.block_images.mip_levels.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
+            self.uploads.block_images.owned_head_groups.clear();
             self.uploads.block_images.keys.clear();
             self.uploads.block_images.page_kinds.clear();
             self.uploads.block_images.page_rings.clear();
@@ -120,7 +121,7 @@ impl Renderer {
         let mut dropped_or_replaced = false;
         if new_len < old_len {
             for index in new_len..old_len {
-                if self.unbind_image_page(index) {
+                if self.unbind_image_page(index, images) {
                     self.layers.invalidate_caches_for_image_page(index);
                     self.layers.bump_image_structural_gen_only();
                     self.layers.bump_image_page_content(index);
@@ -178,7 +179,7 @@ impl Renderer {
             };
             // A page past the device's largest texture draws nothing rather than failing validation.
             if !active || width.max(height) > self.max_texture_dim {
-                if self.unbind_image_page(index) {
+                if self.unbind_image_page(index, images) {
                     self.layers.clear_image_version(index);
                     self.layers.invalidate_caches_for_image_page(index);
                     self.layers.bump_image_page_content(index);
@@ -243,7 +244,7 @@ impl Renderer {
             if self.uploads.block_images.keys[index].is_some()
                 || self.uploads.block_images.page_kinds[index].is_some()
             {
-                dropped_or_replaced |= self.unbind_image_page(index);
+                dropped_or_replaced |= self.unbind_image_page(index, images);
             }
             let recreated = self.images[index].as_ref().is_none_or(|(t, _)| {
                 t.width() != width || t.height() != height || t.format() != rune_gpu::TextureFormat::Rgba8UnormSrgb
@@ -429,6 +430,7 @@ impl Renderer {
         let had_slots = !self.images.is_empty()
             || !self.uploads.block_images.textures.is_empty()
             || !self.uploads.block_images.standalone_textures.is_empty()
+            || !self.uploads.block_images.owned_head_groups.is_empty()
             || !self.uploads.block_images.page_rings.is_empty();
         if had_slots || had {
             self.images.clear();
@@ -438,6 +440,7 @@ impl Renderer {
             self.uploads.block_images.page_rings.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
+            self.uploads.block_images.owned_head_groups.clear();
             self.uploads.block_images.retry_pages.clear();
             self.uploads.block_images.needs_full_sync = true;
             self.layers.clear_images();
@@ -486,7 +489,7 @@ impl Renderer {
         let mut changed = self.images.len() > images.pages.len();
         if changed {
             for index in images.pages.len()..self.images.len() {
-                dropped |= self.unbind_image_page(index);
+                dropped |= self.unbind_image_page(index, images);
             }
             self.images.truncate(images.pages.len());
             self.uploads.block_images.mip_levels.truncate(images.pages.len());
@@ -529,7 +532,7 @@ impl Renderer {
                         .as_ref()
                         .is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height)
             };
-            if mismatch && self.unbind_image_page(index) {
+            if mismatch && self.unbind_image_page(index, images) {
                 self.layers.clear_image_version(index);
                 dropped = true;
                 changed = true;

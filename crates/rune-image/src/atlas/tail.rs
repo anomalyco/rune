@@ -638,15 +638,24 @@ impl ImageAtlas {
 
     /// Drains pending compressed (or software-decoded RGBA8 fallback) tail sub-rectangle writes
     /// for a `TailPageMeta::Block` page (including foreign-device shared tail fallbacks when
-    /// `force_full` is set), releasing `with_gpu_only(true)` CPU buffers once uploaded.
+    /// `force_full` is set). Validates every queued rect via `check_rect(x, y, w, h, byte_len)`
+    /// (plus mip-count and block-alignment bounds) before calling `write_rect`, and releases
+    /// `with_gpu_only(true)` CPU buffers only when `write_rect` returns `true`.
     #[doc(hidden)]
     pub fn drain_block_tail_uploads(
         &mut self,
         index: usize,
         force_full: bool,
         native_ok: bool,
-        mut write_rect: impl FnMut(u32, u32, u32, u32, &[u8]),
+        mut check_rect: impl FnMut(u32, u32, u32, u32, usize) -> bool,
+        mut write_rect: impl FnMut(u32, u32, u32, u32, &[u8]) -> bool,
     ) -> bool {
+        struct TailWrite {
+            rect: (u32, u32, u32, u32),
+            level: usize,
+            dec: Arc<Decoded>,
+            gpu_only: Option<Arc<GpuOnlyImage>>,
+        }
         let Some(page) = self.pages.get_mut(index) else { return false };
         if page.is_shared_tail_page() && !force_full {
             return false;
@@ -654,113 +663,105 @@ impl ImageAtlas {
         let Some(TailPageMeta::Block { format, .. }) = page.tail_meta() else {
             return false;
         };
+        if !format.is_valid() {
+            self.clear_page_uploads(index);
+            return false;
+        }
         let (bw, bh) = format.block_dimensions();
         let pending = std::mem::take(&mut page.pending);
-        let mut uploaded = false;
-        let mut had_missing_gpu_only = false;
-        let mut to_release: Vec<(Arc<GpuOnlyImage>, Arc<Decoded>)> = Vec::new();
-        let mut uploaded_slots: Vec<(u32, u32, u32, u32)> = Vec::new();
-
+        let has_level = |b: &BlockMipChain, lv: usize| {
+            if native_ok { b.level_bytes(lv).is_some() } else { b.level_dimensions(lv).is_some() }
+        };
+        let mut items: Vec<TailWrite> = Vec::new();
         for p in pending {
-            match p.data {
-                PendingData::Frame(FrameData::Mips(dec)) => {
-                    if let Some(blocks) = dec.blocks.as_deref() {
-                        if native_ok {
-                            if let Some(bytes) = blocks.level_bytes(p.level) {
-                                let pw = p.w.next_multiple_of(bw);
-                                let ph = p.h.next_multiple_of(bh);
-                                write_rect(p.x, p.y, pw, ph, bytes);
-                                uploaded = true;
-                                uploaded_slots.push((p.x, p.y, p.w, p.h));
-                            }
-                        } else if let Some((w, h, rgba)) = blocks.decode_level_raw_rgba(p.level) {
-                            write_rect(p.x, p.y, w, h, &rgba);
-                            uploaded = true;
-                            uploaded_slots.push((p.x, p.y, p.w, p.h));
-                        }
-                    }
-                }
-                PendingData::Frame(FrameData::GpuOnly { handle, decoded: Some(dec) }) => {
-                    if let Some(blocks) = dec.blocks.as_deref() {
-                        if native_ok {
-                            if let Some(bytes) = blocks.level_bytes(p.level) {
-                                let pw = p.w.next_multiple_of(bw);
-                                let ph = p.h.next_multiple_of(bh);
-                                write_rect(p.x, p.y, pw, ph, bytes);
-                                uploaded = true;
-                                uploaded_slots.push((p.x, p.y, p.w, p.h));
-                                to_release.push((handle, dec));
-                            }
-                        } else if let Some((w, h, rgba)) = blocks.decode_level_raw_rgba(p.level) {
-                            write_rect(p.x, p.y, w, h, &rgba);
-                            uploaded = true;
-                            uploaded_slots.push((p.x, p.y, p.w, p.h));
-                            to_release.push((handle, dec));
-                        }
-                    }
-                }
-                _ => {}
+            let (dec, gpu_only) = match p.data {
+                PendingData::Frame(FrameData::Mips(dec)) => (dec, None),
+                PendingData::Frame(FrameData::GpuOnly { handle, decoded: Some(dec) }) => (dec, Some(handle)),
+                _ => continue,
+            };
+            if dec.blocks.as_deref().is_some_and(|b| has_level(b, p.level)) {
+                items.push(TailWrite { rect: (p.x, p.y, p.w, p.h), level: p.level, dec, gpu_only });
             }
         }
-
+        let mut had_missing_gpu_only = false;
         if force_full {
-            let live_keys: Vec<((u64, usize), u32, u32, u32, u32)> = self
+            let live_keys: Vec<((u64, usize), (u32, u32, u32, u32))> = self
                 .slots
                 .iter()
-                .filter(|(_, s)| {
-                    s.page == index
-                        && !uploaded_slots.contains(&(s.x, s.y, s.w, s.h))
-                })
-                .map(|(&k, s)| (k, s.x, s.y, s.w, s.h))
+                .filter(|(_, s)| s.page == index && !items.iter().any(|it| it.rect == (s.x, s.y, s.w, s.h)))
+                .map(|(&k, s)| (k, (s.x, s.y, s.w, s.h)))
                 .collect();
-            for ((id, level), x, y, w, h) in live_keys {
-                let Some(slot) = self.slots.get(&(id, level)) else { continue };
-                let Some(inner) = slot.live.upgrade() else { continue };
-                let data = {
-                    let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                    frame.data.clone()
-                };
-                let (dec_opt, gpu_only) = match data {
-                    FrameData::Mips(dec) => (Some(dec), None),
-                    FrameData::GpuOnly { handle, decoded: Some(dec) } => (Some(dec), Some(handle)),
+            for ((id, level), rect) in live_keys {
+                let Some(inner) = self.slots.get(&(id, level)).and_then(|s| s.live.upgrade()) else { continue };
+                let data = inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.clone();
+                let (dec, gpu_only) = match data {
+                    FrameData::Mips(dec) => (dec, None),
+                    FrameData::GpuOnly { handle, decoded: Some(dec) } => (dec, Some(handle)),
                     FrameData::GpuOnly { handle, decoded: None } => {
-                        if let Some(slot) = self.slots.get_mut(&(id, level)) {
-                            slot.generation = 0;
-                        }
+                        if let Some(slot) = self.slots.get_mut(&(id, level)) { slot.generation = 0; }
                         handle.request_reload();
                         had_missing_gpu_only = true;
-                        (None, None)
+                        continue;
                     }
-                    _ => (None, None),
+                    _ => continue,
                 };
-                if let Some(dec) = dec_opt
-                    && let Some(blocks) = dec.blocks.as_deref()
-                {
-                    let mut wrote = false;
-                    if native_ok {
-                        if let Some(bytes) = blocks.level_bytes(level) {
-                            write_rect(x, y, w.next_multiple_of(bw), h.next_multiple_of(bh), bytes);
-                            wrote = true;
-                        }
-                    } else if let Some((dw, dh, rgba)) = blocks.decode_level_raw_rgba(level) {
-                        write_rect(x, y, dw, dh, &rgba);
-                        wrote = true;
-                    }
-                    if wrote {
-                        uploaded = true;
-                        if let Some(handle) = gpu_only {
-                            to_release.push((handle, dec));
-                        }
-                    }
+                if dec.blocks.as_deref().is_some_and(|b| has_level(b, level)) {
+                    items.push(TailWrite { rect, level, dec, gpu_only });
                 }
             }
         }
-
+        let all_valid = items.iter().all(|it| {
+            let (x, y, w, h) = it.rect;
+            it.dec.blocks.as_deref().is_some_and(|b| {
+                let mips_ok = b.level_dimensions(0).is_none_or(|(lw, lh)| {
+                    lw > 0 && lh > 0 && b.mip_count() <= (u32::BITS - lw.max(lh).leading_zeros()) as usize
+                });
+                mips_ok && if native_ok {
+                    b.level_bytes(it.level).is_none_or(|bytes| {
+                        w.checked_next_multiple_of(bw)
+                            .zip(h.checked_next_multiple_of(bh))
+                            .is_some_and(|(pw, ph)| check_rect(x, y, pw, ph, bytes.len()))
+                    })
+                } else {
+                    b.level_dimensions(it.level).is_none_or(|(dw, dh)| {
+                        (dw as usize)
+                            .checked_mul(dh as usize)
+                            .and_then(|n| n.checked_mul(4))
+                            .is_some_and(|len| check_rect(x, y, dw, dh, len))
+                    })
+                }
+            })
+        });
+        let (mut uploaded, mut had_rejected) = (false, !all_valid);
+        let mut to_release: Vec<(Arc<GpuOnlyImage>, Arc<Decoded>)> = Vec::new();
+        if all_valid {
+            for it in items {
+                let (x, y, w, h) = it.rect;
+                let Some(b) = it.dec.blocks.as_deref() else { continue };
+                let wrote = if native_ok {
+                    b.level_bytes(it.level).map(|bytes| {
+                        w.checked_next_multiple_of(bw)
+                            .zip(h.checked_next_multiple_of(bh))
+                            .is_some_and(|(pw, ph)| write_rect(x, y, pw, ph, bytes))
+                    })
+                } else {
+                    b.decode_level_raw_rgba(it.level).map(|(dw, dh, rgba)| write_rect(x, y, dw, dh, &rgba))
+                };
+                match wrote {
+                    Some(true) => {
+                        uploaded = true;
+                        if let Some(handle) = it.gpu_only { to_release.push((handle, it.dec)); }
+                    }
+                    Some(false) => had_rejected = true,
+                    None => {}
+                }
+            }
+        }
         if let Some(page) = self.pages.get_mut(index) {
             page.dirty = None;
-            page.full_upload = had_missing_gpu_only;
+            page.full_upload = had_missing_gpu_only && !had_rejected;
             page.resized = false;
-            page.gpu_uploaded = !had_missing_gpu_only;
+            page.gpu_uploaded = !had_missing_gpu_only && !had_rejected;
             page.dirty_rects.clear();
             page.dirty_overflow = false;
         }

@@ -8,7 +8,10 @@ use rune_text::Atlas;
 use crate::draw::compact_glyph::{
     CompactGlyphBuilding, CompactGlyphPlan, CompactGlyphState, CompactLifecycleEvent,
 };
-use crate::{ImageAtlas, Instance, KIND_EFFECT, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
+use crate::{
+    ImageAtlas, Instance, KIND_EFFECT, KIND_IMAGE, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Offscreen,
+    Renderer,
+};
 
 static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -466,17 +469,17 @@ fn multi_mip_standalone_sync_then_worker_adoption_preserves_ref_count_and_single
     assert!(!dropped_dup);
     assert_eq!(renderer.image_texture_count(), 1);
 
-    assert!(renderer.unbind_image_page(p0.page));
+    assert!(renderer.unbind_image_page(p0.page, &images));
     assert_eq!(
         renderer.uploads.block_images.standalone_textures.get(&source_id).map(|e| e.ref_count),
         Some(2)
     );
-    assert!(renderer.unbind_image_page(p1.page));
+    assert!(renderer.unbind_image_page(p1.page, &images));
     assert_eq!(
         renderer.uploads.block_images.standalone_textures.get(&source_id).map(|e| e.ref_count),
         Some(1)
     );
-    assert!(renderer.unbind_image_page(p2.page));
+    assert!(renderer.unbind_image_page(p2.page, &images));
     assert!(!renderer.uploads.block_images.standalone_textures.contains_key(&source_id));
     assert_eq!(renderer.image_texture_count(), 0);
     assert_eq!(renderer.image_texture_bytes(), 0);
@@ -777,4 +780,107 @@ fn disabling_gpu_budget_alloc_id_zero_rebind_leaves_no_orphan_textures() {
     assert!(renderer.uploads.block_images.textures.is_empty());
     assert_eq!(renderer.image_texture_count(), 0);
     assert_eq!(renderer.image_texture_bytes(), 0);
+}
+
+#[test]
+fn budgeted_non_grid_matching_astc_multi_mip_pages_keep_all_sibling_textures_alive_and_draw() {
+    let Some((device, queue)) =
+        test_device_and_queue_with(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC)
+    else {
+        return;
+    };
+    let _budget = GpuBudgetGuard::activate(64 << 20);
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+    let cache = rune_image::ImageCache::new(Arc::new(|| {}));
+
+    // 137x137 ASTC 4x4 rounds base to 140x140 (35x35 blocks), while mip 1 is 68x68 (17x17 blocks)
+    // vs 140/2 = 70 (18x18 blocks), forcing separate single-mip textures for both head levels.
+    assert!(!super::super::compressed::all_mip_block_grids_match([137, 137], [140, 140], 2, 4, 4));
+    let void_extent: [u8; 16] = [
+        0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF,
+        0xFF,
+    ];
+    let mip0: Vec<u8> = void_extent.into_iter().cycle().take(35 * 35 * 16).collect();
+    let mip1: Vec<u8> = void_extent.into_iter().cycle().take(17 * 17 * 16).collect();
+    let img = cache.blocks(
+        [0xA5; 32],
+        rune_image::Blocks {
+            format: rune_image::BlockFormat::Astc { w: 4, h: 4 },
+            size: [137, 137],
+            levels: vec![Arc::from(mip0), Arc::from(mip1)],
+            gamut: rune_image::ColorGamut::Srgb,
+            srgb: true,
+            premultiplied: true,
+        },
+    );
+    assert_eq!(img.wait(), Ok([137, 137]));
+
+    let p0 = images.place(img.pixels(), [137.0, 137.0]).expect("place astc mip 0");
+    let p1 = images.place(img.pixels(), [68.0, 68.0]).expect("place astc mip 1");
+    assert_ne!(p0.page, p1.page);
+    let m0 = images.pages[p0.page].block_meta().expect("astc mip 0 meta");
+    let m1 = images.pages[p1.page].block_meta().expect("astc mip 1 meta");
+    assert_eq!((m0.mip_level, m1.mip_level), (0, 1));
+    assert_eq!((m0.source_id, m0.generation), (m1.source_id, m1.generation));
+
+    let validation = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    super::super::hooks::sync_image_page_vectors(&mut renderer, images.pages.len());
+    let mut dropped = false;
+    assert!(!renderer.upload_block_page(&device, &queue, &mut images, p0.page, m0, None, true, &mut dropped));
+    assert!(!renderer.upload_block_page(&device, &queue, &mut images, p1.page, m1, None, true, &mut dropped));
+    assert!(renderer.uploads.block_images.textures.is_empty());
+
+    let b0 = crate::residency::texture_logical_bytes(&renderer.images[p0.page].as_ref().unwrap().0);
+    let b1 = crate::residency::texture_logical_bytes(&renderer.images[p1.page].as_ref().unwrap().0);
+    let group_key = (m0.source_id, m0.generation);
+    let group = Arc::clone(
+        &renderer
+            .uploads
+            .block_images
+            .owned_head_groups
+            .get(&group_key)
+            .expect("shared mip group")
+            .0,
+    );
+    assert_eq!(group.mip_count_for_test(), 2);
+    assert_eq!(group.total_bytes_for_test(), b0 + b1);
+    assert_eq!(images.resident_bytes(), b0 + b1);
+
+    let target = Offscreen::new(&device, 256, 256);
+    let instances = [
+        Instance {
+            rect: [0.0, 0.0, 137.0, 137.0],
+            fill: [1.0; 4],
+            params: [p0.page as f32, KIND_IMAGE, 0.0, 0.0],
+            uv: [0.0, 0.0, 137.0, 137.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        },
+        Instance {
+            rect: [144.0, 0.0, 68.0, 68.0],
+            fill: [1.0; 4],
+            params: [p1.page as f32, KIND_IMAGE, 0.0, 0.0],
+            uv: [0.0, 0.0, 68.0, 68.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        },
+    ];
+    renderer.prepare(&device, &queue, &mut atlas, &instances, (256, 256));
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.submit(&queue, enc);
+    let err = rune_core::task::block_on(validation.pop());
+    assert!(err.is_none(), "unexpected GPU validation error drawing sibling ASTC mips: {err:?}");
+
+    assert!(renderer.unbind_image_page(p0.page, &images));
+    assert_eq!(group.mip_count_for_test(), 1);
+    assert_eq!(group.total_bytes_for_test(), b1);
+    assert_eq!(images.resident_bytes(), b1);
+    assert_eq!(renderer.uploads.block_images.owned_head_groups.len(), 1);
+    assert!(renderer.unbind_image_page(p1.page, &images));
+    assert_eq!(images.resident_bytes(), 0);
+    assert!(renderer.uploads.block_images.owned_head_groups.is_empty());
+    assert_eq!(renderer.image_texture_count(), 0);
 }
