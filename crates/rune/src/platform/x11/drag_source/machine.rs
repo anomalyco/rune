@@ -67,6 +67,19 @@ fn cancel_active(state: &mut State, outcome: DragOutcome, flush: bool, out: &mut
     cancel_to(state, drag_id, outcome, flush, out);
 }
 
+/// Consumes one FIFO `XdndStatus` reply against `in_flight`, returning `false` when the reply
+/// corresponds to an earlier timed-out `XdndPosition` and must be discarded as stale.
+#[inline]
+fn take_authoritative_status(in_flight: &mut u32) -> bool {
+    if *in_flight > 1 {
+        *in_flight -= 1;
+        false
+    } else {
+        *in_flight = 0;
+        true
+    }
+}
+
 #[inline]
 fn position_redundant(
     last_action: XdndAction,
@@ -110,6 +123,7 @@ fn try_send_position(
         return;
     }
     hover.waiting_status = true;
+    hover.in_flight_statuses = hover.in_flight_statuses.saturating_add(1);
     hover.last_sent_action = action;
     hover.last_sent_pos = (root_x, root_y);
     out.push(Effect::SendPosition {
@@ -215,6 +229,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                     s.hover = Some(TargetHover {
                         target: t,
                         waiting_status: true,
+                        in_flight_statuses: 1,
                         accepted: false,
                         accepted_action: XdndAction::None,
                         last_sent_action: action,
@@ -245,6 +260,11 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                     let Some(h) = s.hover.as_mut().filter(|h| h.target.window == target) else {
                         return out;
                     };
+                    if (h.in_flight_statuses == 0 && (h.waiting_status || h.pending_move.is_some()))
+                        || !take_authoritative_status(&mut h.in_flight_statuses)
+                    {
+                        return out;
+                    }
                     h.waiting_status = false;
                     h.accepted = accepted;
                     h.accepted_action = if accepted { action } else { XdndAction::None };
@@ -262,7 +282,9 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                     }
                 }
                 State::WaitingStatusOnDrop(wd) => {
-                    if wd.target.window != target {
+                    if wd.target.window != target
+                        || !take_authoritative_status(&mut wd.in_flight_statuses)
+                    {
                         return out;
                     }
                     if let Some(pm) = wd.pending_move.take() {
@@ -276,6 +298,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                             pm.action,
                         ) {
                             wd.last_sent_action = pm.action;
+                            wd.in_flight_statuses = wd.in_flight_statuses.saturating_add(1);
                             out.push(Effect::SendPosition {
                                 target: wd.target,
                                 source_window: wd.data.source_window,
@@ -326,6 +349,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                         target: h.target,
                         drop_timestamp: timestamp,
                         last_sent_action: h.last_sent_action,
+                        in_flight_statuses: h.in_flight_statuses,
                         pending_move,
                     });
                 }

@@ -338,3 +338,59 @@ fn release_while_awaiting_status_never_drops_with_stale_acceptance() {
     assert!(to.contains(&Effect::SendLeave { target: t, source_window: 20 }));
     assert!(to.contains(&Effect::Complete { drag_id: 3, outcome: DragOutcome::Cancelled }));
 }
+
+#[test]
+fn late_status_for_timed_out_position_does_not_authorize_drop() {
+    let a = atoms();
+    let t1 = TargetInfo { window: 500, proxy: 500, version: XDND_VERSION };
+    let t2 = TargetInfo { window: 600, proxy: 600, version: XDND_VERSION };
+    let status = |target, accepted, action| Event::XdndStatus {
+        target,
+        accepted,
+        want_position: false,
+        suppress_rect: None,
+        action,
+    };
+
+    // Timeout -> flush P2 (2 in-flight) -> release -> late accept for P1 is discarded; P2 rejects.
+    let mut state = State::Idle;
+    drop(step(&mut state, &a, start_event(1)));
+    drop(step(&mut state, &a, move_event(10, 10, 2, t1)));
+    drop(step(&mut state, &a, move_event(20, 20, 3, t1)));
+    assert!(step(&mut state, &a, Event::Timeout)
+        .iter()
+        .any(|e| matches!(e, Effect::SendPosition { root_x: 20, root_y: 20, .. })));
+    drop(step(&mut state, &a, Event::ButtonReleased { timestamp: 4 }));
+    assert!(step(&mut state, &a, status(500, true, XdndAction::Copy)).is_empty());
+    let final_fx = step(&mut state, &a, status(500, false, XdndAction::None));
+    assert!(!final_fx.iter().any(|e| matches!(e, Effect::SendDrop { .. })));
+    assert!(final_fx.contains(&Effect::Complete { drag_id: 1, outcome: DragOutcome::NotAccepted }));
+
+    // Same race where the target truly dropped P1: late single reply is ignored, drop timeout cancels.
+    drop(step(&mut state, &a, start_event(2)));
+    drop(step(&mut state, &a, move_event(10, 10, 10, t1)));
+    drop(step(&mut state, &a, move_event(20, 20, 11, t1)));
+    drop(step(&mut state, &a, Event::Timeout));
+    drop(step(&mut state, &a, Event::ButtonReleased { timestamp: 12 }));
+    assert!(step(&mut state, &a, status(500, true, XdndAction::Copy)).is_empty());
+    assert!(step(&mut state, &a, Event::Timeout)
+        .contains(&Effect::Complete { drag_id: 2, outcome: DragOutcome::Cancelled }));
+
+    // While dragging, late P1 reply keeps P3 queued until P2 reply arrives; target switch resets count.
+    drop(step(&mut state, &a, start_event(3)));
+    drop(step(&mut state, &a, move_event(10, 10, 20, t1)));
+    drop(step(&mut state, &a, move_event(20, 20, 21, t1)));
+    drop(step(&mut state, &a, Event::Timeout));
+    drop(step(&mut state, &a, move_event(30, 30, 22, t1)));
+    assert!(step(&mut state, &a, status(500, true, XdndAction::Copy)).is_empty());
+    assert!(step(&mut state, &a, status(500, true, XdndAction::Copy))
+        .iter()
+        .any(|e| matches!(e, Effect::SendPosition { root_x: 30, root_y: 30, .. })));
+    drop(step(&mut state, &a, move_event(35, 35, 23, t1)));
+    drop(step(&mut state, &a, Event::Timeout));
+    drop(step(&mut state, &a, move_event(40, 40, 24, t2)));
+    drop(step(&mut state, &a, Event::ButtonReleased { timestamp: 25 }));
+    assert!(step(&mut state, &a, status(600, true, XdndAction::Copy))
+        .iter()
+        .any(|e| matches!(e, Effect::SendDrop { target, .. } if *target == t2)));
+}

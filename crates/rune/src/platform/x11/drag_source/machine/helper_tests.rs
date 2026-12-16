@@ -22,6 +22,7 @@ fn hover() -> TargetHover {
     TargetHover {
         target: target(7),
         waiting_status: false,
+        in_flight_statuses: 0,
         accepted: false,
         accepted_action: XdndAction::None,
         last_sent_action: XdndAction::Move,

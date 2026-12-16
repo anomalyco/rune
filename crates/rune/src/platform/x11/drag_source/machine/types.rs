@@ -57,6 +57,8 @@ pub(crate) struct PendingMove {
 pub(crate) struct TargetHover {
     pub target: TargetInfo,
     pub waiting_status: bool,
+    /// Unacknowledged `XdndPosition` messages sent to `target` (including timed-out ones).
+    pub in_flight_statuses: u32,
     pub accepted: bool,
     pub accepted_action: XdndAction,
     pub last_sent_action: XdndAction,
@@ -112,6 +114,7 @@ pub(crate) struct WaitingDropSession {
     pub target: TargetInfo,
     pub drop_timestamp: u32,
     pub last_sent_action: XdndAction,
+    pub in_flight_statuses: u32,
     pub pending_move: Option<PendingMove>,
 }
 
