@@ -180,7 +180,7 @@ impl KeyIndex {
     pub(super) fn marked(&self, selector: &str) -> Vec<usize> {
         let mut out = Vec::new();
         self.extend_marked(selector, &mut out);
-        out.sort_unstable();
+        rune_core::sort::sort_usize(&mut out);
         out.dedup();
         out
     }

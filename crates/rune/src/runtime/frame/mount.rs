@@ -85,7 +85,7 @@ impl RuntimeCore {
                 }
             }
             if batch.len() > 1 {
-                batch.sort_unstable_by_key(|a| std::cmp::Reverse(a.order));
+                rune_core::sort::small_sort_unstable_by(&mut batch, |a, b| b.order < a.order);
             }
             if !batch.is_empty() {
                 self.commit.extend_pending_unmounts(batch);
