@@ -155,7 +155,7 @@ enum EagerRowKind {
 fn eager_row_kind(el: &El) -> EagerRowKind {
     if el.cold.a11y.hidden
         || el.vis.opacity <= 0.01
-        || el.style.display() == taffy::style::Display::None
+        || el.style.display() == rune_layout::prelude::Display::None
         || el.cold.input.is_some()
     {
         return EagerRowKind::None;
@@ -473,8 +473,8 @@ pub(crate) fn prepare_grid_full_row(row: &mut El, full_row_width: f32) {
     row.style.set_grid_column_full();
     if full_row_width > 0.0 {
         let w = row.style.size().width;
-        if w == taffy::style::Dimension::auto() || w == taffy::style::Dimension::percent(1.0) {
-            row.style.set_width(taffy::style::Dimension::length(full_row_width));
+        if w == rune_layout::prelude::Dimension::auto() || w == rune_layout::prelude::Dimension::percent(1.0) {
+            row.style.set_width(rune_layout::prelude::Dimension::length(full_row_width));
         }
     }
 }
@@ -485,9 +485,9 @@ pub(crate) fn prepare_sticky_row(row: &mut El, depth: u8, pinned_out_of_window: 
     if let Some((top, pad_left, pad_right)) = pinned_out_of_window {
         row.set_pin(Some(pad_left), Some(top), Some(pad_right), None);
         if (pad_left > 0.0 || pad_right > 0.0)
-            && row.style.size().width == taffy::style::Dimension::percent(1.0)
+            && row.style.size().width == rune_layout::prelude::Dimension::percent(1.0)
         {
-            row.style.set_width(taffy::style::Dimension::auto());
+            row.style.set_width(rune_layout::prelude::Dimension::auto());
         }
     }
 }

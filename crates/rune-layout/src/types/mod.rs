@@ -91,6 +91,11 @@ impl Position {
     pub const fn is_out_of_flow(self) -> bool {
         matches!(self, Self::Absolute | Self::Fixed)
     }
+
+    #[inline(always)]
+    pub const fn is_positioned(self) -> bool {
+        !matches!(self, Self::Static)
+    }
 }
 
 /// CSS `overflow` per axis.

@@ -51,7 +51,6 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
     culled.frame(0.0);
     unculled.frame(0.0);
 
-    #[cfg(not(feature = "baseline-taffy"))]
     assert!(
         culled.core().tree.nodes.iter().any(|n| n.deferred_offscreen()),
         "expected offscreen rows to be deferred on culled runtime"
@@ -75,7 +74,6 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
         culled.frame(f64::from(step) / 60.0);
         unculled.frame(f64::from(step) / 60.0);
 
-        #[cfg(not(feature = "baseline-taffy"))]
         assert!(
             deferred_span_fast_copies() > 0,
             "width resize step {step} must execute copy_deferred_span_children fast path"
@@ -300,7 +298,6 @@ fn deferred_offscreen_text_skips_shape_key_and_keys_on_materialize() {
     unculled.frame(1.0 / 60.0);
 
     let r80_c = culled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r80")).unwrap();
-    #[cfg(not(feature = "baseline-taffy"))]
     {
         let meta = &culled.core().tree.nodes[r80_c + 2];
         assert!(meta.deferred_offscreen());
@@ -368,7 +365,6 @@ fn ancestor_memo_span_wakeup_lands_exact_scene_width_after_resize() {
         .iter()
         .position(|n| n.key.as_deref() == Some("r80"))
         .unwrap();
-    #[cfg(not(feature = "baseline-taffy"))]
     assert!(
         rt.core().tree.nodes[r80 + 1].deferred_offscreen(),
         "r80 children must start deferred offscreen"

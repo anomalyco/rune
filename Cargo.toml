@@ -68,7 +68,6 @@ members = [
     "crates/rune-perf",
     "crates/rune-perf-monitor",
     "crates/rune-psychoscript",
-    "crates/rune-taffy",
     "crates/rune-webp",
     "crates/rune-win32",
     "crates/rune-window",
@@ -159,7 +158,7 @@ default-members = [
     "crates/rune-mermaid",
     "crates/rune-perf",
     "crates/rune-perf-monitor",
-    "crates/rune-taffy",
+    "crates/rune-layout",
     "crates/rune-window",
     "themes/opencode",
 ]
@@ -228,7 +227,6 @@ rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
 rune-staging = { path = "crates/rune-staging" }
 rune-svg = { path = "crates/rune-svg", default-features = false }
-rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false, features = ["text-full"] }
 rune-time = { path = "crates/rune-time" }
 rune-toml = { path = "crates/rune-toml" }
@@ -265,7 +263,6 @@ raw-window-handle = "0.6"
 serde = "1"
 serde_json = "1"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
-taffy = { version = "0.15", default-features = false }
 unicode-segmentation = "1.13"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -307,7 +304,7 @@ opt-level = 0
 debug = 0
 
 # Compile large test-harness crates unoptimised so test builds stay fast and within CI runner RAM,
-# while dependencies and leaf compute crates (rune-motion, rune-paint, rune-taffy, rune-svg,
+# while dependencies and leaf compute crates (rune-motion, rune-paint, rune-layout, rune-svg,
 # rune-text, rune-image, rune-render, rune-core) remain at opt-level = 2.
 [profile.test.package.rune]
 opt-level = 0
@@ -415,7 +412,7 @@ opt-level = "z"
 opt-level = 3
 [profile.release.package.rune-paint]
 opt-level = 3
-[profile.release.package.rune-taffy]
+[profile.release.package.rune-layout]
 opt-level = 3
 [profile.release.package.rune-svg]
 opt-level = 3
@@ -461,7 +458,7 @@ codegen-units = 1
 opt-level = "z"
 [profile.release-lean.package.rune-paint]
 opt-level = "z"
-[profile.release-lean.package.rune-taffy]
+[profile.release-lean.package.rune-layout]
 opt-level = "z"
 [profile.release-lean.package.rune-svg]
 opt-level = "z"

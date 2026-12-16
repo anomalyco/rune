@@ -499,7 +499,6 @@ fn multi_pass_solver_and_placement_telemetry_sums_all_passes_preserving_layout_n
     assert_eq!(rt.stats.layout_commit_kind, Some("rebuild"));
     assert_eq!(rt.stats.layout_placed_nodes, total * 2);
     assert_eq!(rt.stats.layout_text_visited_nodes, 1);
-    #[cfg(not(feature = "baseline-taffy"))]
     assert!(rt.stats.layout_solver_visits > total);
 }
 

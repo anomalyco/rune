@@ -475,7 +475,7 @@ fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
     if !crate::runtime::commit::live_size::is_fixed_length(sz.width)
         || !crate::runtime::commit::live_size::is_fixed_length(sz.height)
         || st.aspect_ratio().is_some()
-        || st.align_self() == Some(taffy::style::AlignSelf::BASELINE)
+        || st.align_self() == Some(AlignSelf::BASELINE)
     {
         return false;
     }
@@ -484,7 +484,7 @@ fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
             .get(p)
             .and_then(|pn| taffy.mounted_style(pn.id.0, pn.taffy))
             .is_some_and(|pst| {
-                taffy::style::FlexboxContainerStyle::align_items(pst) != taffy::style::AlignItems::BASELINE
+                FlexboxContainerStyle::align_items(pst) != AlignItems::BASELINE
             })
     })
 }

@@ -4,7 +4,7 @@
 //! Excluded from the root workspace's default/CI members so release binaries and `wasm32` /
 //! iOS / Android builds are completely unaffected. When an app opts into shared `dylib`
 //! development (`RUNE_DEV_SHARED_DYLIB=1` or `[package.metadata.rune] shared-dylib = true`),
-//! compiling this crate once keeps `wgpu`, `rune-window`, `rune-text`, `taffy`, and Rune's lower-layer
+//! compiling this crate once keeps `wgpu`, `rune-window`, `rune-text`, `rune-layout`, and Rune's lower-layer
 //! crates in one shared dynamic library so leaf `cdylib` hot-reload links stay fast and share a
 //! single allocator, TLS, and static `OnceLock` instance across host and `cdylib`.
 
@@ -24,6 +24,6 @@ pub use rune_present;
 pub use rune_render;
 pub use rune_spell;
 pub use rune_staging;
-pub use rune_taffy;
+pub use rune_layout;
 pub use rune_text;
 pub use rune_transfer;

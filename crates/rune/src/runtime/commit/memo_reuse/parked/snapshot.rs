@@ -11,26 +11,24 @@ use super::check::{
 };
 use super::*;
 
-#[cfg(not(feature = "baseline-taffy"))]
 #[inline]
 fn snapshot_slot_layout(
     taffy: &mut LayoutEngine,
     slot: SlotId,
     allow_cache: bool,
-) -> rune_taffy::ParkedSlotLayout {
+) -> rune_layout::ParkedSlotLayout {
     let mut snap = taffy.snapshot_parked_slot(slot);
     if !allow_cache {
-        snap.cache = rune_taffy::CompactCache::new();
+        snap.cache = rune_layout::CompactCache::new();
     }
     snap
 }
 
-#[cfg(not(feature = "baseline-taffy"))]
 #[inline]
 fn slot_matches_warm(
     taffy: &LayoutEngine,
     slot: SlotId,
-    expected: &rune_taffy::ParkedSlotLayout,
+    expected: &rune_layout::ParkedSlotLayout,
 ) -> bool {
     let bl = taffy.box_layout(slot);
     let rect_ok = bl.x.to_bits() == expected.box_rect[0].to_bits()
@@ -73,10 +71,7 @@ fn try_reuse_live_core(
         return None;
     }
     let is_sibling = matches!(key, ParkedKey::Sibling(_));
-    #[cfg(not(feature = "baseline-taffy"))]
     let snap = core.layout_snap.as_ref()?;
-    #[cfg(feature = "baseline-taffy")]
-    let snap = core.layout_snap.as_ref();
 
     for (k, old) in slice.iter().enumerate() {
         let pnode = &core.nodes[k];
@@ -108,17 +103,8 @@ fn try_reuse_live_core(
         {
             return None;
         }
-        #[cfg(not(feature = "baseline-taffy"))]
-        {
-            if !rect_bits_eq(old.local, snap.locals[k])
-                || !slot_matches_warm(taffy, old.taffy, &snap.slots[k])
-            {
-                return None;
-            }
-        }
-        #[cfg(feature = "baseline-taffy")]
-        if let Some(s) = snap
-            && !rect_bits_eq(old.local, s.locals[k])
+        if !rect_bits_eq(old.local, snap.locals[k])
+            || !slot_matches_warm(taffy, old.taffy, &snap.slots[k])
         {
             return None;
         }
@@ -245,7 +231,6 @@ fn build_parked_subtree(
     let mut has_pixel_aspect = false;
     let mut has_pixels = false;
 
-    #[cfg(not(feature = "baseline-taffy"))]
     let mut snap_slots = Vec::with_capacity(len);
     let mut snap_locals = Vec::with_capacity(len);
 
@@ -264,7 +249,6 @@ fn build_parked_subtree(
             measures.push((k as u32, m));
         }
 
-        #[cfg(not(feature = "baseline-taffy"))]
         {
             let allow_cache = attach_taffy_children(old)
                 && !old
@@ -342,23 +326,16 @@ fn build_parked_subtree(
 
     // Preserve Taffy's warm-ancestor invariant: no warm ancestor may sit above an emptied child
     // (otherwise `mark_dirty_and_ancestors` would early-stop before reaching the warm ancestor).
-    #[cfg(not(feature = "baseline-taffy"))]
     for k in (0..len).rev() {
         if snap_slots[k].cache.is_empty()
             && let Some(rp) = nodes[k].parent()
         {
-            snap_slots[rp].cache = rune_taffy::CompactCache::new();
+            snap_slots[rp].cache = rune_layout::CompactCache::new();
         }
     }
 
-    #[cfg(not(feature = "baseline-taffy"))]
     let layout_snap = Some(ParkedLayoutSnap {
         slots: snap_slots.into_boxed_slice(),
-        locals: snap_locals.into_boxed_slice(),
-    });
-    #[cfg(feature = "baseline-taffy")]
-    let layout_snap = Some(ParkedLayoutSnap {
-        slots: Box::new([]),
         locals: snap_locals.into_boxed_slice(),
     });
 

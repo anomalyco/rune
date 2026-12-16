@@ -1,7 +1,6 @@
 //! Narrow admission and pre-publish validation for empty, reused, out-of-flow exterior
 //! `OverlayTarget` leaves during `CommitKind::Remount` `LayoutBoundary` passes.
 
-use taffy::style::{CoreStyle, OofItemStyle};
 
 use super::*;
 use super::{
@@ -147,7 +146,6 @@ fn validate_empty_exterior_overlay_target(
     {
         return Err(OVERLAY_PORTAL);
     }
-    #[cfg(not(feature = "baseline-taffy"))]
     if !taffy.has_cached_layout(n.taffy) {
         return Err(RemountBoundaryBlocker::SizingOrEpoch);
     }
@@ -441,7 +439,6 @@ pub(super) fn validate_exterior_overlay_targets_geometry(
         let Some(parent) = nodes.get(parent_idx) else {
             return Err(RemountBoundaryBlocker::PostCheck);
         };
-        #[cfg(not(feature = "baseline-taffy"))]
         if !taffy.has_cached_layout(n.taffy) {
             return Err(RemountBoundaryBlocker::PostCheck);
         }

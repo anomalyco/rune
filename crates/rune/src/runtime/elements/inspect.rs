@@ -6,7 +6,7 @@
 //! `FrameState` (`LastDamage`), so apps that never query these readers pay zero per-frame
 //! allocation overhead.
 
-use taffy::style::{
+use rune_layout::prelude::{
     AlignContentKeyword, AlignItemsKeyword, CompactLength, CoreStyle, Display,
     FlexDirection as TaffyFlexDirection, FlexWrap as TaffyFlexWrap, FlexboxContainerStyle,
 };
@@ -319,7 +319,7 @@ fn resolve_compact(raw: CompactLength, basis: f32) -> f32 {
 /// Resolves `margin: [left, top, right, bottom]` and optional `FlexInfo` lazily from Taffy's
 /// retained `CompactStyle`. Mirrors horizontal margin edges when laid out inside an RTL parent.
 pub(super) fn margin_and_flex(
-    style: &rune_taffy::CompactStyle,
+    style: &rune_layout::CompactStyle,
     node: &Node,
     parent: Option<&Node>,
     tables: &types::NodeTables,

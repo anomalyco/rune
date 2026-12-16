@@ -134,8 +134,8 @@ export const principles: Entry[] = [
     body: (
       <p>
         The renderer has <code>crates/rune-ref</code>, springs are checked against ODE integration, and{" "}
-        <code>rune-taffy</code> compares against upstream <code>TaffyTree</code> (run locally and on scheduled macOS
-        CI). A full per-change differential reference suite across all four subsystems remains Target.
+        <code>rune-layout</code> carries unit and regression suites covering Flexbox, Grid, Block, out-of-flow, and
+        deep-stack layout. A full per-change differential reference suite across all four subsystems remains Target.
       </p>
     ),
     spec: [{ label: "Reference", values: ["CPU renderer, no GPU tricks"] }],
@@ -212,7 +212,7 @@ export const principles: Entry[] = [
         storage for huge files and iOS <code>UITextInput</code> remain Target.
       </p>
     ),
-    spec: [{ label: "Uses", values: ["wgpu, Taffy, Parley, AccessKit"] }],
+    spec: [{ label: "Uses", values: ["wgpu, rune-layout, Parley, AccessKit"] }],
     code: [at("crates/rune/Cargo.toml", "dependencies")],
   },
 ]
@@ -246,18 +246,18 @@ export const layers: Entry[] = [
     title: "Layout",
     body: (
       <p>
-        Taffy's solver runs over <code>rune_taffy::LayoutStore</code> beside Rune's node tree (one unified tree is
+        <code>rune-layout</code>'s iterative solver runs over <code>rune_layout::LayoutStore</code> beside Rune's node tree (one unified tree is
         Target). Layout runs once, at the target state; moving between layouts is driven by Rune's spring tracks (on the
         main thread today; dedicated render thread is Target). Long lists build only the visible rows plus overscan and
         keep the rest as estimated heights.
       </p>
     ),
     spec: [
-      { label: "Uses", values: ["Taffy"] },
-      { label: "Not", values: ["own engine, SwiftUI-style proposals"] },
+      { label: "Uses", values: ["rune-layout"] },
+      { label: "Not", values: ["external layout crate, SwiftUI-style proposals"] },
     ],
     code: [
-      at("crates/rune/src/runtime.rs", "Taffy via LayoutStore"),
+      at("crates/rune/src/runtime.rs", "rune-layout via LayoutStore"),
       at("crates/rune/src/el/virtual_list.rs", "visible rows only"),
     ],
   },
@@ -441,8 +441,8 @@ export const decisions: Decision[] = [
   },
   {
     area: "Layout",
-    chose: "Taffy via rune_taffy::LayoutStore",
-    rejected: "An own engine, SwiftUI-style proposals",
+    chose: "rune-layout (rune_layout::LayoutStore)",
+    rejected: "External layout solver dependency, SwiftUI-style proposals",
     why: "Agents already know flexbox; LayoutStore sits beside Rune's node tree today (one unified tree is Target).",
   },
   {

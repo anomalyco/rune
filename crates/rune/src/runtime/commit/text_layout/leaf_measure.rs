@@ -245,10 +245,10 @@ fn compute_layout_inner(
     text.forget_diff();
     let mut min_content_cache: HashMap<(usize, bool), (u64, f32, f32, Option<(f32, f32)>)> = HashMap::default();
     let mut dropped_in_measure: HashSet<usize> = HashSet::default();
-    let measure = |inputs: taffy::tree::LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
-        let want_baseline = inputs.run_mode == taffy::tree::RunMode::PerformLayout;
+    let measure = |inputs: LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
+        let want_baseline = inputs.run_mode == RunMode::PerformLayout;
         let mut leaf_baseline: Option<(f32, f32)> = None;
-        let mut out = rune_taffy::compute_leaf_layout(inputs, style, |known, avail| {
+        let mut out = rune_layout::compute_leaf_layout(inputs, style, |known, avail| {
             let Some(i) = ctx else { return Size::ZERO };
             if nodes.drop_kept_for_measure(i, avail.width, tables, text, scale) {
                 dropped_in_measure.insert(i);
@@ -599,7 +599,7 @@ fn compute_layout_inner(
             let origin_y = text_y(spec, top_inset, out.size.height - bottom_inset, text_h_pt);
             let b = origin_y + base_pt;
             if b.is_finite() {
-                out.baselines = taffy::tree::Baselines::from_first(Some(b));
+                out.baselines = rune_layout::types::Baselines::from_first(Some(b));
             }
         }
         out
@@ -612,16 +612,15 @@ fn compute_layout_inner(
 }
 
 /// Resolved `(top, bottom)` padding + border inset in points for a leaf node, matching
-/// `taffy::compute_leaf_layout` (percentage insets resolve against the parent's width).
+/// `rune_layout::compute_leaf_layout` (percentage insets resolve against the parent's width).
 #[inline]
 fn vertical_inset(style: &CompactStyle, parent_width: Option<f32>) -> (f32, f32) {
-    use taffy::util::ResolveOrZero as _;
-    let pad = taffy::style::CoreStyle::padding(style);
-    let border = taffy::style::CoreStyle::border(style);
-    let top = pad.top.resolve_or_zero(parent_width, |_, _| 0.0)
-        + border.top.resolve_or_zero(parent_width, |_, _| 0.0);
-    let bottom = pad.bottom.resolve_or_zero(parent_width, |_, _| 0.0)
-        + border.bottom.resolve_or_zero(parent_width, |_, _| 0.0);
+    let pad = CoreStyle::padding(style);
+    let border = CoreStyle::border(style);
+    let top = pad.top.resolve_or_zero(parent_width)
+        + border.top.resolve_or_zero(parent_width);
+    let bottom = pad.bottom.resolve_or_zero(parent_width)
+        + border.bottom.resolve_or_zero(parent_width);
     (top, bottom)
 }
 

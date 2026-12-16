@@ -22,7 +22,7 @@ EXPECTED_CRATES = [
     ("crates/rune-justify", "rune-justify", "rune-ui-justify", "rune_ui_justify", "MIT"),
     ("crates/rune-json", "rune-json", "rune-ui-json", "rune_ui_json", "MIT"),
     ("crates/procwatch", "procwatch", "rune-ui-procwatch", "rune_ui_procwatch", "MIT"),
-    ("crates/rune-taffy", "rune-taffy", "rune-ui-taffy", "rune_ui_taffy", "MIT"),
+    ("crates/rune-layout", "rune-layout", "rune-ui-layout", "rune_ui_layout", "MIT"),
     ("crates/rune-deflate", "rune-deflate", "rune-ui-deflate", "rune_ui_deflate", "MIT"),
     ("crates/rune-codecs", "rune-codecs", "rune-ui-codecs", "rune_ui_codecs", "MIT"),
     ("crates/rune-exr", "rune-exr", "rune-ui-exr", "rune_ui_exr", "MIT"),

@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
-use taffy::geometry::{Line, Rect};
-use taffy::style::{
+use rune_layout::prelude::{
+    Line, Rect,
     AlignContentKeyword, AlignItemsKeyword, AlignmentSafety, CompactLength, Display, FlexDirection,
     FlexWrap, GridAutoFlow, GridPlacement, GridTemplateComponent, LengthPercentage,
     LengthPercentageAuto, Overflow, Position, RepetitionCount, Style, TrackSizingFunction,
@@ -103,7 +103,7 @@ fn write_track_len(out: &mut String, raw: CompactLength) -> bool {
 }
 
 fn write_track(out: &mut String, t: TrackSizingFunction) -> bool {
-    let (min, max) = (t.min.into_raw(), t.max.into_raw());
+    let (min, max) = (t.min_raw(), t.max_raw());
     if min == max {
         write_track_len(out, min)
     } else if min.tag() == CompactLength::AUTO_TAG
@@ -124,7 +124,7 @@ fn write_track(out: &mut String, t: TrackSizingFunction) -> bool {
     }
 }
 
-fn grid_tracks<S: taffy::CheapCloneStr>(list: &[GridTemplateComponent<S>]) -> Option<Cow<'static, str>> {
+fn grid_tracks(list: &[GridTemplateComponent]) -> Option<Cow<'static, str>> {
     if list.is_empty() { return None; }
     let mut out = String::new();
     for (idx, c) in list.iter().enumerate() {

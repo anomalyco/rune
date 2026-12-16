@@ -1,6 +1,5 @@
 //! Validate that the scrollport, its ancestor spine, and the remounted subtree can be solved in isolation.
 
-use taffy::style::{CoreStyle, FlexboxContainerStyle, GridItemStyle, OofItemStyle, Overflow};
 
 use crate::el::Pin;
 
@@ -352,7 +351,6 @@ pub(super) fn validate_boundary_style_and_spine(
     {
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     }
-    #[cfg(not(feature = "baseline-taffy"))]
     if !taffy.has_cached_layout(scroll_node.taffy) {
         return Err(RemountBoundaryBlocker::SizingOrEpoch);
     }
@@ -405,7 +403,6 @@ pub(super) fn validate_boundary_style_and_spine(
                 CrossBoundarySubreason::AncestorHazard,
             ));
         }
-        #[cfg(not(feature = "baseline-taffy"))]
         if !taffy.has_cached_layout(pn.taffy) {
             return Err(RemountBoundaryBlocker::SizingOrEpoch);
         }

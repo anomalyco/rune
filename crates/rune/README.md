@@ -104,7 +104,7 @@ libraries are linked (clipboard then uses Wayland data-control directly).
   flows as pure `step(&mut State, Event) -> Effects<Effect>` state machines fenced by `Attempt`.
 - **Large lists and caching:** `El::virtual_rows` mounts only visible rows plus overscan (skipping
   `view` during pure scroll remounts when `&S` is unchanged), and `rune::memo` shares unchanged
-  subtrees, flattened nodes, and Taffy layout subtrees across commits.
+  subtrees, flattened nodes, and retained layout subtrees across commits.
 
 ### Derived data and reactive regions
 
@@ -154,7 +154,7 @@ fn rows() -> El {
 
 ### Layout rules
 
-Rune uses Taffy 0.15 (Flexbox and CSS Grid) over `rune-taffy::LayoutStore`. Every element defaults
+Rune uses its zero-dependency, iterative SoA `rune-layout` engine (Flexbox, CSS Grid, and Block) over `rune_layout::LayoutStore`. Every element defaults
 to `display: flex`, `position: relative`, `flex-shrink: 0`, and `box-sizing: border-box` (`col()`
 is `column`; `row()`, `el()`, and `text()` are `row`). Borders paint inside the box with zero
 layout width unless `.border_layout()` is set.

@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune_taffy::prelude::*;
+use rune_layout::prelude::*;
 
 use super::{El, TextSpec, base};
 use crate::color::Color;

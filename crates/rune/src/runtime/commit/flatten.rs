@@ -4,6 +4,7 @@ use super::*;
 
 mod cold;
 pub(in crate::runtime) mod demote_input;
+mod iter;
 mod node_prep;
 mod plain_reuse;
 mod source;
@@ -11,9 +12,6 @@ mod text_prep;
 
 use cold::{pack_cold_owned, pack_cold_ref};
 use node_prep::{inherit_hover_within, resolve_path_and_id, take_foreground};
-use plain_reuse::{
-    try_flatten_plain_container_owned, try_flatten_plain_container_ref, try_reuse_plain_same_slot,
-};
 use source::{
     ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
     merge_path_handlers, picture_key, picture_side,
@@ -38,104 +36,54 @@ pub(in crate::runtime) fn flatten_with_buf(
     if t.path_buf.capacity() < t.path_buf.len() + 128 {
         t.path_buf.reserve(128);
     }
-    flatten_owned(el, at, t)
+    iter::flatten_owned(el, at, t)
 }
 
-// Keep both monomorphizations in this module's codegen unit alongside its private helpers
-// (`push_segment`, `prepare_text`, `take_foreground`, `inherit_hover_within`, `pack_cold_*`)
-// so LLVM retains intra-CGU attributes and layout under `codegen-units = 16, lto = false`.
-#[inline(always)]
-fn flatten_owned(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
-    flatten_owned_inner(el, at, t, true)
+struct NodeExit {
+    id: NodeId,
+    old_taffy: Option<SlotId>,
+    me: usize,
+    style: CompactStyle,
+    measure: Option<u64>,
+    secure_measure: bool,
+    child_mark: usize,
+    saved_path: Option<String>,
+    prev_len: usize,
+    frozen_before: usize,
+    record_built: Option<(u64, bool, memo_reuse::InheritedFlatten, Option<(Anim, Anim)>)>,
+    record_list: Option<(u64, memo_reuse::InheritedFlatten, Option<(Anim, Anim)>)>,
+    children_dirty: bool,
+    env: ChildEnv,
+    child_count: usize,
+    extra_children: Vec<El>,
+    extra_idx: usize,
 }
 
-#[inline(always)]
-fn flatten_owned_after_plain_miss(
-    el: El,
-    at: Place,
-    t: &mut FlattenTarget<'_, '_>,
-) -> (SlotId, bool) {
-    flatten_owned_inner(el, at, t, false)
+enum NodeOutcome<K> {
+    Done((SlotId, bool)),
+    Continue(Box<NodeExit>, K, Option<crate::memo::BuiltRc>),
 }
 
-#[inline(never)]
-fn flatten_owned_inner(
-    el: El,
-    at: Place,
-    t: &mut FlattenTarget<'_, '_>,
-    try_plain: bool,
-) -> (SlotId, bool) {
-    rune_taffy::maybe_grow(|| {
-        if try_plain
-            && at.parent.is_some()
-            && at.parent_sx.is_none()
-            && t.memo_ctx.committing
-            && el.cold.is_empty()
-            && !el.cold.has_memo()
-        {
-            if el.text.is_none() && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN {
-                match try_flatten_plain_container_owned(el, at, t) {
-                    Ok(reused) => return reused,
-                    Err(el) => return flatten_node(el, at, t),
-                }
-            }
-            if let Some(reused) = try_reuse_plain_same_slot(&el, at, t) {
-                return reused;
-            }
-        }
-        flatten_node(el, at, t)
-    })
-}
-
-#[inline(always)]
-fn flatten_ref(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
-    flatten_ref_inner(el, at, t, true)
-}
-
-#[inline(always)]
-fn flatten_ref_after_plain_miss(
-    el: &El,
-    at: Place,
-    t: &mut FlattenTarget<'_, '_>,
-) -> (SlotId, bool) {
-    flatten_ref_inner(el, at, t, false)
-}
-
-#[inline(never)]
-fn flatten_ref_inner(
-    el: &El,
-    at: Place,
-    t: &mut FlattenTarget<'_, '_>,
-    try_plain: bool,
-) -> (SlotId, bool) {
-    rune_taffy::maybe_grow(|| {
-        if try_plain
-            && at.parent.is_some()
-            && at.parent_sx.is_none()
-            && t.memo_ctx.committing
-            && el.cold.is_empty()
-            && !el.cold.has_memo()
-        {
-            if el.text.is_none()
-                && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN
-                && let Some(reused) = try_flatten_plain_container_ref(el, at, t)
-            {
-                return reused;
-            }
-            if let Some(reused) = try_reuse_plain_same_slot(el, at, t) {
-                return reused;
-            }
-        }
-        flatten_node(el, at, t)
-    })
-}
-
-#[inline(always)]
+#[cfg(test)]
 fn flatten_node<E: FlattenEl>(
+    el: E,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (SlotId, bool) {
+    match enter_node(el, at, t) {
+        NodeOutcome::Done(res) => res,
+        NodeOutcome::Continue(exit, children, retained) => {
+            E::drive_children(exit, children, retained, t)
+        }
+    }
+}
+
+#[inline(never)]
+fn enter_node<E: FlattenEl>(
     mut el: E,
     at: Place,
     t: &mut FlattenTarget<'_, '_>,
-) -> (SlotId, bool) {
+) -> NodeOutcome<E::Children> {
     let Place {
         parent,
         index,
@@ -173,7 +121,7 @@ fn flatten_node<E: FlattenEl>(
             t.memo_ctx,
         )
     {
-        return (slot, dirty);
+        return NodeOutcome::Done((slot, dirty));
     }
     if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
         if can_memo_sx
@@ -192,7 +140,7 @@ fn flatten_node<E: FlattenEl>(
                 t.memo_ctx,
             )
         {
-            return (slot, dirty);
+            return NodeOutcome::Done((slot, dirty));
         }
         t.memo_ctx.missed_virtual_memo = true;
     }
@@ -353,7 +301,7 @@ fn flatten_node<E: FlattenEl>(
         if !st.whole_rows()
             && st.display() == Display::Flex
             && st.flex_direction() == FlexDirection::Column
-            && st.flex_wrap() == taffy::style::FlexWrap::NoWrap
+            && st.flex_wrap() == FlexWrap::NoWrap
         {
             el.style_mut(&mut s).set_whole_rows();
         }
@@ -737,14 +685,50 @@ fn flatten_node<E: FlattenEl>(
         sx: child_sx,
         attach_taffy,
     };
-    let mut children_dirty = E::flatten_children(children, env, t, retained_siblings_built);
-    for (k, extra) in extra_children.into_iter().enumerate() {
-        let (kid, kid_dirty) = flatten_owned(extra, env.place(child_count + k), t);
-        if attach_taffy {
-            t.taffy.push_child(kid);
-        }
-        children_dirty |= kid_dirty;
+    let exit = NodeExit {
+        id,
+        old_taffy,
+        me,
+        style: style.into_owned(),
+        measure,
+        secure_measure,
+        child_mark,
+        saved_path,
+        prev_len,
+        frozen_before,
+        record_built,
+        record_list,
+        children_dirty: false,
+        env,
+        child_count,
+        extra_children,
+        extra_idx: 0,
+    };
+    if E::children_is_empty(&children) && exit.extra_children.is_empty() {
+        E::recycle_empty_children(children);
+        return NodeOutcome::Done(finish_node(exit, t));
     }
+    NodeOutcome::Continue(Box::new(exit), children, retained_siblings_built)
+}
+
+#[inline(never)]
+fn finish_node(exit: NodeExit, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    let NodeExit {
+        id,
+        old_taffy,
+        me,
+        style,
+        measure,
+        secure_measure,
+        child_mark,
+        saved_path,
+        prev_len,
+        frozen_before,
+        record_built,
+        record_list,
+        children_dirty,
+        ..
+    } = exit;
     if let Some(saved) = saved_path {
         *t.path_buf = saved;
     } else {
@@ -758,7 +742,7 @@ fn flatten_node<E: FlattenEl>(
         id.0,
         old_taffy,
         me as u32,
-        style.into_owned(),
+        style,
         measure,
         force_measure_dirty,
         child_mark,

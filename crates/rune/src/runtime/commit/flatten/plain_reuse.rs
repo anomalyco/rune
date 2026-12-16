@@ -13,7 +13,7 @@ use super::*;
 
 mod container;
 
-pub(super) use container::{try_flatten_plain_container_owned, try_flatten_plain_container_ref};
+pub(super) use container::{PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref};
 
 pub(super) const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
 
@@ -431,7 +431,7 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
         && at.in_row == RowLayout::Free
         && (!parent_node.virtual_list() || {
             let pst = t.taffy.style(parent_node.taffy);
-            pst.display() == taffy::style::Display::Grid
+            pst.display() == Display::Grid
                 || matches!(
                     pst.flex_direction(),
                     FlexDirection::Row | FlexDirection::RowReverse

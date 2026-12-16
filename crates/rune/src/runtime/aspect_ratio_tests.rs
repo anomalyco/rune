@@ -2,8 +2,7 @@
 //! verified against Chromium headless shell (Blink) on every row.
 use super::*;
 use crate::{Cx, El, Env, col, el, row, text};
-use rune_taffy::prelude::{AlignContent, BoxSizing, Style, length, percent};
-use taffy::Overflow;
+use rune_layout::prelude::{AlignContent, BoxSizing, Overflow, Style, length, percent};
 
 fn rect(rt: &Runtime<()>, key: &str) -> [f32; 4] {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect

@@ -149,7 +149,7 @@ if [ "$run_features" -eq 1 ] || [ "$run_all" -eq 1 ]; then
   if [ "$(uname -s)" = "Linux" ]; then
     run_step "cargo check-linux-noop" cargo check-linux-noop
   fi
-  run_step "rune optional features" cargo check -p rune --features tooling,keys-overlay,frame-profile,native-file-dialog,baseline-taffy --tests
+  run_step "rune optional features" cargo check -p rune --features tooling,keys-overlay,frame-profile,native-file-dialog --tests
   run_step "rune-headless node-graph" cargo check -p rune-headless --features node-graph --tests
   run_step "rune-kit-core lean (no studio)" cargo check -p rune-kit-core --tests
   run_step "rune-theme-opencode lean (no studio)" cargo check -p rune-theme-opencode --lib

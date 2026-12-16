@@ -179,7 +179,6 @@ fn unchanged_deferred_offscreen_text_preserves_plain_reuse_proof() {
     });
     rt.frame(2.0 / 60.0);
 
-    #[cfg(not(feature = "baseline-taffy"))]
     assert!(
         plain_slot_reuse_hits() >= 90,
         "unchanged deferred rows must hit plain_reuse even with deferred shape_key (got {} hits)",

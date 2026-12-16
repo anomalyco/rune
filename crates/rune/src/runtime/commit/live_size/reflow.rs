@@ -9,7 +9,6 @@ use crate::el::{Anchor, Flow, Pin};
 use crate::runtime::anchor::{anchor_index_in, boundary_index_live};
 use crate::runtime::key_index::KeyIndex;
 use crate::runtime::types::InputIndices;
-use taffy::style::FlexboxContainerStyle;
 
 /// One pending in-place text reflow queued by `latch_live` when an
 /// [`El::live_text_reflow`](crate::El::live_text_reflow) node's string changes dimensions (or
@@ -22,14 +21,14 @@ pub(in crate::runtime) struct LiveTextReflow {
 }
 
 #[inline]
-pub(in crate::runtime) fn is_fixed_length(d: taffy::style::Dimension) -> bool {
-    d.into_raw().tag() == taffy::style::CompactLength::LENGTH_TAG
+pub(in crate::runtime) fn is_fixed_length(d: Dimension) -> bool {
+    d.into_raw().tag() == CompactLength::LENGTH_TAG
 }
 
 #[inline]
-fn matches_definite_length(d: taffy::style::Dimension, actual: f32) -> bool {
+fn matches_definite_length(d: Dimension, actual: f32) -> bool {
     let raw = d.into_raw();
-    raw.tag() == taffy::style::CompactLength::LENGTH_TAG && (raw.value() - actual).abs() < 1e-3
+    raw.tag() == CompactLength::LENGTH_TAG && (raw.value() - actual).abs() < 1e-3
 }
 
 /// Exclusive DFS pre-order end index of the subtree rooted at `root`.
@@ -67,7 +66,7 @@ fn is_independent_ancestor(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> 
     if st.display() == Display::None || st.aspect_ratio().is_some() {
         return false;
     }
-    if st.align_self() == Some(taffy::style::AlignSelf::BASELINE) {
+    if st.align_self() == Some(AlignSelf::BASELINE) {
         return false;
     }
     if let Some(p) = n.parent() {

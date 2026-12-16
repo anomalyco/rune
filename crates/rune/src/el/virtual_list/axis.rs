@@ -1,7 +1,7 @@
 //! Axis and 2D wrapped-grid helpers for [`VirtualList`](super::VirtualList).
 
-use rune_taffy::CompactStyle;
-use taffy::style::{Display, FlexDirection, FlexWrap, LengthPercentage, LengthPercentageAuto, Position};
+use rune_layout::CompactStyle;
+use rune_layout::prelude::{Display, ExpandedLengthPercentageAuto, FlexDirection, FlexWrap, LengthPercentage, LengthPercentageAuto, Position};
 
 use crate::El;
 
@@ -67,16 +67,13 @@ pub(crate) fn resolve_horizontal(el: &El, scroll_axes: Option<crate::el::ScrollA
 
 #[inline]
 fn length_pct(p: LengthPercentage) -> f32 {
-    match p.expand() {
-        taffy::style::ExpandedLengthPercentage::Length(x) => x,
-        _ => 0.0,
-    }
+    p.resolve_to_option(None).unwrap_or(0.0)
 }
 
 #[inline]
 fn length_auto(d: LengthPercentageAuto) -> Option<f32> {
     match d.expand() {
-        taffy::style::ExpandedLengthPercentageAuto::Length(x) => Some(x),
+        ExpandedLengthPercentageAuto::Length(x) => Some(x),
         _ => None,
     }
 }
@@ -107,8 +104,8 @@ impl VirtualAxis {
     fn size_opt(self, style: &CompactStyle) -> Option<f32> {
         let s = style.size();
         match self {
-            Self::Horizontal => s.width.into_option(),
-            Self::Vertical => s.height.into_option(),
+            Self::Horizontal => s.width.into_raw().resolve_to_option(None),
+            Self::Vertical => s.height.into_raw().resolve_to_option(None),
         }
     }
 

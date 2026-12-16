@@ -9,7 +9,6 @@
 //! Previews paint at the end of `RuntimeCore::build()` (after all tree layers and tooltips) without
 //! registering pointer/drop/wheel/help hits, invalidating `PaintKeep`, or mutating the live tree.
 
-use taffy::util::MaybeResolve;
 
 use super::*;
 use crate::app_drag::{ActiveAppDragInfo, AppDragId, DEFAULT_DRAG_PREVIEW_OPACITY, PreviewBuildFn};
@@ -87,8 +86,8 @@ impl std::fmt::Debug for PreparedDragPreview {
 /// `Length` untouched. Returns `(resolved, was_auto)`.
 fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
     if d.is_auto() { return (d, true); }
-    if d.maybe_resolve(None, |_, _| 0.0).is_some() { return (d, false); }
-    if source_dim > 0.0 && let Some(px) = d.maybe_resolve(Some(source_dim), |_, _| 0.0) {
+    if d.maybe_resolve(None).is_some() { return (d, false); }
+    if source_dim > 0.0 && let Some(px) = d.maybe_resolve(Some(source_dim)) {
         return (length(px), false);
     }
     (auto(), true)

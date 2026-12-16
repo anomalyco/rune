@@ -7,7 +7,6 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
-use taffy::style::{CompactLength, Display, Position, Style};
 
 use super::*;
 use crate::a11y::roles;
@@ -167,14 +166,14 @@ impl RuntimeCore {
     /// Whether inert node `i` is an in-flow element that occupies space in the exported frame.
     fn inert_spacer_occupies_flow(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
-        let style = self.commit.layout.style(n.taffy).to_style();
-        if matches!(style.display, Display::None)
-            || matches!(style.position, Position::Absolute | Position::Fixed)
+        let style = self.commit.layout.style(n.taffy);
+        if matches!(style.display(), Display::None)
+            || matches!(style.position(), Position::Absolute | Position::Fixed)
         {
             return false;
         }
         let [x0, y0, x1, y1] = n.target;
-        (x1 - x0) > 0.0 || (y1 - y0) > 0.0 || has_positive_margin(&style)
+        (x1 - x0) > 0.0 || (y1 - y0) > 0.0 || has_positive_margin(style.margin())
     }
 
     /// Whether inert subtree `i..end` is a layout-only spacer occupying in-flow flex/grid space
@@ -627,12 +626,12 @@ fn positive_len(raw: CompactLength) -> bool {
         && raw.value() > 0.0
 }
 
-fn has_positive_margin(style: &Style) -> bool {
+fn has_positive_margin(margin: Rect<LengthPercentageAuto>) -> bool {
     [
-        style.margin.left.into_raw(),
-        style.margin.right.into_raw(),
-        style.margin.top.into_raw(),
-        style.margin.bottom.into_raw(),
+        margin.left.into_raw(),
+        margin.right.into_raw(),
+        margin.top.into_raw(),
+        margin.bottom.into_raw(),
     ]
     .into_iter()
     .any(positive_len)

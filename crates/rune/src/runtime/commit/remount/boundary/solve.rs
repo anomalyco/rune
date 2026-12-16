@@ -6,19 +6,11 @@ use crate::el::{Flow, Pin};
 use super::*;
 use super::{EmitBoundary, RemountBoundaryBlocker, RemountBoundaryEnv, validate_interior_subtree};
 
-#[cfg(not(feature = "baseline-taffy"))]
 #[inline(always)]
 fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool { taffy.boxes_clean_since_apply() }
-#[cfg(feature = "baseline-taffy")]
-#[inline(always)]
-fn boxes_clean_since_apply(_taffy: &LayoutEngine) -> bool { false }
 
-#[cfg(not(feature = "baseline-taffy"))]
 #[inline(always)]
-fn is_box_written(taffy: &LayoutEngine, slot: rune_taffy::SlotId) -> bool { taffy.is_box_written(slot) }
-#[cfg(feature = "baseline-taffy")]
-#[inline(always)]
-fn is_box_written(_taffy: &LayoutEngine, _slot: rune_taffy::SlotId) -> bool { true }
+fn is_box_written(taffy: &LayoutEngine, slot: rune_layout::SlotId) -> bool { taffy.is_box_written(slot) }
 
 #[cfg(debug_assertions)]
 #[inline]
@@ -67,7 +59,7 @@ fn style_ready_for_subtree(st: &CompactStyle, bl: BoxLayout) -> bool {
     {
         return false;
     }
-    let m = taffy::style::CoreStyle::margin(st);
+    let m = CoreStyle::margin(st);
     let zero_margin = [m.left, m.right, m.top, m.bottom].into_iter().all(|d| {
         let r = d.into_raw();
         r.tag() == CompactLength::LENGTH_TAG && r.value() == 0.0
@@ -140,7 +132,7 @@ fn propagate_spine_first_baseline(taffy: &mut LayoutEngine, nodes: &[Node], new_
             };
             (
                 cst.position(),
-                taffy::style::CoreStyle::overflow(cst).y,
+                CoreStyle::overflow(cst).y,
                 rel_y,
                 taffy.box_layout(child_taffy),
                 taffy.first_baseline(child_taffy),

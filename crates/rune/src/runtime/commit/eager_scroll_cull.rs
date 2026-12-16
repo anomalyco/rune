@@ -17,8 +17,7 @@ mod materialize;
 
 use std::rc::Rc;
 
-use rune_taffy::{MIN_SCROLL_CULL_ROWS, ScrollCullTarget};
-use taffy::style::{CoreStyle, FlexboxContainerStyle};
+use rune_layout::{MIN_SCROLL_CULL_ROWS, ScrollCullTarget};
 
 use super::*;
 use crate::el::Flow;
@@ -589,7 +588,7 @@ pub(super) fn mark_deferred_rows(
     if plan.is_empty() {
         return Vec::new();
     }
-    let results: Vec<Option<rune_taffy::ScrollCullResult>> = taffy
+    let results: Vec<Option<rune_layout::ScrollCullResult>> = taffy
         .scroll_cull_targets()
         .iter()
         .map(|t| t.result)

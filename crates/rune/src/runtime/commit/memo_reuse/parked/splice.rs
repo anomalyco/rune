@@ -51,7 +51,6 @@ fn validate_parked_ids(
     }
 }
 
-#[cfg(not(feature = "baseline-taffy"))]
 fn splice_taffy_nodes(
     core: &ParkedFlatCore,
     new_start: usize,
@@ -75,46 +74,6 @@ fn splice_taffy_nodes(
         |n| n.taffy,
         |n, slot| n.taffy = slot,
     );
-}
-
-#[cfg(feature = "baseline-taffy")]
-fn splice_taffy_nodes(
-    core: &ParkedFlatCore,
-    new_start: usize,
-    _use_warm: bool,
-    taffy: &mut LayoutEngine,
-    nodes: &mut [Node],
-) {
-    let len = core.nodes.len();
-    let mut m_cursor = core.measures.len();
-    for k in (0..len).rev() {
-        let child_mark = taffy.begin_children();
-        let c_start = if k == 0 {
-            0
-        } else {
-            core.child_ends[k - 1] as usize
-        };
-        for &c in &core.children[c_start..core.child_ends[k] as usize] {
-            taffy.push_child(nodes[new_start + c as usize].taffy);
-        }
-        let measure = if m_cursor > 0 && core.measures[m_cursor - 1].0 as usize == k {
-            m_cursor -= 1;
-            Some(core.measures[m_cursor].1)
-        } else {
-            None
-        };
-        let node_idx = new_start + k;
-        let (slot, _) = taffy.sync_node(
-            nodes[node_idx].id.0,
-            node_idx as u32,
-            core.styles[k].clone(),
-            measure,
-            false,
-            child_mark,
-            true,
-        );
-        nodes[node_idx].taffy = slot;
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

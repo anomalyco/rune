@@ -35,9 +35,8 @@ fn matches_definite_length(d: Dimension, actual: f32) -> bool {
 }
 
 pub(super) fn has_definite_size(style: &CompactStyle) -> bool {
-    use taffy::util::MaybeResolve;
     let sz = style.size();
-    let is_len = |d: Dimension| !d.is_auto() && d.maybe_resolve(None, |_, _| 0.0).is_some();
+    let is_len = |d: Dimension| !d.is_auto() && d.maybe_resolve(None).is_some();
     is_len(sz.width) && is_len(sz.height)
 }
 
@@ -49,7 +48,6 @@ pub(super) fn is_independent_subtree_container(
     nodes: &[Node],
     idx: usize,
 ) -> bool {
-    use taffy::style::{CoreStyle, FlexboxContainerStyle, GridContainerStyle, GridItemStyle};
 
     let Some(n) = nodes.get(idx) else {
         return false;

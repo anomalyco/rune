@@ -2142,6 +2142,7 @@ dependencies = [
  "rune-edit",
  "rune-gpu",
  "rune-image",
+ "rune-layout",
  "rune-media",
  "rune-motion",
  "rune-paint",
@@ -2153,7 +2154,6 @@ dependencies = [
  "rune-split-macro",
  "rune-staging",
  "rune-svg",
- "rune-taffy",
  "rune-text",
  "rune-transfer",
  "rune-unix",
@@ -2164,7 +2164,6 @@ dependencies = [
  "serde_json",
  "skrifa",
  "subsecond",
- "taffy",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -2735,15 +2734,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rune-taffy"
-version = "0.0.1"
-dependencies = [
- "libc",
- "procwatch",
- "taffy",
-]
-
-[[package]]
 name = "rune-text"
 version = "0.0.1"
 dependencies = [
@@ -3137,15 +3127,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "slotmap"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
-dependencies = [
- "version_check",
-]
-
-[[package]]
 name = "smallvec"
 version = "1.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3430,17 +3411,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "taffy"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c8480887e8803986d96a7173729565520d4bbb721ad6b7ad6941a22897207aa"
-dependencies = [
- "serde",
- "slotmap",
- "smallvec",
 ]
 
 [[package]]

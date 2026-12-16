@@ -63,7 +63,7 @@ impl ListPlan {
             let pinned_top = self.pinned_tops.as_slice()[ppos];
             !nodes[rs].in_flow()
                 && taffy.style(nodes[rs].taffy).inset().top
-                    == taffy::style::LengthPercentageAuto::length(pinned_top)
+                    == LengthPercentageAuto::length(pinned_top)
         } else {
             nodes[rs].in_flow()
         }
@@ -494,11 +494,10 @@ pub(super) fn staying_grid_rows_match_uniform(
     plan: &ListPlan,
     hb: u32,
 ) -> bool {
-    use taffy::style::CoreStyle;
     let stride = f32::from_bits(hb) + v.gap_val();
     let cols = v.grid_cols.max(1);
-    let zero_len = |raw: taffy::style::CompactLength| {
-        raw.tag() == taffy::style::CompactLength::LENGTH_TAG && raw.value() == 0.0
+    let zero_len = |raw: CompactLength| {
+        raw.tag() == CompactLength::LENGTH_TAG && raw.value() == 0.0
     };
     let mut prev_row_y: Option<(usize, f32)> = None;
     for row_i in plan.mounted_indices() {

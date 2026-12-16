@@ -228,15 +228,15 @@ impl RetainedSiblingPlan {
     }
 }
 
-fn is_fixed_dimension(d: taffy::Dimension) -> bool {
+fn is_fixed_dimension(d: rune_layout::Dimension) -> bool {
     let raw = d.into_raw();
     matches!(
         raw.tag(),
-        taffy::style::CompactLength::LENGTH_TAG | taffy::style::CompactLength::PERCENT_TAG
+        rune_layout::CompactLength::LENGTH_TAG | rune_layout::CompactLength::PERCENT_TAG
     ) && raw.value().is_finite()
 }
 
-fn has_fixed_footprint(style: &rune_taffy::CompactStyle) -> bool {
+fn has_fixed_footprint(style: &rune_layout::CompactStyle) -> bool {
     let sz = style.size();
     is_fixed_dimension(sz.width) && is_fixed_dimension(sz.height)
 }

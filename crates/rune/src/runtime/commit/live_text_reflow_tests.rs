@@ -463,8 +463,6 @@ fn thousand_node_view_relays_out_only_ancestor_chain() {
         // `fixed_slot=true` scopes to `slot` (3 dirty nodes: 9 evals); `fixed_slot=false` solves
         // from `root` across the 4-node chain `root -> slot -> pill -> lbl` (25 evals across
         // MaxContent/MinContent/Definite passes) while all 500 sibling rows hit cache (0 evals).
-        // Under `baseline-taffy`, `last_computed_nodes()` reports the whole tree size instead.
-        #[cfg(not(feature = "baseline-taffy"))]
         {
             let max_evals = if fixed_slot { 12 } else { 32 };
             assert!(

@@ -132,7 +132,6 @@ impl RuntimeCore {
         } else {
             self.commit.a11y_reused.clear();
         }
-        #[cfg(not(feature = "baseline-taffy"))]
         taffy.clear_box_written();
         scan::carry_versioned_shapes(
             &self.tree.versioned_shape_nodes,

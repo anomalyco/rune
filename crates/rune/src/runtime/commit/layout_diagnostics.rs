@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use rune_taffy::prelude::*;
+use rune_layout::prelude::*;
 
 use super::Node;
 

@@ -60,14 +60,11 @@ impl Measurement<'_> {
             }
             _ => first,
         };
-        let padding_req = |p: LengthPercentage| match p.expand() {
-            taffy::style::ExpandedLengthPercentage::Length(x) => x,
-            _ => panic!("virtual stack padding must be in points"),
+        let padding_req = |p: LengthPercentage| {
+            p.resolve_to_option(None)
+                .expect("virtual stack padding must be in points")
         };
-        let padding_opt = |p: LengthPercentage| match p.expand() {
-            taffy::style::ExpandedLengthPercentage::Length(x) => x,
-            _ => 0.0,
-        };
+        let padding_opt = |p: LengthPercentage| p.resolve_to_option(None).unwrap_or(0.0);
         let list = self.committed_node(path);
         let park_env = keeps::park_env(self);
         let restored = keeps::ensure_virtual(self, path, horizontal, park_env);
@@ -87,9 +84,9 @@ impl Measurement<'_> {
             && el.cold.growth.is_some()
             && el.cold.above.is_none()
             && el.cold.scroll.is_none()
-            && el.style.display() == taffy::style::Display::Flex
-            && el.style.flex_direction() == taffy::style::FlexDirection::Column
-            && el.style.flex_wrap() == taffy::style::FlexWrap::NoWrap;
+            && el.style.display() == Display::Flex
+            && el.style.flex_direction() == FlexDirection::Column
+            && el.style.flex_wrap() == FlexWrap::NoWrap;
         let whole_rows = !horizontal
             && grid_spec.is_none()
             && (el.style.whole_rows_column() || inherited_whole_rows);
@@ -214,7 +211,7 @@ impl Measurement<'_> {
             || scroll_ctx.rtl
             || matches!(
                 el.style.flex_direction(),
-                taffy::style::FlexDirection::RowReverse | taffy::style::FlexDirection::ColumnReverse
+                FlexDirection::RowReverse | FlexDirection::ColumnReverse
             );
         let has_pending_scroll_request = self.scroll_requests.owns(scroll_path)
             || self.scroll_requests.reveals().any(|r| r.viewport == scroll_path)
