@@ -205,7 +205,7 @@ pub fn isolated_surfaces(
         .enumerate()
         .map(|(i, d)| (d.before_instance, i))
         .collect();
-    order.sort_unstable_by_key(|&(before, _)| before);
+    rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
 
     // Pre-scan only when at least one `Kind::Layer` carries a non-normal `BlendMode`: mark each
     // direct parent `Kind::Layer` whose visible child has `!blend_mode.is_normal()` so it isolates

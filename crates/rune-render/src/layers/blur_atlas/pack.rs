@@ -319,11 +319,8 @@ fn best_page_width(rem: &[PackInput], max_dim: u32) -> Option<(u32, usize)> {
 
 #[inline]
 fn sort_pack_inputs(items: &mut [PackInput]) {
-    items.sort_unstable_by(|a, b| {
-        b.height
-            .cmp(&a.height)
-            .then_with(|| b.width.cmp(&a.width))
-            .then_with(|| a.layer_index.cmp(&b.layer_index))
+    rune_core::sort::small_sort_unstable_by(items, |a, b| {
+        (b.height, b.width, a.layer_index) < (a.height, a.width, b.layer_index)
     });
 }
 
@@ -370,7 +367,9 @@ pub(super) fn pack_depth_pages_into(
             .tiles
             .iter()
             .fold(0u64, |acc, t| acc.saturating_add(padded_tile_area(t.size)));
-        page.tiles.sort_unstable_by_key(|t| t.layer_index);
+        rune_core::sort::small_sort_unstable_by(&mut page.tiles, |a, b| {
+            a.layer_index < b.layer_index
+        });
         let done = page.tiles.len() == scratch_rem.len();
         out_pages.push(page);
         if done {
@@ -413,7 +412,7 @@ pub(super) fn pack_reduced_layout_into(
     }
     let size = emit_one_page_into(scratch_sort, best_cw, max_dim, scratch_tiles, scratch_keep);
     debug_assert_eq!(scratch_tiles.len(), scratch_sort.len());
-    scratch_tiles.sort_unstable_by_key(|t| t.layer_index);
+    rune_core::sort::small_sort_unstable_by(scratch_tiles, |a, b| a.layer_index < b.layer_index);
     out.reserve(scratch_tiles.len());
     for t in scratch_tiles.iter() {
         out.push((t.layer_index, t.atlas_pos, t.size));

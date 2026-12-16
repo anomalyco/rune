@@ -302,7 +302,7 @@ pub fn plan_effect_backdrop_batches(
         }
         out.push(list[batch_start..].to_vec());
     }
-    out.sort_unstable_by_key(|g| inputs[g[0]].at);
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| inputs[a[0]].at < inputs[b[0]].at);
     out
 }
 
@@ -315,7 +315,10 @@ impl Renderer {
         self.layers.effect_backdrops.pending.clear();
         self.layers.effect_backdrops.pending.extend_from_slice(draws);
         if !self.layers.effect_backdrops.pending.is_sorted_by_key(|d| d.at) {
-            self.layers.effect_backdrops.pending.sort_unstable_by_key(|d| d.at);
+            rune_core::sort::small_sort_unstable_by(
+                &mut self.layers.effect_backdrops.pending,
+                |a, b| a.at < b.at,
+            );
         }
     }
 
@@ -407,7 +410,10 @@ impl Renderer {
             batch_id = batch_id.saturating_add(1);
         }
         if !self.layers.effect_backdrops.planned.is_sorted_by_key(|p| p.at) {
-            self.layers.effect_backdrops.planned.sort_unstable_by_key(|p| p.at);
+            rune_core::sort::small_sort_unstable_by(
+                &mut self.layers.effect_backdrops.planned,
+                |a, b| a.at < b.at,
+            );
         }
     }
 }

@@ -308,7 +308,7 @@ impl Occlusion {
         for idx in 0..count {
             self.scratch_fences.push(s.before_instance(idx));
         }
-        self.scratch_fences.sort_unstable();
+        rune_core::sort::sort_u32(&mut self.scratch_fences);
         self.scratch_fences.dedup();
         if self.scratch_fences != self.surface_fences {
             std::mem::swap(&mut self.surface_fences, &mut self.scratch_fences);
@@ -357,7 +357,7 @@ impl Occlusion {
     pub fn rebuild_with_fences(&mut self, instances: &[Instance], fences: &[u32]) {
         self.surface_fences.clear();
         self.surface_fences.extend_from_slice(fences);
-        self.surface_fences.sort_unstable();
+        rune_core::sort::sort_u32(&mut self.surface_fences);
         self.surface_fences.dedup();
         self.rebuild(instances);
         self.state = OcclusionState::Valid;

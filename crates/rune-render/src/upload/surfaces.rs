@@ -59,7 +59,7 @@ fn compute_surface_scopes(
         .enumerate()
         .map(|(i, b)| (b, i))
         .collect();
-    order.sort_unstable_by_key(|&(b, _)| b);
+    rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
 
     let mut out = vec![(0u64, true); surface_befores.len()];
     let mut stack: Vec<(u64, bool)> = Vec::new();

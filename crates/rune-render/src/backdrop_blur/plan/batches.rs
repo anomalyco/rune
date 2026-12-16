@@ -390,6 +390,8 @@ pub fn plan_batches(
             total_size: cur_size,
         });
     }
-    out.sort_unstable_by_key(|g| inputs[g.members[0]].at);
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| {
+        inputs[a.members[0]].at < inputs[b.members[0]].at
+    });
     out
 }

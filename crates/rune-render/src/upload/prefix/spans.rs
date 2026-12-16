@@ -100,7 +100,7 @@ impl PrefixExclusionRanges {
             return;
         }
         let slice = &mut self.ranges[..n];
-        slice.sort_unstable_by_key(|&(s, e)| (s, e));
+        rune_core::sort::sort_u32_pairs(slice);
         let mut write = 0usize;
         for read in 1..n {
             let (s, e) = slice[read];

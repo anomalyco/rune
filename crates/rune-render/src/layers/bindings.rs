@@ -190,7 +190,7 @@ impl PageBindings {
         }
         let slots = &mut self.uploaded_image_slots[page];
         images.collect_page_slot_tags(page, slots);
-        slots.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(slots, |a, b| a < b);
         slots.dedup();
     }
 
