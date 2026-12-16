@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use rune_sha::Sha256;
@@ -17,7 +19,7 @@ use crate::trust::{
     SignatureMode, TargetSigningMeta, TrustPolicy, WindowsPublisherPolicy,
     public_key_from_secret, sign_target,
 };
-use crate::windows::{WindowsOptions, WindowsPlatform, beside, receipt};
+use crate::windows::{WindowsOptions, WindowsPlatform, beside, bundle, receipt};
 
 struct StaticTransport(HashMap<String, Vec<u8>>);
 impl Transport for StaticTransport {
@@ -257,5 +259,246 @@ fn external_download_with_no_available_url_fails_closed_instead_of_empty_string(
         "got: {err}"
     );
     assert!(plat.fallback_download_url().is_none());
+    std::fs::remove_dir_all(&sb).ok();
+}
+
+fn make_junction(link: &Path, target: &Path) {
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn cmd mklink /J");
+    assert!(status.success(), "mklink /J failed for {}", link.display());
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_stored_zip(entries: &[(&str, &[u8], u16, u32)]) -> Vec<u8> {
+    let (mut out, mut cd) = (Vec::new(), Vec::new());
+    for &(name, data, version_made_by, external_attrs) in entries {
+        let offset = out.len() as u32;
+        let nb = name.as_bytes();
+        let crc = crc32(data);
+        let len = data.len() as u32;
+        let nlen = nb.len() as u16;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x0021u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&version_made_by.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0x0800u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0x0021u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&nlen.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&external_attrs.to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+    let (cd_offset, cd_size, count) = (out.len() as u32, cd.len() as u32, entries.len() as u16);
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn build_unsigned_zip_platform(
+    root: &Path,
+    updates: &Path,
+    tag: &str,
+    zip_bytes: Vec<u8>,
+) -> Arc<WindowsPlatform> {
+    let target_key = if cfg!(target_arch = "aarch64") {
+        "windows-arm64"
+    } else {
+        "windows-x64"
+    };
+    let url = format!("https://updates.example/{tag}.zip");
+    let cand = FeedCandidate {
+        offer: UpdateOffer {
+            version: "2.0.0".to_owned(),
+            channel: BuildChannel::Dev,
+            sequence: Some(2),
+            notes: None,
+            delivery: DeliveryMode::InAppRestart,
+            payload: Some(Payload {
+                format: PayloadFormat::Zip,
+                url: url.clone(),
+                size: zip_bytes.len() as u64,
+                checksum: sha256_of(&zip_bytes),
+                signature: None,
+                deltas: Vec::new(),
+            }),
+        },
+        app: "demo".to_owned(),
+        artifact: "desktop".to_owned(),
+        channel: "dev".to_owned(),
+        target_key: target_key.to_owned(),
+        fallback: None,
+        fallback_target_key: None,
+        alternate_sha256s: Vec::new(),
+        required: false,
+        rollout_percent: 100,
+    };
+    let mut cfg = UpdaterConfig::new("Demo", "1.0.0");
+    cfg.feed_channel = "dev".into();
+    cfg.build_channel = BuildChannel::Dev;
+    cfg.updates_dir = Some(updates.to_path_buf());
+    cfg.prewarm = false;
+    cfg.trust = TrustPolicy {
+        signature_mode: SignatureMode::Disabled,
+        windows_publisher: WindowsPublisherPolicy::Disabled,
+        ..TrustPolicy::default()
+    };
+    let opts = WindowsOptions {
+        force_owned: true,
+        policy_key: Some(format!(
+            r"SOFTWARE\RuneUpdateTest\{tag}-{}",
+            std::process::id()
+        )),
+        ..WindowsOptions::default()
+    };
+    let tr = Arc::new(StaticTransport(HashMap::from([(url, zip_bytes)])));
+    WindowsPlatform::build(
+        &root.join("app.exe"),
+        cfg,
+        Arc::new(FixedFeed(cand)),
+        tr,
+        None,
+        None,
+        opts,
+    )
+    .unwrap()
+}
+
+fn assert_reparse_err(res: Result<impl std::fmt::Debug, String>) {
+    let err = res.expect_err("expected symlink/reparse rejection");
+    let lower = err.to_ascii_lowercase();
+    assert!(
+        lower.contains("reparse") || lower.contains("symlink"),
+        "expected symlink/reparse message, got: {err}"
+    );
+}
+
+#[test]
+fn locate_and_validate_reject_directory_junction_cycle_without_stack_overflow() {
+    let sb =
+        std::env::temp_dir().join(format!("rune-update-junc-cycle-{}", std::process::id()));
+    let bundle_dir = sb.join("bundle");
+    let junction = bundle_dir.join("sub").join("loop");
+    let junc_root = sb.join("bundle-link");
+    std::fs::remove_dir(&junction).ok();
+    std::fs::remove_dir(&junc_root).ok();
+    std::fs::remove_dir_all(&sb).ok();
+
+    let (root, updates) = (sb.join("App"), sb.join("updates"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::create_dir_all(bundle_dir.join("sub")).unwrap();
+    std::fs::write(root.join("app.exe"), b"MZ-v1").unwrap();
+    std::fs::write(bundle_dir.join("app.exe"), b"MZ-v2").unwrap();
+    make_junction(&junction, &bundle_dir);
+    make_junction(&junc_root, &bundle_dir);
+
+    assert_reparse_err(bundle::locate(&junc_root, "app.exe"));
+    assert_reparse_err(bundle::validate_and_collect_binaries(&bundle_dir));
+    let plat = build_unsigned_zip_platform(&root, &updates, "junc-cycle", Vec::new());
+    assert_reparse_err(plat.verify_dir(&bundle_dir));
+    bundle::flush(&bundle_dir);
+
+    std::fs::remove_dir(&junction).unwrap();
+    std::fs::remove_dir(&junc_root).unwrap();
+    assert!(bundle_dir.join("app.exe").is_file());
+    std::fs::remove_dir_all(&sb).ok();
+}
+
+#[test]
+fn locate_rejects_reparse_top_level_dir_and_staged_zip_rejects_symlink_and_traversal() {
+    let sb =
+        std::env::temp_dir().join(format!("rune-update-zip-reparse-{}", std::process::id()));
+    let unpacked = sb.join("unpacked");
+    let top_junction = unpacked.join("top");
+    std::fs::remove_dir(&top_junction).ok();
+    std::fs::remove_dir_all(&sb).ok();
+
+    let (root, updates, target) = (sb.join("App"), sb.join("updates"), sb.join("target"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(&unpacked).unwrap();
+    std::fs::write(root.join("app.exe"), b"MZ-v1").unwrap();
+    std::fs::write(target.join("app.exe"), b"MZ-v2").unwrap();
+    make_junction(&top_junction, &target);
+
+    assert_reparse_err(bundle::locate(&unpacked, "app.exe"));
+    std::fs::remove_dir(&top_junction).unwrap();
+    std::fs::remove_dir_all(&unpacked).ok();
+    std::fs::remove_dir_all(&target).ok();
+
+    let sym_zip = build_stored_zip(&[
+        ("app.exe", b"MZ-v2", 0x0314, 0),
+        ("lnk", b"app.exe", 3 << 8, 0o120777 << 16),
+    ]);
+    let trav_zip = build_stored_zip(&[
+        ("app.exe", b"MZ-v2", 0x0314, 0),
+        ("../escape.txt", b"evil", 0x0314, 0),
+    ]);
+    for (tag, bytes) in [("sym-zip", sym_zip), ("trav-zip", trav_zip)] {
+        let plat = build_unsigned_zip_platform(&root, &updates, tag, bytes);
+        assert_eq!(plat.check().unwrap(), Some(Target::Restart("2.0.0".into())));
+        assert!(
+            plat.stage(&|_, _, _| {}).is_err(),
+            "{tag} must fail closed"
+        );
+        for entry in std::fs::read_dir(&sb).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_ascii_lowercase();
+            assert!(
+                !name.contains("staging-") && !name.contains("ready-"),
+                "{tag} leaked directory beside root: {name}"
+            );
+        }
+        assert!(
+            !sb.join("escape.txt").exists(),
+            "{tag} wrote outside staging directory"
+        );
+    }
     std::fs::remove_dir_all(&sb).ok();
 }

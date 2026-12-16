@@ -7,7 +7,7 @@ use std::os::windows::{
     fs::{MetadataExt as _, OpenOptionsExt as _},
     io::AsRawHandle as _,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use rune_sha::Sha256;
@@ -619,27 +619,75 @@ pub fn first_start(exe: &Path) {
     }
 }
 
-pub(crate) fn binaries(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
+pub(super) const MAX_BUNDLE_ENTRIES: usize = 32_768;
+
+pub(super) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+pub(super) fn has_binary_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        let e = e.trim();
+        e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll")
+    })
+}
+
+pub(super) fn reparse_err(path: &Path) -> String {
+    format!("refusing symlink or reparse point: {}", path.display())
+}
+
+pub(super) fn ensure_real_dir(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("could not inspect {label} {}: {e}", path.display()))?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(reparse_err(path));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{label} is not a directory: {}", path.display()));
+    }
+    Ok(())
+}
+
+pub(super) fn has_regular_file(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if is_reparse_or_symlink(&m) => Err(reparse_err(path)),
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("could not inspect {}: {e}", path.display())),
+    }
+}
+
+/// Iteratively validates a staged bundle tree and collects its regular `.exe` and `.dll` files.
+pub(crate) fn validate_and_collect_binaries(root: &Path) -> Result<Vec<PathBuf>, String> {
+    super::stage::validate_and_collect_binaries(root)
+}
+
+pub(crate) fn binaries(dir: &Path, out: &mut Vec<PathBuf>) {
+    if ensure_real_dir(dir, "bundle directory").is_err() {
         return;
-    };
-    for e in entries.flatten() {
-        let is_dir = e.file_type().is_ok_and(|ft| {
-            if ft.is_symlink() {
-                e.path().is_dir()
-            } else {
-                ft.is_dir()
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_BUNDLE_ENTRIES {
+                return;
             }
-        });
-        if is_dir {
-            binaries(&e.path(), out);
-        } else {
-            let name = e.file_name();
-            if Path::new(&name)
-                .extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("exe") || x.eq_ignore_ascii_case("dll"))
-            {
-                out.push(e.path());
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() && has_binary_ext(&path) {
+                out.push(path);
             }
         }
     }
@@ -658,50 +706,61 @@ pub fn tar_exe_path_from(system_root: Option<&std::ffi::OsStr>) -> std::path::Pa
         .join("tar.exe")
 }
 
-/// Unpacks a `.zip` via Windows `System32\tar.exe -xf -` (stdin + `current_dir`, CJK-safe).
+/// Unpacks a `.zip` archive into `into` using `overlay::extract_archive` when
+/// `feature = "win-install"` is enabled, or `System32\tar.exe -xf -` plus validation otherwise.
 pub(crate) fn unpack_zip(zip: &Path, into: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt as _;
-    use std::process::Command;
-
-    let archive = fs::File::open(zip).map_err(|e| format!("could not open update archive: {e}"))?;
-    let sys_root = std::env::var_os("SystemRoot");
-    let tar = tar_exe_path_from(sys_root.as_deref());
-    let out = Command::new(tar)
-        .args(["-xf", "-"])
-        .current_dir(into)
-        .stdin(archive)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("failed to run tar.exe: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "could not unpack zip archive: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    #[cfg(feature = "win-install")]
+    {
+        crate::win_install::overlay::extract_archive(zip, into)
     }
-    Ok(())
+    #[cfg(not(feature = "win-install"))]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Command;
+
+        ensure_real_dir(into, "unpack dir")?;
+        let archive =
+            fs::File::open(zip).map_err(|e| format!("could not open update archive: {e}"))?;
+        let sys_root = std::env::var_os("SystemRoot");
+        let tar = tar_exe_path_from(sys_root.as_deref());
+        let out = Command::new(tar)
+            .args(["-xf", "-"])
+            .current_dir(into)
+            .stdin(archive)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("failed to run tar.exe: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "could not unpack zip archive: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        validate_and_collect_binaries(into).map(|_| ())
+    }
 }
 
-pub(crate) fn locate(unpacked: &Path, exe_name: &str) -> Result<std::path::PathBuf, String> {
-    if unpacked.join(exe_name).is_file() {
+pub(crate) fn locate(unpacked: &Path, exe_name: &str) -> Result<PathBuf, String> {
+    ensure_real_dir(unpacked, "unpacked dir")?;
+    if has_regular_file(&unpacked.join(exe_name))? {
         return Ok(unpacked.to_path_buf());
     }
-    let dirs: Vec<std::path::PathBuf> = fs::read_dir(unpacked)
-        .map_err(|e| format!("could not read unpacked dir: {e}"))?
-        .flatten()
-        .filter(|e| {
-            e.file_type().is_ok_and(|ft| {
-                if ft.is_symlink() {
-                    e.path().is_dir()
-                } else {
-                    ft.is_dir()
-                }
-            })
-        })
-        .map(|e| e.path())
-        .collect();
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(unpacked).map_err(|e| format!("could not read unpacked dir: {e}"))? {
+        let path = entry
+            .map_err(|e| format!("could not read unpacked entry: {e}"))?
+            .path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(reparse_err(&path));
+        }
+        if meta.is_dir() {
+            dirs.push(path);
+        }
+    }
     match dirs.as_slice() {
-        [one] if one.join(exe_name).is_file() => Ok(one.clone()),
+        [one] if has_regular_file(&one.join(exe_name))? => Ok(one.clone()),
         _ => Err(format!("the update archive has no {exe_name}")),
     }
 }
