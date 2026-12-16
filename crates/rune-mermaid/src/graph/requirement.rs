@@ -47,6 +47,8 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Require
     let mut styles = StyleSheet::default();
     let mut open: Option<usize> = None;
     let mut skipped = Skipped::default();
+    let mut fields = 0usize;
+    let max_fields = max_items.saturating_mul(4);
     for &line in body {
         let l = line.text;
         if let Some(i) = open {
@@ -69,7 +71,13 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Require
                 } else {
                     None
                 };
-                d.nodes[i].fields.extend(row);
+                if let Some(row) = row {
+                    fields += 1;
+                    if fields > max_fields {
+                        return Err(ParseFail::ItemLimit { limit: max_fields, kind: "members" });
+                    }
+                    d.nodes[i].fields.push(row);
+                }
             }
             if closes {
                 open = None;

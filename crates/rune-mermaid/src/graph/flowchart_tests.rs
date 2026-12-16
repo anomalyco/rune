@@ -513,3 +513,82 @@ fn flowchart_geometry_sanitizes_non_finite_and_negative_inputs_and_keys_cache() 
     let b1 = crate::canvas::scenes::built(src, &wide_node, None, None).0.expect("cached wide");
     assert!(b1.full[0] > b0.full[0], "scene cache differentiates FlowchartGeometry");
 }
+
+#[test]
+fn nested_and_mutual_subgraph_placeholders_redirect_only_to_kept_members() {
+    let nested = flow(
+        "flowchart TD\n\
+         Start --> outer\n\
+         subgraph outer\n\
+           inner\n\
+           subgraph inner\n\
+             Leaf[Leaf]\n\
+           end\n\
+         end",
+    );
+    assert!(!nested.nodes.iter().any(|n| n.id == "outer" || n.id == "inner"));
+    assert_eq!(edges(&nested), [("Start", "Leaf")]);
+    assert_eq!(nested.edges[0].on_cluster, [None, Some(0)]);
+    assert!(draw(&nested, &DiagramStyle::neutral(true), None).is_some());
+
+    let nested_empty = flow(
+        "flowchart TD\n\
+         Start --> outer\n\
+         subgraph outer\n\
+           inner\n\
+           subgraph inner\n\
+           end\n\
+         end",
+    );
+    assert_eq!(nested_empty.nodes.len(), 3);
+    assert_eq!(edges(&nested_empty), [("Start", "outer")]);
+
+    let mutual = flow(
+        "flowchart TD\n\
+         Start --> a\n\
+         subgraph a\n\
+           b\n\
+         end\n\
+         subgraph b\n\
+           a\n\
+         end",
+    );
+    assert!(mutual.nodes.iter().any(|n| n.id == "a"));
+    assert!(mutual.nodes.iter().any(|n| n.id == "b"));
+    assert!(mutual.edges.iter().all(|e| e.from < mutual.nodes.len() && e.to < mutual.nodes.len()));
+    assert_eq!(edges(&mutual), [("Start", "a")]);
+    assert!(draw(&mutual, &DiagramStyle::neutral(false), None).is_some());
+
+    let bare_mutual = flow(
+        "flowchart TD\n\
+         subgraph a\n\
+           b\n\
+         end\n\
+         subgraph b\n\
+           a\n\
+         end\n\
+         a --> b",
+    );
+    assert_eq!(edges(&bare_mutual), [("a", "b")]);
+    assert!(draw(&bare_mutual, &DiagramStyle::neutral(false), None).is_some());
+}
+
+#[test]
+fn entity_semicolons_stay_intact_in_pipe_and_inline_edge_labels() {
+    let f = flow(
+        "flowchart LR\n\
+         A -->|read &amp; write #59; sync| B\n\
+         B -- &lt;ok&gt; &quot;hi&quot; &apos;x&apos; #apos;y#apos; #quot;z#quot; #35;1 --> C\n\
+         A &B; C --> D",
+    );
+    assert_eq!(edges(&f), [("A", "B"), ("B", "C"), ("C", "D")]);
+    assert_eq!(f.edges[0].label.as_deref(), Some("read & write ; sync"));
+    assert_eq!(f.edges[1].label.as_deref(), Some("<ok> \"hi\" 'x' 'y' \"z\" #1"));
+    assert_eq!(f.edges[2].label.as_deref(), None);
+    assert_eq!(crate::statements("A &B; C --> D"), vec!["A &B", "C --> D"]);
+    assert_eq!(crate::statements("A -->|&AMP;| B"), vec!["A -->|&AMP;| B"]);
+    assert_eq!(
+        crate::statements("café; #123456; #1234567; #;"),
+        vec!["café", "#123456; #1234567", "#"]
+    );
+}

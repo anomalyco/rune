@@ -97,7 +97,7 @@ pub(crate) fn statements(line: &str) -> Vec<&str> {
             '"' => quoted = true,
             '[' | '(' | '{' => brackets += 1,
             ']' | ')' | '}' => brackets = brackets.saturating_sub(1),
-            ';' if brackets == 0 => {
+            ';' if brackets == 0 && !ends_with_entity(&line[start..i]) => {
                 out.push(&line[start..i]);
                 start = i + 1;
             }
@@ -106,6 +106,24 @@ pub(crate) fn statements(line: &str) -> Vec<&str> {
     }
     out.push(&line[start..]);
     out.into_iter().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("%%")).collect()
+}
+
+/// Whether `before_semi` ends with a Mermaid or HTML entity head (the part before `;`), such as
+/// `&amp`, `#quot`, or a 1–6 digit `#59` numeric reference.
+fn ends_with_entity(before_semi: &str) -> bool {
+    const NAMED: &[&[u8]] = &[b"&amp", b"&lt", b"&gt", b"&quot", b"&apos", b"#quot", b"#apos"];
+    let bytes = before_semi.as_bytes();
+    if NAMED.iter().any(|ent| {
+        bytes
+            .len()
+            .checked_sub(ent.len())
+            .and_then(|at| bytes.get(at..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(ent))
+    }) {
+        return true;
+    }
+    let digits = bytes.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+    (1..=6).contains(&digits) && bytes.len() > digits && bytes[bytes.len() - digits - 1] == b'#'
 }
 
 /// A byte cursor over one statement.
