@@ -224,6 +224,8 @@ use scroll::{
     trackpad as scroll_trackpad, watch as scroll_watch,
     wheel as scroll_wheel, x as scroll_x,
 };
+#[cfg(target_os = "windows")]
+pub(crate) use scroll_x::invalidate_windows_wheel_spi_cache;
 use scroll::drawn::{PixelHold, SnapEvent, SnapPhase};
 use scroll::mode::ScrollMode;
 
