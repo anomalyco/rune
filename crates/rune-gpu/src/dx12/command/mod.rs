@@ -260,6 +260,12 @@ impl Dx12CommandEncoder {
         self.trim_state
     }
 
+    fn accept_resource_state(&self, target: D3D12_RESOURCE_STATES) -> bool {
+        let Err(err) = validate::validate_resource_state(target) else { return true };
+        self.device.error_hub.report_validation(err.to_string());
+        false
+    }
+
     /// Records a local per-subresource transition without mutating shared `Dx12Texture` state.
     pub fn queue_texture_subresource(
         &mut self,
@@ -267,6 +273,7 @@ impl Dx12CommandEncoder {
         subresource: u32,
         target: D3D12_RESOURCE_STATES,
     ) {
+        if !self.accept_resource_state(target) { return; }
         let idx = subresource as usize;
         let sub_count = texture.subresource_count();
         if idx >= sub_count {
@@ -317,6 +324,7 @@ impl Dx12CommandEncoder {
         view: &Dx12TextureView,
         target: D3D12_RESOURCE_STATES,
     ) {
+        if !self.accept_resource_state(target) { return; }
         let tex = &view.texture;
         let (planes, len) = clear::view_transition_planes(
             tex.format, view.format, view.aspect, tex.plane_slice, tex.plane_count(), target,
@@ -333,6 +341,7 @@ impl Dx12CommandEncoder {
 
     /// Records transitions across all subresources of `texture`.
     pub fn queue_texture_transition(&mut self, texture: &Dx12Texture, target: D3D12_RESOURCE_STATES) {
+        if !self.accept_resource_state(target) { return; }
         for sub in 0..(texture.subresource_count() as u32) {
             self.queue_texture_subresource(texture, sub, target);
         }
@@ -340,6 +349,7 @@ impl Dx12CommandEncoder {
 
     /// Records a local buffer transition without mutating shared `Dx12Buffer` state.
     pub fn queue_buffer_transition(&mut self, buffer: &Dx12Buffer, target: D3D12_RESOURCE_STATES) {
+        if !self.accept_resource_state(target) { return; }
         if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
             return;
         }

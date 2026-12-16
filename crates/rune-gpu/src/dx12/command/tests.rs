@@ -543,3 +543,129 @@ fn depth_stencil_lazy_init_omits_excluded_planes_and_keeps_included_readonly() {
     );
     assert!(record(Tf::Depth32Float, Tf::Depth32Float, Ta::StencilOnly, d_clear, s_clear).is_empty());
 }
+
+#[test]
+fn raw_transitions_reject_combined_exclusive_write_states() {
+    use super::EncodingState;
+    use crate::dx12::{Dx12Device, Dx12Instance};
+    use crate::types::{
+        BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor, Error,
+        ErrorFilter, Extent3d, InstanceFlags, RequestAdapterOptions, TextureDescriptor,
+        TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    };
+
+    fn assert_rejected(device: &Dx12Device, f: impl FnOnce()) {
+        let before = device.error_gen();
+        device.push_error_scope(ErrorFilter::Validation);
+        f();
+        let err = device.pop_error_scope();
+        assert_eq!(device.error_gen(), before + 1);
+        assert!(
+            matches!(err, Some(Error::Validation { .. })),
+            "expected validation error, got {err:?}"
+        );
+    }
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, _queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_raw_transition_validation"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 2,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::COPY_SRC
+                | TextureUsages::COPY_DST
+                | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("create texture");
+    let view = tex.create_view(&TextureViewDescriptor::default()).expect("create view");
+    let buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+        .expect("create default buffer");
+    let upload = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+        .expect("create upload buffer");
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    let bad_tex = [
+        D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ,
+        D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_RESOLVE_DEST | D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+    ];
+    for state in bad_tex {
+        assert_rejected(&device, || enc.queue_texture_subresource(&tex, 0, state));
+    }
+    assert_rejected(&device, || enc.queue_texture_subresource(&tex, 99, bad_tex[0]));
+    // Multi-mip wrappers report once per call rather than once per subresource.
+    assert_rejected(&device, || enc.queue_texture_transition(&tex, bad_tex[0]));
+    assert_rejected(&device, || enc.queue_texture_view(&view, bad_tex[0]));
+
+    let bad_buf = [
+        D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+        D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    ];
+    for state in bad_buf {
+        assert_rejected(&device, || enc.queue_buffer_transition(&buf, state));
+    }
+    assert_rejected(&device, || enc.queue_buffer_transition(&upload, bad_buf[0]));
+    assert!(enc.local_tex_states.is_empty());
+    assert!(enc.local_buf_states.is_empty());
+    assert!(enc.pending_barriers.is_empty());
+    assert_eq!(enc.encoding_state(), EncodingState::Lazy);
+
+    // Valid transitions succeed, and a subsequent invalid transition leaves recorded state intact.
+    let before = device.error_gen();
+    let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let copy_dst = D3D12_RESOURCE_STATE_COPY_DEST;
+    enc.queue_texture_subresource(&tex, 0, rt);
+    enc.queue_buffer_transition(&buf, copy_dst);
+    assert_eq!(device.error_gen(), before);
+    assert_rejected(&device, || enc.queue_texture_subresource(&tex, 0, bad_tex[0]));
+    assert_rejected(&device, || enc.queue_buffer_transition(&buf, bad_buf[0]));
+    assert!(enc.pending_barriers.is_empty());
+    assert_eq!(enc.local_tex_states[&tex.identity()].subs[0], Some((rt, rt)));
+    assert_eq!(enc.local_buf_states[&buf.identity()].final_state, copy_dst);
+
+    let before = device.error_gen();
+    enc.queue_texture_subresource(
+        &tex,
+        0,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    enc.queue_buffer_transition(
+        &buf,
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    assert_eq!(device.error_gen(), before);
+    assert_eq!(enc.pending_barriers.len(), 2);
+}
