@@ -383,6 +383,10 @@ impl VulkanSwapchain {
         if !device.instance.raw.has_surface() {
             return Err(VulkanError::Unsupported("VK_KHR_surface"));
         }
+        let supports_mutable = device.has_image_format_list
+            && device.enabled_extensions.contains(&vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME);
+        let vk_view_formats =
+            resolve_swapchain_view_formats(config.format, &config.view_formats, supports_mutable)?;
         // SAFETY: `device.physical_device` and `surface` belong to `device.instance`.
         let caps = unsafe { device.instance.raw.get_physical_device_surface_capabilities(device.physical_device, surface) }
             .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
@@ -406,7 +410,13 @@ impl VulkanSwapchain {
             .filter(|o| Arc::ptr_eq(&o.generation.device, device))
             .map_or(vk::SwapchainKHR::null(), |o| o.generation.raw);
 
-        let create_info = vk::SwapchainCreateInfoKHR {
+        let flags = if vk_view_formats.is_some() {
+            vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT
+        } else {
+            vk::SwapchainCreateFlagsKHR::empty()
+        };
+        let mut create_info = vk::SwapchainCreateInfoKHR {
+            flags,
             surface,
             min_image_count,
             image_format: vk_format,
@@ -422,8 +432,15 @@ impl VulkanSwapchain {
             old_swapchain: old_handle,
             ..Default::default()
         };
+        let mut format_list = vk::ImageFormatListCreateInfo::default();
+        if let Some(formats) = &vk_view_formats {
+            format_list.view_format_count = formats.len() as u32;
+            format_list.p_view_formats = formats.as_ptr();
+            // SAFETY: `create_info`, `format_list`, and `vk_view_formats` stay live across `vkCreateSwapchainKHR`.
+            unsafe { vk::push_next(&mut create_info, &mut format_list) };
+        }
 
-        // SAFETY: `create_info` references a live `surface` and (if non-null) an `old_swapchain` on `device`.
+        // SAFETY: `create_info` and any chained `format_list` reference live handles/slices on `device`.
         let raw = unsafe { device.raw.create_swapchain(&create_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSwapchainKHR", e))?;
         let mut guard = SwapchainBuildGuard { device, raw, views: Vec::new(), semaphores: Vec::new() };
@@ -634,6 +651,31 @@ impl VulkanSwapchain {
             Err(err) => Err(VulkanError::from_vk("vkQueuePresentKHR", err)),
         }
     }
+}
+
+/// Validates swapchain `view_formats` and returns the deduplicated Vulkan format list (starting
+/// with `format`) when a distinct alias view format is requested.
+pub(crate) fn resolve_swapchain_view_formats(
+    format: TextureFormat,
+    view_formats: &[TextureFormat],
+    supports_mutable: bool,
+) -> Result<Option<Vec<vk::Format>>, VulkanError> {
+    let mut vk_formats = Vec::new();
+    for &vf in view_formats {
+        if vf.remove_srgb_suffix() != format.remove_srgb_suffix() {
+            return Err(VulkanError::InvalidArgument("surface view_format is incompatible with surface format"));
+        }
+        if vf == format { continue; }
+        if vk_formats.is_empty() {
+            if !supports_mutable {
+                return Err(VulkanError::Unsupported("surface view_formats require VK_KHR_swapchain_mutable_format"));
+            }
+            vk_formats.push(super::texture_format_to_vk(format));
+        }
+        let vkf = super::texture_format_to_vk(vf);
+        if !vk_formats.contains(&vkf) { vk_formats.push(vkf); }
+    }
+    Ok((!vk_formats.is_empty()).then_some(vk_formats))
 }
 
 #[inline]

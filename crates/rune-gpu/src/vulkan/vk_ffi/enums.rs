@@ -439,4 +439,8 @@ define_bitflags!(SurfaceTransformFlagsKHR {
     INHERIT = 0x0000_0100,
 });
 
+define_bitflags!(SwapchainCreateFlagsKHR {
+    MUTABLE_FORMAT = 0b100,
+});
+
 pub type CommandPoolTrimFlagsKHR = CommandPoolTrimFlags;

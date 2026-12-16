@@ -665,9 +665,20 @@ impl VulkanBuffer {
         };
         let inner = Arc::clone(&self.inner);
         Ok(RetainedObject::Callback(Box::new(move || {
-            let completed = inner.shared.sync.last_completed_serial().max(serial);
-            let res = match lock_unpoison(&inner.map_state).try_complete(map_gen, completed) {
-                Ok(Some((MapMode::Read, mapped_range))) => {
+            let completed = inner.shared.sync.last_completed_serial();
+            let completed_map = {
+                let mut state = lock_unpoison(&inner.map_state);
+                if completed >= serial {
+                    state.try_complete(map_gen, completed).ok().flatten()
+                } else {
+                    if matches!(*state, BufferMapState::Pending { generation, .. } if generation == map_gen.0) {
+                        let _ = state.unmap();
+                    }
+                    None
+                }
+            };
+            let res = match completed_map {
+                Some((MapMode::Read, mapped_range)) => {
                     if let Some(ref alloc) = inner.allocation {
                         // SAFETY: `inner.shared.raw` owns the mapped allocation `alloc`.
                         unsafe {
@@ -678,8 +689,8 @@ impl VulkanBuffer {
                     }
                     Ok(())
                 }
-                Ok(Some(_)) => Ok(()),
-                _ => Err(BufferAsyncError),
+                Some((MapMode::Write, _)) => Ok(()),
+                None => Err(BufferAsyncError),
             };
             callback(res);
         })))

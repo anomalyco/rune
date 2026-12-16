@@ -599,7 +599,7 @@ vk_plain_struct!(SurfaceCapabilitiesKHR, {
 });
 vk_val_struct!(SurfaceFormatKHR, { format: Format, color_space: ColorSpaceKHR, });
 vk_in_struct!(SwapchainCreateInfoKHR, SWAPCHAIN_CREATE_INFO_KHR, {
-    flags: Flags, surface: SurfaceKHR, min_image_count: u32, image_format: Format,
+    flags: SwapchainCreateFlagsKHR, surface: SurfaceKHR, min_image_count: u32, image_format: Format,
     image_color_space: ColorSpaceKHR, image_extent: Extent2D, image_array_layers: u32,
     image_usage: ImageUsageFlags, image_sharing_mode: SharingMode, queue_family_index_count: u32,
     p_queue_family_indices: *const u32, pre_transform: SurfaceTransformFlagsKHR,

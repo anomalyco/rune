@@ -82,6 +82,11 @@ pub(crate) fn validate_texture_desc(
     if !TextureUsages::all().contains(desc.usage) {
         return Err(VulkanError::InvalidArgument("texture usage contains unknown bits"));
     }
+    if desc.format.is_multi_planar_format() {
+        return Err(VulkanError::Unsupported(
+            "multi-planar texture formats are not supported for owned creation",
+        ));
+    }
     if desc.format.is_compressed() {
         validate_compressed_texture_desc(shared.features, desc)?;
     }
@@ -461,6 +466,7 @@ impl VulkanTexture {
                 raw,
                 texture: Some(Arc::clone(&self.inner)),
                 format,
+                usage: view_usage,
                 extent: self.inner.extent.mip_level_size(desc.base_mip_level, self.inner.dimension),
                 sample_count: self.inner.sample_count,
                 base_mip_level: desc.base_mip_level,

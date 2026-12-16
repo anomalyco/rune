@@ -24,6 +24,8 @@ use super::{RetainedObject, SubmitSignal, fixup, release_retained};
 
 const ZERO_INIT_STRIP_BYTES: u64 = 256 * 1024;
 
+pub(crate) type DeferredCallbacks = Vec<Box<dyn FnOnce()>>;
+
 #[derive(Clone, Copy, Debug)]
 pub struct VulkanQueueWait {
     pub semaphore: vk::Semaphore,
@@ -95,7 +97,9 @@ impl VulkanQueue {
     /// Atomically submits `command_buffers` with cross-device validation (P0-5), mapped-buffer
     /// rejection (P0-2), submission-ordered layout fixups (P1-1), and cycle-free retirement (P1-4).
     pub fn submit(&self, cbs: Vec<VulkanCommandBuffer>) -> Result<u64, VulkanError> {
-        self.submit_inner(cbs, &mut [])
+        let (res, callbacks) = self.submit_inner(cbs, &mut []);
+        run_callbacks(callbacks);
+        res
     }
 
     /// Frame-bound submission pairing `target`'s acquire-wait and present-signal semaphores
@@ -106,10 +110,19 @@ impl VulkanQueue {
 
     /// Frame-bound submission pairing touched swapchain targets' semaphores to this submission (P0-2).
     pub fn submit_for_surfaces(&self, cbs: Vec<VulkanCommandBuffer>, targets: &mut [&mut VulkanSurfaceTexture]) -> Result<u64, VulkanError> {
+        let (res, callbacks) = self.submit_for_surfaces_deferred(cbs, targets);
+        run_callbacks(callbacks);
+        res
+    }
+
+    /// Like [`Self::submit_for_surfaces`], but returns immediate user callbacks (rejected/failed
+    /// deferred maps and device-lost notification) so callers can drop surface-slot locks first.
+    pub(crate) fn submit_for_surfaces_deferred(
+        &self, cbs: Vec<VulkanCommandBuffer>, targets: &mut [&mut VulkanSurfaceTexture],
+    ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
         for t in targets.iter() {
             if let Err(err) = check_same_device(&self.shared, &t.generation.device) {
-                fail_and_drop_cbs(cbs);
-                return Err(err);
+                return (Err(err), fail_and_drop_cbs(cbs));
             }
         }
         self.submit_inner(cbs, targets)
@@ -117,17 +130,19 @@ impl VulkanQueue {
 
     fn submit_inner(
         &self, mut command_buffers: Vec<VulkanCommandBuffer>, surface_targets: &mut [&mut VulkanSurfaceTexture],
-    ) -> Result<u64, VulkanError> {
+    ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
         if self.shared.is_lost() || self.shared.error_hub.is_destroyed_or_lost() {
-            fail_and_drop_cbs(command_buffers);
-            return Err(VulkanError::DeviceLost);
+            return (Err(VulkanError::DeviceLost), fail_and_drop_cbs(command_buffers));
         }
-        if let Err(err) = command_buffers
-            .iter()
-            .try_for_each(|cb| check_same_device(&self.shared, &cb.shared))
-        {
-            fail_and_drop_cbs(command_buffers);
-            return Err(err);
+        let same_device = command_buffers.iter().try_for_each(|cb| {
+            check_same_device(&self.shared, &cb.shared)?;
+            cb.uses
+                .deferred_maps
+                .iter()
+                .try_for_each(|(buf, _, _, _)| check_same_device(&self.shared, &buf.inner.shared))
+        });
+        if let Err(err) = same_device {
+            return (Err(err), fail_and_drop_cbs(command_buffers));
         }
 
         let submit_guard = lock_unpoison(&self.shared.submit_lock);
@@ -141,8 +156,7 @@ impl VulkanQueue {
         });
         if has_mapped {
             drop(submit_guard);
-            fail_and_drop_cbs(command_buffers);
-            return Err(VulkanError::BufferMapped);
+            return (Err(VulkanError::BufferMapped), fail_and_drop_cbs(command_buffers));
         }
 
         let pending_inits: Vec<Arc<VulkanTextureInner>> = {
@@ -162,8 +176,7 @@ impl VulkanQueue {
                     restore_pending_inits(&self.shared, &pending_inits);
                     drop(submit_guard);
                     drop(pending_inits);
-                    fail_and_drop_cbs(command_buffers);
-                    return Err(err);
+                    return (Err(err), fail_and_drop_cbs(command_buffers));
                 }
             }
         };
@@ -177,8 +190,7 @@ impl VulkanQueue {
                 drop(submit_guard);
                 drop(init_cb);
                 drop(pending_inits);
-                fail_and_drop_cbs(command_buffers);
-                return Err(err);
+                return (Err(err), fail_and_drop_cbs(command_buffers));
             }
         };
         let (serial, signal) = match self.shared.sync.prepare_submit(&self.shared.raw) {
@@ -189,8 +201,7 @@ impl VulkanQueue {
                 drop(preambles);
                 drop(init_cb);
                 drop(pending_inits);
-                fail_and_drop_cbs(command_buffers);
-                return Err(err);
+                return (Err(err), fail_and_drop_cbs(command_buffers));
             }
         };
 
@@ -313,15 +324,12 @@ impl VulkanQueue {
                 }
                 self.shared.sync.commit_submit(signal, retained);
                 drop(submit_guard);
-                for fail in immediate_fail_maps {
-                    fail();
-                }
                 // Drop `command_buffers` and `EncoderUses` Arcs strictly outside `submit_lock`.
                 drop(preambles);
                 drop(init_cb);
                 drop(pending_inits);
                 drop(command_buffers);
-                Ok(serial)
+                (Ok(serial), immediate_fail_maps)
             }
             Err(err) => {
                 self.shared.sync.rollback_submit(signal);
@@ -335,9 +343,12 @@ impl VulkanQueue {
                 drop(preambles);
                 drop(init_cb);
                 drop(pending_inits);
-                fail_and_drop_cbs(command_buffers);
-                if is_lost { self.shared.notify_hardware_lost(); }
-                Err(mapped)
+                let mut callbacks = fail_and_drop_cbs(command_buffers);
+                if is_lost {
+                    let shared = Arc::clone(&self.shared);
+                    callbacks.push(Box::new(move || shared.notify_hardware_lost()));
+                }
+                (Err(mapped), callbacks)
             }
         }
     }
@@ -354,18 +365,22 @@ fn restore_pending_inits(shared: &VulkanDeviceShared, inits: &[Arc<VulkanTexture
     }
 }
 
-fn fail_and_drop_cbs(mut command_buffers: Vec<VulkanCommandBuffer>) {
-    let mut callbacks = Vec::new();
+fn run_callbacks(callbacks: DeferredCallbacks) {
+    for callback in callbacks {
+        callback();
+    }
+}
+
+fn fail_and_drop_cbs(mut command_buffers: Vec<VulkanCommandBuffer>) -> DeferredCallbacks {
+    let mut callbacks: DeferredCallbacks = Vec::new();
     for cb in &mut command_buffers {
         cb.uses.work_done.clear();
         for (_, _, _, callback) in cb.uses.deferred_maps.drain(..) {
-            callbacks.push(callback);
+            callbacks.push(Box::new(move || callback(Err(BufferAsyncError))));
         }
     }
     drop(command_buffers);
-    for callback in callbacks {
-        callback(Err(BufferAsyncError));
-    }
+    callbacks
 }
 
 fn build_pending_texture_init_cb(
@@ -418,7 +433,11 @@ fn build_pending_texture_init_cb(
             enc.record_cmd(1);
         } else if tex.format.is_compressed() {
             record_compressed_zero_init(shared, &mut enc, tex, &mut zero_buf)?;
-        } else if !tex.format.is_multi_planar_format() {
+        } else if tex.format.is_multi_planar_format() {
+            return Err(VulkanError::Unsupported(
+                "multi-planar textures cannot be lazily zero-initialized",
+            ));
+        } else {
             let val = vk::ClearColorValue { uint32: [0; 4] };
             // SAFETY: color image is in `TRANSFER_DST_OPTIMAL` and retained below.
             unsafe {

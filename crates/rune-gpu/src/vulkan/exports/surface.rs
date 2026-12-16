@@ -120,7 +120,13 @@ impl Queue {
                         }
                     }
                 }
-                return match self.0.submit_for_surfaces(cbs, &mut targets) {
+                let (res, callbacks) = self.0.submit_for_surfaces_deferred(cbs, &mut targets);
+                drop(targets);
+                drop(guards);
+                for callback in callbacks {
+                    callback();
+                }
+                return match res {
                     Ok(serial) => SubmissionIndex::new(serial),
                     Err(err) => {
                         resources::report_vk_error(&self.0.shared.error_hub, &err);

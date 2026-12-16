@@ -278,7 +278,7 @@ impl VulkanSync {
             return Err(VulkanError::DeviceLost);
         }
 
-        let poll_res: Result<(u64, Vec<RetainedObject>), VulkanError> = {
+        let poll_res: Result<(u64, Vec<RetainedObject>), (VulkanError, Vec<RetainedObject>)> = {
             let mut state = lock_unpoison(&self.state);
             let completed_res: Result<u64, VulkanError> = match &mut state.backend {
                 SyncBackend::Timeline { semaphore } => {
@@ -306,7 +306,10 @@ impl VulkanSync {
                         }
                     }
                     match err_out {
-                        Some(e) => Err(e),
+                        Some(e) => {
+                            self.advance_completed(done);
+                            Err(e)
+                        }
                         None => Ok(done),
                     }
                 }
@@ -319,16 +322,22 @@ impl VulkanSync {
                     Ok((capped, batch))
                 }
                 Err(err) => {
-                    if matches!(err, VulkanError::DeviceLost) {
+                    let drained = if matches!(err, VulkanError::DeviceLost) {
                         shared.mark_hardware_lost_locked();
-                    }
-                    Err(err)
+                        state.retained.drain_all()
+                    } else {
+                        Vec::new()
+                    };
+                    Err((err, drained))
                 }
             }
         };
         let (completed, to_release) = match poll_res {
             Ok(pair) => pair,
-            Err(err) => {
+            Err((err, drained)) => {
+                if !drained.is_empty() {
+                    release_retained(shared, drained);
+                }
                 if matches!(err, VulkanError::DeviceLost) {
                     shared.notify_hardware_lost();
                 }

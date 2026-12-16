@@ -9,12 +9,12 @@ use crate::types::{
     ColorWrites, CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter, Extent3d,
     InstanceDescriptor, LoadOp, MapMode, MultisampleState, Operations, Origin3d,
     PipelineCompilationOptions, PollError, PollType, PrimitiveState, RequestAdapterOptions,
-    ShaderStages, StoreOp, SubmissionIndex, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    ShaderStages, StorageTextureAccess, StoreOp, SubmissionIndex, TexelCopyBufferInfo, TexelCopyBufferLayout,
     TexelCopyTextureInfo, TextureAspect, TextureDimension, TextureFormat, TextureSampleType,
     TextureUsages, TextureViewDescriptor, TextureViewDimension,
 };
 
-use super::super::vk_ffi as vk;
+use super::super::{VulkanError, swapchain, vk_ffi as vk};
 use super::{self as exports, util::DeviceExt as _};
 
 fn try_create_device() -> Option<(exports::Device, exports::Queue)> {
@@ -856,4 +856,141 @@ fn parity_texture_view_gpu_sampling_and_validation() {
         });
         assert_eq!(v.raw.as_ref().expect("cube view").inner.array_layer_count, 6);
     });
+}
+
+#[test]
+fn parity_swapchain_view_formats_and_flag_abi() {
+    assert_eq!(core::mem::size_of::<vk::SwapchainCreateFlagsKHR>(), 4);
+    assert_eq!(vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT.as_raw(), 0x4);
+    assert_eq!(swapchain::resolve_swapchain_view_formats(TextureFormat::Bgra8UnormSrgb, &[], false).unwrap(), None);
+    assert_eq!(swapchain::resolve_swapchain_view_formats(TextureFormat::Bgra8UnormSrgb, &[TextureFormat::Bgra8UnormSrgb], false).unwrap(), None);
+    assert!(matches!(swapchain::resolve_swapchain_view_formats(TextureFormat::Bgra8UnormSrgb, &[TextureFormat::Bgra8Unorm], false), Err(VulkanError::Unsupported(_))));
+    assert_eq!(
+        swapchain::resolve_swapchain_view_formats(TextureFormat::Bgra8UnormSrgb, &[TextureFormat::Bgra8Unorm, TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb], true).unwrap(),
+        Some(vec![vk::Format::B8G8R8A8_SRGB, vk::Format::B8G8R8A8_UNORM]),
+    );
+    assert!(matches!(swapchain::resolve_swapchain_view_formats(TextureFormat::Bgra8UnormSrgb, &[TextureFormat::Rgba8Unorm], true), Err(VulkanError::InvalidArgument(_))));
+}
+
+#[test]
+fn parity_audit_regression_guards() {
+    let Some((dev_a, q_a)) = try_create_device() else { return };
+    let Some((dev_b, q_b)) = try_create_device() else { return };
+    let rb_desc = BufferDescriptor {
+        label: None, size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
+    };
+    let (buf_a, buf_b) = (dev_a.create_buffer(&rb_desc), dev_b.create_buffer(&rb_desc));
+
+    // 1. Cross-device deferred map rejects submit and fails all callbacks outside submit_lock.
+    let (fa, fb, wd) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (sa, sb) = (Arc::clone(&dev_a.0.shared), Arc::clone(&dev_b.0.shared));
+    let (fa_c, fb_c, wd_c) = (Arc::clone(&fa), Arc::clone(&fb), Arc::clone(&wd));
+    let mut enc = dev_a.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.map_buffer_on_submit(&buf_a, MapMode::Read, .., move |r| { assert!(r.is_err() && sa.submit_lock.try_lock().is_ok()); fa_c.store(true, Ordering::SeqCst); });
+    enc.map_buffer_on_submit(&buf_b, MapMode::Read, .., move |r| { assert!(r.is_err() && sb.submit_lock.try_lock().is_ok()); fb_c.store(true, Ordering::SeqCst); });
+    enc.on_submitted_work_done(move || wd_c.store(true, Ordering::SeqCst));
+    assert_validation(&dev_a, "cross-device deferred map", || assert_eq!(q_a.submit([enc.finish()]).index, 0));
+    assert!(fa.load(Ordering::SeqCst) && fb.load(Ordering::SeqCst) && !wd.load(Ordering::SeqCst));
+    assert!(!buf_a.raw.as_ref().unwrap().inner.map_state.lock().unwrap().is_mapped_or_pending());
+    assert!(!buf_b.raw.as_ref().unwrap().inner.map_state.lock().unwrap().is_mapped_or_pending());
+
+    // 2. Deferred surface submit returns rejected callbacks without running while a slot guard is held.
+    let slot = Arc::new(Mutex::new(()));
+    let (slot_c, fired) = (Arc::clone(&slot), Arc::new(AtomicBool::new(false)));
+    let fired_c = Arc::clone(&fired);
+    let mut d_enc = dev_a.create_command_encoder(&CommandEncoderDescriptor::default());
+    d_enc.map_buffer_on_submit(&buf_b, MapMode::Read, .., move |r| {
+        assert!(r.is_err() && slot_c.try_lock().is_ok(), "surface guard still held");
+        fired_c.store(true, Ordering::SeqCst);
+    });
+    let guard = slot.lock().unwrap();
+    let (res, deferred) = q_a.0.submit_for_surfaces_deferred(vec![d_enc.finish().raw.unwrap()], &mut []);
+    assert!(matches!(res, Err(VulkanError::InvalidArgument(_))) && !fired.load(Ordering::SeqCst));
+    drop(guard);
+    for cb in deferred { cb(); }
+    assert!(fired.load(Ordering::SeqCst));
+
+    // 3. View usage enforcement: sampled-only vs storage-only vs render attachment.
+    let tex = dev_a.create_texture(&exports::TextureDescriptor {
+        label: Some("usage_tex"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2, format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let sampled_v = tex.create_view(&TextureViewDescriptor { usage: Some(TextureUsages::TEXTURE_BINDING), ..Default::default() });
+    let storage_v = tex.create_view(&TextureViewDescriptor { usage: Some(TextureUsages::STORAGE_BINDING), ..Default::default() });
+    let storage_bgl = dev_a.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: None, entries: &[BindGroupLayoutEntry {
+            binding: 0, visibility: ShaderStages::COMPUTE, count: None,
+            ty: BindingType::StorageTexture { access: StorageTextureAccess::WriteOnly, format: TextureFormat::Rgba8Unorm, view_dimension: TextureViewDimension::D2 },
+        }],
+    });
+    let sampled_bgl = dev_a.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: None, entries: &[BindGroupLayoutEntry {
+            binding: 0, visibility: ShaderStages::FRAGMENT, count: None,
+            ty: BindingType::Texture { sample_type: TextureSampleType::Float { filterable: true }, view_dimension: TextureViewDimension::D2, multisampled: false },
+        }],
+    });
+    let mk_bg = |layout: &exports::BindGroupLayout, v: &exports::TextureView| dev_a.create_bind_group(&exports::BindGroupDescriptor {
+        label: None, layout, entries: &[exports::BindGroupEntry { binding: 0, resource: exports::BindingResource::TextureView(v) }],
+    });
+    assert_validation(&dev_a, "sampled-only as storage", || assert!(mk_bg(&storage_bgl, &sampled_v).raw.is_none()));
+    assert_validation(&dev_a, "storage-only as sampled", || assert!(mk_bg(&sampled_bgl, &storage_v).raw.is_none()));
+    assert_no_validation(&dev_a, "storage-only as storage", || assert!(mk_bg(&storage_bgl, &storage_v).raw.is_some()));
+    assert_validation(&dev_a, "sampled-only color attachment", || {
+        let mut e = dev_a.create_command_encoder(&CommandEncoderDescriptor::default());
+        let _rp = e.begin_render_pass(&exports::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &sampled_v, depth_slice: None, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+    });
+
+    // 4. Owned multi-planar NV12/P010 creation is rejected with Validation.
+    for fmt in [TextureFormat::NV12, TextureFormat::P010] {
+        assert_validation(&dev_a, "owned multi-planar texture", || {
+            let t = dev_a.create_texture(&exports::TextureDescriptor {
+                label: None, size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+                format: fmt, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+            });
+            assert!(t.raw.is_none());
+        });
+    }
+
+    // 5. Device-loss retirement succeeds only for completed serials and fails unfinished maps.
+    let s1 = q_b.submit(core::iter::empty());
+    dev_b.poll(PollType::Wait { submission_index: Some(s1), timeout: Some(Duration::from_secs(5)) }).expect("wait s1");
+    let done_buf = dev_b.create_buffer(&rb_desc);
+    let s2 = {
+        let _g = dev_b.0.shared.submit_lock.lock().unwrap();
+        let (s2, sig2) = dev_b.0.shared.sync.prepare_submit(&dev_b.0.shared.raw).expect("prepare s2");
+        dev_b.0.shared.sync.commit_submit(sig2, Vec::new());
+        s2
+    };
+    assert!(s2 > s1.index);
+    let pending_res: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let pr_c = Arc::clone(&pending_res);
+    buf_b.slice(..).map_async(MapMode::Read, move |r| *pr_c.lock().unwrap() = Some(r.is_ok()));
+    assert_eq!(*pending_res.lock().unwrap(), None);
+    dev_b.0.shared.mark_hardware_lost_locked();
+    let done_res: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let dr_c = Arc::clone(&done_res);
+    let scheduled = {
+        let _g = dev_b.0.shared.submit_lock.lock().unwrap();
+        done_buf.raw.as_ref().unwrap().schedule_map_at_locked(
+            s1.index, MapMode::Read, 0..16, Box::new(move |r| *dr_c.lock().unwrap() = Some(r.is_ok())),
+        )
+    };
+    let Ok(done_obj) = scheduled else { panic!("schedule done_buf") };
+    dev_b.0.shared.sync.retire_at(&dev_b.0.shared, s1.index, done_obj);
+    assert_eq!(*done_res.lock().unwrap(), Some(true));
+    assert!(matches!(dev_b.0.poll(PollType::Poll), Err(VulkanError::DeviceLost)));
+    assert_eq!(*pending_res.lock().unwrap(), Some(false));
+    assert!(!buf_b.raw.as_ref().unwrap().inner.map_state.lock().unwrap().is_mapped_or_pending());
+    done_buf.unmap();
 }
