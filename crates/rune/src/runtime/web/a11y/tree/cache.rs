@@ -24,7 +24,7 @@ pub(in super::super) use buf::{CachedBuf, CachedItem, MirrorTreeCache, PrevMeta,
 use buf::MirrorWalkStats;
 use buf::{
     CachedWebNode, F_DYNAMIC, F_FLOW_WORD, F_HAS_RELATION, F_INLINE_CANDIDATE, F_MERGED_INTO_PREV,
-    F_NON_CONTIG, F_PASS1_MASK, F_SCROLLER, F_SUBTREE_GONE, F_VIRTUAL, F_VIRTUAL_LIST, GlobalStamp,
+    F_EVAL_MASK, F_NON_CONTIG, F_SCROLLER, F_SUBTREE_GONE, F_VIRTUAL, F_VIRTUAL_LIST, GlobalStamp,
     INH_IN_CONTROL, INH_PAGE_SELECT, NONE, OpenRec, WebInh, covers_all_unchanged, opt_to_u32,
     push_reused_span, sum_shifts, u32_to_opt,
 };
@@ -135,12 +135,16 @@ impl RuntimeCore {
         cache.open_stack.clear();
         cache.scrollers.clear();
         cache.rec_stack.clear();
-        if can_use_prev && tree_changed {
-            self.commit.a11y_reused.compose_web_spans_into(cache.cur.nodes_gen, nodes_gen, &mut cache.node_spans);
+        let has_spans = if can_use_prev && tree_changed {
+            self.commit.a11y_reused.compose_web_spans_into(cache.cur.nodes_gen, nodes_gen, &mut cache.node_spans)
         } else {
             cache.node_spans.clear();
-        }
+            false
+        };
         let unclaimed_small = can_use_prev && !same_topology && can_scan_unclaimed_gaps(&cache.node_spans, cache.cur.nodes.len());
+        let strict_preorder = is_preorder && !has_exiting
+            && (!can_use_prev || (!cache.cur.has_exiting && !cache.cur.has_non_contig))
+            && self.scene.len() == n_nodes;
         cache.spatial_dirty.clear();
         if can_use_prev && !self.scene.is_all_resting() {
             for (id, prop) in self.scene.store().active().chain(self.scene.store().touched()) {
@@ -148,14 +152,26 @@ impl RuntimeCore {
                     cache.spatial_dirty.push(idx);
                 }
             }
-            if cache.spatial_dirty.len() > 1 {
-                cache.spatial_dirty.sort_unstable();
-                cache.spatial_dirty.dedup();
-            }
         }
-        let strict_preorder = is_preorder && !has_exiting
-            && (!can_use_prev || (!cache.cur.has_exiting && !cache.cur.has_non_contig))
-            && self.scene.len() == n_nodes;
+        let (prev_nodes_len, prev_commits, prev_nodes_gen) = (cache.cur.nodes.len(), cache.cur.commits, cache.cur.nodes_gen);
+        {
+            let (id_counts, prev_nodes_ref, node_spans_ref, spatial_dirty_mut) = (
+                &mut cache.id_counts, &cache.cur.nodes, &cache.node_spans, &mut cache.spatial_dirty,
+            );
+            id_counts.sync_for_cache(
+                self, commits, nodes_gen, live_layout_gen, can_use_prev, tree_changed, prev_commits,
+                prev_nodes_gen, strict_preorder, has_spans, prev_nodes_len,
+                |oi| {
+                    let r = &prev_nodes_ref[oi];
+                    (r.id, match r.up as usize { 0 => None, u => oi.checked_sub(u) })
+                },
+                node_spans_ref, spatial_dirty_mut,
+            );
+        }
+        if cache.spatial_dirty.len() > 1 {
+            cache.spatial_dirty.sort_unstable();
+            cache.spatial_dirty.dedup();
+        }
         if !strict_preorder {
             self.fill_subtree_ends(&mut cache.ends, &mut cache.open_tmp);
         } else if cache.ends.len() < n_nodes {
@@ -177,9 +193,10 @@ impl RuntimeCore {
         let has_retained = self.tree.has_retained_layer
             || self.paint.present.as_deref().is_some_and(PresentBridge::has_active_layers);
         let has_scale = !self.paint.drawn_scale.is_empty();
+        let id_counts = &cache.id_counts;
         let eval_env = EvalEnv {
             zoom, is_page, has_portal, has_exiting, has_virtuals, has_loops, has_retained,
-            has_growth, has_scale, modal_mask: modal_mask.as_ref(), same_topology, layout_changed,
+            has_growth, has_scale, modal_mask: modal_mask.as_ref(), id_counts, same_topology, layout_changed,
         };
         let skip_ctx = SkipCtx {
             same_topology, tree_changed, layout_changed, text_fill_changed, rels_dirty, caret_dirty,
@@ -309,7 +326,7 @@ impl RuntimeCore {
             );
             if let SkipVerdict::CheckRoot(len) = verdict && let Some(o) = matched_o {
                 let prev_r = prev_nodes[o];
-                let pp1 = prev_r.flags & F_PASS1_MASK;
+                let pp1 = prev_r.flags & F_EVAL_MASK;
                 if !ev.gone && ev.own_flags == pp1 && (ev.own_flags & F_DYNAMIC) == 0
                     && (ev.own_desc_flags & block_mask) == 0
                     && !(rels_dirty && (ev.own_flags & F_HAS_RELATION) != 0)
@@ -349,10 +366,11 @@ impl RuntimeCore {
             // Reuse unchanged container head while still walking its dirty descendants.
             if contiguous && let Some(o) = matched_o {
                 let prev_r = prev_nodes[o];
-                let pp1 = prev_r.flags & F_PASS1_MASK;
+                let pp1 = prev_r.flags & F_EVAL_MASK;
                 if prev_r.id == n.id && prev_r.epoch == n.epoch() && (pp1 & F_NON_CONTIG) == 0
                     && !ev.gone && (pp1 & F_SUBTREE_GONE) == 0
                     && ((ev.own_flags ^ pp1) & !F_FLOW_WORD) == 0
+                    && !id_counts.is_suffix_dirty(i)
                     && (ev.own_flags & F_DYNAMIC) == 0
                     && !(rels_dirty && ((ev.own_flags | pp1) & F_HAS_RELATION) != 0)
                     && !(tree_changed && ((ev.own_flags | pp1) & F_VIRTUAL) != 0)
@@ -409,6 +427,7 @@ impl RuntimeCore {
             let (next_i, own_kind, merged, inline_candidate) = {
                 let mut state = WalkState {
                     ends: &*ends, selects: &*selects, modal_mask: modal_mask.as_ref(),
+                    id_counts: Some(id_counts),
                     open: &mut *open_stack, scrollers: &mut *scrollers, control_end, last_flow_parent, inline,
                     root_flow, root_lang, zoom,
                 };
@@ -452,7 +471,7 @@ impl RuntimeCore {
                 if next_i > i + 1 {
                     self.push_collapsed_placeholders(
                         nodes, ends, strict_preorder, i + 1, next_i, ev.gone, modal_active,
-                        has_portal, ev.child_pose, staged_idx, stage,
+                        has_portal, id_counts, ev.child_pose, staged_idx, stage,
                     );
                 }
                 close_web_node(nodes, stage, rec_stack.last(), open_rec, inline, inline_gen, flow_gen);

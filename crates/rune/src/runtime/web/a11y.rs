@@ -30,7 +30,7 @@ mod tree;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use sync::CopyRevision;
-pub(crate) use helpers::{anchor_id, sanitize_font_family, text_transform_name};
+pub(crate) use helpers::{anchor_id, is_anchor_id, sanitize_font_family, text_transform_name};
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) use helpers::clean_slice;
 #[cfg(test)]
@@ -51,10 +51,19 @@ struct FrameStamp {
 pub(crate) struct A11yMirror {
     commits: u64,
     non_virtual_commits: u64,
+    nodes_gen: u64,
     live_text_gen: u64,
     live_layout_gen: u64,
+    text_fill_gen: u64,
     viewport: (u32, u32),
     zoom: u32,
+    env_scale: u32,
+    page_offset: u32,
+    fit_anchor_offset: u32,
+    is_page: bool,
+    web_automation: bool,
+    web_focus_default: bool,
+    has_portal: bool,
     scroll_digest: u64,
     positioned_digest: u64,
     /// Commit/tree stamp for `positioned_nodes` and `loop_nodes` so per-rAF checks stay O(1) when empty.
@@ -79,6 +88,7 @@ pub(crate) struct A11yMirror {
     root_lang: Option<crate::text::Language>,
     labels_epoch: u64,
     focused_path: String,
+    focused_idx: Option<usize>,
     json: String,
     /// `tree_cache` build id last observed by `web_a11y`, kept independent of `patch.synced_build_id`.
     snapshot_build_id: Option<u64>,
@@ -87,10 +97,10 @@ pub(crate) struct A11yMirror {
     tree_cache: tree::MirrorTreeCache,
     patch: patch::PatchState,
     patch_json: String,
-    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, label
-    /// epoch, focus path, inline-link index, caret selection digest, and quantized CSS-pixel
-    /// bounds bits it was read at.
-    focus_at: (u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
+    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, node
+    /// generation, text-fill generation, label epoch, focus path, inline-link index, caret
+    /// selection digest, and quantized CSS-pixel bounds bits it was read at.
+    focus_at: (u64, u64, u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
     focus_json: String,
 }
 

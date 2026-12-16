@@ -11,6 +11,7 @@ use super::patch::{
     DEFAULT_PASSWORD_INPUT_LABEL, DEFAULT_TEXT_INPUT_LABEL, clean_zero, resolved_field_labels,
 };
 use super::text::{clean_slice_for, link_description};
+use super::tree::IdKeyCounts;
 use super::{A11yMirror, CheckedAttr, RuntimeCore, checked_attr, checked_str, clean_slice, finite_range, round1};
 use crate::a11y::roles;
 
@@ -168,42 +169,49 @@ impl RuntimeCore {
         let rect = focused.map_or([0.0; 4], |(_, _, target, inline_link, _)| {
             self.web_focus_rect(target, inline_link)
         });
+        let nodes_gen = self.tree.nodes_gen();
+        let text_fill_gen = self.tree.text_fill_gen;
         let labels_epoch = crate::labels::epoch();
         let focus_path = self.kbd.focus.path();
         let caret_digest = self.web_caret_selection_digest();
         let rect_bits = rect.map(f32::to_bits);
         if mirror.focus_at.0 == self.commit.commits
             && mirror.focus_at.1 == self.frame.live_text_gen
-            && mirror.focus_at.2 == labels_epoch
-            && mirror.focus_at.3.as_deref() == focus_path
-            && mirror.focus_at.4 == link_focus
-            && mirror.focus_at.5 == caret_digest
-            && mirror.focus_at.6 == rect_bits
+            && mirror.focus_at.2 == nodes_gen
+            && mirror.focus_at.3 == text_fill_gen
+            && mirror.focus_at.4 == labels_epoch
+            && mirror.focus_at.5.as_deref() == focus_path
+            && mirror.focus_at.6 == link_focus
+            && mirror.focus_at.7 == caret_digest
+            && mirror.focus_at.8 == rect_bits
         {
             return None;
         }
         mirror.focus_at.0 = self.commit.commits;
         mirror.focus_at.1 = self.frame.live_text_gen;
-        mirror.focus_at.2 = labels_epoch;
-        match (focus_path, &mut mirror.focus_at.3) {
+        mirror.focus_at.2 = nodes_gen;
+        mirror.focus_at.3 = text_fill_gen;
+        mirror.focus_at.4 = labels_epoch;
+        match (focus_path, &mut mirror.focus_at.5) {
             (Some(path), Some(cached)) => path.clone_into(cached),
             (Some(path), slot @ None) => *slot = Some(path.to_owned()),
             (None, slot) => *slot = None,
         }
-        mirror.focus_at.4 = link_focus;
-        mirror.focus_at.5 = caret_digest;
-        mirror.focus_at.6 = rect_bits;
+        mirror.focus_at.6 = link_focus;
+        mirror.focus_at.7 = caret_digest;
+        mirror.focus_at.8 = rect_bits;
         let patch_sent_fl = mirror.patch.has_sent_field_labels();
+        let id_counts = mirror.tree_cache.fresh_id_counts(self.commit.commits, nodes_gen, self.frame.live_layout_gen);
         let mut emitted_fl: Option<(Cow<'static, str>, Cow<'static, str>)> = None;
         let next = focused.map(|(i, active, _, inline_link, text_owner)| match active {
             Some(row) => {
-                let mut item = self.web_focus_item(row, None, rect);
+                let mut item = self.web_focus_item(row, None, rect, id_counts);
                 if let Some(o) = item.as_object_mut() {
                     if text_owner {
                         o.insert("te".into(), json!(true));
                     }
                     o.insert("f".into(), json!(self.mirror_name_with_help(i, None).0.unwrap_or_default()));
-                    if let Some(ac) = self.mirror_aria(i).auto_complete {
+                    if let Some(ac) = self.mirror_aria_with(i, id_counts).auto_complete {
                         o.insert("fac".into(), json!(ac.as_aria()));
                     }
                     let host = &self.tree.nodes[i];
@@ -221,7 +229,7 @@ impl RuntimeCore {
                 item.to_string()
             }
             None => {
-                let mut item = self.web_focus_item(i, inline_link, rect);
+                let mut item = self.web_focus_item(i, inline_link, rect, id_counts);
                 if let Some(o) = item.as_object_mut() {
                     let is_textbox = o.get("o").and_then(Value::as_str) == Some("textbox");
                     if text_owner && !is_textbox {
@@ -259,7 +267,7 @@ impl RuntimeCore {
         }
     }
 
-    fn web_focus_item(&self, i: usize, inline_link: Option<usize>, rect: [f32; 4]) -> Value {
+    fn web_focus_item(&self, i: usize, inline_link: Option<usize>, rect: [f32; 4], id_counts: Option<&IdKeyCounts>) -> Value {
         let n = &self.tree.nodes[i];
         if let Some(k) = inline_link
             && let Some(spec) = n.text_spec().filter(|t| !t.redacted)
@@ -331,7 +339,7 @@ impl RuntimeCore {
                 {
                     o.insert("cl".into(), json!(label));
                 }
-                let c_aria = self.mirror_aria(c.node);
+                let c_aria = self.mirror_aria_with(c.node, id_counts);
                 if c_aria.multiselectable() { o.insert("cms".into(), json!(true)); }
                 if let Some(or) = c_aria.orientation { o.insert("cor".into(), json!(or.as_aria())); }
                 if let Some(rc) = c_aria.row_count { o.insert("crc".into(), json!(rc)); }
@@ -363,7 +371,7 @@ impl RuntimeCore {
         if n.a11y.more.as_deref().is_some_and(|m| m.busy()) { o.insert("b".into(), json!(true)); }
         if !in_secure && let Some(rg) = finite_range(n) { o.insert("rg".into(), json!(rg)); }
         if let Some(value) = self.mirror_value(i) { o.insert("v".into(), json!(value)); }
-        let aria = self.mirror_aria(i);
+        let aria = self.mirror_aria_with(i, id_counts);
         if aria.multiselectable() { o.insert("ms".into(), json!(true)); }
         if aria.required() { o.insert("rq".into(), json!(true)); }
         if aria.multiline() { o.insert("ml".into(), json!(true)); }

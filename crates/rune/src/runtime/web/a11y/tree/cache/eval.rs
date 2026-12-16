@@ -7,14 +7,15 @@ use std::hash::{Hash, Hasher};
 use rune_core::fx::FxHasher;
 
 use super::super::super::helpers::takes_pointer;
-use super::super::app_scroll_value;
+use super::super::{IdKeyCounts, app_scroll_value};
 use super::super::pose::MirrorPose;
 #[cfg(test)]
 use super::buf::MirrorWalkStats;
 use super::buf::{
     CachedBuf, CachedWebNode, F_CARET_BROWSABLE, F_CARET_MAYBE, F_DESC_CARET, F_DESC_DYNAMIC,
     F_DESC_FORCE_DRAWN, F_DESC_GROWTH_OR_SCALE, F_DESC_REL, F_DESC_RETAINED, F_DESC_SCROLLER,
-    F_DESC_STICKY, F_DESC_VIRTUAL, F_DYNAMIC, F_FLOW_WORD, F_HAS_RELATION, F_POSITIONED_TEXT,
+    F_DESC_STICKY, F_DESC_VIRTUAL, F_DYNAMIC, F_FLOW_WORD, F_HAS_RELATION, F_ID_COLLIDES,
+    F_POSITIONED_TEXT,
     F_SCROLLER, F_SUBTREE_GONE, F_VIRTUAL, F_VIRTUAL_LIST, GlobalStamp, INH_A11Y_DISABLED,
     INH_CARET_GROUP, INH_DELEGATED_A11Y, INH_FOCUS_DISABLED, INH_IN_CONTROL, INH_PAGE_SELECT,
     INH_PARENT_INLINE_WIDGETS, INH_PARENT_UNKEYED, INH_PRESS_DISABLED, INH_READ_ONLY, INH_SECURE,
@@ -52,6 +53,7 @@ pub(super) struct EvalEnv<'a> {
     pub(super) has_growth: bool,
     pub(super) has_scale: bool,
     pub(super) modal_mask: Option<&'a A11yModalMask>,
+    pub(super) id_counts: &'a IdKeyCounts,
     pub(super) same_topology: bool,
     pub(super) layout_changed: bool,
 }
@@ -176,6 +178,12 @@ impl RuntimeCore {
                 rect: [0.0; 4], rect_bits: [0; 4], scroll_bits: NO_SCROLL, child_pose: up_pose, geom_hash: 0,
             };
         }
+        if let Some(k) = n.key.as_deref()
+            && env.id_counts.collides(k)
+            && self.node_mirror_id_key(i, n).is_some()
+        {
+            own_flags |= F_ID_COLLIDES;
+        }
         let pushed = (own_flags & F_SCROLLER) != 0 && self.is_mirrored_scroller(i, env.is_page, cur_in_control, env.modal_mask);
         let (rect, child_pose) = self.step_mirror_pose(i, up_pose, contiguous, cur_shift, pushed, env.zoom, is_scroll_x);
         #[cfg(test)] { stats.pose_steps += 1; }
@@ -244,6 +252,7 @@ impl RuntimeCore {
         gone: bool,
         modal_active: bool,
         has_portal: bool,
+        id_counts: &IdKeyCounts,
         child_pose: MirrorPose,
         staged_idx: u32,
         stage: &mut StageBuf,
@@ -266,6 +275,12 @@ impl RuntimeCore {
                 if self.node_has_mirror_relation(j, nj, has_portal) {
                     j_flags |= F_HAS_RELATION;
                     extra_desc |= F_DESC_REL;
+                }
+                if let Some(k) = nj.key.as_deref()
+                    && id_counts.collides(k)
+                    && self.node_mirror_id_key(j, nj).is_some()
+                {
+                    j_flags |= F_ID_COLLIDES;
                 }
             }
             stage.push_fresh_node(

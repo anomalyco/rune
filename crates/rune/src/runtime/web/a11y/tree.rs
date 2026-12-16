@@ -18,6 +18,7 @@ mod pose;
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(super) use cache::MirrorTreeCache;
+pub(super) use mirror::IdKeyCounts;
 
 #[cfg(any(target_arch = "wasm32", test))]
 const OWN_NONE: u8 = 0;
@@ -89,6 +90,7 @@ struct WalkState<'a> {
     ends: &'a [usize],
     selects: &'a [bool],
     modal_mask: Option<&'a crate::a11y::node::A11yModalMask>,
+    id_counts: Option<&'a IdKeyCounts>,
     open: &'a mut Vec<(usize, usize)>,
     scrollers: &'a mut Vec<(usize, [f64; 2])>,
     control_end: usize,
@@ -181,17 +183,7 @@ impl RuntimeCore {
                 end
             };
         }
-        if n.inert() || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
-            || n.role() == "list-marker"
-            || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i)
-        {
-            state.last_flow_parent = None;
-            sink.note_flow_write();
-            return end;
-        }
-        // Non-input secure text and secure containers stay completely out of the DOM mirror.
-        // Secure inputs (password fields) are handled below with an always-empty value.
-        if n.is_secure() && n.input.is_none() {
+        if self.node_prunes_a11y_subtree(i, n) {
             state.last_flow_parent = None;
             sink.note_flow_write();
             return end;
@@ -241,7 +233,7 @@ impl RuntimeCore {
                     self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain())
                 };
                 if !is_combo || automation || !label.is_empty() || !value.is_empty() || test_id.is_some() {
-                    let aria = self.mirror_aria(i);
+                    let aria = self.mirror_aria_with(i, state.id_counts);
                     let mut item = A11yItem::new(if is_combo && !automation { "button" } else { "textbox" }, &n.path, rect);
                     if automation {
                         item.tag = Some(if !is_combo && aria.multiline() { "textarea" } else { "input" });
@@ -253,7 +245,7 @@ impl RuntimeCore {
                         item.expanded = n.a11y.expanded;
                     }
                     item.value = value;
-                    self.stamp_mirror_item(&mut item, i, label, help_as_name, self.node_disabled(i), busy, test_id, Some(aria));
+                    self.stamp_mirror_item(&mut item, i, label, help_as_name, self.node_disabled(i), busy, test_id, Some(aria), state.id_counts);
                     sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 }
             }
@@ -313,14 +305,14 @@ impl RuntimeCore {
             item.live = live;
             item.level = n.a11y.level;
             item.expanded = n.a11y.expanded;
-            item.id = self.mirror_node_id(i);
+            item.id = self.mirror_node_id_with(i, state.id_counts);
             item.set = self.mirror_set_pos(i);
             let pres_text = keep_pres_group
                 .then(|| n.text_spec().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
                 .flatten();
             let (named, help_as_name) = self.mirror_name_with_help(i, pres_text);
             let disabled = if presentational { self.node_disabled(i) } else { n.a11y.disabled };
-            self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, disabled, busy, test_id, None);
+            self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, disabled, busy, test_id, None, state.id_counts);
             if app_scroll {
                 let s_shift = self.node_scroll_shift(i, false);
                 item.scroll = Some(app_scroll_value(s_shift, zoom));
@@ -341,8 +333,8 @@ impl RuntimeCore {
             if (named.is_some() || test_id.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
                 let mut item = A11yItem::new("link", &n.path, rect);
                 item.href = Some(href);
-                item.id = self.mirror_node_id(i);
-                self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None);
+                item.id = self.mirror_node_id_with(i, state.id_counts);
+                self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             }
             state.last_flow_parent = None;
@@ -351,7 +343,7 @@ impl RuntimeCore {
         }
         if !in_control && matches!(n.role(), "image" | "img") && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
             let mut item = A11yItem::new("image", &n.path, rect);
-            self.stamp_mirror_item(&mut item, i, label, help_as_name, false, busy, test_id, None);
+            self.stamp_mirror_item(&mut item, i, label, help_as_name, false, busy, test_id, None, state.id_counts);
             sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             state.last_flow_parent = None;
             sink.note_flow_write();
@@ -365,7 +357,7 @@ impl RuntimeCore {
                 item.live = live;
                 item.range = finite_range(n);
                 item.value_text = self.mirror_value(i).unwrap_or_default().to_owned();
-                self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None);
+                self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 state.last_flow_parent = None;
                 sink.note_flow_write();
@@ -405,7 +397,7 @@ impl RuntimeCore {
                 item.level = n.a11y.level;
                 item.expanded = n.a11y.expanded;
                 if is_range { item.range = range; item.value_text = value; } else { item.value = value; }
-                self.stamp_mirror_item(&mut item, i, label, help_as_name, n.a11y.disabled, busy, test_id, None);
+                self.stamp_mirror_item(&mut item, i, label, help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
                 item.disabled_pressable = item.disabled && !self.node_press_disabled(i) && n.handlers.on_press.is_some();
                 if let Some(role) = control_role {
                     item.role = Some(role);
@@ -448,12 +440,13 @@ impl RuntimeCore {
             if !runs.is_empty() || is_live_text || test_id.is_some() {
                 let is_heading = n.role() == "heading";
                 let text_disabled = self.node_disabled(i);
-                let item_aria = self.mirror_aria(i);
+                let item_aria = self.mirror_aria_with(i, state.id_counts);
                 let plain_text = positioned.is_none() && !is_heading && !is_live_text && text_aria.is_none() && !busy && !text_disabled && item_aria.role_description.is_none() && item_aria.current.is_none() && test_id.is_none();
+                let caret_browsable = self.caret_browsing_host_of(i).is_some();
                 // Flowed word-by-word paragraphs (`pr_chips::flow`) put sibling words (or 1-word
                 // wrapper rows) inside one flex-wrap line row: merge consecutive inline text runs
                 // sharing that flow container so screen readers and Find-in-page see whole sentences.
-                let flow_group = n.key.as_deref().is_some_and(|k| k.starts_with("flow-"))
+                let flow_group = (!caret_browsable && n.key.as_deref().is_some_and(|k| k.starts_with("flow-")))
                     .then(|| n.parent().map(|p| {
                         if self.tree.nodes[p].key.is_none() { self.tree.nodes[p].parent().unwrap_or(p) } else { p }
                     }))
@@ -478,7 +471,6 @@ impl RuntimeCore {
                     text_rect[1] = round1(ty);
                     text_rect[3] = round1(th.min(text_rect[3]).max(0.0));
                 }
-                let caret_browsable = self.caret_browsing_host_of(i).is_some();
                 let inline_candidate = plain_text && !caret_browsable && flow_group.is_none();
                 if inline_candidate
                     && let Some(prev) = state.inline.filter(|l| l.item + 1 == sink.len() && l.parent == n.parent())
@@ -511,7 +503,7 @@ impl RuntimeCore {
                 item.test_id = test_id;
                 item.text = plain;
                 item.runs = rich_runs;
-                item.id = if is_heading { self.mirror_node_id(i) } else { None };
+                item.id = if is_heading || item.role.is_some() { self.mirror_node_id_with(i, state.id_counts) } else { None };
                 // Laid out in the drawn text's font, so the browser's Find highlight (and, in a
                 // page, its selection) lands on the glyphs.
                 let style = spec.style;
@@ -543,10 +535,10 @@ impl RuntimeCore {
             item.level = Some(n.a11y.level.unwrap_or(2).clamp(1, 6));
             item.live = live;
             item.busy = busy;
-            item.aria = self.mirror_aria(i);
+            item.aria = self.mirror_aria_with(i, state.id_counts);
             item.test_id = test_id;
             item.text = lbl;
-            item.id = self.mirror_node_id(i);
+            item.id = self.mirror_node_id_with(i, state.id_counts);
             sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             state.last_flow_parent = None;
             sink.note_flow_write();
@@ -559,6 +551,7 @@ impl RuntimeCore {
         // without altering the accessibility tree.
         if !in_control && let Some(ti) = test_id {
             sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow, item_lang, eff_lang);
+            sink.note_container(OWN_PRES_TEST_ID);
             state.open.push((end, sink.len() - 1));
             state.last_flow_parent = None;
             sink.note_flow_write();
@@ -574,6 +567,7 @@ impl RuntimeCore {
         self.fill_subtree_ends(&mut ends, &mut open_tmp);
         let selects = self.page_text_selects();
         let modal_mask = self.a11y_modal_mask();
+        let id_counts = IdKeyCounts::from_core(self);
         let is_page = self.host.page.is_some();
         let root_pose = self.root_mirror_pose(is_page);
         let mut poses = vec![root_pose; self.tree.nodes.len()];
@@ -587,6 +581,7 @@ impl RuntimeCore {
             ends: &ends,
             selects: &selects,
             modal_mask: modal_mask.as_ref(),
+            id_counts: Some(&id_counts),
             open: &mut open,
             scrollers: &mut scrollers,
             control_end: 0,

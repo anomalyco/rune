@@ -40,12 +40,17 @@ pub(crate) fn text_transform_name(case: Option<crate::TextCase>) -> Option<&'sta
     }
 }
 
+/// Whether `key` is a valid HTML5 anchor element id: non-empty ASCII letters, digits, `-` and `_`.
+#[inline]
+pub(crate) fn is_anchor_id(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| ANCHOR_ID_BYTE_LUT[b as usize])
+}
+
 /// An element id from a key, for anchors: non-empty ASCII letters, digits, `-` and `_`.
 /// Leading digits are valid HTML5 ids (fragment links match verbatim; CSS selectors escape them).
 pub(crate) fn anchor_id(key: Option<&str>) -> Option<String> {
     let key = key?;
-    let ok = !key.is_empty() && key.bytes().all(|b| ANCHOR_ID_BYTE_LUT[b as usize]);
-    ok.then(|| key.to_owned())
+    is_anchor_id(key).then(|| key.to_owned())
 }
 
 /// Strips control characters and CSS/HTML syntax characters from a font family name so it

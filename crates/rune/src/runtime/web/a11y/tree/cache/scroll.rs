@@ -209,6 +209,7 @@ pub(super) fn try_sync_scroll_only(
             let (next_j, aborted) = {
                 let mut state = WalkState {
                     ends: &cache.ends, selects: &cache.selects, modal_mask: None,
+                    id_counts: Some(&cache.id_counts),
                     open: &mut open_stack, scrollers: &mut anc_scrollers,
                     control_end, last_flow_parent, inline, root_flow, root_lang, zoom,
                 };
