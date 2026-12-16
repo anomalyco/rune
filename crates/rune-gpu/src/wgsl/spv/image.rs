@@ -371,6 +371,23 @@ fn check_not_override(module: &ValidatedModule, name: &str) -> Result<(), WgslEr
     Ok(())
 }
 
+fn eval_named_const(module: &ValidatedModule, name: &str, depth: usize) -> Result<ConstValue, WgslError> {
+    check_not_override(module, name)?;
+    if let Some(decl) = module.ast.consts.iter().find(|c| c.name == name) {
+        let ann = decl.ty.as_ref().map(|t| resolve_ast_type_depth(module, t, depth + 1)).transpose()?;
+        let val = eval_scalar_const(module, &decl.init, depth + 1)?;
+        return Ok(match ann {
+            Some(Type::Scalar(Scalar::F32 | Scalar::F16)) => val.as_f32().map_or(val, ConstValue::F32),
+            Some(Type::Scalar(Scalar::U32)) => val.as_u32().map_or(val, ConstValue::U32),
+            Some(Type::Scalar(Scalar::I32)) => val.as_i32().map_or(val, ConstValue::I32),
+            _ => val,
+        });
+    }
+    module.const_value(name).ok_or_else(|| {
+        WgslError::msg(format!("SPIR-V: non-constant identifier '{name}' in private variable initializer"))
+    })
+}
+
 fn eval_scalar_const(
     module: &ValidatedModule,
     expr: &Expr,
@@ -392,14 +409,7 @@ fn eval_scalar_const(
         Expr::Lit(Literal::Int(v, _)) => Ok(ConstValue::AbstractInt(*v)),
         Expr::Lit(Literal::Float(v, Some('f' | 'h'))) => Ok(ConstValue::F32(*v as f32)),
         Expr::Lit(Literal::Float(v, _)) => Ok(ConstValue::AbstractFloat(*v)),
-        Expr::Ident(name) => {
-            check_not_override(module, name)?;
-            module.const_value(name).ok_or_else(|| {
-                WgslError::msg(format!(
-                    "SPIR-V: non-constant identifier '{name}' in private variable initializer"
-                ))
-            })
-        }
+        Expr::Ident(name) => eval_named_const(module, name, depth),
         Expr::Unary { op, expr } => {
             let v = eval_scalar_const(module, expr, depth + 1)?;
             match (op, v) {
@@ -619,7 +629,8 @@ impl<'a> SpvBuilder<'a> {
             match arg {
                 Expr::Ident(name) => {
                     check_not_override(module, name)?;
-                    if let Some(cv) = module.const_value(name) {
+                    if module.const_value(name).is_some() {
+                        let cv = eval_named_const(module, name, depth)?;
                         out.push(self.intern_const_scalar(s, cv)?);
                     } else if let Some(decl) = module.ast.consts.iter().find(|c| c.name == *name) {
                         self.collect_vec_const_elems(

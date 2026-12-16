@@ -852,35 +852,56 @@ fn runtime_array_override_precision_and_blend_src_guards() {
     let prec_src = r#"
 const BIG_A = 16777217.0;
 const BIG_B = 16777216.0;
+const DELTA = 16777217.0 - 16777216.0;
+const CHAINED = BIG_A - BIG_B;
+const BIG_F32: f32 = 16777217.0;
+const DELTA_F32: f32 = 16777217.0 - 16777216.0;
 var<private> p_abs: f32 = 16777217.0 - 16777216.0;
 var<private> p_const: f32 = BIG_A - BIG_B;
+var<private> p_delta: f32 = DELTA;
+var<private> p_chain: f32 = CHAINED;
+var<private> p_delta_f32: f32 = DELTA_F32;
 var<private> p_int_mix: f32 = 16777217 - 16777216.0;
 var<private> p_f32_lit: f32 = 16777217.0f - 16777216.0f;
 var<private> p_f32_mix: f32 = 16777216.0f - 16777217.0;
+var<private> p_typed_f32: f32 = BIG_F32 - 16777216.0;
+var<private> p_vec_delta: vec2<f32> = vec2<f32>(DELTA, BIG_F32 - 16777216.0);
 @group(0) @binding(0) var<storage, read_write> out: vec4<f32>;
 @compute @workgroup_size(1)
 fn cs_main() {
-    out = vec4<f32>(p_abs + p_const, p_int_mix, p_f32_lit, p_f32_mix);
+    out = vec4<f32>(
+        p_abs + p_const + p_delta + p_chain + p_delta_f32,
+        p_int_mix + p_vec_delta.x,
+        p_f32_lit + p_vec_delta.y,
+        p_f32_mix + p_typed_f32,
+    );
 }
 "#;
     let prec_spv = compile_to_spv(prec_src, &default_opts).expect("precision private init compiles");
     let mut const_raw: HashMap<u32, u32> = HashMap::new();
+    let mut const_comp: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut priv_inits: Vec<u32> = Vec::new();
     for_each_spv_inst(&prec_spv, |op, inst| match op {
         OP_CONSTANT if inst.len() >= 4 => {
             const_raw.insert(inst[2], inst[3]);
+        }
+        OP_CONSTANT_COMPOSITE if inst.len() >= 3 => {
+            const_comp.insert(inst[2], inst[3..].to_vec());
         }
         OP_VARIABLE if inst.len() >= 5 && inst[3] == SC_PRIVATE => {
             priv_inits.push(inst[4]);
         }
         _ => {}
     });
-    assert_eq!(priv_inits.len(), 5);
-    assert_eq!(const_raw.get(&priv_inits[0]), Some(&1.0f32.to_bits()));
-    assert_eq!(const_raw.get(&priv_inits[1]), Some(&1.0f32.to_bits()));
-    assert_eq!(const_raw.get(&priv_inits[2]), Some(&1.0f32.to_bits()));
-    assert_eq!(const_raw.get(&priv_inits[3]), Some(&0.0f32.to_bits()));
-    assert_eq!(const_raw.get(&priv_inits[4]), Some(&0.0f32.to_bits()));
+    assert_eq!(priv_inits.len(), 10);
+    for (i, want) in [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0].into_iter().enumerate() {
+        assert_eq!(const_raw.get(&priv_inits[i]), Some(&want.to_bits()), "priv_inits[{i}]");
+    }
+    let vec_elems: Vec<Option<u32>> = const_comp[&priv_inits[9]]
+        .iter()
+        .map(|id| const_raw.get(id).copied())
+        .collect();
+    assert_eq!(vec_elems, vec![Some(1.0f32.to_bits()), Some(0.0f32.to_bits())]);
     verify_spirv_with_spirv_val("private_init_abstract_float_precision", &prec_spv);
 
     for (label, bad_blend) in [
