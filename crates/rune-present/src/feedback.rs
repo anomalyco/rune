@@ -124,7 +124,7 @@ impl ReleasedFenceQueue {
         let cap = soft_cap.max(1);
         self.primary.append(&mut incoming);
         if self.primary.len() > 64 || !self.overflow.is_empty() {
-            self.primary.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut self.primary, |a, b| a < b);
             self.primary.dedup();
         }
         if self.primary.len() > cap || !self.overflow.is_empty() {
@@ -132,7 +132,7 @@ impl ReleasedFenceQueue {
             self.overflow.retain(|&f| is_released(f));
             if !self.overflow.is_empty() {
                 self.primary.append(&mut self.overflow);
-                self.primary.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut self.primary, |a, b| a < b);
                 self.primary.dedup();
             }
             if self.primary.len() > cap {
@@ -171,7 +171,7 @@ impl ReleasedFenceQueue {
             let mut extra = core::mem::take(&mut self.overflow);
             out.append(&mut extra);
         }
-        out.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
         out.dedup();
         out.retain(|&f| is_released(f));
         if out.capacity() > 256 && out.len() <= 64 {
@@ -192,13 +192,13 @@ impl ReleasedFenceQueue {
             return Vec::new();
         }
         let cap = soft_cap.max(1);
-        self.primary.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut self.primary, |a, b| a < b);
         self.primary.dedup();
         self.primary.retain(|&f| is_released(f));
         if self.primary.len() < max_count && !self.overflow.is_empty() {
             self.overflow.retain(|&f| is_released(f));
             self.primary.append(&mut self.overflow);
-            self.primary.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut self.primary, |a, b| a < b);
             self.primary.dedup();
         }
         let take = max_count.min(self.primary.len());
@@ -210,7 +210,7 @@ impl ReleasedFenceQueue {
                 self.overflow = tail;
             } else {
                 tail.append(&mut self.overflow);
-                tail.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut tail, |a, b| a < b);
                 tail.dedup();
                 self.overflow = tail;
             }

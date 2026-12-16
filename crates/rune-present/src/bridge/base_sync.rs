@@ -230,8 +230,9 @@ impl PresentBridge {
                 *z_slot = z_slot.saturating_add(count);
             }
         }
-        self.spliced_captures
-            .sort_unstable_by_key(|&(z_slot, content_idx, _, _)| (z_slot, content_idx));
+        rune_core::sort::small_sort_unstable_by(&mut self.spliced_captures, |a, b| {
+            (a.0, a.1) < (b.0, b.1)
+        });
         self.shifts.clear();
         for &(z_slot, _, surface_slot, inserted) in &self.spliced_captures {
             self.shifts.push_merged(z_slot, surface_slot, inserted);
