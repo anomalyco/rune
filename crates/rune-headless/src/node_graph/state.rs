@@ -1,6 +1,6 @@
 //! Application-owned graph state, configuration, and node/edge CRUD.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -20,6 +20,7 @@ use super::types::{
 use super::validation::{
     ConnectionRules, has_cycle, validate_connection_with_self_loops, would_create_cycle,
 };
+use super::view::PortStyleFn;
 use crate::zoom_pan::{WheelMode, ZoomPan};
 
 /// Application-owned state for an interactive [`NodeGraph`](super::NodeGraph).
@@ -58,6 +59,7 @@ pub struct NodeGraphState {
     pub(super) cached_look: Cell<NodeGraphLook>,
     pub(super) cached_grid: Cell<GridStyle>,
     pub(super) cached_overscan: Cell<f32>,
+    pub(super) cached_port_style_for: RefCell<Option<PortStyleFn>>,
 }
 
 impl Default for NodeGraphState {
@@ -124,6 +126,7 @@ impl NodeGraphState {
             cached_look: Cell::new(NodeGraphLook::default()),
             cached_grid: Cell::new(GridStyle::default()),
             cached_overscan: Cell::new(120.0),
+            cached_port_style_for: RefCell::new(None),
         }
     }
 

@@ -200,29 +200,13 @@ fn sanitize_inset(v: f32) -> f32 {
     if v.is_finite() && v >= 0.0 { v } else { 0.0 }
 }
 
-fn build_marker(
-    path: &Path,
+fn make_marker(
     kind: EdgeMarkerKind,
-    tip_d: f32,
-    base_d: f32,
-    size: f32,
-    tangent_sign: f32,
+    tip: [f32; 2],
+    base_center: [f32; 2],
+    dir: [f32; 2],
+    half_w: f32,
 ) -> Option<ResolvedMarker> {
-    if !size.is_finite() || size < MIN_SCALED_MARKER_SIZE {
-        return None;
-    }
-    let tip_sample = path.sample_at(tip_d)?;
-    let base_sample = path.sample_at(base_d)?;
-    let tip = tip_sample.point;
-    let base = base_sample.point;
-    if !is_finite2(tip) || !is_finite2(base) {
-        return None;
-    }
-    let dir = normalize2([tip[0] - base[0], tip[1] - base[1]]).or_else(|| {
-        normalize2([tip_sample.tangent[0] * tangent_sign, tip_sample.tangent[1] * tangent_sign])
-    })?;
-    let base_center = [tip[0] - dir[0] * size, tip[1] - dir[1] * size];
-    let half_w = size * MARKER_HALF_WIDTH_RATIO;
     let perp = [-dir[1], dir[0]];
     let wing_l = [base_center[0] + perp[0] * half_w, base_center[1] + perp[1] * half_w];
     let wing_r = [base_center[0] - perp[0] * half_w, base_center[1] - perp[1] * half_w];
@@ -230,11 +214,76 @@ fn build_marker(
         .then_some(ResolvedMarker { kind, wing_l, tip, wing_r })
 }
 
+/// Finds an arc-length sample along `path` (walking away from `tip_d` in direction `step_sign`,
+/// up to `max_step`) whose Euclidean distance from `tip` reaches `target`, so a filled triangle's
+/// base sits directly on the trimmed stroke endpoint even across tight bends.
+fn find_triangle_base(
+    path: &Path,
+    total_len: f32,
+    tip_d: f32,
+    tip: [f32; 2],
+    target: f32,
+    max_step: f32,
+    step_sign: f32,
+) -> Option<(f32, [f32; 2], f32)> {
+    let sample_step = |step: f32| -> Option<(f32, [f32; 2], f32)> {
+        let d = (tip_d + step_sign * step).clamp(0.0, total_len);
+        let p = path.sample_at(d)?.point;
+        if !is_finite2(p) {
+            return None;
+        }
+        let chord = (tip[0] - p[0]).hypot(tip[1] - p[1]);
+        chord.is_finite().then_some((d, p, chord))
+    };
+    let initial = target.min(max_step);
+    let first = sample_step(initial)?;
+    if first.2 >= target - 1e-3 || initial >= max_step - 1e-3 {
+        return Some(first);
+    }
+    let mut lo = initial;
+    let mut best = first;
+    let mut bracket = None;
+    let mut step = initial;
+    for _ in 0..8 {
+        if step >= max_step - 1e-4 {
+            break;
+        }
+        let inc = (target - best.2).max(target * 0.25);
+        step = (step + inc).min(max_step);
+        let cand = sample_step(step)?;
+        if cand.2 >= target {
+            bracket = Some((lo, step, cand));
+            break;
+        }
+        lo = step;
+        if cand.2 > best.2 {
+            best = cand;
+        }
+    }
+    let Some((mut a, mut b, mut hit)) = bracket else {
+        return Some(best);
+    };
+    for _ in 0..8 {
+        let mid = (a + b) * 0.5;
+        let Some(cand) = sample_step(mid) else {
+            break;
+        };
+        if cand.2 >= target {
+            b = mid;
+            hit = cand;
+        } else {
+            a = mid;
+        }
+    }
+    Some(hit)
+}
+
 fn resolve_end_marker(
     path: &Path,
     total_len: f32,
     spec: Option<(EdgeMarkerKind, f32, f32)>,
     scale: f32,
+    limit_d: f32,
     at_start: bool,
 ) -> (Option<ResolvedMarker>, f32) {
     let Some((kind, raw_inset, raw_size)) = spec else {
@@ -242,24 +291,65 @@ fn resolve_end_marker(
     };
     let inset = raw_inset * scale;
     let size = raw_size * scale;
-    let (tip_d, base_d, tangent_sign) = if at_start {
-        (inset.clamp(0.0, total_len), (inset + size).clamp(0.0, total_len), -1.0)
+    if !size.is_finite() || size < MIN_SCALED_MARKER_SIZE {
+        return (None, 0.0);
+    }
+    let (tip_d, max_step, step_sign, tangent_sign) = if at_start {
+        let td = inset.clamp(0.0, total_len);
+        (td, (limit_d - td).max(0.0), 1.0, -1.0)
     } else {
-        (
-            (total_len - inset).clamp(0.0, total_len),
-            (total_len - inset - size).clamp(0.0, total_len),
-            1.0,
-        )
+        let td = (total_len - inset).clamp(0.0, total_len);
+        (td, (td - limit_d).max(0.0), -1.0, 1.0)
     };
-    match build_marker(path, kind, tip_d, base_d, size, tangent_sign) {
-        Some(marker) => {
-            let trim = match kind {
-                EdgeMarkerKind::FilledTriangle => inset + size,
-                EdgeMarkerKind::Chevron => inset,
+    let Some(tip_sample) = path.sample_at(tip_d) else {
+        return (None, 0.0);
+    };
+    let tip = tip_sample.point;
+    if !is_finite2(tip) {
+        return (None, 0.0);
+    }
+    let fallback = [tip_sample.tangent[0] * tangent_sign, tip_sample.tangent[1] * tangent_sign];
+    match kind {
+        EdgeMarkerKind::FilledTriangle => {
+            let Some((base_d, base, chord)) =
+                find_triangle_base(path, total_len, tip_d, tip, size, max_step, step_sign)
+            else {
+                return (None, 0.0);
             };
-            (Some(marker), trim)
+            if chord < MIN_SCALED_MARKER_SIZE {
+                return (None, 0.0);
+            }
+            let Some(dir) =
+                normalize2([tip[0] - base[0], tip[1] - base[1]]).or_else(|| normalize2(fallback))
+            else {
+                return (None, 0.0);
+            };
+            let trim = if at_start { base_d } else { total_len - base_d };
+            match make_marker(kind, tip, base, dir, chord * MARKER_HALF_WIDTH_RATIO) {
+                Some(marker) => (Some(marker), trim),
+                None => (None, 0.0),
+            }
         }
-        None => (None, 0.0),
+        EdgeMarkerKind::Chevron => {
+            let base_d = (tip_d + step_sign * size.min(max_step)).clamp(0.0, total_len);
+            let Some(base_sample) = path.sample_at(base_d) else {
+                return (None, 0.0);
+            };
+            let base = base_sample.point;
+            if !is_finite2(base) {
+                return (None, 0.0);
+            }
+            let Some(dir) =
+                normalize2([tip[0] - base[0], tip[1] - base[1]]).or_else(|| normalize2(fallback))
+            else {
+                return (None, 0.0);
+            };
+            let base_center = [tip[0] - dir[0] * size, tip[1] - dir[1] * size];
+            match make_marker(kind, tip, base_center, dir, size * MARKER_HALF_WIDTH_RATIO) {
+                Some(marker) => (Some(marker), inset),
+                None => (None, 0.0),
+            }
+        }
     }
 }
 
@@ -287,8 +377,19 @@ pub(super) fn resolve_edge_markers(
         return None;
     }
     let scale = if need > total_len { total_len / need } else { 1.0 };
-    let (start, trim_start) = resolve_end_marker(path, total_len, s_spec, scale, true);
-    let (end, trim_end) = resolve_end_marker(path, total_len, e_spec, scale, false);
+    let (s_limit, e_limit) = match (s_spec, e_spec) {
+        (Some((_, si, ss)), Some((_, ei, es))) => {
+            let s_tip = (si * scale).clamp(0.0, total_len);
+            let e_tip = (total_len - ei * scale).clamp(s_tip, total_len);
+            let sum = ss + es;
+            let share = if sum > 0.0 { ss / sum } else { 0.5 };
+            let split = s_tip + (e_tip - s_tip) * share;
+            (split, split)
+        }
+        _ => (total_len, 0.0),
+    };
+    let (start, trim_start) = resolve_end_marker(path, total_len, s_spec, scale, s_limit, true);
+    let (end, trim_end) = resolve_end_marker(path, total_len, e_spec, scale, e_limit, false);
     if start.is_none() && end.is_none() {
         None
     } else {

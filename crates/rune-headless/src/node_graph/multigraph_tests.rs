@@ -804,3 +804,188 @@ fn directional_markers_tangent_inset_precedence_and_route_isolation() {
     assert!(g.remove_node(&"a".into()).is_some());
     assert_eq!(g.edge_markers(&e1.id), None);
 }
+
+#[test]
+fn narrow_step_lanes_coincident_step_loop_builder_inset_and_bend_trim() {
+    // 1. Narrow-gap Step pair where x_out + stub == x_in - stub ((100, 30) -> (140, 90))
+    //    uses distinct 6-point orthogonal bypasses instead of collapsing onto x = 120.
+    let mut ng = NodeGraphState::new().with_edge_routing(EdgeRouting::multigraph());
+    ng.add_node(
+        GraphNode::new("a", "A", [0.0, 0.0])
+            .size(100.0, 60.0)
+            .port(PortSpec::output("out", "Out").side(PortSide::Right).offset(0.5)),
+    );
+    ng.add_node(
+        GraphNode::new("b", "B", [140.0, 60.0])
+            .size(100.0, 60.0)
+            .port(PortSpec::input("in", "In").side(PortSide::Left).offset(0.5)),
+    );
+    let n1 = GraphEdge::new("n1", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in"))
+        .style(EdgeStyle::Step);
+    let n2 = GraphEdge::new("n2", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in"))
+        .style(EdgeStyle::Step);
+    ng.add_edge(n1.clone());
+    ng.add_edge(n2.clone());
+    let p1 = open_polyline_points(&ng.resolve_edge_path(&n1).unwrap());
+    let p2 = open_polyline_points(&ng.resolve_edge_path(&n2).unwrap());
+    assert_eq!(p1.len(), 6);
+    assert_eq!(p2.len(), 6);
+    assert!((p1[3][0] - p1[2][0]).abs() >= DEFAULT_PARALLEL_EDGE_SPACING - 0.1);
+    assert!((p1[2][1] - p2[2][1]).abs() >= DEFAULT_PARALLEL_EDGE_SPACING - 0.1);
+    let nm1 = ng.resolve_edge_midpoint(&n1).unwrap();
+    let nm2 = ng.resolve_edge_midpoint(&n2).unwrap();
+    assert!((nm1[0] - nm2[0]).hypot(nm1[1] - nm2[1]) > 15.0);
+    assert_eq!(ng.hit_test_edge([120.0, p1[2][1]]), Some(n1.id));
+    assert_eq!(ng.hit_test_edge([120.0, p2[2][1]]), Some(n2.id));
+
+    // Symmetric narrow-gap vertical Step pair ((30, 100) -> (90, 140)).
+    let mut vg = NodeGraphState::new().with_edge_routing(EdgeRouting::multigraph());
+    vg.add_node(
+        GraphNode::new("a", "A", [0.0, 0.0])
+            .size(60.0, 100.0)
+            .port(PortSpec::output("out", "Out").side(PortSide::Bottom).offset(0.5)),
+    );
+    vg.add_node(
+        GraphNode::new("b", "B", [60.0, 140.0])
+            .size(60.0, 100.0)
+            .port(PortSpec::input("in", "In").side(PortSide::Top).offset(0.5)),
+    );
+    let v1 = GraphEdge::new("v1", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in"))
+        .style(EdgeStyle::Step);
+    let v2 = GraphEdge::new("v2", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in"))
+        .style(EdgeStyle::Step);
+    vg.add_edge(v1.clone());
+    vg.add_edge(v2.clone());
+    let vp1 = open_polyline_points(&vg.resolve_edge_path(&v1).unwrap());
+    let vp2 = open_polyline_points(&vg.resolve_edge_path(&v2).unwrap());
+    assert_eq!(vp1.len(), 6);
+    assert_eq!(vp2.len(), 6);
+    assert!((vp1[3][1] - vp1[2][1]).abs() >= DEFAULT_PARALLEL_EDGE_SPACING - 0.1);
+    assert!((vp1[2][0] - vp2[2][0]).abs() >= DEFAULT_PARALLEL_EDGE_SPACING - 0.1);
+
+    // 2. Coincident same-side Step self-loops spread tangentially into non-degenerate exterior loops.
+    let rect = [0.0, 0.0, 160.0, 80.0];
+    let mut lg = NodeGraphState::new().with_edge_routing(EdgeRouting::multigraph());
+    lg.add_node(
+        GraphNode::new("s", "S", [0.0, 0.0])
+            .size(rect[2], rect[3])
+            .port(PortSpec::output("out", "Out").side(PortSide::Right).offset(0.5))
+            .port(PortSpec::input("in", "In").side(PortSide::Right).offset(0.5)),
+    );
+    let sl1 = GraphEdge::new("sl1", PortEndpoint::new("s", "out"), PortEndpoint::new("s", "in"))
+        .style(EdgeStyle::Step);
+    let sl2 = GraphEdge::new("sl2", PortEndpoint::new("s", "out"), PortEndpoint::new("s", "in"))
+        .style(EdgeStyle::Step);
+    lg.add_edge(sl1.clone());
+    lg.add_edge(sl2.clone());
+    let lp1 = lg.resolve_edge_path(&sl1).unwrap();
+    let lp2 = lg.resolve_edge_path(&sl2).unwrap();
+    assert_path_outside_rect(&lp1, rect, "coincident-step-1");
+    assert_path_outside_rect(&lp2, rect, "coincident-step-2");
+    let b1 = lp1.bounds().unwrap();
+    let b2 = lp2.bounds().unwrap();
+    assert!(b1[2] >= DEFAULT_SELF_LOOP_RADIUS - 0.1 && b1[3] >= 16.0 - 0.1, "b1={b1:?}");
+    assert!(b2[2] > b1[2] && b2[3] > b1[3], "b1={b1:?} b2={b2:?}");
+
+    // 3. Builder `port_style_for` radius drives automatic marker inset after `state.port_style`.
+    struct App {
+        graph: NodeGraphState,
+    }
+    let mut bg = NodeGraphState::new().with_default_edge_markers(EdgeMarkers::directed());
+    bg.add_node(
+        GraphNode::new("a", "A", [-200.0, -40.0])
+            .size(120.0, 80.0)
+            .port(PortSpec::output("out", "Out").side(PortSide::Right).offset(0.5)),
+    );
+    bg.add_node(
+        GraphNode::new("b", "B", [80.0, -40.0])
+            .size(120.0, 80.0)
+            .port(PortSpec::input("in", "In").side(PortSide::Left).offset(0.5)),
+    );
+    bg.add_edge(
+        GraphEdge::new("e1", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in"))
+            .style(EdgeStyle::Straight),
+    );
+    let tip_x = |g: &NodeGraphState| -> f32 {
+        g.edges_shape()
+            .get()
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Fill { points, .. } => Some(points[1][0]),
+                _ => None,
+            })
+            .expect("marker fill")
+    };
+    drop(
+        NodeGraph::new(|a: &mut App| &mut a.graph)
+            .port_radius(5.0)
+            .port_style_for(|_node, port| {
+                if port.id.as_str() == "in" {
+                    PortStyle::new().with_radius(15.0)
+                } else {
+                    PortStyle::new()
+                }
+            })
+            .build(&bg, [800.0, 600.0]),
+    );
+    assert!(close(tip_x(&bg), bg.world_to_screen([65.0, 0.0])[0]));
+    // State mutation sync preserves the cached builder resolver.
+    bg.set_edge_markers("e1", EdgeMarkers::directed());
+    assert!(close(tip_x(&bg), bg.world_to_screen([65.0, 0.0])[0]));
+    // Explicit state override beats builder `port_style_for`; clearing restores it.
+    let b_in = PortEndpoint::new("b", "in");
+    bg.set_port_style(b_in.clone(), PortStyle::new().with_radius(9.0));
+    assert!(close(tip_x(&bg), bg.world_to_screen([71.0, 0.0])[0]));
+    assert!(bg.clear_port_style(&b_in).is_some());
+    assert!(close(tip_x(&bg), bg.world_to_screen([65.0, 0.0])[0]));
+    // Rebuilding without `port_style_for` resets to `look.port_radius` (5.0).
+    drop(NodeGraph::new(|a: &mut App| &mut a.graph).port_radius(5.0).build(&bg, [800.0, 600.0]));
+    assert!(close(tip_x(&bg), bg.world_to_screen([75.0, 0.0])[0]));
+
+    // 4. FilledTriangle across sharp/curved bends keeps full Euclidean length and trims the
+    //    stroke cleanly onto the exact triangle base midpoint (never protruding inside).
+    let bends = [
+        Path::new().move_to([0.0, 6.0]).line_to([100.0, 6.0]).line_to([100.0, 0.0]),
+        Path::new().move_to([-80.0, 40.0]).cubic_to([80.0, 40.0], [80.0, 8.0], [80.0, 0.0]),
+    ];
+    bg.set_edge_markers(
+        "e1",
+        EdgeMarkers::none().with_end(EdgeMarker::filled_triangle().with_inset(0.0).with_size(12.0)),
+    );
+    for bend in bends {
+        bg.set_edge_router(move |_, _, _, _, _| Some(bend.clone()));
+        let shape = bg.edges_shape().get();
+        assert_all_ops_finite(&shape);
+        let fill = shape
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Fill { points, .. } => Some(points.clone()),
+                _ => None,
+            })
+            .expect("triangle fill");
+        let stroke = shape
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Stroke { points, closed: false, .. } => Some(points.clone()),
+                _ => None,
+            })
+            .expect("trimmed stroke");
+        let base_mid = [(fill[0][0] + fill[2][0]) * 0.5, (fill[0][1] + fill[2][1]) * 0.5];
+        let tip = fill[1];
+        let end_pt = stroke[stroke.len() - 1];
+        let tri_len = (tip[0] - base_mid[0]).hypot(tip[1] - base_mid[1]);
+        assert!(close_tol(tri_len, 12.0, 0.15), "tri_len={tri_len}");
+        assert!(
+            (end_pt[0] - base_mid[0]).hypot(end_pt[1] - base_mid[1]) < 0.05,
+            "end_pt={end_pt:?} base_mid={base_mid:?}"
+        );
+        let axis = [tip[0] - base_mid[0], tip[1] - base_mid[1]];
+        for p in stroke {
+            let proj = ((p[0] - base_mid[0]) * axis[0] + (p[1] - base_mid[1]) * axis[1]) / tri_len;
+            assert!(proj <= 0.05, "stroke point {p:?} protruded into triangle (proj={proj})");
+        }
+    }
+}

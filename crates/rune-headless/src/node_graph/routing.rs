@@ -215,17 +215,38 @@ pub(crate) fn routed_multigraph_path(
             if dist.abs() <= f32::EPSILON {
                 return None;
             }
+            let max_dist = (count - 1) as f32 * 0.5 * routing.parallel_spacing;
             let (min_rect, max_rect) =
                 if edge.from.node <= edge.to.node { (from_rect, to_rect) } else { (to_rect, from_rect) };
             let normal = canonical_pair_normal(min_rect, max_rect);
-            Some(parallel_edge_path(edge.style, from, from_side, to, to_side, normal, dist, routing.parallel_spacing))
+            Some(parallel_edge_path(
+                edge.style,
+                from,
+                from_side,
+                to,
+                to_side,
+                normal,
+                dist,
+                max_dist,
+                routing.parallel_spacing,
+            ))
         }
         EdgeSlot::SelfLoop { index } => {
             if !routing.self_loop_routing {
                 return None;
             }
             let reach = routing.self_loop_radius + index as f32 * routing.parallel_spacing;
-            Some(self_loop_path(edge.style, from, from_side, to, to_side, from_rect, reach))
+            Some(self_loop_path(
+                edge.style,
+                from,
+                from_side,
+                to,
+                to_side,
+                from_rect,
+                reach,
+                routing.parallel_spacing,
+                index,
+            ))
         }
     }
 }
@@ -266,6 +287,7 @@ fn parallel_edge_path(
     to_side: PortSide,
     normal: [f32; 2],
     dist: f32,
+    max_dist: f32,
     spacing: f32,
 ) -> Path {
     match style {
@@ -279,7 +301,35 @@ fn parallel_edge_path(
             let ctrl = add2(mid, scale2(normal, dist * 2.0));
             Path::new().move_to(from).quad_to(ctrl, to)
         }
-        EdgeStyle::Step => parallel_step_path(from, from_side, to, to_side, normal, dist, spacing),
+        EdgeStyle::Step => {
+            parallel_step_path(from, from_side, to, to_side, normal, dist, max_dist, spacing)
+        }
+    }
+}
+
+/// Ensures opposite-facing 6-point bypass stubs keep at least `min_span` separation along the
+/// primary axis so narrow gaps (such as `a + stub == b - stub`) never collapse onto one line.
+fn bypass_stubs(
+    a: f32,
+    b: f32,
+    na: f32,
+    nb: f32,
+    stub: f32,
+    min_span: f32,
+    forward: bool,
+) -> (f32, f32) {
+    let s1 = a + na * stub;
+    let s2 = b + nb * stub;
+    let span = (s2 - s1).abs();
+    if span >= min_span {
+        return (s1, s2);
+    }
+    let extra = (min_span - span) * 0.5;
+    let shrunk = stub - extra;
+    if forward && shrunk >= 4.0 {
+        (a + na * shrunk, b + nb * shrunk)
+    } else {
+        (a + na * (stub + extra), b + nb * (stub + extra))
     }
 }
 
@@ -290,9 +340,11 @@ fn parallel_step_path(
     to_side: PortSide,
     normal: [f32; 2],
     dist: f32,
+    max_dist: f32,
     spacing: f32,
 ) -> Path {
     let stub = 20.0_f32;
+    let min_span = spacing.max(stub);
     let n1 = from_side.outward_normal();
     let n2 = to_side.outward_normal();
     let s1 = add2(from, scale2(n1, stub));
@@ -304,22 +356,48 @@ fn parallel_step_path(
     if horiz_from && horiz_to {
         let forward = (to[0] - from[0]) * n1[0] >= stub * 2.0 && from_side != to_side;
         let collinear = (from[1] - to[1]).abs() <= spacing;
-        if forward && !collinear && shift_x.abs() * 2.0 <= (s2[0] - s1[0]).abs() {
+        if from_side == to_side && !collinear {
+            let outer = if n1[0] > 0.0 { s1[0].max(s2[0]) } else { s1[0].min(s2[0]) };
+            let lane_x = outer + n1[0] * (dist + max_dist);
+            polyline_path(&[from, [lane_x, from[1]], [lane_x, to[1]], to])
+        } else if forward && !collinear && max_dist * 2.0 <= (s2[0] - s1[0]).abs() {
             let mid_x = (s1[0] + s2[0]) * 0.5 + shift_x;
             polyline_path(&[from, [mid_x, from[1]], [mid_x, to[1]], to])
         } else {
+            let (bx1, bx2) = if from_side == to_side {
+                if (s2[0] - s1[0]).abs() >= 1.0 {
+                    (s1[0], s2[0])
+                } else {
+                    (s1[0], s2[0] + n1[0] * spacing)
+                }
+            } else {
+                bypass_stubs(from[0], to[0], n1[0], n2[0], stub, min_span, forward)
+            };
             let lane_y = (s1[1] + s2[1]) * 0.5 + shift_y;
-            polyline_path(&[from, s1, [s1[0], lane_y], [s2[0], lane_y], s2, to])
+            polyline_path(&[from, [bx1, from[1]], [bx1, lane_y], [bx2, lane_y], [bx2, to[1]], to])
         }
     } else if !horiz_from && !horiz_to {
         let forward = (to[1] - from[1]) * n1[1] >= stub * 2.0 && from_side != to_side;
         let collinear = (from[0] - to[0]).abs() <= spacing;
-        if forward && !collinear && shift_y.abs() * 2.0 <= (s2[1] - s1[1]).abs() {
+        if from_side == to_side && !collinear {
+            let outer = if n1[1] > 0.0 { s1[1].max(s2[1]) } else { s1[1].min(s2[1]) };
+            let lane_y = outer + n1[1] * (dist + max_dist);
+            polyline_path(&[from, [from[0], lane_y], [to[0], lane_y], to])
+        } else if forward && !collinear && max_dist * 2.0 <= (s2[1] - s1[1]).abs() {
             let mid_y = (s1[1] + s2[1]) * 0.5 + shift_y;
             polyline_path(&[from, [from[0], mid_y], [to[0], mid_y], to])
         } else {
+            let (by1, by2) = if from_side == to_side {
+                if (s2[1] - s1[1]).abs() >= 1.0 {
+                    (s1[1], s2[1])
+                } else {
+                    (s1[1], s2[1] + n1[1] * spacing)
+                }
+            } else {
+                bypass_stubs(from[1], to[1], n1[1], n2[1], stub, min_span, forward)
+            };
             let lane_x = (s1[0] + s2[0]) * 0.5 + shift_x;
-            polyline_path(&[from, s1, [lane_x, s1[1]], [lane_x, s2[1]], s2, to])
+            polyline_path(&[from, [from[0], by1], [lane_x, by1], [lane_x, by2], [to[0], by2], to])
         }
     } else if horiz_from {
         let lane_y = s1[1] + shift_y;
@@ -338,17 +416,39 @@ fn self_loop_path(
     to_side: PortSide,
     rect: [f32; 4],
     reach: f32,
+    spacing: f32,
+    loop_idx: usize,
 ) -> Path {
     let n1 = from_side.outward_normal();
     let n2 = to_side.outward_normal();
     if from_side == to_side {
         let out = scale2(n1, reach);
-        if style == EdgeStyle::Step {
-            return polyline_path(&[from, add2(from, out), add2(to, out), to]);
-        }
         let tangent = [-n1[1], n1[0]];
         let span = (to[0] - from[0]) * tangent[0] + (to[1] - from[1]) * tangent[1];
         let dir = if span < -1e-4 { -1.0 } else { 1.0 };
+        if style == EdgeStyle::Step {
+            let base = spacing.max(16.0);
+            let min_half = base * 0.5 + loop_idx as f32 * (base * 0.25);
+            if span.abs() >= min_half * 2.0 {
+                return polyline_path(&[from, add2(from, out), add2(to, out), to]);
+            }
+            let t = scale2(tangent, dir);
+            let mid = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
+            let sh = (reach * 0.3).clamp(0.5_f32.min(reach * 0.5), (reach * 0.5).min(12.0));
+            let sh_vec = scale2(n1, sh);
+            let side_a = scale2(t, -min_half);
+            let side_b = scale2(t, min_half);
+            return polyline_path(&[
+                from,
+                add2(from, sh_vec),
+                add2(add2(mid, sh_vec), side_a),
+                add2(add2(mid, out), side_a),
+                add2(add2(mid, out), side_b),
+                add2(add2(mid, sh_vec), side_b),
+                add2(to, sh_vec),
+                to,
+            ]);
+        }
         let flare = (reach * 0.35 - span.abs() * 0.25).max(0.0) * dir;
         let lift = scale2(n1, reach * CUBIC_MIDPOINT_SCALE);
         let c1 = add2(add2(from, lift), scale2(tangent, -flare));

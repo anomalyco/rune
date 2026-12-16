@@ -31,7 +31,7 @@ pub(super) type EdgeLabelPressCallback<S> = Rc<dyn Fn(&mut S, GraphEdgeId, &mut 
 pub(super) type NodeActivateCallback<S> = Rc<dyn Fn(&mut S, GraphNodeId, &mut Tx)>;
 type NodeViewFn = Box<dyn Fn(&GraphNode, NodeRenderCtx) -> El>;
 type EdgeLabelViewFn = Box<dyn Fn(&GraphEdge, EdgeLabelCtx) -> El>;
-type PortStyleFn = Box<dyn Fn(&GraphNode, &PortSpec) -> PortStyle>;
+pub(super) type PortStyleFn = Rc<dyn Fn(&GraphNode, &PortSpec) -> PortStyle>;
 type PortViewFn = Box<dyn Fn(&PortSpec, PortRenderCtx) -> El>;
 
 /// Alias for the design-system-agnostic headless [`NodeGraph`] builder, convenient when importing
@@ -228,7 +228,7 @@ impl<S: 'static> NodeGraph<S> {
         mut self,
         f: impl Fn(&GraphNode, &PortSpec) -> PortStyle + 'static,
     ) -> Self {
-        self.port_style_for = Some(Box::new(f));
+        self.port_style_for = Some(Rc::new(f));
         self
     }
 
@@ -457,6 +457,7 @@ impl<S: 'static> NodeGraph<S> {
 
         let (scale, [ox, oy]) =
             state.measure_viewport(viewport, self.padding, self.min_scale, self.max_scale);
+        state.set_cached_port_style_for(self.port_style_for.clone());
         state.prepare_build(look, self.grid, self.overscan);
 
         let effective_wheel_mode = self.wheel_mode.unwrap_or_else(|| state.wheel_mode());

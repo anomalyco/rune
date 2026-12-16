@@ -6,14 +6,16 @@ use super::geometry::{
     edge_bounds, edge_path, extract_path_subpaths, lookup_endpoint, normalize_rect, opposite_side,
     projected_edge_path, rects_intersect,
 };
-use super::look::{EdgeStroke, NodeGraphLook};
+use super::look::{EdgeStroke, NodeGraphLook, PortStyle};
 use super::machine::NodeGraphPhase;
 use super::markers::{
     EdgeMarkers, paint_marker_core, paint_marker_halo, resolve_edge_markers, trim_open_polyline,
 };
+use super::ports::resolve_port_radius;
 use super::routing::compute_edge_slots;
 use super::state::NodeGraphState;
-use super::types::{EdgeStyle, GraphEdge, GridStyle, PortSide};
+use super::types::{EdgeStyle, GraphEdge, GraphNode, GridStyle, PortEndpoint, PortSide, PortSpec};
+use super::view::PortStyleFn;
 
 /// Builds the viewport-space repeating dot or line background grid into `buf`.
 pub(crate) fn build_grid_shape(
@@ -465,6 +467,25 @@ pub(crate) fn build_overlay_shape(
     }
 }
 
+fn resolved_marker_port_radius(
+    state: &NodeGraphState,
+    node_idx: usize,
+    endpoint: &PortEndpoint,
+    port_style_for: Option<&dyn Fn(&GraphNode, &PortSpec) -> PortStyle>,
+    look: NodeGraphLook,
+) -> f32 {
+    resolve_port_radius(
+        state.port_style(endpoint),
+        || {
+            let f = port_style_for?;
+            let node = &state.nodes[node_idx];
+            let port = node.find_port(&endpoint.port)?;
+            Some(f(node, port))
+        },
+        look,
+    )
+}
+
 impl NodeGraphState {
     pub(crate) fn drag_live_offset(&self) -> &Live<[f32; 2]> {
         &self.drag_live_offset
@@ -480,6 +501,10 @@ impl NodeGraphState {
 
     pub(crate) fn overlay_shape(&self) -> &LiveShape {
         &self.overlay_shape
+    }
+
+    pub(crate) fn set_cached_port_style_for(&self, resolver: Option<PortStyleFn>) {
+        *self.cached_port_style_for.borrow_mut() = resolver;
     }
 
     pub(crate) fn prepare_build(&self, look: NodeGraphLook, grid: GridStyle, overscan: f32) {
@@ -515,6 +540,8 @@ impl NodeGraphState {
         let rects = self.compute_effective_rects();
         let index = self.node_index_map();
         let slots = self.edge_routing.is_multigraph().then(|| compute_edge_slots(&self.edges));
+        let port_style_for = self.cached_port_style_for.borrow().clone();
+        let port_style_for = port_style_for.as_deref();
         let resolved: Vec<ResolvedEdge<'_>> = self
             .edges
             .iter()
@@ -538,13 +565,13 @@ impl NodeGraphState {
                     slot,
                 );
                 let markers = self.resolved_edge_markers(&edge.id);
-                let from_port_radius = if markers.start().is_some() {
-                    self.port_style(&edge.from).and_then(|s| s.radius()).unwrap_or(look.port_radius)
+                let from_port_radius = if markers.start().is_some_and(|m| m.inset().is_none()) {
+                    resolved_marker_port_radius(self, from_idx, &edge.from, port_style_for, look)
                 } else {
                     look.port_radius
                 };
-                let to_port_radius = if markers.end().is_some() {
-                    self.port_style(&edge.to).and_then(|s| s.radius()).unwrap_or(look.port_radius)
+                let to_port_radius = if markers.end().is_some_and(|m| m.inset().is_none()) {
+                    resolved_marker_port_radius(self, to_idx, &edge.to, port_style_for, look)
                 } else {
                     look.port_radius
                 };
