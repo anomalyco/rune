@@ -109,9 +109,9 @@ pub(crate) struct Shared {
     pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibSet<Obj<MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
-    /// Held while one thread runs the callbacks retired work owes, so they run in order: a
-    /// loss's before the work-done callbacks of what failed (`submit::Shared::retire`).
-    pub(super) dispatch: Mutex<()>,
+    /// Tracks the active single-threaded callback dispatch turn so concurrent `PollType::Wait`
+    /// callers wait until callbacks through their target serial finish running outside locks.
+    pub(super) callback_retires: crate::retire::CallbackRetireTracker,
     /// Active `Device::push_error_scope` stack for capturing shader and pipeline errors.
     pub(super) scopes: Mutex<ErrorScopes>,
     /// `Device::on_uncaptured_error`'s handler: errors no scope captured go to it (`report`).

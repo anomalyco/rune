@@ -4,9 +4,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::BufferMapCallback;
+use rune_core::sync::Mutex;
+use rune_core::time::Instant;
 use rune_objc::metal::MTLCommandBuffer;
 
+use crate::retire::{CallbackRetireGuard, CallbackRetireTracker};
+
+use super::BufferMapCallback;
+use super::super::device::Lost;
 use super::super::{Obj, Shared};
 use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
 
@@ -16,14 +21,151 @@ pub(in super::super) fn shared_texture_waits() -> u64 {
     SHARED_TEXTURE_WAITS.load(Ordering::Relaxed)
 }
 
-/// Decrements `State::running` when a dispatched callback returns or unwinds.
-struct RunningCallback<'a>(&'a Shared);
+/// Tracks the active single-threaded callback dispatch turn so `State::dispatch`, `State::running`,
+/// and the [`CallbackRetireTracker`] entry always clear cleanly on return or unwind.
+///
+/// Lock ordering: `state` -> `lost` / `tracker` (internal). `retire` drops strictly after
+/// releasing `state` so waking waiters observe the updated `State` immediately.
+struct DispatchGuard<'a> {
+    state: &'a Mutex<State>,
+    active: bool,
+    retire: Option<(u64, CallbackRetireGuard<'a>)>,
+}
 
-impl Drop for RunningCallback<'_> {
+impl<'a> DispatchGuard<'a> {
+    /// Installs or updates the tracker guard while holding `state`, avoiding any window where
+    /// `State::dispatch` is set without a matching active entry covering `serial`.
+    fn track(&mut self, tracker: &'a CallbackRetireTracker, serial: u64) {
+        match &mut self.retire {
+            Some((cur, guard)) if serial > *cur => {
+                guard.advance_min_serial(serial);
+                *cur = serial;
+            }
+            Some((cur, _)) if serial == *cur => {}
+            slot => {
+                // `record_lost` can prepend priority-0 callbacks while a higher-serial callback
+                // is running; register the lower serial before dropping the previous guard so
+                // concurrent waiters never observe an empty tracker between them.
+                let next = tracker.begin(serial);
+                let prev = slot.replace((serial, next));
+                drop(prev);
+            }
+        }
+    }
+}
+
+impl Drop for DispatchGuard<'_> {
     fn drop(&mut self) {
-        let mut st = self.0.lock();
-        debug_assert!(st.running > 0);
-        st.running -= 1;
+        if self.active {
+            let mut st = self.state.lock();
+            debug_assert!(st.running > 0);
+            debug_assert!(st.dispatch.is_some());
+            st.running = st.running.saturating_sub(1);
+            st.dispatch = None;
+        }
+        // `self.retire` drops after `drop` returns, once `st` is unlocked.
+    }
+}
+
+/// Drains all currently ready callbacks in order, outside `state`, on one thread at a time.
+///
+/// Claiming and releasing `State::dispatch` under `state` atomically with inspecting `callbacks`
+/// ensures a callback pushed or retired while another thread is finishing its loop is never
+/// stranded.
+fn dispatch_ready(state: &Mutex<State>, lost: &Mutex<Lost>, tracker: &CallbackRetireTracker) {
+    let me = std::thread::current().id();
+    let mut guard = DispatchGuard {
+        state,
+        active: false,
+        retire: None,
+    };
+    loop {
+        let next = {
+            let mut st = state.lock();
+            if !guard.active && st.dispatch.is_some() {
+                return;
+            }
+            let is_lost = lost.lock().message.is_some();
+            let ready = st
+                .callbacks
+                .front()
+                .is_some_and(|(at, _)| is_lost || *at <= st.retired);
+            if ready && let Some((at, callback)) = st.callbacks.pop_front() {
+                if !guard.active {
+                    st.running += 1;
+                    guard.active = true;
+                }
+                st.dispatch = Some((me, at));
+                guard.track(tracker, at);
+                Some((callback, is_lost))
+            } else {
+                if guard.active {
+                    debug_assert!(st.running > 0);
+                    st.running = st.running.saturating_sub(1);
+                    st.dispatch = None;
+                    guard.active = false;
+                }
+                None
+            }
+        };
+        let Some((callback, is_lost)) = next else {
+            // `guard` drops here with `active == false`, releasing `retire` after `state` is
+            // unlocked so waiters immediately observe cleared `State::dispatch` and `running`.
+            break;
+        };
+        match callback {
+            Callback::Map(f) => f(if is_lost {
+                Err(crate::types::BufferAsyncError)
+            } else {
+                Ok(())
+            }),
+            Callback::Done(f) => f(),
+            Callback::Lost(f, reason, message) => f(reason, message),
+        }
+    }
+}
+
+/// Waits until no callback through `target` is still executing on another thread (or queued ready
+/// behind an in-flight dispatch turn or a panicked dispatcher), returning `false` on timeout.
+fn wait_callbacks_through(
+    state: &Mutex<State>,
+    lost: &Mutex<Lost>,
+    tracker: &CallbackRetireTracker,
+    target: u64,
+    deadline: Option<Instant>,
+) -> bool {
+    let me = std::thread::current().id();
+    loop {
+        let wait_serial = {
+            let st = state.lock();
+            let is_lost = lost.lock().message.is_some();
+            let has_ready = st
+                .callbacks
+                .front()
+                .is_some_and(|(at, _)| (is_lost || *at <= st.retired) && *at <= target);
+            match st.dispatch {
+                Some((owner, _)) if owner == me => return true,
+                Some((_, serial)) if serial <= target => Some(target),
+                // A priority-0 device-lost callback can sit behind a higher-serial callback
+                // already running; wait for that turn to advance or finish so it can drain.
+                Some((_, serial)) if has_ready => Some(serial),
+                Some(_) => return true,
+                None if has_ready => None,
+                None => return true,
+            }
+        };
+        match wait_serial {
+            Some(serial) => {
+                if !tracker.wait(serial, deadline) {
+                    return false;
+                }
+            }
+            None => {
+                // No thread owns dispatch (for example, after a prior dispatcher panicked
+                // mid-batch); drain ready callbacks before re-checking.
+                dispatch_ready(state, lost, tracker);
+            }
+        }
     }
 }
 
@@ -224,38 +366,23 @@ impl Shared {
     /// device every one runs, as WebGPU's "lose the device" completes what waits on it: work-done
     /// callbacks as done, mappings failing (their data can't be right).
     pub(in super::super) fn dispatch(&self) {
-        let Some(_turn) = self.dispatch.try_lock() else {
-            return;
-        };
-        loop {
-            let (next, lost) = {
-                let mut st = self.lock();
-                let (retired, lost) = (st.retired, self.lost.lock().message.is_some());
-                let next = if st
-                    .callbacks
-                    .front()
-                    .is_some_and(|(at, _)| lost || *at <= retired)
-                {
-                    st.running += 1;
-                    st.callbacks.pop_front()
-                } else {
-                    None
-                };
-                (next, lost)
-            };
-            let Some((_, callback)) = next else {
-                break;
-            };
-            let _running = RunningCallback(self);
-            match callback {
-                Callback::Map(f) => f(if lost {
-                    Err(crate::types::BufferAsyncError)
-                } else {
-                    Ok(())
-                }),
-                Callback::Done(f) => f(),
-                Callback::Lost(f, reason, message) => f(reason, message),
-            }
+        dispatch_ready(&self.state, &self.lost, &self.callback_retires);
+    }
+
+    fn wait_callbacks_through(&self, target: u64, deadline: Option<Instant>) -> bool {
+        wait_callbacks_through(&self.state, &self.lost, &self.callback_retires, target, deadline)
+    }
+
+    fn finish_wait(&self, force_idle: bool) -> crate::types::PollStatus {
+        self.trim_spares(force_idle);
+        if force_idle {
+            self.trim_submit_pool();
+        }
+        let st = self.lock();
+        if st.queue_empty() {
+            crate::types::PollStatus::QueueEmpty
+        } else {
+            crate::types::PollStatus::WaitSucceeded
         }
     }
 
@@ -289,24 +416,15 @@ impl Shared {
         if target > last {
             return Err(crate::types::PollError::WrongSubmissionIndex(target, last));
         }
+        let deadline = timeout.and_then(|d| rune_core::time::now().checked_add(d));
         if let Some(t) = timeout {
             if t.is_zero() {
                 let done = self.retire();
-                if done < target {
+                if done < target || !self.wait_callbacks_through(target, deadline) {
                     self.trim_spares(false);
                     return Err(crate::types::PollError::Timeout);
                 }
-                let force_idle = submission_index.is_none();
-                self.trim_spares(force_idle);
-                if force_idle {
-                    self.trim_submit_pool();
-                }
-                let st = self.lock();
-                return Ok(if st.queue_empty() {
-                    crate::types::PollStatus::QueueEmpty
-                } else {
-                    crate::types::PollStatus::WaitSucceeded
-                });
+                return Ok(self.finish_wait(submission_index.is_none()));
             }
             let ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1);
             if self.event.signaled_value() < target
@@ -320,17 +438,11 @@ impl Shared {
         // dropping resources on the event alone frees them while the command buffer still tracks them.
         self.wait_cbs_through(target);
         self.retire_inner(true, true);
-        let force_idle = submission_index.is_none();
-        self.trim_spares(force_idle);
-        if force_idle {
-            self.trim_submit_pool();
+        if !self.wait_callbacks_through(target, deadline) {
+            self.trim_spares(false);
+            return Err(crate::types::PollError::Timeout);
         }
-        let st = self.lock();
-        Ok(if st.queue_empty() {
-            crate::types::PollStatus::QueueEmpty
-        } else {
-            crate::types::PollStatus::WaitSucceeded
-        })
+        Ok(self.finish_wait(submission_index.is_none()))
     }
 
     /// Waits until Metal marks every pending command buffer through `target` completed.
@@ -367,3 +479,7 @@ impl Shared {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "retire_tests.rs"]
+mod tests;
