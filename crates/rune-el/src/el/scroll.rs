@@ -179,7 +179,7 @@ impl El {
         /// header stuck there. Everything [`El::scroll_edge_fade`] says of sticky elements, explicit
         /// masks and [`El::scroll_margin`] applies.
         [el(e)] scroll_fade(fade: ScrollFade) => {
-            rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); let edges = &mut e.cold_mut().scroll_edges;
+            if fade.style.has_blur() { rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); } else { rune_core::render_used::mark_layer_isolation(); } let edges = &mut e.cold_mut().scroll_edges;
             edges.fade = fade.width;
             edges.fade_style = fade.style;
         };
@@ -262,13 +262,13 @@ impl El {
 
     #[inline(never)]
     fn set_on_at_bottom_inner(mut self, f: AtBottomFn) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.on_at_bottom = Some(f);
+        rune_core::render_used::mark_layer_isolation(); self.handlers.on_at_bottom = Some(f);
         self
     }
 
     #[inline(never)]
     fn set_on_growth_settled_inner(mut self, f: crate::el::PressFn) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.on_growth_settled = Some(f);
+        rune_core::render_used::mark_layer_isolation(); self.handlers.on_growth_settled = Some(f);
         self
     }
 
@@ -279,7 +279,7 @@ impl El {
         frame: Option<&str>,
         f: AtBottomFn,
     ) -> Self {
-        rune_core::render_used::mark_layer_effects(); let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| {
+        rune_core::render_used::mark_layer_isolation(); let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| {
             FarFromBottomBasis::Frame(Rc::from(k))
         });
         self.handlers.on_far_from_bottom = Some((min, basis, f));
@@ -288,13 +288,13 @@ impl El {
 
     #[inline(never)]
     fn set_on_scroll_tail_gap_inner(mut self, margin: f32, f: AtBottomFn) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.on_far_from_bottom = Some((margin.max(0.0), FarFromBottomBasis::Fixed, f));
+        rune_core::render_used::mark_layer_isolation(); self.handlers.on_far_from_bottom = Some((margin.max(0.0), FarFromBottomBasis::Fixed, f));
         self
     }
 
     #[inline(never)]
     fn set_on_near_top_inner(mut self, threshold: f32, f: AtBottomFn) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.on_near_top = Some((threshold.max(0.0), f));
+        rune_core::render_used::mark_layer_isolation(); self.handlers.on_near_top = Some((threshold.max(0.0), f));
         self
     }
 

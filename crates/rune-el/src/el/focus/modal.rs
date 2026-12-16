@@ -9,7 +9,7 @@ use crate::states::downcast;
 impl El {
     #[inline(never)]
     fn set_modal_inner(mut self, click_outside: bool, dismiss: Option<PressFn>) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.modal = Some(ModalSpec {
+        rune_core::render_used::mark_layer_isolation(); self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
             wheel_outside: false,
             secondary_repost: None,
@@ -21,13 +21,13 @@ impl El {
 
     #[inline(never)]
     fn set_escape_inner(mut self, handler: PressFn) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.on_escape = Some(handler);
+        rune_core::render_used::mark_layer_isolation(); self.handlers.on_escape = Some(handler);
         self
     }
 
     #[inline(never)]
     fn chain_escape_inner(mut self, next: PressFn) -> Self {
-        rune_core::render_used::mark_layer_effects(); let h = &mut *self.handlers;
+        rune_core::render_used::mark_layer_isolation(); let h = &mut *self.handlers;
         h.on_escape = Some(match h.on_escape.take() {
             Some(prev) => Rc::new(move |mut s, tx| {
                 prev(s.reborrow(), tx);
@@ -42,13 +42,13 @@ impl El {
 
     #[inline(never)]
     fn set_key_layer_inner(mut self, handler: InputKeyFn) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.key_layer = Some(handler);
+        rune_core::render_used::mark_layer_isolation(); self.handlers.key_layer = Some(handler);
         self
     }
 
     #[inline(never)]
     fn set_key_layer_up_inner(mut self, handler: InputKeyFn) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.key_layer_up = Some(handler);
+        rune_core::render_used::mark_layer_isolation(); self.handlers.key_layer_up = Some(handler);
         self
     }
 

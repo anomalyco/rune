@@ -167,7 +167,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [focus_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             self.cold_mut().focus.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
                 $cb($crate::states::downcast::<$S>(s), a, tx)
             }));
@@ -177,7 +177,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [handlers_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             self.handlers.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
                 $cb($crate::states::downcast::<$S>(s), a, tx)
             }));
@@ -187,7 +187,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [handlers_any1($slot:ident)] $f:ident ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f(mut self, $cb: $CbTy) -> Self {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             self.handlers.$slot = Some(std::rc::Rc::new(move |_, a, tx| $cb(a, tx)));
             self
         }
@@ -204,7 +204,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [input_cb0($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
                 input.$slot = Some(std::rc::Rc::new(move |s, tx| {
                     $cb($crate::states::downcast::<$S>(s), tx)
@@ -216,7 +216,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [input_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
                 input.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
                     $cb($crate::states::downcast::<$S>(s), a, tx)
