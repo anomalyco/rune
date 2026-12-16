@@ -326,6 +326,8 @@ impl TextEdit {
     pub fn history_json(&self, _max_steps: usize, _max_bytes: usize) -> Option<serde_json::Value> { None }
     #[cfg(feature = "json")]
     pub fn restore_history_json(&mut self, _v: &serde_json::Value) -> bool { false }
+    #[cfg(feature = "json")]
+    pub fn restore_history_json_str(&mut self, _json: &str) -> bool { false }
 
     pub fn paragraphs(&self) -> Vec<ParagraphInfo> { Vec::new() }
     pub fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> { None }
