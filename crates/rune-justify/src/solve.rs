@@ -16,6 +16,11 @@ fn sign(v: f64) -> f64 {
     if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
 }
 
+#[inline]
+fn max_line_cost(words: usize) -> f64 {
+    f64::MAX / ((words.saturating_add(2) as f64) * 2.0)
+}
+
 fn overflow_cost(residual: f64, mode: Mode) -> f64 {
     match mode {
         Mode::Balanced => 1e6 + residual * residual * 1e4,
@@ -25,6 +30,37 @@ fn overflow_cost(residual: f64, mode: Mode) -> f64 {
 
 fn validate<'a>(p: &Paragraph, measure: &'a [f64], o: &Options) -> Result<&'a [f64], Invalid> {
     if measure.is_empty() || measure.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+        return Err(Invalid::Measure);
+    }
+    let n = p.len();
+    let gaps_ok = if n == 0 {
+        p.gaps.is_empty() && p.opportunities.is_empty()
+    } else {
+        (p.gaps.len() == n || p.gaps.len() == n + 1) && p.opportunities.len() == p.gaps.len()
+    };
+    let lengths_ok = p.widths.len() == n + 1
+        && p.characters.len() == n + 1
+        && p.inner.len() == n + 1
+        && p.end_hangs.len() == n
+        && p.start_hangs.len() == n
+        && gaps_ok;
+    let all_finite = |s: &[f64]| s.iter().all(|v| v.is_finite());
+    let non_negative = |s: &[f64]| s.iter().all(|v| v.is_finite() && *v >= 0.0);
+    let protrusions_ok = |opt: &Option<Vec<f64>>| opt.as_ref().is_none_or(|v| v.len() == n && non_negative(v));
+    if !lengths_ok
+        || !all_finite(&p.widths)
+        || !all_finite(&p.characters)
+        || !all_finite(&p.inner)
+        || !all_finite(&p.gaps)
+        || !all_finite(&p.opportunities)
+        || !p.characters.windows(2).all(|w| w[1] >= w[0])
+        || !p.inner.windows(2).all(|w| w[1] >= w[0])
+        || !p.opportunities.windows(2).all(|w| w[1] >= w[0])
+        || !non_negative(&p.end_hangs)
+        || !non_negative(&p.start_hangs)
+        || !protrusions_ok(&p.start_protrusions)
+        || !protrusions_ok(&p.end_protrusions)
+    {
         return Err(Invalid::Measure);
     }
     if o.lines == Some(LineCount::Exactly(0)) {
@@ -101,7 +137,8 @@ fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergen
     finish(out, p, o);
     let remaining = out.residual;
     let failure = if remaining.abs() > 0.01 { overflow_cost(remaining, if remaining < 0.0 { o.mode } else { Mode::Strict }) } else { 0.0 };
-    out.cost = 1.0 + strain * if delta < 0.0 { o.compression_penalty } else { 1.0 } + failure + ending;
+    let max_cost = max_line_cost(p.len());
+    out.cost = (1.0 + strain * if delta < 0.0 { o.compression_penalty } else { 1.0 } + failure + ending).min(max_cost);
     if o.mode == Mode::Balanced && o.emergency_stretch > 0.0 && !emergency && (delta > capacity * CUBE_ROOT_2 + 0.01 || remaining.abs() > 0.01) {
         out.cost = f64::INFINITY;
     }
@@ -210,9 +247,21 @@ fn cheapest(costs: &[f64], from: usize, count: usize) -> usize {
 pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Invalid> {
     let widths = validate(p, measure, o)?;
     let n = p.len();
+    let cap_lines = match o.lines {
+        Some(LineCount::Exactly(k)) if k <= n => k,
+        _ => n,
+    };
+    let widths = &widths[..widths.len().min(cap_lines.max(1))];
     let s = Shape::new(widths, o, target(p, widths, o));
-    let mut costs = vec![f64::INFINITY; (n + 1) * s.states];
-    let mut previous = vec![0usize; costs.len()];
+    let cells = (n + 1).checked_mul(s.states).ok_or(Invalid::Measure)?;
+    let max_cost = max_line_cost(n);
+    let adjacent_penalty = o.adjacent_penalty.min(max_cost);
+    let mut costs = Vec::new();
+    costs.try_reserve_exact(cells).map_err(|_| Invalid::Measure)?;
+    costs.resize(cells, f64::INFINITY);
+    let mut previous = Vec::new();
+    previous.try_reserve_exact(cells).map_err(|_| Invalid::Measure)?;
+    previous.resize(cells, 0usize);
     let mut reachable = vec![0usize; n + 1];
     let mut candidates = 0;
     let mut scratch = Line::default();
@@ -251,7 +300,7 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
                     for fitness in 0..s.fitnesses {
                         let source = base + fitness;
                         let jump = start > 0 && (fitness as i32 - scratch.fitness as i32).abs() > 1;
-                        let cost = costs[source] + scratch.cost + if jump { o.adjacent_penalty } else { 0.0 };
+                        let cost = costs[source] + scratch.cost + if jump { adjacent_penalty } else { 0.0 };
                         if cost < costs[target] {
                             costs[target] = cost;
                             previous[target] = source;
@@ -271,7 +320,7 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
                     tight = tight.max(costs[end * s.states + l * s.fitnesses]);
                     l += 1;
                 }
-                if monotone && bound < -0.01 && ((!emergency && balanced_first) || 1.0 + overflow_cost(bound, o.mode) >= tight) {
+                if monotone && bound < -0.01 && ((!emergency && balanced_first) || (1.0 + overflow_cost(bound, o.mode)).min(max_cost) >= tight) {
                     break;
                 }
             }
@@ -300,7 +349,7 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
         let mut line = Line::default();
         fit(p, start, end, s.width(source % s.states / s.fitnesses), o, emergency, &mut line);
         if start > 0 && ((source % s.fitnesses) as i32 - line.fitness as i32).abs() > 1 {
-            line.cost += o.adjacent_penalty;
+            line.cost += adjacent_penalty;
         }
         lines.push(line);
         slot = source;

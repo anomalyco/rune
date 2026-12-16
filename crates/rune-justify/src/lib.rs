@@ -119,7 +119,7 @@ pub enum Invalid {
 /// A word may hold stretchable spaces of its own that never break (a no-break space, a space
 /// inside inline code): they count toward its natural width and take the line's spacing too.
 /// With one opportunity per gap and none inside words, this is exactly Justice's model.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Paragraph {
     /// Prefix sums of word widths (`n + 1`).
     widths: Vec<f64>,
@@ -139,10 +139,27 @@ pub struct Paragraph {
     space: f64,
 }
 
+impl Default for Paragraph {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
 impl Paragraph {
     /// An empty paragraph whose spaces are `space` wide.
     pub fn new(space: f64) -> Self {
-        Self { widths: vec![0.0], characters: vec![0.0], inner: vec![0.0], space, ..Self::default() }
+        Self {
+            widths: vec![0.0],
+            characters: vec![0.0],
+            inner: vec![0.0],
+            gaps: Vec::new(),
+            opportunities: Vec::new(),
+            end_hangs: Vec::new(),
+            start_hangs: Vec::new(),
+            start_protrusions: None,
+            end_protrusions: None,
+            space,
+        }
     }
 
     /// Words split at ASCII whitespace, measured by `measure` (as Justice's `prepare` does for
@@ -166,10 +183,12 @@ impl Paragraph {
             p.push_word(width, char_count as f64, 0);
             let n = p.len() - 1;
             if end.len() < word.len() {
-                p.end_hangs[n] = measure(&word[end.len()..]).min(width);
+                let hang = measure(&word[end.len()..]);
+                p.end_hangs[n] = if hang.is_finite() { hang.min(width.max(0.0)) } else { hang };
             }
             if let Some(q) = start_quote {
-                p.start_hangs[n] = measure(q.encode_utf8(&mut [0; 4])).min(width);
+                let open = measure(q.encode_utf8(&mut [0; 4]));
+                p.start_hangs[n] = if open.is_finite() { open.min(width.max(0.0)) } else { open };
             }
         }
         p
@@ -179,47 +198,80 @@ impl Paragraph {
     /// stretchable spaces that never break. Between two words, call [`Self::push_gap`].
     pub fn push_word(&mut self, width: f64, characters: f64, inner: usize) {
         let n = self.len();
-        debug_assert!(n == 0 || self.gaps.len() == n + 1, "push_gap between words");
         if n == 0 {
             self.gaps.push(0.0);
             self.opportunities.push(0.0);
+        } else {
+            if self.gaps.len() == n {
+                let gap = self.gaps[n - 1];
+                self.gaps.push(gap);
+            }
+            if self.opportunities.len() == n {
+                let opp = self.opportunities[n - 1];
+                self.opportunities.push(opp);
+            }
         }
         self.widths.push(self.widths[n] + width);
         self.characters.push(self.characters[n] + characters);
         self.inner.push(self.inner[n] + inner as f64);
         self.end_hangs.push(0.0);
         self.start_hangs.push(0.0);
+        if let Some(start) = &mut self.start_protrusions {
+            if start.len() == n {
+                start.push(0.0);
+            }
+        }
+        if let Some(end) = &mut self.end_protrusions {
+            if end.len() == n {
+                end.push(0.0);
+            }
+        }
     }
 
     /// Adds the gap after the last word: `width` wide, holding `opportunities` spaces.
     pub fn push_gap(&mut self, width: f64, opportunities: usize) {
         let n = self.len();
-        debug_assert!(n > 0 && self.gaps.len() == n, "a gap goes between words");
-        self.gaps.push(self.gaps[n - 1] + width);
-        self.opportunities.push(self.opportunities[n - 1] + opportunities as f64);
+        if n == 0 {
+            return;
+        }
+        if self.gaps.len() == n {
+            let gap = self.gaps[n - 1];
+            self.gaps.push(gap + width);
+        } else if let Some(gap) = self.gaps.last_mut() {
+            *gap += width;
+        }
+        if self.opportunities.len() == n {
+            let opp = self.opportunities[n - 1];
+            self.opportunities.push(opp + opportunities as f64);
+        } else if let Some(opp) = self.opportunities.last_mut() {
+            *opp += opportunities as f64;
+        }
     }
 
     /// Lets word `i`'s trailing punctuation (`hang` pixels) sit past the right margin.
     pub fn set_end_hang(&mut self, i: usize, hang: f64) {
-        self.end_hangs[i] = hang;
+        if let Some(slot) = self.end_hangs.get_mut(i) {
+            *slot = hang;
+        }
     }
 
     /// Lets word `i`'s leading quote (`open` pixels) sit past the left margin.
     pub fn set_start_hang(&mut self, i: usize, open: f64) {
-        self.start_hangs[i] = open;
+        if let Some(slot) = self.start_hangs.get_mut(i) {
+            *slot = open;
+        }
     }
 
     /// Font-measured optical margins per word, in pixels: `start` replaces the quote-only
     /// opening, `end` combines with punctuation hanging by taking the larger.
     pub fn set_protrusions(&mut self, start: Vec<f64>, end: Vec<f64>) {
-        debug_assert!(start.len() == self.len() && end.len() == self.len());
         self.start_protrusions = Some(start);
         self.end_protrusions = Some(end);
     }
 
     /// How many words it holds.
     pub fn len(&self) -> usize {
-        self.widths.len() - 1
+        self.widths.len().saturating_sub(1)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -239,16 +291,28 @@ impl Paragraph {
 
     /// The natural width of words `start..end` and the gaps between them.
     pub fn natural(&self, start: usize, end: usize) -> f64 {
+        let end = end.min(self.len());
+        if start >= end {
+            return 0.0;
+        }
         self.widths[end] - self.widths[start] + self.gaps[end - 1] - self.gaps[start]
     }
 
     /// The stretchable spaces on a line of words `start..end`, those inside its words included.
     pub fn opportunities(&self, start: usize, end: usize) -> f64 {
+        let end = end.min(self.len());
+        if start >= end {
+            return 0.0;
+        }
         self.opportunities[end - 1] - self.opportunities[start] + self.inner[end] - self.inner[start]
     }
 
     /// The characters on a line of words `start..end`, counting each gap as one.
     fn characters(&self, start: usize, end: usize) -> f64 {
+        let end = end.min(self.len());
+        if start >= end {
+            return 0.0;
+        }
         self.characters[end] - self.characters[start] + (end - start - 1) as f64
     }
 }
