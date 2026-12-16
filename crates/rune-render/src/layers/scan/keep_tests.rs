@@ -60,6 +60,7 @@ fn glyph_inst(x: f32, y: f32) -> Instance {
 }
 
 fn inline_layer(bounds: [f32; 4], clip: [f32; 4]) -> Instance {
+    crate::layers::register_layer_effects();
     Instance::begin_layer(bounds, clip, LayerSpec::default())
 }
 
@@ -99,6 +100,7 @@ fn inline_only_scrollport_reuses_layer_plan_and_updates_moved_inline_scissor_cli
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
         return;
     };
@@ -272,6 +274,7 @@ fn mixed_untouched_isolated_prefix_and_scrolled_inline_tail_reuses_layer_plan() 
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
         return;
     };
@@ -325,6 +328,7 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
         return;
     };

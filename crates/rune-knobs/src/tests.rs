@@ -270,11 +270,11 @@ fn group_step_keybinds_use_ctrl_alt_on_mac_and_ctrl_alt_shift_elsewhere() {
     };
     let win_prev = KeyEvent {
         key: Key::Text("{".into()),
-        mods: Mods { ctrl: true, alt: true, cmd: true, shift: true, ..Mods::default() },
+        mods: Mods { ctrl: true, alt: true, cmd: false, shift: true, ..Mods::default() },
     };
     let win_next = KeyEvent {
         key: Key::Text("}".into()),
-        mods: Mods { ctrl: true, alt: true, cmd: true, shift: true, ..Mods::default() },
+        mods: Mods { ctrl: true, alt: true, cmd: false, shift: true, ..Mods::default() },
     };
 
     assert!(prev.matches_on(&mac_prev, KeyPlatform::Mac));

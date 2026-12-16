@@ -436,6 +436,7 @@ fn enabling_motion_trace_materializes_all_resting_nodes() {
     assert_eq!(scene.materialized_len(), 2);
     let out = scene.frame_at(1.0 / 60.0);
     assert_eq!(out.changed.len(), 2);
+    drop(scene.take_trace());
     assert!(!buf.contents().is_empty());
 }
 

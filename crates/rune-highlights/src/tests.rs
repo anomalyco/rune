@@ -650,7 +650,7 @@ fn standalone_highlight_session_tracks_heap_gauge_and_ungauged_skips_it() {
     assert_eq!(ungauged.leased_bytes(), 0);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn generated_highlights_matches_vendored_wasm_and_translator() {
     use std::fmt::Write as _;
