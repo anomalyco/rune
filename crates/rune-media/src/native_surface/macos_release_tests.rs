@@ -20,31 +20,28 @@ fn bgra_solid(width: u32, height: u32, bgra: [u8; 4]) -> ByteFrame {
 }
 
 fn create_iosurface_cv(width: usize, height: usize, pixel_format: u32) -> CFRetained<CVPixelBuffer> {
-    let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+    // SAFETY: empty key/value slices contain no invalid CoreFoundation pointers.
+    let empty = unsafe { CFDictionary::from_pairs(&[], &[]) };
+    let metal = CFBoolean::from_bool(true);
     // SAFETY: `kCVPixelBufferIOSurfacePropertiesKey` and `kCVPixelBufferMetalCompatibilityKey`
-    // are immutable static `CFString` constants.
+    // are immutable static `CFStringRef` constants; `empty` and `metal` are live CF objects.
     let attrs = unsafe {
-        CFDictionary::<CFString, CFType>::from_slices(
-            &[kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey],
-            &[AsRef::<CFType>::as_ref(&*empty), CFBoolean::new(true).as_ref()],
+        CFDictionary::from_pairs(
+            &[kCVPixelBufferIOSurfacePropertiesKey.cast(), kCVPixelBufferMetalCompatibilityKey.cast()],
+            &[empty.as_type_ref(), metal.as_type_ref()],
         )
     };
-    let mut raw = null_mut();
-    // SAFETY: `width`, `height`, and `attrs` are valid, and `raw` is a valid aligned out-pointer.
-    let status = unsafe {
-        CVPixelBufferCreate(None, width, height, pixel_format, Some(attrs.as_opaque()), NonNull::from(&mut raw))
-    };
-    assert_eq!(status, 0, "CVPixelBufferCreate({pixel_format:#x}) failed with {status}");
-    // SAFETY: `CVPixelBufferCreate` returned 0 and transferred ownership of a retained `CVPixelBuffer`.
-    unsafe { CFRetained::from_raw(NonNull::new(raw).expect("non-null CVPixelBuffer")) }
+    // SAFETY: `width`, `height`, and `attrs` are valid CoreVideo pixel-buffer attributes.
+    unsafe { CVPixelBuffer::create(width, height, pixel_format, Some(&attrs)) }
+        .unwrap_or_else(|status| panic!("CVPixelBufferCreate({pixel_format:#x}) failed with {status}"))
 }
 
 fn fill_bgra_cv(cv: &CVPixelBuffer, width: usize, height: usize, bgra: [u8; 4]) {
     // SAFETY: caller ensures `cv` is no longer read by any GPU submission before locking for CPU write.
     unsafe {
-        assert_eq!(CVPixelBufferLockBaseAddress(cv, CVPixelBufferLockFlags(0)), 0, "lock BGRA CVPixelBuffer");
-        let ptr = CVPixelBufferGetBaseAddress(cv).cast::<u8>();
-        let stride = CVPixelBufferGetBytesPerRow(cv);
+        assert_eq!(cv.lock_base_address(CVPixelBufferLockFlags(0)), 0, "lock BGRA CVPixelBuffer");
+        let ptr = cv.base_address().cast::<u8>();
+        let stride = cv.bytes_per_row();
         assert!(!ptr.is_null() && stride >= width * 4, "invalid BGRA mapping: stride={stride}");
         for y in 0..height {
             let row = ptr.add(y * stride);
@@ -52,7 +49,7 @@ fn fill_bgra_cv(cv: &CVPixelBuffer, width: usize, height: usize, bgra: [u8; 4]) 
                 std::ptr::copy_nonoverlapping(bgra.as_ptr(), row.add(x * 4), 4);
             }
         }
-        CVPixelBufferUnlockBaseAddress(cv, CVPixelBufferLockFlags(0));
+        let _ = cv.unlock_base_address(CVPixelBufferLockFlags(0));
     }
 }
 
@@ -209,7 +206,7 @@ fn superseded_cleared_dropped_and_invalid_pixel_buffers_release_immediately() {
     let bad_released = Arc::new(AtomicBool::new(false));
     let bad_flag = bad_released.clone();
     // SAFETY: `bad_cv` is a live immutable `CVPixelBuffer` for this call.
-    let bad_pb = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&bad_cv).as_ptr().cast()) }
+    let bad_pb = unsafe { PixelBuffer::from_raw(bad_cv.as_mut_ptr().cast()) }
         .unwrap()
         .on_release(move || bad_flag.store(true, Ordering::SeqCst));
     let surface = NativeSurface::new();
@@ -517,7 +514,7 @@ fn assert_three_surface_pool_recycles_cleanly(gpu: Gpu) {
         let rel_count = total_released.clone();
         let return_tx = pool_tx.clone();
         // SAFETY: `slots[slot_idx]` is live, just finished CPU fill, and stays immutable until `on_release` runs.
-        let pb = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&slots[slot_idx]).as_ptr().cast()) }
+        let pb = unsafe { PixelBuffer::from_raw(slots[slot_idx].as_mut_ptr().cast()) }
             .unwrap()
             .on_release(move || {
                 assert!(!fired.swap(true, Ordering::SeqCst), "frame {seq} released twice");

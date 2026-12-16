@@ -282,27 +282,18 @@ fn sequential_reader_matches_image_generator_srgb_pixels() {
 #[test]
 fn non_iosurface_bt709_bgra_converts_to_srgb_pixels() {
     use crate::native_surface::{ColorGamut, Transfer};
-    use objc2_core_foundation::CFRetained;
-    use objc2_core_video::{
-        CVAttachmentMode, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
-        CVPixelBufferGetBytesPerRow, CVPixelBufferGetIOSurface, CVPixelBufferLockBaseAddress,
-        CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimariesKey,
+    use rune_objc::core_video::{
+        CVAttachmentMode, CVPixelBuffer, CVPixelBufferLockFlags, kCVImageBufferColorPrimariesKey,
         kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunctionKey,
         kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey,
         kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelFormatType_32BGRA,
     };
-    use std::ptr::{NonNull, null_mut};
 
     let (w, h) = (4usize, 4usize);
-    let mut raw = null_mut();
-    // SAFETY: `w`, `h`, and `raw` are valid; `None` attributes produce a CPU-only non-IOSurface buffer.
-    let status = unsafe {
-        CVPixelBufferCreate(None, w, h, kCVPixelFormatType_32BGRA, None, NonNull::from(&mut raw))
-    };
-    assert_eq!(status, 0, "CVPixelBufferCreate failed ({status})");
-    // SAFETY: `CVPixelBufferCreate` succeeded and returned a retained `CVPixelBuffer`.
-    let cv = unsafe { CFRetained::from_raw(NonNull::new(raw).expect("non-null CVPixelBuffer")) };
-    assert!(CVPixelBufferGetIOSurface(Some(&cv)).is_none(), "expected non-IOSurface buffer");
+    // SAFETY: `w` and `h` are valid; `None` attributes produce a CPU-only non-IOSurface buffer.
+    let cv = unsafe { CVPixelBuffer::create(w, h, kCVPixelFormatType_32BGRA, None) }
+        .unwrap_or_else(|status| panic!("CVPixelBufferCreate failed ({status})"));
+    assert!(cv.iosurface().is_none(), "expected non-IOSurface buffer");
 
     let mid_gray = [128u8, 128, 128, 255];
     let mut raw_pixels = Vec::with_capacity(w * h * 4);
@@ -311,27 +302,27 @@ fn non_iosurface_bt709_bgra_converts_to_srgb_pixels() {
     }
     // SAFETY: `cv` is uniquely owned and locked for CPU writes for `h` rows of `stride >= w * 4`.
     unsafe {
-        assert_eq!(CVPixelBufferLockBaseAddress(&cv, CVPixelBufferLockFlags(0)), 0);
-        let base = CVPixelBufferGetBaseAddress(&cv).cast::<u8>();
-        let stride = CVPixelBufferGetBytesPerRow(&cv);
+        assert_eq!(cv.lock_base_address(CVPixelBufferLockFlags(0)), 0);
+        let base = cv.base_address().cast::<u8>();
+        let stride = cv.bytes_per_row();
         assert!(!base.is_null() && stride >= w * 4);
         for y in 0..h {
             std::ptr::copy_nonoverlapping(raw_pixels.as_ptr().add(y * w * 4), base.add(y * stride), w * 4);
         }
-        CVPixelBufferUnlockBaseAddress(&cv, CVPixelBufferLockFlags(0));
+        let _ = cv.unlock_base_address(CVPixelBufferLockFlags(0));
         cv.set_attachment(
             kCVImageBufferColorPrimariesKey,
-            kCVImageBufferColorPrimaries_ITU_R_709_2.as_ref(),
+            kCVImageBufferColorPrimaries_ITU_R_709_2.cast(),
             CVAttachmentMode::ShouldPropagate,
         );
         cv.set_attachment(
             kCVImageBufferTransferFunctionKey,
-            kCVImageBufferTransferFunction_ITU_R_709_2.as_ref(),
+            kCVImageBufferTransferFunction_ITU_R_709_2.cast(),
             CVAttachmentMode::ShouldPropagate,
         );
         cv.set_attachment(
             kCVImageBufferYCbCrMatrixKey,
-            kCVImageBufferYCbCrMatrix_ITU_R_709_2.as_ref(),
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2.cast(),
             CVAttachmentMode::ShouldPropagate,
         );
     }

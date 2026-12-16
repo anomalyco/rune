@@ -3,9 +3,9 @@
 use super::{ControllerHandle, PipController, PipSlot, is_supported, sync};
 use crate::lock::lock;
 use crate::video::macos::pip_state::{PipEffect, PipEvent, PipPhase, can_enter_pip_gate};
-use crate::video::macos::{Objects, park};
+use crate::video::macos::{MainThreadMarker, Objects, park};
 use crate::video::{Kind, Shared, playback_enabled};
-use objc2::{MainThreadMarker, msg_send};
+use rune_objc::msg_send;
 use rune_core::machine::Effects;
 use rune_core::main_queue::on_main;
 use std::sync::Arc;
@@ -235,7 +235,7 @@ fn dispatch_controller(shared: &Arc<Shared>, handle: &ControllerHandle, start: b
     if start {
         // SAFETY: main thread, no clip locks held; `controller` is retained.
         unsafe {
-            let _: () = msg_send![&*handle.controller, startPictureInPicture];
+            let _: () = msg_send![&handle.controller, startPictureInPicture];
         }
     } else {
         sync::stop_controller(shared, handle);

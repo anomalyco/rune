@@ -11,21 +11,18 @@ use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 use crate::video::foreign;
 use crate::video::thumbnails::{DecodedFrame, ThumbnailPrecision};
 use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta, VirtualFrameRequest, VirtualPicture};
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
 #[cfg(target_os = "macos")]
-use objc2_av_foundation::AVURLAssetShouldSupportAliasDataReferencesKey;
-use objc2_av_foundation::{
-    AVAsset, AVAssetImageGenerator, AVAssetReferenceRestrictions, AVMediaTypeAudio, AVMediaTypeVideo, AVURLAsset,
-    AVURLAssetReferenceRestrictionsKey,
+use rune_objc::av_foundation::AVURLAssetShouldSupportAliasDataReferencesKey;
+use rune_objc::av_foundation::{
+    AVAsset, AVAssetImageGenerator, AVAssetReferenceRestrictions, AVAssetTrack, AVMediaTypeAudio,
+    AVMediaTypeVideo, AVURLAsset, AVURLAssetReferenceRestrictionsKey,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
-    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
+use rune_objc::core_graphics::{
+    CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
 };
-use objc2_core_media::{CMTime, CMTimeFlags, kCMTimePositiveInfinity};
-use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use rune_objc::core_media::CMTime;
+use rune_objc::foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, CfRef, Retained, autoreleasepool};
 use rune_image::ColorGamut;
 use std::borrow::Cow;
 
@@ -115,14 +112,14 @@ fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {
                 return Err(format!("not a file: {}", path.display()));
             }
             let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-            Ok(NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())))
+            Ok(NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy())))
         }
         MediaSource::Stream(stream) => {
             Err(format!("in-memory {} media is opened by its stream loader", stream.ext()))
         }
         MediaSource::Url(url) => {
-            let parsed = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(|| format!("invalid URL: {url}"))?;
-            if parsed.isFileURL()
+            let parsed = NSURL::with_string(&NSString::from_str(url)).ok_or_else(|| format!("invalid URL: {url}"))?;
+            if parsed.is_file_url()
                 && let Some(host) = parsed.host()
             {
                 let host = host.to_string();
@@ -141,34 +138,32 @@ fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {
 /// read other local files.
 fn local_asset(url: &NSURL) -> Retained<AVURLAsset> {
     let restrictions = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.0);
-    let restrictions: &AnyObject = &restrictions;
     #[cfg(target_os = "macos")]
     let options = {
         let aliases = NSNumber::new_bool(false);
-        let aliases: &AnyObject = &aliases;
         // SAFETY: `AVURLAssetReferenceRestrictionsKey` (macOS 10.7+) and
         // `AVURLAssetShouldSupportAliasDataReferencesKey` (macOS 10.10+) are immutable static
-        // AVFoundation string constants, and the values are live `NSNumber` objects.
+        // AVFoundation `NSString *` constants, and the values are live `NSNumber` objects.
         unsafe {
-            NSDictionary::<NSString, AnyObject>::from_slices(
+            NSDictionary::from_pairs(
                 &[AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey],
-                &[restrictions, aliases],
+                &[restrictions.as_objc_ptr().cast_const(), aliases.as_objc_ptr().cast_const()],
             )
         }
     };
     #[cfg(target_os = "ios")]
     let options = {
         // SAFETY: `AVURLAssetReferenceRestrictionsKey` (iOS 5.0+) is an immutable static
-        // AVFoundation string constant, and `restrictions` is a live `NSNumber` object.
+        // AVFoundation `NSString *` constant, and `restrictions` is a live `NSNumber` object.
         unsafe {
-            NSDictionary::<NSString, AnyObject>::from_slices(
+            NSDictionary::from_pairs(
                 &[AVURLAssetReferenceRestrictionsKey],
-                &[restrictions],
+                &[restrictions.as_objc_ptr().cast_const()],
             )
         }
     };
     // SAFETY: `url` is a live `NSURL` and `options` is a live `NSDictionary` of AVURLAsset options.
-    unsafe { AVURLAsset::URLAssetWithURL_options(url, Some(&options)) }
+    unsafe { AVURLAsset::with_url_options(url, Some(&options)) }
 }
 
 pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<StreamAsset, String> {
@@ -176,22 +171,25 @@ pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Resul
         return stream::open(stream);
     }
     let url = url(source)?;
-    if matches!(source, MediaSource::File(_)) || url.isFileURL() {
+    if matches!(source, MediaSource::File(_)) || url.is_file_url() {
         return Ok(StreamAsset::plain(local_asset(&url)));
     }
     if headers.is_empty() {
-        // SAFETY: `url` is a live `NSURL` and `URLAssetWithURL_options` accepts `None` for options.
-        return Ok(StreamAsset::plain(unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) }));
+        // SAFETY: `url` is a live `NSURL` and `with_url_options` accepts `None` for options.
+        return Ok(StreamAsset::plain(unsafe { AVURLAsset::with_url_options(&url, None) }));
     }
     let names: Vec<_> = headers.iter().map(|(name, _)| NSString::from_str(name)).collect();
     let values: Vec<_> = headers.iter().map(|(_, value)| NSString::from_str(value)).collect();
-    let fields = NSDictionary::from_slices(&names.iter().map(|n| &**n).collect::<Vec<_>>(), &values.iter().map(|v| &**v).collect::<Vec<_>>());
+    let name_ptrs: Vec<*const AnyObject> = names.iter().map(NSString::as_objc_ptr).collect();
+    let value_ptrs: Vec<*const AnyObject> = values.iter().map(NSString::as_objc_ptr).collect();
+    // SAFETY: `name_ptrs` and `value_ptrs` point to live `NSString` instances owned by `names` and `values`.
+    let fields = unsafe { NSDictionary::from_pairs(&name_ptrs, &value_ptrs) };
     // Long-standing and widely used, though missing from AVFoundation's headers.
     let key = NSString::from_str("AVURLAssetHTTPHeaderFieldsKey");
-    let fields: &AnyObject = &fields;
-    let options = NSDictionary::<NSString, AnyObject>::from_slices(&[&*key], &[fields]);
+    // SAFETY: `key` is a live `NSString` and `fields` is a live `NSDictionary`.
+    let options = unsafe { NSDictionary::from_pairs(&[key.as_objc_ptr()], &[fields.as_objc_ptr().cast_const()]) };
     // SAFETY: `url` is a live `NSURL` and `options` is a live `NSDictionary` of HTTP header fields.
-    Ok(StreamAsset::plain(unsafe { AVURLAsset::URLAssetWithURL_options(&url, Some(&options)) }))
+    Ok(StreamAsset::plain(unsafe { AVURLAsset::with_url_options(&url, Some(&options)) }))
 }
 
 /// Opens a clip and reads its facts, blocking. Audio AVFoundation can't read plays from a WAV
@@ -274,22 +272,31 @@ fn decode_foreign(source: &MediaSource, headers: &[(String, String)], sniff: boo
 
 /// A clip's bytes: a file read, or a blocking fetch with its request headers.
 #[cfg(feature = "ogg-audio")]
-#[allow(deprecated)] // NSURLConnection's synchronous load is what a worker or headless run wants.
 fn fetch(source: &MediaSource, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
-    use objc2_foundation::{NSHTTPURLResponse, NSMutableURLRequest, NSURLConnection};
+    use rune_objc::class;
+    use rune_objc::foundation::{NSHTTPURLResponse, NSMutableURLRequest, NSURLConnection};
     match source {
         MediaSource::File(path) => return std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display())),
         MediaSource::Stream(stream) => return stream.read_to_end().map_err(|e| format!("can't read the media stream: {e}")),
         MediaSource::Url(_) => {}
     }
-    let request = NSMutableURLRequest::requestWithURL(&*url(source)?);
+    let request_url = url(source)?;
+    let request = NSMutableURLRequest::with_url(&request_url);
     for (name, value) in headers {
-        request.setValue_forHTTPHeaderField(Some(&NSString::from_str(value)), &NSString::from_str(name));
+        request.set_value_for_http_header_field(Some(&NSString::from_str(value)), &NSString::from_str(name));
     }
-    let mut response = None;
-    let data = NSURLConnection::sendSynchronousRequest_returningResponse_error(&request, Some(&mut response))
-        .map_err(|e| e.localizedDescription().to_string())?;
-    let status = response.and_then(|r| r.downcast::<NSHTTPURLResponse>().ok()).map(|r| r.statusCode());
+    let (data, response) = NSURLConnection::send_synchronous_request(&request).map_err(|e| {
+        e.map_or_else(|| "request failed".to_owned(), |e| e.localized_description().to_string())
+    })?;
+    let status = response.and_then(|r| {
+        if r.is_kind_of_class(class!(NSHTTPURLResponse)) {
+            // SAFETY: verified above that `r` is an instance of `NSHTTPURLResponse`.
+            let http = unsafe { &*r.as_ptr().cast::<NSHTTPURLResponse>() };
+            Some(http.status_code())
+        } else {
+            None
+        }
+    });
     if let Some(status) = status.filter(|s| !(200..300).contains(s)) {
         return Err(format!("HTTP {status}"));
     }
@@ -298,57 +305,67 @@ fn fetch(source: &MediaSource, headers: &[(String, String)]) -> Result<Vec<u8>, 
 
 /// Whether `t` is valid and finite (neither invalid, indefinite, nor infinite; `CMTIME_IS_NUMERIC`).
 pub(super) fn is_numeric(t: CMTime) -> bool {
-    t.flags.contains(CMTimeFlags::Valid) && !t.flags.intersects(CMTimeFlags::ImpliedValueFlagsMask)
+    t.is_numeric()
 }
 
 pub(super) fn seconds(t: CMTime) -> f64 {
-    // SAFETY: `CMTimeGetSeconds` accepts any `CMTime` value and returns non-finite for invalid times.
-    let s = unsafe { t.seconds() };
+    let s = t.seconds();
     if s.is_finite() { s } else { 0.0 }
 }
 pub(super) fn cm(seconds: f64) -> CMTime {
-    // SAFETY: `CMTimeMakeWithSeconds` accepts any `f64` and a positive timescale (`600_000`).
-    unsafe { CMTime::with_seconds(seconds, 600_000) }
+    CMTime::with_seconds(seconds, 600_000)
 }
 pub(super) fn zero() -> CMTime {
-    CMTime { value: 0, timescale: 1, flags: CMTimeFlags::Valid, epoch: 0 }
+    CMTime::ZERO
 }
 pub(super) fn positive_infinity() -> CMTime {
-    // SAFETY: `kCMTimePositiveInfinity` is an immutable static CoreMedia `CMTime` constant.
-    unsafe { kCMTimePositiveInfinity }
+    CMTime::POSITIVE_INFINITY
 }
 pub(super) fn same_cm(a: CMTime, b: CMTime) -> bool {
-    // SAFETY: `CMTimeCompare` accepts any two `CMTime` values.
-    unsafe { a.compare(b) == 0 }
+    a.compare(b) == 0
+}
+
+/// Returns the first retained [`AVAssetTrack`] matching a static `AVMediaType*` string constant.
+///
+/// # Safety
+/// `media_type` must be null or a valid `NSString *` constant (such as `AVMediaTypeVideo`).
+pub(super) unsafe fn first_track(
+    asset: &AVAsset,
+    media_type: *const AnyObject,
+) -> Option<Retained<AVAssetTrack>> {
+    // SAFETY: forwarded from caller.
+    let media_type = unsafe { NSString::retain_ptr(media_type) }?;
+    let first = asset.tracks_with_media_type(&media_type).object_at_index(0)?;
+    // SAFETY: `-[AVAsset tracksWithMediaType:]` yields `AVAssetTrack` instances.
+    Some(unsafe { first.cast::<AVAssetTrack>() })
 }
 
 /// Blocks until the asset's tracks load (a network fetch for URLs).
-#[allow(deprecated)] // The synchronous loaders are what a worker or headless run wants.
 pub(super) fn meta(asset: &AVURLAsset, kind: Kind) -> Result<Meta, String> {
-    let duration = || {
-        // SAFETY: `asset` is a live `AVURLAsset` queried synchronously on a worker or headless thread.
-        seconds(unsafe { asset.duration() })
-    };
+    let duration = || seconds(asset.duration());
     if kind == Kind::Audio {
-        // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation string constant.
-        let audio = unsafe { AVMediaTypeAudio }.ok_or("AVMediaTypeAudio unavailable")?;
-        // SAFETY: `asset` is a live `AVURLAsset` and `audio` is the static `AVMediaTypeAudio` constant.
-        if unsafe { asset.tracksWithMediaType(audio) }.firstObject().is_none() {
+        // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation `NSString *` constant.
+        let audio = unsafe { AVMediaTypeAudio };
+        if audio.is_null() {
+            return Err("AVMediaTypeAudio unavailable".into());
+        }
+        // SAFETY: `audio` is the non-null static `AVMediaTypeAudio` constant.
+        if unsafe { first_track(asset, audio) }.is_none() {
             return Err("no playable audio track (unreachable, or a format AVFoundation can't read)".into());
         }
         return Ok(Meta { duration: duration(), size: None, frame: None, sound: true });
     }
-    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation string constant.
-    let video = unsafe { AVMediaTypeVideo }.ok_or("AVMediaTypeVideo unavailable")?;
-    // SAFETY: `asset` is a live `AVURLAsset` and `video` is the static `AVMediaTypeVideo` constant.
-    let tracks = unsafe { asset.tracksWithMediaType(video) };
-    let Some(track) = tracks.firstObject() else {
+    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation `NSString *` constant.
+    let video = unsafe { AVMediaTypeVideo };
+    if video.is_null() {
+        return Err("AVMediaTypeVideo unavailable".into());
+    }
+    // SAFETY: `video` is the non-null static `AVMediaTypeVideo` constant.
+    let Some(track) = (unsafe { first_track(asset, video) }) else {
         return Err("no playable video track".into());
     };
-    // SAFETY: `track` is a live `AVAssetTrack` retained from `tracks.firstObject()`.
-    let size = unsafe { track.naturalSize() };
-    // SAFETY: `track` is a live `AVAssetTrack` retained from `tracks.firstObject()`.
-    let t = unsafe { track.preferredTransform() };
+    let size = track.natural_size();
+    let t = track.preferred_transform();
     let w = (size.width * t.a + size.height * t.c).abs().round();
     let h = (size.width * t.b + size.height * t.d).abs().round();
     let frame = track_frame_duration(&track);
@@ -358,70 +375,51 @@ pub(super) fn meta(asset: &AVURLAsset, kind: Kind) -> Result<Meta, String> {
     Ok(Meta { duration: duration(), size: Some((w as u32, h as u32)), frame, sound: has_sound(asset) })
 }
 
-fn track_frame_duration(track: &objc2_av_foundation::AVAssetTrack) -> Option<f64> {
-    // SAFETY: `track` is a live `AVAssetTrack` retained from `tracksWithMediaType`.
-    let min = seconds(unsafe { track.minFrameDuration() });
+fn track_frame_duration(track: &AVAssetTrack) -> Option<f64> {
+    let min = seconds(track.min_frame_duration());
     if min.is_finite() && min > 0.0 {
         return Some(min);
     }
-    // SAFETY: `track` is a live `AVAssetTrack` retained from `tracksWithMediaType`.
-    let nominal = f64::from(unsafe { track.nominalFrameRate() });
+    let nominal = f64::from(track.nominal_frame_rate());
     (nominal.is_finite() && nominal > 0.0).then(|| 1.0 / nominal)
 }
 
 /// Container duration in seconds from the asset header, used as a fallback if
 /// `AVPlayerItem.duration` is still `kCMTimeIndefinite` on the first `ReadyToPlay` frame.
-#[allow(deprecated)] // As `meta`: fallback once the item is already ready to play.
 pub(super) fn asset_duration(asset: &AVAsset) -> f64 {
-    // SAFETY: `asset` is a live `AVAsset` accessed after its player item reached `ReadyToPlay`.
-    seconds(unsafe { asset.duration() })
+    seconds(asset.duration())
 }
 
 /// Nominal seconds per video frame from the first video track (`minFrameDuration`, else
 /// `1 / nominalFrameRate`), or `None` when the asset has no video track or no valid positive rate.
-#[allow(deprecated)] // As `meta`: the synchronous loader.
 pub(super) fn frame_duration(asset: &AVAsset) -> Option<f64> {
-    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation string constant.
-    let video = unsafe { AVMediaTypeVideo }?;
-    // SAFETY: `asset` is a live `AVAsset` and `video` is the static `AVMediaTypeVideo` constant.
-    let track = unsafe { asset.tracksWithMediaType(video) }.firstObject()?;
+    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation `NSString *` constant.
+    let track = unsafe { first_track(asset, AVMediaTypeVideo) }?;
     track_frame_duration(&track)
 }
 
 /// Whether the asset has a sound track. Blocks until its tracks load.
-#[allow(deprecated)] // As `meta`: the synchronous loader.
 pub(super) fn has_sound(asset: &AVAsset) -> bool {
-    // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation string constant.
-    unsafe { AVMediaTypeAudio }.is_some_and(|audio| {
-        // SAFETY: `asset` is a live `AVAsset` and `audio` is the static `AVMediaTypeAudio` constant.
-        unsafe { asset.tracksWithMediaType(audio) }.firstObject().is_some()
-    })
+    // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation `NSString *` constant.
+    unsafe { first_track(asset, AVMediaTypeAudio) }.is_some()
 }
 
 /// How the first video track's buffers turn upright. Blocks until tracks load; free once an
 /// item using the asset is ready to play.
-#[allow(deprecated)]
 pub(super) fn orient(asset: &AVAsset) -> Orient {
-    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation string constant.
-    let Some(video) = (unsafe { AVMediaTypeVideo }) else { return Orient::UP };
-    // SAFETY: `asset` is a live `AVAsset` and `video` is the static `AVMediaTypeVideo` constant.
-    let Some(track) = unsafe { asset.tracksWithMediaType(video) }.firstObject() else { return Orient::UP };
-    // SAFETY: `track` is a live `AVAssetTrack` retained from `tracksWithMediaType`.
-    let t = unsafe { track.preferredTransform() };
+    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation `NSString *` constant.
+    let Some(track) = (unsafe { first_track(asset, AVMediaTypeVideo) }) else { return Orient::UP };
+    let t = track.preferred_transform();
     Orient::from_transform(t.a, t.b, t.c, t.d)
 }
 
 pub(super) fn generator(asset: &AVURLAsset, max: Option<f64>) -> Retained<AVAssetImageGenerator> {
-    // SAFETY: `asset` is a live `AVURLAsset`.
-    let g = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(asset) };
-    // SAFETY: `g` is a newly created, uniquely owned `AVAssetImageGenerator` not yet decoding.
-    unsafe {
-        g.setAppliesPreferredTrackTransform(true);
-        g.setRequestedTimeToleranceBefore(zero());
-        g.setRequestedTimeToleranceAfter(zero());
-        if let Some(max) = max {
-            g.setMaximumSize(CGSize::new(max, max));
-        }
+    let g = AVAssetImageGenerator::with_asset(asset);
+    g.set_applies_preferred_track_transform(true);
+    g.set_requested_time_tolerance_before(zero());
+    g.set_requested_time_tolerance_after(zero());
+    if let Some(max) = max {
+        g.set_maximum_size(CGSize::new(max, max));
     }
     g
 }
@@ -434,7 +432,7 @@ pub(super) fn image(generator: &AVAssetImageGenerator, at: f64) -> Result<(ByteF
 /// Selects the destination colour gamut for `image`: Display P3 for wide-gamut RGB sources
 /// (Display P3, Rec.2020, etc.) and sRGB for sRGB, Rec.709, grayscale, or untagged images.
 fn image_gamut(image: &CGImage) -> ColorGamut {
-    if CGImage::color_space(Some(image)).is_some_and(|space| space.is_wide_gamut_rgb()) {
+    if image.color_space().is_some_and(|space| space.is_wide_gamut_rgb()) {
         ColorGamut::DisplayP3
     } else {
         ColorGamut::Srgb
@@ -444,22 +442,21 @@ fn image_gamut(image: &CGImage) -> ColorGamut {
 /// Draws `image` into an 8-bpc 32-bpp bitmap context configured with `info`, preserving wide-gamut
 /// RGB sources in Display P3 and non-wide-gamut sources in sRGB.
 fn draw_cgimage(image: &CGImage, info: u32) -> Result<(u32, u32, Vec<u8>, ColorGamut), String> {
-    let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+    let (w, h) = (image.width(), image.height());
     if w == 0 || h == 0 {
         return Err("decoded an empty frame".into());
     }
     let gamut = image_gamut(image);
     let mut bytes = vec![0u8; w * h * 4];
-    // SAFETY: `kCGColorSpaceDisplayP3` and `kCGColorSpaceSRGB` are immutable static CoreGraphics
-    // color space name constants.
-    let space_name = unsafe {
-        if gamut == ColorGamut::DisplayP3 { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB }
+    let space = if gamut == ColorGamut::DisplayP3 {
+        CGColorSpace::display_p3()
+    } else {
+        CGColorSpace::srgb()
     };
-    let space = CGColorSpace::with_name(Some(space_name));
     // SAFETY: `bytes` has length `w * h * 4` matching 8-bpc 32-bpp `info` with stride `w * 4`, and outlives `context`.
-    let context = unsafe { CGBitmapContextCreate(bytes.as_mut_ptr().cast(), w, h, 8, w * 4, space.as_deref(), info) }
+    let context = unsafe { CGContext::new_bitmap(bytes.as_mut_ptr().cast(), w, h, 8, w * 4, space.as_deref(), info) }
         .ok_or("CGBitmapContextCreate failed")?;
-    CGContext::draw_image(Some(&context), CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)), Some(image));
+    context.draw_image(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)), Some(image));
     drop(context);
     Ok((w as u32, h as u32, bytes, gamut))
 }
@@ -483,7 +480,7 @@ pub(super) fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
 }
 
 pub(in crate::video) fn probe(native: &mut Native, source: &MediaSource, headers: &[(String, String)], kind: Kind) -> Result<Meta, String> {
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let (stream_asset, meta) = open(source, headers, kind, &native.decoded)?;
         if kind == Kind::Video {
             native.virtual_reader = Some(VirtualReader::new(stream_asset, source)?);
@@ -511,8 +508,7 @@ pub(in crate::video) fn decode(
 pub(crate) fn test_frames(source: &MediaSource, at: f64) -> Result<(ByteFrame, ByteFrame, Orient), String> {
     let asset = asset(source, &[])?;
     let raw = generator(&asset, None);
-    // SAFETY: `raw` is a newly created, uniquely owned `AVAssetImageGenerator` not yet decoding.
-    unsafe { raw.setAppliesPreferredTrackTransform(false) };
+    raw.set_applies_preferred_track_transform(false);
     Ok((image(&generator(&asset, None), at)?.0, image(&raw, at)?.0, orient(&asset)))
 }
 
@@ -536,31 +532,27 @@ pub(in crate::video) fn open_thumbnails(
     if let Some(err) = unsupported_format(source, Kind::Video) {
         return Err(err);
     }
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let mut av_asset = asset(source, headers)?;
         let info = meta(&av_asset, Kind::Video)?;
-        // SAFETY: `av_asset` is a live `AVURLAsset` owned on this worker thread.
-        let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&av_asset) };
-        // SAFETY: `generator` is newly created, uniquely owned, and not yet decoding.
-        unsafe {
-            generator.setAppliesPreferredTrackTransform(true);
-            match precision {
-                ThumbnailPrecision::Exact => {
-                    generator.setRequestedTimeToleranceBefore(zero());
-                    generator.setRequestedTimeToleranceAfter(zero());
-                }
-                ThumbnailPrecision::NearestKeyframe => {
-                    generator.setRequestedTimeToleranceBefore(positive_infinity());
-                    generator.setRequestedTimeToleranceAfter(positive_infinity());
-                }
+        let generator = AVAssetImageGenerator::with_asset(&av_asset);
+        generator.set_applies_preferred_track_transform(true);
+        match precision {
+            ThumbnailPrecision::Exact => {
+                generator.set_requested_time_tolerance_before(zero());
+                generator.set_requested_time_tolerance_after(zero());
             }
-            // Only cap maximumSize when natural dimensions exceed max_size so AVFoundation never upscales.
-            if let Some((nw, nh)) = info.size
-                && nw.max(nh) > max_size
-            {
-                let max = f64::from(max_size);
-                generator.setMaximumSize(CGSize::new(max, max));
+            ThumbnailPrecision::NearestKeyframe => {
+                generator.set_requested_time_tolerance_before(positive_infinity());
+                generator.set_requested_time_tolerance_after(positive_infinity());
             }
+        }
+        // Only cap maximumSize when natural dimensions exceed max_size so AVFoundation never upscales.
+        if let Some((nw, nh)) = info.size
+            && nw.max(nh) > max_size
+        {
+            let max = f64::from(max_size);
+            generator.set_maximum_size(CGSize::new(max, max));
         }
         let stream = av_asset.take_handle();
         Ok(ThumbnailDecoder { generator, duration: info.duration, frame_duration: info.frame, _stream: stream })
@@ -569,7 +561,7 @@ pub(in crate::video) fn open_thumbnails(
 
 impl ThumbnailDecoder {
     pub(in crate::video) fn decode(&mut self, at: f64, max_size: u32, _: ThumbnailPrecision) -> Result<DecodedFrame, String> {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             let target = if self.duration > 0.0 { at.min(self.duration) } else { at }.max(0.0);
             let (cg, actual_time) = match copy_cgimage(&self.generator, target) {
                 Ok(decoded) => decoded,
@@ -602,14 +594,14 @@ impl ThumbnailDecoder {
     }
 }
 
-#[allow(deprecated)] // copyCGImageAtTime is the synchronous form for worker threads.
-fn copy_cgimage(generator: &AVAssetImageGenerator, at: f64) -> Result<(Retained<CGImage>, f64), String> {
+fn copy_cgimage(generator: &AVAssetImageGenerator, at: f64) -> Result<(CfRef<CGImage>, f64), String> {
     let mut actual = zero();
-    // SAFETY: `generator` is a live `AVAssetImageGenerator` and `&mut actual` is a writable `CMTime`.
-    let image = unsafe { generator.copyCGImageAtTime_actualTime_error(cm(at), &mut actual) }
-        .map_err(|e| e.localizedDescription().to_string())?;
-    // SAFETY: `CMTimeGetSeconds` accepts any `CMTime` and returns non-finite for invalid times.
-    let s = unsafe { actual.seconds() };
+    let image = generator
+        .copy_cg_image_at_time(cm(at), Some(&mut actual))
+        .map_err(|e| {
+            e.map_or_else(|| "copyCGImageAtTime failed".to_owned(), |e| e.localized_description().to_string())
+        })?;
+    let s = actual.seconds();
     let pts = if s.is_finite() { s.max(0.0) } else { at.max(0.0) };
     Ok((image, pts))
 }

@@ -679,9 +679,8 @@ fn pip_slot_and_layer_bounds_helpers() {
 #[test]
 #[allow(unsafe_code)]
 fn macos_pip_delegate_registers_selectors_and_distinct_kvo_contexts() {
-    use crate::video::macos::pip;
-    use objc2::runtime::Bool;
-    use objc2::{MainThreadMarker, msg_send, sel};
+    use crate::video::macos::{MainThreadMarker, pip};
+    use rune_objc::{BOOL, from_objc_bool, msg_send, sel};
 
     let cls = pip::delegate_class();
     let selectors = [
@@ -693,9 +692,9 @@ fn macos_pip_delegate_registers_selectors_and_distinct_kvo_contexts() {
         sel!(observeValueForKeyPath:ofObject:change:context:),
     ];
     for s in selectors {
-        // SAFETY: `cls` is the live Objective-C class registered by `define_class!(PipDelegate)`.
-        let responds: Bool = unsafe { msg_send![cls, instancesRespondToSelector: s] };
-        assert!(responds.as_bool(), "PipDelegate missing selector {s:?}");
+        // SAFETY: `cls` is the live Objective-C class registered by `pip_delegate_class()`.
+        let responds: BOOL = unsafe { msg_send![cls, instancesRespondToSelector: s] };
+        assert!(from_objc_bool(responds), "PipDelegate missing selector {s:?}");
     }
     assert!(pip::kvo_contexts_distinct(), "controller and player KVO contexts must be distinct");
 

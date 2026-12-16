@@ -80,10 +80,21 @@ pub(crate) const fn resolve_wait_strategy(
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[derive(Clone)]
 pub(crate) struct MetalFence {
-    event: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+    event: rune_objc::Retained<rune_objc::metal::MTLSharedEvent>,
     value: u64,
     mode: FenceWaitMode,
 }
+
+// SAFETY: `MTLSharedEvent` is thread-safe across queues and threads (atomic `signaledValue`
+// reads/waits and thread-safe `objc_retain`/`objc_release`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
+unsafe impl Send for MetalFence {}
+
+// SAFETY: `MTLSharedEvent` is safe to inspect concurrently from multiple threads.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
+unsafe impl Sync for MetalFence {}
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 impl std::fmt::Debug for MetalFence {
@@ -99,30 +110,34 @@ impl std::fmt::Debug for MetalFence {
 impl MetalFence {
     #[allow(unsafe_code)]
     unsafe fn from_raw(shared_event: *mut std::ffi::c_void, value: u64) -> Result<Self, String> {
-        use objc2::rc::Retained;
-        use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-        use objc2_metal::MTLSharedEvent;
+        use rune_objc::metal::MTLSharedEvent;
+        use rune_objc::runtime::objc_getProtocol;
+        use rune_objc::{AnyObject, BOOL, Retained, from_objc_bool, msg_send};
 
         if shared_event.is_null() {
             return Err("null MTLSharedEvent".into());
         }
-        // SAFETY: caller guarantees `shared_event` is a live Objective-C object safe to message.
-        let ns = unsafe { &*shared_event.cast::<ProtocolObject<dyn NSObjectProtocol>>() };
-        if let Some(proto) = <dyn MTLSharedEvent as objc2::ProtocolType>::protocol()
-            && !ns.conformsToProtocol(proto)
-        {
-            return Err("object does not conform to MTLSharedEvent".into());
+        // SAFETY: `c"MTLSharedEvent"` is a valid NUL-terminated protocol name.
+        let proto = unsafe { objc_getProtocol(c"MTLSharedEvent".as_ptr()) };
+        if !proto.is_null() {
+            // SAFETY: caller guarantees `shared_event` is a live Objective-C object safe to
+            // message, and `proto` is the live `MTLSharedEvent` protocol descriptor.
+            let conforms: BOOL = unsafe {
+                msg_send![shared_event.cast::<AnyObject>(), conformsToProtocol: proto]
+            };
+            if !from_objc_bool(conforms) {
+                return Err("object does not conform to MTLSharedEvent".into());
+            }
         }
         // SAFETY: `shared_event` is non-null, live, and conforms to `MTLSharedEvent`;
-        // `Retained::retain` adds an owned +1 retain without consuming the caller's retain.
-        let event = unsafe { Retained::retain(shared_event.cast::<ProtocolObject<dyn MTLSharedEvent>>()) }
+        // `Retained::retain_raw` adds an owned +1 retain without consuming the caller's retain.
+        let event = unsafe { Retained::retain_raw(shared_event.cast::<MTLSharedEvent>()) }
             .ok_or_else(|| "null MTLSharedEvent".to_string())?;
         Ok(Self { event, value, mode: FenceWaitMode::GpuOrDefer })
     }
 
     pub(crate) fn is_signaled(&self) -> bool {
-        use objc2_metal::MTLSharedEvent;
-        self.event.signaledValue() >= self.value
+        self.event.signaled_value() >= self.value
     }
 
     pub(crate) fn strategy(&self) -> WaitStrategy {
@@ -141,11 +156,7 @@ impl MetalFence {
         }
         #[cfg(feature = "metal-backend")]
         {
-            // SAFETY: `MTLSharedEvent` conforms to `MTLEvent`, and `rune_objc::metal::MTLEvent` is
-            // an align-1 zero-sized opaque `id<MTLEvent>` wrapper over the same pointer.
-            #[allow(unsafe_code)]
-            let event = unsafe { &*std::ptr::from_ref(&*self.event).cast() };
-            encoder.wait_for_metal_event(event, self.value);
+            encoder.wait_for_metal_event(&self.event, self.value);
             true
         }
         #[cfg(not(feature = "metal-backend"))]
@@ -165,21 +176,21 @@ impl MetalFence {
         false
     }
 
+    fn poll_wait(&self, timeout_ms: u32) -> PollStatus {
+        if self.event.signaled_value() >= self.value
+            || (timeout_ms > 0
+                && self.event.wait_until_signaled_value(self.value, u64::from(timeout_ms)))
+        {
+            PollStatus::Ready
+        } else {
+            PollStatus::Pending
+        }
+    }
+
     /// Builds a bounded off-UI-thread polling step for `FenceWaitMode::DeferUntilSignaled`.
     pub(crate) fn make_wait_step(&self) -> WaitStep {
-        use objc2_metal::MTLSharedEvent;
-        let event = self.event.clone();
-        let value = self.value;
-        Box::new(move |timeout_ms| {
-            if event.signaledValue() >= value
-                || (timeout_ms > 0
-                    && event.waitUntilSignaledValue_timeoutMS(value, u64::from(timeout_ms)))
-            {
-                PollStatus::Ready
-            } else {
-                PollStatus::Pending
-            }
-        })
+        let fence = self.clone();
+        Box::new(move |timeout_ms| fence.poll_wait(timeout_ms))
     }
 }
 

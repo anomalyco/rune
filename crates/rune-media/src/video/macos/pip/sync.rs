@@ -9,12 +9,11 @@ use crate::video::macos::pip_state::{
     PipEffect, PipEvent, PipPhase, PipPlaybackSnapshot, PipPlaybackSync, apply_pip_control_sync,
     classify_pip_playback_sync,
 };
-use crate::video::macos::{asset, port};
+use crate::video::macos::{MainThreadMarker, asset, port};
 use crate::video::phases::{Run, Stage};
-use objc2::rc::autoreleasepool;
-use objc2::{MainThreadMarker, msg_send};
-use objc2_av_foundation::AVPlayerTimeControlStatus;
 use rune_core::machine::Effects;
+use rune_objc::av_foundation::AVPlayerTimeControlStatus;
+use rune_objc::{autoreleasepool, msg_send};
 use rune_core::main_queue::{on_main, on_main_after};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +28,7 @@ const STOP_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 pub(super) fn stop_controller(shared: &Arc<Shared>, handle: &ControllerHandle) {
     // SAFETY: main thread, no clip locks held; `controller` is retained.
     unsafe {
-        let _: () = msg_send![&*handle.controller, stopPictureInPicture];
+        let _: () = msg_send![&handle.controller, stopPictureInPicture];
     }
     if matches!(handle.slot.phase(), PipPhase::Stopping { acknowledged: false, .. })
         && handle.slot.stop_epoch() == handle.epoch
@@ -103,14 +102,13 @@ fn recycle_controller(
         if !o.pip.as_ref().is_some_and(|pip| pip.same_instance(expected_alive)) {
             return;
         }
-        // SAFETY: main thread, `o.player` is a live `AVPlayer`.
-        let status = unsafe { o.player.timeControlStatus() };
+        let status = o.player.time_control_status();
         let resume = (playing && p.desired_rate > 0.0 && status != AVPlayerTimeControlStatus::Paused)
             .then_some((p.desired_rate, p.is_local));
         (o.pip.take(), resume)
     };
     if let Some(old_pip) = old_pip {
-        autoreleasepool(|_| old_pip.teardown());
+        autoreleasepool(|| old_pip.teardown());
     }
     let (handle, effects) = {
         let mut native = lock(&shared.native);
@@ -128,8 +126,7 @@ fn recycle_controller(
                 && playing
                 && p.desired_rate > 0.0
             {
-                // SAFETY: main thread, `o.player` is a live `AVPlayer`.
-                let (status, rate) = unsafe { (o.player.timeControlStatus(), o.player.rate()) };
+                let (status, rate) = (o.player.time_control_status(), o.player.rate());
                 if status == AVPlayerTimeControlStatus::Paused && rate == 0.0 {
                     port::start_native_playback(&o.player, want, is_local);
                 }
@@ -172,15 +169,12 @@ pub(super) fn sync_pip_playback(shared: &Arc<Shared>, only_if_active: bool) {
     let mut clear_recreates = false;
     let changed = if let Some(p) = native.player.as_mut() {
         let sample = p.objects.as_ref().map(|o| {
-            // SAFETY: main thread, `o.player` and `o.item` are live AVFoundation objects.
-            let (status, av_rate, current, duration) = unsafe {
-                (
-                    o.player.timeControlStatus(),
-                    o.player.rate(),
-                    asset::seconds(o.player.currentTime()),
-                    asset::seconds(o.item.duration()),
-                )
-            };
+            let (status, av_rate, current, duration) = (
+                o.player.time_control_status(),
+                o.player.rate(),
+                asset::seconds(o.player.current_time()),
+                asset::seconds(o.item.duration()),
+            );
             (status, av_rate, current, duration, o.ended.load(Ordering::Acquire))
         });
         if let Some((status, av_rate, current, duration, did_play_to_end)) = sample {

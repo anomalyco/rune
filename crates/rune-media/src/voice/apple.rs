@@ -15,10 +15,8 @@ use super::ring::StreamRings;
 use super::worker::{DeviceFactory, Signal, VoiceDevice};
 use super::{ValidatedSpec, VoiceError};
 use crate::audio::coreaudio::{AudioBuffer, AudioBufferList, audio_buffer_list_buffers_mut};
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::msg_send;
-use objc2_foundation::NSString;
+use rune_objc::foundation::{NSBundle, NSString};
+use rune_objc::{Retained, autoreleasepool, lookup_class, msg_send};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
@@ -151,29 +149,25 @@ pub(super) fn has_voice_processing_component() -> bool {
 /// and iOS TCC from terminating the process on first `start()`. Unbundled CLI/test binaries return
 /// `Ok(())` because the OS attributes them to the launching terminal.
 pub(super) fn preflight() -> Result<(), VoiceError> {
-    autoreleasepool(|_| {
-        let Some(bundle_cls) = AnyClass::get(c"NSBundle") else {
+    autoreleasepool(|| {
+        let Some(bundle_cls) = lookup_class(c"NSBundle") else {
             return Ok(());
         };
-        // SAFETY: `NSBundle` class and instance selectors match Foundation's Objective-C ABI.
-        unsafe {
-            let bundle: Option<Retained<AnyObject>> = msg_send![bundle_cls, mainBundle];
-            let Some(bundle) = bundle else {
-                return Ok(());
-            };
-            let path: Option<Retained<NSString>> = msg_send![&*bundle, bundlePath];
-            if !path.is_some_and(|p| p.to_string().ends_with(".app")) {
-                return Ok(());
-            }
-            let key = NSString::from_str("NSMicrophoneUsageDescription");
-            let value: Option<Retained<AnyObject>> =
-                msg_send![&*bundle, objectForInfoDictionaryKey: &*key];
-            match value {
-                Some(_) => Ok(()),
-                None => Err(VoiceError::PermissionDenied(
-                    "the app's Info.plist has no NSMicrophoneUsageDescription, so the system won't allow microphone access".to_owned(),
-                )),
-            }
+        // SAFETY: `+[NSBundle mainBundle]` returns a nullable `+0` `NSBundle *`.
+        let raw: *mut NSBundle = unsafe { msg_send![bundle_cls, mainBundle] };
+        // SAFETY: `raw` is null or the live `NSBundle` singleton.
+        let Some(bundle) = (unsafe { Retained::retain_raw(raw) }) else {
+            return Ok(());
+        };
+        if !bundle.bundle_path().to_string().ends_with(".app") {
+            return Ok(());
+        }
+        let key = NSString::from_str("NSMicrophoneUsageDescription");
+        match bundle.object_for_info_dictionary_key(&key) {
+            Some(_) => Ok(()),
+            None => Err(VoiceError::PermissionDenied(
+                "the app's Info.plist has no NSMicrophoneUsageDescription, so the system won't allow microphone access".to_owned(),
+            )),
         }
     })
 }

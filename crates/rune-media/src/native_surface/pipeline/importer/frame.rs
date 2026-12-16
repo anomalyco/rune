@@ -728,7 +728,7 @@ impl SurfaceImporter {
                 if self.macos.is_none() {
                     self.macos = Some(macos::Importer::new(device)?);
                 }
-                match objc2::rc::autoreleasepool(|_| {
+                match rune_objc::autoreleasepool(|| {
                     self.macos
                         .as_ref()
                         .unwrap()
