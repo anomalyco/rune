@@ -507,8 +507,13 @@ fn select_file_entry(
         s
     };
 
-    candidates.sort_by_key(|c| std::cmp::Reverse(score(c)));
-    Ok(candidates.into_iter().next())
+    let mut ranked: Vec<(std::cmp::Reverse<i32>, usize)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| (std::cmp::Reverse(score(c)), idx))
+        .collect();
+    ranked.sort_unstable();
+    Ok(ranked.first().map(|&(_, idx)| candidates.swap_remove(idx)))
 }
 
 fn arch_markers(lower: &str) -> (bool, bool, bool) {
