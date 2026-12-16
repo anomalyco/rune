@@ -23,6 +23,8 @@ fn map_offset(old: &str, new: &str, pre: usize, old_mid: usize, new_mid: usize, 
     }
 }
 
+const MAX_DRAG_AMEND_STEPS: usize = 16;
+
 #[derive(Clone)]
 struct DragAnchor {
     id: u64,
@@ -33,6 +35,10 @@ struct DragAnchor {
     /// Non-secure FxHash of `text`; always `None` when `secure` so plaintext fingerprints are
     /// never retained on secret fields.
     text_hash: Option<u64>,
+    /// Incremental `(base_rev, pre, old_mid, new_mid)` spans for uncommitted `amend_text` calls;
+    /// stores byte lengths only (never text) so secret fields retain no plaintext.
+    steps: Vec<(u64, usize, usize, usize)>,
+    steps_overflow: bool,
 }
 
 impl DragAnchor {
@@ -70,6 +76,14 @@ impl DragAnchor {
                 c.focus = map_offset(old, new, pre, old_mid, new_mid, c.focus);
                 c.column = Column::Free;
                 c.affinity = Affinity::Downstream;
+            }
+        }
+        if !self.steps_overflow {
+            if rev == self.rev || self.steps.len() >= MAX_DRAG_AMEND_STEPS {
+                self.steps.clear();
+                self.steps_overflow = true;
+            } else {
+                self.steps.push((self.rev, pre, old_mid, new_mid));
             }
         }
         self.rev = rev;
@@ -401,6 +415,8 @@ impl TextEdit {
             rev: self.content_rev.get(),
             text_len: self.text.len(),
             text_hash: DragAnchor::text_hash(&self.text, self.secure),
+            steps: Vec::new(),
+            steps_overflow: false,
         }));
     }
 
@@ -458,15 +474,56 @@ impl TextEdit {
         self.drag_anchor.0 = Some(g);
     }
 
-    /// Maps a byte range `(a, b)` from pre-amend text `old` onto `self.text` with the same
-    /// diff-based offset rule as [`Self::amend_text`].
+    /// Drops recorded amend steps once the committed view snapshot catches up to `drawn_rev`.
     #[doc(hidden)]
-    pub fn map_amend_range_from(&self, old: &str, (a, b): (usize, usize)) -> (usize, usize) {
-        let (pre, old_mid, new_mid) = diff(old, &self.text);
-        (
-            map_offset(old, &self.text, pre, old_mid, new_mid, a),
-            map_offset(old, &self.text, pre, old_mid, new_mid, b),
-        )
+    pub fn prune_drag_amend_steps(&mut self, id: u64, drawn_rev: u64) {
+        if id != 0
+            && let Some(g) = self.drag_anchor.0.as_deref_mut()
+            && g.id == id
+            && g.rev == drawn_rev
+            && g.matches_live(&self.text, self.secure, self.content_rev.get())
+        {
+            g.steps.clear();
+            g.steps_overflow = false;
+        }
+    }
+
+    /// Maps a byte range `(a, b)` recorded at `drawn_rev` onto `self.text` by folding the active
+    /// drag anchor's incremental `amend_text` spans. Returns `None` when the anchor is missing or
+    /// mismatched, the step buffer overflowed, or `drawn_rev` is not recorded.
+    #[doc(hidden)]
+    pub fn map_amend_range_from(
+        &self,
+        id: u64,
+        drawn_rev: u64,
+        (a, b): (usize, usize),
+    ) -> Option<(usize, usize)> {
+        let g = self.drag_anchor.0.as_deref()?;
+        if id == 0 || g.id != id || !g.matches_live(&self.text, self.secure, self.content_rev.get())
+        {
+            return None;
+        }
+        let clamp = |pos: usize| self.text.floor_char_boundary(pos.min(self.text.len()));
+        if drawn_rev == g.rev {
+            return Some((clamp(a), clamp(b)));
+        }
+        if g.steps_overflow {
+            return None;
+        }
+        let start = g.steps.iter().position(|&(base_rev, _, _, _)| base_rev == drawn_rev)?;
+        let map = |mut pos: usize| {
+            for &(_, pre, old_mid, new_mid) in &g.steps[start..] {
+                pos = if pos <= pre {
+                    pos
+                } else if pos < pre + old_mid {
+                    pre + new_mid
+                } else {
+                    (pos - old_mid).saturating_add(new_mid)
+                };
+            }
+            pos
+        };
+        Some((clamp(map(a)), clamp(map(b))))
     }
 
     fn replace_text_recorded_inner(&mut self, next: String) {

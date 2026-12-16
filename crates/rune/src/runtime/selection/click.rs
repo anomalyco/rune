@@ -715,7 +715,7 @@ impl RuntimeCore {
                 // does, then puts the caret where it landed: the layout it hits already shows
                 // the composition in place.
                 self.finish_ime_before_edit(app, one);
-                let mut drop_drag = false;
+                let drop_drag;
                 let changed_sel = {
                     let Some(e) = access(app.states()) else {
                         self.edit.drop_input_drag();

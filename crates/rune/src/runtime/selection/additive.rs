@@ -165,12 +165,14 @@ impl RuntimeCore {
                 return false;
             };
             let drawn = &committed.edit;
-            let same_text = drawn.content_revision() == e.content_revision()
+            let drawn_rev = drawn.content_revision();
+            let same_text = drawn_rev == e.content_revision()
                 && drawn.text == e.text
                 && drawn.is_secure() == e.is_secure()
                 && drawn.is_revealed() == e.is_revealed();
             let before = e.carets();
             if same_text {
+                e.prune_drag_amend_steps(gesture_id, drawn_rev);
                 let mut e = super::click::EditOverrideGuard::new(e, overrides);
                 let Some(h) = super::field_lines::resolve_input_hit(
                     &e,
@@ -183,7 +185,7 @@ impl RuntimeCore {
                 };
                 let at = super::click::unit_at(&e, h, unit);
                 e.extend_drag_anchor(gesture_id, at, h.side, node_is_secure);
-            } else if drawn.same_model(e) {
+            } else if drawn.same_model(e) && drawn_rev != e.content_revision() {
                 let Some(h) = super::field_lines::resolve_input_hit(
                     drawn,
                     geometry.as_deref().zip(geom_point),
@@ -194,7 +196,11 @@ impl RuntimeCore {
                     return false;
                 };
                 let at_drawn = super::click::unit_at(drawn, h, unit);
-                let at = e.map_amend_range_from(&drawn.text, at_drawn);
+                let Some(at) = e.map_amend_range_from(gesture_id, drawn_rev, at_drawn) else {
+                    e.clear_drag_anchor();
+                    self.edit.drop_input_drag();
+                    return false;
+                };
                 overrides.concealed = None;
                 overrides.replacements = None;
                 let mut e = super::click::EditOverrideGuard::new(e, overrides);

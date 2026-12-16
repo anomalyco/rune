@@ -423,11 +423,31 @@ fn drag_anchor_remaps_across_amend_for_insert_delete_multibyte_and_additive() {
     a.amend_text("a\none two three four");
     assert!(a.has_drag_anchor(3));
 
-    // map_amend_range_from mirrors amend_text's diff-based mapping for ASCII and multibyte edits.
-    let shifted = TextEdit::new("abcdefg one two");
-    assert_eq!(shifted.map_amend_range_from("a one two", (6, 9)), (12, 15));
-    let wide = TextEdit::new("İx");
-    assert_eq!(wide.map_amend_range_from("ix", (1, 2)), (2, 3));
+    // map_amend_range_from folds incremental amend_text steps (including chained same-turn amends)
+    // and fails closed on unknown revisions or step-buffer overflow.
+    let mut shifted = TextEdit::new("a one two");
+    let rev0 = shifted.content_revision();
+    shifted.set_drag_anchor(1, (2, 2), None);
+    shifted.amend_text("abcdefg one two");
+    assert_eq!(shifted.map_amend_range_from(1, rev0, (6, 9)), Some((12, 15)));
+    shifted.amend_text("abcdefg one two!");
+    assert_eq!(shifted.map_amend_range_from(1, rev0, (2, 6)), Some((8, 12)));
+    assert_eq!(shifted.map_amend_range_from(1, rev0 + 99, (2, 6)), None);
+    shifted.prune_drag_amend_steps(1, shifted.content_revision());
+    assert!(shifted.drag_anchor.0.as_ref().unwrap().steps.is_empty());
+    let rev_base = shifted.content_revision();
+    for n in 0..=MAX_DRAG_AMEND_STEPS {
+        shifted.amend_text(format!("abcdefg one two!{n}"));
+    }
+    assert_eq!(shifted.map_amend_range_from(1, rev_base, (0, 2)), None);
+    shifted.prune_drag_amend_steps(1, shifted.content_revision());
+    assert!(!shifted.drag_anchor.0.as_ref().unwrap().steps_overflow);
+
+    let mut wide = TextEdit::new("ix");
+    let wide_rev = wide.content_revision();
+    wide.set_drag_anchor(1, (0, 0), None);
+    wide.amend_text("İx");
+    assert_eq!(wide.map_amend_range_from(1, wide_rev, (1, 2)), Some((2, 3)));
 }
 
 #[test]
