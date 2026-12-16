@@ -26,6 +26,7 @@ mod cursor;
 mod encode;
 mod error;
 mod lex;
+mod macros;
 mod parser;
 mod tape;
 mod value;
@@ -57,3 +58,34 @@ pub use writer::to_string;
 pub use writer::to_string_pretty;
 pub use writer::to_vec;
 pub use writer::to_vec_pretty;
+
+#[doc(hidden)]
+pub mod __private {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use crate::Value;
+
+    #[inline]
+    pub fn array<const N: usize>(items: [Value; N]) -> Value {
+        Value::Array(Vec::from(items))
+    }
+
+    #[inline]
+    pub fn object<const N: usize>(entries: [(String, Value); N]) -> Value {
+        Value::Object(Vec::from(entries))
+    }
+
+    #[inline]
+    pub fn key<K: Into<String>>(k: K) -> String {
+        k.into()
+    }
+
+    #[inline]
+    pub fn value<T: Into<Value>>(v: T) -> Value {
+        v.into()
+    }
+}
+
+#[cfg(test)]
+mod tests;
