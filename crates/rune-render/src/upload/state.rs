@@ -67,6 +67,9 @@ pub struct Uploads {
     pub viewport: AtomicU64,
     /// Gamma-space blend, byte-source, and packed scroll-fade stops last written to globals.
     pub srgb: Option<(bool, bool, [u32; 2])>,
+    /// Whether the trailing `PROJ_BYTES` (16 B) fallback projection slot in `Renderer::globals`
+    /// has been zeroed since creation or the last [`Renderer::resend_uploads`].
+    pub globals_fallback_zeroed: bool,
     /// `Staging::lost` as last seen by `prepare` and by `upload_images`.
     pub lost: (u64, u64),
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
@@ -127,6 +130,8 @@ pub struct Uploads {
     pub gauge: procwatch::Lease,
     #[cfg(any(test, feature = "test-hooks"))]
     pub globals_writes: u64,
+    #[cfg(test)]
+    pub globals_fallback_writes: u32,
     #[cfg(any(test, feature = "test-hooks"))]
     pub batch_runs: u64,
     #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
@@ -163,6 +168,7 @@ impl Default for Uploads {
             first_layer: None,
             viewport: AtomicU64::new(u64::MAX),
             srgb: None,
+            globals_fallback_zeroed: false,
             lost: (0, 0),
             atlas_resets: 0,
             atlas_clock: 0,
@@ -192,6 +198,8 @@ impl Default for Uploads {
             gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
             globals_writes: 0,
+            #[cfg(test)]
+            globals_fallback_writes: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             batch_runs: 0,
             #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]

@@ -10,7 +10,12 @@ use super::*;
 
 mod env;
 mod flush;
+mod globals;
 pub(super) mod spans;
+
+pub(super) use globals::{ZERO_PROJECTION, globals_fallback_offset};
+#[cfg(test)]
+use globals::{GlobalsWritePlan, plan_globals_write};
 
 use flush::{WideWriteStats, stage_wide};
 use spans::{push_dirty_bytes, slot_in_ranges};
@@ -670,6 +675,7 @@ impl Renderer {
         self.forget_instances();
         self.uploads.viewport.store(u64::MAX, Ordering::Relaxed);
         self.uploads.srgb = None;
+        self.uploads.globals_fallback_zeroed = false;
         self.uploads.atlas_page_epochs.clear();
         atlas.resend_rows();
         atlas.invalidate_outlines();
@@ -686,3 +692,6 @@ mod write_tests;
 #[cfg(test)]
 #[path = "resize_reuse_tests.rs"]
 mod resize_reuse_tests;
+#[cfg(test)]
+#[path = "globals_fallback_tests.rs"]
+mod globals_fallback_tests;
