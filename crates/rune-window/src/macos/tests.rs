@@ -1,7 +1,7 @@
 //! Unit tests for macOS state machines, keycode/modifier translation, geometry, and gestures.
 
-use objc2_app_kit::{NSEventModifierFlags, NSEventPhase, NSWindowStyleMask};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use rune_objc::app_kit::{NSEventModifierFlags, NSEventPhase, NSWindowStyleMask};
+use rune_objc::{NSPoint, NSRect, NSSize};
 
 use super::app::{device_events_allowed, should_activate_window_on_launch};
 use super::keyboard::{
@@ -228,9 +228,9 @@ fn scroll_wheel_phase_and_synthetic_motion_dedup() {
     assert!(should_emit_synthetic_mouse_motion(Some(physical_position_key(p0)), p1));
 
     let opts = mouse_moved_tracking_options();
-    assert!(opts.contains(objc2_app_kit::NSTrackingAreaOptions::MouseMoved));
-    assert!(opts.contains(objc2_app_kit::NSTrackingAreaOptions::ActiveAlways));
-    assert!(opts.contains(objc2_app_kit::NSTrackingAreaOptions::InVisibleRect));
+    assert!(opts.contains(rune_objc::app_kit::NSTrackingAreaOptions::MouseMoved));
+    assert!(opts.contains(rune_objc::app_kit::NSTrackingAreaOptions::ActiveAlways));
+    assert!(opts.contains(rune_objc::app_kit::NSTrackingAreaOptions::InVisibleRect));
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
 
 #[test]
 fn standard_menu_selector_table_matches_eight_edit_and_window_actions() {
-    use objc2::sel;
+    use rune_objc::sel;
     use super::hooks::is_standard_menu_selector;
 
     for s in [
@@ -402,15 +402,22 @@ fn standard_menu_selector_table_matches_eight_edit_and_window_actions() {
 #[allow(unsafe_code)]
 fn continue_user_activity_selector_uses_typed_objc_block_encoding() {
     use std::ffi::CStr;
-    use objc2::{ClassType, sel};
+    use std::ptr;
+    use rune_objc::sel;
     use super::app::RuneApplicationDelegate;
+    use super::ffi;
 
-    let method = RuneApplicationDelegate::class()
-        .instance_method(sel!(application:continueUserActivity:restorationHandler:))
-        .expect("RuneApplicationDelegate must declare continueUserActivity:");
+    // SAFETY: `RuneApplicationDelegate::class()` is a registered Objective-C class.
+    let method = unsafe {
+        ffi::class_getInstanceMethod(
+            ptr::from_ref(RuneApplicationDelegate::class()),
+            sel!(application:continueUserActivity:restorationHandler:),
+        )
+    };
+    assert!(!method.is_null(), "RuneApplicationDelegate must declare continueUserActivity:");
     // SAFETY: `method` is a live Objective-C `Method` on `RuneApplicationDelegate`;
     // `method_getTypeEncoding` returns a process-lifetime NUL-terminated C string.
-    let raw = unsafe { objc2::ffi::method_getTypeEncoding(method) };
+    let raw = unsafe { ffi::method_getTypeEncoding(method) };
     assert!(!raw.is_null(), "method_getTypeEncoding must be non-null");
     // SAFETY: Verified non-null NUL-terminated static type-encoding string from the Obj-C runtime.
     let encoding = unsafe { CStr::from_ptr(raw) }.to_str().expect("valid UTF-8 ObjC type encoding");
@@ -489,32 +496,47 @@ fn event_loop_proxy_send_sync_requires_send_payload() {
 #[allow(unsafe_code)]
 fn rune_view_declares_native_accessibility_selectors() {
     use std::ffi::CStr;
-    use objc2::encode::Encode;
-    use objc2::{ClassType, sel};
-    use objc2_foundation::NSPoint;
+    use std::ptr;
+    use std::slice;
+    use rune_objc::sel;
+    use super::ffi;
     use super::view::RuneView;
 
-    let methods = RuneView::class().instance_methods();
+    let mut count = 0u32;
+    // SAFETY: `RuneView::class()` is a registered Objective-C class; `class_copyMethodList`
+    // returns a `malloc`-allocated array of `count` `Method` pointers freed below.
+    let list = unsafe { ffi::class_copyMethodList(ptr::from_ref(RuneView::class()), &raw mut count) };
+    let methods: Vec<_> = if list.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
+        let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
+        // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
+        unsafe { ffi::free(list.cast()) };
+        copied
+    };
     let bool_enc = if cfg!(target_arch = "aarch64") { "B@:" } else { "c@:" };
-    let hit_test_enc = format!("@@:{}", NSPoint::ENCODING);
-    assert_eq!(hit_test_enc, "@@:{CGPoint=dd}");
+    let hit_test_enc = "@@:{CGPoint=dd}";
 
     for (name, selector, expected_encoding) in [
         ("isAccessibilityElement", sel!(isAccessibilityElement), bool_enc),
         ("accessibilityChildren", sel!(accessibilityChildren), "@@:"),
         ("accessibilityFocusedUIElement", sel!(accessibilityFocusedUIElement), "@@:"),
-        ("accessibilityHitTest:", sel!(accessibilityHitTest:), hit_test_enc.as_str()),
+        ("accessibilityHitTest:", sel!(accessibilityHitTest:), hit_test_enc),
     ] {
         let method = methods
             .iter()
             .copied()
-            .find(|m| m.name() == selector)
+            .find(|&m| {
+                // SAFETY: `m` is a live Objective-C `Method` returned by `class_copyMethodList`.
+                unsafe { ffi::method_getName(m) == selector }
+            })
             .unwrap_or_else(|| {
                 panic!("RuneView must directly declare Objective-C selector {name} (not inherit it)")
             });
         // SAFETY: `method` is a live Objective-C `Method` directly declared on `RuneView`;
         // `method_getTypeEncoding` returns a process-lifetime NUL-terminated C string.
-        let raw = unsafe { objc2::ffi::method_getTypeEncoding(method) };
+        let raw = unsafe { ffi::method_getTypeEncoding(method) };
         assert!(!raw.is_null(), "method_getTypeEncoding must be non-null for {name}");
         // SAFETY: Verified non-null NUL-terminated static type-encoding string from the Obj-C runtime.
         let encoding = unsafe { CStr::from_ptr(raw) }

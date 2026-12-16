@@ -102,78 +102,39 @@ struct MacDropDestination {
     key: usize,
 }
 
-// TODO(rune-objc): Use `rune_objc` types directly once `rune-window`'s `MacosDragDestination` migrates.
 impl MacosDragDestination for MacDropDestination {
-    fn dragging_entered(
-        &self,
-        view: &objc2_app_kit::NSView,
-        info: &objc2::runtime::AnyObject,
-    ) -> usize {
+    fn dragging_entered(&self, view: &NSView, info: &AnyObject) -> usize {
         contained(0, || {
             // SAFETY: AppKit invokes `-draggingEntered:` on the main thread with live `NSView` and
-            // `NSDraggingInfo`; both wrapper families are align-1 zero-sized opaque types.
-            unsafe {
-                update(
-                    self.key,
-                    &*std::ptr::from_ref(view).cast::<NSView>(),
-                    &*std::ptr::from_ref(info).cast::<AnyObject>(),
-                )
-            }
+            // `NSDraggingInfo`.
+            unsafe { update(self.key, view, info) }
         })
     }
 
-    fn dragging_updated(
-        &self,
-        view: &objc2_app_kit::NSView,
-        info: &objc2::runtime::AnyObject,
-    ) -> usize {
+    fn dragging_updated(&self, view: &NSView, info: &AnyObject) -> usize {
         contained(0, || {
             // SAFETY: AppKit invokes `-draggingUpdated:` on the main thread with live `NSView` and
-            // `NSDraggingInfo`; both wrapper families are align-1 zero-sized opaque types.
-            unsafe {
-                update(
-                    self.key,
-                    &*std::ptr::from_ref(view).cast::<NSView>(),
-                    &*std::ptr::from_ref(info).cast::<AnyObject>(),
-                )
-            }
+            // `NSDraggingInfo`.
+            unsafe { update(self.key, view, info) }
         })
     }
 
-    fn dragging_exited(
-        &self,
-        _view: &objc2_app_kit::NSView,
-        _info: Option<&objc2::runtime::AnyObject>,
-    ) {
+    fn dragging_exited(&self, _view: &NSView, _info: Option<&AnyObject>) {
         contained((), || if over(self.key) { push(self.key, FileStep::Leave); });
     }
 
-    fn prepare_for_drag_operation(
-        &self,
-        _view: &objc2_app_kit::NSView,
-        _info: &objc2::runtime::AnyObject,
-    ) -> bool {
+    fn prepare_for_drag_operation(&self, _view: &NSView, _info: &AnyObject) -> bool {
         contained(false, || {
             let (is_over, is_text, text_accepted) = drag_state(self.key);
             is_over && !(is_text && text_accepted == Some(false))
         })
     }
 
-    fn perform_drag_operation(
-        &self,
-        view: &objc2_app_kit::NSView,
-        info: &objc2::runtime::AnyObject,
-    ) -> bool {
+    fn perform_drag_operation(&self, view: &NSView, info: &AnyObject) -> bool {
         contained(false, || {
-            // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with live `NSView` and
-            // `NSDraggingInfo`; both wrapper families are align-1 zero-sized opaque types.
-            unsafe {
-                perform_drop(
-                    self.key,
-                    &*std::ptr::from_ref(view).cast::<NSView>(),
-                    &*std::ptr::from_ref(info).cast::<AnyObject>(),
-                )
-            }
+            // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with live `NSView`
+            // and `NSDraggingInfo`.
+            unsafe { perform_drop(self.key, view, info) }
         })
     }
 }

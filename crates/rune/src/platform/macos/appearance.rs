@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use crate::window::{MacSystemDarkCache, resolve_macos_system_dark};
-use rune_objc::app_kit::{NSAppearance, NSApplication};
+use rune_objc::app_kit::{NSAppearance, NSApplication, NSWindow};
 use rune_objc::foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSOperationQueue, NSThread, NSUserDefaults,
 };
@@ -25,23 +25,23 @@ use std::{
 /// Returns the existing `NSApplication` singleton on the main thread, or `None` if AppKit's
 /// global `NSApp` has not been initialized yet.
 // TODO(rune-objc): Return `Option<rune_objc::Retained<NSApplication>>` and drop `MainThreadMarker`
-// once `quit/mac.rs`, `quit/tests.rs`, `taskbar/macos.rs`, and `rune-window` migrate.
+// once `quit/mac.rs`, `quit/tests.rs`, and `taskbar/macos.rs` migrate.
 pub(crate) fn existing_shared_app(
     mtm: objc2::MainThreadMarker,
 ) -> Option<objc2::rc::Retained<objc2_app_kit::NSApplication>> {
-    if !winit::platform::macos::has_shared_application(mtm) {
+    if !winit::platform::macos::has_shared_application() {
         return None;
     }
     Some(objc2_app_kit::NSApplication::sharedApplication(mtm))
 }
 
-// TODO(rune-objc): Replace with `NSThread::is_main_thread()` + `has_shared_application()` once
-// `rune-window` migrates.
 fn rune_existing_shared_app() -> Option<Retained<NSApplication>> {
-    let mtm = objc2::MainThreadMarker::new()?;
-    let raw = objc2::rc::Retained::into_raw(existing_shared_app(mtm)?);
-    // SAFETY: Transfers the `+1` retain count between align-1 opaque `NSApplication` wrappers.
-    unsafe { Retained::from_retained(raw.cast()) }
+    if !NSThread::is_main_thread() || !winit::platform::macos::has_shared_application() {
+        return None;
+    }
+    // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution and `NSApp` exists.
+    let app = unsafe { NSApplication::shared_application() };
+    Some(app)
 }
 
 /// Applies `scheme` to `NSApplication.sharedApplication.appearance` on the main thread:
@@ -65,17 +65,11 @@ pub(crate) fn set_app_appearance(scheme: crate::ColorScheme) {
 }
 
 /// Applies `scheme` to an `NSWindow` (or `NSPanel`) on the main thread.
-// TODO(rune-objc): Take `&rune_objc::app_kit::NSWindow` once `platform/macos.rs` migrates.
-pub(crate) fn set_window_appearance(
-    window: &objc2_app_kit::NSWindow,
-    scheme: crate::ColorScheme,
-) {
+pub(crate) fn set_window_appearance(window: &NSWindow, scheme: crate::ColorScheme) {
     if !NSThread::is_main_thread() {
         return;
     }
-    // SAFETY: `objc2_app_kit::NSWindow` and `AnyObject` are both align-1 opaque wrappers.
-    let target = unsafe { &*std::ptr::from_ref(window).cast::<AnyObject>() };
-    set_object_appearance(target, scheme);
+    set_object_appearance(window.as_any_object(), scheme);
 }
 
 fn set_object_appearance(target: &AnyObject, scheme: crate::ColorScheme) {

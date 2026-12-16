@@ -1,4 +1,4 @@
-//! Native macOS AppKit windowing backend (`objc2 0.6` / `objc2-app-kit 0.3`).
+//! Native macOS AppKit windowing backend (`rune-objc`).
 
 #![allow(unsafe_code)]
 
@@ -11,6 +11,7 @@ pub(crate) mod gestures;
 pub(crate) mod hooks;
 pub(crate) mod keyboard;
 pub(crate) mod monitor;
+pub(crate) mod objc;
 pub(crate) mod view;
 pub(crate) mod view_ime;
 pub(crate) mod window;
@@ -25,7 +26,7 @@ use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use objc2::MainThreadMarker;
+use rune_objc::foundation::NSThread;
 
 use crate::event::DeviceId;
 use crate::event_loop::{EventLoop, EventLoopError};
@@ -33,6 +34,29 @@ use crate::platform::macos::MacOSEventLoopConfig;
 
 /// Fixed input device identifier emitted by the macOS AppKit backend.
 pub(crate) const DEVICE_ID: DeviceId = DeviceId(0);
+
+/// Crate-internal zero-sized, `!Send + !Sync` witness proving the current thread is the macOS
+/// AppKit main thread, backed by `NSThread::is_main_thread()`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MainThreadMarker(PhantomData<*const ()>);
+
+impl MainThreadMarker {
+    #[inline]
+    pub(crate) fn new() -> Option<Self> {
+        NSThread::is_main_thread().then_some(Self(PhantomData))
+    }
+
+    /// Creates a witness without re-checking `NSThread::is_main_thread()`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must currently execute on the macOS AppKit main thread.
+    #[inline]
+    pub(crate) unsafe fn new_unchecked() -> Self {
+        debug_assert!(NSThread::is_main_thread(), "must execute on the macOS main thread");
+        Self(PhantomData)
+    }
+}
 
 /// Builds a native macOS AppKit [`EventLoop<T>`] from `config`.
 pub(crate) fn build_event_loop<T: Send + 'static>(
@@ -153,31 +177,196 @@ impl<T> Drop for MainThreadBound<T> {
     }
 }
 
-/// Minimal macOS C FFI declarations not yet exposed in `objc2-*` crates.
+/// Minimal macOS C FFI declarations not exposed directly by `rune-objc`.
+#[allow(clashing_extern_declarations)]
 pub(crate) mod ffi {
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
+    use std::cell::UnsafeCell;
+    use std::ffi::{c_double, c_void};
+    use std::marker::{PhantomData, PhantomPinned};
 
-    use objc2::ffi::NSInteger;
-    use objc2::runtime::AnyObject;
-    use objc2_core_foundation::{CFString, CFUUID};
-    use objc2_core_graphics::CGDirectDisplayID;
+    use rune_objc::cf::{
+        Boolean, CFAllocatorRef, CFHashCode, CFIndex, CFOptionFlags, CFRunLoopMode, CFRunLoopRef,
+        CFStringRef,
+    };
+    use rune_objc::core_graphics::CGDirectDisplayID;
+    use rune_objc::{AnyObject, Class, Imp, Method, NSInteger, RefType, Sel};
 
+    type Opaque = UnsafeCell<PhantomData<(*const UnsafeCell<()>, PhantomPinned)>>;
+
+    #[repr(C)]
+    pub struct CFUUID {
+        _priv: [u8; 0],
+        _opaque: Opaque,
+    }
+    // SAFETY: `CFUUID` is a `#[repr(C)]` align-1 zero-sized opaque CoreFoundation wrapper.
+    unsafe impl RefType for CFUUID {}
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CFUUIDBytes {
+        pub byte0: u8,
+        pub byte1: u8,
+        pub byte2: u8,
+        pub byte3: u8,
+        pub byte4: u8,
+        pub byte5: u8,
+        pub byte6: u8,
+        pub byte7: u8,
+        pub byte8: u8,
+        pub byte9: u8,
+        pub byte10: u8,
+        pub byte11: u8,
+        pub byte12: u8,
+        pub byte13: u8,
+        pub byte14: u8,
+        pub byte15: u8,
+    }
+
+    #[repr(C)]
+    pub struct CFRunLoopObserver {
+        _priv: [u8; 0],
+        _opaque: Opaque,
+    }
+    // SAFETY: `CFRunLoopObserver` is an align-1 zero-sized opaque CoreFoundation wrapper.
+    unsafe impl RefType for CFRunLoopObserver {}
+
+    #[repr(C)]
+    pub struct CFRunLoopSource {
+        _priv: [u8; 0],
+        _opaque: Opaque,
+    }
+    // SAFETY: `CFRunLoopSource` is an align-1 zero-sized opaque CoreFoundation wrapper.
+    unsafe impl RefType for CFRunLoopSource {}
+
+    #[repr(C)]
+    pub struct CFRunLoopTimer {
+        _priv: [u8; 0],
+        _opaque: Opaque,
+    }
+    // SAFETY: `CFRunLoopTimer` is an align-1 zero-sized opaque CoreFoundation wrapper.
+    unsafe impl RefType for CFRunLoopTimer {}
+
+    pub const K_CF_RUN_LOOP_BEFORE_WAITING: CFOptionFlags = 1 << 5;
+    pub const K_CF_RUN_LOOP_AFTER_WAITING: CFOptionFlags = 1 << 6;
+    pub const K_CF_RUN_LOOP_EXIT: CFOptionFlags = 1 << 7;
+
+    pub type CFRunLoopObserverCallBack =
+        Option<unsafe extern "C-unwind" fn(*const CFRunLoopObserver, CFOptionFlags, *mut c_void)>;
+    pub type CFRunLoopTimerCallBack =
+        Option<unsafe extern "C-unwind" fn(*const CFRunLoopTimer, *mut c_void)>;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    pub struct CFRunLoopObserverContext {
+        pub version: CFIndex,
+        pub info: *mut c_void,
+        pub retain: Option<unsafe extern "C-unwind" fn(*const c_void) -> *const c_void>,
+        pub release: Option<unsafe extern "C-unwind" fn(*const c_void)>,
+        pub copyDescription: Option<unsafe extern "C-unwind" fn(*const c_void) -> CFStringRef>,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    pub struct CFRunLoopSourceContext {
+        pub version: CFIndex,
+        pub info: *mut c_void,
+        pub retain: Option<unsafe extern "C-unwind" fn(*const c_void) -> *const c_void>,
+        pub release: Option<unsafe extern "C-unwind" fn(*const c_void)>,
+        pub copyDescription: Option<unsafe extern "C-unwind" fn(*const c_void) -> CFStringRef>,
+        pub equal: Option<unsafe extern "C-unwind" fn(*const c_void, *const c_void) -> Boolean>,
+        pub hash: Option<unsafe extern "C-unwind" fn(*const c_void) -> CFHashCode>,
+        pub schedule: Option<unsafe extern "C-unwind" fn(*mut c_void, CFRunLoopRef, CFRunLoopMode)>,
+        pub cancel: Option<unsafe extern "C-unwind" fn(*mut c_void, CFRunLoopRef, CFRunLoopMode)>,
+        pub perform: Option<unsafe extern "C-unwind" fn(*mut c_void)>,
+    }
+
+    #[link(name = "System", kind = "dylib")]
     unsafe extern "C" {
-        pub static _dispatch_main_q: c_void;
+        pub static _dispatch_main_q: u8;
         pub fn dispatch_sync_f(
-            queue: *const c_void,
+            queue: *const u8,
             context: *mut c_void,
             work: extern "C" fn(*mut c_void),
         );
+        pub fn dispatch_async_f(
+            queue: *const u8,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+        #[cfg(test)]
+        pub fn free(ptr: *mut c_void);
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        pub fn class_getInstanceMethod(cls: *const Class, sel: Sel) -> *mut Method;
+        pub fn method_setImplementation(method: *mut Method, imp: Imp) -> Imp;
+        #[cfg(test)]
+        pub fn class_copyMethodList(cls: *const Class, out_count: *mut u32) -> *mut *mut Method;
+        #[cfg(test)]
+        pub fn method_getName(method: *const Method) -> Sel;
+        #[cfg(test)]
+        pub fn method_getTypeEncoding(method: *const Method) -> *const std::ffi::c_char;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C-unwind" {
+        pub fn CFAbsoluteTimeGetCurrent() -> c_double;
+        pub fn CFUUIDGetUUIDBytes(uuid: *const CFUUID) -> CFUUIDBytes;
+        pub fn CFRunLoopPerformBlock(rl: CFRunLoopRef, mode: *const c_void, block: *const c_void);
+        pub fn CFRunLoopObserverCreate(
+            allocator: CFAllocatorRef,
+            activities: CFOptionFlags,
+            repeats: Boolean,
+            order: CFIndex,
+            callout: CFRunLoopObserverCallBack,
+            context: *mut CFRunLoopObserverContext,
+        ) -> *const CFRunLoopObserver;
+        pub fn CFRunLoopAddObserver(
+            rl: CFRunLoopRef,
+            observer: *const CFRunLoopObserver,
+            mode: CFRunLoopMode,
+        );
+        pub fn CFRunLoopRemoveObserver(
+            rl: CFRunLoopRef,
+            observer: *const CFRunLoopObserver,
+            mode: CFRunLoopMode,
+        );
+        pub fn CFRunLoopObserverInvalidate(observer: *const CFRunLoopObserver);
+        pub fn CFRunLoopSourceCreate(
+            allocator: CFAllocatorRef,
+            order: CFIndex,
+            context: *mut CFRunLoopSourceContext,
+        ) -> *const CFRunLoopSource;
+        pub fn CFRunLoopAddSource(
+            rl: CFRunLoopRef,
+            source: *const CFRunLoopSource,
+            mode: CFRunLoopMode,
+        );
+        pub fn CFRunLoopSourceSignal(source: *const CFRunLoopSource);
+        pub fn CFRunLoopSourceInvalidate(source: *const CFRunLoopSource);
+        pub fn CFRunLoopTimerCreate(
+            allocator: CFAllocatorRef,
+            fire_date: c_double,
+            interval: c_double,
+            flags: CFOptionFlags,
+            order: CFIndex,
+            callout: CFRunLoopTimerCallBack,
+            context: *mut c_void,
+        ) -> *const CFRunLoopTimer;
+        pub fn CFRunLoopAddTimer(
+            rl: CFRunLoopRef,
+            timer: *const CFRunLoopTimer,
+            mode: CFRunLoopMode,
+        );
+        pub fn CFRunLoopTimerSetNextFireDate(timer: *const CFRunLoopTimer, fire_date: c_double);
+        pub fn CFRunLoopTimerInvalidate(timer: *const CFRunLoopTimer);
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
-        pub fn CGDisplayCreateUUIDFromDisplayID(
-            display: CGDirectDisplayID,
-        ) -> Option<NonNull<CFUUID>>;
-        pub fn CGDisplayGetDisplayIDFromUUID(uuid: &CFUUID) -> CGDirectDisplayID;
+        pub fn CGDisplayCreateUUIDFromDisplayID(display: CGDirectDisplayID) -> *const CFUUID;
+        pub fn CGDisplayGetDisplayIDFromUUID(uuid: *const CFUUID) -> CGDirectDisplayID;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -232,10 +421,10 @@ pub(crate) mod ffi {
 
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
-        pub static kTISPropertyUnicodeKeyLayoutData: Option<&'static CFString>;
+        pub static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
         pub fn TISGetInputSourceProperty(
             input_source: TISInputSourceRef,
-            property_key: Option<&CFString>,
+            property_key: CFStringRef,
         ) -> *mut c_void;
         pub fn TISCopyCurrentKeyboardLayoutInputSource() -> TISInputSourceRef;
         pub fn LMGetKbdType() -> u8;

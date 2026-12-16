@@ -52,18 +52,18 @@ pub enum MacosA11yQuery<T> {
 pub trait MacosA11yViewHandler {
     fn accessibility_children(
         &self,
-        view: &objc2_app_kit::NSView,
-    ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSArray<objc2_foundation::NSObject>>>;
+        view: &rune_objc::app_kit::NSView,
+    ) -> MacosA11yQuery<rune_objc::Retained<rune_objc::foundation::NSArray>>;
     fn accessibility_focused_ui_element(
         &self,
-        view: &objc2_app_kit::NSView,
-    ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSObject>>;
+        view: &rune_objc::app_kit::NSView,
+    ) -> MacosA11yQuery<rune_objc::Retained<rune_objc::foundation::NSObject>>;
     fn accessibility_hit_test(
         &self,
-        view: &objc2_app_kit::NSView,
-        point: objc2_foundation::NSPoint,
-    ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSObject>>;
-    fn is_accessibility_element(&self, _view: &objc2_app_kit::NSView) -> Option<bool> {
+        view: &rune_objc::app_kit::NSView,
+        point: rune_objc::NSPoint,
+    ) -> MacosA11yQuery<rune_objc::Retained<rune_objc::foundation::NSObject>>;
+    fn is_accessibility_element(&self, _view: &rune_objc::app_kit::NSView) -> Option<bool> {
         None
     }
 }
@@ -73,28 +73,28 @@ pub trait MacosA11yViewHandler {
 pub trait MacosDragDestination {
     fn dragging_entered(
         &self,
-        view: &objc2_app_kit::NSView,
-        info: &objc2::runtime::AnyObject,
+        view: &rune_objc::app_kit::NSView,
+        info: &rune_objc::AnyObject,
     ) -> usize;
     fn dragging_updated(
         &self,
-        view: &objc2_app_kit::NSView,
-        info: &objc2::runtime::AnyObject,
+        view: &rune_objc::app_kit::NSView,
+        info: &rune_objc::AnyObject,
     ) -> usize;
     fn dragging_exited(
         &self,
-        view: &objc2_app_kit::NSView,
-        info: Option<&objc2::runtime::AnyObject>,
+        view: &rune_objc::app_kit::NSView,
+        info: Option<&rune_objc::AnyObject>,
     );
     fn prepare_for_drag_operation(
         &self,
-        view: &objc2_app_kit::NSView,
-        info: &objc2::runtime::AnyObject,
+        view: &rune_objc::app_kit::NSView,
+        info: &rune_objc::AnyObject,
     ) -> bool;
     fn perform_drag_operation(
         &self,
-        view: &objc2_app_kit::NSView,
-        info: &objc2::runtime::AnyObject,
+        view: &rune_objc::app_kit::NSView,
+        info: &rune_objc::AnyObject,
     ) -> bool;
 }
 
@@ -218,20 +218,11 @@ pub trait WindowExtMacOS {
     fn cancel_pending_hide(&self);
 
     #[cfg(target_os = "macos")]
-    fn ns_view(
-        &self,
-        mtm: objc2::MainThreadMarker,
-    ) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>>;
+    fn ns_view(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSView>>;
     #[cfg(target_os = "macos")]
-    fn ns_window(
-        &self,
-        mtm: objc2::MainThreadMarker,
-    ) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>;
+    fn ns_window(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSWindow>>;
     #[cfg(target_os = "macos")]
-    fn source_ns_window(
-        &self,
-        mtm: objc2::MainThreadMarker,
-    ) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>;
+    fn source_ns_window(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSWindow>>;
 
     fn mouse_down_can_move_window(&self) -> bool;
     fn set_mouse_down_can_move_window(&self, can_move: bool);
@@ -240,7 +231,7 @@ pub trait WindowExtMacOS {
     #[cfg(target_os = "macos")]
     fn adopt_into_panel(
         &self,
-        panel: &objc2_app_kit::NSWindow,
+        panel: &rune_objc::app_kit::NSWindow,
         ordinary: bool,
         hit_test: Option<std::rc::Rc<dyn Fn(f32, f32) -> bool>>,
     ) -> bool;
@@ -295,27 +286,18 @@ impl WindowExtMacOS for Window {
     fn cancel_pending_hide(&self) { on_macos!(self.inner.cancel_pending_hide(), else ()) }
 
     #[cfg(target_os = "macos")]
-    fn ns_view(
-        &self,
-        mtm: objc2::MainThreadMarker,
-    ) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
-        on_macos!(Some(self.inner.ns_view(mtm)), else { let _ = mtm; None })
+    fn ns_view(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSView>> {
+        on_macos!(self.inner.ns_view(), else None)
     }
 
     #[cfg(target_os = "macos")]
-    fn ns_window(
-        &self,
-        mtm: objc2::MainThreadMarker,
-    ) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
-        on_macos!(self.inner.ns_window(mtm), else { let _ = mtm; None })
+    fn ns_window(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSWindow>> {
+        on_macos!(self.inner.ns_window(), else None)
     }
 
     #[cfg(target_os = "macos")]
-    fn source_ns_window(
-        &self,
-        mtm: objc2::MainThreadMarker,
-    ) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
-        on_macos!(Some(self.inner.source_ns_window(mtm)), else { let _ = mtm; None })
+    fn source_ns_window(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSWindow>> {
+        on_macos!(self.inner.source_ns_window(), else None)
     }
 
     fn mouse_down_can_move_window(&self) -> bool {
@@ -333,7 +315,7 @@ impl WindowExtMacOS for Window {
     #[cfg(target_os = "macos")]
     fn adopt_into_panel(
         &self,
-        panel: &objc2_app_kit::NSWindow,
+        panel: &rune_objc::app_kit::NSWindow,
         ordinary: bool,
         hit_test: Option<std::rc::Rc<dyn Fn(f32, f32) -> bool>>,
     ) -> bool {
@@ -464,14 +446,13 @@ impl MonitorHandleExtMacOS for MonitorHandle {
 
 /// Returns `true` if AppKit's global `NSApp` singleton has already been initialized.
 #[cfg(target_os = "macos")]
-pub fn has_shared_application(mtm: objc2::MainThreadMarker) -> bool {
+pub fn has_shared_application() -> bool {
     #[cfg(feature = "macos")]
     {
-        crate::macos::hooks::has_shared_application(mtm)
+        crate::macos::hooks::has_shared_application()
     }
     #[cfg(not(feature = "macos"))]
     {
-        let _ = mtm;
         false
     }
 }
@@ -551,7 +532,7 @@ pub fn clear_media_key_tracking(window_id: WindowId) {
 
 /// Detaches any adopted panel registered on `source`'s `RuneWindowDelegate`.
 #[cfg(target_os = "macos")]
-pub fn detach_panel(source: &objc2_app_kit::NSWindow) {
+pub fn detach_panel(source: &rune_objc::app_kit::NSWindow) {
     #[cfg(feature = "macos")]
     crate::macos::hooks::detach_panel_for_source(source);
     #[cfg(not(feature = "macos"))]
@@ -561,7 +542,7 @@ pub fn detach_panel(source: &objc2_app_kit::NSWindow) {
 /// Registers the standard Edit/Window menu responder callback handled natively by `RuneView`.
 #[cfg(target_os = "macos")]
 pub fn set_standard_menu_action_handler(
-    handler: Option<fn(&objc2_app_kit::NSView, objc2::runtime::Sel)>,
+    handler: Option<fn(&rune_objc::app_kit::NSView, rune_objc::Sel)>,
 ) {
     #[cfg(feature = "macos")]
     crate::macos::hooks::set_standard_menu_action_handler(handler);
@@ -573,11 +554,7 @@ pub fn set_standard_menu_action_handler(
 #[cfg(target_os = "macos")]
 pub fn set_dock_menu_provider(
     provider: Option<
-        Box<
-            dyn Fn(
-                objc2::MainThreadMarker,
-            ) -> Option<objc2::rc::Retained<objc2_app_kit::NSMenu>>,
-        >,
+        Box<dyn Fn() -> Option<rune_objc::Retained<rune_objc::app_kit::NSMenu>>>,
     >,
 ) -> Result<(), &'static str> {
     #[cfg(feature = "macos")]
@@ -642,7 +619,7 @@ pub fn has_foreign_continue_user_activity_delegate() -> bool {
 /// `false` if a foreign application delegate already implements it.
 #[cfg(target_os = "macos")]
 pub fn set_continue_user_activity_handler(
-    handler: Option<fn(&objc2::runtime::AnyObject) -> bool>,
+    handler: Option<fn(&rune_objc::AnyObject) -> bool>,
 ) -> bool {
     #[cfg(feature = "macos")]
     {
@@ -658,7 +635,7 @@ pub fn set_continue_user_activity_handler(
 /// Clears the installed [`MacosA11yViewHandler`] on `view` when it is a `RuneView` whose
 /// current registration matches `token`.
 #[cfg(target_os = "macos")]
-pub fn clear_a11y_view_handler(view: &objc2_app_kit::NSView, token: u64) {
+pub fn clear_a11y_view_handler(view: &rune_objc::app_kit::NSView, token: u64) {
     #[cfg(feature = "macos")]
     crate::macos::a11y::clear_view_handler(view, token);
     #[cfg(not(feature = "macos"))]
@@ -667,36 +644,32 @@ pub fn clear_a11y_view_handler(view: &objc2_app_kit::NSView, token: u64) {
 
 /// Resolves the canonical AppKit `NSCursor` for `icon` without calling `-[NSCursor set]`.
 ///
-/// Requires `MainThreadMarker` so AppKit cursor access and thread-local caches stay strictly on
-/// the main thread.
+/// Must be called on the macOS main thread so AppKit cursor access and thread-local caches stay
+/// strictly on the main thread.
 #[cfg(target_os = "macos")]
 pub fn ns_cursor_for_icon(
     icon: crate::cursor::CursorIcon,
-    mtm: objc2::MainThreadMarker,
-) -> objc2::rc::Retained<objc2_app_kit::NSCursor> {
+) -> rune_objc::Retained<rune_objc::app_kit::NSCursor> {
     #[cfg(feature = "macos")]
     {
-        crate::macos::cursor::cursor_from_icon(icon, mtm)
+        crate::macos::cursor::cursor_from_icon(icon)
     }
     #[cfg(not(feature = "macos"))]
     {
-        let _ = (icon, mtm);
-        objc2_app_kit::NSCursor::arrowCursor()
+        let _ = icon;
+        rune_objc::app_kit::NSCursor::arrow_cursor()
     }
 }
 
 /// Returns the main-thread cached transparent `NSCursor` for hidden pointer cursors.
 #[cfg(target_os = "macos")]
-pub fn invisible_ns_cursor(
-    mtm: objc2::MainThreadMarker,
-) -> objc2::rc::Retained<objc2_app_kit::NSCursor> {
+pub fn invisible_ns_cursor() -> rune_objc::Retained<rune_objc::app_kit::NSCursor> {
     #[cfg(feature = "macos")]
     {
-        crate::macos::cursor::invisible_cursor(mtm)
+        crate::macos::cursor::invisible_cursor()
     }
     #[cfg(not(feature = "macos"))]
     {
-        let _ = mtm;
-        objc2_app_kit::NSCursor::arrowCursor()
+        rune_objc::app_kit::NSCursor::arrow_cursor()
     }
 }
