@@ -60,6 +60,12 @@ impl<'a> BitReader<'a> {
         self.bits
     }
 
+    /// Returns the total number of unread bits remaining in the buffer and input slice.
+    #[inline]
+    pub(crate) const fn remaining_bits(&self) -> u64 {
+        (self.data.len().saturating_sub(self.pos) as u64) * 8 + (self.bits as u64)
+    }
+
     /// Consumes `n` bits after the caller has verified `n <= self.available()`.
     #[inline]
     pub(crate) fn consume(&mut self, n: u32) {

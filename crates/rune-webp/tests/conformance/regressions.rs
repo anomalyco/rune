@@ -1,10 +1,13 @@
 //! Regression tests covering review findings (P1 & P2) for `rune-webp`.
 
-use rune_webp::{AlphaMode, AnimDecoder, DecodeLimits, WebpError, decode_info, decode_rgba8};
+use rune_webp::{
+    AlphaMode, AnimDecoder, DecodeLimits, WebpError, decode_info, decode_premul_rgba8,
+    decode_rgb8, decode_rgb8_into, decode_rgba8,
+};
 
 use super::{
-    BitWriter, encode_vp8l_solid_payload, make_anmf, make_vp8l_chunk, make_vp8x, unhex, wrap_riff,
-    vectors::VEC_VP8_SOLID,
+    BitWriter, encode_vp8l_flat_rgba, encode_vp8l_solid_payload, make_anmf, make_vp8l_chunk,
+    make_vp8x, unhex, vectors::VEC_VP8_SOLID, wrap_riff, write_subimage_single,
 };
 
 /// P1-3: `SubtractGreen` on `0xFFFF_FFFF` must wrap per channel without debug-mode `u32` overflow.
@@ -160,4 +163,188 @@ fn anim_read_frame_into_error_transitions_to_done_and_no_clone_first_frame() {
     assert_eq!(got.info.exif.as_deref(), Some(b"EXIFDATA".as_slice()));
     assert_eq!(&got.pixels[0..4], &[0, 0, 0, 255]); // untouched background
     assert!((got.pixels[2 * 4] as i32 - 100).abs() <= 1); // blended over black background
+}
+
+/// Large headers with truncated payloads or under-supplied meta-prefix group tables fail during
+/// header validation before allocating large pixel buffers or canvases, while preserving
+/// `MemoryLimitExceeded` and `InvalidBufferLength` precedence.
+#[test]
+fn truncated_large_headers_and_meta_groups_fail_before_large_allocations() {
+    let def = DecodeLimits::default();
+    let unlim = DecodeLimits::unlimited();
+
+    // 1. Truncated large VP8L payloads (empty and 1-byte) fail before allocating output pixels.
+    let vp8l_empty_8k = wrap_riff(&[(b"VP8L", &make_vp8l_chunk(8_192, 8_192, true, &[]))]);
+    let vp8l_short_16k = wrap_riff(&[(b"VP8L", &make_vp8l_chunk(16_384, 16_384, false, &[0]))]);
+    assert_eq!(decode_info(&vp8l_empty_8k, def).unwrap().dimensions(), (8_192, 8_192));
+    assert_eq!(decode_rgba8(&vp8l_empty_8k, def), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_premul_rgba8(&vp8l_empty_8k, def), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgb8(&vp8l_empty_8k, def), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgba8(&vp8l_short_16k, unlim), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgb8(&vp8l_short_16k, unlim), Err(WebpError::UnexpectedEof));
+
+    // Tight byte budgets keep MemoryLimitExceeded precedence over truncated payloads.
+    let tight = DecodeLimits::new(16_384, 16_384, 16_384 * 16_384, 1_024);
+    assert!(matches!(decode_rgba8(&vp8l_empty_8k, tight), Err(WebpError::MemoryLimitExceeded { .. })));
+    assert!(matches!(decode_rgb8(&vp8l_empty_8k, tight), Err(WebpError::MemoryLimitExceeded { .. })));
+
+    // 2. Truncated predictor and meta-prefix sub-image headers on a large VP8L image.
+    let mut bw_pred = BitWriter::default();
+    bw_pred.write_bit(true); // transform present
+    bw_pred.write(0, 2); // Predictor
+    bw_pred.write(0, 3); // size_bits = 2 (4096x4096 sub-image)
+    let vp8l_pred = wrap_riff(&[(b"VP8L", &make_vp8l_chunk(16_384, 16_384, false, &bw_pred.finish()))]);
+    assert_eq!(decode_rgba8(&vp8l_pred, unlim), Err(WebpError::UnexpectedEof));
+
+    let mut bw_meta_sub = BitWriter::default();
+    bw_meta_sub.write_bit(false); // no transforms
+    bw_meta_sub.write_bit(false); // no color cache
+    bw_meta_sub.write_bit(true); // meta-prefix image present
+    bw_meta_sub.write(0, 3); // huffman_bits = 2 (4096x4096 meta-image)
+    let vp8l_meta_sub =
+        wrap_riff(&[(b"VP8L", &make_vp8l_chunk(16_384, 16_384, false, &bw_meta_sub.finish()))]);
+    assert_eq!(decode_rgba8(&vp8l_meta_sub, unlim), Err(WebpError::UnexpectedEof));
+
+    // 3. Meta-prefix image requesting 65,536 groups with no group payload:
+    //    tight budget reports MemoryLimitExceeded; sufficient budget reports UnexpectedEof.
+    let mut bw_groups = BitWriter::default();
+    bw_groups.write_bit(false); // no transforms
+    bw_groups.write_bit(false); // no color cache
+    bw_groups.write_bit(true); // meta-prefix image present
+    bw_groups.write(0, 3); // huffman_bits = 2 (1x1 meta-image for 4x4)
+    write_subimage_single(&mut bw_groups, 0xff, 0xff, 0, 255); // max group index = 65,535
+    let vp8l_groups = wrap_riff(&[(b"VP8L", &make_vp8l_chunk(4, 4, false, &bw_groups.finish()))]);
+    assert!(matches!(
+        decode_rgba8(&vp8l_groups, DecodeLimits::new(64, 64, 4_096, 65_536)),
+        Err(WebpError::MemoryLimitExceeded { .. })
+    ));
+    assert_eq!(decode_rgba8(&vp8l_groups, def), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgba8(&vp8l_groups, unlim), Err(WebpError::UnexpectedEof));
+
+    // 4. Truncated large VP8 keyframe (valid 10-byte header + 2-byte first partition, no token data).
+    let make_trunc_vp8 = |w: u16, h: u16| -> Vec<u8> {
+        let mut chunk = [0u8; 12];
+        chunk[0] = (2 << 5) | (1 << 4); // keyframe, version 0, show_frame = 1, first_part_size = 2
+        chunk[3..6].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        chunk[6..8].copy_from_slice(&w.to_le_bytes());
+        chunk[8..10].copy_from_slice(&h.to_le_bytes());
+        wrap_riff(&[(b"VP8 ", &chunk)])
+    };
+    let vp8_8k = make_trunc_vp8(8_192, 8_192);
+    let vp8_16k = make_trunc_vp8(16_383, 16_383);
+    assert_eq!(decode_info(&vp8_8k, def).unwrap().dimensions(), (8_192, 8_192));
+    assert_eq!(decode_rgba8(&vp8_8k, def), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgb8(&vp8_8k, def), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgba8(&vp8_16k, unlim), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgb8(&vp8_16k, unlim), Err(WebpError::UnexpectedEof));
+
+    // 5. Large animated canvases with truncated frame 0 (full-canvas and 1x1 partial sub-frame).
+    let bad_full = make_vp8l_chunk(8_192, 8_192, true, &[]);
+    let anim_full = wrap_riff(&[
+        (b"VP8X", &make_vp8x((1 << 4) | (1 << 1), 8_192, 8_192)),
+        (b"ANIM", &[0, 0, 0, 255, 0, 0]),
+        (b"ANMF", &make_anmf(0, 0, 8_192, 8_192, 40, true, false, &[(b"VP8L", &bad_full)])),
+    ]);
+    assert_eq!(decode_rgba8(&anim_full, def), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgb8(&anim_full, def), Err(WebpError::UnexpectedEof));
+    let mut dec_raw = AnimDecoder::new(&anim_full, def).unwrap();
+    assert_eq!(dec_raw.next_frame(), Some(Err(WebpError::UnexpectedEof)));
+    assert_eq!(dec_raw.next_frame(), None);
+
+    let bad_tiny = make_vp8l_chunk(1, 1, true, &[]);
+    let anim_tiny = wrap_riff(&[
+        (b"VP8X", &make_vp8x((1 << 4) | (1 << 1), 16_384, 16_384)),
+        (b"ANIM", &[0, 0, 0, 255, 0, 0]),
+        (b"ANMF", &make_anmf(0, 0, 1, 1, 40, false, false, &[(b"VP8L", &bad_tiny)])),
+    ]);
+    assert_eq!(decode_rgba8(&anim_tiny, unlim), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgb8(&anim_tiny, unlim), Err(WebpError::UnexpectedEof));
+    let mut dec_comp = AnimDecoder::new(&anim_tiny, unlim).unwrap();
+    assert_eq!(
+        dec_comp.read_frame_into(&mut [0u8; 4], AlphaMode::Straight),
+        Err(WebpError::InvalidBufferLength { expected: 16_384 * 16_384 * 4, actual: 4 })
+    );
+    assert_eq!(dec_comp.next_composited(AlphaMode::Premultiplied), Some(Err(WebpError::UnexpectedEof)));
+    assert_eq!(dec_comp.next_composited(AlphaMode::Straight), None);
+
+    // 6. Direct VP8L RGB8 unpacking and growing ANMF sub-frame reuse (2x2 -> 4x4).
+    let solid_vp8l =
+        wrap_riff(&[(b"VP8L", &make_vp8l_chunk(2, 2, true, &encode_vp8l_solid_payload(12, 34, 56, 200)))]);
+    assert_eq!(decode_rgb8(&solid_vp8l, def).unwrap().pixels, [12, 34, 56].repeat(4));
+    let mut rgb_dst = [0u8; 12];
+    decode_rgb8_into(&solid_vp8l, &mut rgb_dst, def).unwrap();
+    assert_eq!(rgb_dst, [12, 34, 56, 12, 34, 56, 12, 34, 56, 12, 34, 56]);
+    assert!(matches!(
+        decode_rgb8(&solid_vp8l, DecodeLimits::new(16, 16, 256, 12)),
+        Err(WebpError::MemoryLimitExceeded { .. })
+    ));
+
+    // 16x16 multi-color direct VP8L RGB8 decode under a tight 8 KiB budget (allocating and into).
+    let mut rgba16 = Vec::with_capacity(16 * 16 * 4);
+    let mut expected_rgb16 = Vec::with_capacity(16 * 16 * 3);
+    for i in 0u32..(16 * 16) {
+        let r = (i * 17) as u8;
+        let g = (i * 43 + 11) as u8;
+        let b = (i * 97 + 200) as u8;
+        let a = (i * 13) as u8;
+        rgba16.extend_from_slice(&[r, g, b, a]);
+        expected_rgb16.extend_from_slice(&[r, g, b]);
+    }
+    let vp8l_16 = encode_vp8l_flat_rgba(16, 16, &rgba16);
+    let lim_rgb16 = DecodeLimits::new(16, 16, 256, 8 * 1024);
+    let dec_rgb16 = decode_rgb8(&vp8l_16, lim_rgb16).unwrap();
+    assert_eq!(dec_rgb16.info.dimensions(), (16, 16));
+    assert_eq!(dec_rgb16.pixels, expected_rgb16);
+    let mut rgb16_dst = [0u8; 16 * 16 * 3];
+    decode_rgb8_into(&vp8l_16, &mut rgb16_dst, lim_rgb16).unwrap();
+    assert_eq!(rgb16_dst.as_slice(), expected_rgb16.as_slice());
+
+    let f0 = make_anmf(
+        0,
+        0,
+        2,
+        2,
+        20,
+        true,
+        false,
+        &[(b"VP8L", &make_vp8l_chunk(2, 2, true, &encode_vp8l_solid_payload(255, 0, 0, 255)))],
+    );
+    let f1 = make_anmf(
+        0,
+        0,
+        4,
+        4,
+        20,
+        true,
+        false,
+        &[(b"VP8L", &make_vp8l_chunk(4, 4, true, &encode_vp8l_solid_payload(0, 0, 255, 255)))],
+    );
+    let anim_grow = wrap_riff(&[
+        (b"VP8X", &make_vp8x((1 << 4) | (1 << 1), 4, 4)),
+        (b"ANIM", &[0, 0, 0, 255, 0, 0]),
+        (b"ANMF", &f0),
+        (b"ANMF", &f1),
+    ]);
+    let rgb_anim = decode_rgb8(&anim_grow, def).unwrap();
+    assert_eq!(&rgb_anim.pixels[0..6], &[255, 0, 0, 255, 0, 0]);
+    assert_eq!(&rgb_anim.pixels[6..12], &[0, 0, 0, 0, 0, 0]);
+    let mut dec_grow = AnimDecoder::new(&anim_grow, def).unwrap();
+    assert_eq!(
+        dec_grow.read_frame_into(&mut [0u8; 8], AlphaMode::Straight),
+        Err(WebpError::InvalidBufferLength { expected: 64, actual: 8 })
+    );
+    assert_eq!(&dec_grow.next_composited(AlphaMode::Straight).unwrap().unwrap().pixels[0..4], &[255, 0, 0, 255]);
+    assert_eq!(dec_grow.next_composited(AlphaMode::Straight).unwrap().unwrap().pixels, [0, 0, 255, 255].repeat(16));
+    assert!(dec_grow.next_composited(AlphaMode::Straight).is_none());
+
+    // Canvas byte-limit failure in read_frame_into transitions to terminal Done state.
+    let mut dec_lim = AnimDecoder::new(&anim_grow, DecodeLimits::new(4, 4, 16, 63)).unwrap();
+    let mut dst_lim = [0u8; 64];
+    assert_eq!(
+        dec_lim.read_frame_into(&mut dst_lim, AlphaMode::Straight),
+        Err(WebpError::MemoryLimitExceeded { needed: Some(64), max: 63 })
+    );
+    assert_eq!(dec_lim.read_frame_into(&mut dst_lim, AlphaMode::Straight), Ok(None));
+    assert_eq!(dec_lim.next_composited(AlphaMode::Straight), None);
+    assert_eq!(dec_lim.next_frame(), None);
 }

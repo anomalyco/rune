@@ -117,9 +117,8 @@ pub fn decode_with_alpha(
     alpha_mode: AlphaMode,
 ) -> Result<DecodedWebp, WebpError> {
     let parsed = parse_container(bytes, limits, true)?;
-    let len = limits.check_image_bytes(parsed.info.width, parsed.info.height, 4)?;
-    let mut pixels = try_alloc_filled(len, 0u8, limits.max_bytes)?;
-    decode_parsed_rgba8(&parsed.info, parsed.payload, limits, alpha_mode, &mut pixels)?;
+    let _ = limits.check_image_bytes(parsed.info.width, parsed.info.height, 4)?;
+    let pixels = decode_parsed_rgba8_alloc(&parsed.info, parsed.payload, limits, alpha_mode)?;
     Ok(DecodedWebp { info: parsed.info, pixels })
 }
 
@@ -151,8 +150,24 @@ pub fn decode_premul_rgba8_into(
 pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedWebp, WebpError> {
     let parsed = parse_container(bytes, limits, true)?;
     let len = limits.check_image_bytes(parsed.info.width, parsed.info.height, 3)?;
-    let mut pixels = try_alloc_filled(len, 0u8, limits.max_bytes)?;
-    decode_parsed_rgb8(&parsed.info, parsed.payload, limits, &mut pixels)?;
+    let pixels = match parsed.payload {
+        ParsedPayload::Still(Bitstream::Vp8 { data, .. }) => vp8::decode_rgb8_alloc(data, limits)?,
+        ParsedPayload::Still(Bitstream::Vp8l(data)) => vp8l::decode_rgb8_alloc(data, limits)?,
+        ParsedPayload::Animated { body, after_vp8x_budget } => {
+            let rgba = anim::decode_first_frame_alloc(
+                parsed.info.width,
+                parsed.info.height,
+                parsed.info.background_color,
+                body,
+                limits,
+                after_vp8x_budget,
+                AlphaMode::Straight,
+            )?;
+            let mut rgb = try_alloc_filled(len, 0u8, limits.max_bytes)?;
+            copy_rgba8_to_rgb8(&rgba, &mut rgb);
+            rgb
+        }
+    };
     Ok(DecodedWebp { info: parsed.info, pixels })
 }
 
@@ -203,6 +218,33 @@ fn decode_parsed_rgba8(
     Ok(())
 }
 
+fn decode_parsed_rgba8_alloc(
+    info: &WebpInfo,
+    payload: ParsedPayload<'_>,
+    limits: DecodeLimits,
+    alpha_mode: AlphaMode,
+) -> Result<Vec<u8>, WebpError> {
+    match payload {
+        ParsedPayload::Still(bs) => {
+            let maybe_alpha = info.has_alpha || matches!(bs, Bitstream::Vp8l(_));
+            let mut pixels = decode_bitstream_rgba8_alloc(bs, info.width, info.height, limits)?;
+            if alpha_mode == AlphaMode::Premultiplied && maybe_alpha {
+                premultiply_rgba8(&mut pixels);
+            }
+            Ok(pixels)
+        }
+        ParsedPayload::Animated { body, after_vp8x_budget } => anim::decode_first_frame_alloc(
+            info.width,
+            info.height,
+            info.background_color,
+            body,
+            limits,
+            after_vp8x_budget,
+            alpha_mode,
+        ),
+    }
+}
+
 fn decode_parsed_rgb8(
     info: &WebpInfo,
     payload: ParsedPayload<'_>,
@@ -213,19 +255,32 @@ fn decode_parsed_rgb8(
     if dst.len() != expected {
         return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
     }
-    if let ParsedPayload::Still(Bitstream::Vp8 { data, .. }) = payload {
-        vp8::decode_rgb8(data, limits, dst)?;
-        return Ok(());
+    match payload {
+        ParsedPayload::Still(Bitstream::Vp8 { data, .. }) => vp8::decode_rgb8(data, limits, dst),
+        ParsedPayload::Still(Bitstream::Vp8l(data)) => vp8l::decode_rgb8(data, limits, dst),
+        ParsedPayload::Animated { body, after_vp8x_budget } => {
+            let rgba = anim::decode_first_frame_alloc(
+                info.width,
+                info.height,
+                info.background_color,
+                body,
+                limits,
+                after_vp8x_budget,
+                AlphaMode::Straight,
+            )?;
+            copy_rgba8_to_rgb8(&rgba, dst);
+            Ok(())
+        }
     }
-    let rgba_len = limits.check_image_bytes(info.width, info.height, 4)?;
-    let mut rgba = try_alloc_filled(rgba_len, 0u8, limits.max_bytes)?;
-    decode_parsed_rgba8(info, payload, limits, AlphaMode::Straight, &mut rgba)?;
+}
+
+#[inline]
+fn copy_rgba8_to_rgb8(rgba: &[u8], dst: &mut [u8]) {
     for (out, px) in dst.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
         out[0] = px[0];
         out[1] = px[1];
         out[2] = px[2];
     }
-    Ok(())
 }
 
 pub(crate) fn decode_bitstream_rgba8(
@@ -245,5 +300,24 @@ pub(crate) fn decode_bitstream_rgba8(
             Ok(())
         }
         Bitstream::Vp8l(data) => vp8l::decode_rgba8(data, limits, dst),
+    }
+}
+
+pub(crate) fn decode_bitstream_rgba8_alloc(
+    bs: Bitstream<'_>,
+    width: u32,
+    height: u32,
+    limits: DecodeLimits,
+) -> Result<Vec<u8>, WebpError> {
+    match bs {
+        Bitstream::Vp8 { alpha: alpha_chunk, data } => {
+            let mut dst = vp8::decode_rgba8_alloc(data, limits)?;
+            if let Some(chunk) = alpha_chunk {
+                let plane = alpha::decode_alpha(chunk, width, height, limits)?;
+                alpha::apply_alpha_rgba8(&mut dst, &plane);
+            }
+            Ok(dst)
+        }
+        Bitstream::Vp8l(data) => vp8l::decode_rgba8_alloc(data, limits),
     }
 }
