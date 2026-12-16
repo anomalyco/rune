@@ -2,29 +2,33 @@
 use core::time::Duration;
 #[cfg(feature = "wgsl-compiler")]
 use std::borrow::Cow;
-#[cfg(feature = "wgsl-compiler")]
 use std::sync::Arc;
 
 #[cfg(feature = "wgsl-compiler")]
 use crate::types::{
-    BindGroupLayoutEntry, BindingType, Color, LoadOp, MapMode, Operations,
-    PipelineCompilationOptions, PollType, QuerySetDescriptor, QueryType, ShaderModuleDescriptor,
-    ShaderSource, ShaderStages, StorageTextureAccess, StoreOp, TextureSampleType,
-    TextureViewDescriptor, TextureViewDimension,
+    MapMode, PipelineCompilationOptions, ShaderModuleDescriptor, ShaderSource, TextureSampleType,
 };
 use crate::types::{
-    BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter,
-    Extent3d, InstanceDescriptor, Origin3d, RequestAdapterOptions, TexelCopyBufferInfo,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDimension, TextureFormat,
-    TextureSelector, TextureTransition, TextureUsages, TextureUses,
+    BindGroupLayoutEntry, BindingType, BufferDescriptor, BufferUsages, Color,
+    CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter, Extent3d, ImageSubresourceRange,
+    IndexFormat, InstanceDescriptor, LoadOp, Operations, Origin3d, PollType, QuerySetDescriptor,
+    QueryType, RequestAdapterOptions, ShaderStages, StorageTextureAccess, StoreOp,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    TextureDimension, TextureFormat, TextureSelector, TextureTransition, TextureUsages,
+    TextureUses, TextureViewDescriptor, TextureViewDimension,
 };
 
 #[cfg(feature = "wgsl-compiler")]
-use super::command::{ColorAttachment, RenderPassDesc, VulkanComputePass};
-#[cfg(feature = "wgsl-compiler")]
-use super::pass_state::flush_graphics;
+use super::command::VulkanComputePass;
+use super::command::{ColorAttachment, RenderPassDesc};
 use super::copy_check::{CopyTextureMeta, build_buf_img_copy_checked, checked_texel_row_length};
-use super::pass_state::{texture_uses_to_vk_layout, validate_texture_transition};
+use super::descriptors::{VulkanBindGroupEntry, VulkanBindResource};
+use super::pass_state::{flush_graphics, texture_uses_to_vk_layout, validate_texture_transition};
+use super::query::validate::{
+    resolve_push_constant_stages, validate_clear_buffer_usage, validate_clear_texture,
+    validate_copy_buffer_to_buffer, validate_index_buffer, validate_indirect_buffer,
+    validate_query_range, validate_scissor_rect, validate_vertex_buffer,
+};
 use super::{VulkanError, build_buf_img_copy, exports, vk_ffi as vk};
 
 fn open_test_device() -> Option<(exports::Device, exports::Queue)> {
@@ -648,4 +652,307 @@ fn main() {
     }
     queue.0.submit(vec![occ_enc.finish().expect("finish occ")]).expect("submit occ");
     device.poll(PollType::wait_indefinitely()).expect("poll final");
+}
+
+#[test]
+fn query_and_clear_texture_pure_validation_matrix() {
+    let full = ImageSubresourceRange::default();
+    let cd = TextureUsages::COPY_DST;
+    let clr = |fmt, samples, usage, owned, mips, layers, r: &ImageSubresourceRange| {
+        validate_clear_texture(fmt, samples, usage, owned, mips, layers, r)
+    };
+    let is_inv = |r: Result<Option<vk::ImageSubresourceRange>, VulkanError>| {
+        matches!(r, Err(VulkanError::InvalidArgument(_)))
+    };
+
+    // Owned textures implicitly receive TRANSFER_DST; external/swapchain require explicit COPY_DST.
+    assert_eq!(
+        clr(TextureFormat::Rgba8Unorm, 1, TextureUsages::TEXTURE_BINDING, true, 3, 2, &full).unwrap(),
+        Some(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0, level_count: 3, base_array_layer: 0, layer_count: 2,
+        }),
+    );
+    let sub = ImageSubresourceRange {
+        aspect: TextureAspect::All, base_mip_level: 1, mip_level_count: Some(2),
+        base_array_layer: 1, array_layer_count: Some(1),
+    };
+    let ok_ext = clr(TextureFormat::Rgba8Unorm, 1, cd, false, 3, 2, &sub).unwrap().unwrap();
+    assert_eq!((ok_ext.base_mip_level, ok_ext.level_count, ok_ext.base_array_layer, ok_ext.layer_count), (1, 2, 1, 1));
+    assert!(is_inv(clr(TextureFormat::Rgba8Unorm, 1, TextureUsages::TEXTURE_BINDING, false, 1, 1, &full)));
+    assert!(is_inv(clr(TextureFormat::Rgba8Unorm, 1, TextureUsages::RENDER_ATTACHMENT, false, 1, 1, &full)));
+
+    // Reject compressed, multi-planar, and multisampled textures.
+    for fmt in [TextureFormat::Bc1RgbaUnorm, TextureFormat::Etc2Rgba8Unorm, TextureFormat::NV12, TextureFormat::P010] {
+        assert!(is_inv(clr(fmt, 1, cd, true, 1, 1, &full)));
+    }
+    assert!(is_inv(clr(TextureFormat::NV12, 1, cd, true, 1, 1, &ImageSubresourceRange { aspect: TextureAspect::Plane0, ..full })));
+    for samples in [0, 2, 4] {
+        assert!(is_inv(clr(TextureFormat::Rgba8Unorm, samples, cd, true, 1, 1, &full)));
+    }
+
+    // Aspect compatibility matrix.
+    for (fmt, aspect) in [
+        (TextureFormat::Rgba8Unorm, TextureAspect::DepthOnly),
+        (TextureFormat::Rgba8Unorm, TextureAspect::StencilOnly),
+        (TextureFormat::Rgba8Unorm, TextureAspect::Plane0),
+        (TextureFormat::Rgba8Unorm, TextureAspect::Plane1),
+        (TextureFormat::Rgba8Unorm, TextureAspect::Plane2),
+        (TextureFormat::Depth32Float, TextureAspect::StencilOnly),
+        (TextureFormat::Stencil8, TextureAspect::DepthOnly),
+        (TextureFormat::Depth32FloatStencil8, TextureAspect::Plane0),
+    ] {
+        assert!(is_inv(clr(fmt, 1, cd, true, 1, 1, &ImageSubresourceRange { aspect, ..full })));
+    }
+    for (fmt, aspect, want) in [
+        (TextureFormat::Depth32Float, TextureAspect::All, vk::ImageAspectFlags::DEPTH),
+        (TextureFormat::Stencil8, TextureAspect::All, vk::ImageAspectFlags::STENCIL),
+        (TextureFormat::Depth32FloatStencil8, TextureAspect::All, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL),
+        (TextureFormat::Depth24PlusStencil8, TextureAspect::DepthOnly, vk::ImageAspectFlags::DEPTH),
+        (TextureFormat::Depth24PlusStencil8, TextureAspect::StencilOnly, vk::ImageAspectFlags::STENCIL),
+    ] {
+        let got = clr(fmt, 1, cd, true, 1, 1, &ImageSubresourceRange { aspect, ..full }).unwrap().unwrap();
+        assert_eq!(got.aspect_mask, want);
+    }
+
+    // OOB base/count, u32 overflow, and validated zero-count no-ops (3 mips, 2 layers).
+    for (bm, mc, bl, lc) in [
+        (3, None, 0, None), (4, Some(0), 0, None), (2, Some(2), 0, None),
+        (u32::MAX, Some(1), 0, None), (1, Some(u32::MAX), 0, None),
+        (0, None, 2, None), (0, None, 3, Some(0)), (0, None, 1, Some(2)),
+        (0, None, u32::MAX, Some(1)), (0, None, 1, Some(u32::MAX)), (0, Some(0), 2, None),
+    ] {
+        let r = ImageSubresourceRange {
+            aspect: TextureAspect::All, base_mip_level: bm, mip_level_count: mc,
+            base_array_layer: bl, array_layer_count: lc,
+        };
+        assert!(is_inv(clr(TextureFormat::Rgba8Unorm, 1, cd, true, 3, 2, &r)));
+    }
+    let zero_mip = ImageSubresourceRange { base_mip_level: 3, mip_level_count: Some(0), ..full };
+    let zero_layer = ImageSubresourceRange { base_array_layer: 2, array_layer_count: Some(0), ..full };
+    assert!(clr(TextureFormat::Rgba8Unorm, 1, cd, true, 3, 2, &zero_mip).unwrap().is_none());
+    assert!(clr(TextureFormat::Rgba8Unorm, 1, cd, true, 3, 2, &zero_layer).unwrap().is_none());
+    assert!(is_inv(clr(TextureFormat::Bc1RgbaUnorm, 1, cd, true, 3, 2, &zero_mip)));
+
+    // Query range validation rejects inverted (5..2) and OOB empty (9..9) before returning 0.
+    for (r, count, want) in [(0..0, 8, 0), (8..8, 8, 0), (2..5, 8, 3), (0..8, 8, 8), (0..0, 0, 0)] {
+        assert_eq!(validate_query_range(&r, count).unwrap(), want);
+    }
+    for (r, count) in [(5..2, 8), (9..9, 8), (2..9, 8), (u32::MAX..0, 8), (1..1, 0)] {
+        assert!(matches!(validate_query_range(&r, count), Err(VulkanError::InvalidArgument(_))));
+    }
+}
+
+#[test]
+fn scissor_buffer_indirect_and_push_constant_pure_validation_matrix() {
+    let imax = i32::MAX as u32;
+    let inv = |r: Result<(), VulkanError>| matches!(r, Err(VulkanError::InvalidArgument(_)));
+
+    // Scissor rect i32 bounds, checked_add overflow, and pass extent checks.
+    assert_eq!(
+        validate_scissor_rect(10, 12, 12, 20, (64, 64)).unwrap(),
+        vk::Rect2D { offset: vk::Offset2D { x: 10, y: 12 }, extent: vk::Extent2D { width: 12, height: 20 } },
+    );
+    assert!(validate_scissor_rect(64, 32, 0, 0, (64, 32)).is_ok());
+    assert!(validate_scissor_rect(0, 0, imax, 1, (u32::MAX, 1)).is_ok());
+    for (x, y, w, h, pass) in [
+        (imax + 1, 0, 0, 0, (u32::MAX, u32::MAX)), (0, imax + 1, 0, 0, (u32::MAX, u32::MAX)),
+        (imax, 0, 1, 0, (u32::MAX, u32::MAX)), (0, imax, 0, 1, (u32::MAX, u32::MAX)),
+        (1, 0, u32::MAX, 0, (u32::MAX, u32::MAX)), (0, 1, 0, u32::MAX, (u32::MAX, u32::MAX)),
+        (60, 0, 5, 1, (64, 32)), (0, 30, 1, 3, (64, 32)),
+    ] {
+        assert!(matches!(validate_scissor_rect(x, y, w, h, pass), Err(VulkanError::InvalidArgument(_))));
+    }
+
+    // copy_buffer_to_buffer: usage, distinctness, 4-byte alignment, and bounds.
+    let (cs, cd, st) = (BufferUsages::COPY_SRC, BufferUsages::COPY_DST, BufferUsages::STORAGE);
+    assert!(validate_copy_buffer_to_buffer(cs, 64, 4, cd, 64, 8, 16, false).is_ok());
+    assert!(validate_copy_buffer_to_buffer(cs, 16, 16, cd, 16, 0, 0, false).is_ok());
+    for (su, ss, so, du, ds, do_, sz, same) in [
+        (st, 64, 0, cd, 64, 0, 4, false), (cs, 64, 0, st, 64, 0, 4, false),
+        (cs | cd, 64, 0, cs | cd, 64, 32, 16, true), (cs | cd, 64, 0, cs | cd, 64, 0, 0, true),
+        (cs, 64, 2, cd, 64, 0, 4, false), (cs, 64, 0, cd, 64, 1, 4, false),
+        (cs, 64, 0, cd, 64, 0, 3, false), (cs, 64, 2, cd, 64, 0, 0, false),
+        (cs, 16, 12, cd, 64, 0, 8, false), (cs, 64, 0, cd, 16, 12, 8, false),
+        (cs, u64::MAX, u64::MAX - 3, cd, u64::MAX, 0, 4, false),
+    ] {
+        assert!(inv(validate_copy_buffer_to_buffer(su, ss, so, du, ds, do_, sz, same)));
+    }
+
+    // clear_buffer, vertex, index (2/4-byte align), and indirect buffer validators.
+    assert!(validate_clear_buffer_usage(cd).is_ok());
+    assert!(inv(validate_clear_buffer_usage(cs)) && inv(validate_clear_buffer_usage(BufferUsages::empty())));
+    assert!(validate_vertex_buffer(BufferUsages::VERTEX, 16, 0).is_ok());
+    assert!(validate_vertex_buffer(BufferUsages::VERTEX, 16, 16).is_ok());
+    assert!(inv(validate_vertex_buffer(st, 16, 0)) && inv(validate_vertex_buffer(BufferUsages::VERTEX, 16, 17)));
+    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 2, IndexFormat::Uint16).is_ok());
+    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 4, IndexFormat::Uint32).is_ok());
+    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 16, IndexFormat::Uint32).is_ok());
+    for (u, off, fmt) in [
+        (BufferUsages::VERTEX, 0, IndexFormat::Uint16), (BufferUsages::INDEX, 1, IndexFormat::Uint16),
+        (BufferUsages::INDEX, 2, IndexFormat::Uint32), (BufferUsages::INDEX, 18, IndexFormat::Uint16),
+    ] {
+        assert!(inv(validate_index_buffer(u, 16, off, fmt)));
+    }
+    let ind = BufferUsages::INDIRECT;
+    assert!(validate_indirect_buffer(ind, 16, 0, 16).is_ok());
+    assert!(validate_indirect_buffer(ind, 24, 4, 20).is_ok());
+    assert!(validate_indirect_buffer(ind, 12, 0, 12).is_ok());
+    for (u, sz, off, cmd) in [
+        (st, 32, 0, 16), (ind, 32, 2, 16), (ind, 15, 0, 16),
+        (ind, 19, 0, 20), (ind, 11, 0, 12), (ind, u64::MAX, u64::MAX - 3, 12),
+    ] {
+        assert!(inv(validate_indirect_buffer(u, sz, off, cmd)));
+    }
+
+    // Push-constant stage resolution (VUID-01795 / VUID-01796): gaps, disjoint stages, overlaps.
+    let (vs, fs) = (vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT);
+    let pcr = |stage_flags, offset, size| vk::PushConstantRange { stage_flags, offset, size };
+    let inv_pc = |r: Result<Option<vk::ShaderStageFlags>, VulkanError>| {
+        matches!(r, Err(VulkanError::InvalidArgument(_)))
+    };
+    let single = [pcr(vs, 0, 16)];
+    let disjoint = [pcr(vs, 0, 16), pcr(fs, 16, 16)];
+    let gapped = [pcr(vs, 0, 8), pcr(vs, 16, 8)];
+    let partial = [pcr(vs, 0, 16), pcr(fs, 8, 16)];
+    let empty_stage = [pcr(vk::ShaderStageFlags::empty(), 0, 16)];
+    let wide = [pcr(vs, 0, 32)];
+    for (ranges, off, sz, max, want) in [
+        (single.as_slice(), 0, 0, 128, None), (single.as_slice(), 16, 0, 128, None),
+        (disjoint.as_slice(), 0, 16, 128, Some(vs)), (disjoint.as_slice(), 16, 16, 128, Some(fs)),
+        (gapped.as_slice(), 0, 8, 128, Some(vs)), (gapped.as_slice(), 16, 8, 128, Some(vs)),
+        (partial.as_slice(), 0, 8, 128, Some(vs)), (partial.as_slice(), 8, 8, 128, Some(vs | fs)),
+        (partial.as_slice(), 16, 8, 128, Some(fs)),
+    ] {
+        assert_eq!(resolve_push_constant_stages(ranges, off, sz, max).unwrap(), want);
+    }
+    for (ranges, off, sz, max) in [
+        ([].as_slice(), 0, 0, 128), (empty_stage.as_slice(), 0, 4, 128),
+        (single.as_slice(), 2, 0, 128), (single.as_slice(), 0, 2, 128),
+        (wide.as_slice(), 0, 20, 16), (single.as_slice(), 12, 8, 128),
+        (single.as_slice(), u32::MAX - 3, 4, u32::MAX), (single.as_slice(), 20, 0, 128),
+        (disjoint.as_slice(), 0, 32, 128), (disjoint.as_slice(), 12, 8, 128),
+        (gapped.as_slice(), 8, 4, 128), (gapped.as_slice(), 0, 24, 128),
+        (partial.as_slice(), 0, 16, 128), (partial.as_slice(), 8, 16, 128),
+    ] {
+        assert!(inv_pc(resolve_push_constant_stages(ranges, off, sz, max)));
+    }
+}
+
+#[test]
+fn live_render_pass_failed_begin_cleanup_nested_occlusion_and_pure_storage_barrier() {
+    let Some((device, queue)) = open_test_device() else { return };
+    let mk_tex = |label, w, h, usage| {
+        device.create_texture(&exports::TextureDescriptor {
+            label: Some(label), size: ext(w, h, 1), mip_level_count: 1, sample_count: 1,
+            dimension: TextureDimension::D2, format: TextureFormat::Rgba8Unorm, usage, view_formats: &[],
+        })
+    };
+    let ops = Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store };
+    let rt_a = mk_tex("rt_a", 4, 4, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
+    let rt_b = mk_tex("rt_b", 8, 8, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
+    let no_rt = mk_tex("no_rt", 4, 4, TextureUsages::TEXTURE_BINDING);
+    let raw_rt_a = rt_a.raw.as_ref().expect("rt_a");
+    let va = raw_rt_a.create_view(&TextureViewDescriptor::default()).expect("va");
+    let vb = rt_b.raw.as_ref().expect("rt_b").create_view(&TextureViewDescriptor::default()).expect("vb");
+    let vn = no_rt.raw.as_ref().expect("no_rt").create_view(&TextureViewDescriptor::default()).expect("vn");
+
+    // Failed begin_render_pass must not leak staged post-pass transitions or active_render_extent.
+    {
+        let mut bad_enc = device.0.create_command_encoder().expect("bad_enc");
+        for second in [&vb, &vn] {
+            let atts = [
+                ColorAttachment { view: &va, resolve_target: None, ops },
+                ColorAttachment { view: second, resolve_target: None, ops },
+            ];
+            assert!(bad_enc.begin_render_pass(&RenderPassDesc { color_attachments: &atts, depth_stencil_attachment: None }).is_err());
+            assert!(bad_enc.pending_post_pass_transitions.is_empty());
+            assert_eq!(bad_enc.active_render_extent, None);
+        }
+    }
+
+    // Live query/clear/buffer/scissor guards, nested & unreset occlusion query rejection, and
+    // deduplicated post-render-pass barrier for pure STORAGE_BINDING (no TEXTURE_BINDING).
+    let rt_plain = mk_tex("rt_plain", 4, 4, TextureUsages::RENDER_ATTACHMENT);
+    let rt_view = rt_plain.raw.as_ref().expect("rt_plain").create_view(&TextureViewDescriptor::default()).expect("rt_view");
+    let pure_st = mk_tex("pure_st", 4, 4, TextureUsages::STORAGE_BINDING);
+    let raw_st = pure_st.raw.as_ref().expect("pure_st");
+    let st_view = raw_st.create_view(&TextureViewDescriptor::default()).expect("st_view");
+    let bgl = device.0.create_bind_group_layout(&[BindGroupLayoutEntry {
+        binding: 0,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::StorageTexture {
+            access: StorageTextureAccess::WriteOnly,
+            format: TextureFormat::Rgba8Unorm,
+            view_dimension: TextureViewDimension::D2,
+        },
+        count: None,
+    }]).expect("st bgl");
+    let pl = device.0.create_pipeline_layout(&[&bgl], &[]).expect("st pl");
+    let bg = device.0.create_bind_group(&bgl, &[VulkanBindGroupEntry {
+        binding: 0, resource: VulkanBindResource::TextureView(&st_view),
+    }]).expect("st bg");
+
+    let oqs = device.create_query_set(&QuerySetDescriptor { label: Some("occ_b06"), ty: QueryType::Occlusion, count: 2 });
+    let raw_oqs = oqs.raw.as_ref().expect("oqs");
+    let q_dst = device.create_buffer(&BufferDescriptor {
+        label: Some("q_dst"), size: 256, usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC, mapped_at_creation: false,
+    });
+    let copy_buf = device.create_buffer(&BufferDescriptor {
+        label: Some("copy_buf"), size: 64, usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST, mapped_at_creation: false,
+    });
+    let (raw_q_dst, raw_copy_buf) = (q_dst.raw.as_ref().expect("q_dst"), copy_buf.raw.as_ref().expect("copy_buf"));
+
+    let mut enc = device.0.create_command_encoder().expect("enc");
+    assert!(matches!(enc.reset_query_set(raw_oqs, 2..1), Err(VulkanError::InvalidArgument(_))));
+    assert!(matches!(enc.reset_query_set(raw_oqs, 3..3), Err(VulkanError::InvalidArgument(_))));
+    assert!(matches!(enc.resolve_query_set(raw_oqs, 2..1, raw_q_dst, 0), Err(VulkanError::InvalidArgument(_))));
+    assert!(matches!(enc.resolve_query_set(raw_oqs, 3..3, raw_q_dst, 0), Err(VulkanError::InvalidArgument(_))));
+    assert!(matches!(enc.clear_buffer(raw_q_dst, 0, Some(4)), Err(VulkanError::InvalidArgument(_))));
+    assert!(matches!(enc.copy_buffer_to_buffer(raw_copy_buf, 0, raw_copy_buf, 0, 4), Err(VulkanError::InvalidArgument(_))));
+    assert!(matches!(enc.copy_buffer_to_buffer(raw_q_dst, 0, raw_copy_buf, 0, 3), Err(VulkanError::InvalidArgument(_))));
+    assert!(enc.clear_texture(raw_rt_a, &ImageSubresourceRange { base_mip_level: 1, ..Default::default() }).is_err());
+    assert!(enc.clear_texture(raw_rt_a, &ImageSubresourceRange { aspect: TextureAspect::DepthOnly, ..Default::default() }).is_err());
+    enc.reset_query_set(raw_oqs, 0..2).expect("reset oqs");
+
+    {
+        let mut rp = enc.begin_render_pass(&RenderPassDesc {
+            color_attachments: &[ColorAttachment { view: &rt_view, resolve_target: None, ops }],
+            depth_stencil_attachment: None,
+        }).expect("begin rp");
+        assert_eq!(rp.encoder.active_render_extent, Some((4, 4)));
+        assert_validation(&device, "scissor exceeds pass extent", || rp.set_scissor_rect(2, 0, 3, 2));
+        assert_validation(&device, "scissor x overflows i32", || rp.set_scissor_rect(u32::MAX, 0, 1, 1));
+        assert_no_validation(&device, "scissor fits pass extent", || rp.set_scissor_rect(0, 0, 4, 4));
+        assert!(rp.set_vertex_buffer(0, raw_q_dst, 0).is_err());
+        assert!(rp.set_index_buffer(raw_q_dst, 0, IndexFormat::Uint32).is_err());
+        assert!(rp.draw_indirect(raw_q_dst, 0).is_err());
+        assert!(rp.draw_indexed_indirect(raw_q_dst, 0).is_err());
+
+        rp.occlusion_query_set = Some(raw_oqs.clone());
+        rp.begin_occlusion_query(0).expect("begin occ 0");
+        assert!(matches!(rp.begin_occlusion_query(1), Err(VulkanError::InvalidArgument(_))));
+        assert_eq!(rp.active_occlusion_query, Some(0));
+        rp.end_occlusion_query().expect("end occ 0");
+        assert!(matches!(rp.begin_occlusion_query(0), Err(VulkanError::InvalidArgument(_))));
+        rp.begin_occlusion_query(1).expect("begin occ 1");
+        rp.end_occlusion_query().expect("end occ 1");
+
+        rp.encoder.pass_binds.set_pipeline_layout(Arc::clone(&pl));
+        rp.set_bind_group(0, Some(&bg), &[]).expect("set st bg");
+        flush_graphics(rp.encoder).expect("flush pure storage 1");
+        flush_graphics(rp.encoder).expect("flush pure storage 2");
+        assert_eq!(rp.encoder.pending_post_pass_transitions.len(), 1, "must deduplicate pending barrier");
+        assert!(!rp.encoder.uses.touched_images.contains(&raw_st.raw()));
+    }
+
+    assert_eq!(enc.active_render_extent, None);
+    assert!(enc.pending_post_pass_transitions.is_empty());
+    assert!(enc.uses.touched_images.contains(&raw_st.raw()), "pure STORAGE_BINDING must emit post-pass barrier");
+    assert_eq!(
+        enc.local_images.get(&(Arc::as_ptr(&raw_st.inner).addr(), 0, 0)).expect("st state").2.layout,
+        vk::ImageLayout::GENERAL,
+    );
+    queue.0.submit(vec![enc.finish().expect("finish enc")]).expect("submit enc");
+    device.poll(PollType::wait_indefinitely()).expect("poll b06");
 }

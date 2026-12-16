@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::vk_ffi as vk;
-use super::{VulkanError, check_same_device, copy_check::{CopyTextureMeta, build_buf_img_copy_checked}, lock_unpoison, state_for_layout, validate_buffer_span};
+use super::{VulkanError, check_same_device, copy_check::{CopyTextureMeta, build_buf_img_copy_checked}, lock_unpoison, query::validate::{self, check_attachment_view}, state_for_layout, validate_buffer_span};
 use super::buffer::{UploadRef, UploadSlab, VulkanBuffer};
 use super::descriptors::{VulkanBindGroup, VulkanTextureView};
 use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
@@ -220,6 +220,8 @@ pub struct VulkanCommandEncoder {
     pub(crate) pending_post_pass_transitions: Vec<(VulkanTexture, u32, u32, u32, u32)>,
     /// Per-pass staged and hardware-bound descriptor set state (reset on pass begin & end).
     pub(crate) pass_binds: super::pass_state::VkPassBindState,
+    /// Active render pass attachment extent `(width, height)` (cleared on pass end / `finish()`).
+    pub(crate) active_render_extent: Option<(u32, u32)>,
 }
 
 impl VulkanCommandEncoder {
@@ -250,10 +252,12 @@ impl VulkanCommandEncoder {
             local_queries: HashMap::new(),
             pending_post_pass_transitions: Vec::new(),
             pass_binds: super::pass_state::PassBindState::new(),
+            active_render_extent: None,
         })
     }
 
     pub(crate) fn flush_post_pass_transitions(&mut self) {
+        self.active_render_extent = None;
         let pending = core::mem::take(&mut self.pending_post_pass_transitions);
         for (tex, bm, mc, bl, lc) in pending {
             if let Some(layout) = tex.post_write_shader_layout() {
@@ -301,8 +305,8 @@ impl VulkanCommandEncoder {
     ) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &src.inner.shared)?;
         check_same_device(&self.shared, &dst.inner.shared)?;
-        validate_buffer_span(src.size(), src_offset, size)?;
-        validate_buffer_span(dst.size(), dst_offset, size)?;
+        let same = Arc::ptr_eq(&src.inner, &dst.inner);
+        validate::validate_copy_buffer_to_buffer(src.usage(), src.size(), src_offset, dst.usage(), dst.size(), dst_offset, size, same)?;
         if size == 0 { return Ok(()); }
         let region = vk::BufferCopy { src_offset, dst_offset, size };
         // SAFETY: `self.active` is recording; `src` and `dst` are bounds-checked and retained.
@@ -482,6 +486,7 @@ impl VulkanCommandEncoder {
         let mut color_keys = Vec::with_capacity(desc.color_attachments.len());
         let mut fb_views = Vec::with_capacity(desc.color_attachments.len() + 1);
         let mut clears = Vec::with_capacity(desc.color_attachments.len() + 1);
+        let mut staged_transitions = Vec::new();
         let mut expected_extent: Option<(u32, u32)> = None;
         let mut check_extent = |ext: Extent3d| -> Result<(), VulkanError> {
             let pair = (ext.width, ext.height);
@@ -501,7 +506,7 @@ impl VulkanCommandEncoder {
             if let Some(tex) = att.view.texture() {
                 let (bm, mc, bl, lc) = (att.view.inner.base_mip_level, att.view.inner.mip_level_count, att.view.inner.base_array_layer, att.view.inner.array_layer_count);
                 self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
-                if tex.post_write_shader_layout().is_some() { self.pending_post_pass_transitions.push((tex, bm, mc, bl, lc)); }
+                if tex.post_write_shader_layout().is_some() { staged_transitions.push((tex, bm, mc, bl, lc)); }
             }
             color_keys.push(ColorAttachmentKey {
                 format: att.view.format(), samples: att.view.sample_count(),
@@ -520,7 +525,7 @@ impl VulkanCommandEncoder {
                 if let Some(tex) = res.texture() {
                     let (bm, mc, bl, lc) = (res.inner.base_mip_level, res.inner.mip_level_count, res.inner.base_array_layer, res.inner.array_layer_count);
                     self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
-                    if tex.post_write_shader_layout().is_some() { self.pending_post_pass_transitions.push((tex, bm, mc, bl, lc)); }
+                    if tex.post_write_shader_layout().is_some() { staged_transitions.push((tex, bm, mc, bl, lc)); }
                 }
                 fb_views.push(res.raw());
                 self.uses.views.push(res.clone());
@@ -534,7 +539,7 @@ impl VulkanCommandEncoder {
             if let Some(tex) = ds.view.texture() {
                 let (bm, mc, bl, lc) = (ds.view.inner.base_mip_level, ds.view.inner.mip_level_count, ds.view.inner.base_array_layer, ds.view.inner.array_layer_count);
                 self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
-                if tex.post_write_shader_layout().is_some() { self.pending_post_pass_transitions.push((tex, bm, mc, bl, lc)); }
+                if tex.post_write_shader_layout().is_some() { staged_transitions.push((tex, bm, mc, bl, lc)); }
             }
             fb_views.push(ds.view.raw());
             self.uses.views.push(ds.view.clone());
@@ -571,6 +576,8 @@ impl VulkanCommandEncoder {
             self.shared.raw.cmd_set_viewport(self.active, 0, &[vp]);
             self.shared.raw.cmd_set_scissor(self.active, 0, &[sc]);
         }
+        self.pending_post_pass_transitions.append(&mut staged_transitions);
+        self.active_render_extent = Some((width, height));
         self.record_cmd(3);
         Ok(VulkanRenderPass {
             encoder: self, occlusion_query_set: None, active_occlusion_query: None, end_timestamp: None,
@@ -579,11 +586,13 @@ impl VulkanCommandEncoder {
 
     #[must_use]
     pub fn begin_compute_pass(&mut self) -> VulkanComputePass<'_> {
+        self.active_render_extent = None;
         self.pass_binds.reset();
         VulkanComputePass { encoder: self, end_timestamp: None }
     }
 
     pub fn finish(mut self) -> Result<VulkanCommandBuffer, VulkanError> {
+        self.active_render_extent = None;
         self.pass_binds.reset();
         // SAFETY: `self.active` is in recording state.
         unsafe { self.shared.raw.end_command_buffer(self.active) }.map_err(|e| VulkanError::from_vk("vkEndCommandBuffer", e))?;
@@ -599,6 +608,7 @@ impl VulkanCommandEncoder {
 
 impl Drop for VulkanCommandEncoder {
     fn drop(&mut self) {
+        self.active_render_extent = None;
         self.pass_binds.reset();
         if let Some(mut pool) = self.pool.take() {
             // SAFETY: close abandoned buffer cleanly before discarding; global layouts stay untouched (P1-1).
@@ -638,7 +648,7 @@ impl VulkanRenderPass<'_> {
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &VulkanBuffer, offset: u64) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
-        if offset > buffer.size() { return Err(VulkanError::InvalidArgument("vertex buffer offset out of bounds")); }
+        validate::validate_vertex_buffer(buffer.usage(), buffer.size(), offset)?;
         // SAFETY: `buffer` is verified on the same device and retained.
         unsafe { self.encoder.shared.raw.cmd_bind_vertex_buffers(self.encoder.active, slot, &[buffer.raw()], &[offset]) };
         self.encoder.uses.buffers.push(buffer.clone());
@@ -648,7 +658,7 @@ impl VulkanRenderPass<'_> {
 
     pub fn set_index_buffer(&mut self, buffer: &VulkanBuffer, offset: u64, format: IndexFormat) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
-        if offset > buffer.size() { return Err(VulkanError::InvalidArgument("index buffer offset out of bounds")); }
+        validate::validate_index_buffer(buffer.usage(), buffer.size(), offset, format)?;
         // SAFETY: `buffer` is verified on the same device and retained.
         unsafe {
             self.encoder.shared.raw.cmd_bind_index_buffer(
@@ -672,10 +682,17 @@ impl VulkanRenderPass<'_> {
     }
 
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
-        let sc = vk::Rect2D { offset: vk::Offset2D { x: x as i32, y: y as i32 }, extent: vk::Extent2D { width, height } };
-        // SAFETY: `SCISSOR` is enabled in dynamic states.
-        unsafe { self.encoder.shared.raw.cmd_set_scissor(self.encoder.active, 0, &[sc]) };
-        self.encoder.record_cmd(1);
+        let res = self.encoder.active_render_extent
+            .ok_or(VulkanError::InvalidArgument("set_scissor_rect called without an active render pass"))
+            .and_then(|ext| validate::validate_scissor_rect(x, y, width, height, ext));
+        match res {
+            Ok(sc) => {
+                // SAFETY: `SCISSOR` is enabled in dynamic states and `sc` was validated.
+                unsafe { self.encoder.shared.raw.cmd_set_scissor(self.encoder.active, 0, &[sc]) };
+                self.encoder.record_cmd(1);
+            }
+            Err(err) => self.encoder.shared.error_hub.report_validation(err.to_string()),
+        }
     }
 
     pub fn set_blend_constant(&mut self, c: Color) {
@@ -714,6 +731,7 @@ impl VulkanRenderPass<'_> {
 
 impl Drop for VulkanRenderPass<'_> {
     fn drop(&mut self) {
+        self.encoder.active_render_extent = None;
         if let (Some(qs), Some(index)) = (self.occlusion_query_set.as_ref(), self.active_occlusion_query.take()) {
             // SAFETY: closes an unclosed occlusion query before ending the render pass (VUID-07004).
             unsafe { self.encoder.shared.raw.cmd_end_query(self.encoder.active, qs.raw(), index) };
@@ -772,12 +790,4 @@ impl VulkanComputePass<'_> {
         self.encoder.emit_compute_write_barrier();
         self.encoder.record_cmd(2);
     }
-}
-
-fn check_attachment_view(shared: &Arc<VulkanDeviceShared>, view: &VulkanTextureView) -> Result<(), VulkanError> {
-    check_same_device(shared, &view.inner.shared)?;
-    if !view.usage().contains(TextureUsages::RENDER_ATTACHMENT) {
-        return Err(VulkanError::InvalidArgument("render pass attachment view lacks RENDER_ATTACHMENT usage"));
-    }
-    Ok(())
 }
