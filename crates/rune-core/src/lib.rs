@@ -49,7 +49,7 @@ pub mod lazy;
         target_os = "android",
         target_os = "redox"
     )),
-    feature = "wayland"
+    any(feature = "wayland", feature = "wayland-core")
 ))]
 #[doc(hidden)]
 pub mod linux_wayland;

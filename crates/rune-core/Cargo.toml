@@ -20,9 +20,17 @@ json = ["dep:serde", "dep:serde_json"]
 # work stays on 8 ms timer slices with `can_wait() == false` and `wait() == None`. No effect on
 # native targets.
 jspi = []
-# Unix (non-Apple/Android/Redox): first-party Wayland client runtime and offline-generated
-# 30-protocol bindings over `dlopen("libwayland-client.so.0")` (zero external protocol crates).
-wayland = []
+# Unix (non-Apple/Android/Redox): full first-party Wayland client runtime and all 30
+# offline-generated protocol bindings (93 interfaces) over `dlopen("libwayland-client.so.0")`
+# (zero external protocol crates). Implies `wayland-core` plus the 22 extended protocols (55
+# interfaces).
+wayland = ["wayland-core"]
+# Unix (non-Apple/Android/Redox): first-party Wayland client runtime and the 8 core desktop
+# protocol bindings (38 interfaces: `wayland`, `xdg-shell`, `xdg-activation-v1`,
+# `xdg-decoration-unstable-v1`, `xdg-output-unstable-v1`, `viewporter`, `cursor-shape-v1`,
+# `fractional-scale-v1`) over `dlopen("libwayland-client.so.0")` without the 22 extended
+# protocols gated behind `wayland`.
+wayland-core = []
 # Linux/BSD: minimal first-party X11 wire client over dlopen("libxcb.so.1"). Off by default so
 # Wayland-only and non-Linux builds compile zero X11 code.
 x11 = []

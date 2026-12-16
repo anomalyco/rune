@@ -9,7 +9,7 @@
         target_os = "android",
         target_os = "redox"
     )),
-    feature = "wayland"
+    any(feature = "wayland", feature = "wayland-core")
 ))]
 #[doc(hidden)]
 #[macro_export]
@@ -44,7 +44,7 @@ macro_rules! event_created_child {
         target_os = "android",
         target_os = "redox"
     )),
-    feature = "wayland"
+    any(feature = "wayland", feature = "wayland-core")
 ))]
 #[doc(hidden)]
 #[macro_export]
