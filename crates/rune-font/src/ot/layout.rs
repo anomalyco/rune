@@ -26,6 +26,7 @@ pub(crate) const ATTACH_MARK: u8 = 2;
 
 const MAX_COLLECT_LINKS: usize = 262_144;
 const MAX_FEATURE_VAR_OPS: usize = 65_536;
+const MAX_FEATURE_SUBST_RECORDS: usize = 65_536;
 
 /// Internal glyph slot carried through `GSUB` and `GPOS` passes inside [`crate::ShapeBuffer`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -211,6 +212,11 @@ impl<'a> LayoutTable<'a> {
         };
 
         let subst_table = self.matching_feature_subst(coords);
+        let subst_records = match subst_table {
+            Some(st) => build_feature_subst_index(st)?,
+            None => Vec::new(),
+        };
+        let subst = subst_table.map(|st| (st, subst_records.as_slice()));
         let mut has_kern = false;
         let mut remaining_links = MAX_COLLECT_LINKS;
         let mut next_dedup = 4096usize;
@@ -222,7 +228,7 @@ impl<'a> LayoutTable<'a> {
                 true,
                 is_rtl,
                 features,
-                subst_table,
+                subst,
                 &mut remaining_links,
                 &mut next_dedup,
                 out,
@@ -242,7 +248,7 @@ impl<'a> LayoutTable<'a> {
                     false,
                     is_rtl,
                     features,
-                    subst_table,
+                    subst,
                     &mut remaining_links,
                     &mut next_dedup,
                     out,
@@ -260,7 +266,7 @@ impl<'a> LayoutTable<'a> {
         required: bool,
         is_rtl: bool,
         features: &[FeatureSetting],
-        subst_table: Option<&'a [u8]>,
+        subst: Option<(&'a [u8], &[(u16, u16, u32)])>,
         remaining_links: &mut usize,
         next_dedup: &mut usize,
         out: &mut Vec<LookupEntry>,
@@ -283,7 +289,10 @@ impl<'a> LayoutTable<'a> {
         if value == 0 {
             return Ok(false);
         }
-        let Some(feat) = self.feature_table(feature_idx, subst_table) else {
+        let Some(feat) = subst
+            .and_then(|(st, records)| lookup_indexed_feature_subst(st, records, feature_idx))
+            .or_else(|| self.feature_table(feature_idx, None))
+        else {
             return Ok(false);
         };
         let lc = u16_at(feat, 2).unwrap_or(0) as usize;
@@ -421,6 +430,54 @@ fn condition_set_matches(cs: &[u8], coords: &[F2Dot14], ops: &mut usize) -> bool
         }
     }
     true
+}
+
+/// Indexes `FeatureTableSubstitution` records as `(feature_idx, order, offset)`, sorted by
+/// `feature_idx` while preserving the first occurrence for duplicate indices without extra sort
+/// scratch allocation.
+fn build_feature_subst_index(subst: &[u8]) -> Result<Vec<(u16, u16, u32)>, FontError> {
+    if u16_at(subst, 0) != Some(1) {
+        return Ok(Vec::new());
+    }
+    let Some(count) = u16_at(subst, 4).map(|c| c as usize) else {
+        return Ok(Vec::new());
+    };
+    let max_records = subst.len().saturating_sub(6) / 6;
+    let take = count.min(max_records).min(MAX_FEATURE_SUBST_RECORDS);
+    if take == 0 {
+        return Ok(Vec::new());
+    }
+    let mut records = Vec::new();
+    try_reserve(&mut records, take)?;
+    let mut prev: Option<u16> = None;
+    let mut sorted = true;
+    for i in 0..take {
+        let base = 6 + i * 6;
+        let (Some(fi), Some(off)) = (u16_at(subst, base), u32_at(subst, base + 2)) else {
+            break;
+        };
+        if prev.is_some_and(|p| fi < p) {
+            sorted = false;
+        }
+        prev = Some(fi);
+        records.push((fi, i as u16, off));
+    }
+    if !sorted {
+        records.sort_unstable_by_key(|&(idx, pos, _)| (idx, pos));
+    }
+    records.dedup_by_key(|r| r.0);
+    Ok(records)
+}
+
+fn lookup_indexed_feature_subst<'a>(
+    subst: &'a [u8],
+    records: &[(u16, u16, u32)],
+    feature_idx: u16,
+) -> Option<&'a [u8]> {
+    let pos = records
+        .binary_search_by_key(&feature_idx, |&(idx, _, _)| idx)
+        .ok()?;
+    tail_at(subst, records[pos].2 as usize)
 }
 
 fn lookup_feature_subst(subst: &[u8], feature_idx: u16) -> Option<&[u8]> {
