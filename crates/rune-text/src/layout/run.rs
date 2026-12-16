@@ -87,7 +87,10 @@ impl RunLayout {
                 }
             }
         }
-        rune_core::sort::small_sort_unstable_by(&mut glyphs, |a, b| (a.0, a.1) < (b.0, b.1));
+        // Skip heapsort past 20 glyphs on already-sorted LTR runs.
+        if !glyphs.is_sorted_by_key(|g| (g.0, g.1)) {
+            rune_core::sort::small_sort_unstable_by(&mut glyphs, |a, b| (a.0, a.1) < (b.0, b.1));
+        }
         let mut graphemes = Vec::with_capacity(starts.len() + 1);
         let mut prev = 0.0;
         for (i, &start) in starts.iter().enumerate() {

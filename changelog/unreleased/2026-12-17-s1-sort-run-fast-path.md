@@ -1,0 +1,1 @@
+- Guard `RunLayout::new`'s `rune_core::sort::small_sort_unstable_by` call in `crates/rune-text/src/layout/run.rs` with `is_sorted_by_key(|g| (g.0, g.1))` so long already-sorted LTR glyph runs (`> 20` glyphs) keep an `O(n)` fast path instead of falling into heapsort, without changing ordering semantics.
