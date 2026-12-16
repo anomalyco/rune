@@ -2,8 +2,9 @@
 
 use super::{
     MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_position,
-    clean_viewport_bounds, clear_resolved_anchor, in_subtree, inherited_zoom, rect_all_finite,
-    sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap, zoomed_rect,
+    clean_viewport_bounds, clear_resolved_anchor, in_subtree, inherited_zoom,
+    propagate_placed_subtree, rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor,
+    zoomed_gap, zoomed_rect,
 };
 use crate::runtime::memo_reuse::ReusedSpan;
 
@@ -148,6 +149,7 @@ impl Measurement<'_> {
                     None => a.explicit_target(),
                 }) else {
                     clear_resolved_anchor(&mut nodes[i]);
+                    propagate_placed_subtree(nodes, i);
                     progressed = true;
                     continue;
                 };
@@ -175,6 +177,7 @@ impl Measurement<'_> {
                 let (w, h) = (nodes[i].local.w, nodes[i].local.h);
                 if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
                     clear_resolved_anchor(&mut nodes[i]);
+                    propagate_placed_subtree(nodes, i);
                     progressed = true;
                     continue;
                 }
@@ -222,28 +225,14 @@ impl Measurement<'_> {
                 let (px, py) = nodes[i]
                     .parent()
                     .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                if !store_resolved_anchor(&mut nodes[i], (x, y), (px, py), (w, h), (side, align)) {
-                    progressed = true;
-                    continue;
-                }
-                for c in i + 1..nodes.len() {
-                    let Some(p) = nodes[c].parent() else { break };
-                    if p < i {
-                        break;
-                    }
-                    if nodes[c].above.is_some() {
-                        continue;
-                    }
-                    let (cpx, cpy) = (nodes[p].target[0], nodes[p].target[1]);
-                    let cx = cpx + nodes[c].local.x;
-                    let cy = cpy + nodes[c].local.y;
-                    nodes[c].target = [cx, cy, cx + nodes[c].local.w, cy + nodes[c].local.h];
-                }
+                let _ = store_resolved_anchor(&mut nodes[i], (x, y), (px, py), (w, h), (side, align));
+                propagate_placed_subtree(nodes, i);
                 progressed = true;
             }
             if !progressed {
                 for (i, _, _) in next {
                     clear_resolved_anchor(&mut nodes[i]);
+                    propagate_placed_subtree(nodes, i);
                 }
                 break;
             }

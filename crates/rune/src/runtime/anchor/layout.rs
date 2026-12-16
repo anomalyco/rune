@@ -93,6 +93,54 @@ pub(super) fn store_resolved_anchor(
     true
 }
 
+/// Recomputes every non-`above` descendant's target rect under `root` from its updated parent
+/// origin (`target[0..2]`) to 0 ULP, skipping nested `above` subtrees. Already-resolved nested
+/// `above` overlays keep their target rect while resyncing `local = target - parent.target`; if
+/// `lx` or `ly` is non-finite, the overlay is cleared via [`clear_resolved_anchor`] and
+/// propagation continues into its subtree.
+pub(super) fn propagate_placed_subtree(nodes: &mut [Node], root: usize) {
+    let mut c = root + 1;
+    while c < nodes.len() {
+        let Some(p) = nodes[c].parent() else { break };
+        if p < root {
+            break;
+        }
+        let (px, py) = (nodes[p].target[0], nodes[p].target[1]);
+        if nodes[c].above.is_some() {
+            let resolved = nodes[c]
+                .cold
+                .get()
+                .and_then(|cold| cold.rare.get())
+                .is_some_and(|r| r.resolved_anchor.is_some());
+            if resolved {
+                let (lx, ly) = (nodes[c].target[0] - px, nodes[c].target[1] - py);
+                if lx.is_finite() && ly.is_finite() {
+                    nodes[c].local.x = lx;
+                    nodes[c].local.y = ly;
+                } else {
+                    clear_resolved_anchor(&mut nodes[c]);
+                    c += 1;
+                    continue;
+                }
+            }
+            let skip = c;
+            c += 1;
+            while c < nodes.len() && nodes[c].parent().is_some_and(|np| np >= skip) {
+                c += 1;
+            }
+            continue;
+        }
+        if nodes[c].deferred_offscreen() {
+            nodes[c].target = [px, py, px, py];
+        } else {
+            let l = nodes[c].local;
+            let (cx, cy) = (px + l.x, py + l.y);
+            nodes[c].target = [cx, cy, cx + l.w, cy + l.h];
+        }
+        c += 1;
+    }
+}
+
 /// Computes the usable window bounds `[x0, y0, x1, y1]` in view points for non-backdrop anchored
 /// overlays, inset by `safe_area` (`[top, right, bottom, left]`) and any active `keyboard_inset`
 /// or `visible` viewport band (using `safe_area[2].max(keyboard_inset)` so bottom safe-area and
@@ -539,20 +587,23 @@ impl Measurement<'_> {
         }
         let Some(j) = found else { return };
         let py = nodes[parent].target[1];
-        let y0 = nodes[j].target[1];
-        let h = (nodes[j].target[3] - y0).max(0.0);
-        let dy = y0 - nodes[i].target[1];
-        nodes[i].local.y = y0 - py;
+        let (y0, y1) = (nodes[j].target[1], nodes[j].target[3]);
+        if !py.is_finite() || !y0.is_finite() || !y1.is_finite() {
+            return;
+        }
+        let h = (y1 - y0).max(0.0);
+        let ly = y0 - py;
+        let ny1 = y0 + h;
+        if !h.is_finite() || !ly.is_finite() || !ny1.is_finite() {
+            return;
+        }
+        let prev_y0_bits = nodes[i].target[1].to_bits();
+        nodes[i].local.y = ly;
         nodes[i].local.h = h;
         nodes[i].target[1] = y0;
-        nodes[i].target[3] = y0 + h;
-        if dy != 0.0 {
-            let mut k = i + 1;
-            while k < nodes.len() && nodes[k].parent().is_some_and(|p| p >= i) {
-                nodes[k].target[1] += dy;
-                nodes[k].target[3] += dy;
-                k += 1;
-            }
+        nodes[i].target[3] = ny1;
+        if y0.to_bits() != prev_y0_bits {
+            propagate_placed_subtree(nodes, i);
         }
     }
 

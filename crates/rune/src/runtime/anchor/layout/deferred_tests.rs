@@ -1,6 +1,8 @@
-use super::{deferred_span_fast_copies, reset_deferred_span_fast_copies};
+use super::{
+    Node, deferred_span_fast_copies, propagate_placed_subtree, reset_deferred_span_fast_copies,
+};
 use crate::runtime::MRect;
-use crate::{Cx, El, Env, Runtime, ScrollSpec, col, row, text};
+use crate::{Align, Cx, El, Env, Runtime, ScrollSpec, Side, col, el, row, text};
 
 #[test]
 fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll() {
@@ -523,4 +525,320 @@ fn isolated_splice_shifting_list_with_equal_node_count_keeps_relayout_sound() {
             assert_eq!(cn.target, un.target, "target mismatch at {}", cn.path);
         }
     }
+}
+
+fn node_idx(nodes: &[Node], key: &str) -> usize {
+    nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
+}
+
+fn resolved_anchor_of(n: &Node) -> Option<(Side, Align)> {
+    n.cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .and_then(|r| r.resolved_anchor)
+}
+
+#[test]
+fn suppressed_and_cyclic_deferred_overlays_and_nested_anchors_propagate_subtrees() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let early = el().key("early").absolute(100.0, 100.0).size(80.0, 20.0);
+        let nested = col()
+            .key("nested")
+            .size(40.0, 20.0)
+            .child(el().key("nested-child").absolute(3.0, 4.0).size(10.0, 8.0))
+            .anchored("early", Side::Right, Align::Start, 4.0);
+        let outer = col()
+            .key("outer")
+            .size(120.0, 80.0)
+            .child(nested)
+            .child(el().key("outer-child").absolute(10.0, 15.0).size(20.0, 10.0))
+            .anchored("mid-trig", Side::Bottom, Align::Start, 6.0);
+        let overflow_pop = col()
+            .key("overflow-pop")
+            .size(10.0, 10.0)
+            .child(el().key("overflow-child").absolute(7.0, 9.0).size(12.0, 6.0))
+            .anchored_rect([0.0, 0.0, 2e38, 20.0], Side::Right, Align::Start, 2e38)
+            .anchored_in("late");
+        let cyc_nested = col()
+            .key("cyc-nested")
+            .size(40.0, 20.0)
+            .child(el().key("cyc-nested-child").absolute(2.0, 3.0).size(8.0, 6.0))
+            .anchored("early", Side::Right, Align::Start, 4.0);
+        let cyc_a = col()
+            .key("cyc-a")
+            .size(80.0, 40.0)
+            .child(cyc_nested)
+            .child(el().key("cyc-a-trig").absolute(6.0, 8.0).size(14.0, 10.0))
+            .anchored("cyc-b-trig", Side::Bottom, Align::Start, 4.0);
+        let cyc_b = col()
+            .key("cyc-b")
+            .size(80.0, 40.0)
+            .child(el().key("cyc-b-trig").absolute(11.0, 13.0).size(16.0, 12.0))
+            .anchored("cyc-a-trig", Side::Bottom, Align::Start, 4.0);
+        let host = col()
+            .key("host")
+            .absolute(50.0, 60.0)
+            .size(400.0, 400.0)
+            .child(outer)
+            .child(overflow_pop)
+            .child(cyc_a)
+            .child(cyc_b);
+        let mid = col()
+            .key("mid")
+            .size(100.0, 40.0)
+            .child(el().key("mid-trig").absolute(10.0, 10.0).size(30.0, 12.0))
+            .anchored("late", Side::Bottom, Align::Start, 4.0);
+        let late = el().key("late").absolute(300.0, 200.0).size(60.0, 20.0);
+        col()
+            .size(800.0, 600.0)
+            .child(early)
+            .child(host)
+            .child(mid)
+            .child(late)
+    }
+
+    let mut rt = Runtime::new((), view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let base = rt.core().tree.nodes.clone();
+    let outer_i = node_idx(&base, "outer");
+    let outer_child_i = node_idx(&base, "outer-child");
+    let nested_i = node_idx(&base, "nested");
+    let nested_child_i = node_idx(&base, "nested-child");
+    let overflow_i = node_idx(&base, "overflow-pop");
+    let overflow_child_i = node_idx(&base, "overflow-child");
+    let cyc_a_i = node_idx(&base, "cyc-a");
+    let cyc_a_trig_i = node_idx(&base, "cyc-a-trig");
+    let cyc_nested_i = node_idx(&base, "cyc-nested");
+    let cyc_nested_child_i = node_idx(&base, "cyc-nested-child");
+    let cyc_b_i = node_idx(&base, "cyc-b");
+    let cyc_b_trig_i = node_idx(&base, "cyc-b-trig");
+    let late_i = node_idx(&base, "late");
+
+    // 1. `nested` resolves on pass 1 while `outer` waits on `mid`; when `outer` lands on pass 2,
+    //    `nested` keeps its target/subtree and resyncs `local` while `outer-child` moves with `outer`.
+    assert_eq!(base[outer_i].target, [310.0, 252.0, 430.0, 332.0]);
+    assert_eq!(base[outer_i].local, MRect::new(260.0, 192.0, 120.0, 80.0));
+    assert_eq!(resolved_anchor_of(&base[outer_i]), Some((Side::Bottom, Align::Start)));
+    assert_eq!(base[nested_i].target, [184.0, 100.0, 224.0, 120.0]);
+    assert_eq!(base[nested_i].local, MRect::new(-126.0, -152.0, 40.0, 20.0));
+    assert_eq!(base[nested_child_i].target, [187.0, 104.0, 197.0, 112.0]);
+    assert_eq!(resolved_anchor_of(&base[nested_i]), Some((Side::Right, Align::Start)));
+    assert_eq!(base[outer_child_i].target, [320.0, 267.0, 340.0, 277.0]);
+
+    // 2. Overflowing `store_resolved_anchor` clears `overflow-pop` and propagates to its child.
+    assert_eq!(base[overflow_i].target, [0.0; 4]);
+    assert_eq!(base[overflow_i].local, MRect::new(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(resolved_anchor_of(&base[overflow_i]), None);
+    assert_eq!(base[overflow_child_i].target, [7.0, 9.0, 19.0, 15.0]);
+
+    // 3. Cyclic deferred overlays clear and propagate to non-`above` descendants while resyncing
+    //    any already-resolved nested `above` overlay's `local` offset to the cleared `[0, 0]` origin.
+    assert_eq!(base[cyc_a_i].target, [0.0; 4]);
+    assert_eq!(base[cyc_a_i].local, MRect::new(0.0, 0.0, 80.0, 40.0));
+    assert_eq!(resolved_anchor_of(&base[cyc_a_i]), None);
+    assert_eq!(base[cyc_a_trig_i].target, [6.0, 8.0, 20.0, 18.0]);
+    assert_eq!(base[cyc_nested_i].target, [184.0, 100.0, 224.0, 120.0]);
+    assert_eq!(base[cyc_nested_i].local, MRect::new(184.0, 100.0, 40.0, 20.0));
+    assert_eq!(base[cyc_nested_child_i].target, [186.0, 103.0, 194.0, 109.0]);
+    assert_eq!(resolved_anchor_of(&base[cyc_nested_i]), Some((Side::Right, Align::Start)));
+    assert_eq!(base[cyc_b_i].target, [0.0; 4]);
+    assert_eq!(base[cyc_b_i].local, MRect::new(0.0, 0.0, 80.0, 40.0));
+    assert_eq!(resolved_anchor_of(&base[cyc_b_i]), None);
+    assert_eq!(base[cyc_b_trig_i].target, [11.0, 13.0, 27.0, 25.0]);
+
+    // 4. Direct deferred suppression paths: invalid explicit rect, non-finite target, and non-finite size.
+    {
+        let (core, app) = rt.split_mut();
+        let (m, _text) = core.measurement(&app, false);
+
+        let mut bad_rect = base.clone();
+        bad_rect[outer_i].cold_mut().rare_mut().above.as_mut().unwrap().rect =
+            Some([f32::NAN, 0.0, 10.0, 10.0]);
+        m.place_deferred(&mut bad_rect, &mut vec![(outer_i, None, None)]);
+        assert_eq!(bad_rect[outer_i].target, [0.0; 4]);
+        assert_eq!(bad_rect[outer_i].local, MRect::new(0.0, 0.0, 120.0, 80.0));
+        assert_eq!(resolved_anchor_of(&bad_rect[outer_i]), None);
+        assert_eq!(bad_rect[outer_child_i].target, [10.0, 15.0, 30.0, 25.0]);
+        assert_eq!(bad_rect[nested_i].target, [184.0, 100.0, 224.0, 120.0]);
+        assert_eq!(bad_rect[nested_i].local, MRect::new(184.0, 100.0, 40.0, 20.0));
+        assert_eq!(bad_rect[nested_child_i].target, [187.0, 104.0, 197.0, 112.0]);
+
+        let mut bad_target = base.clone();
+        bad_target[late_i].target[0] = f32::NAN;
+        m.place_deferred(&mut bad_target, &mut vec![(outer_i, Some(late_i), None)]);
+        assert_eq!(bad_target[outer_i].target, [0.0; 4]);
+        assert_eq!(bad_target[outer_i].local, MRect::new(0.0, 0.0, 120.0, 80.0));
+        assert_eq!(bad_target[outer_child_i].target, [10.0, 15.0, 30.0, 25.0]);
+        assert_eq!(bad_target[nested_i].local, MRect::new(184.0, 100.0, 40.0, 20.0));
+
+        let mut bad_size = base.clone();
+        bad_size[outer_i].local.w = f32::INFINITY;
+        m.place_deferred(&mut bad_size, &mut vec![(outer_i, Some(late_i), None)]);
+        assert_eq!(bad_size[outer_i].target, [0.0; 4]);
+        assert_eq!(bad_size[outer_i].local, MRect::new(0.0, 0.0, 0.0, 80.0));
+        assert_eq!(bad_size[outer_child_i].target, [10.0, 15.0, 30.0, 25.0]);
+        assert_eq!(bad_size[nested_i].local, MRect::new(184.0, 100.0, 40.0, 20.0));
+    }
+
+    // 5. Non-finite resynced `lx`/`ly` on a resolved nested `above` overlay clears it and
+    //    propagates into its subtree while still updating following siblings of the outer overlay.
+    let mut lx_overflow = base.clone();
+    lx_overflow[outer_i].target = [-2e38, 10.0, -2e38, 90.0];
+    lx_overflow[nested_i].target = [2e38, 100.0, 2e38, 120.0];
+    lx_overflow[nested_child_i].target = [999.0, 999.0, 1009.0, 1007.0];
+    propagate_placed_subtree(&mut lx_overflow, outer_i);
+    assert_eq!(resolved_anchor_of(&lx_overflow[nested_i]), None);
+    assert_eq!(lx_overflow[nested_i].target, [0.0; 4]);
+    assert_eq!(lx_overflow[nested_i].local, MRect::new(0.0, 0.0, 40.0, 20.0));
+    assert_eq!(lx_overflow[nested_child_i].target, [3.0, 4.0, 13.0, 12.0]);
+    assert_eq!(lx_overflow[outer_child_i].target, [-2e38, 25.0, -2e38, 35.0]);
+}
+
+#[test]
+fn place_span_y_preserves_nested_anchored_overlays_and_guards_non_finite_targets() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let anchor = el().key("anchor").absolute(300.0, 40.0).size(60.0, 20.0);
+        let nested = col()
+            .key("nested")
+            .size(40.0, 20.0)
+            .child(el().key("nested-child").absolute(4.0, 5.0).size(10.0, 8.0))
+            .anchored("anchor", Side::Bottom, Align::Start, 4.0);
+        let unresolved = col()
+            .key("unresolved")
+            .size(30.0, 16.0)
+            .child(el().key("unresolved-child").absolute(2.0, 3.0).size(8.0, 6.0))
+            .anchored("missing-anchor", Side::Bottom, Align::Start, 4.0);
+        let span = col()
+            .key("span")
+            .absolute(20.0, 10.0)
+            .size(100.0, 30.0)
+            .span_y_of("body")
+            .child(nested)
+            .child(unresolved)
+            .child(el().key("span-child").absolute(6.0, 8.0).size(20.0, 12.0));
+        let body = el().key("body").absolute(140.0, 180.0).size(80.0, 50.0);
+        let host = col()
+            .key("host")
+            .absolute(15.0, 25.0)
+            .size(500.0, 400.0)
+            .child(anchor)
+            .child(span)
+            .child(body);
+        col().size(800.0, 600.0).child(host)
+    }
+
+    let rect_bits = |r: MRect| [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()];
+
+    let mut rt = Runtime::new((), view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let base = rt.core().tree.nodes.clone();
+    let host_i = node_idx(&base, "host");
+    let span_i = node_idx(&base, "span");
+    let span_child_i = node_idx(&base, "span-child");
+    let nested_i = node_idx(&base, "nested");
+    let nested_child_i = node_idx(&base, "nested-child");
+    let unresolved_i = node_idx(&base, "unresolved");
+    let unresolved_child_i = node_idx(&base, "unresolved-child");
+    let body_i = node_idx(&base, "body");
+
+    // 1. Initial `place_span_y` shifts `span` and `span-child` while skipping nested `above`
+    //    subtrees and resyncing the resolved nested overlay's `local` offset.
+    assert_eq!(base[span_i].local, MRect::new(20.0, 180.0, 100.0, 50.0));
+    assert_eq!(base[span_i].target, [35.0, 205.0, 135.0, 255.0]);
+    assert_eq!(base[span_child_i].target, [41.0, 213.0, 61.0, 225.0]);
+    assert_eq!(base[nested_i].target, [315.0, 89.0, 355.0, 109.0]);
+    assert_eq!(base[nested_i].local, MRect::new(280.0, -116.0, 40.0, 20.0));
+    assert_eq!(base[nested_child_i].target, [319.0, 94.0, 329.0, 102.0]);
+    assert_eq!(resolved_anchor_of(&base[nested_i]), Some((Side::Bottom, Align::Start)));
+    assert_eq!(base[unresolved_i].local, MRect::new(0.0, 0.0, 30.0, 16.0));
+    assert_eq!(base[unresolved_i].target, [0.0; 4]);
+    assert_eq!(base[unresolved_child_i].target, [2.0, 3.0, 10.0, 9.0]);
+    assert_eq!(resolved_anchor_of(&base[unresolved_i]), None);
+
+    let (core, app) = rt.split_mut();
+    let (m, _text) = core.measurement(&app, false);
+
+    // 2. Non-finite `py`/`y0`/`y1` or overflowing `h`/`ly` leave `span` and its subtree untouched.
+    for (py, y0, y1) in [
+        (f32::NAN, 205.0, 255.0),
+        (f32::INFINITY, 205.0, 255.0),
+        (25.0, f32::NAN, 255.0),
+        (25.0, f32::NEG_INFINITY, 255.0),
+        (25.0, 205.0, f32::NAN),
+        (25.0, 205.0, f32::INFINITY),
+        (0.0, -2e38, 2e38),
+        (-2e38, 2e38, 2e38),
+        (2e38, -2e38, -2e38),
+    ] {
+        let mut nodes = base.clone();
+        nodes[host_i].target[1] = py;
+        nodes[body_i].target[1] = y0;
+        nodes[body_i].target[3] = y1;
+        m.place_span_y(&mut nodes, span_i);
+        assert_eq!(rect_bits(nodes[span_i].local), rect_bits(base[span_i].local), "py={py} y0={y0} y1={y1}");
+        assert_eq!(nodes[span_i].target.map(f32::to_bits), base[span_i].target.map(f32::to_bits), "py={py} y0={y0} y1={y1}");
+        assert_eq!(nodes[span_child_i].target.map(f32::to_bits), base[span_child_i].target.map(f32::to_bits));
+        assert_eq!(rect_bits(nodes[nested_i].local), rect_bits(base[nested_i].local));
+        assert_eq!(nodes[nested_i].target.map(f32::to_bits), base[nested_i].target.map(f32::to_bits));
+    }
+
+    // 3. Fractional moves recompute from parent origin to 0 ULP, and NaN/huge prior `y0` recover cleanly.
+    let mut frac = base.clone();
+    frac[span_i].target[1] = 10.0;
+    frac[span_child_i].local.y = 1.0;
+    frac[span_child_i].local.h = 10.0;
+    frac[span_child_i].target = [999.0; 4];
+    frac[host_i].target[1] = 0.0;
+    frac[body_i].target[1] = 60.1_f32;
+    frac[body_i].target[3] = 100.1_f32;
+    m.place_span_y(&mut frac, span_i);
+    let expected_y = 60.1_f32 + 1.0_f32;
+    assert_eq!(frac[span_child_i].target[1].to_bits(), expected_y.to_bits());
+    assert_eq!(frac[span_child_i].target[3].to_bits(), (expected_y + 10.0_f32).to_bits());
+
+    let mut from_nan = base.clone();
+    from_nan[span_i].target[1] = f32::NAN;
+    from_nan[span_child_i].target = [f32::NAN; 4];
+    m.place_span_y(&mut from_nan, span_i);
+    assert_eq!(from_nan[span_i].target, [35.0, 205.0, 135.0, 255.0]);
+    assert_eq!(from_nan[span_child_i].target, [41.0, 213.0, 61.0, 225.0]);
+
+    // 4. Huge finite jump where `ly` overflows clears the resolved nested overlay and propagates into it.
+    let mut ly_overflow = base.clone();
+    ly_overflow[span_i].target[1] = -2e38;
+    ly_overflow[host_i].target[1] = 2e38;
+    ly_overflow[body_i].target[1] = 2e38;
+    ly_overflow[body_i].target[3] = 2e38;
+    ly_overflow[nested_i].target = [315.0, -2e38, 355.0, -2e38];
+    ly_overflow[nested_child_i].target = [777.0; 4];
+    ly_overflow[span_child_i].target = [0.0; 4];
+    m.place_span_y(&mut ly_overflow, span_i);
+    assert_eq!(resolved_anchor_of(&ly_overflow[nested_i]), None);
+    assert_eq!(ly_overflow[nested_i].target, [0.0; 4]);
+    assert_eq!(ly_overflow[nested_i].local, MRect::new(0.0, 0.0, 40.0, 20.0));
+    assert_eq!(ly_overflow[nested_child_i].target, [4.0, 5.0, 14.0, 13.0]);
+    assert_eq!(ly_overflow[span_child_i].target, [41.0, 2e38, 61.0, 2e38]);
+
+    // 5. Same-bit `y0` skips propagation; `0.0` -> `-0.0` propagates bit-exact origin to deferred children.
+    let mut same_y = base.clone();
+    same_y[body_i].target[3] = 260.0;
+    same_y[span_child_i].target = [1.0, 2.0, 3.0, 4.0];
+    m.place_span_y(&mut same_y, span_i);
+    assert_eq!(same_y[span_i].local.h, 55.0);
+    assert_eq!(same_y[span_i].target[3], 260.0);
+    assert_eq!(same_y[span_child_i].target, [1.0, 2.0, 3.0, 4.0]);
+
+    let mut neg_zero = base.clone();
+    neg_zero[span_i].target[1] = 0.0_f32;
+    neg_zero[host_i].target[1] = 0.0_f32;
+    neg_zero[body_i].target[1] = -0.0_f32;
+    neg_zero[body_i].target[3] = -0.0_f32;
+    neg_zero[span_child_i].set_deferred_offscreen(true);
+    neg_zero[span_child_i].target = [0.0; 4];
+    m.place_span_y(&mut neg_zero, span_i);
+    assert_eq!(neg_zero[span_child_i].target[1].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(neg_zero[span_child_i].target[3].to_bits(), (-0.0_f32).to_bits());
 }
