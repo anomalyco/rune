@@ -811,6 +811,9 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             other @ TextLayout::Columns(_) => return finish_text_layout(n, Some(other), None, text.text_epoch()),
             TextLayout::Paragraphs(mut p) => {
                 text.prepare_highlights(&mut p, &spec.cold.highlights);
+                if let Some(inp) = n.input.as_deref() && !inp.edit.is_secure() {
+                    text.prepare_byte(&mut p, super::text_layout::caret_index(&inp.edit, spec.display_str(Some(inp))));
+                }
                 return finish_text_layout(n, Some(TextLayout::Paragraphs(p)), None, text.text_epoch());
             }
         }

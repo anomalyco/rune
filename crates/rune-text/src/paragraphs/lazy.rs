@@ -276,22 +276,23 @@ fn update_top2_for_replace(
 }
 
 impl TextSystem {
+    #[inline]
+    fn waiting_row_center(laid: &ParagraphLayout, p: &Piece<'_>, byte: usize) -> f32 {
+        flow::waiting::line_at(laid, p, byte)
+            .map_or_else(|| p.y + 0.5 * p.height, |wl| wl.y + 0.5 * wl.height)
+    }
+
     /// Find can ask for a range before the field paints. Resolve just the waiting lines
     /// intersecting each mark, including marks that cross a packed run's boundary.
     #[doc(hidden)]
     pub fn prepare_highlights(&mut self, laid: &mut Rc<ParagraphLayout>, marks: &[crate::TextHighlight]) {
         for m in marks {
             let Some(lazy) = &laid.lazy else { break };
-            let row = |p: Piece<'_>, byte: usize| {
-                let at = byte.clamp(p.start, p.end);
-                let lines = lazy.content.count_newlines_in(p.start..at);
-                p.y + (lines as f32 + 0.5) * lazy.ascii.height
-            };
             let rows = if m.is_caret() {
                 let at = (m.start as usize).min(lazy.content.len());
                 let p = laid.piece_at(at);
                 if p.shaped { continue; }
-                let y = row(p, at);
+                let y = Self::waiting_row_center(laid, &p, at);
                 (y, y)
             } else {
                 let end = (m.end as usize).min(lazy.content.len());
@@ -300,13 +301,32 @@ impl TextSystem {
                 let mut waiting = laid.paragraph_window(start, end).filter(|p| !p.shaped);
                 let Some(first) = waiting.next() else { continue };
                 let last = waiting.last().unwrap_or(first);
-                (row(first, start), row(last, end - 1))
+                (Self::waiting_row_center(laid, &first, start), Self::waiting_row_center(laid, &last, end - 1))
             };
             if let Some(moved) = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, 0.0)
                 && moved
             {
                 let _ = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, f32::INFINITY);
             }
+        }
+    }
+
+    /// Resolves just the waiting row holding display byte `byte` (such as an input field's caret
+    /// on its first frame) while leaving distant packed runs deferred.
+    #[doc(hidden)]
+    pub fn prepare_byte(&mut self, laid: &mut Rc<ParagraphLayout>, byte: usize) {
+        let Some(lazy) = laid.lazy.as_deref() else { return };
+        let at = byte.min(lazy.content.len());
+        let p = laid.piece_at(at);
+        if p.shaped {
+            return;
+        }
+        let y = Self::waiting_row_center(laid, &p, at);
+        let rows = (y, y);
+        if let Some(moved) = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, 0.0)
+            && moved
+        {
+            let _ = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, f32::INFINITY);
         }
     }
 
