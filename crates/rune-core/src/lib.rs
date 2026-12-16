@@ -100,6 +100,7 @@ pub mod vector;
 pub mod win_reg;
 #[doc(hidden)]
 pub mod wipe;
+pub mod zeroize;
 
 pub use adapter_info::{AdapterInfo, Backend, DeviceType, MAXIMUM_SUBGROUP_MAX_SIZE, MINIMUM_SUBGROUP_MIN_SIZE};
 pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
