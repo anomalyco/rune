@@ -334,7 +334,9 @@ mod appkit {
         NSApplication, NSControlStateValueOn, NSOpenPanel, NSPopUpButton, NSSavePanel,
     };
     use rune_objc::foundation::{NSArray, NSURL};
-    use rune_objc::{AnyObject, BOOL, NSInteger, NSString, Retained, from_objc_bool, msg_send};
+    use rune_objc::{
+        AnyObject, BOOL, NSInteger, NSString, Retained, from_objc_bool, msg_send, objc_bool,
+    };
 
     use super::super::live::{active_panel_count_for_test, configure_panel, configure_save_panel, drop_cancels_registered_panel_for_test};
     use super::super::{OpenPanelConfig, SavePanelConfig, save_outcome_from_response};
@@ -397,6 +399,7 @@ mod appkit {
     crate::testing::register_main_thread_tests!(
         ns_open_panel_sets_can_choose_files_and_directories => ns_open_panel_sets_can_choose_files_and_directories_on_main,
         ns_save_panel_configures_format_menu_and_switches_allowed_types => ns_save_panel_configures_format_menu_and_switches_allowed_types_on_main,
+        ns_save_panel_preserves_single_extension_when_extension_visible_and_without_filters => ns_save_panel_preserves_single_extension_when_extension_visible_and_without_filters_on_main,
         standalone_panel_future_drop_cancels_registered_panel => standalone_panel_future_drop_cancels_registered_panel_on_main,
     );
 
@@ -577,6 +580,64 @@ mod appkit {
         let open_cbs = configure_panel(&open_cb_panel, &open_cb_cfg);
         assert!(panel_has_accessory_view(&open_cb_panel));
         assert_eq!(super::super::live::collect_checked_ids(&open_cbs), vec!["readonly".to_owned()]);
+    }
+
+    #[test]
+    fn ns_save_panel_preserves_single_extension_when_extension_visible_and_without_filters() {
+        crate::testing::on_main();
+    }
+
+    fn ns_save_panel_preserves_single_extension_when_extension_visible_and_without_filters_on_main(
+        _mtm: crate::testing::MainThreadMarker,
+    ) {
+        // SAFETY: `register_main_thread_tests!` invokes this body on the process's real main thread.
+        let _app = unsafe { NSApplication::shared_application() };
+
+        let opts = FileDialogOptions {
+            file_name: Some("plan.hrt".into()),
+            ..Default::default()
+        }
+        .filter("Export", &["hrt"])
+        .filter("DXF", &["dxf"]);
+        let cfg = SavePanelConfig::from_options(&opts);
+        // SAFETY: running on the macOS main thread.
+        let panel = unsafe { NSSavePanel::save_panel() };
+        // SAFETY: `panel` is a live `NSSavePanel` on the main thread.
+        unsafe {
+            let (): () = msg_send![panel.as_objc_ptr(), setExtensionHidden: objc_bool(false)];
+        }
+        let accessory = configure_save_panel(&panel, &cfg).expect("accessory attached");
+        let filter = accessory.filter.as_ref().expect("filter attached");
+
+        assert_eq!(get_str!(panel, nameFieldStringValue), "plan.hrt");
+
+        // SAFETY: popup has 2 items (one per configured filter).
+        unsafe { filter.popup.select_item_at_index(1) };
+        filter.target.invoke_filter_changed(&filter.popup);
+        assert_eq!(panel_allowed_file_types(&panel).unwrap_or_default(), vec!["dxf".to_owned()]);
+        assert!(!get_bool!(panel, allowsOtherFileTypes));
+        let switched_name = get_str!(panel, nameFieldStringValue);
+        assert!(
+            !switched_name.ends_with(".dxf.dxf") && !switched_name.ends_with(".hrt.hrt"),
+            "switching save filter must not duplicate extension: {switched_name:?}"
+        );
+
+        drop(accessory);
+
+        let plain_opts = FileDialogOptions {
+            file_name: Some("Untitled.txt".into()),
+            ..Default::default()
+        };
+        let plain_cfg = SavePanelConfig::from_options(&plain_opts);
+        // SAFETY: running on the macOS main thread.
+        let plain_panel = unsafe { NSSavePanel::save_panel() };
+        // SAFETY: `plain_panel` is a live `NSSavePanel` on the main thread.
+        unsafe {
+            let (): () =
+                msg_send![plain_panel.as_objc_ptr(), setExtensionHidden: objc_bool(false)];
+        }
+        assert!(configure_save_panel(&plain_panel, &plain_cfg).is_none());
+        assert_eq!(get_str!(plain_panel, nameFieldStringValue), "Untitled.txt");
     }
 
     #[test]

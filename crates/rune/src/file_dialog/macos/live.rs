@@ -336,7 +336,6 @@ fn apply_common_panel_fields(
     panel: &NSSavePanel,
     title: Option<&str>,
     directory: Option<&Path>,
-    file_name: Option<&str>,
     prompt: Option<&str>,
     message: Option<&str>,
 ) {
@@ -347,14 +346,17 @@ fn apply_common_panel_fields(
         let url = NSURL::file_url_with_path_is_directory(&NSString::from_str(dir_str), true);
         panel.set_directory_url(Some(&url));
     }
-    if let Some(file_name) = file_name {
-        panel.set_name_field_string_value(&NSString::from_str(file_name));
-    }
     if let Some(prompt) = prompt {
         panel.set_prompt(Some(&NSString::from_str(prompt)));
     }
     if let Some(message) = message {
         panel.set_message(Some(&NSString::from_str(message)));
+    }
+}
+
+fn apply_panel_file_name(panel: &NSSavePanel, file_name: Option<&str>) {
+    if let Some(name) = file_name {
+        panel.set_name_field_string_value(&NSString::from_str(name));
     }
 }
 
@@ -375,7 +377,6 @@ pub(super) fn configure_panel(
         panel,
         config.title.as_deref(),
         config.directory.as_deref(),
-        config.file_name.as_deref(),
         config.prompt.as_deref(),
         config.message.as_deref(),
     );
@@ -387,6 +388,7 @@ pub(super) fn configure_panel(
         // SAFETY: `array` contains only valid `NSString` elements.
         unsafe { panel.set_allowed_file_types(Some(&array)) };
     }
+    apply_panel_file_name(panel, config.file_name.as_deref());
     let checkboxes = build_checkbox_buttons(&config.checkboxes);
     if !checkboxes.is_empty() {
         let rows: Vec<&NSView> = checkboxes.iter().map(|(_, b)| -> &NSView { b }).collect();
@@ -465,7 +467,6 @@ pub(super) fn configure_save_panel(
         panel,
         config.title.as_deref(),
         config.directory.as_deref(),
-        config.file_name.as_deref(),
         config.prompt.as_deref(),
         config.message.as_deref(),
     );
@@ -477,6 +478,9 @@ pub(super) fn configure_save_panel(
         }
     }
     let filter_pair = build_save_filter_row(panel, config);
+    // Apply allowed file types before setting the initial file name so AppKit does not
+    // duplicate the extension when `isExtensionHidden` is false.
+    apply_panel_file_name(panel, config.file_name.as_deref());
     let checkboxes = build_checkbox_buttons(&config.checkboxes);
     if filter_pair.is_none() && checkboxes.is_empty() {
         return None;

@@ -1,0 +1,1 @@
+- macOS (`file_dialog`): set `NSSavePanel` allowed file types before setting `nameFieldStringValue` so pre-filled file names keep a single extension instead of duplicating it (e.g. `Untitled.txt.txt`) when file extensions are visible (#7283).
