@@ -656,7 +656,7 @@ fn exports_surface_releases_raw_lock_during_acquire_and_rejects_stale_finish() {
         shared,
         s1,
         RetainedObject::Callback(Box::new(move || {
-            assert!(!surf_cb.presents_rects());
+            assert!(!surf_cb.presents_rects() && surf_cb.inner.acquiring.load(Ordering::Acquire));
             surf_cb.set_present_rects(&[]);
             surf_cb.unconfigure();
             fired_cb.store(true, Ordering::Release);
@@ -664,7 +664,7 @@ fn exports_surface_releases_raw_lock_during_acquire_and_rejects_stale_finish() {
     );
     let outcome = exp_surf.get_current_texture();
     assert!(fired.load(Ordering::Acquire), "callback must run during get_current_texture");
-    assert!(matches!(outcome, exports::CurrentSurfaceTexture::Outdated));
+    assert!(matches!(outcome, exports::CurrentSurfaceTexture::Outdated) && !exp_surf.inner.acquiring.load(Ordering::Acquire));
 
     // If `unconfigure` ran after acquire returned a texture, `finish_acquired_texture` drains it,
     // skips registration, and reports `Outdated`.
@@ -860,11 +860,16 @@ fn select_composite_alpha_and_surface_format_and_usage_policy_matrix() {
     assert_eq!(select_composite_alpha(A::Opaque, CA::from_raw(1 << 31)), CA::from_raw(1 << 31));
     assert_eq!(select_composite_alpha(A::Auto, CA::empty()), CA::OPAQUE);
 
-    // Surface format: `UNDEFINED` wildcard, `Auto` preferring sRGB then HDR first match, exact match.
+    // Surface format: `UNDEFINED` wildcard honors `color_space`, `Auto` prefers sRGB then first match, exact match.
     let sf = |format, color_space| vk::SurfaceFormatKHR { format, color_space };
     let wc = [sf(F::UNDEFINED, CS::SRGB_NONLINEAR)];
     assert_eq!(resolve_swapchain_surface_format(TF::Bgra8UnormSrgb, SCS::Auto, &wc).unwrap(), sf(F::B8G8R8A8_SRGB, CS::SRGB_NONLINEAR));
-    assert_eq!(resolve_swapchain_surface_format(TF::Rgba16Float, SCS::ExtendedSrgbLinear, &wc).unwrap(), sf(F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT));
+    assert_eq!(resolve_swapchain_surface_format(TF::Bgra8UnormSrgb, SCS::Srgb, &wc).unwrap(), sf(F::B8G8R8A8_SRGB, CS::SRGB_NONLINEAR));
+    assert!(matches!(resolve_swapchain_surface_format(TF::Rgba16Float, SCS::ExtendedSrgbLinear, &wc), Err(VulkanError::Unsupported(_))));
+    let wc_hdr = [sf(F::UNDEFINED, CS::EXTENDED_SRGB_LINEAR_EXT)];
+    assert_eq!(resolve_swapchain_surface_format(TF::Rgba16Float, SCS::Auto, &wc_hdr).unwrap(), sf(F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT));
+    assert_eq!(resolve_swapchain_surface_format(TF::Rgba16Float, SCS::ExtendedSrgbLinear, &wc_hdr).unwrap(), sf(F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT));
+    assert!(matches!(resolve_swapchain_surface_format(TF::Bgra8UnormSrgb, SCS::Srgb, &wc_hdr), Err(VulkanError::Unsupported(_))));
     let sup = [sf(F::B8G8R8A8_SRGB, CS::DISPLAY_P3_NONLINEAR_EXT), sf(F::B8G8R8A8_SRGB, CS::SRGB_NONLINEAR), sf(F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT)];
     assert_eq!(resolve_swapchain_surface_format(TF::Bgra8UnormSrgb, SCS::Auto, &sup).unwrap(), sf(F::B8G8R8A8_SRGB, CS::SRGB_NONLINEAR));
     assert_eq!(resolve_swapchain_surface_format(TF::Rgba16Float, SCS::Auto, &sup).unwrap(), sf(F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT));
@@ -873,14 +878,19 @@ fn select_composite_alpha_and_surface_format_and_usage_policy_matrix() {
     assert!(matches!(resolve_swapchain_surface_format(TF::Rgb10a2Unorm, SCS::Auto, &sup), Err(VulkanError::Unsupported(_))));
     assert!(matches!(resolve_swapchain_surface_format(TF::Bgra8UnormSrgb, SCS::Auto, &[]), Err(VulkanError::Unsupported(_))));
 
-    // Image usage: reject empty, unknown, unmapped, and unsupported surface usage bits.
+    // Image usage: reject empty, unknown, unmapped, unsupported, and transfer-only surface usage bits.
     assert!(matches!(resolve_swapchain_image_usage(TU::empty(), TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT), Err(VulkanError::InvalidArgument(_))));
     assert!(matches!(resolve_swapchain_image_usage(TU::from_bits_retain(1 << 31), TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT), Err(VulkanError::InvalidArgument(_))));
     for bad in [TU::TRANSIENT_ATTACHMENT, TU::STORAGE_ATOMIC, TU::RENDER_ATTACHMENT | TU::STORAGE_ATOMIC] {
         assert!(matches!(resolve_swapchain_image_usage(bad, TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT | U::STORAGE), Err(VulkanError::Unsupported(_))));
     }
     assert!(matches!(resolve_swapchain_image_usage(TU::RENDER_ATTACHMENT | TU::COPY_SRC, TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT), Err(VulkanError::Unsupported(_))));
+    for xfer in [TU::COPY_SRC, TU::COPY_DST, TU::COPY_SRC | TU::COPY_DST] {
+        assert!(matches!(resolve_swapchain_image_usage(xfer, TF::Bgra8UnormSrgb, U::TRANSFER_SRC | U::TRANSFER_DST), Err(VulkanError::Unsupported(_))));
+    }
     assert_eq!(resolve_swapchain_image_usage(TU::RENDER_ATTACHMENT | TU::COPY_DST, TF::Bgra8UnormSrgb, U::COLOR_ATTACHMENT | U::TRANSFER_DST).unwrap(), U::COLOR_ATTACHMENT | U::TRANSFER_DST);
+    assert_eq!(resolve_swapchain_image_usage(TU::TEXTURE_BINDING | TU::COPY_DST, TF::Bgra8UnormSrgb, U::SAMPLED | U::TRANSFER_DST).unwrap(), U::SAMPLED | U::TRANSFER_DST);
+    assert_eq!(resolve_swapchain_image_usage(TU::STORAGE_BINDING, TF::Bgra8UnormSrgb, U::STORAGE).unwrap(), U::STORAGE);
 
     // End-to-end plan builder.
     let mut cfg = make_test_surface_config();
@@ -923,6 +933,13 @@ fn cloned_swapchain_texture_and_view_pin_generation_and_reject_post_present_view
     let vf: Arc<[TextureFormat]> = Arc::from(cfg.view_formats.as_slice());
     *lock_unpoison(&exp_surf.inner.bound_device) = Some((device.0.clone(), cfg.usage, Arc::clone(&vf)));
     let surf_gen = exp_surf.inner.swapchain_gen.load(Ordering::Acquire);
+
+    // In-flight acquire reservation rejects concurrent callers without clearing the owner's flag.
+    exp_surf.inner.acquiring.store(true, Ordering::Release);
+    let acq_scope = device.push_error_scope(ErrorFilter::Validation);
+    assert!(matches!(exp_surf.get_current_texture(), exports::CurrentSurfaceTexture::Validation) && rune_core::task::block_on(acq_scope.pop()).is_some() && exp_surf.inner.acquiring.load(Ordering::Acquire));
+    exp_surf.inner.acquiring.store(false, Ordering::Release);
+    assert!(matches!(exp_surf.get_current_texture(), exports::CurrentSurfaceTexture::Lost) && !exp_surf.inner.acquiring.load(Ordering::Acquire));
 
     let mut st = make_test_surface_texture(shared, img);
     (st.acquire_consumed, st.present_signaled, st.presented) = (true, true, true);

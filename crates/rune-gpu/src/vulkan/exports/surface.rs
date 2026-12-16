@@ -29,7 +29,7 @@ type SharedFrameSlot = Arc<Mutex<Option<VulkanSurfaceTexture>>>;
 type LiveFrame = (SharedFrameSlot, Arc<AtomicBool>);
 
 const LIVE_FRAME_ERR: &str =
-    "Surface::get_current_texture: a previously acquired surface texture is still active";
+    "Surface::get_current_texture: a previously acquired surface texture is still active or being acquired";
 
 fn is_frame_live(entry: &LiveFrame) -> bool {
     entry.1.load(Ordering::Acquire) || entry.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -176,10 +176,21 @@ impl Drop for ConfigureGuard<'_> {
     }
 }
 
+struct AcquireGuard<'a> {
+    acquiring: &'a AtomicBool,
+}
+
+impl Drop for AcquireGuard<'_> {
+    fn drop(&mut self) {
+        self.acquiring.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) struct SurfaceInner {
     pub(crate) raw: Mutex<RawSurfaceSlot>,
     pub(crate) swapchain_gen: AtomicU64,
     pub(crate) live_frame: Mutex<Option<LiveFrame>>,
+    pub(crate) acquiring: AtomicBool,
     pub(crate) bound_device: Mutex<Option<(VulkanDevice, TextureUsages, Arc<[TextureFormat]>)>>,
 }
 
@@ -438,6 +449,7 @@ impl<'window> Surface<'window> {
                 raw: Mutex::new(RawSurfaceSlot { surface: Some(Arc::new(raw)), configuring: 0 }),
                 swapchain_gen: AtomicU64::new(0),
                 live_frame: Mutex::new(None),
+                acquiring: AtomicBool::new(false),
                 bound_device: Mutex::new(None),
             }),
             config_lock: Mutex::new(()),
@@ -554,7 +566,7 @@ impl<'window> Surface<'window> {
 
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
-        let (live_busy, generation, device, usage, view_formats, surf) = {
+        let (generation, device, usage, view_formats, surf, acquire_guard) = {
             let live_guard = self.inner.live_frame.lock().unwrap_or_else(|e| e.into_inner());
             let live_busy = live_guard.as_ref().is_some_and(is_frame_live);
             let slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
@@ -574,15 +586,24 @@ impl<'window> Surface<'window> {
                 return CurrentSurfaceTexture::Validation;
             };
             let generation = self.inner.swapchain_gen.load(Ordering::Acquire);
-            (live_busy, generation, device, usage, view_formats, surf)
+            // Atomically reserve acquisition under `live_frame` so a concurrent caller cannot pass
+            // the check and block inside Vulkan before the acquired frame is published.
+            let acquire_guard = if live_busy
+                || self.inner.acquiring.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+            {
+                None
+            } else {
+                Some(AcquireGuard { acquiring: &self.inner.acquiring })
+            };
+            (generation, device, usage, view_formats, surf, acquire_guard)
         };
-        if live_busy {
+        let Some(_acquire_guard) = acquire_guard else {
             drop(surf);
             device.shared.error_hub.report_validation(LIVE_FRAME_ERR);
             return CurrentSurfaceTexture::Validation;
-        }
-        // Release `inner.raw` and `bound_device` before acquiring so completion callbacks invoked
-        // while polling semaphore fences can re-enter `Surface` (e.g. `unconfigure`) freely.
+        };
+        // Release `live_frame`, `inner.raw`, and `bound_device` before acquiring so completion
+        // callbacks invoked while polling semaphore fences can re-enter `Surface` freely.
         let outcome = surf.acquire_next_texture(None);
         drop(surf);
         match outcome {

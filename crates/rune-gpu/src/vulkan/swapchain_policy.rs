@@ -260,9 +260,10 @@ pub(super) fn resolve_swapchain_surface_format(
     let requested_cs = surface_color_space_to_vk(color_space);
     if let [only] = supported {
         if only.format == vk::Format::UNDEFINED {
-            let resolved_cs =
-                if color_space == SurfaceColorSpace::Auto { only.color_space } else { requested_cs };
-            return Ok(vk::SurfaceFormatKHR { format: vk_format, color_space: resolved_cs });
+            if color_space != SurfaceColorSpace::Auto && requested_cs != only.color_space {
+                return Err(VulkanError::Unsupported("surface does not support requested color space"));
+            }
+            return Ok(vk::SurfaceFormatKHR { format: vk_format, color_space: only.color_space });
         }
     }
     if color_space == SurfaceColorSpace::Auto {
@@ -280,8 +281,10 @@ pub(super) fn resolve_swapchain_surface_format(
         .ok_or(VulkanError::Unsupported("surface does not support requested format and color space"))
 }
 
-/// Validates that `usage` is non-empty, contains only supported surface flags, and maps strictly
-/// within `supported` (`VUID-VkSwapchainCreateInfoKHR-imageUsage-01275`).
+/// Validates that `usage` is non-empty, contains only supported surface flags, maps strictly
+/// within `supported` (`VUID-VkSwapchainCreateInfoKHR-imageUsage-01275`), and includes at least
+/// one view-compatible bit for swapchain `VkImageView` creation
+/// (`VUID-VkImageViewCreateInfo-image-04441`).
 pub(super) fn resolve_swapchain_image_usage(
     usage: TextureUsages,
     format: TextureFormat,
@@ -304,6 +307,15 @@ pub(super) fn resolve_swapchain_image_usage(
     let vk_usage = texture_usage_to_vk(usage, format);
     if vk_usage.is_empty() || !supported.contains(vk_usage) {
         return Err(VulkanError::Unsupported("surface does not support requested texture usage"));
+    }
+    // `VulkanSwapchain::create` unconditionally builds `VkImageView`s; `vk_ffi::ImageUsageFlags`
+    // omits `INPUT_ATTACHMENT`, which `texture_usage_to_vk` never emits.
+    let view_compatible = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::STORAGE
+        | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    if !vk_usage.intersects(view_compatible) {
+        return Err(VulkanError::Unsupported("surface usage must include a view-compatible usage"));
     }
     Ok(vk_usage)
 }
