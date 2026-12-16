@@ -10,10 +10,9 @@ use std::sync::Arc;
 use rune_objc::foundation::NSThread;
 use rune_objc::{AnyObject, CGRect, Retained, YES, ivar_ptr_mut, msg_send};
 
-use crate::app::App;
+use crate::app::{App, AppSpec};
 use crate::platform::main_queue;
 use crate::runtime::{KeyboardEdit, Waker};
-use crate::tooling::AppSpec;
 
 #[cfg(feature = "accessibility")]
 use super::accessibility::{self, IosAccessibilityHost};

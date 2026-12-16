@@ -26,7 +26,7 @@ const CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// is quitting either way.
 pub(crate) fn spawn() {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err(e) = start(crate::tooling::without_relaunch_drops(std::env::args_os().skip(1).collect()), None, AFTER, None) {
+    if let Err(e) = start(crate::app::without_relaunch_drops(std::env::args_os().skip(1).collect()), None, AFTER, None) {
         eprintln!("rune: couldn't start the app again: {e}");
     }
 }

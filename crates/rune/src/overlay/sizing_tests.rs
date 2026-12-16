@@ -112,7 +112,7 @@ fn fit_width_mode_fits_width_and_preserves_fixed_height() {
     fn bar(items: &usize, _: &mut Cx<usize>) -> El {
         crate::row().gap(4.0).padding(6.0).children((0..*items).map(|i| el().key(format!("c{i}")).size(50.0, 20.0)))
     }
-    let spec = crate::tooling::AppSpec::new("host", (400.0, 300.0), || (), |_, _| el());
+    let spec = crate::app::AppSpec::new("host", (400.0, 300.0), || (), |_, _| el());
     let (mut overlay, _) = crate::overlay::app::Overlay::new(
         OverlaySpec::new("bar", (0.0, 44.0), bar)
             .options(OverlayOptions::default())
@@ -175,7 +175,7 @@ fn pre_show_measure_runs_zero_side_effects_and_never_doubles_callbacks() {
     let poll_hits = counts.polls.clone();
     let mat_hits = counts.materials.clone();
 
-    let spec = crate::tooling::AppSpec::new("host", (400.0, 300.0), || (), |_, _| el());
+    let spec = crate::app::AppSpec::new("host", (400.0, 300.0), || (), |_, _| el());
     let (mut overlay, _handle) = crate::overlay::app::Overlay::new(
         OverlaySpec::new("candidates", (0.0, 0.0), |s: &Counts, _| {
             let hits = s.layouts.clone();
@@ -243,7 +243,7 @@ fn headless_overlay_host_seam_proves_zero_flash_first_show_live_resize_prewarm_a
             }))
     }
 
-    let spec = crate::tooling::AppSpec::new("host", (400.0, 300.0), || (), |_, _| el());
+    let spec = crate::app::AppSpec::new("host", (400.0, 300.0), || (), |_, _| el());
     let (mut overlay, handle) = crate::overlay::app::Overlay::new(
         OverlaySpec::new("candidates", (0.0, 0.0), view)
             .edge(ScreenEdge::Bottom)
@@ -428,7 +428,7 @@ fn pre_show_measure_sets_planned_renderer_kind_and_fixed_width_change_remeasures
         let extra = if cx.renderer_kind().is_cpu() { 30.0 } else { 0.0 };
         col().padding(8.0).child(text(text_str.clone()).wrap()).child(el().size(10.0, 20.0 + extra))
     }
-    let spec = crate::tooling::AppSpec::new("host", (400.0, 300.0), || (), |_, _| el());
+    let spec = crate::app::AppSpec::new("host", (400.0, 300.0), || (), |_, _| el());
     let (mut overlay, _) = crate::overlay::app::Overlay::new(
         OverlaySpec::new("wrap", (320.0, 0.0), branching_view)
             .options(OverlayOptions::default())
@@ -535,7 +535,7 @@ fn wayland_layer_fit_and_fit_height_grow_and_shrink_rescale_swapchain_after_conf
 
     for mode in [ContentSizing::Fit, ContentSizing::FitHeight] {
         for scale in [1.0f32, 2.0f32] {
-            let spec = crate::tooling::AppSpec::new("host", (320.0, 120.0), || (), |_, _| el());
+            let spec = crate::app::AppSpec::new("host", (320.0, 120.0), || (), |_, _| el());
             let (mut overlay, _) = crate::overlay::app::Overlay::new(
                 OverlaySpec::new("repro-3100", (320.0, 100.0), toggle_card)
                     .options(OverlayOptions::default())

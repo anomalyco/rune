@@ -14,7 +14,7 @@ use crate::desktop::displays::VirtualDesktop;
 use crate::el::Shell;
 use crate::machine::Effects;
 use crate::runtime::{AppDriver, RuntimeCore, Waker};
-use crate::tooling::Args;
+use crate::app::Args;
 use crate::window::DriverBridge;
 use crate::{
     DisplayTarget, OverlayCapabilities, OverlayCreated, OverlayInput,

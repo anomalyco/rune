@@ -206,7 +206,7 @@ fn is_capturing() -> bool {
 fn headless() -> bool {
     crate::credentials::headless_runtime_noted()
         || crate::credentials::any_scoped_headless_active()
-        || crate::tooling::headless_run().is_some()
+        || crate::app::headless_run().is_some()
         || crate::is_headless()
         || crate::compose::offscreen_dialogs_suppressed()
 }

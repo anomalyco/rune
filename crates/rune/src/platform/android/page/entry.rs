@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::ColorScheme;
-use crate::app::{CloseResponse, RuntimeConfig, Shared};
+use crate::app::{AppSpec, CloseResponse, RuntimeConfig, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
 #[cfg(target_os = "android")]
@@ -16,7 +16,6 @@ use crate::platform::embed_frame::EmbedDamage;
 #[cfg(target_os = "android")]
 use crate::render::Renderer;
 use crate::runtime::{HostRuntime, SharedState, SharedWindowDefaults, Waker};
-use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
 use crate::windows::WindowSpec;
 

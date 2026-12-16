@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::tooling::Args;
+use super::{Args, HeadlessRun};
 
 use super::*;
 
@@ -333,27 +333,27 @@ impl<S: 'static> App<S> {
     }
 
     /// [`Self::try_run`], also returning the completed
-    /// [`HeadlessRun`](crate::tooling::HeadlessRun) report when this call ran headlessly and
+    /// [`HeadlessRun`] report when this call ran headlessly and
     /// published one (`None` for windowed runs, `--help`, `--html`, or `--list-*`). Keeps
-    /// [`crate::tooling::headless_run`] scoped to the call and restores the previous slot on
+    /// [`headless_run`](fn@super::headless_run) scoped to the call and restores the previous slot on
     /// return or unwind.
     #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
-    pub fn try_run_report(self) -> Result<Option<&'static crate::tooling::HeadlessRun>, String> {
+    pub fn try_run_report(self) -> Result<Option<&'static HeadlessRun>, String> {
         self.try_run().map(|()| None)
     }
 
     /// [`Self::try_run`], also returning the completed
-    /// [`HeadlessRun`](crate::tooling::HeadlessRun) report when this call ran headlessly and
+    /// [`HeadlessRun`] report when this call ran headlessly and
     /// published one (`None` for windowed runs, `--help`, `--html`, or `--list-*`). Keeps
-    /// [`crate::tooling::headless_run`] scoped to the call and restores the previous slot on
+    /// [`headless_run`](fn@super::headless_run) scoped to the call and restores the previous slot on
     /// return or unwind.
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
-    pub fn try_run_report(self) -> Result<Option<&'static crate::tooling::HeadlessRun>, String> {
+    pub fn try_run_report(self) -> Result<Option<&'static HeadlessRun>, String> {
         finish_try_start_report(self.run_start(RunScope::Scoped))
     }
 
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
-    fn run_start(mut self, scope: RunScope) -> Result<Option<&'static crate::tooling::HeadlessRun>, StartError> {
+    fn run_start(mut self, scope: RunScope) -> Result<Option<&'static HeadlessRun>, StartError> {
         let (args, extra) = match self.argv.take() {
             Some(argv) => tooling_hooks::try_parse_from(argv)?,
             None => tooling_hooks::try_parse_process_split()?,

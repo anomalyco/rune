@@ -350,7 +350,7 @@ fn win_chrome_key(rt: &crate::runtime::RuntimeCore, l: &crate::window::surface::
 fn sync_windows_chrome_if_changed(
     rt: &mut crate::runtime::RuntimeCore,
     l: &crate::window::surface::Win,
-    chrome: crate::tooling::Chrome,
+    chrome: crate::app::Chrome,
     titlebar: Option<crate::Titlebar>,
 ) {
     let window_id = rt.residency_window_id();
@@ -388,7 +388,7 @@ thread_local! {
 fn sync_wayland_chrome_if_changed(
     rt: &mut crate::runtime::RuntimeCore,
     l: &crate::window::surface::Win,
-    chrome: crate::tooling::Chrome,
+    chrome: crate::app::Chrome,
     titlebar: Option<crate::Titlebar>,
 ) {
     let window_id = rt.residency_window_id();

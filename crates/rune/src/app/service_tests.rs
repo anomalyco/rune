@@ -337,7 +337,7 @@ fn headless_script_service_event_dispatches_multiple_messages_into_state_and_tx(
     assert!(
         report.events().iter().any(|e| matches!(
             &e.event,
-            crate::tooling::ScriptEvent::Service { message, .. } if message == "catchFromService"
+            crate::app::ScriptEvent::Service { message, .. } if message == "catchFromService"
         )),
         "HeadlessRun report exposes ScriptEvent::Service"
     );

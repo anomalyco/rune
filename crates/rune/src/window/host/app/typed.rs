@@ -177,7 +177,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         let shared_state = app.shared_state.take();
         let (spec, state, shared, runtime) = app.into_parts(None);
-        let mut rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
+        let mut rt = crate::app::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
         rt.core_mut().set_window_key(Some(&window_key));
         shared.menus.sync_app_menu_title(rt.core_mut());
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));

@@ -26,26 +26,8 @@ impl Container {
     }
 }
 
-/// Explicit video codec override passed via `--codec`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VideoCodec {
-    /// H.264 (`libx264`).
-    H264,
-    /// HEVC / H.265 (`libx265`, Main 10 when source exceeds 8 bits, `-tag:v hvc1`).
-    Hevc,
-}
-
-/// Apple ProRes profile override passed via `--prores` for `.mov` output.
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProResProfile {
-    /// ProRes 422 HQ (`-profile:v hq`, `yuv422p10le`).
-    Hq422,
-    /// ProRes 4444 (`-profile:v 4444`, `yuva444p10le`, 10-bit + alpha).
-    ProRes4444,
-    /// ProRes 4444 XQ (`-profile:v 5`, highest-depth 4:4:4:4 + alpha).
-    ProRes4444Xq,
-}
+#[allow(unused_imports)]
+pub(crate) use crate::app::args::{ProResProfile, VideoCodec};
 
 /// Parses `--codec h264|hevc`.
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]

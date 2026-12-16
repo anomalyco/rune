@@ -9,12 +9,12 @@
 
 use std::sync::OnceLock;
 
-use crate::tooling::Args;
+use super::Args;
 #[cfg(all(
     any(not(target_arch = "wasm32"), feature = "tooling"),
     any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),
 ))]
-use crate::tooling::HeadlessRun;
+use super::HeadlessRun;
 
 use super::start::StartError;
 #[cfg(all(

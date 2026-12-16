@@ -376,7 +376,7 @@ fn runtime_set_on_popup_menu_routes_and_clears_without_app() {
     let start = crate::time::now();
     let frame_step = Duration::from_millis(16);
     let spec = AppSpec::new("embed-popup", (200.0, 100.0), S::default, view);
-    let mut rt = crate::tooling::runtime_for(&spec, S::default(), (200.0, 100.0), Env::new(true, 1.0), Arc::new(|| {}));
+    let mut rt = crate::app::runtime_for(&spec, S::default(), (200.0, 100.0), Env::new(true, 1.0), Arc::new(|| {}));
     rt.wall_start = Some(start);
     rt.set_in_window_popup_menus(true);
     rt.set_on_popup_menu(Some(|s: &mut S, req, _| s.opened.push(req)));

@@ -16,7 +16,7 @@ use crate::frame::surface_stats::SurfaceMeter;
 use crate::render::{Gpu, Renderer};
 use crate::runtime::Waker;
 use crate::time::Instant;
-use crate::tooling::{Args, Chrome};
+use crate::app::{Args, Chrome};
 use crate::windows::WindowOptions;
 
 pub(in crate::window) mod after_presented;

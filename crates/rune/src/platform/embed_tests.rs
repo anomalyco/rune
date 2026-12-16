@@ -8,7 +8,7 @@ use super::LayerHost;
 use crate::compose::{Compositor, Frame};
 use crate::render::KIND_EFFECT;
 use crate::testing::MainThreadMarker;
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::{Cx, El, col, effect};
 
 struct MarkProbe(Arc<AtomicU32>);

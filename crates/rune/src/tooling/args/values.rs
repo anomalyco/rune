@@ -15,15 +15,8 @@ fn flag_err(args: std::fmt::Arguments<'_>) -> String {
     std::fmt::format(args)
 }
 
-/// Accessibility preference overrides supplied via `--prefer` or a `{"prefer": {...}}` script
-/// event. `None` leaves the runtime's current value (default `false`, or an active `RUNE_*`
-/// capture preset) untouched.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(crate) struct PreferPrefs {
-    pub(crate) reduce_motion: Option<bool>,
-    pub(crate) reduce_transparency: Option<bool>,
-    pub(crate) increase_contrast: Option<bool>,
-}
+#[allow(unused_imports)]
+pub(crate) use crate::app::args::{Length, PreferPrefs, TreeTime};
 
 impl PreferPrefs {
     /// Returns `self` with any unset fields filled from `fallback`.
@@ -77,33 +70,6 @@ impl LivePrefs {
             rt.set_system_text_scale(scale);
         }
     }
-}
-
-#[cfg_attr(
-    any(
-        all(target_arch = "wasm32", not(feature = "tooling")),
-        not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),
-    ),
-    allow(dead_code)
-)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Length {
-    Seconds(f64),
-    /// To the script's `end` mark, or one second after its last event.
-    Auto,
-}
-
-#[cfg_attr(
-    any(
-        all(target_arch = "wasm32", not(feature = "tooling")),
-        not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),
-    ),
-    allow(dead_code)
-)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum TreeTime {
-    Seconds(f64),
-    Mark(String),
 }
 
 /// Retain the whole expression until the script is loaded: a mark's name can end in `-1`.

@@ -374,7 +374,7 @@ pub(crate) fn combined_body(message: &str, detail: Option<&str>) -> String {
 fn headless() -> bool {
     cfg!(test)
         || crate::credentials::headless_runtime_noted()
-        || crate::tooling::headless_run().is_some()
+        || crate::app::headless_run().is_some()
         || crate::is_headless()
 }
 

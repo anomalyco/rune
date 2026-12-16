@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
 use crate::app::remote_notification::RemoteNotificationHost;
-use crate::app::{App, RuntimeConfig, Shared};
+use crate::app::{App, AppSpec, RuntimeConfig, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::file_dialog::DialogOutcome;
@@ -22,7 +22,6 @@ use crate::popup_menu::Show as PopupShow;
 use crate::runtime::selection::touch_ui::{Handle, TouchSelectionSnapshot};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, Waker};
 use crate::time::Instant;
-use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
 #[cfg(feature = "accessibility")]
 use crate::{Key, KeyEvent};

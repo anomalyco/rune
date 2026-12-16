@@ -12,7 +12,7 @@ use rune_objc::quartz_core::CAMetalLayer;
 use super::LayerHost;
 use crate::render::KeptDraw;
 use crate::testing::MainThreadMarker;
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::{Color, Cx, El, col};
 
 /// Polls Metal work to completion before and after presenting so tight test loops retire frames cleanly.

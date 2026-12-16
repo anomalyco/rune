@@ -415,7 +415,7 @@ pub(crate) fn resolve_app_id(options: &LoginItemOptions) -> Result<String, Login
     if let Some(id) = options.app_id.as_deref() {
         return Ok(validate_app_id(id)?.to_owned());
     }
-    if let Some(id) = crate::tooling::app_id() {
+    if let Some(id) = crate::app::app_id() {
         return Ok(validate_app_id(id)?.to_owned());
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -444,7 +444,7 @@ pub(crate) fn resolve_display_name(
 fn memory_key(options: &LoginItemOptions) -> String {
     let base: &str = if let Some(id) = options.app_id.as_deref() {
         id
-    } else if let Some(id) = crate::tooling::app_id() {
+    } else if let Some(id) = crate::app::app_id() {
         id
     } else {
         "default"
@@ -472,7 +472,7 @@ fn headless() -> bool {
     cfg!(test)
         || crate::credentials::headless_runtime_noted()
         || rune_core::env::var(MEMORY_ENV).is_some_and(|v| v == "memory")
-        || crate::tooling::headless_run().is_some()
+        || crate::app::headless_run().is_some()
         || crate::is_headless()
 }
 

@@ -6,7 +6,7 @@ use winit::event_loop::{ControlFlow, EventLoop};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::app::App;
-use crate::tooling::Args;
+use crate::app::Args;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::windows::WindowSpec;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -183,7 +183,7 @@ fn run_configured(
             return Err(crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR.to_owned());
         }
         if args.window_script.is_some() || args.trace.is_some() {
-            return Err(crate::tooling::WITHOUT_TOOLING.to_owned());
+            return Err(crate::app::WITHOUT_TOOLING.to_owned());
         }
     }
     // Enter lazy update-handoff (`'M'` + Linux `'G'` gate) before waiting on `RUNE_RELAUNCH_AFTER`.

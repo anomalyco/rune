@@ -13,7 +13,7 @@ use crate::frame::clock::FrameClock;
 use crate::frame::surface_stats::SurfaceMeter;
 use crate::render::Gpu;
 use crate::runtime::{Env, Waker};
-use crate::tooling::{Args, Chrome, runtime_for_configured};
+use crate::app::{Args, Chrome, runtime_for_configured};
 use crate::window::DriverBridge;
 use crate::window::file_drop::FileDrop;
 use crate::window::handle::WindowHandle;
@@ -318,7 +318,7 @@ impl Host {
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true)
-                .unwrap_or_else(|e| crate::tooling::die(&e));
+                .unwrap_or_else(|e| crate::app::die(&e));
         }
         if args.playground.is_some() && let Some(stage) = args.stage.take() && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
             args.size = Some(window);

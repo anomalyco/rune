@@ -194,20 +194,8 @@ pub(crate) mod interaction {
 
 #[allow(dead_code)]
 pub(crate) mod record {
-    /// Explicit video codec override passed via `--codec`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum VideoCodec {
-        H264,
-        Hevc,
-    }
-
-    /// Apple ProRes profile override passed via `--prores` for `.mov` output.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum ProResProfile {
-        Hq422,
-        ProRes4444,
-        ProRes4444Xq,
-    }
+    #[allow(unused_imports)]
+    pub(crate) use crate::app::args::{ProResProfile, VideoCodec};
 
     #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     pub(crate) fn parse_video_codec(v: &str) -> Result<VideoCodec, String> {

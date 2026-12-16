@@ -15,7 +15,7 @@ use super::tests::present;
 use super::*;
 use crate::desktop::displays::VirtualDesktop;
 use crate::input::pointer_observer::{FollowMode, Observer};
-use crate::tooling::{AppSpec, Args};
+use crate::app::{AppSpec, Args};
 use crate::{
     ContentSizing, Cx, DisplayTarget, El, OverlayInput, OverlayOptions, OverlayPlacement,
     OverlaySpec, OverlaySupport,

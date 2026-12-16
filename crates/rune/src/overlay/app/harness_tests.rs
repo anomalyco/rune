@@ -23,7 +23,7 @@ use crate::overlay::{
 };
 use crate::runtime::{AppDriver, Runtime, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::window::DriverBridge;
 
 pub(in crate::overlay) struct Overlay<T: 'static> {
