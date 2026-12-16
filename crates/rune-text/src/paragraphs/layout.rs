@@ -346,6 +346,7 @@ impl TextSystem {
             && prev_rc.is_some()
             && !rebreak
             && !rebreak_first
+            && (b.byte_delta != 0 || b.head_len < prev_rc.as_deref().map_or(0, |p| p.paragraphs.len()))
         {
             let take_owned_key = match take_prev { TakePrev::EditSplice(k) => Some(k), _ => None };
             match self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, b, keyed_hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer) {
@@ -366,7 +367,7 @@ impl TextSystem {
                 _ => (0, old.len(), 0isize, start_flow),
             };
             let head_flow = if hl > 0 { old[hl - 1].flow() } else { start_flow };
-            let at = if hl > 0 { next_line_start(bytes, source.end_byte(hl - 1)) } else { 0 };
+            let at = if hl == 0 { 0 } else if hl >= old.len() { content.len() } else { next_line_start(bytes, source.end_byte(hl - 1)) };
             let tail_first = (ts < old.len()).then(|| (source.start_byte(ts) as isize + delta) as usize);
             (hl, ts, delta, ent, head_flow, at, tail_first)
         };
@@ -419,7 +420,9 @@ impl TextSystem {
                 }
             }
             None => {
-                key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, at, content.len(), head_flow, forced, runs, &mut self.line_scan, &mut mid);
+                if head_len == 0 || head_len < source.old_slice().len() {
+                    key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, at, content.len(), head_flow, forced, runs, &mut self.line_scan, &mut mid);
+                }
                 0
             }
         };
@@ -759,7 +762,9 @@ impl TextSystem {
                 let old_ps = source.old_slice();
                 let t_new = tail_first_start.unwrap_or(content.len());
                 let t_old = if b.tail_start < old_ps.len() { source.start_byte(b.tail_start) } else { pk.doc_len };
-                if at <= t_old && at <= t_new && t_new - at <= lazy::MAX_SPLICE_INSERT {
+                if b.byte_delta == 0 && b.head_len > 0 && b.head_len == old_ps.len() {
+                    pl.content.clone()
+                } else if at <= t_old && at <= t_new && t_new - at <= lazy::MAX_SPLICE_INSERT {
                     pl.content
                         .splice_checked(pk.doc_len, at, t_old, &content[at..t_new], content, b.certified)
                         .unwrap_or_else(|| lazy::LazyContent::whole(Rc::from(content)))

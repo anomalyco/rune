@@ -525,12 +525,14 @@ fn pair_cache_table_used_in_proportional_wrap_loop_with_zero_csr_lookups() {
     let mut scan_ref = None;
     let narrow_ref = Runs { ascii: &ascii, max_width: Some(180.0 * 1.333), edit: false, eager: (0, 0), fixed_wrap: Some(fw), pairs: None };
     key_paragraphs(&spec, &[], 0x7351, true, 0, doc.len(), Flow::Ltr, None, Some(narrow_ref), &mut scan_ref, &mut found_ref);
+    assert!(scan_ref.is_none(), "edit=false without cache must not allocate LineScan");
 
     let pass_cache = lazy::AsciiPairCache::default();
     let mut found_tab = Vec::new();
     let narrow_tab = Runs { pairs: Some(&pass_cache), ..narrow_ref };
     let _ = (lazy::take_pair_table_builds(), take_pair_delta_lookups());
     key_paragraphs(&spec, &[], 0x7351, true, 0, doc.len(), Flow::Ltr, None, Some(narrow_tab), &mut scan, &mut found_tab);
+    assert!(scan.is_some(), "edit=false must preserve consumed LineScan cache");
     assert_eq!(lazy::take_pair_table_builds(), 1, "key_paragraphs narrow pass must build table once");
     assert_eq!(take_pair_delta_lookups(), 0, "key_paragraphs narrow pass must issue 0 CSR lookups");
     assert_eq!(found_tab.len(), found_ref.len());
@@ -538,4 +540,175 @@ fn pair_cache_table_used_in_proportional_wrap_loop_with_zero_csr_lookups() {
     assert_eq!(eager_dirty, 65, "LineScan PRINTABLE must not bypass can_shape for a->b rows");
     let wrapped_runs = found_tab.iter().filter(|f| f.5.is_some_and(|r| r.fixed_wrap && r.lines > 1)).count();
     assert!(wrapped_runs >= 60, "clean wrapping blocks must pack into fixed_wrap runs");
+}
+
+fn evict_all_outside(ts: &mut TextSystem, pl: &mut Rc<ParagraphLayout>, doc: &str, keep_rows: (f32, f32)) {
+    let mut steps = 0usize;
+    while ParagraphLayout::has_evictable_offscreen(pl, keep_rows, &[]) {
+        let _ = ts.evict_offscreen_paragraphs_in_place(pl, doc, keep_rows, &[], Duration::MAX);
+        steps += 1;
+        assert!(steps <= 64, "unbounded eviction must converge");
+    }
+}
+
+fn assert_cold_parity(got: &ParagraphLayout, cold: &ParagraphLayout, exact_y: bool, probes: &[usize], label: &str) {
+    assert_eq!(got.total_visual_lines(), cold.total_visual_lines(), "{label}: visual lines");
+    assert_eq!(got.width.to_bits(), cold.width.to_bits(), "{label}: width 0-ULP");
+    assert_eq!(got.full_width.to_bits(), cold.full_width.to_bits(), "{label}: full_width 0-ULP");
+    if exact_y {
+        assert_eq!(got.height.to_bits(), cold.height.to_bits(), "{label}: height 0-ULP");
+    } else {
+        assert!((got.height - cold.height).abs() <= 1e-2, "{label}: height got={} cold={}", got.height, cold.height);
+    }
+    let (gf, cf) = (TextFlow::Paragraphs(got), TextFlow::Paragraphs(cold));
+    for &at in probes {
+        assert_eq!(gf.visual_line(at, Affinity::Downstream), cf.visual_line(at, Affinity::Downstream), "{label}: vline at={at}");
+        assert_bb_0ulp_x(gf.caret(at, Affinity::Downstream, 1.5), cf.caret(at, Affinity::Downstream, 1.5), exact_y, &format!("{label}: caret at={at}"));
+    }
+}
+
+#[test]
+fn unchanged_full_prefix_reuse_matrix_and_negative_controls() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let med = |i: usize| format!("clean {i:03} amber lantern orchard quiet harbor copper meadow signal drift pebble willow");
+    let wide = |i: usize| format!("{} amber lantern orchard quiet harbor copper meadow signal drift", med(i));
+    let mut cold_ts = local_text_system();
+    let mut model_id = 7_351u64;
+
+    for scale in [1.0_f32, 1.25, 1.333, 2.0] {
+        let exact_y = (20.0 * scale).fract() == 0.0;
+        let mut ts = local_text_system();
+        for sep in ["\n", "\r\n"] {
+            let sep_name = if sep == "\n" { "lf" } else { "crlf" };
+            for trailing_nl in [false, true] {
+                for (kind, single, expect_fw) in [
+                    ("single_plain", true, false),
+                    ("single_wrap", true, true),
+                    ("multi_plain", false, false),
+                    ("multi_wrap", false, true),
+                ] {
+                    let count = if single { 72 } else { 96 };
+                    let (mut doc, ranges) = build_doc(count, sep, |i| match (single, expect_fw) {
+                        (true, false) => med(i),
+                        (true, true) => wide(i),
+                        (false, false) => if i < 32 { wide(i) } else { med(i) },
+                        (false, true) => if i < 32 { med(i) } else { wide(i) },
+                    });
+                    if trailing_nl {
+                        doc.push_str(sep);
+                    }
+                    let (mid_s, mid_e) = ranges[count / 2];
+                    let (last_s, last_e) = ranges[count - 1];
+                    let probes: Vec<usize> = if exact_y {
+                        vec![0, mid_s, mid_e, last_s, last_e, doc.len()]
+                    } else {
+                        vec![0, mid_s, mid_e]
+                    };
+                    for with_hint in [false, true] {
+                        keying::clear_edit_hints();
+                        ts.paragraphs.clear();
+                        ts.last_paragraphs = None;
+                        let label = format!("s={scale} {sep_name} tnl={trailing_nl} {kind} hint={with_hint}");
+                        let mut spec = editor_input(&doc, style, false);
+                        if with_hint {
+                            model_id += 1;
+                            let h = keying::fx_hash_bytes(doc.as_bytes());
+                            let sk = 0x7351_0000_0000_0000u64 ^ h ^ u64::from(scale.to_bits());
+                            ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model_id, 1, h, None);
+                            ParagraphLayout::certify_edit_hint_shape(doc.as_ptr().addr(), doc.len(), h, sk);
+                            spec.shape_key = Some(sk);
+                        }
+                        let mut pl = unwrap_pl(ts.layout_text_owned(&spec, true, scale, Some(760.0 * scale), Alignment::Start, None));
+                        let keep = if single { (1_000_000.0, 1_000_200.0) } else { (0.0, 40.0 * scale) };
+                        evict_all_outside(&mut ts, &mut pl, &doc, keep);
+                        assert!(pl.waiting(), "{label}: must remain waiting after eviction");
+                        assert!(pl.paragraphs.iter().any(|p| !p.is_shaped() && p.is_fixed_wrap() == expect_fw), "{label}: expected fixed_wrap={expect_fw} run");
+                        if exact_y {
+                            let tail = &pl.paragraphs[pl.paragraphs.len() - 1 - usize::from(trailing_nl)];
+                            assert!(!tail.is_shaped() && tail.is_fixed_wrap() == expect_fw, "{label}: tail waiting class mismatch");
+                            if single && !trailing_nl {
+                                assert_eq!(pl.paragraphs.len(), 1, "{label}: expected single all-waiting record");
+                            } else if !single {
+                                assert!(pl.paragraphs.len() > 1, "{label}: expected multi-record evicted layout");
+                            }
+                        }
+                        let k = pl.keyed.as_ref().expect("keyed");
+                        let mut last_diff = None;
+                        let b = keying::reuse_bounds(&pl, &doc, keying::lookup_edit_hint(&doc), pl.lazy.as_deref().map(|l| &l.content), true, spec.shape_key, &[], true, k.style_key, None, k.start_flow, &mut last_diff)
+                            .expect("full-prefix reuse bounds");
+                        assert_eq!((b.head_len, b.tail_start, b.byte_delta), (pl.paragraphs.len(), pl.paragraphs.len(), 0), "{label}: full-prefix bounds");
+                        for w in [389.0_f32, 760.0, 389.0] {
+                            ts.paragraphs.clear();
+                            let before = ts.shaped;
+                            pl = unwrap_pl(ts.layout_text_owned(&spec, true, scale, Some(w * scale), Alignment::Start, Some(TextLayout::Paragraphs(pl))));
+                            assert_eq!(ts.shaped - before, 0, "{label} w={w}: unchanged rebreak must shape 0 paragraphs");
+                            cold_ts.paragraphs.clear();
+                            cold_ts.last_paragraphs = None;
+                            let cold = unwrap_pl(cold_ts.layout_text(&editor_input(&doc, style, false), true, scale, Some(w * scale), Alignment::Start, None));
+                            assert_cold_parity(&pl, &cold, exact_y, &probes, &format!("{label} w={w}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Same-width cache-cleared relayout (`head_len == ps.len()`): no panic, no extra EOF blank, 0 shapes.
+    keying::clear_edit_hints();
+    let mut ts = local_text_system();
+    for trailing_nl in [false, true] {
+        let (mut doc, ranges) = build_doc(72, "\n", &med);
+        if trailing_nl { doc.push('\n'); }
+        let spec = editor_input(&doc, style, false);
+        let mut pl = unwrap_pl(ts.layout_text_owned(&spec, true, 1.0, Some(760.0), Alignment::Start, None));
+        evict_all_outside(&mut ts, &mut pl, &doc, (1_000_000.0, 1_000_200.0));
+        ts.paragraphs.clear();
+        ts.last_paragraphs = None;
+        let before = ts.shaped;
+        let same = unwrap_pl(ts.layout_text(&spec, true, 1.0, Some(760.0), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&pl)))));
+        assert_eq!(ts.shaped - before, 0, "same-width tnl={trailing_nl}: must shape 0 paragraphs");
+        assert_eq!(same.paragraphs.len(), pl.paragraphs.len(), "same-width tnl={trailing_nl}: no extra EOF blank");
+        assert_eq!(same.paragraph(same.paragraphs.len() - 1).expect("last").end_byte(), doc.len());
+        assert_cold_parity(&same, &pl, true, &[0, ranges[36].0, ranges[71].1, doc.len()], "same-width");
+    }
+
+    // Negative controls: same-length 1-byte edit at first & final byte of final waiting run,
+    // plus layout-affecting Span addition and attribute change on the final paragraph.
+    let (doc, ranges) = build_doc(96, "\n", |i| if i < 32 { wide(i) } else { med(i) });
+    let mut pl = unwrap_pl(ts.layout_text_owned(&editor_input(&doc, style, false), true, 1.0, Some(760.0), Alignment::Start, None));
+    evict_all_outside(&mut ts, &mut pl, &doc, (0.0, 40.0));
+    let last_rec = pl.paragraph(pl.paragraphs.len() - 1).expect("tail run");
+    assert!(!last_rec.is_shaped(), "tail record must be waiting");
+    let (k, lazy_src) = (pl.keyed.as_ref().expect("keyed"), pl.lazy.as_deref().map(|l| &l.content));
+    for edit_at in [last_rec.start_byte(), last_rec.end_byte() - 1] {
+        let mut edited = doc.clone();
+        edited.replace_range(edit_at..edit_at + 1, "Z");
+        let mut last_diff = None;
+        let b = keying::reuse_bounds(&pl, &edited, None, lazy_src, true, None, &[], true, k.style_key, None, k.start_flow, &mut last_diff);
+        assert!(b.is_none_or(|b| b.head_len < pl.paragraphs.len()), "1-byte edit at {edit_at} must not reuse full prefix");
+        let got = unwrap_pl(ts.layout_text(&editor_input(&edited, style, false), true, 1.0, Some(389.0), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&pl)))));
+        cold_ts.paragraphs.clear();
+        cold_ts.last_paragraphs = None;
+        let cold = unwrap_pl(cold_ts.layout_text(&editor_input(&edited, style, false), true, 1.0, Some(389.0), Alignment::Start, None));
+        assert_cold_parity(&drain_clone(&got), &drain_clone(&cold), true, &[0, edit_at, edited.len()], "eof-1byte-edit");
+    }
+    let (ls, le) = ranges[95];
+    let bold_spans = [Span::new(ls, le).bold()];
+    let mut last_diff = None;
+    let bs = keying::reuse_bounds(&pl, &doc, None, lazy_src, true, None, &bold_spans, true, k.style_key, None, k.start_flow, &mut last_diff);
+    assert!(bs.is_none_or(|b| b.head_len < pl.paragraphs.len()), "layout span addition must clear spans_eq");
+    let before = ts.shaped;
+    let bold_spec = TextInput { spans: &bold_spans, ..editor_input(&doc, style, false) };
+    let pl_bold = unwrap_pl(ts.layout_text(&bold_spec, true, 1.0, Some(389.0), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&pl)))));
+    assert!(ts.shaped > before && TextFlow::Paragraphs(&pl_bold).piece_at(ls).shaped, "span addition must reshape final paragraph");
+    let italic_spans = [Span::new(ls, le).italic()];
+    let before_it = ts.shaped;
+    let it_spec = TextInput { spans: &italic_spans, ..editor_input(&doc, style, false) };
+    let pl_it = unwrap_pl(ts.layout_text(&it_spec, true, 1.0, Some(389.0), Alignment::Start, Some(&TextLayout::Paragraphs(pl_bold))));
+    assert!(ts.shaped > before_it, "layout span attr change must clear spans_eq and reshape");
+    cold_ts.paragraphs.clear();
+    cold_ts.last_paragraphs = None;
+    let cold_it = unwrap_pl(cold_ts.layout_text(&it_spec, true, 1.0, Some(389.0), Alignment::Start, None));
+    assert_cold_parity(&drain_clone(&pl_it), &drain_clone(&cold_it), true, &[0, ls, le, doc.len()], "eof-span-italic");
+    keying::clear_edit_hints();
 }
