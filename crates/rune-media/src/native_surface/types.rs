@@ -277,6 +277,13 @@ pub(crate) enum Source {
     WebExternal(web::WebExternalImage),
 }
 
+/// Returns owned [`ByteFrame`] plane buffers to a producer's pool when the last handle to a
+/// [`Frame`] drops.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) trait PlaneRecycler: Send + Sync {
+    fn recycle(&self, planes: [Vec<u8>; 2]);
+}
+
 #[doc(hidden)]
 pub struct Frame {
     pub id: u64,
@@ -289,6 +296,27 @@ pub struct Frame {
     pub orient: Orient,
     pub(crate) meta: crate::frame::FrameMeta,
     pub(crate) release: Option<Arc<release::ReleaseGuard>>,
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) recycler: Option<Arc<dyn PlaneRecycler>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for Frame {
+    fn drop(&mut self) {
+        let Some(recycler) = self.recycler.take() else {
+            return;
+        };
+        #[allow(irrefutable_let_patterns)]
+        let Source::Bytes(bytes) = &mut self.source else {
+            return;
+        };
+        let planes = std::mem::take(&mut bytes.planes);
+        // Never unwind across a GPU completion callback, mailbox lock drop, or active unwind.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            recycler.recycle(planes);
+        }))
+        .ok();
+    }
 }
 
 /// How a frame's buffer turns into its upright picture: a quarter-turn rotation and/or flip,
