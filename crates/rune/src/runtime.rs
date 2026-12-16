@@ -144,6 +144,10 @@ mod types;
 mod virtual_items;
 mod virtual_list;
 mod visible;
+#[cfg(any(target_arch = "wasm32", feature = "headless", test))]
+mod web;
+#[cfg(not(any(target_arch = "wasm32", feature = "headless", test)))]
+#[path = "runtime/web_stub.rs"]
 mod web;
 mod window_requests;
 mod zoom;
@@ -268,7 +272,9 @@ use selection::{caret, click as input_click, links, select_all, text_marks};
 
 use virtual_list::{fill as virtual_fill, row_reorder};
 
-pub(crate) use web::{a11y as web_a11y, export as web_export, page as web_page};
+#[cfg(any(target_arch = "wasm32", feature = "headless", test))]
+pub(crate) use web::a11y as web_a11y;
+pub(crate) use web::{export as web_export, page as web_page};
 pub use web::export::{
     DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
 };
