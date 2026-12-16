@@ -313,6 +313,21 @@ impl RuntimeCore {
         &self,
         target_viewport: Option<NodeId>,
     ) -> bool {
+        if self.host.renderer_kind.is_cpu() {
+            return true;
+        }
+        let capture_blocks = if self.touch_pan_active() {
+            self.pointer.has_non_pan_capture()
+        } else {
+            self.pointer.captured()
+        };
+        if capture_blocks
+            || self.pointer.drags_open > 0
+            || self.has_active_drag_out()
+            || self.text_selection().is_some_and(|(_, r)| !r.is_empty())
+        {
+            return true;
+        }
         let now_clock = self.now_clock();
         let mut exempt_anim = AnimSource::SCROLL | TRANSIENT_POSE_ANIM_SOURCES;
         if self.all_loops_ca_offloaded()
@@ -469,9 +484,15 @@ impl RuntimeCore {
             return Err((PoseRejectReason::GenerationMismatch, false));
         };
         let (sx, sy) = (st.x.offset, st.offset);
-        let sy_cl = sy.clamp(0.0, cert.scroll_max_y_pt);
+        let max_y = if cert.scroll_max_y_pt.is_finite() {
+            cert.scroll_max_y_pt.max(0.0)
+        } else {
+            0.0
+        };
+        let sy_cl = if sy.is_finite() { sy.clamp(0.0, max_y) } else { 0.0 };
         let lo = cert.list_offset_at(sy_cl);
-        let snapped_y = f64::from(grid(sy as f32, armed.dpi_scale)).clamp(0.0, cert.scroll_max_y_pt);
+        let snapped_raw = f64::from(grid(sy as f32, armed.dpi_scale));
+        let snapped_y = if snapped_raw.is_finite() { snapped_raw.clamp(0.0, max_y) } else { 0.0 };
         let snapped_lo = cert.list_offset_at(snapped_y);
         if cert.preserves_visible_range_at(lo) && cert.preserves_visible_range_at(snapped_lo) {
             return Ok(());
