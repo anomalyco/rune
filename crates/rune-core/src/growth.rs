@@ -326,9 +326,12 @@ impl GrowTrack {
     #[doc(hidden)]
     pub fn shift_nested_height(&mut self, delta: f64) {
         if !delta.is_finite() { return; }
-        let shift = |h: f32| (f64::from(h) + delta).max(0.0) as f32;
+        // A child can shrink by more than the parent has revealed. Only
+        // the presented height (h minus the child's deficit) clamps at zero.
+        let shift = |h: f32| (f64::from(h) + delta) as f32;
         let old_h = self.h;
-        self.set_exact_h((self.exact_h() + delta).max(0.0));
+        self.set_exact_h(self.exact_h() + delta);
+        if let Motion::Fold { limit, .. } = &mut self.motion { *limit = shift(*limit); }
         self.target = shift(self.target);
         match &mut self.stage {
             Stage::Free => {}

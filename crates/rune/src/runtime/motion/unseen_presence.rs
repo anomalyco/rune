@@ -116,7 +116,7 @@ impl RuntimeCore {
     /// (`El::fold_glide`); unbounded before it draws.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::runtime) fn fold_limit(&self, id: NodeId, hint: usize, held: bool, last: &mut paint_tracks::Finder) -> f32 {
-        self.fold_limit_with(id, hint, held, None, last)
+        self.fold_limit_with(id, hint, held.then_some(0.0), None, last)
     }
 
     /// Commit-time variant of [`Self::fold_limit`] that inspects the incoming `nodes` tree and
@@ -128,23 +128,26 @@ impl RuntimeCore {
         c: usize,
         j: usize,
         target_h: f32,
-        held: bool,
+        held_deficit: Option<f64>,
         last: &mut paint_tracks::Finder,
     ) -> f32 {
-        self.fold_limit_with(nodes[j].id, j, held, Some((nodes, c, j, target_h)), last)
+        self.fold_limit_with(nodes[j].id, j, held_deficit, Some((nodes, c, j, target_h)), last)
     }
 
     fn fold_limit_with(
         &self,
         id: NodeId,
         hint: usize,
-        held: bool,
+        held_deficit: Option<f64>,
         incoming: Option<(&[Node], usize, usize, f32)>,
         last: &mut paint_tracks::Finder,
     ) -> f32 {
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() { return f32::INFINITY; }
-        let Some(g) = self.motion.grows.get(&id).filter(|g| g.h > 0.5) else { return f32::INFINITY };
-        let h = g.h;
+        let Some(g) = self.motion.grows.get(&id) else { return f32::INFINITY };
+        // The drawn rectangle measures the part revealed by the held fold
+        // and its children. Its clip limit lives in the spring's coordinates.
+        let shown = (f64::from(g.h) - held_deficit.unwrap_or_default()) as f32;
+        if shown <= 0.5 { return f32::INFINITY; }
         // During `apply`, `self.tree.nodes` holds the previous commit (matching `paint.drawn`)
         // while `self.tree.node_index` already indexes the incoming `nodes`. Probe `hint` first to
         // stay O(1) without forcing `last`'s map build on in-step commits, then use `last`.
@@ -153,7 +156,7 @@ impl RuntimeCore {
         else { return f32::INFINITY };
         // Only the held header's owner can cut a nested fold: it propagates the same
         // cut up the stack. Independent limits would desynchronize parent and child.
-        if !held {
+        if held_deficit.is_none() {
             let nested = self.tree.nodes[i + 1..].iter()
                 .take_while(|n| n.parent().is_some_and(|p| p >= i))
                 .any(|n| n.growth.is_some());
@@ -212,12 +215,12 @@ impl RuntimeCore {
             if pinned_scroll { return f32::INFINITY; }
         }
         let d = self.paint.drawn[i];
-        let k = d[3] / h;
+        let k = d[3] / shown;
         if k.is_nan() || k <= 0.01 { return f32::INFINITY; }
         let bottom = (self.screen_clip_of_parent(self.tree.nodes[i].parent())[3] / self.env.scale).min(self.viewport.1);
         let room = bottom - d[1] - d[3];
         let room = if room < 0.0 && room * self.env.scale >= -1.0 { 0.0 } else { room };
-        h + room / k
+        g.h + room / k
     }
 
     /// Node `i` of the commit is out of sight before and after (`unseen_before_and_after`), so

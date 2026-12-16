@@ -30,3 +30,13 @@ fn a_nested_resize_keeps_the_visible_part_of_a_lifted_fold_on_its_path() {
         }
     }
 }
+
+#[test]
+fn a_shrinking_child_moves_the_held_folds_clip_limit_with_the_spring() {
+    let mut fold = GrowTrack::settled(240.0);
+    fold.set_kind(false, false, Some((FoldGlide { spring: GROWTH, feather: None }, 200.0)));
+    fold.shift_nested_height(-80.0);
+    fold.retarget(30.0);
+    // Exactly 40 points were below the clip, so only those can be cut on close.
+    assert_eq!(fold.h + 80.0, 200.0);
+}
