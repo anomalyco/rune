@@ -709,3 +709,57 @@ fn code_scroll_bar_attaches_horizontal_bar_and_keeps_wrap_toggle_stable() {
     assert_eq!(body_path2, body_path0);
     assert_eq!(rt.selected_text().as_deref(), Some(LONG_LINE));
 }
+
+#[test]
+fn crlf_diff_fence_highlights_clamp_to_stripped_lines_and_skip_empty_cr_rows() {
+    use std::rc::Rc;
+
+    use crate::markdown::render::test_renderer;
+    use crate::markdown::{Highlight, SpanMap};
+
+    const CRLF_DIFF: &str = "+alpha\r\n\r\n+beta";
+    assert_eq!(&CRLF_DIFF[6..7], "\r");
+    assert_eq!(&CRLF_DIFF[8..9], "\r");
+    assert_eq!(&CRLF_DIFF[11..15], "beta");
+
+    let mut rt = Runtime::new(
+        MarkdownStyle::neutral(true),
+        |style: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
+            let mut map = SpanMap::default();
+            map.push(0..CRLF_DIFF.len(), 0..CRLF_DIFF.len());
+            let md = Markdown::new(CRLF_DIFF).highlights([
+                (0..CRLF_DIFF.len(), Highlight::new().key("whole")),
+                (6..7, Highlight::new().key("cr-only")),
+                (8..9, Highlight::new().key("blank-cr")),
+                (11..15, Highlight::new().key("beta")),
+            ]);
+            let r = test_renderer(&md, style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+            col().w(360.0).child(r.diff(CRLF_DIFF, false, Some(&map)))
+        },
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let marks: Vec<(String, String, String)> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.role == "mark")
+        .map(|e| (e.path, e.key.unwrap_or_default(), e.label.unwrap_or_default()))
+        .collect();
+
+    assert!(
+        !marks.iter().any(|(_, k, _)| k == "cr-only" || k == "blank-cr"),
+        "CR-only highlights must not emit marks on stripped or blank rows: {marks:?}",
+    );
+    assert!(
+        !marks.iter().any(|(p, _, _)| p.contains("/l1/")),
+        "empty CRLF row placeholder ' ' must not receive a highlight mark: {marks:?}",
+    );
+    let keyed: Vec<(&str, &str)> = marks.iter().map(|(_, k, l)| (k.as_str(), l.as_str())).collect();
+    assert_eq!(
+        keyed,
+        vec![("whole", "+alpha"), ("whole", "+beta"), ("beta", "beta")],
+        "CRLF diff highlights must clamp to stripped lines and preserve raw line offsets: {marks:?}",
+    );
+}

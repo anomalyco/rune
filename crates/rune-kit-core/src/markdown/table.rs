@@ -161,7 +161,7 @@ impl MarkdownStyle {
     /// The header row's weight (the strong weight by default), for a medium-weight `th` beside
     /// bold `strong` text.
     pub fn table_header_weight(mut self, w: f32) -> Self {
-        self.table_head_weight = Some(w);
+        self.table_head_weight = (w.is_finite() && w > 0.0).then_some(w);
         self
     }
     /// Whether cells set figures at one width (OpenType `tnum`) so numbers line up down a
@@ -199,8 +199,34 @@ impl MarkdownStyle {
     /// padding (sized so a one-line row is the data table's row height), rules and muted header
     /// text. The outline, when there is one, takes the rule colour.
     pub fn table_like(mut self, t: &crate::TableStyle) -> Self {
-        self.table_font = Some(t.font);
-        self.table_pad = [t.cell_pad, ((t.row_height - t.font.line_height) / 2.0).max(0.0)];
+        let pos = |x: f32| (x.is_finite() && x > 0.0).then_some(x);
+        let prior = self.table_font;
+        let body = self.body;
+        let mut font = t.font;
+        font.size = pos(font.size)
+            .or_else(|| prior.and_then(|f| pos(f.size)))
+            .or_else(|| pos(body.size))
+            .unwrap_or(13.0);
+        font.weight = pos(font.weight)
+            .or_else(|| prior.and_then(|f| pos(f.weight)))
+            .or_else(|| pos(body.weight))
+            .unwrap_or(400.0);
+        font.line_height = pos(font.line_height)
+            .or_else(|| prior.and_then(|f| pos(f.line_height)))
+            .or_else(|| pos(body.line_height))
+            .unwrap_or_else(|| {
+                let d = font.size * 1.25;
+                if d.is_finite() { d } else { font.size }
+            });
+        if !font.tracking.is_finite() {
+            font.tracking = prior
+                .map(|f| f.tracking)
+                .filter(|&v| v.is_finite())
+                .or_else(|| body.tracking.is_finite().then_some(body.tracking))
+                .unwrap_or(0.0);
+        }
+        self.table_font = Some(font);
+        self.table_pad = [pts(t.cell_pad), pts((t.row_height - font.line_height) / 2.0)];
         self.table_rule = t.rule;
         self.table_head_text = t.header_text;
         self.table_outline = self.table_outline.map(|_| t.rule);
