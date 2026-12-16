@@ -59,12 +59,12 @@ impl<'a> Gpos<'a> {
         glyphs: &mut [GlyphInfo],
         attach_stack: &mut Vec<(u32, u32, i32)>,
         budget: &mut usize,
-    ) -> Result<(), FontError> {
+    ) {
         let Some(header) = self.layout.lookup(lookup_idx) else {
-            return Ok(());
+            return;
         };
         if header.subtable_count == 0 || glyphs.is_empty() || *budget == 0 {
-            return Ok(());
+            return;
         }
         let mut pos = 0usize;
         while pos < glyphs.len() && *budget > 0 {
@@ -93,13 +93,12 @@ impl<'a> Gpos<'a> {
                 attach_stack,
                 budget,
                 0,
-            )? {
+            ) {
                 pos = next.max(pos + 1);
             } else {
                 pos += 1;
             }
         }
-        Ok(())
     }
 
     fn apply_at(
@@ -117,12 +116,12 @@ impl<'a> Gpos<'a> {
         attach_stack: &mut Vec<(u32, u32, i32)>,
         budget: &mut usize,
         depth: usize,
-    ) -> Result<Option<usize>, FontError> {
+    ) -> Option<usize> {
         if depth >= MAX_NESTING_DEPTH || pos >= glyphs.len() || pos >= limit || *budget == 0 {
-            return Ok(None);
+            return None;
         }
         if !filter.matches(glyphs[pos]) {
-            return Ok(None);
+            return None;
         }
         for s in 0..header.subtable_count as usize {
             if *budget == 0 {
@@ -147,7 +146,8 @@ impl<'a> Gpos<'a> {
                     coords,
                     glyphs,
                     attach_stack,
-                )?,
+                    budget,
+                ),
                 GPOS_MARK_TO_BASE => {
                     apply_mark_to_base(sub, pos, gdef, ivs, coords, prev_non_mark, glyphs)
                 }
@@ -157,9 +157,9 @@ impl<'a> Gpos<'a> {
                 GPOS_MARK_TO_MARK => {
                     apply_mark_to_mark(sub, pos, gdef, header, ivs, coords, glyphs)
                 }
-                GPOS_CONTEXT => {
-                    if let Some(m) = match_context(sub, glyphs, pos, limit, filter, gdef, header) {
-                        Some(self.apply_context(
+                GPOS_CONTEXT => match_context(sub, glyphs, pos, limit, filter, gdef, header).map(
+                    |m| {
+                        self.apply_context(
                             m,
                             filter,
                             direction,
@@ -171,16 +171,12 @@ impl<'a> Gpos<'a> {
                             attach_stack,
                             budget,
                             depth,
-                        )?)
-                    } else {
-                        None
-                    }
-                }
+                        )
+                    },
+                ),
                 GPOS_CHAIN_CONTEXT => {
-                    if let Some(m) =
-                        match_chain_context(sub, glyphs, pos, limit, filter, gdef, header)
-                    {
-                        Some(self.apply_context(
+                    match_chain_context(sub, glyphs, pos, limit, filter, gdef, header).map(|m| {
+                        self.apply_context(
                             m,
                             filter,
                             direction,
@@ -192,18 +188,16 @@ impl<'a> Gpos<'a> {
                             attach_stack,
                             budget,
                             depth,
-                        )?)
-                    } else {
-                        None
-                    }
+                        )
+                    })
                 }
                 _ => None,
             };
             if next.is_some() {
-                return Ok(next);
+                return next;
             }
         }
-        Ok(None)
+        None
     }
 
     fn apply_context(
@@ -219,7 +213,7 @@ impl<'a> Gpos<'a> {
         attach_stack: &mut Vec<(u32, u32, i32)>,
         budget: &mut usize,
         depth: usize,
-    ) -> Result<usize, FontError> {
+    ) -> usize {
         for i in 0..matched.count {
             if *budget == 0 {
                 break;
@@ -260,9 +254,9 @@ impl<'a> Gpos<'a> {
                 attach_stack,
                 budget,
                 depth + 1,
-            )?;
+            );
         }
-        Ok(matched.match_end)
+        matched.match_end
     }
 }
 
@@ -408,11 +402,12 @@ fn apply_cursive(
     coords: &[F2Dot14],
     glyphs: &mut [GlyphInfo],
     attach_stack: &mut Vec<(u32, u32, i32)>,
-) -> Result<Option<usize>, FontError> {
+    budget: &mut usize,
+) -> Option<usize> {
     let Some((second, exit, entry)) =
         read_cursive_pair(sub, pos, limit, gdef, header, ivs, coords, glyphs)
     else {
-        return Ok(None);
+        return None;
     };
 
     // Horizontal advance/offset adjustment matches HarfBuzz `CursivePosFormat1::apply`.
@@ -438,17 +433,18 @@ fn apply_cursive(
         core::mem::swap(&mut child, &mut parent);
         y_offset = -y_offset;
     }
-    reverse_cursive_minor_offset(glyphs, child, parent, attach_stack)?;
-    let chain = parent as i32 - child as i32;
-    glyphs[child].attach_type = ATTACH_CURSIVE;
-    glyphs[child].attach_chain = chain;
-    glyphs[child].y_offset = y_offset;
-    if glyphs[parent].attach_type == ATTACH_CURSIVE && glyphs[parent].attach_chain == -chain {
-        glyphs[parent].attach_type = ATTACH_NONE;
-        glyphs[parent].attach_chain = 0;
-        glyphs[parent].y_offset = 0.0;
+    if reverse_cursive_minor_offset(glyphs, child, parent, attach_stack, budget) {
+        let chain = parent as i32 - child as i32;
+        glyphs[child].attach_type = ATTACH_CURSIVE;
+        glyphs[child].attach_chain = chain;
+        glyphs[child].y_offset = y_offset;
+        if glyphs[parent].attach_type == ATTACH_CURSIVE && glyphs[parent].attach_chain == -chain {
+            glyphs[parent].attach_type = ATTACH_NONE;
+            glyphs[parent].attach_chain = 0;
+            glyphs[parent].y_offset = 0.0;
+        }
     }
-    Ok(Some(pos + 1))
+    Some(pos + 1)
 }
 
 #[inline]

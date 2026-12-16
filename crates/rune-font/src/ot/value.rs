@@ -162,44 +162,61 @@ pub(crate) fn read_mark_record(
     Some((class, anchor))
 }
 
-/// Reverses an existing cursive attachment chain starting at `start` so it hangs off `new_parent`.
+/// Reverses an existing cursive attachment chain starting at `start` so it hangs off `new_parent`,
+/// charging each traversed link against `budget`. Returns `false` after restoring all original
+/// links if `budget` is exhausted or scratch reservation fails.
 pub(crate) fn reverse_cursive_minor_offset(
     glyphs: &mut [GlyphInfo],
     start: usize,
     new_parent: usize,
     stack: &mut Vec<(u32, u32, i32)>,
-) -> Result<(), FontError> {
+    budget: &mut usize,
+) -> bool {
     stack.clear();
     let mut cur = start;
+    let mut aborted = false;
     while cur < glyphs.len() && glyphs[cur].attach_type == ATTACH_CURSIVE {
         let chain = glyphs[cur].attach_chain;
         if chain == 0 {
             break;
         }
-        glyphs[cur].attach_chain = 0;
-        let Ok(delta) = isize::try_from(chain) else {
-            break;
-        };
-        let Some(j) = cur.checked_add_signed(delta) else {
-            break;
-        };
-        let Some(neg_chain) = chain.checked_neg() else {
-            break;
-        };
-        if j >= glyphs.len() || j == new_parent {
+        if *budget == 0 {
+            aborted = true;
             break;
         }
-        stack.try_reserve(1).map_err(|_| FontError::OutOfMemory)?;
-        stack.push((cur as u32, j as u32, neg_chain));
+        *budget -= 1;
+        let Some(j) = isize::try_from(chain)
+            .ok()
+            .and_then(|delta| cur.checked_add_signed(delta))
+        else {
+            glyphs[cur].attach_chain = 0;
+            break;
+        };
+        if chain.checked_neg().is_none() || j >= glyphs.len() || j == new_parent {
+            glyphs[cur].attach_chain = 0;
+            break;
+        }
+        if stack.try_reserve(1).is_err() {
+            aborted = true;
+            break;
+        }
+        glyphs[cur].attach_chain = 0;
+        stack.push((cur as u32, j as u32, chain));
         cur = j;
     }
-    while let Some((cur, j, neg_chain)) = stack.pop() {
-        let (cur, j) = (cur as usize, j as usize);
-        glyphs[j].y_offset = -glyphs[cur].y_offset;
-        glyphs[j].attach_chain = neg_chain;
+    if aborted {
+        while let Some((c, _, chain)) = stack.pop() {
+            glyphs[c as usize].attach_chain = chain;
+        }
+        return false;
+    }
+    while let Some((c, j, chain)) = stack.pop() {
+        let (c, j) = (c as usize, j as usize);
+        glyphs[j].y_offset = -glyphs[c].y_offset;
+        glyphs[j].attach_chain = -chain;
         glyphs[j].attach_type = ATTACH_CURSIVE;
     }
-    Ok(())
+    true
 }
 
 /// Resolves deferred cursive and mark attachment chains in linear time and visual glyph order,

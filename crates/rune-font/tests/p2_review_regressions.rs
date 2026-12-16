@@ -939,3 +939,60 @@ fn gpos_aliased_nonmatching_subtables_bounded_in_shape_plan() {
         assert!(approx(g.x_advance, want));
     }
 }
+
+#[test]
+fn gpos_alternating_contextual_cursive_reversals_exhaust_budget_without_severing() {
+    let (n, pairs) = (200usize, 1_000usize);
+    let words = |vs: &[u16]| {
+        let mut o = Vec::new();
+        for &v in vs { pu16(&mut o, v); }
+        o
+    };
+    let cursive = |gids: &[u16], recs: [u16; 4]| {
+        let mut s = words(&[1, 14, 2, recs[0], recs[1], recs[2], recs[3]]);
+        for b in [cov1(gids), anchor1(0, 0), anchor1(500, 10)] { s.extend_from_slice(&b); }
+        s
+    };
+    let mut gdef = words(&[1, 0, 12, 0, 0, 0]);
+    gdef.extend_from_slice(&classdef1(1, &[1, 1, 1, 3]));
+    let s_chain = cursive(&[1, 4], [22, 28, 22, 28]);
+    let s_right = cursive(&[1, 3], [0, 28, 22, 0]);
+    let s_left = cursive(&[2, 4], [0, 28, 22, 0]);
+
+    let rec_count = (pairs * 2) as u16;
+    let cb = 12 + rec_count * 4;
+    let mut s_ctx = words(&[3, 3, rec_count, cb, cb + 6, cb + 12]);
+    for _ in 0..pairs {
+        for v in [1, 1, 0, 2] { pu16(&mut s_ctx, v); }
+    }
+    for gid in [2, 1, 3] { s_ctx.extend_from_slice(&cov1(&[gid])); }
+
+    let mut s_sent = words(&[1, 8, 0x0004]);
+    pi16(&mut s_sent, 100);
+    s_sent.extend_from_slice(&cov1(&[3]));
+
+    let lookups = [
+        build_lookup(3, 0, None, &[&s_chain]),
+        build_lookup(3, lookup_flag::RIGHT_TO_LEFT, None, &[&s_right]),
+        build_lookup(3, 0, None, &[&s_left]),
+        build_lookup(7, lookup_flag::IGNORE_MARKS, None, &[&s_ctx]),
+        build_lookup(1, 0, None, &[&s_sent]),
+    ];
+    let gpos = build_layout(&[(Tag::new(*b"crev"), &[0, 3, 4])], &lookups, None);
+    let mut tables = base_tables(5, &[('a', 1), ('b', 2), ('c', 3), ('m', 4)], &[500; 5]);
+    tables.extend([(tags::GDEF, gdef), (tags::GPOS, gpos)]);
+    let sfnt = build_sfnt(SFNT_TRUETYPE, tables);
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let feat = [FeatureSetting::on(Tag::new(*b"crev"))];
+    let plan = ShapePlan::new(&font, tags::DFLT, None, Direction::Ltr, &feat, &[]).unwrap();
+    let mut buf = ShapeBuffer::new();
+    plan.shape(&font, &format!("b{}ac", "m".repeat(n)), &[], &mut buf).unwrap();
+    let g = buf.glyphs();
+    // 1,345 reversals complete before record 1,345 exhausts the budget at step 168/201,
+    // leaving the sentinel skipped and all `n + 3` glyphs intact and rooted at `c`.
+    assert_eq!(g.len(), n + 3);
+    assert!(approx(g[n + 2].x_advance, 500.0));
+    for (k, glyph) in g.iter().enumerate() {
+        assert!(approx(glyph.y_offset, -10.0 * (n + 2 - k) as f32));
+    }
+}

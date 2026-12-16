@@ -508,7 +508,7 @@ impl ShapePlan {
                         &mut buf.glyphs,
                         &mut buf.attach_stack,
                         &mut gpos_budget,
-                    )?;
+                    );
                 }
             }
         }
