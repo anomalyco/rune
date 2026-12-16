@@ -12,7 +12,7 @@
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{
     DV_E_DVASPECT, DV_E_LINDEX, DV_E_TYMED, E_FAIL, E_INVALIDARG, HGLOBAL, S_OK,
@@ -34,23 +34,11 @@ use super::promise::{PromisedFile, create_staging_dir, unique_promise_names};
 const FILE_ATTR_NORMAL: u32 = windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 
 pub fn file_descriptor_format() -> u16 {
-    static FMT: OnceLock<u16> = OnceLock::new();
-    // SAFETY: `wide(...)` returns a NUL-terminated UTF-16 string.
-    *FMT.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            super::windows::wide("FileGroupDescriptorW").as_ptr(),
-        ) as u16
-    })
+    crate::clipboard::windows::formats::file_descriptor_format()
 }
 
 pub fn file_contents_format() -> u16 {
-    static FMT: OnceLock<u16> = OnceLock::new();
-    // SAFETY: `wide(...)` returns a NUL-terminated UTF-16 string.
-    *FMT.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            super::windows::wide("FileContents").as_ptr(),
-        ) as u16
-    })
+    crate::clipboard::windows::formats::file_contents_format()
 }
 
 /// Private clipboard format advertised only by Rune's `PromiseDataObject` wrapper so Rune's Win32
@@ -58,13 +46,7 @@ pub fn file_contents_format() -> u16 {
 /// `IDataObject`s that redundantly synthesize `FileGroupDescriptorW` / `FileContents` alongside
 /// `CF_HDROP` for ordinary files on disk.
 pub fn rune_promise_marker_format() -> u16 {
-    static FMT: OnceLock<u16> = OnceLock::new();
-    // SAFETY: `wide(...)` returns a NUL-terminated UTF-16 string.
-    *FMT.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            super::windows::wide("Rune.PromisedFiles").as_ptr(),
-        ) as u16
-    })
+    crate::clipboard::windows::formats::rune_promise_marker_format()
 }
 
 /// Wraps an eager shell `IDataObject` with lazy virtual-file descriptors and streams for

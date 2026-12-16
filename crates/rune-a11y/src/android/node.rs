@@ -196,7 +196,6 @@ impl NodeWrapper<'_> {
                     "android.widget.Button"
                 }
             }
-            Role::PdfActionableHighlight => "android.widget.Button",
             Role::CheckBox => "android.widget.CheckBox",
             Role::RadioButton => "android.widget.RadioButton",
             Role::RadioGroup => "android.widget.RadioGroup",

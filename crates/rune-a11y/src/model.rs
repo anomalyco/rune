@@ -6,9 +6,8 @@ use core::fmt;
 
 use crate::geometry::{Affine, Rect};
 use crate::roles::{
-    Action, AriaCurrent, AutoComplete, Color, CustomAction, HasPopup, Invalid, ListStyle, Live,
-    Orientation, Role, SortDirection, TextAlign, TextDecoration, TextDirection, TextSelection,
-    Toggled, VerticalOffset,
+    Action, AriaCurrent, AutoComplete, CustomAction, HasPopup, Invalid, ListStyle, Live,
+    Orientation, Role, SortDirection, TextDirection, TextSelection, Toggled,
 };
 
 /// Stable identifier of a node within an accessibility tree.
@@ -26,16 +25,16 @@ impl TreeId {
 }
 
 /// Tree-level metadata accompanying a full [`TreeUpdate`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TreeInfo {
     pub root: NodeId,
-    pub toolkit_name: Option<String>,
-    pub toolkit_version: Option<String>,
+    pub toolkit_name: Option<&'static str>,
+    pub toolkit_version: Option<&'static str>,
 }
 
 impl TreeInfo {
     #[inline]
-    pub fn new(root: NodeId) -> Self {
+    pub const fn new(root: NodeId) -> Self {
         Self {
             root,
             toolkit_name: None,
@@ -81,26 +80,17 @@ impl NodeFlags {
     pub const HIDDEN: u32 = 1 << 0;
     pub const MULTISELECTABLE: u32 = 1 << 1;
     pub const REQUIRED: u32 = 1 << 2;
-    pub const VISITED: u32 = 1 << 3;
-    pub const BUSY: u32 = 1 << 4;
-    pub const LIVE_ATOMIC: u32 = 1 << 5;
-    pub const MODAL: u32 = 1 << 6;
-    pub const TOUCH_TRANSPARENT: u32 = 1 << 7;
-    pub const READ_ONLY: u32 = 1 << 8;
-    pub const DISABLED: u32 = 1 << 9;
-    pub const ITALIC: u32 = 1 << 10;
-    pub const CLIPS_CHILDREN: u32 = 1 << 11;
-    pub const LINE_BREAKING_OBJECT: u32 = 1 << 12;
-    pub const PAGE_BREAKING_OBJECT: u32 = 1 << 13;
-    pub const SPELLING_ERROR: u32 = 1 << 14;
-    pub const GRAMMAR_ERROR: u32 = 1 << 15;
-    pub const SEARCH_MATCH: u32 = 1 << 16;
-    pub const SUGGESTION: u32 = 1 << 17;
-    pub const HAS_BOUNDS: u32 = 1 << 18;
-    const EXPANDED_SET: u32 = 1 << 19;
-    const EXPANDED_VAL: u32 = 1 << 20;
-    const SELECTED_SET: u32 = 1 << 21;
-    const SELECTED_VAL: u32 = 1 << 22;
+    pub const BUSY: u32 = 1 << 3;
+    pub const MODAL: u32 = 1 << 4;
+    pub const READ_ONLY: u32 = 1 << 5;
+    pub const DISABLED: u32 = 1 << 6;
+    pub const CLIPS_CHILDREN: u32 = 1 << 7;
+    pub const SPELLING_ERROR: u32 = 1 << 8;
+    pub const HAS_BOUNDS: u32 = 1 << 9;
+    const EXPANDED_SET: u32 = 1 << 10;
+    const EXPANDED_VAL: u32 = 1 << 11;
+    const SELECTED_SET: u32 = 1 << 12;
+    const SELECTED_VAL: u32 = 1 << 13;
 
     #[inline]
     pub const fn has(self, bit: u32) -> bool {
@@ -156,36 +146,18 @@ pub(crate) struct TextRunData {
 pub(crate) struct NodeMore {
     // NodeId list relations
     pub(crate) controls: Vec<NodeId>,
-    pub(crate) details: Vec<NodeId>,
-    pub(crate) described_by: Vec<NodeId>,
-    pub(crate) flow_to: Vec<NodeId>,
     pub(crate) labelled_by: Vec<NodeId>,
     pub(crate) owns: Vec<NodeId>,
-    pub(crate) radio_group: Vec<NodeId>,
     // Single NodeId relations
     pub(crate) active_descendant: Option<NodeId>,
-    pub(crate) error_message: Option<NodeId>,
-    pub(crate) in_page_link_target: Option<NodeId>,
-    pub(crate) member_of: Option<NodeId>,
-    pub(crate) popup_for: Option<NodeId>,
     // String properties
     pub(crate) description: Option<Box<str>>,
-    pub(crate) access_key: Option<Box<str>>,
     pub(crate) author_id: Option<Box<str>>,
     pub(crate) class_name: Option<Box<str>>,
-    pub(crate) font_family: Option<Box<str>>,
-    pub(crate) html_id: Option<Box<str>>,
     pub(crate) keyboard_shortcut: Option<Box<str>>,
-    pub(crate) language: Option<Box<str>>,
     pub(crate) placeholder: Option<Box<str>>,
     pub(crate) role_description: Option<Box<str>>,
-    pub(crate) state_description: Option<Box<str>>,
-    pub(crate) tooltip: Option<Box<str>>,
     pub(crate) url: Option<Box<str>>,
-    pub(crate) row_index_text: Option<Box<str>>,
-    pub(crate) column_index_text: Option<Box<str>>,
-    pub(crate) braille_label: Option<Box<str>>,
-    pub(crate) braille_role_description: Option<Box<str>>,
     // f64 properties
     pub(crate) scroll_x: Option<f64>,
     pub(crate) scroll_x_min: Option<f64>,
@@ -197,10 +169,6 @@ pub(crate) struct NodeMore {
     pub(crate) min_numeric_value: Option<f64>,
     pub(crate) max_numeric_value: Option<f64>,
     pub(crate) numeric_value_step: Option<f64>,
-    pub(crate) numeric_value_jump: Option<f64>,
-    // f32 properties
-    pub(crate) font_size: Option<f32>,
-    pub(crate) font_weight: Option<f32>,
     // usize properties
     pub(crate) row_count: Option<usize>,
     pub(crate) column_count: Option<usize>,
@@ -211,13 +179,6 @@ pub(crate) struct NodeMore {
     pub(crate) level: Option<usize>,
     pub(crate) size_of_set: Option<usize>,
     pub(crate) position_in_set: Option<usize>,
-    // Color & decoration properties
-    pub(crate) color_value: Option<Color>,
-    pub(crate) background_color: Option<Color>,
-    pub(crate) foreground_color: Option<Color>,
-    pub(crate) overline: Option<TextDecoration>,
-    pub(crate) strikethrough: Option<TextDecoration>,
-    pub(crate) underline: Option<TextDecoration>,
     // Enum properties
     pub(crate) invalid: Option<Invalid>,
     pub(crate) toggled: Option<Toggled>,
@@ -228,8 +189,6 @@ pub(crate) struct NodeMore {
     pub(crate) auto_complete: Option<AutoComplete>,
     pub(crate) has_popup: Option<HasPopup>,
     pub(crate) list_style: Option<ListStyle>,
-    pub(crate) text_align: Option<TextAlign>,
-    pub(crate) vertical_offset: Option<VerticalOffset>,
     // Transform, selection, subtree, custom actions
     pub(crate) transform: Option<Affine>,
     pub(crate) text_selection: Option<TextSelection>,
@@ -249,13 +208,14 @@ pub struct Node {
     pub(super) text_run: Option<Box<TextRunData>>,
     pub(super) flags: NodeFlags,
     pub(super) actions: ActionMask,
-    pub(super) child_actions: ActionMask,
     pub(super) role: Role,
     pub(super) text_direction: Option<TextDirection>,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Node>() <= 128);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<NodeMore>() <= 656);
 
 impl PartialEq for Node {
     fn eq(&self, other: &Self) -> bool {
@@ -263,7 +223,6 @@ impl PartialEq for Node {
             && self.text_direction == other.text_direction
             && self.flags == other.flags
             && self.actions == other.actions
-            && self.child_actions == other.child_actions
             && (!self.flags.has(NodeFlags::HAS_BOUNDS) || self.bounds == other.bounds)
             && self.children == other.children
             && self.label == other.label
@@ -279,9 +238,6 @@ impl fmt::Debug for Node {
         s.field("role", &self.role);
         if self.actions.0 != 0 {
             s.field("actions", &self.actions);
-        }
-        if self.child_actions.0 != 0 {
-            s.field("child_actions", &self.child_actions);
         }
         if self.flags.0 != 0 {
             s.field("flags", &self.flags);
@@ -311,8 +267,6 @@ impl fmt::Debug for Node {
     }
 }
 
-
-
 impl TextRunData {
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -340,34 +294,16 @@ impl NodeMore {
     pub(crate) fn heap_bytes(&self) -> usize {
         let Self {
             controls,
-            details,
-            described_by,
-            flow_to,
             labelled_by,
             owns,
-            radio_group,
             active_descendant: _,
-            error_message: _,
-            in_page_link_target: _,
-            member_of: _,
-            popup_for: _,
             description,
-            access_key,
             author_id,
             class_name,
-            font_family,
-            html_id,
             keyboard_shortcut,
-            language,
             placeholder,
             role_description,
-            state_description,
-            tooltip,
             url,
-            row_index_text,
-            column_index_text,
-            braille_label,
-            braille_role_description,
             scroll_x: _,
             scroll_x_min: _,
             scroll_x_max: _,
@@ -378,9 +314,6 @@ impl NodeMore {
             min_numeric_value: _,
             max_numeric_value: _,
             numeric_value_step: _,
-            numeric_value_jump: _,
-            font_size: _,
-            font_weight: _,
             row_count: _,
             column_count: _,
             row_index: _,
@@ -390,12 +323,6 @@ impl NodeMore {
             level: _,
             size_of_set: _,
             position_in_set: _,
-            color_value: _,
-            background_color: _,
-            foreground_color: _,
-            overline: _,
-            strikethrough: _,
-            underline: _,
             invalid: _,
             toggled: _,
             live: _,
@@ -405,39 +332,21 @@ impl NodeMore {
             auto_complete: _,
             has_popup: _,
             list_style: _,
-            text_align: _,
-            vertical_offset: _,
             transform: _,
             text_selection: _,
             tree_id: _,
             custom_actions,
         } = self;
-        let id_vecs = (controls.capacity()
-            + details.capacity()
-            + described_by.capacity()
-            + flow_to.capacity()
-            + labelled_by.capacity()
-            + owns.capacity()
-            + radio_group.capacity())
+        let id_vecs = (controls.capacity() + labelled_by.capacity() + owns.capacity())
             * core::mem::size_of::<NodeId>();
         let strs = [
             description,
-            access_key,
             author_id,
             class_name,
-            font_family,
-            html_id,
             keyboard_shortcut,
-            language,
             placeholder,
             role_description,
-            state_description,
-            tooltip,
             url,
-            row_index_text,
-            column_index_text,
-            braille_label,
-            braille_role_description,
         ]
         .into_iter()
         .map(|s| s.as_deref().map_or(0, str::len))
@@ -453,34 +362,16 @@ impl NodeMore {
     fn eq_fields_ignoring_transform(&self, other: &Self) -> bool {
         let Self {
             controls,
-            details,
-            described_by,
-            flow_to,
             labelled_by,
             owns,
-            radio_group,
             active_descendant,
-            error_message,
-            in_page_link_target,
-            member_of,
-            popup_for,
             description,
-            access_key,
             author_id,
             class_name,
-            font_family,
-            html_id,
             keyboard_shortcut,
-            language,
             placeholder,
             role_description,
-            state_description,
-            tooltip,
             url,
-            row_index_text,
-            column_index_text,
-            braille_label,
-            braille_role_description,
             scroll_x,
             scroll_x_min,
             scroll_x_max,
@@ -491,9 +382,6 @@ impl NodeMore {
             min_numeric_value,
             max_numeric_value,
             numeric_value_step,
-            numeric_value_jump,
-            font_size,
-            font_weight,
             row_count,
             column_count,
             row_index,
@@ -503,12 +391,6 @@ impl NodeMore {
             level,
             size_of_set,
             position_in_set,
-            color_value,
-            background_color,
-            foreground_color,
-            overline,
-            strikethrough,
-            underline,
             invalid,
             toggled,
             live,
@@ -518,42 +400,22 @@ impl NodeMore {
             auto_complete,
             has_popup,
             list_style,
-            text_align,
-            vertical_offset,
             transform: _,
             text_selection,
             tree_id,
             custom_actions,
         } = self;
         *controls == other.controls
-            && *details == other.details
-            && *described_by == other.described_by
-            && *flow_to == other.flow_to
             && *labelled_by == other.labelled_by
             && *owns == other.owns
-            && *radio_group == other.radio_group
             && *active_descendant == other.active_descendant
-            && *error_message == other.error_message
-            && *in_page_link_target == other.in_page_link_target
-            && *member_of == other.member_of
-            && *popup_for == other.popup_for
             && *description == other.description
-            && *access_key == other.access_key
             && *author_id == other.author_id
             && *class_name == other.class_name
-            && *font_family == other.font_family
-            && *html_id == other.html_id
             && *keyboard_shortcut == other.keyboard_shortcut
-            && *language == other.language
             && *placeholder == other.placeholder
             && *role_description == other.role_description
-            && *state_description == other.state_description
-            && *tooltip == other.tooltip
             && *url == other.url
-            && *row_index_text == other.row_index_text
-            && *column_index_text == other.column_index_text
-            && *braille_label == other.braille_label
-            && *braille_role_description == other.braille_role_description
             && *scroll_x == other.scroll_x
             && *scroll_x_min == other.scroll_x_min
             && *scroll_x_max == other.scroll_x_max
@@ -564,9 +426,6 @@ impl NodeMore {
             && *min_numeric_value == other.min_numeric_value
             && *max_numeric_value == other.max_numeric_value
             && *numeric_value_step == other.numeric_value_step
-            && *numeric_value_jump == other.numeric_value_jump
-            && *font_size == other.font_size
-            && *font_weight == other.font_weight
             && *row_count == other.row_count
             && *column_count == other.column_count
             && *row_index == other.row_index
@@ -576,12 +435,6 @@ impl NodeMore {
             && *level == other.level
             && *size_of_set == other.size_of_set
             && *position_in_set == other.position_in_set
-            && *color_value == other.color_value
-            && *background_color == other.background_color
-            && *foreground_color == other.foreground_color
-            && *overline == other.overline
-            && *strikethrough == other.strikethrough
-            && *underline == other.underline
             && *invalid == other.invalid
             && *toggled == other.toggled
             && *live == other.live
@@ -591,8 +444,6 @@ impl NodeMore {
             && *auto_complete == other.auto_complete
             && *has_popup == other.has_popup
             && *list_style == other.list_style
-            && *text_align == other.text_align
-            && *vertical_offset == other.vertical_offset
             && *text_selection == other.text_selection
             && *tree_id == other.tree_id
             && *custom_actions == other.custom_actions
@@ -627,7 +478,6 @@ impl Node {
             && self.text_direction == other.text_direction
             && (self.flags.0 & mask) == (other.flags.0 & mask)
             && self.actions == other.actions
-            && self.child_actions == other.child_actions
             && self.children == other.children
             && self.label == other.label
             && self.value == other.value

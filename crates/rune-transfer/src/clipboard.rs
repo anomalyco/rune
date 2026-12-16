@@ -66,6 +66,9 @@ pub(crate) mod macos;
 #[doc(hidden)]
 pub mod native;
 #[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod retire;
+#[cfg(not(target_arch = "wasm32"))]
 mod worker;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 #[doc(hidden)]

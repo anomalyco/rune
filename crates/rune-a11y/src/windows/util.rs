@@ -12,7 +12,6 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Globalization::*,
         Graphics::Gdi::*,
         System::{Com::*, Ole::*, Variant::*},
         UI::{Accessibility::*, WindowsAndMessaging::*},
@@ -21,7 +20,7 @@ use windows::{
 };
 
 use crate::text::TextRangePropertyValue;
-use crate::{A11yTree, Color, Point, TextAlign, TextDecorationStyle};
+use crate::{A11yTree, Point};
 
 use super::context::WindowHandle;
 
@@ -120,18 +119,6 @@ impl PartialEq for WideString<'_> {
 impl From<WideString<'_>> for BSTR {
     fn from(value: WideString<'_>) -> Self {
         Self::from_wide(value.0)
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct LocaleName<'a>(pub(crate) &'a str);
-
-impl From<LocaleName<'_>> for Variant {
-    fn from(value: LocaleName<'_>) -> Self {
-        let name = HSTRING::from(value.0);
-        // SAFETY: `name` is a valid null-terminated UTF-16 `HSTRING` for the duration of the call.
-        let lcid = unsafe { LocaleNameToLCID(&name, LOCALE_ALLOW_NEUTRAL_NAMES) };
-        (lcid != 0).then_some(lcid.cast_signed()).into()
     }
 }
 
@@ -247,40 +234,6 @@ impl From<OrientationType> for Variant {
 
 impl From<RowOrColumnMajor> for Variant {
     fn from(value: RowOrColumnMajor) -> Self {
-        Self::from(value.0)
-    }
-}
-
-impl From<Color> for Variant {
-    fn from(value: Color) -> Self {
-        let rgb: i32 = i32::from(value.red)
-            | (i32::from(value.green) << 8)
-            | (i32::from(value.blue) << 16);
-        Self(rgb.into())
-    }
-}
-
-impl From<TextDecorationStyle> for Variant {
-    fn from(value: TextDecorationStyle) -> Self {
-        let value = match value {
-            TextDecorationStyle::Solid => TextDecorationLineStyle_Single,
-            TextDecorationStyle::Dotted => TextDecorationLineStyle_Dot,
-            TextDecorationStyle::Dashed => TextDecorationLineStyle_Dash,
-            TextDecorationStyle::Double => TextDecorationLineStyle_Double,
-            TextDecorationStyle::Wavy => TextDecorationLineStyle_Wavy,
-        };
-        Self::from(value.0)
-    }
-}
-
-impl From<TextAlign> for Variant {
-    fn from(value: TextAlign) -> Self {
-        let value = match value {
-            TextAlign::Left => HorizontalTextAlignment_Left,
-            TextAlign::Right => HorizontalTextAlignment_Right,
-            TextAlign::Center => HorizontalTextAlignment_Centered,
-            TextAlign::Justify => HorizontalTextAlignment_Justified,
-        };
         Self::from(value.0)
     }
 }
@@ -517,10 +470,10 @@ pub(crate) fn toolkit_description<'a>(
 ) -> WideString<'a> {
     let mut result = WideString::new(buffer);
     let info = tree.tree_info();
-    if let Some(name) = info.toolkit_name.as_deref() {
+    if let Some(name) = info.toolkit_name {
         result.write_str(name).ok();
     }
-    if let Some(version) = info.toolkit_version.as_deref() {
+    if let Some(version) = info.toolkit_version {
         result.write_char(' ').ok();
         result.write_str(version).ok();
     }

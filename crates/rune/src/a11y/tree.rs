@@ -705,7 +705,7 @@ pub(crate) fn accessibility_json(view: SemanticView<'_>) -> serde_json::Value {
 }
 
 fn tree_info() -> TreeInfo {
-    TreeInfo { root: ROOT, toolkit_name: Some("Rune".into()), toolkit_version: Some(env!("CARGO_PKG_VERSION").into()) }
+    TreeInfo { root: ROOT, toolkit_name: Some("Rune"), toolkit_version: Some(env!("CARGO_PKG_VERSION")) }
 }
 
 #[cfg(test)]

@@ -431,8 +431,8 @@ impl PlatformRoot {
     pub(crate) fn role(&self) -> AtspiRole { AtspiRole::Application }
     pub(crate) fn index_in_parent(&self) -> i32 { -1 }
     pub(crate) fn state(&self) -> StateSet { StateSet::empty() }
-    pub(crate) fn toolkit_name(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_name.clone().unwrap_or_default())) }
-    pub(crate) fn toolkit_version(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_version.clone().unwrap_or_default())) }
+    pub(crate) fn toolkit_name(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_name.unwrap_or_default().to_owned())) }
+    pub(crate) fn toolkit_version(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_version.unwrap_or_default().to_owned())) }
     pub(crate) fn id(&self) -> Result<i32> { self.resolve_app_context(|c| Ok(c.id.unwrap_or(-1))) }
 
     pub(crate) fn set_id(&mut self, id: i32) -> Result<()> {

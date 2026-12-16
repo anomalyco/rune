@@ -18,9 +18,7 @@ use crate::{
 };
 
 use super::context::Context;
-use super::util::{
-    AriaProperties, LocaleName, QueuedEvent, StrWrapper, Variant, WideString,
-};
+use super::util::{AriaProperties, QueuedEvent, StrWrapper, Variant, WideString};
 
 pub(crate) struct NodeWrapper<'a> {
     pub(crate) node: &'a NodeRef<'a>,
@@ -30,39 +28,16 @@ pub(crate) struct NodeWrapper<'a> {
 impl NodeWrapper<'_> {
     pub(crate) fn control_type(&self) -> UIA_CONTROLTYPE_ID {
         match self.node.role() {
-            Role::Unknown | Role::TextRun | Role::PdfActionableHighlight => {
-                UIA_CustomControlTypeId
+            Role::Unknown | Role::TextRun => UIA_CustomControlTypeId,
+            Role::Cell | Role::GridCell | Role::Row | Role::RowHeader | Role::ColumnHeader => {
+                UIA_DataItemControlTypeId
             }
-            Role::Cell
-            | Role::GridCell
-            | Role::Row
-            | Role::RowHeader
-            | Role::ColumnHeader
-            | Role::LayoutTableCell
-            | Role::LayoutTableRow => UIA_DataItemControlTypeId,
-            Role::Label
-            | Role::Abbr
-            | Role::Alert
-            | Role::Caption
-            | Role::Code
-            | Role::Emphasis
-            | Role::FigureCaption
-            | Role::Heading
-            | Role::Legend
-            | Role::LineBreak
-            | Role::Mark
-            | Role::Marquee
-            | Role::RubyAnnotation
-            | Role::Strong
-            | Role::Time => UIA_TextControlTypeId,
-            Role::Image | Role::Canvas | Role::SvgRoot | Role::GraphicsSymbol => {
-                UIA_ImageControlTypeId
-            }
+            Role::Label | Role::Alert | Role::Code | Role::Heading => UIA_TextControlTypeId,
+            Role::Image | Role::Canvas | Role::SvgRoot => UIA_ImageControlTypeId,
             Role::Link => UIA_HyperlinkControlTypeId,
-            Role::ListItem
-            | Role::ListBoxOption
-            | Role::MenuListOption
-            | Role::Term => UIA_ListItemControlTypeId,
+            Role::ListItem | Role::ListBoxOption | Role::MenuListOption | Role::Term => {
+                UIA_ListItemControlTypeId
+            }
             Role::TreeItem => UIA_TreeItemControlTypeId,
             Role::MenuItem => UIA_MenuItemControlTypeId,
             Role::CheckBox | Role::MenuItemCheckBox => UIA_CheckBoxControlTypeId,
@@ -80,37 +55,17 @@ impl NodeWrapper<'_> {
             | Role::PasswordInput
             | Role::PhoneNumberInput
             | Role::UrlInput => UIA_EditControlTypeId,
-            Role::Button
-            | Role::DefaultButton
-            | Role::Switch
-            | Role::ColorWell
-            | Role::DisclosureTriangle => UIA_ButtonControlTypeId,
-            Role::Pane
-            | Role::Application
-            | Role::EmbeddedObject
-            | Role::ImeCandidate
-            | Role::Keyboard
-            | Role::ScrollView
-            | Role::TabPanel
-            | Role::Timer
-            | Role::TitleBar
-            | Role::GraphicsObject => UIA_PaneControlTypeId,
-            Role::List
-            | Role::DescriptionList
-            | Role::ListBox
-            | Role::MenuListPopup => UIA_ListControlTypeId,
-            Role::Table | Role::LayoutTable => UIA_TableControlTypeId,
+            Role::Button | Role::DefaultButton | Role::Switch | Role::ColorWell => {
+                UIA_ButtonControlTypeId
+            }
+            Role::Pane | Role::ScrollView | Role::TabPanel | Role::Timer => UIA_PaneControlTypeId,
+            Role::List | Role::DescriptionList | Role::ListBox => UIA_ListControlTypeId,
+            Role::Table => UIA_TableControlTypeId,
             Role::Menu => UIA_MenuControlTypeId,
             Role::AlertDialog | Role::Dialog | Role::Window => UIA_WindowControlTypeId,
             Role::ComboBox | Role::EditableComboBox => UIA_ComboBoxControlTypeId,
-            Role::Document
-            | Role::Terminal
-            | Role::Iframe
-            | Role::RootWebArea
-            | Role::WebView
-            | Role::PdfRoot
-            | Role::GraphicsDocument => UIA_DocumentControlTypeId,
-            Role::Grid | Role::TreeGrid | Role::ListGrid => UIA_DataGridControlTypeId,
+            Role::Document | Role::Terminal | Role::RootWebArea => UIA_DocumentControlTypeId,
+            Role::Grid | Role::TreeGrid => UIA_DataGridControlTypeId,
             Role::MenuBar => UIA_MenuBarControlTypeId,
             Role::Meter | Role::ProgressIndicator => UIA_ProgressBarControlTypeId,
             Role::ScrollBar => UIA_ScrollBarControlTypeId,
@@ -137,12 +92,10 @@ impl NodeWrapper<'_> {
         match self.node.role() {
             Role::Alert => Some("alert"),
             Role::AlertDialog => Some("alertdialog"),
-            Role::Application => Some("application"),
             Role::Article => Some("article"),
             Role::Banner | Role::Header => Some("banner"),
             Role::Button | Role::DefaultButton => Some("button"),
             Role::Blockquote => Some("blockquote"),
-            Role::Caption | Role::FigureCaption => Some("caption"),
             Role::Cell => Some("cell"),
             Role::CheckBox => Some("checkbox"),
             Role::Code => Some("code"),
@@ -152,48 +105,23 @@ impl NodeWrapper<'_> {
             Role::Complementary => Some("complementary"),
             Role::ContentInfo | Role::Footer => Some("contentinfo"),
             Role::Definition => Some("definition"),
-            Role::ContentDeletion => Some("deletion"),
             Role::Dialog => Some("dialog"),
-            Role::Document
-            | Role::Iframe
-            | Role::WebView
-            | Role::RootWebArea
-            | Role::Terminal
-            | Role::PdfRoot => Some("document"),
-            Role::Emphasis => Some("emphasis"),
+            Role::Document | Role::RootWebArea | Role::Terminal => Some("document"),
             Role::Feed => Some("feed"),
             Role::Figure => Some("figure"),
             Role::Form => Some("form"),
             Role::GenericContainer => Some("generic"),
-            Role::GraphicsDocument => Some("graphics-document"),
-            Role::GraphicsObject => Some("graphics-object"),
-            Role::GraphicsSymbol => Some("graphics-symbol"),
-            Role::Grid | Role::ListGrid => Some("grid"),
+            Role::Grid => Some("grid"),
             Role::GridCell => Some("gridcell"),
-            Role::Group
-            | Role::Details
-            | Role::IframePresentational
-            | Role::TitleBar
-            | Role::LayoutTable
-            | Role::LayoutTableCell
-            | Role::LayoutTableRow
-            | Role::Audio
-            | Role::Video
-            | Role::ListMarker
-            | Role::EmbeddedObject
-            | Role::ImeCandidate => Some("group"),
+            Role::Group | Role::Details | Role::ListMarker => Some("group"),
             Role::Heading => Some("heading"),
             Role::Image | Role::Canvas => Some("img"),
-            Role::ContentInsertion => Some("insertion"),
             Role::Link => Some("link"),
-            Role::List | Role::DescriptionList | Role::MenuListPopup => Some("list"),
+            Role::List | Role::DescriptionList => Some("list"),
             Role::ListBox => Some("listbox"),
             Role::ListItem => Some("listitem"),
             Role::Log => Some("log"),
             Role::Main => Some("main"),
-            Role::Mark => Some("marker"),
-            Role::Marquee => Some("marquee"),
-            Role::Math => Some("math"),
             Role::Menu => Some("menu"),
             Role::MenuBar => Some("menubar"),
             Role::MenuItem => Some("menuitem"),
@@ -207,13 +135,9 @@ impl NodeWrapper<'_> {
             Role::ProgressIndicator => Some("progressbar"),
             Role::RadioButton => Some("radio"),
             Role::RadioGroup => Some("radiogroup"),
-            Role::Region
-            | Role::Pane
-            | Role::Window
-            | Role::Keyboard
-            | Role::Unknown
-            | Role::ScrollView
-            | Role::Caret => Some("region"),
+            Role::Region | Role::Pane | Role::Window | Role::Unknown | Role::ScrollView => {
+                Some("region")
+            }
             Role::Row => Some("row"),
             Role::RowGroup => Some("rowgroup"),
             Role::RowHeader => Some("rowheader"),
@@ -226,8 +150,6 @@ impl NodeWrapper<'_> {
             Role::Slider => Some("slider"),
             Role::SpinButton => Some("spinbutton"),
             Role::Status => Some("status"),
-            Role::Strong => Some("strong"),
-            Role::Suggestion => Some("suggestion"),
             Role::Switch => Some("switch"),
             Role::Tab => Some("tab"),
             Role::Table => Some("table"),
@@ -247,7 +169,6 @@ impl NodeWrapper<'_> {
             | Role::PhoneNumberInput
             | Role::UrlInput
             | Role::ColorWell => Some("textbox"),
-            Role::Time => Some("time"),
             Role::Timer => Some("timer"),
             Role::Toolbar => Some("toolbar"),
             Role::Tooltip => Some("tooltip"),
@@ -282,10 +203,6 @@ impl NodeWrapper<'_> {
         })
     }
 
-    pub(crate) fn culture(&self) -> Option<LocaleName<'_>> {
-        self.node.language().map(LocaleName)
-    }
-
     pub(crate) fn placeholder(&mut self) -> Option<StrWrapper<'_>> {
         self.node
             .placeholder()
@@ -300,24 +217,8 @@ impl NodeWrapper<'_> {
         let mut result = WideString::new(self.string_buffer);
         let mut properties = AriaProperties::new(&mut result);
 
-        if self.node.is_live_atomic() {
-            properties.write_bool_property("atomic", true).unwrap();
-        }
-        if let Some(label) = self.node.braille_label() {
-            properties.write_property("braillelabel", label).unwrap();
-        }
-        if let Some(description) = self.node.braille_role_description() {
-            properties
-                .write_property("brailleroledescription", description)
-                .unwrap();
-        }
         if self.node.is_busy() {
             properties.write_bool_property("busy", true).unwrap();
-        }
-        if let Some(colindextext) = self.node.column_index_text() {
-            properties
-                .write_property("colindextext", colindextext)
-                .unwrap();
         }
         if let Some(current) = self.node.aria_current()
             && current != AriaCurrent::False
@@ -357,11 +258,6 @@ impl NodeWrapper<'_> {
         if self.node.is_multiline() {
             properties.write_bool_property("multiline", true).unwrap();
         }
-        if let Some(rowindextext) = self.node.row_index_text() {
-            properties
-                .write_property("rowindextext", rowindextext)
-                .unwrap();
-        }
         if let Some(sort_direction) = self.node.sort_direction() {
             properties
                 .write_property(
@@ -392,8 +288,7 @@ impl NodeWrapper<'_> {
 
     pub(crate) fn automation_id(&mut self) -> Option<StrWrapper<'_>> {
         self.node
-            .html_id()
-            .or_else(|| self.node.author_id())
+            .author_id()
             .map(|s| StrWrapper::new(s, self.string_buffer))
     }
 
@@ -428,9 +323,6 @@ impl NodeWrapper<'_> {
     pub(crate) fn min_numeric_value(&self) -> f64 { self.node.min_numeric_value().unwrap_or(0.0) }
     pub(crate) fn max_numeric_value(&self) -> f64 { self.node.max_numeric_value().unwrap_or(0.0) }
     pub(crate) fn numeric_value_step(&self) -> f64 { self.node.numeric_value_step().unwrap_or(0.0) }
-    pub(crate) fn numeric_value_jump(&self) -> f64 {
-        self.node.numeric_value_jump().unwrap_or_else(|| self.numeric_value_step())
-    }
     pub(crate) fn is_required(&self) -> bool { self.node.is_required() }
     pub(crate) fn is_scroll_item_pattern_supported(&self) -> bool {
         self.node.supports_action(Action::ScrollIntoView, &filter)
@@ -713,7 +605,6 @@ properties! {
     (UIA_AriaRolePropertyId, aria_role),
     (UIA_NamePropertyId, name),
     (UIA_FullDescriptionPropertyId, description),
-    (UIA_CulturePropertyId, culture),
     (UIA_HelpTextPropertyId, placeholder),
     (UIA_IsContentElementPropertyId, is_content_element),
     (UIA_IsControlElementPropertyId, is_content_element),
