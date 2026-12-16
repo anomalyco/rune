@@ -1,0 +1,1 @@
+- **Wasm target manifest tests (`rune-core`):** Remove `rune-staging` from the browser-wasm and Vulkan-exclusion `Cargo.toml` table assertions after #7646 moved its backend dependencies onto `rune-gpu` (Part of #6275).
