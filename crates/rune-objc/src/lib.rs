@@ -1,8 +1,7 @@
 //! Zero-dependency, minimal Objective-C runtime, Clang block ABI,
 //! CoreFoundation, and opt-in Apple framework bindings (`Foundation`,
-//! `CoreGraphics`, `CoreText`, `CoreVideo`, `IOSurface`, `QuartzCore`, `Metal`,
-//! `AppKit`)
-//! for Apple targets.
+//! `CoreGraphics`, `CoreText`, `CoreVideo`, `CoreMedia`, `AVFoundation`,
+//! `IOSurface`, `QuartzCore`, `Metal`, `AppKit`) for Apple targets.
 //!
 //! On non-Apple targets and `wasm32`, this crate compiles to an empty
 //! `#![no_std]` crate. On 64-bit Apple targets (`aarch64` and `x86_64`), the
@@ -17,6 +16,8 @@
 //! - `core-graphics`: links `CoreGraphics` and exposes [`core_graphics`].
 //! - `core-text`: links `CoreText` and exposes [`core_text`].
 //! - `core-video`: links `CoreVideo` and exposes [`core_video`].
+//! - `core-media`: links `CoreMedia` and exposes [`core_media`].
+//! - `av-foundation`: links `AVFoundation` and exposes [`av_foundation`].
 //! - `io-surface`: links `IOSurface` and exposes [`io_surface`].
 //! - `quartz-core`: links `QuartzCore` and exposes [`quartz_core`].
 //! - `metal`: links `Metal` and exposes [`metal`].
@@ -40,6 +41,8 @@
         feature = "core-graphics",
         feature = "core-text",
         feature = "core-video",
+        feature = "core-media",
+        feature = "av-foundation",
         feature = "io-surface",
         feature = "quartz-core",
         feature = "metal",
@@ -51,6 +54,12 @@ mod macros;
 
 #[cfg(all(target_os = "macos", not(target_family = "wasm"), feature = "app-kit"))]
 pub mod app_kit;
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    feature = "av-foundation"
+))]
+pub mod av_foundation;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub mod block;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
@@ -63,6 +72,12 @@ pub mod class_builder;
     feature = "core-graphics"
 ))]
 pub mod core_graphics;
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    feature = "core-media"
+))]
+pub mod core_media;
 #[cfg(all(
     target_vendor = "apple",
     not(target_family = "wasm"),
