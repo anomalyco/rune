@@ -129,10 +129,16 @@ pub(crate) fn reduced_motion() -> bool {
 /// Default double-click interval (milliseconds) when the desktop reports none.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const DEFAULT_DOUBLE_CLICK_MS: u32 = 500;
-pub(crate) use rune_core::system_prefs::{
-    DEFAULT_DOUBLE_CLICK_SECS, MAX_DOUBLE_CLICK_SECS, MIN_DOUBLE_CLICK_SECS,
-    sanitize_double_click_interval,
-};
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(feature = "dbus"))
+    ))
+))]
+pub(crate) use rune_core::system_prefs::DEFAULT_DOUBLE_CLICK_SECS;
+pub(crate) use rune_core::system_prefs::sanitize_double_click_interval;
 /// Bounds for a Linux desktop's reported double-click interval (milliseconds).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MIN_DOUBLE_CLICK_MS: u32 = 50;

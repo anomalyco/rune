@@ -11,7 +11,7 @@ mod macos;
 mod win32;
 
 pub(crate) use rune_core::clock_conv::{
-    NS_PER_MS, NS_PER_SEC, system_time_to_unix_ns, unix_ms_to_unix_ns, unix_ns_to_system_time,
+    NS_PER_SEC, system_time_to_unix_ns, unix_ms_to_unix_ns, unix_ns_to_system_time,
     unix_ns_to_unix_ms,
 };
 

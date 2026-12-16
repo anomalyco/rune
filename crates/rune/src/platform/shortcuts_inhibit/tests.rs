@@ -441,6 +441,7 @@ fn cx_shortcuts_inhibit_status_invalidates_only_reading_views_memos_and_regions(
                 ShortcutsInhibitStatus::Active => "active",
                 ShortcutsInhibitStatus::PermissionRequired => "permission",
                 ShortcutsInhibitStatus::Unsupported => "unsupported",
+                _ => "other",
             };
             text(label)
         });
@@ -455,6 +456,7 @@ fn cx_shortcuts_inhibit_status_invalidates_only_reading_views_memos_and_regions(
                 ShortcutsInhibitStatus::PermissionRequired => "r-permission",
                 ShortcutsInhibitStatus::Unsupported => "r-unsupported",
                 ShortcutsInhibitStatus::Inactive => "r-inactive",
+                _ => "r-other",
             };
             col().child(el().key(key).size(20.0, 20.0))
         });

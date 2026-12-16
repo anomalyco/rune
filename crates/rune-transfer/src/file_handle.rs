@@ -132,9 +132,11 @@ impl FileHandle {
         }))
     }
 
+    /// Wraps a browser-picked file slot; caller must invoke [`register_web_ops`] first (debug-asserted).
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     pub fn from_web(id: u32, name: String, mime: Option<String>, size: Option<u64>) -> Self {
+        debug_assert!(WEB_OPS.get().is_some(), "FileHandleWebOps must be registered before FileHandle::from_web");
         let mime = mime.filter(|m| !m.is_empty());
         Self(Arc::new(Inner {
             name,

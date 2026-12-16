@@ -29,6 +29,7 @@ pub(crate) use linux::{PortalAccent, parse_portal_accent};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{attach_ui_settings, is_immersive_color_set_area};
 
+#[cfg(any(target_os = "windows", target_os = "android", test))]
 use crate::Color;
 
 pub use rune_core::system_prefs::SystemAccent;

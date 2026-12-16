@@ -137,7 +137,9 @@ fn collect_unsupported_features<'a>(
         }
         #[cfg(feature = "media")]
         if let Some((surf, _)) = &n.vis.surface {
-            if let Some(video) = surf.video() {
+            if let Some(video) =
+                surf.downcast_ref::<crate::NativeSurface>().and_then(crate::NativeSurface::video)
+            {
                 match video.snapshot().kind {
                     crate::video::Kind::Video => bump("video", cid),
                     crate::video::Kind::Audio => bump("audio", cid),
