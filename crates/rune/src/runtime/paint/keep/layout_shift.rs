@@ -190,7 +190,7 @@ fn eval_node_snap_xy_rigid(
     let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
     if (anim && !steps && rt.scene.rest(n.id).is_some())
         || rt.paint.pixel_snap.node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
-        || ddx_px != ddx_px.trunc() || ddy_px != ddy_px.trunc() || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
+        || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
         || (ddx_px != 0.0 && ((prev_r_x[0] + ddx_px).to_bits() != cur_r_x[0].to_bits() || (prev_r_x[1] + ddx_px).to_bits() != cur_r_x[1].to_bits()))
         || (prev_r_y[0] + ddy_px).to_bits() != cur_r_y[0].to_bits() || (prev_r_y[1] + ddy_px).to_bits() != cur_r_y[1].to_bits()
     { return None; }
@@ -333,6 +333,7 @@ fn plan_layout_shift(
         if ddx == 0.0 && ddy == 0.0 { return None; }
         (ddx, ddy, ddx_px, ddy_px, None)
     };
+    if ddy != 0.0 && (ddx_px != ddx_px.trunc() || ddy_px != ddy_px.trunc()) { return None; }
     if ddy != 0.0 && pcold.in_scroll
         && (f64::from(ddy) * f64::from(s) != f64::from(ddy_px)
             || pcold.scroll_dy_err != 0.0 || pcold.scroll_rigid_err != 0.0
