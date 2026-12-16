@@ -2,8 +2,9 @@ use std::cell::Cell;
 
 use bytemuck::Zeroable;
 
+use super::batches::{GAP_INLINE_CAP, indexed_gap_touches_region, summarize_indexed_gap};
 use super::{
-    BatchGroup, GAP_INLINE_CAP, LayerStep, MAX_BATCH_MEMBERS, PackedBatch, PackedTile, Plan, PreparedInput, STEP,
+    BatchGroup, GapSummary, LayerStep, MAX_BATCH_MEMBERS, PackedBatch, PackedTile, Plan, PreparedInput, STEP,
     gap_touches_region, pack_batch, padded_tile, plan_batches, plan_region, rects_overlap, summarize_gap,
 };
 use crate::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_LAYER, KIND_LAYER_END, NO_CLIP};
@@ -270,9 +271,14 @@ fn plan_batches_matches_reference_packing_across_32_records_and_diagonal_gaps() 
         50 => Some(LayerStep::Composite { end: 52, bounds: [700.0, 700.0, 720.0, 720.0] }),
         _ => None,
     };
-    let small_gap = summarize_gap(0, small.len() as u32, &small, &[], &small_layers);
+    let small_gap = summarize_indexed_gap(0, small.len() as u32, &small, &[], &small_layers);
     assert!(small_gap.inline_exact);
     assert_eq!(small_gap.inline_len as usize, GAP_INLINE_CAP);
+    // `GapSummary` preserves its original four-field struct-literal contract and parity.
+    let literal_barrier = GapSummary { start: 0, end: 1, barrier: true, bounds: None };
+    assert!(gap_touches_region(literal_barrier, [0.0, 0.0, 1.0, 1.0], &small, &small_layers));
+    let plain_small = summarize_gap(0, small.len() as u32, &small, &[], &small_layers);
+    assert_eq!(plain_small.bounds, small_gap.summary.bounds);
     let calls = Cell::new(0usize);
     let counted_small = |idx: u32| {
         calls.set(calls.get() + 1);
@@ -284,8 +290,9 @@ fn plan_batches_matches_reference_packing_across_32_records_and_diagonal_gaps() 
         [705.0, 705.0, 710.0, 710.0],
         [450.0, 150.0, 470.0, 170.0],
     ] {
-        let got = gap_touches_region(small_gap, query, &small, &counted_small);
+        let got = indexed_gap_touches_region(small_gap, query, &small, &counted_small);
         assert_eq!(got, ref_gap_touches(0, small.len() as u32, query, &small, &small_layers));
+        assert_eq!(got, gap_touches_region(plain_small, query, &small, &small_layers));
     }
     assert_eq!(calls.get(), 0, "inline-exact gap must not call layer_at during queries");
 
@@ -305,7 +312,7 @@ fn plan_batches_matches_reference_packing_across_32_records_and_diagonal_gaps() 
         2500 => Some(LayerStep::Composite { end: 2510, bounds: [500.0, 500.0, 506.0, 506.0] }),
         _ => None,
     };
-    let diag_gap = summarize_gap(0, diag.len() as u32, &diag, &[], &diag_layers);
+    let diag_gap = summarize_indexed_gap(0, diag.len() as u32, &diag, &[], &diag_layers);
     assert!(!diag_gap.inline_exact);
 
     // Off-diagonal query intersects the full union box but misses every bucket -> 0 `layer_at` calls.
@@ -315,7 +322,7 @@ fn plan_batches_matches_reference_packing_across_32_records_and_diagonal_gaps() 
         diag_layers(idx)
     };
     let off_diag = [900.0, 10.0, 920.0, 30.0];
-    assert!(!gap_touches_region(diag_gap, off_diag, &diag, &counted_diag));
+    assert!(!indexed_gap_touches_region(diag_gap, off_diag, &diag, &counted_diag));
     assert_eq!(calls.get(), 0, "non-overlapping bucket query must skip all layer_at calls");
 
     // Query inside bucket 1's bounding box hitting only the skipped layer must stay `false`.
@@ -326,7 +333,7 @@ fn plan_batches_matches_reference_packing_across_32_records_and_diagonal_gaps() 
         [998.0, 998.0, 1002.0, 1002.0],
         [130.0, 130.0, 132.0, 132.0],
     ] {
-        let got = gap_touches_region(diag_gap, query, &diag, &diag_layers);
+        let got = indexed_gap_touches_region(diag_gap, query, &diag, &diag_layers);
         assert_eq!(got, ref_gap_touches(0, diag.len() as u32, query, &diag, &diag_layers), "query {query:?}");
     }
 
@@ -448,6 +455,14 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
         assert_eq!(filter.result_pyramid_gen, g3);
         assert!(filter.pending_records.is_empty());
         assert!(filter.pending_records.capacity() >= 1);
+        assert_eq!(
+            filter.cpu_heap_bytes(),
+            filter.composites.capacity()
+                * std::mem::size_of::<(rune_gpu::TextureFormat, super::super::filter::FilterPipelines)>()
+                + filter.scratch.capacity()
+                + filter.pending_records.capacity()
+                    * std::mem::size_of::<(usize, super::super::BackdropCompositeUniform)>(),
+        );
     }
 
     // Explicit `has_unsubmitted()` with `unsubmitted_flush == false` also rotates all handles.
@@ -471,9 +486,23 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
     assert_ne!(b5, b4);
     assert_ne!(f5, f4);
 
-    // Dropping the pyramid releases reusable `pending_records` scratch capacity.
+    // Unsubmitted flush during an empty (`!any`) prepare clears `white_uploaded` so the next
+    // active blur re-stages the 1x1 white mask instead of assuming an unsubmitted frame landed.
+    renderer.prepare_backdrop_blur_impl(&device, &queue, &instances, (0, 0), false, true, false);
+    assert!(!renderer.backdrop_blur.as_ref().unwrap().white_uploaded);
+    renderer.prepare_backdrop_blur_impl(&device, &queue, &instances, vp, false, false, false);
+    assert!(renderer.backdrop_blur.as_ref().unwrap().white_uploaded);
+
+    // Dropping the pyramid releases reusable `pending_records` scratch capacity and updates `cpu_heap_bytes`.
     renderer.backdrop_blur.as_mut().unwrap().drop_pyramid();
-    assert_eq!(renderer.backdrop_blur.as_ref().unwrap().filter.as_ref().unwrap().pending_records.capacity(), 0);
+    let filter = renderer.backdrop_blur.as_ref().unwrap().filter.as_ref().unwrap();
+    assert_eq!(filter.pending_records.capacity(), 0);
+    assert_eq!(filter.scratch.capacity(), 0);
+    assert_eq!(
+        filter.cpu_heap_bytes(),
+        filter.composites.capacity()
+            * std::mem::size_of::<(rune_gpu::TextureFormat, super::super::filter::FilterPipelines)>(),
+    );
     drop((enc1, enc2, enc3, b1, f1, b2, f2, b3, f3, b4, f4, b5, f5));
 }
 
@@ -507,7 +536,11 @@ fn draw_backdrop_blur_clamps_scissor_to_smaller_owned_attachment_and_saturates_b
     );
 
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((device, _queue)) = test_device_and_queue() {
+    if let Some((device, queue)) = test_device_and_queue() {
+        let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+        let mut atlas = rune_text::Atlas::new();
+        let instances = [rect_inst([0.0, 0.0, 128.0, 128.0]), blur_inst(full_rect, 8.0)];
+        renderer.prepare(&device, &queue, &mut atlas, &instances, (128, 128));
         let small = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("small owned attachment"),
             size: rune_gpu::Extent3d { width: 48, height: 32, depth_or_array_layers: 1 },
@@ -515,11 +548,14 @@ fn draw_backdrop_blur_clamps_scissor_to_smaller_owned_attachment_and_saturates_b
             sample_count: 1,
             dimension: rune_gpu::TextureDimension::D2,
             format: crate::OFFSCREEN_FORMAT,
-            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_SRC
+                | rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = small.create_view(&Default::default());
         let mut enc = device.create_command_encoder(&Default::default());
+        renderer.flush_uploads(&mut enc);
         let pass = enc
             .begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("small pass"),
@@ -539,11 +575,8 @@ fn draw_backdrop_blur_clamps_scissor_to_smaller_owned_attachment_and_saturates_b
         if let crate::pass::ActivePass::Owned(owned) = &mut active {
             owned.scissor = Some([10, 10, u32::MAX, u32::MAX]);
         }
-        let pass_size = super::super::draw::active_pass_size(&active, [128, 128]);
-        assert_eq!(pass_size, [48, 32]);
-        assert_eq!(
-            clamp_blur_scissor(full_rect, NO_CLIP, [0.0, 0.0], pass_size, active.scissor(), active.bound()),
-            Some(([10, 10, 38, 22], Some([10, 10, 38, 22]))),
-        );
+        assert_eq!(super::super::draw::active_pass_size(&active, [128, 128]), [48, 32]);
+        renderer.draw_backdrop_blur_impl(&mut active, crate::OFFSCREEN_FORMAT, 1, &instances[1], None, 2);
+        assert_eq!(active.scissor(), Some([10, 10, 38, 22]));
     }
 }

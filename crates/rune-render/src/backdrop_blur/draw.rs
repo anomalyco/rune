@@ -111,6 +111,9 @@ impl Renderer {
             });
         if !any {
             if let Some(blur) = &mut self.backdrop_blur {
+                if unsubmitted_flush || blur_pyramid_in_flight(blur) {
+                    blur.white_uploaded = false;
+                }
                 if blur.pyramid.is_some()
                     && blur.pyramid_retention.step(pass::BackdropRetentionEvent::Unused)
                         == pass::BackdropRetentionEffect::Release
@@ -186,7 +189,9 @@ impl Renderer {
         let Some(blur) = &mut self.backdrop_blur else { return };
         blur.prev_unsubmitted_flush = unsubmitted_flush;
         blur.prepared_prefix_sig = None;
-        if !blur.white_uploaded {
+        let prev_pyramid_size = blur.pyramid.as_ref().map(|p| p.size);
+        let rotate_in_flight = !created_blur && (unsubmitted_flush || blur_pyramid_in_flight(blur));
+        if !blur.white_uploaded || rotate_in_flight {
             staging.write_texture_rect(&blur.white, 0, 0, 1, 1, &[255, 255, 255, 255]);
             blur.white_uploaded = true;
         }
@@ -195,12 +200,6 @@ impl Renderer {
         // `layers` is a shared borrow for the whole pass, so one scan serves both composite sets.
         let any_layer_target = layers.targets.iter().any(Option::is_some);
         if any_layer_target { blur.ensure_composite(device, layer_fmt); }
-        let prev_pyramid_size = blur.pyramid.as_ref().map(|p| p.size);
-        let rotate_in_flight = !created_blur
-            && (unsubmitted_flush
-                || blur.pyramid.as_ref().is_some_and(|p| {
-                    p.encode_sync.has_unsubmitted() || p.encode_sync.has_unsubmitted_readers()
-                }));
         let slots = if rotate_in_flight {
             recreate_uniforms_cold(blur, device, inputs.len(), &self.backdrops)
         } else {
@@ -465,6 +464,11 @@ impl Renderer {
                 None
             };
             let ctx = self.live_descriptor_ctx();
+            // `split_raw` re-opens with `owned.scissor` before our clamped restore runs;
+            // clamp the stored scope first so the re-opened pass stays inside `pass_size`.
+            if let ActivePass::Owned(owned) = &mut *pass {
+                owned.scissor = restore_scope;
+            }
             let mut encoded = false;
             if pass
                 .split_raw(
@@ -584,6 +588,13 @@ impl Renderer {
         }
         pass.set_scissor(restore_scope, pass_size);
     }
+}
+
+#[inline]
+fn blur_pyramid_in_flight(blur: &BackdropBlur) -> bool {
+    blur.pyramid.as_ref().is_some_and(|p| {
+        p.encode_sync.has_unsubmitted() || p.encode_sync.has_unsubmitted_readers()
+    })
 }
 
 #[cold]

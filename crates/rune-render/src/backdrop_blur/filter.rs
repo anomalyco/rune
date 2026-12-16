@@ -698,6 +698,14 @@ impl BackdropFilterGpu {
         self.result_pyramid_gen = pyramid_gen;
     }
 
+    /// Estimated retained Rust-heap capacity of CPU-side vectors on this [`BackdropFilterGpu`].
+    #[inline]
+    pub fn cpu_heap_bytes(&self) -> usize {
+        self.composites.capacity() * size_of::<(rune_gpu::TextureFormat, FilterPipelines)>()
+            + self.scratch.capacity()
+            + self.pending_records.capacity() * size_of::<(usize, BackdropCompositeUniform)>()
+    }
+
     pub fn drop_result(&mut self) {
         self.result = None;
         self.result_pyramid_gen = 0;

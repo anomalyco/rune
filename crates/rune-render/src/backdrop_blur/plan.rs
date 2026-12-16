@@ -385,40 +385,12 @@ fn is_better_pack(cand: [u32; 2], best: [u32; 2], frame_need: [u32; 2]) -> bool 
     (cc, ca, cm) < (bc, ba, bm)
 }
 
-pub(crate) const GAP_INLINE_CAP: usize = 8;
-pub(crate) const GAP_BUCKETS: usize = 8;
-pub(crate) const EMPTY_GAP_BOX: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-
 #[derive(Clone, Copy)]
 pub struct GapSummary {
     pub start: u32,
     pub end: u32,
     pub barrier: bool,
     pub bounds: Option<[f32; 4]>,
-    pub(crate) inline_rects: [[f32; 4]; GAP_INLINE_CAP],
-    pub(crate) inline_len: u8,
-    pub(crate) inline_exact: bool,
-    pub(crate) buckets: [[f32; 4]; GAP_BUCKETS],
-    /// First top-level instance index inside each bucket that wrote a rect (`u32::MAX` if empty),
-    /// ensuring bucket rescans never enter the middle of a `Skip`/`Composite` layer span.
-    pub(crate) bucket_first: [u32; GAP_BUCKETS],
-}
-
-impl GapSummary {
-    #[inline]
-    pub(crate) const fn barrier(start: u32, end: u32) -> Self {
-        Self {
-            start,
-            end,
-            barrier: true,
-            bounds: None,
-            inline_rects: [[0.0; 4]; GAP_INLINE_CAP],
-            inline_len: 0,
-            inline_exact: true,
-            buckets: [EMPTY_GAP_BOX; GAP_BUCKETS],
-            bucket_first: [u32::MAX; GAP_BUCKETS],
-        }
-    }
 }
 
 /// Exact geometry and batch-tile signature of one record encoded into `Pyramid::up[0]`.
