@@ -1,5 +1,5 @@
 //! Still raster image decoding directly through format codecs (`png`, `zune-jpeg`, `image-webp`,
-//! `gif`, pure-Rust `bmp`/`ico`, plus opt-in `image/exr`), disabled-codec error reporting, and
+//! `gif`, pure-Rust `bmp`/`ico`, plus opt-in direct `exr`), disabled-codec error reporting, and
 //! single-format PNG decode helpers.
 
 #[cfg(all(
@@ -455,84 +455,28 @@ fn decode_exr_still_alive(
     resize: Option<ResizeTarget>,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<StillRaster, ImageError>> {
-    use ::image::{self as image, ImageDecoder};
-
     if !alive() {
         return None;
     }
-    let exr_budget = if resize.is_some() { budget.for_source_decode() } else { budget };
-    if let Err(e) = crate::exr::dimensions_with_limits(bytes, exr_budget) {
-        return Some(Err(e));
-    }
-
-    let error = |e: image::ImageError| ImageError(e.to_string());
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::OpenExr);
-    let source_side = if resize.is_some() { budget.max_source_side() } else { budget.max_side() };
-    let source_alloc = if resize.is_some() { budget.max_source_alloc() } else { budget.max_alloc() };
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(source_side);
-    limits.max_image_height = Some(source_side);
-    limits.max_alloc = Some(source_alloc);
-    reader.limits(limits.clone());
-
-    let mut decoder = match reader.into_decoder().map_err(error) {
+    let decoded = match crate::exr::decode_f32(bytes, budget, resize) {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
-    let (dw, dh) = decoder.dimensions();
-    let total_bytes = decoder.total_bytes();
-    if let Some(target) = resize {
-        if !budget.source_fits_dimensions(dw, dh) {
-            return Some(Err(over_budget()));
-        }
-        let (tw, th) = target.dimensions(dw, dh);
-        if !budget.fits(tw, th, 4) || !budget.source_fits_alloc(dw, dh, 4) || total_bytes > source_alloc {
-            return Some(Err(over_budget()));
-        }
-    } else if !budget.fits(dw, dh, 4) || total_bytes > source_alloc {
-        return Some(Err(over_budget()));
-    }
-    if let Err(e) = limits.reserve(total_bytes).map_err(error) {
-        return Some(Err(e));
-    }
-    if let Err(e) = decoder.set_limits(limits).map_err(error) {
-        return Some(Err(e));
-    }
     if !alive() {
         return None;
     }
-
-    let img = match image::DynamicImage::from_decoder(decoder).map_err(error) {
-        Ok(i) => i,
-        Err(e) => return Some(Err(e)),
-    };
-    if !alive() {
-        return None;
-    }
-    let (w, h) = (img.width(), img.height());
+    let (w, h) = (decoded.width, decoded.height);
     let (tw, th) = resize.map_or((w, h), |r| r.dimensions(w, h));
     let intrinsic = resize.filter(|r| r.preserve_intrinsic).map(|_| [w as f32, h as f32]);
     if (tw, th) != (w, h) {
-        let (sw, sh, rgba) = match img {
-            image::DynamicImage::ImageRgb32F(rgb) => {
-                match crate::exr::downsample_linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw(), tw, th) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            image::DynamicImage::ImageRgba32F(rgba) => {
-                match crate::exr::downsample_linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw(), tw, th) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            other => {
-                let raw = other.into_rgba8().into_raw();
-                match mips::downsample_rgba_to_with_max_source_alive(w, h, raw, tw, th, source_side, alive)? {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
+        let res = if decoded.has_alpha {
+            crate::exr::downsample_linear_rgba32f_to_srgb_rgba(w, h, &decoded.samples, tw, th)
+        } else {
+            crate::exr::downsample_linear_rgb32f_to_srgb_rgba(w, h, &decoded.samples, tw, th)
+        };
+        let (sw, sh, rgba) = match res {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
         };
         if !budget.fits(sw, sh, 4) {
             return Some(Err(over_budget()));
@@ -542,20 +486,14 @@ fn decode_exr_still_alive(
         if !budget.fits(w, h, 4) {
             return Some(Err(over_budget()));
         }
-        let raw = match img {
-            image::DynamicImage::ImageRgb32F(rgb) => {
-                match crate::exr::linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw()) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            image::DynamicImage::ImageRgba32F(rgba) => {
-                match crate::exr::linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw()) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            other => other.into_rgba8().into_raw(),
+        let res = if decoded.has_alpha {
+            crate::exr::linear_rgba32f_to_srgb_rgba(w, h, &decoded.samples)
+        } else {
+            crate::exr::linear_rgb32f_to_srgb_rgba(w, h, &decoded.samples)
+        };
+        let raw = match res {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
         };
         Some(Ok(StillRaster { width: w, height: h, rgba: raw, gamut: ColorGamut::Srgb, intrinsic }))
     }

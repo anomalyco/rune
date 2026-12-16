@@ -248,7 +248,7 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
             "feature `{feat}` must be declared in crates/rune-image/Cargo.toml"
         );
     }
-    for dep in ["zune-jpeg = {", "zune-core = {", "gif = {", "image-webp = {", "moxcms = {", "png = {"] {
+    for dep in ["zune-jpeg = {", "zune-core = {", "gif = {", "image-webp = {", "png = {"] {
         let first = manifest
             .lines()
             .find(|l| l.trim_start().starts_with(dep))

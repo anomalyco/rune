@@ -246,11 +246,8 @@ fn svg_clamps_non_zero_raster_size_and_refuses_huge_patterns_and_embedded_raster
     }
 
     // Valid small embedded PNG data: URL is accepted.
-    let mut small_png = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
-        .write_to(&mut small_png, image::ImageFormat::Png)
-        .unwrap();
-    let b64 = base64_encode(&small_png.into_inner());
+    let small_png = crate::test_fixtures::encode_png_solid(2, 2, [255, 0, 0, 255]);
+    let b64 = base64_encode(&small_png);
     let ok_doc = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" href="data:image/png;base64,{b64}"/></svg>"#
     );
@@ -351,7 +348,7 @@ fn svg_refuses_local_file_references_and_file_loader_rejects_non_regular_paths()
     let dir = std::env::temp_dir().join(format!("rune-svg-local-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let secret = dir.join("secret.png");
-    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&secret).unwrap();
+    std::fs::write(&secret, crate::test_fixtures::encode_png_solid(8, 8, [255, 0, 0, 255])).unwrap();
 
     // Even when a valid local PNG exists on disk, an SVG <image href> cannot read or draw it.
     let doc = format!(

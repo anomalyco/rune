@@ -32,11 +32,7 @@ impl Drop for BudgetGuard {
 }
 
 fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .unwrap();
-    out
+    crate::test_fixtures::encode_png_solid(w, h, rgba)
 }
 
 fn astc_void_extent(rgba: [u8; 4]) -> [u8; 16] {

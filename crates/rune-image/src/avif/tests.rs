@@ -667,7 +667,7 @@ fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_co
     let untagged = std::fs::read(&path).unwrap();
     let (w, h, base_pixels) = super::rgba(&untagged).unwrap();
 
-    let p3_icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let p3_icc = crate::test_fixtures::icc_display_p3();
     let mut expected = base_pixels.clone();
     crate::icc::convert_rgba_to_srgb(Some(&p3_icc), &mut expected);
     assert_ne!(expected, base_pixels, "hello-320.avif must have non-grey pixels that shift under Display P3");
@@ -681,7 +681,7 @@ fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_co
     }
 
     // sRGB-tagged AVIF stays byte-identical to untagged.
-    let srgb_icc = moxcms::ColorProfile::new_srgb().encode().unwrap();
+    let srgb_icc = crate::test_fixtures::icc_srgb();
     let srgb_avif = inject_colr_into_hello_avif(&untagged, b"rICC", &srgb_icc);
     assert_eq!(super::rgba(&srgb_avif).unwrap().2, base_pixels);
 

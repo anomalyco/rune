@@ -1,0 +1,1 @@
+- Replace `moxcms`/`pxfm` and `image/exr` in `rune-image` with a first-party `#![forbid(unsafe_code)]` ICC v2/v4 engine (RGB, Gray, and 4D CMYK `A2B0` CLUTs, `curv`/`para` 0–4, Bradford chromatic adaptation, and a `jxl-oxide` CMS bridge) plus a direct single-threaded `exr` adapter, removing `moxcms` and `image` from workspace dependencies.

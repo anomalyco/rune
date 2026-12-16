@@ -72,9 +72,7 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn image_cache_load_with_limits_enforces_budgets_and_isolates_cache_keys() {
-    let mut png_bytes = Vec::new();
-    let img = image::RgbaImage::from_pixel(32, 16, image::Rgba([20, 40, 60, 255]));
-    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+    let png_bytes = crate::test_fixtures::encode_png_solid(32, 16, [20, 40, 60, 255]);
 
     let cache = ImageCache::new(Arc::new(|| {}));
 
@@ -152,9 +150,8 @@ fn image_limits_source_limits_opt_in_commutativity_and_cache_keys() {
     assert_eq!(huge_src.rav1d_frame_size_limit(), Some(u32::MAX));
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 mod first_frame_tests {
-    use std::io::Cursor;
     use std::sync::Arc;
 
     use crate::{ColorGamut, ImageCache, ImageLimits};
@@ -191,11 +188,7 @@ mod first_frame_tests {
     }
 
     fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-        let mut out = Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
-        out.into_inner()
+        crate::test_fixtures::encode_png_solid(w, h, rgba)
     }
 
     fn fctl_chunk(seq: u32, w: u32, h: u32, x: u32, y: u32) -> Vec<u8> {
@@ -234,32 +227,22 @@ mod first_frame_tests {
     }
 
     fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-        use image::ImageEncoder;
-        let mut still = Vec::new();
-        let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut still);
-        enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
+        let still = crate::test_fixtures::encode_webp_rgba(w, h, rgba, None);
         assert_eq!(&still[12..16], b"VP8L");
         still[12..].to_vec()
     }
 
     fn encode_test_gif() -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
-        enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
-        let delay = image::Delay::from_numer_denom_ms(100, 1);
-        let mut f0 = image::RgbaImage::from_pixel(16, 8, image::Rgba([0, 0, 0, 0]));
-        for y in 2..6 {
-            for x in 4..12 {
-                f0.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+        let mut f0 = vec![0u8; 16 * 8 * 4];
+        for y in 2..6usize {
+            for x in 4..12usize {
+                let i = (y * 16 + x) * 4;
+                f0[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
             }
         }
-        let f1 = image::RgbaImage::from_pixel(16, 8, image::Rgba([0, 255, 0, 255]));
-        let f2 = image::RgbaImage::from_pixel(16, 8, image::Rgba([0, 0, 255, 255]));
-        enc.encode_frame(image::Frame::from_parts(f0, 0, 0, delay)).unwrap();
-        enc.encode_frame(image::Frame::from_parts(f1, 0, 0, delay)).unwrap();
-        enc.encode_frame(image::Frame::from_parts(f2, 0, 0, delay)).unwrap();
-        drop(enc);
-        out
+        let f1 = [0u8, 255, 0, 255].repeat(16 * 8);
+        let f2 = [0u8, 0, 255, 255].repeat(16 * 8);
+        crate::test_fixtures::encode_gif_frames(16, 8, &[(&f0, 100), (&f1, 100), (&f2, 100)], true)
     }
 
     fn encode_subrect_animated_webp() -> Vec<u8> {

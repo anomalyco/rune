@@ -1,5 +1,3 @@
-use image::ImageEncoder;
-
 use super::contain_dimensions;
 use crate::{ImageLimits, raster_rgba_contain};
 
@@ -9,13 +7,7 @@ fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 }
 
 fn encode_png_rgba(w: u32, h: u32, rgba: &[u8], icc: Option<Vec<u8>>) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::png::PngEncoder::new(&mut out);
-    if let Some(profile) = icc {
-        enc.set_icc_profile(profile).unwrap();
-    }
-    enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
-    out
+    crate::test_fixtures::encode_png_rgba(w, h, rgba, icc.as_deref())
 }
 
 fn encode_fast_rgb_png(w: u32, h: u32, row_fn: impl Fn(u32) -> Vec<u8>) -> Vec<u8> {
@@ -37,10 +29,7 @@ fn encode_fast_rgb_png(w: u32, h: u32, row_fn: impl Fn(u32) -> Vec<u8>) -> Vec<u
 }
 
 fn encode_rgb_jpeg(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
-    enc.encode(rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
-    out
+    crate::test_fixtures::encode_jpeg_rgb(w, h, rgb, 95, None)
 }
 
 fn crc32_ieee(kind: &[u8; 4], body: &[u8]) -> u32 {
@@ -121,9 +110,7 @@ fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
 }
 
 fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut still = Vec::new();
-    let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut still);
-    enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
+    let still = crate::test_fixtures::encode_webp_rgba(w, h, rgba, None);
     assert_eq!(&still[12..16], b"VP8L");
     still[12..].to_vec()
 }
@@ -205,16 +192,7 @@ fn build_animated_webp(
 }
 
 fn encode_two_frame_gif(w: u32, h: u32, f0: &[u8], f1: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
-    enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
-    let delay = image::Delay::from_numer_denom_ms(100, 1);
-    for frame in [f0, f1] {
-        let img = image::RgbaImage::from_raw(w, h, frame.to_vec()).unwrap();
-        enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay)).unwrap();
-    }
-    drop(enc);
-    out
+    crate::test_fixtures::encode_gif_frames(w as u16, h as u16, &[(f0, 100), (f1, 100)], true)
 }
 
 fn encode_two_frame_apng(w: u32, h: u32, f0: &[u8], f1: &[u8]) -> Vec<u8> {
@@ -569,8 +547,8 @@ fn animated_gif_apng_and_webp_decode_frame_zero_only() {
 // 5. Wide-gamut Display P3 (ICC + cICP + still & animated WebP), BT.2020 cICP, Adobe RGB ICC
 #[test]
 fn wide_gamut_display_p3_bt2020_and_adobe_rgb_convert_to_clamped_srgb() {
-    let p3_icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
-    let adobe_icc = moxcms::ColorProfile::new_adobe_rgb().encode().unwrap();
+    let p3_icc = crate::test_fixtures::icc_display_p3();
+    let adobe_icc = crate::test_fixtures::icc_adobe_rgb();
     let raw: Vec<u8> = [
         [200u8, 120, 60, 255],
         [0, 200, 0, 255],

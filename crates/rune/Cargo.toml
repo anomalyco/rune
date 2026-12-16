@@ -190,10 +190,9 @@ bmp = ["rune-image/bmp"]
 # Native ICO/CUR decoding (`image/ico`). Off on native targets, ICO/CUR bytes resolve to
 # `Image::error` naming `ico`. No effect on web, where the browser decodes ICO/CUR.
 ico = ["rune-image/ico"]
-# Embedded RGB ICC colour-profile classification and conversion to sRGB via `moxcms`. Pure-Rust
-# PNG3 `cICP` and HEIF `nclx` gamut tagging stay enabled even when `icc` is off; disabling `icc`
-# skips `rune-image`'s own ICC transforms and drops `moxcms`/`pxfm` from the dependency graph
-# completely (unless opt-in `jxl` or `exr` is enabled).
+# Embedded RGB/Gray ICC v2/v4 colour-profile classification and conversion to sRGB via Rune's
+# first-party pure-Rust ICC engine (zero external CMS dependencies). Pure-Rust PNG3 `cICP` and
+# HEIF `nclx` gamut tagging stay enabled even when `icc` is off.
 icc = ["rune-image/icc"]
 # macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
 # (`CGPDFDocument` / `CGBitmapContext`). Off or on non-macOS targets, `PdfPreview` returns
@@ -219,7 +218,7 @@ avif = ["rune-image/avif"]
 # `Image::error`. No effect on web, where the browser decodes JPEG XL.
 jxl = ["rune-image/jxl"]
 # OpenEXR stills (`ImageCache::load`, `file`, and `file_scaled_with_limits` on `.exr` bytes),
-# decoded natively via `image/exr` (pure Rust, single-threaded with `rayon` off) with linear-to-
+# decoded natively via direct `exr` (pure Rust, single-threaded with `rayon` off) with linear-to-
 # sRGB encoding and per-load `ImageLimits` budgets. Off, EXR bytes resolve to `Image::error` and
 # no `exr` crate is linked. No effect on web.
 exr = ["rune-image/exr"]
@@ -433,7 +432,7 @@ zeno = { workspace = true }
 
 # Test fixtures and snapshot assertions when running `--no-default-features --tests`.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-image = { workspace = true, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 png = { workspace = true }
 
 

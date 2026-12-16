@@ -1,50 +1,34 @@
 use super::*;
 
-// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
-use ::image;
 use crate::icc::{MAX_PROFILE_BYTES, RgbColorAction, RgbTransform, RgbaColorAction, Transform, classify_rgb, classify_rgba};
 use crate::readback::{decoded_to_rgba, with_decoded_copy_pixels};
 
 fn display_p3_icc() -> Vec<u8> {
-    moxcms::ColorProfile::new_display_p3().encode().unwrap()
+    crate::test_fixtures::icc_display_p3()
 }
 
 fn adobe_rgb_icc() -> Vec<u8> {
-    moxcms::ColorProfile::new_adobe_rgb().encode().unwrap()
+    crate::test_fixtures::icc_adobe_rgb()
 }
 
 fn dci_p3_icc() -> Vec<u8> {
-    moxcms::ColorProfile::new_dci_p3().encode().unwrap()
+    crate::test_fixtures::icc_dci_p3()
 }
 
 fn bt2020_icc() -> Vec<u8> {
-    moxcms::ColorProfile::new_bt2020().encode().unwrap()
+    crate::test_fixtures::icc_bt2020()
 }
 
 fn rec709_icc() -> Vec<u8> {
-    moxcms::ColorProfile::new_from_cicp(moxcms::CicpProfile {
-        color_primaries: moxcms::CicpColorPrimaries::Bt709,
-        transfer_characteristics: moxcms::TransferCharacteristics::Bt709,
-        matrix_coefficients: moxcms::MatrixCoefficients::Identity,
-        full_range: true,
-    })
-    .encode()
-    .unwrap()
+    crate::test_fixtures::icc_rec709()
 }
 
 fn srgb_icc() -> Vec<u8> {
-    moxcms::ColorProfile::new_srgb().encode().unwrap()
+    crate::test_fixtures::icc_srgb()
 }
 
 fn encode_png_rgba(w: u32, h: u32, rgba: &[u8], icc: Option<Vec<u8>>) -> Vec<u8> {
-    use image::ImageEncoder;
-    let mut out = Vec::new();
-    let mut enc = image::codecs::png::PngEncoder::new(&mut out);
-    if let Some(profile) = icc {
-        enc.set_icc_profile(profile).unwrap();
-    }
-    enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
-    out
+    crate::test_fixtures::encode_png_rgba(w, h, rgba, icc.as_deref())
 }
 
 /// Inserts a PNG3 `cICP` chunk right after `IHDR` (before `IDAT`).
@@ -159,15 +143,7 @@ fn display_p3_profile_classification_distinguishes_p3_from_other_gamuts() {
     assert!(matches!(classify_rgba(Some(&display_p3_icc()), None), RgbaColorAction::Keep(ColorGamut::DisplayP3)));
     assert!(matches!(classify_rgb(Some(&display_p3_icc()), None), RgbColorAction::Keep(ColorGamut::DisplayP3)));
 
-    let mut lut_p3 = moxcms::ColorProfile::new_display_p3();
-    let lut: Vec<u16> = (0..1024)
-        .map(|i| (rune_core::color::srgb_decode(i as f32 / 1023.0) * 65535.0).round() as u16)
-        .collect();
-    let trc = Some(moxcms::ToneReprCurve::Lut(lut));
-    lut_p3.red_trc = trc.clone();
-    lut_p3.green_trc = trc.clone();
-    lut_p3.blue_trc = trc;
-    let lut_p3_bytes = lut_p3.encode().unwrap();
+    let lut_p3_bytes = crate::test_fixtures::icc_display_p3_lut1024();
     assert!(
         matches!(classify_rgba(Some(&lut_p3_bytes), None), RgbaColorAction::Keep(ColorGamut::DisplayP3)),
         "Apple-style Display P3 profile with 1024-entry curv LUT must classify as DisplayP3",
@@ -272,8 +248,9 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     let adobe_png = encode_png_rgba(2, 1, &adobe_raw, Some(adobe_rgb_icc()));
     let adobe_decoded = decode(&adobe_png).unwrap();
     assert_eq!(adobe_decoded.gamut, ColorGamut::Srgb);
-    assert_eq!(adobe_decoded.mips[0].pixels.as_ref(), vec![224, 121, 53, 255, 2, 2, 2, 255]);
-    assert_eq!(png_rgba8(&adobe_png).unwrap().into_raw(), vec![224, 121, 53, 255, 2, 2, 2, 255]);
+    // Exact continuous Adobe RGB (gamma 563/256) -> sRGB for [10, 10, 10] is 2.66 -> 3.
+    assert_eq!(adobe_decoded.mips[0].pixels.as_ref(), vec![224, 121, 53, 255, 3, 3, 3, 255]);
+    assert_eq!(png_rgba8(&adobe_png).unwrap().into_raw(), vec![224, 121, 53, 255, 3, 3, 3, 255]);
 }
 
 #[test]
@@ -289,7 +266,7 @@ fn display_p3_preserves_alpha_through_premultiplication_scaling_and_readback() {
     let straight = png_rgba8(&p3_png).unwrap().into_raw();
     let mut expected_straight = Vec::with_capacity(alphas.len() * 4);
     for a in alphas {
-        expected_straight.extend_from_slice(&[213, 115, 43, a]);
+        expected_straight.extend_from_slice(&[213, 115, 42, a]);
     }
     assert_eq!(straight, expected_straight);
 
@@ -350,14 +327,14 @@ fn non_rgb_oversized_empty_and_corrupt_profiles_fall_back_safely() {
     let oversized = vec![0u8; MAX_PROFILE_BYTES + 1];
     assert!(Transform::to_srgb(&oversized).is_none());
 
-    // Grayscale ICC profile is non-RGB -> safe no-op.
-    let gray_icc = moxcms::ColorProfile::new_gray_with_gamma(1.8).encode().unwrap();
-    assert!(Transform::to_srgb(&gray_icc).is_none());
-    let src = vec![200, 120, 60, 255, 80, 80, 80, 255];
+    // Non-sRGB Grayscale ICC profile (gamma 1.8) converts luminance to sRGB while preserving alpha.
+    let gray_icc = crate::test_fixtures::icc_gray_gamma(1.8);
+    assert!(Transform::to_srgb(&gray_icc).is_some());
+    let src = vec![128, 128, 128, 255, 80, 80, 80, 255];
     let gray_png = encode_png_rgba(2, 1, &src, Some(gray_icc));
     let dec_gray = decode(&gray_png).unwrap();
     assert_eq!(dec_gray.gamut, ColorGamut::Srgb);
-    assert_eq!(dec_gray.mips[0].pixels.as_ref(), src);
+    assert!(dec_gray.mips[0].pixels[0].abs_diff(146) <= 1 && dec_gray.mips[0].pixels[3] == 255);
 
     // CMYK colour space header ('CMYK' at offset 16..20) -> safe no-op.
     let mut cmyk_icc = display_p3_icc();
@@ -453,15 +430,11 @@ fn apng_preserves_display_p3_and_converts_adobe_rgb_across_frames() {
     assert_eq!(&adobe_dec.mips[0].pixels[0..4], &[224, 121, 53, 255]);
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
 #[test]
 fn jpeg_preserves_display_p3_with_exif_orientation() {
-    use image::ImageEncoder;
     let rgb = [0u8, 200, 0].repeat(16 * 8);
-    let mut encoded = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 100);
-    enc.set_icc_profile(display_p3_icc()).unwrap();
-    enc.write_image(&rgb, 16, 8, image::ExtendedColorType::Rgb8).unwrap();
+    let encoded = crate::test_fixtures::encode_jpeg_rgb(16, 8, &rgb, 100, Some(&display_p3_icc()));
 
     // Splice an APP1 EXIF Orientation = 6 (90° CW) segment right after SOI to verify both EXIF
     // orientation and Display P3 gamut preservation apply together.
@@ -487,7 +460,7 @@ fn jpeg_preserves_display_p3_with_exif_orientation() {
     assert!(rb[0] <= 2 && rb[1].abs_diff(204) <= 2 && rb[2] <= 2 && rb[3] == 255, "readback must convert to sRGB: {:?}", &rb[0..4]);
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 fn build_lossless_gif(palette: &[[u8; 3]; 8], frames: &[&[u8]], icc: Option<&[u8]>) -> Vec<u8> {
     let w = frames[0].len() as u16;
     let h = 1u16;
@@ -542,7 +515,7 @@ fn build_lossless_gif(palette: &[[u8; 3]; 8], frames: &[&[u8]], icc: Option<&[u8
     out
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 #[test]
 fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let palette: [[u8; 3]; 8] = [
@@ -601,7 +574,7 @@ fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     assert_eq!(&adobe_dec.mips[0].pixels[0..4], &[224, 121, 53, 255]);
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(fourcc);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -611,18 +584,15 @@ fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     }
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    use image::ImageEncoder;
-    let mut still = Vec::new();
-    let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut still);
-    enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
+    let still = crate::test_fixtures::encode_webp_rgba(w, h, rgba, None);
     // Skip 12-byte RIFF....WEBP header and return the VP8L chunk (header + payload + optional pad).
     assert_eq!(&still[12..16], b"VP8L");
     still[12..].to_vec()
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 fn build_animated_webp(w: u32, h: u32, frame0: &[u8], frame1: &[u8], icc: Option<&[u8]>) -> Vec<u8> {
     let mut body = b"WEBP".to_vec();
     let mut vp8x = [0u8; 10];
@@ -652,10 +622,9 @@ fn build_animated_webp(w: u32, h: u32, frame0: &[u8], frame1: &[u8], icc: Option
     riff
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 #[test]
 fn webp_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
-    use image::ImageEncoder;
     let f0: Vec<u8> = [[200, 120, 60, 255], [0, 200, 0, 255], [128, 128, 128, 255], [250, 250, 250, 255]]
         .into_iter()
         .flatten()
@@ -666,10 +635,7 @@ fn webp_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
         .collect();
 
     // Still Display P3 WebP.
-    let mut still = Vec::new();
-    let mut enc = image::codecs::webp::WebPEncoder::new_lossless(&mut still);
-    enc.set_icc_profile(display_p3_icc()).unwrap();
-    enc.write_image(&f0, 4, 1, image::ExtendedColorType::Rgba8).unwrap();
+    let still = crate::test_fixtures::encode_webp_rgba(4, 1, &f0, Some(&display_p3_icc()));
     let still_dec = decode(&still).unwrap();
     assert!(still_dec.motion.is_none());
     assert_eq!(still_dec.gamut, ColorGamut::DisplayP3);
@@ -704,8 +670,8 @@ fn rgb_icc_conversion_matches_rgba_byte_for_byte_and_handles_edge_cases() {
     assert!(RgbTransform::to_srgb(&[]).is_none());
     assert!(RgbTransform::to_srgb(&vec![0u8; MAX_PROFILE_BYTES + 1]).is_none());
     assert!(RgbTransform::to_srgb(&srgb_icc()).is_none(), "sRGB profile must be skipped by RGB probe");
-    let gray_icc = moxcms::ColorProfile::new_gray_with_gamma(1.8).encode().unwrap();
-    assert!(RgbTransform::to_srgb(&gray_icc).is_none());
+    let gray_icc = crate::test_fixtures::icc_gray_gamma(1.8);
+    assert!(RgbTransform::to_srgb(&gray_icc).is_some());
     let mut cmyk_icc = display_p3_icc();
     cmyk_icc[16..20].copy_from_slice(b"CMYK");
     assert!(RgbTransform::to_srgb(&cmyk_icc).is_none());
@@ -743,7 +709,6 @@ fn rgb_icc_conversion_matches_rgba_byte_for_byte_and_handles_edge_cases() {
 
 #[test]
 fn load_scaled_preserves_display_p3_rgb_png_and_exif_jpeg() {
-    use image::ImageEncoder;
     let (w, h) = (32u32, 16u32);
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
@@ -755,10 +720,7 @@ fn load_scaled_preserves_display_p3_rgb_png_and_exif_jpeg() {
             ]);
         }
     }
-    let mut rgb_png = Vec::new();
-    let mut enc = image::codecs::png::PngEncoder::new(&mut rgb_png);
-    enc.set_icc_profile(display_p3_icc()).unwrap();
-    enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+    let rgb_png = crate::test_fixtures::encode_png_rgb(w, h, &rgb, Some(&display_p3_icc()));
 
     let rgba: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
     let rgba_png = encode_png_rgba(w, h, &rgba, Some(display_p3_icc()));
@@ -775,21 +737,15 @@ fn load_scaled_preserves_display_p3_rgb_png_and_exif_jpeg() {
     assert!(scaled_rgb.mips[0].pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
 
     // Scaled PNG3 cICP-only Display P3 PNG also preserves DisplayP3.
-    let mut plain_rgb_png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut plain_rgb_png)
-        .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
-        .unwrap();
+    let plain_rgb_png = crate::test_fixtures::encode_png_rgb(w, h, &rgb, None);
     let cicp_scaled = decode_scaled(&inject_png_cicp(&plain_rgb_png, [12, 13, 0, 1]), 8).unwrap();
     assert_eq!(cicp_scaled.gamut, ColorGamut::DisplayP3);
     assert_eq!(cicp_scaled.mips[0].pixels, scaled_rgb.mips[0].pixels);
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
     {
         let solid_rgb = [0u8, 200, 0].repeat(64 * 32);
-        let mut encoded = Vec::new();
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 100);
-        enc.set_icc_profile(display_p3_icc()).unwrap();
-        enc.write_image(&solid_rgb, 64, 32, image::ExtendedColorType::Rgb8).unwrap();
+        let encoded = crate::test_fixtures::encode_jpeg_rgb(64, 32, &solid_rgb, 100, Some(&display_p3_icc()));
 
         let mut tiff = b"II*\0".to_vec();
         tiff.extend_from_slice(&8u32.to_le_bytes());
@@ -857,7 +813,7 @@ fn image_pixels_and_atlas_placed_propagate_color_gamut() {
 fn png_rgba_bytes_srgb_skips_moxcms_preserves_cicp_and_png_rgba_keeps_full_icc() {
     let adobe_raw = vec![200, 120, 60, 255, 10, 10, 10, 255];
     let adobe_png = encode_png_rgba(2, 1, &adobe_raw, Some(adobe_rgb_icc()));
-    let expected_srgb = vec![224, 121, 53, 255, 2, 2, 2, 255];
+    let expected_srgb = vec![224, 121, 53, 255, 3, 3, 3, 255];
 
     // Text bitmap strike helper skips moxcms ICC conversion so text-only apps never root moxcms.
     assert_eq!(

@@ -89,7 +89,7 @@ pub fn encode_jpeg_rgb8(
     }
 }
 
-#[cfg(feature = "jpeg-encode")]
+#[cfg(any(test, feature = "jpeg-encode"))]
 mod encoder {
     /// ITU-T T.81 Annex K Table K.1: standard luminance quantization table (natural 8×8 order).
     const LUMA_QUANT: [u8; 64] = [
@@ -528,6 +528,11 @@ mod encoder {
 
 #[cfg(feature = "jpeg-encode")]
 use encoder::encode_baseline_444;
+
+#[cfg(test)]
+pub(crate) fn encode_jpeg_rgb8_for_test(width: u32, height: u32, rgb: &[u8], quality: u8) -> Vec<u8> {
+    encoder::encode_baseline_444(width, height, rgb, quality)
+}
 
 #[cfg(test)]
 #[path = "jpeg_encode_tests.rs"]
