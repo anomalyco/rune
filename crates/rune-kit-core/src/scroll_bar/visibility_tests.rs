@@ -247,7 +247,6 @@ fn a_pulse_is_due_at_its_hold_and_fade_summed_before_now() {
         step(
             state,
             Event::Follow(Follow {
-                programmatic: false,
                 shows: true,
                 overlay: true,
                 scrolled,
@@ -708,7 +707,6 @@ fn custom_fade_tail_preserves_exact_hold_until_without_drift() {
         step(
             &mut state,
             Event::Follow(Follow {
-                programmatic: false,
                 shows: true,
                 overlay: true,
                 scrolled: true,
@@ -757,7 +755,6 @@ fn custom_fade_tail_preserves_exact_hold_until_without_drift() {
         step(
             &mut after_hold,
             Event::Follow(Follow {
-                programmatic: false,
                 shows: true,
                 overlay: true,
                 scrolled: false,
@@ -880,7 +877,6 @@ fn active_scroll_gesture_suppresses_length_glide_while_idle_growth_still_glides(
 
     let follow_len = |now: f64, overlay: bool| {
         Event::Follow(Follow {
-            programmatic: false,
             shows: true,
             overlay,
             scrolled: false,

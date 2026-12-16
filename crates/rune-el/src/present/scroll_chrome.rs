@@ -25,6 +25,12 @@ pub trait ScrollChromeDriver: 'static {
     /// Runs the canonical scrollbar follow transition during normal / fallback frames.
     fn on_normal_scroll(&self, at: crate::ScrollPos, scrolled: bool, instant: bool, now: f64);
 
+    /// A programmatic vertical glide toward the end. Ask for the last drawn
+    /// (top, height) only if taking over an unfinished thumb animation.
+    fn on_return_scroll(&self, at: crate::ScrollPos, instant: bool, now: f64, _drawn: &dyn Fn() -> Option<[f32; 2]>) {
+        self.on_normal_scroll(at, false, instant, now);
+    }
+
     /// Reproject geometry only after a same-frame anchor correction. No new input,
     /// reveal, or observer event. Returns whether live geometry was published.
     fn project_kept_scroll(&self, _at: crate::ScrollPos) -> bool { false }

@@ -93,6 +93,12 @@ impl Bar {
 
     /// A press ended (or was lost): the thumb narrows and an overlay bar may fade.
     fn released(&self) {
+        if self.returning.replace(false) {
+            let at = self.pos.get();
+            let (len, shows) = self.track_len(at);
+            let (top, h) = self.pill_at(at, len, shows);
+            self.place_slot(top, h, true, false);
+        }
         self.widen();
         self.let_go();
     }
@@ -160,7 +166,15 @@ impl Bar {
                 } else if !t.thumb_only && t.arrow > 0.0 && along > strip_len - t.arrow {
                     BarPress::Arrow { toward: 1 }
                 } else {
-                    let on_thumb = t.thumb_only || (top..=top + h).contains(&y);
+                    // Hit-test the visible slot. Keep the proportional origin for
+                    // the drag below so the first point of travel stays one point.
+                    let (hit_top, hit_h) = if self.returning.get() {
+                        let [_, slot_y, _, slot_h] = self.slot.get();
+                        (slot_y - t.arrow, slot_h)
+                    } else {
+                        (top, h)
+                    };
+                    let on_thumb = t.thumb_only || (hit_top..=hit_top + hit_h).contains(&y);
                     // Following Chromium (`Scrollbar::MouseDown`), a track press on either axis
                     // pages toward itself (90% of the visible viewport below `track_offset`'s top),
                     // or jumps there under
@@ -173,7 +187,7 @@ impl Bar {
                         d.press_mods().alt
                     };
                     if !on_thumb && jumps == jump_mod {
-                        BarPress::Pages { toward: if y < top { -1 } else { 1 } }
+                        BarPress::Pages { toward: if y < hit_top { -1 } else { 1 } }
                     } else {
                         let (grab, to) = if on_thumb {
                             let travel = len - h;
@@ -207,6 +221,9 @@ impl Bar {
                     BarPress::Thumb { .. } => {
                         if let Some(to) = jump_to {
                             scroll_to(to, tx);
+                        } else if self.returning.get() {
+                            // Stop the spring on down, even if the hand pauses.
+                            scroll_to(at.offset[a], tx);
                         }
                     }
                 }

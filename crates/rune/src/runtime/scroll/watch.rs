@@ -22,6 +22,7 @@ enum PendingTell {
         crate::ScrollPos,
         bool,
     ),
+    Return(std::rc::Rc<dyn crate::present::ScrollChromeDriver>, crate::ScrollPos, usize),
     Chrome(
         std::rc::Rc<dyn crate::present::ScrollChromeDriver>,
         crate::ScrollPos,
@@ -102,6 +103,27 @@ impl RuntimeCore {
         changed
     }
 
+    // Only needed when the return interrupts a thumb length spring. The
+    // binding holds its goal; read the last painted slot relative to its track.
+    fn drawn_thumb_slot(&self, viewport: usize) -> Option<[f32; 2]> {
+        // The scene already advanced the independent spring this tick. Use
+        // the previous paint, matching IDs even if a row just remounted.
+        let owner = self.tree.nodes[viewport].parent()?;
+        let path = crate::child_path(&self.tree.nodes[owner].path, "scroll-bar");
+        let painted = |path: &str| {
+            let id = self.tree.id_of_path(path)?;
+            let i = self.tree.index_of_id(id)?;
+            if self.tree.built_ids.get(i) == Some(&id) { Some(i) }
+            else { self.tree.built_ids.iter().position(|&old| old == id) }
+        };
+        let track = painted(&path)?;
+        let slot = painted(&crate::child_path(&path, "thumb-slot"))?;
+        let a = self.paint.drawn.get(track)?;
+        let b = self.paint.drawn.get(slot)?;
+        let scale = self.paint.drawn_scale_at(track);
+        (scale > 1e-4 && b[3] > 0.0).then(|| [(b[1] - a[1]) / scale, b[3] / scale])
+    }
+
     /// Calls each viewport's `on_scroll_offset` (and declarative `scroll_chrome`) whose offset or
     /// extent moved, that is new, or whose handler/driver is; true when it called any.
     pub(in crate::runtime) fn tell_scroll_offsets(&mut self, instant: bool) -> bool {
@@ -180,6 +202,15 @@ impl RuntimeCore {
                 expired_hold |= c.poll_expired_pose_hold(now);
                 for effect in step_chrome(&mut st.chrome_watch, at, c, by_hand) {
                     let Effect::Tell { at, scrolled } = effect;
+                    // This driver follows the viewport directly, including when
+                    // a retained layer is armed. It never starts a length spring.
+                    if !by_hand && !scrolled && !phased_for_vp && coast_id != Some(n.id)
+                        && st.mode.returning_to_end(st.max)
+                        && matches!(at.source, crate::ScrollSource::Programmatic | crate::ScrollSource::None)
+                    {
+                        calls.push(PendingTell::Return(c.clone(), at, i));
+                        continue;
+                    }
                     calls.push(PendingTell::Chrome(
                         c.clone(),
                         at,
@@ -194,6 +225,11 @@ impl RuntimeCore {
                 PendingTell::Observer(f, at, scrolled) => {
                     let prev_ctx = SCROLL_WATCH_STATE.replace((*scrolled, instant, now));
                     f(*at);
+                    SCROLL_WATCH_STATE.set(prev_ctx);
+                }
+                PendingTell::Return(c, at, i) => {
+                    let prev_ctx = SCROLL_WATCH_STATE.replace((false, instant, now));
+                    c.on_return_scroll(*at, instant, now, &|| self.drawn_thumb_slot(*i));
                     SCROLL_WATCH_STATE.set(prev_ctx);
                 }
                 PendingTell::Chrome(c, at, scrolled, suppress_glide) => {
