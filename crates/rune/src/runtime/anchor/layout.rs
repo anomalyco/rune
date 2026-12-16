@@ -3,9 +3,10 @@
 mod deferred;
 
 use super::{
-    Align, Anchor, HashMap, LayoutEngine, MIN_ZOOM, MRect, Measurement, Node, NodeId, ScrollState,
-    Side, Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index, in_subtree,
-    inherited_zoom, sticky, types, zoomed_gap, zoomed_rect,
+    Align, Anchor, HashMap, LayoutEngine, MRect, Measurement, Node, NodeId, ScrollState, Side,
+    Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
+    clean_viewport_bounds, in_subtree, inherited_zoom, rect_all_finite, sanitize_zoom, sticky,
+    types, zoomed_gap, zoomed_rect,
 };
 use crate::el::{Flow, Pin};
 use crate::runtime::memo_reuse::ReusedSpan;
@@ -48,6 +49,21 @@ fn rect_bits_eq(a: MRect, b: MRect) -> bool {
 }
 
 pub(crate) use crate::el::anchor::anchor_position;
+
+/// Clears a node's anchored placement when its target, bounds, or size cannot be resolved finitely.
+pub(super) fn clear_resolved_anchor(n: &mut Node) {
+    n.local.x = 0.0;
+    n.local.y = 0.0;
+    n.target = [0.0; 4];
+    if let Some(rare) = n
+        .cold
+        .get_mut_if_some()
+        .and_then(|c| c.rare.get_mut_if_some())
+        && rare.resolved_anchor.is_some()
+    {
+        rare.resolved_anchor = None;
+    }
+}
 
 /// Computes the usable window bounds `[x0, y0, x1, y1]` in view points for non-backdrop anchored
 /// overlays, inset by `safe_area` (`[top, right, bottom, left]`) and any active `keyboard_inset`
@@ -106,14 +122,17 @@ pub(in crate::runtime) fn resolved_placement(
     vp: (f32, f32),
     inset_win: [f32; 4],
 ) -> Option<(Side, Align)> {
-    let win = if a.backdrop { [0.0, 0.0, vp.0, vp.1] } else { inset_win };
+    let win = if a.backdrop { clean_viewport_bounds(vp) } else { inset_win };
     let target = if a.rect.is_some() {
         a.explicit_target()?
     } else {
         sticky::anchored_target(nodes, tables, scrolls, virtuals, j?, vp, inset_win)
     };
+    if !rect_all_finite(target) || !size.0.is_finite() || !size.1.is_finite() {
+        return None;
+    }
     let k = if j.is_some() {
-        inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM)
+        sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale))
     } else {
         1.0
     };
@@ -123,20 +142,33 @@ pub(in crate::runtime) fn resolved_placement(
         } else {
             anchor_bounds(nodes, tables, scrolls, virtuals, b, vp, win)
         };
+        if !rect_all_finite(bounds) {
+            return None;
+        }
+        let clean_a;
+        let a = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
         let (_, _, side, align) = anchor_position(a, target, size, bounds);
         return Some((side, align));
     };
     let target = zoomed_rect(nodes, tables, scrolls, virtuals, j, target, vp, inset_win);
     let bounds = anchor_bounds_zoomed(nodes, tables, scrolls, virtuals, b, vp, win);
+    if !rect_all_finite(target) || !rect_all_finite(bounds) {
+        return None;
+    }
     let zoomed = zoomed_gap(a, k);
-    let (_, _, side, align) = anchor_position(&zoomed, target, (size.0 * k, size.1 * k), bounds);
+    let (zw, zh) = (size.0 * k, size.1 * k);
+    let scaled = (
+        if zw.is_finite() { zw.max(0.0) } else { 0.0 },
+        if zh.is_finite() { zh.max(0.0) } else { 0.0 },
+    );
+    let (_, _, side, align) = anchor_position(&zoomed, target, scaled, bounds);
     Some((side, align))
 }
 
 impl Measurement<'_> {
     pub(super) fn anchor_window_bounds(&self, backdrop: bool) -> [f32; 4] {
         if backdrop {
-            return [0.0, 0.0, self.viewport.0, self.viewport.1];
+            return clean_viewport_bounds(self.viewport);
         }
         inset_window_bounds(
             self.viewport,
@@ -222,25 +254,26 @@ impl Measurement<'_> {
                         let b = boundary_index(nodes, i);
                         if b.is_none_or(|b| b < i) && deferred.is_empty() {
                             let inset_win = self.anchor_window_bounds(false);
-                            let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+                            let win = if a.backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
                             let bounds = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
-                            let (ax, ay, side, align) = anchor_position(a, target, (l.w, l.h), bounds);
-                            (x, y) = (ax, ay);
-                            nodes[i].local.x = x - px;
-                            nodes[i].local.y = y - py;
-                            nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
+                            if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
+                                clear_resolved_anchor(&mut nodes[i]);
+                                resolved = false;
+                            } else {
+                                let clean_a;
+                                let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
+                                let (ax, ay, side, align) = anchor_position(a_base, target, (l.w, l.h), bounds);
+                                (x, y) = (ax, ay);
+                                nodes[i].local.x = x - px;
+                                nodes[i].local.y = y - py;
+                                nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
+                            }
                         } else {
                             deferred.push((i, None, b));
                         }
                     } else {
                         // Never leave an invalid explicit-rect overlay at (0, 0) of the window.
-                        nodes[i].local.x = 0.0;
-                        nodes[i].local.y = 0.0;
-                        if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-                            && rare.resolved_anchor.is_some()
-                        {
-                            rare.resolved_anchor = None;
-                        }
+                        clear_resolved_anchor(&mut nodes[i]);
                         resolved = false;
                     }
                 } else if let Some(j) = anchor_index(nodes, i, a) {
@@ -248,33 +281,41 @@ impl Measurement<'_> {
                     if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
                         // Anchors inside scroll viewports sit where they are scrolled (and stuck) to.
                         let inset_win = self.anchor_window_bounds(false);
-                        let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+                        let win = if a.backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
                         let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win);
                         let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
-                        let (ax, ay, mut side, mut align) = anchor_position(a, target, (l.w, l.h), bounds);
-                        let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
-                        if (k - 1.0).abs() > 1e-5 {
-                            let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
-                            let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
-                            let za = zoomed_gap(a, k);
-                            (_, _, side, align) = anchor_position(&za, zt, (l.w * k, l.h * k), zb);
+                        if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
+                            clear_resolved_anchor(&mut nodes[i]);
+                            resolved = false;
+                        } else {
+                            let clean_a;
+                            let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
+                            let (ax, ay, mut side, mut align) = anchor_position(a_base, target, (l.w, l.h), bounds);
+                            let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
+                            if (k - 1.0).abs() > 1e-5 {
+                                let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
+                                let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
+                                if rect_all_finite(zt) && rect_all_finite(zb) {
+                                    let za = zoomed_gap(a, k);
+                                    let (zw, zh) = (l.w * k, l.h * k);
+                                    let scaled = (
+                                        if zw.is_finite() { zw.max(0.0) } else { 0.0 },
+                                        if zh.is_finite() { zh.max(0.0) } else { 0.0 },
+                                    );
+                                    (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
+                                }
+                            }
+                            (x, y) = (ax, ay);
+                            nodes[i].local.x = x - px;
+                            nodes[i].local.y = y - py;
+                            nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
                         }
-                        (x, y) = (ax, ay);
-                        nodes[i].local.x = x - px;
-                        nodes[i].local.y = y - py;
-                        nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
                     } else {
                         deferred.push((i, Some(j), b));
                     }
                 } else {
                     // Never leave an unresolved anchored overlay at (0, 0) of the window.
-                    nodes[i].local.x = 0.0;
-                    nodes[i].local.y = 0.0;
-                    if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-                        && rare.resolved_anchor.is_some()
-                    {
-                        rare.resolved_anchor = None;
-                    }
+                    clear_resolved_anchor(&mut nodes[i]);
                     resolved = false;
                 }
             }

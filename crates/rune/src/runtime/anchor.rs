@@ -118,13 +118,35 @@ pub(super) fn boundary_index_live(nodes: &[Node], index: Option<&KeyIndex>, over
     pick_keyed(nodes, index, overlay, nodes[overlay].above_boundary.as_deref()?, exiting)
 }
 
+/// Full-viewport bounds `[0.0, 0.0, w, h]`, clamping non-finite or non-positive axes to `0.0`.
+#[inline]
+pub(in crate::runtime) fn clean_viewport_bounds(vp: (f32, f32)) -> [f32; 4] {
+    let w = if vp.0.is_finite() && vp.0 > 0.0 { vp.0 } else { 0.0 };
+    let h = if vp.1.is_finite() && vp.1 > 0.0 { vp.1 } else { 0.0 };
+    [0.0, 0.0, w, h]
+}
+
+/// Whether all four components of `r` are finite.
+#[inline]
+pub(in crate::runtime) fn rect_all_finite(r: [f32; 4]) -> bool {
+    r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite()
+}
+
 /// Clamps boundary rect `b` into usable window bounds `win` (`[x0, y0, x1, y1]`) so overlays
 /// never escape the safe, unoccluded window area.
 fn intersect_bounds(b: [f32; 4], win: [f32; 4]) -> [f32; 4] {
-    let x0 = b[0].clamp(win[0], win[2]);
-    let y0 = b[1].clamp(win[1], win[3]);
-    let x1 = b[2].clamp(x0, win[2]);
-    let y1 = b[3].clamp(y0, win[3]);
+    if !rect_all_finite(win) {
+        return win;
+    }
+    let wx1 = win[2].max(win[0]);
+    let wy1 = win[3].max(win[1]);
+    if !rect_all_finite(b) {
+        return [win[0], win[1], wx1, wy1];
+    }
+    let x0 = b[0].clamp(win[0], wx1);
+    let y0 = b[1].clamp(win[1], wy1);
+    let x1 = b[2].clamp(x0, wx1);
+    let y1 = b[3].clamp(y0, wy1);
     [x0, y0, x1, y1]
 }
 
@@ -165,17 +187,23 @@ impl<'a> AnchorGeo<'a> {
     /// fast path when unscaled.
     fn node_zoomed_rect(self, idx: usize, t: [f32; 4], depth: usize) -> [f32; 4] {
         let own = self.nodes[idx].static_scale;
-        if (own - 1.0).abs() <= 1e-5 && !has_ancestor_scale(self.nodes, self.nodes[idx].parent()) {
+        let own_scaled = own.is_finite() && (own - 1.0).abs() > 1e-5;
+        if !own_scaled && !has_ancestor_scale(self.nodes, self.nodes[idx].parent()) {
             return t;
         }
         let mut r = self.zoomed_rect(idx, t, depth);
-        if (own - 1.0).abs() > 1e-5 {
+        if own_scaled && rect_all_finite(r) {
             let [ox, oy] = self.nodes[idx].vis.origin.unwrap_or([0.5, 0.5]);
             let px = r[0] + ox * (r[2] - r[0]);
             let py = r[1] + oy * (r[3] - r[1]);
-            r = [px + (r[0] - px) * own, py + (r[1] - py) * own, px + (r[2] - px) * own, py + (r[3] - py) * own];
+            let next = [px + (r[0] - px) * own, py + (r[1] - py) * own, px + (r[2] - px) * own, py + (r[3] - py) * own];
+            if rect_all_finite(next) {
+                r = next;
+            } else {
+                return t;
+            }
         }
-        r
+        if rect_all_finite(r) { r } else { t }
     }
 
     /// Transforms layout rect `t` of node `j` by its ancestors' `El::scale`s at rest. Uses a
@@ -200,30 +228,60 @@ impl<'a> AnchorGeo<'a> {
             at = self.nodes[p].parent();
         }
         let chain: &[usize] = if spill.is_empty() { &stack[..len] } else { &spill };
+        if !rect_all_finite(t) {
+            return t;
+        }
         // A point `x` draws at `to + (x - from) * k`, as `Inh` composes scales down the tree.
-        let (mut k, mut from, mut to) = (1.0f32, [0.0f32; 2], [0.0f32; 2]);
+        let (mut k, mut from, mut to, mut halted) = (1.0f32, [0.0f32; 2], [0.0f32; 2], false);
         for &p in chain.iter().rev() {
             let n = &self.nodes[p];
             if n.above.is_some() {
                 // An overlay drops its ancestors' scales.
-                (k, from, to) = (1.0, [0.0; 2], [0.0; 2]);
+                (k, from, to, halted) = (1.0, [0.0; 2], [0.0; 2], false);
+            }
+            if halted {
+                continue;
             }
             let own = n.static_scale * inherited_zoom(self.nodes, p, &|m: &Node| m.static_scale);
-            if (own - 1.0).abs() <= 1e-5 {
+            if !own.is_finite() || (own - 1.0).abs() <= 1e-5 {
                 continue;
             }
             let r = self.anchored_target(p, depth + 1);
+            if !rect_all_finite(r) {
+                halted = true;
+                continue;
+            }
             let [ox, oy] = match (n.above.is_some(), n.vis.origin) {
                 (true, _) => [0.0, 0.0],
                 (false, Some(o)) => o,
                 (false, None) => [0.5, 0.5],
             };
             let pivot = [r[0] + ox * (r[2] - r[0]), r[1] + oy * (r[3] - r[1])];
-            to = [to[0] + (pivot[0] - from[0]) * k, to[1] + (pivot[1] - from[1]) * k];
+            let next_to = [to[0] + (pivot[0] - from[0]) * k, to[1] + (pivot[1] - from[1]) * k];
+            let next_k = k * own;
+            if !pivot[0].is_finite() || !pivot[1].is_finite()
+                || !next_to[0].is_finite() || !next_to[1].is_finite()
+                || !next_k.is_finite()
+            {
+                halted = true;
+                continue;
+            }
+            let probe = [
+                next_to[0] + (t[0] - pivot[0]) * next_k,
+                next_to[1] + (t[1] - pivot[1]) * next_k,
+                next_to[0] + (t[2] - pivot[0]) * next_k,
+                next_to[1] + (t[3] - pivot[1]) * next_k,
+            ];
+            if !rect_all_finite(probe) {
+                halted = true;
+                continue;
+            }
+            to = next_to;
             from = pivot;
-            k *= own;
+            k = next_k;
         }
-        [to[0] + (t[0] - from[0]) * k, to[1] + (t[1] - from[1]) * k, to[0] + (t[2] - from[0]) * k, to[1] + (t[3] - from[1]) * k]
+        let out = [to[0] + (t[0] - from[0]) * k, to[1] + (t[1] - from[1]) * k, to[0] + (t[2] - from[0]) * k, to[1] + (t[3] - from[1]) * k];
+        if rect_all_finite(out) { out } else { t }
     }
 }
 
@@ -326,6 +384,21 @@ mod zoom_motion_tests;
 /// The smallest zoom an anchored overlay is placed at, so placing it never divides by zero.
 pub(in crate::runtime) const MIN_ZOOM: f32 = 1e-3;
 
+/// The largest zoom an anchored overlay is placed at, avoiding overflow during placement and paint.
+pub(in crate::runtime) const MAX_ZOOM: f32 = 1e6;
+
+/// Clamps finite zoom `k` to `[MIN_ZOOM, MAX_ZOOM]`, falling back to `1.0` when non-finite.
+#[inline]
+pub(in crate::runtime) fn sanitize_zoom(k: f32) -> f32 {
+    if k.is_finite() { k.clamp(MIN_ZOOM, MAX_ZOOM) } else { 1.0 }
+}
+
+/// Returns finite anchor `gap` unchanged, or `0.0` when non-finite.
+#[inline]
+pub(in crate::runtime) fn sanitize_gap(gap: f32) -> f32 {
+    if gap.is_finite() { gap } else { 0.0 }
+}
+
 /// The zoom anchored overlay `i` draws at: its anchor's, the product of the `El::scale`s on the
 /// anchor's ancestors (through any anchored overlay the anchor is in). It is 1 when the overlay
 /// opts out with `El::anchored_unscaled`, or scales itself with `El::scale`, as an app that
@@ -342,12 +415,16 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
         return 1.0;
     }
     let Some(j) = anchor_index_in(nodes, index, i, a) else { return 1.0 };
-    let mut k = 1.0;
+    let mut k = 1.0f32;
     let mut at = nodes[j].parent();
     while let Some(p) = at {
-        k *= own(&nodes[p]);
+        let s = own(&nodes[p]);
+        if s.is_finite() {
+            k = (k * s.max(0.0)).min(MAX_ZOOM);
+        }
         if nodes[p].above.is_some() {
-            return k * inherited_zoom_inner(nodes, index, p, own, depth + 1);
+            let parent_k = inherited_zoom_inner(nodes, index, p, own, depth + 1);
+            return if parent_k.is_finite() { (k * parent_k.max(0.0)).min(MAX_ZOOM) } else { k };
         }
         at = nodes[p].parent();
     }
@@ -373,7 +450,8 @@ pub(in crate::runtime) fn zoomed_rect(
 /// `a` with its gap at zoom `k`; the window margin stays in window points. Placing reads no
 /// key, so it has none.
 pub(in crate::runtime) fn zoomed_gap(a: &Anchor, k: f32) -> Anchor {
-    Anchor { key: String::new(), gap: a.gap * k, ..*a }
+    let g = sanitize_gap(a.gap) * sanitize_zoom(k);
+    Anchor { key: String::new(), gap: sanitize_gap(g), ..*a }
 }
 
 /// The point on drawn box `d` that touches its anchor `t`: the middle of the edge facing the
@@ -421,7 +499,7 @@ impl RuntimeCore {
     /// `keyboard_inset` or `visible_viewport` band.
     pub(in crate::runtime) fn anchor_window_bounds(&self, backdrop: bool) -> [f32; 4] {
         if backdrop {
-            return [0.0, 0.0, self.viewport.0, self.viewport.1];
+            return clean_viewport_bounds(self.viewport);
         }
         layout::inset_window_bounds(
             self.viewport,
@@ -436,9 +514,8 @@ impl RuntimeCore {
     /// Resolved boundary rect `[x0, y0, x1, y1]` for anchored overlay `i` during paint,
     /// intersected with the usable window bounds, or those bounds when no boundary is set/found.
     fn anchored_bounds_drawn(&self, i: usize, backdrop: bool) -> [f32; 4] {
-        let vp = self.viewport;
         let inset_win = self.anchor_window_bounds(false);
-        let win = if backdrop { [0.0, 0.0, vp.0, vp.1] } else { inset_win };
+        let win = if backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
         let Some(b) = boundary_index_live(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, |idx| self.subtree_exiting(idx)) else {
             return win;
         };
@@ -465,7 +542,7 @@ impl RuntimeCore {
     /// anchor unmounts.
     pub(super) fn anchored_inh(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, pinh: &mut Inh, pcold: &mut InhCold) -> ([f32; 4], f32, [f32; 4]) {
         let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
-        let k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
+        let k = sanitize_zoom(inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0));
         let inset_win = self.anchor_window_bounds(false);
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
@@ -487,8 +564,9 @@ impl RuntimeCore {
     /// geometry scaled by `scale_ratio = target_scale / self.env.scale`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) -> f32 {
+        let sr = if scale_ratio.is_finite() && scale_ratio > 0.0 { scale_ratio } else { 1.0 };
         let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
-        let base_k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
+        let base_k = sanitize_zoom(inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0));
         let inset_win = self.anchor_window_bounds(false);
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
@@ -498,16 +576,17 @@ impl RuntimeCore {
             let dy = self.root_y_offset();
             r[1] += dy;
             r[3] += dy;
-            r.map(|v| v * scale_ratio)
+            r.map(|v| v * sr)
         };
-        let bounds = self.anchored_bounds_drawn_scaled(i, a.backdrop, inset_win, scale_ratio);
-        let k = (base_k * scale_ratio).max(MIN_ZOOM);
+        let bounds = self.anchored_bounds_drawn_scaled(i, a.backdrop, inset_win, sr);
+        let k = sanitize_zoom((base_k * sr).min(MAX_ZOOM));
         self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
         k
     }
 
     fn anchored_bounds_drawn_scaled(&self, i: usize, backdrop: bool, inset_win: [f32; 4], scale_ratio: f32) -> [f32; 4] {
-        let win = (if backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win }).map(|v| v * scale_ratio);
+        let sr = if scale_ratio.is_finite() && scale_ratio > 0.0 { scale_ratio } else { 1.0 };
+        let win = (if backdrop { clean_viewport_bounds(self.viewport) } else { inset_win }).map(|v| v * sr);
         match boundary_index_live(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, |idx| self.subtree_exiting(idx)) {
             None => win,
             Some(b) => {
@@ -519,7 +598,7 @@ impl RuntimeCore {
                     let dy = self.root_y_offset();
                     r[1] += dy;
                     r[3] += dy;
-                    r.map(|v| v * scale_ratio)
+                    r.map(|v| v * sr)
                 };
                 intersect_bounds(raw, win)
             }
@@ -543,14 +622,17 @@ impl RuntimeCore {
     /// finite bounds so callers suppress the overlay cleanly.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn anchored_inh_rect_scaled(&self, i: usize, a: &Anchor, raw_target: [f32; 4], p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) -> Option<f32> {
+        if !scale_ratio.is_finite() || scale_ratio <= 0.0 {
+            return None;
+        }
         let inset_win = self.anchor_window_bounds(false);
         let dy = self.root_y_offset();
         let target = [raw_target[0], raw_target[1] + dy, raw_target[2], raw_target[3] + dy].map(|v| v * scale_ratio);
-        if !target.iter().all(|v| v.is_finite()) {
+        if !rect_all_finite(target) {
             return None;
         }
         let bounds = self.anchored_bounds_drawn_scaled(i, a.backdrop, inset_win, scale_ratio);
-        if !bounds.iter().all(|v| v.is_finite()) {
+        if !rect_all_finite(bounds) {
             return None;
         }
         let scaled_margin = a.effective_margin() * scale_ratio;
@@ -559,7 +641,7 @@ impl RuntimeCore {
             margin: if scaled_margin.is_finite() { scaled_margin } else { Anchor::DEFAULT_MARGIN },
             ..*a
         };
-        let k = scale_ratio.max(MIN_ZOOM);
+        let k = sanitize_zoom(scale_ratio);
         self.anchored_inh_at(i, &scaled_a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
         Some(k)
     }
@@ -567,28 +649,44 @@ impl RuntimeCore {
     /// Places anchored overlay `i` against a resolved `(target, k, bounds)` rect, zoom and bounds.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn anchored_inh_at(&self, i: usize, a: &Anchor, target: [f32; 4], k: f32, bounds: [f32; 4], motion: ScaleMotion, p: &rune_motion::Presented, pinh: &mut Inh, pcold: &mut InhCold) {
+        let k = sanitize_zoom(k);
         let zoomed;
-        let a = if k == 1.0 { a } else { zoomed = zoomed_gap(a, k); &zoomed };
-        let (w, h) = (p.rect.w * k, p.rect.h * k);
+        let a = if k == 1.0 && a.gap.is_finite() { a } else { zoomed = zoomed_gap(a, k); &zoomed };
+        let bounds = if rect_all_finite(bounds) { bounds } else { self.anchor_window_bounds(a.backdrop) };
+        let target = if rect_all_finite(target) { target } else { [bounds[0], bounds[1], bounds[0], bounds[1]] };
+        let w_raw = p.rect.w * k;
+        let h_raw = p.rect.h * k;
+        let w = if w_raw.is_finite() { w_raw.max(0.0) } else { 0.0 };
+        let h = if h_raw.is_finite() { h_raw.max(0.0) } else { 0.0 };
         let (ax, ay, _, _) = anchor_position(a, target, (w, h), bounds);
         let s = self.env.scale;
         let (ax, ay) = if ax.is_finite() && ay.is_finite() && s > 0.0 && s.is_finite() {
-            (grid(ax, s), grid(ay, s))
+            let (gx, gy) = (grid(ax, s), grid(ay, s));
+            if gx.is_finite() && gy.is_finite() { (gx, gy) } else { (ax, ay) }
         } else {
             (ax, ay)
         };
+        let (ax, ay) = (
+            if ax.is_finite() { ax } else { bounds[0] },
+            if ay.is_finite() { ay } else { bounds[1] },
+        );
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
+        let pivot = if pivot[0].is_finite() && pivot[1].is_finite() { pivot } else { [ax, ay] };
         let world = self.scene.world(self.tree.nodes[i].id).unwrap_or(p.rect);
+        let (wx, wy) = (
+            if world.x.is_finite() { world.x } else { 0.0 },
+            if world.y.is_finite() { world.y } else { 0.0 },
+        );
         (pinh.rigid, pcold.snap_steady, pcold.snap_contain, pcold.snap_offset, pcold.snap_layer, pcold.snap_parent) = ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], 0, None);
         pcold.clear_scroll_snap();
         // Snap the anchored overlay and its subtree as one rigid unit at (ax, ay) (for both k == 1
         // and scaled anchors) so its box, icons, shapes, and text baselines move by one shared
         // round([ax, ay] * s) shift across scroll, resize, zoom settle, and re-commits.
-        if ax.is_finite() && ay.is_finite() {
-            pinh.rigid = [ax, ay];
-        }
+        pinh.rigid = [ax, ay];
         if k == 1.0 {
-            (pinh.dx, pinh.dy) = (ax - world.x, ay - world.y);
+            let dx = ax - wx;
+            let dy = ay - wy;
+            (pinh.dx, pinh.dy) = (if dx.is_finite() { dx } else { 0.0 }, if dy.is_finite() { dy } else { 0.0 });
             (pcold.anchor, pcold.anchor_to) = ([0.0; 2], [0.0; 2]);
             pcold.still = (1.0, [0.0; 2], [0.0; 2]);
             pcold.held = (1.0, [0.0; 2], [0.0; 2]);
@@ -598,8 +696,10 @@ impl RuntimeCore {
             pinh.set_scale_tracked(false);
             return;
         }
-        pinh.dx = pivot[0] + (ax - pivot[0]) / k - world.x;
-        pinh.dy = pivot[1] + (ay - pivot[1]) / k - world.y;
+        let dx = pivot[0] + (ax - pivot[0]) / k - wx;
+        let dy = pivot[1] + (ay - pivot[1]) / k - wy;
+        pinh.dx = if dx.is_finite() { dx } else { 0.0 };
+        pinh.dy = if dy.is_finite() { dy } else { 0.0 };
         (pcold.anchor, pcold.anchor_to) = (pivot, pivot);
         // Text rasterizes as the anchor's does: crisp at the zoom once it rests.
         pinh.scale_motion = pinh.scale_motion.max(motion);

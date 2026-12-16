@@ -2,9 +2,10 @@
 //! exterior overlay invariance during `LayoutBoundary` remounts.
 
 use super::{
-    Anchor, CompactStyle, LayoutEngine, MIN_ZOOM, Measurement, Node, Side, anchor_bounds,
-    anchor_bounds_zoomed, anchor_index, anchor_position, boundary_index, inherited_zoom, length,
-    sticky, zoomed_gap, zoomed_rect,
+    Anchor, CompactStyle, LayoutEngine, Measurement, Node, Side, anchor_bounds,
+    anchor_bounds_zoomed, anchor_index, anchor_position, boundary_index, clean_viewport_bounds,
+    inherited_zoom, length, rect_all_finite, sanitize_gap, sanitize_zoom, sticky, zoomed_gap,
+    zoomed_rect,
 };
 
 /// The longest an `anchored_fit` overlay `len` long may be next to `t` inside `bounds`, or `None`
@@ -12,28 +13,39 @@ use super::{
 /// side's on a tie), a little short of it so [`anchor_position`] puts the bounded overlay on
 /// that side.
 pub(in crate::runtime) fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32> {
-    let margin = a.effective_margin();
-    let (before, after) = match a.side {
-        Side::Top | Side::Bottom => (t[1] - a.gap - (bounds[1] + margin), bounds[3] - margin - (t[3] + a.gap)),
-        Side::Left | Side::Right => (t[0] - a.gap - (bounds[0] + margin), bounds[2] - margin - (t[2] + a.gap)),
-    };
-    let (own, other) = if matches!(a.side, Side::Top | Side::Left) { (before, after) } else { (after, before) };
-    if len <= own || len <= other {
+    if !rect_all_finite(t) || !rect_all_finite(bounds) || len.is_nan() {
         return None;
     }
-    Some((own.max(other) - 0.5).floor().max(0.0))
+    let margin = a.effective_margin();
+    let gap = sanitize_gap(a.gap);
+    let (before, after) = match a.side {
+        Side::Top | Side::Bottom => (t[1] - gap - (bounds[1] + margin), bounds[3] - margin - (t[3] + gap)),
+        Side::Left | Side::Right => (t[0] - gap - (bounds[0] + margin), bounds[2] - margin - (t[2] + gap)),
+    };
+    let (own, other) = if matches!(a.side, Side::Top | Side::Left) { (before, after) } else { (after, before) };
+    if own.is_nan() || other.is_nan() || len <= own || len <= other {
+        return None;
+    }
+    let bound = (own.max(other) - 0.5).floor().max(0.0);
+    bound.is_finite().then_some(bound)
 }
 
 /// The longest an `anchored_fit` overlay `cross_len` long may be along the cross axis inside
 /// `bounds`, or `None` when it already fits with the anchor's margin on both ends.
 pub(in crate::runtime) fn cross_fit_bound(a: &Anchor, cross_len: f32, bounds: [f32; 4]) -> Option<f32> {
+    if !rect_all_finite(bounds) || cross_len.is_nan() {
+        return None;
+    }
     let margin = a.effective_margin();
     let room = match a.side {
         Side::Top | Side::Bottom => bounds[2] - bounds[0] - 2.0 * margin,
         Side::Left | Side::Right => bounds[3] - bounds[1] - 2.0 * margin,
     };
+    if room.is_nan() {
+        return None;
+    }
     let room = room.max(0.0);
-    if cross_len <= room {
+    if !room.is_finite() || cross_len <= room {
         return None;
     }
     Some(room.floor().max(0.0))
@@ -77,7 +89,7 @@ impl Measurement<'_> {
         for (i, n) in nodes.iter().enumerate() {
             let Some(a) = n.above.as_ref().filter(|a| a.fit) else { continue };
             let inset_win = self.anchor_window_bounds(false);
-            let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+            let win = if a.backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
             let (target, k) = if a.rect.is_some() {
                 let Some(t) = a.explicit_target() else { continue };
                 (t, 1.0)
@@ -85,33 +97,39 @@ impl Measurement<'_> {
                 let Some(j) = anchor_index(nodes, i, a) else { continue };
                 let raw = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win);
                 // It draws `k` times its layout size beside where the anchor draws.
-                let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
+                let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
                 let target = if k == 1.0 { raw } else { zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, raw, self.viewport, inset_win) };
                 (target, k)
             };
+            if !rect_all_finite(target) { continue; }
             let b = boundary_index(nodes, i);
             let bounds = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
+            if !rect_all_finite(bounds) { continue; }
             let zoomed;
-            let a = if k == 1.0 { a } else { zoomed = zoomed_gap(a, k); &zoomed };
+            let a = if k == 1.0 && a.gap.is_finite() { a } else { zoomed = zoomed_gap(a, k); &zoomed };
             let vertical = matches!(a.side, Side::Top | Side::Bottom);
             let (main_len, cross_len) = if vertical { (n.local.h, n.local.w) } else { (n.local.w, n.local.h) };
-            let main_bound = fit_bound(a, target, main_len * k, bounds);
-            let cross_bound = cross_fit_bound(a, cross_len * k, bounds);
+            let main_bound = fit_bound(a, target, main_len * k, bounds)
+                .map(|bound| bound / k)
+                .filter(|v| v.is_finite());
+            let cross_bound = cross_fit_bound(a, cross_len * k, bounds)
+                .map(|bound| bound / k)
+                .filter(|v| v.is_finite());
             if main_bound.is_none() && cross_bound.is_none() { continue; }
             let mut style = taffy.style(n.taffy).clone();
             saved.push((i, style.clone()));
             if let Some(bound) = main_bound {
                 if vertical {
-                    clamp_max_height(&mut style, bound / k);
+                    clamp_max_height(&mut style, bound);
                 } else {
-                    clamp_max_width(&mut style, bound / k);
+                    clamp_max_width(&mut style, bound);
                 }
             }
             if let Some(bound) = cross_bound {
                 if vertical {
-                    clamp_max_width(&mut style, bound / k);
+                    clamp_max_width(&mut style, bound);
                 } else {
-                    clamp_max_height(&mut style, bound / k);
+                    clamp_max_height(&mut style, bound);
                 }
             }
             taffy.set_style_and_mark_ancestors(
@@ -139,7 +157,7 @@ impl Measurement<'_> {
         let n = &nodes[i];
         let inset_win = self.anchor_window_bounds(false);
         let win = if a.backdrop {
-            [0.0, 0.0, self.viewport.0, self.viewport.1]
+            clean_viewport_bounds(self.viewport)
         } else {
             inset_win
         };
@@ -185,9 +203,19 @@ impl Measurement<'_> {
             )
         };
         let (w, h) = (n.local.w, n.local.h);
-        let (ax, ay, mut side, mut align) = anchor_position(a, target, (w, h), bounds);
+        if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
+            return is_suppressed(n);
+        }
+        let clean_a;
+        let a_base = if a.gap.is_finite() {
+            a
+        } else {
+            clean_a = zoomed_gap(a, 1.0);
+            &clean_a
+        };
+        let (ax, ay, mut side, mut align) = anchor_position(a_base, target, (w, h), bounds);
         let k = if key_j.is_some() {
-            inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM)
+            sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale))
         } else {
             1.0
         };
@@ -211,8 +239,15 @@ impl Measurement<'_> {
                 self.viewport,
                 win,
             );
-            let za = zoomed_gap(a, k);
-            (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
+            if rect_all_finite(zt) && rect_all_finite(zb) {
+                let za = zoomed_gap(a, k);
+                let (zw, zh) = (w * k, h * k);
+                let scaled = (
+                    if zw.is_finite() { zw.max(0.0) } else { 0.0 },
+                    if zh.is_finite() { zh.max(0.0) } else { 0.0 },
+                );
+                (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
+            }
         }
         let (px, py) = n
             .parent()
@@ -256,8 +291,11 @@ impl Measurement<'_> {
                 self.viewport,
                 win,
             );
+            if !rect_all_finite(fit_target) || !rect_all_finite(fit_bounds) {
+                return true;
+            }
             let zoomed;
-            let fa = if k == 1.0 {
+            let fa = if k == 1.0 && a.gap.is_finite() {
                 a
             } else {
                 zoomed = zoomed_gap(a, k);
@@ -265,8 +303,8 @@ impl Measurement<'_> {
             };
             let vertical = matches!(fa.side, Side::Top | Side::Bottom);
             let (main_len, cross_len) = if vertical { (h, w) } else { (w, h) };
-            if fit_bound(fa, fit_target, main_len * k, fit_bounds).is_some()
-                || cross_fit_bound(fa, cross_len * k, fit_bounds).is_some()
+            if fit_bound(fa, fit_target, main_len * k, fit_bounds).is_some_and(|bound| (bound / k).is_finite())
+                || cross_fit_bound(fa, cross_len * k, fit_bounds).is_some_and(|bound| (bound / k).is_finite())
             {
                 return false;
             }
