@@ -621,7 +621,7 @@ fn adversarial_unclosed_refdef_title_before_delimiter_lines_stays_linear() {
     let drained_parser = Parser::new_ext(drained, Options::ENABLE_TABLES);
     let b_def = drained_parser.reference_definitions().get("b").expect("drained follow-up refdef");
     assert_eq!(b_def.dest.as_ref(), "/3");
-    assert_eq!(b_def.title.as_deref(), Some("open\n| - | - |"));
+    assert_eq!(b_def.title.as_deref(), Some("open\n| - | - |\n"));
 
     // A destination placed on the line after `[a]:` survives an intermediate 2-column delimiter.
     let next_line_dest = "[a]:\n|---|---|\n";

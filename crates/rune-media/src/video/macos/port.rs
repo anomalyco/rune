@@ -105,6 +105,7 @@ impl Port for Av<'_> {
             mtm,
         )?;
         if shared.kind == Kind::Video && self.native.pip.is_interested() {
+            #[cfg_attr(not(target_os = "macos"), allow(dropping_copy_types))]
             drop(pip::attach_to_objects(shared, &self.native.pip, &mut objects, None, mtm));
         }
         let mut player = Player::new(objects, is_local);
