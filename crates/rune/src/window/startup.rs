@@ -405,7 +405,7 @@ impl Windows {
 
     /// Builds and connects any overlays queued through `AppHandle::overlay`.
     fn connect_requested_overlays(&mut self, event_loop: &ActiveEventLoop) {
-        if self.factory.is_some() || !crate::runtime::hooks::overlay_registered() {
+        if self.factory.is_some() || !crate::overlay::runtime_hooks::overlay_registered() {
             return;
         }
         drain_overlay_batches(
@@ -421,7 +421,7 @@ impl Windows {
         overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
         event_loop: &ActiveEventLoop,
     ) {
-        if overlays.is_empty() || !crate::runtime::hooks::overlay_registered() {
+        if overlays.is_empty() || !crate::overlay::runtime_hooks::overlay_registered() {
             return;
         }
         self.session_lock.poll(event_loop);
@@ -438,7 +438,7 @@ impl Windows {
         #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         let inspect_active = false;
         let session_lock = &mut self.session_lock;
-        crate::runtime::hooks::connect_overlay_batch(
+        crate::overlay::runtime_hooks::connect_overlay_batch(
             overlays,
             &mut self.hosts,
             &mut self.free_overlay_slots,

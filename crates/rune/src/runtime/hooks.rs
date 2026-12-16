@@ -20,8 +20,6 @@ use super::*;
 mod edit;
 mod grid;
 mod icon;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-mod overlay;
 mod selection;
 mod shader;
 mod shell;
@@ -67,16 +65,6 @@ pub(in crate::runtime) use icon::{
 pub(in crate::runtime) use icon::{icon_kind, icon_kind_source};
 #[cfg(any(feature = "retained-paint", test))]
 pub(in crate::runtime) use icon::{icon_slots_ready, predict_icon_slots, sample_icon_slots};
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use overlay::overlay;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) use overlay::{
-    connect_overlay_batch, has_pending_overlays, overlay_registered, take_pending_overlays,
-};
-// Kept until `runtime/hooks/overlay.rs` is removed alongside the remaining overlay shim callers.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[allow(unused_imports)]
-pub(crate) use overlay::register_overlay;
 #[cfg(test)]
 pub(crate) use paint::native_view::native_view_paint_hook_registered;
 pub(crate) use paint::native_view::register_native_view_paint;

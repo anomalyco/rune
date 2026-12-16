@@ -142,10 +142,10 @@ impl AnyHost for Host {
     fn as_inspect_host(&mut self) -> Option<&mut Host> { Some(self) }
     fn as_inspect_host_ref(&self) -> Option<&Host> { Some(self) }
     fn has_pending_overlays(&self) -> bool {
-        crate::runtime::hooks::has_pending_overlays(&self.shared)
+        crate::overlay::runtime_hooks::has_pending_overlays(&self.shared)
     }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
-        crate::runtime::hooks::take_pending_overlays(&self.shared, &self.overlay_defaults)
+        crate::overlay::runtime_hooks::take_pending_overlays(&self.shared, &self.overlay_defaults)
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
