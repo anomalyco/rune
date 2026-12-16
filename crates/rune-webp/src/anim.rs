@@ -1,0 +1,475 @@
+//! Streaming `ANIM` / `ANMF` animated WebP frame decoder and canvas compositor
+//! (RFC 9649 Sections 2.7.1.1 and 2.7.1.2).
+
+use alloc::vec::Vec;
+
+use crate::error::{ChunkBudget, DecodeLimits, WebpError, try_alloc_filled};
+use crate::riff::{
+    Bitstream, ChunkIter, ParsedPayload, WebpInfo, parse_container, validate_anmf_bounds,
+};
+use crate::{AlphaMode, decode_bitstream_rgba8, premultiply_rgba8, vp8, vp8l};
+
+/// Frame blending method from an `ANMF` header (RFC 9649 Section 2.7.1.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendOp {
+    /// Non-premultiplied Porter-Duff source-over alpha blending (wire bit `0`).
+    Alpha,
+    /// Overwrite destination pixels directly without blending (wire bit `1`).
+    None,
+}
+
+/// Frame disposal method from an `ANMF` header (RFC 9649 Section 2.7.1.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisposeOp {
+    /// Leave the canvas unmodified after displaying this frame (wire bit `0`).
+    None,
+    /// Clear this frame's rectangle to the background color before drawing the next frame (`1`).
+    Background,
+}
+
+/// Descriptor for one decoded `ANMF` sub-frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameInfo {
+    /// Horizontal offset on the canvas in pixels (always even, `frame_x * 2`).
+    pub x: u32,
+    /// Vertical offset on the canvas in pixels (always even, `frame_y * 2`).
+    pub y: u32,
+    /// Sub-frame width in pixels (`>= 1`).
+    pub width: u32,
+    /// Sub-frame height in pixels (`>= 1`).
+    pub height: u32,
+    /// Display duration in milliseconds.
+    pub duration_ms: u32,
+    /// Blending mode applied when compositing this sub-frame onto the canvas.
+    pub blend: BlendOp,
+    /// Disposal action applied to this sub-frame's rectangle after it is displayed.
+    pub dispose: DisposeOp,
+}
+
+/// One decoded raw `ANMF` sub-frame (not composited onto the full canvas).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedFrame {
+    /// Geometry, timing, blending, and disposal metadata for this sub-frame.
+    pub info: FrameInfo,
+    /// Straight-alpha packed `RGBA8` pixels of length `info.width * info.height * 4`.
+    pub pixels: Vec<u8>,
+}
+
+/// One composited full-canvas animation frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompositedFrame {
+    /// Canvas width in pixels.
+    pub width: u32,
+    /// Canvas height in pixels.
+    pub height: u32,
+    /// Display duration in milliseconds.
+    pub duration_ms: u32,
+    /// Packed `RGBA8` pixels of length `width * height * 4`.
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FrameRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DecoderState {
+    Start,
+    Ready,
+    PendingDispose(FrameRect),
+    Done,
+}
+
+/// Lazy, streaming frame-by-frame decoder for animated WebP (`VP8X` + `ANIM` + `ANMF`).
+///
+/// Call [`Self::next_frame`] to iterate raw decoded sub-frames, or [`Self::next_composited`] /
+/// [`Self::read_frame_rgba8`] to composite frames onto the canvas with RFC 9649 blending and
+/// disposal rules.
+#[derive(Clone, Debug)]
+pub struct AnimDecoder<'a> {
+    info: WebpInfo,
+    limits: DecodeLimits,
+    chunk_budget: ChunkBudget,
+    iter: ChunkIter<'a>,
+    background: [u8; 4],
+    canvas: Vec<u8>,
+    frame_scratch: Vec<u8>,
+    state: DecoderState,
+}
+
+impl<'a> AnimDecoder<'a> {
+    /// Opens an animated WebP stream and validates its container, `ANIM` header, and `ANMF` rects.
+    ///
+    /// Returns [`WebpError::InvalidAnimation`] if the image is not animated.
+    pub fn new(bytes: &'a [u8], limits: DecodeLimits) -> Result<Self, WebpError> {
+        let parsed = parse_container(bytes, limits, true)?;
+        let ParsedPayload::Animated { body, after_vp8x_budget } = parsed.payload else {
+            return Err(WebpError::InvalidAnimation);
+        };
+        let background = parsed.info.background_color;
+        Ok(Self {
+            info: parsed.info,
+            limits,
+            chunk_budget: after_vp8x_budget,
+            iter: ChunkIter::new(body),
+            background,
+            canvas: Vec::new(),
+            frame_scratch: Vec::new(),
+            state: DecoderState::Start,
+        })
+    }
+
+    /// Returns parsed container metadata and animation header fields.
+    #[inline]
+    pub fn info(&self) -> &WebpInfo {
+        &self.info
+    }
+
+    /// Overrides the `[R, G, B, A]` background color used to clear the initial canvas and
+    /// `DisposeOp::Background` rectangles.
+    ///
+    /// Browsers and callers such as `rune-image` commonly override this to `[0, 0, 0, 0]`.
+    #[inline]
+    pub fn set_background_color(&mut self, rgba: [u8; 4]) {
+        self.background = rgba;
+    }
+
+    /// Decodes the next raw `ANMF` sub-frame into a newly allocated straight-alpha `RGBA8` buffer
+    /// without advancing or allocating the compositor canvas.
+    pub fn next_frame(&mut self) -> Option<Result<DecodedFrame, WebpError>> {
+        match self.state {
+            DecoderState::Done => return None,
+            DecoderState::Start | DecoderState::Ready | DecoderState::PendingDispose(_) => {}
+        }
+        let (frame_info, payload) = match self.pull_next_anmf() {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                self.state = DecoderState::Done;
+                return None;
+            }
+            Err(e) => {
+                self.state = DecoderState::Done;
+                return Some(Err(e));
+            }
+        };
+        let len = match self.limits.check_image_bytes(frame_info.width, frame_info.height, 4) {
+            Ok(n) => n,
+            Err(e) => {
+                self.state = DecoderState::Done;
+                return Some(Err(e));
+            }
+        };
+        let mut pixels = match try_alloc_filled(len, 0u8, self.limits.max_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                self.state = DecoderState::Done;
+                return Some(Err(e));
+            }
+        };
+        if let Err(e) = decode_anmf_payload(
+            payload,
+            frame_info.width,
+            frame_info.height,
+            self.limits,
+            &mut self.chunk_budget,
+            &mut pixels,
+        ) {
+            self.state = DecoderState::Done;
+            return Some(Err(e));
+        }
+        Some(Ok(DecodedFrame { info: frame_info, pixels }))
+    }
+
+    /// Decodes and composites the next frame into caller-supplied `dst` (`width * height * 4`
+    /// bytes) using `alpha_mode`, returning `Ok(Some(duration_ms))` or `Ok(None)` when exhausted.
+    ///
+    /// An `InvalidBufferLength` mismatch leaves decoder state untouched; any subsequent decode or
+    /// allocation error transitions the decoder to its terminal state so later calls return
+    /// `Ok(None)` rather than skipping a frame or compositing onto stale canvas pixels.
+    pub fn read_frame_into(
+        &mut self,
+        dst: &mut [u8],
+        alpha_mode: AlphaMode,
+    ) -> Result<Option<u32>, WebpError> {
+        let canvas_len = self.limits.check_image_bytes(self.info.width, self.info.height, 4)?;
+        if dst.len() != canvas_len {
+            return Err(WebpError::InvalidBufferLength { expected: canvas_len, actual: dst.len() });
+        }
+        if matches!(self.state, DecoderState::Done) {
+            return Ok(None);
+        }
+        match self.read_frame_into_inner(dst, alpha_mode, canvas_len) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.state = DecoderState::Done;
+                Err(e)
+            }
+        }
+    }
+
+    fn read_frame_into_inner(
+        &mut self,
+        dst: &mut [u8],
+        alpha_mode: AlphaMode,
+        canvas_len: usize,
+    ) -> Result<Option<u32>, WebpError> {
+        let Some((frame_info, payload)) = self.pull_next_anmf()? else {
+            self.state = DecoderState::Done;
+            return Ok(None);
+        };
+
+        // Ensure canvas is allocated and initialized on first composited frame.
+        if self.canvas.is_empty() {
+            self.canvas = try_alloc_filled(canvas_len, 0u8, self.limits.max_bytes)?;
+            fill_rgba(&mut self.canvas, self.background);
+        } else if let DecoderState::PendingDispose(rect) = self.state {
+            fill_rect(&mut self.canvas, self.info.width, rect, self.background);
+        }
+
+        let frame_len = self.limits.check_image_bytes(frame_info.width, frame_info.height, 4)?;
+        if self.frame_scratch.len() < frame_len {
+            self.frame_scratch = try_alloc_filled(frame_len, 0u8, self.limits.max_bytes)?;
+        }
+        let sub = &mut self.frame_scratch[..frame_len];
+        decode_anmf_payload(
+            payload,
+            frame_info.width,
+            frame_info.height,
+            self.limits,
+            &mut self.chunk_budget,
+            sub,
+        )?;
+
+        composite_rect(&mut self.canvas, self.info.width, frame_info, sub);
+
+        self.state = match frame_info.dispose {
+            DisposeOp::None => DecoderState::Ready,
+            DisposeOp::Background => DecoderState::PendingDispose(FrameRect {
+                x: frame_info.x,
+                y: frame_info.y,
+                w: frame_info.width,
+                h: frame_info.height,
+            }),
+        };
+
+        dst.copy_from_slice(&self.canvas);
+        if alpha_mode == AlphaMode::Premultiplied {
+            premultiply_rgba8(dst);
+        }
+        Ok(Some(frame_info.duration_ms))
+    }
+
+    /// Decodes and composites the next full-canvas frame into a newly allocated `RGBA8` buffer.
+    pub fn next_composited(
+        &mut self,
+        alpha_mode: AlphaMode,
+    ) -> Option<Result<CompositedFrame, WebpError>> {
+        if matches!(self.state, DecoderState::Done) {
+            return None;
+        }
+        let canvas_len = match self.limits.check_image_bytes(self.info.width, self.info.height, 4) {
+            Ok(n) => n,
+            Err(e) => {
+                self.state = DecoderState::Done;
+                return Some(Err(e));
+            }
+        };
+        let mut pixels = match try_alloc_filled(canvas_len, 0u8, self.limits.max_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                self.state = DecoderState::Done;
+                return Some(Err(e));
+            }
+        };
+        match self.read_frame_into(&mut pixels, alpha_mode) {
+            Ok(Some(duration_ms)) => Some(Ok(CompositedFrame {
+                width: self.info.width,
+                height: self.info.height,
+                duration_ms,
+                pixels,
+            })),
+            Ok(None) => None,
+            Err(e) => {
+                self.state = DecoderState::Done;
+                Some(Err(e))
+            }
+        }
+    }
+
+    fn pull_next_anmf(&mut self) -> Result<Option<(FrameInfo, &'a [u8])>, WebpError> {
+        pull_next_anmf_from(&mut self.iter, self.info.width, self.info.height, self.limits, &mut self.chunk_budget)
+    }
+}
+
+/// Decodes and composites only the first `ANMF` frame into `dst` without cloning `WebpInfo`
+/// metadata (`ICCP` / `EXIF`) or retaining a separate compositor canvas when full-frame.
+pub(crate) fn decode_first_frame_into(
+    canvas_w: u32,
+    canvas_h: u32,
+    background: [u8; 4],
+    body: &[u8],
+    limits: DecodeLimits,
+    mut budget: ChunkBudget,
+    alpha_mode: AlphaMode,
+    dst: &mut [u8],
+) -> Result<(), WebpError> {
+    let mut iter = ChunkIter::new(body);
+    let (info, payload) = pull_next_anmf_from(&mut iter, canvas_w, canvas_h, limits, &mut budget)?
+        .ok_or(WebpError::MissingData)?;
+    let frame_len = limits.check_image_bytes(info.width, info.height, 4)?;
+    if info.x == 0 && info.y == 0 && info.width == canvas_w && info.height == canvas_h && info.blend == BlendOp::None {
+        decode_anmf_payload(payload, info.width, info.height, limits, &mut budget, dst)?;
+    } else {
+        fill_rgba(dst, background);
+        let mut sub = try_alloc_filled(frame_len, 0u8, limits.max_bytes)?;
+        decode_anmf_payload(payload, info.width, info.height, limits, &mut budget, &mut sub)?;
+        composite_rect(dst, canvas_w, info, &sub);
+    }
+    if alpha_mode == AlphaMode::Premultiplied {
+        premultiply_rgba8(dst);
+    }
+    Ok(())
+}
+
+fn pull_next_anmf_from<'a>(
+    iter: &mut ChunkIter<'a>,
+    canvas_w: u32,
+    canvas_h: u32,
+    limits: DecodeLimits,
+    budget: &mut ChunkBudget,
+) -> Result<Option<(FrameInfo, &'a [u8])>, WebpError> {
+    while let Some(chunk) = iter.next_chunk(budget)? {
+        if &chunk.fourcc != b"ANMF" {
+            continue;
+        }
+        let (x, y, width, height, duration_ms, flags) =
+            validate_anmf_bounds(chunk.payload, canvas_w, canvas_h, limits)?;
+        let blend = if (flags & 0x02) != 0 { BlendOp::None } else { BlendOp::Alpha };
+        let dispose = if (flags & 0x01) != 0 { DisposeOp::Background } else { DisposeOp::None };
+        let info = FrameInfo { x, y, width, height, duration_ms, blend, dispose };
+        return Ok(Some((info, &chunk.payload[16..])));
+    }
+    Ok(None)
+}
+
+fn decode_anmf_payload(
+    sub_bytes: &[u8],
+    width: u32,
+    height: u32,
+    limits: DecodeLimits,
+    budget: &mut ChunkBudget,
+    dst: &mut [u8],
+) -> Result<(), WebpError> {
+    let mut iter = ChunkIter::new(sub_bytes);
+    let mut alpha: Option<&[u8]> = None;
+    let mut stream: Option<Bitstream<'_>> = None;
+
+    while let Some(chunk) = iter.next_chunk(budget)? {
+        match &chunk.fourcc {
+            b"ALPH" => {
+                if alpha.is_some() || stream.is_some() {
+                    return Err(WebpError::InvalidAnimation);
+                }
+                alpha = Some(chunk.payload);
+            }
+            b"VP8 " => {
+                if stream.is_some() {
+                    return Err(WebpError::InvalidAnimation);
+                }
+                let hdr = vp8::parse_header(chunk.payload, limits)?;
+                if hdr.width != width || hdr.height != height {
+                    return Err(WebpError::InvalidDimensions);
+                }
+                stream = Some(Bitstream::Vp8 { alpha: alpha.take(), data: chunk.payload });
+            }
+            b"VP8L" => {
+                if stream.is_some() || alpha.is_some() {
+                    return Err(WebpError::InvalidAnimation);
+                }
+                let hdr = vp8l::parse_header(chunk.payload, limits)?;
+                if hdr.width != width || hdr.height != height {
+                    return Err(WebpError::InvalidDimensions);
+                }
+                stream = Some(Bitstream::Vp8l(chunk.payload));
+            }
+            _ => {}
+        }
+    }
+    if alpha.is_some() {
+        return Err(WebpError::InvalidAnimation);
+    }
+    let bs = stream.ok_or(WebpError::MissingData)?;
+    decode_bitstream_rgba8(bs, width, height, limits, dst)
+}
+
+fn fill_rgba(buf: &mut [u8], color: [u8; 4]) {
+    for px in buf.chunks_exact_mut(4) {
+        px.copy_from_slice(&color);
+    }
+}
+
+fn fill_rect(canvas: &mut [u8], canvas_w: u32, rect: FrameRect, color: [u8; 4]) {
+    let cw = canvas_w as usize;
+    let rx = rect.x as usize;
+    let ry = rect.y as usize;
+    let rw = rect.w as usize;
+    let rh = rect.h as usize;
+    for row in 0..rh {
+        let start = ((ry + row) * cw + rx) * 4;
+        fill_rgba(&mut canvas[start..start + rw * 4], color);
+    }
+}
+
+fn composite_rect(canvas: &mut [u8], canvas_w: u32, info: FrameInfo, src: &[u8]) {
+    let cw = canvas_w as usize;
+    let fx = info.x as usize;
+    let fy = info.y as usize;
+    let fw = info.width as usize;
+    let fh = info.height as usize;
+
+    for row in 0..fh {
+        let dst_start = ((fy + row) * cw + fx) * 4;
+        let src_start = row * fw * 4;
+        let dst_row = &mut canvas[dst_start..dst_start + fw * 4];
+        let src_row = &src[src_start..src_start + fw * 4];
+        match info.blend {
+            BlendOp::None => dst_row.copy_from_slice(src_row),
+            BlendOp::Alpha => {
+                for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    blend_over(d, s);
+                }
+            }
+        }
+    }
+}
+
+/// Non-premultiplied Porter-Duff source-over blending (RFC 9649 Section 2.7.1.2).
+#[inline]
+fn blend_over(dst: &mut [u8], src: &[u8]) {
+    let sa = u32::from(src[3]);
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let da = u32::from(dst[3]);
+    if da == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let da_eff = da * (255 - sa);
+    let out_a_255 = sa * 255 + da_eff;
+    let out_a = (out_a_255 + 127) / 255;
+    let half = out_a_255 / 2;
+    let sa_255 = sa * 255;
+    dst[0] = ((u32::from(src[0]) * sa_255 + u32::from(dst[0]) * da_eff + half) / out_a_255) as u8;
+    dst[1] = ((u32::from(src[1]) * sa_255 + u32::from(dst[1]) * da_eff + half) / out_a_255) as u8;
+    dst[2] = ((u32::from(src[2]) * sa_255 + u32::from(dst[2]) * da_eff + half) / out_a_255) as u8;
+    dst[3] = out_a as u8;
+}
