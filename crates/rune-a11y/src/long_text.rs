@@ -192,7 +192,7 @@ fn nth_newline_after(s: &str, from: usize, limit: usize, nth: usize, marks: &[Ma
     let m_from = marks.partition_point(|m| m.byte <= from).saturating_sub(1);
     let base_nl =
         marks[m_from].newlines + s.get(marks[m_from].byte..from).map_or(0, count_newlines_slice);
-    let target_nl = base_nl + nth + 1;
+    let target_nl = base_nl.checked_add(nth)?.checked_add(1)?;
     let m_hit = marks.partition_point(|m| m.newlines < target_nl).saturating_sub(1);
     let scan_start = marks[m_hit].byte.max(from);
     if scan_start >= limit {
