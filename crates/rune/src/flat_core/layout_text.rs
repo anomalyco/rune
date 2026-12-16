@@ -5,9 +5,11 @@ use std::ops::Range;
 
 use rune_core::Color;
 #[cfg(feature = "text-system")]
-use rune_core::tok::Family;
+use rune_core::tok::{Family, TextStyle};
 #[cfg(feature = "text-system")]
-use rune_el::{Align, TextSpec};
+use rune_el::Align;
+#[cfg(feature = "text-system")]
+use rune_el::el::TextSpec;
 use rune_layout::{AvailableSpace, LayoutStore, Size, SlotId, compute_leaf_layout};
 use rune_paint::{Instance, KIND_RECT, NO_CLIP};
 #[cfg(feature = "text-system")]
@@ -189,6 +191,8 @@ pub(crate) struct FlatLayoutText {
     slots: Vec<SlotId>,
     child_buf: Vec<SlotId>,
     #[cfg(feature = "text-system")]
+    insets: Vec<[f32; 4]>,
+    #[cfg(feature = "text-system")]
     text: TextState,
     pub(crate) atlas: ShelfAtlas,
 }
@@ -222,9 +226,15 @@ impl FlatLayoutText {
         });
         #[cfg(feature = "text-system")]
         text.shaped.retain(|(k, _, _)| scene.key_hash.contains(k));
+        #[cfg(feature = "text-system")]
+        self.insets.resize(scene.len(), [0.0; 4]);
         for i in 0..scene.len() {
             let b = self.store.box_layout(self.slots[i]);
             scene.local_rect[i] = [b.x, b.y, b.w, b.h];
+            #[cfg(feature = "text-system")]
+            {
+                self.insets[i] = b.inset;
+            }
         }
     }
 
@@ -265,8 +275,28 @@ impl FlatLayoutText {
         srgb: bool,
         out: &mut DrawList,
     ) {
-        out.clear();
         let sc = pos(scale, 1.0);
+        // Restart once against a cleared atlas on mid-frame overflow so earlier emitted glyph UVs
+        // are never invalidated in place; a second overflow skips further uncached glyphs.
+        if !self.emit_pass(scene, sc, srgb, out, true) {
+            self.atlas.clear();
+            #[cfg(feature = "text-system")]
+            self.text.glyphs.clear();
+            self.emit_pass(scene, sc, srgb, out, false);
+        }
+    }
+
+    fn emit_pass(
+        &mut self,
+        scene: &FlatScene,
+        sc: f32,
+        srgb: bool,
+        out: &mut DrawList,
+        allow_retry: bool,
+    ) -> bool {
+        out.clear();
+        #[cfg(not(feature = "text-system"))]
+        let _ = allow_retry;
         let pm = |c: Color, o: f32| if srgb { c.premul_srgb(o) } else { c.premul(o) };
         let sclip = |c: [f32; 4]| {
             if c[0] <= NO_CLIP[0] && c[1] <= NO_CLIP[1] && c[2] >= NO_CLIP[2] && c[3] >= NO_CLIP[3]
@@ -336,13 +366,28 @@ impl FlatLayoutText {
             if let Some(spec) = scene.text[i].as_deref() {
                 let ic = sclip(scene.clip_rect[i]);
                 if ic[2] > ic[0] && ic[3] > ic[1] && spec.color.a * op > 0.0 {
-                    let mw = spec.wrap.then_some(scene.world_rect[i][2].max(0.0));
-                    let ctx = (r, ic, pm(spec.color, op), sc);
-                    self.text
-                        .emit(scene.key_hash[i], spec, mw, ctx, &mut self.atlas, out);
+                    let inset = self.insets.get(i).copied().unwrap_or([0.0; 4]);
+                    let wr = scene.world_rect[i];
+                    let inner_w_pt = (wr[2] - inset[0] - inset[2]).max(0.0);
+                    let eb = EmitBox {
+                        origin_px: [(wr[0] + inset[0]) * sc, (wr[1] + inset[1]) * sc],
+                        width_px: inner_w_pt * sc,
+                        clip_px: ic,
+                        fill: pm(spec.color, op),
+                        scale: sc,
+                        allow_overflow: allow_retry,
+                    };
+                    let mw = spec.wrap.then_some(inner_w_pt);
+                    if !self
+                        .text
+                        .emit(scene.key_hash[i], spec, mw, eb, &mut self.atlas, out)
+                    {
+                        return false;
+                    }
                 }
             }
         }
+        true
     }
 }
 
@@ -361,6 +406,41 @@ fn rect_inst(rect: [f32; 4], radii: [f32; 4], fill: [f32; 4], clip: [f32; 4]) ->
         clip,
         fade: [0; 4],
     }
+}
+
+#[cfg(feature = "text-system")]
+struct EmitBox {
+    origin_px: [f32; 2],
+    width_px: f32,
+    clip_px: [f32; 4],
+    fill: [f32; 4],
+    scale: f32,
+    allow_overflow: bool,
+}
+
+#[cfg(feature = "text-system")]
+fn line_height_and_baseline(sl: &ShapedLine, ts: TextStyle, size_px: f32, sc: f32) -> (f32, f32) {
+    // Matches `crates/rune-text/src/lite_api/shaping.rs:64-78`.
+    let fallback_lh = (ts.line_px() * sc).max(size_px);
+    let lh = if ts.line_height.is_finite() && ts.line_height > 0.0 {
+        ts.line_height * sc
+    } else if sl.line_height > 0.0 {
+        sl.line_height
+    } else {
+        (sl.ascent + sl.descent).max(fallback_lh)
+    };
+    let ascent = if sl.ascent > 0.0 {
+        sl.ascent
+    } else {
+        size_px * 0.8
+    };
+    let descent = if sl.descent > 0.0 {
+        sl.descent
+    } else {
+        size_px * 0.2
+    };
+    let leading = (lh - (ascent + descent)).max(0.0);
+    (lh, leading * 0.5 + ascent)
 }
 
 #[cfg(feature = "text-system")]
@@ -452,13 +532,9 @@ impl TextState {
             AvailableSpace::MaxContent => None,
         };
         let p = self.shape(k, spec, sc, if spec.wrap { kw.or(av) } else { None });
+        let px = (pos(spec.style.size, 14.0) * sc).max(1.0);
         let (w, h) = self.shaped[p].2.iter().fold((0.0f32, 0.0f32), |(w, h), l| {
-            let def_lh = l.line_height.max(l.ascent + l.descent);
-            let lh = if spec.style.line_height > 0.0 {
-                spec.style.line_height * sc
-            } else {
-                def_lh
-            };
+            let (lh, _) = line_height_and_baseline(l, spec.style, px, sc);
             (w.max(l.width), h + lh)
         });
         Size::new(
@@ -472,25 +548,31 @@ impl TextState {
         key: u64,
         spec: &TextSpec,
         mw: Option<f32>,
-        (r, cl, f, sc): ([f32; 4], [f32; 4], [f32; 4], f32),
+        eb: EmitBox,
         atlas: &mut ShelfAtlas,
         out: &mut DrawList,
-    ) {
-        let p = self.shape(key, spec, sc, mw);
+    ) -> bool {
+        let p = self.shape(key, spec, eb.scale, mw);
         let lines = core::mem::take(&mut self.shaped[p].2);
         if !lines.is_empty() {
             let mut st = [0u32; 16];
-            st[..4].copy_from_slice(&f.map(f32::to_bits));
-            st[4..8].copy_from_slice(&cl.map(f32::to_bits));
+            st[..4].copy_from_slice(&eb.fill.map(f32::to_bits));
+            st[4..8].copy_from_slice(&eb.clip_px.map(f32::to_bits));
             st[12] = 1.0f32.to_bits();
             let (blk, si) = out.intern_style(st);
-            let px = (pos(spec.style.size, 14.0) * sc).max(1.0);
+            let px = (pos(spec.style.size, 14.0) * eb.scale).max(1.0);
+            let mut line_y = 0.0f32;
             for l in &lines {
+                let (lh, base_off) = line_height_and_baseline(l, spec.style, px, eb.scale);
+                let base_y = eb.origin_px[1] + line_y + base_off;
+                let line_base = l.baseline_y;
+                line_y += lh;
                 let dx = match spec.align {
                     Align::Start => 0.0,
-                    Align::Center => ((r[2] - l.width) * 0.5).max(0.0),
-                    Align::End => (r[2] - l.width).max(0.0),
+                    Align::Center => ((eb.width_px - l.width) * 0.5).max(0.0),
+                    Align::End => (eb.width_px - l.width).max(0.0),
                 };
+                let line_x = eb.origin_px[0] + dx;
                 for g in &l.glyphs {
                     let gk = (g.font_id, g.glyph_id, pos(g.em_size, px).to_bits());
                     let hit = self
@@ -512,12 +594,19 @@ impl TextState {
                             } else if let Some(u) = atlas.alloc(m.width, m.height, &m.pixels) {
                                 u
                             } else {
-                                atlas.clear();
-                                self.glyphs.clear();
-                                let Some(u) = atlas.alloc(m.width, m.height, &m.pixels) else {
-                                    continue;
-                                };
-                                u
+                                let fits_empty =
+                                    m.width.checked_add(1).is_some_and(|pw| pw < ATLAS_W)
+                                        && m.height
+                                            .checked_add(1)
+                                            .is_some_and(|ph| ph < ATLAS_MAX_ROWS)
+                                        && (m.width as usize)
+                                            .checked_mul(m.height as usize)
+                                            .is_some_and(|n| m.pixels.len() >= n);
+                                if fits_empty && eb.allow_overflow {
+                                    self.shaped[p].2 = lines;
+                                    return false;
+                                }
+                                continue;
                             };
                             let rec = (
                                 [uv[0], uv[1], m.width as u16, m.height as u16],
@@ -531,8 +620,16 @@ impl TextState {
                         continue;
                     }
                     let ([u0, u1], [v0, v1]) = (uvwh[0].to_ne_bytes(), uvwh[1].to_ne_bytes());
-                    let x = (r[0] + dx + g.x).round() + f32::from(lt[0]);
-                    let y = (r[1] + g.y).round() - f32::from(lt[1]);
+                    // Matches `crates/rune-text/src/lite_api/emit.rs:94-103`.
+                    let fx = (line_x + g.x).round();
+                    let dy = if g.y.is_finite() && line_base.is_finite() {
+                        g.y - line_base
+                    } else {
+                        0.0
+                    };
+                    let fy = (base_y + dy).round();
+                    let x = fx + f32::from(lt[0]);
+                    let y = fy - f32::from(lt[1]);
                     let q = [x, y, f32::from(uvwh[2]), f32::from(uvwh[3])].map(f32::to_bits);
                     let uv = u32::from_ne_bytes([u0, u1, v0, v1]);
                     out.push_glyph([q[0], q[1], q[2], q[3], uv, si], blk);
@@ -540,5 +637,6 @@ impl TextState {
             }
         }
         self.shaped[p].2 = lines;
+        true
     }
 }

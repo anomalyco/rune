@@ -3,7 +3,8 @@
 
 const EPS_GEOM: f32 = 0.05;
 const EPS_RGBA: f32 = 0.002;
-const MIN_DUR: f32 = 1e-4;
+// Matches `rune_motion::Spring::MIN_DURATION` (`crates/rune-motion/src/spring.rs:34`).
+const MIN_DUR: f32 = 1e-6;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -52,7 +53,7 @@ impl SpringTable {
         if !target.is_finite() {
             return;
         }
-        let snap = !params.duration.is_finite() || params.duration <= MIN_DUR;
+        let snap = !valid_params(params);
         if let Some((_, t)) = self.tracks.iter_mut().find(|(k, _)| *k == (id, prop)) {
             (t.target, t.params, t.seen_gen) = (target, params, self.generation);
             if snap {
@@ -95,6 +96,14 @@ impl SpringTable {
     }
 }
 
+fn valid_params(p: SpringParams) -> bool {
+    p.duration.is_finite()
+        && p.duration >= MIN_DUR
+        && p.bounce.is_finite()
+        && p.bounce > -1.0
+        && p.bounce < 1.0
+}
+
 fn settled(off: f32, vel: f32, eps: f32) -> bool {
     off.abs() <= eps && vel.abs() <= eps * 10.0
 }
@@ -110,20 +119,22 @@ fn exp_term(c: f64, r: f64, dt: f64) -> (f64, f64) {
 
 fn step(t: &mut Track, eps: f32, dt: f32) -> bool {
     let (off, p) = (t.pos - t.target, t.params);
-    let dead =
-        !off.is_finite() || !t.vel.is_finite() || !p.duration.is_finite() || p.duration <= MIN_DUR;
-    if dead || settled(off, t.vel, eps) {
+    if !off.is_finite() || !t.vel.is_finite() || !valid_params(p) || settled(off, t.vel, eps) {
         (t.pos, t.vel) = (t.target, 0.0);
         return false;
     }
+    // Matches `Spring::omega`, `Spring::zeta`, and `Layer::spring_unbounded` in `rune-motion`.
     let w0 = core::f32::consts::TAU / p.duration;
-    let b = if p.bounce.is_finite() { p.bounce } else { 0.0 };
-    let z = if b >= 0.0 {
-        1.0 - b.min(0.999)
+    let z = if p.bounce >= 0.0 {
+        1.0 - p.bounce
     } else {
-        1.0 / (1.0 + b.max(-0.999))
+        1.0 / (1.0 + p.bounce)
     };
-    let (no, nv) = if (z - 1.0).abs() <= 1e-4 {
+    if !w0.is_finite() || w0 <= 0.0 || !z.is_finite() || z <= 0.0 {
+        (t.pos, t.vel) = (t.target, 0.0);
+        return false;
+    }
+    let (no, nv) = if (z - 1.0).abs() < 1e-4 {
         let (e, c) = ((-w0 * dt).exp(), t.vel + w0 * off);
         if e == 0.0 {
             (0.0, 0.0)
@@ -213,5 +224,59 @@ mod tests {
         s.set_target(9, Prop::X, 20.0, p);
         assert!((s.tracks[0].1.pos - x0).abs() < 1e-6 && (s.tracks[0].1.vel - v0).abs() < 1e-6);
         assert!(!s.advance(5.0) && (s.get(9, Prop::X).unwrap() - 20.0).abs() < 1e-6);
+
+        // Extreme valid parameters (`duration = 1e-6`, `bounce = -0.9999`) are not clipped.
+        let mut fast = SpringTable::default();
+        let fp = SpringParams {
+            duration: 1e-6,
+            bounce: 0.0,
+        };
+        for v in [0.0, 100.0] {
+            fast.begin_frame();
+            fast.set_target(1, Prop::X, v, fp);
+        }
+        assert!(fast.advance(1e-7));
+        let fx = fast.get(1, Prop::X).unwrap();
+        assert!(fx > 10.0 && fx < 20.0);
+        assert!(!fast.advance(1.0 / 60.0) && (fast.get(1, Prop::X).unwrap() - 100.0).abs() < 1e-6);
+
+        let sample_over = |bounce| {
+            let mut st = SpringTable::default();
+            let sp = SpringParams {
+                duration: 0.3,
+                bounce,
+            };
+            for v in [0.0, 100.0] {
+                st.begin_frame();
+                st.set_target(1, Prop::X, v, sp);
+            }
+            assert!(st.advance(1.0));
+            st.get(1, Prop::X).unwrap()
+        };
+        let (x999, x9999) = (sample_over(-0.999), sample_over(-0.9999));
+        assert!(x9999.is_finite() && x9999 > 0.05 && x9999 < x999 * 0.2);
+
+        // Out-of-range duration/bounce snaps immediately.
+        for bad in [
+            SpringParams {
+                duration: 1e-7,
+                bounce: 0.0,
+            },
+            SpringParams {
+                duration: 0.3,
+                bounce: -1.0,
+            },
+            SpringParams {
+                duration: 0.3,
+                bounce: 1.0,
+            },
+        ] {
+            let mut st = SpringTable::default();
+            st.begin_frame();
+            st.set_target(1, Prop::X, 0.0, bad);
+            st.begin_frame();
+            st.set_target(1, Prop::X, 50.0, bad);
+            assert!((st.get(1, Prop::X).unwrap() - 50.0).abs() < 1e-6 && !st.advance(0.01));
+        }
     }
 }

@@ -5,8 +5,8 @@ use std::ops::Range;
 
 use rune_core::Color;
 use rune_core::cold::SharedBox;
-use rune_el::el::{ElFlags, PressFn};
-use rune_el::{El, Shadow, TextSpec};
+use rune_el::el::{ClipAxes, ElFlags, PressFn, TextSpec};
+use rune_el::{El, Shadow, Spring};
 use rune_layout::CompactStyle;
 
 use super::spring::{Prop, SpringParams, SpringTable};
@@ -19,6 +19,26 @@ pub(crate) fn fnv(h: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(h, |a, &b| {
         (a ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+fn explicit_key_hash(parent_sep_hash: u64, key: &str) -> u64 {
+    fnv(fnv(parent_sep_hash, &[1]), key.as_bytes()).max(1)
+}
+
+/// Hashes `{key}#dup{n}` without heap allocation, matching `crates/rune-el/src/el.rs:679-681`.
+fn dup_key_hash(parent_sep_hash: u64, key: &str, mut n: usize) -> u64 {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let h = fnv(fnv(parent_sep_hash, &[1]), key.as_bytes());
+    fnv(fnv(h, b"#dup"), &buf[i..]).max(1)
 }
 
 fn over(top: Color, bot: Color) -> Color {
@@ -48,9 +68,28 @@ pub(crate) struct NodePaint {
     pub(crate) opacity: f32,
     pub(crate) motion: Option<SpringParams>,
     pub(crate) shadows: Range<u32>,
-    pub(crate) clips: bool,
+    /// Axis-specific clip mode (`None` when unclipped).
+    pub(crate) clip_axes: Option<ClipAxes>,
     pub(crate) inert: bool,
+    /// True when this node or an ancestor disables press activation (`node_press_disabled`).
+    pub(crate) disabled: bool,
+    /// True under `El::instant_changes` (unless reset by `El::animated_changes`): snaps geometry
+    /// while preserving color springs.
+    pub(crate) instant_geom: bool,
     pub(crate) focusable: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Inh {
+    parent: u32,
+    parent_hash: u64,
+    ord: u32,
+    key_hash: u64,
+    opacity: f32,
+    inert: bool,
+    disabled: bool,
+    instant_geom: bool,
+    motion: Option<SpringParams>,
 }
 
 /// Flattened pre-order (painter-order) SoA scene reused across frames.
@@ -69,6 +108,7 @@ pub(crate) struct FlatScene {
     pub(crate) on_press: Vec<Option<PressFn>>,
     pub(crate) text: Vec<Option<SharedBox<TextSpec>>>,
     pub(crate) shadows: Vec<Shadow>,
+    key_scratch: Vec<u64>,
 }
 
 impl FlatScene {
@@ -78,40 +118,86 @@ impl FlatScene {
 
     /// Replaces scene contents with a pre-order flattening of `root`, retaining capacities.
     pub(crate) fn flatten(&mut self, root: El) {
-        macro_rules! clr { ($($f:ident),*) => { $(self.$f.clear();)* }; }
-        clr!(key_hash, parent, links, style, local_rect, world_rect);
-        clr!(clip_rect, painted_fill, paint, on_press, text, shadows);
-        self.push_el(root, (NO_NODE, FNV_OFFSET, 0, 1.0, false, None));
+        self.key_hash.clear();
+        self.parent.clear();
+        self.links.clear();
+        self.style.clear();
+        self.local_rect.clear();
+        self.world_rect.clear();
+        self.clip_rect.clear();
+        self.painted_fill.clear();
+        self.paint.clear();
+        self.on_press.clear();
+        self.text.clear();
+        self.shadows.clear();
+        self.key_scratch.clear();
+        self.push_el(
+            root,
+            Inh {
+                parent: NO_NODE,
+                parent_hash: FNV_OFFSET,
+                ord: 0,
+                key_hash: 0,
+                opacity: 1.0,
+                inert: false,
+                disabled: false,
+                instant_geom: false,
+                motion: None,
+            },
+        );
     }
 
-    fn push_el(
-        &mut self,
-        mut el: El,
-        inh: (u32, u64, u32, f32, bool, Option<SpringParams>),
-    ) -> u32 {
-        let (par, ph, ord, pop, pinert, imot) = inh;
-        let h0 = fnv(ph, &[0xff]);
-        let hash = match el.key_ref() {
-            Some(k) => fnv(fnv(h0, &[1]), k.as_bytes()),
-            None => fnv(
-                fnv(fnv(h0, &[0]), el.role_name().as_bytes()),
-                &ord.to_le_bytes(),
-            ),
-        }
-        .max(1);
-        let inert = pinert || el.flags.has(ElFlags::INERT);
-        let o = el.vis.opacity;
-        let opacity = pop * if o.is_finite() { o } else { 1.0 }.clamp(0.0, 1.0);
-        let (vc, vr) = (el.vis.cold.get(), el.vis.cold.rare_get());
-        let focus = el.cold.get().and_then(|c| c.focus.get());
-        let motion = if el.flags.has(ElFlags::INSTANT_CHANGES) {
-            None
-        } else if let Some(s) = el.cold.rare_get().and_then(|r| r.motion) {
-            let (duration, bounce) = (s.duration, s.bounce);
-            (duration.is_finite() && duration > 1e-4).then_some(SpringParams { duration, bounce })
+    fn push_el(&mut self, mut el: El, inh: Inh) -> u32 {
+        let hash = if inh.key_hash != 0 {
+            inh.key_hash
         } else {
-            imot
+            let h0 = fnv(inh.parent_hash, &[0xff]);
+            match el.key_ref() {
+                Some(k) => explicit_key_hash(h0, k),
+                None => fnv(
+                    fnv(fnv(h0, &[0]), el.role_name().as_bytes()),
+                    &inh.ord.to_le_bytes(),
+                )
+                .max(1),
+            }
         };
+
+        let (vc, vr) = (el.vis.cold.get(), el.vis.cold.rare_get());
+        let (ec, er) = (el.cold.get(), el.cold.rare_get());
+        let focus = ec.and_then(|c| c.focus.get());
+
+        let inert = inh.inert || el.flags.has(ElFlags::INERT);
+        // Matches `node_press_disabled` (`crates/rune/src/runtime/input/focus/query.rs:325-329`).
+        let self_disabled = focus.is_some_and(|f| f.disabled)
+            || ec.is_some_and(|c| c.a11y.disabled && !c.a11y.disabled_pressable());
+        let disabled = inh.disabled || self_disabled;
+
+        // Matches `El::instant_changes` / `El::animated_changes` (`flatten.rs:226-231`,
+        // `motion.rs:406-423`): propagates to descendants' geometry even if they set explicit
+        // motion, while color springs keep their resolved `motion` spring.
+        let animated_changes = er.is_some_and(|r| r.animated_changes);
+        let instant_geom =
+            el.flags.has(ElFlags::INSTANT_CHANGES) || (inh.instant_geom && !animated_changes);
+        let motion = match er.and_then(|r| r.motion) {
+            Some(s) if s == Spring::NONE => None,
+            Some(s) => Some(SpringParams {
+                duration: s.duration,
+                bounce: s.bounce,
+            }),
+            None => inh.motion,
+        };
+
+        let clip_axes = if vc.is_some_and(|c| c.clip_radius.is_some())
+            || vr.is_some_and(|r| r.clip_corners.is_some())
+            || ec.is_some_and(|c| c.scroll.is_some())
+        {
+            Some(ClipAxes::Both)
+        } else {
+            vc.and_then(|c| c.clip.map(|_| c.clip_axes))
+        };
+
+        let o = el.vis.opacity;
+        let opacity = inh.opacity * if o.is_finite() { o } else { 1.0 }.clamp(0.0, 1.0);
         let sh0 = self.shadows.len() as u32;
         if let Some(r) = vr {
             self.shadows.extend(r.shadows.iter().copied());
@@ -127,24 +213,81 @@ impl FlatScene {
             opacity,
             motion,
             shadows: sh0..self.shadows.len() as u32,
-            clips: vc.is_some_and(|c| c.clip.is_some() || c.clip_radius.is_some()),
+            clip_axes,
             inert,
+            disabled,
+            instant_geom,
             focusable: !inert && focus.is_some_and(|f| f.enabled && !f.disabled),
         };
         let on_press = el.handlers.get().and_then(|hd| hd.on_press.clone());
         let idx = self.key_hash.len() as u32;
-        macro_rules! p { ($($f:ident : $v:expr),*) => { $(self.$f.push($v);)* }; }
-        p!(key_hash: hash, parent: par, links: [NO_NODE; 2], paint: np);
-        p!(local_rect: [0.0; 4], world_rect: [0.0; 4], clip_rect: UNCLIPPED);
-        p!(painted_fill: el.vis.fill, on_press: on_press);
-        p!(style: core::mem::take(&mut el.style), text: el.text.take());
+        self.key_hash.push(hash);
+        self.parent.push(inh.parent);
+        self.links.push([NO_NODE; 2]);
+        self.local_rect.push([0.0; 4]);
+        self.world_rect.push([0.0; 4]);
+        self.clip_rect.push(UNCLIPPED);
+        self.painted_fill.push(el.vis.fill);
+        self.paint.push(np);
+        self.on_press.push(on_press);
+        self.style.push(core::mem::take(&mut el.style));
+        self.text.push(el.text.take());
+
+        // Disambiguate duplicate explicit sibling keys as `key#dup1`, `key#dup2`, ... skipping
+        // any key already taken by another sibling (matching `key_diagnostics::rename_duplicates`).
+        let n_children = el.children.len();
+        let key_base = self.key_scratch.len();
+        if n_children >= 2 {
+            let ch0 = fnv(hash, &[0xff]);
+            for ch in &el.children {
+                self.key_scratch
+                    .push(ch.key_ref().map_or(0, |k| explicit_key_hash(ch0, k)));
+            }
+            let slice = &mut self.key_scratch[key_base..key_base + n_children];
+            for i in 1..n_children {
+                let raw = slice[i];
+                if raw == 0 || !slice[..i].contains(&raw) {
+                    continue;
+                }
+                let key = el.children[i].key_ref().unwrap_or("");
+                let mut d = 1usize;
+                loop {
+                    let cand = dup_key_hash(ch0, key, d);
+                    if !slice.contains(&cand) {
+                        slice[i] = cand;
+                        break;
+                    }
+                    d += 1;
+                }
+            }
+        }
+
         let mut prev = NO_NODE;
         for (i, ch) in el.children.drain(..).enumerate() {
-            let ci = self.push_el(ch, (idx, hash, i as u32, opacity, inert, motion));
+            let kh = if n_children >= 2 {
+                self.key_scratch[key_base + i]
+            } else {
+                0
+            };
+            let ci = self.push_el(
+                ch,
+                Inh {
+                    parent: idx,
+                    parent_hash: hash,
+                    ord: i as u32,
+                    key_hash: kh,
+                    opacity,
+                    inert,
+                    disabled,
+                    instant_geom,
+                    motion,
+                },
+            );
             let (owner, slot) = if prev == NO_NODE { (idx, 0) } else { (prev, 1) };
             self.links[owner as usize][slot] = ci;
             prev = ci;
         }
+        self.key_scratch.truncate(key_base);
         idx
     }
 
@@ -157,12 +300,17 @@ impl FlatScene {
         })
     }
 
-    /// Hit-tests `pt` and bubbles up `parent` to the nearest non-inert pressable node.
+    /// Hit-tests `pt` and bubbles up `parent` to the nearest actionable pressable node, stopping
+    /// on inert or press-disabled controls and descendants of disabled ancestors.
     pub(crate) fn hit_pressable(&self, pt: [f32; 2]) -> Option<u32> {
         let mut cur = self.hit_test(pt)?;
         while cur != NO_NODE {
             let i = cur as usize;
-            if !self.paint[i].inert && self.on_press[i].is_some() {
+            let np = &self.paint[i];
+            if np.inert || np.disabled {
+                return None;
+            }
+            if self.on_press[i].is_some() {
                 return Some(cur);
             }
             cur = self.parent[i];
@@ -215,11 +363,14 @@ impl FlatScene {
             }
             self.painted_fill[i] = c;
             if let Some(mp) = np.motion {
-                let [x, y, w, h] = self.local_rect[i];
-                let ps = [X, Y, W, H, FillR, FillG, FillB, FillA];
-                let vs = [x, y, w, h, c.r, c.g, c.b, c.a];
-                for (k, p) in ps.into_iter().enumerate() {
-                    sp.set_target(id, p, vs[k], mp);
+                if !np.instant_geom {
+                    let [x, y, w, h] = self.local_rect[i];
+                    for (p, v) in [(X, x), (Y, y), (W, w), (H, h)] {
+                        sp.set_target(id, p, v, mp);
+                    }
+                }
+                for (p, v) in [(FillR, c.r), (FillG, c.g), (FillB, c.b), (FillA, c.a)] {
+                    sp.set_target(id, p, v, mp);
                 }
             }
         }
@@ -231,10 +382,13 @@ impl FlatScene {
         use Prop::*;
         for i in 0..self.len() {
             let [mut x, mut y, mut w, mut h] = self.local_rect[i];
-            if self.paint[i].motion.is_some() {
+            let np = &self.paint[i];
+            if np.motion.is_some() {
                 let (id, c) = (self.key_hash[i], &mut self.painted_fill[i]);
                 let g = |p, d| sp.get(id, p).unwrap_or(d);
-                (x, y, w, h) = (g(X, x), g(Y, y), g(W, w).max(0.0), g(H, h).max(0.0));
+                if !np.instant_geom {
+                    (x, y, w, h) = (g(X, x), g(Y, y), g(W, w).max(0.0), g(H, h).max(0.0));
+                }
                 (c.r, c.g, c.b) = (g(FillR, c.r), g(FillG, c.g), g(FillB, c.b));
                 c.a = g(FillA, c.a).clamp(0.0, 1.0);
             }
@@ -247,9 +401,8 @@ impl FlatScene {
             };
             let (wx, wy) = (ox + x, oy + y);
             self.world_rect[i] = [wx, wy, w, h];
-            if self.paint[i].clips {
-                let (rx, by) = (wx + w, wy + h);
-                cl = [cl[0].max(wx), cl[1].max(wy), cl[2].min(rx), cl[3].min(by)];
+            if let Some(axes) = self.paint[i].clip_axes {
+                cl = axes.intersect(cl, [wx, wy, wx + w, wy + h]);
             }
             self.clip_rect[i] = cl;
         }
