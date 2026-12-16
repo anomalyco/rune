@@ -62,9 +62,12 @@ pub(crate) use icon::register_icon;
 #[cfg(test)]
 pub(in crate::runtime) use icon::icon;
 pub(in crate::runtime) use icon::{
-    draw_tip_icon, icon_kind, icon_kind_source, icon_slots_ready, node_has_live_animated_icon,
-    paint_inline_icon, paint_leaf_icon, predict_icon_slots, sample_icon_slots,
+    draw_tip_icon, node_has_live_animated_icon, paint_inline_icon, paint_leaf_icon,
 };
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
+pub(in crate::runtime) use icon::{icon_kind, icon_kind_source};
+#[cfg(any(feature = "retained-paint", test))]
+pub(in crate::runtime) use icon::{icon_slots_ready, predict_icon_slots, sample_icon_slots};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use overlay::overlay;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

@@ -2,6 +2,7 @@
 use super::*;
 
 mod decorations;
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 pub(in crate::runtime::paint) use decorations::fmt_u32_label;
 pub(in crate::runtime) use decorations::{TextPaint, emit_block_decorations, emit_line_fills};
 
