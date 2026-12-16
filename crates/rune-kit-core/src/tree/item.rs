@@ -199,8 +199,9 @@ impl TreeItem {
             .unwrap_or_default();
         let label = if spans.is_empty() { text(self.label.as_str()) } else { rich(self.label.as_str(), spans) };
         let label = label.key("label").font(font).color(color).grow(1.0).shrink().min_w(0.0);
+        let font_px = if font.size.is_finite() && font.size >= 1.0 { font.size } else { 1.0 };
         let label = match style.label_fade {
-            Some(w) => label.truncate_fade_width(w / font.size.max(1.0)),
+            Some(w) => label.truncate_fade_width(w / font_px),
             None => label.truncate(),
         };
         e = e.child(label.help_when_truncated(self.label).a11y_hidden());
@@ -292,22 +293,23 @@ fn leading_slot(leading: El) -> El {
         .child(leading)
 }
 
-/// The byte range of `q` in `s`, ignoring ASCII case.
+/// The byte range of the first case-insensitive match of `q` in `s`, on valid UTF-8 boundaries.
 fn find_ci(s: &str, q: &str) -> Option<(usize, usize)> {
     if q.is_empty() {
         return Some((0, 0));
     }
-    // ASCII folds byte for byte, so a search never has to lower a whole row: every mounted row
+    // ASCII folds byte for byte, so a search never has to fold a whole row: every mounted row
     // runs this on every build.
     if s.is_ascii() && q.is_ascii() {
         return s.as_bytes().windows(q.len()).position(|w| w.eq_ignore_ascii_case(q.as_bytes())).map(|a| (a, a + q.len()));
     }
-    let (sl, ql) = (s.to_lowercase(), q.to_lowercase());
-    // Lowercasing can change byte lengths outside ASCII; only trust a same-length mapping.
-    if sl.len() != s.len() {
-        return s.find(q).map(|a| (a, a + q.len()));
-    }
-    sl.find(&ql).map(|a| (a, a + ql.len()))
+    crate::search::Fold::default()
+        .find(s, q)
+        .into_iter()
+        .next()
+        .map(|r| (r.start, r.end))
+        .or_else(|| s.find(q).map(|a| (a, a + q.len())))
+        .filter(|&(a, b)| a <= b && b <= s.len() && s.is_char_boundary(a) && s.is_char_boundary(b))
 }
 
 /// A tree's metrics and colours. [`TreeStyle::from_kit`] takes them from the theme; the builder
@@ -370,9 +372,6 @@ impl TreeStyle {
         [set] gap(gap: f32) => gap;
         /// The rows' corner radius (the theme's small radius by default).
         [set] radius(r: f32) => radius;
-        /// A label too long for its row fades out over its last `width` points instead of ending in
-        /// an ellipsis.
-        [some_max0] fade_long_labels(width: f32) => label_fade;
         /// Folders show only their chevron, and a file's icon takes the chevron's place, as a file
         /// tree whose folders need no glyph of their own does. Off, every row keeps a chevron lane
         /// and folders show their folder icon ([`TreeItem::file`]).
@@ -395,16 +394,28 @@ impl TreeStyle {
         (self.chevron_rest, self.chevron_selected) = (rest, selected);
         self
     }
+    /// A label too long for its row fades out over its last `width` points instead of ending in
+    /// an ellipsis.
+    pub fn fade_long_labels(mut self, width: f32) -> Self {
+        if width.is_finite() {
+            self.label_fade = Some(width.max(0.0));
+        }
+        self
+    }
     /// The indent guides hide until the pointer is over the tree, then show at `opacity`.
     pub fn guides_on_hover(mut self, opacity: f32) -> Self {
-        self.guides_hover = Some(opacity.clamp(0.0, 1.0));
+        if opacity.is_finite() {
+            self.guides_hover = Some(opacity.clamp(0.0, 1.0));
+        }
         self
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::find_ci;
+    use crate::Kit;
+
+    use super::{TreeStyle, find_ci};
 
     #[test]
     fn a_highlight_finds_ascii_case_insensitively() {
@@ -419,5 +430,55 @@ mod tests {
     fn a_highlight_maps_a_non_ascii_match_to_its_source_bytes() {
         assert_eq!(find_ci("Ärger", "ger"), Some((3, 6)));
         assert_eq!(find_ci("Ärger", "ÄR"), Some((0, 3)), "Ä and r are three bytes together");
+    }
+
+    #[test]
+    fn find_ci_preserves_utf8_boundaries_across_expanding_and_shrinking_unicode() {
+        let cases = [
+            ("İ_Ω_main.rs", "MAIN", Some((7, 11)), Some("main")),
+            ("İ_Ω_main.rs", "ω", Some((3, 6)), Some("Ω")),
+            ("İ_Ω_main.rs", "i_ω", Some((0, 6)), Some("İ_Ω")),
+            ("İ_Ω_main.rs", "_", Some((2, 3)), Some("_")),
+            ("İstanbul.rs", "istanbul", Some((0, 9)), Some("İstanbul")),
+            ("İstanbul.rs", "BUL", Some((6, 9)), Some("bul")),
+            ("Straße.rs", "ss", Some((4, 6)), Some("ß")),
+            ("Straße.rs", "strasse", Some((0, 7)), Some("Straße")),
+            ("Straße.rs", "SE", Some((4, 7)), Some("ße")),
+            ("Kelvin.rs", "kelvin", Some((0, 8)), Some("Kelvin")),
+            ("Kelvin.rs", "ELV", Some((3, 6)), Some("elv")),
+        ];
+        for (label, query, expected, slice) in cases {
+            let got = find_ci(label, query);
+            assert_eq!(got, expected, "label={label:?} query={query:?}");
+            if let Some((a, b)) = got {
+                assert!(label.is_char_boundary(a) && label.is_char_boundary(b));
+                assert_eq!(Some(&label[a..b]), slice);
+            }
+        }
+    }
+
+    #[test]
+    fn tree_style_ignores_non_finite_hover_opacity_and_fade_width() {
+        let kit = Kit::neutral(true);
+        let base = TreeStyle::from_kit(&kit);
+        assert_eq!(base.guides_hover, None);
+        assert_eq!(base.label_fade, None);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let s = base.guides_on_hover(bad).fade_long_labels(bad);
+            assert_eq!(s.guides_hover, None);
+            assert_eq!(s.label_fade, None);
+        }
+
+        let valid = base.guides_on_hover(0.6).fade_long_labels(18.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let s = valid.guides_on_hover(bad).fade_long_labels(bad);
+            assert_eq!(s.guides_hover, Some(0.6));
+            assert_eq!(s.label_fade, Some(18.0));
+        }
+
+        assert_eq!(base.guides_on_hover(-0.5).guides_hover, Some(0.0));
+        assert_eq!(base.guides_on_hover(2.5).guides_hover, Some(1.0));
+        assert_eq!(base.fade_long_labels(-8.0).label_fade, Some(0.0));
     }
 }
