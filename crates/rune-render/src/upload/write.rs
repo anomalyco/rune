@@ -13,7 +13,7 @@ mod flush;
 mod globals;
 pub(super) mod spans;
 
-pub(super) use globals::{ZERO_PROJECTION, globals_fallback_offset};
+pub(crate) use globals::{FALLBACK_UNINITIALIZED, ZERO_PROJECTION, globals_fallback_offset};
 #[cfg(test)]
 use globals::{GlobalsWritePlan, plan_globals_write};
 
@@ -675,7 +675,7 @@ impl Renderer {
         self.forget_instances();
         self.uploads.viewport.store(u64::MAX, Ordering::Relaxed);
         self.uploads.srgb = None;
-        self.uploads.globals_fallback_zeroed = false;
+        self.uploads.reset_globals_fallback();
         self.uploads.atlas_page_epochs.clear();
         atlas.resend_rows();
         atlas.invalidate_outlines();

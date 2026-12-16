@@ -1,6 +1,6 @@
 //! Retained GPU upload staging, shadow/hash baseline state, and maintenance helpers (`Uploads`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize};
 
 use rune_staging::Staging;
 
@@ -67,9 +67,13 @@ pub struct Uploads {
     pub viewport: AtomicU64,
     /// Gamma-space blend, byte-source, and packed scroll-fade stops last written to globals.
     pub srgb: Option<(bool, bool, [u32; 2])>,
-    /// Whether the trailing `PROJ_BYTES` (16 B) fallback projection slot in `Renderer::globals`
-    /// has been zeroed since creation or the last [`Renderer::resend_uploads`].
-    pub globals_fallback_zeroed: bool,
+    /// Lifecycle state of the trailing `PROJ_BYTES` (16 B) fallback projection slot in
+    /// `Renderer::globals` (see `upload/write/globals.rs`): uninitialized, pending in `Staging`, or
+    /// confirmed submitted/written immediately.
+    pub(crate) globals_fallback_state: AtomicU8,
+    /// Submission sync paired with `Layers::encode_tracker` so a fallback-zero copy flushed into
+    /// an unsubmitted `CommandEncoder` is not treated as confirmed until `Renderer::before_submit`.
+    pub(crate) globals_fallback_sync: std::sync::Arc<crate::layers::encode::TargetEncodeSync>,
     /// `Staging::lost` as last seen by `prepare` and by `upload_images`.
     pub lost: (u64, u64),
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
@@ -168,7 +172,8 @@ impl Default for Uploads {
             first_layer: None,
             viewport: AtomicU64::new(u64::MAX),
             srgb: None,
-            globals_fallback_zeroed: false,
+            globals_fallback_state: AtomicU8::new(write::FALLBACK_UNINITIALIZED),
+            globals_fallback_sync: std::sync::Arc::new(crate::layers::encode::TargetEncodeSync::default()),
             lost: (0, 0),
             atlas_resets: 0,
             atlas_clock: 0,

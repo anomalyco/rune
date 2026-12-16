@@ -720,14 +720,14 @@ fn renderer_upload_paths_preserve_batch_counts_promotion_and_loss_recovery() {
 
     // 4. Abandoned-encoder / device-loss recovery (`resend_uploads`) re-uploads full list cleanly.
     renderer.resend_uploads(&mut atlas);
-    assert!(!renderer.uploads.globals_fallback_zeroed);
+    assert!(!renderer.uploads.globals_fallback_zeroed());
     assert_eq!(renderer.uploads.shadow_capacity(), 0);
     let globals_before = renderer.uploads.globals_writes;
     let sr0 = renderer.uploads.stats();
     renderer.prepare_ui(device, queue, &mut atlas, &geom, viewport);
     let sr1 = renderer.uploads.stats();
     let globals_delta = renderer.uploads.globals_writes - globals_before;
-    assert!(renderer.uploads.globals_fallback_zeroed);
+    assert!(renderer.uploads.globals_fallback_zeroed());
     assert_eq!(globals_delta, 2, "resend_uploads rewrites viewport (8 B) and tail (24 B)");
     assert_eq!(
         sr1.bytes - sr0.bytes,

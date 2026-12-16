@@ -149,8 +149,18 @@ impl Renderer {
         self.uploads
             .unsubmitted_flush
             .store(true, Ordering::Release);
+        let mut flushed_fallback = false;
         if let Some(s) = &self.uploads.staging {
+            flushed_fallback = self.uploads.take_staged_globals_fallback();
             s.flush(encoder);
+        }
+        if flushed_fallback {
+            let seq = self.layers.encode_tracker.alloc_seq();
+            self.uploads.globals_fallback_sync.on_record(seq);
+            self.layers.encode_tracker.record_encoder(
+                encoder,
+                vec![(std::sync::Arc::clone(&self.uploads.globals_fallback_sync), seq)],
+            );
         }
         self.layers.descriptor_commit.track_outstanding_encoder(encoder, &self.uploads.outstanding_encoders);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
@@ -174,7 +184,11 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
         {
+            let had_staged_fallback = self.uploads.has_staged_globals_fallback();
             self.submit_fills();
+            if had_staged_fallback {
+                self.uploads.confirm_flushed_fills_globals_fallback();
+            }
             self.uploads
                 .unsubmitted_flush
                 .store(false, Ordering::Release);
@@ -182,6 +196,7 @@ impl Renderer {
         }
         if let Some(s) = &self.uploads.staging {
             s.submit();
+            self.uploads.confirm_staged_globals_fallback();
         }
         self.uploads
             .unsubmitted_flush
