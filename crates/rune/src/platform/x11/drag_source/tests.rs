@@ -4,7 +4,8 @@ use std::sync::Arc;
 use super::icon::{VisualCandidate, choose_drag_visual, prepare_x11_icon, rgba_to_premultiplied_bgra};
 use super::machine::{
     ASK_FINISH_TIMEOUT, DROP_FINISH_TIMEOUT, Effect, Event, MAX_CONCURRENT_INCR,
-    STATUS_BEFORE_DROP_TIMEOUT, State, TargetInfo, X11_ATOM_TYPE, X11_INTEGER_TYPE, step,
+    STATUS_BEFORE_DROP_TIMEOUT, STATUS_TIMEOUT, State, TargetInfo, X11_ATOM_TYPE,
+    X11_INTEGER_TYPE, step,
 };
 use super::protocol::{
     TARGET_UTF8_STRING, XDND_VERSION, XdndAction, XdndAtoms, decode_enter_flags, decode_finished,
@@ -289,6 +290,7 @@ fn xdnd_v5_happy_path_enter_position_status_drop_selection_finished() {
                 timestamp: 2000,
                 action: XdndAction::Move,
             },
+            Effect::ScheduleTimeout(STATUS_TIMEOUT),
             Effect::Flush,
         ],
     );
@@ -344,6 +346,7 @@ fn xdnd_v5_happy_path_enter_position_status_drop_selection_finished() {
                 timestamp: 2020,
                 action: XdndAction::Link,
             },
+            Effect::ScheduleTimeout(STATUS_TIMEOUT),
             Effect::Flush,
         ],
     );
@@ -566,6 +569,7 @@ fn position_coalescing_target_switching_stale_status_and_waiting_drop_behave_per
                 timestamp: 103,
                 action: XdndAction::Copy,
             },
+            Effect::ScheduleTimeout(STATUS_TIMEOUT),
             Effect::Flush,
         ],
     );
