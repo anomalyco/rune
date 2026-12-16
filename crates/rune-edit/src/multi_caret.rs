@@ -4,6 +4,8 @@
 //! private `Vec` (zero allocation when single-caret). Overlapping or colliding carets merge
 //! deterministically, keeping the primary caret primary and secondary carets sorted and disjoint.
 
+use std::hash::Hasher;
+
 use rune_text::BrokenParagraph;
 use rune_text::{TextFlow};
 
@@ -65,18 +67,16 @@ impl Caret {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CaretStamp {
     Single(usize, usize, Affinity),
-    Multi(Vec<Caret>, Affinity),
+    /// Active carets (`[0]` is primary), primary bidi affinity, and a digest of secondary carets'
+    /// bidi affinities in document order.
+    Multi(Vec<Caret>, Affinity, u64),
 }
 
 impl CaretStamp {
-    /// Whether the caret byte offsets (ignoring bidi affinity) are equal.
+    /// Whether the caret byte offsets and bidi affinities (primary and secondary) are equal.
     #[inline]
     pub fn same_carets(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Single(a1, f1, _), Self::Single(a2, f2, _)) => a1 == a2 && f1 == f2,
-            (Self::Multi(c1, _), Self::Multi(c2, _)) => c1 == c2,
-            _ => false,
-        }
+        self == other
     }
 }
 
@@ -177,7 +177,11 @@ impl TextEdit {
             let (anchor, focus) = if self.anchor <= self.focus { (a, b) } else { (b, a) };
             CaretStamp::Single(anchor, focus, self.affinity)
         } else {
-            CaretStamp::Multi(self.carets(), self.affinity)
+            let mut h = rune_core::fx::FxHasher::default();
+            for c in &self.secondary {
+                h.write_u8((c.affinity as u8) + 1);
+            }
+            CaretStamp::Multi(self.carets(), self.affinity, h.finish())
         }
     }
 

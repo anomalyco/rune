@@ -2,7 +2,10 @@
 
 use rune::TextEdit;
 
-use super::edit::{CaretEdit, apply_caret_edits, snap_mid_crlf, snap_range_mid_crlf, sorted_snapped_carets};
+use super::edit::{
+    CaretEdit, apply_caret_edits, replacements_fit_budget, set_snapped_carets, snap_mid_crlf, snap_range_mid_crlf,
+    sorted_snapped_carets_checked,
+};
 
 /// Maximum bytes scanned in one direction when searching for a matching bracket.
 const MAX_SCAN: usize = 64 * 1024;
@@ -231,10 +234,23 @@ pub(super) fn handle_auto_close_char(edit: &mut TextEdit, ch: char) -> bool {
     let (a, b) = snap_range_mid_crlf(edit.text.as_bytes(), orig_a, orig_b);
     let open_len = ch.len_utf8();
 
+    let commit_snap = |e: &mut TextEdit| {
+        if (a, b) != (orig_a, orig_b) {
+            if forward { e.set_selection(a, b) } else { e.set_selection(b, a) };
+        }
+    };
+
     // Non-empty selection: wrap with opening + closing pair and keep selection inside.
     if a < b {
-        let Some(close) = pair_closer(ch) else { return false };
+        let Some(close) = pair_closer(ch) else {
+            commit_snap(edit);
+            return false;
+        };
         let wrapped = wrap_selection_text(ch, &edit.text[a..b], close);
+        if !replacements_fit_budget(edit, [(a, b, wrapped.as_str())]) {
+            commit_snap(edit);
+            return false;
+        }
         let inner_len = b - a;
         edit.undo_group(|e| {
             if (a, b) != (orig_a, orig_b) {
@@ -260,8 +276,12 @@ pub(super) fn handle_auto_close_char(edit: &mut TextEdit, ch: char) -> bool {
         return true;
     }
 
-    let Some(pair) = pair_str(ch) else { return false };
-    if !should_auto_close_collapsed(ch, prev_ch, next_ch) {
+    let Some(pair) = pair_str(ch) else {
+        commit_snap(edit);
+        return false;
+    };
+    if !should_auto_close_collapsed(ch, prev_ch, next_ch) || !replacements_fit_budget(edit, [(a, a, pair)]) {
+        commit_snap(edit);
         return false;
     }
 
@@ -278,7 +298,7 @@ pub(super) fn handle_auto_close_char(edit: &mut TextEdit, ch: char) -> bool {
 }
 
 fn handle_auto_close_char_multi(edit: &mut TextEdit, ch: char) -> bool {
-    let entries = sorted_snapped_carets(edit);
+    let (entries, snapped) = sorted_snapped_carets_checked(edit);
     let text = &edit.text;
     let open_len = ch.len_utf8();
     let mut plan = Vec::with_capacity(entries.len());
@@ -357,10 +377,16 @@ fn handle_auto_close_char_multi(edit: &mut TextEdit, ch: char) -> bool {
     }
 
     if !any_special {
+        if snapped {
+            set_snapped_carets(edit, &entries);
+        }
         return false;
     }
-    apply_caret_edits(edit, &plan, any_text_change);
-    true
+    let applied = apply_caret_edits(edit, &plan, any_text_change);
+    if !applied && snapped {
+        set_snapped_carets(edit, &entries);
+    }
+    applied
 }
 
 /// Deletes both halves of an empty matching pair (`()`, `[]`, `{}`, `""`, `''`, `\`\``) on
@@ -389,7 +415,7 @@ pub(super) fn handle_auto_close_backspace(edit: &mut TextEdit) -> bool {
 }
 
 fn handle_auto_close_backspace_multi(edit: &mut TextEdit) -> bool {
-    let entries = sorted_snapped_carets(edit);
+    let (entries, snapped) = sorted_snapped_carets_checked(edit);
     let text = &edit.text;
     let mut deletions: Vec<(bool, usize, usize)> = Vec::with_capacity(entries.len());
     let mut any_pair = false;
@@ -415,6 +441,9 @@ fn handle_auto_close_backspace_multi(edit: &mut TextEdit) -> bool {
     }
 
     if !any_pair {
+        if snapped {
+            set_snapped_carets(edit, &entries);
+        }
         return false;
     }
     deletions.sort_unstable_by_key(|&(_, start, end)| (start, end));

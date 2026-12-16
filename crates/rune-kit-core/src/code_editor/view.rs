@@ -459,8 +459,9 @@ impl CodeEditor {
                     // `(content_revision, caret_stamp)` before the key, and whether it was handled.
                     // `handle_code_key` mutates only through `TextEdit` editing methods, so
                     // `content_revision()` detects text changes in O(1) without hashing the doc,
-                    // and `caret_stamp()` tracks primary and secondary carets with zero allocation
-                    // in single-caret mode (and is skipped when no listener is registered).
+                    // and `caret_stamp()` tracks primary and secondary carets (including bidi
+                    // affinity) with zero allocation in single-caret mode (and is skipped when no
+                    // listener is registered).
                     let Some(((before_rev, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
                         let before = (e.content_revision(), sel_for_key.is_some().then(|| e.caret_stamp()));
                         (before, handle_code_key(e, ev, edit_opts))

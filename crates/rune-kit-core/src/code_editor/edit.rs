@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use rune::{Caret, Key, KeyEvent, TextEdit};
+use rune::{BudgetScope, Caret, InputBudget, Key, KeyEvent, TextEdit};
 
 use super::brackets::{handle_auto_close_backspace, handle_auto_close_char};
 
@@ -77,6 +77,7 @@ pub(super) fn handle_code_key(edit: &mut TextEdit, ev: &KeyEvent, opts: EditOpti
             if opts.auto_indent {
                 auto_indent_enter(edit, opts.indent);
             } else {
+                snap_edit_carets_mid_crlf(edit);
                 edit.insert("\n");
             }
             true
@@ -152,9 +153,11 @@ fn ranges_overlap((a1, b1): (usize, usize), (a2, b2): (usize, usize)) -> bool {
 }
 
 /// Returns all active carets sorted in ascending document order, snapped off mid-CRLF boundaries,
-/// and merged whenever snapping causes them to collide. Caller must call `edit.sync_invariants()`.
-pub(super) fn sorted_snapped_carets(edit: &TextEdit) -> Vec<SnappedCaret> {
+/// and merged whenever snapping causes them to collide, along with whether any endpoint moved.
+/// Caller must call `edit.sync_invariants()`.
+pub(super) fn sorted_snapped_carets_checked(edit: &TextEdit) -> (Vec<SnappedCaret>, bool) {
     let bytes = edit.text.as_bytes();
+    let mut snapped = false;
     let mut entries: Vec<SnappedCaret> = edit
         .carets()
         .into_iter()
@@ -162,6 +165,9 @@ pub(super) fn sorted_snapped_carets(edit: &TextEdit) -> Vec<SnappedCaret> {
         .map(|(idx, c)| {
             let (raw_a, raw_b) = c.range();
             let (start, end) = snap_range_mid_crlf(bytes, raw_a, raw_b);
+            if (start, end) != (raw_a, raw_b) {
+                snapped = true;
+            }
             SnappedCaret { primary: idx == 0, start, end, forward: c.focus >= c.anchor }
         })
         .collect();
@@ -181,15 +187,100 @@ pub(super) fn sorted_snapped_carets(edit: &TextEdit) -> Vec<SnappedCaret> {
             merged.push(cur);
         }
     }
-    merged
+    (merged, snapped)
+}
+
+fn sorted_snapped_carets(edit: &TextEdit) -> Vec<SnappedCaret> {
+    sorted_snapped_carets_checked(edit).0
+}
+
+/// Installs pre-snapped carets onto `edit`, preserving primary selection and direction.
+pub(super) fn set_snapped_carets(edit: &mut TextEdit, entries: &[SnappedCaret]) {
+    let mut primary = None;
+    let mut secondary = Vec::with_capacity(entries.len().saturating_sub(1));
+    for e in entries {
+        let c = e.to_caret(e.start, e.end);
+        if e.primary {
+            primary = Some(c);
+        } else {
+            secondary.push(c);
+        }
+    }
+    let primary = primary.unwrap_or_else(|| Caret::selection(edit.anchor, edit.focus));
+    edit.set_carets(primary, secondary);
+}
+
+/// Snaps primary and secondary carets off mid-CRLF (`\r|\n`) boundaries without rewriting carets
+/// (or clearing column/affinity) when every caret is already outside `\r\n`.
+pub(super) fn snap_edit_carets_mid_crlf(edit: &mut TextEdit) {
+    edit.sync_invariants();
+    if !edit.has_extra_carets() {
+        let (orig_a, orig_b) = edit.range();
+        let (a, b) = snap_range_mid_crlf(edit.text.as_bytes(), orig_a, orig_b);
+        if (a, b) != (orig_a, orig_b) {
+            if edit.focus >= edit.anchor { edit.set_selection(a, b) } else { edit.set_selection(b, a) };
+        }
+        return;
+    }
+    let (entries, snapped) = sorted_snapped_carets_checked(edit);
+    if snapped {
+        set_snapped_carets(edit, &entries);
+    }
+}
+
+#[inline]
+fn active_programmatic_budget(edit: &TextEdit) -> Option<InputBudget> {
+    edit.input_budget().filter(|b| b.scope() == BudgetScope::AllEdits)
+}
+
+/// Returns `true` when replacing each ascending, non-overlapping `(start, end)` range in
+/// `edit.text` with `repl` stays within `edit`'s active programmatic [`InputBudget`] (using the
+/// exact `LengthUnit` enforced by `TextEdit::insert`). Pure deletions always fit.
+pub(super) fn replacements_fit_budget<'a>(
+    edit: &TextEdit,
+    replacements: impl IntoIterator<Item = (usize, usize, &'a str)>,
+) -> bool {
+    let Some(budget) = active_programmatic_budget(edit) else {
+        return true;
+    };
+    let text = &edit.text;
+    let mut kept_bytes = text.len();
+    let mut ins_bytes = 0usize;
+    let mut any_insert = false;
+    let mut items = Vec::new();
+    for (start, end, repl) in replacements {
+        kept_bytes = kept_bytes.saturating_sub(end - start);
+        if !repl.is_empty() {
+            any_insert = true;
+            ins_bytes = ins_bytes.saturating_add(repl.len());
+        }
+        items.push((start, end, repl));
+    }
+    if !any_insert || kept_bytes.saturating_add(ins_bytes) <= budget.max() {
+        return true;
+    }
+    let mut total = 0usize;
+    let mut cursor = 0usize;
+    for (start, end, repl) in items {
+        total = total.saturating_add(budget.measure(&text[cursor..start]));
+        total = total.saturating_add(budget.measure(repl));
+        cursor = end;
+        if total > budget.max() {
+            return false;
+        }
+    }
+    total.saturating_add(budget.measure(&text[cursor..])) <= budget.max()
 }
 
 /// Applies ascending, non-overlapping [`CaretEdit`]s in reverse document order as one undo group
 /// (or updates carets directly when `any_text_change` is `false`), shifting every caret by the
 /// actual inserted/removed byte deltas of earlier edits.
-pub(super) fn apply_caret_edits(edit: &mut TextEdit, edits: &[CaretEdit], any_text_change: bool) {
+///
+/// Returns `false` without mutating text or carets if the combined replacement would exceed
+/// `edit`'s active programmatic [`InputBudget`], avoiding mid-replacement truncation.
+pub(super) fn apply_caret_edits(edit: &mut TextEdit, edits: &[CaretEdit], any_text_change: bool) -> bool {
     if edits.is_empty() {
-        return;
+        return true;
     }
     if !any_text_change {
         let mut primary = None;
@@ -204,7 +295,10 @@ pub(super) fn apply_caret_edits(edit: &mut TextEdit, edits: &[CaretEdit], any_te
         }
         let primary = primary.unwrap_or_else(|| Caret::selection(edit.anchor, edit.focus));
         edit.set_carets(primary, secondary);
-        return;
+        return true;
+    }
+    if !replacements_fit_budget(edit, edits.iter().map(|e| (e.start, e.end, e.replacement.as_str()))) {
+        return false;
     }
 
     let n = edits.len();
@@ -241,6 +335,7 @@ pub(super) fn apply_caret_edits(edit: &mut TextEdit, edits: &[CaretEdit], any_te
         let primary = primary.unwrap_or_else(|| Caret::selection(tx.anchor, tx.focus));
         tx.set_carets(primary, secondary);
     });
+    true
 }
 
 /// Indents the caret to the next tab stop (when every caret is collapsed on a distinct line) or
@@ -252,6 +347,9 @@ pub fn indent_selection(edit: &mut TextEdit, style: IndentStyle) -> bool {
     if !edit.has_extra_carets() && orig_a == orig_b {
         let a = snap_mid_crlf(edit.text.as_bytes(), orig_a);
         let insert = single_caret_indent(&edit.text, a, style);
+        if !replacements_fit_budget(edit, [(a, a, insert.as_ref())]) {
+            return false;
+        }
         edit.undo_group(|e| {
             if a != orig_a {
                 e.set_caret(a);
@@ -280,8 +378,7 @@ pub fn indent_selection(edit: &mut TextEdit, style: IndentStyle) -> bool {
                 }
             })
             .collect();
-        apply_caret_edits(edit, &plan, true);
-        return true;
+        return apply_caret_edits(edit, &plan, true);
     }
 
     let unit = style.unit();
@@ -305,6 +402,9 @@ pub fn indent_selection(edit: &mut TextEdit, style: IndentStyle) -> bool {
         patches.push((block_start, block_end, out));
     }
 
+    if !replacements_fit_budget(edit, patches.iter().map(|(s, e, out)| (*s, *e, out.as_str()))) {
+        return false;
+    }
     edit.undo_group(|tx| {
         for (block_start, block_end, out) in patches.iter().rev() {
             tx.set_selection(*block_start, *block_end);
@@ -373,10 +473,20 @@ pub fn outdent_selection(edit: &mut TextEdit, style: IndentStyle) -> bool {
     if total_removed == 0 {
         return false;
     }
+    // If existing text still exceeds the active programmatic budget after outdenting, remove only
+    // the leading whitespace via empty inserts so `TextEdit::insert` never truncates line content.
+    let use_prefix_deletes = !replacements_fit_budget(edit, patches.iter().map(|(s, e, out)| (*s, *e, out.as_str())));
     edit.undo_group(|tx| {
-        for (block_start, block_end, out) in patches.iter().rev() {
-            tx.set_selection(*block_start, *block_end);
-            tx.insert(out);
+        if use_prefix_deletes {
+            for &(offset, rm, _) in removals.iter().rev() {
+                tx.set_selection(offset, offset + rm);
+                tx.insert("");
+            }
+        } else {
+            for (block_start, block_end, out) in patches.iter().rev() {
+                tx.set_selection(*block_start, *block_end);
+                tx.insert(out);
+            }
         }
         let mut primary = None;
         let mut secondary = Vec::with_capacity(entries.len().saturating_sub(1));
@@ -407,6 +517,9 @@ pub fn auto_indent_enter(edit: &mut TextEdit, style: IndentStyle) {
         let (orig_a, orig_b) = edit.range();
         let (a, b) = snap_range_mid_crlf(edit.text.as_bytes(), orig_a, orig_b);
         let plan = plan_auto_indent_enter(&edit.text, a, b, true, &unit);
+        if !replacements_fit_budget(edit, [(a, b, plan.replacement.as_str())]) {
+            return;
+        }
         edit.undo_group(|e| {
             if (a, b) != (orig_a, orig_b) {
                 e.set_selection(a, b);
@@ -425,7 +538,7 @@ pub fn auto_indent_enter(edit: &mut TextEdit, style: IndentStyle) {
     let entries = sorted_snapped_carets(edit);
     let plan: Vec<CaretEdit> =
         entries.iter().map(|e| plan_auto_indent_enter(&edit.text, e.start, e.end, e.primary, &unit)).collect();
-    apply_caret_edits(edit, &plan, true);
+    let _ = apply_caret_edits(edit, &plan, true);
 }
 
 fn plan_auto_indent_enter(text: &str, a: usize, b: usize, primary: bool, unit: &str) -> CaretEdit {

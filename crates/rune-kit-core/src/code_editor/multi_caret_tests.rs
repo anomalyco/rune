@@ -1,6 +1,8 @@
-use rune::{Caret, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use rune::edit::Affinity;
+use rune::{BudgetScope, Caret, Cx, El, Env, InputBudget, Key, KeyEvent, LengthUnit, Mods, Runtime, TextEdit};
 
 use super::brackets::{handle_auto_close_backspace, handle_auto_close_char};
+use super::edit::{EditOptions, handle_code_key};
 use super::{CodeEditor, IndentStyle, auto_indent_enter, indent_selection, match_bracket, outdent_selection};
 use crate::Kit;
 
@@ -459,4 +461,212 @@ fn caret_stamp_and_runtime_on_input_selection_track_secondary_carets() {
     assert_eq!(rt.state.code.text, "(foo) (bar)");
     assert_eq!(rt.state.code.carets(), vec![Caret::selection(1, 4), Caret::selection(7, 10)]);
     assert_eq!(rt.state.sel_events, 1);
+}
+
+fn assert_no_lone_cr(text: &str) {
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' {
+            assert_eq!(bytes.get(i + 1), Some(&b'\n'), "lone CR at byte {i} in {text:?}");
+        }
+    }
+}
+
+#[test]
+fn max_len_and_input_budget_prevent_truncation_data_loss() {
+    // Two carets on the same line under `max_len = 3` must abort without turning `"abc"` into `"  a"`.
+    let mut e = TextEdit::new("abc");
+    e.set_max_len(Some(3));
+    e.set_caret(0);
+    assert!(e.add_caret(2));
+    let rev = e.content_revision();
+    assert!(!indent_selection(&mut e, IndentStyle::Spaces(2)));
+    assert_eq!(e.text, "abc");
+    assert_eq!(e.carets(), vec![Caret::caret(0), Caret::caret(2)]);
+    assert_eq!(e.content_revision(), rev);
+
+    // Single-caret selection indent, single-caret collapsed indent, and multi-caret collapsed indent.
+    let mut sel = TextEdit::new("abc");
+    sel.set_max_len(Some(3));
+    sel.set_selection(0, 3);
+    assert!(!indent_selection(&mut sel, IndentStyle::Spaces(2)));
+    assert_eq!(sel.text, "abc");
+    assert_eq!(sel.carets(), vec![Caret::selection(0, 3)]);
+
+    let mut single = TextEdit::new("abc");
+    single.set_max_len(Some(3));
+    single.set_caret(1);
+    assert!(!indent_selection(&mut single, IndentStyle::Spaces(2)));
+    assert_eq!(single.text, "abc");
+    assert_eq!(single.carets(), vec![Caret::caret(1)]);
+
+    let mut stops = TextEdit::new("a\nb");
+    stops.set_max_len(Some(4));
+    stops.set_caret(1);
+    assert!(stops.add_caret(3));
+    assert!(!indent_selection(&mut stops, IndentStyle::Spaces(4)));
+    assert_eq!(stops.text, "a\nb");
+    assert_eq!(stops.carets(), vec![Caret::caret(1), Caret::caret(3)]);
+
+    // Auto-close wrap aborts cleanly instead of truncating wrapped text, while overtype still runs.
+    let mut wrap1 = TextEdit::new("abc");
+    wrap1.set_max_len(Some(4));
+    wrap1.set_selection(0, 3);
+    assert!(!handle_auto_close_char(&mut wrap1, '('));
+    assert_eq!(wrap1.text, "abc");
+    assert_eq!(wrap1.carets(), vec![Caret::selection(0, 3)]);
+
+    let mut wrap_multi = TextEdit::new("foo bar");
+    wrap_multi.set_max_len(Some(9));
+    wrap_multi.set_selection(0, 3);
+    assert!(wrap_multi.add_selection(4, 7));
+    assert!(!handle_auto_close_char(&mut wrap_multi, '('));
+    assert_eq!(wrap_multi.text, "foo bar");
+    assert_eq!(wrap_multi.carets(), vec![Caret::selection(0, 3), Caret::selection(4, 7)]);
+
+    let mut over = TextEdit::new("() ()");
+    over.set_max_len(Some(5));
+    over.set_caret(1);
+    assert!(over.add_caret(4));
+    assert!(handle_auto_close_char(&mut over, ')'));
+    assert_eq!(over.text, "() ()");
+    assert_eq!(over.carets(), vec![Caret::caret(2), Caret::caret(5)]);
+
+    // Multi-caret auto-indent Enter aborts when combined insertion exceeds `max_len`.
+    let mut enter = TextEdit::new("fn a() {}\nfn b() {}");
+    enter.set_max_len(Some(22));
+    enter.set_caret(8);
+    assert!(enter.add_caret(18));
+    auto_indent_enter(&mut enter, IndentStyle::Spaces(2));
+    assert_eq!(enter.text, "fn a() {}\nfn b() {}");
+    assert_eq!(enter.carets(), vec![Caret::caret(8), Caret::caret(18)]);
+
+    // Outdent on a buffer already over `max_len` removes only leading spaces without truncating text.
+    let mut out = TextEdit::new("      abc");
+    out.set_max_len(Some(3));
+    out.set_caret(6);
+    assert!(outdent_selection(&mut out, IndentStyle::Spaces(4)));
+    assert_eq!(out.text, "  abc");
+    assert_eq!(out.carets(), vec![Caret::caret(2)]);
+
+    // Matches `InputBudget`'s `LengthUnit` (`Chars` vs `Utf16`) and `BudgetScope`.
+    let mut chars_ok = TextEdit::new("🦀");
+    chars_ok.set_input_budget(Some(InputBudget::chars(3)));
+    chars_ok.set_selection(0, 4);
+    assert!(indent_selection(&mut chars_ok, IndentStyle::Spaces(2)));
+    assert_eq!(chars_ok.text, "  🦀");
+
+    let mut utf16_full = TextEdit::new("🦀");
+    utf16_full.set_input_budget(Some(InputBudget::utf16(3)));
+    utf16_full.set_selection(0, 4);
+    assert!(!indent_selection(&mut utf16_full, IndentStyle::Spaces(2)));
+    assert_eq!(utf16_full.text, "🦀");
+
+    let mut user_only = TextEdit::new("🦀");
+    user_only.set_input_budget(Some(InputBudget::new(3, LengthUnit::Utf16, BudgetScope::UserInputOnly)));
+    user_only.set_selection(0, 4);
+    assert!(indent_selection(&mut user_only, IndentStyle::Spaces(2)));
+    assert_eq!(user_only.text, "  🦀");
+}
+
+#[test]
+fn crlf_never_splits_on_plain_enter_or_declined_auto_close() {
+    let plain_enter_opts = EditOptions {
+        indent: IndentStyle::Spaces(4),
+        indent_with_tab: true,
+        handle_enter: true,
+        auto_indent: false,
+        auto_close_pairs: true,
+    };
+    let enter_ev = KeyEvent { key: Key::Enter, mods: Mods::default() };
+
+    // Single-caret Enter with `auto_indent(false)` at `a\r|\nb`.
+    let mut e = TextEdit::new("a\r\nb");
+    e.set_caret(2);
+    assert!(handle_code_key(&mut e, &enter_ev, plain_enter_opts));
+    assert_eq!(e.text, "a\n\r\nb");
+    assert_eq!(e.carets(), vec![Caret::caret(2)]);
+    assert_valid_carets(&e);
+    assert_no_lone_cr(&e.text);
+
+    // Multi-caret Enter with `auto_indent(false)` at `a\r|\nb\r|\nc`.
+    let mut multi = TextEdit::new("a\r\nb\r\nc");
+    multi.set_caret(2);
+    assert!(multi.add_caret(5));
+    assert!(handle_code_key(&mut multi, &enter_ev, plain_enter_opts));
+    assert_eq!(multi.text, "a\n\r\nb\n\r\nc");
+    assert_eq!(multi.carets(), vec![Caret::caret(2), Caret::caret(6)]);
+    assert_valid_carets(&multi);
+    assert_no_lone_cr(&multi.text);
+
+    // Declined single-caret literal closer `)` commits the snapped caret before fallback insert.
+    let mut close1 = TextEdit::new("a\r\nb");
+    close1.set_caret(2);
+    assert!(!handle_auto_close_char(&mut close1, ')'));
+    assert_eq!(close1.carets(), vec![Caret::caret(1)]);
+    close1.insert(")");
+    assert_eq!(close1.text, "a)\r\nb");
+    assert_eq!(close1.carets(), vec![Caret::caret(2)]);
+    assert_valid_carets(&close1);
+    assert_no_lone_cr(&close1.text);
+
+    // Declined multi-caret literal closer `]` commits all snapped carets before fallback insert.
+    let mut close_m = TextEdit::new("a\r\nb\r\nc");
+    close_m.set_caret(2);
+    assert!(close_m.add_caret(5));
+    assert!(!handle_auto_close_char(&mut close_m, ']'));
+    assert_eq!(close_m.carets(), vec![Caret::caret(1), Caret::caret(4)]);
+    close_m.insert("]");
+    assert_eq!(close_m.text, "a]\r\nb]\r\nc");
+    assert_eq!(close_m.carets(), vec![Caret::caret(2), Caret::caret(6)]);
+    assert_valid_carets(&close_m);
+    assert_no_lone_cr(&close_m.text);
+
+    // Declined multi-caret backspace also commits snapped carets before fallback erase.
+    let mut bs_m = TextEdit::new("a\r\nb\r\nc");
+    bs_m.set_caret(2);
+    assert!(bs_m.add_caret(5));
+    assert!(!handle_auto_close_backspace(&mut bs_m));
+    assert_eq!(bs_m.carets(), vec![Caret::caret(1), Caret::caret(4)]);
+}
+
+#[test]
+fn caret_stamp_detects_primary_and_secondary_affinity_changes() {
+    // Single-caret primary affinity flip with identical `(anchor, focus)`.
+    let mut single = TextEdit::new("alpha");
+    single.set_caret(2);
+    single.affinity = Affinity::Downstream;
+    let down = single.caret_stamp();
+    single.affinity = Affinity::Upstream;
+    let up = single.caret_stamp();
+    assert_ne!(down, up);
+    assert!(!down.same_carets(&up));
+    single.affinity = Affinity::Downstream;
+    assert!(down.same_carets(&single.caret_stamp()));
+
+    // Multi-caret primary affinity flip with identical offsets.
+    let mut multi = TextEdit::new("alpha\nbeta");
+    multi.set_caret(0);
+    assert!(multi.add_caret(6));
+    let base = multi.caret_stamp();
+    multi.affinity = Affinity::Upstream;
+    let prim_up = multi.caret_stamp();
+    assert_ne!(base, prim_up);
+    assert!(!base.same_carets(&prim_up));
+
+    // Multi-caret secondary affinity flip with primary affinity and all offsets fixed.
+    let mut sec = TextEdit::new("alpha\nbeta");
+    sec.set_caret(6);
+    sec.affinity = Affinity::Upstream;
+    let saved = sec.snapshot_carets();
+    multi.set_primary_with_saved_carets(0, 0, Affinity::Downstream, &saved);
+    assert_eq!(multi.carets(), vec![Caret::caret(0), Caret::caret(6)]);
+    assert_eq!(multi.affinity, Affinity::Downstream);
+    let sec_up = multi.caret_stamp();
+    assert_ne!(base, sec_up);
+    assert!(!base.same_carets(&sec_up));
+
+    // Restoring secondary affinity to Downstream matches the baseline stamp again.
+    multi.set_carets(Caret::caret(0), [Caret::caret(6)]);
+    assert!(base.same_carets(&multi.caret_stamp()));
 }
