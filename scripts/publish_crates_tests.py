@@ -24,6 +24,9 @@ EXPECTED_CRATES = [
     ("crates/rune-taffy", "rune-taffy", "rune-ui-taffy", "rune_ui_taffy", "MIT"),
     ("crates/rune-deflate", "rune-deflate", "rune-ui-deflate", "rune_ui_deflate", "MIT"),
     ("crates/rune-codecs", "rune-codecs", "rune-ui-codecs", "rune_ui_codecs", "MIT"),
+    ("crates/rune-exr", "rune-exr", "rune-ui-exr", "rune_ui_exr", "MIT"),
+    ("crates/rune-jpeg", "rune-jpeg", "rune-ui-jpeg", "rune_ui_jpeg", "MIT"),
+    ("crates/rune-webp", "rune-webp", "rune-ui-webp", "rune_ui_webp", "MIT"),
     ("crates/rune-unicode", "rune-unicode", "rune-ui-unicode", "rune_ui_unicode", "MIT AND Unicode-3.0"),
     ("crates/rune-core", "rune-core", "rune-ui-core", "rune_ui_core", "MIT"),
     ("crates/rune-dbus", "rune-dbus", "rune-ui-dbus", "rune_ui_dbus", "MIT"),
@@ -60,7 +63,7 @@ EXPECTED_CRATES = [
     ("crates/rune-kit", "rune-kit", "rune-ui-kit", "rune_kit", "MIT"),
 ]
 
-COMPANIONS = EXPECTED_CRATES[28:]
+COMPANIONS = EXPECTED_CRATES[31:]
 
 FAKE_CARGO_PY = """\
 import io
@@ -182,10 +185,10 @@ class PublishCratesTests(unittest.TestCase):
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
 
-    def test_staged_workspace_has_34_members_and_rewritten_deps(self) -> None:
+    def test_staged_workspace_has_37_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
         expected_dirs = [row[0] for row in EXPECTED_CRATES]
-        self.assertEqual(len(expected_dirs), 34)
+        self.assertEqual(len(expected_dirs), 37)
         self.assertEqual(root["workspace"]["members"], expected_dirs)
         self.assertEqual(root["workspace"]["default-members"], expected_dirs)
 

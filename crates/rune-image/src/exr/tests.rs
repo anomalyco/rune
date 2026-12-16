@@ -248,8 +248,8 @@ fn manifest_declares_opt_in_exr_feature_and_forwards_from_rune() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     assert!(
-        image_manifest.lines().any(|l| l.trim() == r#"exr = ["dep:exr"]"#),
-        "rune-image Cargo.toml must declare opt-in `exr = [\"dep:exr\"]`"
+        image_manifest.lines().any(|l| l.trim() == r#"exr = ["dep:rune-exr"]"#),
+        "rune-image Cargo.toml must declare opt-in `exr = [\"dep:rune-exr\"]`"
     );
     assert!(
         rune_manifest.lines().any(|l| l.trim() == r#"exr = ["rune-image/exr"]"#),
@@ -283,26 +283,15 @@ fn exr_bytes_error_cleanly_when_feature_disabled() {
 #[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn decode_rgba32f_exr_roundtrip_srgb_and_nan_inf_clamping() {
-    use exr::prelude::{Image as ExrImage, SpecificChannels, Vec2, WritableImage};
-    use std::io::Cursor;
-
     let pixels: [[f32; 4]; 4] = [
         [0.0, 0.0, 0.0, 1.0],
         [0.5, 0.5, 0.5, 1.0],
         [2.5, -0.5, 1.0, 1.0],
         [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
     ];
-    let mut exr_bytes = Vec::new();
-    ExrImage::from_channels(
-        (4usize, 1usize),
-        SpecificChannels::rgba(|pos: Vec2<usize>| {
-            let p = pixels[pos.x()];
-            (p[0], p[1], p[2], p[3])
-        }),
-    )
-    .write()
-    .to_buffered(&mut Cursor::new(&mut exr_bytes))
-    .expect("encode RGBA32F EXR");
+    let flat: Vec<f32> = pixels.into_iter().flatten().collect();
+    let exr_bytes = rune_exr::encode_rgba_f32(4, 1, &flat, rune_exr::Compression::Zip)
+        .expect("encode RGBA32F EXR");
     assert!(is_exr(&exr_bytes));
 
     let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
@@ -324,20 +313,14 @@ fn decode_rgba32f_exr_roundtrip_srgb_and_nan_inf_clamping() {
 #[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn decode_rgb32f_exr_defaults_alpha_to_opaque() {
-    use exr::prelude::{Image as ExrImage, SpecificChannels, Vec2, WritableImage};
-    use std::io::Cursor;
-
     let pixels: [[f32; 3]; 2] = [[0.5, 0.0, 1.0], [f32::NAN, 4.0, -2.0]];
-    let mut exr_bytes = Vec::new();
-    ExrImage::from_channels(
-        (2usize, 1usize),
-        SpecificChannels::rgb(|pos: Vec2<usize>| {
-            let p = pixels[pos.x()];
-            (p[0], p[1], p[2])
-        }),
+    let flat: Vec<f32> = pixels.into_iter().flatten().collect();
+    let exr_bytes = rune_exr::encode_rgb_f32_with_options(
+        2,
+        1,
+        &flat,
+        &rune_exr::EncodeOptions::default(),
     )
-    .write()
-    .to_buffered(&mut Cursor::new(&mut exr_bytes))
     .expect("encode RGB32F EXR");
 
     let decoded = crate::decode(&exr_bytes).expect("decode RGB32F EXR");

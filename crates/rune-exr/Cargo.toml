@@ -4,7 +4,6 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 description = "Zero-external-dependency, pure-Rust OpenEXR v2 scanline image codec built on rune-deflate."
-publish = false
 
 [features]
 default = ["std"]

@@ -125,9 +125,25 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image must not depend on the image crate"
     );
     assert!(
-        image_manifest.contains(r#"exr = ["dep:exr"]"#),
-        "rune-image exr feature must wire directly to dep:exr"
+        image_manifest.contains(r#"exr = ["dep:rune-exr"]"#),
+        "rune-image exr feature must wire directly to dep:rune-exr"
     );
+    assert!(
+        image_manifest.contains(r#"jpeg = ["dep:rune-jpeg"]"#),
+        "rune-image jpeg feature must wire directly to dep:rune-jpeg"
+    );
+    assert!(
+        image_manifest.contains(r#"webp = ["dep:rune-webp"]"#),
+        "rune-image webp feature must wire directly to dep:rune-webp"
+    );
+    for dep in ["rune-jpeg", "rune-webp", "rune-exr"] {
+        assert!(
+            image_manifest.contains(&format!(
+                "{dep} = {{ workspace = true, default-features = false, optional = true }}"
+            )),
+            "rune-image {dep} dependency must be optional and no_std"
+        );
+    }
     assert!(
         image_manifest.contains(r#"rune-codecs = { workspace = true, default-features = false, optional = true }"#),
         "rune-image rune-codecs dependency must be optional and no_std"

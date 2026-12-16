@@ -10,21 +10,10 @@ use super::{MAX_JPEG_INPUT_BYTES, validate_jpeg_rgb8_args};
     feature = "jpeg",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
-fn decode_rgb_zune(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
-    use zune_core::bytestream::ZCursor;
-    use zune_core::colorspace::ColorSpace;
-    use zune_core::options::DecoderOptions;
-
-    let opts = DecoderOptions::default()
-        .set_strict_mode(true)
-        .jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
-    decoder.decode_headers().expect("zune-jpeg decode_headers");
-    let (w, h) = decoder.dimensions().expect("zune-jpeg dimensions");
-    let out_size = decoder.output_buffer_size().expect("zune-jpeg output_buffer_size");
-    let mut rgb = vec![0u8; out_size];
-    decoder.decode_into(&mut rgb).expect("zune-jpeg decode_into");
-    (w as u32, h as u32, rgb)
+fn decode_rgb_rune(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let decoded = rune_jpeg::decode_rgb8(bytes, rune_jpeg::DecodeLimits::default())
+        .expect("rune-jpeg decode_rgb8");
+    (decoded.info.width, decoded.info.height, decoded.pixels)
 }
 
 #[cfg(all(
@@ -138,7 +127,7 @@ fn encode_jpeg_rgb8_quality_scales_output_size_monotonically() {
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 #[test]
-fn encode_jpeg_rgb8_roundtrips_solid_colors_with_zune_jpeg() {
+fn encode_jpeg_rgb8_roundtrips_solid_colors_with_rune_jpeg() {
     for color in [
         [0u8, 0, 0],
         [255, 255, 255],
@@ -151,7 +140,7 @@ fn encode_jpeg_rgb8_roundtrips_solid_colors_with_zune_jpeg() {
             rgb.extend_from_slice(&color);
         }
         let jpg = encode_jpeg_rgb8(16, 16, &rgb, 95).expect("encode solid JPEG");
-        let (w, h, decoded) = decode_rgb_zune(&jpg);
+        let (w, h, decoded) = decode_rgb_rune(&jpg);
         assert_eq!((w, h), (16, 16));
         let diff = max_channel_diff(&rgb, &decoded);
         assert!(
@@ -170,7 +159,7 @@ fn encode_jpeg_rgb8_roundtrips_solid_colors_with_zune_jpeg() {
 fn encode_jpeg_rgb8_roundtrips_sharp_checkerboard_and_gradient_crisp_444() {
     let checker = make_checkerboard(16, 16);
     let checker_jpg = encode_jpeg_rgb8(16, 16, &checker, 95).expect("encode checkerboard");
-    let (cw, ch, checker_dec) = decode_rgb_zune(&checker_jpg);
+    let (cw, ch, checker_dec) = decode_rgb_rune(&checker_jpg);
     assert_eq!((cw, ch), (16, 16));
     let checker_diff = max_channel_diff(&checker, &checker_dec);
     assert!(
@@ -180,7 +169,7 @@ fn encode_jpeg_rgb8_roundtrips_sharp_checkerboard_and_gradient_crisp_444() {
 
     let grad = make_gradient(32, 24);
     let grad_jpg = encode_jpeg_rgb8(32, 24, &grad, 95).expect("encode gradient");
-    let (gw, gh, grad_dec) = decode_rgb_zune(&grad_jpg);
+    let (gw, gh, grad_dec) = decode_rgb_rune(&grad_jpg);
     assert_eq!((gw, gh), (32, 24));
     let grad_diff = max_channel_diff(&grad, &grad_dec);
     assert!(
@@ -199,7 +188,7 @@ fn encode_jpeg_rgb8_roundtrips_non_multiple_of_8_dimensions() {
     // 1x1 single pixel.
     let px = [32u8, 180, 240];
     let jpg_1x1 = encode_jpeg_rgb8(1, 1, &px, 95).expect("encode 1x1 JPEG");
-    let (w, h, dec) = decode_rgb_zune(&jpg_1x1);
+    let (w, h, dec) = decode_rgb_rune(&jpg_1x1);
     assert_eq!((w, h), (1, 1));
     assert!(max_channel_diff(&px, &dec) <= 3);
 
@@ -207,7 +196,7 @@ fn encode_jpeg_rgb8_roundtrips_non_multiple_of_8_dimensions() {
     for (ew, eh) in [(7u32, 13u32), (17u32, 9u32)] {
         let rgb = make_gradient(ew, eh);
         let jpg = encode_jpeg_rgb8(ew, eh, &rgb, 95).expect("encode non-multiple-of-8 JPEG");
-        let (dw, dh, dec) = decode_rgb_zune(&jpg);
+        let (dw, dh, dec) = decode_rgb_rune(&jpg);
         assert_eq!((dw, dh), (ew, eh));
         let diff = max_channel_diff(&rgb, &dec);
         assert!(
@@ -260,7 +249,7 @@ fn encode_jpeg_rgb8_handles_byte_stuffing_and_extreme_dc_swings() {
         "expected entropy scan to exercise 0xFF 0x00 byte stuffing"
     );
 
-    let (dw, dh, dec) = decode_rgb_zune(&jpg);
+    let (dw, dh, dec) = decode_rgb_rune(&jpg);
     assert_eq!((dw, dh), (w, h));
     let diff = max_channel_diff(&rgb, &dec);
     assert!(diff <= 6, "q=100 high-entropy round-trip exceeded tolerance: max_diff={diff}");

@@ -248,14 +248,35 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
             "feature `{feat}` must be declared in crates/rune-image/Cargo.toml"
         );
     }
-    for dep in ["zune-jpeg = {", "zune-core = {", "image-webp = {", "rune-codecs = {"] {
+    for dep in ["rune-jpeg = {", "rune-webp = {", "rune-exr = {", "rune-codecs = {"] {
         let first = manifest
             .lines()
             .find(|l| l.trim_start().starts_with(dep))
             .unwrap_or_else(|| panic!("missing dependency `{dep}`"));
         assert!(first.contains("optional = true"), "`{dep}` must be optional: {first}");
     }
-    for removed in ["png = {", "gif = {", "fdeflate", "weezl", "flate2", "miniz_oxide", "crc32fast", "simd-adler32", "adler2"] {
+    for removed in [
+        "png = {",
+        "gif = {",
+        "jpeg = {",
+        "webp = {",
+        "exr = {",
+        "zune-jpeg",
+        "zune-core",
+        "image-webp",
+        "byteorder-lite",
+        "quick-error",
+        "half = {",
+        "zerocopy",
+        "multiversion",
+        "fdeflate",
+        "weezl",
+        "flate2",
+        "miniz_oxide",
+        "crc32fast",
+        "simd-adler32",
+        "adler2",
+    ] {
         assert!(
             !manifest.lines().any(|l| {
                 let t = l.trim_start();

@@ -3,8 +3,8 @@
 //! Magic-byte sniffing (`76 2f 31 01`) and bounded zero-allocation header validation compile on
 //! every target (including `wasm32` and builds with `exr` disabled) so `probe_raster` and
 //! `header::probe_dimensions_with_limits` validate OpenEXR headers without decoding pixel buffers
-//! or linking the `exr` crate. When the opt-in `exr` feature is enabled on non-browser targets,
-//! `decode` decodes stills directly through `exr` (pure Rust, single-threaded with `rayon` off),
+//! or linking the `rune-exr` crate. When the opt-in `exr` feature is enabled on non-browser
+//! targets, `decode` decodes stills directly through `rune-exr` (pure Rust, single-threaded),
 //! enforces `ImageLimits` against both header dimensions and float buffer byte budgets, clamps
 //! linear float samples to `[0, 1]` (mapping `NaN` and `±Inf` safely to `0.0`), and encodes to
 //! sRGB RGBA8.
