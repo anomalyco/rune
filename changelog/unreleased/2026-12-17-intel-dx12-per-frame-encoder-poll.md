@@ -1,0 +1,1 @@
+- Windows / Intel D3D12: use per-frame polling before encoder creation instead of 60-frame batching on Intel adapters (`0x8086`), matching other D3D12 vendors so completed GPU work and callbacks retire continuously every frame instead of stalling in a deferred batch (#8398).
