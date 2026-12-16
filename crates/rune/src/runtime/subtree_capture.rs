@@ -123,7 +123,10 @@ impl RuntimeCore {
 
     /// Compatibility forwarder for [`crate::render::runtime_hooks::fail_gpu_subtree_captures`].
     #[doc(hidden)]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "android", target_os = "ios"),
+        allow(dead_code)
+    )]
     #[inline(always)]
     pub(crate) fn fail_gpu_subtree_captures(
         &mut self,
