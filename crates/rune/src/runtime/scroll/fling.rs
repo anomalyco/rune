@@ -180,11 +180,19 @@ pub(in crate::runtime) fn step_elastic_coast_with_stop(
     brake: CoastBrake,
     stop_vel: f32,
 ) -> (f32, bool, crate::ScrollSource, bool) {
-    let max = max.max(0.0);
+    let max = super::snap::clamp_max(max);
+    if !offset.is_finite() {
+        *offset = scroll_offset::clamp_axis_offset(*offset, max);
+    }
     let before = *offset;
     let start_edge = before.clamp(0.0, max);
     let mut v = if v0.is_finite() { v0 } else { 0.0 };
     let dt64 = if dt.is_finite() { f64::from(dt).max(0.0) } else { 0.0 };
+    let stop_vel = if stop_vel.is_finite() && stop_vel > 0.0 {
+        stop_vel
+    } else {
+        scroll_touch::DEFAULT_END_COAST_VEL
+    };
     let linear = matches!(brake, CoastBrake::Linear { .. });
     let source = if instant {
         *offset = start_edge;
@@ -310,7 +318,8 @@ pub(in crate::runtime) fn step_elastic_coast_with_stop(
                 rem = 0.0;
             }
         }
-        *offset = pos;
+        *offset = if pos.is_finite() { pos } else { scroll_offset::clamp_axis_offset(pos, max) };
+        if !v.is_finite() { v = 0.0; }
         if saw_momentum && before == start_edge {
             crate::ScrollSource::Momentum
         } else if before != start_edge || saw_edge_return {
@@ -386,6 +395,16 @@ impl RuntimeCore {
             let id = self.tree.nodes[i].id;
             let axes = self.tree.nodes[i].scroll_axes;
             let stick = self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom);
+            let fresh_x = axes.x().then(|| self.scroll_overflow_x(i));
+            let fresh_y = axes.y().then(|| self.scroll_overflow(i));
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                if let Some(ov) = fresh_x {
+                    st.x.max = super::snap::clamp_max(ov);
+                }
+                if let Some(ov) = fresh_y {
+                    st.max = super::snap::clamp_max(st.fold_overflow(ov, &self.motion.grows));
+                }
+            }
             if instant {
                 let prev_settled = self.settled;
                 self.settled |= snaps;

@@ -12,7 +12,7 @@ impl requests::ScrollTables {
         let path = &nodes[s].path;
         if self.requests.owns(path) { return false; }
         self.scrolls.get(&nodes[s].id).is_some_and(|st| {
-            st.offset > 0.5 && !st.pinned() && !st.scrolling() && !st.direct() && st.coast() == 0.0 && st.glide().is_none()
+            st.offset > 0.5 && !st.pinned() && !st.scrolling() && !st.direct() && st.coast() == 0.0 && !st.coast_elastic[1] && st.glide().is_none()
         })
     }
 }
@@ -208,6 +208,7 @@ impl RuntimeCore {
     /// A virtual item not mounted yet stands where its list's estimates put it: the jump there
     /// mounts it, and is placed again from its laid-out geometry once it has (`scroll_to_offsets`).
     pub(super) fn anchor_offset(&self, key: &str, at: f64, mode: offset::ScrollKeyAnchor) -> Option<(usize, bool, f64)> {
+        if !at.is_finite() { return None; }
         let center = mode == offset::ScrollKeyAnchor::CenterSnapped;
         let allow_horiz_virtual = mode == offset::ScrollKeyAnchor::Anchor;
         let found = |scope: Option<&str>, key: &str| {
@@ -241,7 +242,8 @@ impl RuntimeCore {
             }
             let origin = self.virtual_layout_origin_between(i, v);
             let raw = (f64::from(y - self.tree.nodes[v].target[1]) + origin - at).max(0.0);
-            let s = f64::from(self.env.scale).max(1.0);
+            let s = f64::from(self.env.scale);
+            let s = if s.is_finite() { s.max(1.0) } else { 1.0 };
             let to = if center { (raw * s).round() / s } else { raw };
             return Some((v, false, to));
         }

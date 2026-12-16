@@ -35,6 +35,10 @@ const TIE_EPS: f64 = 1e-3;
 /// proximity re-snapping across layout changes.
 const SETTLE_EPS: f64 = 0.75;
 
+#[inline]
+pub(in crate::runtime::scroll) fn clamp_max(max: f64) -> f64 {
+    if max.is_finite() && max > 0.0 { max } else { 0.0 }
+}
 
 impl RuntimeCore {
     #[inline]
@@ -127,6 +131,7 @@ impl RuntimeCore {
     ) -> Option<SnapHit> {
         let vspec = self.snap_spec(v)?;
         if !vspec.snap_type.snaps(h) { return None; }
+        let max = clamp_max(max);
         let vn = &self.tree.nodes[v];
         let pad = vspec.effective_padding(vn.scroll_edges.margin);
         let port = axis_snapport(vn.target, pad, vn.flow(), h);
@@ -134,9 +139,9 @@ impl RuntimeCore {
         let cross_port = cross_state.map(|_| axis_snapport(vn.target, pad, vn.flow(), !h));
         let mandatory = vspec.snap_type.is_mandatory();
         let (intended, dir_filter) = match strategy {
-            SnapStrategy::Nearest { intended } => (intended.clamp(0.0, max.max(0.0)), None),
+            SnapStrategy::Nearest { intended } => (intended.clamp(0.0, max), None),
             SnapStrategy::EndAndDirection { start, intended, dir } => {
-                (intended.clamp(0.0, max.max(0.0)), (dir != 0.0).then_some((start, dir)))
+                (intended.clamp(0.0, max), (dir != 0.0).then_some((start, dir)))
             }
         };
 
@@ -208,7 +213,7 @@ impl RuntimeCore {
     fn cross_axis_state(&self, i: usize, h: bool, st: &ScrollState) -> Option<(f64, f64)> {
         self.tree.nodes.get(i)?.scroll_axes.has(!h).then(|| {
             let (raw, max) = axis_cur_max(st, !h);
-            let max = max.max(0.0);
+            let max = clamp_max(max);
             (if raw.is_finite() { raw.clamp(0.0, max) } else { 0.0 }, max)
         })
     }
@@ -243,11 +248,12 @@ impl RuntimeCore {
     pub(in crate::runtime::scroll) fn resolve_snap_reveal_hit(
         &self, i: usize, h: bool, raw: f64, vis: (f64, f64), max: f64,
     ) -> (f64, Option<SnapHit>) {
+        let max = clamp_max(max);
         let id = self.tree.nodes[i].id;
         let (preferred, cross) = self.preferred_and_cross(i, id, h);
         let hit = self.resolve_snap_axis(i, h, max, SnapStrategy::Nearest { intended: raw }, preferred, cross);
         let snapped = hit.map_or(raw, |hit| hit.offset);
-        if vis.0 <= vis.1 {
+        if vis.0.is_finite() && vis.1.is_finite() && vis.0 <= vis.1 {
             let (lo, hi) = (vis.0.clamp(0.0, max), vis.1.clamp(0.0, max));
             let alt_in = if snapped < lo - 0.5 && hi > raw + 0.5 {
                 Some(hi)
@@ -347,9 +353,9 @@ impl RuntimeCore {
         if !self.snap_axis_active(i, h) { return false; }
         let Some((cur, max, preferred, cross)) = self.scroll.scrolls.get(&id).map(|st| {
             let (cur, max) = axis_cur_max(st, h);
-            (cur, max, st.snap.target(h), self.cross_axis_state(i, h, st))
+            (cur, clamp_max(max), st.snap.target(h), self.cross_axis_state(i, h, st))
         }) else { return false };
-        if cur < -1e-4 || cur > max + 1e-4 { return false; }
+        if !cur.is_finite() || cur < -1e-4 || cur > max + 1e-4 { return false; }
         let intended = (cur + natural_distance).clamp(0.0, max);
         let strategy = if v.abs() >= MIN_DIRECTIONAL_FLING {
             SnapStrategy::EndAndDirection { start: cur, intended, dir: f64::from(v.signum()) }
