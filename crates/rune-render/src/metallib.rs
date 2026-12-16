@@ -320,12 +320,17 @@ const ABI_MATCHES: bool = uber_abi_hash() == UBER_ABI_FNV64;
 #[cfg(all(
     target_os = "macos",
     any(feature = "metal-backend", feature = "wgpu-metal-fallback"),
-    rune_require_precompiled_shaders
 ))]
-const _: () = assert!(
-    ABI_MATCHES,
-    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled for another pipeline layout: run scripts/precompile-metal-shaders.sh on a Mac"
-);
+const _: () = if super::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
+    assert!(
+        ABI_MATCHES,
+        "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled for another pipeline layout: run scripts/precompile-metal-shaders.sh on a Mac"
+    );
+    assert!(
+        super::uber_wgsl::same(super::uber_wgsl::CLASSIC_BLAKE3, UBER_WGSL_BLAKE3),
+        "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled from other WGSL: run scripts/precompile-metal-shaders.sh on a Mac"
+    );
+};
 
 #[cfg(target_os = "macos")]
 fn emit_metallib_fallback(message: &str) {
@@ -353,8 +358,8 @@ pub fn try_uber_metallib<T>(
         emit_metallib_fallback("uber.metallib does not match this build's layout; compiling uber shader from WGSL");
         return None;
     }
-    // The build hashed the WGSL it joined (render/uber_wgsl.rs), so nothing is hashed here.
-    if !super::uber_wgsl::same(super::uber_wgsl::CLASSIC_BLAKE3, expected_wgsl_hash) {
+    // Compare against the lazily cached live BLAKE3 of the embedded WGSL sources.
+    if super::uber_wgsl::classic_blake3() != expected_wgsl_hash {
         emit_metallib_fallback("uber.metallib WGSL hash is stale; compiling uber shader from WGSL");
         return None;
     }

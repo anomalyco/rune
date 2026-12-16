@@ -127,8 +127,8 @@ pub(super) fn current_shader_fingerprint_for_tier(tier: VulkanCacheTier) -> &'st
                 h.update(&[0]);
                 use crate::uber_wgsl;
                 for part in [
-                    uber_wgsl::WINDFOIL_BLAKE3,
-                    uber_wgsl::CLASSIC_BLAKE3,
+                    uber_wgsl::windfoil_blake3(),
+                    uber_wgsl::classic_blake3(),
                     uber_wgsl::GLYPH_COMPACT,
                     uber_wgsl::GLYPH_COMPACT_UNFADED,
                     uber_wgsl::GLYPH_COMPACT_LCD,
