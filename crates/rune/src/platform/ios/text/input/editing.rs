@@ -210,9 +210,16 @@ extern "C-unwind" fn ti_has_text(this: *mut AnyObject, _cmd: Sel) -> BOOL {
 }
 
 extern "C-unwind" fn ti_insert_text(this: *mut AnyObject, _cmd: Sel, text: *mut AnyObject) {
-    let Some((view, sid)) =
-        (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
-    else {
+    // SAFETY: UIKit calls `insertText:` on a live main-thread `RuneTextInput`.
+    let Some((view, sid)) = (unsafe {
+        with_bridge(this, |b| {
+            if b.suppress_option_ime.get() {
+                return None;
+            }
+            Some((b.upgrade_live()?, b.session_id))
+        })
+        .flatten()
+    }) else {
         return;
     };
     let s = unsafe { read_ns_string(text) };
@@ -254,9 +261,16 @@ extern "C-unwind" fn ti_replace_range(
     range: *mut AnyObject,
     text: *mut AnyObject,
 ) {
-    let Some((view, sid)) =
-        (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
-    else {
+    // SAFETY: UIKit calls `replaceRange:withText:` on a live main-thread `RuneTextInput`.
+    let Some((view, sid)) = (unsafe {
+        with_bridge(this, |b| {
+            if b.suppress_option_ime.get() {
+                return None;
+            }
+            Some((b.upgrade_live()?, b.session_id))
+        })
+        .flatten()
+    }) else {
         return;
     };
     let Some((start, end)) = (unsafe { read_range_for(range, sid) }) else {
@@ -339,9 +353,16 @@ extern "C-unwind" fn ti_set_marked_text(
     marked_text: *mut AnyObject,
     selected_range: NSRange,
 ) {
-    let Some((view, sid)) =
-        (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
-    else {
+    // SAFETY: UIKit calls `setMarkedText:selectedRange:` on a live main-thread `RuneTextInput`.
+    let Some((view, sid)) = (unsafe {
+        with_bridge(this, |b| {
+            if b.suppress_option_ime.get() {
+                return None;
+            }
+            Some((b.upgrade_live()?, b.session_id))
+        })
+        .flatten()
+    }) else {
         return;
     };
     let s = unsafe { read_ns_string(marked_text) };

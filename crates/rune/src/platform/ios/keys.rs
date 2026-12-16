@@ -27,6 +27,10 @@ pub(crate) const UI_KEY_MODIFIER_COMMAND: isize = 1 << 20;
 /// `UIKeyModifierNumericPad` (`1 << 21`).
 #[cfg(test)]
 pub(crate) const UI_KEY_MODIFIER_NUMERIC_PAD: isize = 1 << 21;
+/// IOKit device-dependent left Option (Alt) modifier mask (`NX_DEVICELALTKEYMASK`, `0x20`).
+pub(crate) const NX_DEVICELALTKEYMASK: isize = 0x20;
+/// IOKit device-dependent right Option (Alt) modifier mask (`NX_DEVICERALTKEYMASK`, `0x40`).
+pub(crate) const NX_DEVICERALTKEYMASK: isize = 0x40;
 
 // ── UIKit `UIPressType` (`NSInteger`, iOS 9.0+ / tvOS 9.0+) ───────────────────────────────────
 
@@ -126,6 +130,31 @@ pub(crate) const fn map_mods(flags: isize) -> Mods {
     }
 }
 
+/// Whether `mode` treats the held Option key(s) as Alt rather than layout-composed text or a dead
+/// key, combining HID-tracked [`HeldAlt`] with device-dependent `NX_DEVICE*ALTKEYMASK` bits when
+/// present in `modifier_flags`.
+#[inline]
+pub(crate) const fn option_as_alt_applies(
+    mode: crate::OptionAsAlt,
+    mods: Mods,
+    modifier_flags: isize,
+    held_alt: HeldAlt,
+) -> bool {
+    if !mods.alt || mods.ctrl || mods.cmd {
+        return false;
+    }
+    match mode {
+        crate::OptionAsAlt::None => false,
+        crate::OptionAsAlt::Both => true,
+        crate::OptionAsAlt::Left => {
+            held_alt.has_left() || (modifier_flags & NX_DEVICELALTKEYMASK) != 0
+        }
+        crate::OptionAsAlt::Right => {
+            held_alt.has_right() || (modifier_flags & NX_DEVICERALTKEYMASK) != 0
+        }
+    }
+}
+
 /// Extracts lock-key state (`CapsLock` from `UIKeyModifierAlphaShift`) into [`KeyModifierState`].
 #[inline]
 pub(crate) fn map_key_modifier_state(flags: isize) -> KeyModifierState {
@@ -204,7 +233,18 @@ fn key_repeats(key: Option<&Key>) -> bool {
 /// unmodified base character, text, consumed modifiers, and repeat eligibility.
 ///
 /// Returns `None` only when `raw` carries neither a recognized HID usage nor a usable key/text.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn map_ui_key(raw: &RawUiKey, pressed: bool) -> Option<MappedKey> {
+    map_ui_key_with_option_as_alt(raw, pressed, false)
+}
+
+/// Translates a UIKit `UIKey` snapshot like [`map_ui_key`], optionally bypassing Option-composed
+/// text and dead keys when `ignore_alt` is `true` (`El::ime_option_as_alt`).
+pub(crate) fn map_ui_key_with_option_as_alt(
+    raw: &RawUiKey,
+    pressed: bool,
+    ignore_alt: bool,
+) -> Option<MappedKey> {
     let mods = map_mods(raw.modifier_flags);
     let modifier_state = map_key_modifier_state(raw.modifier_flags);
     let physical = physical_key_from_hid(raw.hid_usage);
@@ -256,13 +296,15 @@ pub(crate) fn map_ui_key(raw: &RawUiKey, pressed: bool) -> Option<MappedKey> {
     // 3. Spacebar: `Key::Text(" ")` (including `⌘Space`, matching macOS), or layout-composed text
     //    such as Option+Space -> NBSP (`"\u{00a0}"`).
     if raw.hid_usage == HID_KEYBOARD_SPACEBAR {
-        let typed = if mods.cmd || mods.ctrl {
+        let typed = if mods.cmd || mods.ctrl || ignore_alt {
             " ".to_owned()
         } else {
             printable_str(&raw.characters).unwrap_or(" ").to_owned()
         };
         let text = pressed.then(|| typed.clone());
-        let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), Some(" "));
+        let consumed_input = Mods { alt: !ignore_alt && mods.alt, ..mods };
+        let consumed_mods =
+            crate::window::consumed_from(false, consumed_input, text.as_deref(), Some(" "));
         return Some(MappedKey {
             physical,
             logical: Some(KeyEvent { key: Key::Text(typed), mods }),
@@ -331,6 +373,31 @@ pub(crate) fn map_ui_key(raw: &RawUiKey, pressed: bool) -> Option<MappedKey> {
         let text = if pressed { s.clone() } else { None };
         let logical = s.map(|text| KeyEvent { key: Key::Text(text), mods });
         (logical, text)
+    } else if ignore_alt {
+        // Option acts as Alt: resolve the unmodified base character (preserving Shift / Caps Lock
+        // on alphabetic keys) or fall back to the US physical/numpad character so composed glyphs
+        // and dead keys arrive as repeatable Alt chords.
+        let s = base_printable
+            .map(|s| {
+                if (mods.shift || modifier_state.caps_lock()) && s.chars().all(char::is_alphabetic)
+                {
+                    s.to_uppercase()
+                } else {
+                    s.to_owned()
+                }
+            })
+            .or_else(|| {
+                us_fallback.map(|c| {
+                    if (mods.shift || modifier_state.caps_lock()) && c.is_ascii_alphabetic() {
+                        c.to_ascii_uppercase().to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+            });
+        let text = if pressed { s.clone() } else { None };
+        let logical = s.map(|key_text| KeyEvent { key: Key::Text(key_text), mods });
+        (logical, text)
     } else if let Some(typed) = chars_printable {
         let owned = typed.to_owned();
         let text = pressed.then(|| owned.clone());
@@ -359,7 +426,8 @@ pub(crate) fn map_ui_key(raw: &RawUiKey, pressed: bool) -> Option<MappedKey> {
         let unmodified = raw_base
             .map(|c| c.encode_utf8(&mut raw_base_buf) as &str)
             .or(base_printable);
-        crate::window::consumed_from(false, mods, text.as_deref(), unmodified)
+        let consumed_input = Mods { alt: !ignore_alt && mods.alt, ..mods };
+        crate::window::consumed_from(false, consumed_input, text.as_deref(), unmodified)
     };
     let repeats = logical.is_some();
 

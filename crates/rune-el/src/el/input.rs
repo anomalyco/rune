@@ -8,11 +8,12 @@ mod types;
 #[doc(hidden)] pub use types::InputModelFlags;
 pub use types::{Autocapitalize, Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
 
-/// Which macOS Option key acts as Alt while an [`El::ime_cursor`](crate::El::ime_cursor) caret
-/// holds the input method ([`El::ime_option_as_alt_mode`](crate::El::ime_option_as_alt_mode)).
+/// Which Option key acts as Alt on macOS and iOS (with a hardware keyboard) while an
+/// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
+/// ([`El::ime_option_as_alt_mode`](crate::El::ime_option_as_alt_mode)).
 ///
 /// Mirrors winit's macOS `OptionAsAlt` (`None`, `OnlyLeft`, `OnlyRight`, `Both`). Ignored off
-/// macOS.
+/// macOS and iOS.
 ///
 /// ```
 /// use rune::{OptionAsAlt, el};

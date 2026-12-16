@@ -59,6 +59,7 @@ fn cancel_hardware_keys(state: &mut State, effects: &mut Effects<Effect>) {
     let had_mods = state.last_mods != Mods::default() || !state.last_mod_state.is_empty();
     state.last_mods = Mods::default();
     state.last_mod_state = KeyModifierState::default();
+    state.last_modifier_flags = 0;
     if had_keys || had_mods {
         effects.push(Effect::KeysLost);
     }
@@ -83,6 +84,7 @@ pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>
     clear_hover(state, effects);
     cancel_trackpad_gestures(state, effects);
     cancel_hardware_keys(state, effects);
+    state.option_as_alt = crate::OptionAsAlt::None;
     if !matches!(why, Detach::Destroy) && (state.link == LinkState::Running || state.wake_timer.is_some()) {
         state.pending_wake = true;
     }

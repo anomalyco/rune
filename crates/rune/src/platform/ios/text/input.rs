@@ -31,6 +31,7 @@ pub(super) struct TextInputBridge {
     pub(super) slot: Arc<WakeSlot>,
     pub(super) session_id: SessionId,
     pub(super) retired: Cell<bool>,
+    pub(super) suppress_option_ime: Cell<bool>,
     pub(super) traits: Cell<TextTraits>,
     pub(super) input_delegate: RefCell<Option<Weak<AnyObject>>>,
     pub(super) marked_text_style: RefCell<Option<Retained<AnyObject>>>,
@@ -146,6 +147,20 @@ impl TextInputHost {
         from_objc_bool(is_first)
     }
 
+    /// Updates whether the active `RuneTextInput` ignores UIKit text-input mutations while an
+    /// `ime_option_as_alt` Option key is held.
+    pub(in crate::platform::ios) fn set_suppress_option_ime(&self, suppress: bool) {
+        let Some((_, responder)) = self.current.as_ref() else {
+            return;
+        };
+        // SAFETY: `responder` is a live main-thread `RuneTextInput` retained by `self.current`.
+        unsafe {
+            let _ = with_bridge(responder.as_ptr(), |b| {
+                b.suppress_option_ime.set(suppress);
+            });
+        }
+    }
+
     /// Creates a fresh hidden `RuneTextInput` attached to `view` for `(id, traits)`.
     unsafe fn spawn_responder(
         view: &AnyObject,
@@ -163,6 +178,7 @@ impl TextInputHost {
             slot,
             session_id: id,
             retired: Cell::new(false),
+            suppress_option_ime: Cell::new(false),
             traits: Cell::new(traits),
             input_delegate: RefCell::new(None),
             marked_text_style: RefCell::new(None),

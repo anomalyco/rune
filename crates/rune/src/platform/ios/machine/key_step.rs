@@ -11,12 +11,20 @@ pub(super) fn step_key(state: &mut State, event: Event, effects: &mut Effects<Ef
             if !state.can_draw() {
                 return;
             }
-            let Some(mapped) = keys::map_ui_key(&raw, true) else {
+            let mods = keys::map_mods(raw.modifier_flags);
+            let ignore_alt = keys::option_as_alt_applies(
+                state.option_as_alt,
+                mods,
+                raw.modifier_flags,
+                state.held_keys.held_alt(),
+            );
+            let Some(mapped) = keys::map_ui_key_with_option_as_alt(&raw, true, ignore_alt) else {
                 return;
             };
             state.held_keys.press(raw.hid_usage, mapped.mods);
             state.last_mods = mapped.mods;
             state.last_mod_state = mapped.modifier_state;
+            state.last_modifier_flags = if mods.alt { raw.modifier_flags } else { 0 };
             let repeat_fx = keys::step_repeat(
                 &mut state.repeat_seq,
                 &mut state.key_repeat,
@@ -40,6 +48,7 @@ pub(super) fn step_key(state: &mut State, event: Event, effects: &mut Effects<Ef
             }
             let mods = keys::map_mods(raw.modifier_flags);
             let modifier_state = keys::map_key_modifier_state(raw.modifier_flags);
+            state.last_modifier_flags = if mods.alt { raw.modifier_flags } else { 0 };
             if mods != state.last_mods || modifier_state != state.last_mod_state {
                 state.last_mods = mods;
                 state.last_mod_state = modifier_state;
@@ -57,12 +66,20 @@ pub(super) fn step_key(state: &mut State, event: Event, effects: &mut Effects<Ef
             }
         }
         Event::KeyUp(raw) => {
-            let Some(mapped) = keys::map_ui_key(&raw, false) else {
+            let mods = keys::map_mods(raw.modifier_flags);
+            let ignore_alt = keys::option_as_alt_applies(
+                state.option_as_alt,
+                mods,
+                raw.modifier_flags,
+                state.held_keys.held_alt(),
+            );
+            let Some(mapped) = keys::map_ui_key_with_option_as_alt(&raw, false, ignore_alt) else {
                 return;
             };
             state.held_keys.release(raw.hid_usage, mapped.mods);
             state.last_mods = mapped.mods;
             state.last_mod_state = mapped.modifier_state;
+            state.last_modifier_flags = if mods.alt { raw.modifier_flags } else { 0 };
             let _ = keys::step_repeat(
                 &mut state.repeat_seq,
                 &mut state.key_repeat,
