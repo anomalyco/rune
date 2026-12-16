@@ -4,6 +4,46 @@
 
 use super::*;
 use crate::display_map::{TransformShift, push_transform_shift};
+use crate::replace::Sanitized;
+
+enum DragPayload<'a> {
+    Borrowed(&'a str),
+    Flat(String),
+    Sanitized(Sanitized<'a>),
+}
+
+impl DragPayload<'_> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Flat(s) => s.as_str(),
+            Self::Sanitized(s) => s.as_str(),
+        }
+    }
+}
+
+fn flatten_rich_line(plain: &str) -> (String, usize) {
+    let mut clean = String::with_capacity(plain.len());
+    let mut runs = 0;
+    flatten_line(plain, Some(&mut clean), |_, _| runs += 1);
+    (clean, runs)
+}
+
+fn drag_payload(
+    slice: &DraggedSlice,
+    use_rich: bool,
+    single_line: bool,
+    secure: bool,
+) -> DragPayload<'_> {
+    if !use_rich {
+        DragPayload::Sanitized(TextEdit::sanitize_with(single_line, secure, &slice.plain))
+    } else if single_line {
+        DragPayload::Flat(flatten_rich_line(&slice.plain).0)
+    } else {
+        DragPayload::Borrowed(&slice.plain)
+    }
+}
 
 /// Snapshot of a selected range from a [`TextEdit`] (plain text plus optional inline marks,
 /// pills, paragraph blocks, and soft breaks) carried across an in-app text selection drag.
@@ -31,20 +71,96 @@ impl DraggedSlice {
 }
 
 impl TextEdit {
-    /// Clamps `dst` to a UTF-8 character boundary of `self.text` and snaps outside any atomic
-    /// [`Mark::Pill`] it lands strictly inside.
-    fn snap_drop_offset(&self, dst: usize) -> usize {
-        let at = Self::clamp_char_boundary(&self.text, dst);
-        match self.pill_around(at) {
-            Some((s, e)) => {
-                if at - s < e - at {
-                    s
-                } else {
-                    e
+    /// Expands `start` to the maximal union of overlapping [`Mark::Pill`]s, display transforms,
+    /// and CRLF pairs strictly containing either endpoint.
+    fn protected_drop_span(&self, start: usize) -> (usize, usize) {
+        let bytes = self.text.as_bytes();
+        let (mut lo, mut hi) = (start, start);
+        let expand = |probe: usize, lo: &mut usize, hi: &mut usize| {
+            let mut absorb = |s: usize, e: usize| {
+                let s = Self::clamp_char_boundary(&self.text, s);
+                let e = Self::clamp_char_boundary(&self.text, e);
+                if s < probe && probe < e {
+                    *lo = (*lo).min(s);
+                    *hi = (*hi).max(e);
                 }
+            };
+            if let Some((s, e)) = self.pill_around(probe) {
+                absorb(s, e);
             }
-            None => at,
+            if let Some((s, e)) = self.transform_around(probe) {
+                absorb(s, e);
+            }
+            if input::snap_mid_crlf(bytes, probe) < probe {
+                absorb(probe - 1, probe + 1);
+            }
+        };
+        let (mut check_lo, mut check_hi) = (true, false);
+        for _ in 0..bytes.len() {
+            let (prev_lo, prev_hi) = (lo, hi);
+            if check_lo {
+                expand(prev_lo, &mut lo, &mut hi);
+            }
+            if check_hi && hi == prev_hi {
+                expand(prev_hi, &mut lo, &mut hi);
+            }
+            check_lo = lo < prev_lo;
+            check_hi = hi > prev_hi;
+            if !check_lo && !check_hi {
+                break;
+            }
         }
+        (lo, hi)
+    }
+
+    /// Clamps `dst` to a UTF-8 character boundary of `self.text` and snaps off mid-CRLF pairs,
+    /// overlapping atomic [`Mark::Pill`]s and display transforms, and non-editable [`Block::Rule`]
+    /// lines. Returns `None` when no editable offset exists (for example, every line is a
+    /// [`Block::Rule`]).
+    fn snap_drop_offset(&self, dst: usize) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        let mut at = input::snap_mid_crlf(bytes, Self::clamp_char_boundary(&self.text, dst));
+        let (lo, hi) = self.protected_drop_span(at);
+        if lo < hi {
+            at = if at - lo <= hi - at { lo } else { hi };
+        }
+        if self.on_rule(at) {
+            let escape = |forward: bool| {
+                let mut pos = at;
+                for _ in 0..=bytes.len() {
+                    let next = self.out_of_rule(pos, forward);
+                    let advanced = if forward { next > pos } else { next < pos };
+                    if !advanced {
+                        return None;
+                    }
+                    let (span_lo, span_hi) = self.protected_drop_span(next);
+                    pos = if forward { span_hi } else { span_lo };
+                    if !self.on_rule(pos) {
+                        return Some(pos);
+                    }
+                }
+                None
+            };
+            at = escape(true).or_else(|| escape(false))?;
+        }
+        at = input::snap_mid_crlf(bytes, at);
+        (!self.on_rule(at)).then_some(at)
+    }
+
+    fn is_rich_drag_candidate(
+        &self,
+        at: usize,
+        slice: &DraggedSlice,
+        single_line: bool,
+        secure: bool,
+    ) -> bool {
+        if !self.rich || !slice.rich || secure {
+            return false;
+        }
+        let in_code_block = !single_line
+            && !self.blocks.is_empty()
+            && self.blocks.get(self.line_of_byte(at)) == Block::Code;
+        !in_code_block
     }
 
     /// Extracts a [`DraggedSlice`] for the current primary selection, or `None` when the field is
@@ -62,7 +178,12 @@ impl TextEdit {
     }
 
     fn extract_drag_slice_range(&self, a: usize, b: usize) -> Option<DraggedSlice> {
-        if self.secure || a >= b || b > self.text.len() {
+        if self.secure
+            || a >= b
+            || b > self.text.len()
+            || !self.text.is_char_boundary(a)
+            || !self.text.is_char_boundary(b)
+        {
             return None;
         }
         let plain = self.text[a..b].to_owned();
@@ -79,14 +200,22 @@ impl TextEdit {
             .marks
             .iter()
             .filter_map(|m| {
-                if m.end <= a || m.start >= b {
+                let ms = Self::clamp_char_boundary(&self.text, m.start);
+                let me = Self::clamp_char_boundary(&self.text, m.end);
+                if ms >= me || me <= a || ms >= b {
                     return None;
                 }
-                if m.mark.is_pill() && (m.start < a || m.end > b) {
+                if m.mark.is_pill()
+                    && (ms != m.start
+                        || me != m.end
+                        || ms < a
+                        || me > b
+                        || self.text.as_bytes()[ms..me].contains(&b'\n'))
+                {
                     return None;
                 }
-                let start = m.start.max(a) - a;
-                let end = m.end.min(b) - a;
+                let start = ms.max(a) - a;
+                let end = me.min(b) - a;
                 (start < end).then(|| MarkRange { start, end, mark: m.mark.clone() })
             })
             .collect();
@@ -136,25 +265,28 @@ impl TextEdit {
         if slice.plain.is_empty() {
             return false;
         }
-        let clean = Self::sanitize_with(single_line, secure, &slice.plain);
-        if clean.is_empty() {
+        let revealed = revealed_override.unwrap_or(self.revealed);
+        let hidden_multiline = secure && !revealed && !single_line;
+        let (at, a, b) = if hidden_multiline && self.is_pristine() {
+            (0, 0, self.text.len())
+        } else {
+            let Some(at) = self.snap_drop_offset(dst) else {
+                return false;
+            };
+            (at, at, at)
+        };
+        let use_rich_candidate = self.is_rich_drag_candidate(at, slice, single_line, secure);
+        let payload = drag_payload(slice, use_rich_candidate, single_line, secure);
+        if payload.as_str().is_empty() {
             return false;
         }
         let Some(budget) = budget_override
             .or(self.input_budget)
-            .filter(|b| b.applies_to(EditOrigin::User))
+            .filter(|bgt| bgt.applies_to(EditOrigin::User))
         else {
             return true;
         };
-        let revealed = revealed_override.unwrap_or(self.revealed);
-        let hidden_multiline = secure && !revealed && !single_line;
-        let (a, b) = if hidden_multiline && self.is_pristine() {
-            (0, self.text.len())
-        } else {
-            let at = self.snap_drop_offset(dst);
-            (at, at)
-        };
-        self.fit_with(budget, a, b, &clean).len() == clean.len()
+        self.fits_all(budget, a, b, payload.as_str())
     }
 
     /// Inserts `slice` at byte offset `dst` as a single undo step (or inside an open
@@ -165,16 +297,20 @@ impl TextEdit {
             return None;
         }
         self.sync_invariants();
+        let at = self.snap_drop_offset(dst)?;
         self.clear_extra_carets();
-        let at = self.snap_drop_offset(dst);
-        let in_code_block = !self.is_single_line()
-            && !self.blocks.is_empty()
-            && self.blocks.get(self.line_of_byte(at)) == Block::Code;
-        let use_rich = self.rich
-            && slice.rich
-            && !self.secure
-            && !in_code_block
-            && self.active_budget(EditOrigin::User).is_none();
+        let single_line = self.is_single_line();
+        let use_rich_candidate = self.is_rich_drag_candidate(at, slice, single_line, self.secure);
+        let flat = (use_rich_candidate && single_line).then(|| flatten_rich_line(&slice.plain));
+        if flat.as_ref().is_some_and(|(clean, _)| clean.is_empty()) {
+            return None;
+        }
+        let use_rich = use_rich_candidate
+            && self.active_budget(EditOrigin::User).is_none_or(|budget| {
+                let payload =
+                    flat.as_ref().map_or(slice.plain.as_str(), |(clean, _)| clean.as_str());
+                self.fits_all(budget, at, at, payload)
+            });
 
         if !use_rich {
             return self.insert_plain_slice_at(at, &slice.plain);
@@ -183,13 +319,7 @@ impl TextEdit {
         self.break_history_group();
         let before = self.snapshot();
 
-        if self.is_single_line() {
-            let mut clean = String::with_capacity(slice.plain.len());
-            let mut runs = 0;
-            flatten_line(&slice.plain, Some(&mut clean), |_, _| runs += 1);
-            if clean.is_empty() {
-                return None;
-            }
+        if let Some((clean, runs)) = flat {
             let runs = if runs == 0 || slice.marks.is_empty() {
                 Vec::new()
             } else {
@@ -245,9 +375,9 @@ impl TextEdit {
             {
                 self.blocks.set(line_idx, first_blk);
             }
-            for (k, &blk) in slice.blocks.iter().enumerate().skip(1) {
-                let target_blk = if self.allows_block(blk) { blk } else { Block::Paragraph };
-                self.blocks.set(line_idx + k, target_blk);
+            if let Some(tail_blocks) = slice.blocks.get(1..) {
+                let tail = SparseBlocks::from_dense(tail_blocks);
+                self.blocks.overlay_from(line_idx + 1, &tail, 0, frag_lines - 1);
             }
             if !slice.soft_breaks.is_empty() {
                 self.soft_breaks.extend_from_iter(slice.soft_breaks.iter().filter_map(|&sb| {
@@ -310,7 +440,9 @@ impl TextEdit {
             return false;
         }
         let (src_a, src_b) = self.cover_pills(raw_a, raw_b);
-        let dst = self.snap_drop_offset(dst);
+        let Some(dst) = self.snap_drop_offset(dst) else {
+            return false;
+        };
         if dst >= src_a && dst <= src_b {
             return false;
         }
@@ -325,13 +457,11 @@ impl TextEdit {
             return inserted;
         }
         if let Some(budget) = self.active_budget(EditOrigin::User) {
-            let clean = self.sanitize(&slice.plain);
-            if clean.is_empty()
-                || budget
-                    .measure(&self.text[..src_a])
-                    .saturating_add(budget.measure(&self.text[src_b..]))
-                    .saturating_add(budget.measure(&clean))
-                    > budget.max()
+            let single_line = self.is_single_line();
+            let use_rich_candidate =
+                self.is_rich_drag_candidate(dst, &slice, single_line, self.secure);
+            let payload = drag_payload(&slice, use_rich_candidate, single_line, self.secure);
+            if payload.as_str().is_empty() || !self.fits_all(budget, src_a, src_b, payload.as_str())
             {
                 return false;
             }
@@ -368,8 +498,10 @@ impl TextEdit {
     /// newly inserted range. Returns `true` when non-empty bytes were inserted.
     pub fn insert_text_at(&mut self, dst: usize, text: &str) -> bool {
         self.sync_invariants();
+        let Some(at) = self.snap_drop_offset(dst) else {
+            return false;
+        };
         self.clear_extra_carets();
-        let at = self.snap_drop_offset(dst);
         let mut inserted = false;
         self.undo_group(|e| {
             inserted = e.insert_plain_slice_at(at, text).is_some();
