@@ -439,4 +439,7 @@ fn gradient_transformed_handles_reflections_rotated_ellipses_shears_and_singular
         GradientKind::LinearAngle { angle } => assert!((angle - 0.5_f32.atan()).abs() < 1e-4),
         other => panic!("expected LinearAngle, got {other:?}"),
     }
+    // Huge angles whose f32 ULP exceeds FRAC_PI_2 must not snap onto a cardinal axis.
+    let huge = angle_dir(&Gradient::linear_angle(1e8_f32, stops).transformed(x_mirror));
+    assert!(huge[0].abs() > 0.1 && huge[1].abs() > 0.1, "1e8 rad snapped to {huge:?}");
 }

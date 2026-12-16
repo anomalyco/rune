@@ -423,9 +423,9 @@ fn clean_sin_cos(rad: f32) -> (f64, f64) {
     let r = f64::from(rad);
     let q = (r / core::f64::consts::FRAC_PI_2).round();
     let is_exact_quarter = q.is_finite()
-        && q.abs() < 1e15
+        && q.abs() <= 4.0
         && (rad == (q * core::f64::consts::FRAC_PI_2) as f32
-            || (q != 0.0 && q.abs() <= 4.0 && rad == (q as f32) * core::f32::consts::FRAC_PI_2));
+            || rad == (q as f32) * core::f32::consts::FRAC_PI_2);
     if is_exact_quarter {
         match (q as i64).rem_euclid(4) {
             0 => (0.0, 1.0),
