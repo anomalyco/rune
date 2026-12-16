@@ -30,6 +30,8 @@ pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 pub const IMAGE_ATLAS_MAX_PAGES: usize = 12;
 /// Maximum retained decoded pixel bytes across atlas pages (48 MiB: exact 12 × 4 MiB match).
 pub const IMAGE_ATLAS_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum retained standalone per-image pages when evicting unshown slots (`12 + 128 = 140 <= 256`).
+pub const IMAGE_ATLAS_MAX_STANDALONE_PAGES: usize = 128;
 /// Maximum retained slot entries in the atlas (256 64×64 slots per page × 12 pages).
 pub const IMAGE_ATLAS_MAX_SLOTS: usize = 3072;
 
@@ -667,8 +669,9 @@ impl ImageAtlas {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
             }
         } else if let Some((cur_page, cur_y)) = self.slots.get(&key).and_then(|s| (s.relocate && !s.exposure.is_touched()).then_some((s.page, s.y))) {
-            let moved = if cur_page >= IMAGE_ATLAS_MAX_PAGES {
-                self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true)
+            let cutoff = self.non_standalone_slot_cutoff();
+            let moved = if cur_page >= cutoff {
+                self.try_allocate_within(w, h, cutoff, true)
             } else {
                 self.pages[cur_page]
                     .allocate_below(w, h, cur_y)
