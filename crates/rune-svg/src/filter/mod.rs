@@ -16,8 +16,23 @@ use crate::compile::shapes::concat_tf;
 use crate::compile::{ColorInterp, DrawCmd, FilterInput, FilterPlan, FilterPrimKind};
 use crate::limits::{CompileBudget, SvgError};
 
-/// Maximum number of primitives allowed inside a single parsed or executed filter graph.
+/// Maximum number of primitive and `<feMergeNode>` entries allowed inside a single filter graph.
 pub(crate) const MAX_FILTER_PRIMITIVES: usize = 256;
+
+fn charge_and_make(
+    budget: &mut CompileBudget,
+    bytes: u64,
+    f: impl FnOnce() -> Result<Pixmap, SvgError>,
+) -> Result<Pixmap, SvgError> {
+    budget.charge_bytes(bytes)?;
+    match f() {
+        Ok(pm) => Ok(pm),
+        Err(e) => {
+            budget.release_bytes(bytes);
+            Err(e)
+        }
+    }
+}
 
 #[inline]
 fn sanitize_unit_scale(v: f64) -> f32 {
@@ -183,7 +198,14 @@ impl<'a> FilterExecState<'a> {
             return Err(SvgError::new("SVG filter buffer size mismatch"));
         }
         let prims = self.plan.prims.as_slice();
-        if prims.len() > MAX_FILTER_PRIMITIVES {
+        let total_entries = prims.iter().try_fold(0usize, |acc, prim| {
+            let extra = match &prim.kind {
+                FilterPrimKind::Merge { inputs } => inputs.len(),
+                _ => 0,
+            };
+            acc.checked_add(1)?.checked_add(extra)
+        });
+        if total_entries.is_none_or(|n| n > MAX_FILTER_PRIMITIVES) {
             return Err(SvgError::new(format!(
                 "SVG filter exceeds maximum primitive count of {MAX_FILTER_PRIMITIVES}"
             )));
@@ -223,21 +245,19 @@ impl<'a> FilterExecState<'a> {
                     self.ensure_input_ready(input, budget)?;
                     let inp_ref = self.borrow_input(input);
                     let out = if interp == ColorInterp::LinearRgb {
-                        budget.charge_bytes(plane)?;
-                        let lin = ops::srgb_to_linear_pixmap(inp_ref);
+                        let lin = charge_and_make(budget, plane, || {
+                            ops::srgb_to_linear_pixmap(inp_ref)
+                        })?;
                         let blurred = blur::gaussian_blur(&lin, sx, sy, budget);
                         drop(lin);
                         budget.release_bytes(plane);
                         let blurred = blurred?;
-                        if let Err(e) = budget.charge_bytes(plane) {
-                            drop(blurred);
-                            budget.release_bytes(plane);
-                            return Err(e);
-                        }
-                        let srgb = ops::linear_to_srgb_pixmap(&blurred);
+                        let srgb = charge_and_make(budget, plane, || {
+                            ops::linear_to_srgb_pixmap(&blurred)
+                        });
                         drop(blurred);
                         budget.release_bytes(plane);
-                        srgb
+                        srgb?
                     } else {
                         blur::gaussian_blur(inp_ref, sx, sy, budget)?
                     };
@@ -272,7 +292,7 @@ impl<'a> FilterExecState<'a> {
                     self.ensure_input_ready(input, budget)?;
                     budget.charge_bytes(plane)?;
                     self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
-                    ops::fe_offset(self.borrow_input(input), odx, ody)
+                    ops::fe_offset(self.borrow_input(input), odx, ody)?
                 }
                 FilterPrimKind::Flood { color } => {
                     let col = *color;
@@ -310,8 +330,9 @@ impl<'a> FilterExecState<'a> {
                     for inp in inputs {
                         let layer = self.borrow_input(inp);
                         if interp == ColorInterp::LinearRgb {
-                            budget.charge_bytes(plane)?;
-                            let lin = ops::srgb_to_linear_pixmap(layer);
+                            let lin = charge_and_make(budget, plane, || {
+                                ops::srgb_to_linear_pixmap(layer)
+                            })?;
                             out.composite_pixmap(&lin, 0, 0, 1.0, BlendMode::Normal);
                             drop(lin);
                             budget.release_bytes(plane);
@@ -320,11 +341,14 @@ impl<'a> FilterExecState<'a> {
                         }
                     }
                     if interp == ColorInterp::LinearRgb {
-                        budget.charge_bytes(plane)?;
-                        let srgb = ops::linear_to_srgb_pixmap(&out);
+                        let srgb = charge_and_make(budget, plane, || {
+                            ops::linear_to_srgb_pixmap(&out)
+                        });
                         drop(out);
                         budget.release_bytes(plane);
-                        out = srgb;
+                        self.extra_live_bytes = self.extra_live_bytes.saturating_sub(plane);
+                        out = srgb?;
+                        self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
                     }
                     out
                 }
@@ -344,7 +368,7 @@ impl<'a> FilterExecState<'a> {
         if matches!(inp, FilterInput::SourceAlpha) && self.src_alpha.is_none() {
             budget.charge_bytes(self.plane_bytes)?;
             self.extra_live_bytes = self.extra_live_bytes.saturating_add(self.plane_bytes);
-            self.src_alpha = Some(ops::source_alpha(&self.source_graphic));
+            self.src_alpha = Some(ops::source_alpha(&self.source_graphic)?);
         }
         Ok(())
     }
@@ -370,32 +394,23 @@ impl<'a> FilterExecState<'a> {
         op: F,
     ) -> Result<Pixmap, SvgError>
     where
-        F: FnOnce(&Pixmap) -> Pixmap,
+        F: FnOnce(&Pixmap) -> Result<Pixmap, SvgError>,
     {
         let plane = self.plane_bytes;
         let out = if interp == ColorInterp::LinearRgb {
-            budget.charge_bytes(plane)?;
-            let lin = ops::srgb_to_linear_pixmap(self.borrow_input(input));
-            if let Err(e) = budget.charge_bytes(plane) {
-                drop(lin);
-                budget.release_bytes(plane);
-                return Err(e);
-            }
-            let out_lin = op(&lin);
+            let lin = charge_and_make(budget, plane, || {
+                ops::srgb_to_linear_pixmap(self.borrow_input(input))
+            })?;
+            let out_lin = charge_and_make(budget, plane, || op(&lin));
             drop(lin);
             budget.release_bytes(plane);
-            if let Err(e) = budget.charge_bytes(plane) {
-                drop(out_lin);
-                budget.release_bytes(plane);
-                return Err(e);
-            }
-            let srgb = ops::linear_to_srgb_pixmap(&out_lin);
+            let out_lin = out_lin?;
+            let srgb = charge_and_make(budget, plane, || ops::linear_to_srgb_pixmap(&out_lin));
             drop(out_lin);
             budget.release_bytes(plane);
-            srgb
+            srgb?
         } else {
-            budget.charge_bytes(plane)?;
-            op(self.borrow_input(input))
+            charge_and_make(budget, plane, || op(self.borrow_input(input)))?
         };
         self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
         Ok(out)
@@ -410,40 +425,36 @@ impl<'a> FilterExecState<'a> {
         op: F,
     ) -> Result<Pixmap, SvgError>
     where
-        F: FnOnce(&Pixmap, &Pixmap) -> Pixmap,
+        F: FnOnce(&Pixmap, &Pixmap) -> Result<Pixmap, SvgError>,
     {
         let plane = self.plane_bytes;
         let out = if interp == ColorInterp::LinearRgb {
-            budget.charge_bytes(plane)?;
-            let a_lin = ops::srgb_to_linear_pixmap(self.borrow_input(in1));
-            if let Err(e) = budget.charge_bytes(plane) {
-                drop(a_lin);
-                budget.release_bytes(plane);
-                return Err(e);
-            }
-            let b_lin = ops::srgb_to_linear_pixmap(self.borrow_input(in2));
-            if let Err(e) = budget.charge_bytes(plane) {
-                drop(a_lin);
-                drop(b_lin);
-                budget.release_bytes(plane.saturating_mul(2));
-                return Err(e);
-            }
-            let out_lin = op(&a_lin, &b_lin);
+            let a_lin = charge_and_make(budget, plane, || {
+                ops::srgb_to_linear_pixmap(self.borrow_input(in1))
+            })?;
+            let b_lin = match charge_and_make(budget, plane, || {
+                ops::srgb_to_linear_pixmap(self.borrow_input(in2))
+            }) {
+                Ok(pm) => pm,
+                Err(e) => {
+                    drop(a_lin);
+                    budget.release_bytes(plane);
+                    return Err(e);
+                }
+            };
+            let out_lin = charge_and_make(budget, plane, || op(&a_lin, &b_lin));
             drop(a_lin);
             drop(b_lin);
             budget.release_bytes(plane.saturating_mul(2));
-            if let Err(e) = budget.charge_bytes(plane) {
-                drop(out_lin);
-                budget.release_bytes(plane);
-                return Err(e);
-            }
-            let srgb = ops::linear_to_srgb_pixmap(&out_lin);
+            let out_lin = out_lin?;
+            let srgb = charge_and_make(budget, plane, || ops::linear_to_srgb_pixmap(&out_lin));
             drop(out_lin);
             budget.release_bytes(plane);
-            srgb
+            srgb?
         } else {
-            budget.charge_bytes(plane)?;
-            op(self.borrow_input(in1), self.borrow_input(in2))
+            charge_and_make(budget, plane, || {
+                op(self.borrow_input(in1), self.borrow_input(in2))
+            })?
         };
         self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
         Ok(out)

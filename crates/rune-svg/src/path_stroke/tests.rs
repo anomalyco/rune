@@ -9,6 +9,7 @@ use super::geom::{
     NormalizedF32, SCALAR_ROOT_2_OVER_2, eval_cubic_pos_at, eval_cubic_tangent_at,
     find_cubic_cusp, find_cubic_max_curvature, set_point_length,
 };
+use super::stroker::MAX_STROKE_WIDTH;
 use super::{PathBuf, PathBuilder, PathStroker, Rect, Segment, Stroke, Verb, compute_resolution_scale};
 
 #[test]
@@ -609,11 +610,22 @@ fn stroker_guards_res_scale_width_and_miter_limit() {
         f32::INFINITY,
         f32::NEG_INFINITY,
         f32::from_bits(1),
+        MAX_STROKE_WIDTH + 1.0,
+        1e30,
+        f32::MAX,
     ] {
         let s = Stroke::new(bad_width);
         assert!(!stroker.stroke_into(&curve, &s, 1.0, &mut out));
         assert!(out.verbs().is_empty());
     }
+    let mut lpb = PathBuilder::new();
+    lpb.move_to(0.0, 0.0);
+    lpb.line_to(10.0, 0.0);
+    let line = lpb.finish().unwrap();
+    assert!(stroker.stroke_into(&line, &Stroke::new(MAX_STROKE_WIDTH), 1.0, &mut out));
+    assert!(out.points().iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+    assert!(!stroker.stroke_into(&line, &Stroke::new(1e30), 1.0, &mut out));
+    assert!(out.verbs().is_empty());
 
     // Extreme finite res_scale clamps to 1e-4..=1e4 without flatness explosion or panic.
     let clamped_hi = stroker.stroke(&curve, &stroke, 1e4).unwrap();

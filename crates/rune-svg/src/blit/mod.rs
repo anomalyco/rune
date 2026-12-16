@@ -535,10 +535,21 @@ use crate::geom::Transform;
                 Ok(filtered_pm) => {
                     pop.pm = filtered_pm;
                 }
-                Err((paused_fs, FilterStep::NeedSubRender { cmds, width, height, layer_tf, vp })) => {
-                    let charge = budget.charge_pixmap(width, height)?;
+                Err((mut paused_fs, FilterStep::NeedSubRender { cmds, width, height, layer_tf, vp })) => {
+                    let charge = match budget.charge_pixmap(width, height) {
+                        Ok(charge) => charge,
+                        Err(e) => {
+                            paused_fs.release_all_extra(budget);
+                            drop(paused_fs);
+                            budget.release_bytes(pop.charged_bytes);
+                            return Err(e);
+                        }
+                    };
                     let Some(pm) = Pixmap::new(width, height) else {
+                        paused_fs.release_all_extra(budget);
+                        drop(paused_fs);
                         budget.release_bytes(charge);
+                        budget.release_bytes(pop.charged_bytes);
                         return Err(SvgError::new("SVG filter image buffer is empty"));
                     };
                     pop.filter_state = Some(paused_fs);

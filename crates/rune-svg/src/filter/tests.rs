@@ -79,6 +79,10 @@ fn drop_shadow_and_blur_guard_extreme_offsets_and_non_finite_params() {
     assert!(blur::checked_rgba_len(0, 4).is_err());
     assert!(blur::checked_rgba_len(4, 0).is_err());
     assert!(blur::checked_rgba_len(u32::MAX, u32::MAX).is_err());
+    assert!(blur::try_alloc_zeroed(isize::MAX as usize + 1).is_err());
+    assert!(blur::try_alloc_zeroed(usize::MAX).is_err());
+    assert!(blur::try_alloc_zeroed(0).unwrap().is_empty());
+    assert_eq!(blur::try_clone_slice(&[1, 2, 3, 4]).unwrap(), [1, 2, 3, 4]);
 
     let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
         <defs>
@@ -105,7 +109,7 @@ fn color_matrix_composite_and_parsed_filter_attrs_reject_non_finite() {
         ColorMatrixOp::Matrix([f32::NAN; 20]),
         ColorMatrixOp::Matrix([f32::INFINITY; 20]),
     ] {
-        let out = ops::fe_color_matrix(&src, &op);
+        let out = ops::fe_color_matrix(&src, &op).unwrap();
         assert_eq!(out.data(), src.data(), "non-finite {op:?} must yield identity");
     }
 
@@ -118,7 +122,8 @@ fn color_matrix_composite_and_parsed_filter_attrs_reject_non_finite() {
             k3: f32::INFINITY,
             k4: f32::NEG_INFINITY,
         },
-    );
+    )
+    .unwrap();
     assert_eq!(comp.data(), src.data());
 
     let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
@@ -149,6 +154,31 @@ fn filter_primitive_budget_and_step_error_cleanup_do_not_leak() {
         "blur(1px) ".repeat(MAX_FILTER_PRIMITIVES + 1)
     );
     assert!(compile_svg(too_many_css.as_bytes(), &SvgOptions::default()).is_err());
+
+    // <feMergeNode> children count against MAX_FILTER_PRIMITIVES (1 <feMerge> + 255 nodes = 256).
+    let at_cap_merge = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><defs><filter id=\"f\"><feMerge>{}</feMerge></filter></defs><rect width=\"8\" height=\"8\" filter=\"url(#f)\"/></svg>",
+        "<feMergeNode/>".repeat(MAX_FILTER_PRIMITIVES - 1)
+    );
+    assert!(compile_svg(at_cap_merge.as_bytes(), &SvgOptions::default()).is_ok());
+
+    for count in [MAX_FILTER_PRIMITIVES, 10_000] {
+        let over_merge = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><defs><filter id=\"f\"><feMerge>{}</feMerge></filter></defs><rect width=\"8\" height=\"8\" filter=\"url(#f)\"/></svg>",
+            "<feMergeNode/>".repeat(count)
+        );
+        let err = compile_svg(over_merge.as_bytes(), &SvgOptions::default()).unwrap_err();
+        assert!(
+            err.as_str().contains("maximum primitive count"),
+            "expected primitive-cap error for {count} feMergeNode children, got: {err}"
+        );
+    }
+
+    let merge_plus_prim = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><defs><filter id=\"f\"><feMerge>{}</feMerge><feOffset/></filter></defs><rect width=\"8\" height=\"8\" filter=\"url(#f)\"/></svg>",
+        "<feMergeNode/>".repeat(MAX_FILTER_PRIMITIVES - 1)
+    );
+    assert!(compile_svg(merge_plus_prim.as_bytes(), &SvgOptions::default()).is_err());
 
     let small_xml = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
         <defs><filter id="f"><feOffset/><feOffset/><feOffset/><feOffset/></filter></defs>
@@ -247,13 +277,30 @@ fn filter_primitive_budget_and_step_error_cleanup_do_not_leak() {
     ]);
     let mut b4 = CompileBudget::root();
     let st4 = Box::new(FilterExecState::new(
-        src,
+        src.clone(),
         &over_plan,
         Transform::IDENTITY,
         [4.0, 4.0],
     ));
     assert!(st4.step(&mut b4).is_err());
     assert_eq!(b4.live_alloc_bytes, 0);
+
+    let over_merge_plan = empty_plan(vec![FilterPrim {
+        kind: FilterPrimKind::Merge {
+            inputs: vec![FilterInput::SourceGraphic; MAX_FILTER_PRIMITIVES],
+        },
+        result: None,
+        interp: ColorInterp::SRgb,
+    }]);
+    let mut b5 = CompileBudget::root();
+    let st5 = Box::new(FilterExecState::new(
+        src,
+        &over_merge_plan,
+        Transform::IDENTITY,
+        [4.0, 4.0],
+    ));
+    assert!(st5.step(&mut b5).is_err());
+    assert_eq!(b5.live_alloc_bytes, 0);
 }
 
 #[test]

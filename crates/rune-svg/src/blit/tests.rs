@@ -386,3 +386,58 @@ fn offscreen_and_small_pattern_shapes_charge_only_dirty_submask_bytes() {
     assert_eq!(pixel(partial_pm.data(), 256, 255, 255), [0, 255, 0, 255]);
     assert_eq!(pixel(partial_pm.data(), 256, 249, 248), [0, 0, 0, 0]);
 }
+
+#[test]
+fn filter_sub_render_charge_failure_releases_paused_filter_bytes() {
+    const PLANE: u64 = 4 * 4 * 4;
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">
+        <defs>
+            <rect id="tile" width="4" height="4" fill="#00ff00"/>
+            <filter id="f" x="0" y="0" width="4" height="4" filterUnits="userSpaceOnUse">
+                <feFlood flood-color="#ff0000" result="a"/>
+                <feImage href="#tile" result="img"/>
+            </filter>
+        </defs>
+        <g filter="url(#f)">
+            <rect width="4" height="4" fill="#0000ff"/>
+        </g>
+    </svg>"##;
+    let compiled = compile_svg(svg, &SvgOptions::default()).unwrap();
+
+    let mut ok_budget = CompileBudget::root();
+    assert!(
+        render_compiled(
+            &compiled,
+            4,
+            4,
+            Transform::IDENTITY,
+            [4.0, 4.0],
+            [0, 0, 0, 255],
+            1.0,
+            &mut ok_budget,
+        )
+        .is_ok()
+    );
+    assert_eq!(ok_budget.live_alloc_bytes, PLANE);
+
+    // Allow root + layer + feFlood (`last` and named `"a"`) = 4 planes, then fail allocating the
+    // paused `<feImage>` sub-render's 5th plane. Paused filter extra bytes and the popped layer
+    // charge must all be released, leaving only the root surface charged.
+    let mut tight = CompileBudget::root();
+    tight.max_alloc_bytes = PLANE * 4;
+    assert!(
+        render_compiled(
+            &compiled,
+            4,
+            4,
+            Transform::IDENTITY,
+            [4.0, 4.0],
+            [0, 0, 0, 255],
+            1.0,
+            &mut tight,
+        )
+        .is_err()
+    );
+    assert_eq!(tight.peak_alloc_bytes, PLANE * 4);
+    assert_eq!(tight.live_alloc_bytes, PLANE);
+}

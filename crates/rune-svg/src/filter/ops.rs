@@ -3,19 +3,28 @@
 
 use crate::blit::pixmap::{BlendMode, Pixmap, blend_mode_pixel, premul_rgba, src_over_pixel};
 use crate::compile::{ColorMatrixOp, CompositeOp};
+use crate::limits::SvgError;
+
+use super::blur::{try_alloc_zeroed, try_clone_slice};
+
+#[inline]
+fn premul_pixmap(width: u32, height: u32, data: Vec<u8>) -> Result<Pixmap, SvgError> {
+    Pixmap::from_premul_vec(width, height, data)
+        .ok_or_else(|| SvgError::new("SVG filter buffer size mismatch"))
+}
 
 /// Extracts the `SourceAlpha` premultiplied pixmap (`[0, 0, 0, a]`).
-pub(crate) fn source_alpha(src: &Pixmap) -> Pixmap {
-    let mut data = vec![0u8; src.data().len()];
+pub(crate) fn source_alpha(src: &Pixmap) -> Result<Pixmap, SvgError> {
+    let mut data = try_alloc_zeroed(src.data().len())?;
     for (dst, s) in data.chunks_exact_mut(4).zip(src.data().chunks_exact(4)) {
         dst[3] = s[3];
     }
-    Pixmap::from_premul_vec(src.width(), src.height(), data).unwrap_or_else(|| src.clone())
+    premul_pixmap(src.width(), src.height(), data)
 }
 
 /// Converts a premultiplied sRGB pixmap to premultiplied linear-RGB (8-bit quantized).
-pub(crate) fn srgb_to_linear_pixmap(pm: &Pixmap) -> Pixmap {
-    let mut data = vec![0u8; pm.data().len()];
+pub(crate) fn srgb_to_linear_pixmap(pm: &Pixmap) -> Result<Pixmap, SvgError> {
+    let mut data = try_alloc_zeroed(pm.data().len())?;
     for (dst, src) in data.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
         let a = src[3];
         if a == 0 {
@@ -30,12 +39,12 @@ pub(crate) fn srgb_to_linear_pixmap(pm: &Pixmap) -> Pixmap {
         }
         dst[3] = a;
     }
-    Pixmap::from_premul_vec(pm.width(), pm.height(), data).unwrap_or_else(|| pm.clone())
+    premul_pixmap(pm.width(), pm.height(), data)
 }
 
 /// Converts a premultiplied linear-RGB pixmap back to premultiplied sRGB.
-pub(crate) fn linear_to_srgb_pixmap(pm: &Pixmap) -> Pixmap {
-    let mut data = vec![0u8; pm.data().len()];
+pub(crate) fn linear_to_srgb_pixmap(pm: &Pixmap) -> Result<Pixmap, SvgError> {
+    let mut data = try_alloc_zeroed(pm.data().len())?;
     for (dst, src) in data.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
         let a = src[3];
         if a == 0 {
@@ -50,7 +59,7 @@ pub(crate) fn linear_to_srgb_pixmap(pm: &Pixmap) -> Pixmap {
         }
         dst[3] = a;
     }
-    Pixmap::from_premul_vec(pm.width(), pm.height(), data).unwrap_or_else(|| pm.clone())
+    premul_pixmap(pm.width(), pm.height(), data)
 }
 
 #[inline]
@@ -84,15 +93,13 @@ fn clamp01(v: f32) -> f32 {
 }
 
 /// `feOffset`: translates `src` by `(dx, dy)` integer pixels.
-pub(crate) fn fe_offset(src: &Pixmap, dx: f32, dy: f32) -> Pixmap {
+pub(crate) fn fe_offset(src: &Pixmap, dx: f32, dy: f32) -> Result<Pixmap, SvgError> {
     if !dx.is_finite() || !dy.is_finite() {
-        return src.clone();
+        return premul_pixmap(src.width(), src.height(), try_clone_slice(src.data())?);
     }
-    let Some(mut out) = Pixmap::new(src.width(), src.height()) else {
-        return src.clone();
-    };
+    let mut out = premul_pixmap(src.width(), src.height(), try_alloc_zeroed(src.data().len())?)?;
     out.composite_pixmap(src, dx.round() as i32, dy.round() as i32, 1.0, BlendMode::Normal);
-    out
+    Ok(out)
 }
 
 /// `feFlood`: fills a `w x h` pixmap with `color` (straight sRGB RGBA8).
@@ -106,7 +113,7 @@ pub(crate) fn fe_flood(w: u32, h: u32, color: [u8; 4]) -> Option<Pixmap> {
 }
 
 /// `feColorMatrix`: transforms unpremultiplied RGBA channels by a 4x5 matrix and re-premultiplies.
-pub(crate) fn fe_color_matrix(src: &Pixmap, op: &ColorMatrixOp) -> Pixmap {
+pub(crate) fn fe_color_matrix(src: &Pixmap, op: &ColorMatrixOp) -> Result<Pixmap, SvgError> {
     let m: [f32; 20] = match op {
         ColorMatrixOp::Matrix(mat) => {
             if mat.iter().all(|v| v.is_finite()) {
@@ -154,7 +161,7 @@ pub(crate) fn fe_color_matrix(src: &Pixmap, op: &ColorMatrixOp) -> Pixmap {
         ],
     };
 
-    let mut data = vec![0u8; src.data().len()];
+    let mut data = try_alloc_zeroed(src.data().len())?;
     for (dst, s) in data.chunks_exact_mut(4).zip(src.data().chunks_exact(4)) {
         let a = f32::from(s[3]) / 255.0;
         let (r, g, b) = if a > 0.0 {
@@ -172,12 +179,12 @@ pub(crate) fn fe_color_matrix(src: &Pixmap, op: &ColorMatrixOp) -> Pixmap {
         dst[2] = ((nb * na) * 255.0).round() as u8;
         dst[3] = (na * 255.0).round() as u8;
     }
-    Pixmap::from_premul_vec(src.width(), src.height(), data).unwrap_or_else(|| src.clone())
+    premul_pixmap(src.width(), src.height(), data)
 }
 
 /// `feBlend`: blends `in1` over `in2` with `mode`.
-pub(crate) fn fe_blend(in1: &Pixmap, in2: &Pixmap, mode: BlendMode) -> Pixmap {
-    let mut out = in2.clone();
+pub(crate) fn fe_blend(in1: &Pixmap, in2: &Pixmap, mode: BlendMode) -> Result<Pixmap, SvgError> {
+    let mut out = premul_pixmap(in2.width(), in2.height(), try_clone_slice(in2.data())?)?;
     for (dst, src) in out.data_mut().chunks_exact_mut(4).zip(in1.data().chunks_exact(4)) {
         let sp = [src[0], src[1], src[2], src[3]];
         if mode == BlendMode::Normal {
@@ -186,11 +193,11 @@ pub(crate) fn fe_blend(in1: &Pixmap, in2: &Pixmap, mode: BlendMode) -> Pixmap {
             blend_mode_pixel(dst, sp, mode);
         }
     }
-    out
+    Ok(out)
 }
 
 /// `feComposite`: Porter-Duff or arithmetic compositing of `in1` over `in2`.
-pub(crate) fn fe_composite(in1: &Pixmap, in2: &Pixmap, op: CompositeOp) -> Pixmap {
+pub(crate) fn fe_composite(in1: &Pixmap, in2: &Pixmap, op: CompositeOp) -> Result<Pixmap, SvgError> {
     let op = match op {
         CompositeOp::Arithmetic { k1, k2, k3, k4 } => CompositeOp::Arithmetic {
             k1: if k1.is_finite() { k1 } else { 0.0 },
@@ -200,7 +207,7 @@ pub(crate) fn fe_composite(in1: &Pixmap, in2: &Pixmap, op: CompositeOp) -> Pixma
         },
         other => other,
     };
-    let mut data = vec![0u8; in1.data().len()];
+    let mut data = try_alloc_zeroed(in1.data().len())?;
     for ((dst, s1), s2) in data
         .chunks_exact_mut(4)
         .zip(in1.data().chunks_exact(4))
@@ -228,5 +235,5 @@ pub(crate) fn fe_composite(in1: &Pixmap, in2: &Pixmap, op: CompositeOp) -> Pixma
         dst[1] = dst[1].min(a);
         dst[2] = dst[2].min(a);
     }
-    Pixmap::from_premul_vec(in1.width(), in1.height(), data).unwrap_or_else(|| in1.clone())
+    premul_pixmap(in1.width(), in1.height(), data)
 }

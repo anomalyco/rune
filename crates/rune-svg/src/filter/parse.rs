@@ -203,6 +203,7 @@ fn parse_filter_element(
     };
 
     let mut prims = Vec::new();
+    let mut prim_entries = 0usize;
     let mut pending_images = Vec::new();
     let mut ancestors = ancestor_chain(doc, prim_parent);
     for child in doc.children(prim_parent) {
@@ -213,11 +214,7 @@ fn parse_filter_element(
         if !is_filter_primitive_tag(tag) {
             continue;
         }
-        if prims.len() >= MAX_FILTER_PRIMITIVES {
-            return Err(SvgError::new(format!(
-                "SVG filter exceeds maximum primitive count of {MAX_FILTER_PRIMITIVES}"
-            )));
-        }
+        charge_filter_entry(&mut prim_entries)?;
         budget.charge_resource_ref(1)?;
         ancestors.push(child);
         let props = sheet.resolve_props(doc, &ancestors, budget)?;
@@ -349,6 +346,7 @@ fn parse_filter_element(
                 for mn in doc.children(child) {
                     budget.charge_nodes(1)?;
                     if matches!(doc.element_tag(mn), Some((NsKind::Svg, "feMergeNode"))) {
+                        charge_filter_entry(&mut prim_entries)?;
                         budget.charge_resource_ref(1)?;
                         inputs.push(parse_filter_input(doc.attr(mn, "in"), prims.is_empty()));
                     }
@@ -540,6 +538,17 @@ fn parse_filter_input(raw: Option<&str>, is_first: bool) -> FilterInput {
         Some("SourceAlpha") => FilterInput::SourceAlpha,
         Some(name) => FilterInput::Named(name.into()),
     }
+}
+
+#[inline]
+fn charge_filter_entry(count: &mut usize) -> Result<(), SvgError> {
+    if *count >= MAX_FILTER_PRIMITIVES {
+        return Err(SvgError::new(format!(
+            "SVG filter exceeds maximum primitive count of {MAX_FILTER_PRIMITIVES}"
+        )));
+    }
+    *count += 1;
+    Ok(())
 }
 
 #[inline]

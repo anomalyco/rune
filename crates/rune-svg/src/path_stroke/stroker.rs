@@ -20,6 +20,9 @@ use super::geom::{
 };
 use super::{MAX_RES_SCALE, MIN_RES_SCALE, PathBuf, PathBuilder, Segment, SegmentsIter};
 
+/// Upper bound on finite stroke width to avoid `f32` overflow in offset and join geometry.
+pub(super) const MAX_STROKE_WIDTH: f32 = 1e6;
+
 /// Stroke style parameters using `crate::geom::{Cap, Join}` directly.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Stroke {
@@ -195,7 +198,7 @@ impl PathStroker {
     }
 
     /// Strokes `path` directly into `out`, reusing `self` and `out` buffer capacities.
-    /// Returns `false` if width is non-positive/non-finite or the stroked outline is empty/invalid.
+    /// Returns `false` if width is out of range/non-finite or the stroked outline is empty/invalid.
     pub fn stroke_into(
         &mut self,
         path: &PathBuf,
@@ -203,8 +206,12 @@ impl PathStroker {
         res_scale: f32,
         out: &mut PathBuf,
     ) -> bool {
-        let radius = stroke.width * 0.5;
-        if !radius.is_finite()
+        let width = stroke.width;
+        let radius = width * 0.5;
+        if !width.is_finite()
+            || width <= 0.0
+            || width > MAX_STROKE_WIDTH
+            || !radius.is_finite()
             || radius <= 0.0
             || !res_scale.is_finite()
             || res_scale <= 0.0

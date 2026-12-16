@@ -17,6 +17,34 @@ pub(crate) fn checked_rgba_len(w: u32, h: u32) -> Result<usize, SvgError> {
     Ok(len)
 }
 
+/// Fallibly allocates a zero-filled `Vec<u8>` of `len` bytes, rejecting sizes above `isize::MAX`.
+pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, SvgError> {
+    if len > isize::MAX as usize {
+        return Err(SvgError::new("SVG filter buffer allocation failed"));
+    }
+    let mut v = Vec::new();
+    if len > 0 {
+        v.try_reserve_exact(len)
+            .map_err(|_| SvgError::new("SVG filter buffer allocation failed"))?;
+        v.resize(len, 0);
+    }
+    Ok(v)
+}
+
+/// Fallibly clones `src` into a freshly allocated `Vec<u8>`, rejecting sizes above `isize::MAX`.
+pub(crate) fn try_clone_slice(src: &[u8]) -> Result<Vec<u8>, SvgError> {
+    if src.len() > isize::MAX as usize {
+        return Err(SvgError::new("SVG filter buffer allocation failed"));
+    }
+    let mut v = Vec::new();
+    if !src.is_empty() {
+        v.try_reserve_exact(src.len())
+            .map_err(|_| SvgError::new("SVG filter buffer allocation failed"))?;
+        v.extend_from_slice(src);
+    }
+    Ok(v)
+}
+
 /// Applies a 3-pass separable `O(W * H)` Gaussian blur approximation (W3C SVG 1.1 box-blur kernel)
 /// to a premultiplied RGBA8 `Pixmap`, charging working buffers against `budget` before allocation.
 ///
@@ -45,8 +73,21 @@ pub(crate) fn gaussian_blur(
         return Err(e);
     }
 
-    let mut buf = src.data().to_vec();
-    let mut tmp = vec![0u8; buf.len()];
+    let mut buf = match try_clone_slice(src.data()) {
+        Ok(v) => v,
+        Err(e) => {
+            budget.release_bytes(byte_len.saturating_mul(2));
+            return Err(e);
+        }
+    };
+    let mut tmp = match try_alloc_zeroed(buf.len()) {
+        Ok(v) => v,
+        Err(e) => {
+            drop(buf);
+            budget.release_bytes(byte_len.saturating_mul(2));
+            return Err(e);
+        }
+    };
 
     if std_x > 0.0 && w > 1 {
         let d = box_diameter(std_x).min(w.saturating_mul(2));
@@ -62,7 +103,10 @@ pub(crate) fn gaussian_blur(
     }
     drop(tmp);
     budget.release_bytes(byte_len);
-    Ok(Pixmap::from_premul_vec(src.width(), src.height(), buf).unwrap_or_else(|| src.clone()))
+    Pixmap::from_premul_vec(src.width(), src.height(), buf).ok_or_else(|| {
+        budget.release_bytes(byte_len);
+        SvgError::new("SVG filter buffer size mismatch")
+    })
 }
 
 /// Renders `feDropShadow`: offsets & blurs `src`'s alpha channel, tints with `color`, and composites
@@ -89,7 +133,14 @@ pub(crate) fn drop_shadow(
         return Err(SvgError::new("SVG filter buffer dimensions out of range"));
     };
     let byte_len = budget.charge_pixmap(w, h)?;
-    let Some(mut shadow) = Pixmap::new(w, h) else {
+    let shadow_data = match try_alloc_zeroed(expected_len) {
+        Ok(v) => v,
+        Err(e) => {
+            budget.release_bytes(byte_len);
+            return Err(e);
+        }
+    };
+    let Some(mut shadow) = Pixmap::from_premul_vec(w, h, shadow_data) else {
         budget.release_bytes(byte_len);
         return Err(SvgError::new("SVG filter buffer is empty"));
     };
