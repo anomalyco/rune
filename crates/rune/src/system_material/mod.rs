@@ -148,24 +148,6 @@ impl<'a> MaterialFrame<'a> {
     pub fn scale(&self) -> f32 { self.scale }
 }
 
-impl<S: 'static> crate::Runtime<S> {
-    /// The visible [`El::system_material`](crate::El::system_material) elements of the last
-    /// built frame, in paint order and physical pixels ([`MaterialDraw`]), for an app that
-    /// drives its own backdrop under them where Rune hosts no native material. A window can
-    /// read them from `App::on_frame_drawn`; an overlay hears each frame's just before it
-    /// presents through [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials).
-    ///
-    /// ```
-    /// # use rune::{Env, Runtime, SystemMaterial, el};
-    /// let view = |_: &(), _: &mut rune::Cx<()>| el().size(100.0, 40.0).radius(20.0).system_material(SystemMaterial::Glass);
-    /// let mut rt = Runtime::new((), view, (100.0, 40.0), Env::default());
-    /// rt.frame(0.0);
-    /// let draw = rt.system_materials()[0];
-    /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 100.0, 40.0], 20.0));
-    /// ```
-    pub fn system_materials(&self) -> &[MaterialDraw] { self.core().system_materials() }
-}
-
 /// The native material draws and window backing scale to hand to the platform material host.
 /// `MaterialDraw` rects and radii are in physical device pixels, while native material views
 /// sit in window points, so this uses `window_scale()` rather than `env.scale` (`window_scale * zoom`).
