@@ -579,3 +579,79 @@ fn rejecting_uploader_keeps_is_ready_false_until_accepting_uploader_publishes_ta
     assert!(wait_until(Duration::from_secs(2), || wakes.load(Ordering::Acquire) == 1));
     assert_eq!(acceptor.tail_publishes.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn dropping_sole_image_in_waker_and_after_wait_frees_tail_leases_immediately() {
+    let mut guard = ReadyBudgetGuard::lock();
+    const DEV_KEY: u64 = 0x6559_0007;
+    let uploader = MockTailUploader::new(DEV_KEY);
+    guard.register(DEV_KEY, &uploader);
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 16 * 1024 * 1024,
+        volatile: 0,
+    }));
+
+    // 1. Dropping the sole handle inside the completion waker must free the tail lease before the
+    //    waker returns (the worker has already dropped `PendingPixels` / `Arc<FrameInner>`).
+    let slot: Arc<Mutex<Option<crate::Image>>> = Arc::new(Mutex::new(None));
+    let stored = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let leases_before = Arc::new(AtomicUsize::new(usize::MAX));
+    let leases_after = Arc::new(AtomicUsize::new(usize::MAX));
+    let wakes = Arc::new(AtomicUsize::new(0));
+
+    let slot_w = Arc::clone(&slot);
+    let stored_w = Arc::clone(&stored);
+    let done_w = Arc::clone(&done);
+    let before_w = Arc::clone(&leases_before);
+    let after_w = Arc::clone(&leases_after);
+    let wakes_w = Arc::clone(&wakes);
+    let live_leases_w = Arc::clone(&uploader.live_leases);
+    let cache = ImageCache::new(Arc::new(move || {
+        wakes_w.fetch_add(1, Ordering::AcqRel);
+        if !wait_until(Duration::from_secs(5), || stored_w.load(Ordering::Acquire)) {
+            return;
+        }
+        if let Some(img) = slot_w.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            before_w.store(live_leases_w.load(Ordering::Acquire), Ordering::Release);
+            drop(img);
+            after_w.store(live_leases_w.load(Ordering::Acquire), Ordering::Release);
+        }
+        done_w.store(true, Ordering::Release);
+    }));
+
+    let img = cache.load(encode_solid_png(128, 128, [30, 140, 210, 255]));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(img);
+    stored.store(true, Ordering::Release);
+
+    assert!(
+        wait_until(Duration::from_secs(5), || done.load(Ordering::Acquire)),
+        "completion waker must run and drop the sole Image handle"
+    );
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    assert_eq!(
+        leases_before.load(Ordering::Acquire),
+        1,
+        "PublishedTail lease must be live before dropping the sole Image handle"
+    );
+    assert_eq!(
+        leases_after.load(Ordering::Acquire),
+        0,
+        "dropping the sole Image inside the completion waker must free PublishedTail leases at once"
+    );
+    assert_eq!(uploader.live_leases.load(Ordering::Acquire), 0);
+
+    // 2. Dropping the sole handle immediately after `wait()` returns must also free the tail lease
+    //    at once without waiting for `PendingReady::complete` to return.
+    let wait_cache = ImageCache::new(Arc::new(|| {}));
+    let wait_img = wait_cache.load(encode_solid_png(128, 128, [210, 80, 140, 255]));
+    assert_eq!(wait_img.wait(), Ok([128, 128]));
+    assert!(wait_img.is_ready());
+    assert_eq!(uploader.live_leases.load(Ordering::Acquire), 1);
+    drop(wait_img);
+    assert_eq!(
+        uploader.live_leases.load(Ordering::Acquire),
+        0,
+        "dropping the sole Image immediately after wait() must free PublishedTail leases at once"
+    );
+}

@@ -175,10 +175,9 @@ fn wm_paint_while_buffering_validates_without_rearming_until_handler_exits() {
     assert!(saw_buffered_paint.get());
     assert_eq!(redraws.get(), 0, "deferred wake must arm asynchronously via RedrawWindow");
     assert!(!win.window_state_lock().redraw_requested, "flush consumes redraw_requested");
-    assert!(
-        has_pending_paint(hwnd),
-        "dispatch_buffered_events must arm RDW_INTERNALPAINT once handler exits"
-    );
+    // Do not call `has_pending_paint(hwnd)` before pumping: Win32 `PeekMessageW(..., PM_NOREMOVE)`
+    // clears the one-shot `RDW_INTERNALPAINT` flag when `hrgnUpdate` is `NULL`, which would drop
+    // the deferred `WM_PAINT` before `lp.pump_messages()` can dispatch it.
 
     // First pump dispatches the deferred `WM_PAINT` -> `RedrawRequested` (which calls
     // `request_redraw()` once) and then a follow-up `WM_PAINT`, leaving the queue clean.

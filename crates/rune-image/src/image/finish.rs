@@ -222,25 +222,36 @@ impl PendingReady {
     }
 
     /// Fires queued follower pixel subscribers and wakers, then this image's pixel subscribers and
-    /// `waker`, dropping each [`ReadyNotifyGuard`] only after its waker returns so external
-    /// `Image::wait` callers observe waker completion while re-entrant waits inside subscribers or
-    /// wakers do not deadlock. Resumes any deferred subscriber panic afterward.
+    /// `waker`, dropping each [`PendingPixels`] handle before invoking its waker or dropping its
+    /// [`ReadyNotifyGuard`] so the worker releases `Arc<FrameInner>` / `Arc<GpuResidentSlot>`
+    /// before `waker()` or `Image::wait` observes completion. Each [`ReadyNotifyGuard`] still drops
+    /// only after its waker returns so external `Image::wait` callers observe waker completion
+    /// while re-entrant waits inside subscribers or wakers do not deadlock. Resumes any deferred
+    /// subscriber panic afterward.
     pub(crate) fn complete(self, waker: Option<&rune_core::Waker>) {
-        let mut first_panic = self.first_panic;
+        let PendingReady {
+            notify,
+            pixels,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            followers,
+            mut first_panic,
+        } = self;
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        for follower in self.followers {
+        for follower in followers {
             notify_pixels_caught(follower.pixels.as_ref(), &mut first_panic);
+            drop(follower.pixels);
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (follower.waker)();
             }))
             .ok();
             drop(follower.notify);
         }
-        notify_pixels_caught(self.pixels.as_ref(), &mut first_panic);
+        notify_pixels_caught(pixels.as_ref(), &mut first_panic);
+        drop(pixels);
         if let Some(waker) = waker {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
         }
-        drop(self.notify);
+        drop(notify);
         if let Some(panic) = first_panic {
             std::panic::resume_unwind(panic);
         }
