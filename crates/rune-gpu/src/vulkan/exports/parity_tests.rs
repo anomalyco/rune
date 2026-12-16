@@ -964,7 +964,7 @@ fn parity_audit_regression_guards() {
 
     // 5. Device-loss retirement succeeds only for completed serials and fails unfinished maps.
     let s1 = q_b.submit(core::iter::empty());
-    dev_b.poll(PollType::Wait { submission_index: Some(s1), timeout: Some(Duration::from_secs(5)) }).expect("wait s1");
+    dev_b.poll(PollType::Wait { submission_index: Some(s1.clone()), timeout: Some(Duration::from_secs(5)) }).expect("wait s1");
     let done_buf = dev_b.create_buffer(&rb_desc);
     let s2 = {
         let _g = dev_b.0.shared.submit_lock.lock().unwrap();

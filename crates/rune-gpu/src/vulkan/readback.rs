@@ -666,31 +666,34 @@ impl VulkanBuffer {
         let inner = Arc::clone(&self.inner);
         Ok(RetainedObject::Callback(Box::new(move || {
             let completed = inner.shared.sync.last_completed_serial();
-            let completed_map = {
+            let res = {
                 let mut state = lock_unpoison(&inner.map_state);
                 if completed >= serial {
-                    state.try_complete(map_gen, completed).ok().flatten()
+                    let invalid_ok = match (&*state, inner.allocation.as_ref()) {
+                        (BufferMapState::Pending { generation, mode: MapMode::Read, range, wait_serial }, Some(alloc))
+                            if *generation == map_gen.0 && completed >= *wait_serial =>
+                        {
+                            // SAFETY: `inner.shared.raw` owns the mapped allocation `alloc`.
+                            unsafe {
+                                inner.shared.allocator.invalidate_range(
+                                    &inner.shared.raw, alloc, range.start, range.end - range.start,
+                                )
+                            }.is_ok()
+                        }
+                        _ => true,
+                    };
+                    if !invalid_ok { let _ = state.unmap(); }
+                    if invalid_ok && state.try_complete(map_gen, completed).ok().flatten().is_some() {
+                        Ok(())
+                    } else {
+                        Err(BufferAsyncError)
+                    }
                 } else {
                     if matches!(*state, BufferMapState::Pending { generation, .. } if generation == map_gen.0) {
                         let _ = state.unmap();
                     }
-                    None
+                    Err(BufferAsyncError)
                 }
-            };
-            let res = match completed_map {
-                Some((MapMode::Read, mapped_range)) => {
-                    if let Some(ref alloc) = inner.allocation {
-                        // SAFETY: `inner.shared.raw` owns the mapped allocation `alloc`.
-                        unsafe {
-                            inner.shared.allocator.invalidate_range(
-                                &inner.shared.raw, alloc, mapped_range.start, mapped_range.end - mapped_range.start,
-                            )
-                        }.ok();
-                    }
-                    Ok(())
-                }
-                Some((MapMode::Write, _)) => Ok(()),
-                None => Err(BufferAsyncError),
             };
             callback(res);
         })))

@@ -351,7 +351,10 @@ impl VulkanSync {
     pub fn wait_for_serial(
         &self, shared: &VulkanDeviceShared, target_serial: u64, timeout: Option<Duration>,
     ) -> Result<bool, VulkanError> {
-        if shared.is_lost() { return Err(VulkanError::DeviceLost); }
+        if shared.is_lost() {
+            if shared.is_hardware_lost() { self.drain_hardware_lost(shared); }
+            return Err(VulkanError::DeviceLost);
+        }
         if target_serial == 0 || self.last_completed.load(Ordering::Acquire) >= target_serial {
             let _ = self.poll_completed_up_to(shared, target_serial)?;
             return Ok(true);
@@ -391,7 +394,7 @@ impl VulkanSync {
                     Err(vk::Result::TIMEOUT) => Ok(false),
                     Err(err) => {
                         let mapped = VulkanError::from_vk("vkWaitSemaphores", err);
-                        if matches!(mapped, VulkanError::DeviceLost) { shared.mark_lost(); }
+                        if matches!(mapped, VulkanError::DeviceLost) { self.mark_and_drain_hardware_lost(shared); }
                         Err(mapped)
                     }
                 }
@@ -407,7 +410,7 @@ impl VulkanSync {
                         Err(vk::Result::TIMEOUT) => return Ok(false),
                         Err(err) => {
                             let mapped = VulkanError::from_vk("vkWaitForFences", err);
-                            if matches!(mapped, VulkanError::DeviceLost) { shared.mark_lost(); }
+                            if matches!(mapped, VulkanError::DeviceLost) { self.mark_and_drain_hardware_lost(shared); }
                             return Err(mapped);
                         }
                     }
@@ -493,6 +496,21 @@ impl VulkanSync {
             unsafe { shared.raw.destroy_fence(fence) };
         }
         true
+    }
+
+    fn drain_hardware_lost(&self, shared: &VulkanDeviceShared) {
+        let drained = lock_unpoison(&self.state).retained.drain_all();
+        if !drained.is_empty() { release_retained(shared, drained); }
+    }
+
+    fn mark_and_drain_hardware_lost(&self, shared: &VulkanDeviceShared) {
+        let drained = {
+            let mut state = lock_unpoison(&self.state);
+            shared.mark_hardware_lost_locked();
+            state.retained.drain_all()
+        };
+        if !drained.is_empty() { release_retained(shared, drained); }
+        shared.notify_hardware_lost();
     }
 
     fn advance_completed(&self, completed: u64) {
