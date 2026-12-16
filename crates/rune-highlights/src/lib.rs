@@ -41,6 +41,8 @@ mod bridge;
 mod env;
 mod langs;
 mod rt;
+#[cfg(test)]
+mod rt_cursor_tests;
 mod session;
 #[cfg(test)]
 mod session_tests;
@@ -285,6 +287,27 @@ impl Default for Highlighter {
     }
 }
 
+fn push_non_eol_runs(
+    out: &mut Vec<(Range<usize>, Token)>,
+    src: &str,
+    range: Range<usize>,
+    token: Token,
+) {
+    let mut seg_start = range.start;
+    for (rel, &b) in src.as_bytes()[range.clone()].iter().enumerate() {
+        if b == b'\n' || b == b'\r' {
+            let pos = range.start + rel;
+            if pos > seg_start {
+                out.push((seg_start..pos, token));
+            }
+            seg_start = pos + 1;
+        }
+    }
+    if range.end > seg_start {
+        out.push((seg_start..range.end, token));
+    }
+}
+
 /// Appends the raw little-endian `(utf16_end, token_type)` record pairs to `out`, typed runs
 /// only, as UTF-8 byte ranges of `src`.
 pub(crate) fn push_runs_bytes(out: &mut Vec<(Range<usize>, Token)>, src: &str, record_bytes: &[u8]) {
@@ -295,13 +318,13 @@ pub(crate) fn push_runs_bytes(out: &mut Vec<(Range<usize>, Token)>, src: &str, r
         for pair in record_bytes.as_chunks::<8>().0 {
             let end_u16 = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
             let ty = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
-            let end = end_u16.min(len);
+            let end = end_u16.min(len).max(start);
             if ty == u32::MAX {
                 start = end;
                 continue;
             }
             if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-                out.push((start..end, Token(ty as u8)));
+                push_non_eol_runs(out, src, start..end, Token(ty as u8));
             }
             start = end;
         }
@@ -311,19 +334,19 @@ pub(crate) fn push_runs_bytes(out: &mut Vec<(Range<usize>, Token)>, src: &str, r
     for pair in record_bytes.as_chunks::<8>().0 {
         let end_u16 = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
         let ty = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
+        let end = cursor.byte_at(end_u16).max(start);
         if ty == u32::MAX {
-            start = cursor.byte_at(end_u16);
+            start = end;
             continue;
         }
-        let end = cursor.byte_at(end_u16);
         if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-            out.push((start..end, Token(ty as u8)));
+            push_non_eol_runs(out, src, start..end, Token(ty as u8));
         }
         start = end;
     }
 }
 
-/// Walks `src` forward, turning UTF-16 offsets into byte offsets.
+/// Walks `src` monotonically forward, turning UTF-16 offsets into byte offsets.
 struct Utf16Cursor<'a> {
     src: &'a str,
     byte: usize,
@@ -332,15 +355,15 @@ struct Utf16Cursor<'a> {
 
 impl Utf16Cursor<'_> {
     fn byte_at(&mut self, unit: usize) -> usize {
-        if unit < self.unit {
-            *self = Utf16Cursor { src: self.src, byte: 0, unit: 0 };
+        if unit <= self.unit {
+            return self.byte;
         }
         for c in self.src[self.byte..].chars() {
+            self.unit += c.len_utf16();
+            self.byte += c.len_utf8();
             if self.unit >= unit {
                 break;
             }
-            self.unit += c.len_utf16();
-            self.byte += c.len_utf8();
         }
         self.byte
     }

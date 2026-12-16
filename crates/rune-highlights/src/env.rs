@@ -14,5 +14,6 @@ pub fn is_id_continue(mem: &mut [u8], ptr: i32, len: i32) -> i32 {
 
 fn char_at(mem: &[u8], ptr: i32, len: i32) -> Option<char> {
     let at = ptr as u32 as usize;
-    std::str::from_utf8(mem.get(at..at + len as u32 as usize)?).ok()?.chars().next()
+    let end = at.checked_add(len as u32 as usize)?;
+    std::str::from_utf8(mem.get(at..end)?).ok()?.chars().next()
 }
