@@ -1,4 +1,8 @@
-use super::{Anchor, LayerColorSpace, clamp_aperture, layer_input_space, mf_picture_color, nv12_luma_rows};
+use super::{
+    Anchor, LayerColorSpace, MAX_MF_TICKS, MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_PIXELS, clamp_aperture,
+    layer_input_space, mf_picture_color, nv12_luma_rows, par_display_width, seconds_to_mf_ticks,
+    validate_mf_coded_size,
+};
 use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Orient, Transfer, nv12_reference};
 use std::time::Duration;
 
@@ -142,4 +146,235 @@ fn mf_picture_color_matches_dcomp_g22_brightness_across_shader_and_cpu_paths() {
         let shader_u8 = (rune_core::color::srgb_encode(lin[0].clamp(0.0, 1.0)) * 255.0).round() as u8;
         assert_eq!(shader_u8, g22_layer, "studio-range Y={y} diverged from DComp G22");
     }
+}
+
+#[test]
+fn mf_coded_size_par_and_seek_ticks_reject_oversized_and_clamp_extreme_inputs() {
+    assert_eq!(MAX_MF_VIDEO_DIM, 16_384);
+    assert_eq!(MAX_MF_VIDEO_PIXELS, 67_108_864);
+
+    for valid in [
+        (2, 2),
+        (1920, 1088),
+        (7680, 4320),
+        (8192, 8192),
+        (MAX_MF_VIDEO_DIM, 4096),
+        (4096, MAX_MF_VIDEO_DIM),
+    ] {
+        assert_eq!(validate_mf_coded_size(valid), Ok(()), "coded={valid:?}");
+    }
+    for too_small in [(0, 0), (0, 1080), (1920, 0), (1, 2), (2, 1)] {
+        assert_eq!(
+            validate_mf_coded_size(too_small).unwrap_err(),
+            "video track has no size",
+            "coded={too_small:?}"
+        );
+    }
+    for oversized in [
+        (MAX_MF_VIDEO_DIM + 1, 2),
+        (2, MAX_MF_VIDEO_DIM + 1),
+        (MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_DIM),
+        (MAX_MF_VIDEO_DIM, 4098),
+        (8194, 8192),
+        (u32::MAX, 2),
+        (u32::MAX, u32::MAX),
+    ] {
+        assert!(validate_mf_coded_size(oversized).is_err(), "coded={oversized:?}");
+    }
+
+    assert_eq!(par_display_width(1920, None), 1920);
+    assert_eq!(par_display_width(0, None), 1);
+    assert_eq!(par_display_width(MAX_MF_VIDEO_DIM + 500, None), MAX_MF_VIDEO_DIM);
+    assert_eq!(par_display_width(640, Some(1 << 32)), 640);
+    assert_eq!(par_display_width(0, Some(1 << 32)), 1);
+    assert_eq!(par_display_width(u32::MAX, Some(1 << 32)), MAX_MF_VIDEO_DIM);
+    assert_eq!(par_display_width(640, Some(1)), 640);
+    assert_eq!(par_display_width(640, Some(0)), 640);
+    assert_eq!(par_display_width(720, Some((4 << 32) | 3)), 960);
+    assert_eq!(par_display_width(1440, Some((4 << 32) | 3)), 1920);
+    assert_eq!(par_display_width(1920, Some((1 << 32) | u64::from(u32::MAX))), 1);
+    assert_eq!(
+        par_display_width(1920, Some((u64::from(u32::MAX) << 32) | 1)),
+        MAX_MF_VIDEO_DIM
+    );
+
+    for non_positive in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, -1.0, -1e30, 0.0] {
+        assert_eq!(seconds_to_mf_ticks(non_positive), 0, "seconds={non_positive:?}");
+    }
+    assert_eq!(seconds_to_mf_ticks(0.25), 2_500_000);
+    assert_eq!(seconds_to_mf_ticks(1.5), 15_000_000);
+    assert_eq!(seconds_to_mf_ticks(900_000_000_000.0), 9_000_000_000_000_000_000);
+    assert_eq!(seconds_to_mf_ticks(f64::INFINITY), 0);
+    assert!(MAX_MF_TICKS < i64::MAX);
+    for huge in [(i64::MAX as f64) / 10_000_000.0, 1e20, 1e30, 1e300, f64::MAX] {
+        let ticks = seconds_to_mf_ticks(huge);
+        assert_eq!(ticks, MAX_MF_TICKS, "seconds={huge:?}");
+        assert!(ticks < i64::MAX, "seconds={huge:?}");
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+#[test]
+#[allow(unsafe_code)]
+fn mf_buffer_lock_guard_unlocks_2d_and_1d_buffers_on_drop_and_unwind() {
+    use super::super::mf::MfBufferLockGuard;
+    use crate::win_com::mf::{IMF2DBuffer2, IMFMediaBuffer, MF2DBuffer_LockFlags};
+    use crate::win_com::{ComInterface, DxWrapper, Guid, HResult, IUnknownVtbl};
+    use core::ffi::c_void;
+    use core::mem::{align_of, offset_of, size_of};
+    use core::ptr;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct FakeMediaBufferVtbl {
+        base: IUnknownVtbl,
+        lock: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HResult,
+        unlock: unsafe extern "system" fn(*mut c_void) -> HResult,
+        _pad_5: usize,
+        set_current_length: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
+        _pad_7: usize,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Fake2DBuffer2Vtbl {
+        base: IUnknownVtbl,
+        _pad_3: usize,
+        unlock_2d: unsafe extern "system" fn(*mut c_void) -> HResult,
+        _pad_5_9: [usize; 5],
+        lock_2d_size: unsafe extern "system" fn(
+            *mut c_void,
+            MF2DBuffer_LockFlags,
+            *mut *mut u8,
+            *mut i32,
+            *mut *mut u8,
+            *mut u32,
+        ) -> HResult,
+        _pad_11: usize,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct FakeObj<V> {
+        vtbl: *const V,
+        unlocks: *const AtomicUsize,
+    }
+
+    const _: () = {
+        assert!(size_of::<FakeMediaBufferVtbl>() == size_of::<<IMFMediaBuffer as ComInterface>::Vtbl>());
+        assert!(align_of::<FakeMediaBufferVtbl>() == align_of::<<IMFMediaBuffer as ComInterface>::Vtbl>());
+        assert!(offset_of!(FakeMediaBufferVtbl, unlock) == 4 * size_of::<usize>());
+        assert!(size_of::<Fake2DBuffer2Vtbl>() == size_of::<<IMF2DBuffer2 as ComInterface>::Vtbl>());
+        assert!(align_of::<Fake2DBuffer2Vtbl>() == align_of::<<IMF2DBuffer2 as ComInterface>::Vtbl>());
+        assert!(offset_of!(Fake2DBuffer2Vtbl, unlock_2d) == 4 * size_of::<usize>());
+    };
+
+    unsafe extern "system" fn qi(_: *mut c_void, _: *const Guid, ppv: *mut *mut c_void) -> HResult {
+        if !ppv.is_null() {
+            // SAFETY: Caller supplies a writable out-pointer per COM `QueryInterface` rules.
+            unsafe { ppv.write(ptr::null_mut()) };
+        }
+        HResult::E_NOINTERFACE
+    }
+    unsafe extern "system" fn add_ref(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn release(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn lock_1d(
+        _: *mut c_void,
+        _: *mut *mut u8,
+        _: *mut u32,
+        _: *mut u32,
+    ) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn set_current_length(_: *mut c_void, _: u32) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn lock_2d_size(
+        _: *mut c_void,
+        _: MF2DBuffer_LockFlags,
+        _: *mut *mut u8,
+        _: *mut i32,
+        _: *mut *mut u8,
+        _: *mut u32,
+    ) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn unlock_1d(this: *mut c_void) -> HResult {
+        // SAFETY: `this` points to a live `FakeObj<FakeMediaBufferVtbl>` for the guard's lifetime.
+        let obj = unsafe { &*this.cast::<FakeObj<FakeMediaBufferVtbl>>().cast_const() };
+        // SAFETY: `obj.unlocks` references a live `AtomicUsize` outliving `obj`.
+        unsafe { &*obj.unlocks }.fetch_add(1, Ordering::SeqCst);
+        HResult::S_OK
+    }
+    unsafe extern "system" fn unlock_2d(this: *mut c_void) -> HResult {
+        // SAFETY: `this` points to a live `FakeObj<Fake2DBuffer2Vtbl>` for the guard's lifetime.
+        let obj = unsafe { &*this.cast::<FakeObj<Fake2DBuffer2Vtbl>>().cast_const() };
+        // SAFETY: `obj.unlocks` references a live `AtomicUsize` outliving `obj`.
+        unsafe { &*obj.unlocks }.fetch_add(1, Ordering::SeqCst);
+        HResult::S_OK
+    }
+
+    const BASE_VTBL: IUnknownVtbl = IUnknownVtbl {
+        QueryInterface: qi,
+        AddRef: add_ref,
+        Release: release,
+    };
+    static ONE_D_VTBL: FakeMediaBufferVtbl = FakeMediaBufferVtbl {
+        base: BASE_VTBL,
+        lock: lock_1d,
+        unlock: unlock_1d,
+        _pad_5: 0,
+        set_current_length,
+        _pad_7: 0,
+    };
+    static TWO_D_VTBL: Fake2DBuffer2Vtbl = Fake2DBuffer2Vtbl {
+        base: BASE_VTBL,
+        _pad_3: 0,
+        unlock_2d,
+        _pad_5_9: [0; 5],
+        lock_2d_size,
+        _pad_11: 0,
+    };
+
+    let unlocks_1d = AtomicUsize::new(0);
+    let obj_1d = FakeObj { vtbl: &ONE_D_VTBL, unlocks: ptr::from_ref(&unlocks_1d) };
+    let raw_1d: *mut c_void = ptr::from_ref(&obj_1d).cast_mut().cast();
+    // SAFETY: `raw_1d` points to a live `#[repr(C)]` object whose vtable matches `IMFMediaBuffer`'s
+    // COM ABI layout and outlives `buf_1d`.
+    let buf_1d = unsafe { IMFMediaBuffer::from_raw_borrowed(&raw_1d) }.expect("non-null 1D fake");
+
+    let unlocks_2d = AtomicUsize::new(0);
+    let obj_2d = FakeObj { vtbl: &TWO_D_VTBL, unlocks: ptr::from_ref(&unlocks_2d) };
+    let raw_2d: *mut c_void = ptr::from_ref(&obj_2d).cast_mut().cast();
+    // SAFETY: `raw_2d` points to a live `#[repr(C)]` object whose vtable matches `IMF2DBuffer2`'s
+    // COM ABI layout and outlives `buf_2d`.
+    let buf_2d = unsafe { IMF2DBuffer2::from_raw_borrowed(&raw_2d) }.expect("non-null 2D fake");
+
+    let guard_1d = MfBufferLockGuard::OneD(buf_1d);
+    assert_eq!(unlocks_1d.load(Ordering::SeqCst), 0);
+    drop(guard_1d);
+    assert_eq!(unlocks_1d.load(Ordering::SeqCst), 1);
+
+    let unwind_1d = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = MfBufferLockGuard::OneD(buf_1d);
+        panic!("simulated unwind holding 1D MF buffer lock");
+    }));
+    assert!(unwind_1d.is_err());
+    assert_eq!(unlocks_1d.load(Ordering::SeqCst), 2);
+    assert_eq!(unlocks_2d.load(Ordering::SeqCst), 0);
+
+    let guard_2d = MfBufferLockGuard::TwoD(buf_2d);
+    assert_eq!(unlocks_2d.load(Ordering::SeqCst), 0);
+    drop(guard_2d);
+    assert_eq!(unlocks_2d.load(Ordering::SeqCst), 1);
+
+    let unwind_2d = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = MfBufferLockGuard::TwoD(buf_2d);
+        panic!("simulated unwind holding 2D MF buffer lock");
+    }));
+    assert!(unwind_2d.is_err());
+    assert_eq!(unlocks_2d.load(Ordering::SeqCst), 2);
+    assert_eq!(unlocks_1d.load(Ordering::SeqCst), 2);
 }

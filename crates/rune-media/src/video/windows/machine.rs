@@ -99,6 +99,70 @@ impl Anchor {
     }
 }
 
+/// Maximum coded width or height accepted from a Media Foundation video track.
+pub(crate) const MAX_MF_VIDEO_DIM: u32 = 16_384;
+/// Maximum coded pixel count accepted from a Media Foundation video track (64 megapixels).
+pub(crate) const MAX_MF_VIDEO_PIXELS: u64 = 67_108_864;
+
+/// Validates a Media Foundation coded frame size against minimum (`2x2`) and maximum dimension
+/// and pixel-count bounds before allocating or decoding buffers.
+pub(crate) fn validate_mf_coded_size(coded: (u32, u32)) -> Result<(), String> {
+    if coded.0 < 2 || coded.1 < 2 {
+        return Err("video track has no size".into());
+    }
+    if !(2..=MAX_MF_VIDEO_DIM).contains(&coded.0) || !(2..=MAX_MF_VIDEO_DIM).contains(&coded.1) {
+        return Err(format!(
+            "video track size {}x{} exceeds maximum dimension {MAX_MF_VIDEO_DIM}",
+            coded.0, coded.1
+        ));
+    }
+    if u64::from(coded.0).saturating_mul(u64::from(coded.1)) > MAX_MF_VIDEO_PIXELS {
+        return Err(format!(
+            "video track size {}x{} exceeds maximum pixel count {MAX_MF_VIDEO_PIXELS}",
+            coded.0, coded.1
+        ));
+    }
+    Ok(())
+}
+
+/// Computes display width from `crop_w` and an optional packed `MF_MT_PIXEL_ASPECT_RATIO`
+/// (`numerator << 32 | denominator`), clamping the result into `1..=MAX_MF_VIDEO_DIM`.
+pub(crate) fn par_display_width(crop_w: u32, raw_par: Option<u64>) -> u32 {
+    let fallback = crop_w.clamp(1, MAX_MF_VIDEO_DIM);
+    let Some(raw) = raw_par else {
+        return fallback;
+    };
+    let n = (raw >> 32) as u32;
+    let d = raw as u32;
+    if n == 0 || d == 0 {
+        return fallback;
+    }
+    let scaled = f64::from(crop_w) * f64::from(n) / f64::from(d);
+    if !scaled.is_finite() {
+        return fallback;
+    }
+    scaled.round().clamp(1.0, f64::from(MAX_MF_VIDEO_DIM)) as u32
+}
+
+/// Largest Media Foundation timestamp (100 ns ticks) representable exactly in `f64`
+/// (`2^63 - 1024 = 9_223_372_036_854_774_784`, strictly below `i64::MAX`).
+pub(crate) const MAX_MF_TICKS: i64 = i64::MAX - 1023;
+const _: () = assert!((MAX_MF_TICKS as f64) as i64 == MAX_MF_TICKS && MAX_MF_TICKS < i64::MAX);
+
+/// Converts a seek position in seconds to Media Foundation 100 ns ticks, returning `0` for
+/// non-finite or non-positive values and clamping overflowing positions into `0..=MAX_MF_TICKS`.
+pub(crate) fn seconds_to_mf_ticks(seconds: f64) -> i64 {
+    const TICKS_PER_SECOND: f64 = 10_000_000.0;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return 0;
+    }
+    let ticks = seconds * TICKS_PER_SECOND;
+    if !ticks.is_finite() || ticks >= MAX_MF_TICKS as f64 {
+        return MAX_MF_TICKS;
+    }
+    ticks as i64
+}
+
 /// Clamps an `MF_MT_MINIMUM_DISPLAY_APERTURE` box `(offset_x, offset_y, width, height)` inside
 /// `coded` (`>= 2 x 2`), keeping all four coordinates even and at least `2 x 2`.
 pub(crate) fn clamp_aperture(

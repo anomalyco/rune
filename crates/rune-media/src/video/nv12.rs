@@ -7,7 +7,7 @@
 
 use crate::native_surface::{
     ByteFrame, ColorGamut, DEFAULT_HDR_PEAK_NITS, Format, Orient, Transfer, gamut_to_linear_srgb,
-    hlg_to_linear_edr_rgb, matrix_kr_kb, tone_map_bt2390,
+    hlg_to_linear_edr_rgb, matrix_kr_kb, tone_map_bt2390, validate_orient,
 };
 use std::sync::LazyLock;
 
@@ -104,9 +104,22 @@ fn source_coord(orient: Orient, bw: usize, bh: usize, x: usize, y: usize) -> (us
     (sx.min(bw - 1), sy.min(bh - 1))
 }
 
+fn alloc_rgba_out(uw: usize, uh: usize) -> Result<Vec<u8>, String> {
+    let len = uw
+        .checked_mul(uh)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "decoded RGBA frame dimensions overflow".to_string())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| "decoded RGBA frame allocation failed".to_string())?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
 /// Converts `frame` (NV12/P010 limited/full, BGRA, or Rgba16Float) into upright opaque sRGB RGBA8,
 /// applying `orient` (quarter-turns and flips) in one pass.
 pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u32, u32, Vec<u8>), String> {
+    validate_orient(orient)?;
     if frame.width == 0 || frame.height == 0 {
         return Err("decoded an empty frame".into());
     }
@@ -156,7 +169,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             };
 
             let chroma_pairs = chroma.as_chunks::<2>().0;
-            let mut out = vec![0u8; uw * uh * 4];
+            let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
                 for (y, (luma_row, out_row)) in luma
                     .chunks_exact(bw)
@@ -236,7 +249,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
 
             let luma_words = luma.as_chunks::<2>().0;
             let chroma_quads = chroma.as_chunks::<4>().0;
-            let mut out = vec![0u8; uw * uh * 4];
+            let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
                 for (y, (luma_row, out_row)) in luma_words
                     .chunks_exact(bw)
@@ -275,7 +288,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             };
             let src_px = src.as_chunks::<4>().0;
             let is_srgb = transfer == Transfer::Srgb && gamut == ColorGamut::Srgb;
-            let mut out = vec![0u8; uw * uh * 4];
+            let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP && is_srgb {
                 for (dst_px, &[b, g, r, _]) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
                     *dst_px = [r, g, b, 255];
@@ -320,7 +333,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                 return Err("decoded Rgba16Float buffer is truncated".into());
             };
             let src_px = src.as_chunks::<8>().0;
-            let mut out = vec![0u8; uw * uh * 4];
+            let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
                 for (dst_px, &[r0, r1, g0, g1, b0, b1, _, _]) in
                     out.as_chunks_mut::<4>().0.iter_mut().zip(src_px)
@@ -446,5 +459,27 @@ mod tests {
         let (_, _, up_f16) = byte_frame_to_rgba(&f16_frame, Orient::UP).unwrap();
         let (_, _, fh_f16) = byte_frame_to_rgba(&f16_frame, Orient::FLIP_H).unwrap();
         assert_eq!(up_f16, flip_h_rgba(3, 2, &fh_f16));
+    }
+
+    #[test]
+    fn rejects_invalid_orient_and_overflowing_rgba_dimensions() {
+        let valid_frame = ByteFrame {
+            width: 2,
+            height: 2,
+            format: Format::Nv12Video,
+            color: ColorInfo::default(),
+            planes: [vec![128; 4], vec![128; 2]],
+        };
+        for invalid in [Orient([0, 0, 0, 0]), Orient([1, 1, 0, 1]), Orient([2, 0, 0, 1])] {
+            assert!(
+                byte_frame_to_rgba(&valid_frame, invalid).is_err(),
+                "expected invalid orient {invalid:?} to be rejected",
+            );
+        }
+
+        assert_eq!(alloc_rgba_out(2, 3).expect("2x3 RGBA").len(), 24);
+        assert!(alloc_rgba_out(usize::MAX / 2, 4).is_err());
+        assert!(alloc_rgba_out(usize::MAX, 1).is_err());
+        assert!(alloc_rgba_out(usize::MAX / 4 + 1, 1).is_err());
     }
 }
