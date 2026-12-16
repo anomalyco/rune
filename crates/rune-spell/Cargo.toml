@@ -8,11 +8,11 @@ description = "Platform spell checking for Rune: Windows ISpellChecker, macOS NS
 [features]
 default = ["hunspell"]
 # Pure-Rust Hunspell spellchecking via `spellbook` (MPL-2.0) on Linux and lazy `spell.wasm` on
-# browser `wasm32`, using `unicode-segmentation` for word boundaries. Off, Linux and `wasm32` fall
-# back to a no-op backend without compiling `spellbook` or browser Wasm host code.
+# browser `wasm32`, using `icu_properties` for pure UAX #29 word boundaries. Off, Linux and `wasm32`
+# fall back to a no-op backend without compiling `spellbook` or browser Wasm host code.
 hunspell = [
     "dep:spellbook",
-    "dep:unicode-segmentation",
+    "dep:icu_properties",
     "dep:js-sys",
     "dep:wasm-bindgen",
     "dep:wasm-bindgen-futures",
@@ -37,7 +37,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 spellbook = { version = "0.4", optional = true }
 
 [target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-unicode-segmentation = { workspace = true, optional = true }
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"], optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
@@ -46,8 +46,8 @@ wasm-bindgen-futures = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = ["AbortController", "AbortSignal", "console", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "Response", "Window"] }
 
 [dev-dependencies]
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
 spellbook = "0.4"
-unicode-segmentation = { workspace = true }
 
 [lints]
 workspace = true

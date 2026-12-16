@@ -1,6 +1,6 @@
-//! Typed `jni-sys` JNI 1.6 C ABI helpers for the Android notification backend.
+//! Typed `rune_core::android_ffi` JNI 1.6 C ABI helpers for the Android notification backend.
 //!
-//! Uses `jni_sys::JNIInvokeInterface_` and `jni_sys::JNINativeInterface_` named function-table
+//! Uses `rune_core::android_ffi::JNIInvokeInterface_` and `rune_core::android_ffi::JNINativeInterface_` named function-table
 //! fields directly (matching `rune`'s Android host) instead of raw vtable slot indices or
 //! slot-to-function `transmute` casts. Every string crosses JNI via UTF-16 (`NewString` /
 //! `GetStringChars`) to handle supplementary-plane emoji and interior NUL bytes safely under
@@ -22,9 +22,9 @@ use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 
-use jni_sys::{_jobject, JNIEnv, JNINativeInterface_, jclass, jfieldID, jmethodID};
+use rune_core::android_ffi::{_jobject, JNIEnv, JNINativeInterface_, jclass, jfieldID, jmethodID};
 pub(super) use self::vm::discover_java_vm;
-pub(super) use jni_sys::{JNI_FALSE, JNI_TRUE, JavaVM, jint, jobject, jvalue};
+pub(super) use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE, JavaVM, jint, jobject, jvalue};
 
 /// Scoped, thread-affine handle to an attached `JNIEnv*` whose `JNINativeInterface_` function
 /// table pointer is non-null and whose entry state has no pending Java exception.

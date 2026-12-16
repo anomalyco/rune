@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
+use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
     self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_int,
@@ -83,10 +83,10 @@ pub(super) fn apply_view_schedule(env: *mut JNIEnv, bridge: &Mutex<Option<ViewBr
     }
 }
 
-struct PendingWindowGuard(*mut ndk_sys::ANativeWindow);
+struct PendingWindowGuard(*mut rune_core::android_ffi::ANativeWindow);
 
 impl PendingWindowGuard {
-    fn take(&mut self) -> *mut ndk_sys::ANativeWindow {
+    fn take(&mut self) -> *mut rune_core::android_ffi::ANativeWindow {
         std::mem::replace(&mut self.0, ptr::null_mut())
     }
 }
@@ -95,7 +95,7 @@ impl Drop for PendingWindowGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: `self.0` was acquired via `ANativeWindow_fromSurface` and was not adopted by `Host`.
-            unsafe { ndk_sys::ANativeWindow_release(self.0) };
+            unsafe { rune_core::android_ffi::ANativeWindow_release(self.0) };
         }
     }
 }
@@ -156,7 +156,7 @@ pub(super) fn dispatch(
     env: *mut JNIEnv,
     view_obj: jobject,
     event: Event,
-    pending_window: *mut ndk_sys::ANativeWindow,
+    pending_window: *mut rune_core::android_ffi::ANativeWindow,
 ) -> bool {
     dispatch_with_target(env, view_obj, event, pending_window, None)
 }
@@ -165,7 +165,7 @@ pub(super) fn dispatch_with_target(
     env: *mut JNIEnv,
     view_obj: jobject,
     event: Event,
-    pending_window: *mut ndk_sys::ANativeWindow,
+    pending_window: *mut rune_core::android_ffi::ANativeWindow,
     frame_target: Option<crate::time::Instant>,
 ) -> bool {
     let mut consumed_back = false;

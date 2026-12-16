@@ -4,6 +4,8 @@
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
 #[doc(hidden)]
+pub mod android_ffi;
+#[doc(hidden)]
 pub mod android_jni;
 pub mod back_gesture;
 pub mod blake3;

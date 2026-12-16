@@ -1,5 +1,5 @@
 //! Native Android TalkBack (`AccessibilityNodeProvider`) bridge built directly on
-//! [`crate::A11yTree`], [`crate::long_text`], and raw `jni-sys`.
+//! [`crate::A11yTree`], [`crate::long_text`], and raw `rune_core::android_ffi`.
 
 mod action;
 mod adapter;

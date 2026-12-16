@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use jni_sys::{JNIEnv, JNINativeMethod, jfloat, jint, jobject};
+use rune_core::android_ffi::{JNIEnv, JNINativeMethod, jfloat, jint, jobject};
 
 use crate::platform::android::bridge::{jni_guard, jni_method};
 use crate::platform::android::machine::{Event, ImeAnimationEvent};

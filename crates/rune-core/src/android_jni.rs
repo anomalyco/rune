@@ -45,7 +45,7 @@ pub struct JniAttachArgs {
 
 /// Minimal JNI 1.6 `JavaVM` invocation operations (`GetEnv`, `AttachCurrentThreadAsDaemon`,
 /// `AttachCurrentThread`, `DetachCurrentThread`), abstracting over real
-/// `jni_sys::JNIInvokeInterface_` on Android and mock vtables in cross-platform tests.
+/// `crate::android_ffi::JNIInvokeInterface_` on Android and mock vtables in cross-platform tests.
 ///
 /// # Safety
 /// Implementations must uphold JNI 1.6 pointer and thread-affinity contracts for `vm`.

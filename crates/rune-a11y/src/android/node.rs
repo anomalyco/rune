@@ -8,7 +8,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(all(target_os = "android", feature = "android"))]
-use jni_sys::{jint, jobject, jvalue};
+use rune_core::android_ffi::{jint, jobject, jvalue};
 
 use super::util::android_filter as filter;
 #[cfg(all(target_os = "android", feature = "android"))]

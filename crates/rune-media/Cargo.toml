@@ -26,18 +26,17 @@ audio-decode = [
 ]
 # iOS: video playback (`Player`), media probing (`probe_media`), and thumbnail extraction
 # (`Thumbnails`) via AVFoundation and CoreMedia. Off, those operations report unsupported
-# (like platforms without a native media backend). Shares the optional `dispatch2`,
-# `objc2-av-foundation`, and `objc2-core-media` dependencies with `macos-media` (so those
-# crates are only omitted when both features are off; iOS `voice` also links `AVFoundation`
-# independently for `AVAudioSession`). No effect on other platforms.
-ios-media = ["dep:dispatch2", "dep:objc2-av-foundation", "dep:objc2-core-media"]
+# (like platforms without a native media backend). Shares the optional `objc2-av-foundation`
+# and `objc2-core-media` dependencies with `macos-media` (so those crates are only omitted when
+# both features are off; iOS `voice` also links `AVFoundation` independently for
+# `AVAudioSession`). No effect on other platforms.
+ios-media = ["dep:objc2-av-foundation", "dep:objc2-core-media"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off,
 # those operations report unsupported (like platforms without a native media backend). Shares
-# the optional `dispatch2`, `objc2-av-foundation`, and `objc2-core-media` dependencies with
-# `ios-media` (so those crates are only omitted when both features are off). No effect on other
-# platforms.
-macos-media = ["dep:dispatch2", "dep:objc2-av-foundation", "dep:objc2-core-media"]
+# the optional `objc2-av-foundation` and `objc2-core-media` dependencies with `ios-media` (so
+# those crates are only omitted when both features are off). No effect on other platforms.
+macos-media = ["dep:objc2-av-foundation", "dep:objc2-core-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
 # Opt-in macOS and iOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which
@@ -82,12 +81,11 @@ web-sys = { workspace = true, optional = true, features = ["Blob", "BlobProperty
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 block2 = { workspace = true }
-dispatch2 = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 objc2 = { workspace = true }
 # Video playback (`Player`), zero-copy Metal import (`NativeSurface`), duplex voice audio
 # (`voice`), and macOS recording (`Recorder`): AVFoundation, CoreVideo, CoreMedia, CoreGraphics,
 # IOSurface, and Metal.
-objc2-av-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "AVAssetReader", "AVAssetReaderOutput", "AVAssetResourceLoader", "AVAssetTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video"] }
+objc2-av-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "AVAssetReader", "AVAssetReaderOutput", "AVAssetResourceLoader", "AVAssetTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFString", "objc2"] }
 objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage"] }
 objc2-core-media = { version = "0.3", optional = true, default-features = false, features = ["std", "CMBase", "CMFormatDescription", "CMSampleBuffer", "CMTime", "CMTimeRange", "objc2", "objc2-core-video"] }

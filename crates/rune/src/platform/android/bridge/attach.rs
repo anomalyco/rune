@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use jni_sys::{JNIEnv, JNIInvokeInterface_, JavaVM, JavaVMAttachArgs};
+use rune_core::android_ffi::{JNIEnv, JNIInvokeInterface_, JavaVM, JavaVMAttachArgs};
 use rune_core::android_jni::{JniAttachArgs, JniInvokeOps, with_attached_env};
 
 /// Returns `vm`'s `JNIInvokeInterface_` function table when both pointers are non-null.
@@ -23,7 +23,7 @@ unsafe fn vm_table<'a>(vm: *mut JavaVM) -> Option<&'a JNIInvokeInterface_> {
 #[derive(Clone, Copy)]
 struct RuneJniOps;
 
-// SAFETY: delegates directly to `vm`'s typed `jni_sys::JNIInvokeInterface_` table while upholding
+// SAFETY: delegates directly to `vm`'s typed `rune_core::android_ffi::JNIInvokeInterface_` table while upholding
 // JNI 1.6 pointer and thread-affinity contracts.
 unsafe impl JniInvokeOps for RuneJniOps {
     unsafe fn get_env(vm: *mut c_void, penv: *mut *mut c_void, version: i32) -> Option<i32> {

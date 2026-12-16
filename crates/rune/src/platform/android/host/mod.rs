@@ -18,7 +18,7 @@ use std::ffi::CStr;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jni_sys::{JNIEnv, jmethodID, jobject};
+use rune_core::android_ffi::{JNIEnv, jmethodID, jobject};
 
 use crate::app::App;
 use crate::runtime::Waker;
@@ -203,7 +203,7 @@ pub(super) struct Host {
     pointer_icon: i32,
     back_gesture_intercept: bool,
     pub(super) first_frame: first_frame::FirstFrameLatch,
-    native_window: *mut ndk_sys::ANativeWindow,
+    native_window: *mut rune_core::android_ffi::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
@@ -292,7 +292,7 @@ impl Host {
         unsafe {
             (**env)
                 .IsSameObject
-                .is_some_and(|same| same(env, view.obj, view_obj) != jni_sys::JNI_FALSE)
+                .is_some_and(|same| same(env, view.obj, view_obj) != rune_core::android_ffi::JNI_FALSE)
         }
     }
 
@@ -446,7 +446,7 @@ impl Host {
             self.native_window = ptr::null_mut();
             // SAFETY: `win` was acquired from `ANativeWindow_fromSurface` and any `wgpu::Surface`
             // referencing it has already been dropped via `surface.detach_surface()`.
-            unsafe { ndk_sys::ANativeWindow_release(win) };
+            unsafe { rune_core::android_ffi::ANativeWindow_release(win) };
         }
     }
 
@@ -675,9 +675,9 @@ pub(crate) fn notify_opened() {
 /// # Safety
 /// `env` must be the UI thread's valid `JNIEnv*` and `this` the live `RuneView` reference.
 pub(super) unsafe extern "system" fn native_clock_changed(
-    env: *mut jni_sys::JNIEnv,
-    this: jni_sys::jobject,
-    kind: jni_sys::jint,
+    env: *mut rune_core::android_ffi::JNIEnv,
+    this: rune_core::android_ffi::jobject,
+    kind: rune_core::android_ffi::jint,
 ) {
     super::bridge::jni_guard((), || {
         if this.is_null() {

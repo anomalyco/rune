@@ -6,7 +6,7 @@ use std::ffi::{CStr, c_void};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{
+use rune_core::android_ffi::{
     JNI_FALSE, JNI_TRUE, JNIEnv, JNINativeMethod, jboolean, jfloat, jint, jmethodID, jobject,
     jsize, jvalue,
 };

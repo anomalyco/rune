@@ -11,7 +11,7 @@ use std::os::fd::FromRawFd;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jobject, jobjectArray, jsize, jstring, jvalue};
+use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jobject, jobjectArray, jsize, jstring, jvalue};
 
 use crate::file_dialog::FileHandleProvider;
 

@@ -3,7 +3,7 @@
 use std::mem::size_of;
 use std::ptr;
 
-use jni_sys::{jchar, jsize, jstring};
+use rune_core::android_ffi::{jchar, jsize, jstring};
 
 use super::{Env, LocalRef};
 

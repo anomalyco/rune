@@ -47,7 +47,7 @@ impl FirstFrameLatch {
 mod jni_bridge {
     #![allow(unsafe_code)]
 
-    use jni_sys::{JNIEnv, jclass, jmethodID};
+    use rune_core::android_ffi::{JNIEnv, jclass, jmethodID};
 
     use crate::platform::android::bridge::{self, LocalRef};
 

@@ -145,7 +145,7 @@ pub(super) mod jni {
     use std::ffi::c_void;
     use std::ptr;
 
-    use jni_sys::{
+    use rune_core::android_ffi::{
         JNI_FALSE, JNI_TRUE, JNIEnv, JNINativeMethod, jboolean, jbyteArray, jint, jintArray,
         jobject, jstring,
     };
