@@ -598,3 +598,18 @@ fn unchanged_active_redraw_deadline_allows_earlier_external_frame() {
     assert!(pace.take_due(due + grid.interval));
     assert_eq!(pace.deadline(), None);
 }
+
+#[test]
+fn hz_to_millihertz_converts_valid_rates_and_rejects_invalid_values() {
+    assert_eq!(super::hz_to_millihertz(60.0), Some(60_000));
+    assert_eq!(super::hz_to_millihertz(144.0), Some(144_000));
+    assert_eq!(super::hz_to_millihertz(119.88), Some(119_880));
+    assert_eq!(super::hz_to_millihertz(0.0), None);
+    assert_eq!(super::hz_to_millihertz(-0.0), None);
+    assert_eq!(super::hz_to_millihertz(-60.0), None);
+    assert_eq!(super::hz_to_millihertz(f64::NAN), None);
+    assert_eq!(super::hz_to_millihertz(f64::INFINITY), None);
+    assert_eq!(super::hz_to_millihertz(f64::NEG_INFINITY), None);
+    assert_eq!(super::hz_to_millihertz(1e-9), None);
+    assert_eq!(super::hz_to_millihertz(f64::MAX), None);
+}

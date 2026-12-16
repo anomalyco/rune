@@ -403,6 +403,29 @@ pub(crate) use machine::UnpacedPresent;
 ))]
 use machine::{PresentTiming, SettlePaceAction};
 
+/// Converts a display refresh rate in Hz to rounded millihertz, rejecting non-finite,
+/// non-positive, or out-of-range values.
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+))]
+pub(in crate::window) fn hz_to_millihertz(hz: f64) -> Option<u32> {
+    if !hz.is_finite() || hz <= 0.0 {
+        return None;
+    }
+    let mhz = (hz * 1000.0).round();
+    if !mhz.is_finite() || mhz <= 0.0 || mhz > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(mhz as u32)
+}
+
 #[cfg(any(
     target_os = "windows",
     all(
@@ -421,10 +444,7 @@ fn sample_desktop_settle_grid(
 ) -> VSyncGrid {
     #[cfg(target_os = "windows")]
     {
-        let mhz = win
-            .window
-            .current_monitor()
-            .and_then(|m| m.refresh_rate_millihertz());
+        let mhz = win.cached_display_hz().and_then(hz_to_millihertz);
         crate::platform::win32::vsync_grid(now, mhz, previous).unwrap_or(VSyncGrid {
             timebase: frame_start,
             interval: poll_pace::validated_refresh_interval(mhz),
@@ -609,7 +629,7 @@ impl WindowFrame<'_> {
             pace.cached_grid().unwrap_or(VSyncGrid {
                 timebase: frame_start,
                 interval: poll_pace::validated_refresh_interval(
-                    l.cached_display_hz().map(|hz| (hz * 1000.0).round() as u32),
+                    l.cached_display_hz().and_then(hz_to_millihertz),
                 ),
             })
         };
