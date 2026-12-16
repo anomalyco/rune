@@ -1,4 +1,4 @@
-//! Direct native X11 backend (`rune_core::linux_x11` + optional `libloading` Xlib XIM, zero `x11-dl` / `calloop`).
+//! Direct native X11 backend (`rune_core::linux_x11` + optional `rune-unix` Xlib XIM, zero `x11-dl` / `calloop`).
 
 pub(crate) mod atoms;
 pub(crate) mod connection;

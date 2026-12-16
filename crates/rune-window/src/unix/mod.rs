@@ -1,7 +1,7 @@
 //! Native Linux and BSD windowing backend (Wayland and X11).
 //!
 //! Connects directly to Wayland (`wayland-client` + `wayland-protocols`) and/or X11 (`x11rb` +
-//! optional `libloading` XIM) on a single `libc::poll` event loop with a wake pipe and
+//! optional `rune-unix` XIM) on a single `libc::poll` event loop with a wake pipe and
 //! `BinaryHeap` timer queue — zero `smithay-client-toolkit`, zero `calloop`, zero `x11-dl`.
 
 pub(crate) mod backend;

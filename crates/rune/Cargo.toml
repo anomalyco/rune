@@ -349,7 +349,7 @@ objc2-metal = { workspace = true, features = ["MTLDevice"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 rune-window = { workspace = true, features = ["wayland", "wayland-dlopen"] }
-libloading = "0.8"
+rune-unix = { workspace = true }
 rune-core = { workspace = true, features = ["wayland"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
