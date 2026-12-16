@@ -461,12 +461,12 @@ pub(super) fn assemble_offered_content(
             .find_map(|probe| {
                 read_matched(MIME_TEXT_UTF8, probe).and_then(|b| String::from_utf8(b).ok())
             })
-            .map(zeroize::Zeroizing::new)
+            .map(rune_core::zeroize::Zeroizing::new)
     } else {
         match_mime(&offered, MIME_TEXT_UTF8)
             .and_then(|matched| read_matched(MIME_TEXT_UTF8, matched))
             .and_then(|b| String::from_utf8(b).ok())
-            .map(zeroize::Zeroizing::new)
+            .map(rune_core::zeroize::Zeroizing::new)
     };
     let html = (!offered.is_empty())
         .then(|| match_mime(&offered, MIME_HTML))

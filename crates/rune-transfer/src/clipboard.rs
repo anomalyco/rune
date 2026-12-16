@@ -25,7 +25,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use rune_core::{machine::Seq, time::Instant};
 #[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android"))]
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 mod backend;
 mod process;

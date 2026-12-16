@@ -3,7 +3,8 @@
 //! In-memory synchronous clipboard ([`MemoryClipboard`]) for headless tests.
 
 use std::sync::{Arc, Mutex};
-use zeroize::Zeroizing;
+
+use rune_core::zeroize::Zeroizing;
 
 use super::watch::{Callback, ClipboardSubscription, fan_out};
 use super::{Backend, ClipboardContent, ClipboardOffer, ClipboardWrite, Core, Purpose, Reply, Request, lock};

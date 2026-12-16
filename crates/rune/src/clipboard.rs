@@ -13,7 +13,7 @@ use crate::Waker;
 #[cfg(target_os = "linux")]
 use rune_core::time::Instant;
 #[cfg(target_os = "linux")]
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
 mod primary;

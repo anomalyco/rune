@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 pub(in crate::clipboard) mod protocol;
 mod wire;
