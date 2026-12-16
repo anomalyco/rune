@@ -346,6 +346,17 @@ fn coerce_local_int(iv: LocalInt, hint: Option<&Type>) -> Option<LocalInt> {
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
+    pub(super) fn handle_slot_for(&self, expr: &Expr) -> Option<LocalSlot> {
+        let Expr::Ident(name) = expr else { return None };
+        if let Some(slot) = self.locals.get(name) {
+            return matches!(slot, LocalSlot::HandlePtr { .. }).then(|| slot.clone());
+        }
+        let g = self.b.globals.get(name)?;
+        (g.storage_class == SC_UNIFORM_CONSTANT && is_handle_type(&g.ty)).then(|| {
+            LocalSlot::HandlePtr { ptr_id: g.var_id, ty: g.ty.clone(), arrayed: g.arrayed, ms: g.ms }
+        })
+    }
+
     fn emit_block(&mut self, stmts: &[Stmt]) -> Result<(), WgslError> {
         for stmt in stmts {
             if self.terminated {
@@ -388,11 +399,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 } else {
                     None
                 };
-                let v = self.emit_expr(init, hint.as_ref())?;
-                let slot = if is_const {
-                    LocalSlot::Const { val: v, cval, ival }
+                let slot = if !is_const && let Some(h) = self.handle_slot_for(init) {
+                    h
                 } else {
-                    LocalSlot::Value(v)
+                    let v = self.emit_expr(init, hint.as_ref())?;
+                    if is_const { LocalSlot::Const { val: v, cval, ival } } else { LocalSlot::Value(v) }
                 };
                 self.locals.insert(name.clone(), slot);
                 Ok(())

@@ -736,3 +736,114 @@ fn take_cms(t: texture_multisampled_2d<f32>) -> vec4<f32> { return textureLoad(t
     let err = parse_and_validate(&param_sample).expect_err("sampling MS helper param must fail");
     assert!(err.message.contains("multisampled"), "unexpected error: {err}");
 }
+
+#[test]
+fn let_alias_preserves_ms_and_arrayed_depth_in_spirv() {
+    let src = r#"
+@group(0) @binding(0) var d_ms: texture_depth_multisampled_2d;
+@group(0) @binding(1) var c_ms: texture_multisampled_2d<f32>;
+@group(0) @binding(2) var d_arr: texture_depth_2d_array;
+fn read_ms(p: texture_depth_multisampled_2d) -> f32 {
+    let a = p;
+    return textureLoad(a, vec2<i32>(0, 0), 0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    let t = d_ms;
+    let t2 = t;
+    let n: u32 = textureNumSamples(t2);
+    let v: f32 = textureLoad(t2, vec2<i32>(0, 0), 0);
+    let h: f32 = read_ms(t2);
+    let cm = c_ms;
+    let cn: u32 = textureNumSamples(cm);
+    let cv: vec4<f32> = textureLoad(cm, vec2<i32>(0, 0), 0);
+    let da = d_arr;
+    let dv: f32 = textureLoad(da, vec2<i32>(0, 0), 1, 0);
+    return vec4<f32>(v + h, cv.x, dv, f32(n + cn));
+}
+"#;
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("let-aliased MS/arrayed depth SPIR-V");
+    let (mut query_samples, mut sample_fetches, mut lod_fetches) = (0usize, 0usize, 0usize);
+    let mut i = 5;
+    while i < spv.len() {
+        let count = (spv[i] >> 16) as usize;
+        match (spv[i] & 0xffff) as u16 {
+            OP_IMAGE_FETCH if count >= 6 && spv[i + 5] == 0x40 => sample_fetches += 1,
+            OP_IMAGE_FETCH if count >= 6 && spv[i + 5] == 0x02 => lod_fetches += 1,
+            107 if count >= 4 => query_samples += 1, // OpImageQuerySamples
+            _ => {}
+        }
+        i += count;
+    }
+    assert_eq!((query_samples, sample_fetches, lod_fetches), (2, 3, 1));
+    verify_spirv_with_spirv_val("issue_8354_let_alias_ms_depth", &spv);
+}
+
+#[test]
+fn depth_2d_and_array_sampling_emit_matching_depth_sampled_image() {
+    let src = r#"
+@group(0) @binding(0) var d_2d: texture_depth_2d;
+@group(0) @binding(1) var d_arr: texture_depth_2d_array;
+@group(0) @binding(2) var smp: sampler;
+@fragment fn fs() -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(0.25, 0.75);
+    let a: f32 = textureSample(d_2d, smp, uv);
+    let b: f32 = textureSampleLevel(d_2d, smp, uv, 0);
+    let da = d_arr;
+    let c: f32 = textureSample(da, smp, uv, 1);
+    let d: f32 = textureSampleLevel(da, smp, uv, 1, 0);
+    return vec4<f32>(a, b, c, d);
+}
+"#;
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("depth sampling SPIR-V");
+    let mut img_tys: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+    let mut si_tys: HashMap<u32, u32> = HashMap::new();
+    let mut load_tys: HashMap<u32, u32> = HashMap::new();
+    let (mut saw_2d, mut saw_arr) = (0usize, 0usize);
+    let mut i = 5;
+    while i < spv.len() {
+        let count = (spv[i] >> 16) as usize;
+        match (spv[i] & 0xffff) as u16 {
+            OP_TYPE_IMAGE if count >= 9 => {
+                img_tys.insert(spv[i + 1], (spv[i + 4], spv[i + 5], spv[i + 6]));
+            }
+            27 if count >= 3 => { si_tys.insert(spv[i + 1], spv[i + 2]); } // OpTypeSampledImage
+            61 if count >= 4 => { load_tys.insert(spv[i + 2], spv[i + 1]); } // OpLoad
+            86 if count >= 5 => { // OpSampledImage
+                let expected = si_tys[&spv[i + 1]];
+                assert_eq!(expected, load_tys[&spv[i + 3]], "OpTypeSampledImage must match loaded image type");
+                let (depth, arrayed, ms) = img_tys[&expected];
+                assert_eq!((depth, ms), (1, 0), "sampled depth image must have Depth=1, MS=0");
+                if arrayed == 0 { saw_2d += 1; } else if arrayed == 1 { saw_arr += 1; }
+            }
+            _ => {}
+        }
+        i += count;
+    }
+    assert_eq!((saw_2d, saw_arr), (2, 2));
+    verify_spirv_with_spirv_val("issue_8354_depth_sampling", &spv);
+}
+
+#[test]
+fn frag_depth_rejects_wrong_stage_input_and_type() {
+    let cases = [
+        ("vertex_ret", "@vertex fn vs() -> @builtin(frag_depth) f32 { return 0.5; }", "fragment outputs"),
+        ("vertex_struct", "struct O { @builtin(frag_depth) d: f32, }; @vertex fn vs() -> O { var o: O; o.d = 0.5; return o; }", "fragment outputs"),
+        ("compute_in", "@compute @workgroup_size(1) fn cs(@builtin(frag_depth) d: f32) { _ = d; }", "fragment outputs"),
+        ("compute_ret", "@compute @workgroup_size(1) fn cs() -> @builtin(frag_depth) f32 { return 0.5; }", "fragment outputs"),
+        ("helper_ret", "fn h() -> @builtin(frag_depth) f32 { return 0.5; } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(h()); }", "fragment outputs"),
+        ("frag_in", "@fragment fn fs(@builtin(frag_depth) d: f32) -> @location(0) vec4<f32> { return vec4<f32>(d); }", "fragment outputs"),
+        ("frag_in_struct", "struct I { @builtin(frag_depth) d: f32, }; @fragment fn fs(i: I) -> @location(0) vec4<f32> { return vec4<f32>(i.d); }", "fragment outputs"),
+        ("ret_i32", "@fragment fn fs() -> @builtin(frag_depth) i32 { return 1; }", "requires type f32"),
+        ("ret_vec4", "@fragment fn fs() -> @builtin(frag_depth) vec4<f32> { return vec4<f32>(0.5); }", "requires type f32"),
+        ("struct_i32", "struct O { @builtin(frag_depth) d: i32, }; @fragment fn fs() -> O { var o: O; o.d = 1; return o; }", "requires type f32"),
+        ("struct_vec4", "struct O { @builtin(frag_depth) d: vec4<f32>, }; @fragment fn fs() -> O { var o: O; o.d = vec4<f32>(0.5); return o; }", "requires type f32"),
+    ];
+    for (label, src, expected) in cases {
+        let err = parse_and_validate(src).expect_err(&format!("{label} must be rejected"));
+        assert!(err.message.contains(expected), "{label}: expected `{expected}` in: {err}");
+    }
+    parse_and_validate(
+        "struct O { @builtin(frag_depth) d: f32, }; fn make() -> O { var o: O; o.d = 0.5; return o; } @fragment fn fs() -> O { return make(); }",
+    )
+    .expect("helper returning frag_depth output struct must remain valid");
+}

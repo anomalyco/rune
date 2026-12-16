@@ -441,12 +441,13 @@ pub fn validate_module(
             }
             param_tys.push(pt);
         }
-        let return_ty = match &f.return_ty {
-            Some(rt) => Some(ctx.resolve_type(rt, f.span)?),
-            None => None,
-        };
+        let return_ty = f.return_ty.as_ref().map(|rt| ctx.resolve_type(rt, f.span)).transpose()?;
         if let Some(stage) = stage {
-            entry_points.push(io::collect_entry_point(&ctx, f, stage, wg_size, param_tys, return_ty)?);
+            let ep = io::collect_entry_point(&ctx, f, stage, wg_size, param_tys, return_ty)?;
+            validate_frag_depth(&ctx, f, Some(&ep))?;
+            entry_points.push(ep);
+        } else {
+            validate_frag_depth(&ctx, f, None)?;
         }
     }
 
@@ -466,6 +467,29 @@ pub fn validate_module(
         globals,
         aliases: ctx.aliases,
     })
+}
+
+fn validate_frag_depth(ctx: &CheckCtx, f: &FnDecl, ep: Option<&EntryPointInfo>) -> Result<(), WgslError> {
+    let check = |b: Option<&FieldBinding>, ty: &Type, allow: bool| -> Result<(), WgslError> {
+        if !matches!(b, Some(FieldBinding::Builtin(n)) if n == "frag_depth") { return Ok(()); }
+        if !allow { return Err(WgslError::at(f.span, "@builtin(frag_depth) is only valid on fragment outputs")); }
+        (*ty == Type::Scalar(Scalar::F32)).then_some(()).ok_or_else(|| WgslError::at(f.span, "@builtin(frag_depth) requires type f32"))
+    };
+    let Some(ep) = ep else {
+        let is_fd = |a: &[Attribute]| ctx.attr_ident(a, "builtin").as_deref() == Some("frag_depth");
+        if f.params.iter().any(|p| is_fd(&p.attrs)) || is_fd(&f.return_attrs) {
+            return Err(WgslError::at(f.span, "@builtin(frag_depth) is only valid on fragment outputs"));
+        }
+        return Ok(());
+    };
+    let out_ok = ep.stage == WgslStage::Fragment;
+    for (io, allow) in ep.inputs.iter().map(|i| (i, false)).chain(ep.output.iter().map(|o| (o, out_ok))) {
+        check(io.binding.as_ref(), &io.ty, allow)?;
+        if let Type::Struct(sn) = &io.ty && let Some(sl) = ctx.structs.get(sn) {
+            for fl in &sl.fields { check(fl.binding.as_ref(), &fl.ty, allow)?; }
+        }
+    }
+    Ok(())
 }
 
 const MAX_TYPE_DEPTH: usize = 64;
@@ -532,28 +556,11 @@ impl CheckCtx {
 
             let (binding, io) = io::resolve_io_item(self, &f.attrs, &ty, f.span)?;
 
-            fields.push(FieldLayout {
-                name: f.name.clone(),
-                offset,
-                size,
-                align,
-                ty,
-                binding,
-                interpolation: io.interpolation,
-                sampling: io.sampling,
-                invariant: io.invariant,
-            });
-            offset = offset
-                .checked_add(size)
-                .ok_or_else(|| WgslError::at(f.span, "struct size overflowed u32"))?;
+            fields.push(FieldLayout { name: f.name.clone(), offset, size, align, ty, binding, interpolation: io.interpolation, sampling: io.sampling, invariant: io.invariant });
+            offset = offset.checked_add(size).ok_or_else(|| WgslError::at(f.span, "struct size overflowed u32"))?;
         }
         let total_size = checked_round_up(offset, max_align)?;
-        Ok(StructLayout {
-            name: decl.name.clone(),
-            size: total_size,
-            align: max_align,
-            fields,
-        })
+        Ok(StructLayout { name: decl.name.clone(), size: total_size, align: max_align, fields })
     }
 
     pub(crate) fn size_and_align_for(&self, ty: &Type, in_uniform: bool) -> Result<(u32, u32), WgslError> {
@@ -650,11 +657,8 @@ impl CheckCtx {
                     "vec4h" => Type::Vec(4, Scalar::F16),
                     "sampler" => Type::Sampler,
                     "sampler_comparison" => Type::SamplerComparison,
-                    "texture_depth_2d"
-                    | "texture_depth_2d_array"
-                    | "texture_depth_cube"
-                    | "texture_depth_cube_array"
-                    | "texture_depth_multisampled_2d" => Type::TextureDepth2d,
+                    "texture_depth_2d" | "texture_depth_2d_array" | "texture_depth_cube"
+                    | "texture_depth_cube_array" | "texture_depth_multisampled_2d" => Type::TextureDepth2d,
                     "texture_external" => Type::TextureExternal,
                     other => {
                         if let Some((c, r, s)) = parse_mat_alias(other) {
@@ -715,18 +719,10 @@ impl CheckCtx {
                     };
                     Ok((Type::Array { elem: Box::new(elem), len, stride }, elem_depth + 1))
                 }
-                "texture_2d" | "texture_multisampled_2d" => {
-                    Ok((Type::Texture2d(self.resolve_scalar_arg(args.first(), span, depth)?), 0))
-                }
-                "texture_3d" => {
-                    Ok((Type::Texture3d(self.resolve_scalar_arg(args.first(), span, depth)?), 0))
-                }
-                "texture_2d_array" => {
-                    Ok((Type::Texture2dArray(self.resolve_scalar_arg(args.first(), span, depth)?), 0))
-                }
-                "texture_cube" | "texture_cube_array" => {
-                    Ok((Type::TextureCube(self.resolve_scalar_arg(args.first(), span, depth)?), 0))
-                }
+                "texture_2d" | "texture_multisampled_2d" => Ok((Type::Texture2d(self.resolve_scalar_arg(args.first(), span, depth)?), 0)),
+                "texture_3d" => Ok((Type::Texture3d(self.resolve_scalar_arg(args.first(), span, depth)?), 0)),
+                "texture_2d_array" => Ok((Type::Texture2dArray(self.resolve_scalar_arg(args.first(), span, depth)?), 0)),
+                "texture_cube" | "texture_cube_array" => Ok((Type::TextureCube(self.resolve_scalar_arg(args.first(), span, depth)?), 0)),
                 "texture_storage_2d" | "texture_storage_2d_array" | "texture_storage_3d" => {
                     let format = match args.first() {
                         Some(TemplateArg::Type(TypeExpr::Named(f))) => f.clone(),

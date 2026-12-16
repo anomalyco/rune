@@ -249,8 +249,7 @@ pub(crate) enum SpvType {
     Image2dDepth { arrayed: bool, ms: bool },
     Image2dStorage(Scalar, u32),
     Sampler,
-    SampledImage2d(Scalar),
-    SampledImage2dArray(Scalar),
+    SampledImage(Box<SpvType>),
     Ptr(u32, Box<SpvType>),
     Fn(Box<SpvType>, Vec<SpvType>),
 }
@@ -512,8 +511,7 @@ impl<'a> SpvBuilder<'a> {
                 push_inst(&mut self.types_consts, OP_TYPE_SAMPLER, &[id]);
                 id
             }
-            SpvType::SampledImage2d(s) => self.intern_sampled_image(SpvType::Image2dSampled(*s, false))?,
-            SpvType::SampledImage2dArray(s) => self.intern_sampled_image(SpvType::Image2dArraySampled(*s))?,
+            SpvType::SampledImage(img) => self.intern_sampled_image((**img).clone())?,
             SpvType::Ptr(sc, inner) => {
                 let inner_id = self.intern_type((**inner).clone())?;
                 let id = self.alloc_id();
