@@ -12,85 +12,67 @@ use core::error::Error;
 
 use mp3::{
     ChannelMode, DEFAULT_MAX_BYTES, DEFAULT_MAX_FRAMES, LAYER3_DECODER_DELAY, Mp3Decoder, Mp3Error,
-    Mp3Gapless, Mp3Info, Mp3Limits, MpegVersion, decode_mp3_into, probe_mp3,
+    Mp3Gapless, Mp3Limits, MpegVersion, decode_mp3_into, probe_mp3,
 };
 
 /// Real `libmp3lame` MPEG-1 44.1 kHz mono 440 Hz sine (56 kbps `Info` + LAME tag, four 32 kbps
 /// audio frames; 600 bytes total).
 const TINY_M1_LAME: &[u8] = &[
-    0xFF, 0xFB, 0x40, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x49, 0x6E, 0x66, 0x6F, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x00,
-    0x04, 0x00, 0x00, 0x02, 0x58, 0x00, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A,
-    0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0x7A, 0xA6, 0xA6,
-    0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6,
-    0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3,
-    0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3, 0xD3,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x4C, 0x61, 0x76,
-    0x63, 0x36, 0x33, 0x2E, 0x31, 0x2E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x24, 0x05, 0x6A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x58, 0x03, 0x80, 0x3D,
-    0x6A, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFB, 0x10, 0xC4, 0x00, 0x00, 0x04, 0x74, 0x13, 0x55,
-    0x54, 0x90, 0x80, 0x30, 0xA6, 0x09, 0xAF, 0x37, 0x1A, 0x20, 0x02, 0x00, 0x01, 0xAD, 0x39, 0x40,
-    0x00, 0x01, 0x59, 0x3A, 0x3D, 0x50, 0x50, 0x08, 0x06, 0x09, 0x01, 0xF0, 0x7C, 0x1F, 0x07, 0xCA,
-    0x02, 0x00, 0x80, 0x61, 0x10, 0x7C, 0x1F, 0xD4, 0x08, 0x3B, 0x13, 0x87, 0xF8, 0x83, 0x70, 0x04,
-    0x93, 0xF6, 0xC0, 0x60, 0x38, 0x1C, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x89, 0x2A, 0x99,
-    0x14, 0x64, 0x08, 0xE9, 0x02, 0x48, 0x16, 0xA3, 0xF7, 0x85, 0x01, 0xF0, 0x13, 0x1B, 0xF0, 0x22,
-    0x94, 0x2F, 0xA8, 0x1A, 0x12, 0xFC, 0x24, 0x0D, 0x2A, 0x0A, 0x00, 0x18, 0x30, 0x00, 0xFF, 0xFB,
-    0x12, 0xC4, 0x02, 0x83, 0xC5, 0x58, 0x1D, 0x20, 0x1D, 0xE0, 0x00, 0x28, 0x9B, 0x03, 0xE3, 0x41,
-    0xAF, 0x68, 0x4C, 0xCC, 0x09, 0x00, 0xBC, 0x40, 0x04, 0x86, 0x00, 0xE0, 0x78, 0x67, 0xEE, 0xF6,
-    0xA6, 0x63, 0x03, 0x96, 0x61, 0xC4, 0x11, 0x26, 0x0C, 0x00, 0x7E, 0x60, 0x42, 0x06, 0x06, 0x05,
-    0x20, 0x4C, 0x60, 0x5E, 0x03, 0xC5, 0x9A, 0xB4, 0x95, 0x87, 0x98, 0x20, 0x86, 0x64, 0xF9, 0xC4,
-    0xB4, 0x61, 0x7E, 0x28, 0xA6, 0xAB, 0xD4, 0xA2, 0x6A, 0x7E, 0x28, 0xA6, 0x18, 0x40, 0xCC, 0x73,
-    0xDE, 0x99, 0xF4, 0xA6, 0x68, 0xF1, 0x9B, 0x8E, 0x62, 0x42, 0xB8, 0x94, 0xE0, 0x9B, 0xBE, 0x9A,
-    0x30, 0x27, 0x00, 0xF3, 0x00, 0x10, 0x01, 0xFF, 0xFB, 0x10, 0xC4, 0x03, 0x80, 0x05, 0x64, 0x21,
-    0x1C, 0x15, 0xE0, 0x00, 0x28, 0x97, 0x07, 0x2B, 0x03, 0x30, 0x50, 0x00, 0x30, 0x06, 0x06, 0x43,
-    0x0A, 0x80, 0xD0, 0x31, 0x3C, 0x26, 0x03, 0x3F, 0x4A, 0x44, 0x34, 0xE9, 0x02, 0x90, 0x68, 0x17,
-    0x90, 0x80, 0x03, 0x15, 0x22, 0x00, 0x71, 0x90, 0x3F, 0x03, 0x00, 0x8A, 0x6B, 0xC3, 0xF7, 0xC4,
-    0x5C, 0x21, 0xE3, 0x4B, 0x2D, 0x34, 0xCB, 0xFA, 0x99, 0x9E, 0x89, 0x2F, 0xC3, 0xC5, 0xAE, 0xFD,
-    0xEC, 0xE9, 0xAD, 0x60, 0x8A, 0x86, 0xE2, 0xE0, 0x35, 0x3E, 0x5C, 0x4E, 0xB9, 0xDC, 0xF9, 0x96,
-    0x7D, 0xC7, 0x08, 0x7F, 0x73, 0xDB, 0x00, 0x00, 0x00, 0x0E, 0x24, 0xA2, 0x6C, 0x00, 0x25, 0xFF,
-    0xFB, 0x12, 0xC4, 0x04, 0x83, 0xC3, 0xA0, 0x01, 0x1B, 0xBC, 0x31, 0x80, 0x20, 0x00, 0x00, 0x34,
-    0x80, 0x00, 0x00, 0x04, 0x05, 0x4E, 0x88, 0x8F, 0x71, 0x15, 0xEB, 0xCB, 0x1E, 0xA3, 0xAC, 0xEA,
-    0x3A, 0xC3, 0x5F, 0xA7, 0xE9, 0xFE, 0x77, 0x95, 0x4C, 0x41, 0x4D, 0x45, 0x33, 0x2E, 0x31, 0x30,
-    0x30, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    255, 251, 64, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 73, 110, 102, 111, 0, 0,
+    0, 15, 0, 0, 0, 4, 0, 0, 2, 88, 0, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122,
+    122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 166, 166, 166, 166, 166, 166, 166,
+    166, 166, 166, 166, 166, 166, 166, 166, 166, 166, 166, 166, 166, 166, 166, 166, 166, 166, 211,
+    211, 211, 211, 211, 211, 211, 211, 211, 211, 211, 211, 211, 211, 211, 211, 211, 211, 211, 211,
+    211, 211, 211, 211, 211, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 76, 97, 118, 99, 54, 51, 46,
+    49, 46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 36, 5, 106, 0, 0, 0, 0, 0, 0, 2, 88, 3, 128, 61,
+    106, 0, 0, 0, 0, 0, 255, 251, 16, 196, 0, 0, 4, 116, 19, 85, 84, 144, 128, 48, 166, 9, 175, 55,
+    26, 32, 2, 0, 1, 173, 57, 64, 0, 1, 89, 58, 61, 80, 80, 8, 6, 9, 1, 240, 124, 31, 7, 202, 2, 0,
+    128, 97, 16, 124, 31, 212, 8, 59, 19, 135, 248, 131, 112, 4, 147, 246, 192, 96, 56, 28, 14, 0,
+    0, 0, 0, 0, 40, 137, 42, 153, 20, 100, 8, 233, 2, 72, 22, 163, 247, 133, 1, 240, 19, 27, 240,
+    34, 148, 47, 168, 26, 18, 252, 36, 13, 42, 10, 0, 24, 48, 0, 255, 251, 18, 196, 2, 131, 197,
+    88, 29, 32, 29, 224, 0, 40, 155, 3, 227, 65, 175, 104, 76, 204, 9, 0, 188, 64, 4, 134, 0, 224,
+    120, 103, 238, 246, 166, 99, 3, 150, 97, 196, 17, 38, 12, 0, 126, 96, 66, 6, 6, 5, 32, 76, 96,
+    94, 3, 197, 154, 180, 149, 135, 152, 32, 134, 100, 249, 196, 180, 97, 126, 40, 166, 171, 212,
+    162, 106, 126, 40, 166, 24, 64, 204, 115, 222, 153, 244, 166, 104, 241, 155, 142, 98, 66, 184,
+    148, 224, 155, 190, 154, 48, 39, 0, 243, 0, 16, 1, 255, 251, 16, 196, 3, 128, 5, 100, 33, 28,
+    21, 224, 0, 40, 151, 7, 43, 3, 48, 80, 0, 48, 6, 6, 67, 10, 128, 208, 49, 60, 38, 3, 63, 74,
+    68, 52, 233, 2, 144, 104, 23, 144, 128, 3, 21, 34, 0, 113, 144, 63, 3, 0, 138, 107, 195, 247,
+    196, 92, 33, 227, 75, 45, 52, 203, 250, 153, 158, 137, 47, 195, 197, 174, 253, 236, 233, 173,
+    96, 138, 134, 226, 224, 53, 62, 92, 78, 185, 220, 249, 150, 125, 199, 8, 127, 115, 219, 0, 0,
+    0, 14, 36, 162, 108, 0, 37, 255, 251, 18, 196, 4, 131, 195, 160, 1, 27, 188, 49, 128, 32, 0, 0,
+    52, 128, 0, 0, 4, 5, 78, 136, 143, 113, 21, 235, 203, 30, 163, 172, 234, 58, 195, 95, 167, 233,
+    254, 119, 149, 76, 65, 77, 69, 51, 46, 49, 48, 48, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85,
+    85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85,
+    85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85,
 ];
 
 /// Real `libmp3lame` MPEG-2 22.05 kHz joint-stereo 440/880 Hz dual sine (six 24 kbps frames with
 /// short/start/stop blocks and mid-side stereo; 470 bytes total).
 const TINY_M2_JS: &[u8] = &[
-    0xFF, 0xF3, 0x30, 0x64, 0x00, 0x04, 0x18, 0x35, 0x5E, 0x7C, 0xA1, 0x84, 0x01, 0x03, 0xA0, 0x02,
-    0xC5, 0xA1, 0x43, 0x08, 0x01, 0x20, 0x1B, 0x96, 0xD0, 0xEE, 0xEE, 0xEE, 0xFA, 0x3B, 0xBB, 0xBB,
-    0xBF, 0xFC, 0x40, 0x80, 0x00, 0x02, 0x03, 0x30, 0x7C, 0xBB, 0xF0, 0x41, 0xD8, 0x3E, 0xFE, 0x72,
-    0x8F, 0x3F, 0xCA, 0x3B, 0x40, 0x7F, 0xD0, 0x00, 0x80, 0x78, 0x79, 0xFE, 0x06, 0x1E, 0x1E, 0x1F,
-    0xFF, 0xD0, 0xF0, 0xF5, 0x95, 0x95, 0x43, 0xDF, 0x43, 0xF8, 0xA6, 0x30, 0xC4, 0xB8, 0xFF, 0xF3,
-    0x32, 0x44, 0x09, 0x03, 0xAC, 0x2B, 0x54, 0x00, 0xCC, 0x88, 0x00, 0x06, 0xD8, 0x7A, 0xB4, 0x01,
-    0x87, 0xC0, 0x00, 0x17, 0xC2, 0x0E, 0x0B, 0x68, 0x34, 0xF3, 0x94, 0x4D, 0x54, 0xE2, 0x49, 0x62,
-    0x14, 0x04, 0x07, 0x83, 0x47, 0xB5, 0x82, 0xA7, 0x1D, 0xE3, 0x61, 0xDF, 0x1A, 0x82, 0xDF, 0x8F,
-    0x07, 0x29, 0x2E, 0x64, 0xA2, 0x2D, 0xC3, 0xF2, 0xA0, 0x24, 0x1E, 0x6A, 0xD4, 0xD4, 0xDC, 0x4A,
-    0x12, 0xF0, 0x69, 0x00, 0x8C, 0xFE, 0x08, 0xDB, 0x64, 0xF9, 0x52, 0xCD, 0x30, 0xFF, 0xF3, 0x30,
-    0x44, 0x0A, 0x03, 0xD0, 0x25, 0x46, 0xA0, 0xCD, 0x80, 0x00, 0x07, 0xA8, 0x8E, 0x60, 0x01, 0x80,
-    0xE8, 0x00, 0x79, 0x46, 0x76, 0x6A, 0x27, 0xEA, 0x16, 0x61, 0x75, 0xE7, 0x44, 0x28, 0x8A, 0x63,
-    0x57, 0xAE, 0x79, 0xAE, 0x0F, 0xB0, 0xE0, 0x70, 0x58, 0x6F, 0x99, 0xB0, 0x67, 0x10, 0x3C, 0x38,
-    0x28, 0x99, 0xB5, 0x99, 0x98, 0xCA, 0x20, 0x98, 0x36, 0x25, 0x1A, 0xA9, 0x69, 0x19, 0x1A, 0x0D,
-    0x6F, 0x5F, 0xF7, 0xBF, 0xED, 0xAA, 0xFD, 0xFD, 0xDE, 0x6E, 0xD0, 0xFF, 0xF3, 0x32, 0x44, 0x05,
-    0x03, 0x84, 0x33, 0x5C, 0x00, 0xCC, 0x08, 0x00, 0x06, 0xC0, 0x8E, 0xB4, 0x01, 0x81, 0x98, 0x00,
-    0xE3, 0x70, 0x54, 0x97, 0x87, 0x24, 0xA8, 0xF0, 0x28, 0x15, 0xE6, 0x85, 0x7B, 0xF1, 0x64, 0x38,
-    0xE7, 0x78, 0x63, 0xE8, 0x29, 0xFE, 0xE4, 0x7C, 0x1E, 0x81, 0xE0, 0x47, 0x81, 0x12, 0x85, 0x10,
-    0xB2, 0x02, 0xD9, 0x1C, 0x63, 0x90, 0x02, 0x24, 0x30, 0xBF, 0x27, 0xDD, 0xDC, 0xB9, 0x0F, 0xAB,
-    0xFE, 0xE4, 0x55, 0x9B, 0xE6, 0x80, 0xAF, 0x00, 0xA1, 0x3F, 0xFF, 0xF3, 0x30, 0x64, 0x07, 0x03,
-    0xB4, 0x4F, 0x5C, 0x00, 0xC3, 0x9C, 0x00, 0x06, 0x90, 0x7E, 0xA4, 0x01, 0x8D, 0x50, 0x00, 0x88,
-    0xC0, 0xB8, 0x5D, 0xF8, 0x8C, 0x25, 0x15, 0xFC, 0x78, 0xE1, 0xD3, 0xDD, 0x21, 0x21, 0x2F, 0xCA,
-    0xB8, 0x34, 0xDF, 0xCA, 0xAC, 0x60, 0xED, 0x1C, 0xBE, 0x3F, 0x06, 0xD7, 0x80, 0xEA, 0x13, 0xAF,
-    0x15, 0x82, 0xA8, 0x0C, 0xFE, 0x2A, 0x8B, 0x24, 0xBC, 0xA8, 0x69, 0xBC, 0xA8, 0xD3, 0xBF, 0x24,
-    0x4C, 0x41, 0x4D, 0x45, 0x33, 0x2E, 0x31, 0x30, 0xFF, 0xF3, 0x30, 0x64, 0x08, 0x00, 0x00, 0x01,
-    0xA4, 0x00, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x03, 0x48, 0x01, 0xC0, 0x00, 0x00, 0x30, 0xAA, 0xAA,
-    0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
-    0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
-    0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
-    0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    255, 243, 48, 100, 0, 4, 24, 53, 94, 124, 161, 132, 1, 3, 160, 2, 197, 161, 67, 8, 1, 32, 27,
+    150, 208, 238, 238, 238, 250, 59, 187, 187, 191, 252, 64, 128, 0, 2, 3, 48, 124, 187, 240, 65,
+    216, 62, 254, 114, 143, 63, 202, 59, 64, 127, 208, 0, 128, 120, 121, 254, 6, 30, 30, 31, 255,
+    208, 240, 245, 149, 149, 67, 223, 67, 248, 166, 48, 196, 184, 255, 243, 50, 68, 9, 3, 172, 43,
+    84, 0, 204, 136, 0, 6, 216, 122, 180, 1, 135, 192, 0, 23, 194, 14, 11, 104, 52, 243, 148, 77,
+    84, 226, 73, 98, 20, 4, 7, 131, 71, 181, 130, 167, 29, 227, 97, 223, 26, 130, 223, 143, 7, 41,
+    46, 100, 162, 45, 195, 242, 160, 36, 30, 106, 212, 212, 220, 74, 18, 240, 105, 0, 140, 254, 8,
+    219, 100, 249, 82, 205, 48, 255, 243, 48, 68, 10, 3, 208, 37, 70, 160, 205, 128, 0, 7, 168,
+    142, 96, 1, 128, 232, 0, 121, 70, 118, 106, 39, 234, 22, 97, 117, 231, 68, 40, 138, 99, 87,
+    174, 121, 174, 15, 176, 224, 112, 88, 111, 153, 176, 103, 16, 60, 56, 40, 153, 181, 153, 152,
+    202, 32, 152, 54, 37, 26, 169, 105, 25, 26, 13, 111, 95, 247, 191, 237, 170, 253, 253, 222,
+    110, 208, 255, 243, 50, 68, 5, 3, 132, 51, 92, 0, 204, 8, 0, 6, 192, 142, 180, 1, 129, 152, 0,
+    227, 112, 84, 151, 135, 36, 168, 240, 40, 21, 230, 133, 123, 241, 100, 56, 231, 120, 99, 232,
+    41, 254, 228, 124, 30, 129, 224, 71, 129, 18, 133, 16, 178, 2, 217, 28, 99, 144, 2, 36, 48,
+    191, 39, 221, 220, 185, 15, 171, 254, 228, 85, 155, 230, 128, 175, 0, 161, 63, 255, 243, 48,
+    100, 7, 3, 180, 79, 92, 0, 195, 156, 0, 6, 144, 126, 164, 1, 141, 80, 0, 136, 192, 184, 93,
+    248, 140, 37, 21, 252, 120, 225, 211, 221, 33, 33, 47, 202, 184, 52, 223, 202, 172, 96, 237,
+    28, 190, 63, 6, 215, 128, 234, 19, 175, 21, 130, 168, 12, 254, 42, 139, 36, 188, 168, 105, 188,
+    168, 211, 191, 36, 76, 65, 77, 69, 51, 46, 49, 48, 255, 243, 48, 100, 8, 0, 0, 1, 164, 0, 224,
+    0, 0, 0, 0, 3, 72, 1, 192, 0, 0, 48, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
+    170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
+    170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
+    170, 170, 170, 170, 170, 170, 170,
 ];
 
 #[derive(Default)]
@@ -101,7 +83,14 @@ struct MsbWriter {
 impl MsbWriter {
     fn push(&mut self, val: u32, count: u32) {
         for i in (0..count).rev() {
-            self.bits.push(((val >> i) & 1) as u8);
+            let bit = if i < 32 { (val >> i) & 1 } else { 0 };
+            self.bits.push(bit as u8);
+        }
+    }
+
+    fn push_pairs(&mut self, pairs: &[u32]) {
+        for pair in pairs.chunks_exact(2) {
+            self.push(pair[0], pair[1]);
         }
     }
 
@@ -112,6 +101,24 @@ impl MsbWriter {
             }
         }
     }
+}
+
+fn make_frame(hdr: [u8; 4], len: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; len];
+    frame[..4].copy_from_slice(&hdr);
+    frame
+}
+
+fn repeat_frame(frame: &[u8], count: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frame.len() * count);
+    for _ in 0..count {
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0f32, |a, &s| a.max(s.abs()))
 }
 
 fn crc16_ibm(bytes: &[u8]) -> u16 {
@@ -178,94 +185,48 @@ fn make_silent_m1_mono(has_crc: bool, padded: bool, main_data_begin: u32) -> Vec
 }
 
 fn make_silent_m2_mono() -> Vec<u8> {
-    let mut frame = vec![0u8; 208];
-    frame[0] = 0xFF;
-    frame[1] = 0xF3;
-    frame[2] = 0x80;
-    frame[3] = 0xC0;
-    frame
+    make_frame([0xFF, 0xF3, 0x80, 0xC0], 208)
 }
 
 fn make_silent_m25_mono() -> Vec<u8> {
-    let mut frame = vec![0u8; 72];
-    frame[0] = 0xFF;
-    frame[1] = 0xE3;
-    frame[2] = 0x18;
-    frame[3] = 0xC0;
-    frame
+    make_frame([0xFF, 0xE3, 0x18, 0xC0], 72)
 }
 
-fn make_tone_m1_mono_frame() -> Vec<u8> {
-    let mut frame = vec![0u8; 417];
-    frame[0] = 0xFF;
-    frame[1] = 0xFB;
-    frame[2] = 0x90;
-    frame[3] = 0xC0;
+fn make_m1_gr0(p23: u32, bv: u32, ts0: u32, payload: u32, payload_bits: u32) -> Vec<u8> {
+    let mut frame = make_frame([0xFF, 0xFB, 0x90, 0xC0], 417);
     let mut w = MsbWriter::default();
-    w.push(0, 9);
-    w.push(0, 5);
-    w.push(0, 4);
-    for _ in 0..2 {
-        w.push(3, 12);
-        w.push(1, 9);
-        w.push(190, 8);
-        w.push(0, 4);
-        w.push(0, 1);
-        w.push(1, 5);
-        w.push(0, 5);
-        w.push(0, 5);
-        w.push(7, 4);
-        w.push(0, 3);
-        w.push(0, 1);
-        w.push(0, 1);
-        w.push(0, 1);
-    }
-    // Table 1: (1, 0) is code 0b01 (2 bits) plus sign bit 0.
-    w.push(0b01, 2);
-    w.push(0, 1);
-    w.push(0b01, 2);
-    w.push(0, 1);
+    w.push(0, 18);
+    let gr0: [u32; 16] = [p23, 12, bv, 9, 190, 8, 0, 5, ts0, 5, 0, 10, 7, 4, 0, 6];
+    w.push_pairs(&gr0);
+    w.push(0, 59);
+    w.push(payload, payload_bits);
     w.write_into(&mut frame[4..]);
     frame
 }
 
+fn make_tone_m1_mono_frame() -> Vec<u8> {
+    // Table 1: (1, 0) is code 0b01 (2 bits) plus sign bit 0.
+    make_m1_gr0(3, 1, 1, 0b010, 3)
+}
+
 fn make_mixed_m1_frame() -> Vec<u8> {
-    let mut frame = vec![0u8; 417];
-    frame[0] = 0xFF;
-    frame[1] = 0xFB;
-    frame[2] = 0x90;
-    frame[3] = 0xC0;
+    let mut frame = make_frame([0xFF, 0xFB, 0x90, 0xC0], 417);
     let mut w = MsbWriter::default();
-    w.push(0, 9);
-    w.push(0, 5);
-    w.push(0, 4);
-    for _ in 0..2 {
-        w.push(59, 12);
-        w.push(20, 9);
-        w.push(190, 8);
-        w.push(5, 4);
-        w.push(1, 1);
-        w.push(2, 2);
-        w.push(1, 1);
-        w.push(1, 5);
-        w.push(1, 5);
-        w.push(1, 3);
-        w.push(2, 3);
-        w.push(0, 3);
-        w.push(0, 1);
-        w.push(1, 1);
-        w.push(0, 1);
-    }
+    w.push(0, 18);
+    let gr: [u32; 28] = [
+        59, 12, 20, 9, 190, 8, 5, 4, 1, 1, 2, 2, 1, 1, 1, 5, 1, 5, 1, 3, 2, 3, 0, 4, 1, 1, 0, 1,
+    ];
+    w.push_pairs(&gr);
+    w.push_pairs(&gr);
     for _ in 0..2 {
         for i in 0..35 {
             w.push(u32::from(i == 7 || i == 8), 1);
         }
         for pair in 0..20 {
             if pair == 15 || pair == 18 {
-                w.push(0b01, 2);
-                w.push(0, 1);
+                w.push(0b010, 3);
             } else {
-                w.push(0b1, 1);
+                w.push(1, 1);
             }
         }
     }
@@ -274,42 +235,14 @@ fn make_mixed_m1_frame() -> Vec<u8> {
 }
 
 fn make_m2_intensity_frame(scale_bit: u32, pos: u32) -> Vec<u8> {
-    let mut frame = vec![0u8; 208];
-    frame[0] = 0xFF;
-    frame[1] = 0xF3;
-    frame[2] = 0x80;
-    frame[3] = 0x50;
+    let mut frame = make_frame([0xFF, 0xF3, 0x80, 0x50], 208);
     let mut w = MsbWriter::default();
-    w.push(0, 8);
-    w.push(0, 2);
-    w.push(3, 12);
-    w.push(1, 9);
-    w.push(185, 8);
-    w.push(0, 9);
-    w.push(0, 1);
-    w.push(1, 5);
-    w.push(0, 5);
-    w.push(0, 5);
-    w.push(7, 4);
-    w.push(0, 3);
-    w.push(0, 1);
-    w.push(0, 1);
-
-    w.push(21, 12);
-    w.push(0, 9);
-    w.push(185, 8);
-    w.push((108 << 1) | scale_bit, 9);
-    w.push(0, 1);
-    w.push(0, 5);
-    w.push(0, 5);
-    w.push(0, 5);
-    w.push(7, 4);
-    w.push(0, 3);
-    w.push(0, 1);
-    w.push(0, 1);
-
-    w.push(0b01, 2);
-    w.push(0, 1);
+    let ch0: [u32; 18] = [0, 10, 3, 12, 1, 9, 185, 8, 0, 10, 1, 5, 0, 10, 7, 4, 0, 5];
+    let sfc = (108 << 1) | scale_bit;
+    let ch1 = [21, 12, 0, 9, 185, 8, sfc, 9, 0, 16, 7, 4, 0, 5];
+    w.push_pairs(&ch0);
+    w.push_pairs(&ch1);
+    w.push(0b010, 3);
     for _ in 0..7 {
         w.push(pos, 3);
     }
@@ -325,11 +258,7 @@ fn make_xing_lame_frame(
     encoder: &[u8; 9],
     valid_crc: bool,
 ) -> Vec<u8> {
-    let mut frame = vec![0u8; 417];
-    frame[0] = 0xFF;
-    frame[1] = 0xFB;
-    frame[2] = 0x90;
-    frame[3] = 0x00;
+    let mut frame = make_frame([0xFF, 0xFB, 0x90, 0x00], 417);
     let off = 4 + 32;
     frame[off..off + 4].copy_from_slice(tag);
     frame[off + 4..off + 8].copy_from_slice(&0x0000_0001u32.to_be_bytes());
@@ -346,12 +275,11 @@ fn make_xing_lame_frame(
     frame
 }
 
-fn make_vbri_frame(frames: u32) -> Vec<u8> {
-    let mut frame = vec![0u8; 417];
-    frame[0] = 0xFF;
-    frame[1] = 0xFB;
-    frame[2] = 0x90;
-    frame[3] = 0x00;
+fn make_vbri_frame_hdr(hdr: [u8; 4], frames: u32, crc: Option<[u8; 2]>) -> Vec<u8> {
+    let mut frame = make_frame(hdr, 417);
+    if let Some(c) = crc {
+        frame[4..6].copy_from_slice(&c);
+    }
     frame[36..40].copy_from_slice(b"VBRI");
     frame[40..42].copy_from_slice(&1u16.to_be_bytes());
     frame[50..54].copy_from_slice(&frames.to_be_bytes());
@@ -369,36 +297,23 @@ fn assert_ok<T, E: core::fmt::Debug>(res: Result<T, E>) -> T {
     }
 }
 
-fn touch_info(info: &Mp3Info) {
-    let _fields = (
-        info.version,
-        info.sample_rate,
-        info.channels,
-        info.bitrate,
-        info.channel_mode,
-        info.total_frames,
-        info.gapless.encoder_delay,
-        info.gapless.encoder_padding,
-        info.gapless.total_frames,
-        info.gapless.decoder_delay,
-    );
+fn ch_peak(samples: &[f32], ch: usize) -> f32 {
+    samples
+        .iter()
+        .skip(ch)
+        .step_by(2)
+        .fold(0.0f32, |a, &s| a.max(s.abs()))
 }
 
 #[test]
 fn public_constants_and_error_display() {
     assert_eq!(LAYER3_DECODER_DELAY, 529);
-    let defaults = Mp3Limits::default();
-    assert_eq!(defaults.max_frames, DEFAULT_MAX_FRAMES);
-    assert_eq!(defaults.max_bytes, DEFAULT_MAX_BYTES);
-
-    let gap = Mp3Gapless::default();
-    assert_eq!(gap.encoder_delay, 0);
-    assert_eq!(gap.encoder_padding, 0);
-    assert_eq!(gap.total_frames, None);
-    assert_eq!(gap.decoder_delay, 529);
-    assert_eq!(gap.effective_delay(), 529);
-    assert_eq!(gap.effective_padding(), 0);
-    assert_eq!(gap.trimmed_frames(), None);
+    let d = Mp3Limits::default();
+    assert!(d.max_frames == DEFAULT_MAX_FRAMES && d.max_bytes == DEFAULT_MAX_BYTES);
+    let g = Mp3Gapless::default();
+    assert!(g.encoder_delay == 0 && g.encoder_padding == 0 && g.total_frames.is_none());
+    assert!(g.decoder_delay == 529 && g.effective_delay() == 529 && g.effective_padding() == 0);
+    assert!(g.trimmed_frames().is_none());
 
     let errors = [
         Mp3Error::UnexpectedEof,
@@ -428,12 +343,14 @@ fn id3v2_and_id3v1_skipping_and_sync_rescan() {
     v24.resize(v24.len() + 125, 0x20);
 
     let info = assert_ok(probe_mp3(&v24));
-    assert_eq!(info.version, MpegVersion::Mpeg1);
-    assert_eq!(info.sample_rate, 44_100);
-    assert_eq!(info.channels, 1);
-    assert_eq!(info.bitrate, 128_000);
-    assert_eq!(info.channel_mode, ChannelMode::Mono);
-    touch_info(&info);
+    assert_eq!(
+        (info.version, info.sample_rate, info.channels),
+        (MpegVersion::Mpeg1, 44_100, 1)
+    );
+    assert_eq!(
+        (info.bitrate, info.channel_mode),
+        (128_000, ChannelMode::Mono)
+    );
 
     // Leading garbage containing a false Layer II sync and a partial 0xFF 0xE0 is skipped.
     let mut junk = vec![0x00, 0xFF, 0xE0, 0xFF, 0xFD, 0x90, 0x00, 0x42];
@@ -457,119 +374,90 @@ fn id3v2_and_id3v1_skipping_and_sync_rescan() {
 
 #[test]
 fn header_modes_and_rejection_cases() {
-    let empty: [u8; 0] = [];
-    assert_eq!(probe_mp3(&empty), Err(Mp3Error::UnexpectedEof));
-    let two: [u8; 2] = [0xFF, 0xFB];
-    assert_eq!(probe_mp3(&two), Err(Mp3Error::UnexpectedEof));
-
-    let layer1: [u8; 4] = [0xFF, 0xFF, 0x90, 0xC0];
-    assert_eq!(probe_mp3(&layer1), Err(Mp3Error::UnsupportedFormat));
-    let layer2: [u8; 4] = [0xFF, 0xFD, 0x90, 0xC0];
-    assert_eq!(probe_mp3(&layer2), Err(Mp3Error::UnsupportedFormat));
-    let free_fmt: [u8; 4] = [0xFF, 0xFB, 0x00, 0xC0];
-    assert_eq!(probe_mp3(&free_fmt), Err(Mp3Error::UnsupportedFormat));
-
-    let res_ver: [u8; 4] = [0xFF, 0xEB, 0x90, 0xC0];
-    assert_eq!(probe_mp3(&res_ver), Err(Mp3Error::InvalidHeader));
-    let res_lay: [u8; 4] = [0xFF, 0xF9, 0x90, 0xC0];
-    assert_eq!(probe_mp3(&res_lay), Err(Mp3Error::InvalidHeader));
-    let res_br: [u8; 4] = [0xFF, 0xFB, 0xF0, 0xC0];
-    assert_eq!(probe_mp3(&res_br), Err(Mp3Error::InvalidHeader));
-    let res_sr: [u8; 4] = [0xFF, 0xFB, 0x9C, 0xC0];
-    assert_eq!(probe_mp3(&res_sr), Err(Mp3Error::InvalidHeader));
-    let no_sync: [u8; 8] = [0x00; 8];
-    assert_eq!(probe_mp3(&no_sync), Err(Mp3Error::InvalidHeader));
-
-    let trunc_frame: [u8; 16] = [0xFF, 0xFB, 0x90, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert_eq!(probe_mp3(&trunc_frame), Err(Mp3Error::UnexpectedEof));
-
-    // Stereo, DualChannel, JointStereo, MPEG-2, MPEG-2.5, and CRC flag.
-    let mut stereo = vec![0u8; 384];
-    stereo[0] = 0xFF;
-    stereo[1] = 0xFB;
-    stereo[2] = 0x94;
-    stereo[3] = 0x00;
-    let st_info = assert_ok(probe_mp3(&stereo));
-    assert_eq!(st_info.sample_rate, 48_000);
-    assert_eq!(st_info.channels, 2);
-    assert_eq!(st_info.channel_mode, ChannelMode::Stereo);
-
-    let mut dual = vec![0u8; 417];
-    dual[0] = 0xFF;
-    dual[1] = 0xFB;
-    dual[2] = 0x90;
-    dual[3] = 0x80;
+    let short_cases: &[&[u8]] = &[&[], &[0xFF, 0xFB], &[0xFF, 0xFB, 0x90, 0xC0, 0, 0]];
+    for &b in short_cases {
+        assert_eq!(probe_mp3(b), Err(Mp3Error::UnexpectedEof));
+    }
+    let bad_hdrs = [
+        ([0xFF, 0xFF, 0x90, 0xC0], Mp3Error::UnsupportedFormat),
+        ([0xFF, 0xFD, 0x90, 0xC0], Mp3Error::UnsupportedFormat),
+        ([0xFF, 0xFB, 0x00, 0xC0], Mp3Error::UnsupportedFormat),
+        ([0xFF, 0xEB, 0x90, 0xC0], Mp3Error::InvalidHeader),
+        ([0xFF, 0xF9, 0x90, 0xC0], Mp3Error::InvalidHeader),
+        ([0xFF, 0xFB, 0xF0, 0xC0], Mp3Error::InvalidHeader),
+        ([0xFF, 0xFB, 0x9C, 0xC0], Mp3Error::InvalidHeader),
+        ([0x00, 0x00, 0x00, 0x00], Mp3Error::InvalidHeader),
+    ];
+    for (hdr, err) in bad_hdrs {
+        assert_eq!(probe_mp3(&hdr), Err(err));
+    }
+    let st = make_frame([0xFF, 0xFB, 0x94, 0x00], 384);
+    let si = assert_ok(probe_mp3(&st));
+    assert_eq!(
+        (si.sample_rate, si.channels, si.channel_mode),
+        (48_000, 2, ChannelMode::Stereo)
+    );
+    let dual = make_frame([0xFF, 0xFB, 0x90, 0x80], 417);
     assert_eq!(
         assert_ok(probe_mp3(&dual)).channel_mode,
         ChannelMode::DualChannel
     );
-
-    let mut js = vec![0u8; 417];
-    js[0] = 0xFF;
-    js[1] = 0xFB;
-    js[2] = 0x90;
-    js[3] = 0x70;
+    let js = make_frame([0xFF, 0xFB, 0x90, 0x70], 417);
+    let exp_js = ChannelMode::JointStereo {
+        mid_side: true,
+        intensity: true,
+    };
+    assert_eq!(assert_ok(probe_mp3(&js)).channel_mode, exp_js);
+    let m2 = assert_ok(probe_mp3(&make_silent_m2_mono()));
+    assert_eq!((m2.version, m2.sample_rate), (MpegVersion::Mpeg2, 22_050));
+    let m25 = assert_ok(probe_mp3(&make_silent_m25_mono()));
     assert_eq!(
-        assert_ok(probe_mp3(&js)).channel_mode,
-        ChannelMode::JointStereo {
-            mid_side: true,
-            intensity: true,
-        }
+        (m25.version, m25.sample_rate),
+        (MpegVersion::Mpeg2p5, 8_000)
     );
-
-    let m2 = make_silent_m2_mono();
-    let m2_info = assert_ok(probe_mp3(&m2));
-    assert_eq!(m2_info.version, MpegVersion::Mpeg2);
-    assert_eq!(m2_info.sample_rate, 22_050);
-
-    let m25 = make_silent_m25_mono();
-    let m25_info = assert_ok(probe_mp3(&m25));
-    assert_eq!(m25_info.version, MpegVersion::Mpeg2p5);
-    assert_eq!(m25_info.sample_rate, 8_000);
 }
 
 #[test]
 fn xing_info_lame_and_vbri_metadata_frames_are_skipped() {
     let xing = make_xing_lame_frame(b"Xing", 10, 576, 1200, b"LAME3.100", true);
-    let mut audio = vec![0u8; 417];
-    audio[0] = 0xFF;
-    audio[1] = 0xFB;
-    audio[2] = 0x90;
-    audio[3] = 0x00;
-
-    let mut stream = Vec::new();
-    stream.extend_from_slice(&xing);
+    let audio = make_frame([0xFF, 0xFB, 0x90, 0x00], 417);
+    let mut stream = xing;
     stream.extend_from_slice(&audio);
-
-    let probed = assert_ok(probe_mp3(&stream));
-    assert_eq!(probed.gapless.encoder_delay, 576);
-    assert_eq!(probed.gapless.encoder_padding, 1200);
-    assert_eq!(probed.gapless.decoder_delay, 529);
-    assert_eq!(probed.gapless.total_frames, Some(11_520));
-    assert_eq!(probed.gapless.effective_delay(), 1105);
-    assert_eq!(probed.gapless.effective_padding(), 671);
-    assert_eq!(probed.gapless.trimmed_frames(), Some(9744));
+    let g = assert_ok(probe_mp3(&stream)).gapless;
+    assert_eq!(
+        (g.encoder_delay, g.encoder_padding, g.decoder_delay),
+        (576, 1200, 529)
+    );
+    assert_eq!(
+        (g.total_frames, g.effective_delay(), g.effective_padding()),
+        (Some(11_520), 1105, 671)
+    );
+    assert_eq!(g.trimmed_frames(), Some(9744));
 
     let mut out = Vec::new();
-    let decoded = assert_ok(decode_mp3_into(&stream, &Mp3Limits::default(), &mut out));
-    assert_eq!(decoded.total_frames, Some(1152));
-    assert_eq!(out.len(), 2304);
+    let dec_info = assert_ok(decode_mp3_into(&stream, &Mp3Limits::default(), &mut out));
+    assert_eq!((dec_info.total_frames, out.len()), (Some(1152), 2304));
 
-    // Bad LAME CRC keeps Xing frame count and skips frame, but zeroes untrusted delay/padding.
-    let bad_crc = make_xing_lame_frame(b"Info", 4, 576, 900, b"LAME3.100", false);
-    let bad_info = assert_ok(probe_mp3(&bad_crc));
-    assert_eq!(bad_info.gapless.total_frames, Some(4608));
-    assert_eq!(bad_info.gapless.encoder_delay, 0);
-    assert_eq!(bad_info.gapless.encoder_padding, 0);
+    let bg = assert_ok(probe_mp3(&make_xing_lame_frame(
+        b"Info",
+        4,
+        576,
+        900,
+        b"LAME3.100",
+        false,
+    )))
+    .gapless;
+    assert_eq!(
+        (bg.total_frames, bg.encoder_delay, bg.encoder_padding),
+        (Some(4608), 0, 0)
+    );
 
     // VBRI metadata frame reports frame count and is skipped from PCM output.
-    let vbri = make_vbri_frame(8);
-    let mut vbri_stream = Vec::new();
-    vbri_stream.extend_from_slice(&vbri);
+    let vbri = make_vbri_frame_hdr([0xFF, 0xFB, 0x90, 0x00], 8, None);
+    let mut vbri_stream = vbri.clone();
     vbri_stream.extend_from_slice(&audio);
-    let v_info = assert_ok(probe_mp3(&vbri_stream));
-    assert_eq!(v_info.gapless.total_frames, Some(9216));
-    assert_eq!(v_info.gapless.encoder_delay, 0);
+    let vg = assert_ok(probe_mp3(&vbri_stream)).gapless;
+    assert_eq!((vg.total_frames, vg.encoder_delay), (Some(9216), 0));
     let mut dec = Mp3Decoder::default();
     let mut v_out = Vec::new();
     assert_eq!(assert_ok(dec.decode_frame(&vbri, &mut v_out)), 0);
@@ -580,64 +468,60 @@ fn xing_info_lame_and_vbri_metadata_frames_are_skipped() {
 
 #[test]
 fn real_libmp3lame_mpeg1_and_mpeg2_parity() {
-    let info1 = assert_ok(probe_mp3(TINY_M1_LAME));
-    assert_eq!(info1.version, MpegVersion::Mpeg1);
-    assert_eq!(info1.sample_rate, 44_100);
-    assert_eq!(info1.channels, 1);
-    assert_eq!(info1.bitrate, 32_000);
-    assert_eq!(info1.gapless.encoder_delay, 576);
-    assert_eq!(info1.gapless.encoder_padding, 1386);
-    assert_eq!(info1.gapless.total_frames, Some(4608));
-    assert_eq!(info1.gapless.trimmed_frames(), Some(2646));
+    let i1 = assert_ok(probe_mp3(TINY_M1_LAME));
+    let g1 = i1.gapless;
+    assert_eq!(
+        (i1.version, i1.sample_rate, i1.channels, i1.bitrate),
+        (MpegVersion::Mpeg1, 44_100, 1, 32_000)
+    );
+    assert_eq!(
+        (
+            g1.encoder_delay,
+            g1.encoder_padding,
+            g1.total_frames,
+            g1.trimmed_frames()
+        ),
+        (576, 1386, Some(4608), Some(2646))
+    );
 
     let mut out1 = Vec::new();
-    let dec1 = assert_ok(decode_mp3_into(
+    let d1 = assert_ok(decode_mp3_into(
         TINY_M1_LAME,
         &Mp3Limits::default(),
         &mut out1,
     ));
-    assert_eq!(dec1.total_frames, Some(4608));
-    assert_eq!(out1.len(), 4608);
-    let start1 = dec1.gapless.effective_delay() as usize;
-    let end1 = out1.len() - dec1.gapless.effective_padding() as usize;
-    let trimmed1 = &out1[start1..end1];
-    assert_eq!(trimmed1.len(), 2646);
-    let cps1 = [
+    assert_eq!((d1.total_frames, out1.len()), (Some(4608), 4608));
+    let t1 = &out1[g1.effective_delay() as usize..out1.len() - g1.effective_padding() as usize];
+    assert_eq!(t1.len(), 2646);
+    for (i, exp) in [
         (100, 0.00492265f32),
-        (500, -0.00170068f32),
-        (1200, -0.0202776f32),
-        (2000, -0.0334363f32),
-    ];
-    for &(idx, expected) in &cps1 {
-        assert!(
-            (trimmed1[idx] - expected).abs() < 1e-4,
-            "m1[{idx}]: {} vs {expected}",
-            trimmed1[idx]
-        );
+        (500, -0.00170068),
+        (1200, -0.0202776),
+        (2000, -0.0334363),
+    ] {
+        assert!((t1[i] - exp).abs() < 1e-4, "m1[{i}]: {} vs {exp}", t1[i]);
     }
 
     let mut out2 = Vec::new();
     let mut dec = Mp3Decoder::new();
-    let dec2 = assert_ok(dec.decode_all_into(TINY_M2_JS, &mut out2));
-    assert_eq!(dec2.version, MpegVersion::Mpeg2);
-    assert_eq!(dec2.sample_rate, 22_050);
-    assert_eq!(dec2.channels, 2);
-    assert_eq!(dec2.bitrate, 24_000);
-    assert_eq!(dec2.total_frames, Some(3456));
-    assert_eq!(out2.len(), 6912);
-    let cps2 = [
-        (1500, 0.000864950f32),
-        (1501, 0.00110001f32),
-        (3000, -0.0818716f32),
-        (3001, -0.118134f32),
-        (4000, -0.0914803f32),
-        (4001, -0.116597f32),
-    ];
-    for &(idx, expected) in &cps2 {
+    let d2 = assert_ok(dec.decode_all_into(TINY_M2_JS, &mut out2));
+    assert_eq!(
+        (d2.version, d2.sample_rate, d2.channels, d2.bitrate),
+        (MpegVersion::Mpeg2, 22_050, 2, 24_000)
+    );
+    assert_eq!((d2.total_frames, out2.len()), (Some(3456), 6912));
+    for (i, exp) in [
+        (1500, 0.00086495f32),
+        (1501, 0.00110001),
+        (3000, -0.0818716),
+        (3001, -0.118134),
+        (4000, -0.0914803),
+        (4001, -0.116597),
+    ] {
         assert!(
-            (out2[idx] - expected).abs() < 1e-4,
-            "m2[{idx}]: {} vs {expected}",
-            out2[idx]
+            (out2[i] - exp).abs() < 1e-4,
+            "m2[{i}]: {} vs {exp}",
+            out2[i]
         );
     }
 }
@@ -670,46 +554,20 @@ fn synthetic_frames_reservoir_underflow_crc_mixed_and_intensity() {
     assert!(out.iter().all(|&s| s.to_bits() == 0));
 
     // Synthetic MPEG-1 tone and mixed-block frames yield finite non-zero PCM.
-    let tone = make_tone_m1_mono_frame();
-    let mut tone_stream = Vec::new();
-    tone_stream.extend_from_slice(&tone);
-    tone_stream.extend_from_slice(&tone);
-    tone_stream.extend_from_slice(&tone);
-    let _info = assert_ok(decode_mp3_into(
-        &tone_stream,
-        &Mp3Limits::default(),
-        &mut out,
-    ));
-    assert!(out.iter().all(|s| s.is_finite()));
-    assert!(out.iter().any(|&s| s.abs() > 1e-3));
+    let tone_stream = repeat_frame(&make_tone_m1_mono_frame(), 3);
+    let lim = Mp3Limits::default();
+    let _info = assert_ok(decode_mp3_into(&tone_stream, &lim, &mut out));
+    assert!(out.iter().all(|s| s.is_finite()) && peak(&out) > 1e-3);
 
-    let mixed = make_mixed_m1_frame();
-    let mut mixed_stream = Vec::new();
-    mixed_stream.extend_from_slice(&mixed);
-    mixed_stream.extend_from_slice(&mixed);
-    mixed_stream.extend_from_slice(&mixed);
-    let _info = assert_ok(decode_mp3_into(
-        &mixed_stream,
-        &Mp3Limits::default(),
-        &mut out,
-    ));
-    assert!(out.iter().all(|s| s.is_finite()));
-    assert!(out.iter().any(|&s| s.abs() > 1e-3));
+    let mixed_stream = repeat_frame(&make_mixed_m1_frame(), 3);
+    let _info = assert_ok(decode_mp3_into(&mixed_stream, &lim, &mut out));
+    assert!(out.iter().all(|s| s.is_finite()) && peak(&out) > 1e-3);
 
     // Synthetic MPEG-2 intensity stereo frames (pos=7 with slen=3 is valid in MPEG-2).
-    let is_frame = make_m2_intensity_frame(0, 7);
-    let mut is_stream = Vec::new();
-    is_stream.extend_from_slice(&is_frame);
-    is_stream.extend_from_slice(&is_frame);
+    let is_stream = repeat_frame(&make_m2_intensity_frame(0, 7), 2);
     let _info = assert_ok(decode_mp3_into(&is_stream, &Mp3Limits::default(), &mut out));
     assert!(out.iter().all(|s| s.is_finite()));
-    let left_peak = out.iter().step_by(2).fold(0.0f32, |a, &s| a.max(s.abs()));
-    let right_peak = out
-        .iter()
-        .skip(1)
-        .step_by(2)
-        .fold(0.0f32, |a, &s| a.max(s.abs()));
-    assert!(left_peak > 1e-3 && right_peak > left_peak);
+    assert!(ch_peak(&out, 0) > 1e-3 && ch_peak(&out, 1) > ch_peak(&out, 0));
 }
 
 #[test]
@@ -718,36 +576,21 @@ fn limits_and_atomic_error_handling() {
     let sentinel: [f32; 3] = [0.25, -0.5, 0.75];
     let mut out = sentinel.to_vec();
 
-    let tiny_frames = Mp3Limits {
-        max_frames: 512,
-        max_bytes: DEFAULT_MAX_BYTES,
-    };
-    assert_eq!(
-        decode_mp3_into(&frame, &tiny_frames, &mut out),
-        Err(Mp3Error::FramesExceeded)
-    );
-    assert_eq!(out.as_slice(), sentinel.as_slice());
-
-    let tiny_bytes = Mp3Limits {
-        max_frames: DEFAULT_MAX_FRAMES,
-        max_bytes: 1024,
-    };
-    assert_eq!(
-        decode_mp3_into(&frame, &tiny_bytes, &mut out),
-        Err(Mp3Error::MemoryLimitExceeded)
-    );
-    assert_eq!(out.as_slice(), sentinel.as_slice());
+    for (mf, mb, err) in [
+        (512, DEFAULT_MAX_BYTES, Mp3Error::FramesExceeded),
+        (DEFAULT_MAX_FRAMES, 1024, Mp3Error::MemoryLimitExceeded),
+    ] {
+        let lim = Mp3Limits {
+            max_frames: mf,
+            max_bytes: mb,
+        };
+        assert_eq!(decode_mp3_into(&frame, &lim, &mut out), Err(err));
+        assert_eq!(out.as_slice(), sentinel.as_slice());
+    }
 
     // Decoder state and output stay untouched on invalid big_values > 288 and truncated frame.
     let mut dec = Mp3Decoder::with_limits(Mp3Limits::default());
-    let mut bad = make_silent_m1_mono(false, false, 0);
-    let mut w = MsbWriter::default();
-    w.push(0, 9);
-    w.push(0, 5);
-    w.push(0, 4);
-    w.push(0, 12);
-    w.push(400, 9);
-    w.write_into(&mut bad[4..]);
+    let bad = make_m1_gr0(0, 400, 0, 0, 0);
     assert_eq!(dec.decode_frame(&bad, &mut out), Err(Mp3Error::InvalidData));
     assert_eq!(out.as_slice(), sentinel.as_slice());
     assert_eq!(
@@ -755,4 +598,169 @@ fn limits_and_atomic_error_handling() {
         Err(Mp3Error::UnexpectedEof)
     );
     assert_eq!(out.as_slice(), sentinel.as_slice());
+}
+
+fn make_m25_mixed(
+    hdr: [u8; 4],
+    len: usize,
+    p23: u32,
+    bv: u32,
+    sfc: u32,
+    ts0: u32,
+    sfs: u32,
+) -> (Vec<u8>, MsbWriter) {
+    let mut w = MsbWriter::default();
+    let si: [u32; 26] = [
+        0, 9, p23, 12, bv, 9, 190, 8, sfc, 9, 1, 1, 2, 2, 1, 1, ts0, 5, 1, 5, 0, 9, sfs, 1, 0, 1,
+    ];
+    w.push_pairs(&si);
+    (make_frame(hdr, len), w)
+}
+
+#[test]
+fn crc_metadata_offsets_and_vbri() {
+    // Xing/Info sits at 4 + side_info_len (21 M1 mono, 13 M2 mono) with non-zero CRC at [4..6].
+    let mut m1 = make_frame([0xFF, 0xFA, 0x90, 0xC0], 417);
+    m1[4..6].copy_from_slice(&[0x12, 0x34]);
+    m1[21..25].copy_from_slice(b"Xing");
+    m1[25..29].copy_from_slice(&1u32.to_be_bytes());
+    m1[29..33].copy_from_slice(&7u32.to_be_bytes());
+    m1[33..42].copy_from_slice(b"LAME3.100");
+    let trim: u32 = (576 << 12) | 800;
+    m1[54..57].copy_from_slice(&[(trim >> 16) as u8, (trim >> 8) as u8, trim as u8]);
+    let crc = crc16_ibm(&m1[..67]);
+    m1[67..69].copy_from_slice(&crc.to_be_bytes());
+    let p1 = assert_ok(probe_mp3(&m1));
+    assert_eq!(
+        (
+            p1.gapless.total_frames,
+            p1.gapless.encoder_delay,
+            p1.gapless.encoder_padding
+        ),
+        (Some(8064), 576, 800)
+    );
+    let mut dec = Mp3Decoder::new();
+    let mut out = Vec::new();
+    assert_eq!(assert_ok(dec.decode_frame(&m1, &mut out)), 0);
+
+    // Non-zero byte in side-info region rejects the Xing tag.
+    m1[6] = 1;
+    assert_eq!(assert_ok(probe_mp3(&m1)).gapless.total_frames, None);
+
+    let mut m2 = make_frame([0xFF, 0xF2, 0x90, 0xC0], 261);
+    m2[4..6].copy_from_slice(&[0xAB, 0xCD]);
+    m2[13..17].copy_from_slice(b"Info");
+    m2[17..21].copy_from_slice(&1u32.to_be_bytes());
+    m2[21..25].copy_from_slice(&7u32.to_be_bytes());
+    assert_eq!(assert_ok(probe_mp3(&m2)).gapless.total_frames, Some(4032));
+
+    // CRC-protected VBRI at offset 36 across MPEG-1 stereo and MPEG-2.5 mono.
+    for (hdr, frames, exp) in [
+        ([0xFF, 0xFA, 0x90, 0x00], 5u32, 5760u64),
+        ([0xFF, 0xE2, 0x80, 0xC0], 5, 2880),
+    ] {
+        let vbri = make_vbri_frame_hdr(hdr, frames, Some([0x55, 0xAA]));
+        assert_eq!(assert_ok(probe_mp3(&vbri)).gapless.total_frames, Some(exp));
+        dec.reset();
+        assert_eq!(assert_ok(dec.decode_frame(&vbri, &mut out)), 0);
+    }
+}
+
+#[test]
+fn mpeg25_mixed_region_8khz_switch_and_partial_mixed_is() {
+    let limits = Mp3Limits::default();
+    let mut out = Vec::new();
+    // MPEG-2.5 mixed region1_start: 36 at 11.025 kHz, 72 at 8 kHz (ts=[0, 1]).
+    for (hdr, len, bv) in [
+        ([0xFF, 0xE3, 0x40, 0xC0], 208, 19),
+        ([0xFF, 0xE3, 0x48, 0xC0], 288, 37),
+    ] {
+        let (mut f, mut w) = make_m25_mixed(hdr, len, 3, bv, 0, 0, 0);
+        w.push(0b010, 3);
+        w.write_into(&mut f[4..]);
+        let stream = repeat_frame(&f, 2);
+        let _info = assert_ok(decode_mp3_into(&stream, &limits, &mut out));
+        assert!(peak(&out) > 1e-2);
+    }
+
+    // 8 kHz mixed scaling: sample 40 uses long band 3; sample 72 uses short band 0 (4x drop for sf=2).
+    let run_8k = |idx: u32, sf_long: i32, sf_short: i32, buf: &mut Vec<f32>| {
+        let bv = idx / 2 + 2;
+        let (mut f, mut w) =
+            make_m25_mixed([0xFF, 0xE3, 0x48, 0xC0], 288, 66 + bv + 2, bv, 202, 1, 1);
+        for i in 0..33 {
+            w.push(
+                if i == sf_long || (i >= 6 && i - 6 == sf_short) {
+                    2
+                } else {
+                    0
+                },
+                2,
+            );
+        }
+        for p in 0..bv {
+            let (v, n) = if p == idx / 2 { (0b010, 3) } else { (1, 1) };
+            w.push(v, n);
+        }
+        w.write_into(&mut f[4..]);
+        let stream = repeat_frame(&f, 2);
+        let _info = assert_ok(decode_mp3_into(&stream, &limits, buf));
+        peak(buf)
+    };
+    assert!((run_8k(40, -1, -1, &mut out) / run_8k(40, 3, -1, &mut out) - 4.0).abs() < 1e-3);
+    assert!((run_8k(72, -1, -1, &mut out) / run_8k(72, -1, 0, &mut out) - 4.0).abs() < 1e-3);
+
+    // Mixed IS: long bands only use IS when all 3 short windows are zero in ch1.
+    let run_mis = |win0_nz: bool, buf: &mut Vec<f32>| {
+        let mut f = make_frame([0xFF, 0xFB, 0x90, 0x50], 417);
+        let mut w = MsbWriter::default();
+        w.push(0, 20);
+        let c0: [u32; 20] = [
+            3, 12, 1, 9, 190, 8, 0, 4, 1, 1, 2, 2, 1, 1, 1, 5, 0, 5, 0, 12,
+        ];
+        let (p1, b1, t1) = if win0_nz { (3, 19, 1) } else { (0, 0, 0) };
+        let c1: [u32; 20] = [
+            p1, 12, b1, 9, 190, 8, 0, 4, 1, 1, 2, 2, 1, 1, 0, 5, t1, 5, 0, 12,
+        ];
+        for _ in 0..2 {
+            w.push_pairs(&c0);
+            w.push_pairs(&c1);
+        }
+        for _ in 0..2 {
+            w.push(0b010, 3);
+            if win0_nz {
+                w.push(0b010, 3);
+            }
+        }
+        w.write_into(&mut f[4..]);
+        let stream = repeat_frame(&f, 2);
+        let _info = assert_ok(decode_mp3_into(&stream, &limits, buf));
+        ch_peak(buf, 0)
+    };
+    assert!(run_mis(false, &mut out) < 1e-6 && run_mis(true, &mut out) > 1e-2);
+}
+
+#[test]
+fn strict_big_values_and_reserved_tables() {
+    let sentinel: [f32; 2] = [0.5, -0.25];
+    let mut out = sentinel.to_vec();
+    let limits = Mp3Limits::default();
+    let bad_cases = [
+        (2, 1, 1, 0b01, 2), // missing sign bit in table 1
+        (0, 1, 1, 0, 0),    // zero bits for mandatory pair
+        (3, 1, 4, 0, 3),    // reserved table 4
+        (3, 1, 14, 0, 3),   // reserved table 14
+    ];
+    for (p23, bv, ts0, pay, bits) in bad_cases {
+        let frame = make_m1_gr0(p23, bv, ts0, pay, bits);
+        assert_eq!(
+            decode_mp3_into(&frame, &limits, &mut out),
+            Err(Mp3Error::InvalidData)
+        );
+        assert_eq!(out.as_slice(), sentinel.as_slice());
+    }
+    // Incomplete count1 stuffing bit stays permissive and decodes cleanly.
+    let stuff = make_m1_gr0(1, 0, 0, 0, 1);
+    let _info = assert_ok(decode_mp3_into(&stuff, &limits, &mut out));
+    assert_eq!(out.len(), 1152);
 }

@@ -416,7 +416,9 @@ pub(super) fn parse_info_tag(frame: &[u8], header: &FrameHeader) -> Option<Mp3Ga
 
 fn parse_xing_info(frame: &[u8], header: &FrameHeader) -> Option<Mp3Gapless> {
     let si_start = HEADER_LEN + header.crc_len();
-    let offset = si_start + header.side_info_len();
+    // Xing/Info sits at 4 + side_info_len (21/36 MPEG-1, 13/21 MPEG-2/2.5) even with CRC;
+    // exclude the 2 CRC bytes from the zeroed side-information check below (matches FFmpeg).
+    let offset = HEADER_LEN + header.side_info_len();
     if frame.len() < offset + 8 {
         return None;
     }
@@ -485,13 +487,16 @@ fn parse_xing_info(frame: &[u8], header: &FrameHeader) -> Option<Mp3Gapless> {
 }
 
 fn parse_vbri(frame: &[u8], header: &FrameHeader) -> Option<Mp3Gapless> {
-    if header.has_crc || frame.len() < VBRI_OFFSET + VBRI_MIN_LEN {
+    if frame.len() < VBRI_OFFSET + VBRI_MIN_LEN {
         return None;
     }
     if &frame[VBRI_OFFSET..VBRI_OFFSET + 4] != b"VBRI" {
         return None;
     }
-    if frame[HEADER_LEN..VBRI_OFFSET].iter().any(|&b| b != 0) {
+    if frame[HEADER_LEN + header.crc_len()..VBRI_OFFSET]
+        .iter()
+        .any(|&b| b != 0)
+    {
         return None;
     }
     let version = u16::from_be_bytes([frame[VBRI_OFFSET + 4], frame[VBRI_OFFSET + 5]]);
@@ -565,8 +570,8 @@ fn read_granule_channel_side_info(
         ch.subblock_gain[2] = bs.read_bits(3)? as u8;
         ch.region1_start = if header.is_mpeg2p5() {
             let count = match ch.block_type {
-                BlockType::Short { is_mixed: false } => 6,
-                _ => 8,
+                BlockType::Short { .. } => 6,
+                BlockType::Long | BlockType::Start | BlockType::End => 8,
             };
             SFB_LONG[header.sample_rate_idx][count]
         } else if header.is_mpeg1() || bt == 0b10 {

@@ -245,7 +245,8 @@ impl PolyphaseState {
     }
 }
 
-/// Interleaves the three short windows within each short scalefactor band into subband order.
+/// Interleaves the three short windows within each short scalefactor band into subband order
+/// (starting at sample 36 for mixed blocks, or 72 at 8 kHz; IMDCT still splits at sample 36).
 pub(super) fn reorder(header: &FrameHeader, channel: &mut GranuleChannel, buf: &mut [f32; 576]) {
     let BlockType::Short { is_mixed } = channel.block_type else {
         return;

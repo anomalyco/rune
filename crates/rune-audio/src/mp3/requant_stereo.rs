@@ -104,10 +104,9 @@ const SFB_SHORT_WIDTHS: [[usize; 13]; 9] = [
     [8, 8, 8, 12, 16, 20, 24, 28, 36, 2, 2, 2, 26],
 ];
 
-/// Number of leading long bands in a mixed block (preceding sample 36) per `sample_rate_idx`.
-pub(super) const SFB_MIXED_SWITCH: [usize; 9] = [8, 8, 8, 6, 6, 6, 6, 6, 3];
-
-const MIXED_SHORT_8K: [usize; 12] = [4, 8, 12, 16, 20, 24, 28, 36, 2, 2, 2, 26];
+/// Number of leading long bands in a mixed block per `sample_rate_idx` (ending at sample 36 for
+/// 11.025–48 kHz and sample 72 for 8 kHz; hybrid IMDCT and alias reduction still split at 36).
+pub(super) const SFB_MIXED_SWITCH: [usize; 9] = [8, 8, 8, 6, 6, 6, 6, 6, 6];
 
 /// MPEG-1 intensity stereo `(k_l, k_r)` ratios for `is_pos = 0..7` (ISO/IEC 11172-3 §2.4.3.4.9.3).
 const IS_RATIOS_MPEG1: [(f32, f32); 7] = [
@@ -250,20 +249,10 @@ pub(super) fn short_or_mixed_bands(sr_idx: usize, is_mixed: bool) -> ([usize; 40
     }
 
     let sw = SFB_MIXED_SWITCH[sr_idx];
-    let mut len = 0usize;
-    for i in 0..sw {
-        out[len] = SFB_LONG[sr_idx][i];
-        len += 1;
-    }
-    let mut cur = 36usize;
-    out[len] = cur;
-    len += 1;
-    let widths: &[usize] = if sr_idx == 8 {
-        &MIXED_SHORT_8K
-    } else {
-        &SFB_SHORT_WIDTHS[sr_idx][3..]
-    };
-    for &w in widths {
+    let mut len = sw + 1;
+    out[..len].copy_from_slice(&SFB_LONG[sr_idx][..len]);
+    let mut cur = out[sw];
+    for &w in &SFB_SHORT_WIDTHS[sr_idx][3..] {
         for _ in 0..3 {
             cur += w;
             out[len] = cur;
@@ -375,7 +364,7 @@ pub(super) fn requantize(header: &FrameHeader, channel: &GranuleChannel, buf: &m
         BlockType::Short { is_mixed: true } => {
             let (bands, len) = short_or_mixed_bands(header.sample_rate_idx, true);
             let sw = SFB_MIXED_SWITCH[header.sample_rate_idx];
-            // Include the boundary at `sw` so the final long band ending at sample 36 is scaled.
+            // Include `sw` so the last long band (ending at 36, or 72 at 8 kHz) is scaled.
             requantize_long(channel, &bands[..sw + 1], buf);
             requantize_short(channel, &bands[sw..len], sw, buf);
         }
@@ -497,7 +486,6 @@ fn intensity_short(
 
     let mut win_zero = [true; 3];
     let mut bound = max_bound;
-    let mut found_all = false;
     let mut k = n_short;
     while k >= 3 {
         k -= 3;
@@ -521,12 +509,11 @@ fn intensity_short(
         }
         bound = bands[sw + k];
         if !win_zero[0] && !win_zero[1] && !win_zero[2] {
-            found_all = true;
             break;
         }
     }
 
-    if !found_all && is_mixed {
+    if is_mixed && win_zero[0] && win_zero[1] && win_zero[2] {
         for bi in (0..sw).rev() {
             let start = bands[bi];
             let end = bands[bi + 1];

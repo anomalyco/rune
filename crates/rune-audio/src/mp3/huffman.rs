@@ -419,23 +419,27 @@ pub(super) fn read_huffman_samples(
     part3_bits: u32,
     buf: &mut [f32; 576],
 ) -> Result<usize, Mp3Error> {
-    if part3_bits == 0 {
-        buf.fill(0.0);
-        return Ok(0);
-    }
-
     let mut bits_read = 0u32;
     let mut i = 0usize;
     let bv_len = (usize::from(channel.big_values) * 2).min(576);
+    if part3_bits == 0 && bv_len == 0 {
+        buf.fill(0.0);
+        return Ok(0);
+    }
     let regions = [
         channel.region1_start.min(bv_len),
         channel.region2_start.min(bv_len),
         bv_len,
     ];
-    let mut halted = false;
 
     for (reg_idx, &reg_end) in regions.iter().enumerate() {
+        if i >= reg_end {
+            continue;
+        }
         let select = channel.table_select[reg_idx];
+        if select == 4 || select == 14 {
+            return Err(Mp3Error::InvalidData);
+        }
         let linbits = LINBITS[usize::from(select)];
         let Some(tree) = big_values_tree(select) else {
             while i < reg_end {
@@ -445,62 +449,48 @@ pub(super) fn read_huffman_samples(
             continue;
         };
 
-        while i + 1 < reg_end && bits_read < part3_bits {
-            let Some(sym) = decode_sym(bs, tree, &mut bits_read, part3_bits)? else {
-                halted = true;
-                break;
-            };
-            let Some(x) =
-                decode_component(bs, u32::from(sym >> 4), linbits, &mut bits_read, part3_bits)?
-            else {
-                halted = true;
-                break;
-            };
-            let Some(y) = decode_component(
+        while i + 1 < reg_end {
+            let sym =
+                decode_sym(bs, tree, &mut bits_read, part3_bits)?.ok_or(Mp3Error::InvalidData)?;
+            let x = decode_component(bs, u32::from(sym >> 4), linbits, &mut bits_read, part3_bits)?
+                .ok_or(Mp3Error::InvalidData)?;
+            let y = decode_component(
                 bs,
                 u32::from(sym & 0xF),
                 linbits,
                 &mut bits_read,
                 part3_bits,
             )?
-            else {
-                halted = true;
-                break;
-            };
+            .ok_or(Mp3Error::InvalidData)?;
             buf[i] = x;
             buf[i + 1] = y;
             i += 2;
         }
-        if halted {
-            break;
-        }
     }
 
-    if !halted {
-        let quad_tree: &[u16] = if channel.count1_table_select == 0 {
-            &QUAD_A
-        } else {
-            &QUAD_B
+    let quad_tree: &[u16] = if channel.count1_table_select == 0 {
+        &QUAD_A
+    } else {
+        &QUAD_B
+    };
+    while i <= 572 && bits_read < part3_bits {
+        let Some(sym) = decode_sym(bs, quad_tree, &mut bits_read, part3_bits)? else {
+            break;
         };
-        while i <= 572 && bits_read < part3_bits {
-            let Some(sym) = decode_sym(bs, quad_tree, &mut bits_read, part3_bits)? else {
-                break;
-            };
-            let ones = u32::from(sym & 0xF).count_ones();
-            if part3_bits.saturating_sub(bits_read) < ones {
-                break;
-            }
-            for q in 0..4 {
-                if (sym & (8 >> q)) != 0 {
-                    let neg = bs.read_bit()?;
-                    bits_read += 1;
-                    buf[i + q] = if neg { -1.0 } else { 1.0 };
-                } else {
-                    buf[i + q] = 0.0;
-                }
-            }
-            i += 4;
+        let ones = u32::from(sym & 0xF).count_ones();
+        if part3_bits.saturating_sub(bits_read) < ones {
+            break;
         }
+        for q in 0..4 {
+            if (sym & (8 >> q)) != 0 {
+                let neg = bs.read_bit()?;
+                bits_read += 1;
+                buf[i + q] = if neg { -1.0 } else { 1.0 };
+            } else {
+                buf[i + q] = 0.0;
+            }
+        }
+        i += 4;
     }
 
     buf[i..].fill(0.0);
