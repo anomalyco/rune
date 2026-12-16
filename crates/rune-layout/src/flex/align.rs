@@ -11,7 +11,7 @@ use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
 use crate::style::LayoutStyle;
 use crate::types::{
-    AlignContent, AlignContentKeyword, AlignItemsKeyword, AlignSelf, AxisStaticAlign,
+    AlignContent, AlignContentKeyword, AlignItemsKeyword, AxisStaticAlign,
     AxisStaticEdge, AxisStaticPosition, BoxGenerationMode, BoxSizing, Layout, LayoutInput,
     LayoutOutput, OofCandidate, OofCandidates, Overflow, RequestedAxis, RunMode, SizingMode,
 };
@@ -189,7 +189,8 @@ pub(super) fn determine_used_cross_size(
                 let cs = &styles[SlotId::from_node(it.node).0 as usize];
                 let sizing = resolve_flex_child_sizing(ps, ctx, cs, in_whole_rows_col);
                 if it.size_style.cross_axis(dir).is_stretch()
-                    || (it.align_self == AlignSelf::STRETCH && sizing.size.cross_axis(dir).is_auto())
+                    || (it.align_self.keyword == AlignItemsKeyword::Stretch
+                        && sizing.size.cross_axis(dir).is_auto())
                 {
                     let pb = (it.padding + it.border).sum_axes();
                     let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb } else { Size::ZERO };
@@ -266,7 +267,8 @@ pub(super) fn resolve_cross_axis_auto_margins(
             .map(|it| it.outer_target_size.cross_axis(dir) - it.baseline)
             .fold(0.0f32, f32::max);
         for it in slice.iter_mut() {
-            let free = line.cross_size - it.outer_target_size.cross_axis(dir);
+            let child_cross = it.outer_target_size.cross_axis(dir);
+            let free = line.cross_size - child_cross;
             if it.margin_is_auto.cross_start(dir) && it.margin_is_auto.cross_end(dir) {
                 if c.is_row { it.margin.top = free * 0.5; it.margin.bottom = free * 0.5; }
                 else { it.margin.left = free * 0.5; it.margin.right = free * 0.5; }
@@ -275,9 +277,10 @@ pub(super) fn resolve_cross_axis_auto_margins(
             } else if it.margin_is_auto.cross_end(dir) {
                 if c.is_row { it.margin.bottom = free; } else { it.margin.right = free; }
             } else {
+                let start_offset = if cross_rev { free } else { 0.0 };
                 let kw = resolve_self_alignment_safety(it.align_self, free < 0.0);
                 it.offset_cross = match kw {
-                    AlignItemsKeyword::Start => if cross_rev { free } else { 0.0 },
+                    AlignItemsKeyword::Start => start_offset,
                     AlignItemsKeyword::FlexStart | AlignItemsKeyword::Stretch => {
                         if c.is_wrap_reverse ^ cross_rev { free } else { 0.0 }
                     }
@@ -288,10 +291,17 @@ pub(super) fn resolve_cross_axis_auto_margins(
                     AlignItemsKeyword::Center => free * 0.5,
                     AlignItemsKeyword::Baseline => {
                         if c.is_row {
-                            if c.is_wrap_reverse {
+                            let offset = if c.is_wrap_reverse {
                                 line.cross_size - max_b2b - it.baseline
                             } else {
                                 max_b - it.baseline
+                            };
+                            if it.align_self.is_safe()
+                                && (offset < 0.0 || offset + child_cross > line.cross_size)
+                            {
+                                start_offset
+                            } else {
+                                offset
                             }
                         } else if c.is_wrap_reverse ^ (cross_rev && !c.is_wrap) {
                             free

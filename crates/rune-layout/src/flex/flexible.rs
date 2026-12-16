@@ -170,11 +170,11 @@ pub(super) fn step_resolve_flexible_lengths(
             solver.store.scratch.flex_items[item_idx].resolved_minimum_main_size = min_main;
         } else if min_main.is_nan() {
             if target_main.maybe_min(max_main) < fb {
-                let (node, sz, min_sz, max_sz, ar, aself, m, ma) = {
+                let (node, sz, sz_style, min_sz, max_sz, ar, aself, m, ma) = {
                     let it = &solver.store.scratch.flex_items[item_idx];
-                    (it.node, it.size, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin, it.margin_is_auto)
+                    (it.node, it.size, it.size_style, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin, it.margin_is_auto)
                 };
-                let (_, t_max, cross_avail, ckd, _) = child_cross_avail_and_known_dims(&c, s.available_space, sz, min_sz, max_sz, ar, aself, m, ma);
+                let (_, t_max, cross_avail, ckd, _) = child_cross_avail_and_known_dims(&c, s.available_space, sz, sz_style, min_sz, max_sz, ar, aself, m, ma);
                 let slot = SlotId::from_node(node);
                 let inp = measure_input(ckd, child_parent, Size::MIN_CONTENT.with_cross_axis(dir, cross_avail), SizingMode::ContentSize, main_axis.into());
                 if let Some(out) = solver.try_eval_immediate(slot, inp, s.in_whole_rows_col) {

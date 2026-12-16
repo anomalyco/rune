@@ -61,6 +61,8 @@ pub(super) enum BaseWait {
 #[derive(Debug, Clone)]
 pub(super) enum FlexStep {
     Cull(cull::CullResumeState),
+    FastRow(fast_row::FastRowResumeState),
+    FastCol(fast_col::FastColResumeState),
     Base {
         i: u32,
         wait: BaseWait,
@@ -126,6 +128,34 @@ pub(crate) struct FlexResumeState {
     pub(super) line_base: u32,
     pub(super) line_end: u32,
     pub(super) step: FlexStep,
+}
+
+#[inline]
+fn wrap_resume_step(
+    solver: &LayoutSolver<'_, '_>,
+    node: crate::store::SlotId,
+    ctx: ContainerCtx,
+    input: LayoutInput,
+    constants: AlgoConstants,
+    available_space: Size<AvailableSpace>,
+    in_whole_rows_col: bool,
+    step: FlexStep,
+) -> FlexResumeState {
+    let item_len = solver.store.scratch.flex_items.len() as u32;
+    let line_len = solver.store.scratch.flex_lines.len() as u32;
+    FlexResumeState {
+        node,
+        ctx,
+        input,
+        constants,
+        available_space,
+        in_whole_rows_col,
+        item_base: item_len,
+        item_end: item_len,
+        line_base: line_len,
+        line_end: line_len,
+        step,
+    }
 }
 
 #[inline(always)]
@@ -219,19 +249,7 @@ pub(crate) fn enter_flex(
                     (Some(cs), push @ StepOutcome::PushChild { .. }) => {
                         let constants = compute_constants(&solver.store.styles[idx], ctx, styled_known, kd_def, inputs.parent_size, inputs.available_space);
                         return (
-                            Some(FlexResumeState {
-                                node,
-                                ctx,
-                                input: eff_inputs,
-                                constants,
-                                available_space: inputs.available_space,
-                                in_whole_rows_col: whole_col,
-                                item_base: solver.store.scratch.flex_items.len() as u32,
-                                item_end: solver.store.scratch.flex_items.len() as u32,
-                                line_base: solver.store.scratch.flex_lines.len() as u32,
-                                line_end: solver.store.scratch.flex_lines.len() as u32,
-                                step: FlexStep::Cull(cs),
-                            }),
+                            Some(wrap_resume_step(solver, node, ctx, eff_inputs, constants, inputs.available_space, whole_col, FlexStep::Cull(cs))),
                             push,
                         );
                     }
@@ -242,14 +260,25 @@ pub(crate) fn enter_flex(
     }
 
     if !is_cull_target {
-        let dir = solver.store.styles[idx].flex_direction();
-        let fast = match dir {
-            FlexDirection::Row => fast_row::try_compute_fast_row(solver, node, eff_inputs, ctx),
-            FlexDirection::Column => fast_col::try_compute_fast_col(solver, node, eff_inputs, ctx, whole_col),
+        let fast = match solver.store.styles[idx].flex_direction() {
+            FlexDirection::Row => fast_row::try_enter_fast_row(solver, node, eff_inputs, ctx)
+                .map(|(st, oc)| (st.map(FlexStep::FastRow), oc)),
+            FlexDirection::Column => fast_col::try_enter_fast_col(solver, node, eff_inputs, ctx, whole_col)
+                .map(|(st, oc)| (st.map(FlexStep::FastCol), oc)),
             _ => None,
         };
-        if let Some(out) = fast {
-            return (None, StepOutcome::Done(out));
+        if let Some((fast_step, oc)) = fast {
+            match (fast_step, oc) {
+                (None, done @ StepOutcome::Done(_)) => return (None, done),
+                (Some(step), push @ StepOutcome::PushChild { .. }) => {
+                    let constants = compute_constants(&solver.store.styles[idx], ctx, styled_known, kd_def, inputs.parent_size, inputs.available_space);
+                    return (
+                        Some(wrap_resume_step(solver, node, ctx, eff_inputs, constants, inputs.available_space, whole_col, step)),
+                        push,
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
     }
 
@@ -294,6 +323,8 @@ pub(crate) fn step_flex(
     loop {
         match &mut s.step {
             FlexStep::Cull(cs) => return cull::step_culled_column(solver, cs, child_out.take()),
+            FlexStep::FastRow(fs) => return fast_row::step_fast_row(solver, fs, child_out.take()),
+            FlexStep::FastCol(fs) => return fast_col::step_fast_col(solver, fs, child_out.take()),
             FlexStep::Base { .. } => {
                 if let Some(push) = basis::step_flex_base_size(solver, s, &mut child_out) {
                     return push;
