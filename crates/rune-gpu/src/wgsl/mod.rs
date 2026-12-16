@@ -22,6 +22,8 @@ mod compositor_tests;
 #[cfg(test)]
 mod hlsl_interp_tests;
 #[cfg(test)]
+mod lexer_ast_tests;
+#[cfg(test)]
 mod matrix_tests;
 #[cfg(test)]
 mod tests;

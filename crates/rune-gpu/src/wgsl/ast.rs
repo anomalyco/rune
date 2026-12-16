@@ -295,82 +295,187 @@ pub enum Expr {
     },
 }
 
-/// Returns `true` if any expression in `module` invokes a function named `callee`.
+enum AstWork<'a> {
+    Stmt(&'a Stmt),
+    Expr(&'a Expr),
+    Type(&'a TypeExpr),
+    TemplateArg(&'a TemplateArg),
+    AttrArg(&'a AttrArg),
+}
+
+fn push_attrs<'a>(stack: &mut Vec<AstWork<'a>>, attrs: &'a [Attribute]) {
+    for attr in attrs.iter().rev() {
+        stack.extend(attr.args.iter().rev().map(AstWork::AttrArg));
+    }
+}
+
+/// Walks `stack` in left-to-right pre-order (children are pushed in reverse), returning `true`
+/// immediately when `on_call` requests an early stop.
+fn visit_ast_calls<'a, F>(stack: &mut Vec<AstWork<'a>>, mut on_call: F) -> bool
+where
+    F: FnMut(&'a str) -> bool,
+{
+    while let Some(item) = stack.pop() {
+        match item {
+            AstWork::Stmt(stmt) => match stmt {
+                Stmt::Block(body) => stack.extend(body.iter().rev().map(AstWork::Stmt)),
+                Stmt::Let { ty, init, .. } | Stmt::Const { ty, init, .. } => {
+                    stack.push(AstWork::Expr(init));
+                    if let Some(t) = ty {
+                        stack.push(AstWork::Type(t));
+                    }
+                }
+                Stmt::Var { ty, init, .. } => {
+                    if let Some(e) = init {
+                        stack.push(AstWork::Expr(e));
+                    }
+                    if let Some(t) = ty {
+                        stack.push(AstWork::Type(t));
+                    }
+                }
+                Stmt::Assign { lhs, rhs, .. } => {
+                    stack.push(AstWork::Expr(rhs));
+                    stack.push(AstWork::Expr(lhs));
+                }
+                Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => {
+                    stack.push(AstWork::Expr(rhs));
+                }
+                Stmt::IncrDecr { lhs, .. } => {
+                    stack.push(AstWork::Expr(lhs));
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(e) = value {
+                        stack.push(AstWork::Expr(e));
+                    }
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    if let Some(eb) = else_body {
+                        stack.extend(eb.iter().rev().map(AstWork::Stmt));
+                    }
+                    stack.extend(then_body.iter().rev().map(AstWork::Stmt));
+                    stack.push(AstWork::Expr(cond));
+                }
+                Stmt::For { init, cond, update, body, .. } => {
+                    stack.extend(body.iter().rev().map(AstWork::Stmt));
+                    if let Some(u) = update {
+                        stack.push(AstWork::Stmt(u));
+                    }
+                    if let Some(c) = cond {
+                        stack.push(AstWork::Expr(c));
+                    }
+                    if let Some(i) = init {
+                        stack.push(AstWork::Stmt(i));
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    stack.extend(body.iter().rev().map(AstWork::Stmt));
+                    stack.push(AstWork::Expr(cond));
+                }
+                Stmt::Loop { body, continuing, .. } => {
+                    if let Some(cont) = continuing {
+                        stack.extend(cont.iter().rev().map(AstWork::Stmt));
+                    }
+                    stack.extend(body.iter().rev().map(AstWork::Stmt));
+                }
+                Stmt::Switch { selector, cases, .. } => {
+                    for case in cases.iter().rev() {
+                        stack.extend(case.body.iter().rev().map(AstWork::Stmt));
+                        stack.extend(case.selectors.iter().rev().map(AstWork::Expr));
+                    }
+                    stack.push(AstWork::Expr(selector));
+                }
+                Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+            },
+            AstWork::Expr(expr) => match expr {
+                Expr::Lit(_) | Expr::Ident(_) => {}
+                Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+                    stack.push(AstWork::Expr(expr));
+                }
+                Expr::Binary { left, right, .. } => {
+                    stack.push(AstWork::Expr(right));
+                    stack.push(AstWork::Expr(left));
+                }
+                Expr::Index { base, index } => {
+                    stack.push(AstWork::Expr(index));
+                    stack.push(AstWork::Expr(base));
+                }
+                Expr::Call { callee, template_args, args } => {
+                    if on_call(callee.as_str()) {
+                        return true;
+                    }
+                    stack.extend(args.iter().rev().map(AstWork::Expr));
+                    stack.extend(template_args.iter().rev().map(AstWork::TemplateArg));
+                }
+            },
+            AstWork::Type(ty) => match ty {
+                TypeExpr::Named(_) => {}
+                TypeExpr::Template { args, .. } => {
+                    stack.extend(args.iter().rev().map(AstWork::TemplateArg));
+                }
+            },
+            AstWork::TemplateArg(arg) => match arg {
+                TemplateArg::Type(ty) => stack.push(AstWork::Type(ty)),
+                TemplateArg::Expr(expr) => stack.push(AstWork::Expr(expr)),
+            },
+            AstWork::AttrArg(arg) => match arg {
+                AttrArg::Ident(_) => {}
+                AttrArg::Expr(expr) => stack.push(AstWork::Expr(expr)),
+            },
+        }
+    }
+    false
+}
+
+/// Returns `true` if any expression in `module` (including template and attribute arguments)
+/// invokes a function named `callee`.
 pub(crate) fn module_calls_builtin(module: &Module, callee: &str) -> bool {
-    module.consts.iter().any(|c| expr_calls_builtin(&c.init, callee))
-        || module
-            .overrides
-            .iter()
-            .any(|o| o.init.as_ref().is_some_and(|e| expr_calls_builtin(e, callee)))
-        || module
-            .globals
-            .iter()
-            .any(|g| g.init.as_ref().is_some_and(|e| expr_calls_builtin(e, callee)))
-        || module
-            .functions
-            .iter()
-            .any(|f| f.body.iter().any(|s| stmt_calls_builtin(s, callee)))
-}
-
-fn stmt_calls_builtin(stmt: &Stmt, callee: &str) -> bool {
-    match stmt {
-        Stmt::Block(stmts) => stmts.iter().any(|s| stmt_calls_builtin(s, callee)),
-        Stmt::Let { init, .. } | Stmt::Const { init, .. } => expr_calls_builtin(init, callee),
-        Stmt::Var { init, .. } => init.as_ref().is_some_and(|e| expr_calls_builtin(e, callee)),
-        Stmt::Assign { lhs, rhs, .. } => {
-            expr_calls_builtin(lhs, callee) || expr_calls_builtin(rhs, callee)
+    let mut stack = Vec::new();
+    for f in module.functions.iter().rev() {
+        stack.extend(f.body.iter().rev().map(AstWork::Stmt));
+        if let Some(rt) = &f.return_ty {
+            stack.push(AstWork::Type(rt));
         }
-        Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => expr_calls_builtin(rhs, callee),
-        Stmt::IncrDecr { lhs, .. } => expr_calls_builtin(lhs, callee),
-        Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_calls_builtin(e, callee)),
-        Stmt::If { cond, then_body, else_body, .. } => {
-            expr_calls_builtin(cond, callee)
-                || then_body.iter().any(|s| stmt_calls_builtin(s, callee))
-                || else_body
-                    .as_ref()
-                    .is_some_and(|b| b.iter().any(|s| stmt_calls_builtin(s, callee)))
+        push_attrs(&mut stack, &f.return_attrs);
+        for p in f.params.iter().rev() {
+            stack.push(AstWork::Type(&p.ty));
+            push_attrs(&mut stack, &p.attrs);
         }
-        Stmt::For { init, cond, update, body, .. } => {
-            init.as_deref().is_some_and(|s| stmt_calls_builtin(s, callee))
-                || cond.as_ref().is_some_and(|e| expr_calls_builtin(e, callee))
-                || update.as_deref().is_some_and(|s| stmt_calls_builtin(s, callee))
-                || body.iter().any(|s| stmt_calls_builtin(s, callee))
-        }
-        Stmt::While { cond, body, .. } => {
-            expr_calls_builtin(cond, callee) || body.iter().any(|s| stmt_calls_builtin(s, callee))
-        }
-        Stmt::Loop { body, continuing, .. } => {
-            body.iter().any(|s| stmt_calls_builtin(s, callee))
-                || continuing
-                    .as_ref()
-                    .is_some_and(|b| b.iter().any(|s| stmt_calls_builtin(s, callee)))
-        }
-        Stmt::Switch { selector, cases, .. } => {
-            expr_calls_builtin(selector, callee)
-                || cases.iter().any(|c| {
-                    c.selectors.iter().any(|e| expr_calls_builtin(e, callee))
-                        || c.body.iter().any(|s| stmt_calls_builtin(s, callee))
-                })
-        }
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => false,
+        push_attrs(&mut stack, &f.attrs);
     }
-}
-
-fn expr_calls_builtin(expr: &Expr, callee: &str) -> bool {
-    match expr {
-        Expr::Lit(_) | Expr::Ident(_) => false,
-        Expr::Unary { expr, .. } => expr_calls_builtin(expr, callee),
-        Expr::Binary { left, right, .. } => {
-            expr_calls_builtin(left, callee) || expr_calls_builtin(right, callee)
+    for g in module.globals.iter().rev() {
+        if let Some(init) = &g.init {
+            stack.push(AstWork::Expr(init));
         }
-        Expr::Member { base, .. } => expr_calls_builtin(base, callee),
-        Expr::Index { base, index } => {
-            expr_calls_builtin(base, callee) || expr_calls_builtin(index, callee)
+        if let Some(ty) = &g.ty {
+            stack.push(AstWork::Type(ty));
         }
-        Expr::Call { callee: name, args, .. } => {
-            name == callee || args.iter().any(|a| expr_calls_builtin(a, callee))
+        push_attrs(&mut stack, &g.attrs);
+    }
+    for o in module.overrides.iter().rev() {
+        if let Some(init) = &o.init {
+            stack.push(AstWork::Expr(init));
+        }
+        if let Some(ty) = &o.ty {
+            stack.push(AstWork::Type(ty));
+        }
+        push_attrs(&mut stack, &o.attrs);
+    }
+    for c in module.consts.iter().rev() {
+        stack.push(AstWork::Expr(&c.init));
+        if let Some(ty) = &c.ty {
+            stack.push(AstWork::Type(ty));
         }
     }
+    for s in module.structs.iter().rev() {
+        for field in s.fields.iter().rev() {
+            stack.push(AstWork::Type(&field.ty));
+            push_attrs(&mut stack, &field.attrs);
+        }
+    }
+    for a in module.aliases.iter().rev() {
+        stack.push(AstWork::Type(&a.ty));
+    }
+    visit_ast_calls(&mut stack, |name| name == callee)
 }
 
 /// Returns `true` if `f` carries a `@vertex`, `@fragment`, or `@compute` attribute.
@@ -378,92 +483,13 @@ pub(crate) fn is_entry_point_fn(f: &FnDecl) -> bool {
     f.attrs.iter().any(|a| matches!(a.name.as_str(), "vertex" | "fragment" | "compute"))
 }
 
-/// Appends every callee identifier appearing inside `stmts` in deterministic traversal order.
+/// Appends every callee identifier appearing inside `stmts` in left-to-right pre-order.
 pub(crate) fn collect_fn_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Block(body) => collect_fn_calls(body, out),
-            Stmt::Let { init, .. } | Stmt::Const { init, .. } => collect_expr_calls(init, out),
-            Stmt::Var { init, .. } => {
-                if let Some(e) = init {
-                    collect_expr_calls(e, out);
-                }
-            }
-            Stmt::Assign { lhs, rhs, .. } => {
-                collect_expr_calls(lhs, out);
-                collect_expr_calls(rhs, out);
-            }
-            Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => collect_expr_calls(rhs, out),
-            Stmt::IncrDecr { lhs, .. } => collect_expr_calls(lhs, out),
-            Stmt::Return { value, .. } => {
-                if let Some(e) = value {
-                    collect_expr_calls(e, out);
-                }
-            }
-            Stmt::If { cond, then_body, else_body, .. } => {
-                collect_expr_calls(cond, out);
-                collect_fn_calls(then_body, out);
-                if let Some(eb) = else_body {
-                    collect_fn_calls(eb, out);
-                }
-            }
-            Stmt::For { init, cond, update, body, .. } => {
-                if let Some(i) = init {
-                    collect_fn_calls(std::slice::from_ref(i.as_ref()), out);
-                }
-                if let Some(c) = cond {
-                    collect_expr_calls(c, out);
-                }
-                if let Some(u) = update {
-                    collect_fn_calls(std::slice::from_ref(u.as_ref()), out);
-                }
-                collect_fn_calls(body, out);
-            }
-            Stmt::While { cond, body, .. } => {
-                collect_expr_calls(cond, out);
-                collect_fn_calls(body, out);
-            }
-            Stmt::Loop { body, continuing, .. } => {
-                collect_fn_calls(body, out);
-                if let Some(cont) = continuing {
-                    collect_fn_calls(cont, out);
-                }
-            }
-            Stmt::Switch { selector, cases, .. } => {
-                collect_expr_calls(selector, out);
-                for case in cases {
-                    for sel in &case.selectors {
-                        collect_expr_calls(sel, out);
-                    }
-                    collect_fn_calls(&case.body, out);
-                }
-            }
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
-        }
-    }
-}
-
-fn collect_expr_calls<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Lit(_) | Expr::Ident(_) => {}
-        Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
-            collect_expr_calls(expr, out);
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_expr_calls(left, out);
-            collect_expr_calls(right, out);
-        }
-        Expr::Index { base, index } => {
-            collect_expr_calls(base, out);
-            collect_expr_calls(index, out);
-        }
-        Expr::Call { callee, args, .. } => {
-            out.push(callee.as_str());
-            for a in args {
-                collect_expr_calls(a, out);
-            }
-        }
-    }
+    let mut stack: Vec<AstWork<'a>> = stmts.iter().rev().map(AstWork::Stmt).collect();
+    visit_ast_calls(&mut stack, |name| {
+        out.push(name);
+        false
+    });
 }
 
 /// Returns non-entry helper functions ordered so every callee precedes every caller,
@@ -476,27 +502,31 @@ pub(crate) fn topo_sorted_helpers(functions: &[FnDecl]) -> Vec<&FnDecl> {
         .collect();
     let mut visited: HashSet<&str> = HashSet::with_capacity(by_name.len());
     let mut order: Vec<&FnDecl> = Vec::with_capacity(by_name.len());
-    fn visit<'a>(
-        f: &'a FnDecl,
-        by_name: &HashMap<&'a str, &'a FnDecl>,
-        visited: &mut HashSet<&'a str>,
-        order: &mut Vec<&'a FnDecl>,
-    ) {
-        if !visited.insert(f.name.as_str()) {
-            return;
-        }
-        let mut calls = Vec::new();
-        collect_fn_calls(&f.body, &mut calls);
-        for callee in calls {
-            if let Some(&dep) = by_name.get(callee) {
-                visit(dep, by_name, visited, order);
-            }
-        }
-        order.push(f);
-    }
+    let mut stack: Vec<(&FnDecl, bool)> = Vec::new();
+    let mut calls: Vec<&str> = Vec::new();
     for f in functions {
-        if !is_entry_point_fn(f) {
-            visit(f, &by_name, &mut visited, &mut order);
+        if is_entry_point_fn(f) || visited.contains(f.name.as_str()) {
+            continue;
+        }
+        stack.push((f, false));
+        while let Some((cur, done)) = stack.pop() {
+            if done {
+                order.push(cur);
+                continue;
+            }
+            if !visited.insert(cur.name.as_str()) {
+                continue;
+            }
+            stack.push((cur, true));
+            calls.clear();
+            collect_fn_calls(&cur.body, &mut calls);
+            for &callee in calls.iter().rev() {
+                if let Some(&dep) = by_name.get(callee)
+                    && !visited.contains(callee)
+                {
+                    stack.push((dep, false));
+                }
+            }
         }
     }
     order
