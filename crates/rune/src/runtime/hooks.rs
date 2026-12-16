@@ -150,6 +150,18 @@ pub(in crate::runtime) struct VectorHooks {
         [f32; 4],
         Option<&mut crate::text::outline::OutlineStore>,
     ) -> paint::shape::ShapeEmitFlags,
+    pub(in crate::runtime) push_rotated_box: fn(
+        &mut Vec<Instance>,
+        [f32; 4],
+        [f32; 4],
+        [f32; 4],
+        [f32; 4],
+        f32,
+        f32,
+        (f32, [f32; 2]),
+        [f32; 4],
+        [f32; 4],
+    ),
     pub(in crate::runtime) emit_shape_instances: fn(
         &mut Vec<Instance>,
         &crate::Shape,
@@ -182,6 +194,7 @@ static VECTOR_HOOK: HookSlot<VectorHooks> = HookSlot::new();
 fn register_vector_cold() {
     VECTOR_HOOK.register(VectorHooks {
         push_shape: paint::shape::push_shape,
+        push_rotated_box: paint::shape::push_rotated_box,
         emit_shape_instances: paint::content::shape_patch::emit_shape_instances,
         begin_stroke_frame: paint::shape::begin_stroke_frame,
         end_stroke_frame: paint::shape::end_stroke_frame,
@@ -247,6 +260,42 @@ pub(in crate::runtime) fn push_shape(
         fade,
         outlines,
     )
+}
+
+/// Emits directly rotated plain-box geometry through [`VectorHooks`] once the vector subsystem is
+/// active, falling back to `paint::shape::push_rotated_box` while rotation-only `El` builders
+/// (`El::rotate`, `El::live_rotation`, `El::sequence`, and `El::looping` with rotation/sequence
+/// specs) do not yet call `crate::el::used::mark_vector()`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn push_rotated_box(
+    out: &mut Vec<Instance>,
+    rect: [f32; 4],
+    radii: [f32; 4],
+    fill: [f32; 4],
+    border: [f32; 4],
+    bw: f32,
+    opacity: f32,
+    direct_turn: (f32, [f32; 2]),
+    clip: [f32; 4],
+    fade: [f32; 4],
+) {
+    if let Some(h) = vector() {
+        (h.push_rotated_box)(out, rect, radii, fill, border, bw, opacity, direct_turn, clip, fade);
+        return;
+    }
+    paint::shape::push_rotated_box(
+        out,
+        rect,
+        radii,
+        fill,
+        border,
+        bw,
+        opacity,
+        direct_turn,
+        clip,
+        fade,
+    );
 }
 
 #[inline]
