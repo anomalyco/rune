@@ -3,10 +3,7 @@
 use std::borrow::Cow;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use icu_locale::{
-    LanguageIdentifier, Locale, LocaleExpander,
-    subtags::{Region, Script, Variants},
-};
+use crate::cldr::{ParsedTag, Region, Script};
 
 trait NegotiateTag {
     type Variants: Eq + ?Sized;
@@ -21,41 +18,35 @@ trait NegotiateTag {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-struct ParsedTag {
-    raw: LanguageIdentifier,
-    max: LanguageIdentifier,
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl NegotiateTag for ParsedTag {
-    type Variants = Variants;
+    type Variants = [Box<str>];
 
     fn raw_language(&self) -> &str {
-        self.raw.language.as_str()
+        self.raw_language.as_str()
     }
 
     fn raw_region(&self) -> Option<&str> {
-        self.raw.region.as_ref().map(Region::as_str)
+        self.raw_region.as_ref().map(Region::as_str)
     }
 
     fn variants(&self) -> &Self::Variants {
-        &self.raw.variants
+        &self.variants
     }
 
     fn max_language(&self) -> &str {
-        self.max.language.as_str()
+        self.max_language.as_str()
     }
 
     fn max_script(&self) -> Option<&str> {
-        self.max.script.as_ref().map(Script::as_str)
+        self.max_script.as_ref().map(Script::as_str)
     }
 
     fn max_region(&self) -> Option<&str> {
-        self.max.region.as_ref().map(Region::as_str)
+        self.max_region.as_ref().map(Region::as_str)
     }
 
     fn is_norwegian(&self) -> bool {
-        is_norwegian_str(self.max.language.as_str())
+        is_norwegian_str(self.max_language.as_str())
     }
 }
 
@@ -196,12 +187,8 @@ fn negotiate_with<T: NegotiateTag>(
 /// Non-generic body of [`negotiate`], compiled once for every caller's iterator.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn negotiate_inner(preferred: &mut dyn Iterator<Item = &str>, supported: &[&str]) -> Option<usize> {
-    let expander = LocaleExpander::new_extended();
     negotiate_with(preferred, supported, |tag| {
-        let raw = Locale::try_from_str(&normalize_tag_sep(tag)).ok()?.id;
-        let mut max = raw.clone();
-        expander.maximize(&mut max);
-        Some(ParsedTag { raw, max })
+        crate::cldr::parse_maximized_tag(&normalize_tag_sep(tag))
     })
 }
 

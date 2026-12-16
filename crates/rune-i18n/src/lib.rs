@@ -18,18 +18,25 @@
 //! - **Templates & ICU MessageFormat**: `{{name}}` placeholders ([`render`], [`parts`]), plural
 //!   key families (`base.one`, `base.few`, `base.other`, ...), and full ICU MessageFormat via
 //!   [`I18n::format_args`] (`plural`, `selectordinal`, `select`, `=N`, `offset:N`, `#`, nesting).
-//! - **Formatting** comes from ICU4X's CLDR data and compact CLDR calendar/relative tables on
-//!   native targets, and the browser's `Intl.*` APIs on `wasm32-unknown-unknown` (`0 B` of CLDR
-//!   tables on web): cardinal/ordinal plurals, numbers, lists, dates/times, relative time, and
-//!   standalone/format calendar names (directly via [`LocaleFormats`] or reactively via [`I18n`]).
+//! - **Formatting** comes from compact first-party CLDR tables on native and non-browser targets,
+//!   and the browser's `Intl.*` APIs on `wasm32-unknown-unknown` (`0 B` of CLDR tables on web):
+//!   cardinal/ordinal plurals, numbers, lists, dates/times, relative time, and standalone/format
+//!   calendar names (directly via [`LocaleFormats`] or reactively via [`I18n`]).
 //! - **Locale detection & lazy loading**: [`system_languages`] reads the OS's preferred languages,
 //!   [`negotiate`] matches them to supported locales (excluding `en-XA`/`ar-XB` pseudo-locales),
 //!   and [`LocaleLoader`] fetches missing fallback-chain blobs before flipping [`I18n::set_locale`].
 
 #[cfg(any(feature = "runtime", feature = "codegen"))]
 mod catalog;
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod cldr;
 #[cfg(feature = "codegen")]
 pub mod codegen;
+#[cfg(feature = "runtime")]
+mod decimal;
 #[cfg(any(feature = "runtime", feature = "codegen"))]
 mod format;
 #[cfg(feature = "runtime")]
@@ -59,11 +66,14 @@ pub use catalog::Messages;
 pub use catalog::PluralKey;
 #[cfg(feature = "runtime")]
 pub use catalog::find;
-#[cfg(all(
-    feature = "runtime",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-pub use fixed_decimal::Decimal;
+#[cfg(feature = "runtime")]
+pub use decimal::Decimal;
+#[cfg(feature = "runtime")]
+pub use decimal::DecimalParseError;
+#[cfg(feature = "runtime")]
+pub use decimal::FloatPrecision;
+#[cfg(feature = "runtime")]
+pub use decimal::Sign;
 #[cfg(feature = "runtime")]
 pub use format::DateSkeleton;
 #[cfg(feature = "runtime")]
@@ -120,5 +130,3 @@ pub use template::Part;
 pub use template::parts;
 #[cfg(feature = "runtime")]
 pub use template::render;
-#[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
-pub use web_intl::Decimal;

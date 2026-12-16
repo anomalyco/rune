@@ -1,14 +1,11 @@
 //! Browser `Intl.*` formatting and locale negotiation backend for `wasm32-unknown-unknown`.
 //!
-//! Replaces ICU4X (`icu_decimal`, `icu_list`, `icu_locale`, `icu_plurals`, `icu_provider`,
-//! `fixed_decimal`, `writeable`) on browser WebAssembly targets so the `.wasm` module carries zero
-//! embedded CLDR tables or `regex-automata`, delegating instead to the host browser's
-//! `Intl.PluralRules`, `Intl.NumberFormat`, `Intl.ListFormat`, and `Intl.Locale` APIs.
+//! Keeps the browser WebAssembly module at `0 B` of embedded CLDR tables by delegating to the host
+//! browser's `Intl.PluralRules`, `Intl.NumberFormat`, `Intl.ListFormat`, and `Intl.Locale` APIs.
 
 #![forbid(unsafe_code)]
 
 mod datetime;
-mod decimal;
 mod symbols;
 
 use std::cell::RefCell;
@@ -18,16 +15,15 @@ use std::thread::LocalKey;
 use js_sys::{Array, Function, Intl, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 
+use crate::decimal::{
+    Decimal, format_root_decimal, format_root_f64, format_root_integer, reduce_decimal_for_plural,
+};
 use crate::format::{PluralCategory, join_commas};
 use crate::locale::normalize_tag_sep;
 pub(crate) use datetime::{
     date_locale_data, day_periods, format_date_time, format_relative, month_names, weekday_names,
 };
-pub use decimal::Decimal;
 pub(crate) use symbols::{date_field_format, decimal_symbols, hour_cycle};
-use decimal::{
-    format_root_decimal, format_root_f64, format_root_integer, reduce_decimal_for_plural,
-};
 
 /// Maximum number of cached `Intl.*` formatter instances per thread-local cache.
 const MAX_CACHE_ENTRIES: usize = 32;
