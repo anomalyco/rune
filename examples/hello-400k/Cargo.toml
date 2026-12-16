@@ -1,0 +1,20 @@
+[package]
+name = "hello-400k"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune = { workspace = true, default-features = false, features = ["text-system"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rune = { workspace = true, default-features = false, features = ["direct-vulkan"] }
+
+[target.'cfg(windows)'.dependencies]
+rune = { workspace = true, default-features = false, features = ["direct-dx12"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rune = { workspace = true, default-features = false, features = ["direct-metal"] }
+
+[lints]
+workspace = true
