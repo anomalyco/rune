@@ -30,7 +30,7 @@ pub(crate) struct Presenter {
     #[allow(clippy::type_complexity)]
     showing: Option<(u64, Pin<Box<dyn Future<Output = DialogOutcome>>>)>,
     #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-    sheet_parent: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    sheet_parent: Option<rune_objc::Retained<rune_objc::app_kit::NSWindow>>,
     wake: Option<Waker>,
     task_wake: Option<std::task::Waker>,
     /// When `true` (active `--inspect-socket` on a real window), native OS file dialogs are
@@ -141,6 +141,7 @@ impl Presenter {
         (h.open)(self, rt, window)
     }
 
+    #[cfg_attr(all(feature = "native-file-dialog", target_os = "macos"), allow(unsafe_code))]
     fn open_core_impl(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
@@ -155,7 +156,16 @@ impl Presenter {
         let answered = self.open_core_with(rt, |kind, multiple, options| {
             #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
             {
-                sheet_parent = crate::platform::macos::ns_window(window);
+                // TODO(rune-objc): remove cast once `platform::macos::ns_window` returns `rune_objc::Retained`.
+                sheet_parent = crate::platform::macos::ns_window(window).and_then(|win| {
+                    // SAFETY: `objc2::rc::Retained::into_raw` transfers the exact `+1` retain
+                    // count of the live `NSWindow` into `rune_objc::Retained::from_retained`.
+                    unsafe {
+                        rune_objc::Retained::from_retained(
+                            objc2::rc::Retained::into_raw(win).cast::<rune_objc::app_kit::NSWindow>(),
+                        )
+                    }
+                });
             }
             show_over_impl(kind, multiple, options, window)
         });
@@ -251,13 +261,24 @@ impl Presenter {
         }
     }
 
+    #[cfg_attr(all(feature = "native-file-dialog", target_os = "macos"), allow(unsafe_code))]
     fn stop_impl(&mut self) {
         self.showing = None;
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-        if let Some(window) = self.sheet_parent.take()
-            && let Some(sheet) = window.attachedSheet()
-        {
-            window.endSheet(&sheet);
+        if let Some(window) = self.sheet_parent.take() {
+            // SAFETY: `window` is a live `NSWindow` on the main thread; `attachedSheet` returns
+            // nil or a live sheet window, which is retained before calling `endSheet:`.
+            let sheet = unsafe {
+                let raw: *mut rune_objc::app_kit::NSWindow =
+                    rune_objc::msg_send![window.as_objc_ptr(), attachedSheet];
+                rune_objc::Retained::retain_raw(raw)
+            };
+            if let Some(sheet) = sheet {
+                // SAFETY: `sheet` is currently attached to `window` on the main thread.
+                unsafe {
+                    let (): () = rune_objc::msg_send![window.as_objc_ptr(), endSheet: sheet.as_ptr()];
+                }
+            }
         }
     }
 }

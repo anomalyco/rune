@@ -128,12 +128,13 @@ impl DockBadgeState {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod runtime {
     use super::{DockBadgeState, badge_label_for};
     use crate::taskbar::{AppBadge, AppBadgeError};
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSApplication;
-    use objc2_foundation::NSString;
+    use rune_objc::app_kit::NSApplication;
+    use rune_objc::foundation::NSThread;
+    use rune_objc::{NSString, Retained};
     use std::cell::RefCell;
 
     thread_local! {
@@ -141,41 +142,50 @@ mod runtime {
         static STATE: RefCell<DockBadgeState> = RefCell::new(DockBadgeState::default());
     }
 
+    // TODO(rune-objc): remove bridge once `platform::macos::appearance::existing_shared_app` migrates.
+    fn existing_shared_app() -> Option<Retained<NSApplication>> {
+        let mtm = objc2::MainThreadMarker::new()?;
+        let app = crate::platform::macos::appearance::existing_shared_app(mtm)?;
+        // SAFETY: `objc2::rc::Retained::into_raw` transfers the exact `+1` retain count of the
+        // live `NSApplication` pointer into `rune_objc::Retained::from_retained`.
+        unsafe { Retained::from_retained(objc2::rc::Retained::into_raw(app).cast::<NSApplication>()) }
+    }
+
     fn write_dock_tile(app: &NSApplication, badge: Option<AppBadge>) {
-        let tile = app.dockTile();
+        let tile = app.dock_tile();
         let label = badge_label_for(badge).map(|text| NSString::from_str(&text));
-        tile.setBadgeLabel(label.as_deref());
+        tile.set_badge_label(label.as_ref());
     }
 
     pub(super) fn set_window_badge(window_id: u64, badge: Option<AppBadge>) {
-        let Some(mtm) = MainThreadMarker::new() else {
+        if !NSThread::is_main_thread() {
             return;
-        };
+        }
         let next = STATE.with_borrow_mut(|state| state.set_window_badge(window_id, badge));
         if let Some(effective) = next
-            && let Some(app) = crate::platform::macos::appearance::existing_shared_app(mtm)
+            && let Some(app) = existing_shared_app()
         {
             write_dock_tile(&app, effective);
         }
     }
 
     pub(super) fn remove_window(window_id: u64) {
-        let Some(mtm) = MainThreadMarker::new() else {
+        if !NSThread::is_main_thread() {
             return;
-        };
+        }
         let next = STATE.with_borrow_mut(|state| state.remove_window(window_id));
         if let Some(effective) = next
-            && let Some(app) = crate::platform::macos::appearance::existing_shared_app(mtm)
+            && let Some(app) = existing_shared_app()
         {
             write_dock_tile(&app, effective);
         }
     }
 
     pub(super) fn set_badge(badge: Option<AppBadge>) -> Result<(), AppBadgeError> {
-        let Some(mtm) = MainThreadMarker::new() else {
+        if !NSThread::is_main_thread() {
             return Err(AppBadgeError::NotMainThread);
-        };
-        let Some(app) = crate::platform::macos::appearance::existing_shared_app(mtm) else {
+        }
+        let Some(app) = existing_shared_app() else {
             return Err(AppBadgeError::NoApplication);
         };
         let effective = STATE.with_borrow_mut(|state| state.set_app_override(badge));

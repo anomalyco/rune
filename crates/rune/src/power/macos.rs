@@ -11,10 +11,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{MainThreadMarker, msg_send};
-use objc2_foundation::NSString;
+use std::ptr::NonNull;
+
+use rune_objc::app_kit::NSWorkspace;
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread};
+use rune_objc::{AnyObject, NSString, RcBlock, Retained, autoreleasepool, lookup_class, msg_send};
 
 use super::{MacSignal, MacWakeState, PowerEmit, mac_idle_from_secs, step_mac};
 
@@ -50,41 +51,37 @@ pub(super) fn system_idle_time() -> Option<Duration> {
 /// Active macOS workspace and distributed notification observers for system sleep, wake,
 /// screen lock, and user-session transitions. Removed cleanly on `Drop`.
 pub(super) struct MacPowerWatch {
-    workspace_center: Option<Retained<AnyObject>>,
+    workspace_center: Option<Retained<NSNotificationCenter>>,
     workspace_tokens: Vec<Retained<AnyObject>>,
-    distributed_center: Option<Retained<AnyObject>>,
+    distributed_center: Option<Retained<NSNotificationCenter>>,
     distributed_tokens: Vec<Retained<AnyObject>>,
 }
 
 impl MacPowerWatch {
     pub(super) fn new(emit: PowerEmit) -> Option<Self> {
-        let _mtm = MainThreadMarker::new()?;
+        if !NSThread::is_main_thread() {
+            return None;
+        }
 
-        let workspace_center: Option<Retained<AnyObject>> =
-            AnyClass::get(c"NSWorkspace").and_then(|cls| {
-                // SAFETY: called on the main thread; `NSWorkspace.sharedWorkspace` and its
-                // `notificationCenter` are AppKit singletons that live for the process lifetime.
-                unsafe {
-                    let workspace: *mut AnyObject = msg_send![cls, sharedWorkspace];
-                    if workspace.is_null() {
-                        return None;
+        autoreleasepool(|| {
+            let workspace_center = lookup_class(c"NSWorkspace")
+                .map(|_| NSWorkspace::shared_workspace().notification_center());
+            let distributed_center =
+                lookup_class(c"NSDistributedNotificationCenter").and_then(|cls| {
+                    // SAFETY: `NSDistributedNotificationCenter` is a subclass of
+                    // `NSNotificationCenter`; `defaultCenter` returns a process singleton.
+                    unsafe {
+                        let raw: *mut NSNotificationCenter = msg_send![cls, defaultCenter];
+                        Retained::retain_raw(raw)
                     }
-                    msg_send![workspace, notificationCenter]
-                }
-            });
-
-        let distributed_center: Option<Retained<AnyObject>> =
-            AnyClass::get(c"NSDistributedNotificationCenter").and_then(|cls| {
-                // SAFETY: called on the main thread; `defaultCenter` is a Foundation singleton.
-                unsafe { msg_send![cls, defaultCenter] }
-            });
-
-        Self::from_centers(workspace_center, distributed_center, emit)
+                });
+            Self::from_centers(workspace_center, distributed_center, emit)
+        })
     }
 
     pub(super) fn from_centers(
-        workspace_center: Option<Retained<AnyObject>>,
-        distributed_center: Option<Retained<AnyObject>>,
+        workspace_center: Option<Retained<NSNotificationCenter>>,
+        distributed_center: Option<Retained<NSNotificationCenter>>,
         emit: PowerEmit,
     ) -> Option<Self> {
         let state = Arc::new(Mutex::new(MacWakeState::default()));
@@ -116,7 +113,7 @@ impl MacPowerWatch {
             ] {
                 let state = state.clone();
                 let emit = emit.clone();
-                if let Some(token) = add_observer(center, name, move || {
+                workspace_tokens.push(add_observer(center, name, move || {
                     let event = {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         step_mac(&mut guard, signal_fn())
@@ -124,9 +121,7 @@ impl MacPowerWatch {
                     if let Some(event) = event {
                         emit(event);
                     }
-                }) {
-                    workspace_tokens.push(token);
-                }
+                }));
             }
         }
 
@@ -138,7 +133,7 @@ impl MacPowerWatch {
             ] {
                 let state = state.clone();
                 let emit = emit.clone();
-                if let Some(token) = add_observer(center, name, move || {
+                distributed_tokens.push(add_observer(center, name, move || {
                     let event = {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         step_mac(&mut guard, signal)
@@ -146,9 +141,7 @@ impl MacPowerWatch {
                     if let Some(event) = event {
                         emit(event);
                     }
-                }) {
-                    distributed_tokens.push(token);
-                }
+                }));
             }
         }
 
@@ -165,46 +158,37 @@ impl MacPowerWatch {
 }
 
 fn add_observer(
-    center: &AnyObject,
+    center: &NSNotificationCenter,
     name: &str,
     handler: impl Fn() + 'static,
-) -> Option<Retained<AnyObject>> {
-    let block = block2::RcBlock::new(move |_: *mut AnyObject| {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&handler)).is_err() {
+) -> Retained<AnyObject> {
+    // Box the generic callback so `RcBlock::new`'s capture always satisfies Apple's 16-byte alignment.
+    let handler: Box<dyn Fn() + 'static> = Box::new(handler);
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&*handler)).is_err() {
             eprintln!("rune: power notification callback panicked");
         }
     });
     let ns_name = NSString::from_str(name);
-    // SAFETY: `center` is a live `NSNotificationCenter` or `NSDistributedNotificationCenter`;
-    // `addObserverForName:object:queue:usingBlock:` copies `block` and returns a retained opaque
-    // observer token removed in `MacPowerWatch::drop`.
-    unsafe {
-        msg_send![
-            center,
-            addObserverForName: &*ns_name,
-            object: std::ptr::null::<AnyObject>(),
-            queue: std::ptr::null::<AnyObject>(),
-            usingBlock: &*block
-        ]
-    }
+    autoreleasepool(|| {
+        // SAFETY: `center` is a live `NSNotificationCenter` or `NSDistributedNotificationCenter`;
+        // `block` catches panics before unwinding across Objective-C and its callback only accesses
+        // `Arc<Mutex<MacWakeState>>` and `PowerEmit` (`Send + Sync`). `add_observer_for_name`
+        // copies `block` and retains the returned `+0` observer token before the pool drains.
+        unsafe { center.add_observer_for_name(Some(&ns_name), None, None, &block) }
+    })
 }
 
 impl Drop for MacPowerWatch {
     fn drop(&mut self) {
         if let Some(center) = &self.workspace_center {
             for token in self.workspace_tokens.drain(..) {
-                // SAFETY: `token` was returned by `center`'s `addObserverForName:object:queue:usingBlock:`.
-                unsafe {
-                    let _: () = msg_send![&**center, removeObserver: &*token];
-                }
+                center.remove_observer(&token);
             }
         }
         if let Some(center) = &self.distributed_center {
             for token in self.distributed_tokens.drain(..) {
-                // SAFETY: `token` was returned by `center`'s `addObserverForName:object:queue:usingBlock:`.
-                unsafe {
-                    let _: () = msg_send![&**center, removeObserver: &*token];
-                }
+                center.remove_observer(&token);
             }
         }
     }

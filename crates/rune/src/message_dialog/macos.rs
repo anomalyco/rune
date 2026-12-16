@@ -80,11 +80,9 @@ pub(super) fn button_key_equivalent(
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub(super) mod live {
-    use objc2::rc::autoreleasepool;
-    use objc2::runtime::Bool;
-    use objc2::{msg_send, sel};
-    use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication};
-    use objc2_foundation::{MainThreadMarker, NSString};
+    use rune_objc::app_kit::{NSAlert, NSAlertStyle, NSApplication};
+    use rune_objc::foundation::NSThread;
+    use rune_objc::{NSString, autoreleasepool};
 
     use super::{alert_style_raw, button_key_equivalent, map_modal_response, resolve_texts};
     use crate::message_dialog::{
@@ -93,26 +91,28 @@ pub(super) mod live {
     };
 
     pub(in super::super) fn is_supported() -> bool {
-        MainThreadMarker::new().is_some()
+        NSThread::is_main_thread()
     }
 
     pub(in super::super) fn show(dialog: &MessageDialog) -> MessageResult {
-        let Some(mtm) = MainThreadMarker::new() else {
+        if !NSThread::is_main_thread() {
             return MessageResult::Unsupported;
-        };
+        }
 
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // Ensure AppKit's shared application exists so NSAlert::runModal works even before
             // App::run creates a window or event loop.
-            let _app = NSApplication::sharedApplication(mtm);
+            // SAFETY: Verified above that we are running on the macOS main thread.
+            let _app = unsafe { NSApplication::shared_application() };
 
-            let alert = NSAlert::new(mtm);
-            alert.setAlertStyle(NSAlertStyle(alert_style_raw(dialog.message_kind())));
+            // SAFETY: Verified above that we are running on the macOS main thread.
+            let alert = unsafe { NSAlert::new() };
+            alert.set_alert_style(NSAlertStyle(alert_style_raw(dialog.message_kind())));
 
             let (primary, informative) = resolve_texts(dialog);
-            alert.setMessageText(&NSString::from_str(&primary));
+            alert.set_message_text(&NSString::from_str(&primary));
             if !informative.is_empty() {
-                alert.setInformativeText(&NSString::from_str(&informative));
+                alert.set_informative_text(&NSString::from_str(&informative));
             }
 
             let buttons = dialog.effective_buttons();
@@ -120,23 +120,16 @@ pub(super) mod live {
             let cancel_idx = resolve_cancel_button_index(&buttons);
 
             for (index, button) in buttons.iter().enumerate() {
-                let ns_button = alert.addButtonWithTitle(&NSString::from_str(button.label()));
+                let ns_button = alert.add_button_with_title(&NSString::from_str(button.label()));
                 if let Some(key) = button_key_equivalent(index, default_idx, cancel_idx) {
-                    ns_button.setKeyEquivalent(&NSString::from_str(key));
+                    ns_button.set_key_equivalent(&NSString::from_str(key));
                 }
                 if button.role() == MessageButtonRole::Destructive {
-                    // SAFETY: `respondsToSelector:` guards the macOS 11+
-                    // `setHasDestructiveAction:` property on `NSButton`.
-                    let responds: Bool = unsafe {
-                        msg_send![&*ns_button, respondsToSelector: sel!(setHasDestructiveAction:)]
-                    };
-                    if responds.as_bool() {
-                        ns_button.setHasDestructiveAction(true);
-                    }
+                    let _ = ns_button.set_has_destructive_action(true);
                 }
             }
 
-            let response = alert.runModal();
+            let response = alert.run_modal();
             map_modal_response(response, buttons.len())
         })
     }

@@ -87,7 +87,7 @@ pub(super) fn run_macos_with_arg(arg1: Option<&str>, banner: Option<&str>) {
     if !spawn_exit_watchdog(STAGE_WARM_WATCHDOG) {
         std::process::exit(0);
     }
-    if objc2_metal::MTLCreateSystemDefaultDevice().is_none() {
+    if rune_objc::metal::create_system_default_device().is_none() {
         std::process::exit(0);
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);

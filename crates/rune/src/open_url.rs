@@ -444,25 +444,28 @@ fn open(url: &str) -> Result<(), OpenUrlError> { crate::platform::web::open_url(
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn open(url: &str) -> Result<(), OpenUrlError> {
-    use objc2::{class, msg_send, rc::autoreleasepool};
-    // SAFETY: NSWorkspace's shared instance lives for the process; `openURL:` takes an NSURL
-    // and returns BOOL. Handlers run on the UI thread.
-    autoreleasepool(|_| unsafe {
+    use rune_objc::{AnyObject, BOOL, autoreleasepool, class, from_objc_bool, msg_send};
+    autoreleasepool(|| {
         let url = build_macos_url(url).ok_or(OpenUrlError::Invalid)?;
-        let workspace: *mut objc2::runtime::AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        if workspace.is_null() { return Err(OpenUrlError::Failed("NSWorkspace unavailable".into())); }
-        let opened: objc2::runtime::Bool = msg_send![workspace, openURL: &*url];
-        if opened.as_bool() { Ok(()) } else { Err(OpenUrlError::Failed("no app opened it".into())) }
+        // SAFETY: NSWorkspace's shared instance lives for the process; `openURL:` takes an NSURL
+        // and returns BOOL. Handlers run on the UI thread.
+        unsafe {
+            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if workspace.is_null() { return Err(OpenUrlError::Failed("NSWorkspace unavailable".into())); }
+            let opened: BOOL = msg_send![workspace, openURL: url.as_ptr()];
+            if from_objc_bool(opened) { Ok(()) } else { Err(OpenUrlError::Failed("no app opened it".into())) }
+        }
     })
 }
 
 #[cfg(target_os = "macos")]
-fn build_macos_url(url: &str) -> Option<objc2::rc::Retained<objc2_foundation::NSURL>> {
-    use objc2_foundation::{NSString, NSURL, NSURLComponents};
+fn build_macos_url(url: &str) -> Option<rune_objc::Retained<rune_objc::foundation::NSURL>> {
+    use rune_objc::NSString;
+    use rune_objc::foundation::{NSURL, NSURLComponents};
     let ns = NSString::from_str(&encode_outside_host(url));
     // Foundation IDNA-encodes the host (UTS 46, as Chrome's URL parser does) in `URLWithString:`
     // for apps linked with the macOS 14 SDK, and in `NSURLComponents` from macOS 13.
-    NSURL::URLWithString(&ns).or_else(|| NSURLComponents::componentsWithString(&ns).and_then(|c| c.URL()))
+    NSURL::with_string(&ns).or_else(|| NSURLComponents::with_string(&ns).and_then(|c| c.url()))
 }
 
 /// Percent-encodes non-ASCII bytes everywhere but an http(s) link's host, which Foundation

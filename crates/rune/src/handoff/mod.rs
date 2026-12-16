@@ -262,9 +262,8 @@ mod macos_asn {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::{class, msg_send};
-    use objc2_app_kit::NSRunningApplication;
+    use rune_objc::app_kit::NSRunningApplication;
+    use rune_objc::autoreleasepool;
 
     const PREV_PID_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
     const ASN_DRAIN_POLL: Duration = Duration::from_millis(2);
@@ -297,16 +296,8 @@ mod macos_asn {
         }
         let deadline = crate::time::now() + PREV_PID_DRAIN_TIMEOUT;
         loop {
-            let still_registered = autoreleasepool(|_| {
-                // SAFETY: `runningApplicationWithProcessIdentifier:` returns nil or a live
-                // `NSRunningApplication` for `prev_pid`.
-                let app: Option<Retained<NSRunningApplication>> = unsafe {
-                    msg_send![
-                        class!(NSRunningApplication),
-                        runningApplicationWithProcessIdentifier: prev_pid as i32
-                    ]
-                };
-                app.is_some()
+            let still_registered = autoreleasepool(|| {
+                NSRunningApplication::with_process_identifier(prev_pid as i32).is_some()
             });
             if !still_registered {
                 break;
