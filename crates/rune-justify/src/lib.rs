@@ -184,11 +184,11 @@ impl Paragraph {
             let n = p.len() - 1;
             if end.len() < word.len() {
                 let hang = measure(&word[end.len()..]);
-                p.end_hangs[n] = if hang.is_finite() { hang.min(width) } else { hang };
+                p.end_hangs[n] = if hang.is_finite() { hang.min(width.max(0.0)) } else { hang };
             }
             if let Some(q) = start_quote {
                 let open = measure(q.encode_utf8(&mut [0; 4]));
-                p.start_hangs[n] = if open.is_finite() { open.min(width) } else { open };
+                p.start_hangs[n] = if open.is_finite() { open.min(width.max(0.0)) } else { open };
             }
         }
         p

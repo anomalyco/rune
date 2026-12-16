@@ -447,6 +447,10 @@ fn rejects_non_finite_paragraph_measurements_and_preserves_exact_lines_under_ext
     kern.push_word(12.0, 2.0, 0);
     assert!(solve(&kern, &[100.0], &opts).is_ok());
 
+    let kern_punct = Paragraph::from_text("“word.", |s| if matches!(s, " " | "“" | ".") { 4.0 } else { -2.0 });
+    let kern_layout = solve(&kern_punct, &[100.0], &opts).unwrap();
+    assert_eq!((kern_layout.lines[0].opening, kern_layout.lines[0].hanging), (0.0, 0.0));
+
     let mut huge = Paragraph::new(4.0);
     huge.push_word(1e160, 1.0, 0);
     huge.push_gap(4.0, 1);

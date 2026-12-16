@@ -256,8 +256,12 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
     let cells = (n + 1).checked_mul(s.states).ok_or(Invalid::Measure)?;
     let max_cost = max_line_cost(n);
     let adjacent_penalty = o.adjacent_penalty.min(max_cost);
-    let mut costs = vec![f64::INFINITY; cells];
-    let mut previous = vec![0usize; cells];
+    let mut costs = Vec::new();
+    costs.try_reserve_exact(cells).map_err(|_| Invalid::Measure)?;
+    costs.resize(cells, f64::INFINITY);
+    let mut previous = Vec::new();
+    previous.try_reserve_exact(cells).map_err(|_| Invalid::Measure)?;
+    previous.resize(cells, 0usize);
     let mut reachable = vec![0usize; n + 1];
     let mut candidates = 0;
     let mut scratch = Line::default();
