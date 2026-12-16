@@ -26,6 +26,7 @@ impl LocationWatch {
             if super::panic_hook::is_panicked() { return; }
             crate::platform::web_history::set_live_page_url(Some(&href));
             let Some(running) = cb_running.upgrade() else { return };
+            let _web_turn = rune_window::platform::web::enter_web_external_turn();
             let Ok(mut running) = running.try_borrow_mut() else {
                 page::defer_url_sync(&href);
                 return;
@@ -46,6 +47,7 @@ impl LocationWatch {
             let Some(rc) = running.upgrade() else {
                 return UrlSyncOutcome::Gone;
             };
+            let _web_turn = rune_window::platform::web::enter_web_external_turn();
             let Ok(mut guard) = rc.try_borrow_mut() else {
                 return UrlSyncOutcome::Deferred;
             };
