@@ -150,6 +150,27 @@ fn fs_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+const SCOPE_EDGE_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> self_init: vec4<f32>;
+@group(0) @binding(1) var<uniform> after_block: vec4<f32>;
+@group(0) @binding(2) var<uniform> mut_u: vec4<f32>;
+@group(0) @binding(3) var<uniform> loop_u: vec4<f32>;
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    let self_init = self_init + vec4<f32>(1.0);
+    {
+        let after_block = vec4<f32>(2.0);
+        _ = after_block;
+    }
+    var mut_u = mut_u;
+    mut_u = mut_u + vec4<f32>(3.0);
+    for (var loop_u = 0u; loop_u < 1u; loop_u++) {
+        _ = loop_u;
+    }
+    return self_init + after_block + mut_u + loop_u;
+}
+"#;
+
 const IMMEDIATES_SHADER: &str = r#"
 var<immediate> imm: vec4<f32>;
 @group(0) @binding(0) var<uniform> u: vec4<f32>;
@@ -318,27 +339,67 @@ fn shadowed_locals_do_not_pull_in_unused_globals() {
     }
     assert!(!sig.contains("constant float4& pos"), "shadowed param global pos leaked:\n{sig}");
 
-    // Initializers and post-block references are walked outside the shadowing scope.
-    let scope_edge_src = r#"
-@group(0) @binding(0) var<uniform> self_init: vec4<f32>;
-@group(0) @binding(1) var<uniform> after_block: vec4<f32>;
-@fragment
-fn fs() -> @location(0) vec4<f32> {
-    let self_init = self_init + vec4<f32>(1.0);
-    {
-        let after_block = vec4<f32>(2.0);
-        _ = after_block;
-    }
-    return self_init + after_block;
-}
-"#;
+    // Initializers and post-block references are walked outside the shadowing scope, and locals
+    // shadowing emitted global parameters are renamed so MSL does not reject them as redefinitions.
     let edge = compile_to_msl(
-        scope_edge_src,
+        SCOPE_EDGE_SHADER,
         &MslOptions { entry_point: Some("fs".to_owned()), ..Default::default() },
     )
     .expect("compile scope edge");
     assert!(edge.source.contains("self_init [[buffer(0)]]"), "MSL:\n{}", edge.source);
     assert!(edge.source.contains("after_block [[buffer(1)]]"), "MSL:\n{}", edge.source);
+    assert!(edge.source.contains("mut_u [[buffer(2)]]"), "MSL:\n{}", edge.source);
+    assert!(edge.source.contains("loop_u [[buffer(3)]]"), "MSL:\n{}", edge.source);
+    let body_start = edge.source.find(") {").expect("fs body start") + 3;
+    let body = &edge.source[body_start..];
+    assert!(
+        body.contains("const auto _rune_loc_self_init_0 = (self_init + float4(1.0f));"),
+        "expected disambiguated self_init reading outer parameter:\n{body}"
+    );
+    assert!(
+        body.contains("const auto _rune_loc_after_block_1 = float4(2.0f);"),
+        "expected disambiguated after_block:\n{body}"
+    );
+    assert!(
+        body.contains("auto _rune_loc_mut_u_2 = mut_u;"),
+        "expected disambiguated var mut_u:\n{body}"
+    );
+    assert!(
+        body.contains("_rune_loc_mut_u_2 = (_rune_loc_mut_u_2 + float4(3.0f));"),
+        "expected assignment lhs/rhs to target renamed mut_u:\n{body}"
+    );
+    assert!(
+        body.contains("for (auto _rune_loc_loop_u_3 = 0u; (_rune_loc_loop_u_3 < 1u); _rune_loc_loop_u_3++)"),
+        "expected disambiguated for-loop local loop_u:\n{body}"
+    );
+    assert!(
+        body.contains("return (((_rune_loc_self_init_0 + after_block) + _rune_loc_mut_u_2) + loop_u);"),
+        "expected post-scope references to use outer parameters:\n{body}"
+    );
+    for forbidden in [
+        "const auto self_init ",
+        "const auto after_block ",
+        "auto mut_u ",
+        "auto loop_u ",
+    ] {
+        assert!(!body.contains(forbidden), "local redeclared parameter ({forbidden}):\n{body}");
+    }
+
+    // Compute `threadgroup` workgroup globals also trigger disambiguation when shadowed.
+    let wg_shadow_src = r#"
+var<workgroup> wg: array<u32, 4>;
+@compute @workgroup_size(1) fn cs() {
+    let wg = wg[0];
+    _ = wg;
+}
+"#;
+    let wg_shadow = compile_to_msl(
+        wg_shadow_src,
+        &MslOptions { entry_point: Some("cs".to_owned()), ..Default::default() },
+    )
+    .expect("compile workgroup shadow");
+    assert!(wg_shadow.source.contains("const auto _rune_loc_wg_0 = wg[0];"), "MSL:\n{}", wg_shadow.source);
+    assert!(!wg_shadow.source.contains("const auto wg "), "MSL:\n{}", wg_shadow.source);
 }
 
 #[test]
@@ -389,6 +450,111 @@ var<workgroup> wg_b: array<u32, 4>;
     .expect("compile cs_a");
     assert!(wg.source.contains("wg_a"), "MSL:\n{}", wg.source);
     assert!(!wg.source.contains("wg_b"), "unused workgroup leaked:\n{}", wg.source);
+
+    // Default immediate slot (`immediates_buffer = None`) skips slots occupied by `binding_map`.
+    let default_skips_0 = compile_to_msl(
+        IMMEDIATES_SHADER,
+        &MslOptions {
+            binding_map: BTreeMap::from([((0, 0), buf_target(0))]),
+            entry_point: Some("fs_with_imm".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("compile fs_with_imm skipping mapped buffer 0");
+    assert!(default_skips_0.source.contains("u [[buffer(0)]]"), "MSL:\n{}", default_skips_0.source);
+    assert!(default_skips_0.source.contains("imm [[buffer(1)]]"), "MSL:\n{}", default_skips_0.source);
+    assert_eq!(assert_unique_slots(&default_skips_0.source, "buffer"), vec![1, 0]);
+
+    // Explicit `immediates_buffer` colliding with an emitted reachable global returns an error.
+    let collide_err = compile_to_msl(
+        IMMEDIATES_SHADER,
+        &MslOptions {
+            binding_map: BTreeMap::from([((0, 0), buf_target(0))]),
+            immediates_buffer: Some(0),
+            entry_point: Some("fs_with_imm".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect_err("explicit immediates_buffer colliding with reachable global must error");
+    assert!(
+        collide_err.message.contains("buffer(0)"),
+        "unexpected collision error: {}",
+        collide_err.message
+    );
+
+    // When `imm` is unreachable (`fs_plain`), `u` binding `buffer(0)` does not collide.
+    let plain_no_collide = compile_to_msl(
+        IMMEDIATES_SHADER,
+        &MslOptions {
+            binding_map: BTreeMap::from([((0, 0), buf_target(0))]),
+            immediates_buffer: Some(0),
+            entry_point: Some("fs_plain".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("unreachable immediate must not collide with explicit buffer(0)");
+    assert!(plain_no_collide.source.contains("u [[buffer(0)]]"), "MSL:\n{}", plain_no_collide.source);
+    assert!(!plain_no_collide.source.contains("imm"), "MSL:\n{}", plain_no_collide.source);
+
+    // An explicit `binding_map` slot on an *unreachable* global does not collide with `imm`.
+    let staged_imm_src = r#"
+var<immediate> imm: vec4<f32>;
+@group(0) @binding(0) var<uniform> vs_only: vec4<f32>;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vs_only; }
+@fragment fn fs() -> @location(0) vec4<f32> { return imm; }
+"#;
+    let staged_ok = compile_to_msl(
+        staged_imm_src,
+        &MslOptions {
+            binding_map: BTreeMap::from([((0, 0), buf_target(0))]),
+            immediates_buffer: Some(0),
+            entry_point: Some("fs".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("unreachable global mapped to buffer(0) must not collide with fs immediate");
+    assert!(staged_ok.source.contains("imm [[buffer(0)]]"), "MSL:\n{}", staged_ok.source);
+    assert!(!staged_ok.source.contains("vs_only"), "MSL:\n{}", staged_ok.source);
+}
+
+#[test]
+fn slot_exhaustion_returns_error_instead_of_reusing_255() {
+    for kind in ["buffer", "texture", "sampler"] {
+        let mut occupied: HashSet<u8> = (0..u8::MAX).collect();
+        let mut cursor = 0u8;
+        assert_eq!(super::bindings::alloc_slot(&mut cursor, &mut occupied, kind), Ok(u8::MAX));
+        let err = super::bindings::alloc_slot(&mut cursor, &mut occupied, kind)
+            .expect_err("257th slot must fail");
+        assert!(err.message.contains(kind), "missing kind {kind} in: {}", err.message);
+
+        let mut full: HashSet<u8> = (0..=u8::MAX).collect();
+        let mut from_zero = 0u8;
+        assert!(super::bindings::alloc_slot(&mut from_zero, &mut full, kind).is_err());
+    }
+
+    let full_buf_map: BTreeMap<(u32, u32), MslBindTarget> =
+        (0u32..256).map(|i| ((0, i), buf_target(i as u8))).collect();
+    let unmapped_src = r#"
+@group(1) @binding(0) var<uniform> extra: vec4<f32>;
+@fragment fn fs() -> @location(0) vec4<f32> { return extra; }
+"#;
+    let err = compile_to_msl(
+        unmapped_src,
+        &MslOptions { binding_map: full_buf_map.clone(), ..Default::default() },
+    )
+    .expect_err("unmapped uniform with all 256 buffer slots occupied must error");
+    assert!(err.message.contains("buffer"), "unexpected error: {}", err.message);
+
+    let imm_src = r#"
+var<immediate> imm: vec4<f32>;
+@fragment fn fs() -> @location(0) vec4<f32> { return imm; }
+"#;
+    let imm_err = compile_to_msl(
+        imm_src,
+        &MslOptions { binding_map: full_buf_map, ..Default::default() },
+    )
+    .expect_err("default immediate with all 256 buffer slots occupied must error");
+    assert!(imm_err.message.contains("buffer"), "unexpected error: {}", imm_err.message);
 }
 
 #[test]
@@ -476,6 +642,23 @@ fn msl_binding_slots_compile_with_xcrun() {
             MslOptions {
                 entry_point: Some("fs_with_imm".to_owned()),
                 immediates_buffer: Some(30),
+                ..Default::default()
+            },
+        ),
+        (
+            "immediates_default_skips_buf_0",
+            IMMEDIATES_SHADER,
+            MslOptions {
+                binding_map: BTreeMap::from([((0, 0), buf_target(0))]),
+                entry_point: Some("fs_with_imm".to_owned()),
+                ..Default::default()
+            },
+        ),
+        (
+            "self_init_shadowing",
+            SCOPE_EDGE_SHADER,
+            MslOptions {
+                entry_point: Some("fs".to_owned()),
                 ..Default::default()
             },
         ),

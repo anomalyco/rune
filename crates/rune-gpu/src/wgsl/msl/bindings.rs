@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::helpers::entry_stage;
 use super::{GlobalSlot, MslBindTarget, MslOptions};
+use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::{Type, ValidatedModule};
 
@@ -24,7 +25,10 @@ pub(super) struct ResolvedGlobals {
 /// that entry point while respecting lexical local shadowing. Unmapped globals receive the lowest
 /// unoccupied Metal slot per resource kind, never colliding with `opts.binding_map` or
 /// `immediates_buffer` (and avoiding `max + 1` overflow past high indices such as `30`).
-pub(super) fn resolve_globals(module: &ValidatedModule, opts: &MslOptions) -> ResolvedGlobals {
+pub(super) fn resolve_globals(
+    module: &ValidatedModule,
+    opts: &MslOptions,
+) -> Result<ResolvedGlobals, WgslError> {
     let (reachable_fns, reachable_globals) = match opts.entry_point.as_deref() {
         Some(ep_name) => {
             let (fns, globals) = collect_reachable(module, ep_name);
@@ -38,14 +42,10 @@ pub(super) fn resolve_globals(module: &ValidatedModule, opts: &MslOptions) -> Re
         .globals()
         .iter()
         .any(|g| g.space == AddressSpace::Immediate && is_reachable(&g.name));
-    let imm_slot = opts.immediates_buffer.unwrap_or(0);
 
     let mut occupied_buf = HashSet::new();
     let mut occupied_tex = HashSet::new();
     let mut occupied_smp = HashSet::new();
-    if has_imm || opts.immediates_buffer.is_some() {
-        occupied_buf.insert(imm_slot);
-    }
     for target in opts.binding_map.values() {
         if let Some(b) = target.buffer {
             occupied_buf.insert(b);
@@ -61,6 +61,36 @@ pub(super) fn resolve_globals(module: &ValidatedModule, opts: &MslOptions) -> Re
     let mut next_buf = 0u8;
     let mut next_tex = 0u8;
     let mut next_smp = 0u8;
+    let imm_slot = match opts.immediates_buffer {
+        Some(slot) => {
+            if has_imm {
+                let collides = module.globals().iter().any(|g| {
+                    if !is_reachable(&g.name)
+                        || matches!(
+                            g.space,
+                            AddressSpace::Workgroup | AddressSpace::Private | AddressSpace::Immediate
+                        )
+                    {
+                        return false;
+                    }
+                    let (Some(gr), Some(bi)) = (g.group, g.binding) else {
+                        return false;
+                    };
+                    opts.binding_map.get(&(gr, bi)).is_some_and(|t| t.buffer == Some(slot))
+                });
+                if collides {
+                    return Err(WgslError::msg(format!(
+                        "immediates buffer slot [[buffer({slot})]] collides with an explicit binding_map entry"
+                    )));
+                }
+            }
+            occupied_buf.insert(slot);
+            slot
+        }
+        None if has_imm => alloc_slot(&mut next_buf, &mut occupied_buf, "buffer")?,
+        None => 0,
+    };
+
     let mut globals = Vec::new();
     let mut workgroup_globals = Vec::new();
 
@@ -84,7 +114,7 @@ pub(super) fn resolve_globals(module: &ValidatedModule, opts: &MslOptions) -> Re
         } else {
             match &g.ty {
                 Type::Sampler | Type::SamplerComparison => MslBindTarget {
-                    sampler: Some(take_free_slot(&mut next_smp, &mut occupied_smp)),
+                    sampler: Some(alloc_slot(&mut next_smp, &mut occupied_smp, "sampler")?),
                     ..Default::default()
                 },
                 Type::Texture2d(_)
@@ -93,14 +123,14 @@ pub(super) fn resolve_globals(module: &ValidatedModule, opts: &MslOptions) -> Re
                 | Type::TextureCube(_)
                 | Type::TextureDepth2d
                 | Type::TextureStorage2d { .. } => MslBindTarget {
-                    texture: Some(take_free_slot(&mut next_tex, &mut occupied_tex)),
+                    texture: Some(alloc_slot(&mut next_tex, &mut occupied_tex, "texture")?),
                     ..Default::default()
                 },
                 _ => {
                     let mutable =
                         g.space == AddressSpace::Storage && g.access != Some(AccessMode::Read);
                     MslBindTarget {
-                        buffer: Some(take_free_slot(&mut next_buf, &mut occupied_buf)),
+                        buffer: Some(alloc_slot(&mut next_buf, &mut occupied_buf, "buffer")?),
                         mutable,
                         ..Default::default()
                     }
@@ -116,17 +146,21 @@ pub(super) fn resolve_globals(module: &ValidatedModule, opts: &MslOptions) -> Re
         });
     }
 
-    ResolvedGlobals { globals, workgroup_globals, reachable_fns }
+    Ok(ResolvedGlobals { globals, workgroup_globals, reachable_fns })
 }
 
-fn take_free_slot(cursor: &mut u8, occupied: &mut HashSet<u8>) -> u8 {
-    let mut slot = *cursor;
-    while occupied.contains(&slot) && slot < u8::MAX {
-        slot += 1;
+pub(super) fn alloc_slot(
+    cursor: &mut u8,
+    occupied: &mut HashSet<u8>,
+    kind: &str,
+) -> Result<u8, WgslError> {
+    for slot in *cursor..=u8::MAX {
+        if occupied.insert(slot) {
+            *cursor = slot.saturating_add(1);
+            return Ok(slot);
+        }
     }
-    occupied.insert(slot);
-    *cursor = slot.saturating_add(1);
-    slot
+    Err(WgslError::msg(format!("exhausted all 256 MSL {kind} binding slots (0..=255)")))
 }
 
 fn collect_reachable(
