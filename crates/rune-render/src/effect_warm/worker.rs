@@ -647,8 +647,8 @@ impl Renderer {
     pub fn harvest_warmed_feature(
         &mut self,
         _device: &rune_gpu::Device,
-        _feature: breaker::Feature,
-    ) -> Option<breaker::Verdict> {
+        _feature: crate::breaker::Feature,
+    ) -> Option<crate::breaker::Verdict> {
         None
     }
 
