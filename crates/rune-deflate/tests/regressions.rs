@@ -734,3 +734,114 @@ fn streaming_decoder_bounds_endless_input_rejects_raw_tail_and_latches_errors() 
     let err = dec.read(&mut [0u8; 16]).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn decoder_latches_io_errors_and_caps_combined_gzip_header() {
+    use rune_deflate::{Decoder, Format, crc32};
+    use std::io::{self, Cursor, Read};
+
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+
+    struct FailOnce {
+        reads: usize,
+        over_read: bool,
+    }
+    impl Read for FailOnce {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            assert_eq!(self.reads, 1, "decoder polled reader after fatal I/O error");
+            if self.over_read {
+                Ok(buf.len() + 1)
+            } else {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "boom"))
+            }
+        }
+    }
+
+    for fmt in [Format::Raw, Format::Zlib, Format::Gzip] {
+        for (over_read, expected) in [
+            (false, io::ErrorKind::BrokenPipe),
+            (true, io::ErrorKind::InvalidData),
+        ] {
+            let mut dec = Decoder::new(FailOnce { reads: 0, over_read }, fmt);
+            let mut out = [0u8; 16];
+            assert_eq!(dec.read(&mut out).unwrap_err().kind(), expected, "fmt={fmt:?}");
+            assert_eq!(dec.read(&mut out).unwrap_err().kind(), expected, "fmt={fmt:?}");
+            assert_eq!(dec.read(&mut []).unwrap_err().kind(), expected, "fmt={fmt:?}");
+        }
+    }
+
+    struct TransientThenFail(u8);
+    impl Read for TransientThenFail {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                2 => Err(io::Error::new(io::ErrorKind::WouldBlock, "wait")),
+                3 => Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
+                n => panic!("decoder polled reader {n} times after fatal I/O error"),
+            }
+        }
+    }
+    let mut dec = Decoder::new(TransientThenFail(0), Format::Gzip);
+    assert_eq!(dec.read(&mut [0u8; 16]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(dec.read(&mut [0u8; 16]).unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    assert_eq!(dec.read(&mut [0u8; 16]).unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+
+    let deflate_err = |err: &io::Error| {
+        err.get_ref().and_then(|e| e.downcast_ref::<DeflateError>()).copied()
+    };
+    let make_member = |fname_len: usize, fextra_len: usize, with_hcrc: bool, body: &[u8]| {
+        let flg = 0x08
+            | if fextra_len > 0 { 0x04 } else { 0 }
+            | if with_hcrc { 0x02 } else { 0 };
+        let mut m = vec![0x1f, 0x8b, 0x08, flg, 0, 0, 0, 0, 0, 0x03];
+        if fextra_len > 0 {
+            m.extend_from_slice(&(fextra_len as u16).to_le_bytes());
+            m.resize(m.len() + fextra_len, b'x');
+        }
+        m.resize(m.len() + fname_len, b'a');
+        m.push(0);
+        if with_hcrc {
+            m.extend_from_slice(&((crc32(&m) & 0xffff) as u16).to_le_bytes());
+        }
+        m.extend_from_slice(&compress_raw(body, 0));
+        m.extend_from_slice(&crc32(body).to_le_bytes());
+        m.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        m
+    };
+
+    // Combined FNAME (600 KiB) + FCOMMENT (600 KiB) exceeds the cumulative 1 MiB header cap.
+    let mut combined = vec![0x1f, 0x8b, 0x08, 0x18, 0, 0, 0, 0, 0, 0x03];
+    combined.resize(combined.len() + 600 * KIB, b'a');
+    combined.push(0);
+    combined.resize(combined.len() + 600 * KIB, b'b');
+    combined.push(0);
+    combined.extend_from_slice(&compress_raw(b"no", 0));
+    combined.extend_from_slice(&crc32(b"no").to_le_bytes());
+    combined.extend_from_slice(&2u32.to_le_bytes());
+    let mut dec = Decoder::new(Cursor::new(combined), Format::Gzip);
+    let err = dec.read(&mut [0u8; 16]).unwrap_err();
+    assert_eq!(deflate_err(&err), Some(DeflateError::InvalidHeader));
+    let again = dec.read(&mut [0u8; 16]).unwrap_err();
+    assert_eq!(deflate_err(&again), Some(DeflateError::InvalidHeader));
+
+    // Exact 1 MiB (10 base + 12 FEXTRA + FNAME + NUL + 2 FHCRC) succeeds; +1 byte fails on FHCRC.
+    let mut out = Vec::new();
+    Decoder::new(Cursor::new(make_member(MIB - 25, 10, true, b"ok")), Format::Gzip)
+        .read_to_end(&mut out)
+        .unwrap();
+    assert_eq!(&out, b"ok");
+    let mut dec = Decoder::new(Cursor::new(make_member(MIB - 24, 10, true, b"no")), Format::Gzip);
+    let err = dec.read(&mut [0u8; 16]).unwrap_err();
+    assert_eq!(deflate_err(&err), Some(DeflateError::InvalidHeader));
+
+    // Header byte counter resets between concatenated gzip members.
+    let mut two = make_member(600 * KIB, 0, false, b"hi");
+    two.extend_from_slice(&make_member(600 * KIB, 0, false, b"!"));
+    out.clear();
+    Decoder::new(Cursor::new(two), Format::Gzip).read_to_end(&mut out).unwrap();
+    assert_eq!(&out, b"hi!");
+}

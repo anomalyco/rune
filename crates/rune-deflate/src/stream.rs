@@ -131,7 +131,7 @@ mod io_adapters {
     use crate::zlib::write_zlib_header;
 
     const DECODER_IN_BUF_CAP: usize = 8_192;
-    const MAX_GZIP_HEADER_STRING_BYTES: usize = 1_048_576;
+    const MAX_GZIP_HEADER_BYTES: usize = 1_048_576;
 
     /// Framing format handled by [`Decoder`] and [`Encoder`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,22 +149,27 @@ mod io_adapters {
         GzipHeader { buf: [u8; 10], len: u8, first: bool },
         GzipExtraLen { buf: [u8; 2], len: u8, flg: u8, hcrc: Option<Crc32> },
         GzipSkipExtra { remaining: u16, flg: u8, hcrc: Option<Crc32> },
-        GzipSkipNul { seen: usize, flg: u8, hcrc: Option<Crc32> },
+        GzipSkipNul { flg: u8, hcrc: Option<Crc32> },
         GzipHcrc { buf: [u8; 2], len: u8, hcrc: Crc32 },
         Inflate { crc: Crc32, member_bytes: u64 },
         GzipTrailer { buf: [u8; 8], len: u8, crc: Crc32, member_bytes: u64 },
         CheckTrailingEof,
         Done,
         Failed(DeflateError),
+        FailedIo(io::ErrorKind),
+    }
+
+    fn latched_io(kind: io::ErrorKind) -> io::Error {
+        io::Error::new(kind, "decoder failed after prior I/O error")
     }
 
     fn next_gzip_phase(flg: u8, hcrc: Option<Crc32>) -> DecoderPhase {
         if flg & FLG_FEXTRA != 0 {
             DecoderPhase::GzipExtraLen { buf: [0; 2], len: 0, flg: flg & !FLG_FEXTRA, hcrc }
         } else if flg & FLG_FNAME != 0 {
-            DecoderPhase::GzipSkipNul { seen: 0, flg: flg & !FLG_FNAME, hcrc }
+            DecoderPhase::GzipSkipNul { flg: flg & !FLG_FNAME, hcrc }
         } else if flg & FLG_FCOMMENT != 0 {
-            DecoderPhase::GzipSkipNul { seen: 0, flg: flg & !FLG_FCOMMENT, hcrc }
+            DecoderPhase::GzipSkipNul { flg: flg & !FLG_FCOMMENT, hcrc }
         } else if let Some(crc) = hcrc {
             DecoderPhase::GzipHcrc { buf: [0; 2], len: 0, hcrc: crc }
         } else {
@@ -177,8 +182,8 @@ mod io_adapters {
     ///
     /// Preserves the decoder phase and buffered bytes across transient I/O errors (such as
     /// [`io::ErrorKind::WouldBlock`]) so callers can retry [`Read::read`] without losing input;
-    /// [`io::ErrorKind::Interrupted`] is retried automatically. Fatal stream errors are latched
-    /// and returned on subsequent reads.
+    /// [`io::ErrorKind::Interrupted`] is retried automatically. Fatal stream and non-transient I/O
+    /// errors are latched and returned on subsequent reads.
     pub struct Decoder<R> {
         reader: R,
         format: Format,
@@ -188,6 +193,7 @@ mod io_adapters {
         in_len: usize,
         eof: bool,
         empty_members: usize,
+        header_seen: usize,
         phase: DecoderPhase,
     }
 
@@ -224,6 +230,7 @@ mod io_adapters {
                 in_len: 0,
                 eof: false,
                 empty_members: 0,
+                header_seen: 0,
                 phase,
             }
         }
@@ -233,15 +240,30 @@ mod io_adapters {
             err.into()
         }
 
-        fn copy_from_in(&mut self, dst: &mut [u8], len: &mut u8) {
+        fn fail_io(&mut self, err: io::Error) -> io::Error {
+            self.phase = DecoderPhase::FailedIo(err.kind());
+            err
+        }
+
+        fn count_header(&mut self, n: usize) -> io::Result<()> {
+            self.header_seen = self.header_seen.saturating_add(n);
+            if self.header_seen > MAX_GZIP_HEADER_BYTES {
+                return Err(self.fail(DeflateError::InvalidHeader));
+            }
+            Ok(())
+        }
+
+        fn copy_header_bytes(&mut self, dst: &mut [u8], len: &mut u8) -> io::Result<()> {
             let start = usize::from(*len);
             let take = (dst.len() - start).min(self.in_len - self.in_pos);
             if take > 0 {
+                self.count_header(take)?;
                 dst[start..start + take]
                     .copy_from_slice(&self.in_buf[self.in_pos..self.in_pos + take]);
                 self.in_pos += take;
                 *len += take as u8;
             }
+            Ok(())
         }
 
         fn fill_input(&mut self) -> io::Result<bool> {
@@ -267,17 +289,18 @@ mod io_adapters {
                         return Ok(false);
                     }
                     Ok(n) if n > requested => {
-                        return Err(io::Error::new(
+                        return Err(self.fail_io(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "underlying reader returned more bytes than requested",
-                        ));
+                        )));
                     }
                     Ok(n) => {
                         self.in_len = n;
                         return Ok(true);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                    Err(e) => return Err(self.fail_io(e)),
                 }
             }
         }
@@ -295,8 +318,10 @@ mod io_adapters {
 
     impl<R: Read> Read for Decoder<R> {
         fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-            if let DecoderPhase::Failed(err) = self.phase {
-                return Err(err.into());
+            match self.phase {
+                DecoderPhase::Failed(err) => return Err(err.into()),
+                DecoderPhase::FailedIo(kind) => return Err(latched_io(kind)),
+                _ => {}
             }
             if out.is_empty() {
                 return Ok(0);
@@ -305,7 +330,7 @@ mod io_adapters {
             loop {
                 match self.phase {
                     DecoderPhase::GzipHeader { mut buf, mut len, first } => {
-                        self.copy_from_in(&mut buf, &mut len);
+                        self.copy_header_bytes(&mut buf, &mut len)?;
                         if !first
                             && ((len >= 1 && buf[0] != 0x1f) || (len >= 2 && buf[1] != 0x8b))
                         {
@@ -349,7 +374,7 @@ mod io_adapters {
                         self.phase = next_gzip_phase(flg, hcrc);
                     }
                     DecoderPhase::GzipExtraLen { mut buf, mut len, flg, mut hcrc } => {
-                        self.copy_from_in(&mut buf, &mut len);
+                        self.copy_header_bytes(&mut buf, &mut len)?;
                         if usize::from(len) < buf.len() {
                             self.phase = DecoderPhase::GzipExtraLen { buf, len, flg, hcrc };
                             if let Some(n) = self.pull_or_eof(total_written)? {
@@ -370,6 +395,7 @@ mod io_adapters {
                     DecoderPhase::GzipSkipExtra { mut remaining, flg, mut hcrc } => {
                         let take = usize::from(remaining).min(self.in_len - self.in_pos);
                         if take > 0 {
+                            self.count_header(take)?;
                             if let Some(c) = &mut hcrc {
                                 c.update(&self.in_buf[self.in_pos..self.in_pos + take]);
                             }
@@ -385,15 +411,13 @@ mod io_adapters {
                             self.phase = next_gzip_phase(flg, hcrc);
                         }
                     }
-                    DecoderPhase::GzipSkipNul { mut seen, flg, mut hcrc } => {
+                    DecoderPhase::GzipSkipNul { flg, mut hcrc } => {
                         let avail_len = self.in_len - self.in_pos;
                         let nul =
                             self.in_buf[self.in_pos..self.in_len].iter().position(|&b| b == 0);
                         if let Some(rel) = nul {
-                            if seen.saturating_add(rel) > MAX_GZIP_HEADER_STRING_BYTES {
-                                return Err(self.fail(DeflateError::InvalidHeader));
-                            }
                             let take = rel + 1;
+                            self.count_header(take)?;
                             if let Some(c) = &mut hcrc {
                                 c.update(&self.in_buf[self.in_pos..self.in_pos + take]);
                             }
@@ -401,23 +425,20 @@ mod io_adapters {
                             self.phase = next_gzip_phase(flg, hcrc);
                         } else {
                             if avail_len > 0 {
-                                seen = seen.saturating_add(avail_len);
-                                if seen > MAX_GZIP_HEADER_STRING_BYTES {
-                                    return Err(self.fail(DeflateError::InvalidHeader));
-                                }
+                                self.count_header(avail_len)?;
                                 if let Some(c) = &mut hcrc {
                                     c.update(&self.in_buf[self.in_pos..self.in_len]);
                                 }
                                 self.in_pos = self.in_len;
                             }
-                            self.phase = DecoderPhase::GzipSkipNul { seen, flg, hcrc };
+                            self.phase = DecoderPhase::GzipSkipNul { flg, hcrc };
                             if let Some(n) = self.pull_or_eof(total_written)? {
                                 return Ok(n);
                             }
                         }
                     }
                     DecoderPhase::GzipHcrc { mut buf, mut len, hcrc } => {
-                        self.copy_from_in(&mut buf, &mut len);
+                        self.copy_header_bytes(&mut buf, &mut len)?;
                         if usize::from(len) < buf.len() {
                             self.phase = DecoderPhase::GzipHcrc { buf, len, hcrc };
                             if let Some(n) = self.pull_or_eof(total_written)? {
@@ -505,6 +526,7 @@ mod io_adapters {
                         } else {
                             self.empty_members = 0;
                         }
+                        self.header_seen = 0;
                         self.phase = DecoderPhase::GzipHeader { buf: [0; 10], len: 0, first: false };
                     }
                     DecoderPhase::CheckTrailingEof => {
@@ -522,6 +544,7 @@ mod io_adapters {
                     }
                     DecoderPhase::Done => return Ok(total_written),
                     DecoderPhase::Failed(err) => return Err(err.into()),
+                    DecoderPhase::FailedIo(kind) => return Err(latched_io(kind)),
                 }
             }
         }
