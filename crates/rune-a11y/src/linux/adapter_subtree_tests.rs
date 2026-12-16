@@ -297,3 +297,36 @@ fn dropping_non_window_root_skips_window_destroyed() {
     let first_defunct = window_signals.iter().position(|s| is_defunct(s, NodeId(1))).unwrap();
     assert!(destroyed < first_defunct);
 }
+
+#[test]
+fn blurring_focused_clipped_child_retires_deferred_node() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let app_context = AppContext::new(None);
+    let mut adapter = TreeAdapter::new(
+        next_adapter_id(),
+        &app_context,
+        EventSink::Test(Arc::clone(&log)),
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+                (NodeId(1), make_scroll(0.0, 20.0, &[NodeId(2)])),
+                (NodeId(2), bounded(Role::Button, 100.0, 120.0)),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(2),
+            kind: UpdateKind::Full,
+        },
+        true,
+        WindowBounds::default(),
+        Arc::new(ActionHandlerMutex::new(NoOpActionHandler)),
+    );
+    log.lock().unwrap().clear();
+
+    adapter.update_window_focus_state(false);
+
+    let signals = log.lock().unwrap();
+    assert_eq!(signals.iter().filter(|s| is_defunct(s, NodeId(2))).count(), 1);
+    assert_eq!(signals.iter().filter(|s| is_cache_removed(s, NodeId(2))).count(), 1);
+    assert_eq!(signals.iter().filter(|s| is_unreg_accessible(s, NodeId(2))).count(), 1);
+}

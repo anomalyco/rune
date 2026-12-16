@@ -555,6 +555,8 @@ impl TreeAdapter {
         let mut handler = AdapterChangeHandler::new(self);
         let mut tree = self.context.write_tree();
         tree.update_host_focus(is_focused, &mut handler);
+        drop(tree);
+        handler.finish();
     }
 
     fn window_created(&self, adapter_index: usize, window: NodeId) {
