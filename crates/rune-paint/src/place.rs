@@ -116,9 +116,16 @@ impl Instance {
         if p.uv_xy { pair(&mut self.uv, 0); }
         if self.kind() == Some(Kind::Layer) && (dx != 0.0 || dy != 0.0) {
             if self.is_affine_layer() {
-                let [a, b, c, d] = self.border;
-                nudge(&mut self.uv[0], dx - (a * dx + b * dy));
-                nudge(&mut self.uv[1], dy - (c * dx + d * dy));
+                let [a, b, c, d] = self.border.map(f64::from);
+                let (dx, dy) = (f64::from(dx), f64::from(dy));
+                let delta_x = dx - (a * dx + b * dy);
+                let delta_y = dy - (c * dx + d * dy);
+                if delta_x != 0.0 {
+                    self.uv[0] = (f64::from(self.uv[0]) + delta_x) as f32;
+                }
+                if delta_y != 0.0 {
+                    self.uv[1] = (f64::from(self.uv[1]) + delta_y) as f32;
+                }
             } else if self.is_perspective_layer() {
                 let h = [
                     self.border[0], self.border[1], self.uv[0],
@@ -197,10 +204,11 @@ impl Instance {
             field(h, self.border, p.border_xy, p.border_zw);
             field(h, self.params, false, false);
             if self.is_affine_layer() {
-                let [a, b, c, d] = self.border;
-                let [ox, oy] = origin;
-                h.write_i64(q(self.uv[0] + (a * ox + b * oy - ox)));
-                h.write_i64(q(self.uv[1] + (c * ox + d * oy - oy)));
+                let q64 = |v: f64| (v * 64.0).round() as i64;
+                let [a, b, c, d] = self.border.map(f64::from);
+                let [ox, oy] = origin.map(f64::from);
+                h.write_i64(q64(f64::from(self.uv[0]) + (a * ox + b * oy - ox)));
+                h.write_i64(q64(f64::from(self.uv[1]) + (c * ox + d * oy - oy)));
                 h.write_u32(self.uv[2].to_bits());
                 h.write_u32(self.uv[3].to_bits());
             } else {

@@ -176,3 +176,48 @@ fn dither_alpha_zero_gate_and_skip_boundary() {
     assert!(!can_skip_dithered_alpha_8bit([0.49 / 255.0; 4]));
     assert!(!can_skip_dithered_alpha_8bit([0.0, 0.0, 0.0, f32::NAN]));
 }
+
+#[test]
+fn dither_sanitizes_non_finite_rgb_channels_zero_gate_and_skip_predicate() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(zero_gate(bad).to_bits(), 0, "zero_gate({bad:?})");
+        for ch in 0..4 {
+            let mut c = [0.0; 4];
+            c[ch] = bad;
+            assert!(!can_skip_dithered_alpha_8bit(c), "skip({c:?})");
+        }
+    }
+
+    let local = [0.5, 0.5];
+    let stop_sets = [
+        ([0.1, 0.1, 0.1, 0.4], [0.9, 0.9, 0.9, 1.0], 0.6),
+        ([0.1, 0.1, 0.1, 1.0], [0.9, 0.9, 0.9, 1.0], 1.0),
+    ];
+    for (a, b, alpha) in stop_sets {
+        for srgb_blend in [true, false] {
+            let out = dither_gradient([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, alpha], a, b, local, srgb_blend);
+            assert!(out[3].is_finite() && out[3] > 0.0 && out[3] <= 1.0);
+            for ch in 0..3 {
+                assert_eq!(out[ch], 0.0, "srgb={srgb_blend} alpha={alpha} ch={ch} out={out:?}");
+            }
+
+            let mixed = dither_gradient([f32::NAN, 0.25, 0.5, 0.8], a, b, local, srgb_blend);
+            assert_eq!(mixed[0], 0.0);
+            assert!(mixed[1].is_finite() && (0.0..=mixed[3]).contains(&mixed[1]) && mixed[1] > 0.1);
+            assert!(mixed[2].is_finite() && (0.0..=mixed[3]).contains(&mixed[2]) && mixed[2] > 0.3);
+        }
+    }
+
+    let da = dither_alpha([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.6], local);
+    assert!(da[3].is_finite() && da[3] > 0.0 && da[3] <= 1.0);
+    assert_eq!([da[0], da[1], da[2]], [0.0; 3]);
+
+    let da_mixed = dither_alpha([0.3, f32::NAN, f32::INFINITY, 0.6], local);
+    assert!(da_mixed[0].is_finite() && (0.1..=da_mixed[3]).contains(&da_mixed[0]));
+    assert_eq!(da_mixed[1], 0.0);
+    assert_eq!(da_mixed[2], 0.0);
+
+    let da_faint = dither_alpha([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.001], local);
+    assert!(da_faint.iter().all(|v| v.is_finite()));
+    assert_eq!([da_faint[0], da_faint[1], da_faint[2]], [0.0; 3]);
+}

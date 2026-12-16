@@ -291,9 +291,17 @@ pub fn turned_bounds(r: [f32; 4], angle: f32, p: [f32; 2]) -> [f32; 4] {
 }
 
 /// The upright bounds of a glyph rect `[x, y, w, h]` turned `angle` radians about its centre.
+/// Returns `[f32::NAN; 4]` if any `rect` entry is `NaN` or `angle` is non-finite, and `[0.0; 4]`
+/// if `rect` has non-positive width or height.
 #[cold]
 #[inline(never)]
 fn turned_glyph_bounds(rect: [f32; 4], angle: f32) -> [f32; 4] {
+    if rect.iter().any(|v| v.is_nan()) || !angle.is_finite() {
+        return [f32::NAN; 4];
+    }
+    if rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return [0.0; 4];
+    }
     let (sin, cos) = angle.sin_cos();
     let (w, h) = (cos.abs() * rect[2] + sin.abs() * rect[3], sin.abs() * rect[2] + cos.abs() * rect[3]);
     let lo = [rect[0] + (rect[2] - w) * 0.5, rect[1] + (rect[3] - h) * 0.5];
@@ -304,10 +312,25 @@ fn turned_glyph_bounds(rect: [f32; 4], angle: f32) -> [f32; 4] {
 /// Kept inline: it makes no calls (no extra XMM spills) and fires on banded rects/shadows.
 #[inline(always)]
 fn clamp_band(rect: [f32; 4], uv: [f32; 4], lo0: f32, lo1: f32, hi0: f32, hi1: f32) -> (f32, f32, f32, f32) {
-    let lo0 = lo0.max(rect[0] + uv[0]);
-    let lo1 = lo1.max(rect[1] + uv[1]);
-    let hi0 = hi0.min(rect[0] - uv[2]).max(lo0);
-    let hi1 = hi1.min(rect[1] + uv[3]).max(lo1);
+    let bx0 = rect[0] + uv[0];
+    let by0 = rect[1] + uv[1];
+    let bx1 = rect[0] - uv[2];
+    let by1 = rect[1] + uv[3];
+    if lo0.is_nan()
+        || lo1.is_nan()
+        || hi0.is_nan()
+        || hi1.is_nan()
+        || bx0.is_nan()
+        || by0.is_nan()
+        || bx1.is_nan()
+        || by1.is_nan()
+    {
+        return (f32::NAN, f32::NAN, f32::NAN, f32::NAN);
+    }
+    let lo0 = lo0.max(bx0);
+    let lo1 = lo1.max(by0);
+    let hi0 = hi0.min(bx1).max(lo0);
+    let hi1 = hi1.min(by1).max(lo1);
     (lo0, lo1, hi0, hi1)
 }
 
@@ -345,7 +368,7 @@ impl Instance {
     fn glyph_bounds(&self, rot_pad: f32) -> (f32, f32, f32, f32) {
         if self.params[0] != 0.0 {
             let [x0, y0, x1, y1] = turned_glyph_bounds(self.rect, self.params[0]);
-            if rot_pad != 0.0 {
+            if rot_pad != 0.0 && x1 > x0 && y1 > y0 {
                 (x0 - rot_pad, y0 - rot_pad, x1 + rot_pad, y1 + rot_pad)
             } else {
                 (x0, y0, x1, y1)
@@ -434,15 +457,15 @@ impl Instance {
     /// content-size scaling).
     #[inline]
     pub fn affine(mut self, mat: [f32; 6]) -> Self {
-        if self.is_perspective_layer() {
-            self.fill[0] = 0.0;
-            self.fill[1] = 0.0;
-            self.fill[2] = 0.0;
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            if self.is_perspective_layer() || self.layer_fade_stops().is_some() {
+                self.fill[..3].fill(0.0);
+            }
+            self.params[3] = LAYER_AFFINE_PARAM;
+            self.border = [mat[0], mat[1], mat[2], mat[3]];
+            self.uv[0] = mat[4];
+            self.uv[1] = mat[5];
         }
-        self.params[3] = LAYER_AFFINE_PARAM;
-        self.border = [mat[0], mat[1], mat[2], mat[3]];
-        self.uv[0] = mat[4];
-        self.uv[1] = mat[5];
         self
     }
 
@@ -453,13 +476,15 @@ impl Instance {
     /// `fill[0..3] = [h20, h21, h22]` (preserving `fill[3]` for layer opacity).
     #[inline]
     pub fn perspective(mut self, h: [f32; 9]) -> Self {
-        self.params[3] = crate::homography::LAYER_PERSPECTIVE_PARAM;
-        self.border = [h[0], h[1], h[3], h[4]];
-        self.uv[0] = h[2];
-        self.uv[1] = h[5];
-        self.fill[0] = h[6];
-        self.fill[1] = h[7];
-        self.fill[2] = h[8];
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            self.params[3] = crate::homography::LAYER_PERSPECTIVE_PARAM;
+            self.border = [h[0], h[1], h[3], h[4]];
+            self.uv[0] = h[2];
+            self.uv[1] = h[5];
+            self.fill[0] = h[6];
+            self.fill[1] = h[7];
+            self.fill[2] = h[8];
+        }
         self
     }
 
@@ -557,7 +582,15 @@ impl Instance {
                 (lo0, lo1, hi0, hi1)
             }
         };
-        (x0.max(self.clip[0]), y0.max(self.clip[1]), x1.min(self.clip[2]), y1.min(self.clip[3]))
+        let c = self.clip;
+        if !(x1 > x0 && y1 > y0 && c[2] > c[0] && c[3] > c[1]) {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let (ox0, oy0, ox1, oy1) = (x0.max(c[0]), y0.max(c[1]), x1.min(c[2]), y1.min(c[3]));
+        if !(ox1 > ox0 && oy1 > oy0) {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        (ox0, oy0, ox1, oy1)
     }
 
     /// Device-pixel bounds `[x0, y0, x1, y1]` this instance contributes to an enclosing isolated
