@@ -13,12 +13,13 @@ mod evict;
 mod fixed_wrap;
 mod split;
 pub use ascii::AsciiLine;
+pub(crate) use ascii::{AsciiFastBreak, scan_printable_or_tab, scan_printable_or_tab_mask};
 use ascii::{AsciiKern, AsciiShapePlan};
 pub(super) use ascii::{AsciiPairCache, advance_waiting_y, printable, printable_or_tab, tab_advance};
 #[cfg(test)]
 pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds};
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
-pub(super) use fixed_wrap::FixedWrapCfg;
+pub(crate) use fixed_wrap::FixedWrapCfg;
 #[cfg(test)]
 pub(super) use fixed_wrap::PROP_WRAP_MAX_BYTES;
 
@@ -258,10 +259,20 @@ impl TextSystem {
         let measured = (|| {
             let line = l.lines().next().filter(|_| l.lines().count() == 1)?;
             let m = line.metrics();
+            let line_height = m.line_height;
+            let over = m.baseline - m.block_min_coord;
+            let empty_line_height = empty
+                .get(0)
+                .map_or_else(|| style.line_px() * scale, |ln| ln.metrics().line_height);
             let box_bounds = [m.block_min_coord, m.block_max_coord];
             let caret_bounds = [m.block_min_coord.min(m.content_block_min_coord), m.block_max_coord.max(m.content_block_max_coord)];
             let mut runs = line.runs();
             let run = runs.next().filter(|_| runs.next().is_none())?;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            let is_platform_face = crate::fonts::platform_face::is_blob(run.font().blob.id());
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+            let is_platform_face = false;
+            let fast_table = raw_table.as_ref().map(|(table, _)| std::sync::Arc::clone(table));
             let kern = raw_table.as_ref()
                 .filter(|(table, _)| table.has_any_kerning())
                 .map(|(table, px_scale)| AsciiKern { table: std::sync::Arc::clone(table), px_scale: *px_scale });
@@ -292,8 +303,60 @@ impl TextSystem {
             advance.iter().all(|a| a.is_finite()).then(|| {
                 let (widest, narrowest) = (advance.iter().copied().fold(0.0, f32::max), advance.iter().copied().fold(f32::INFINITY, f32::min));
                 let fixed_pitch = (widest - narrowest).abs() <= 1e-4;
+                let fast_break = if !is_platform_face
+                    && fixed_pitch
+                    && narrowest > 0.0
+                    && kern.is_none()
+                    && l.shaped.quantize
+                    && l.shaped.span_preserve_ws(0)
+                {
+                    use crate::engine::ascii_table::PRINTABLE_MASK;
+                    match fast_table {
+                        Some(table) => {
+                            // `non_ascii_context_unsafe_mask` (e.g. `ccmp` `i`/`j` + combining
+                            // mark) cannot trigger inside a verified printable-ASCII/tab line
+                            // bounded by line breaks; `edge_context_unsafe_mask` stays zero when
+                            // there are no fallback pairs.
+                            let unconditional = (table.eligible_mask & PRINTABLE_MASK)
+                                == PRINTABLE_MASK
+                                && (table.fallback_first_mask == 0
+                                    || table.fallback_second_mask == 0)
+                                && !table.has_any_kerning();
+                            if unconditional {
+                                AsciiFastBreak::Unconditional
+                            } else if plan.is_none()
+                                && ((table.fallback_first_mask & (1_u128 << b' ')) != 0
+                                    || (table.fallback_second_mask & (1_u128 << b' ')) != 0)
+                            {
+                                AsciiFastBreak::Ineligible
+                            } else {
+                                AsciiFastBreak::Guarded(table)
+                            }
+                        }
+                        // `wasm32` `web-browser` `platform_face` is excluded above: Canvas measures
+                        // contextual prefixes, so equal isolated advances cannot prove
+                        // kerning/ligature parity.
+                        None => AsciiFastBreak::Ineligible,
+                    }
+                } else {
+                    AsciiFastBreak::Ineligible
+                };
                 let shape_plan = plan.filter(|p| (!fixed_pitch || kern.is_some()) && p.all_advances_positive());
-                Rc::new(AsciiLine { advance, widest, height: l.height(), box_bounds, caret_bounds, kern, shape_plan, fixed_pitch, empty })
+                Rc::new(AsciiLine {
+                    advance,
+                    widest,
+                    height: l.height(),
+                    line_height,
+                    over,
+                    empty_line_height,
+                    box_bounds,
+                    caret_bounds,
+                    kern,
+                    shape_plan,
+                    fast_break,
+                    fixed_pitch,
+                    empty,
+                })
             })
         })();
         let at_cap = self.ascii.len() >= 512;

@@ -88,7 +88,7 @@ impl AsciiPairTable {
 /// Pass-scoped lazy cache for an [`AsciiPairTable`], materialized once cumulative non-min-content
 /// scanned bytes reach [`PAIR_TABLE_MIN_BYTES`] and dropped when the layout pass returns.
 #[derive(Default)]
-pub(in crate::paragraphs) struct AsciiPairCache {
+pub(crate) struct AsciiPairCache {
     scanned_bytes: Cell<usize>,
     cell: OnceCell<Option<AsciiPairTable>>,
 }
@@ -116,6 +116,19 @@ impl AsciiPairCache {
         let table = self.cell.get()?.as_ref()?;
         Some(table.entries[(b1 - 0x20) as usize][(b2 - 0x20) as usize])
     }
+}
+
+/// HarfRust-audited eligibility for zero-shape 0-ULP streaming ASCII line breaking.
+pub(crate) enum AsciiFastBreak {
+    /// Unkerned fixed-pitch face where every printable ASCII byte is eligible with no GSUB
+    /// ligature or contextual fallback pairs.
+    Unconditional,
+    /// Unkerned fixed-pitch face with an `AsciiShapeTable` carrying partial `eligible_mask`
+    /// coverage or GSUB fallback/context masks; every line must pass
+    /// `AsciiShapeTable::can_shape`.
+    Guarded(std::sync::Arc<crate::engine::ascii_table::AsciiShapeTable>),
+    /// Not eligible for zero-shape streaming breaking (missing table, proportional, or kerned).
+    Ineligible,
 }
 
 /// Exact GPOS/kern lookup table and device-pixel scale (`font_size / upem`) for an [`AsciiLine`].
@@ -232,6 +245,12 @@ pub struct AsciiLine {
     /// The widest character's advance: a line this many times its length that fits needs no sum.
     pub(crate) widest: f32,
     pub height: f32,
+    /// Exact unrounded typographic line height of one shaped line (device px).
+    pub(crate) line_height: f32,
+    /// Distance from line top to alphabetic baseline (`baseline - block_min_coord`, device px).
+    pub(crate) over: f32,
+    /// Exact unrounded typographic line height of an empty line in this style (device px).
+    pub(crate) empty_line_height: f32,
     /// Line-box `[block_min_coord, block_max_coord]` of one shaped line (device px).
     pub(crate) box_bounds: [f32; 2],
     /// Caret/selection vertical bounds `[min, max]` of one shaped line (device px).
@@ -240,6 +259,8 @@ pub struct AsciiLine {
     pub(crate) kern: Option<AsciiKern>,
     /// Self-verified 0-ULP `AsciiShapeTable` plan for proportional (and kerned) faces.
     pub(crate) shape_plan: Option<AsciiShapePlan>,
+    /// HarfRust-audited eligibility for zero-shape streaming ASCII line breaking.
+    pub(crate) fast_break: AsciiFastBreak,
     /// True when every printable ASCII character has the same advance (a fixed-pitch face).
     pub fixed_pitch: bool,
     pub(in crate::paragraphs) empty: Rc<BrokenParagraph>,
@@ -261,10 +282,60 @@ pub(in crate::paragraphs) fn printable(s: &[u8]) -> bool {
     rem.iter().all(|b| (0x20..0x7f).contains(b))
 }
 
+/// Whether every byte of `s` is printable ASCII (`0x20..0x7f`) or `b'\t'`, returning
+/// `Some(has_tab)` on success (eight bytes at a time for tab-free chunks).
+#[inline]
+pub(crate) fn scan_printable_or_tab(s: &[u8]) -> Option<bool> {
+    let mut has_tab = false;
+    let (chunks, rem) = s.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
+        let low = w.wrapping_sub(0x2020_2020_2020_2020) & !w;
+        let high = w.wrapping_add(0x0101_0101_0101_0101) | w;
+        if (low | high) & 0x8080_8080_8080_8080 != 0 {
+            for b in c {
+                if b == b'\t' {
+                    has_tab = true;
+                } else if !(0x20..0x7f).contains(&b) {
+                    return None;
+                }
+            }
+        }
+    }
+    for &b in rem {
+        if b == b'\t' {
+            has_tab = true;
+        } else if !(0x20..0x7f).contains(&b) {
+            return None;
+        }
+    }
+    Some(has_tab)
+}
+
+/// Single-pass scan for `Guarded` tables: returns `Some((has_tab, used_mask))` when every byte of
+/// `s` is printable ASCII (`0x20..0x7f`) or `b'\t'` (folding `b'\t'` into `b' '` in
+/// `used_mask`), or `None` if any byte lies outside that set.
+#[inline]
+pub(crate) fn scan_printable_or_tab_mask(s: &[u8]) -> Option<(bool, u128)> {
+    let mut has_tab = false;
+    let mut mask = 0_u128;
+    for &b in s {
+        if (0x20..0x7f).contains(&b) {
+            mask |= 1_u128 << b;
+        } else if b == b'\t' {
+            has_tab = true;
+            mask |= 1_u128 << b' ';
+        } else {
+            return None;
+        }
+    }
+    Some((has_tab, mask))
+}
+
 /// Whether every byte of `s` is printable ASCII (`0x20..0x7f`) or `b'\t'`.
 #[inline]
 pub(in crate::paragraphs) fn printable_or_tab(s: &[u8]) -> bool {
-    s.iter().all(|&b| (0x20..0x7f).contains(&b) || b == b'\t')
+    scan_printable_or_tab(s).is_some()
 }
 
 /// Device-px advance of a single monospace `\t` widened to `fill` columns, matching
@@ -279,6 +350,25 @@ pub(in crate::paragraphs) fn tab_advance(cell: f32, scale: f32, fill: u32) -> f3
 }
 
 impl AsciiLine {
+    /// Whether `bytes` can use the zero-shape streaming ASCII line-breaking path with 0-ULP
+    /// `harfrust` parity (matching [`crate::engine::ascii_table::AsciiShapeTable::can_shape`]).
+    #[inline]
+    pub(crate) fn can_fast_break(
+        &self,
+        bytes: &[u8],
+        used_mask: u128,
+        text_is_plain_ascii: bool,
+        whole_text: bool,
+    ) -> bool {
+        match &self.fast_break {
+            AsciiFastBreak::Unconditional => true,
+            AsciiFastBreak::Guarded(table) => {
+                table.can_shape(bytes, used_mask, text_is_plain_ascii, whole_text)
+            }
+            AsciiFastBreak::Ineligible => false,
+        }
+    }
+
     /// Exact device-px advance of printable ASCII byte `b` followed by `next` in LTR order,
     /// matching `emit_clean_ascii_slice` bit-for-bit when a verified `AsciiShapePlan` is present.
     #[doc(hidden)]

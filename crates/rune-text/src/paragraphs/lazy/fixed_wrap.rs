@@ -18,8 +18,8 @@ pub(in crate::paragraphs) const PROP_WRAP_MAX_BYTES: usize = 2_048;
 /// Configuration for exact deferred printable-ASCII line breaking (fixed-pitch with `\t`, or
 /// `AsciiShapeTable`-verified proportional printable ASCII without `\t`).
 #[derive(Clone, Copy, Debug)]
-pub(in crate::paragraphs) struct FixedWrapCfg {
-    pub(in crate::paragraphs) max_width: f32,
+pub(crate) struct FixedWrapCfg {
+    pub(crate) max_width: f32,
     pub(in crate::paragraphs) scale: f32,
     pub(in crate::paragraphs) mono_style: bool,
     pub(in crate::paragraphs) tab_columns: u8,
@@ -38,11 +38,11 @@ pub(in crate::paragraphs) struct FixedWrapMetrics {
 
 /// One visual line emitted while breaking a single `\n`-free source line.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::paragraphs) struct FixedVisualLine {
+pub(crate) struct FixedVisualLine {
     /// Byte start relative to the source line.
-    pub(in crate::paragraphs) start: usize,
+    pub(crate) start: usize,
     /// Byte end relative to the source line.
-    pub(in crate::paragraphs) end: usize,
+    pub(crate) end: usize,
     /// Logical column (counting tabs from the source-line start, never reset on soft wrap) at `start`.
     pub(in crate::paragraphs) start_col: u32,
     /// Forward-summed line advance including trailing whitespace (device px).
@@ -115,7 +115,7 @@ impl FixedWrapCfg {
     /// either an unkerned fixed-pitch face (allowing `\t`) or carries a verified
     /// `AsciiShapePlan` (printable ASCII only, no `\t`, `<= PROP_WRAP_MAX_BYTES`).
     #[inline]
-    pub(in crate::paragraphs) fn from_ascii(
+    pub(crate) fn from_ascii(
         ascii: &AsciiLine,
         family: Family,
         scale: f32,
@@ -268,7 +268,7 @@ impl FixedWrapCfg {
 
     /// Streams each visual line of a validated printable-ASCII (plus `\t` when fixed-pitch) source
     /// line `bytes`, stopping early if `f` returns [`ControlFlow::Break`].
-    pub(in crate::paragraphs) fn for_each_visual_line<R>(
+    pub(crate) fn for_each_visual_line<R>(
         self,
         ascii: &AsciiLine,
         bytes: &[u8],

@@ -304,6 +304,7 @@ impl CodeEditor {
                     line_starts: None,
                 },
                 !pending,
+                edit.is_secure(),
             );
             let settled = confirmed
                 || (explicit_wrap_width.is_some()

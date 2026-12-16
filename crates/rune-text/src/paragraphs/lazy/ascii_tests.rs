@@ -10,7 +10,7 @@ use crate::engine::ascii_table::take_pair_delta_lookups;
 
 use super::ascii::PAIR_TABLE_MIN_BYTES;
 use super::super::*;
-use super::{AsciiKern, AsciiPairCache, take_pair_table_builds};
+use super::{AsciiFastBreak, AsciiKern, AsciiPairCache, take_pair_table_builds};
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
@@ -168,10 +168,14 @@ fn exhaustive_pair_matrix_and_negative_zero_match_zero_ulp() {
             advance: neg_zero_adv,
             widest: base_ascii.widest,
             height: base_ascii.height,
+            line_height: base_ascii.line_height,
+            over: base_ascii.over,
+            empty_line_height: base_ascii.empty_line_height,
             box_bounds: base_ascii.box_bounds,
             caret_bounds: base_ascii.caret_bounds,
             kern: Some(AsciiKern { table: Arc::clone(&kern.table), px_scale }),
             shape_plan: None,
+            fast_break: AsciiFastBreak::Ineligible,
             fixed_pitch: false,
             empty: Rc::clone(&base_ascii.empty),
         };

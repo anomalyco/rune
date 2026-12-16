@@ -24,7 +24,7 @@ impl CodeLayoutSnapshot {
         let starts = resolve_line_starts(source, opts.line_starts);
         let line_count = starts.len().max(1);
         let fold_map = FoldMap::new(line_count, folds);
-        Self::build_with_folds_inner(source, starts, fold_map, None, opts, true)
+        Self::build_with_folds_inner(source, starts, fold_map, None, opts, true, false)
     }
 
     pub(in crate::code_editor) fn build_with_folds_inner(
@@ -34,6 +34,7 @@ impl CodeLayoutSnapshot {
         byte_map: Option<FoldByteMap>,
         opts: CodeLayoutOptions<'_>,
         measure_rows: bool,
+        secure: bool,
     ) -> Self {
         let first_line = opts.first_line.max(1);
         let pad_y = if opts.pad_y.is_finite() { opts.pad_y.max(0.0) } else { 0.0 };
@@ -55,18 +56,12 @@ impl CodeLayoutSnapshot {
 
         let display = byte_map.display_text(source);
         let measurer = SnapshotMeasurer(rune::text::active_measurer());
-        let measured = if !measure_rows || display.is_empty() {
-            Vec::new()
-        } else {
+        let mut per_line_rows: Vec<Vec<MeasuredRow>> = Vec::new();
+        if measure_rows && !display.is_empty() && vis_count > 0 {
             let mut layout_opts = RichLayoutOptions::new().direction(Direction::Ltr);
             if wrap_width.is_some() && opts.wrap_anywhere {
                 layout_opts = layout_opts.wrap_anywhere();
             }
-            rune::text::measure_line_metrics_with(&display, opts.style, wrap_width, layout_opts)
-        };
-
-        let mut per_line_rows: Vec<Vec<MeasuredRow>> = Vec::new();
-        if !measured.is_empty() && vis_count > 0 {
             let disp_bytes = display.as_bytes();
             let disp_starts: Vec<usize> = vis_sources
                 .iter()
@@ -76,29 +71,37 @@ impl CodeLayoutSnapshot {
             let trailing_nl = disp_bytes.last() == Some(&b'\n');
             let last_disp = disp_starts[disp_starts.len() - 1];
             let mut vis_idx = 0usize;
-            for line in measured {
-                let start = line.range.start.min(disp_bytes.len());
-                let end = line.range.end.min(disp_bytes.len()).max(start);
-                if line.range.is_empty()
-                    && start == disp_bytes.len()
-                    && trailing_nl
-                    && last_disp < disp_bytes.len()
-                {
-                    continue;
-                }
-                while vis_idx + 1 < disp_starts.len() && disp_starts[vis_idx + 1] <= start {
-                    vis_idx += 1;
-                }
-                let src_start = source.floor_char_boundary(byte_map.display_to_source_byte(start));
-                let src_end = source
-                    .floor_char_boundary(byte_map.display_to_source_byte(end))
-                    .max(src_start);
-                per_line_rows[vis_idx].push(MeasuredRow {
-                    range: src_start..src_end,
-                    block_min: line.block_min,
-                    block_max: line.block_max,
-                });
-            }
+            rune::text::stream_line_metrics_with(
+                &display,
+                opts.style,
+                wrap_width,
+                layout_opts,
+                secure,
+                |line| {
+                    let start = line.range.start.min(disp_bytes.len());
+                    let end = line.range.end.min(disp_bytes.len()).max(start);
+                    if line.range.is_empty()
+                        && start == disp_bytes.len()
+                        && trailing_nl
+                        && last_disp < disp_bytes.len()
+                    {
+                        return;
+                    }
+                    while vis_idx + 1 < disp_starts.len() && disp_starts[vis_idx + 1] <= start {
+                        vis_idx += 1;
+                    }
+                    let src_start =
+                        source.floor_char_boundary(byte_map.display_to_source_byte(start));
+                    let src_end = source
+                        .floor_char_boundary(byte_map.display_to_source_byte(end))
+                        .max(src_start);
+                    per_line_rows[vis_idx].push(MeasuredRow {
+                        range: src_start..src_end,
+                        block_min: line.block_min,
+                        block_max: line.block_max,
+                    });
+                },
+            );
         }
 
         let mut prev_row_y = 0.0f32;
