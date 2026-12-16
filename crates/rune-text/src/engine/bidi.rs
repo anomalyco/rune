@@ -49,6 +49,10 @@ pub struct BidiResolver {
     all_chars: Vec<(char, BidiClass, BidiMirroringGlyph)>,
     initial_types: Vec<BidiClass>,
     types: Vec<BidiClass>,
+    fsi_rtl: Vec<u8>,
+    fsi_stack: Vec<u8>,
+    #[cfg(test)]
+    fsi_steps: usize,
     brackets: Vec<(usize, char, BidiMirroringGlyph)>,
     bracket_pairs: Vec<(usize, usize)>,
     runs: Vec<IsolatingRun>,
@@ -60,12 +64,22 @@ impl BidiResolver {
     #[inline]
     pub fn base_level(&self) -> BidiLevel { self.base_level }
 
+    #[cfg(test)]
+    #[inline]
+    fn fsi_steps(&self) -> usize { self.fsi_steps }
+
     pub fn clear(&mut self) {
         self.all_chars.clear();
         self.para_base_levels.clear();
         self.initial_types.clear();
         self.levels.clear();
         self.types.clear();
+        self.fsi_rtl.clear();
+        self.fsi_stack.clear();
+        #[cfg(test)]
+        {
+            self.fsi_steps = 0;
+        }
         self.brackets.clear();
         self.bracket_pairs.clear();
         self.runs.clear();
@@ -124,6 +138,12 @@ impl BidiResolver {
     fn resolve_paragraph(&mut self, p_start: usize, p_end: usize, base_direction: BaseDirection) -> BidiLevel {
         self.initial_types.clear();
         self.types.clear();
+        self.fsi_rtl.clear();
+        self.fsi_stack.clear();
+        #[cfg(test)]
+        {
+            self.fsi_steps = 0;
+        }
         self.brackets.clear();
         self.bracket_pairs.clear();
         self.runs.clear();
@@ -132,6 +152,7 @@ impl BidiResolver {
 
         let len = p_end - p_start;
         let mut needs_bidi = false;
+        let mut has_fsi = false;
         for local_i in 0..len {
             let (ch, ty, bracket) = self.all_chars[p_start + local_i];
             self.initial_types.push(ty);
@@ -139,6 +160,7 @@ impl BidiResolver {
                 self.brackets.push((local_i, ch, bracket));
             }
             needs_bidi |= (class_mask(ty) & BIDI_MASK) != 0;
+            has_fsi |= ty == BidiClass::FirstStrongIsolate;
         }
         let para_base = match base_direction {
             BaseDirection::Auto => default_level(&self.initial_types),
@@ -148,6 +170,9 @@ impl BidiResolver {
         if !needs_bidi && para_base.to_u8() == 0 {
             self.para_levels_scratch.resize(len, para_base);
             return para_base;
+        }
+        if has_fsi {
+            self.precompute_fsi_directions(len);
         }
         let saved_base = self.base_level;
         self.base_level = para_base;
@@ -179,6 +204,41 @@ impl BidiResolver {
         para_base
     }
 
+    /// UAX #9 X5c / P2–P3: precomputes the resolved direction (`1` = RTL, `0` = LTR) for every
+    /// `FirstStrongIsolate` in `self.initial_types[..len]` in one `O(N)` reverse pass.
+    fn precompute_fsi_directions(&mut self, len: usize) {
+        self.fsi_rtl.clear();
+        self.fsi_rtl.resize(len, 0);
+        self.fsi_stack.clear();
+        #[cfg(test)]
+        {
+            self.fsi_steps = 0;
+        }
+        let mut cur_rtl = 0_u8;
+        for i in (0..len).rev() {
+            #[cfg(test)]
+            {
+                self.fsi_steps += 1;
+            }
+            match self.initial_types[i] {
+                BidiClass::PopDirectionalIsolate => {
+                    self.fsi_stack.push(cur_rtl);
+                    cur_rtl = 0;
+                }
+                BidiClass::FirstStrongIsolate => {
+                    self.fsi_rtl[i] = cur_rtl;
+                    cur_rtl = self.fsi_stack.pop().unwrap_or(0);
+                }
+                BidiClass::LeftToRightIsolate | BidiClass::RightToLeftIsolate => {
+                    cur_rtl = self.fsi_stack.pop().unwrap_or(0);
+                }
+                BidiClass::LeftToRight => cur_rtl = 0,
+                BidiClass::RightToLeft | BidiClass::ArabicLetter => cur_rtl = 1,
+                _ => {}
+            }
+        }
+    }
+
     fn resolve_explicit_levels(&mut self) {
         let (base, len) = (self.base_level, self.types.len());
         self.para_levels_scratch.clear();
@@ -192,8 +252,8 @@ impl BidiResolver {
             let m = class_mask(t);
             if (m & EXPLICIT_MASK) != 0 {
                 let is_iso = (m & ISOLATE_MASK) != 0;
-                let is_rtl = if t == BidiClass::FirstStrongIsolate && i + 1 < len {
-                    default_level_until_pdi(&self.types[i + 1..]) == 1
+                let is_rtl = if t == BidiClass::FirstStrongIsolate {
+                    self.fsi_rtl.get(i).copied() == Some(1)
                 } else {
                     (m & RTL_MASK) != 0
                 };
@@ -269,7 +329,7 @@ impl BidiResolver {
             while run.start < run.end && is_removed_by_x9(self.types[run.start]) { run.start += 1; }
             while run.end > run.start && is_removed_by_x9(self.types[run.end - 1]) { run.end -= 1; }
             if run.start == run.end { continue; }
-            run.starts_with_pdi = self.types[run.start] == BidiClass::PopDirectionalIsolate;
+            run.starts_with_pdi = self.initial_types[run.start] == BidiClass::PopDirectionalIsolate;
             let prev_lvl = (0..run.start).rev()
                 .find(|&i| !is_removed_by_x9(self.types[i]))
                 .map_or(self.base_level, |i| self.para_levels_scratch[i]);
@@ -378,6 +438,8 @@ impl BidiResolver {
     }
 
     fn apply_l1(&mut self, len: usize) {
+        // UAX #9 L1 rules 1–3: reset segment/paragraph separators and immediately preceding
+        // whitespace, isolate initiators, and PDIs (skipping X9-removed formatting/BN).
         for i in 0..len {
             let t = self.initial_types[i];
             if t == BidiClass::SegmentSeparator || t == BidiClass::ParagraphSeparator {
@@ -387,8 +449,6 @@ impl BidiResolver {
                     if is_removed_by_x9(jt) { continue; }
                     if is_l1_resettable(jt) { self.para_levels_scratch[j] = self.base_level; } else { break; }
                 }
-            } else if is_removed_by_x9(t) {
-                self.para_levels_scratch[i] = if i == 0 { self.base_level } else { self.para_levels_scratch[i - 1] };
             }
         }
         // UAX #9 L1 rule 4: trailing whitespace, isolate initiators, and PDIs at paragraph end
@@ -397,6 +457,13 @@ impl BidiResolver {
             let t = self.initial_types[i];
             if is_removed_by_x9(t) { continue; }
             if is_l1_resettable(t) { self.para_levels_scratch[i] = self.base_level; } else { break; }
+        }
+        // UAX #9 X9 / L1: inherit X9-removed formatting and BN levels in a separate forward pass
+        // after all separator and paragraph-end resets have settled.
+        for i in 0..len {
+            if is_removed_by_x9(self.initial_types[i]) {
+                self.para_levels_scratch[i] = if i == 0 { self.base_level } else { self.para_levels_scratch[i - 1] };
+            }
         }
     }
 }
@@ -491,21 +558,6 @@ fn default_level(types: &[BidiClass]) -> BidiLevel {
     BidiLevel::new(0)
 }
 
-fn default_level_until_pdi(types: &[BidiClass]) -> u8 {
-    let mut iso = 0_u32;
-    for &ty in types {
-        match ty {
-            BidiClass::RightToLeftIsolate | BidiClass::LeftToRightIsolate | BidiClass::FirstStrongIsolate => iso += 1,
-            BidiClass::PopDirectionalIsolate if iso > 0 => iso -= 1,
-            BidiClass::PopDirectionalIsolate => return 0,
-            BidiClass::LeftToRight if iso == 0 => return 0,
-            BidiClass::RightToLeft | BidiClass::ArabicLetter if iso == 0 => return 1,
-            _ => {}
-        }
-    }
-    0
-}
-
 #[inline] const fn next_even(l: BidiLevel) -> BidiLevel { BidiLevel::new((l.to_u8() + 2) & !1) }
 #[inline] const fn next_odd(l: BidiLevel) -> BidiLevel { BidiLevel::new((l.to_u8() + 1) | 1) }
 #[inline] const fn type_from_level(l: BidiLevel) -> BidiClass { if l.is_rtl() { BidiClass::RightToLeft } else { BidiClass::LeftToRight } }
@@ -581,3 +633,7 @@ impl BracketStack {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "bidi_tests.rs"]
+mod tests;
