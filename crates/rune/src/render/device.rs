@@ -193,9 +193,19 @@ impl Gpu {
         rune_gpu::Dx12SwapchainKind::DxgiFromVisual.with_env()
     }
 
-    /// Active DX12 shader compiler: full-path `dxcompiler.dll` beside the executable, else FXC.
+    /// Active DX12 shader compiler: full-path `dxcompiler.dll` beside the executable on Windows,
+    /// else FXC (returned directly outside Windows without calling `dx12_compiler::pick`).
     #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
-    pub(crate) fn dx12_compiler() -> rune_gpu::Dx12Compiler { crate::gpu::dx12_compiler::pick() }
+    pub(crate) fn dx12_compiler() -> rune_gpu::Dx12Compiler {
+        #[cfg(target_os = "windows")]
+        {
+            crate::gpu::dx12_compiler::pick()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            rune_gpu::Dx12Compiler::Fxc
+        }
+    }
 
     /// Whether this process has fallen back from direct Linux Vulkan driver loading to an
     /// unlimited instance with all installed drivers.
