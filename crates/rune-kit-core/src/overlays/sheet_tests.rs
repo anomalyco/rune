@@ -2,8 +2,8 @@ use std::cell::Cell;
 
 use rune::a11y::{Action as Ak, ActionData};
 use rune::{
-    Cx, El, Env, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, TouchPhase, col, el, row,
-    text,
+    Cx, Direction, El, Env, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, TouchPhase, col,
+    el, row, text,
 };
 
 use super::{
@@ -563,4 +563,110 @@ fn landscape_sheet_insets_content_for_horizontal_safe_area() {
     let bare_fill = elem(&rt_bare, "body-fill");
     assert_near(bare_fill.rect[0], 83.0, "custom padded body child left");
     assert_near(bare_fill.rect[0] + bare_fill.rect[2], 844.0 - 42.0, "custom padded body child right");
+}
+
+#[test]
+fn landscape_sheet_preserves_physical_safe_area_insets_in_rtl() {
+    struct RtlSafeApp {
+        sheet: SheetState,
+        rtl: bool,
+    }
+
+    fn rtl_safe_view(s: &RtlSafeApp, cx: &mut Cx<RtlSafeApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        Sheet::new("land-rtl", &s.sheet)
+            .desktop_presentation(SheetDesktopPresentation::Sheet)
+            .reduced_motion(true)
+            .title("Share document")
+            .description("Choose who can view this file")
+            .close_button(true)
+            .child(el().key("body-fill").w_full().h(32.0))
+            .footer(
+                row().child(
+                    Button::new("Done").on_press(|_: &mut RtlSafeApp| {}).build(&k).key("done-btn"),
+                ),
+            )
+            .bind(|s: &mut RtlSafeApp| &mut s.sheet)
+            .build(&k, cx, &mut layer);
+        let tree = root(col().w_full().h_full(), layer);
+        if s.rtl { tree.dir(Direction::Rtl) } else { tree }
+    }
+
+    let step = |rt: &mut Runtime<RtlSafeApp>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    };
+    let assert_within = |r: [f32; 4], safe_left: f32, safe_right: f32, label: &str| {
+        assert!(
+            r[0] > safe_left,
+            "{label} left {} does not stay strictly inside safe_left {safe_left}",
+            r[0]
+        );
+        assert!(
+            r[0] + r[2] < 844.0 - safe_right,
+            "{label} right {} does not stay strictly inside safe_right {safe_right}",
+            r[0] + r[2]
+        );
+    };
+    let assert_rtl_left_notch = |rt: &Runtime<RtlSafeApp>| {
+        let panel = elem(rt, &sheet_key("land-rtl"));
+        let grabber = elem(rt, &sheet_grabber_key("land-rtl"));
+        let pill = elem(rt, "pill");
+        assert_near(panel.rect[0], 0.0, "panel starts at left viewport edge");
+        assert_near(panel.rect[2], 844.0, "panel spans full viewport width");
+        assert_near(grabber.rect[0], 0.0, "grabber starts at left viewport edge");
+        assert_near(grabber.rect[2], 844.0, "grabber spans full viewport width");
+        assert_near(pill.rect[0] + pill.rect[2] * 0.5, 422.0, "grabber pill stays centered");
+        assert_eq!(elem(rt, "header").inset, [75.0, 4.0, 34.0, 8.0]);
+        assert_eq!(elem(rt, "body").inset, [75.0, 4.0, 34.0, 16.0]);
+        assert_eq!(elem(rt, "footer").inset, [75.0, 12.0, 34.0, 33.0]);
+        let fill = elem(rt, "body-fill");
+        assert_near(fill.rect[0], 75.0, "RTL body child physical left inset");
+        assert_near(fill.rect[0] + fill.rect[2], 844.0 - 34.0, "RTL body child physical right inset");
+        assert_within(fill.rect, 59.0, 18.0, "RTL body-fill");
+        let close = elem(rt, "close");
+        let done = elem(rt, "done-btn");
+        assert_within(close.rect, 59.0, 18.0, "RTL close");
+        assert_within(done.rect, 59.0, 18.0, "RTL done-btn");
+        assert!(close.rect[0] < 422.0, "RTL close button stays mirrored to physical left: {:?}", close.rect);
+        assert!(done.rect[0] < 422.0, "RTL done button stays mirrored to physical left: {:?}", done.rect);
+    };
+
+    let mut sheet = SheetState::new();
+    drop(sheet.open_at(SheetDetent::Large));
+    let mut rt = Runtime::new(
+        RtlSafeApp { sheet, rtl: true },
+        rtl_safe_view,
+        (844.0, 390.0),
+        Env::new(true, 1.0),
+    );
+    // Asymmetric landscape safe area (notch on physical left): [top, right, bottom, left].
+    rt.set_safe_area([0.0, 18.0, 21.0, 59.0]);
+    rt.frame(0.0);
+    assert_rtl_left_notch(&rt);
+    step(&mut rt);
+    assert_rtl_left_notch(&rt);
+
+    // Rotate 180 deg in RTL so the 59 pt notch moves to the physical right edge.
+    rt.set_safe_area([0.0, 59.0, 21.0, 18.0]);
+    step(&mut rt);
+    assert_eq!(elem(&rt, "header").inset, [34.0, 4.0, 75.0, 8.0]);
+    assert_eq!(elem(&rt, "body").inset, [34.0, 4.0, 75.0, 16.0]);
+    assert_eq!(elem(&rt, "footer").inset, [34.0, 12.0, 75.0, 33.0]);
+    let fill_rot = elem(&rt, "body-fill");
+    assert_near(fill_rot.rect[0], 34.0, "rotated RTL body child physical left inset");
+    assert_near(fill_rot.rect[0] + fill_rot.rect[2], 844.0 - 75.0, "rotated RTL body child physical right inset");
+    assert_within(fill_rot.rect, 18.0, 59.0, "rotated RTL body-fill");
+    assert_within(elem(&rt, "close").rect, 18.0, 59.0, "rotated RTL close");
+    assert_within(elem(&rt, "done-btn").rect, 18.0, 59.0, "rotated RTL done-btn");
+
+    // Flipping direction back to LTR without changing safe_area keeps the same physical insets.
+    rt.update(|s, _| s.rtl = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(elem(&rt, "header").inset, [34.0, 4.0, 75.0, 8.0]);
+    assert_eq!(elem(&rt, "body").inset, [34.0, 4.0, 75.0, 16.0]);
+    assert_eq!(elem(&rt, "footer").inset, [34.0, 12.0, 75.0, 33.0]);
+    assert!(elem(&rt, "close").rect[0] > 422.0, "LTR close button returns to physical right");
 }
