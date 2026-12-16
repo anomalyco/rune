@@ -584,7 +584,7 @@ pub(super) fn resolve_const_types<'a>(
 ) -> Result<HashMap<&'a str, Type>, WgslError> {
     detect_const_cycles(&ast.consts)?;
     let empty_fns: HashMap<&str, FnSig> = HashMap::new();
-    let empty_globals: HashMap<&str, Binding> = HashMap::new();
+    let empty_globals: HashMap<&str, (usize, Binding)> = HashMap::new();
     let const_lookup = |n: &str| ctx.consts.get(n).copied();
     let mut const_only: HashMap<&'a str, Type> = HashMap::new();
     for c in &ast.consts {

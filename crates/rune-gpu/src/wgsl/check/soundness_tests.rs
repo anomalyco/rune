@@ -354,3 +354,133 @@ fn direct_validate_module_rejects_excessive_ast_depth() {
     validate_module(ok_mod, WgslCapabilities::empty())
         .expect("64-deep synthetic AST within MAX_CHECK_DEPTH must pass");
 }
+
+#[test]
+fn disjoint_entry_points_may_share_group_and_binding() {
+    let compute = r#"
+@group(0) @binding(0) var<uniform> a: vec4<f32>;
+@group(0) @binding(0) var<storage, read> b: array<u32>;
+@group(0) @binding(0) var<uniform> unused_c: vec4<f32>;
+@group(0) @binding(1) var<uniform> shared_u: vec4<f32>;
+fn read_b() -> u32 { return b[0u]; }
+fn dead_helper() -> f32 { return unused_c.x; }
+@compute @workgroup_size(1) fn ep_a() { _ = a.x + shared_u.x; }
+@compute @workgroup_size(1) fn ep_b() { _ = read_b(); _ = shared_u.y; }
+"#;
+    parse_and_validate(compute)
+        .expect("disjoint compute entry points and unused globals may reuse @group/@binding");
+
+    let render = r#"
+@group(1) @binding(2) var<uniform> vs_u: vec4<f32>;
+@group(1) @binding(2) var<uniform> fs_u: vec4<f32>;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vs_u; }
+@fragment fn fs() -> @location(0) vec4<f32> { return fs_u; }
+"#;
+    parse_and_validate(render)
+        .expect("disjoint vertex and fragment entry points may reuse @group/@binding");
+}
+
+#[test]
+fn single_entry_point_reaching_duplicate_group_binding_is_rejected() {
+    let direct = r#"
+@group(0) @binding(0) var<uniform> first: vec4<f32>;
+@group(0) @binding(0) var<uniform> second: vec4<f32>;
+@compute @workgroup_size(1) fn ep_direct() { _ = first.x + second.x; }
+"#;
+    let err = parse_and_validate(direct).expect_err("direct duplicate binding must fail");
+    assert_eq!(
+        err.message,
+        "duplicate @group(0) @binding(0) on 'second' (also used by 'first' in entry point 'ep_direct')"
+    );
+    assert!(err.span.is_some(), "collision error must retain source span: {err}");
+
+    let transitive = r#"
+@group(2) @binding(3) var<uniform> first: vec4<f32>;
+@group(2) @binding(3) var<storage, read_write> second: array<u32>;
+fn leaf() { second[0u] += 1u; }
+fn mid() { leaf(); }
+@compute @workgroup_size(1) fn ep_trans() { _ = first.x; mid(); }
+"#;
+    let err = parse_and_validate(transitive).expect_err("transitive duplicate binding must fail");
+    assert_eq!(
+        err.message,
+        "duplicate @group(2) @binding(3) on 'second' (also used by 'first' in entry point 'ep_trans')"
+    );
+
+    let place_ops = r#"
+@group(0) @binding(1) var<storage, read_write> p_buf: u32;
+@group(0) @binding(1) var<storage, read_write> q_buf: u32;
+fn take_ptr(p: ptr<storage, u32, read_write>) { *p = 1u; }
+@compute @workgroup_size(1) fn ep_ptr() { take_ptr(&p_buf); q_buf++; }
+"#;
+    let err = parse_and_validate(place_ops).expect_err("addr-of and incr duplicate binding must fail");
+    assert_eq!(
+        err.message,
+        "duplicate @group(0) @binding(1) on 'q_buf' (also used by 'p_buf' in entry point 'ep_ptr')"
+    );
+}
+
+#[test]
+fn shadowed_param_or_local_does_not_trigger_false_binding_conflict() {
+    let shadowed = r#"
+@group(0) @binding(0) var<uniform> first: vec4<f32>;
+@group(0) @binding(0) var<uniform> second: vec4<f32>;
+fn helper_param(first: f32) -> f32 { return first; }
+fn helper_local() -> f32 { let first = 2.0; return first; }
+fn uses_first() -> f32 { return first.x; }
+@compute @workgroup_size(1)
+fn ep_param(@builtin(local_invocation_index) first: u32) {
+    _ = f32(first) + second.x;
+}
+@compute @workgroup_size(1)
+fn ep_local() {
+    _ = helper_param(1.0) + helper_local() + second.y;
+    {
+        let first = 3.0;
+        _ = first;
+    }
+}
+@compute @workgroup_size(1)
+fn ep_fn_shadow(@builtin(local_invocation_index) uses_first: u32) {
+    _ = f32(uses_first) + second.x;
+}
+"#;
+    parse_and_validate(shadowed)
+        .expect("shadowed parameter or local must not count as referencing the outer global");
+
+    let init_ref = r#"
+@group(0) @binding(0) var<uniform> first: vec4<f32>;
+@group(0) @binding(0) var<uniform> second: vec4<f32>;
+@compute @workgroup_size(1) fn ep_init_ref() {
+    let first = first.x;
+    _ = first + second.x;
+}
+"#;
+    let err = parse_and_validate(init_ref)
+        .expect_err("reading outer global in shadowing initializer must still conflict");
+    assert_eq!(
+        err.message,
+        "duplicate @group(0) @binding(0) on 'second' (also used by 'first' in entry point 'ep_init_ref')"
+    );
+}
+
+#[test]
+fn duplicate_global_names_and_duplicate_binding_attrs_are_rejected() {
+    let bad_cases = [
+        ("dup global", "var<private> g: u32; var<private> g: u32;", "duplicate global"),
+        ("global vs scalar const", "const g = 1u; var<private> g: u32;", "duplicate global"),
+        ("global vs composite const", "const g = vec2<u32>(1u, 2u); var<private> g: u32;", "duplicate global"),
+        ("global vs override", "override g: u32 = 1u; var<private> g: u32;", "duplicate global"),
+        ("global vs struct", "struct g { x: u32, } var<private> g: u32;", "duplicate global"),
+        ("global vs alias", "alias g = u32; var<private> g: u32;", "duplicate global"),
+        ("global vs fn", "var<private> g: u32; fn g() {}", "duplicate function"),
+        ("dup @group", "@group(0) @group(0) @binding(0) var<uniform> u: u32;", "duplicate @group"),
+        ("dup @binding", "@group(0) @binding(0) @binding(1) var<uniform> u: u32;", "duplicate @binding"),
+    ];
+    for (label, src, expected) in bad_cases {
+        let Err(err) = parse_and_validate(src) else {
+            panic!("{label}: expected validation error for:\n{src}");
+        };
+        assert!(err.message.contains(expected), "{label}: unexpected error: {err}");
+    }
+}
