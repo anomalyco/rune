@@ -2567,6 +2567,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-base64"
+version = "0.1.0"
+
+[[package]]
 name = "rune-cli"
 version = "0.0.1"
 dependencies = [
