@@ -9,6 +9,7 @@ use crate::color::{Colr, Cpal};
 use crate::error::FontError;
 use crate::glyf::GlyphScratch;
 use crate::gvar::Gvar;
+use crate::hint::{Gasp, has_hinting};
 use crate::hvar::Hvar;
 use crate::kern::{GposKern, Kern};
 use crate::latin::{AsciiCache, LatinKern};
@@ -307,6 +308,20 @@ impl<'a> FontRef<'a> {
     #[inline]
     pub fn has_cff(&self) -> bool {
         self.table_record(tags::CFF).is_some() || self.table_record(tags::CFF2).is_some()
+    }
+
+    /// Returns `true` when this face carries TrueType `glyf` outlines and embedded bytecode.
+    #[inline]
+    pub fn has_hinting(&self) -> bool {
+        has_hinting(self)
+    }
+
+    /// Parses the optional `gasp` grid-fitting and scan-conversion behavior table.
+    pub fn gasp(&self) -> Result<Option<Gasp<'a>>, FontError> {
+        match self.table_record(tags::GASP) {
+            None => Ok(None),
+            Some(_) => Gasp::parse(self.expect_table(tags::GASP)?).map(Some),
+        }
     }
 
     /// Parses the optional `CFF ` (version 1) outline table.

@@ -74,6 +74,11 @@ pub mod tags {
     pub const CMAP: Tag = Tag::new(*b"cmap");
     pub const LOCA: Tag = Tag::new(*b"loca");
     pub const GLYF: Tag = Tag::new(*b"glyf");
+    pub const FPGM: Tag = Tag::new(*b"fpgm");
+    pub const PREP: Tag = Tag::new(*b"prep");
+    pub const CVT: Tag = Tag::new(*b"cvt ");
+    pub const CVAR: Tag = Tag::new(*b"cvar");
+    pub const GASP: Tag = Tag::new(*b"gasp");
     pub const FVAR: Tag = Tag::new(*b"fvar");
     pub const AVAR: Tag = Tag::new(*b"avar");
     pub const HVAR: Tag = Tag::new(*b"HVAR");

@@ -7,6 +7,7 @@ use crate::be::{
 use crate::cff::CffScratch;
 use crate::error::FontError;
 use crate::gvar::{Gvar, GvarInput, GvarScratch, Point};
+use crate::hint::HintScratch;
 use crate::hvar::Hvar;
 use crate::metrics::{Head, Hmtx, Maxp};
 use crate::outline::{GlyphMetrics, OutlineSink, compute_bbox, emit_contours, points_x_min};
@@ -65,13 +66,14 @@ struct LoadedGlyph {
 /// Reusable scratch storage enabling zero-allocation glyph outline decoding after warmup.
 #[derive(Clone, Debug, Default)]
 pub struct GlyphScratch {
-    points: Vec<Point>,
-    contour_ends: Vec<usize>,
-    local_contour_ends: Vec<u16>,
-    flags: Vec<u8>,
+    pub(crate) points: Vec<Point>,
+    pub(crate) contour_ends: Vec<usize>,
+    pub(crate) local_contour_ends: Vec<u16>,
+    pub(crate) flags: Vec<u8>,
     components: Vec<Component>,
-    gvar: GvarScratch,
+    pub(crate) gvar: GvarScratch,
     pub(crate) cff: CffScratch,
+    pub(crate) hint: HintScratch,
 }
 
 impl GlyphScratch {
@@ -86,6 +88,7 @@ impl GlyphScratch {
             components: Vec::new(),
             gvar: GvarScratch::new(),
             cff: CffScratch::new(),
+            hint: HintScratch::new(),
         }
     }
 

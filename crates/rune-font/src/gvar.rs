@@ -8,11 +8,11 @@ use crate::error::FontError;
 use crate::var::has_non_zero_coords;
 
 const OFFSET_32_FLAG: u16 = 0x0001;
-const SHARED_POINT_NUMBERS: u16 = 0x8000;
-const COUNT_MASK: u16 = 0x0FFF;
-const EMBEDDED_PEAK_TUPLE: u16 = 0x8000;
-const INTERMEDIATE_REGION: u16 = 0x4000;
-const PRIVATE_POINT_NUMBERS: u16 = 0x2000;
+pub(crate) const SHARED_POINT_NUMBERS: u16 = 0x8000;
+pub(crate) const COUNT_MASK: u16 = 0x0FFF;
+pub(crate) const EMBEDDED_PEAK_TUPLE: u16 = 0x8000;
+pub(crate) const INTERMEDIATE_REGION: u16 = 0x4000;
+pub(crate) const PRIVATE_POINT_NUMBERS: u16 = 0x2000;
 const TUPLE_INDEX_MASK: u16 = 0x0FFF;
 
 const POINTS_ARE_WORDS: u8 = 0x80;
@@ -317,7 +317,7 @@ impl<'a> Gvar<'a> {
     }
 }
 
-fn tuple_scalar(
+pub(crate) fn tuple_scalar(
     axis_count: usize,
     peak_bytes: &[u8],
     intermediate: Option<(&[u8], &[u8])>,
@@ -372,7 +372,7 @@ fn tuple_scalar(
 }
 
 /// Reads packed point numbers from `cur` into `out`. Returns `Ok(true)` when "all points" (`0`).
-fn read_packed_points(
+pub(crate) fn read_packed_points(
     cur: &mut Cursor<'_>,
     max_points: usize,
     out: &mut Vec<u16>,
@@ -423,7 +423,7 @@ fn read_packed_points(
 }
 
 /// Reads `count` packed coordinate deltas from `cur` into `out`.
-fn read_packed_deltas(
+pub(crate) fn read_packed_deltas(
     cur: &mut Cursor<'_>,
     count: usize,
     out: &mut Vec<i32>,
