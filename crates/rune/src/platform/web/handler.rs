@@ -621,11 +621,13 @@ impl ApplicationHandler<Wake> for Browser {
                 let hidden = !self.shared.is_visible();
                 if let Some(window) = self.window.as_ref() { should_end |= r.poll_first_ready_fallback(window, now); }
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
+                let wake_rest = web_math::raf_wake::take_about_to_wait_rest_wake(&mut r.raf_wake);
                 let (rest_redraw, idle_reclaim) = if should_end {
                     (false, false)
                 } else if !covered {
                     r.reset_covered_trim();
-                    (r.step_rest(crate::window::RestEvent::Woke { now }), r.step_idle_surface_tick(now))
+                    let rest_redraw = wake_rest && r.step_rest(crate::window::RestEvent::Woke { now });
+                    (rest_redraw, r.step_idle_surface_tick(now))
                 } else {
                     if let Some(window) = self.window.as_ref() {
                         should_end |= r.flush_pending_unseen_rest(window);

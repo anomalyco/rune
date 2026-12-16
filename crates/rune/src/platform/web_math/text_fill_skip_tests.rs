@@ -312,8 +312,9 @@ impl FrameHost for MockWebTextFillHost {
         if active {
             Presented::clear_valid(&mut self.last_presented);
             self.frame_cap.note_unchanged_active(now);
-            self.step_rest(RestEvent::Woke { now });
-            self.step_rest(RestEvent::Drew { now, low: false });
+            for event in rest::after_draw_events(now, false) {
+                self.step_rest(event);
+            }
             if urgent {
                 self.frame_cap.clear_deferred();
                 self.redraw_requested = true;
@@ -401,8 +402,9 @@ impl FrameHost for MockWebTextFillHost {
             WebPresentedRecord::Clear => self.last_presented = None,
         }
         self.frame_cap.note_presented(self.step_at, submitted);
-        self.step_rest(RestEvent::Woke { now: self.step_at });
-        self.step_rest(RestEvent::Drew { now: self.step_at, low: false });
+        for event in rest::after_draw_events(submitted.max(self.step_at), false) {
+            self.step_rest(event);
+        }
         for id in self.rt.core_mut().take_after_presented() {
             self.rt.core_mut().answer_after_presented(id, crate::PresentedOutcome::Presented(None));
             self.after_presented_delivered += 1;

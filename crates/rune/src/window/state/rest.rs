@@ -58,6 +58,10 @@ pub(crate) enum Rest {
 pub(crate) enum RestEvent {
     /// A frame reached the screen at `now`; `low` is the system saying memory is low.
     Drew { now: Instant, low: bool },
+    /// Checks only `soft_due` for sustained drawing ([`RestEffect::TrimUnused`]) right after a
+    /// draw without transitioning to [`Rest::Idle`], even when `rest_after` is [`Duration::ZERO`].
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    CheckSustainedTrim { now: Instant },
     /// Hidden, minimised, or covered whole.
     Unseen,
     /// The loop woke at `now`.
@@ -149,6 +153,17 @@ pub(crate) fn step(state: &mut Rest, event: RestEvent) -> Effects<RestEffect> {
     step_with_delay(state, event, REST_AFTER)
 }
 
+/// Ordered post-draw events (`Drew`, then `CheckSustainedTrim`) for the end of an active frame.
+/// Stepping `Drew` first refreshes `due` so a slow frame or delayed rAF arriving at or past `due`
+/// does not emit [`RestEffect::GiveBackUnused`], while preserving `soft_due` so the trailing
+/// `CheckSustainedTrim` still emits [`RestEffect::TrimUnused`] once `now >= soft_due` without
+/// transitioning to [`Rest::Idle`] even when `rest_after` is [`Duration::ZERO`] (a subsequent
+/// [`RestEvent::Woke`] at `now >= due` still emits [`RestEffect::GiveBackUnused`]).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn after_draw_events(now: Instant, low: bool) -> [RestEvent; 2] {
+    [RestEvent::Drew { now, low }, RestEvent::CheckSustainedTrim { now }]
+}
+
 /// The one transition with a per-surface `rest_after` idle delay. A drawn frame sets the idle
 /// deadline afresh while keeping the sustained animation trim deadline (clamping to
 /// `PRESSED_AFTER.min(rest_after)` under low-memory pressure); the idle deadline passing gives
@@ -176,7 +191,9 @@ pub(crate) fn step_with_delay(
             *state = Rest::Idle;
             Effects::one(RestEffect::GiveBackUnused)
         }
-        (Rest::Drawing { due, soft_due }, E::Woke { now }) if now >= soft_due => {
+        (Rest::Drawing { due, soft_due }, E::Woke { now } | E::CheckSustainedTrim { now })
+            if now >= soft_due =>
+        {
             *state = Rest::Drawing { due, soft_due: now + SUSTAINED_TRIM_AFTER };
             Effects::one(RestEffect::TrimUnused)
         }
@@ -184,7 +201,11 @@ pub(crate) fn step_with_delay(
             *state = Rest::Rested;
             Effects::one(RestEffect::GiveBackAll)
         }
-        (Rest::Drawing { .. } | Rest::Idle | Rest::Rested, E::Woke { .. }) | (Rest::Rested, E::Unseen) => Effects::none(),
+        (
+            Rest::Drawing { .. } | Rest::Idle | Rest::Rested,
+            E::Woke { .. } | E::CheckSustainedTrim { .. },
+        )
+        | (Rest::Rested, E::Unseen) => Effects::none(),
     }
 }
 

@@ -407,7 +407,8 @@ impl InCanvasManager {
     }
 
     /// Steps `Rest` across all eligible in-canvas secondary windows: every started window for
-    /// `RestEvent::Unseen`, or every visible window for `RestEvent::Drew` / `RestEvent::Woke`.
+    /// `RestEvent::Unseen`, or every visible window for `RestEvent::Drew` / `RestEvent::Woke` /
+    /// `RestEvent::CheckSustainedTrim`.
     pub(crate) fn step_rest_windows(&mut self, event: RestEvent) -> InCanvasRestOutcome {
         let mut merged = InCanvasRestOutcome::default();
         let include_hidden = matches!(event, RestEvent::Unseen);

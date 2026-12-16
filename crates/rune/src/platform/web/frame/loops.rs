@@ -384,9 +384,7 @@ impl Running {
     pub(in crate::platform::web) fn step_rest(&mut self, event: RestEvent) -> bool {
         let _island = self.panic_target.enter();
         let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
-        if matches!(event, RestEvent::Drew { .. }) {
-            self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Pending;
-        }
+        web_math::raf_wake::note_web_rest_event(&mut self.raf_wake, event);
         let mut needs_redraw = false;
         for effect in crate::window::rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             needs_redraw |= match effect {
