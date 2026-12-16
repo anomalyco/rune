@@ -498,6 +498,14 @@ fn line_metrics_per_logical_line_in_budget(
         cached: cached.clone(),
     };
     if doc.estimated_bytes() <= budget {
+        // Re-read after measurement: cold-thread init and fallback face loads can bump font_epoch
+        // mid-call, so storing under the pre-measurement epoch would miss the next identical query.
+        let post_epoch = rune::text::font_epoch();
+        let (config, config_key) = if post_epoch == font_epoch {
+            (config, config_key)
+        } else {
+            (WrapRowsConfig { font_epoch: post_epoch, ..config }, hash_of((style, width_bits, wrap_anywhere, post_epoch)))
+        };
         let mut guard = caches.borrow_mut();
         let mut entries = guard
             .wrap_rows
@@ -505,7 +513,8 @@ fn line_metrics_per_logical_line_in_budget(
             .filter(|b| b.config == config)
             .map(|b| b.entries.clone())
             .unwrap_or_default();
-        if let Some(old_id) = replace_id
+        if post_epoch == font_epoch
+            && let Some(old_id) = replace_id
             && let Some(pos) = entries.iter().position(|e| e.identity() == old_id)
         {
             entries.remove(pos);

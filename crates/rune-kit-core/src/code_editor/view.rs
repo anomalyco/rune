@@ -93,6 +93,7 @@ impl CodeEditor {
 
         let mut spec = self.spec;
         spec.edit.sync_invariants();
+        spec.edit.set_line_home_end(self.line_home_end);
         let edit = &mut spec.edit;
 
         // Compute wrap width and gutter/active-line plan only when needed.
@@ -134,10 +135,10 @@ impl CodeEditor {
         let pad_x = self.surface.pad_x;
         let pad_y = self.surface.pad_y;
         let explicit_wrap_width = self.surface.wrap_width;
-        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
+        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(|| (gutter_caches_slot(), Rc::new(())));
         let site_key = gutter_slot
             .as_ref()
-            .map_or(base_site_key, |slot| slot.borrow_mut().claim_site_key(call_site_key, base_site_key));
+            .map_or(base_site_key, |(slot, pass)| slot.borrow_mut().claim_site_key(call_site_key, base_site_key, pass));
         let consumed_wrap = has_plan || self.surface.layout_handle.is_some();
 
         let mut used_wrap_width = None;
@@ -345,7 +346,6 @@ impl CodeEditor {
             .dir(Direction::Ltr)
             .w_full()
             .min_h(min_inner)
-            .line_home_end(self.line_home_end)
             .reveal_caret_on_focus(self.reveal_caret_on_focus)
             .spellcheck(self.spellcheck)
             .text_substitutions(rune::TextSubstitutions::NONE)
@@ -433,12 +433,25 @@ impl CodeEditor {
             let sel_for_key = self.on_selection.clone();
 
             with_some!(field: self.lens => on_edit_handler, self.on_submit => on_submit_handler);
-            if !read_only && let Some(lens) = lens_for_key {
+            let line_home_end = self.line_home_end;
+            if let Some(lens) = lens_for_key {
                 let composed = KeyHandler::from_erased(move |mut s, ev, tx| {
+                    // Sync `line_home_end` lazily on Home/End instead of setting
+                    // `El::line_home_end` (whose focus-sync override discards and re-measures
+                    // the initial frame and every fresh `TextEdit` replacement).
+                    if matches!(ev.key, rune::Key::Home | rune::Key::End)
+                        && let Some(e) = lens.try_call(s.reborrow())
+                        && e.line_home_end() != line_home_end
+                    {
+                        e.set_line_home_end(line_home_end);
+                    }
                     if let Some(hook) = &user_key
                         && hook.call(s.reborrow(), ev, tx)
                     {
                         return true;
+                    }
+                    if read_only {
+                        return false;
                     }
                     // `(content_revision, selection)` before the key, and whether it was handled.
                     // `handle_code_key` mutates only through `TextEdit` editing methods, so
@@ -505,6 +518,12 @@ impl CodeEditor {
             root = root.key(k_id);
         }
         if let Some((pending_rev, step_seq)) = syntax_pending {
+            let wake_key = rune::WakeKey::new(crate::syntax::hash_of((
+                "code_editor::syntax_tick",
+                site_key,
+                pending_rev,
+                step_seq,
+            )));
             root = root.child(
                 el().key(format!("syntax-tick-{pending_rev}-{step_seq}"))
                     .pin(Some(0.0), Some(0.0), None, None)
@@ -512,9 +531,14 @@ impl CodeEditor {
                     .transition(rune::Transition::none())
                     .inert()
                     .a11y_hidden()
-                    .on_layout_any(|_, tx| {
+                    .on_layout_any(move |_, tx| {
                         tx.instant();
-                        tx.wake_after(std::time::Duration::ZERO);
+                        tx.wake_after_key(wake_key, std::time::Duration::ZERO);
+                    })
+                    .on_drawn_layout_handler(rune::LayoutHandler::any(|_, tx| tx.live_only()))
+                    .on_unmount_any(move |tx| {
+                        tx.cancel_wake(wake_key);
+                        tx.live_only();
                     }),
             );
         }
@@ -535,7 +559,7 @@ impl CodeEditor {
 pub(super) fn attach_layout_observer(
     el: El,
     wrap: bool,
-    gutter_slot: Option<Rc<RefCell<GutterCaches>>>,
+    gutter_slot: Option<(Rc<RefCell<GutterCaches>>, Rc<()>)>,
     site_key: u64,
     call_site_key: u64,
     used_wrap_width: Option<f32>,
@@ -544,8 +568,8 @@ pub(super) fn attach_layout_observer(
     consumed_wrap: bool,
     layout_handle: Option<CodeLayoutHandle>,
 ) -> El {
-    if wrap && let Some(slot) = gutter_slot {
-        let mounted_pin = slot.borrow_mut().pin_wrap_width_for_call_site(site_key, call_site_key);
+    if wrap && let Some((slot, pass)) = gutter_slot {
+        let mounted_pin = slot.borrow_mut().pin_wrap_width_for_call_site(site_key, call_site_key, pass);
         el.on_layout_any_exact(move |rect, tx| {
             let _keep_alive = &mounted_pin;
             let has_valid_width = rect[2].is_finite() && rect[2] > 0.0;

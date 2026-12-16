@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::panic::Location;
+use std::rc::Rc;
 
 use rune::{Direction, El, TextStr, col, text};
 
@@ -194,10 +195,10 @@ impl<'a> CodeView<'a> {
             .has_collapsed()
             .then(|| fold_map.byte_map_with_starts(src, resolved_starts.as_deref().unwrap_or(&[])));
 
-        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
+        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(|| (gutter_caches_slot(), Rc::new(())));
         let site_key = gutter_slot
             .as_ref()
-            .map_or(call_site_key, |slot| slot.borrow_mut().claim_site_key(call_site_key, call_site_key));
+            .map_or(call_site_key, |(slot, pass)| slot.borrow_mut().claim_site_key(call_site_key, call_site_key, pass));
         let (resolved_wrap_width, wrap_confirmed, expected_gutter_w, pad_x2) = if consumed_wrap {
             let resolved = self.surface.resolve_wrap_width(
                 self.wrap,

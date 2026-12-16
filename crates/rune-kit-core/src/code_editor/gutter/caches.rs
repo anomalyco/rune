@@ -59,6 +59,26 @@ fn same_cached_geometry(a: CachedWrapWidth, b: CachedWrapWidth) -> bool {
         && a.pad_x2.to_bits() == b.pad_x2.to_bits()
 }
 
+/// Allocates the lowest reusable slot in `pins` whose prior pass token has been dropped
+/// (returning `(ordinal, live_count)`), so discarded same-commit measure retries never inflate
+/// sibling occupancy or shift ordinals.
+fn alloc_live_slot(pins: &mut Vec<Weak<()>>, pass: &Rc<()>) -> (u32, u32) {
+    let weak = Rc::downgrade(pass);
+    let ordinal = if let Some(pos) = pins.iter().position(|w| w.strong_count() == 0) {
+        pins[pos] = weak;
+        pos
+    } else {
+        let pos = pins.len();
+        pins.push(weak);
+        pos
+    };
+    while pins.last().is_some_and(|w| w.strong_count() == 0) {
+        pins.pop();
+    }
+    let live = pins.iter().filter(|w| w.strong_count() > 0).count() as u32;
+    (ordinal as u32, live)
+}
+
 /// Per-call-site occupancy and single-instance fallback so replacing a bound `TextEdit` in place
 /// (`s.code = TextEdit::new(...)`) or switching `A -> B -> resize B -> restore A` preserves the
 /// newest settled wrap width on a single-editor screen without leaking widths across 2+ siblings.
@@ -69,6 +89,7 @@ struct CallSiteSlot {
     cleared_seq: u64,
     last_single: Option<CachedWrapWidth>,
     last_pin: Option<Weak<WrapSiteState>>,
+    active_pins: Vec<Weak<()>>,
     ordinal_entries: Vec<Option<(CachedWrapWidth, Weak<WrapSiteState>)>>,
     generation: Rc<Cell<u64>>,
 }
@@ -94,7 +115,8 @@ impl CallSiteSlot {
 /// Strong-reference pin held by a mounted layout observer closure so [`GutterCaches::rest`] and
 /// `MAX_WRAP_WIDTHS` eviction drop only unmounted sites and never strand a mounted editor in
 /// `wrap_pending` when its layout rect stays unchanged.
-pub(crate) struct WrapWidthPin(#[allow(dead_code)] Rc<WrapSiteState>);
+#[allow(dead_code)]
+pub(crate) struct WrapWidthPin(Rc<WrapSiteState>, Rc<()>);
 
 #[inline]
 fn sanitize_chrome(v: f32) -> f32 {
@@ -116,7 +138,7 @@ pub(crate) struct GutterCaches {
     call_sites: HashMap<u64, CallSiteSlot, BuildHasherDefault<rune_motion::Fx>>,
     next_seq: u64,
     claim_gen: u64,
-    claimed_ordinals: HashMap<u64, u32, BuildHasherDefault<rune_motion::Fx>>,
+    claimed_ordinals: HashMap<u64, Vec<Weak<()>>, BuildHasherDefault<rune_motion::Fx>>,
     pub(super) wrap_rows: Budget<u64, WrapRowsBucket>,
     pub(super) active_drag: Option<ActiveGutterDrag>,
 }
@@ -165,6 +187,8 @@ impl GutterCaches {
                 slot.ordinal_entries.pop();
             }
             slot.ordinal_entries.shrink_to_fit();
+            slot.active_pins.clear();
+            slot.active_pins.shrink_to_fit();
         }
         self.call_sites.retain(|_, slot| slot.has_live_pin());
         self.call_sites.shrink_to_fit();
@@ -180,7 +204,7 @@ impl GutterCaches {
 
     /// Assigns a per-instance site key within the current runtime commit so sibling editors/views
     /// sharing a helper call site never collide.
-    pub(crate) fn claim_site_key(&mut self, _call_site: u64, base_site: u64) -> u64 {
+    pub(crate) fn claim_site_key(&mut self, _call_site: u64, base_site: u64, pass: &Rc<()>) -> u64 {
         let commit_gen = rune::runtime_commit_generation();
         if commit_gen == 0 {
             return base_site;
@@ -189,9 +213,8 @@ impl GutterCaches {
             self.claim_gen = commit_gen;
             self.claimed_ordinals.clear();
         }
-        let next = self.claimed_ordinals.entry(base_site).or_insert(0);
-        let ordinal = *next;
-        *next = next.saturating_add(1);
+        let pins = self.claimed_ordinals.entry(base_site).or_default();
+        let (ordinal, _) = alloc_live_slot(pins, pass);
         if ordinal == 0 {
             base_site
         } else {
@@ -199,7 +222,7 @@ impl GutterCaches {
         }
     }
 
-    fn touch_slot(&mut self, slot_key: u64, commit_gen: u64) -> u32 {
+    fn touch_slot(&mut self, slot_key: u64, commit_gen: u64, pass: &Rc<()>) -> u32 {
         if !self.call_sites.contains_key(&slot_key) && self.call_sites.len() >= MAX_WRAP_WIDTHS {
             self.call_sites.retain(|_, s| s.has_live_pin());
         }
@@ -210,6 +233,7 @@ impl GutterCaches {
             cleared_seq: 0,
             last_single: None,
             last_pin: None,
+            active_pins: Vec::new(),
             ordinal_entries: Vec::new(),
             generation: Rc::new(Cell::new(0)),
         });
@@ -217,9 +241,10 @@ impl GutterCaches {
             slot.prev_count = slot.current_count;
             slot.commit_gen = commit_gen;
             slot.current_count = 0;
+            slot.active_pins.clear();
         }
-        let ordinal = slot.current_count;
-        slot.current_count = slot.current_count.saturating_add(1);
+        let (ordinal, live_count) = alloc_live_slot(&mut slot.active_pins, pass);
+        slot.current_count = live_count;
         if slot.current_count > 1 {
             if slot.last_single.take().is_some() {
                 slot.bump_generation();
@@ -274,7 +299,7 @@ impl GutterCaches {
     /// Associates `site` with its stable mounted `layout_site` (and optional `model_site`)
     /// identity and tracks per-commit occupancy and ordinal so single-instance and sibling
     /// `.cache_key()` swaps resolve their own observed widths without cross-contaminating peers.
-    pub(crate) fn bind_layout_site(&mut self, site: u64, layout_site: u64, model_site: Option<u64>) {
+    pub(crate) fn bind_layout_site(&mut self, site: u64, layout_site: u64, model_site: Option<u64>, pass: &Rc<()>) {
         let state = self.ensure_site_state(site);
         state.layout_site.set(Some(layout_site));
         state.model_site.set(model_site);
@@ -282,16 +307,16 @@ impl GutterCaches {
         if commit_gen == 0 {
             return;
         }
-        let ordinal = self.touch_slot(layout_site, commit_gen);
+        let ordinal = self.touch_slot(layout_site, commit_gen, pass);
         state.layout_ordinal.set(ordinal);
         if let Some(ms) = model_site {
-            let _ = self.touch_slot(ms, commit_gen);
+            let _ = self.touch_slot(ms, commit_gen, pass);
         }
     }
 
     /// Pins `site` in the wrap-width table for the lifetime of a mounted layout observer, seeding
     /// or freshening from its mounted layout/model site's newest observation.
-    pub(crate) fn pin_wrap_width_for_call_site(&mut self, site: u64, call_site: u64) -> WrapWidthPin {
+    pub(crate) fn pin_wrap_width_for_call_site(&mut self, site: u64, call_site: u64, pass: Rc<()>) -> WrapWidthPin {
         let state = self.ensure_site_state(site);
         let fallback_site = state.layout_site.get().unwrap_or(call_site);
         let model_site = state.model_site.get();
@@ -318,7 +343,7 @@ impl GutterCaches {
             state.cached.set(Some(*entry));
             *pin = Rc::downgrade(&state);
         }
-        WrapWidthPin(state)
+        WrapWidthPin(state, pass)
     }
 
     /// Returns the cached text wrap width for `site`, adjusted in Taffy's exact subtraction order

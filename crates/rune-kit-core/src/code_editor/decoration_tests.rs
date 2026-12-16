@@ -305,6 +305,8 @@ fn code_editor_decorations_shift_across_ime_preedit_and_clear_when_masked_secure
     let base_wavy = find_by_style_and_color(&base_fills, DecorationStyle::Wavy, RED);
     assert_eq!(base_wavy.len(), 1);
     let base_x = base_wavy[0].rect[0];
+    // `frame_snapshot` suppresses GPU instance emission; run one GPU frame before checking instances.
+    rt.frame(0.0);
     assert_eq!(count_wavy_instances(&rt), 1);
 
     // Active IME preedit at byte 0 shifts the trailing decoration rightward.
