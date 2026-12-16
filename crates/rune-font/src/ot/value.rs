@@ -1,6 +1,8 @@
-use crate::be::{F2Dot14, i16_at, tail_at, u16_at};
+use alloc::vec::Vec;
+
+use crate::be::{F2Dot14, i16_at, tail_at, try_reserve, u16_at};
+use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
-use crate::ot::gsub::MAX_NESTING_DEPTH;
 use crate::ot::layout::{ATTACH_CURSIVE, ATTACH_MARK, ATTACH_NONE, GlyphInfo};
 
 const VF_X_PLACEMENT: u16 = 0x0001;
@@ -160,92 +162,128 @@ pub(crate) fn read_mark_record(
     Some((class, anchor))
 }
 
-/// Reverses an existing cursive attachment chain starting at `i` so it hangs off `new_parent`.
+/// Reverses an existing cursive attachment chain starting at `start` so it hangs off `new_parent`.
 pub(crate) fn reverse_cursive_minor_offset(
     glyphs: &mut [GlyphInfo],
-    i: usize,
+    start: usize,
     new_parent: usize,
-    depth: usize,
-) {
-    if depth >= MAX_NESTING_DEPTH || glyphs[i].attach_type != ATTACH_CURSIVE {
-        return;
+    stack: &mut Vec<(u32, u32, i32)>,
+) -> Result<(), FontError> {
+    stack.clear();
+    let mut cur = start;
+    while cur < glyphs.len() && glyphs[cur].attach_type == ATTACH_CURSIVE {
+        let chain = glyphs[cur].attach_chain;
+        if chain == 0 {
+            break;
+        }
+        glyphs[cur].attach_chain = 0;
+        let Ok(delta) = isize::try_from(chain) else {
+            break;
+        };
+        let Some(j) = cur.checked_add_signed(delta) else {
+            break;
+        };
+        let Some(neg_chain) = chain.checked_neg() else {
+            break;
+        };
+        if j >= glyphs.len() || j == new_parent {
+            break;
+        }
+        stack.try_reserve(1).map_err(|_| FontError::OutOfMemory)?;
+        stack.push((cur as u32, j as u32, neg_chain));
+        cur = j;
     }
-    let chain = glyphs[i].attach_chain;
-    if chain == 0 {
-        return;
+    while let Some((cur, j, neg_chain)) = stack.pop() {
+        let (cur, j) = (cur as usize, j as usize);
+        glyphs[j].y_offset = -glyphs[cur].y_offset;
+        glyphs[j].attach_chain = neg_chain;
+        glyphs[j].attach_type = ATTACH_CURSIVE;
     }
-    glyphs[i].attach_chain = 0;
-    let Ok(delta) = isize::try_from(chain) else {
-        return;
-    };
-    let Some(j) = i.checked_add_signed(delta) else {
-        return;
-    };
-    if j >= glyphs.len() || j == new_parent {
-        return;
-    }
-    reverse_cursive_minor_offset(glyphs, j, new_parent, depth + 1);
-    glyphs[j].y_offset = -glyphs[i].y_offset;
-    glyphs[j].attach_chain = -chain;
-    glyphs[j].attach_type = ATTACH_CURSIVE;
+    Ok(())
 }
 
-/// Resolves deferred cursive and mark attachment chains in visual glyph order (cycle-safe, zero-alloc).
-pub(crate) fn resolve_attachments(glyphs: &mut [GlyphInfo], is_rtl: bool) {
+/// Resolves deferred cursive and mark attachment chains in linear time and visual glyph order,
+/// reusing caller-owned scratch buffers (cycle-safe, no recursion depth limit).
+pub(crate) fn resolve_attachments(
+    glyphs: &mut [GlyphInfo],
+    is_rtl: bool,
+    adv_prefix: &mut Vec<(f64, f64)>,
+    stack: &mut Vec<(u32, u32, i32)>,
+) -> Result<(), FontError> {
+    if !glyphs.iter().any(|g| g.attach_type != ATTACH_NONE) {
+        return Ok(());
+    }
+    adv_prefix.clear();
+    let prefix_len = glyphs.len().checked_add(1).ok_or(FontError::OutOfMemory)?;
+    try_reserve(adv_prefix, prefix_len)?;
+    let (mut sx, mut sy) = (0.0f64, 0.0f64);
+    adv_prefix.push((0.0, 0.0));
+    for g in &*glyphs {
+        sx += g.x_advance as f64;
+        sy += g.y_advance as f64;
+        adv_prefix.push((sx, sy));
+    }
     if is_rtl {
         for i in (0..glyphs.len()).rev() {
             if glyphs[i].attach_type != ATTACH_NONE {
-                resolve_one(glyphs, i, 0);
+                resolve_one(glyphs, i, adv_prefix, stack)?;
             }
         }
     } else {
         for i in 0..glyphs.len() {
             if glyphs[i].attach_type != ATTACH_NONE {
-                resolve_one(glyphs, i, 0);
+                resolve_one(glyphs, i, adv_prefix, stack)?;
             }
         }
     }
+    Ok(())
 }
 
-fn resolve_one(glyphs: &mut [GlyphInfo], i: usize, depth: usize) {
-    if depth >= MAX_NESTING_DEPTH || glyphs[i].attach_type == ATTACH_NONE {
-        return;
+fn resolve_one(
+    glyphs: &mut [GlyphInfo],
+    start: usize,
+    adv_prefix: &[(f64, f64)],
+    stack: &mut Vec<(u32, u32, i32)>,
+) -> Result<(), FontError> {
+    stack.clear();
+    let mut cur = start;
+    while glyphs[cur].attach_type != ATTACH_NONE {
+        let kind = glyphs[cur].attach_type;
+        let chain = glyphs[cur].attach_chain;
+        glyphs[cur].attach_type = ATTACH_NONE;
+        glyphs[cur].attach_chain = 0;
+        let Ok(delta) = isize::try_from(chain) else {
+            break;
+        };
+        let Some(parent) = cur.checked_add_signed(delta) else {
+            break;
+        };
+        if parent >= glyphs.len() || parent == cur {
+            break;
+        }
+        stack.try_reserve(1).map_err(|_| FontError::OutOfMemory)?;
+        stack.push((cur as u32, parent as u32, kind as i32));
+        cur = parent;
     }
-    let kind = glyphs[i].attach_type;
-    let chain = glyphs[i].attach_chain;
-    glyphs[i].attach_type = ATTACH_NONE;
-    glyphs[i].attach_chain = 0;
-    let Ok(delta) = isize::try_from(chain) else {
-        return;
-    };
-    let Some(parent) = i.checked_add_signed(delta) else {
-        return;
-    };
-    if parent >= glyphs.len() || parent == i {
-        return;
-    }
-    resolve_one(glyphs, parent, depth + 1);
-    if kind == ATTACH_CURSIVE {
-        glyphs[i].y_offset += glyphs[parent].y_offset;
-    } else if kind == ATTACH_MARK {
-        glyphs[i].x_offset += glyphs[parent].x_offset;
-        glyphs[i].y_offset += glyphs[parent].y_offset;
-        if parent < i {
-            let (mut ax, mut ay) = (0.0f32, 0.0f32);
-            for g in &glyphs[parent..i] {
-                ax += g.x_advance;
-                ay += g.y_advance;
+    while let Some((cur, parent, kind)) = stack.pop() {
+        let (cur, parent, kind) = (cur as usize, parent as usize, kind as u8);
+        if kind == ATTACH_CURSIVE {
+            glyphs[cur].y_offset += glyphs[parent].y_offset;
+        } else if kind == ATTACH_MARK {
+            glyphs[cur].x_offset += glyphs[parent].x_offset;
+            glyphs[cur].y_offset += glyphs[parent].y_offset;
+            if parent < cur {
+                let ax = (adv_prefix[cur].0 - adv_prefix[parent].0) as f32;
+                let ay = (adv_prefix[cur].1 - adv_prefix[parent].1) as f32;
+                glyphs[cur].x_offset -= ax;
+                glyphs[cur].y_offset -= ay;
+            } else {
+                let ax = (adv_prefix[parent].0 - adv_prefix[cur].0) as f32;
+                let ay = (adv_prefix[parent].1 - adv_prefix[cur].1) as f32;
+                glyphs[cur].x_offset += ax;
+                glyphs[cur].y_offset += ay;
             }
-            glyphs[i].x_offset -= ax;
-            glyphs[i].y_offset -= ay;
-        } else {
-            let (mut ax, mut ay) = (0.0f32, 0.0f32);
-            for g in &glyphs[i..parent] {
-                ax += g.x_advance;
-                ay += g.y_advance;
-            }
-            glyphs[i].x_offset += ax;
-            glyphs[i].y_offset += ay;
         }
     }
+    Ok(())
 }

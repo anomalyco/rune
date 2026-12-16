@@ -7,7 +7,8 @@ use common::{
 };
 use rune_font::{
     AsciiCache, Cff, Cff2, Colr, Direction, F2Dot14, FeatureSetting, FontError, FontRef, GlyphId,
-    GposKern, Kern, LatinKern, Paint, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, lookup_flag,
+    GposKern, Kern, LatinKern, MAX_LOOKUP_OPS, Paint, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag,
+    lookup_flag,
     tags,
 };
 
@@ -708,4 +709,233 @@ fn p2_10_aliased_gpos_and_legacy_kern_bombs_finish_instantly_with_exact_values()
     pi16(&mut kern_aat, -99);
     let kaat = Kern::parse(&kern_aat).unwrap();
     assert_eq!(kaat.pair_value(GlyphId(1), GlyphId(2)), -25);
+}
+
+#[test]
+fn gpos_mark_to_base_and_lig_20k_mark_run_is_linear_and_exact() {
+    // 1=a(Base, adv 600), 2=f(Ligature, adv 800), 3=m(Mark, adv 2), 4=c(Component, adv 100).
+    let cd = classdef1(1, &[1, 2, 3, 4]);
+    let mut gdef = Vec::new();
+    for v in [1u16, 0, 12, 0, 0, 0] {
+        pu16(&mut gdef, v);
+    }
+    gdef.extend_from_slice(&cd);
+
+    // MarkToBase: mark 3 (20, 10) -> base 1 (150, 220).
+    let (cm, cb) = (cov1(&[3]), cov1(&[1]));
+    let mut ma = Vec::new();
+    for v in [1u16, 0, 6] {
+        pu16(&mut ma, v);
+    }
+    ma.extend_from_slice(&anchor1(20, 10));
+    let mut ba = Vec::new();
+    for v in [1u16, 4] {
+        pu16(&mut ba, v);
+    }
+    ba.extend_from_slice(&anchor1(150, 220));
+    let mut s4 = Vec::new();
+    for v in [1u16, 12, 18, 1, 24, 36] {
+        pu16(&mut s4, v);
+    }
+    for s in [cm.as_slice(), &cb, &ma, &ba] {
+        s4.extend_from_slice(s);
+    }
+
+    // MarkToLig: mark 3 (0, 0) -> lig 2 comp1 (300, 180) for untagged marks.
+    let s5 = mark_to_lig_sub(&[3], 2, &[(100, 120), (300, 180)]);
+    let gpos = build_layout(
+        &[(tags::MARK, &[0, 1])],
+        &[build_lookup(4, 0, None, &[&s4]), build_lookup(5, 0, None, &[&s5])],
+        None,
+    );
+    let mut tables = base_tables(
+        5,
+        &[('a', 1), ('f', 2), ('m', 3), ('c', 4)],
+        &[0, 600, 800, 2, 100],
+    );
+    tables.push((tags::GDEF, gdef));
+    tables.push((tags::GPOS, gpos));
+    let sfnt = build_sfnt(SFNT_TRUETYPE, tables);
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let mut buf = ShapeBuffer::new();
+
+    let n = 20_000usize;
+    let marks = "m".repeat(n);
+    let ltr_text = format!("ma{marks}f{marks}cm");
+    let p_ltr = ShapePlan::new(&font, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+    p_ltr.shape(&font, &ltr_text, &[], &mut buf).unwrap();
+    let g = buf.glyphs();
+    assert_eq!(g.len(), 2 * n + 5);
+    assert!(approx(g[0].x_offset, 0.0) && approx(g[0].y_offset, 0.0));
+    assert!(approx(g[1].x_offset, 0.0) && approx(g[1].y_offset, 0.0));
+    for k in 1..=n {
+        let bx = 130.0 - (600.0 + 2.0 * (k - 1) as f32);
+        assert!(approx(g[1 + k].x_offset, bx) && approx(g[1 + k].y_offset, 210.0));
+        let lx = 300.0 - (800.0 + 2.0 * (k - 1) as f32);
+        assert!(approx(g[2 + n + k].x_offset, lx) && approx(g[2 + n + k].y_offset, 180.0));
+    }
+    assert!(approx(g[2 + n].x_offset, 0.0) && approx(g[3 + 2 * n].x_offset, 0.0));
+    assert!(approx(g[4 + 2 * n].x_offset, 0.0) && approx(g[4 + 2 * n].y_offset, 0.0));
+
+    // Reuse `buf` in RTL to exercise `parent > cur` prefix-sum accumulation on the same 20k run.
+    let rtl_text = format!("a{marks}");
+    let p_rtl = ShapePlan::new(&font, tags::DFLT, None, Direction::Rtl, &[], &[]).unwrap();
+    p_rtl.shape(&font, &rtl_text, &[], &mut buf).unwrap();
+    let g = buf.glyphs();
+    assert_eq!(g.len(), n + 1);
+    for v in 0..n {
+        let want_x = 130.0 + 2.0 * (n - v) as f32;
+        assert!(approx(g[v].x_offset, want_x) && approx(g[v].y_offset, 210.0));
+    }
+    assert!(approx(g[n].x_offset, 0.0) && approx(g[n].y_offset, 0.0));
+}
+
+#[test]
+fn gpos_deep_cursive_chain_past_64_glyphs_propagates_full_offsets_and_reverses_cleanly() {
+    let c1 = cov1(&[1]);
+    let mut s3_same = Vec::new();
+    for v in [1u16, 10, 1, 16, 22] {
+        pu16(&mut s3_same, v);
+    }
+    s3_same.extend_from_slice(&c1);
+    s3_same.extend_from_slice(&anchor1(0, 0));
+    s3_same.extend_from_slice(&anchor1(500, 10));
+
+    let c12 = cov1(&[1, 2]);
+    let mut s3_rev = Vec::new();
+    for v in [1u16, 14, 2, 0, 22, 28, 0] {
+        pu16(&mut s3_rev, v);
+    }
+    s3_rev.extend_from_slice(&c12);
+    s3_rev.extend_from_slice(&anchor1(500, 10));
+    s3_rev.extend_from_slice(&anchor1(0, 3));
+
+    let gpos = build_layout(
+        &[
+            (Tag::new(*b"cfwd"), &[0]),
+            (Tag::new(*b"crev"), &[0, 1]),
+            (Tag::new(*b"crtl"), &[2]),
+        ],
+        &[
+            build_lookup(3, 0, None, &[&s3_same]),
+            build_lookup(3, lookup_flag::RIGHT_TO_LEFT, None, &[&s3_rev]),
+            build_lookup(3, lookup_flag::RIGHT_TO_LEFT, None, &[&s3_same]),
+        ],
+        None,
+    );
+    let mut tables = base_tables(3, &[('a', 1), ('b', 2)], &[0, 500, 500]);
+    tables.push((tags::GPOS, gpos));
+    let sfnt = build_sfnt(SFNT_TRUETYPE, tables);
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let mut buf = ShapeBuffer::new();
+    let n = 80usize;
+    let run = "a".repeat(n);
+
+    let p_fwd = ShapePlan::new(
+        &font,
+        tags::DFLT,
+        None,
+        Direction::Ltr,
+        &[FeatureSetting::on(Tag::new(*b"cfwd"))],
+        &[],
+    )
+    .unwrap();
+    p_fwd.shape(&font, &run, &[], &mut buf).unwrap();
+    for (k, g) in buf.glyphs().iter().enumerate() {
+        assert!(approx(g.y_offset, 10.0 * k as f32));
+    }
+
+    // Lookup 0 chains 79 -> ... -> 0; lookup 1 attaches 79 -> 80 with RIGHT_TO_LEFT, reversing
+    // all 79 edges and then resolving all 80 edges in a single iterative pass.
+    let p_rev = ShapePlan::new(
+        &font,
+        tags::DFLT,
+        None,
+        Direction::Ltr,
+        &[FeatureSetting::on(Tag::new(*b"crev"))],
+        &[],
+    )
+    .unwrap();
+    let rev_text = format!("{run}b");
+    p_rev.shape(&font, &rev_text, &[], &mut buf).unwrap();
+    let g = buf.glyphs();
+    assert_eq!(g.len(), n + 1);
+    for k in 0..n {
+        assert!(approx(g[k].y_offset, -7.0 - 10.0 * (n - 1 - k) as f32));
+    }
+    assert!(approx(g[n].y_offset, 0.0));
+
+    let p_rtl = ShapePlan::new(
+        &font,
+        tags::DFLT,
+        None,
+        Direction::Rtl,
+        &[FeatureSetting::on(Tag::new(*b"crtl"))],
+        &[],
+    )
+    .unwrap();
+    p_rtl.shape(&font, &run, &[], &mut buf).unwrap();
+    for (k, g) in buf.glyphs().iter().enumerate() {
+        assert!(approx(g.y_offset, -10.0 * k as f32));
+    }
+}
+
+#[test]
+fn gpos_aliased_nonmatching_subtables_bounded_in_shape_plan() {
+    fn single_pos1(gid: u16, x_adv: i16) -> Vec<u8> {
+        let cov = cov1(&[gid]);
+        let mut s = Vec::new();
+        for v in [1u16, 8, 0x0004] {
+            pu16(&mut s, v);
+        }
+        pi16(&mut s, x_adv);
+        s.extend_from_slice(&cov);
+        s
+    }
+
+    let alias_misses = 30_000usize;
+    let miss = single_pos1(99, 10);
+    let hit = single_pos1(1, 10);
+    let sub_count = alias_misses + 1;
+    let miss_rel = (6 + sub_count * 2) as u16;
+    let hit_rel = miss_rel + miss.len() as u16;
+    let mut l0 = Vec::new();
+    for v in [1u16, 0, sub_count as u16] {
+        pu16(&mut l0, v);
+    }
+    for _ in 0..alias_misses {
+        pu16(&mut l0, miss_rel);
+    }
+    pu16(&mut l0, hit_rel);
+    l0.extend_from_slice(&miss);
+    l0.extend_from_slice(&hit);
+
+    let l1 = build_lookup(1, 0, None, &[&single_pos1(1, 100)]);
+    let gpos = build_layout(&[(Tag::new(*b"bomb"), &[0, 1])], &[l0, l1], None);
+    let mut tables = base_tables(2, &[('a', 1)], &[0, 500]);
+    tables.push((tags::GPOS, gpos));
+    let sfnt = build_sfnt(SFNT_TRUETYPE, tables);
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let plan = ShapePlan::new(
+        &font,
+        tags::DFLT,
+        None,
+        Direction::Ltr,
+        &[FeatureSetting::on(Tag::new(*b"bomb"))],
+        &[],
+    )
+    .unwrap();
+    let mut buf = ShapeBuffer::new();
+
+    plan.shape(&font, "a", &[], &mut buf).unwrap();
+    assert!(approx(buf.glyphs()[0].x_advance, 610.0));
+
+    let text = "a".repeat(10);
+    plan.shape(&font, &text, &[], &mut buf).unwrap();
+    let expected_hits = (text.len() * 1024 + MAX_LOOKUP_OPS) / sub_count;
+    assert_eq!(expected_hits, 2);
+    for (i, g) in buf.glyphs().iter().enumerate() {
+        let want = if i < expected_hits { 510.0 } else { 500.0 };
+        assert!(approx(g.x_advance, want));
+    }
 }
