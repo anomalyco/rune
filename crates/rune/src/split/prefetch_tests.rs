@@ -146,3 +146,50 @@ fn idle_prefetch_policy_global_getter_setter_and_native_helpers() {
         assert!(is_chunk_loaded("inspector"));
     }
 }
+
+#[test]
+fn idle_prefetch_queue_preserves_per_chunk_policy_and_promotes_only_same_chunk() {
+    let loader = SplitLoader::new(MAIN_BUILD);
+    let mut queue = IdlePrefetchQueue::new();
+
+    // Enqueue chunk A under RespectSaveData, then chunk B under Always.
+    assert!(queue.enqueue_with_policy("chunk_a", IdlePrefetchPolicy::RespectSaveData, &loader));
+    assert!(queue.enqueue_with_policy("chunk_b", IdlePrefetchPolicy::Always, &loader));
+    assert_eq!(queue.len(), 2);
+
+    // Re-enqueuing chunk B with RespectSaveData must NEVER downgrade its Always policy.
+    assert!(!queue.enqueue_with_policy("chunk_b", IdlePrefetchPolicy::RespectSaveData, &loader));
+
+    // Under Save-Data (or 2G), chunk A is skipped while chunk B still drains!
+    assert_eq!(
+        queue.pop_next_eligible(&loader, true, Some("4g")).as_deref(),
+        Some("chunk_b")
+    );
+    assert_eq!(queue.pop_next_eligible(&loader, true, Some("4g")), None);
+    assert!(queue.is_empty());
+
+    // Re-enqueuing the SAME chunk with Always promotes that entry in place without affecting siblings.
+    assert_eq!(
+        queue.enqueue_all_with_policy(
+            ["first", "second", "third"],
+            IdlePrefetchPolicy::RespectSaveData,
+            &loader,
+        ),
+        3
+    );
+    assert!(!queue.enqueue_with_policy("first", IdlePrefetchPolicy::Always, &loader));
+    assert_eq!(queue.len(), 3);
+
+    // Verify per-entry policies and FIFO order directly.
+    assert_eq!(
+        queue.pop_next_with_policy(&loader),
+        Some((Box::from("first"), IdlePrefetchPolicy::Always))
+    );
+    assert_eq!(
+        queue.pop_next_with_policy(&loader),
+        Some((Box::from("second"), IdlePrefetchPolicy::RespectSaveData))
+    );
+    // On slow-2g, remaining "third" (RespectSaveData) is skipped.
+    assert_eq!(queue.pop_next_eligible(&loader, false, Some("slow-2g")), None);
+    assert!(queue.is_empty());
+}

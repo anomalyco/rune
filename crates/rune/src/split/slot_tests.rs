@@ -673,3 +673,65 @@ fn two_split_slots_hitting_stale_do_not_retry_latch_stale_build_and_fire_waker_o
     assert!(stale_build());
     assert_eq!(loader_wakes.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn split_slot_poll_latches_stale_build_when_settled_via_lazy_completer() {
+    let _stale_lock = STALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_stale_build();
+    let _reset = StaleResetGuard;
+
+    let (stale_waker, stale_wakes) = counting_waker();
+    set_stale_build_waker(stale_waker);
+
+    let gate = GateHandle::<String>::new();
+    let gate_entry = gate.clone();
+    let feature = slot_with(
+        LazyOptions::default()
+            .with_deadline(Some(Duration::from_secs(10)))
+            .with_max_retries(2),
+        move || GateFuture {
+            inner: Rc::clone(&gate_entry.0),
+            drop_counter: None,
+        },
+    );
+
+    let mut rt = Runtime::new(
+        SplitApp {
+            feature,
+            use_lazy_el: false,
+        },
+        split_view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(split_poll);
+
+    rt.frame(0.0);
+    let mut completer = None;
+    rt.update(|s, tx| {
+        assert!(s.feature.load(tx));
+        let attempt = s.feature.active_attempt().expect("active attempt");
+        completer = Some(s.feature.completer(attempt));
+    });
+    assert!(!stale_build());
+    assert_eq!(stale_wakes.load(Ordering::SeqCst), 0);
+
+    // Reject via LazyCompleter (bypassing the in-flight future) -> SplitSlot::poll drains it,
+    // settles immediately without retrying, latches stale_build(), and fires the waker once.
+    assert!(
+        completer
+            .take()
+            .expect("completer")
+            .reject(SplitError::stale(MAIN_BUILD, "http-410"))
+    );
+    rt.frame(0.1);
+    assert!(rt.state.feature.is_failed());
+    assert_eq!(rt.state.feature.retries_used(), 0);
+    assert_eq!(
+        rt.state.feature.error(),
+        Some(&LazyError::Load(SplitError::stale(MAIN_BUILD, "http-410")))
+    );
+    assert!(stale_build());
+    assert_eq!(stale_wakes.load(Ordering::SeqCst), 1);
+    assert!(gate.is_dropped());
+}

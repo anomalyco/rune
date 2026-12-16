@@ -20,7 +20,7 @@ use std::task::{Context, Poll, Wake};
 
 use crate::Waker;
 use crate::el::{Tx, WakeKey};
-use crate::lazy::{Attempt, LazyOptions, LazySlot, LazyStep, apply_step};
+use crate::lazy::{Attempt, LazyError, LazyOptions, LazySlot, LazyState, LazyStep, apply_step};
 
 use super::error::SplitError;
 use super::loader::{DEFAULT_SPLIT_DEADLINE, note_stale_build};
@@ -221,7 +221,15 @@ impl<T> SplitSlot<T> {
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let step = self.slot.poll(tx.clock());
         let started_new = step.started_attempt().is_some();
+        let settled_stale = step.changed
+            && matches!(
+                self.slot.state(),
+                LazyState::Failed(LazyError::Load(SplitError::Stale { .. }))
+            );
         let mut changed = self.drive_step(step, tx);
+        if settled_stale {
+            note_stale_build();
+        }
         if !started_new && self.poll_in_flight(tx) {
             changed = true;
         }

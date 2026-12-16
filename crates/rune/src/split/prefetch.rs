@@ -80,7 +80,7 @@ pub fn should_skip_idle_prefetch(
 /// [`ChunkState::Loaded`] both when enqueued and when popped for dispatch.
 #[derive(Clone, Debug, Default)]
 pub struct IdlePrefetchQueue {
-    pending: VecDeque<Box<str>>,
+    pending: VecDeque<(Box<str>, IdlePrefetchPolicy)>,
     queued: HashSet<Box<str>>,
 }
 
@@ -118,38 +118,79 @@ impl IdlePrefetchQueue {
         if !self.queued.remove(chunk) {
             return false;
         }
-        if let Some(pos) = self.pending.iter().position(|entry| entry.as_ref() == chunk) {
+        if let Some(pos) = self.pending.iter().position(|(entry, _)| entry.as_ref() == chunk) {
             self.pending.remove(pos);
         }
         true
     }
 
-    /// Enqueues `chunk` for background idle prefetch if it is non-empty, not already queued, and
-    /// currently [`ChunkState::Unloaded`] in `loader`.
+    /// Enqueues `chunk` with [`IdlePrefetchPolicy::RespectSaveData`] if it is non-empty, not
+    /// already queued, and currently [`ChunkState::Unloaded`] in `loader`.
     ///
     /// Returns `true` iff `chunk` was added to the queue.
     pub fn enqueue(&mut self, chunk: impl Into<Box<str>>, loader: &SplitLoader) -> bool {
+        self.enqueue_with_policy(chunk, IdlePrefetchPolicy::RespectSaveData, loader)
+    }
+
+    /// Enqueues `chunk` with an explicit per-chunk [`IdlePrefetchPolicy`] if it is non-empty and
+    /// currently [`ChunkState::Unloaded`] in `loader`.
+    ///
+    /// If `chunk` is already queued, keeps its FIFO position and promotes its stored policy to
+    /// [`IdlePrefetchPolicy::Always`] only when explicitly re-enqueued with `Always` (never
+    /// downgrading an existing `Always` entry or altering sibling chunks' policies).
+    ///
+    /// Returns `true` iff `chunk` was newly added to the queue.
+    pub fn enqueue_with_policy(
+        &mut self,
+        chunk: impl Into<Box<str>>,
+        policy: IdlePrefetchPolicy,
+        loader: &SplitLoader,
+    ) -> bool {
         let chunk = chunk.into();
-        if chunk.is_empty()
-            || loader.state(&chunk) != ChunkState::Unloaded
-            || self.queued.contains(&chunk)
-        {
+        if chunk.is_empty() || loader.state(&chunk) != ChunkState::Unloaded {
+            return false;
+        }
+        if self.queued.contains(&chunk) {
+            if policy == IdlePrefetchPolicy::Always
+                && let Some((_, existing)) = self
+                    .pending
+                    .iter_mut()
+                    .find(|(entry, _)| entry.as_ref() == chunk.as_ref())
+            {
+                *existing = IdlePrefetchPolicy::Always;
+            }
             return false;
         }
         self.queued.insert(chunk.clone());
-        self.pending.push_back(chunk);
+        self.pending.push_back((chunk, policy));
         true
     }
 
-    /// Enqueues every eligible chunk from `chunks` in order, returning how many were newly added.
+    /// Enqueues every eligible chunk from `chunks` in order with
+    /// [`IdlePrefetchPolicy::RespectSaveData`], returning how many were newly added.
     pub fn enqueue_all<I, S>(&mut self, chunks: I, loader: &SplitLoader) -> usize
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Box<str>>,
+    {
+        self.enqueue_all_with_policy(chunks, IdlePrefetchPolicy::RespectSaveData, loader)
+    }
+
+    /// Enqueues every eligible chunk from `chunks` in order with `policy`, returning how many
+    /// were newly added.
+    pub fn enqueue_all_with_policy<I, S>(
+        &mut self,
+        chunks: I,
+        policy: IdlePrefetchPolicy,
+        loader: &SplitLoader,
+    ) -> usize
     where
         I: IntoIterator<Item = S>,
         S: Into<Box<str>>,
     {
         let mut added = 0;
         for chunk in chunks {
-            if self.enqueue(chunk, loader) {
+            if self.enqueue_with_policy(chunk, policy, loader) {
                 added += 1;
             }
         }
@@ -160,9 +201,36 @@ impl IdlePrefetchQueue {
     /// queued entries that became [`ChunkState::Loading`] or [`ChunkState::Loaded`] in the
     /// meantime.
     pub fn pop_next(&mut self, loader: &SplitLoader) -> Option<Box<str>> {
-        while let Some(chunk) = self.pending.pop_front() {
+        self.pop_next_with_policy(loader).map(|(chunk, _)| chunk)
+    }
+
+    /// Pops the next [`ChunkState::Unloaded`] chunk together with its per-entry
+    /// [`IdlePrefetchPolicy`], discarding any entries already loading or loaded.
+    pub fn pop_next_with_policy(
+        &mut self,
+        loader: &SplitLoader,
+    ) -> Option<(Box<str>, IdlePrefetchPolicy)> {
+        while let Some((chunk, policy)) = self.pending.pop_front() {
             self.queued.remove(&chunk);
             if loader.state(&chunk) == ChunkState::Unloaded {
+                return Some((chunk, policy));
+            }
+        }
+        None
+    }
+
+    /// Pops the next [`ChunkState::Unloaded`] chunk allowed under the current network hints,
+    /// skipping (and discarding) queued entries whose per-entry policy fails
+    /// [`should_skip_idle_prefetch`] while still allowing later [`IdlePrefetchPolicy::Always`]
+    /// entries to drain.
+    pub fn pop_next_eligible(
+        &mut self,
+        loader: &SplitLoader,
+        save_data: bool,
+        effective_type: Option<&str>,
+    ) -> Option<Box<str>> {
+        while let Some((chunk, policy)) = self.pop_next_with_policy(loader) {
+            if !should_skip_idle_prefetch(policy, save_data, effective_type) {
                 return Some(chunk);
             }
         }

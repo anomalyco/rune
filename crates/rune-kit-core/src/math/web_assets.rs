@@ -134,8 +134,21 @@ impl AssetMachine {
         &self.base_url
     }
 
-    pub(super) fn is_same_explicit_base_url(&self, normalized: &str) -> bool {
-        self.custom_base_url && self.base_url.as_ref() == normalized
+    /// Returns `true` iff configuring `normalized` as the explicit base URL changes the
+    /// effective fetch URL of either asset (differing from `self.base_url` or replacing a stamped
+    /// URL that differs from `normalized + file_name`).
+    pub(super) fn base_url_changes_effective_urls(&self, normalized: &str) -> bool {
+        if normalized != self.base_url.as_ref() {
+            return true;
+        }
+        if self.custom_base_url {
+            return false;
+        }
+        [MathAsset::Wasm, MathAsset::Fonts].into_iter().any(|asset| {
+            self.stamped_urls[asset.index()].as_deref().is_some_and(|stamped| {
+                stamped.strip_prefix(normalized) != Some(asset.file_name())
+            })
+        })
     }
 
     pub(super) fn can_apply_stamped_urls(&self) -> bool {
@@ -249,9 +262,7 @@ impl AssetMachine {
             }
             AssetEvent::SetBaseUrl(raw) => {
                 let normalized = normalize_base_url(&raw);
-                let had_stamped = self.stamped_urls.iter().any(Option::is_some);
-                let url_changed =
-                    normalized != self.base_url.as_ref() || (!self.custom_base_url && had_stamped);
+                let url_changed = self.base_url_changes_effective_urls(&normalized);
                 self.custom_base_url = true;
                 self.stamped_urls = [None, None];
                 if !url_changed {

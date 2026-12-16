@@ -56,7 +56,6 @@ struct WebSplitRuntime {
     waiters: HashMap<CallerId, WaiterSlot>,
     idle_queue: IdlePrefetchQueue,
     idle_timer: Option<IdleTimer>,
-    idle_policy: IdlePrefetchPolicy,
 }
 
 impl WebSplitRuntime {
@@ -70,7 +69,6 @@ impl WebSplitRuntime {
             waiters: HashMap::new(),
             idle_queue: IdlePrefetchQueue::new(),
             idle_timer: None,
-            idle_policy: IdlePrefetchPolicy::RespectSaveData,
         }
     }
 
@@ -184,12 +182,18 @@ where
     if should_skip_idle_prefetch(policy, hints.save_data, hints.effective_type.as_deref()) {
         return;
     }
+    // Collect caller iterator strictly outside `with_runtime` so adapters calling
+    // `is_chunk_loaded` / `chunk_state` cannot cause a reentrant `RefCell` borrow panic.
+    let collected: Vec<Box<str>> = chunks
+        .into_iter()
+        .map(|chunk| Box::<str>::from(chunk.as_ref()))
+        .collect();
+    if collected.is_empty() {
+        return;
+    }
     let should_schedule = with_runtime(|rt| {
-        rt.idle_policy = policy;
-        rt.idle_queue.enqueue_all(
-            chunks.into_iter().map(|chunk| Box::<str>::from(chunk.as_ref())),
-            &rt.loader,
-        );
+        rt.idle_queue
+            .enqueue_all_with_policy(collected, policy, &rt.loader);
         rt.idle_timer.is_none() && !rt.idle_queue.is_empty()
     });
     if should_schedule {
@@ -246,22 +250,19 @@ fn has_js_split_load() -> bool {
 }
 
 fn drain_one_idle_chunk() {
-    let policy = with_runtime(|rt| {
-        rt.idle_timer = None;
-        rt.idle_policy
-    });
+    with_runtime(|rt| rt.idle_timer = None);
     if stale_build() {
         with_runtime(|rt| rt.idle_queue.clear());
         return;
     }
     let hints = read_connection_hints();
-    if should_skip_idle_prefetch(policy, hints.save_data, hints.effective_type.as_deref()) {
-        with_runtime(|rt| rt.idle_queue.clear());
-        return;
-    }
     let (effects, more) = with_runtime(|rt| {
         rt.refresh_main_build_id();
-        let effects = if let Some(chunk) = rt.idle_queue.pop_next(&rt.loader) {
+        let effects = if let Some(chunk) = rt.idle_queue.pop_next_eligible(
+            &rt.loader,
+            hints.save_data,
+            hints.effective_type.as_deref(),
+        ) {
             let now = rt.now_secs();
             rt.loader.prefetch(chunk, now)
         } else {
