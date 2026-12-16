@@ -77,7 +77,15 @@ struct MountedTriggers {
 }
 
 fn rest_mounted_triggers(store: &mut MountedTriggers, commit_gen: u64) {
-    store.entries.retain(|&(_, g)| g == commit_gen);
+    store.entries.retain(|&(_, g)| commit_gen > 0 && g == commit_gen);
+    if store.entries.is_empty() {
+        store.entries.shrink_to_fit();
+    } else {
+        let cap = store.entries.len().saturating_mul(2).max(8);
+        if store.entries.capacity() > cap {
+            store.entries.shrink_to(cap);
+        }
+    }
 }
 
 fn mounted_triggers() -> Rc<RefCell<MountedTriggers>> {
@@ -94,6 +102,9 @@ pub(super) fn note_trigger_built(key: &str) {
     if let Some(entry) = store.entries.iter_mut().find(|(k, _)| k == key) {
         entry.1 = commit;
     } else {
+        if store.entries.len() >= 64 {
+            store.entries.retain(|&(_, g)| g == commit);
+        }
         store.entries.push((key.to_owned(), commit));
     }
 }

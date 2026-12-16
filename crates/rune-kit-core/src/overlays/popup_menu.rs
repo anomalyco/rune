@@ -68,11 +68,7 @@ fn map_entries<S: 'static>(
                 let is_open = *enabled && current_open.starts_with(&path);
                 let sub_entries = map_entries(menu_key, menu.entries(), &path, current_open, open_path, on_resolve);
                 let sub_key = sub_menu_key(menu_key, &path);
-                let path: Rc<[usize]> = Rc::from(path);
                 let toggle_open = Rc::clone(open_path);
-                let toggle_path = Rc::clone(&path);
-                let click_open = Rc::clone(open_path);
-                let click_path = path;
                 let mut row = MenuItem::new(title)
                     .key(sub_key)
                     .disabled(!*enabled);
@@ -85,18 +81,9 @@ fn map_entries<S: 'static>(
                         let mut cur = toggle_open.borrow_mut();
                         if open {
                             cur.clear();
-                            cur.extend_from_slice(&toggle_path);
-                        } else if cur.starts_with(&toggle_path) {
-                            cur.truncate(toggle_path.len() - 1);
-                        }
-                    })
-                    .on_select(move |_: &mut S| {
-                        let mut cur = click_open.borrow_mut();
-                        if cur.starts_with(&click_path) {
-                            cur.truncate(click_path.len() - 1);
-                        } else {
-                            cur.clear();
-                            cur.extend_from_slice(&click_path);
+                            cur.extend_from_slice(&path);
+                        } else if cur.starts_with(&path) {
+                            cur.truncate(path.len() - 1);
                         }
                     });
                 MenuEntry::item(row)

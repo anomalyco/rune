@@ -555,3 +555,82 @@ fn in_window_field_menu_keeps_text_input_selection_across_submenu_escape_copy_an
     assert_eq!(rt.state.edit.text, " world");
     assert!(sel_fills(&mut rt).is_empty());
 }
+
+#[test]
+fn from_popup_menu_nested_submenu_reclick_stays_open_and_a11y_click_focuses() {
+    use rune::a11y::Action;
+
+    let menu = PopupMenu::new()
+        .submenu(
+            "Share",
+            PopupMenu::new()
+                .submenu("More", PopupMenu::new().item(PopupItem::new("fax", "Fax")))
+                .item(PopupItem::new("mail", "Mail")),
+        )
+        .submenu("Export", PopupMenu::new().item(PopupItem::new("pdf", "PDF")));
+
+    let mut rt = App::new(AppSpec::new("kit-popup-submenu-reclick", (640.0, 360.0), Demo::default, view))
+        .in_window_popup_menus(true)
+        .on_popup_menu(|s: &mut Demo, req: PopupMenuRequest, _| s.popup = Some(req))
+        .headless_runtime((640.0, 360.0), Env::new(true, 1.0));
+    rt.set_full_keyboard_access(true);
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    let tick = |rt: &mut rune::Runtime<Demo>| {
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+    };
+    let click = |rt: &mut rune::Runtime<Demo>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        tick(rt);
+    };
+    let mounted = |rt: &rune::Runtime<Demo>, key: &str| {
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    };
+    let focused = |rt: &rune::Runtime<Demo>| {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+    };
+
+    rt.update(move |_, tx| {
+        tx.popup_menu(menu.clone(), (24.0, 24.0), |s: &mut Demo, p, _| s.picks.push(p.map(str::to_owned)));
+    });
+    tick(&mut rt);
+
+    click(&mut rt, "pm-sub-0");
+    assert!(mounted(&rt, "pm-sub-0-0"));
+    click(&mut rt, "pm-sub-0-0");
+    assert!(mounted(&rt, "pm-item-fax"));
+
+    // Re-clicking open nested or parent submenu rows keeps them open.
+    click(&mut rt, "pm-sub-0-0");
+    assert!(mounted(&rt, "pm-item-fax"), "re-clicking nested submenu must keep it open");
+    click(&mut rt, "pm-sub-0");
+    assert!(mounted(&rt, "pm-sub-0-0") && mounted(&rt, "pm-item-fax"));
+
+    // Clicking a sibling submenu closes the previous branch and opens the sibling.
+    click(&mut rt, "pm-sub-1");
+    assert!(mounted(&rt, "pm-item-pdf") && !mounted(&rt, "pm-sub-0-0"));
+
+    // Park pointer outside menus and exercise assistive Action::Click focus routing.
+    rt.pointer_move(620.0, 340.0);
+    tick(&mut rt);
+    assert!(rt.accessibility_action("pm-sub-0", Action::Click, None));
+    tick(&mut rt);
+    assert!(mounted(&rt, "pm-sub-0-0") && !mounted(&rt, "pm-item-pdf"));
+    assert_eq!(focused(&rt).as_deref(), Some("pm-sub-0-0"));
+
+    assert!(rt.accessibility_action("pm-sub-0-0", Action::Click, None));
+    tick(&mut rt);
+    assert!(mounted(&rt, "pm-item-fax"));
+    assert_eq!(focused(&rt).as_deref(), Some("pm-item-fax"));
+
+    assert!(rt.accessibility_action("pm-sub-0-0", Action::Click, None));
+    tick(&mut rt);
+    assert!(!mounted(&rt, "pm-item-fax") && mounted(&rt, "pm-sub-0-0"));
+    assert_eq!(focused(&rt).as_deref(), Some("pm-sub-0-0"));
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}

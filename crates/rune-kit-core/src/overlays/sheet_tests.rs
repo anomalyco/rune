@@ -670,3 +670,156 @@ fn landscape_sheet_preserves_physical_safe_area_insets_in_rtl() {
     assert_eq!(elem(&rt, "footer").inset, [34.0, 12.0, 75.0, 33.0]);
     assert!(elem(&rt, "close").rect[0] > 422.0, "LTR close button returns to physical right");
 }
+
+#[test]
+fn desktop_popover_forwards_focus_return_and_omits_close_when_non_dismissible() {
+    struct PopApp {
+        sheet: SheetState,
+        close_button: Option<bool>,
+        closes: usize,
+    }
+
+    fn pop_view(s: &PopApp, cx: &mut Cx<PopApp>) -> El {
+        let mut k = Kit::neutral(true);
+        k.popover_escape = true;
+        let mut layer = Vec::new();
+        let ret_btn = Button::new("Return target")
+            .on_press(|_: &mut PopApp| {})
+            .build(&k)
+            .key("custom-return");
+        let mut builder = Sheet::new("pop", &s.sheet)
+            .title("Details")
+            .description("Info")
+            .desktop_presentation(SheetDesktopPresentation::Popover)
+            .focus_return("custom-return")
+            .trigger(Button::new("Open").on_press(|_: &mut PopApp| {}).build(&k).key("open-btn"))
+            .child(Button::new("Inside").on_press(|_: &mut PopApp| {}).build(&k).key("inside-btn"))
+            .bind(|s: &mut PopApp| &mut s.sheet)
+            .on_close(|s: &mut PopApp| s.closes += 1);
+        if let Some(show) = s.close_button {
+            builder = builder.close_button(show);
+        }
+        let anchored = builder.build_with_trigger(&k, cx, &mut layer);
+        root(col().size(1024.0, 768.0).padding(24.0).gap(12.0).child(ret_btn).child(anchored), layer)
+    }
+
+    let step = |rt: &mut Runtime<PopApp>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    };
+    let has_key = |rt: &Runtime<PopApp>, key: &str| {
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    };
+
+    let mut sheet = SheetState::new();
+    drop(sheet.open_at(SheetDetent::Medium));
+    let mut rt = Runtime::new(PopApp { sheet, close_button: None, closes: 0 }, pop_view, (1024.0, 768.0), Env::new(true, 1.0));
+    rt.set_full_keyboard_access(true);
+    rt.window_focus(true);
+    step(&mut rt);
+    assert!(has_key(&rt, "close"), "dismissible popover mounts close button by default");
+    assert_eq!(find_a11y(&rt.accessibility_json(), "pop-content").unwrap()["name"], "Details");
+
+    rt.update(|_, tx| tx.focus("inside-btn", true));
+    step(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    step(&mut rt);
+    assert!(!rt.state.sheet.is_open());
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(rt.presented_focus_key(), Some("custom-return"));
+
+    rt.update(|s, _| {
+        s.sheet.set_config(SheetConfig::default().dismissible(false));
+        drop(s.sheet.open_at(SheetDetent::Medium));
+    });
+    step(&mut rt);
+    assert!(!has_key(&rt, "close"), "non-dismissible popover must omit close button");
+    assert!(has_key(&rt, "header") && has_key(&rt, "title") && has_key(&rt, "description"));
+    assert!(
+        elem(&rt, "title").rect[1] < elem(&rt, "description").rect[1],
+        "non-dismissible popover must render title above description",
+    );
+    assert_eq!(find_a11y(&rt.accessibility_json(), "pop-content").unwrap()["name"], "Details");
+
+    rt.update(|s, _| {
+        s.sheet.set_config(SheetConfig::default().dismissible(true));
+        s.close_button = Some(false);
+    });
+    step(&mut rt);
+    assert!(!has_key(&rt, "close"), "close_button(false) popover must omit close button");
+    assert!(has_key(&rt, "title") && has_key(&rt, "description"));
+    assert!(
+        elem(&rt, "title").rect[1] < elem(&rt, "description").rect[1],
+        "close_button(false) popover must render title above description",
+    );
+}
+
+#[test]
+fn sheet_map_rest_prunes_unmounted_retains_dragging_and_isolates_runtimes() {
+    use std::cell::{OnceCell, RefCell};
+    use std::rc::Rc;
+
+    struct MapApp {
+        sheet: SheetState,
+        mount: bool,
+        extra: usize,
+        map: OnceCell<Rc<RefCell<super::SheetMap>>>,
+    }
+
+    fn map_view(s: &MapApp, cx: &mut Cx<MapApp>) -> El {
+        s.map.get_or_init(super::sheet_map);
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        if s.mount {
+            Sheet::new("s-keep", &s.sheet).build(&k, cx, &mut layer);
+        }
+        for i in 0..s.extra {
+            Sheet::new(format!("s-tmp-{i}"), &s.sheet).build(&k, cx, &mut layer);
+        }
+        root(col().w_full().h_full(), layer)
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            MapApp { sheet: SheetState::new(), mount: true, extra: 0, map: OnceCell::new() },
+            map_view,
+            (400.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let map = rt.state.map.get().expect("sheet map slot").clone();
+        (rt, map)
+    };
+
+    let (mut rt_a, map_a) = make();
+    let (mut rt_b, map_b) = make();
+    assert!(!Rc::ptr_eq(&map_a, &map_b));
+
+    rt_a.rest();
+    assert!(map_a.borrow().0.contains_key("s-keep"), "mounted sheet survives rest");
+
+    map_a.borrow().0["s-keep"].drag_active.set(true);
+    rt_a.update(|s, _| s.mount = false);
+    rt_a.frame(0.0);
+    rt_a.rest();
+    assert!(map_a.borrow().0.contains_key("s-keep"), "dragging sheet survives rest");
+
+    map_a.borrow().0["s-keep"].drag_active.set(false);
+    rt_a.rest();
+    assert!(map_a.borrow().0.is_empty());
+    assert_eq!(map_a.borrow().0.capacity(), 0);
+    assert!(map_b.borrow().0.contains_key("s-keep"), "resting rt_a must not clear sibling rt_b");
+
+    rt_a.update(|s, _| {
+        s.mount = true;
+        s.extra = 40;
+    });
+    rt_a.frame(0.0);
+    let peak = map_a.borrow().0.capacity();
+    rt_a.update(|s, _| s.extra = 0);
+    rt_a.frame(0.0);
+    rt_a.rest();
+    assert_eq!(map_a.borrow().0.len(), 1);
+    assert!(map_a.borrow().0.capacity() < peak, "rest must shrink excess sheet map capacity");
+}
