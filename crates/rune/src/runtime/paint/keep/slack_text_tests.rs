@@ -733,3 +733,85 @@ fn slack_width_text_leaf_left_clipped_visibility_shrink_fails_closed() {
         }
     }
 }
+
+#[test]
+fn slack_width_text_leaf_left_clip_1ulp_visibility_boundary_fails_closed() {
+    #[derive(Clone, Copy)]
+    struct State {
+        inner_w: f32,
+    }
+
+    const SCALE: f32 = 1.75;
+    const CLIP_X_PT: f32 = 33.0 / SCALE;
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let leaf = text("Short")
+            .key("ulp-clip")
+            .font(TextStyle::new(13.0, 400.0))
+            .color(Color::WHITE)
+            .w_full()
+            .h(20.0);
+        let content = col()
+            .w(600.0)
+            .h(40.0)
+            .child(row().key("inner").w(s.inner_w).h(28.0).child(leaf));
+        col().key("root").w_full().h_full().pl(CLIP_X_PT).child(
+            col()
+                .key("hx")
+                .w(200.0)
+                .h(60.0)
+                .scroll_x()
+                .child(content),
+        )
+    }
+
+    // At 1.75x with vis_clip[0] = 33.0 and m = 2.0, sr0[2] = 30.999998f32 satisfies
+    // `(sr0[2] + m) >= 33.0` (rounds up to 33.0) while `build.rs`'s `sr0[2] >= 33.0 - m`
+    // evaluates `30.999998 >= 31.0` as false (invisible).
+    assert_eq!((30.999998f32 + 2.0f32).to_bits(), 33.0f32.to_bits());
+    assert!(30.999998f32 < 33.0f32 - 2.0f32);
+
+    let boundary_w = 120.0f32 - 2.0f32 / SCALE;
+    let mut rts = make_triple(State { inner_w: 180.0 }, view, (320.0, 100.0), SCALE);
+    for r in &mut rts {
+        r.update(|_, tx| tx.scroll_to_instant("hx", 120.0, 0.0));
+        r.frame(1.0 / 60.0);
+    }
+
+    for (inner_w, expect_hits, expect_seen, tag) in [
+        (220.0f32, 1usize, true, "visible-growth"),
+        (boundary_w, 0, false, "1ulp-below-clip-minus-m"),
+    ] {
+        for r in &mut rts {
+            r.update(|st, tx| {
+                tx.instant();
+                st.inner_w = inner_w;
+            });
+        }
+        step_triple(&mut rts);
+        let label = format!("left-clip-1ulp {tag}");
+        assert_parity(&rts, &label);
+        assert_shift_rec_parity(&rts, &["ulp-clip"], &label);
+        let leaf_idx = node_idx(&rts[2], "ulp-clip");
+        assert_eq!(
+            rts[2].paint.seen.get(leaf_idx).copied(),
+            Some(expect_seen),
+            "{label}: fresh paint visibility",
+        );
+        if !expect_seen {
+            assert_eq!(
+                rts[2].paint.keep.shift[leaf_idx].cull[2].to_bits(),
+                33.0f32.to_bits(),
+                "{label}: expected cull[2] = sr0[2] + m to round up to 33.0",
+            );
+        }
+        assert_eq!(
+            rts[0].paint.keep.last_slack_text_hits, expect_hits,
+            "{label}: strict hits",
+        );
+        assert_eq!(
+            rts[1].paint.keep.last_slack_text_hits, expect_hits,
+            "{label}: copy hits",
+        );
+    }
+}

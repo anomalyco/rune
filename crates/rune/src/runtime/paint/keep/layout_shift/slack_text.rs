@@ -206,10 +206,10 @@ pub(super) fn check_slack_text_leaf(
     let cur_vp = rt.paint.keep.vp;
     if !(vis_clip[2] > vis_clip[0]
         && vis_clip[3] > vis_clip[1]
-        && new_cull[2] >= vis_clip[0].max(cur_vp[0])
-        && new_cull[0] <= vis_clip[2].min(cur_vp[2])
-        && new_cull[3] >= vis_clip[1].max(cur_vp[1])
-        && new_cull[1] <= vis_clip[3].min(cur_vp[3]))
+        && sr0[2] >= vis_clip[0].max(cur_vp[0]) - m
+        && sr0[0] <= vis_clip[2].min(cur_vp[2]) + m
+        && sr0[3] >= vis_clip[1].max(cur_vp[1]) - m
+        && sr0[1] <= vis_clip[3].min(cur_vp[3]) + m)
     {
         return None;
     }
