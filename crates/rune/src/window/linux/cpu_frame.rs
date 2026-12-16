@@ -359,7 +359,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let size = (l.config.width, l.config.height);
         let visible = host.life.shown() && !l.minimized();
         {
-            let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
+            let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
             l.native.native_views.sync(&l.window, nv_draws, nv_scale);
         }
         let Some(cpu) = l.native.mode.cpu() else { return false };

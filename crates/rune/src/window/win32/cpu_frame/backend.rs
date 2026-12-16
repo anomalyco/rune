@@ -489,7 +489,7 @@ impl CpuFrameBackend for Win32CpuFrame {
             }
         }
         if let Some(hwnd) = crate::platform::win32::hwnd(&l.window) {
-            let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
+            let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
             l.native.native_views.sync(hwnd, nv_draws);
         }
         if let Some(focus) = cpu.show.take() {

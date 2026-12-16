@@ -383,7 +383,7 @@ fn run_configured(
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         inspect,
     };
-    crate::open_url::incoming::prepare();
+    super::shell_hooks::incoming_prepare();
     crate::app::service::prepare(&config.service_messages);
     super::shell_hooks::instance_start_dbus(config.single_instance_dbus);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
