@@ -5,7 +5,7 @@ use crate::error::FontError;
 use crate::glyf::{GlyphScratch, MAX_COMPOSITE_DEPTH};
 use crate::gvar::{Gvar, GvarInput, PHANTOM_POINTS, Point};
 use crate::hint::math::{F26Dot6, Point26, PointI32, mul_16dot16, scale_funit};
-use crate::hint::state::Vm;
+use crate::hint::state::{MAX_INSTRUCTIONS, Vm};
 use crate::hint::zone::{DefTable, ON_CURVE, ProgramKind};
 use crate::hint::{HintError, HintInstance, HintMode, HintScratch, copy_into};
 use crate::hvar::Hvar;
@@ -95,6 +95,7 @@ pub(super) struct HintLoader<'a> {
     pub(super) gvar: Option<Gvar<'a>>,
     pub(super) instance: &'a HintInstance,
     pub(super) visited_components: usize,
+    pub(super) remaining_instructions: usize,
     pub(super) phantom: [Point26; PHANTOM_POINTS],
     pub(super) linear_advance: f32,
     top_lsb: i32,
@@ -143,6 +144,7 @@ impl<'a> HintLoader<'a> {
             gvar,
             instance,
             visited_components: 0,
+            remaining_instructions: MAX_INSTRUCTIONS,
             phantom: [Point26::ZERO; PHANTOM_POINTS],
             linear_advance: 0.0,
             top_lsb: 0,
@@ -210,13 +212,13 @@ impl<'a> HintLoader<'a> {
             Some((a, t)) => (a as i32, t as i32),
             None => (self.v_height, self.v_ascender - y_max as i32),
         };
-        let p0x = x_min as i32 - lsb_i;
-        let p2y = y_max as i32 + tsb;
+        let p0x = (x_min as i32).wrapping_sub(lsb_i);
+        let p2y = (y_max as i32).wrapping_add(tsb);
         // Raw unscaled font units stored in `.0` until scaled by the caller.
         self.phantom[0] = Point26::new(F26Dot6(p0x), F26Dot6::ZERO);
-        self.phantom[1] = Point26::new(F26Dot6(p0x + adv_i), F26Dot6::ZERO);
+        self.phantom[1] = Point26::new(F26Dot6(p0x.wrapping_add(adv_i)), F26Dot6::ZERO);
         self.phantom[2] = Point26::new(F26Dot6::ZERO, F26Dot6(p2y));
-        self.phantom[3] = Point26::new(F26Dot6::ZERO, F26Dot6(p2y - vadv));
+        self.phantom[3] = Point26::new(F26Dot6::ZERO, F26Dot6(p2y.wrapping_sub(vadv)));
         Ok(())
     }
 
@@ -266,8 +268,8 @@ impl<'a> HintLoader<'a> {
                 if gvar.compute_deltas(&input, &mut scratch.gvar)? {
                     let pp0_dx = scratch.gvar.total_dx[0];
                     let pp1_dx = scratch.gvar.total_dx[1];
-                    self.phantom[0].x.0 += round_f32_to_i32(pp0_dx);
-                    self.phantom[1].x.0 += round_f32_to_i32(pp1_dx);
+                    self.phantom[0].x.0 = self.phantom[0].x.0.wrapping_add(round_f32_to_i32(pp0_dx));
+                    self.phantom[1].x.0 = self.phantom[1].x.0.wrapping_add(round_f32_to_i32(pp1_dx));
                     self.linear_advance += pp1_dx - pp0_dx;
                 }
             }
@@ -420,6 +422,7 @@ impl<'a> HintLoader<'a> {
                     self.prep,
                     ins,
                     false,
+                    &mut self.remaining_instructions,
                     &mut scratch.hint,
                 )?;
                 if update_phantom {
@@ -475,9 +478,26 @@ pub(super) fn run_glyph_vm(
     prep: &[u8],
     ins: &[u8],
     is_composite: bool,
+    remaining_instructions: &mut usize,
     scratch: &mut HintScratch,
 ) -> Result<bool, HintError> {
-    try_resize_fill(&mut scratch.stack, instance.max_stack, 0)?;
+    if *remaining_instructions == 0 {
+        return Ok(false);
+    }
+    let setup_cost = instance
+        .cvt
+        .len()
+        .saturating_add(instance.storage.len())
+        .saturating_add(instance.twilight_cur.len())
+        / 16;
+    if setup_cost >= *remaining_instructions {
+        *remaining_instructions = 0;
+        return Ok(false);
+    }
+    *remaining_instructions -= setup_cost;
+    if scratch.stack.len() < instance.max_stack {
+        try_resize_fill(&mut scratch.stack, instance.max_stack, 0)?;
+    }
     copy_into(&mut scratch.cvt, &instance.cvt)?;
     copy_into(&mut scratch.storage, &instance.storage)?;
     copy_into(&mut scratch.twilight.orig, &instance.twilight_orig)?;
@@ -488,7 +508,7 @@ pub(super) fn run_glyph_vm(
     copy_into(&mut scratch.twilight.contours, &[tw_len])?;
     let mut vm = Vm::new(
         instance.retained,
-        &mut scratch.stack,
+        &mut scratch.stack[..instance.max_stack],
         &mut scratch.cvt,
         &mut scratch.storage,
         &mut scratch.twilight,
@@ -498,11 +518,23 @@ pub(super) fn run_glyph_vm(
         &instance.coords,
         instance.axis_count,
     );
+    vm.max_instructions = *remaining_instructions;
     vm.graphics.pedantic = false;
     // Matches FreeType/skrifa: non-pedantic per-glyph bytecode errors retain the outline
     // accumulated so far without overwriting phantom metrics or discarding the glyph.
-    let ok = vm
-        .run(ProgramKind::Glyph, fpgm, prep, ins, is_composite)
-        .is_ok();
+    let ok = match vm.run(ProgramKind::Glyph, fpgm, prep, ins, is_composite) {
+        Ok(()) => {
+            *remaining_instructions = remaining_instructions.saturating_sub(vm.executed);
+            true
+        }
+        Err(HintError::InstructionBudgetExceeded) => {
+            *remaining_instructions = 0;
+            false
+        }
+        Err(_) => {
+            *remaining_instructions = remaining_instructions.saturating_sub(vm.executed);
+            false
+        }
+    };
     Ok(ok && !vm.graphics.backward_compatibility)
 }

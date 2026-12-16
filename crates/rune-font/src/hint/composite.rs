@@ -167,8 +167,8 @@ impl HintLoader<'_> {
                             .copied()
                             .unwrap_or(0.0),
                     );
-                    self.phantom[i].x.0 += dx;
-                    self.phantom[i].y.0 += dy;
+                    self.phantom[i].x.0 = self.phantom[i].x.0.wrapping_add(dx);
+                    self.phantom[i].y.0 = self.phantom[i].y.0.wrapping_add(dy);
                 }
                 if apply_h_gvar {
                     let pp0_dx = scratch.gvar.total_dx.get(num_comps).copied().unwrap_or(0.0);
@@ -273,8 +273,15 @@ impl HintLoader<'_> {
             for i in contour_base..h.out_contours.len() {
                 h.glyph.contours.push(h.out_contours[i] - base_u16);
             }
-            let update_phantom =
-                run_glyph_vm(self.instance, self.fpgm, self.prep, ins, true, &mut scratch.hint)?;
+            let update_phantom = run_glyph_vm(
+                self.instance,
+                self.fpgm,
+                self.prep,
+                ins,
+                true,
+                &mut self.remaining_instructions,
+                &mut scratch.hint,
+            )?;
             scratch.hint.out_scaled[point_base..]
                 .copy_from_slice(&scratch.hint.glyph.cur[..count]);
             scratch.hint.out_tags[point_base..]
