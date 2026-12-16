@@ -23,7 +23,9 @@ use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSError, NSString};
-use objc2_metal::{MTLCompileOptions, MTLDevice, MTLFunction, MTLLibrary};
+#[cfg(feature = "metal-wgsl-compiler")]
+use objc2_metal::{MTLCompileOptions, MTLDevice};
+use objc2_metal::{MTLFunction, MTLLibrary};
 
 use super::layout::LayoutRaw;
 use super::{Obj, Shared, builtin, send_sync};
@@ -137,6 +139,7 @@ static WGSL_COMPILER_HOOK: OnceLock<WgslCompilerHooks> = OnceLock::new();
 /// Registers the runtime WGSL->MSL compiler hook table once; concurrent or duplicate calls are
 /// no-ops.
 #[inline]
+#[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
 pub(super) fn register_wgsl_compiler_hooks(hooks: WgslCompilerHooks) {
     WGSL_COMPILER_HOOK.set(hooks).ok();
 }
@@ -562,22 +565,27 @@ pub(super) fn translate_with_hooks(
 
 #[inline]
 pub(super) fn register_builtin_wgsl_compiler() {
-    if wgsl_compiler_hooks().is_some() {
-        return;
+    #[cfg(feature = "metal-wgsl-compiler")]
+    {
+        if wgsl_compiler_hooks().is_some() {
+            return;
+        }
+        register_wgsl_compiler_hooks(WgslCompilerHooks {
+            parse: parse_wgsl_builtin,
+            compile_stage: compile_stage_builtin,
+            translate_raw: translate_raw_builtin,
+        });
     }
-    register_wgsl_compiler_hooks(WgslCompilerHooks {
-        parse: parse_wgsl_builtin,
-        compile_stage: compile_stage_builtin,
-        translate_raw: translate_raw_builtin,
-    });
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 fn parse_wgsl_builtin(label: &str, source: &str) -> Result<ParsedIr, String> {
     let module = crate::wgsl::parse_and_validate_with_caps(source, crate::wgsl::WgslCapabilities::all())
         .map_err(|e| format!("{label}: {e}"))?;
     Ok(Box::new(module))
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 fn build_msl_options(
     point: &Point<'_>,
     resources: &EntryPointResources,
@@ -605,6 +613,7 @@ fn build_msl_options(
     opts
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 fn resolve_entry_name(module: &crate::wgsl::ValidatedModule, point: &Point<'_>) -> Result<String, String> {
     let stage = match point.kind {
         ShaderStage::Vertex => crate::wgsl::WgslStage::Vertex,
@@ -623,6 +632,7 @@ fn resolve_entry_name(module: &crate::wgsl::ValidatedModule, point: &Point<'_>) 
     }
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 fn translate_raw_builtin(
     parsed: &ParsedIr,
     _checks: &crate::types::ShaderRuntimeChecks,
@@ -651,6 +661,7 @@ fn translate_raw_builtin(
     })
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 fn compile_stage_builtin(
     shared: &Shared,
     ir: &Ir,
@@ -693,6 +704,7 @@ fn compile_stage_builtin(
 }
 
 /// Translates `wgsl` with `entries` layout into `(vertex_msl, fragment_msl)` via `rune_gpu::wgsl`.
+#[cfg(feature = "metal-wgsl-compiler")]
 pub fn render_msl(
     wgsl: &str,
     entries: &[&[crate::types::BindGroupLayoutEntry]],
@@ -724,6 +736,16 @@ pub fn render_msl(
         lang,
     )?;
     Ok((vs.source, fs.source))
+}
+
+/// Stub returning an actionable error when `metal-wgsl-compiler` is disabled.
+#[cfg(not(feature = "metal-wgsl-compiler"))]
+pub fn render_msl(
+    _wgsl: &str,
+    _entries: &[&[crate::types::BindGroupLayoutEntry]],
+    _lang: (u8, u8),
+) -> Result<(String, String), String> {
+    Err("runtime WGSL->MSL translation requires rune-gpu's `metal-wgsl-compiler` feature".to_owned())
 }
 
 #[cfg(test)]

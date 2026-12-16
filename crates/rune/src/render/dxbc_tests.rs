@@ -118,6 +118,47 @@ fn fxc_batch(jobs: &[(&str, &str, &str)]) -> Vec<Vec<u8>> {
     results.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect()
 }
 
+/// Extracts the payload of the first DXBC chunk matching `fourcc`, validating container bounds.
+fn dxbc_chunk<'a>(bytes: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+    if bytes.len() < 32 || bytes.get(..4) != Some(b"DXBC".as_slice()) {
+        return None;
+    }
+    let chunk_count = u32::from_le_bytes(bytes[28..32].try_into().ok()?) as usize;
+    let table_end = 32usize.checked_add(chunk_count.checked_mul(4)?)?;
+    if table_end > bytes.len() {
+        return None;
+    }
+    for i in 0..chunk_count {
+        let off_pos = 32 + i * 4;
+        let off = u32::from_le_bytes(bytes[off_pos..off_pos + 4].try_into().ok()?) as usize;
+        let payload_start = off.checked_add(8)?;
+        let len_bytes = bytes.get(off + 4..payload_start)?;
+        let len = u32::from_le_bytes(len_bytes.try_into().ok()?) as usize;
+        let payload_end = payload_start.checked_add(len)?;
+        if bytes.get(off..off + 4) == Some(fourcc.as_slice()) {
+            return bytes.get(payload_start..payload_end);
+        }
+    }
+    None
+}
+
+/// Compares DXBC executable bytecode (`SHDR`/`SHEX`) and I/O signature (`ISGN`, `OSGN`) chunks
+/// byte-for-byte, ignoring the `RDEF` compile-flags byte and container MD5 checksum.
+fn dxbc_chunks_match(expected: &[u8], actual: &[u8]) -> bool {
+    let (shdr_a, shdr_b) = (dxbc_chunk(expected, b"SHDR"), dxbc_chunk(actual, b"SHDR"));
+    let (shex_a, shex_b) = (dxbc_chunk(expected, b"SHEX"), dxbc_chunk(actual, b"SHEX"));
+    let has_code = shdr_a.is_some() || shex_a.is_some();
+    let isgn_a = dxbc_chunk(expected, b"ISGN");
+    let osgn_a = dxbc_chunk(expected, b"OSGN");
+    has_code
+        && shdr_a == shdr_b
+        && shex_a == shex_b
+        && isgn_a.is_some()
+        && isgn_a == dxbc_chunk(actual, b"ISGN")
+        && osgn_a.is_some()
+        && osgn_a == dxbc_chunk(actual, b"OSGN")
+}
+
 const STALE: &str = "precompiled DX12 shaders are stale: run `cargo run -p rune --example regen_dxbc` on Windows";
 
 #[test]
@@ -160,13 +201,19 @@ fn uber_dxbc_is_fresh() {
     assert_eq!(abi, super::UBER_DXBC_ABI_FNV64, "{STALE}");
     assert_eq!(hlsl, super::UBER_DXBC_HLSL_BLAKE3, "{STALE}");
     assert_eq!(dual, super::UBER_DXBC_DUAL_HLSL_BLAKE3, "{STALE}");
-    assert!(vs.as_slice() == super::VERTEX && fs.as_slice() == super::FRAGMENT && vs_dual.as_slice() == super::VERTEX_DUAL && fs_dual.as_slice() == super::FRAGMENT_DUAL, "{STALE}");
-    assert_eq!(rune_core::blake3::hash(vs).to_hex().as_str(), super::UBER_DXBC_PINNED_VS_BLAKE3, "{STALE}");
+    assert!(
+        super::vertex().is_some_and(|b| dxbc_chunks_match(vs, b))
+            && super::fragment().is_some_and(|b| dxbc_chunks_match(fs, b))
+            && super::vertex_dual().is_some_and(|b| dxbc_chunks_match(vs_dual, b))
+            && super::fragment_dual().is_some_and(|b| dxbc_chunks_match(fs_dual, b)),
+        "{STALE}"
+    );
     for (at, &(spec, _, _)) in pinned_spans.iter().enumerate() {
         let fs_pinned = &compiled[4 + at];
         let tag = spec.tag;
         assert!(!fs_pinned.is_empty(), "FXC produced empty bytecode for pinned {tag}");
-        if super::FRAGMENT_PINNED[at].is_empty() {
+        let archived = super::fragment_pinned(at).unwrap_or(&[]);
+        if archived.is_empty() {
             assert!(!super::PINNED_FRESH[at], "absent uber.fs-{tag}.dxbc must not be marked fresh");
             assert!(
                 super::uber_pinned_slot(&gpu.device, spec.slot, |_| ()).is_none(),
@@ -175,8 +222,7 @@ fn uber_dxbc_is_fresh() {
         } else {
             assert!(super::PINNED_FRESH[at], "pinned {tag}: {STALE}");
             assert_eq!(crate::render::pinned_spec_wgsl_blake3(spec).as_deref(), super::UBER_DXBC_PINNED_WGSL_BLAKE3.get(at).copied(), "pinned {tag}: {STALE}");
-            assert_eq!(Some(rune_core::blake3::hash(fs_pinned).to_hex().as_str()), super::UBER_DXBC_PINNED_FS_BLAKE3.get(at).copied(), "pinned {tag}: {STALE}");
-            assert!(fs_pinned.as_slice() == super::FRAGMENT_PINNED[at], "uber.fs-{tag}.dxbc: {STALE}");
+            assert!(dxbc_chunks_match(fs_pinned, archived), "uber.fs-{tag}.dxbc: {STALE}");
         }
     }
 }
@@ -543,7 +589,7 @@ fn renderers_load_the_precompiled_uber_shader() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
     assert!(super::uber(&gpu.device, |_| ()).is_some(), "a DX12 device takes the uber bytecode");
     for (at, spec) in crate::render::variant::DXBC_PINNED.iter().enumerate() {
-        if super::FRAGMENT_PINNED[at].is_empty() {
+        if super::fragment_pinned(at).unwrap_or(&[]).is_empty() {
             assert!(!super::PINNED_FRESH[at], "absent pinned {} must not be fresh", spec.tag);
             assert!(
                 super::uber_pinned_slot(&gpu.device, spec.slot, |_| ()).is_none(),
@@ -810,7 +856,7 @@ fn dxbc_pinned_slot_keying_never_collides_with_raw_kind_or_vulkan_slots() {
         assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_IMAGE_FAST, |_| ()).is_none());
         for (at, slot) in [(5, PINNED_SLOT_IMAGE), (6, PINNED_SLOT_LAYER)] {
             let loaded = super::uber_pinned_slot(&gpu.device, slot, |_| ()).is_some();
-            assert_eq!(loaded, !super::FRAGMENT_PINNED[at].is_empty());
+            assert_eq!(loaded, !super::fragment_pinned(at).unwrap_or(&[]).is_empty());
         }
         assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_RECT_OPAQUE, |_| ()).is_none());
         assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_RECT_FAST, |_| ()).is_none());

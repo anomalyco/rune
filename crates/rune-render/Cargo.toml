@@ -28,7 +28,7 @@ direct-vulkan = []
 # Runtime WGSL shader compiler (`naga`) for custom shaders on direct native backends.
 # Off on lean direct-backend builds (`direct-metal`, `direct-dx12`, `direct-vulkan`),
 # `rune-render` emits `"b3:<64-hex>"` sentinels instead of raw WGSL source strings.
-wgsl-compiler = []
+wgsl-compiler = ["rune-gpu/wgsl-compiler"]
 # macOS and iOS: runtime WGSL->MSL translation via `naga` on Rune's native Metal backend.
 metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
@@ -36,7 +36,7 @@ test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
 test-gpu-noop = ["rune-gpu/test-gpu-noop"]
 # Exposes internal renderer modules and counters to `rune`'s unit test suite (`[dev-dependencies]` only).
-test-hooks = ["rune-image/test-hooks"]
+test-hooks = ["rune-image/test-hooks", "rune-gpu/wgsl-compiler"]
 # Deprecated no-op alias (wasm32 uses direct WebGPU).
 webgl = []
 # Deprecated no-op alias (Apple uses direct Metal).

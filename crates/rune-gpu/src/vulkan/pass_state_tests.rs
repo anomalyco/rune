@@ -1,5 +1,7 @@
+#[cfg(feature = "wgsl-compiler")]
 use std::borrow::Cow;
 
+#[cfg_attr(not(feature = "wgsl-compiler"), allow(unused_imports))]
 use crate::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferSize,
     BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor, DeviceDescriptor,
@@ -10,6 +12,7 @@ use crate::types::{
     TextureSampleType, TextureUsages, TextureViewDescriptor, TextureViewDimension,
 };
 
+#[cfg(feature = "wgsl-compiler")]
 use super::exports::{self, util::DeviceExt as _};
 use super::pass_state::{
     BindGroupRef, DynamicBufferBinding, PassBindState, PipelineLayoutRef, flipped_viewport,
@@ -260,6 +263,7 @@ fn dynamic_buffer_offset_alignment_and_bounds_validation() {
     assert!(validate_dynamic_buffer_offsets(&overflow_b, &[256], 256, 32).is_err());
 }
 
+#[cfg(feature = "wgsl-compiler")]
 fn open_test_vulkan_device() -> Option<(exports::Device, exports::Queue)> {
     crate::wgsl::register_runtime_hooks();
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
@@ -273,6 +277,7 @@ fn open_test_vulkan_device() -> Option<(exports::Device, exports::Queue)> {
     Some((device, queue))
 }
 
+#[cfg(feature = "wgsl-compiler")]
 fn make_rt(device: &exports::Device, label: &str, width: u32, height: u32) -> exports::Texture {
     device.create_texture(&exports::TextureDescriptor {
         label: Some(label),
@@ -286,6 +291,7 @@ fn make_rt(device: &exports::Device, label: &str, width: u32, height: u32) -> ex
     })
 }
 
+#[cfg(feature = "wgsl-compiler")]
 fn make_render_pipe(
     device: &exports::Device,
     label: &str,
@@ -324,6 +330,7 @@ fn make_render_pipe(
     })
 }
 
+#[cfg(feature = "wgsl-compiler")]
 fn readback_texture(
     device: &exports::Device,
     queue: &exports::Queue,
@@ -360,6 +367,7 @@ fn readback_texture(
     out
 }
 
+#[cfg(feature = "wgsl-compiler")]
 #[test]
 fn vulkan_pre_pipeline_bind_and_multipass_readback() {
     let Some((device, queue)) = open_test_vulkan_device() else { return };
@@ -474,6 +482,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     }
 }
 
+#[cfg(feature = "wgsl-compiler")]
 #[test]
 fn vulkan_1set_2set_dynamic_offset_alternation_readback() {
     let Some((device, queue)) = open_test_vulkan_device() else { return };
@@ -615,6 +624,7 @@ fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(base.color.rgb + tint.
     assert_eq!(pixel_at(10, 2), &[0, 255, 255, 255], "tile 2: restored 2-set green+blue");
 }
 
+#[cfg(feature = "wgsl-compiler")]
 #[test]
 fn vulkan_compute_pre_pipeline_bind_readback() {
     let Some((device, queue)) = open_test_vulkan_device() else { return };
@@ -697,6 +707,7 @@ fn main() {
     rb.unmap();
 }
 
+#[cfg(feature = "wgsl-compiler")]
 #[test]
 fn vulkan_sub_viewport_scissor_and_ccw_back_culling_readback() {
     let Some((device, queue)) = open_test_vulkan_device() else { return };
@@ -793,6 +804,7 @@ fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
     assert_eq!(green_count, 96, "expected exact 12x8 = 96 green pixels");
 }
 
+#[cfg(feature = "wgsl-compiler")]
 #[test]
 fn vulkan_copy_texture_to_buffer_then_render_pass_sample_readback() {
     let Some((device, queue)) = open_test_vulkan_device() else { return };
@@ -910,6 +922,7 @@ fn fs_main() -> @location(0) vec4<f32> { return textureSample(src_tex, src_smp, 
     }
 }
 
+#[cfg(feature = "wgsl-compiler")]
 #[test]
 fn vulkan_forget_lifetime_pass_teardown_drops_all_refs() {
     let Some((device, queue)) = open_test_vulkan_device() else { return };

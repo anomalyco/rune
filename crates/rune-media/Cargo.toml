@@ -6,7 +6,7 @@ license.workspace = true
 description = "Video and audio playback, zero-copy native surfaces (IOSurface, D3D shared textures, Linux dmabufs), and audio recording for Rune."
 
 [features]
-default = ["ios-media", "macos-media", "metal-backend", "web-video", "windows-media", "rune-gpu/default"]
+default = ["ios-media", "macos-media", "metal-backend", "web-video", "wgsl-compiler", "windows-media", "rune-gpu/default"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
 # windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
@@ -50,6 +50,8 @@ ogg-audio = ["ios-media", "macos-media", "dep:symphonia", "dep:opuscule"]
 # `default-features = false`), `SurfaceRenderer` stays uninhabited, `video.wgsl` and the
 # `web-sys` media bindings are omitted, and `Player` fails as unsupported. No effect on native.
 web-video = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
+# Enable runtime WGSL compilation/validation via `rune-gpu/wgsl-compiler` (implied by `default`).
+wgsl-compiler = ["rune-gpu/wgsl-compiler"]
 # Deprecated no-op alias (Apple uses direct Metal).
 wgpu-metal-fallback = []
 # Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction

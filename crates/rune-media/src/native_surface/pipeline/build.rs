@@ -289,9 +289,7 @@ impl SurfaceRenderer {
     }
 
     fn wgsl_pipeline(device: &rune_gpu::Device, layout: &rune_gpu::BindGroupLayout, format: rune_gpu::TextureFormat, blend: rune_gpu::BlendState) -> rune_gpu::RenderPipeline {
-        crate::native_surface::metal::register_builtin_library();
-        crate::dxbc_archive::register_builtin_library();
-        crate::native_surface::spv::register_builtin_library();
+        crate::native_surface::register_builtin_libraries();
         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("video"),
             source: rune_gpu::ShaderSource::Wgsl(WGSL.into()),

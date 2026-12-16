@@ -528,6 +528,7 @@ fn vulkan_exports_real_pipeline_draw_green_over_red_active_pass_push_constants_a
     readback.unmap();
 }
 
+#[cfg(feature = "wgsl-compiler")]
 #[test]
 fn vulkan_exports_write_texture_sampled_draw_and_readback() {
     use crate::types::{

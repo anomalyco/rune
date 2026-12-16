@@ -250,10 +250,12 @@ fn check_spv(
 
     if root.join("../rune-gpu").is_dir() {
         let table_src = read_lf_rel(root, "../rune-gpu/src/spv_table.rs", on_path);
-        verify_spv_archive(root, "../rune-gpu/src/shaders/builtin_vulkan.spv", &table_src, "CORE_ARCHIVE_BLAKE3", report, on_path);
+        verify_spv_archive(root, "../rune-gpu/src/shaders/builtin_flat_vulkan.spv", &table_src, "FLAT_ARCHIVE_BLAKE3", report, on_path);
+        verify_spv_archive(root, "../rune-gpu/src/shaders/uber_vulkan.spv", &table_src, "UBER_ARCHIVE_BLAKE3", report, on_path);
         verify_spv_archive(root, "../rune-gpu/src/shaders/effects_vulkan.spv", &table_src, "EFFECTS_ARCHIVE_BLAKE3", report, on_path);
 
-        let core_keys = parse_spv_table_keys(&table_src, "const CORE_ENTRIES:");
+        let flat_keys = parse_spv_table_keys(&table_src, "const FLAT_ENTRIES:");
+        let uber_keys = parse_spv_table_keys(&table_src, "const UBER_ENTRIES:");
         let effects_keys = parse_spv_table_keys(&table_src, "const EFFECTS_ENTRIES:");
 
         let damaged_rs = read_lf_rel(root, "src/damaged.rs", on_path);
@@ -265,18 +267,22 @@ fn check_spv(
             .and_then(|(_, rest)| rest.split_once("\"#"))
             .map_or("", |(body, _)| body);
 
-        let expected_core = [
+        let expected_flat = [
+            ("glyph_compact_unfaded", short(&wgsl.glyph_compact_unfaded)),
+            ("rect_fast", short(&wgsl.rect_fast)),
+        ];
+        check_spv_keys("flat", &flat_keys, &expected_flat, report);
+
+        let expected_uber = [
             ("uber (classic)", uber.classic_hash[..32].to_owned()),
             ("uber (windfoil)", uber.windfoil_hash[..32].to_owned()),
             ("uber (dual)", short(dual_wgsl)),
             ("glyph_compact", short(&format!("{}\n{}", wgsl.clip, wgsl.glyph_compact))),
-            ("glyph_compact_unfaded", short(&wgsl.glyph_compact_unfaded)),
             ("glyph_compact_lcd", short(&format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_compact_lcd))),
             ("glyph_compact_lcd_unfaded", short(&format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded))),
             ("glyph_lcd_atlas", short(&format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_lcd_atlas))),
             ("image_fast", short(&wgsl.image_fast)),
             ("rect_opaque", short(&wgsl.rect_opaque)),
-            ("rect_fast", short(&wgsl.rect_fast)),
             ("pinned_classic (k0)", short(&pin(&uber.classic, 0))),
             ("pinned_classic (k1)", short(&pin(&uber.classic, 1))),
             ("pinned_windfoil (k2)", short(&pin(&uber.windfoil, 2))),
@@ -289,7 +295,7 @@ fn check_spv(
             ("csd_corners", short(csd_wgsl)),
             ("surface_alpha", short(&wgsl.surface_alpha)),
         ];
-        check_spv_keys("core", &core_keys, &expected_core, report);
+        check_spv_keys("uber", &uber_keys, &expected_uber, report);
 
         let filter_rs = read_lf_rel(root, "src/backdrop_blur/filter.rs", on_path);
         let affine_rs = read_lf_rel(root, "src/layers/affine.rs", on_path);
@@ -403,6 +409,7 @@ fn check_spv(
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=src/dxbc_freshness.rs");
     println!("cargo::rerun-if-changed=src/precompiled_check.rs");
     println!("cargo::rerun-if-changed=src/wgsl_const.rs");
     println!("cargo::rerun-if-changed=src/wgsl_minify.rs");
@@ -453,7 +460,8 @@ fn main() {
     let mut report = precompiled_check::StaleReport::default();
     let dxbc_decls = if precompiled_check::target_checks_dxbc(&target_os) {
         for (dir, archive, table, hash_const) in [
-            ("../rune-gpu", "../rune-gpu/src/shaders/builtin_dx12.dxbc", "../rune-gpu/src/builtin_dxbc/table.rs", "CORE_ARCHIVE_BLAKE3"),
+            ("../rune-gpu", "../rune-gpu/src/shaders/builtin_flat_dx12.dxbc", "../rune-gpu/src/builtin_dxbc/table.rs", "FLAT_ARCHIVE_BLAKE3"),
+            ("../rune-gpu", "../rune-gpu/src/shaders/uber_dx12.dxbc", "../rune-gpu/src/builtin_dxbc/table.rs", "UBER_ARCHIVE_BLAKE3"),
             ("../rune-gpu", "../rune-gpu/src/shaders/effects_dx12.dxbc", "../rune-gpu/src/builtin_dxbc/table.rs", "EFFECTS_ARCHIVE_BLAKE3"),
             ("../rune-fx", "../rune-fx/src/shaders/fx_dx12.dxbc", "../rune-fx/src/dxbc_table.rs", "ARCHIVE_BLAKE3"),
             ("../rune-light", "../rune-light/src/shaders/light_dx12.dxbc", "../rune-light/src/dxbc_table.rs", "ARCHIVE_BLAKE3"),
@@ -574,6 +582,8 @@ fn main() {
     let classic_b3 = format!("b3:{classic_hash}");
     let windfoil_b3 = format!("b3:{windfoil_hash}");
     let dual_b3 = b3(&dual_wgsl);
+    let windfoil_short = &windfoil_hash[..32];
+    let dual_short = &dual_b3[3..35];
     let pin_c0_b3 = pin_b3(&uber.classic, 0);
     let pin_c1_b3 = pin_b3(&uber.classic, 1);
     let pin_c2_b3 = pin_b3(&uber.classic, 2);
@@ -583,6 +593,13 @@ fn main() {
     let pin_w1_b3 = pin_b3(&uber.windfoil, 1);
     let pin_w2_b3 = pin_b3(&uber.windfoil, 2);
     let pin_w6_b3 = pin_b3(&uber.windfoil, 6);
+    let pin_c0_short = &pin_c0_b3[3..35];
+    let pin_c1_short = &pin_c1_b3[3..35];
+    let pin_w2_short = &pin_w2_b3[3..35];
+    let pin_w6_short = &pin_w6_b3[3..35];
+    let pin_c2_short = &pin_c2_b3[3..35];
+    let pin_c7_short = &pin_c7_b3[3..35];
+    let pin_c8_short = &pin_c8_b3[3..35];
     let layer_blur_b3 = b3(&wgsl.layer_blur);
     let blur_atlas_b3 = b3(&wgsl.blur_atlas);
     let blur_atlas_composite_b3 = b3(&format!("{}\n{}", wgsl.clip, wgsl.blur_atlas_composite));
@@ -722,6 +739,26 @@ fn main() {
          /// BLAKE3 of raw Windfoil WGSL, which Windows and macOS ship bytecode for.\n\
          #[doc(hidden)]\n\
          pub const WINDFOIL_BLAKE3: &str = \"{windfoil_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const UBER_DXBC_VS_KEY: &str = \"{windfoil_short}:vs\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const UBER_DXBC_FS_KEY: &str = \"{windfoil_short}:fs\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const UBER_DUAL_DXBC_VS_KEY: &str = \"{dual_short}:vs\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const UBER_DUAL_DXBC_FS_KEY: &str = \"{dual_short}:fs\";\n\
+         /// `rune-gpu` `uber_dx12.dxbc` fragment stage keys in `variant::DXBC_PINNED` order.\n\
+         /// `k0` and `k1` resolve to `pinned_classic` entries (identical DXBC bytecode under `PINNED_KIND`).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [\n\
+             \"{pin_c0_short}:fs\",\n\
+             \"{pin_c1_short}:fs\",\n\
+             \"{pin_w2_short}:fs\",\n\
+             \"{pin_w6_short}:fs\",\n\
+             \"{pin_c2_short}:fs\",\n\
+             \"{pin_c7_short}:fs\",\n\
+             \"{pin_c8_short}:fs\",\n\
+         ];\n\
          {metallib_decls}{dxbc_decls}"
         ),
     );
