@@ -285,18 +285,29 @@ impl Windows {
     fn resolve_opened_root(
         mut spec: AnyWindowSpec,
         mut args: Args,
-    ) -> Result<Option<(AnyWindowSpec, Args)>, crate::app::StartError> {
+    ) -> Option<(AnyWindowSpec, Args)> {
         if args.native {
             args.trace = None;
             args.frames = None;
         }
-        let args = spec.try_resolve_args(args)?;
+        // Match `tooling/args.rs::unwrap_parsed` so `--help` calls `crate::app::exit_process`
+        // (preserving its `cfg(test)` guard) and parse errors call `crate::app::die`.
+        let args = match spec.try_resolve_args(args) {
+            Ok(resolved) => resolved,
+            Err(crate::app::StartError::Help) => {
+                eprintln!("{}", crate::app::tooling_hooks::help_text());
+                crate::app::exit_process(0, "--help")
+            }
+            Err(err) => crate::app::die(&err.message()),
+        };
         if args.headless() {
             let scale = args.scale.unwrap_or(2.0);
-            super::tooling_hooks::headless_window_spec(spec, args, scale)?;
-            return Ok(None);
+            crate::app::finish_start(super::tooling_hooks::headless_window_spec(
+                spec, args, scale,
+            ));
+            return None;
         }
-        Ok(Some((spec, args)))
+        Some((spec, args))
     }
 
     /// Starts the windows `crate::open_window` asked for this turn, in fresh slots, each like
@@ -341,18 +352,11 @@ impl Windows {
                 (args.scene, args.size, args.stage) = (None, None, None);
                 #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
                 let (spec, args, traced) = if is_opened_root {
-                    match Self::resolve_opened_root(spec, args) {
-                        Ok(Some((spec, resolved))) => (spec, resolved, true),
-                        Ok(None) => {
-                            self.hosts.push(None);
-                            continue;
-                        }
-                        Err(err) => {
-                            crate::app::finish_start(Err(err));
-                            self.hosts.push(None);
-                            continue;
-                        }
-                    }
+                    let Some((spec, resolved)) = Self::resolve_opened_root(spec, args) else {
+                        self.hosts.push(None);
+                        continue;
+                    };
+                    (spec, resolved, true)
                 } else {
                     (spec, args, false)
                 };
