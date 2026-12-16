@@ -10,6 +10,8 @@ use core::marker::{PhantomData, PhantomPinned};
 use core::mem;
 use core::ptr::{self, NonNull};
 
+#[cfg(any(feature = "quartz-core", feature = "metal"))]
+pub(crate) use dispatch::ObjcObject;
 pub use dispatch::{MsgArgs, Receiver, __send_msg, __send_msg_super};
 
 /// Marker making opaque Objective-C / CoreFoundation structs `!Send`, `!Sync`,
