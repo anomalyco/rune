@@ -8,6 +8,18 @@ use std::collections::HashSet;
 use crate::wgsl::check::{FieldBinding, Scalar, Type, ValidatedModule};
 use crate::wgsl::WgslStage;
 
+/// Overloaded `sign` helpers for HLSL SM 5.1: intrinsic `sign(floatN)` returns `intN`, so
+/// explicit float overloads preserve WGSL's float return type while signed-int overloads keep `intN`.
+pub(super) const HLSL_SIGN_HELPERS: &str = "\
+float _rune_sign(float x) { return (float)sign(x); }\n\
+float2 _rune_sign(float2 x) { return (float2)sign(x); }\n\
+float3 _rune_sign(float3 x) { return (float3)sign(x); }\n\
+float4 _rune_sign(float4 x) { return (float4)sign(x); }\n\
+int _rune_sign(int x) { return sign(x); }\n\
+int2 _rune_sign(int2 x) { return sign(x); }\n\
+int3 _rune_sign(int3 x) { return sign(x); }\n\
+int4 _rune_sign(int4 x) { return sign(x); }\n\n";
+
 pub(super) fn collect_hlsl_buffer_structs(ty: &Type, module: &ValidatedModule, out: &mut HashSet<String>) {
     match ty {
         Type::Struct(name) => {
@@ -507,8 +519,13 @@ impl<'a> HlslWriter<'a> {
                     "textureDimensions" => "uint2".to_owned(),
                     "length" | "dot" | "distance" => "float".to_owned(),
                     "any" | "all" => "bool".to_owned(),
-                    "select" | "mix" | "clamp" | "min" | "max" | "abs" | "sin" | "cos" | "pow"
-                    | "floor" | "ceil" | "fract" | "sqrt" | "exp" | "log" | "normalize" => {
+                    "bitcast" => match template_args.first() {
+                        Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
+                        _ => "float".to_owned(),
+                    },
+                    "select" | "mix" | "clamp" | "min" | "max" | "abs" | "sign" | "sin" | "cos"
+                    | "atan2" | "pow" | "floor" | "ceil" | "fract" | "sqrt" | "inverseSqrt"
+                    | "exp" | "log" | "normalize" => {
                         args.first()
                             .map(|e| self.infer_hlsl_expr_type(e))
                             .unwrap_or_else(|| "float".to_owned())

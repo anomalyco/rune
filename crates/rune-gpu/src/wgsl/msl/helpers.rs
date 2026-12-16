@@ -9,6 +9,22 @@ use crate::wgsl::ast::*;
 use crate::wgsl::check::{FieldBinding, Scalar, Type, ValidatedModule};
 use crate::wgsl::WgslStage;
 
+/// Overloaded `sign` helpers for MSL: `metal::sign` only accepts floating-point types, so
+/// signed integers (`int`, `int2..4`) use branchless `metal::select` matching WGSL semantics.
+pub(super) const MSL_SIGN_HELPERS: &str = "\
+inline float _rune_sign(float x) { return metal::sign(x); }\n\
+inline float2 _rune_sign(float2 x) { return metal::sign(x); }\n\
+inline float3 _rune_sign(float3 x) { return metal::sign(x); }\n\
+inline float4 _rune_sign(float4 x) { return metal::sign(x); }\n\
+inline half _rune_sign(half x) { return metal::sign(x); }\n\
+inline half2 _rune_sign(half2 x) { return metal::sign(x); }\n\
+inline half3 _rune_sign(half3 x) { return metal::sign(x); }\n\
+inline half4 _rune_sign(half4 x) { return metal::sign(x); }\n\
+inline int _rune_sign(int x) { return metal::select(metal::select(-1, 1, x > 0), 0, x == 0); }\n\
+inline int2 _rune_sign(int2 x) { return metal::select(metal::select(int2(-1), int2(1), x > int2(0)), int2(0), x == int2(0)); }\n\
+inline int3 _rune_sign(int3 x) { return metal::select(metal::select(int3(-1), int3(1), x > int3(0)), int3(0), x == int3(0)); }\n\
+inline int4 _rune_sign(int4 x) { return metal::select(metal::select(int4(-1), int4(1), x > int4(0)), int4(0), x == int4(0)); }\n\n";
+
 pub(super) fn collect_buffer_structs(ty: &Type, module: &ValidatedModule, out: &mut HashSet<String>) {
     match ty {
         Type::Struct(name) => {
@@ -63,6 +79,15 @@ pub(super) fn msl_buffer_field_type(
         Type::Vec(3, Scalar::I32) => ("packed_int3".to_owned(), 12),
         Type::Vec(3, Scalar::F16) => ("packed_half3".to_owned(), 6),
         _ => (default_ty.to_owned(), emitted),
+    }
+}
+
+pub(super) fn msl_ident(name: &str) -> String {
+    match name {
+        "half" | "char" | "short" | "long" | "double" | "signed" | "unsigned" | "register"
+        | "volatile" | "inline" | "namespace" | "class" | "template" | "typename" | "operator"
+        | "union" => format!("_r_{name}"),
+        _ => name.to_owned(),
     }
 }
 

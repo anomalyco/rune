@@ -292,3 +292,81 @@ pub enum Expr {
         args: Vec<Expr>,
     },
 }
+
+/// Returns `true` if any expression in `module` invokes a function named `callee`.
+pub(crate) fn module_calls_builtin(module: &Module, callee: &str) -> bool {
+    module.consts.iter().any(|c| expr_calls_builtin(&c.init, callee))
+        || module
+            .overrides
+            .iter()
+            .any(|o| o.init.as_ref().is_some_and(|e| expr_calls_builtin(e, callee)))
+        || module
+            .globals
+            .iter()
+            .any(|g| g.init.as_ref().is_some_and(|e| expr_calls_builtin(e, callee)))
+        || module
+            .functions
+            .iter()
+            .any(|f| f.body.iter().any(|s| stmt_calls_builtin(s, callee)))
+}
+
+fn stmt_calls_builtin(stmt: &Stmt, callee: &str) -> bool {
+    match stmt {
+        Stmt::Block(stmts) => stmts.iter().any(|s| stmt_calls_builtin(s, callee)),
+        Stmt::Let { init, .. } | Stmt::Const { init, .. } => expr_calls_builtin(init, callee),
+        Stmt::Var { init, .. } => init.as_ref().is_some_and(|e| expr_calls_builtin(e, callee)),
+        Stmt::Assign { lhs, rhs, .. } => {
+            expr_calls_builtin(lhs, callee) || expr_calls_builtin(rhs, callee)
+        }
+        Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => expr_calls_builtin(rhs, callee),
+        Stmt::IncrDecr { lhs, .. } => expr_calls_builtin(lhs, callee),
+        Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_calls_builtin(e, callee)),
+        Stmt::If { cond, then_body, else_body, .. } => {
+            expr_calls_builtin(cond, callee)
+                || then_body.iter().any(|s| stmt_calls_builtin(s, callee))
+                || else_body
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_calls_builtin(s, callee)))
+        }
+        Stmt::For { init, cond, update, body, .. } => {
+            init.as_deref().is_some_and(|s| stmt_calls_builtin(s, callee))
+                || cond.as_ref().is_some_and(|e| expr_calls_builtin(e, callee))
+                || update.as_deref().is_some_and(|s| stmt_calls_builtin(s, callee))
+                || body.iter().any(|s| stmt_calls_builtin(s, callee))
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_calls_builtin(cond, callee) || body.iter().any(|s| stmt_calls_builtin(s, callee))
+        }
+        Stmt::Loop { body, continuing, .. } => {
+            body.iter().any(|s| stmt_calls_builtin(s, callee))
+                || continuing
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_calls_builtin(s, callee)))
+        }
+        Stmt::Switch { selector, cases, .. } => {
+            expr_calls_builtin(selector, callee)
+                || cases.iter().any(|c| {
+                    c.selectors.iter().any(|e| expr_calls_builtin(e, callee))
+                        || c.body.iter().any(|s| stmt_calls_builtin(s, callee))
+                })
+        }
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => false,
+    }
+}
+
+fn expr_calls_builtin(expr: &Expr, callee: &str) -> bool {
+    match expr {
+        Expr::Lit(_) | Expr::Ident(_) => false,
+        Expr::Unary { expr, .. } => expr_calls_builtin(expr, callee),
+        Expr::Binary { left, right, .. } => {
+            expr_calls_builtin(left, callee) || expr_calls_builtin(right, callee)
+        }
+        Expr::Member { base, .. } => expr_calls_builtin(base, callee),
+        Expr::Index { base, index } => {
+            expr_calls_builtin(base, callee) || expr_calls_builtin(index, callee)
+        }
+        Expr::Call { callee: name, args, .. } => {
+            name == callee || args.iter().any(|a| expr_calls_builtin(a, callee))
+        }
+    }
+}

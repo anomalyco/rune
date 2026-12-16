@@ -326,7 +326,7 @@ fn runtime_hooks_register_idempotently() {
     assert_eq!(spv[0], crate::builtin_spv::SPIRV_MAGIC);
 }
 
-fn verify_spirv_with_spirv_val(label: &str, words: &[u32]) {
+pub(super) fn verify_spirv_with_spirv_val(label: &str, words: &[u32]) {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
@@ -357,7 +357,7 @@ fn verify_spirv_with_spirv_val(label: &str, words: &[u32]) {
 }
 
 #[cfg(target_os = "macos")]
-fn verify_msl_with_xcrun(label: &str, msl_src: &str) {
+pub(super) fn verify_msl_with_xcrun(label: &str, msl_src: &str) {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
     use std::sync::OnceLock;
@@ -410,10 +410,10 @@ fn verify_msl_with_xcrun(label: &str, msl_src: &str) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn verify_msl_with_xcrun(_label: &str, _msl_src: &str) {}
+pub(super) fn verify_msl_with_xcrun(_label: &str, _msl_src: &str) {}
 
 #[cfg(target_os = "windows")]
-fn verify_hlsl_with_fxc(label: &str, hlsl_src: &str, eps: &[(String, WgslStage, &'static str)]) {
+pub(super) fn verify_hlsl_with_fxc(label: &str, hlsl_src: &str, eps: &[(String, WgslStage, &'static str)]) {
     for (entry, _stage, profile) in eps {
         let bytes = crate::dx12::shader::compile_hlsl_fxc(hlsl_src, entry, profile)
             .unwrap_or_else(|e| panic!("{label}::{entry} ({profile}) FXC failed: {e}\n--- HLSL ---\n{hlsl_src}"));
@@ -422,7 +422,7 @@ fn verify_hlsl_with_fxc(label: &str, hlsl_src: &str, eps: &[(String, WgslStage, 
 }
 
 #[cfg(not(target_os = "windows"))]
-fn verify_hlsl_with_fxc(_label: &str, _hlsl_src: &str, _eps: &[(String, WgslStage, &'static str)]) {}
+pub(super) fn verify_hlsl_with_fxc(_label: &str, _hlsl_src: &str, _eps: &[(String, WgslStage, &'static str)]) {}
 
 const REAL_ELEMENT_SHADER_PRELUDE_AND_USER: &str = r#"
 struct RuneShaderTex {
