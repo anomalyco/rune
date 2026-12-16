@@ -170,11 +170,8 @@ pub fn resolve_rune_proguard_rules(
     if components.len() >= expected_suffix.len()
         && components[components.len() - expected_suffix.len()..] == expected_suffix
     {
-        let android_dir = rune_kotlin_dir
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .and_then(Path::parent);
+        // `<android>/src/main/java/dev/rune` sits five levels below `<android>`.
+        let android_dir = rune_kotlin_dir.ancestors().nth(expected_suffix.len() - 1);
         if let Some(candidate) = android_dir.map(|d| d.join("proguard-rules.pro"))
             && candidate.is_file()
         {
