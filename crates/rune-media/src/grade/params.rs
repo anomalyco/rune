@@ -502,7 +502,7 @@ impl CustomPass {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        sorted.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| a < b);
         let mut h = FNV1A_OFFSET_BASIS;
         for (k, v) in sorted {
             h = fnv1a_update(h, k.as_bytes());

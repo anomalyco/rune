@@ -129,7 +129,7 @@ pub(crate) fn normalize_input_devices(raw: Vec<AudioInputDevice>) -> Vec<AudioIn
         }
     }
 
-    out.sort_unstable_by(|a, b| {
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| {
         b.is_default
             .cmp(&a.is_default)
             .then_with(|| {
@@ -139,6 +139,7 @@ pub(crate) fn normalize_input_devices(raw: Vec<AudioInputDevice>) -> Vec<AudioIn
                     .cmp(b.name.bytes().map(|byte| byte.to_ascii_lowercase()))
             })
             .then_with(|| a.id.cmp(&b.id))
+            .is_lt()
     });
     out
 }

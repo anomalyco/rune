@@ -80,9 +80,28 @@ impl GopIndex {
     pub fn from_entries(entries: impl IntoIterator<Item = KeyframeEntry>) -> Self {
         let mut keyframes: Vec<KeyframeEntry> =
             entries.into_iter().filter(|entry| !entry.pts.is_negative()).collect();
-        keyframes.sort_by_key(|entry| entry.pts);
-        keyframes.dedup_by_key(|entry| entry.pts);
-        Self { keyframes }
+        if keyframes.is_sorted_by_key(|entry| entry.pts) {
+            keyframes.dedup_by_key(|entry| entry.pts);
+            return Self { keyframes };
+        }
+        // `RationalTime` is `(i128, u128)` (wider than `u64`); sort original indices with index
+        // tie-breaking so duplicate `pts` keeps the first entry stably without `driftsort`.
+        let mut order: Vec<usize> = (0..keyframes.len()).collect();
+        rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| {
+            keyframes[a]
+                .pts
+                .cmp(&keyframes[b].pts)
+                .then_with(|| a.cmp(&b))
+                .is_lt()
+        });
+        let mut deduped: Vec<KeyframeEntry> = Vec::with_capacity(order.len());
+        for i in order {
+            let entry = keyframes[i];
+            if deduped.last().is_none_or(|prev| prev.pts != entry.pts) {
+                deduped.push(entry);
+            }
+        }
+        Self { keyframes: deduped }
     }
 
     /// Builds a normalized [`GopIndex`] from keyframe presentation timestamps.
@@ -289,13 +308,14 @@ impl GopBatchPlan {
     #[must_use]
     pub fn batch_order_for_viewport(&self, viewport_center: RationalTime) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..self.batches.len()).collect();
-        indices.sort_unstable_by(|&a, &b| {
+        rune_core::sort::small_sort_unstable_by(&mut indices, |&a, &b| {
             let dist_a = batch_distance(&self.batches[a], viewport_center);
             let dist_b = batch_distance(&self.batches[b], viewport_center);
             dist_a
                 .cmp(&dist_b)
                 .then_with(|| self.batches[a].seek_pts.cmp(&self.batches[b].seek_pts))
                 .then_with(|| a.cmp(&b))
+                .is_lt()
         });
         indices
     }
