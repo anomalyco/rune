@@ -3,8 +3,12 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Index;
 
+use crate::error::JsonError;
 use crate::tape::Kind;
+
+static NULL: Value = Value::Null;
 
 /// Owned JSON value preserving object member insertion order without `HashMap`
 /// or `BTreeMap` overhead.
@@ -240,6 +244,36 @@ impl Value {
     pub fn index_mut(&mut self, i: usize) -> Option<&mut Value> {
         self.as_array_mut()?.get_mut(i)
     }
+
+    /// Serializes this value to a pretty-printed JSON [`String`] (two-space indent).
+    ///
+    /// Delegates to [`crate::to_string_pretty`], returning
+    /// [`JsonErrorKind::NonFiniteFloat`](crate::JsonErrorKind::NonFiniteFloat)
+    /// when the value contains `NaN`, `+inf`, or `-inf`.
+    #[inline]
+    pub fn to_string_pretty(&self) -> Result<String, JsonError> {
+        crate::writer::to_string_pretty(self)
+    }
+}
+
+impl Index<&str> for Value {
+    type Output = Value;
+
+    #[inline]
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).unwrap_or(&NULL)
+    }
+}
+
+impl Index<usize> for Value {
+    type Output = Value;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.as_array()
+            .and_then(|items| items.get(index))
+            .unwrap_or(&NULL)
+    }
 }
 
 impl From<bool> for Value {
@@ -276,6 +310,12 @@ impl From<u64> for Value {
     }
 }
 
+impl From<usize> for Value {
+    fn from(v: usize) -> Self {
+        Self::from(v as u64)
+    }
+}
+
 impl From<f64> for Value {
     fn from(v: f64) -> Self {
         Self::Float(v)
@@ -294,9 +334,15 @@ impl From<String> for Value {
     }
 }
 
-impl From<Vec<Value>> for Value {
-    fn from(v: Vec<Value>) -> Self {
-        Self::Array(v)
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Self::Null, Into::into)
+    }
+}
+
+impl<T: Into<Value>> From<Vec<T>> for Value {
+    fn from(v: Vec<T>) -> Self {
+        Self::Array(v.into_iter().map(Into::into).collect())
     }
 }
 
