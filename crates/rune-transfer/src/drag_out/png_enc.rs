@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! PNG encoding (both full `png` crate when `png` is enabled and an unconditional
+//! PNG encoding (compressed via `rune-codecs` when `png` is enabled and an unconditional
 //! dependency-free stored-block writer for clipboard/drag RGBA writes).
 
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
@@ -10,15 +10,11 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     if width == 0 || height == 0 || rgba.len() != expected { return None; }
     #[cfg(feature = "png")]
     {
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        let mut w = enc.write_header().ok()?;
-        w.write_image_data(rgba).ok()?;
-        w.finish().ok()?;
-        Some(out)
+        let opts = rune_codecs::png::EncodeOptions {
+            srgb: Some(rune_codecs::png::SrgbIntent::Perceptual),
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        rune_codecs::png::encode_rgba8_with_options(width, height, rgba, &opts).ok()
     }
     #[cfg(not(feature = "png"))]
     {
@@ -44,8 +40,7 @@ const CRC32_TABLE: [u32; 256] = {
 
 /// Minimal dependency-free RGBA8 PNG encoder (uncompressed RFC 1950/1951 stored deflate blocks
 /// with an sRGB Perceptual chunk), kept unconditional so `ClipboardImage::from_rgba`,
-/// `DragImage::from_rgba`, and 8-bit `write_png` keep working without linking `png`,
-/// `fdeflate`, or `miniz_oxide`.
+/// `DragImage::from_rgba`, and 8-bit `write_png` keep working without linking `rune-codecs`.
 pub fn encode_png_stored(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
     let h = usize::try_from(height).ok()?;

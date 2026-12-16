@@ -2434,8 +2434,8 @@ name = "rune-fx"
 version = "0.0.1"
 dependencies = [
  "bytemuck",
- "png",
  "rune",
+ "rune-codecs",
  "rune-font",
  "rune-gpu",
  "rune-motion",
@@ -2547,9 +2547,9 @@ version = "0.1.0"
 name = "rune-kit"
 version = "0.0.1"
 dependencies = [
- "png",
  "procwatch",
  "rune",
+ "rune-codecs",
  "rune-kit-core",
  "rune-svg",
  "rune-theme-opencode",
@@ -2928,7 +2928,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-foundation",
- "png",
+ "rune-codecs",
  "rune-core",
  "rune-edit",
  "rune-image",

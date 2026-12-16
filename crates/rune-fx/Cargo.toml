@@ -16,7 +16,7 @@ bytemuck = { workspace = true }
 rune = { workspace = true, default-features = true }
 rune-font = { workspace = true }
 rune-svg = { workspace = true }
-png = { workspace = true }
+rune-codecs = { workspace = true, default-features = false }
 
 [[test]]
 name = "alloc"

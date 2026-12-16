@@ -75,7 +75,7 @@ name = "markdown_large_bench"
 required-features = ["markdown"]
 
 [dev-dependencies]
-png = { workspace = true }
+rune-codecs = { workspace = true, default-features = false }
 procwatch = { workspace = true }
 rune = { workspace = true, default-features = true }
 # Reference rasteriser for the built-in glyphs (tests/integration/glyphs.rs).

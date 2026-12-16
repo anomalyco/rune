@@ -366,10 +366,9 @@ fn twelve_frosted_lenses_through_draw_with_backdrop() {
         .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), "1".to_string()])
         .try_run()
         .unwrap();
-    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
+    let bytes = std::fs::read(&path).unwrap();
+    let decoded = rune_codecs::png::decode_rgba8(&bytes, rune_codecs::DecodeLimits::default()).unwrap();
+    let (info, buf) = (decoded.info, decoded.pixels);
     std::fs::remove_dir_all(&dir).unwrap();
 
     let ok = blurred.lock().unwrap();
