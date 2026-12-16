@@ -2,7 +2,7 @@
 //!
 //! Isolated in this single file so extracting `crates/rune-runtime` only needs to move this
 //! module into `crates/rune/src/lib.rs` (calling `register_platform`, `register_window`,
-//! and `register_share_host`).
+//! `register_share_host`, and `hot::register_dlopen_hooks`).
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::any::Any;
@@ -203,4 +203,11 @@ pub(super) fn ensure_share_host() -> &'static ShareHostHooks {
         #[cfg(target_os = "macos")]
         forget_native: crate::share::macos::forget,
     })
+}
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
+pub(super) fn ensure_hot_dlopen_hooks() {
+    crate::hot::ensure_dlopen_hooks();
 }

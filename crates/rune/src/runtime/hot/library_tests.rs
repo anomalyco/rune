@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune_present::pacing::frame_cap::{FrameCap, FrameCapDecision};
 
-use crate::hot::{
+use super::super::{
     HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable, Hub,
     RUNE_DYLIB_ABI_FINGERPRINT, RUNE_DYLIB_ABI_HASH, ReloadOutcome, Session, dylib_abi_hash,
 };

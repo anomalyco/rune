@@ -3,60 +3,234 @@
 
 use std::any::Any;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
-mod library;
-#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
-mod slot;
-#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
-mod ws;
-
-#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
-pub use library::{
-    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL, HotLibrary,
-    HotLibraryError, KEEP_GENERATIONS, StagedCdylib, cdylib_extension, cleanup_stale_generations,
-    latest_staged_cdylib, parse_shadow_generation, send_restart_required, shadow_filename,
-    shadow_filename_for, take_staged_cdylib,
-};
-#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
-pub use slot::{
-    HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable,
-    RUNE_DYLIB_ABI_FINGERPRINT, RUNE_DYLIB_ABI_HASH, ReloadOutcome, dylib_abi_hash,
-};
-
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
-use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
-use crate::tooling::{AppSpec, Args, path_error, runtime_for_configured, tree_json_core};
-
-thread_local! {
-    static ORIGINAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` with views built by their startup code, skipping the patch table: the fallback
-/// after a patched view, or a row it built, panicked.
-pub(crate) fn original_only<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) { ORIGINAL_ONLY.set(self.0); }
-    }
-    let _reset = Reset(ORIGINAL_ONLY.replace(true));
-    f()
-}
-
-/// Whether views run as built at startup, inside [`original_only`].
-pub(crate) fn originals_only() -> bool {
-    ORIGINAL_ONLY.get()
-}
-
-#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+#[cfg(test)]
+use crate::runtime::Waker;
+#[cfg(test)]
+use crate::runtime::hot::ENABLED;
+#[cfg(test)]
+pub(crate) use crate::runtime::hot::Hub;
+use crate::runtime::hot::atomic_write;
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::runtime::hot::{
+    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, HOT_ABI_VERSION, HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL,
+    HotAbiDescriptor, HotAbiMismatch, HotLibrary, HotLibraryError, HotViewSlot, HotViewTable,
+    KEEP_GENERATIONS, RUNE_DYLIB_ABI_FINGERPRINT, RUNE_DYLIB_ABI_HASH, ReloadOutcome, StagedCdylib,
+    cdylib_extension, cleanup_stale_generations, dylib_abi_hash, latest_staged_cdylib,
+    parse_shadow_generation, send_restart_required, shadow_filename, shadow_filename_for,
+    take_staged_cdylib,
+};
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
-pub(crate) use crate::app::tooling_hooks::{
+pub(crate) use crate::runtime::hot::{
     HotArg, HotCloneArg, patched_or_original, wrap_args_1, wrap_args_2, wrap_args_3,
 };
+pub(crate) use crate::runtime::hot::{Session, original_only, originals_only};
+use crate::runtime::{AppDriver, Env, RuntimeCore};
+use crate::tooling::{AppSpec, Args, path_error, runtime_for_configured, tree_json_core};
+
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+#[allow(unsafe_code)]
+mod raw {
+    use std::ffi::CString;
+    use std::path::Path;
+
+    use super::HotLibraryError;
+
+    /// Opens `path` via `rune_unix::Library` and intentionally leaks the boxed handle so loaded
+    /// hot-reload `cdylib` generations stay mapped for the process lifetime and are never
+    /// `dlclose`d while closures, vtables, or `&'static str`s from previous generations may remain
+    /// live.
+    pub(super) unsafe fn open(path: &Path) -> Result<*mut (), HotLibraryError> {
+        // SAFETY: caller upholds `HotLibrary::load_*` safety contract for `path`; the boxed
+        // `rune_unix::Library` is leaked via `Box::into_raw` and never dropped or `dlclose`d.
+        let lib = unsafe { rune_unix::Library::open(path) }.map_err(|err| {
+            HotLibraryError::LoadFailed {
+                path: path.to_path_buf(),
+                detail: err.to_string(),
+            }
+        })?;
+        Ok(Box::into_raw(Box::new(lib)).cast::<()>())
+    }
+
+    pub(super) unsafe fn symbol(handle: *mut (), name: &str) -> Result<*const (), HotLibraryError> {
+        let c_name = CString::new(name).map_err(|_| HotLibraryError::InvalidSymbol {
+            symbol: name.to_owned(),
+        })?;
+        // SAFETY: `handle` was returned by `open` via `Box::into_raw(Box::new(lib))`, is never
+        // freed or mutated for the process lifetime, and `rune_unix::Library` is `Sync`.
+        let lib = unsafe { &*handle.cast::<rune_unix::Library>() };
+        let ptr = lib
+            .get_raw(&c_name)
+            .map_err(|err| HotLibraryError::SymbolNotFound {
+                symbol: name.to_owned(),
+                detail: err.to_string(),
+            })?;
+        Ok(ptr.as_ptr().cast_const().cast::<()>())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+#[allow(unsafe_code)]
+mod raw {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use super::HotLibraryError;
+
+    /// Opens `path` via `libc::dlopen` without ever calling `dlclose`, so hot-reloaded `cdylib`
+    /// code, vtables, and `&'static` data stay valid for the process lifetime.
+    pub(super) unsafe fn open(path: &Path) -> Result<*mut (), HotLibraryError> {
+        let c_path =
+            CString::new(path.as_os_str().as_bytes()).map_err(|_| HotLibraryError::LoadFailed {
+                path: path.to_path_buf(),
+                detail: "library path contains interior NUL byte".to_owned(),
+            })?;
+        // SAFETY: caller upholds `HotLibrary::load_*` safety contract for `path`; `c_path` is a
+        // valid NUL-terminated path and `RTLD_NOW | RTLD_LOCAL` avoids global namespace
+        // collisions. The returned handle is pinned for the process lifetime.
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err(HotLibraryError::LoadFailed {
+                path: path.to_path_buf(),
+                detail: last_dlerror(),
+            });
+        }
+        Ok(handle.cast::<()>())
+    }
+
+    pub(super) unsafe fn symbol(handle: *mut (), name: &str) -> Result<*const (), HotLibraryError> {
+        let c_name = CString::new(name).map_err(|_| HotLibraryError::InvalidSymbol {
+            symbol: name.to_owned(),
+        })?;
+        // SAFETY: `handle` is a non-null `dlopen` handle returned by `open`, pinned for the
+        // process lifetime, and `c_name` is NUL-terminated.
+        let ptr = unsafe { libc::dlsym(handle.cast::<libc::c_void>(), c_name.as_ptr()) };
+        if ptr.is_null() {
+            return Err(HotLibraryError::SymbolNotFound {
+                symbol: name.to_owned(),
+                detail: last_dlerror(),
+            });
+        }
+        Ok(ptr.cast_const().cast::<()>())
+    }
+
+    fn last_dlerror() -> String {
+        // SAFETY: `dlerror` returns NULL or a NUL-terminated error message string.
+        let ptr = unsafe { libc::dlerror() };
+        if ptr.is_null() {
+            "dynamic loader error".to_owned()
+        } else {
+            // SAFETY: `ptr` is non-null and NUL-terminated per POSIX `dlerror`.
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod raw {
+    use std::ffi::CString;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use rune_win32::Win32::Foundation::{GetLastError, HMODULE};
+    use rune_win32::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    use super::HotLibraryError;
+
+    /// Opens `path` via `LoadLibraryW` without ever calling `FreeLibrary`, so hot-reloaded DLL
+    /// code, vtables, and `&'static` data stay valid for the process lifetime.
+    pub(super) unsafe fn open(path: &Path) -> Result<*mut (), HotLibraryError> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: caller upholds `HotLibrary::load_*` safety contract for `path`; `wide` is a
+        // valid NUL-terminated UTF-16 path and the loaded module stays pinned for the process
+        // lifetime.
+        let module: HMODULE = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            // SAFETY: reads this thread's last Win32 error immediately after failure.
+            let code = unsafe { GetLastError() };
+            return Err(HotLibraryError::LoadFailed {
+                path: path.to_path_buf(),
+                detail: format!("LoadLibraryW failed (Win32 error {code})"),
+            });
+        }
+        Ok(module.cast::<()>())
+    }
+
+    pub(super) unsafe fn symbol(handle: *mut (), name: &str) -> Result<*const (), HotLibraryError> {
+        let c_name = CString::new(name).map_err(|_| HotLibraryError::InvalidSymbol {
+            symbol: name.to_owned(),
+        })?;
+        // SAFETY: `handle` is a non-null `HMODULE` returned by `open`, pinned for the process
+        // lifetime, and `c_name` is NUL-terminated.
+        let proc = unsafe { GetProcAddress(handle.cast(), c_name.as_ptr().cast::<u8>()) };
+        match proc {
+            Some(func) => Ok(func as *const ()),
+            None => {
+                // SAFETY: reads this thread's last Win32 error immediately after failure.
+                let code = unsafe { GetLastError() };
+                Err(HotLibraryError::SymbolNotFound {
+                    symbol: name.to_owned(),
+                    detail: format!("GetProcAddress failed (Win32 error {code})"),
+                })
+            }
+        }
+    }
+}
+
+/// Registers the host OS dynamic-library loader hooks with `crate::runtime::hot`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ensure_dlopen_hooks() {
+    crate::runtime::hot::register_dlopen_hooks(crate::runtime::hot::HotDlopenHooks {
+        open: raw::open,
+        symbol: raw::symbol,
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn ensure_dlopen_hooks() {}
+
+pub(crate) fn enable() {
+    ensure_dlopen_hooks();
+    crate::runtime::hot::enable();
+}
+
+/// `RUNE_HOT=1` enables live editing like `--hot`, for apps that keep their argv from Rune.
+pub(crate) fn enable_from_env() {
+    ensure_dlopen_hooks();
+    crate::runtime::hot::enable_from_env();
+}
+
+pub fn enabled() -> bool {
+    ensure_dlopen_hooks();
+    crate::runtime::hot::enabled()
+}
+
+#[cfg(test)]
+pub(crate) fn enable_for_tests() {
+    ensure_dlopen_hooks();
+    crate::runtime::hot::enable_for_tests();
+}
 
 /// `--snap-on-patch` for a window from `rune::run`, `App::run`, `run_windows*`,
 /// `WindowSpec::from_app` or `App::window`: the same typed `Runtime<S>` a native window
@@ -66,156 +240,6 @@ pub(crate) fn snap_window<S: 'static>(app: crate::App<S>, args: Args) -> Result<
     let (spec, state, _, runtime) = app.try_into_parts(args.scene.as_deref())?;
     headless(&spec, state, args, runtime);
     Ok(())
-}
-
-static ENABLED: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn enable() {
-    assert!(std::env::var_os("RUNE_DEV_GUARDED").is_some(), "use scripts/rune-dev: unguarded Rust patches can change live state layouts");
-    if let Some(path) = std::env::var_os("RUNE_HOT_PARK") {
-        // Desk mode: another Mac runs this binary. The build Mac's copy only reports where dx
-        // built it, and exits before it can connect and take the patches meant for the desk.
-        let Ok(exe) = std::env::current_exe() else {
-            eprintln!("rune-hot: cannot name this binary; the desk Mac has nothing to run");
-            std::process::exit(1);
-        };
-        if let Err(error) = atomic_write(Path::new(&path), exe.as_os_str().as_encoded_bytes()) {
-            eprintln!("rune-hot: could not park {} at {}: {error}", exe.display(), path.to_string_lossy());
-            std::process::exit(1);
-        }
-        eprintln!("rune-hot: parked {}; the desk Mac runs it", exe.display());
-        std::process::exit(0);
-    }
-    ENABLED.store(true, Ordering::Release);
-}
-
-/// `RUNE_HOT=1` enables live editing like `--hot`, for apps that keep their argv from Rune.
-pub(crate) fn enable_from_env() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| if std::env::var_os("RUNE_HOT").is_some_and(|v| v == "1") { enable() });
-}
-
-pub fn enabled() -> bool {
-    enable_from_env();
-    ENABLED.load(Ordering::Acquire)
-}
-
-/// One devserver connection per process: dx patches for the last pid and ASLR base that
-/// connected, and every connection would apply each patch again. Windows share it.
-#[derive(Default)]
-pub(crate) struct Hub {
-    generation: AtomicU64,
-    next: AtomicU64,
-    wakers: Mutex<Vec<(u64, Waker)>>,
-}
-
-impl Hub {
-    pub(crate) fn patched(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        let wakers: Vec<Waker> = self.wakers.lock().unwrap().iter().map(|(_, w)| w.clone()).collect();
-        for wake in wakers { wake(); }
-    }
-}
-
-fn hub() -> &'static Hub {
-    static HUB: OnceLock<Hub> = OnceLock::new();
-    let mut fresh = false;
-    let hub = HUB.get_or_init(|| { fresh = true; Hub::default() });
-    if fresh {
-        subsecond::register_handler(Arc::new(|| hub.patched()));
-        connect(hub);
-    }
-    hub
-}
-
-#[allow(unsafe_code)]
-fn connect(hub: &'static Hub) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = hub;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if library::connect_cdylib_listener(hub) {
-            return;
-        }
-        let var = rune_core::env::var;
-        let Some(addr) = var("DIOXUS_DEVSERVER_IP").zip(var("DIOXUS_DEVSERVER_PORT"))
-            .and_then(|(ip, port)| Some(std::net::SocketAddr::new(ip.parse().ok()?, port.parse().ok()?)))
-        else {
-            eprintln!("rune-hot: DIOXUS_DEVSERVER_IP/PORT are unset; edits will not patch (use scripts/rune-dev)");
-            return;
-        };
-        if !addr.ip().is_loopback() {
-            eprintln!("rune-hot: refusing non-loopback devserver address {addr}; edits will not patch");
-            return;
-        }
-        let stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
-            Ok(stream) => stream,
-            Err(error) => {
-                eprintln!("rune-hot: no devserver at {addr} ({error}); edits will not patch");
-                return;
-            }
-        };
-        let build_id = var("DIOXUS_BUILD_ID").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let pid = std::process::id();
-        ws::spawn_devserver_listener(stream, addr, subsecond::aslr_reference(), build_id, pid, move |table| {
-            let lib = table.lib.clone();
-            // SAFETY: rune-dev's guard admits only edits that keep every type, static and
-            // signature; the patch was linked against this binary's ASLR reference.
-            if let Err(error) = unsafe { subsecond::apply_patch(table) } {
-                eprintln!("rune-hot: patch {} did not load: {error}", lib.display());
-            }
-        });
-    }
-}
-
-pub(crate) struct Session {
-    hub: &'static Hub,
-    id: u64,
-    seen: u64,
-}
-
-impl Session {
-    pub(crate) fn connect(wake: Waker) -> Self { Self::join(hub(), wake) }
-
-    fn join(hub: &'static Hub, wake: Waker) -> Self {
-        let id = hub.next.fetch_add(1, Ordering::Relaxed);
-        hub.wakers.lock().unwrap().push((id, wake));
-        Self { hub, id, seen: hub.generation.load(Ordering::Acquire) }
-    }
-
-    pub(crate) fn changed(&mut self) -> bool {
-        let next = self.hub.generation.load(Ordering::Acquire);
-        let changed = next != self.seen;
-        self.seen = next;
-        changed
-    }
-
-    pub(crate) fn pending(&self) -> bool { self.hub.generation.load(Ordering::Acquire) != self.seen }
-
-    /// Moves this session, waker and all, to a test's own hub, so a test patch reaches only it.
-    #[cfg(test)]
-    pub(crate) fn move_to(&mut self, hub: &'static Hub) {
-        let wake = {
-            let mut wakers = self.hub.wakers.lock().unwrap();
-            let at = wakers.iter().position(|(id, _)| *id == self.id).unwrap();
-            wakers.remove(at).1
-        };
-        *self = Self::join(hub, wake);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn enable_for_tests() { ENABLED.store(true, Ordering::Release); }
-
-impl Drop for Session {
-    fn drop(&mut self) { self.hub.wakers.lock().unwrap().retain(|(id, _)| *id != self.id); }
-}
-
-/// Writes `bytes` to `path` through a unique sibling temporary file, so a reader sees all of it or none.
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    rune_core::fs::write_atomic_nosync(path, bytes)
 }
 
 /// Publishes one snapshot's PNG and the JSON tree beside it, through a temporary PNG so a
