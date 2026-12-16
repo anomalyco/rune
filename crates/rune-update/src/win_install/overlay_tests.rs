@@ -4,11 +4,12 @@
 #![forbid(unsafe_code)]
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{
-    OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC, SetupMeta, append_overlay, build_test_zip,
-    extract_overlay_payload, extract_zip_bytes, parse_pe_layout_reader, read_overlay_from_bytes,
+    IMAGE_SIZEOF_SECTION_HEADER, MAX_ZIP_TOTAL_BYTES, OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC,
+    SetupMeta, append_overlay, build_test_zip, extract_archive, extract_overlay_payload,
+    extract_zip_bytes, parse_pe_layout_reader, read_bounded_archive_bytes, read_overlay_from_bytes,
     strip_pe_cert_table,
 };
 use crate::win_install::product::{ProductSpec, WinFileAssoc};
@@ -236,4 +237,130 @@ fn setup_meta_merge_and_effective_schemes_deduplicate() {
         merged.file_types[0].effective_prog_id(&merged.app_id),
         "com.acme.studio.doc"
     );
+}
+
+#[test]
+fn pe_layout_accounts_for_section_headers_and_rejects_section_table_overlap() {
+    let section_count: usize = 3;
+    let section_table_bytes = section_count * IMAGE_SIZEOF_SECTION_HEADER as usize;
+    let zip = build_test_zip(&[("acme.exe", b"payload")]);
+    let meta = sample_meta();
+
+    for pe32_plus in [false, true] {
+        let opt_end = (0x80 + 24 + if pe32_plus { 240 } else { 224 }) as u64;
+        let mut pe = make_minimal_pe(pe32_plus, section_table_bytes + 64);
+        pe[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+
+        let (layout, file_len) = parse_pe_layout_reader(&mut Cursor::new(pe.as_slice()))
+            .expect("parse PE with sections");
+        assert_eq!(layout.headers_end, opt_end + section_table_bytes as u64);
+        assert_eq!(file_len, pe.len() as u64);
+
+        let mut signed = pe.clone();
+        append_overlay(&mut signed, &zip, &meta).expect("append overlay after section table");
+        simulate_authenticode_sign(&mut signed, 0, 128);
+        assert!(read_overlay_from_bytes(&signed).expect("read signed").is_some());
+
+        // Reject a security directory pointing inside the section header table.
+        let mut bad_cert = pe.clone();
+        let sec_off = layout.security_dir_offset.expect("security dir slot") as usize;
+        bad_cert[sec_off..sec_off + 4].copy_from_slice(&((opt_end + 40) as u32).to_le_bytes());
+        bad_cert[sec_off + 4..sec_off + 8].copy_from_slice(&16u32.to_le_bytes());
+        let (bad_layout, bad_len) =
+            parse_pe_layout_reader(&mut Cursor::new(bad_cert.as_slice())).expect("parse bad cert");
+        let cert_err = bad_layout.overlay_end(bad_len).unwrap_err();
+        assert!(cert_err.contains("overlaps PE headers"), "got: {cert_err}");
+
+        // Reject an overlay payload offset pointing inside the section header table.
+        let mut bad_overlay = pe.clone();
+        let mut footer = append_overlay(&mut bad_overlay, &zip, &meta).expect("append overlay");
+        footer.payload_offset = opt_end;
+        let footer_start = bad_overlay.len() - OVERLAY_FOOTER_SIZE;
+        bad_overlay[footer_start..].copy_from_slice(&footer.to_bytes());
+        let overlay_err = read_overlay_from_bytes(&bad_overlay).unwrap_err();
+        assert!(overlay_err.contains("overlap PE headers"), "got: {overlay_err}");
+
+        let mut exact = make_minimal_pe(pe32_plus, section_table_bytes);
+        exact[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+        let (exact_layout, exact_len) =
+            parse_pe_layout_reader(&mut Cursor::new(exact.as_slice())).expect("exact EOF sections");
+        assert_eq!(exact_layout.headers_end, exact_len);
+
+        let mut truncated = make_minimal_pe(pe32_plus, section_table_bytes - 1);
+        truncated[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+        let trunc_err =
+            parse_pe_layout_reader(&mut Cursor::new(truncated.as_slice())).unwrap_err();
+        assert_eq!(trunc_err, "PE section table extends past EOF");
+    }
+}
+
+#[test]
+fn extract_archive_and_bounded_reader_enforce_max_archive_size() {
+    let path = Path::new("sample.zip");
+    let exact = read_bounded_archive_bytes(Cursor::new(b"abcd".as_slice()), Some(4), 4, path)
+        .expect("exact-size archive reads cleanly");
+    assert_eq!(exact, b"abcd");
+
+    let mut untouched = Cursor::new(b"abc".as_slice());
+    let known_err = read_bounded_archive_bytes(&mut untouched, Some(5), 4, path).unwrap_err();
+    assert!(
+        known_err.contains("exceeds maximum archive size"),
+        "got: {known_err}"
+    );
+    assert_eq!(untouched.position(), 0);
+
+    for known_len in [None, Some(2)] {
+        let mut reader = Cursor::new(b"abcdef".as_slice());
+        let err = read_bounded_archive_bytes(&mut reader, known_len, 4, path).unwrap_err();
+        assert!(err.contains("exceeds maximum archive size"), "got: {err}");
+        assert_eq!(reader.position(), 5);
+    }
+
+    let inflated = read_bounded_archive_bytes(
+        Cursor::new(b"".as_slice()),
+        Some(1024 * 1024),
+        MAX_ZIP_TOTAL_BYTES,
+        path,
+    )
+    .expect("empty reader with large known_len succeeds");
+    assert!(inflated.is_empty());
+    assert!(inflated.capacity() <= 64 * 1024);
+
+    let max_ok = read_bounded_archive_bytes(Cursor::new(b"ok".as_slice()), None, u64::MAX, path)
+        .expect("u64::MAX limit must not overflow");
+    assert_eq!(max_ok, b"ok");
+
+    let sb =
+        std::env::temp_dir().join(format!("rune-overlay-archive-cap-{}", std::process::id()));
+    std::fs::remove_dir_all(&sb).ok();
+    std::fs::create_dir_all(&sb).expect("create sandbox");
+
+    let zip_path = sb.join("valid.zip");
+    let zip = build_test_zip(&[("acme.exe", b"hello-zip")]);
+    std::fs::write(&zip_path, &zip).expect("write valid zip");
+    let out_dir = sb.join("out");
+    extract_archive(&zip_path, &out_dir).expect("extract valid zip");
+    assert_eq!(std::fs::read(out_dir.join("acme.exe")).unwrap(), b"hello-zip");
+
+    let short_path = sb.join("short.zip");
+    std::fs::write(&short_path, b"PK").expect("write short archive");
+    let short_err = extract_archive(&short_path, &sb.join("short-out")).unwrap_err();
+    assert!(short_err.contains("ZIP archive too small"), "got: {short_err}");
+
+    let huge_path = sb.join("huge.zip");
+    let huge_ready = {
+        let huge = std::fs::File::create(&huge_path).expect("create oversized archive");
+        huge.set_len(MAX_ZIP_TOTAL_BYTES + 1).is_ok()
+    };
+    if huge_ready {
+        let huge_out = sb.join("huge-out");
+        let huge_err = extract_archive(&huge_path, &huge_out).unwrap_err();
+        assert!(
+            huge_err.contains("exceeds maximum archive size"),
+            "got: {huge_err}"
+        );
+        assert!(!huge_out.exists());
+    }
+
+    std::fs::remove_dir_all(&sb).ok();
 }
