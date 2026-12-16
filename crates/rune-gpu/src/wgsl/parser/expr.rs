@@ -5,7 +5,13 @@
 use super::Parser;
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
+use crate::wgsl::check::parse_mat_dims;
 use crate::wgsl::lexer::{Span, TokenKind};
+
+fn is_templated_expr_ident(name: &str) -> bool {
+    matches!(name, "vec2" | "vec3" | "vec4" | "array" | "bitcast")
+        || parse_mat_dims(name).is_some()
+}
 
 fn bin_op_prec(kind: TokenKind, pending_gt: u8) -> Option<(BinOp, u8)> {
     Some(match kind {
@@ -41,16 +47,25 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_prec(&mut self, min_prec: u8) -> Result<Expr, WgslError> {
-        let mut lhs = self.parse_unary()?;
-        while let Some((op, prec)) = bin_op_prec(self.cur().kind, self.pending_gt) {
-            if prec < min_prec {
-                break;
+        let mut entered = 0u32;
+        let res = (|| {
+            let mut lhs = self.parse_unary()?;
+            while let Some((op, prec)) = bin_op_prec(self.cur().kind, self.pending_gt) {
+                if prec < min_prec {
+                    break;
+                }
+                self.enter_depth()?;
+                entered += 1;
+                self.bump();
+                let rhs = self.parse_prec(prec + 1)?;
+                lhs = Expr::Binary { op, left: Box::new(lhs), right: Box::new(rhs) };
             }
-            self.bump();
-            let rhs = self.parse_prec(prec + 1)?;
-            lhs = Expr::Binary { op, left: Box::new(lhs), right: Box::new(rhs) };
+            Ok(lhs)
+        })();
+        for _ in 0..entered {
+            self.exit_depth();
         }
-        Ok(lhs)
+        res
     }
     fn parse_unary(&mut self) -> Result<Expr, WgslError> {
         let op = match self.cur().kind {
@@ -72,30 +87,61 @@ impl<'a> Parser<'a> {
     }
 
     fn looks_like_template_call(&self) -> bool {
-        if self.cur().kind != TokenKind::Lt {
+        if !self.at(TokenKind::Lt) {
             return false;
         }
-        let mut depth = 0i32;
+        let mut angle_depth = 0usize;
+        let mut paren_depth = 0usize;
         let mut idx = self.pos;
         while idx < self.tokens.len() {
             match self.tokens[idx].kind {
-                TokenKind::Lt => depth += 1,
-                TokenKind::Gt => {
-                    depth -= 1;
-                    if depth == 0 {
+                TokenKind::LParen | TokenKind::LBracket => paren_depth += 1,
+                TokenKind::RParen | TokenKind::RBracket => {
+                    if paren_depth == 0 {
+                        return false;
+                    }
+                    paren_depth -= 1;
+                }
+                TokenKind::Lt if paren_depth == 0 => angle_depth += 1,
+                TokenKind::Gt if paren_depth == 0 => {
+                    angle_depth -= 1;
+                    if angle_depth == 0 {
                         return self.tokens.get(idx + 1).is_some_and(|t| t.kind == TokenKind::LParen);
                     }
                 }
-                TokenKind::Shr => {
-                    depth -= 2;
-                    if depth == 0 {
-                        return self.tokens.get(idx + 1).is_some_and(|t| t.kind == TokenKind::LParen);
-                    }
-                    if depth < 0 {
+                TokenKind::Shr if paren_depth == 0 => {
+                    if angle_depth < 2 {
                         return false;
+                    }
+                    angle_depth -= 2;
+                    if angle_depth == 0 {
+                        return self.tokens.get(idx + 1).is_some_and(|t| t.kind == TokenKind::LParen);
                     }
                 }
                 TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof => {
+                    return false;
+                }
+                TokenKind::AmpAmp
+                | TokenKind::PipePipe
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::LtEq
+                | TokenKind::GtEq
+                | TokenKind::Eq
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::StarEq
+                | TokenKind::SlashEq
+                | TokenKind::PercentEq
+                | TokenKind::AmpEq
+                | TokenKind::PipeEq
+                | TokenKind::CaretEq
+                | TokenKind::ShlEq
+                | TokenKind::ShrEq
+                | TokenKind::Colon
+                | TokenKind::Arrow
+                    if paren_depth == 0 =>
+                {
                     return false;
                 }
                 _ => {}
@@ -106,25 +152,31 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, WgslError> {
-        let mut expr = self.parse_primary()?;
-        loop {
-            if self.eat(TokenKind::Dot) {
-                let (field, _) = self.expect_ident()?;
-                expr = Expr::Member { base: Box::new(expr), field };
-            } else if self.eat(TokenKind::LBracket) {
-                self.enter_depth()?;
-                let idx_res = (|| {
+        let mut entered = 0u32;
+        let res = (|| {
+            let mut expr = self.parse_primary()?;
+            loop {
+                if self.eat(TokenKind::Dot) {
+                    self.enter_depth()?;
+                    entered += 1;
+                    let (field, _) = self.expect_ident()?;
+                    expr = Expr::Member { base: Box::new(expr), field };
+                } else if self.eat(TokenKind::LBracket) {
+                    self.enter_depth()?;
+                    entered += 1;
                     let index = self.parse_expr()?;
                     self.expect(TokenKind::RBracket, "']'")?;
-                    Ok(index)
-                })();
-                self.exit_depth();
-                expr = Expr::Index { base: Box::new(expr), index: Box::new(idx_res?) };
-            } else {
-                break;
+                    expr = Expr::Index { base: Box::new(expr), index: Box::new(index) };
+                } else {
+                    break;
+                }
             }
+            Ok(expr)
+        })();
+        for _ in 0..entered {
+            self.exit_depth();
         }
-        Ok(expr)
+        res
     }
 
     fn parse_primary(&mut self) -> Result<Expr, WgslError> {
@@ -159,14 +211,15 @@ impl<'a> Parser<'a> {
                 }
                 self.bump();
                 let name = tok.text.to_owned();
-                let template_args = if self.looks_like_template_call() {
-                    self.bump(); // '<'
-                    let args = self.parse_template_args(&name)?;
-                    self.expect_gt()?;
-                    args
-                } else {
-                    Vec::new()
-                };
+                let template_args =
+                    if is_templated_expr_ident(&name) && self.looks_like_template_call() {
+                        self.bump(); // '<'
+                        let args = self.parse_template_args(&name)?;
+                        self.expect_gt()?;
+                        args
+                    } else {
+                        Vec::new()
+                    };
                 if self.eat(TokenKind::LParen) {
                     self.enter_depth()?;
                     let res = (|| {
@@ -199,20 +252,34 @@ fn parse_int_lit(text: &str, span: Span) -> Result<Literal, WgslError> {
     } else {
         (text, None)
     };
-    let val = if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+    let raw = if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return Err(WgslError::at(span, format!("invalid hex literal {text:?}: missing digits")));
+        }
         u64::from_str_radix(hex, 16)
-            .map(|v| v as i64)
             .map_err(|e| WgslError::at(span, format!("invalid hex literal {text:?}: {e}")))?
     } else {
         digits
             .parse::<u64>()
-            .map(|v| v as i64)
             .map_err(|e| WgslError::at(span, format!("invalid int literal {text:?}: {e}")))?
+    };
+    let val = match suffix {
+        Some('u') => u32::try_from(raw)
+            .map(i64::from)
+            .map_err(|_| WgslError::at(span, format!("u32 literal out of range: {text:?}")))?,
+        Some('i') => i32::try_from(raw)
+            .map(i64::from)
+            .map_err(|_| WgslError::at(span, format!("i32 literal out of range: {text:?}")))?,
+        None => i64::try_from(raw).map_err(|_| {
+            WgslError::at(span, format!("abstract integer literal out of range: {text:?}"))
+        })?,
+        _ => unreachable!(),
     };
     Ok(Literal::Int(val, suffix))
 }
 
 fn parse_float_lit(text: &str, span: Span) -> Result<Literal, WgslError> {
+    const F16_MAX: f64 = 65_504.0;
     let (digits, suffix) = if let Some(s) = text.strip_suffix('f') {
         (s, Some('f'))
     } else if let Some(s) = text.strip_suffix('h') {
@@ -223,5 +290,17 @@ fn parse_float_lit(text: &str, span: Span) -> Result<Literal, WgslError> {
     let val = digits
         .parse::<f64>()
         .map_err(|e| WgslError::at(span, format!("invalid float literal {text:?}: {e}")))?;
+    if !val.is_finite() {
+        return Err(WgslError::at(span, format!("float literal out of range: {text:?}")));
+    }
+    match suffix {
+        Some('f') if !(val as f32).is_finite() => {
+            return Err(WgslError::at(span, format!("f32 literal out of range: {text:?}")));
+        }
+        Some('h') if !(val as f32).is_finite() || val.abs() > F16_MAX => {
+            return Err(WgslError::at(span, format!("f16 literal out of range: {text:?}")));
+        }
+        _ => {}
+    }
     Ok(Literal::Float(val, suffix))
 }

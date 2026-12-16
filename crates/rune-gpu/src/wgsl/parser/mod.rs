@@ -5,6 +5,8 @@
 use super::WgslError;
 use super::ast::*;
 mod expr;
+#[cfg(test)]
+mod tests;
 use super::lexer::{Span, Token, TokenKind, tokenize};
 
 /// Parses WGSL `source` into an AST [`Module`].
@@ -13,7 +15,7 @@ pub const MAX_PARSE_DEPTH: u32 = 128;
 
 pub fn parse_module(source: &str) -> Result<Module, WgslError> {
     let tokens = tokenize(source)?;
-    let mut p = Parser { tokens, pos: 0, pending_gt: 0, depth: 0 };
+    let mut p = Parser { tokens, pos: 0, pending_gt: 0, depth: 0, in_continuing: false };
     p.parse_file()
 }
 
@@ -24,6 +26,8 @@ pub(super) struct Parser<'a> {
     pub(super) pending_gt: u8,
     /// Current recursion depth for expressions, types, and nested blocks.
     pub(super) depth: u32,
+    /// `true` only directly inside a loop `continuing` block (cleared in nested blocks/loops).
+    pub(super) in_continuing: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -143,11 +147,16 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Semi, "';'")?;
                 continue;
             }
-            if self.eat_kw("requires") || self.eat_kw("diagnostic") || self.eat_kw("const_assert") {
+            if self.eat_kw("const_assert") {
+                let _ = self.parse_expr()?;
+                self.expect(TokenKind::Semi, "';'")?;
+                continue;
+            }
+            if self.eat_kw("requires") || self.eat_kw("diagnostic") {
                 while !self.at(TokenKind::Semi) && !self.at(TokenKind::Eof) {
                     self.bump();
                 }
-                self.eat(TokenKind::Semi);
+                self.expect(TokenKind::Semi, "';'")?;
                 continue;
             }
             let attrs = self.parse_attrs()?;
@@ -328,6 +337,10 @@ impl<'a> Parser<'a> {
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, WgslError> {
         self.enter_depth()?;
+        // Clear `in_continuing` for nested compound statements (`if`, `for`, `while`, `switch`,
+        // and bare `{ ... }` blocks) so `break if` is only accepted directly in `continuing`.
+        let prev_continuing = self.in_continuing;
+        self.in_continuing = false;
         let res = (|| {
             self.expect(TokenKind::LBrace, "'{'")?;
             let mut stmts = Vec::new();
@@ -340,6 +353,41 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::RBrace, "'}'")?;
             Ok(stmts)
         })();
+        self.in_continuing = prev_continuing;
+        self.exit_depth();
+        res
+    }
+
+    fn parse_continuing_block(&mut self) -> Result<Vec<Stmt>, WgslError> {
+        self.enter_depth()?;
+        let prev_continuing = self.in_continuing;
+        self.in_continuing = true;
+        let res = (|| {
+            self.expect(TokenKind::LBrace, "'{'")?;
+            let mut stmts = Vec::new();
+            while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+                if self.eat(TokenKind::Semi) {
+                    continue;
+                }
+                let is_break_if = self.at_kw("break")
+                    && self.peek(1).kind == TokenKind::Ident
+                    && self.peek(1).text == "if";
+                stmts.push(self.parse_stmt()?);
+                if is_break_if {
+                    while self.eat(TokenKind::Semi) {}
+                    if !self.at(TokenKind::RBrace) {
+                        return Err(WgslError::at(
+                            self.cur().span,
+                            "`break if` is only valid as the final statement of a `continuing` block",
+                        ));
+                    }
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBrace, "'}'")?;
+            Ok(stmts)
+        })();
+        self.in_continuing = prev_continuing;
         self.exit_depth();
         res
     }
@@ -382,6 +430,12 @@ impl<'a> Parser<'a> {
         if self.at_kw("break") {
             let span = self.bump().span;
             if self.eat_kw("if") {
+                if !self.in_continuing {
+                    return Err(WgslError::at(
+                        span,
+                        "`break if` is only valid as the final statement of a `continuing` block",
+                    ));
+                }
                 let cond = self.parse_expr()?;
                 self.expect(TokenKind::Semi, "';'")?;
                 return Ok(Stmt::If { cond, then_body: vec![Stmt::Break(span)], else_body: None, span });
@@ -399,11 +453,9 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Semi, "';'")?;
             return Ok(Stmt::Discard(span));
         }
-        if self.at_kw("const_assert") {
-            while !self.at(TokenKind::Semi) && !self.at(TokenKind::Eof) {
-                self.bump();
-            }
-            self.eat(TokenKind::Semi);
+        if self.eat_kw("const_assert") {
+            let _ = self.parse_expr()?;
+            self.expect(TokenKind::Semi, "';'")?;
             return Ok(Stmt::Block(Vec::new()));
         }
         let stmt = self.parse_simple_stmt()?;
@@ -430,23 +482,6 @@ impl<'a> Parser<'a> {
         })();
         self.exit_depth();
         res
-    }
-
-    #[allow(dead_code)]
-    fn _unused_parse_if_marker(&mut self) -> Result<Stmt, WgslError> {
-        let span = self.bump().span;
-        let cond = self.parse_expr()?;
-        let then_body = self.parse_block()?;
-        let else_body = if self.eat_kw("else") {
-            if self.at_kw("if") {
-                Some(vec![self.parse_if()?])
-            } else {
-                Some(self.parse_block()?)
-            }
-        } else {
-            None
-        };
-        Ok(Stmt::If { cond, then_body, else_body, span })
     }
 
     fn parse_for(&mut self) -> Result<Stmt, WgslError> {
@@ -476,21 +511,27 @@ impl<'a> Parser<'a> {
 
     fn parse_loop(&mut self) -> Result<Stmt, WgslError> {
         let span = self.bump().span;
-        self.expect(TokenKind::LBrace, "'{'")?;
-        let mut body = Vec::new();
-        let mut continuing = None;
-        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
-            if self.eat_kw("continuing") {
-                continuing = Some(self.parse_block()?);
-                break;
+        let prev_continuing = self.in_continuing;
+        self.in_continuing = false;
+        let res = (|| {
+            self.expect(TokenKind::LBrace, "'{'")?;
+            let mut body = Vec::new();
+            let mut continuing = None;
+            while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+                if self.eat_kw("continuing") {
+                    continuing = Some(self.parse_continuing_block()?);
+                    break;
+                }
+                if self.eat(TokenKind::Semi) {
+                    continue;
+                }
+                body.push(self.parse_stmt()?);
             }
-            if self.eat(TokenKind::Semi) {
-                continue;
-            }
-            body.push(self.parse_stmt()?);
-        }
-        self.expect(TokenKind::RBrace, "'}'")?;
-        Ok(Stmt::Loop { body, continuing, span })
+            self.expect(TokenKind::RBrace, "'}'")?;
+            Ok(Stmt::Loop { body, continuing, span })
+        })();
+        self.in_continuing = prev_continuing;
+        res
     }
 
     fn parse_switch(&mut self) -> Result<Stmt, WgslError> {
@@ -546,8 +587,20 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("var") {
             if self.eat(TokenKind::Lt) {
-                while !self.at_gt() && !self.at(TokenKind::Eof) {
-                    self.bump();
+                let (sp, sp_span) = self.expect_ident()?;
+                if sp != "function" {
+                    return Err(WgslError::at(
+                        sp_span,
+                        format!(
+                            "local `var` may only use the `function` address space, found `{sp}`"
+                        ),
+                    ));
+                }
+                if self.at(TokenKind::Comma) {
+                    return Err(WgslError::at(
+                        self.cur().span,
+                        "local `var<function>` does not allow an access-mode qualifier",
+                    ));
                 }
                 self.expect_gt()?;
             }
