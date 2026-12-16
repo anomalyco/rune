@@ -88,6 +88,9 @@ pub(crate) struct BlockImageState {
     pub(crate) retry_pages: Vec<usize>,
     /// Reusable scratch buffer for draining `ImageAtlas::take_dirty_pages` with 0 allocations.
     pub(crate) dirty_scratch: Vec<usize>,
+    /// Lazily constructed GPU mipmap generator for external `ImageBitmap` standalone uploads.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) mipmap_gen: Option<(rune_gpu::Device, rune_gpu::MipmapGenerator)>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) disabled_compression_features: rune_gpu::Features,
 }
@@ -109,6 +112,8 @@ impl Default for BlockImageState {
             needs_full_sync: true,
             retry_pages: Vec::new(),
             dirty_scratch: Vec::new(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            mipmap_gen: None,
             #[cfg(any(test, feature = "test-hooks"))]
             disabled_compression_features: rune_gpu::Features::empty(),
         }

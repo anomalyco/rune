@@ -1,0 +1,1 @@
+- Upload browser-decoded still images larger than 512 px directly from `ImageBitmap` via WebGPU `copyExternalImageToTexture` (with GPU-generated mipmaps and lazy `<= 64 px` tail / scaled readback), eliminating main-thread `OffscreenCanvas` `getImageData` pixel readbacks during full-size web image loads (#8177).

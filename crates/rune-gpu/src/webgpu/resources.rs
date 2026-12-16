@@ -16,7 +16,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::types::{
     BufferAddress, BufferAsyncError, BufferDescriptor, BufferSize, BufferUsages,
     CopyExternalImageDestInfo, Extent3d, ExternalTextureDescriptor, Label, MapMode, MapRangeError,
-    Origin2d, Origin3d, QuerySetDescriptor, SamplerDescriptor, SubmissionIndex,
+    Origin3d, QuerySetDescriptor, SamplerDescriptor, SubmissionIndex,
     TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
     TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
@@ -40,27 +40,7 @@ use super::{
 const MAP_READ_BIT: u32 = 1;
 const MAP_WRITE_BIT: u32 = 2;
 
-/// Source object for [`WebGpuQueue::copy_external_image_to_texture`], matching `rune-media`.
-#[derive(Clone, Debug)]
-pub enum ExternalImageSource {
-    VideoFrame(web_sys::VideoFrame),
-    ImageBitmap(web_sys::ImageBitmap),
-    HTMLCanvasElement(web_sys::HtmlCanvasElement),
-    OffscreenCanvas(web_sys::OffscreenCanvas),
-    HTMLVideoElement(web_sys::HtmlVideoElement),
-}
-
-impl ExternalImageSource {
-    fn as_js_value(&self) -> &JsValue { match self { Self::VideoFrame(v) => v.as_ref(), Self::ImageBitmap(v) => v.as_ref(), Self::HTMLCanvasElement(v) => v.as_ref(), Self::OffscreenCanvas(v) => v.as_ref(), Self::HTMLVideoElement(v) => v.as_ref() } }
-}
-
-/// Source descriptor for [`WebGpuQueue::copy_external_image_to_texture`].
-#[derive(Clone, Debug)]
-pub struct CopyExternalImageSourceInfo {
-    pub source: ExternalImageSource,
-    pub origin: Origin2d,
-    pub flip_y: bool,
-}
+pub use super::external::{CopyExternalImageSourceInfo, ExternalImageSource};
 
 struct MappedSession {
     offset: BufferAddress,

@@ -11,6 +11,8 @@ pub mod command;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod device;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub mod external;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod pipeline;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod resources;
@@ -36,6 +38,8 @@ use crate::types::{
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use device::{WebGpuAdapter, WebGpuDevice, WebGpuInstance, raw_js_device};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub use external::{CopyExternalImageSourceInfo, ExternalImageSource};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use resources::WebGpuQueue;
 

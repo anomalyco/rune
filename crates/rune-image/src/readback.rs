@@ -39,6 +39,13 @@ pub(crate) fn with_decoded_copy_pixels<R>(decoded: &Decoded, f: impl FnOnce(Copy
         let (width, height, rgba) = blocks.decode_level_straight_rgba(0, decoded.gamut, true)?;
         return Some(f(CopyPixels::Straight { width, height, bytes: Cow::Owned(rgba) }));
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    if decoded.intrinsic.is_none()
+        && let Some(web) = decoded.mips.web_bitmap()
+        && let Some((width, height, rgba)) = web.read_unmaterialized_straight_rgba()
+    {
+        return Some(f(CopyPixels::Straight { width, height, bytes: Cow::Owned(rgba) }));
+    }
     let mip = decoded.mips.first()?;
     let full = (mip.width, mip.height);
     if let Some((nw, nh)) = intrinsic_downsample_target(decoded.intrinsic, full) {
@@ -58,6 +65,13 @@ pub(crate) fn with_decoded_copy_pixels<R>(decoded: &Decoded, f: impl FnOnce(Copy
 pub(crate) fn decoded_to_rgba(decoded: &Decoded) -> Option<(u32, u32, Vec<u8>)> {
     if let Some(blocks) = decoded.blocks.as_deref() {
         return blocks.decode_level_straight_rgba(0, decoded.gamut, true);
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    if decoded.intrinsic.is_none()
+        && let Some(web) = decoded.mips.web_bitmap()
+        && let Some(rgba) = web.read_unmaterialized_straight_rgba()
+    {
+        return Some(rgba);
     }
     let mip = decoded.mips.first()?;
     let full = (mip.width, mip.height);
@@ -251,15 +265,23 @@ impl Image {
     /// Like [`Image::to_rgba`], this is synchronous and may decode on demand for streamed
     /// animations; call it off the UI thread.
     pub fn frame_rgba(&self, index: usize) -> Option<FrameRgba> {
+        let frame0 = |decoded: &Decoded| -> Option<(u32, u32, Vec<u8>)> {
+            if let Some(blocks) = decoded.blocks.as_deref() {
+                return blocks.decode_level_straight_rgba(0, decoded.gamut, false);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            if let Some(web) = decoded.mips.web_bitmap()
+                && let Some(rgba) = web.read_unmaterialized_straight_rgba()
+            {
+                return Some(rgba);
+            }
+            let mip = decoded.mips.first()?;
+            Some((mip.width, mip.height, straight_rgba_native(&mip.pixels)))
+        };
         match self.decoded_slot()?.ok()? {
             DecodedSlot::Retained(decoded) => {
                 let (width, height, rgba) = if index == 0 {
-                    if let Some(blocks) = decoded.blocks.as_deref() {
-                        blocks.decode_level_straight_rgba(0, decoded.gamut, false)?
-                    } else {
-                        let mip = decoded.mips.first()?;
-                        (mip.width, mip.height, straight_rgba_native(&mip.pixels))
-                    }
+                    frame0(decoded)?
                 } else {
                     decoded.motion.as_deref()?.frame_rgba(&decoded.mips, index)?
                 };
@@ -270,12 +292,7 @@ impl Image {
                     return None;
                 }
                 let decoded = handle.snapshot()?;
-                let (width, height, rgba) = if let Some(blocks) = decoded.blocks.as_deref() {
-                    blocks.decode_level_straight_rgba(0, decoded.gamut, false)?
-                } else {
-                    let mip = decoded.mips.first()?;
-                    (mip.width, mip.height, straight_rgba_native(&mip.pixels))
-                };
+                let (width, height, rgba) = frame0(&decoded)?;
                 Some(FrameRgba { width, height, rgba, gamut: decoded.gamut })
             }
         }
