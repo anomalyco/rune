@@ -365,8 +365,8 @@ fn base_url_epoch_invalidates_memoized_fallback_and_unseen_rows() {
 #[test]
 fn math_key_separates_inline_and_display_without_prefix_alloc() {
     let mut c = MathCache::default();
-    let inline = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0);
-    let display = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0);
+    let inline = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0).expect("valid key");
+    let display = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0).expect("valid key");
     let inline_owned = inline.to_owned_key();
     let display_owned = display.to_owned_key();
     assert_ne!(inline_owned, display_owned);
@@ -404,8 +404,8 @@ fn ready_inline_math_does_not_mark_display_ready_or_hide_from_find() {
 
     // Unit MathCache: inline readiness is independent of display readiness, including eviction.
     let mut c = MathCache::default();
-    let inline_key = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0).to_owned_key();
-    let display_key = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0).to_owned_key();
+    let inline_key = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
+    let display_key = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
     c.insert(inline_key.clone(), CacheEntry::Ready(mk(1)));
     assert!(c.is_rendered_styled("x^2", false));
     assert!(!c.is_rendered_styled("x^2", true), "ready inline $x^2$ must not mark display $$x^2$$ ready");
@@ -424,8 +424,8 @@ fn ready_inline_math_does_not_mark_display_ready_or_hide_from_find() {
     // Global cache + Markdown::find integration: ready inline `$x$` does NOT hide a pending/failed
     // fenced `math` block with the same TeX source from conversation search.
     const UNIQUE_TEX: &str = "alpha_inline_vs_display_8078";
-    let g_inline = BorrowedMathKey::new(UNIQUE_TEX, false, 14.0, Color::WHITE, 2.0).to_owned_key();
-    let g_display = BorrowedMathKey::new(UNIQUE_TEX, true, 14.0, Color::WHITE, 2.0).to_owned_key();
+    let g_inline = BorrowedMathKey::new(UNIQUE_TEX, false, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
+    let g_display = BorrowedMathKey::new(UNIQUE_TEX, true, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
     cache().lock().unwrap().insert(g_inline.clone(), CacheEntry::Ready(mk(10)));
     assert!(is_rendered_inline(UNIQUE_TEX));
     assert!(!is_rendered(UNIQUE_TEX), "display is_rendered must stay false when only inline is ready");

@@ -148,7 +148,7 @@ impl Hash for MathKey {
 impl MathKey {
     #[cfg(test)]
     fn new(src: &str, body_pt: f32, ink: Color, scale: f32) -> Self {
-        BorrowedMathKey::new(src, true, body_pt, ink, scale).to_owned_key()
+        BorrowedMathKey::new(src, true, body_pt, ink, scale).expect("valid math key").to_owned_key()
     }
 
     #[inline]
@@ -181,20 +181,9 @@ struct BorrowedMathKey<'a> {
 
 impl<'a> BorrowedMathKey<'a> {
     #[inline]
-    fn new(src: &'a str, display: bool, body_pt: f32, ink: Color, scale: f32) -> Self {
-        let ink_rgba = [
-            (ink.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.a.clamp(0.0, 1.0) * 255.0).round() as u8,
-        ];
-        Self {
-            src,
-            display,
-            em_bits: body_pt.clamp(8.0, 72.0).to_bits(),
-            ink: ink_rgba,
-            scale_bits: scale.clamp(0.5, 3.0).to_bits(),
-        }
+    fn new(src: &'a str, display: bool, body_pt: f32, ink: Color, scale: f32) -> Option<Self> {
+        let (em_pt, ink, scale) = raster::resolve_params(body_pt, ink, scale)?;
+        Some(Self { src, display, em_bits: em_pt.to_bits(), ink, scale_bits: scale.to_bits() })
     }
 
     #[inline]
@@ -335,7 +324,17 @@ impl Client {
     /// window's rows still draw them.
     pub fn rest(&self) {
         self.0.resting.store(true, Ordering::Relaxed);
-        let all_rest = CLIENTS.lock().is_ok_and(|list| list.iter().filter_map(std::sync::Weak::upgrade).all(|c| c.resting.load(Ordering::Relaxed)));
+        let all_rest = CLIENTS.lock().is_ok_and(|mut list| {
+            let mut all = true;
+            list.retain(|weak| match weak.upgrade() {
+                Some(client) => {
+                    all &= client.resting.load(Ordering::Relaxed);
+                    true
+                }
+                None => false,
+            });
+            all
+        });
         if all_rest {
             let mut dropped_bitmaps = Vec::new();
             if let Some(c) = CACHE.get()
@@ -352,6 +351,16 @@ impl Client {
             sandbox::request_rest();
             raster::clear_font_store();
         }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // `Client` is `!Clone`, so dropping it always ends this window's lease even if
+        // `notify_clients` momentarily holds an upgraded `Arc<ClientState>`.
+        let waker = self.0.waker.lock().ok().and_then(|mut w| w.take());
+        drop(waker);
+        self.rest();
     }
 }
 
@@ -639,12 +648,14 @@ fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color,
     if trimmed.is_empty() || wire_len > MAX_INPUT_BYTES {
         return MathStatus::Failed;
     }
+    let Some(lookup) = BorrowedMathKey::new(trimmed, display, body_pt, ink, scale) else {
+        return MathStatus::Failed;
+    };
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     if web_worker::assets_failed() {
         return MathStatus::Failed;
     }
     pump_waiting();
-    let lookup = BorrowedMathKey::new(trimmed, display, body_pt, ink, scale);
     let commit = rune::commit_generation();
     enum Outcome {
         Hit(MathStatus),
@@ -712,7 +723,7 @@ pub(crate) fn view(
         .label(source.trim().to_owned())
         .size(rendered.width_pt, rendered.height_pt)
         .pixels(&rendered.pixels);
-    let needs_scroll = match avail_width {
+    let needs_scroll = match avail_width.filter(|w| w.is_finite() && *w >= 0.0) {
         Some(avail) => rendered.width_pt > avail,
         None => scroll_wide,
     };
@@ -725,7 +736,7 @@ pub(crate) fn view(
             .child(img);
     }
     let mut scroller = col().key("scroll").w_full().scroll_x();
-    if wide_fade > 0.0 {
+    if wide_fade.is_finite() && wide_fade > 0.0 {
         scroller = scroller.scroll_edge_fade(wide_fade);
     }
     col()
@@ -752,7 +763,7 @@ pub(crate) fn hibernate_worker_for_test() {
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
     let Some((tex, display)) = inline_tex(raw) else { return };
-    let key = BorrowedMathKey::new(tex, display, body_pt, ink, scale).to_owned_key();
+    let Some(key) = BorrowedMathKey::new(tex, display, body_pt, ink, scale).map(|k| k.to_owned_key()) else { return };
     let ratex_input = key.ratex_tex();
     let rendered = eval_wire_for_proof(&ratex_input).and_then(|bytes| {
         let dl = wire::decode(&bytes)?;
