@@ -2720,10 +2720,9 @@ dependencies = [
 name = "rune-svg"
 version = "0.0.1"
 dependencies = [
- "harfrust",
  "rune-core",
  "rune-deflate",
- "skrifa",
+ "rune-font",
 ]
 
 [[package]]

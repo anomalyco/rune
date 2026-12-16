@@ -4,6 +4,7 @@ use core::cmp::Ordering;
 use crate::be::{F2Dot14, GlyphId, Tag, f2dot14_at, slice_at, tags, tail_at, try_reserve, u16_at, u32_at};
 use crate::error::FontError;
 use crate::ot::gdef::{Gdef, GlyphClass};
+use crate::ot::normalize::legacy_script_tag;
 use crate::ot::shape::{DEFAULT_FEATURES, FeatureSetting};
 
 /// OpenType `LookupFlag` bit masks shared by `GSUB` and `GPOS`.
@@ -124,9 +125,17 @@ impl<'a> LayoutTable<'a> {
         })
     }
 
-    /// Finds the preferred `LangSys` table for `(script, language)`, falling back to `DFLT` / default.
+    /// Returns `true` when this layout table lists an entry for `script`.
+    #[inline]
+    pub(crate) fn has_script(&self, script: Tag) -> bool {
+        find_tagged_record(self.script_list, script).is_some()
+    }
+
+    /// Finds the preferred `LangSys` table for `(script, language)`, trying any legacy Indic/Myanmar
+    /// v1 tag before falling back to `DFLT` / default.
     pub fn find_lang_sys(&self, script: Tag, language: Option<Tag>) -> Option<&'a [u8]> {
         let script_table = find_tagged_record(self.script_list, script)
+            .or_else(|| legacy_script_tag(script).and_then(|v1| find_tagged_record(self.script_list, v1)))
             .or_else(|| find_tagged_record(self.script_list, tags::DFLT))?;
         if let Some(lang) = language {
             let lang_count = u16_at(script_table, 2)? as usize;

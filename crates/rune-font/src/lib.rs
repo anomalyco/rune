@@ -70,8 +70,9 @@ pub use ot::{
     ComplexShaper, DEFAULT_FEATURES, Direction, FeatureSetting, Gdef, GlyphClass, Gpos, Gsub,
     IndicCategory, IndicScript, JOINING_TABLE_BYTES, JoiningType, MAX_GSUB_EXPANSION_BASE,
     MAX_GSUB_EXPANSION_FACTOR, MAX_NESTING_DEPTH, MAX_SYLLABLE_LEN, ShapeBuffer, ShapePlan,
-    compose_syllable, compute_joining_masks, decompose_syllable, glyph_mask,
-    hebrew_combining_class, indic_category, is_hangul_syllable, joining_type, lookup_flag,
+    compose_syllable, compute_joining_masks, decompose_syllable, glyph_mask, guess_script_direction,
+    hebrew_combining_class, indic_category, is_default_ignorable, is_hangul_syllable,
+    joining_type, lookup_flag,
 };
 pub use outline::{GlyphMetrics, OutlineSink, Rect, outline_glyph, outline_glyph_scaled};
 pub use sfnt::{
