@@ -238,6 +238,7 @@ pub(crate) trait WindowApp {
     fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate>;
     fn compositor_offscreen_wake_finished(&mut self);
     fn release_compositor_gpu(&mut self);
+    fn has_frame_drawn_hook(&self) -> bool;
     fn inspect_frame(&mut self);
     fn text_idle_owed(&self) -> bool;
     fn text_idle_turn(&mut self) -> bool;

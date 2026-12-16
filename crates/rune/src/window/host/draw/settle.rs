@@ -228,6 +228,8 @@ impl WindowFrame<'_> {
                 .map(gpu_telemetry::WindowGpuTelemetry::damage_snapshot),
             pacing_snap,
         );
+        let present_tx = self.host.retained_present_translation(self.state.encoded_present_frame_id);
+        self.host.frame_reports.set_present_meta(self.state.encoded_present_frame_id, self.state.drawable, present_tx);
         let report_started = self.state.report_started.unwrap_or(now);
         let frame_seq = self.host.frame_reports.drawn_with_present(
             self.state.encoded,
@@ -470,6 +472,8 @@ impl WindowFrame<'_> {
             self.host.latch_post_frame_requests(frame_time);
         }
         self.host.apply_post_frame_cold_trim();
+        #[cfg(target_os = "macos")]
+        self.host.maybe_grant_metal_pose_lease(self.state.corners, self.state.transactional, self.state.live_resize);
     }
 
     #[cfg(target_os = "macos")]
@@ -578,6 +582,7 @@ impl Host {
     /// Applies `latency` (`1` = 2 drawables, `2` = 3 drawables): fast-path native Metal update
     /// (~2 µs, zero `Surface::configure` or swap-gen bump), falling back to `configure` on wgpu.
     fn try_apply_frame_latency(&mut self, latency: u32) -> bool {
+        self.revoke_metal_pose_lease();
         let latency = latency.clamp(1, 2);
         let Some(l) = self.win.as_mut() else { return true };
         if !l.surface_ok || l.config.width == 0 || l.config.height == 0 {
@@ -696,6 +701,7 @@ impl Host {
     /// Shrinks `CAMetalLayer.drawableSize` to `1×1` when a shown macOS window is minimized or
     /// fully occluded, releasing back-buffer IOSurfaces until `restore_hidden_drawable()` runs.
     pub(in crate::window) fn shrink_macos_unseen_drawable(&mut self) {
+        self.revoke_metal_pose_lease();
         if !self.life.shown() { return; }
         let (launcher, covered) = (self.launcher(), self.life.covered());
         let Some(l) = self.win.as_mut() else { return };

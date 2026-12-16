@@ -4,6 +4,10 @@ use super::map_mods;
 
 impl Host {
     pub(in super::super) fn on_wheel(&mut self, delta: winit::event::MouseScrollDelta, phase: winit::event::TouchPhase) {
+        #[cfg(target_os = "macos")]
+        if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
+            self.drain_frame_presented();
+        }
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
         {

@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rune_core::time::Instant;
+use rune_motion::Vec2;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::FrameSkip;
@@ -15,6 +16,7 @@ use super::{
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, FrameGpuStats, GpuMeta};
 use crate::timing::stage::ObservationSlot;
+use crate::types::FrameId;
 
 /// Internal outcome payload guaranteeing `outcome == Skipped` iff `skipped.is_some()`.
 #[derive(Clone, Copy)]
@@ -47,6 +49,9 @@ pub struct SavedAttempt {
     pending_exec_path: FrameExecPath,
     pending_pacing_code: FramePacingCode,
     pending_paint_passes: Option<u8>,
+    pending_present_frame_id: Option<FrameId>,
+    pending_drawable_seq: Option<u64>,
+    pending_presented_translation: Option<Vec2>,
 }
 
 /// A window's hook(s) and the count it numbers reports with.
@@ -70,6 +75,9 @@ struct Reporter {
     pending_exec_path: FrameExecPath,
     pending_pacing_code: FramePacingCode,
     pending_paint_passes: Option<u8>,
+    pending_present_frame_id: Option<FrameId>,
+    pending_drawable_seq: Option<u64>,
+    pending_presented_translation: Option<Vec2>,
 }
 
 impl Reporter {
@@ -134,6 +142,9 @@ impl FrameReports {
                 pending_exec_path: FrameExecPath::Unknown,
                 pending_pacing_code: FramePacingCode::Unknown,
                 pending_paint_passes: None,
+                pending_present_frame_id: None,
+                pending_drawable_seq: None,
+                pending_presented_translation: None,
             })
         }))
     }
@@ -149,6 +160,9 @@ impl FrameReports {
             pending_exec_path: std::mem::take(&mut r.pending_exec_path),
             pending_pacing_code: std::mem::take(&mut r.pending_pacing_code),
             pending_paint_passes: r.pending_paint_passes.take(),
+            pending_present_frame_id: r.pending_present_frame_id.take(),
+            pending_drawable_seq: r.pending_drawable_seq.take(),
+            pending_presented_translation: r.pending_presented_translation.take(),
         };
         let (enabled, epoch) = obs_state.unwrap_or((false, 0));
         r.obs_attempt = AttemptDemand::Latched { enabled, epoch };
@@ -170,6 +184,9 @@ impl FrameReports {
             r.pending_exec_path = saved.pending_exec_path;
             r.pending_pacing_code = saved.pending_pacing_code;
             r.pending_paint_passes = saved.pending_paint_passes;
+            r.pending_present_frame_id = saved.pending_present_frame_id;
+            r.pending_drawable_seq = saved.pending_drawable_seq;
+            r.pending_presented_translation = saved.pending_presented_translation;
         }
     }
 
@@ -230,6 +247,24 @@ impl FrameReports {
             && r.wanted()
         {
             r.pending_paint_passes = Some(passes);
+        }
+    }
+
+    /// Attaches retained-layer presentation correlation metadata for the immediately following
+    /// `Drawn` report (`FrameEncoded::{present_frame_id, drawable_seq, presented_translation}`).
+    #[inline]
+    pub fn set_present_meta(
+        &mut self,
+        present_frame_id: Option<FrameId>,
+        drawable_seq: Option<u64>,
+        presented_translation: Option<Vec2>,
+    ) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            r.pending_present_frame_id = present_frame_id;
+            r.pending_drawable_seq = drawable_seq;
+            r.pending_presented_translation = presented_translation;
         }
     }
 
@@ -414,6 +449,11 @@ impl FrameReports {
         let exec_path = std::mem::take(&mut r.pending_exec_path);
         let pacing_code = std::mem::take(&mut r.pending_pacing_code);
         let paint_passes = r.pending_paint_passes.take().unwrap_or(1);
+        let present_meta = (
+            r.pending_present_frame_id.take(),
+            r.pending_drawable_seq.take(),
+            r.pending_presented_translation.take(),
+        );
         r.obs_attempt = AttemptDemand::Unlatched;
         if (deliver_legacy || deliver_obs)
             && let Some(at) = at
@@ -436,6 +476,7 @@ impl FrameReports {
                 exec_path,
                 pacing_code,
                 paint_passes,
+                present_meta,
             );
         } else {
             r.input.clear();
@@ -446,23 +487,33 @@ impl FrameReports {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn unchanged(&mut self, presents_at: Option<Instant>) {
-        self.undrawn(ReportOutcome::Unchanged, presents_at);
+        self.undrawn(ReportOutcome::Unchanged, presents_at, None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn skipped(&mut self, reason: FrameSkip) {
-        self.undrawn(ReportOutcome::Skipped(reason), None);
+        self.undrawn(ReportOutcome::Skipped(reason), None, None);
+    }
+
+    /// Like [`Self::skipped`], stamping an explicit monotonic timestamp (used when draining
+    /// buffered skips emitted on an off-UI-thread Metal pose lease).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn skipped_at(&mut self, reason: FrameSkip, at: Instant) {
+        self.undrawn(ReportOutcome::Skipped(reason), None, Some(at));
     }
 
     /// Reports an `Unchanged` or `Skipped` frame, which carries no work, input or cache counts.
     #[cfg(not(target_arch = "wasm32"))]
-    fn undrawn(&mut self, outcome: ReportOutcome, presents_at: Option<Instant>) {
+    fn undrawn(&mut self, outcome: ReportOutcome, presents_at: Option<Instant>, at: Option<Instant>) {
         let Some(r) = self.0.as_mut() else { return };
         let deliver_legacy = r.hook.is_some();
         let deliver_obs = r.obs_wanted();
         r.obs_attempt = AttemptDemand::Unlatched;
         r.pending_cache = None;
         r.pending_gpu_stats = None;
+        r.pending_present_frame_id = None;
+        r.pending_drawable_seq = None;
+        r.pending_presented_translation = None;
         let exec_path = std::mem::take(&mut r.pending_exec_path);
         let pacing_code = std::mem::take(&mut r.pending_pacing_code);
         let paint_passes = r.pending_paint_passes.take().unwrap_or(1);
@@ -475,7 +526,7 @@ impl FrameReports {
                 deliver_legacy,
                 deliver_obs,
                 outcome,
-                rune_core::time::now(),
+                at.unwrap_or_else(rune_core::time::now),
                 None,
                 presents_at,
                 None,
@@ -486,6 +537,7 @@ impl FrameReports {
                 exec_path,
                 pacing_code,
                 paint_passes,
+                (None, None, None),
             );
         } else {
             r.seq += 1;
@@ -509,6 +561,7 @@ impl FrameReports {
         exec_path: FrameExecPath,
         pacing_code: FramePacingCode,
         paint_passes: u8,
+        present_meta: (Option<FrameId>, Option<u64>, Option<Vec2>),
     ) {
         let Some(r) = &mut self.0 else { return };
         let (outcome, skipped) = match outcome {
@@ -539,6 +592,9 @@ impl FrameReports {
             exec_path,
             pacing_code,
             paint_passes,
+            present_frame_id: present_meta.0,
+            drawable_seq: present_meta.1,
+            presented_translation: present_meta.2,
         };
         r.seq += 1;
         if deliver_legacy && let Some(hook) = r.hook.as_mut() {

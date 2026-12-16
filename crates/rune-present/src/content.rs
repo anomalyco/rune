@@ -67,6 +67,9 @@ pub struct RetainedLayerSpec {
     /// On native targets, prefer the dedicated background `ThreadedPresenter` executor; on
     /// `wasm32` (and when `false`), runs synchronously through `InlinePresenter`.
     pub prefer_threaded: bool,
+    /// Opt into single-direct-layer off-UI-thread `PoseOnly` presentation leasing on supported
+    /// native hosts (macOS direct Metal) while the app thread is busy. Defaults to `false`.
+    pub independent_present: bool,
 }
 
 /// Generates by-value builder setters that assign the listed fields in order and return `self`.
@@ -99,6 +102,7 @@ impl RetainedLayerSpec {
             resource_fences: Vec::new(),
             pinned_for_composition: false,
             prefer_threaded: false,
+            independent_present: false,
         }
     }
 
@@ -133,6 +137,10 @@ impl RetainedLayerSpec {
         [const] with_pinned_for_composition(pinned: bool) => { pinned_for_composition = pinned }
         /// Opts into the native dedicated-thread `ThreadedPresenter` executor when available.
         [const] with_threaded(threaded: bool) => { prefer_threaded = threaded }
+        /// Opts into single-direct-layer off-UI-thread `PoseOnly` presentation leasing while the
+        /// app thread is busy (effective only when paired with `with_threaded(true)` on eligible
+        /// direct-Metal windows).
+        [const] with_independent_present(independent: bool) => { independent_present = independent }
     }
 
     /// Pins a GPU/atlas resource lifetime token for this retained layer.
@@ -166,6 +174,7 @@ impl RetainedLayerSpec {
             && self.resource_fences == other.resource_fences
             && self.pinned_for_composition == other.pinned_for_composition
             && self.prefer_threaded == other.prefer_threaded
+            && self.independent_present == other.independent_present
     }
 }
 

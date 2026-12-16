@@ -7,6 +7,12 @@
 //! entry point returns on one null check with zero allocations, zero background threads, zero
 //! platform feedback probes, and zero wakes.
 
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::window) mod lease;
+#[cfg(test)]
+#[path = "present/lease_tests.rs"]
+mod lease_tests;
+
 use super::Host;
 use crate::window::driver_bridge::DriverBridge;
 use crate::PresentedOutcome;
@@ -23,17 +29,25 @@ impl Host {
         if !self.app.rt().paint.has_presenter() {
             return;
         }
-        let (hz, swap_gen) = match self.win.as_ref() {
-            Some(l) => (
-                super::draw::display_hz(l),
-                l.surface.is_some().then_some(l.swap_generation()),
-            ),
-            None => (None, None),
+        let (hz, swap_gen, feedback_capable) = match self.win.as_ref() {
+            Some(l) => {
+                #[cfg(target_os = "macos")]
+                let fb = l.native.present.is_some() && l.native.present_log.is_some();
+                #[cfg(not(target_os = "macos"))]
+                let fb = self.frame_presented.wanted();
+                (
+                    super::draw::display_hz(l),
+                    l.surface.is_some().then_some(l.swap_generation()),
+                    fb,
+                )
+            }
+            None => (None, None, false),
         };
         let wake = self.wake.clone();
         let rt = self.app.rt_mut();
         if let Some(bridge) = rt.paint.present.as_deref_mut() {
             bridge.attach_host_waker(&wake);
+            bridge.set_host_supports_present_feedback(feedback_capable);
             if let Some(hz) = hz {
                 bridge.set_refresh_hz(hz);
             }
@@ -233,9 +247,11 @@ impl Host {
         let (atlas_epoch, binding_epoch) = renderer.pose_epochs();
         let mut deferred_reason: Option<PoseRejectReason> = None;
         let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {
-            // Arm strictly lazily on an actual wheel/scroll gesture (never on typing, streaming,
-            // or status-label rebuilds) and at most once per `base_stream_rev`.
-            if !bridge.wants_lazy_pose_arm() || bridge.already_attempted_arm_for_current_rev() {
+            // Arm lazily on an actual wheel/scroll gesture or when a single opt-in
+            // `independent_present` layer is actively animating, at most once per `base_stream_rev`.
+            let wants_arm = bridge.wants_lazy_pose_arm()
+                || (bridge.single_layer_wants_independent_present() && bridge.is_animating());
+            if !wants_arm || bridge.already_attempted_arm_for_current_rev() {
                 return None;
             }
             let frame = bridge.latest_frame()?;
@@ -443,9 +459,27 @@ impl Host {
         self.app.rt().retained_present_wake_deadline()
     }
 
+    /// Returns the snapped translation of the single live retained layer for `frame_id`, used to
+    /// tag `FrameEncoded::presented_translation` on host-drawn frames (such as the pre-pause frame).
+    #[inline]
+    pub(in crate::window) fn retained_present_translation(
+        &self,
+        frame_id: Option<FrameId>,
+    ) -> Option<rune_motion::Vec2> {
+        let fid = frame_id?;
+        let bridge = self.app.rt().paint.present.as_deref()?;
+        if bridge.contents.len() != 1 {
+            return None;
+        }
+        let layer_id = bridge.contents[0].layer_id;
+        Some(bridge.frame(fid)?.layer(layer_id)?.snapped_translation)
+    }
+
     /// Shuts down and drops any active lazy presenter (joining any native worker thread cleanly).
     #[inline]
     pub(in crate::window) fn shutdown_retained_present(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease_for_drop();
         if let Some((_, renderer)) = self.gpu.as_mut() {
             renderer.disarm_pose();
         }

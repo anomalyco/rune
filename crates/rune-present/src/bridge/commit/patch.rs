@@ -251,6 +251,7 @@ impl PresentBridge {
                     meta.last_scroll_impulse_seq = Some(seq);
                     ops_added = true;
                 }
+                meta.independent_present = spec.independent_present;
                 self.committed.insert(spec.id, meta);
             }
             self.contents.push(content);

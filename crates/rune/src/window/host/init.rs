@@ -738,6 +738,8 @@ impl Host {
             clipboard,
             frame_capture,
             after_presented: Default::default(),
+            #[cfg(target_os = "macos")]
+            metal_pose_lease: None,
             wake: waker,
             subtree_readbacks: Default::default(),
             secure_input: Default::default(),

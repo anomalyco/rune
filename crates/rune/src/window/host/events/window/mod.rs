@@ -255,6 +255,13 @@ impl Host {
         }
         if let WindowEvent::Occluded(occluded) = &event {
             let occluded = *occluded;
+            #[cfg(target_os = "macos")]
+            {
+                self.sync_metal_surface_host_occluded(occluded);
+                if occluded {
+                    self.revoke_metal_pose_lease();
+                }
+            }
             if self.dispatch_window_event_hook(event_loop, &event) {
                 return;
             }

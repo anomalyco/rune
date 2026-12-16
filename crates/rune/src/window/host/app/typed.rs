@@ -646,6 +646,8 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         }
     }
 
+    fn has_frame_drawn_hook(&self) -> bool { self.on_frame_drawn.is_some() }
+
     fn inspect_frame(&mut self) {
         if let Some(hook) = self.on_frame_drawn.as_mut() {
             self.rt.with_runtime_mut(|rt| hook(rt));

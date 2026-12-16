@@ -191,6 +191,11 @@ impl Host {
         let _kb_changed = self.sync_windows_input_pane_inset();
         #[cfg(target_os = "windows")]
         let dm_keep_polling = self.flush_direct_manipulation();
+        #[cfg(target_os = "macos")]
+        if !unsolicited_os && self.can_skip_host_draw_for_metal_pose_lease() {
+            self.drain_frame_presented();
+            return;
+        }
         self.redraw();
         self.shell(event_loop);
         #[cfg(target_os = "windows")]

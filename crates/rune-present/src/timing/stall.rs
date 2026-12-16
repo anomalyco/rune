@@ -62,6 +62,13 @@ pub struct EncodedAttempt {
     pub outcome: FrameOutcome,
     /// Optional skip reason matching `FrameEncoded::skipped` when `outcome == FrameOutcome::Skipped`.
     pub skipped: Option<FrameSkip>,
+    /// Optional presenter frame identifier matching `FrameEncoded::present_frame_id`.
+    pub present_frame_id: Option<FrameId>,
+    /// Optional platform drawable sequence matching `FrameEncoded::drawable_seq`.
+    pub drawable_seq: Option<u64>,
+    /// Optional horizontal translation bits (`x.to_bits()`, `-0.0` normalized to `0.0`) presented by
+    /// this frame, matching `FrameEncoded::presented_translation`.
+    pub translation_x_bits: Option<u32>,
 }
 
 /// Scanout presentation feedback joined by `FrameEncoded::seq`.
@@ -130,6 +137,11 @@ pub struct TrialStageSummary {
     pub pre_entry_positive_presents: u64,
     /// Stage 3: `Drawn` frames with `at >= start` whose `presented_at()` landed in `[start, end)`.
     pub post_entry_positive_presents: u64,
+    /// Stage 3: `Drawn` frames strictly inside `start <= at < end` whose `presented_at()` landed in
+    /// `[start, end)` AND whose `translation_x_bits` differed from the latest pre-pause confirmed
+    /// (and any previously counted) pose (fail-closed: `0` when no pre-pause confirmed pose is
+    /// known or when an identical pose is redrawn).
+    pub post_entry_changed_positive_presents: u64,
     /// Stage 3: `Drawn` frames in `[start, end)` whose feedback was `PresentFeedback::NoneReported`.
     pub drawn_none_reported: u64,
     /// Stage 3: `Drawn` frames in `[start, end)` whose feedback remained `PresentFeedback::Unreported`.
@@ -187,6 +199,8 @@ pub struct ArmSummary {
     pub total_pre_entry_positive_presents: u64,
     /// Sum of Stage 3 post-entry positive presentations across trials.
     pub total_post_entry_positive_presents: u64,
+    /// Sum of Stage 3 post-entry changed-pose positive presentations across trials.
+    pub total_post_entry_changed_positive_presents: u64,
     /// Sum of Stage 3 `NoneReported` counts for in-window `Drawn` attempts.
     pub total_drawn_none_reported: u64,
     /// Sum of Stage 3 `Unreported` counts for in-window `Drawn` attempts.
@@ -277,7 +291,9 @@ pub fn analyze_stall_trial(
     let mut skipped_other = 0u64;
     let mut drawn_none_reported = 0u64;
     let mut drawn_unreported = 0u64;
-    let mut drawn_all: Vec<(u64, Instant, PresentFeedback)> = Vec::new();
+    const NEG_ZERO_BITS: u32 = (-0.0f32).to_bits();
+    let norm_bits = |b: u32| if b == NEG_ZERO_BITS { 0 } else { b };
+    let mut drawn_all: Vec<(u64, Instant, PresentFeedback, Option<u32>)> = Vec::new();
 
     for attempt in attempts {
         let in_window = attempt.at >= start && attempt.at < end;
@@ -299,7 +315,12 @@ pub fn analyze_stall_trial(
                         }
                     }
                 }
-                drawn_all.push((attempt.seq, attempt.at, fb));
+                drawn_all.push((
+                    attempt.seq,
+                    attempt.at,
+                    fb,
+                    attempt.translation_x_bits.map(norm_bits),
+                ));
             }
             FrameOutcome::Unchanged => {
                 if in_window {
@@ -326,7 +347,7 @@ pub fn analyze_stall_trial(
             }
         }
     }
-    drawn_all.sort_unstable_by_key(|&(seq, at, _)| (seq, at));
+    drawn_all.sort_unstable_by_key(|&(seq, at, _, _)| (seq, at));
 
     let any_feedback = feedback
         .values()
@@ -339,18 +360,37 @@ pub fn analyze_stall_trial(
 
     let mut pre_entry_positive_presents = 0u64;
     let mut post_entry_positive_presents = 0u64;
+    let mut post_entry_changed_positive_presents = 0u64;
+    let mut last_confirmed_x: Option<u32> = None;
     let mut earliest_fresh: Option<Instant> = None;
     let mut largest_positive_gap_ms: Option<f64> = None;
     let mut has_unknown_between_positives = false;
     let mut prev_pos: Option<(usize, Instant)> = None;
 
-    for (idx, &(_seq, at, fb)) in drawn_all.iter().enumerate() {
+    for &(_seq, at, fb, tx_bits) in &drawn_all {
+        if at < start
+            && matches!(fb, PresentFeedback::Positive(_))
+            && let Some(bits) = tx_bits
+        {
+            last_confirmed_x = Some(bits);
+        }
+    }
+
+    for (idx, &(_seq, at, fb, tx_bits)) in drawn_all.iter().enumerate() {
         if let PresentFeedback::Positive(ts) = fb {
             if ts >= start && ts < end {
                 if at < start {
                     pre_entry_positive_presents = pre_entry_positive_presents.saturating_add(1);
                 } else {
                     post_entry_positive_presents = post_entry_positive_presents.saturating_add(1);
+                    if at < end
+                        && let (Some(prev), Some(x)) = (last_confirmed_x, tx_bits)
+                        && x != prev
+                    {
+                        post_entry_changed_positive_presents =
+                            post_entry_changed_positive_presents.saturating_add(1);
+                        last_confirmed_x = Some(x);
+                    }
                 }
             }
             if at >= start {
@@ -394,6 +434,7 @@ pub fn analyze_stall_trial(
         feedback_availability,
         pre_entry_positive_presents,
         post_entry_positive_presents,
+        post_entry_changed_positive_presents,
         drawn_none_reported,
         drawn_unreported,
         largest_positive_gap_ms,
@@ -433,6 +474,7 @@ pub fn summarize_arm(trials: &[TrialStageSummary]) -> ArmSummary {
     let mut total_skipped_other = 0u64;
     let mut total_pre_entry_positive_presents = 0u64;
     let mut total_post_entry_positive_presents = 0u64;
+    let mut total_post_entry_changed_positive_presents = 0u64;
     let mut total_drawn_none_reported = 0u64;
     let mut total_drawn_unreported = 0u64;
     let mut unknown_gap_trials = 0usize;
@@ -465,6 +507,8 @@ pub fn summarize_arm(trials: &[TrialStageSummary]) -> ArmSummary {
             total_pre_entry_positive_presents.saturating_add(t.pre_entry_positive_presents);
         total_post_entry_positive_presents =
             total_post_entry_positive_presents.saturating_add(t.post_entry_positive_presents);
+        total_post_entry_changed_positive_presents = total_post_entry_changed_positive_presents
+            .saturating_add(t.post_entry_changed_positive_presents);
         total_drawn_none_reported = total_drawn_none_reported.saturating_add(t.drawn_none_reported);
         total_drawn_unreported = total_drawn_unreported.saturating_add(t.drawn_unreported);
         if t.has_unknown_between_positives {
@@ -505,6 +549,7 @@ pub fn summarize_arm(trials: &[TrialStageSummary]) -> ArmSummary {
         total_skipped_other,
         total_pre_entry_positive_presents,
         total_post_entry_positive_presents,
+        total_post_entry_changed_positive_presents,
         total_drawn_none_reported,
         total_drawn_unreported,
         unknown_gap_trials,

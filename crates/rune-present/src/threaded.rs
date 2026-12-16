@@ -94,6 +94,9 @@ pub(super) enum Command {
     RecordGpuMs {
         gpu_ms: f64,
     },
+    SetHistoryCapacity {
+        capacity: usize,
+    },
     Sync {
         ticket: u64,
     },

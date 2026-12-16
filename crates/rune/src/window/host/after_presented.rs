@@ -191,7 +191,10 @@ impl Host {
         } else {
             self.after_presented.recycle_raw_callbacks_scratch(raw);
         }
-        if !self.after_presented.has_pending_drawable() && !self.app.rt().has_pending_present_confirmations() {
+        if !self.after_presented.has_pending_drawable()
+            && !self.app.rt().has_pending_present_confirmations()
+            && !self.has_metal_pose_lease_or_undrained()
+        {
             log.set_after_presented_active(false);
             self.maybe_detach_macos_launch_hook();
         }
@@ -324,6 +327,7 @@ impl Host {
     pub(in crate::window) fn drain_frame_presented_with(&mut self, allow_wayland_retry: bool) {
         #[cfg(target_os = "macos")]
         {
+            let lease_flags = self.drain_metal_pose_lease_records();
             let mut comps = self.after_presented.take_outcomes_scratch();
             self.frame_presented.drain_with(|seq, at| {
                 comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
@@ -333,6 +337,7 @@ impl Host {
             if (self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()) && !self.frame_presented.has_pending() {
                 self.drain_macos_after_presented_only();
             }
+            self.finish_metal_pose_lease_drain(lease_flags);
         }
         #[cfg(target_os = "windows")]
         self.poll_dxgi_present();

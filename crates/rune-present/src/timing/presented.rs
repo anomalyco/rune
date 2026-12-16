@@ -286,7 +286,7 @@ impl FramePresentReports {
     /// Records a `Drawn` frame's `(drawable_seq, frame_seq)` correlation for a UI-thread
     /// presentation tracker (Windows DXGI or Linux Wayland `wp_presentation`).
     #[cfg_attr(
-        any(target_os = "macos", target_os = "ios", target_os = "android"),
+        any(target_os = "ios", target_os = "android"),
         allow(dead_code)
     )]
     pub fn push_pending(&mut self, drawable_seq: u64, frame_seq: u64) {

@@ -15,7 +15,9 @@ pub use super::builtin::{
     builtin_misses, drop_builtin_shader_library, register_builtin_library,
     register_effects_metallib,
 };
-pub use super::surface::set_surface_frame_latency;
+pub use super::surface::{
+    set_surface_frame_latency, set_surface_host_occluded, set_surface_off_main_lease,
+};
 pub use super::shader::render_msl;
 pub use crate::MetalTimeoutReason;
 

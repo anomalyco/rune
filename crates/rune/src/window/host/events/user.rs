@@ -109,6 +109,10 @@ impl Host {
             if self.life.finished() || event_loop.exiting() || !self.life.uncovered() {
                 return;
             }
+            if self.can_skip_host_draw_for_metal_pose_lease() {
+                self.drain_frame_presented();
+                return;
+            }
             if let Some(w) = self.win.as_mut() {
                 note_validated_macos_slot_wake(&mut w.timer_frame);
                 if !w.paced() && w.backoff.deadline().is_some() {
@@ -160,6 +164,11 @@ impl Host {
             // `Windows::user_event` coalesces and defers `DisplayTick` to `about_to_wait` so
             // same-turn input and wake events land in the current tick before drawing here.
             WakeEvent::DisplayTick(_) => {
+                #[cfg(target_os = "macos")]
+                if self.can_skip_host_draw_for_metal_pose_lease() {
+                    self.drain_frame_presented();
+                    return;
+                }
                 #[cfg(target_os = "macos")]
                 self.sync_macos_full_screen_if_changed();
                 #[cfg(target_os = "macos")]
