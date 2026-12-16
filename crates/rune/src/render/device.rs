@@ -422,11 +422,11 @@ impl Gpu {
     /// by default so healthy Vulkan hosts never load `libEGL` (with lazy GL fallback or explicit
     /// `RUNE_GPU_BACKEND=gl`), and active backends elsewhere.
     pub(crate) fn wgpu_instance() -> rune_gpu::Instance {
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))]
         {
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        #[cfg(not(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test)))))]
         {
             #[cfg(target_os = "windows")]
             let instance = {
@@ -514,12 +514,12 @@ impl Gpu {
 
     /// One instance per (backends, display-handle, direct-vs-unlimited scope) for the process.
     fn wgpu_instance_on(backends: rune_gpu::Backends, unlimited_vulkan: bool) -> rune_gpu::Instance {
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))]
         {
             let _ = (backends, unlimited_vulkan);
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(all(not(target_arch = "wasm32"), not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))))]
+        #[cfg(all(not(target_arch = "wasm32"), not(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))))]
         {
             policy::cached_wgpu_instance(backends, unlimited_vulkan, || Self::new_wgpu_instance(backends, unlimited_vulkan))
         }
@@ -544,7 +544,7 @@ impl Gpu {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")), allow(dead_code))]
+    #[cfg_attr(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))), allow(dead_code))]
     fn new_wgpu_instance(backends: rune_gpu::Backends, unlimited_vulkan: bool) -> (rune_gpu::Instance, bool) {
         #[cfg(target_os = "linux")]
         {
@@ -575,12 +575,12 @@ impl Gpu {
             );
             (instance, false)
         }
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))]
         {
             let _ = (backends, unlimited_vulkan);
             wgpu_metal_fallback_disabled()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", all(target_vendor = "apple", not(any(feature = "wgpu-metal-fallback", test))))))]
         {
             (rune_gpu::Instance::new(Self::instance_descriptor(backends, false)), false)
         }

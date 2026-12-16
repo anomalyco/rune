@@ -274,7 +274,13 @@ mod macos {
     fn macos_prewarmed_wgpu_surface_device_child() {
         let _prewarm = crate::render::lock_prewarm_for_test();
         super::super::enable_uncaptured_logging_for_test();
+        // Production rejects `GpuBackend::Wgpu` on Apple without `wgpu-metal-fallback`;
+        // prewarm the default backend when that feature is off so this test still exercises
+        // prewarm adoption, fresh setup, promotion, and headless validation-error policy.
+        #[cfg(feature = "wgpu-metal-fallback")]
         crate::prewarm_gpu_on(crate::GpuBackend::Wgpu);
+        #[cfg(not(feature = "wgpu-metal-fallback"))]
+        crate::prewarm_gpu();
         let layer = layer();
 
         // 1. Adopted prewarmed device through the production surface setup path.
@@ -399,6 +405,7 @@ mod macos {
         renderer.restore_device_callbacks(&gpu.device);
         assert!(!gpu.is_lost());
         gpu.device.destroy();
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         assert!(
             gpu.is_lost(),
             "native Metal Gpu::is_lost must flip to true on device.destroy() after restore_device_callbacks",
