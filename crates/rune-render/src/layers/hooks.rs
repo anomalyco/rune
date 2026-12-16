@@ -1,11 +1,17 @@
-//! Lazy `OnceLock` dispatch table for offscreen layer isolation, blur, blur-atlas, cutout,
-//! affine/perspective transform, linear mask, motion blur, scroll-fade blur, drop shadow, and
-//! tiled cache passes (`crates/rune-render/src/layers/**` and `layer_blur.rs`).
+//! Lazy `OnceLock` dispatch tables for offscreen layers:
+//! - `LAYER_EFFECTS_HOOK` ([`register_layer_isolation`]): plain isolation, `PlusLighter`, blend
+//!   modes, tiled/retained caches, pool trims, and rebinding — zero dependency on `effects_*`
+//!   shader archives so interactive flat apps that only trigger default opacity mount/unmount
+//!   fades can dead-strip `EFFECTS_ARCHIVE`.
+//! - `LAYER_SHADER_EFFECTS_HOOK` ([`register_layer_shader_effects`], implied by
+//!   [`register_layer_effects`]): shader-backed layer passes (`layer_blur`, `blur_atlas`,
+//!   `affine`, `mask`, `cutout`, `drop_shadow`, `motion_blur`, `scroll_fade_blur`) plus
+//!   `rune_gpu::register_effects_metallib()`.
 //!
-//! Plain flat frames (`hello-lean`, `launch-floor`) never register `LAYER_EFFECTS_HOOK`, so
-//! Thin LTO folds `LAYER_EFFECTS_HOOK.get()` to `None` and dead-strips the offscreen layer
-//! planner, encoder, pools, and WGSL shaders cleanly while preserving 100% `Renderer` API and
-//! struct-layout compatibility.
+//! Plain flat frames (`hello-lean`, `launch-floor`) register neither hook, so Thin LTO / Fat LTO
+//! folds both `OnceLock::get()` loads to `None` and dead-strips the offscreen layer planner,
+//! encoder, pools, and shaders cleanly while preserving 100% `Renderer` API and struct-layout
+//! compatibility.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -17,7 +23,7 @@ use crate::breaker;
 use crate::layer_blur;
 use crate::{ActivePass, EffectBackdropHook, GlyphAtlas, Instance, Renderer, backdrop_blur};
 
-/// Dispatch table for all offscreen layer-effect passes, pool trims, and warm builders.
+/// Dispatch table for isolation-only offscreen layer passes, pool trims, and lifecycle hooks.
 #[allow(clippy::type_complexity)]
 pub(crate) struct LayerEffectsHooks {
     pub(crate) prepare_frame_layers: fn(
@@ -60,7 +66,6 @@ pub(crate) struct LayerEffectsHooks {
         &mut Vec<usize>,
     ),
     pub(crate) add_layer_format: fn(&mut Renderer, &rune_gpu::Device, rune_gpu::TextureFormat),
-    pub(crate) ensure_cutout_format: fn(&mut Renderer, &rune_gpu::Device, rune_gpu::TextureFormat),
     pub(crate) drop_layer_pipelines: fn(&mut Renderer, bool),
     pub(crate) drop_layer_blur: fn(&mut Renderer),
     pub(crate) drop_effect_shader_modules: fn(&mut Layers),
@@ -84,12 +89,24 @@ pub(crate) struct LayerEffectsHooks {
     pub(crate) layer_step_at: fn(&Layers, u32) -> Option<backdrop_blur::LayerStep>,
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
     pub(crate) precheck_layer_features: fn(&mut Renderer, &rune_gpu::Device, &[Instance]),
+}
+
+/// Dispatch table for shader-backed layer passes (`effects_*` archive) and their warm builders.
+#[allow(clippy::type_complexity)]
+pub(crate) struct LayerShaderEffectsHooks {
+    pub(crate) ensure_inline_cutout_pipelines: fn(&mut Renderer, &rune_gpu::Device),
+    pub(crate) ensure_shader_layer_pipelines: fn(&mut Renderer, &rune_gpu::Device, bool),
+    pub(crate) ensure_shader_layer_formats:
+        fn(&mut Renderer, &rune_gpu::Device, rune_gpu::TextureFormat),
+    pub(crate) ensure_cutout_format: fn(&mut Renderer, &rune_gpu::Device, rune_gpu::TextureFormat),
     pub(crate) new_layer_blur_uncached:
         fn(&rune_gpu::Device, rune_gpu::TextureFormat) -> layer_blur::Pipeline,
     pub(crate) build_blur_atlas_pipelines: fn(&mut Renderer, &rune_gpu::Device),
     pub(crate) clear_blur_atlas_all: fn(&mut Layers),
-    pub(crate) prewarm_layer_blur_for_cache: fn(&crate::effect_warm::WebEffectWarmContext, &rune_gpu::Device),
-    pub(crate) prewarm_blur_atlas_for_cache: fn(&crate::effect_warm::WebEffectWarmContext, &rune_gpu::Device),
+    pub(crate) prewarm_layer_blur_for_cache:
+        fn(&crate::effect_warm::WebEffectWarmContext, &rune_gpu::Device),
+    pub(crate) prewarm_blur_atlas_for_cache:
+        fn(&crate::effect_warm::WebEffectWarmContext, &rune_gpu::Device),
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) build_layer_blur: fn(
         &rune_gpu::Device,
@@ -132,23 +149,32 @@ pub(crate) struct LayerEffectsHooks {
             rune_gpu::TextureFormat,
             &dyn Fn() -> bool,
         ) -> Option<super::scroll_fade_blur::ScrollFadeBlurPipelines>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) try_harvest_warmed_blur_atlas: fn(&mut Renderer, &rune_gpu::Device) -> bool,
 }
 
 static LAYER_EFFECTS_HOOK: OnceLock<LayerEffectsHooks> = OnceLock::new();
+static LAYER_SHADER_EFFECTS_HOOK: OnceLock<LayerShaderEffectsHooks> = OnceLock::new();
 
-/// Registers the offscreen layer-effect pass hooks once on first layer/effect use.
+/// Registers the isolation-only offscreen layer hooks (`LAYER_EFFECTS_HOOK`) without registering
+/// `effects_*` shader archives or shader-backed layer pipeline builders.
+///
+/// Callers emitting shader-backed layers (blur, blur-atlas, affine/perspective, mask, cutout,
+/// drop shadow, motion blur, or scroll-fade blur) through producer-registered entry points
+/// (`Renderer::prepare_ui`, `prepare_ui_retaining_cpu`, `prepare_inner_for_pose_arm`, or
+/// `render_subtree_to_readback`) must also call [`register_layer_shader_effects`] (or
+/// [`register_layer_effects`]).
 #[inline]
-pub fn register_layer_effects() {
+pub fn register_layer_isolation() {
     if LAYER_EFFECTS_HOOK.get().is_some() {
         return;
     }
-    register_layer_effects_cold();
+    register_layer_isolation_cold();
 }
 
 #[cold]
 #[inline(never)]
-fn register_layer_effects_cold() {
-    rune_gpu::register_effects_metallib();
+fn register_layer_isolation_cold() {
     LAYER_EFFECTS_HOOK
         .set(LayerEffectsHooks {
             prepare_frame_layers: Renderer::prepare_frame_layers_impl,
@@ -157,7 +183,6 @@ fn register_layer_effects_cold() {
             draw_layer_range: Renderer::draw_layer_range_impl,
             draw_culled_layer_runs: Renderer::draw_culled_layer_runs_impl,
             add_layer_format: Renderer::add_layer_format_impl,
-            ensure_cutout_format: ensure_cutout_format_impl,
             drop_layer_pipelines: Renderer::drop_layer_pipelines_impl,
             drop_layer_blur: Renderer::drop_layer_blur_impl,
             drop_effect_shader_modules: Layers::drop_effect_shader_modules_impl,
@@ -181,11 +206,39 @@ fn register_layer_effects_cold() {
             layer_step_at: Layers::layer_step_at_impl,
             #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
             precheck_layer_features: Renderer::precheck_layer_features_impl,
+        })
+        .ok();
+}
+
+/// Registers both isolation layer hooks ([`register_layer_isolation`]) and the shader-backed
+/// layer-effect hooks (`layer_blur`, `blur_atlas`, `affine`, `mask`, `cutout`, `drop_shadow`,
+/// `motion_blur`, `scroll_fade_blur`) along with `rune_gpu::register_effects_metallib()`.
+#[inline]
+pub fn register_layer_shader_effects() {
+    if LAYER_SHADER_EFFECTS_HOOK.get().is_some() {
+        return;
+    }
+    register_layer_isolation();
+    register_layer_shader_effects_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_layer_shader_effects_cold() {
+    rune_gpu::register_effects_metallib();
+    LAYER_SHADER_EFFECTS_HOOK
+        .set(LayerShaderEffectsHooks {
+            ensure_inline_cutout_pipelines: Renderer::ensure_inline_cutout_pipelines,
+            ensure_shader_layer_pipelines: ensure_shader_layer_pipelines_impl,
+            ensure_shader_layer_formats: ensure_shader_layer_formats_impl,
+            ensure_cutout_format: ensure_cutout_format_impl,
             new_layer_blur_uncached: layer_blur::Pipeline::new_uncached_inner,
             build_blur_atlas_pipelines: Renderer::build_blur_atlas_pipelines_impl,
             clear_blur_atlas_all: clear_blur_atlas_all_impl,
-            prewarm_layer_blur_for_cache: crate::effect_warm::WebEffectWarmContext::prewarm_layer_blur_impl,
-            prewarm_blur_atlas_for_cache: crate::effect_warm::WebEffectWarmContext::prewarm_blur_atlas_impl,
+            prewarm_layer_blur_for_cache:
+                crate::effect_warm::WebEffectWarmContext::prewarm_layer_blur_impl,
+            prewarm_blur_atlas_for_cache:
+                crate::effect_warm::WebEffectWarmContext::prewarm_blur_atlas_impl,
             #[cfg(not(target_arch = "wasm32"))]
             build_layer_blur: crate::effect_warm::worker::build_layer_blur_impl,
             #[cfg(not(target_arch = "wasm32"))]
@@ -196,8 +249,55 @@ fn register_layer_effects_cold() {
             build_mask: crate::effect_warm::worker::build_mask_impl,
             #[cfg(not(target_arch = "wasm32"))]
             build_scroll_fade_blur: crate::effect_warm::worker::build_scroll_fade_blur_impl,
+            #[cfg(not(target_arch = "wasm32"))]
+            try_harvest_warmed_blur_atlas: Renderer::try_harvest_warmed_blur_atlas_impl,
         })
         .ok();
+}
+
+/// Registers all offscreen layer-effect pass hooks (isolation and shader-backed passes) once on
+/// first layer/effect use.
+#[inline]
+pub fn register_layer_effects() {
+    register_layer_shader_effects();
+}
+
+fn ensure_shader_layer_pipelines_impl(
+    renderer: &mut Renderer,
+    device: &rune_gpu::Device,
+    plus_lighter: bool,
+) {
+    renderer.ensure_affine_layer_pipelines(device, plus_lighter);
+    renderer.ensure_mask_layer_pipelines(device, plus_lighter);
+    renderer.ensure_motion_blur_layer_pipelines(device, plus_lighter);
+    renderer.ensure_scroll_fade_blur_pipelines(device, plus_lighter);
+    renderer.ensure_drop_shadow_layer_pipelines(device, plus_lighter);
+}
+
+fn ensure_shader_layer_formats_impl(
+    renderer: &mut Renderer,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+) {
+    if let Some(a) = &mut renderer.layers.affine {
+        a.ensure_for_format(device, format);
+    }
+    if let Some(m) = &mut renderer.layers.mask {
+        m.ensure_for_format(device, format);
+    }
+    if let Some(c) = &mut renderer.layers.cutout {
+        c.ensure_for_format(device, format);
+    }
+    if let Some(mb) = &mut renderer.layers.motion_blur {
+        mb.ensure_for_format(device, format);
+    }
+    if let Some(sfb) = &mut renderer.layers.scroll_fade_blur.pipelines {
+        sfb.ensure_for_format(device, format);
+    }
+    if let Some(ds) = &mut renderer.layers.drop_shadow.pipelines {
+        ds.ensure_for_format(device, format);
+    }
+    renderer.ensure_blur_atlas_format_checked(device, format);
 }
 
 fn ensure_cutout_format_impl(
@@ -214,10 +314,17 @@ fn clear_blur_atlas_all_impl(layers: &mut Layers) {
     layers.blur_atlas.clear_all();
 }
 
-/// Returns the registered layer-effects hooks, or `None` if no layer/effect entrypoint has run.
+/// Returns the registered isolation layer hooks, or `None` if no layer entrypoint has run.
 #[inline(always)]
 pub(crate) fn get() -> Option<&'static LayerEffectsHooks> {
     LAYER_EFFECTS_HOOK.get()
+}
+
+/// Returns the registered shader-backed layer-effect hooks, or `None` if only isolation (or no
+/// layer) hooks have been registered.
+#[inline(always)]
+pub(crate) fn shader_effects() -> Option<&'static LayerShaderEffectsHooks> {
+    LAYER_SHADER_EFFECTS_HOOK.get()
 }
 
 /// Test-only inspection of whether `LAYER_EFFECTS_HOOK` has been registered.
@@ -227,6 +334,72 @@ pub fn layer_effects_registered() -> bool {
     LAYER_EFFECTS_HOOK.get().is_some()
 }
 
+/// Test-only inspection of whether `LAYER_SHADER_EFFECTS_HOOK` has been registered.
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline]
+pub fn layer_shader_effects_registered() -> bool {
+    LAYER_SHADER_EFFECTS_HOOK.get().is_some()
+}
+
+#[inline]
+pub(crate) fn ensure_inline_cutout_pipelines(renderer: &mut Renderer, device: &rune_gpu::Device) {
+    if let Some(h) = shader_effects() {
+        (h.ensure_inline_cutout_pipelines)(renderer, device);
+    } else {
+        debug_assert!(
+            false,
+            "inline cutout layer prepared without LAYER_SHADER_EFFECTS_HOOK registered"
+        );
+    }
+}
+
+#[inline]
+pub(crate) fn ensure_shader_layer_pipelines(
+    renderer: &mut Renderer,
+    device: &rune_gpu::Device,
+    plus_lighter: bool,
+) {
+    if let Some(h) = shader_effects() {
+        (h.ensure_shader_layer_pipelines)(renderer, device, plus_lighter);
+    } else {
+        debug_assert!(
+            !renderer.layers.plan.iter().any(|l| {
+                l.planned != super::Planned::Hidden
+                    && (matches!(
+                        l.turn,
+                        Some(
+                            crate::LayerTransform::Affine(_)
+                                | crate::LayerTransform::Perspective(_)
+                        )
+                    ) || l.mask.is_some()
+                        || l.motion_blur.is_some()
+                        || l.scroll_fade_blur.is_some()
+                        || l.drop_shadow.is_some())
+            }),
+            "shader-backed layer prepared without LAYER_SHADER_EFFECTS_HOOK registered"
+        );
+        for l in &mut renderer.layers.plan {
+            l.mask = None;
+            l.motion_blur = None;
+            l.motion_blur_reach = [0.0; 2];
+            l.scroll_fade_blur = None;
+            l.drop_shadow = None;
+            l.drop_shadow_reach = [0.0; 4];
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn ensure_shader_layer_formats(
+    renderer: &mut Renderer,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+) {
+    if let Some(h) = shader_effects() {
+        (h.ensure_shader_layer_formats)(renderer, device, format);
+    }
+}
+
 #[inline]
 pub(crate) fn ensure_cutout_format(
     renderer: &mut Renderer,
@@ -234,7 +407,7 @@ pub(crate) fn ensure_cutout_format(
     format: rune_gpu::TextureFormat,
 ) {
     if renderer.layers.cutout.is_some()
-        && let Some(h) = get()
+        && let Some(h) = shader_effects()
     {
         (h.ensure_cutout_format)(renderer, device, format);
     }

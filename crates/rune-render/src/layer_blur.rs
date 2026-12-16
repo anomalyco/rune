@@ -324,8 +324,8 @@ impl Pipeline {
         Self::new_uncached_inner(device, format)
     }
 
-    /// Internal non-registering builder wired behind `LAYER_EFFECTS_HOOK` so `breaker.rs` never
-    /// statically references `register_layer_effects()` in binaries without layer effects.
+    /// Internal non-registering builder wired behind `LAYER_SHADER_EFFECTS_HOOK` so `breaker.rs`
+    /// never statically references `register_layer_effects()` in binaries without layer blur.
     pub(crate) fn new_uncached_inner(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         let layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("gaussian inputs"), entries: &[

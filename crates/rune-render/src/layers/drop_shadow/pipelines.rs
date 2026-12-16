@@ -128,7 +128,7 @@ pub(crate) fn compile_blur_wgsl_now(device: &rune_gpu::Device) {
         immediate_size: 0,
     });
     let shaders =
-        crate::dxbc::Shaders::from_wgsl(device, Some("drop shadow alpha blur"), ALPHA_BLUR_WGSL);
+        crate::dxbc::Shaders::from_effect_wgsl(device, Some("drop shadow alpha blur"), ALPHA_BLUR_WGSL);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -165,7 +165,7 @@ pub(crate) fn compile_composite_wgsl_now(
         immediate_size: 0,
     });
     let wgsl = composite_source();
-    let shaders = crate::dxbc::Shaders::from_wgsl(device, Some("drop shadow composite"), &wgsl);
+    let shaders = crate::dxbc::Shaders::from_effect_wgsl(device, Some("drop shadow composite"), &wgsl);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -416,7 +416,7 @@ impl DropShadowPipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("drop shadow alpha blur"), ALPHA_BLUR_WGSL)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("drop shadow alpha blur"), ALPHA_BLUR_WGSL)
         });
         self.blur_shader = Some(shaders);
     }
@@ -466,7 +466,7 @@ impl DropShadowPipelines {
                 self.blur_pipeline = Some(pipeline);
                 return;
             }
-            self.blur_shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.blur_shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("drop shadow alpha blur"),
                 ALPHA_BLUR_WGSL,
@@ -512,7 +512,7 @@ impl DropShadowPipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("drop shadow composite"), &wgsl)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("drop shadow composite"), &wgsl)
         });
         self.comp_shader = Some(shaders);
     }
@@ -572,7 +572,7 @@ impl DropShadowPipelines {
                 return;
             }
             let wgsl = composite_source();
-            self.comp_shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.comp_shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("drop shadow composite"),
                 &wgsl,

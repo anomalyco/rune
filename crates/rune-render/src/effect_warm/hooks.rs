@@ -27,7 +27,6 @@ pub(crate) struct EffectWarmHooks {
     pub(crate) harvest_warmed_mask: fn(&mut Renderer) -> Option<layers::mask::MaskPipelines>,
     pub(crate) harvest_warmed_scroll_fade_blur:
         fn(&mut Renderer) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
-    pub(crate) try_harvest_warmed_blur_atlas: fn(&mut Renderer, &rune_gpu::Device) -> bool,
     pub(crate) drop_active: fn(&mut EffectWarm),
     #[cfg(any(target_os = "android", test))]
     pub(crate) run_worker_for_cache: fn(super::WarmJob, bool),
@@ -60,7 +59,6 @@ fn register_effect_warm_cold() {
         harvest_warmed_affine: Renderer::harvest_warmed_affine_impl,
         harvest_warmed_mask: Renderer::harvest_warmed_mask_impl,
         harvest_warmed_scroll_fade_blur: Renderer::harvest_warmed_scroll_fade_blur_impl,
-        try_harvest_warmed_blur_atlas: Renderer::try_harvest_warmed_blur_atlas_impl,
         drop_active: EffectWarm::drop_active_impl,
         #[cfg(any(target_os = "android", test))]
         run_worker_for_cache: super::worker::run_worker,
@@ -80,8 +78,16 @@ pub fn register_for_effects(effects: PrewarmEffects) {
     if effects.contains(PrewarmEffects::BACKDROP_BLUR) {
         crate::backdrop_blur::register_backdrop_blur();
     }
-    if !effects.without(PrewarmEffects::BACKDROP_BLUR).is_empty() {
-        crate::layers::register_layer_effects();
+    let layer = effects.without(PrewarmEffects::BACKDROP_BLUR);
+    if !layer.is_empty() {
+        let shader_layer = layer
+            .without(PrewarmEffects::ISOLATION)
+            .without(PrewarmEffects::PLUS_LIGHTER);
+        if shader_layer.is_empty() {
+            crate::layers::register_layer_isolation();
+        } else {
+            crate::layers::register_layer_effects();
+        }
     }
 }
 
@@ -183,7 +189,9 @@ impl Renderer {
 
     #[inline]
     pub(crate) fn try_harvest_warmed_blur_atlas(&mut self, device: &rune_gpu::Device) -> bool {
-        get().is_some_and(|h| (h.try_harvest_warmed_blur_atlas)(self, device))
+        is_registered()
+            && layers::hooks::shader_effects()
+                .is_some_and(|h| (h.try_harvest_warmed_blur_atlas)(self, device))
     }
 
     #[inline]

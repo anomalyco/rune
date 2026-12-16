@@ -361,7 +361,7 @@ pub(crate) fn compile_wgsl_now(
     });
     let wgsl = source();
     let shaders =
-        crate::dxbc::Shaders::from_wgsl(device, Some("linear mask layer composite"), &wgsl);
+        crate::dxbc::Shaders::from_effect_wgsl(device, Some("linear mask layer composite"), &wgsl);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -524,7 +524,7 @@ impl MaskPipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("linear mask layer composite"), &wgsl)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("linear mask layer composite"), &wgsl)
         });
         self.shader = Some(shaders);
     }
@@ -573,7 +573,7 @@ impl MaskPipelines {
                 return;
             }
             let wgsl = source();
-            self.shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("linear mask layer composite"),
                 &wgsl,

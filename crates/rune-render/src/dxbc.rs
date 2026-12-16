@@ -202,6 +202,18 @@ impl Shaders {
         Self { vertex: module.clone(), fragment: module, precompiled: false }
     }
 
+    /// Creates a single WGSL `ShaderModule` for both stages of a built-in `effects_*` shader,
+    /// registering the lazy effects archive without pulling `uber_*` archives into callers.
+    #[inline]
+    pub(crate) fn from_effect_wgsl(
+        device: &rune_gpu::Device,
+        label: Option<&str>,
+        wgsl: &str,
+    ) -> Self {
+        rune_gpu::register_effects_metallib();
+        Self::from_flat_wgsl(device, label, wgsl)
+    }
+
     /// Builds a render pipeline using `self.vertex` and `self.fragment`.
     pub(crate) fn create_render_pipeline(
         &self,

@@ -38,7 +38,7 @@ use super::Source;
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
 use super::{
     PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE, Uber, compile,
-    image_fast_wgsl, rect_fast_wgsl, rect_opaque_wgsl,
+    compile_flat, image_fast_wgsl, rect_fast_wgsl, rect_opaque_wgsl,
 };
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::{
@@ -636,7 +636,7 @@ fn make_pinned(
     };
     pinned[PINNED_SLOT_RECT_FAST] = dxbc::rect_fast(device, rect_fast_wgsl(), &make_fast)
         .map(|(_, p)| p)
-        .or_else(|| compile(device, rect_fast_wgsl(), &make_fast).ok().map(|(_, p)| p));
+        .or_else(|| compile_flat(device, rect_fast_wgsl(), &make_fast).ok().map(|(_, p)| p));
     if cancel.load(Ordering::Acquire) {
         return None;
     }
@@ -713,7 +713,11 @@ fn make_pinned_vulkan(
         })
         .ok()
         .map(|(_, p)| p),
-        PINNED_SLOT_RECT_FAST => slot(rect_fast_wgsl(), "uber pinned rect fast"),
+        PINNED_SLOT_RECT_FAST => compile_flat(device, rect_fast_wgsl(), |s| {
+            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect fast", Some(super::super::blend_state(Blend::SourceOver)))
+        })
+        .ok()
+        .map(|(_, p)| p),
         _ => None,
     })?;
     Some(if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() })

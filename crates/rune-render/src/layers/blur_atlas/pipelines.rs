@@ -152,7 +152,7 @@ impl BlurAtlasPipelines {
                 self.blur_shader = Some(s);
                 p
             } else {
-                let s = crate::dxbc::Shaders::from_wgsl(device, Some("blur atlas pass"), wgsl::BLUR_WGSL);
+                let s = crate::dxbc::Shaders::from_effect_wgsl(device, Some("blur atlas pass"), wgsl::BLUR_WGSL);
                 let p = make(&s);
                 self.blur_shader = Some(s);
                 p
@@ -203,7 +203,7 @@ impl BlurAtlasPipelines {
                 self.composite_shader = Some(s);
                 p
             } else {
-                let s = crate::dxbc::Shaders::from_wgsl(device, Some("blur atlas composite"), src);
+                let s = crate::dxbc::Shaders::from_effect_wgsl(device, Some("blur atlas composite"), src);
                 let p = make(&s);
                 self.composite_shader = Some(s);
                 p

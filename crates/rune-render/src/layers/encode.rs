@@ -106,9 +106,8 @@ impl Renderer {
     /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so newly
     /// latched native surfaces stay live; textures, not content, are pooled.
     pub fn encode_layers(&self, encoder: &mut rune_gpu::CommandEncoder) {
-        if !self.layers.plan.is_empty() {
-            super::hooks::register_layer_effects();
-        }
+        // `self.layers.plan` is only populated behind `LAYER_EFFECTS_HOOK` (`layers::scan`), and
+        // `encode_layers_timed` dispatches through that hook directly without rooting it here.
         self.encode_layers_timed(encoder, None, &mut |_, _| {});
     }
 

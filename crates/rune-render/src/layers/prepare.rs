@@ -105,7 +105,7 @@ impl Renderer {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn prepare_layers(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32)) {
-        if super::hooks::get().is_none()
+        if super::hooks::shader_effects().is_none()
             && (instances.iter().any(|i| i.kind() == Some(Kind::Layer))
                 || !self.layers.plan.is_empty()
                 || !self.layers.blur_atlas.cohort.is_empty())
@@ -118,6 +118,12 @@ impl Renderer {
     #[inline]
     pub fn prepare_layers_inner(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
         if let Some(h) = super::hooks::get() {
+            if super::hooks::shader_effects().is_none()
+                && (!self.layers.blur_atlas.cohort.is_empty()
+                    || instances.iter().any(super::scan::instance_needs_layer_shaders))
+            {
+                super::hooks::register_layer_shader_effects();
+            }
             (h.prepare_layers_inner)(self, device, queue, instances, viewport, scoped_scan);
         } else {
             self.layers.viewport = viewport;
@@ -153,19 +159,25 @@ impl Renderer {
             for s in 0..self.layers.top_scopes.len() {
                 let (begin, end) = self.layers.top_scopes[s];
                 for index in begin as usize..=(end as usize).min(instances.len().saturating_sub(1)) {
-                    self.scan_layer_instance(index, &instances[index], viewport, false);
+                    self.scan_layer_instance_inner(index, &instances[index], viewport, false);
                 }
             }
         } else {
             self.layers.top_scopes.clear();
-            for (index, i) in instances.iter().enumerate() { self.scan_layer_instance(index, i, viewport, true); }
+            for (index, i) in instances.iter().enumerate() { self.scan_layer_instance_inner(index, i, viewport, true); }
         }
         let had_unclosed = !self.layers.stack.is_empty();
         debug_assert!(!use_scoped || !had_unclosed, "scoped layer scan encountered unclosed layer");
         hide_unclosed(&mut self.layers.plan, &mut self.layers.stack, instances.len());
-        self.detect_inline_cutouts(instances);
+        if super::hooks::shader_effects().is_some() {
+            self.detect_inline_cutouts(instances);
+        } else {
+            self.layers.inline_cutouts.clear();
+        }
         let (isolate, shader_waiting_isolation) = self.check_layer_features(device);
-        self.ensure_inline_cutout_pipelines(device);
+        if !self.layers.inline_cutouts.is_empty() {
+            super::hooks::ensure_inline_cutout_pipelines(self, device);
+        }
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         if let Some(next) = step_budget_sync(&mut self.layers.budget_sync, self.layers.cache_budget, bpp) {
             self.layers.cache_budget = next;
@@ -662,9 +674,11 @@ impl Renderer {
 
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
     pub(crate) fn precheck_layer_features_impl(&mut self, device: &rune_gpu::Device, instances: &[Instance]) {
-        let (isolation, plus_lighter, blur) = needed_layer_features(instances);
+        let (isolation, plus_lighter, blur_wanted) = needed_layer_features(instances);
+        let blur = blur_wanted && super::hooks::shader_effects().is_some();
+        debug_assert!(!blur_wanted || blur, "blur layer prechecked without LAYER_SHADER_EFFECTS_HOOK registered");
         if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return; }
-        self.check_features(device, |feature| match feature {
+        self.check_features_inner(device, |feature| match feature {
             breaker::Feature::Isolation => isolation,
             breaker::Feature::PlusLighter => plus_lighter,
             breaker::Feature::LayerBlur => blur,
@@ -693,9 +707,11 @@ impl Renderer {
         let has_cohort = !self.layers.blur_atlas.cohort.is_empty();
         let isolation = shown().any(|(index, _)| self.isolates(index)) || has_cohort;
         let plus_lighter = shown().any(|(_, l)| l.blend == Blend::PlusLighter);
-        let blur = shown().any(|(_, l)| l.blur > 0.0) || has_cohort;
+        let blur_wanted = shown().any(|(_, l)| l.blur > 0.0) || has_cohort;
+        let blur = blur_wanted && super::hooks::shader_effects().is_some();
+        debug_assert!(!blur_wanted || blur, "blur layer prepared without LAYER_SHADER_EFFECTS_HOOK registered");
         if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return (false, false); }
-        self.check_features(device, |feature| match feature {
+        self.check_features_inner(device, |feature| match feature {
             breaker::Feature::Isolation => isolation,
             breaker::Feature::PlusLighter => plus_lighter,
             breaker::Feature::LayerBlur => blur,
@@ -725,7 +741,10 @@ impl Renderer {
                 l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false;
             }
         }
-        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); self.ensure_scroll_fade_blur_pipelines(device, add && plus_lighter); self.ensure_drop_shadow_layer_pipelines(device, add && plus_lighter); }
+        if isolate {
+            self.ensure_blend_mode_pipelines(device);
+            super::hooks::ensure_shader_layer_pipelines(self, device, add && plus_lighter);
+        }
         (isolate, shader_waiting_isolation)
     }
 }

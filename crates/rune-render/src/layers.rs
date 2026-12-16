@@ -20,9 +20,11 @@ pub mod rest;
 pub mod scan;
 pub mod slab;
 pub mod tiles;
-pub use hooks::register_layer_effects;
+pub use hooks::{
+    register_layer_effects, register_layer_isolation, register_layer_shader_effects,
+};
 #[cfg(any(test, feature = "test-hooks"))]
-pub use hooks::layer_effects_registered;
+pub use hooks::{layer_effects_registered, layer_shader_effects_registered};
 pub use policy::*;
 use scan::PlanGuard;
 use bindings::PageBindings;
@@ -724,13 +726,7 @@ impl Renderer {
             self.cached_uber_pipeline(device, format, "vs", Blend::SourceOver)
         });
         self.layers.pipelines.push((format, pipeline));
-        if let Some(a) = &mut self.layers.affine { a.ensure_for_format(device, format); }
-        if let Some(m) = &mut self.layers.mask { m.ensure_for_format(device, format); }
-        if let Some(c) = &mut self.layers.cutout { c.ensure_for_format(device, format); }
-        if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
-        if let Some(sfb) = &mut self.layers.scroll_fade_blur.pipelines { sfb.ensure_for_format(device, format); }
-        if let Some(ds) = &mut self.layers.drop_shadow.pipelines { ds.ensure_for_format(device, format); }
-        self.ensure_blur_atlas_format_checked(device, format);
+        hooks::ensure_shader_layer_formats(self, device, format);
         self.ensure_blend_modes_for_format(device, format);
     }
 
