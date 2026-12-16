@@ -189,23 +189,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     /// Attempts to address and load `expr` directly, skipping non-addressable expressions up front
-    /// to avoid exponential rollback on nested indexed swizzles and keeping a rollback guard if
-    /// `emit_lvalue` still returns `Err`.
+    /// and propagating genuine emission errors instead of rolling back into value evaluation.
     pub(super) fn try_load_place(&mut self, expr: &Expr) -> Result<Option<Val>, WgslError> {
         if !self.is_addressable_place(expr) {
             return Ok(None);
         }
-        let snap = self.snapshot_body();
-        match self.emit_lvalue(expr) {
-            Ok((ptr_id, ty)) => {
-                let sc = self.lvalue_storage_class(expr);
-                self.load_from_ptr(ptr_id, &ty, sc).map(Some)
-            }
-            Err(_) => {
-                self.restore_body(snap);
-                Ok(None)
-            }
-        }
+        let (ptr_id, ty) = self.emit_lvalue(expr)?;
+        let sc = self.lvalue_storage_class(expr);
+        self.load_from_ptr(ptr_id, &ty, sc).map(Some)
     }
 
     /// Emits short-circuiting `&&` or `||` using `OpSelectionMerge`, `OpBranchConditional`, and

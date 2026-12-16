@@ -954,9 +954,11 @@ fn switch_case_rejects_override_selectors() {
         ("override_expr", "override K: i32 = 1i; fn f(x: i32) { switch (x) { case K + 1i: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}"),
         ("local_from_override", "override K: i32 = 1i; fn f(x: i32) { const L: i32 = K; switch (x) { case L: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}"),
     ] {
-        let m = parse_and_validate(src).unwrap_or_else(|e| panic!("{label}: unexpected parse error: {e}"));
-        assert!(emit_spv(&m, &SpvOptions::default()).is_err(), "{label}: override selector must fail");
+        let res = parse_and_validate(src).and_then(|m| emit_spv(&m, &SpvOptions::default()));
+        assert!(res.is_err(), "{label}: override selector must fail");
     }
+    let ov = parse_and_validate("override K: i32 = 1i; @compute @workgroup_size(1) fn cs_main() {}").expect("override decl must validate");
+    assert!(super::matrix::eval_switch_selector(&ov, &HashMap::new(), &crate::wgsl::ast::Expr::Ident("K".to_owned()), true).is_err(), "spv must reject override selector");
     let shadowed = "override K: i32 = 1i; fn f(x: i32) { const K: i32 = 5i; switch (x) { case K: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}";
     let spv = compile_to_spv(shadowed, &SpvOptions::default()).expect("local const shadowing override must compile");
     verify_spirv_with_spirv_val("switch_local_const_shadows_override", &spv);
