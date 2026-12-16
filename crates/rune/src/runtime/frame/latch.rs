@@ -29,7 +29,7 @@ impl RuntimeCore {
 
     /// Starts an [`Runtime::update`] transaction with the clock reading now and begins its
     /// stall timer right before the app callback runs.
-    pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
+    pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::runtime::tooling_hooks::Stall) {
         // Its wakes count from now (`schedule_pending_wakes`), so its clock reads now too.
         let now = self.now_clock();
         let one = Tx {
@@ -37,7 +37,7 @@ impl RuntimeCore {
             wall_time_ns: Some(self.frame.wall_now_ns(now)),
             ..self.transaction(app)
         };
-        (one, crate::tooling::perf_warn::Stall::start())
+        (one, crate::runtime::tooling_hooks::Stall::start())
     }
 
     /// Finishes an [`Runtime::update`] / `update_if` / `update_if_ordered` call after its
@@ -45,7 +45,7 @@ impl RuntimeCore {
     pub(crate) fn finish_update(
         &mut self,
         app: &mut dyn AppDriver,
-        stall: crate::tooling::perf_warn::Stall,
+        stall: crate::runtime::tooling_hooks::Stall,
         mut one: Tx,
         changed: bool,
         ordered: bool,

@@ -54,7 +54,7 @@ impl RemountBlocker {
         if cause == CommitWhy::VIRTUAL
             && let Some(reason) = self.warning()
         {
-            crate::tooling::perf_warn::virtual_remount_fallback(path, reason);
+            crate::runtime::tooling_hooks::virtual_remount_fallback(path, reason);
         }
         #[cfg(not(debug_assertions))]
         let _ = (cause, path);

@@ -21,13 +21,13 @@ impl RuntimeCore {
         });
         if let Some(f) = focused
             && self.kbd.focus.is(&self.tree.nodes[f].path)
-            && (!staged || self.under(f, crate::playground::is_stage))
+            && (!staged || self.under(f, crate::runtime::tooling_hooks::is_playground_stage))
             && self.scroller_key(f, ev)
         {
             return true;
         }
         if !matches!(ev.key, PageUp | PageDown | Home | End) { return false; }
-        let pageable = |i: usize| self.pageable(i) && (!staged || self.under(i, crate::playground::is_stage));
+        let pageable = |i: usize| self.pageable(i) && (!staged || self.under(i, crate::runtime::tooling_hooks::is_playground_stage));
         let around = |from: usize| std::iter::successors(Some(from), |&i| self.tree.nodes[i].parent()).find(|&i| pageable(i));
         let i = focused.and_then(around)
             .or_else(|| self.pointer.pos.and_then(|(x, y)| self.scroll_at(x, y)).and_then(|id| self.tree.node_index.get(&id).copied()).and_then(around))

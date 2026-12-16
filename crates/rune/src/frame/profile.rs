@@ -57,8 +57,8 @@ mod enabled {
             if self.3 {
                 crate::frame::stage::emit_phase(self.0, crate::frame::stage::StageBoundary::End);
             }
-            if crate::tooling::perf_warn::budget::on() { crate::tooling::perf_warn::budget::add(self.0, wall_ms); }
-            if crate::tooling::interaction::active() { crate::tooling::interaction::add(self.0, wall_ms); }
+            if crate::runtime::tooling_hooks::budget_on() { crate::runtime::tooling_hooks::budget_add(self.0, wall_ms); }
+            if crate::runtime::tooling_hooks::interaction_active() { crate::runtime::tooling_hooks::interaction_add(self.0, wall_ms); }
             WALL.with(|wall| {
                 let mut row = wall.get();
                 row[self.0 as usize] += wall_ms;
@@ -335,7 +335,7 @@ pub(crate) struct Scope(Option<(Phase, crate::time::Instant)>, Option<Phase>);
 impl Scope {
     #[inline(always)]
     pub(crate) fn new(phase: Phase) -> Self {
-        let timed = (crate::tooling::perf_warn::budget::on() || crate::tooling::interaction::active())
+        let timed = (crate::runtime::tooling_hooks::budget_on() || crate::runtime::tooling_hooks::interaction_active())
             .then(|| (phase, crate::time::now()));
         let staged = if crate::frame::stage::active() {
             crate::frame::stage::emit_phase(phase, crate::frame::stage::StageBoundary::Begin);
@@ -352,8 +352,8 @@ impl Drop for Scope {
     fn drop(&mut self) {
         if let Some((phase, start)) = self.0 {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
-            if crate::tooling::perf_warn::budget::on() { crate::tooling::perf_warn::budget::add(phase, ms); }
-            if crate::tooling::interaction::active() { crate::tooling::interaction::add(phase, ms); }
+            if crate::runtime::tooling_hooks::budget_on() { crate::runtime::tooling_hooks::budget_add(phase, ms); }
+            if crate::runtime::tooling_hooks::interaction_active() { crate::runtime::tooling_hooks::interaction_add(phase, ms); }
         }
         if let Some(phase) = self.1 {
             crate::frame::stage::emit_phase(phase, crate::frame::stage::StageBoundary::End);
@@ -372,7 +372,7 @@ fn enter_text_phase() -> crate::text::profile::Token {
     #[cfg(not(feature = "frame-profile"))]
     {
         let need_profile =
-            crate::tooling::perf_warn::budget::on() || crate::tooling::interaction::active();
+            crate::runtime::tooling_hooks::budget_on() || crate::runtime::tooling_hooks::interaction_active();
         if !need_profile {
             if !crate::frame::stage::active() {
                 return 0;

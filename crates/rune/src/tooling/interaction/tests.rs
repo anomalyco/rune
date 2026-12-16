@@ -110,8 +110,9 @@ fn runtime(slow: bool) -> Runtime<App> {
 
 fn force_on() { gate::force_on(); }
 
-fn s_route(rt: &mut Runtime<App>) -> Name { rt.interaction_tracker().names.route(Some("#0/settings"), None) }
-fn s_control(rt: &mut Runtime<App>) -> Name { rt.interaction_tracker().names.control("#0/settings/save-42") }
+fn tracker_of(rt: &mut Runtime<App>) -> &mut Tracker { rt.interaction_tracker().downcast_mut::<Tracker>().expect("interaction tracker") }
+fn s_route(rt: &mut Runtime<App>) -> Name { tracker_of(rt).names.route(Some("#0/settings"), None) }
+fn s_control(rt: &mut Runtime<App>) -> Name { tracker_of(rt).names.control("#0/settings/save-42") }
 
 fn click(rt: &mut Runtime<App>, key: &str) {
     let (x, y) = rt.find(key).unwrap();
@@ -131,7 +132,7 @@ fn a_slow_click_names_its_page_and_control() {
     assert_eq!((&*s.route, &*s.control, s.action), ("settings", "settings/save-*", "on_press"));
     assert!(s.handler_ms >= 25.0, "the handler's sleep is its time: {}", s.handler_ms);
     let note = Note { route: s_route(&mut rt), control: s_control(&mut rt), action: "on_press", rank: 3 };
-    assert!(rt.interaction_tracker().breached(&note), "a slow signature is sampled sooner next time");
+    assert!(tracker_of(&mut rt).breached(&note), "a slow signature is sampled sooner next time");
     assert!(s.commits >= 1 && s.why & crate::runtime::CommitWhy::INPUT != 0);
     assert!(s.phases[Phase::View as usize] > 0.0, "the view phase timed itself");
     assert!(s.present >= s.submitted && s.submitted >= s.built && s.built >= s.frame_start && s.frame_start >= s.arrived);
@@ -146,7 +147,7 @@ fn a_slow_click_says_whose_time_it_took() {
     let s = SENT.take().pop().unwrap();
     assert_eq!(s.cause, Cause::Blocked, "the handler slept: little CPU on an idle machine");
     assert!(s.cpu_ms.is_some_and(|cpu| cpu < 25.0), "the frame's CPU, without the sleep: {:?}", s.cpu_ms);
-    let rolls = rt.interaction_tracker().rollup.take();
+    let rolls = tracker_of(&mut rt).rollup.take();
     assert_eq!((rolls[0].slow, rolls[0].contended), (1, 0));
 
     OVERLOADED.set(true);
@@ -154,7 +155,7 @@ fn a_slow_click_says_whose_time_it_took() {
     click(&mut rt, "save-42");
     OVERLOADED.set(false);
     assert_eq!(SENT.take().pop().unwrap().cause, Cause::SchedulerWait, "on a busy machine, the same frame is the machine's");
-    let tracker = rt.interaction_tracker();
+    let tracker = tracker_of(&mut rt);
     let rolls = tracker.rollup.take();
     assert_eq!((rolls[0].slow, rolls[0].contended), (0, 1), "not counted against the app");
     assert!(tracker.breached.is_empty(), "nor sampled sooner next time");
@@ -165,7 +166,7 @@ fn a_fast_click_only_counts() {
     let mut rt = runtime(false);
     click(&mut rt, "save-42");
     assert!(SENT.take().is_empty());
-    let rolls = rt.interaction_tracker().rollup.take();
+    let rolls = tracker_of(&mut rt).rollup.take();
     assert_eq!(rolls.len(), 1);
     assert_eq!((&*rolls[0].control.text, rolls[0].count), ("settings/save-*", 1));
 }
@@ -174,11 +175,11 @@ fn a_fast_click_only_counts() {
 fn typing_in_a_field_says_key_edit_never_the_text() {
     let mut rt = runtime(false);
     click(&mut rt, "note");
-    rt.interaction_tracker().rollup.take();
+    tracker_of(&mut rt).rollup.take();
     rt.ime(Ime::Commit("secret".into()));
     rt.frame(1.0 / 60.0);
     rt.interaction_presented(crate::time::now(), None);
-    let rolls = rt.interaction_tracker().rollup.take();
+    let rolls = tracker_of(&mut rt).rollup.take();
     assert_eq!(rolls.iter().map(|r| (&*r.control.text, r.action)).collect::<Vec<_>>(), [("settings/note", "key_edit")]);
 }
 
@@ -203,7 +204,7 @@ fn off_nothing_is_timed() {
     rt.frame(0.0);
     click(&mut rt, "save-42");
     assert!(SENT.take().is_empty());
-    let tracker = rt.interaction_tracker();
+    let tracker = tracker_of(&mut rt);
     assert!(tracker.rollup.is_empty() && matches!(tracker.frame, Frame::Idle));
 }
 

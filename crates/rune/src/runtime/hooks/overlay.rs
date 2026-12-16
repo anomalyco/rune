@@ -75,7 +75,7 @@ fn connect_overlay_batch_impl(
         let app_woken = WakeGate::new();
         let wake = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
         overlay.set_virtual_file_dialogs(crate::file_dialog::Presenter::virtual_dialogs_for(
-            crate::tooling::dev_tooling_enabled(),
+            crate::runtime::tooling_hooks::dev_tooling_enabled(),
             inspect_active,
         ));
         overlay.set_app_wake_gate(app_woken);

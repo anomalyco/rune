@@ -588,7 +588,7 @@ fn debug_runtime_for_configured_keeps_512_kib_boxed_state_off_1_mb_stack() {
                 || unreachable!("runtime_for_configured uses caller-supplied Box<S>"),
                 |_: &HalfMeg, _: &mut crate::Cx<HalfMeg>| el(),
             );
-            let rt = crate::tooling::runtime_for_configured(
+            let rt = crate::app::runtime_for_configured(
                 &spec,
                 state,
                 spec.size,
@@ -626,7 +626,7 @@ fn debug_app_into_parts_and_runtime_for_configured_fit_on_1_mb_stack() {
                 |_: &LargeState, _: &mut crate::Cx<LargeState>| el(),
             );
             let (spec, state, _shared, runtime_config) = crate::App::new(spec).into_parts(None);
-            let rt = crate::tooling::runtime_for_configured(
+            let rt = crate::app::runtime_for_configured(
                 &spec,
                 state,
                 spec.size,

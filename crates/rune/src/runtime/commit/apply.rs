@@ -33,7 +33,7 @@ impl RuntimeCore {
         let rebound_press = self.rebound_press_path(&nodes);
         let unfroze_ids = std::mem::take(&mut self.edit.selectable.unfroze_ids);
         self.commit.defaults = defaults;
-        if crate::tooling::interaction::active() { self.interaction_reused(&memo_reused); }
+        if crate::runtime::tooling_hooks::interaction_active() { self.interaction_reused(&memo_reused); }
         let mut scratch = std::mem::take(&mut self.commit.apply_scratch);
         self.edit.caret_watch = caret_read;
         if let Some(read) = window_size_read { self.commit.set_window_size_read(read); }

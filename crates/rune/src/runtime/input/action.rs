@@ -287,7 +287,7 @@ impl RuntimeCore {
                 self.handler_location(&action),
             )
         };
-        let stall = crate::tooling::perf_warn::Stall::start();
+        let stall = crate::runtime::tooling_hooks::Stall::start();
         let timed = self
             .interaction_note(&action)
             .map(|note| (note, crate::time::now()));
@@ -306,7 +306,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         stall.end(|| match path {
             Some(path) => (
-                crate::tooling::perf_warn::handler_site(name, &path),
+                crate::runtime::tooling_hooks::handler_site(name, &path),
                 format!("`{name}` on {path:?}"),
             ),
             None => (name.to_owned(), format!("`{name}`")),

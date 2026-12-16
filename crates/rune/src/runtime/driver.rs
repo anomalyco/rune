@@ -233,7 +233,7 @@ impl<'a, S: 'static> AppRef<'a, S> {
         if let Some(slot) = &self.hooks.hot_slot {
             let root = match self.hooks.playground.as_deref() {
                 Some(playground) => {
-                    let view = if crate::hot::originals_only() {
+                    let view = if crate::runtime::tooling_hooks::hot_originals_only() {
                         slot.fallback_table().view
                     } else {
                         slot.table().view
@@ -241,7 +241,7 @@ impl<'a, S: 'static> AppRef<'a, S> {
                     playground.view(self.state, view, &mut cx, viewport)
                 }
                 None => {
-                    if crate::hot::originals_only() {
+                    if crate::runtime::tooling_hooks::hot_originals_only() {
                         (slot.fallback_table().view)(self.state, &mut cx)
                     } else {
                         slot.view(self.state, &mut cx)

@@ -16,7 +16,7 @@ use wall::WallWakeState;
 pub(crate) struct FrameState {
     /// What `update` asked of the next commit.
     pub(in crate::runtime) pending: Tx,
-    pub(super) idle_meter: crate::tooling::perf_warn::IdleMeter,
+    pub(super) idle_meter: crate::runtime::tooling_hooks::IdleMeterSlot,
     /// Hover/focus recorded by `rune::scene_hover` / `rune::scene_focus`, applied once after initial layout.
     scene_setup: Option<Box<crate::SceneSetup>>,
     /// When the frame being built will present; videos pull the picture for it.

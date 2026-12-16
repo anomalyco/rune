@@ -152,7 +152,7 @@ fn finish_shared_update_panic(
     core: &mut RuntimeCore,
     app: &mut dyn AppDriver,
     one: Tx,
-    stall: crate::tooling::perf_warn::Stall,
+    stall: crate::runtime::tooling_hooks::Stall,
     payload: Box<dyn Any + Send>,
 ) -> (bool, Option<NonZeroU64>) {
     drop(one);

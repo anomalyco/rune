@@ -534,8 +534,36 @@ pub(crate) mod headless_run {
 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod inspect_socket;
-#[cfg(any(feature = "tooling", feature = "devtools", test))] pub(crate) mod interaction;
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) mod interaction;
 pub(crate) mod perf_warn;
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    debug_assertions,
+    feature = "tooling",
+    feature = "devtools",
+    test,
+))]
+mod runtime_hooks;
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    debug_assertions,
+    feature = "tooling",
+    feature = "devtools",
+    test,
+))]
+pub(crate) use runtime_hooks::ensure_runtime_hooks;
+#[cfg(all(
+    any(target_os = "android", target_os = "ios"),
+    any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test,
+    ),
+))]
+pub(crate) use runtime_hooks::ensure_mobile_inspect_hooks;
 #[cfg(feature = "devtools")] pub mod preview;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code, unused_imports))]

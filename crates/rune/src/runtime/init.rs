@@ -18,7 +18,7 @@ impl RuntimeCore {
         crate::ensure_el_hooks();
         if !scratch {
             crate::frame::profile::install_text_hook();
-            crate::tooling::perf_warn::warm();
+            crate::runtime::tooling_hooks::perf_warn_warm();
             #[cfg(feature = "media")]
             {
                 crate::recorder::headless_reset();

@@ -1,13 +1,15 @@
 //! The runtime's side of interaction timing (`tooling::interaction`): naming the route and
 //! control each input action reached, and finishing a timed frame once its host submits it.
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 use std::sync::Arc;
 
 use super::*;
-use crate::tooling::interaction::{self, Finished, Note, Slow};
 
 /// A keyed ancestor covering at least this share of the window is a page.
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 const PAGE_AREA: f32 = 0.5;
 
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 impl types::TreeState {
     /// The innermost keyed element around node `i`, `i` included, that covers a page's share
     /// of the window.
@@ -57,8 +59,15 @@ impl types::TreeState {
 impl RuntimeCore {
     /// What `action` was, when timing is on and a person caused it; `None` for everything else
     /// (layout reports, timers, clipboard and dialog answers).
-    pub(super) fn interaction_note(&mut self, action: &Action) -> Option<Note> {
-        if !interaction::on() { return None; }
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_variables))]
+    pub(super) fn interaction_note(&mut self, action: &Action) -> Option<crate::runtime::tooling_hooks::InteractionNote> {
+        #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+        {
+            None
+        }
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        {
+        if !crate::runtime::tooling_hooks::interaction_on() { return None; }
         let focused = self.kbd.focus.path();
         let editing = || focused.and_then(|p| self.tree.index_of_path(p)).is_some_and(|i| self.tree.nodes[i].input.is_some());
         let (name, rank, path): (&'static str, u8, Option<&str>) = match action {
@@ -100,77 +109,81 @@ impl RuntimeCore {
         let at = path.and_then(|p| self.tree.index_of_path(p));
         let page = at.and_then(|i| self.tree.page_of(i, self.viewport)).map(|i| self.tree.nodes[i].path.as_str());
         let modal = self.active_modal().map(|i| self.tree.nodes[i].path.as_str());
-        let names = &mut self.commit.watch.interaction.names;
-        let control = match path {
-            Some(p) => names.control(p),
-            None => names.fixed("window"),
-        };
-        let route = names.route(page, modal);
-        let note = Note { route, control, action: name, rank };
-        if self.commit.watch.interaction.breached(&note) { interaction::hurry(); }
-        Some(note)
+        self.commit.watch.interaction.note(name, rank, path, page, modal)
+        }
     }
 
     /// A frame starts.
     pub(super) fn interaction_frame_begins(&mut self) {
         self.edit.reflow_caret = None;
-        if !interaction::on() { return; }
-        let queued = !self.frame.queue.is_empty();
-        if let Some(finished) = self.commit.watch.interaction.frame_begins(queued) { self.interaction_finished(finished); }
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        if crate::runtime::tooling_hooks::interaction_on() {
+            let queued = !self.frame.queue.is_empty();
+            let tree = &self.tree;
+            let nodes_len = tree.nodes.len();
+            let mut rebuilt = |spans: &[(usize, usize)], label: &mut dyn FnMut(&str) -> Arc<str>| {
+                tree.rebuilt_subtrees(spans, label)
+            };
+            self.commit.watch.interaction.frame_begins(queued, nodes_len, &mut rebuilt);
+        }
     }
 
     /// An action that `interaction_note` named ran its handlers from `started`.
-    pub(super) fn interaction_ran(&mut self, note: Note, started: crate::time::Instant) {
-        let handler = started.elapsed();
-        self.commit.watch.interaction.noted(note, crate::input::time::current(), started, handler);
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_variables))]
+    pub(super) fn interaction_ran(&mut self, note: crate::runtime::tooling_hooks::InteractionNote, started: crate::time::Instant) {
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        {
+            let handler = started.elapsed();
+            self.commit.watch.interaction.ran(note, crate::input::time::current(), started, handler);
+        }
     }
 
     /// A commit in a timed frame reused `spans` of nodes from `memo`s.
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_variables))]
     pub(super) fn interaction_reused(&mut self, spans: &[super::memo_reuse::ReusedSpan]) {
-        let reused = &mut self.commit.watch.interaction.reused;
-        reused.clear();
-        reused.extend(spans.iter().map(|s| (s.new_start, s.len)));
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        {
+            let mut iter = spans.iter().map(|s| (s.new_start, s.len));
+            self.commit.watch.interaction.set_reused(&mut iter);
+        }
     }
 
     /// The frame is built, ready for its host to draw.
     pub(super) fn interaction_built(&mut self) {
-        if !interaction::on() { return; }
-        if let Some(frame) = self.commit.watch.interaction.built(self.stats.shaped, self.tree.nodes.len()) { interaction::send_frame(frame); }
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        if crate::runtime::tooling_hooks::interaction_on() {
+            self.commit.watch.interaction.built_and_send(self.stats.shaped, self.tree.nodes.len());
+        }
     }
 
     /// The host submitted the frame's commands at `submitted`, to show at `presents_at` when a
     /// display link paces it.
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_variables))]
     pub(crate) fn interaction_presented(&mut self, submitted: crate::time::Instant, presents_at: Option<crate::time::Instant>) {
-        if !interaction::on() { return; }
-        if let Some(finished) = self.commit.watch.interaction.finish(submitted, presents_at) { self.interaction_finished(finished); }
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        if crate::runtime::tooling_hooks::interaction_on() {
+            let tree = &self.tree;
+            let nodes_len = tree.nodes.len();
+            let mut rebuilt = |spans: &[(usize, usize)], label: &mut dyn FnMut(&str) -> Arc<str>| {
+                tree.rebuilt_subtrees(spans, label)
+            };
+            self.commit.watch.interaction.finish_and_send(submitted, presents_at, nodes_len, &mut rebuilt);
+        }
     }
 
     /// The process is about to exit: sends what's counted and waits briefly for it to go.
     pub(crate) fn interaction_flush(&mut self) {
-        if !interaction::on() { return; }
-        if let Some(finished) = self.commit.watch.interaction.frame_begins(false) { self.interaction_finished(finished); }
-        self.commit.watch.interaction.roll(true);
-        interaction::flush();
+        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        if crate::runtime::tooling_hooks::interaction_on() {
+            let tree = &self.tree;
+            let nodes_len = tree.nodes.len();
+            let mut rebuilt = |spans: &[(usize, usize)], label: &mut dyn FnMut(&str) -> Arc<str>| {
+                tree.rebuilt_subtrees(spans, label)
+            };
+            self.commit.watch.interaction.flush_and_send(nodes_len, &mut rebuilt);
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn interaction_tracker(&mut self) -> &mut interaction::Tracker { &mut self.commit.watch.interaction }
-
-    fn interaction_finished(&mut self, f: Finished) {
-        if f.slow {
-            let interaction = &mut self.commit.watch.interaction;
-            let rebuilt = self.tree.rebuilt_subtrees(&interaction.reused, |path| interaction.names.control(path).text);
-            let reused = interaction.reused.iter().map(|r| r.1).sum();
-            let Finished { timed, built, phases, shaped, submitted, present, cause, .. } = f;
-            interaction::send(Slow {
-                route: timed.note.route.text, control: timed.note.control.text, action: timed.note.action,
-                arrived: timed.arrived, frame_start: timed.frame_start, built, submitted, present,
-                handler_ms: timed.handler_ms, phases, why: timed.why, commits: timed.commits, shaped,
-                nodes: self.tree.nodes.len(), reused, rebuilt,
-                cpu_ms: f.cpu_ms, cause: cause.unwrap_or(interaction::Cause::Queued), stacks: f.stacks,
-            });
-        }
-        self.commit.watch.interaction.reused.clear();
-        self.commit.watch.interaction.roll(false);
-    }
+    pub(crate) fn interaction_tracker(&mut self) -> &mut dyn std::any::Any { self.commit.watch.interaction.as_any_mut() }
 }

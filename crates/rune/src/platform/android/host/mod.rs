@@ -207,7 +207,7 @@ pub(super) struct Host {
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    pub(super) inspect: Option<crate::tooling::inspect_socket::mobile::MobileInspectBridge>,
+    pub(super) inspect: Option<crate::runtime::tooling_hooks::mobile_inspect::MobileInspectBridgeHandle>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect_intent: Option<String>,
     #[cfg(feature = "accessibility")]

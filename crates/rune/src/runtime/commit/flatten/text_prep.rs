@@ -79,7 +79,7 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
 #[inline(never)]
 fn clear_live_text_conflict_cold(t: &mut crate::cold::SharedBox<TextSpec>, reason: &'static str) {
     #[cfg(debug_assertions)]
-    crate::tooling::perf_warn::live_text_ignored(t.cold.live_source, reason);
+    crate::runtime::tooling_hooks::live_text_ignored(t.cold.live_source, reason);
     #[cfg(not(debug_assertions))]
     let _ = reason;
     t.cold.live = None;

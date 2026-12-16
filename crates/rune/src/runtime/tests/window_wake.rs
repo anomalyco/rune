@@ -201,7 +201,7 @@ fn a_titlebar_inset_change_rebuilds_the_view() {
     let mut rt = Runtime::new((), view, (300.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(x(&rt), 0.0, "no traffic lights by default");
-    rt.set_titlebar_inset(crate::Chrome::DEFAULT.titlebar_inset());
+    rt.set_titlebar_inset(crate::app::Chrome::DEFAULT.titlebar_inset());
     rt.frame(0.1);
     rt.frame(5.0);
     assert_eq!(x(&rt), 67.0, "AppKit's default lights end at 7 + 2 × 23 + 14");
@@ -209,7 +209,7 @@ fn a_titlebar_inset_change_rebuilds_the_view() {
     rt.frame(5.1);
     rt.frame(10.0);
     assert_eq!(x(&rt), 0.0, "full screen hides them");
-    let titled = crate::Chrome { full_size_content: false, ..crate::Chrome::DEFAULT };
+    let titled = crate::app::Chrome { full_size_content: false, ..crate::app::Chrome::DEFAULT };
     assert_eq!(titled.titlebar_inset(), 0.0);
 }
 
@@ -430,7 +430,7 @@ fn full_screen_transition_and_failed_revert_keep_inset_and_memo_in_sync() {
         (300.0, 40.0),
         Env::new(true, 1.0),
     );
-    let inset = crate::Chrome::DEFAULT.titlebar_inset();
+    let inset = crate::app::Chrome::DEFAULT.titlebar_inset();
     rt.set_titlebar_inset(inset);
     rt.frame(0.0);
     assert_eq!(rt.presented("inset").unwrap().0[2], inset);
