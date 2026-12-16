@@ -10,7 +10,10 @@ use crate::cold::{Cold, Empty};
 use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, ImePurpose, InputSpec, OptionAsAlt, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
 
 mod flags;
+mod native_view;
 pub(crate) use flags::{ElFlags, RoleTag, VirtualFlat};
+#[doc(hidden)]
+pub use native_view::{AsHostedNativeView, HostedNativeView};
 
 /// Common element cold fields kept inline (`<= 160 B` on 64-bit, matching `NodeCold`) so elements
 /// that only set `label`, `help`, `a11y`, `focus`, `input`, `scroll`, `trace_name`,

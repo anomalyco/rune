@@ -3,6 +3,18 @@
 
 use crate::Tx;
 
+/// Conversion from a shared-window specification (such as
+/// [`SharedWindowSpec<S>`](crate::SharedWindowSpec)) into its caller handle and optional queued
+/// [`SharedWindowRequest`](super::SharedWindowRequest) payload.
+#[doc(hidden)]
+pub trait SharedWindowOpen: Sized {
+    /// Handle returned synchronously by [`Tx::open_shared_window`].
+    type Handle;
+
+    /// Builds the caller handle and, when the target hosts secondary windows, the queued request.
+    fn into_shared_window_open(self) -> (Self::Handle, Option<super::SharedWindowRequest>);
+}
+
 /// What a handler asks of the window and the app (`Tx::close_window`, `Tx::quit`); the later
 /// variant wins when several handlers ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -746,5 +758,22 @@ impl Tx {
     #[inline]
     pub fn take_raw_pointer_buttons(&mut self) -> Vec<crate::PointerButtonEvent> {
         self.raw_pointer.as_ref().map_or_else(Vec::new, |raw| raw.borrow_mut().take_buttons())
+    }
+
+    /// Opens a secondary native window sharing this window's app state `S`, with its own
+    /// view function, retained tree, focus, clocks, and accessibility tree.
+    ///
+    /// The window starts at the end of the turn. Mutating `S` in either window automatically
+    /// marks the other dirty and wakes it for the next frame. Closing the secondary window drops
+    /// only that window without dropping `S` or closing the primary window, so the same key can
+    /// be opened again later. Its key must differ from every currently open window's key.
+    ///
+    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
+    pub fn open_shared_window<W: SharedWindowOpen>(&mut self, spec: W) -> W::Handle {
+        let (handle, request) = spec.into_shared_window_open();
+        if let Some(request) = request {
+            self.cold_mut().shared_windows.push(request);
+        }
+        handle
     }
 }

@@ -139,7 +139,7 @@ impl El {
         value: impl Into<crate::live::Binding<f32>>,
         mode: ScreenScale,
     ) -> Self {
-        rune_render::layers::register_layer_effects(); self.live_scale(value)
+        rune_core::render_used::mark_layer_effects(); self.live_scale(value)
             .non_scaling_strokes(mode.non_scaling_strokes)
             .screen_text(mode.screen_text)
     }

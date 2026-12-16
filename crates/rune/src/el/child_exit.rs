@@ -15,7 +15,7 @@ impl El {
     /// use `t.springs.exit`. Children still present, and those already leaving, keep their own
     /// transitions.
     pub fn child_exit(mut self, t: Transition) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.vis.cold_mut().child_exit = Some(Box::new(t));
         self
     }
@@ -42,7 +42,7 @@ impl El {
     /// # drop(parent);
     /// ```
     pub fn child_exit_motion(mut self, exit: impl Into<Anim>) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.vis.cold_mut().child_exit_motion = Some(Box::new(exit.into()));
         self
     }
@@ -69,7 +69,7 @@ impl El {
     /// # drop(parent);
     /// ```
     pub fn child_exit_opacity_motion(mut self, exit: impl Into<Anim>) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.vis.cold_mut().child_exit_opacity_motion = Some(Box::new(exit.into()));
         self
     }

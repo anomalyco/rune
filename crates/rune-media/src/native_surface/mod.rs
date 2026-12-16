@@ -690,6 +690,16 @@ impl NativeSurface {
     pub fn key(&self) -> usize {
         Arc::as_ptr(&self.0).addr()
     }
+}
+
+impl rune_core::hosted_surface::AsHostedSurface for NativeSurface {
+    #[inline]
+    fn to_hosted_surface(&self) -> rune_core::hosted_surface::HostedSurface {
+        rune_core::hosted_surface::HostedSurface::new(self.clone(), self.key())
+    }
+}
+
+impl NativeSurface {
 
     /// Monotonic revision of the picture this surface shows (its latest frame and mirror flag),
     /// unique across surfaces and bumped whenever what draws changes.

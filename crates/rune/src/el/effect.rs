@@ -55,7 +55,7 @@ impl PartialEq for EffectSlot {
 impl El {
     #[inline]
     fn effect_slot_mut(&mut self) -> &mut EffectSlot {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default)
     }
 

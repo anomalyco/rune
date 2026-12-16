@@ -39,7 +39,7 @@ impl Tx {
     /// `focused` in the model without `on_edit` takes focus back on the next frame unless the
     /// model clears it too. Does nothing when nothing has focus.
     pub fn blur(&mut self) {
-        rune_render::layers::register_layer_effects(); self.blur = true;
+        rune_core::render_used::mark_layer_effects(); self.blur = true;
     }
 
     /// Focus the element keyed `key` once this handler's change is on screen, as a web page's
@@ -48,14 +48,14 @@ impl Tx {
     /// `ring` (`:focus-visible`). A text field focused through its model (`TextEdit::focused`)
     /// in the same change wins over it. Nothing happens when no such element shows.
     pub fn focus(&mut self, key: impl Into<String>, ring: bool) {
-        rune_render::layers::register_layer_effects(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Focus));
+        rune_core::render_used::mark_layer_effects(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Focus));
     }
 
     /// [`Tx::focus`] scoped to elements inside an ancestor keyed `scope` (matching
     /// [`Tx::scroll_into_view_in`]), so repeated controls sharing a local key (such as a drag
     /// handle keyed `"grip"` inside each row of a list) never collide across rows.
     pub fn focus_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
-        rune_render::layers::register_layer_effects(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::Focus));
+        rune_core::render_used::mark_layer_effects(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::Focus));
     }
 
     /// [`Tx::focus`] for an element that may not be shown yet: content still loading, a card that
@@ -65,13 +65,13 @@ impl Tx {
     /// the prompt). It's dropped when the user presses a key or a pointer button, or when another
     /// focus is asked for.
     pub fn focus_when_shown(&mut self, key: impl Into<String>, ring: bool) {
-        rune_render::layers::register_layer_effects(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::WhenShown));
+        rune_core::render_used::mark_layer_effects(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::WhenShown));
     }
 
     /// [`Tx::focus_when_shown`] scoped to elements inside an ancestor keyed `scope` (matching
     /// [`Tx::focus_in`] and [`Tx::scroll_into_view_in`]).
     pub fn focus_when_shown_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
-        rune_render::layers::register_layer_effects(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::WhenShown));
+        rune_core::render_used::mark_layer_effects(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::WhenShown));
     }
 
     /// Move keyboard focus to the next Tab stop strictly inside the element keyed `scope` once
@@ -84,7 +84,7 @@ impl Tx {
     /// the last stop without wrapping or exiting the host page, and does nothing when `scope` is
     /// missing or has no reachable stops.
     pub fn focus_next_in(&mut self, scope: impl Into<String>, ring: bool) {
-        rune_render::layers::register_layer_effects(); self.cold_mut().focus_to = Some((Some(scope.into()), String::new(), ring, FocusAsk::NextIn));
+        rune_core::render_used::mark_layer_effects(); self.cold_mut().focus_to = Some((Some(scope.into()), String::new(), ring, FocusAsk::NextIn));
     }
 
     /// Move keyboard focus to the previous Tab stop strictly inside the element keyed `scope`
@@ -95,7 +95,7 @@ impl Tx {
     /// outside `scope` (or nowhere), and clamps at the first stop without wrapping or exiting
     /// the host page.
     pub fn focus_previous_in(&mut self, scope: impl Into<String>, ring: bool) {
-        rune_render::layers::register_layer_effects(); self.cold_mut().focus_to = Some((Some(scope.into()), String::new(), ring, FocusAsk::PreviousIn));
+        rune_core::render_used::mark_layer_effects(); self.cold_mut().focus_to = Some((Some(scope.into()), String::new(), ring, FocusAsk::PreviousIn));
     }
 
     /// [`Tx::focus`] for focus a closing menu or popover hands back to its trigger, as a web
@@ -113,7 +113,7 @@ impl Tx {
         if !self.blur
             && self.cold().and_then(|cold| cold.focus_to.as_ref()).is_none_or(|(.., ask)| *ask == FocusAsk::Return)
         {
-            rune_render::layers::register_layer_effects(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Return));
+            rune_core::render_used::mark_layer_effects(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Return));
         }
     }
 
@@ -155,7 +155,7 @@ impl Tx {
     /// focus ring), or blurs if nothing was focused before or the saved element is gone. Ignored
     /// when this transaction already issued an explicit [`Self::focus`] or [`Self::blur`].
     pub fn restore_menu_return_focus(&mut self) {
-        rune_render::layers::register_layer_effects(); self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Restore);
+        rune_core::render_used::mark_layer_effects(); self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Restore);
     }
 
     /// Discards any saved pre-menubar focus target without moving focus.

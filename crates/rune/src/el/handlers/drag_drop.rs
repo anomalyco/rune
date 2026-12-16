@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use crate::FileHandle;
+use rune_transfer::FileHandle;
 use crate::app_drag::{
     AcceptsPayloadFn, DragPayload, PayloadBuildFn, PayloadDragEndFn, PayloadDragOutcome,
     PayloadDragStartFn, PayloadDropFn, PayloadHover, PayloadHoverFn, PreviewBuildFn,
@@ -137,7 +137,7 @@ impl El {
     /// allocation.
     #[inline]
     pub fn on_drag_payload_handler(mut self, handler: DragPayloadHandler) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.handlers.app_drag.get_or_insert_default().payload = Some(handler.0);
         self
     }
@@ -146,7 +146,7 @@ impl El {
     /// allocation.
     #[inline]
     pub fn drag_preview_handler(mut self, handler: DragPreviewHandler) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.handlers.app_drag.get_or_insert_default().preview_el = Some(handler.0);
         self
     }
@@ -158,7 +158,7 @@ impl El {
     /// type filter(s) already registered by [`El::on_payload_drop_as`].
     #[inline]
     pub fn on_payload_drop_handler(mut self, handler: PayloadDropHandler) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.handlers
             .app_drop
             .get_or_insert_default()
@@ -170,7 +170,7 @@ impl El {
     /// Alias for [`El::on_drag_payload_handler`], matching [`El::draggable`].
     #[inline]
     pub fn draggable_handler(self, handler: DragPayloadHandler) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.on_drag_payload_handler(handler)
     }
 }

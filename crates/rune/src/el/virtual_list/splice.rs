@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use super::{OptExtent, Places, RowKey, VirtualList};
-use crate::runtime::HashMap;
+use rune_core::HashMap;
 
 /// Reusable scratch buffers for [`VirtualList::try_splice_rekey`] so bounded inserts, deletes,
 /// and window reorders allocate zero temporary vectors or hash sets per frame.

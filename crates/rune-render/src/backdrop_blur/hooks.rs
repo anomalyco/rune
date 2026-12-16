@@ -82,17 +82,27 @@ fn register_backdrop_blur_cold() {
         .ok();
 }
 
-/// Returns the registered backdrop-blur hooks, or `None` if no backdrop-blur entrypoint has run.
+/// Returns the registered backdrop-blur hooks, lazily initializing them when
+/// `rune_core::render_used::backdrop_blur_used` is latched, or `None` if no backdrop-blur
+/// entrypoint has run.
 #[inline(always)]
 pub(crate) fn get() -> Option<&'static BackdropBlurHooks> {
-    BACKDROP_BLUR_HOOK.get()
+    if let Some(h) = BACKDROP_BLUR_HOOK.get() {
+        return Some(h);
+    }
+    if rune_core::render_used::backdrop_blur_used() {
+        register_backdrop_blur_cold();
+        return BACKDROP_BLUR_HOOK.get();
+    }
+    None
 }
 
-/// Test-only inspection of whether `BACKDROP_BLUR_HOOK` has been registered.
+/// Test-only inspection of whether `BACKDROP_BLUR_HOOK` has been registered (including via the
+/// `rune_core::render_used::backdrop_blur_used` latch).
 #[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 pub fn backdrop_blur_registered() -> bool {
-    BACKDROP_BLUR_HOOK.get().is_some()
+    get().is_some()
 }
 
 #[inline]

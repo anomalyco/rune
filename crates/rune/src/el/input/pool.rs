@@ -76,8 +76,8 @@ fn ensure_input_pool_hooks_registered() {
         .try_with(|c| c.replace(true))
         .unwrap_or(true);
     if !registered {
-        crate::register_thread_rest_hook(InputSpec::clear_pool);
-        crate::register_thread_trim_hook(InputSpec::clear_pool);
+        rune_core::rest_hooks::register_thread_rest_hook(InputSpec::clear_pool);
+        rune_core::rest_hooks::register_thread_trim_hook(InputSpec::clear_pool);
     }
 }
 

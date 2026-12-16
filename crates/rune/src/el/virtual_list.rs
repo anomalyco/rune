@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 #[cfg(test)]
 use crate::El;
-use crate::runtime::HashSet;
+use rune_core::HashSet;
 
 mod anchor;
 mod anchoring;
