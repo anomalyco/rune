@@ -241,6 +241,7 @@ impl PortalFlags {
     pub(crate) const OWNER_DIRECTED: u16 = 1 << 6;
     pub(crate) const OWNER_INSTANT_CHANGES: u16 = 1 << 7;
     pub(crate) const OWNER_INSTANT_ENTRANCES: u16 = 1 << 8;
+    pub(crate) const OWNER_LANG_SET: u16 = 1 << 9;
 
     #[inline]
     pub(crate) const fn from_bits(bits: u16) -> Self {
@@ -267,8 +268,10 @@ pub(crate) struct PortalMeta {
     pub(crate) flags: PortalFlags,
     /// Inherited layout direction at the logical owner call site.
     pub(crate) owner_flow: Flow,
-    /// Inherited `El::trace_namespace` at the logical owner call site.
-    pub(crate) owner_trace_namespace: Option<(&'static str, &'static str)>,
+    /// Inherited `El::lang` at the logical owner call site when `owner_lang_set()` is true.
+    pub(crate) owner_lang: Option<crate::text::Language>,
+    /// Inherited `El::trace_namespace` at the logical owner call site (boxed to keep `PortalMeta <= 128 B`).
+    pub(crate) owner_trace_namespace: Option<Box<(&'static str, &'static str)>>,
     /// Inherited explicit `El::motion` spring at the logical owner call site, if any.
     pub(crate) owner_motion: Option<Spring>,
     /// Default [`EscapeBand`] inherited from the resolved [`El::overlay_target`] host, if any.
@@ -322,6 +325,11 @@ impl PortalMeta {
     #[inline]
     pub(crate) const fn owner_instant_entrances(&self) -> bool {
         self.flags.has(PortalFlags::OWNER_INSTANT_ENTRANCES)
+    }
+
+    #[inline]
+    pub(crate) const fn owner_lang_set(&self) -> bool {
+        self.flags.has(PortalFlags::OWNER_LANG_SET)
     }
 }
 

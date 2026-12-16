@@ -565,6 +565,19 @@ impl El {
     ) -> Self {
         self.span_style(crate::text::SpanStyle::new(range.start, range.end).line_height_mode(mode))
     }
+    /// Overrides the content language (BCP 47 tag, such as `"ja"`, `"zh-Hant"`, or `"fr"`) over
+    /// UTF-8 byte `range` of a [`text`](crate::text()), [`rich`], or [`text_input`] element.
+    /// Empty or malformed tags are ignored.
+    pub fn span_lang(self, range: std::ops::Range<usize>, tag: impl AsRef<str>) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).lang(tag))
+    }
+    /// Overrides the content language over multiple UTF-8 byte ranges (see [`El::span_lang`]).
+    pub fn span_langs<S: AsRef<str>>(
+        self,
+        langs: impl IntoIterator<Item = (std::ops::Range<usize>, S)>,
+    ) -> Self {
+        self.span_styles(langs.into_iter().map(|(r, t)| crate::text::SpanStyle::new(r.start, r.end).lang(t)))
+    }
     /// Attaches a per-range [`SpanStyle`](crate::SpanStyle) (font family, OpenType features,
     /// letter spacing, inline baseline offset, and/or line-height mode) to a
     /// [`text`](crate::text()), [`rich`], or [`text_input`] element.

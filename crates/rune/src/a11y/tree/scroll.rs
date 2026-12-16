@@ -14,7 +14,7 @@ use super::super::semantic::SemanticRevision;
 use super::super::{node, text};
 use super::update::TreeCommitTarget;
 use super::{
-    Changes, Stamp, Walk, element_id, focus_now, is_top_sent_id, lines_box_id, rect, split_id,
+    Changes, Stamp, Walk, WalkFlags, element_id, focus_now, is_top_sent_id, lines_box_id, rect, split_id,
 };
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
@@ -131,9 +131,9 @@ pub(super) fn scrolled_in_place(
             if i >= view.nodes().len() {
                 continue;
             }
-            let was_sticky = w.in_sticky;
+            let was_sticky = w.flags.has(WalkFlags::IN_STICKY);
             let is_own_sticky = view.has_anchor(i) || (view.has_sticky() && view.has_sticky_at(i));
-            let w = if w.scrolled || was_sticky || is_own_sticky || w.in_transform || w.clip.is_some()
+            let w = if w.flags.has(WalkFlags::SCROLLED) || was_sticky || is_own_sticky || w.flags.has(WalkFlags::IN_TRANSFORM) || w.clip.is_some()
             {
                 walk_at(view, i)
             } else {
@@ -578,10 +578,10 @@ pub(in crate::a11y) fn is_transform_container(
     resolved_role: Role,
     w: &Walk,
 ) -> bool {
-    if w.gone
-        || w.modal_gone
-        || w.in_sticky
-        || w.in_leaf_control
+    if w.flags.has(WalkFlags::GONE)
+        || w.flags.has(WalkFlags::MODAL_GONE)
+        || w.flags.has(WalkFlags::IN_STICKY)
+        || w.flags.has(WalkFlags::IN_LEAF_CONTROL)
         || w.clip.is_some()
         || view.has_anchor(i)
         || (view.has_sticky() && view.has_sticky_at(i))
@@ -620,14 +620,20 @@ fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
         ..Walk::default()
     };
     for p in ancs.into_iter().rev() {
-        w.in_sticky = w.in_sticky || view.has_anchor(p) || (has_sticky && view.has_sticky_at(p));
-        let p_role = (!w.in_leaf_control).then(|| node::role(view, p)).flatten();
+        if view.has_anchor(p) || (has_sticky && view.has_sticky_at(p)) {
+            w.flags.set(WalkFlags::IN_STICKY);
+        }
+        let p_role = (!w.flags.has(WalkFlags::IN_LEAF_CONTROL))
+            .then(|| node::role(view, p))
+            .flatten();
         enter(view, p, p_role, &mut w);
         if p_role.is_some_and(super::super::roles::leaf_control) {
-            w.in_leaf_control = true;
+            w.flags.set(WalkFlags::IN_LEAF_CONTROL);
         }
     }
-    w.in_sticky = w.in_sticky || view.has_anchor(i) || (has_sticky && view.has_sticky_at(i));
+    if view.has_anchor(i) || (has_sticky && view.has_sticky_at(i)) {
+        w.flags.set(WalkFlags::IN_STICKY);
+    }
     w
 }
 
@@ -655,10 +661,16 @@ pub(super) fn enter_with_exiting(
 ) {
     let pn = &view.nodes()[p];
     let is_tf = p_role.is_some_and(|r| is_transform_container(view, p, r, w));
+    if p_role.is_some() {
+        w.flags.set_to(
+            WalkFlags::IN_LANG,
+            !pn.is_secure() && !view.node_is_secure(p) && view.node_lang(pn).is_some(),
+        );
+    }
     if !view.allowed(p) || p_subtree_exiting {
-        w.delegated_a11y = false;
+        w.flags.set_to(WalkFlags::DELEGATED_A11Y, false);
     } else if !pn.a11y.disabled && pn.handlers.get().is_some_and(|h| h.on_a11y_action.is_some()) {
-        w.delegated_a11y = true;
+        w.flags.set(WalkFlags::DELEGATED_A11Y);
     }
     let pr = view.drawn()[p];
     if pn.clips_y() {
@@ -676,10 +688,10 @@ pub(super) fn enter_with_exiting(
     }
     if is_tf {
         w.shift = [-f64::from(pr[0]), -f64::from(pr[1])];
-        w.in_transform = true;
+        w.flags.set(WalkFlags::IN_TRANSFORM);
     }
     if let Some([x, y]) = scroll_shift(view, p) {
         w.shift = [w.shift[0] + x, w.shift[1] + y];
-        w.scrolled = true;
+        w.flags.set(WalkFlags::SCROLLED);
     }
 }

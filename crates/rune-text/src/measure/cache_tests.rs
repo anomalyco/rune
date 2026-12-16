@@ -188,6 +188,7 @@ fn rest_reclaims_cache_and_bounds_stay_enforced() {
         kind: MeasureKind::Measure,
         max_width_bits: None,
         options_bits: encode_options(RichLayoutOptions::default()),
+        language: None,
         style,
     };
     for i in 0..MAX_ENTRIES + 64 {
@@ -237,6 +238,7 @@ fn tombstone_churn_and_oversized_table_compact_without_draining_to_zero() {
         kind: MeasureKind::Measure,
         max_width_bits: None,
         options_bits: encode_options(RichLayoutOptions::default()),
+        language: None,
         style,
     };
     let max_cap = max_map_cap();
@@ -290,6 +292,7 @@ fn admissible_large_entry_after_short_churn_stays_cached() {
         kind: MeasureKind::Measure,
         max_width_bits: None,
         options_bits: encode_options(RichLayoutOptions::default()),
+        language: None,
         style,
     };
     for i in 0..400 {

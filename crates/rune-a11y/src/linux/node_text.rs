@@ -20,10 +20,11 @@ use super::wire::{
 };
 use super::wrapper::NodeWrapper;
 
-const TEXT_ATTRIBUTE_NAMES: [&str; 1] = ["invalid"];
+const TEXT_ATTRIBUTE_NAMES: [&str; 2] = ["language", "invalid"];
 
 fn text_attribute_by_name(node: &NodeRef<'_>, name: &str) -> Option<String> {
     match name {
+        "language" => node.language().map(String::from),
         "invalid" => node.data().is_spelling_error().then(|| "spelling".into()),
         _ => None,
     }
@@ -401,13 +402,14 @@ impl PlatformNode {
             let end = pos.forward_to_format_end();
             let (mut run_start, mut run_end, cur) = (start.to_global_usv_index(), end.to_global_usv_index(), pos.to_global_usv_index());
             let want_spelling = pos.inner_node().data().is_spelling_error();
+            let want_lang = pos.inner_node().language();
             let mut fmt_range = pos.to_degenerate_range();
             fmt_range.set_start(start);
             fmt_range.set_end(end);
             let (mut at, mut past_cur) = (run_start, false);
             fmt_range.traverse_text::<_, ()>(|run_node, slice| {
                 let next = at + slice.chars().count();
-                let matches = run_node.data().is_spelling_error() == want_spelling;
+                let matches = run_node.data().is_spelling_error() == want_spelling && run_node.language() == want_lang;
                 if !past_cur {
                     if next <= cur {
                         if !matches { run_start = next; }

@@ -77,6 +77,43 @@ macro_rules! more_str_methods {
     };
 }
 
+macro_rules! rare_str_methods {
+    ($(($field:ident, $getter:ident, $setter:ident, $clearer:ident)),* $(,)?) => {
+        impl Node {
+            $(
+                #[inline]
+                pub fn $getter(&self) -> Option<&str> {
+                    self.more
+                        .as_deref()
+                        .and_then(|m| m.rare_strings.as_deref())
+                        .and_then(|r| r.$field.as_deref())
+                }
+                #[inline]
+                pub fn $setter(&mut self, value: impl Into<Box<str>>) {
+                    self.more_mut()
+                        .rare_strings
+                        .get_or_insert_default()
+                        .$field = Some(value.into());
+                }
+                #[inline]
+                pub fn $clearer(&mut self) {
+                    if let Some(m) = self.more.as_deref_mut() {
+                        let empty = if let Some(r) = m.rare_strings.as_deref_mut() {
+                            r.$field = None;
+                            r.is_empty()
+                        } else {
+                            false
+                        };
+                        if empty {
+                            m.rare_strings = None;
+                        }
+                    }
+                }
+            )*
+        }
+    };
+}
+
 macro_rules! more_id_slice_methods {
     ($(($field:ident, $getter:ident, $setter:ident, $pusher:ident, $clearer:ident)),* $(,)?) => {
         impl Node {
@@ -517,10 +554,14 @@ more_str_methods! {
     (description, description, set_description, clear_description),
     (author_id, author_id, set_author_id, clear_author_id),
     (class_name, class_name, set_class_name, clear_class_name),
-    (keyboard_shortcut, keyboard_shortcut, set_keyboard_shortcut, clear_keyboard_shortcut),
     (placeholder, placeholder, set_placeholder, clear_placeholder),
-    (role_description, role_description, set_role_description, clear_role_description),
     (url, url, set_url, clear_url),
+}
+
+rare_str_methods! {
+    (keyboard_shortcut, keyboard_shortcut, set_keyboard_shortcut, clear_keyboard_shortcut),
+    (language, language, set_language, clear_language),
+    (role_description, role_description, set_role_description, clear_role_description),
 }
 
 more_copy_methods! {

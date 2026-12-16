@@ -75,6 +75,7 @@ pub(crate) struct IncrementalConfigKey {
     hanging_indent_bits: (u8, u32),
     allow_keyboard_route: bool,
     chosen_language: Option<Language>,
+    explicit_language: bool,
 }
 
 impl IncrementalConfigKey {
@@ -126,6 +127,7 @@ impl IncrementalConfigKey {
             hanging_indent_bits: spec.hanging_indent.hash_bits(),
             allow_keyboard_route,
             chosen_language,
+            explicit_language: spec.language.is_some(),
         }
     }
 
@@ -426,7 +428,7 @@ impl TextSystem {
 
         let config = IncrementalConfigKey::build(
             self.shaped_epoch, self.family_features_hash, spec, scale, base,
-            byte_order, no_wrap_analysis, allow_keyboard_route, self.language,
+            byte_order, no_wrap_analysis, allow_keyboard_route, spec.language.or(self.language),
         );
         let hint = lookup_edit_hint(text);
         let model_id = hint.map(|h| h.model_id);
@@ -545,9 +547,10 @@ impl TextSystem {
         {
             return None;
         }
+        let base_lang = spec.language.or(self.language);
         let cfg = IncrementalConfigKey::build(
             self.shaped_epoch, self.family_features_hash, spec, scale, base,
-            byte_order, no_wrap_analysis, allow_keyboard_route, self.language,
+            byte_order, no_wrap_analysis, allow_keyboard_route, base_lang,
         );
         let hint_model = lookup_edit_hint(text).map(|h| h.model_id);
         let (slot_idx, old_cache_key) =
@@ -560,7 +563,7 @@ impl TextSystem {
             if edit_start == old_edit_end && edit_start == new_edit_end { return None; }
             let removed = &slot.text.as_str()[edit_start..old_edit_end];
             if !removed.is_ascii()
-                && self.language.is_none()
+                && base_lang.is_none()
                 && slot.default_span.locale.is_some()
                 && super::prepare::TextScanFlags::scan(removed).may_have_cjk_lang
             {
@@ -569,7 +572,7 @@ impl TextSystem {
             let inserted = &text[edit_start..new_edit_end];
             if !inserted.is_ascii() {
                 if slot.is_plain_ascii
-                    || (self.language.is_none() && inserted_may_change_cjk_lang(inserted, slot.default_span.locale))
+                    || (base_lang.is_none() && inserted_may_change_cjk_lang(inserted, slot.default_span.locale))
                 {
                     return None;
                 }

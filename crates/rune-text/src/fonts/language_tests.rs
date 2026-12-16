@@ -223,3 +223,43 @@ fn paragraph_languages_into_reuses_scratch_and_matches_owned() {
         assert_eq!((default, scratch.clone()), expected, "mismatch on {text:?}");
     }
 }
+#[test]
+fn language_size_mix_and_span_style_lang() {
+    assert_eq!(std::mem::size_of::<Language>(), 12);
+    let ja = Language::parse("ja").expect("ja");
+    let zht = Language::parse("zh_hant").expect("zh-Hant");
+    assert_eq!(zht.as_str(), "zh-Hant");
+    assert!(Language::parse("not_a_tag!!!").is_err());
+
+    let base = 0x1234_5678_9abc_def0u64;
+    assert_eq!(crate::mix_language(base, None), base);
+    let k_ja = crate::mix_language(base, Some(ja));
+    let k_zht = crate::mix_language(base, Some(zht));
+    assert_ne!(k_ja, base);
+    assert_ne!(k_ja, k_zht);
+
+    let empty = crate::SpanStyle::new(0, 4).lang("   ").lang("bad!!!");
+    assert!(!empty.has_effect());
+    assert_eq!(empty.span_lang(), None);
+    assert_eq!(crate::mix_span_styles(base, &[empty.clone()]), base);
+
+    let s = crate::SpanStyle::new(0, 6).lang("zh_hant");
+    assert!(s.has_effect());
+    assert_eq!(s.span_lang(), Some(zht));
+    assert_eq!(s.with_range(1, 3).span_lang(), Some(zht));
+    assert_eq!(s.for_text_input().unwrap().span_lang(), Some(zht));
+    assert_ne!(crate::mix_span_styles(base, &[s.clone()]), base);
+
+    let flat = crate::layout::span::flatten_span_styles(&[
+        crate::SpanStyle::new(0, 6).lang("ja"),
+        crate::SpanStyle::new(2, 4).lang("fr"),
+    ]);
+    assert_eq!(flat.len(), 3);
+    assert_eq!(flat[0].span_lang().map(|l| l.as_str().to_owned()), Some("ja".into()));
+    assert_eq!(flat[1].span_lang().map(|l| l.as_str().to_owned()), Some("fr".into()));
+    assert_eq!(flat[2].span_lang().map(|l| l.as_str().to_owned()), Some("ja".into()));
+
+    let opts = crate::RichLayoutOptions::new().language("ja").language("bad!!!");
+    assert_eq!(opts.language_value(), Some(ja));
+    assert_eq!(opts.language("").language_value(), None);
+}

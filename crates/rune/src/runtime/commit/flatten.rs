@@ -11,7 +11,7 @@ mod source;
 mod text_prep;
 
 use cold::{pack_cold_owned, pack_cold_ref};
-use node_prep::{inherit_hover_within, resolve_path_and_id, take_foreground};
+use node_prep::{inherit_hover_within, inherit_lang, resolve_path_and_id, take_foreground};
 use source::{
     ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
     merge_path_handlers, picture_key, picture_side,
@@ -235,7 +235,7 @@ fn enter_node<E: FlattenEl>(
     let trace_namespace = el_ref
         .cold
         .trace_namespace
-        .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace))
+        .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace.as_deref().copied()))
         .or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
     let memo = el_ref
         .cold
@@ -277,6 +277,7 @@ fn enter_node<E: FlattenEl>(
     let in_secure = el_is_secure
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_in_secure)
         || parent.is_some_and(|p| t.nodes[p].in_secure() || t.nodes[p].is_secure());
+    let (lang_idx, lang_overflow, lang) = if in_secure { (types::NodeTables::NO_LANG, None, None) } else { inherit_lang(el_ref, portal_meta, parent, t.nodes, t.memo_ctx.tables) };
     let freeze_while_selected = !in_secure
         && crate::el::freeze_selected(
             el_ref.cold.freeze_while_selected,
@@ -322,9 +323,7 @@ fn enter_node<E: FlattenEl>(
                 input.as_deref(),
                 old_text,
                 scale,
-                directed.then_some(flow),
-                in_secure,
-                defer_shape,
+                directed.then_some(flow), lang, in_secure, defer_shape,
             );
             if let Some(frozen_map) = t.memo_ctx.frozen_texts
                 && let Some(live_state) =
@@ -548,8 +547,7 @@ fn enter_node<E: FlattenEl>(
         && memo.is_none()
         && window_drag == crate::el::WindowDrag::None
         && ime_purpose == crate::ImePurpose::Normal
-        && motion_overflow.is_none()
-        && hover_within_overflow.is_none()
+        && motion_overflow.is_none() && hover_within_overflow.is_none() && lang_overflow.is_none()
         && pixel_aspect.is_none()
         && aspect_fit.is_none()
         && input.is_none()
@@ -568,8 +566,7 @@ fn enter_node<E: FlattenEl>(
                 memo,
                 window_drag,
                 ime_purpose,
-                motion_overflow,
-                hover_within_overflow,
+                motion_overflow, hover_within_overflow, lang_overflow,
                 mirror,
                 mirror_shadows,
                 pixel_aspect,
@@ -634,10 +631,7 @@ fn enter_node<E: FlattenEl>(
         parent_idx: types::ParentIdx::from_option(parent),
         role_tag,
         vis_flags,
-        hover_within_idx,
-        motion_idx,
-        inset_idx: types::NodeTables::ZERO_INSET,
-        layout_flags,
+        hover_within_idx, motion_idx, inset_idx: types::NodeTables::ZERO_INSET, layout_flags, lang_idx,
     });
     if let Some((live_placeholder, live_text_seen)) = frozen_live_state
         && (live_placeholder.is_some() || live_text_seen.is_some())

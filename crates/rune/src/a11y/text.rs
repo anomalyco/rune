@@ -17,6 +17,7 @@ use crate::text::TextFlow;
 
 #[cfg(test)]
 mod custom_tests;
+mod lang;
 mod line_cache;
 mod long_field;
 #[cfg(test)]
@@ -32,6 +33,7 @@ mod spelling_tests;
 mod tests;
 mod uncopied;
 
+use lang::for_each_run;
 pub(crate) use line_cache::{grid_sub_print, hash_input_line_cache_impl};
 pub(in crate::a11y) use line_cache::{LineCache, text_sub_print};
 pub(in crate::a11y) use long_field::build_lines_box;
@@ -120,84 +122,6 @@ impl Walk {
             for pos in positions { *pos -= inset as f32; }
         }
         node.set_bounds(clipped);
-    }
-}
-
-/// Builds each `Role::TextRun` node from `lines`, moving per-character vectors directly when
-/// `lines` is owned and cloning only for shared `LineCache` hits.
-fn for_each_run(
-    lines: LocalLines,
-    content: &str,
-    node_id: rune_motion::NodeId,
-    base: [f64; 2],
-    w: &Walk,
-    mut emit: impl FnMut(usize, &str, AkId, AkNode, AkRect),
-) {
-    let mut build = |k: usize,
-                     next_continues: bool,
-                     l_rect: [f32; 4],
-                     l_rtl: bool,
-                     l_continues: bool,
-                     l_spelling: bool,
-                     l_start: usize,
-                     val: &str,
-                     mut positions: Vec<f32>,
-                     lengths: Vec<u8>,
-                     widths: Vec<f32>,
-                     word_starts: Vec<u8>| {
-        let id = line_id(node_id, k);
-        let bounds = AkRect {
-            x0: round(f64::from(l_rect[0]) + base[0]),
-            y0: round(f64::from(l_rect[1]) + base[1]),
-            x1: round(f64::from(l_rect[0] + l_rect[2]) + base[0]),
-            y1: round(f64::from(l_rect[1] + l_rect[3]) + base[1]),
-        };
-        let mut run = AkNode::new(Role::TextRun);
-        run.set_value(val);
-        run.set_text_direction(if l_rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
-        if l_continues && k > 0 {
-            run.set_previous_on_line(line_id(node_id, k - 1));
-        }
-        if next_continues {
-            run.set_next_on_line(line_id(node_id, k + 1));
-        }
-        // BiDi runs measure RTL positions from the right, unlike long-field lines.
-        w.set_run_bounds(&mut run, bounds, &mut positions, l_rtl);
-        run.set_character_lengths(lengths);
-        run.set_character_positions(positions);
-        run.set_character_widths(widths);
-        run.set_word_starts(word_starts);
-        if l_spelling {
-            run.set_is_spelling_error();
-        }
-        emit(l_start, val, id, run, bounds);
-    };
-    match lines {
-        LocalLines::Owned(vec) => {
-            let mut iter = vec.into_iter().enumerate().peekable();
-            while let Some((k, l)) = iter.next() {
-                let next_continues = iter.peek().is_some_and(|(_, next)| next.continues_line);
-                let Line {
-                    range, text, rect, lengths, positions, widths, word_starts, rtl, continues_line, spelling_error, ..
-                } = l;
-                let val = text.as_deref().unwrap_or_else(|| content.get(range.clone()).unwrap_or_default());
-                build(
-                    k, next_continues, rect, rtl, continues_line, spelling_error,
-                    range.start, val, positions, lengths, widths, word_starts,
-                );
-            }
-        }
-        LocalLines::Cached(arc) => {
-            for (k, l) in arc.iter().enumerate() {
-                let next_continues = arc.get(k + 1).is_some_and(|next| next.continues_line);
-                let val = l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default());
-                build(
-                    k, next_continues, l.rect, l.rtl, l.continues_line, l.spelling_error,
-                    l.range.start, val, l.positions.clone(), l.lengths.clone(),
-                    l.widths.clone(), l.word_starts.clone(),
-                );
-            }
-        }
     }
 }
 
@@ -449,7 +373,7 @@ pub(crate) fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::G
                 word_starts,
                 rtl: false,
                 continues_line: false,
-                spelling_error: false,
+                spelling_error: false, lang: None,
             },
             "",
             &mut row_lines,
@@ -623,6 +547,9 @@ pub(super) fn node_lines_local<'a>(
         if !spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty() {
             uncopied::strip_lines(&content, spec, &mut lines);
         }
+        if !n.is_secure() && !view.node_is_secure(i) && lang::has_span_lang(&spec.cold.span_styles) {
+            lines = lang::split_lines_for_lang(Some(&content), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
+        }
         lines = runs::chunk_lines(&content, lines);
         if lines.len() > (LINK_BASE as usize - 2) {
             return None;
@@ -658,6 +585,9 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
         if n.input.is_none() && (!spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty()) {
             uncopied::strip_lines(pt.text(), spec, &mut lines);
         }
+        if !n.is_secure() && !view.node_is_secure(i) && lang::has_span_lang(&spec.cold.span_styles) {
+            lines = lang::split_lines_for_lang(Some(pt.text()), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
+        }
         lines = runs::chunk_lines(pt.text(), lines);
         if lines.len() > LINK_BASE as usize - 2 {
             return None;
@@ -681,6 +611,9 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
         let misspelled = crate::runtime::hooks::a11y_field_display_misspelled(view, i, &content);
         if !misspelled.is_empty() {
             lines = crate::runtime::hooks::a11y_split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
+        }
+        if !n.is_secure() && !view.node_is_secure(i) && lang::has_span_lang(&spec.cold.span_styles) {
+            lines = lang::split_lines_for_lang(Some(&content), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
         }
         return Some((content, lines));
     }
@@ -710,6 +643,9 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
         if !misspelled.is_empty() {
             lines = crate::runtime::hooks::a11y_split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
         }
+    }
+    if !n.is_secure() && !view.node_is_secure(i) && lang::has_span_lang(&spec.cold.span_styles) {
+        lines = lang::split_lines_for_lang(Some(&content), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
     }
     lines = runs::chunk_lines(&content, lines);
     if lines.len() > (LINK_BASE as usize - 2) {

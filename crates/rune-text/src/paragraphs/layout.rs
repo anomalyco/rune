@@ -315,7 +315,7 @@ impl TextSystem {
         let style_key = {
             let mut h = hash::KeyHasher::default();
             (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.mono_tab_columns, spec.line_height_mode, spec.is_byte_order(), forced).hash(&mut h);
-            h.finish()
+            hash::mix_language(h.finish(), spec.language)
         };
         // An edit without pills, boxes, indent or non-paragraph blocks keys only the paragraphs it
         // touched: those before it and after it keep their keys (`reuse_keys`), so a keystroke or
@@ -330,7 +330,7 @@ impl TextSystem {
         let keyed_hint = valid_hint.map(|(h, _)| h);
         let rebreak = prev_rc.as_deref().is_some_and(|p| p.max_width != max_width || p.align != align || p.hanging_indent != spec.hanging_indent);
         let rebreak_first = prev_rc.as_deref().is_some_and(|p| p.text_indent != spec.text_indent);
-        let can_defer = no_pills_or_blocks && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
+        let can_defer = no_pills_or_blocks && spec.language.is_none() && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
         let mut bounds = {
             let prev = prev_rc.as_deref();
@@ -633,7 +633,7 @@ impl TextSystem {
                     let no_wrap_ranges: Vec<(u32, u32)> = no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates).collect();
                     let span_styles: Vec<SpanStyle> = span_styles_in(spec.span_styles, a, b, &isolates).collect();
                     let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
-                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(&text, &spans, style) };
+                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, ..TextInput::plain(&text, &spans, style) };
                     let prev_hint = if old_len == n && before + 1 + after == n && k == before { source.old_slice().get(k).filter(|p| p.is_shaped()).map(|p| &*p.layout) } else { None };
                     let l = ts.layout_input_with_prev(&para_in, scale, max_width, align, Keep::Owned, prev_hint);
                     let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);

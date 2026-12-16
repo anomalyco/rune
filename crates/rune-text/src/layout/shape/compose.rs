@@ -535,4 +535,7 @@ pub(super) fn push_span_props(
         let fi = arena.intern_features(mapped);
         arena.push(range.clone(), Prop::Features(fi));
     }
+    for &(ref range, lang) in &scratch.resolved_styles.locales {
+        arena.push(range.clone(), Prop::Locale(Some(lang)));
+    }
 }

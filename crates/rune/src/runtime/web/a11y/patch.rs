@@ -126,7 +126,7 @@ impl SentItem {
         let A11yItem {
             kind, path, rect, font_size, level, expanded, text, runs, tag, role, parent: _,
             id, href, font, selectable, description, value, pressed, selected, checked, set,
-            live, range, value_text, disabled, disabled_pressable, busy, scroll, aria, dir,
+            live, range, value_text, disabled, disabled_pressable, busy, scroll, aria, dir, lang,
             custom_action, test_id, secure,
         } = &self.0;
         *kind == raw.kind
@@ -158,6 +158,7 @@ impl SentItem {
             && *scroll == expected_scroll
             && *aria == raw.aria
             && *dir == raw.dir
+            && *lang == raw.lang
             && *custom_action == raw.custom_action
             && *test_id == raw.test_id
             && *secure == raw.secure
@@ -238,6 +239,9 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     if let Some(dir) = it.dir {
         obj.insert("dir".into(), json!(dir));
     }
+    if let Some(lg) = it.lang {
+        obj.insert("lg".into(), json!(lg.as_ref().map_or("", crate::text::Language::as_str)));
+    }
     if let Some(ca) = it.custom_action.as_deref() {
         obj.insert("ca".into(), json!(ca));
     }
@@ -256,6 +260,7 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
             if let Some(i) = r.link { ro.insert("i".into(), json!(i)); }
             if let Some(d) = &r.description { ro.insert("d".into(), json!(d)); }
             if let Some(rect) = r.rect { ro.insert("r".into(), json!(rect)); }
+            if let Some(lg) = r.lang { ro.insert("lg".into(), json!(lg.as_str())); }
             Value::Object(ro)
         }).collect();
         obj.insert("u".into(), Value::Array(out));

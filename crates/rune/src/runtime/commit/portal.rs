@@ -84,6 +84,8 @@ struct AuthorCtx {
     group: Option<Rc<str>>,
     flow: Flow,
     directed: bool,
+    lang: Option<crate::text::Language>,
+    lang_set: bool,
     instant_changes: bool,
     instant_entrances: bool,
     trace_namespace: Option<(&'static str, &'static str)>,
@@ -102,6 +104,8 @@ impl Default for AuthorCtx {
             group: None,
             flow: Flow::Ltr,
             directed: false,
+            lang: None,
+            lang_set: false,
             instant_changes: false,
             instant_entrances: false,
             trace_namespace: None,
@@ -157,9 +161,11 @@ fn collect_portals(
                 ctx.flow
             },
             directed: meta.owner_directed() || ctx.directed,
+            lang: if meta.owner_lang_set() { meta.owner_lang } else { ctx.lang },
+            lang_set: meta.owner_lang_set() || ctx.lang_set,
             instant_changes: meta.owner_instant_changes() || ctx.instant_changes,
             instant_entrances: meta.owner_instant_entrances() || ctx.instant_entrances,
-            trace_namespace: meta.owner_trace_namespace.or(ctx.trace_namespace),
+            trace_namespace: meta.owner_trace_namespace.as_deref().copied().or(ctx.trace_namespace),
             motion: meta.owner_motion.or(ctx.motion),
         };
         (Some(saved), b)
@@ -213,6 +219,10 @@ fn collect_portals(
     let instant_entrances = instant_entrances_own || base_ctx.instant_entrances;
     let trace_namespace = trace_ns_own.or(base_ctx.trace_namespace);
     let motion = motion_own.or(base_ctx.motion);
+    let (lang, lang_set) = match el.cold.rare_get().and_then(|r| r.lang) {
+        Some(explicit) => (explicit, true),
+        None => (base_ctx.lang, base_ctx.lang_set),
+    };
     let next_ctx = AuthorCtx {
         hidden,
         inert,
@@ -223,6 +233,8 @@ fn collect_portals(
         group,
         flow,
         directed,
+        lang,
+        lang_set,
         instant_changes,
         instant_entrances,
         trace_namespace,
@@ -430,13 +442,17 @@ fn finalize_portal_content(
     if ctx.instant_entrances {
         meta_flags |= PortalFlags::OWNER_INSTANT_ENTRANCES;
     }
+    if ctx.lang_set {
+        meta_flags |= PortalFlags::OWNER_LANG_SET;
+    }
     content.cold_mut().portal_mut().meta = Some(PortalMeta {
         target,
         owner_path: Rc::clone(&owner_path),
         slot,
         flags: PortalFlags::from_bits(meta_flags),
         owner_flow: ctx.flow,
-        owner_trace_namespace: ctx.trace_namespace,
+        owner_lang: ctx.lang,
+        owner_trace_namespace: ctx.trace_namespace.map(Box::new),
         owner_motion: ctx.motion,
         target_escape_band,
     });

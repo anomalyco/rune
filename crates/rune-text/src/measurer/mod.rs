@@ -287,6 +287,7 @@ fn is_plain_measurable(spec: &TextInput<'_>, align: Alignment) -> bool {
         && spec.line_widgets.is_empty()
         && spec.no_wrap_ranges.is_empty()
         && spec.span_styles.is_empty()
+        && spec.language.is_none()
         && spec.line_layouts.is_empty()
         && spec.text_indent == 0.0
         && spec.hanging_indent == HangingIndent::None

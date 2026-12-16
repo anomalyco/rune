@@ -15,7 +15,7 @@ fn test_inherited() -> InheritedFlatten {
         freeze_while_selected: false,
         in_secure: false,
         flow: crate::el::Flow::Ltr,
-        directed: false,
+        directed: false, lang: None,
         in_whole_rows: false,
         trace_namespace: None,
         scale_bits: 1.0f32.to_bits(),
@@ -44,7 +44,7 @@ fn stub_node(id: u64) -> Node {
         vis_flags: crate::el::VisualFlags::default(), layout_flags: Default::default(),
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::DEFAULT_MOTION,
-        inset_idx: types::NodeTables::ZERO_INSET,
+        inset_idx: types::NodeTables::ZERO_INSET, lang_idx: types::NodeTables::NO_LANG,
     }
 }
 

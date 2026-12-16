@@ -594,9 +594,9 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         || a.copy_breaks != b.copy_breaks
         || a.align_y != b.align_y
         || a.mono_tab_columns != b.mono_tab_columns
-        || a.link_cursor != b.link_cursor
         || a.secure_revealed != b.secure_revealed
         || a.secure_concealed != b.secure_concealed
+        || a.lang != b.lang
     {
         return false;
     }
@@ -607,6 +607,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
     ra.live_reflow == rb.live_reflow
         && ra.positioned.is_some() == rb.positioned.is_some()
         && ra.links == rb.links
+        && ra.link_cursor == rb.link_cursor
         && ra.helps == rb.helps
         && ra.on_link.is_some() == rb.on_link.is_some()
         && ra.on_link_secondary.is_some() == rb.on_link_secondary.is_some()

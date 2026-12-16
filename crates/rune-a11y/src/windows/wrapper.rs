@@ -17,7 +17,7 @@ use crate::{
 
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
-use super::util::{AriaProperties, QueuedEvent, StrWrapper, Variant, WideString};
+use super::util::{AriaProperties, LocaleName, QueuedEvent, StrWrapper, Variant, WideString};
 
 pub(crate) struct NodeWrapper<'a> {
     pub(crate) node: &'a NodeRef<'a>,
@@ -200,6 +200,10 @@ impl NodeWrapper<'_> {
             result.write_str(&s).unwrap();
             result
         })
+    }
+
+    pub(crate) fn culture(&self) -> Option<LocaleName<'_>> {
+        self.node.language().map(LocaleName)
     }
 
     pub(crate) fn placeholder(&mut self) -> Option<StrWrapper<'_>> {
@@ -604,6 +608,7 @@ properties! {
     (UIA_AriaRolePropertyId, aria_role),
     (UIA_NamePropertyId, name),
     (UIA_FullDescriptionPropertyId, description),
+    (UIA_CulturePropertyId, culture),
     (UIA_HelpTextPropertyId, placeholder),
     (UIA_IsContentElementPropertyId, is_content_element),
     (UIA_IsControlElementPropertyId, is_content_element),

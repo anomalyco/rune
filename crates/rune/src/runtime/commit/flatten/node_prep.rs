@@ -115,3 +115,49 @@ fn inherit_hover_within_slow(
     });
     tables.intern_hover_within(pair)
 }
+
+/// The `El::lang` tag a node resolves to: its own (`Some(None)` clears, `Some(Some(lang))`
+/// overrides), else its portal owner's when set, else its parent's, returned as
+/// `(idx, overflow, resolved_lang)`.
+#[inline(always)]
+pub(super) fn inherit_lang(
+    el: &El,
+    portal_meta: Option<&crate::el::PortalMeta>,
+    parent: Option<usize>,
+    nodes: &[Node],
+    tables: &mut types::NodeTables,
+) -> (u8, Option<crate::text::Language>, Option<crate::text::Language>) {
+    let own = el.cold.rare_get().and_then(|r| r.lang);
+    if own.is_none() && portal_meta.is_none_or(|m| !m.owner_lang_set()) {
+        let Some(p) = parent else {
+            return (types::NodeTables::NO_LANG, None, None);
+        };
+        let p_idx = nodes[p].lang_idx;
+        if p_idx == types::NodeTables::NO_LANG {
+            return (types::NodeTables::NO_LANG, None, None);
+        }
+        if p_idx != types::NodeTables::OVERFLOW {
+            return (p_idx, None, tables.node_lang(&nodes[p]));
+        }
+    }
+    inherit_lang_slow(own, portal_meta, parent, nodes, tables)
+}
+
+#[inline(never)]
+fn inherit_lang_slow(
+    own: Option<Option<crate::text::Language>>,
+    portal_meta: Option<&crate::el::PortalMeta>,
+    parent: Option<usize>,
+    nodes: &[Node],
+    tables: &mut types::NodeTables,
+) -> (u8, Option<crate::text::Language>, Option<crate::text::Language>) {
+    let lang = match own {
+        Some(explicit) => explicit,
+        None => match portal_meta {
+            Some(m) if m.owner_lang_set() => m.owner_lang,
+            _ => parent.and_then(|p| tables.node_lang(&nodes[p])),
+        },
+    };
+    let (idx, overflow) = tables.intern_lang(lang);
+    (idx, overflow, lang)
+}

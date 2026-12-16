@@ -97,6 +97,7 @@ impl PlatformNode {
     pub(crate) fn name(&self) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).name().unwrap_or_default())) }
     pub(crate) fn description(&self) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).description().unwrap_or_default())) }
     pub(crate) fn accessible_id(&self) -> Result<String> { self.resolve(|n| Ok(n.author_id().unwrap_or_default().to_string())) }
+    pub(crate) fn locale(&self) -> Result<String> { self.resolve(|n| Ok(n.language().unwrap_or_default().to_string())) }
     pub(crate) fn role(&self) -> Result<AtspiRole> { self.resolve(|n| Ok(NodeWrapper(&n).role())) }
     pub(crate) fn localized_role_name(&self) -> Result<String> { self.resolve(|n| Ok(n.role_description().unwrap_or_default().to_string())) }
     pub(crate) fn attributes(&self) -> Result<HashMap<&'static str, String>> { self.resolve(|n| Ok(NodeWrapper(&n).attributes())) }

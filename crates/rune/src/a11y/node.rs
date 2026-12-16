@@ -14,7 +14,7 @@ use rune_a11y::{
 use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
 use super::text;
-use super::tree::{self, Walk, element_id, mix, rect};
+use super::tree::{self, Walk, WalkFlags, element_id, mix, rect};
 use crate::el::Checked;
 use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;
@@ -238,7 +238,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
         (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
         [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j))).hash(&mut h);
         (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
-            m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.delegated_a11y).hash(&mut h);
+            m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.flags.has(WalkFlags::DELEGATED_A11Y)).hash(&mut h);
         if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
         [m.controls.as_deref(), m.owns.as_deref()].map(|k| k.and_then(|k| rels.related_target(view, i, k)).map(|j| nodes[j].id.0)).hash(&mut h);
     }
@@ -250,8 +250,11 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
     rels.active_descendant(view, i).map(|j| nodes[j].id.0).hash(&mut h);
     n.text_cut(view.node_tables(), view.scale()).hash(&mut h);
     let secure = n.is_secure();
+    let node_secure = secure || view.node_is_secure(i);
     let long_field = text::uses_long_field(view, i);
-    (secure, long_field).hash(&mut h);
+    let lang = (!node_secure).then(|| view.node_lang(n)).flatten();
+    let reset_lang = lang.is_none() && w.flags.has(WalkFlags::IN_LANG);
+    (secure, node_secure, long_field, lang, reset_lang).hash(&mut h);
     let long_key = long_field.then(|| {
         n.text_spec().and_then(|t| t.shape().map(|(_, k)| k))
             .or_else(|| n.text_layout().and_then(crate::text::TextLayout::content_key))
@@ -298,6 +301,9 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
             t.cold.blocks.hash(&mut h);
             t.cold.soft_breaks.hash(&mut h);
             crate::text::mix_line_layouts(0, &t.cold.line_layouts).hash(&mut h);
+            for s in &t.cold.span_styles {
+                if let Some(lang) = s.span_lang() { (s.start(), s.end(), lang).hash(&mut h); }
+            }
         }
     }
     // A text's lines come from its layout and where it scrolled; a long field's drawn lines
@@ -341,7 +347,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
             .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
             .hash(&mut h);
     }
-    (view.allowed(i), view.can_focus(i), n.inert(), w.delegated_a11y && roles::composite_item(resolved_role)).hash(&mut h);
+    (view.allowed(i), view.can_focus(i), n.inert(), w.flags.has(WalkFlags::DELEGATED_A11Y) && roles::composite_item(resolved_role)).hash(&mut h);
     if let Some(st) = view.scroll_state(n.id).filter(|_| n.scroll.is_some()) {
         [st.offset.to_bits(), st.max.to_bits(), st.x.offset.to_bits(), st.x.max.to_bits()].hash(&mut h);
         [f64::from(st.drawn_x), st.drawn.y()].map(f64::to_bits).hash(&mut h);
@@ -362,7 +368,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
             .hash(&mut h);
     }
     w.hash_clip(&mut h);
-    w.scrolled.hash(&mut h);
+    w.flags.has(WalkFlags::SCROLLED).hash(&mut h);
     view.scale().to_bits().hash(&mut h);
     view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h);
     (n.vis.pixels.is_some(), n.vis.has_surface()).hash(&mut h);
@@ -525,6 +531,12 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
         node.set_description(d.as_ref());
     }
     if let Some(rd) = role_description(view, i) { node.set_role_description(rd); }
+    if !secure && !view.node_is_secure(i) && let Some(lang) = view.node_lang(n) {
+        node.set_language(lang.as_str());
+    } else if w.flags.has(WalkFlags::IN_LANG) {
+        // Explicit empty tag stops `NodeRef::language()` from inheriting an emitted ancestor's tag.
+        node.set_language("");
+    }
     if let Some(m) = more {
         if m.invalid() { node.set_invalid(rune_a11y::Invalid::True); }
         if m.read_only() { node.set_read_only(); }
@@ -657,7 +669,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     // `El::a11y_actions` replaces every default action; `El::a11y_action` custom actions stay.
     if let Some(bits) = more.and_then(|m| m.proxy.actions) {
         if actionable {
-            if w.delegated_a11y {
+            if w.flags.has(WalkFlags::DELEGATED_A11Y) {
                 for (action, on) in super::actions::EXPLICIT.into_iter().zip(bits) {
                     if on { node.add_action(action); }
                 }
@@ -671,7 +683,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     if focusable && !n.inert() && view.allowed(i) { node.add_action(Ak::Focus); }
     // What a pointer or keyboard user can do to it, routed to the same handlers.
     if actionable {
-        if handlers.is_some_and(|h| h.on_press.is_some()) || input.is_some() || (w.delegated_a11y && roles::composite_item(resolved_role)) { node.add_action(Ak::Click); }
+        if handlers.is_some_and(|h| h.on_press.is_some()) || input.is_some() || (w.flags.has(WalkFlags::DELEGATED_A11Y) && roles::composite_item(resolved_role)) { node.add_action(Ak::Click); }
         if handlers.is_some_and(|h| h.on_secondary_press.is_some()) || view.has_image_menu(i) { node.add_action(Ak::ShowContextMenu); }
         super::actions::push_custom_actions(handlers, &mut node);
         if n.a11y.expanded.is_some() && handlers.is_some_and(|h| h.on_press.is_some()) {
@@ -710,6 +722,6 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     {
         node.add_action(Ak::Click);
     }
-    if w.scrolled && view.allowed(i) { node.add_action(Ak::ScrollIntoView); }
+    if w.flags.has(WalkFlags::SCROLLED) && view.allowed(i) { node.add_action(Ak::ScrollIntoView); }
     node
 }

@@ -138,6 +138,7 @@ impl Node {
         self.motion_idx == NodeTables::OVERFLOW
             || self.hover_within_idx == NodeTables::OVERFLOW
             || self.inset_idx == NodeTables::OVERFLOW
+            || self.lang_idx == NodeTables::OVERFLOW
     }
     #[inline(always)] pub(in crate::runtime) const fn has_zero_inset(&self) -> bool {
         self.inset_idx == NodeTables::ZERO_INSET
@@ -192,6 +193,18 @@ impl Node {
         if self.hover_within_idx == NodeTables::OVERFLOW {
             let a = self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.hover_within_overflow.as_deref());
             let b = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.hover_within_overflow.as_deref());
+            a == b
+        } else {
+            true
+        }
+    }
+    #[inline] pub(in crate::runtime) fn same_lang(&self, other: &Self) -> bool {
+        if self.lang_idx != other.lang_idx {
+            return false;
+        }
+        if self.lang_idx == NodeTables::OVERFLOW {
+            let a = self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.lang_overflow);
+            let b = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.lang_overflow);
             a == b
         } else {
             true
@@ -275,6 +288,7 @@ impl Node {
             motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
             inset_idx: if old.inset_idx == NodeTables::OVERFLOW { NodeTables::ZERO_INSET } else { old.inset_idx },
             layout_flags: old.layout_flags,
+            lang_idx: NodeTables::NO_LANG,
         }
     }
 

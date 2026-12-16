@@ -146,6 +146,8 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) hover_within_overflow: Option<Box<(Anim, Anim)>>,
     /// Overflow inset when `Node::inset_idx == NodeTables::OVERFLOW`.
     pub(in crate::runtime) inset_overflow: Option<[f32; 4]>,
+    /// Overflow language when `Node::lang_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) lang_overflow: Option<crate::text::Language>,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     pub(crate) scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -239,6 +241,7 @@ impl crate::cold::Empty for NodeRare {
         motion_overflow: None,
         hover_within_overflow: None,
         inset_overflow: None,
+        lang_overflow: None,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,

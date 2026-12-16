@@ -252,6 +252,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         lead,
         animated_changes,
         unmirrored,
+        lang,
         width_leads,
         instant_entrances,
         mount_whole,
@@ -325,6 +326,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.lead == *lead
         && a.animated_changes == *animated_changes
         && a.unmirrored == *unmirrored
+        && a.lang == *lang
         && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
         && a.mount_whole == *mount_whole

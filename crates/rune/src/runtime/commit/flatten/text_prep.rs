@@ -99,6 +99,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     t.selectable = false;
     if let Some(cold) = t.cold.get_mut_if_some() {
         cold.text_indent = 0.0;
+        cold.lang = None;
         if cold.rare.get().is_some() {
             let (strikes, highlights) = if keep_revealed_deco {
                 let rare = &mut *cold.rare;
@@ -137,6 +138,7 @@ pub(super) fn prepare_text(
     old_text: Option<&TextSpec>,
     scale: f32,
     flow: Option<crate::el::Flow>,
+    lang: Option<crate::text::Language>,
     in_secure: bool,
     defer_shape: bool,
 ) -> (Option<u64>, bool) {
@@ -147,6 +149,7 @@ pub(super) fn prepare_text(
     if defer_shape
         && input.is_none()
         && !in_secure
+        && lang.is_none()
         && let Some(t) = text
         && !t.redacted
         && t.spans.is_empty()
@@ -185,6 +188,13 @@ pub(super) fn prepare_text(
     {
         t.set_dir(dir);
         t.clear_shape();
+    }
+    if let Some(t) = text {
+        let target_lang = if t.redacted { None } else { lang };
+        if t.cold.lang != target_lang {
+            t.cold.lang = target_lang;
+            t.clear_shape();
+        }
     }
     if let Some(t) = text
         && t.cold.live.is_some()
@@ -250,12 +260,14 @@ pub(super) fn prepare_text(
         let scale_bits = scale.to_bits();
         if input.is_none()
             && !t.redacted
+            && lang.is_none()
             && t.spans.is_empty()
             && t.cold.get().is_none()
             && let Some(prev) = old_text
             && !prev.redacted
             && prev.spans.is_empty()
             && prev.cold.get().is_none()
+            && t.cold.lang == prev.cold.lang
             && let Some((prev_scale, prev_key)) = prev.shape()
             && prev_scale == scale_bits
             && TextSpec::style_ptr_eq(t, prev)

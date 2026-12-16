@@ -558,3 +558,104 @@ fn panicking_transaction_body_rolls_back_nodes_and_clears_scratch() {
     assert_eq!(tree.tracked_node_heap_bytes(), before_bytes);
     assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
 }
+#[test]
+fn language_property_inherits_tracks_heap_and_marks_relations_or_meta() {
+    let mut root = Node::new(Role::Window);
+    root.set_language("ja");
+    root.set_children([NodeId(1)]);
+    let mut label = Node::new(Role::Label);
+    label.set_value("山田");
+    let mut tree = A11yTree::new(
+        full_update(NodeId(0), NodeId(0), vec![(NodeId(0), root), (NodeId(1), label)]),
+        true,
+    );
+    assert_eq!(tree.node_by_id(NodeId(1)).unwrap().language(), Some("ja"));
+    assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
+
+    let mut updated = Node::new(Role::Label);
+    updated.set_value("山田");
+    updated.set_language("zh-Hant");
+    assert!(!tree.node_by_id(NodeId(1)).unwrap().data().eq_ignoring_geometry(&updated));
+
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(1), updated)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+    assert!(log.updated.iter().any(|(id, f)| *id == NodeId(1) && f.contains(ChangeFlags::RELATIONS_OR_META)));
+    assert_eq!(tree.node_by_id(NodeId(1)).unwrap().language(), Some("zh-Hant"));
+    assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
+
+    let mut cleared = Node::new(Role::Label);
+    cleared.set_value("山田");
+    cleared.set_author_id("canon");
+    let baseline_bytes = cleared.heap_bytes();
+    let baseline = cleared.clone();
+    cleared.set_language("fr");
+    assert!(cleared.heap_bytes() > baseline_bytes);
+    cleared.clear_language();
+    assert_eq!(cleared.language(), None);
+    assert_eq!(cleared.heap_bytes(), baseline_bytes);
+    assert_eq!(cleared, baseline);
+    assert!(cleared.eq_ignoring_geometry(&baseline));
+}
+
+#[test]
+fn language_empty_tag_stops_inheritance_and_marks_relations_or_meta() {
+    let mut root = Node::new(Role::Window);
+    root.set_language("fr");
+    root.set_children([NodeId(1), NodeId(2)]);
+
+    let inherited = Node::new(Role::Label);
+    let mut reset = Node::new(Role::GenericContainer);
+    reset.set_language("");
+    reset.set_children([NodeId(3), NodeId(4)]);
+    let reset_child = Node::new(Role::Label);
+    let mut reset_override = Node::new(Role::Label);
+    reset_override.set_language("de");
+
+    let mut tree = A11yTree::new(
+        full_update(
+            NodeId(0),
+            NodeId(0),
+            vec![
+                (NodeId(0), root),
+                (NodeId(1), inherited),
+                (NodeId(2), reset),
+                (NodeId(3), reset_child),
+                (NodeId(4), reset_override),
+            ],
+        ),
+        true,
+    );
+    assert_eq!(tree.node_by_id(NodeId(1)).unwrap().language(), Some("fr"));
+    assert_eq!(tree.node_by_id(NodeId(2)).unwrap().data().language(), Some(""));
+    assert_eq!(tree.node_by_id(NodeId(2)).unwrap().language(), None);
+    assert_eq!(tree.node_by_id(NodeId(3)).unwrap().language(), None);
+    assert_eq!(tree.node_by_id(NodeId(4)).unwrap().language(), Some("de"));
+    assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
+
+    let mut now_reset = Node::new(Role::Label);
+    now_reset.set_language("");
+    assert!(!tree.node_by_id(NodeId(1)).unwrap().data().eq_ignoring_geometry(&now_reset));
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(1), now_reset)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+    assert!(log.updated.iter().any(|(id, f)| *id == NodeId(1) && f.contains(ChangeFlags::RELATIONS_OR_META)));
+    assert_eq!(tree.node_by_id(NodeId(1)).unwrap().language(), None);
+    assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
+}

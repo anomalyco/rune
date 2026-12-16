@@ -484,7 +484,7 @@ impl TextSystem {
             crate::engine::VerticalAlign::BASELINE
         };
         default_span.letter_spacing = style.tracking * scale;
-        default_span.locale = self.language;
+        default_span.locale = spec.language.or(self.language);
         default_span.features = &plan.resolved_features;
         default_span.variations = default_vars.as_slice();
         default_span.overflow_wrap = spec.wrap_anywhere;

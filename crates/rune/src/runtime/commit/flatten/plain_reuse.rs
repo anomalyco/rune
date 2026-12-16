@@ -200,6 +200,7 @@ fn plain_node_matches(
     expected_flags: types::NodeFlags,
     motion: Spring,
     parent_hover_within_idx: u8,
+    parent_lang_idx: u8,
     scale_bits: u32,
     foreground: Option<Color>,
     taffy: &LayoutEngine,
@@ -237,6 +238,7 @@ fn plain_node_matches(
     old_flags.set(types::NodeFlags::DEFERRED_OFFSCREEN, false);
     if old_flags != expected_flags
         || old.hover_within_idx != parent_hover_within_idx
+        || old.lang_idx != parent_lang_idx
         || tables.node_motion(old) != motion
         || !plain_vis_eq(&el.vis, &old.vis)
     {
@@ -263,6 +265,7 @@ struct MatchedPlainRoot {
     root_in_whole_rows: bool,
     can_coalesce_parent: bool,
     hw_idx: u8,
+    lang_idx: u8,
 }
 
 /// Validates that `el` at `at` matches `t.memo_ctx.old_nodes[old_cursor]` using a pointer-free
@@ -294,6 +297,7 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
         || parent_node.trace_namespace.is_some()
         || parent_node.text().is_some()
         || parent_node.hover_within_idx == types::NodeTables::OVERFLOW
+        || parent_node.lang_idx == types::NodeTables::OVERFLOW
     {
         return None;
     }
@@ -405,6 +409,7 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
     let root_in_whole_rows = parent_node.in_whole_rows() || el.style.whole_rows_column();
     root_flags.set(types::NodeFlags::IN_WHOLE_ROWS, root_in_whole_rows);
     let hw_idx = parent_node.hover_within_idx;
+    let lang_idx = parent_node.lang_idx;
     if !plain_node_matches(
         el,
         old_root,
@@ -412,6 +417,7 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
         root_flags,
         at.motion,
         hw_idx,
+        lang_idx,
         t.scale.to_bits(),
         t.memo_ctx.foreground,
         t.taffy,
@@ -446,6 +452,7 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
         root_in_whole_rows,
         can_coalesce_parent,
         hw_idx,
+        lang_idx,
     })
 }
 
@@ -569,6 +576,7 @@ pub(super) fn try_reuse_plain_same_slot(
                 child_flags,
                 at.motion,
                 matched.hw_idx,
+                matched.lang_idx,
                 scale_bits,
                 fg,
                 t.taffy,

@@ -90,7 +90,7 @@ pub fn measure_line_metrics_with(
     }
     let bytes = text.as_bytes();
     with_text(|t| {
-        if t.has_measurer() && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl) {
+        if t.has_measurer() && options.language_value().is_none() && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl) {
             let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
             if let Some(m) = t.try_measure_custom(
                 text, style, width, wrap, options.alignment(),
@@ -194,7 +194,7 @@ fn measure_byte_x_custom(
     style: TextStyle,
     options: RichLayoutOptions,
 ) -> Option<f32> {
-    if options.text_dir_value() == crate::TextDir::Fixed(crate::Flow::Rtl) {
+    if options.language_value().is_some() || options.text_dir_value() == crate::TextDir::Fixed(crate::Flow::Rtl) {
         return None;
     }
     let align = crate::PlainAlign::from_alignment(options.alignment())?;
@@ -320,7 +320,7 @@ pub fn measure_styled(
     with_text(|t| {
         if spans.is_empty() && span_styles.is_empty() {
             return super::cache::get_or_measure(t, super::cache::MeasureKind::Measure, text, style, max_width, options, |t| {
-                if t.has_measurer() && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl) {
+                if t.has_measurer() && options.language_value().is_none() && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl) {
                     let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
                     if let Some(m) = t.try_measure_custom(text, style, width, wrap, options.alignment(), lh_mode, true, options.mono_tab_columns_value(), 1.0) {
                         let w = if max_width.is_some() { m.width() } else { m.full_width() };

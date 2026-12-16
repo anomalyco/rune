@@ -494,7 +494,7 @@ fn replaced_pill_hit_testing_splits_at_midpoint_and_carets_bracket_image() {
         masked_display: false,
         by_line: false,
         by_paragraph: false,
-        dir: TextDir::Auto,
+        dir: TextDir::Auto, language: None,
     };
     let l = ts.layout_for_spec(&spec, scale, None, Alignment::Start);
 

@@ -147,6 +147,9 @@ fn splice_parked_nodes(
         ctx.tables
             .set_node_hover_within(&mut nodes[new_start + k as usize], Some(hw));
     }
+    for &(k, lang) in &core.langs {
+        ctx.tables.set_node_lang(&mut nodes[new_start + k as usize], Some(lang));
+    }
 
     splice_taffy_nodes(core, new_start, use_warm_layout, taffy, nodes);
 

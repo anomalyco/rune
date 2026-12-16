@@ -77,7 +77,7 @@ fn inline_box_only_line_at_same_byte_offset_does_not_inherit_text_line_cap() {
         masked_display: false,
         by_line: false,
         by_paragraph: false,
-        dir: TextDir::Fixed(Flow::Ltr),
+        dir: TextDir::Fixed(Flow::Ltr), language: None,
     };
 
     let _ = super::take_line_break_passes();
@@ -142,7 +142,7 @@ fn multiple_wrapped_inline_box_lines_and_mid_paragraph_offsets_keep_distinct_anc
         masked_display: false,
         by_line: false,
         by_paragraph: false,
-        dir: TextDir::Fixed(Flow::Ltr),
+        dir: TextDir::Fixed(Flow::Ltr), language: None,
     };
     let l5 = ts.layout_for_spec(&input5, 1.0, Some(max_w), Alignment::Start);
     assert_eq!(inline_boxes_on_line(&l5.get(0).unwrap(), INLINE_BOX), 3, "line 0 holds 3 boxes");
@@ -190,7 +190,7 @@ fn multiple_wrapped_inline_box_lines_and_mid_paragraph_offsets_keep_distinct_anc
         masked_display: false,
         by_line: false,
         by_paragraph: false,
-        dir: TextDir::Fixed(Flow::Ltr),
+        dir: TextDir::Fixed(Flow::Ltr), language: None,
     };
     let l_mid = ts.layout_for_spec(&mid_input, 1.0, Some(max_w), Alignment::Start);
     let box_line_counts: Vec<usize> = l_mid

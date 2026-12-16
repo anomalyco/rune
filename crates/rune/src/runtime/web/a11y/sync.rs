@@ -472,6 +472,7 @@ impl RuntimeCore {
         let follow = moving != mirror.moving
             || (moving && self.clock - mirror.built_at >= MOVING_EVERY)
             || mirror.built_spatial_rev != mirror.spatial_rev;
+        let root_lang = self.web_a11y_root_lang();
         let focused = self.kbd.focus.path().unwrap_or_default();
         let snap_needs_sync = !mirror.built
             || mirror.commits != self.commit.commits
@@ -481,6 +482,7 @@ impl RuntimeCore {
             || zoom_changed
             || mirror.scroll_digest != sd
             || mirror.positioned_digest != pd
+            || mirror.root_lang != root_lang
             || mirror.focused_path != focused
             || follow;
         let cache_id = mirror.tree_cache.cur_buf().build_id;
@@ -502,6 +504,7 @@ impl RuntimeCore {
             mirror.zoom = zoom;
             mirror.scroll_digest = sd;
             mirror.positioned_digest = pd;
+            mirror.root_lang = root_lang;
             focused.clone_into(&mut mirror.focused_path);
             mirror.built = true;
             self.sync_web_a11y_cache(&mut mirror.tree_cache);

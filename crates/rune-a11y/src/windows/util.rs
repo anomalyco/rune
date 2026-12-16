@@ -14,6 +14,7 @@ use rune_core::com::{
 };
 use rune_win32::Win32::{
     Foundation::POINT,
+    Globalization::{LOCALE_ALLOW_NEUTRAL_NAMES, LocaleNameToLCID},
     Graphics::Gdi::ClientToScreen,
     System::{
         Com::SAFEARRAY,
@@ -196,6 +197,39 @@ impl From<StrWrapper<'_>> for Variant {
         let mut result = WideString::new(w.buffer);
         result.write_str(w.value).ok();
         result.into()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LocaleName<'a>(pub(crate) &'a str);
+
+impl From<LocaleName<'_>> for Variant {
+    #[inline]
+    fn from(value: LocaleName<'_>) -> Self {
+        locale_lcid_variant(Some(value.0))
+    }
+}
+
+pub(crate) fn locale_lcid_variant(value: Option<&str>) -> Variant {
+    let Some(tag) = value else {
+        return Variant::empty();
+    };
+    if tag.is_empty() || tag.bytes().any(|b| b == 0) {
+        return Variant::empty();
+    }
+    let mut buf = StringBuffer::acquire();
+    buf.clear();
+    buf.extend(tag.encode_utf16());
+    buf.push(0);
+    // SAFETY: `buf` is a NUL-terminated UTF-16 string valid for the duration of the call.
+    let lcid = unsafe { LocaleNameToLCID(buf.as_ptr(), LOCALE_ALLOW_NEUTRAL_NAMES) };
+    (lcid != 0).then_some(lcid.cast_signed()).into()
+}
+
+pub(crate) fn range_culture_variant(value: TextRangePropertyValue<Option<&str>>) -> Variant {
+    match value {
+        TextRangePropertyValue::Single(tag) => locale_lcid_variant(tag),
+        TextRangePropertyValue::Mixed => Variant::from(TextRangePropertyValue::<i32>::Mixed),
     }
 }
 

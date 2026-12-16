@@ -86,7 +86,7 @@ impl RuntimeCore {
         h.finish()
     }
 
-    fn step_web_child_inh(&self, n: &Node, up: WebInh, own_role: Option<Role>, pushed_container: bool) -> WebInh {
+    fn step_web_child_inh(&self, n: &Node, up: WebInh, own_role: Option<Role>, pushed_container: bool, root_lang: Option<crate::text::Language>) -> WebInh {
         let mut bits = up.bits & !(INH_IN_CONTROL | INH_PARENT_INLINE_WIDGETS | INH_PARENT_UNKEYED);
         if n.a11y.disabled { bits |= INH_A11Y_DISABLED; }
         if n.focus.disabled { bits |= INH_FOCUS_DISABLED; }
@@ -99,7 +99,12 @@ impl RuntimeCore {
         }
         if n.text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty()) { bits |= INH_PARENT_INLINE_WIDGETS; }
         if n.key.is_none() { bits |= INH_PARENT_UNKEYED; }
-        WebInh { bits, parent_flow: if pushed_container { n.flow() } else { up.parent_flow }, anc_semantic_role: own_role.or(up.anc_semantic_role) }
+        let parent_lang = if pushed_container {
+            (!n.is_secure() && !n.in_secure()).then(|| self.tree.tables.node_lang(n)).flatten().or(root_lang)
+        } else {
+            up.parent_lang
+        };
+        WebInh { bits, parent_flow: if pushed_container { n.flow() } else { up.parent_flow }, parent_lang, anc_semantic_role: own_role.or(up.anc_semantic_role) }
     }
 
     fn scan_same_topology(&self, cache: &mut MirrorTreeCache, zoom: f32, is_page: bool, root_pose: MirrorPose, text_changed: bool, layout_changed: bool) {
@@ -254,14 +259,14 @@ impl RuntimeCore {
 
         let nodes = &self.tree.nodes;
         let n_nodes = nodes.len();
-        let (zoom, root_flow, is_page, has_portal) = (self.zoom(), self.web_a11y_root_flow(), self.host.page.is_some(), self.tree.has_portal);
+        let (zoom, root_flow, root_lang, is_page, has_portal) = (self.zoom(), self.web_a11y_root_flow(), self.web_a11y_root_lang(), self.host.page.is_some(), self.tree.has_portal);
         let modal_mask = self.a11y_modal_mask();
         let (modal_active, has_exiting) = (modal_mask.is_some(), !self.scene.exiting().is_empty());
         let (commits, nodes_gen, live_text_gen, live_layout_gen) = (self.commit.commits, self.tree.nodes_gen(), self.frame.live_text_gen, self.frame.live_layout_gen);
         let global = GlobalStamp {
             zoom_bits: zoom.to_bits(), env_scale_bits: self.env.scale.to_bits(),
             page_offset_bits: self.page_offset().to_bits(), labels_epoch: crate::labels::epoch(),
-            root_flow, is_page, web_automation: self.host.web_automation,
+            root_flow, root_lang, is_page, web_automation: self.host.web_automation,
             web_focus_default: self.commit.defaults.web_focus, has_portal,
         };
         cache.next_build_id = cache.next_build_id.wrapping_add(1).max(1);
@@ -322,7 +327,7 @@ impl RuntimeCore {
         // Pass 3: top-down walk reusing clean subtrees and clean descendant-independent containers.
         cache.child_inh.clear(); cache.child_inh.resize(n_nodes, WebInh::default());
         cache.open_stack.clear(); cache.scrollers.clear(); cache.rec_stack.clear();
-        let root_inh = WebInh { bits: 0, parent_flow: root_flow, anc_semantic_role: None };
+        let root_inh = WebInh { bits: 0, parent_flow: root_flow, parent_lang: root_lang, anc_semantic_role: None };
         let (mut control_end, mut pose_dirty_end, mut last_flow_parent, mut inline, mut flow_gen, mut inline_gen) = (0usize, 0usize, None, None, 0u64, 0u64);
         #[cfg(test)]
         let mut stats = MirrorWalkStats { same_topology, ..Default::default() };
@@ -359,7 +364,8 @@ impl RuntimeCore {
                         && inline.is_some_and(|l| l.item + 1 == cache.cur.items.len() && l.parent == n.parent()
                             && n.text_spec().is_some_and(|spec| {
                                 let sel = spec.selectable || cache.selects.get(i).copied().unwrap_or(false);
-                                l.gap(n.target, spec.style, spec.case(), sel, n.flow()).is_some()
+                                let nl = (!n.is_secure() && !n.in_secure()).then(|| self.tree.tables.node_lang(n)).flatten().or(root_lang);
+                                l.gap(n.target, spec.style, spec.case(), sel, n.flow(), nl).is_some()
                             }));
                     if !would_join {
                         let old_outer = u32_to_opt(prev_r.outer_parent);
@@ -384,7 +390,7 @@ impl RuntimeCore {
                         let old_ci = &cache.prev.items[old_is + k];
                         cache.cur.items.push(CachedItem {
                             item: Rc::clone(&old_ci.item), parent: if k == 0 { outer_parent } else { Some(new_is) },
-                            key: Rc::clone(&old_ci.key), flow: old_ci.flow, rev: old_ci.rev, owner: i as u32, skip_len: 1,
+                            key: Rc::clone(&old_ci.key), flow: old_ci.flow, lang: old_ci.lang, rev: old_ci.rev, owner: i as u32, skip_len: 1,
                         });
                     }
                     push_reused_span(&mut cache.reused_spans, old_is, new_is, 1, old_outer, outer_parent, parent_same);
@@ -402,7 +408,7 @@ impl RuntimeCore {
                     (rec.items_start, rec.own_items_end, rec.outer_parent, rec.inh, rec.own_kind, rec.own_role) =
                         (new_is as u32, (new_is + own_len) as u32, opt_to_u32(outer_parent), entering, prev_r.own_kind, prev_r.own_role);
                     if i + 1 < end {
-                        cache.child_inh[i] = self.step_web_child_inh(n, entering, prev_r.own_role, true);
+                        cache.child_inh[i] = self.step_web_child_inh(n, entering, prev_r.own_role, true, root_lang);
                         cache.rec_stack.push(open_rec);
                     } else {
                         close_web_node(nodes, &mut cache.cur, open_rec, inline, inline_gen, flow_gen);
@@ -444,7 +450,7 @@ impl RuntimeCore {
                 let mut state = WalkState {
                     ends: &cache.ends, selects: &cache.selects, modal_mask: modal_mask.as_ref(),
                     open: &mut cache.open_stack, scrollers: &mut cache.scrollers,
-                    control_end, last_flow_parent, inline, root_flow, zoom,
+                    control_end, last_flow_parent, inline, root_flow, root_lang, zoom,
                 };
                 let mut sink = CacheSink {
                     cur_items: &mut cache.cur.items, cur_nodes: &mut cache.cur.nodes,
@@ -467,7 +473,7 @@ impl RuntimeCore {
             if next_i < end {
                 let own_role = self.a11y_role(i);
                 cache.cur.nodes[i].own_role = own_role;
-                cache.child_inh[i] = self.step_web_child_inh(n, entering, own_role, pushed_container);
+                cache.child_inh[i] = self.step_web_child_inh(n, entering, own_role, pushed_container, root_lang);
                 cache.rec_stack.push(open_rec);
             } else {
                 close_web_node(nodes, &mut cache.cur, open_rec, inline, inline_gen, flow_gen);

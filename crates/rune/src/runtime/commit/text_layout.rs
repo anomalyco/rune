@@ -734,7 +734,7 @@ pub(in crate::runtime) fn placeholder_options(
     }
     .align(pl_align)
     .mono_tab_columns(spec.cold.mono_tab_columns)
-    .line_height_mode(spec.cold.line_height_mode)
+    .line_height_mode(spec.cold.line_height_mode).with_language(spec.cold.lang)
 }
 
 /// Cache key contribution for an empty multi-line field's placeholder so changing its text,
@@ -757,7 +757,7 @@ pub(in crate::runtime) fn placeholder_measure_key(
     bits(placeholder_indent(spec, scale)).hash(&mut h);
     bits(placeholder_vgap(spec, scale)).hash(&mut h);
     spec.exact_lines.hash(&mut h);
-    std::mem::discriminant(&spec.dir()).hash(&mut h);
+    (std::mem::discriminant(&spec.dir()), spec.cold.lang).hash(&mut h);
     h.finish() | 1
 }
 

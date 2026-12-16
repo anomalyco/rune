@@ -737,6 +737,7 @@ impl TextSystem {
             line_height_mode: options.line_height_mode_value(),
             wrap_anywhere: options.is_wrap_anywhere(),
             dir: options.text_dir_value(),
+            language: options.language_value(),
             ..TextInput::plain(text, spans, style)
         };
         let layout = self.layout_input(&input, scale, col_w, options.alignment(), Keep::Cached);

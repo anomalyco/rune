@@ -592,7 +592,7 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         redacted: false, masked_display: false,
         by_line: false,
         by_paragraph: true,
-        dir: TextDir::Plaintext(None),
+        dir: TextDir::Plaintext(None), language: None,
     };
     let tl = text.layout_text(&input, true, scale, Some(300.0 * scale), Alignment::Start, None);
     let pflow = tl.view();

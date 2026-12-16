@@ -211,6 +211,8 @@ pub use crate::layout::hash::mix_family_features;
 #[doc(hidden)]
 pub use crate::layout::hash::mix_inline_boxes;
 #[doc(hidden)]
+pub use crate::layout::hash::mix_language;
+#[doc(hidden)]
 pub use crate::layout::hash::mix_line_height_mode;
 #[doc(hidden)]
 pub use crate::layout::hash::mix_line_layouts;

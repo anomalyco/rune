@@ -36,7 +36,7 @@ fn nowrap_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle, by_li
         masked_display: false,
         by_line,
         by_paragraph: true,
-        dir,
+        dir, language: None,
     }
 }
 

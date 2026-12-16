@@ -4383,7 +4383,13 @@ function runs(h, el, item) {
             if (pos) {
                 const span = document.createElement('span');
                 span.textContent = run.t;
+                if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                 span.style.cssText = `${posCss}color:transparent;`;
+                el.append(span);
+            } else if (run.lg !== undefined) {
+                const span = document.createElement('span');
+                span.textContent = run.t;
+                span.setAttribute('lang', run.lg);
                 el.append(span);
             } else {
                 el.append(document.createTextNode(run.t));
@@ -4396,6 +4402,7 @@ function runs(h, el, item) {
         if (h.preserveHostFocus && !h.page) a.tabIndex = -1;
         a.textContent = run.t;
         if (run.d) a.setAttribute('aria-description', run.d);
+        if (run.lg !== undefined) a.setAttribute('lang', run.lg);
         a.style.cssText = `${posCss}color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
         if (item.dis) {
             a.setAttribute('role', 'link');
@@ -4765,6 +4772,11 @@ function applyA11yItem(h, el, item, tag, origin) {
         if (el.getAttribute('dir') !== item.dir) el.setAttribute('dir', item.dir);
     } else if (item.k !== 'scroll_x' && el.getAttribute('dir') !== null) {
         el.removeAttribute('dir');
+    }
+    if (item.lg !== undefined) {
+        if (el.getAttribute('lang') !== item.lg) el.setAttribute('lang', item.lg);
+    } else if (el.getAttribute('lang') !== null) {
+        el.removeAttribute('lang');
     }
     if (item.x === true || item.x === false) {
         const v = String(item.x);

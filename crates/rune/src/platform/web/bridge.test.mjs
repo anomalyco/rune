@@ -13116,3 +13116,39 @@ test('automation textboxes apply autocapitalize, autocorrect, and secure clampin
         bridge.destroy(ctx.h);
     }
 });
+test('syncA11y applies item.lg (including empty reset) and wraps span_lang runs', () => {
+    const { h } = setup({ page: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'section', p: '0/jp', r: [0, 0, 200, 40], t: 'JP', lg: 'ja' },
+            { k: 'text', p: '0/jp/reset', r: [0, 0, 100, 20], t: 'Reset', a: 0, lg: '' },
+            { k: 'text', p: '0/mixed', r: [0, 40, 200, 20], u: [
+                { t: 'Hi ' },
+                { t: 'monde', lg: 'fr' },
+                { t: 'link', h: 'https://example.com', p: '0/mixed', i: 0, lg: 'ja' },
+            ] },
+        ]));
+        const jp = h.a11yByPath.get('0/jp');
+        const reset = h.a11yByPath.get('0/jp/reset');
+        const mixed = h.a11yByPath.get('0/mixed');
+        assert.equal(jp.getAttribute('lang'), 'ja');
+        assert.equal(reset.getAttribute('lang'), '');
+        assert.equal(mixed.children.length, 3);
+        assert.equal(mixed.children[0].tagName, '#TEXT');
+        assert.equal(mixed.children[0].textContent, 'Hi ');
+        assert.equal(mixed.children[1].tagName, 'SPAN');
+        assert.equal(mixed.children[1].getAttribute('lang'), 'fr');
+        assert.equal(mixed.children[1].textContent, 'monde');
+        assert.equal(mixed.children[2].tagName, 'A');
+        assert.equal(mixed.children[2].getAttribute('lang'), 'ja');
+        assert.equal(mixed.children[2].textContent, 'link');
+
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'text', p: '0/jp/reset', r: [0, 0, 100, 20], t: 'Reset' }],
+        }));
+        assert.equal(reset.getAttribute('lang'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});

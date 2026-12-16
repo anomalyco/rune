@@ -453,6 +453,18 @@ pub fn mix_line_height_mode(key: u64, mode: LineHeightMode) -> u64 {
     h.finish()
 }
 
+/// Mixes an explicit per-element content [`Language`] into a [`shape_key`]. Returns `key`
+/// unchanged when `language` is `None`, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_language(key: u64, language: Option<crate::Language>) -> u64 {
+    let Some(lang) = language else {
+        return key;
+    };
+    let mut h = KeyHasher::default();
+    (key, 0x6c61_6e67_7561_6765u64, lang).hash(&mut h);
+    h.finish()
+}
+
 /// Mixes no-wrap byte ranges into a [`shape_key`]. Returns `key` unchanged when
 /// `no_wrap_ranges` is empty, keeping plain text keys bit-identical.
 #[doc(hidden)]

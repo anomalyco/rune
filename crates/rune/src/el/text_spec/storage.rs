@@ -45,12 +45,12 @@ pub(crate) struct TextCold {
     pub(crate) align_y: Align,
     /// Width of each monospace tab stop in space columns (`El::mono_tab_columns`); defaults to 4.
     pub(crate) mono_tab_columns: std::num::NonZeroU8,
-    /// See [`El::link_cursor`](crate::El::link_cursor).
-    pub(crate) link_cursor: Option<crate::el::Cursor>,
     pub(crate) secure_revealed: bool,
     /// Set exclusively by [`TextSpec::conceal`] once `content` has been wiped and replaced with
     /// Rune's static bullet mask; cleared on any content replacement.
     pub(crate) secure_concealed: bool,
+    /// Resolved non-secure content language stamped during flatten (`El::lang`).
+    pub(crate) lang: Option<crate::text::Language>,
 }
 
 impl std::ops::Deref for TextCold {
@@ -74,6 +74,8 @@ pub(crate) struct TextRare {
     pub(crate) live_source: Option<&'static std::panic::Location<'static>>,
     pub(crate) positioned: Option<crate::text::PositionedText>,
     pub(crate) links: Vec<Link>,
+    /// See [`El::link_cursor`](crate::El::link_cursor).
+    pub(crate) link_cursor: Option<crate::el::Cursor>,
     pub(crate) helps: Vec<crate::el::TextHelp>,
     pub(crate) on_link: Option<LinkFn>,
     pub(crate) on_link_secondary: Option<LinkSecondaryFn>,
@@ -151,9 +153,9 @@ impl Empty for TextCold {
         copy_breaks: [1, 1],
         align_y: Align::Start,
         mono_tab_columns: crate::text::DEFAULT_MONO_TAB_COLUMNS,
-        link_cursor: None,
         secure_revealed: false,
         secure_concealed: false,
+        lang: None,
     };
 }
 
@@ -162,7 +164,7 @@ impl Empty for TextRare {
         source: None, live: None, live_reflow: false,
         #[cfg(debug_assertions)]
         live_source: None,
-        positioned: None, links: Vec::new(), helps: Vec::new(),
+        positioned: None, links: Vec::new(), link_cursor: None, helps: Vec::new(),
         on_link: None, on_link_secondary: None, on_link_hover: None, on_link_focus: None, on_hover_offset: None,
         advance_in: None, caret: None, caret_style: None, selection_style: None,
         uncopied: Vec::new(), rings: Vec::new(),

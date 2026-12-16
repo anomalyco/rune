@@ -151,6 +151,9 @@ pub(crate) struct A11yItem {
     /// Explicit HTML `dir` (`"rtl"` or `"ltr"`) when this item's resolved `Flow` flips from its
     /// mirror parent's; `None` when inherited.
     pub dir: Option<&'static str>,
+    /// Explicit HTML `lang` (`Some(Some(l))` -> tag, `Some(None)` -> `""` reset) when this
+    /// item's non-secure language differs from its mirror parent's; `None` when inherited.
+    pub lang: Option<Option<crate::text::Language>>,
     /// Custom accessibility action id (`El::a11y_action`) when this button mirrors a custom action.
     pub custom_action: Option<String>,
     /// Test selector identifier (`El::test_id`).
@@ -303,16 +306,19 @@ pub(crate) struct A11yRun {
     /// Optional `[x, y, w, h]` box in CSS pixels relative to the parent item's content origin
     /// (set for `rune::positioned_text` lines and inline links).
     pub rect: Option<[f32; 4]>,
+    /// Explicit per-span BCP 47 language override (`SpanStyle::lang`), when differing from the
+    /// enclosing item's language.
+    pub lang: Option<crate::text::Language>,
 }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl A11yRun {
     fn plain(text: String) -> Self {
-        A11yRun { text, href: None, path: None, link: None, description: None, rect: None }
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None }
     }
 
     fn is_plain(&self) -> bool {
-        self.href.is_none() && self.link.is_none() && self.rect.is_none()
+        self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none()
     }
 }
 
@@ -321,7 +327,7 @@ impl A11yItem {
     fn new(kind: &'static str, path: &str, rect: [f32; 4]) -> Self {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
             runs: Vec::new(), tag: None, role: None, parent: None, id: None, href: None, font: None, selectable: false, description: String::new(), value: String::new(), pressed: None, selected: None, checked: None, set: None,
-            live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None, secure: false }
+            live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, lang: None, custom_action: None, test_id: None, secure: false }
     }
 
     fn to_json(&self) -> Value {
@@ -443,3 +449,6 @@ mod field_labels_tests;
 #[cfg(test)]
 #[path = "a11y/dpr_scroll_tests.rs"]
 mod dpr_scroll_tests;
+#[cfg(test)]
+#[path = "a11y/lang_tests.rs"]
+mod lang_tests;
