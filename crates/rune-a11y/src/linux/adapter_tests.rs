@@ -1,18 +1,22 @@
-//! Adapter cache lifecycle, `CacheInterface`, and AT-SPI2 D-Bus wire encoding tests
-//! (runnable without a live D-Bus daemon).
+//! Adapter cache lifecycle, `CacheInterface`, AT-SPI2 D-Bus wire encoding, and `Interface`
+//! dispatch tests (runnable without a live D-Bus daemon).
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use zbus::names::{OwnedUniqueName, UniqueName};
-use zvariant::serialized::Context as ZContext;
-use zvariant::{LE, ObjectPath, Signature, Type, to_bytes};
+use rune_dbus::{
+    DbusDecode, DbusEncode, Decoder, EncodeBody, EncodedBody, Encoder, Interface as DbusInterface,
+    Message, MessageFlags, ObjectPath, TryRecv, Value,
+};
 
 use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use crate::roles::{ActionHandler, ActionRequest, Role};
 
 use super::adapter::{Adapter, EventSink, TestSignal, TreeAdapter, next_adapter_id};
-use super::context::{ActionHandlerMutex, AppContext, Message};
-use super::interfaces::CacheInterface;
+use super::context::{ActionHandlerMutex, AppContext, Message as ContextMessage};
+use super::interfaces::{
+    ApplicationInterface, CacheInterface, DocumentInterface, ImageInterface,
+    NodeAccessibleInterface, RootAccessibleInterface, ValueInterface,
+};
 use super::node::PlatformRoot;
 use super::wire::{
     AtspiAction, AtspiRect, AtspiRole, CacheEvent, CacheItem, CoordType, DocumentTextSelection,
@@ -85,6 +89,18 @@ fn update(nodes: Vec<(NodeId, Node)>) -> TreeUpdate {
         focus: NodeId(0),
         kind: UpdateKind::Incremental,
     }
+}
+
+fn sig_of<T: DbusEncode>() -> String {
+    let mut s = String::new();
+    T::write_signature(&mut s);
+    s
+}
+
+fn encode_single<T: DbusEncode>(v: &T) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    v.encode(&mut enc).unwrap();
+    enc.into_bytes()
 }
 
 #[test]
@@ -199,19 +215,12 @@ fn filter_transition_out_of_tree_emits_removed() {
 
 const BUS_NAME: &str = ":1.0";
 
-fn bus_name() -> OwnedUniqueName {
-    OwnedUniqueName::try_from(BUS_NAME).unwrap()
-}
-
 fn root_addr() -> ObjectAddress {
-    ObjectId::Root.to_address(&UniqueName::from_static_str_unchecked(BUS_NAME))
+    ObjectId::Root.to_address(BUS_NAME)
 }
 
 fn desktop_addr() -> ObjectAddress {
-    ObjectAddress::new(
-        &UniqueName::from_static_str_unchecked(":1.1"),
-        ObjectPath::from_static_str_unchecked("/org/a11y/atspi/accessible/root").into(),
-    )
+    ObjectAddress::new(":1.1", ObjectPath::from_static("/org/a11y/atspi/accessible/root"))
 }
 
 fn cache_iface(initial: TreeUpdate) -> (TreeAdapter, CacheInterface) {
@@ -228,7 +237,7 @@ fn cache_iface(initial: TreeUpdate) -> (TreeAdapter, CacheInterface) {
     let root = adapter.platform_root();
     let desktop = Arc::new(OnceLock::new());
     desktop.set(desktop_addr()).unwrap();
-    (adapter, CacheInterface::new(bus_name(), root, desktop))
+    (adapter, CacheInterface::new(BUS_NAME.to_owned(), root, desktop))
 }
 
 #[test]
@@ -295,7 +304,7 @@ fn cache_excludes_hidden_children_and_indexes_multiple_adapters() {
         Arc::new(ActionHandlerMutex::new(NoOpActionHandler)),
     );
     let multi = CacheInterface::new(
-        bus_name(),
+        BUS_NAME.to_owned(),
         PlatformRoot::new(&app_context),
         Arc::new(OnceLock::new()),
     );
@@ -312,86 +321,135 @@ fn cache_excludes_hidden_children_and_indexes_multiple_adapters() {
 
 #[test]
 fn wire_types_match_atspi2_dbus_signatures_and_byte_layout() {
-    let ctxt = ZContext::new_dbus(LE, 0);
-
     // StateSet: two u32 words matching AT-SPI2 bit layout (Focusable = 11, Focused = 12, Indeterminate = 32).
-    assert_eq!(*<StateSet as Type>::SIGNATURE, Signature::try_from("au").unwrap());
-    let empty_state = to_bytes(ctxt, &StateSet::empty()).unwrap();
-    assert_eq!(empty_state.bytes(), &[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let focus_state = to_bytes(
-        ctxt,
-        &(StateSet::from(State::Focusable) | StateSet::from(State::Focused)),
-    )
-    .unwrap();
-    assert_eq!(focus_state.bytes(), &[8, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0]);
-    let indet_state = to_bytes(ctxt, &StateSet::from(State::Indeterminate)).unwrap();
-    assert_eq!(indet_state.bytes(), &[8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(sig_of::<StateSet>(), "au");
+    assert_eq!(encode_single(&StateSet::empty()), &[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        encode_single(&(StateSet::from(State::Focusable) | StateSet::from(State::Focused))),
+        &[8, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        encode_single(&StateSet::from(State::Indeterminate)),
+        &[8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+    );
 
     // InterfaceSet: array of D-Bus interface strings (`as`).
-    assert_eq!(*<InterfaceSet as Type>::SIGNATURE, Signature::try_from("as").unwrap());
-    let iface_bytes = to_bytes(ctxt, &InterfaceSet::new(Interface::Accessible)).unwrap();
-    let (decoded_ifaces, _) = iface_bytes.deserialize::<Vec<String>>().unwrap();
+    assert_eq!(sig_of::<InterfaceSet>(), "as");
+    let iface_bytes = encode_single(&InterfaceSet::new(Interface::Accessible));
+    let mut dec = Decoder::new(&iface_bytes, false, &[]);
+    let decoded_ifaces = Vec::<String>::decode(&mut dec).unwrap();
     assert_eq!(decoded_ifaces, vec!["org.a11y.atspi.Accessible"]);
 
     // Object paths follow `/org/a11y/atspi/accessible/{adapter}/{node.0}`.
-    let node_path = ObjectId::Node {
-        adapter: 7,
-        node: NodeId(42),
-    }
-    .path();
+    let node_path = ObjectId::Node { adapter: 7, node: NodeId(42) }.path();
     assert_eq!(node_path.as_str(), "/org/a11y/atspi/accessible/7/42");
     assert_eq!(ObjectId::Root.path().as_str(), "/org/a11y/atspi/accessible/root");
     assert_eq!(ObjectAddress::null().path.as_str(), "/org/a11y/atspi/null");
 
     // Exact AT-SPI2 compound signatures.
-    assert_eq!(
-        *<ObjectAddress as Type>::SIGNATURE,
-        Signature::try_from("(so)").unwrap()
-    );
-    assert_eq!(
-        *<AtspiRect as Type>::SIGNATURE,
-        Signature::try_from("(iiii)").unwrap()
-    );
-    assert_eq!(
-        *<AtspiAction as Type>::SIGNATURE,
-        Signature::try_from("(sss)").unwrap()
-    );
-    assert_eq!(
-        *<CacheItem as Type>::SIGNATURE,
-        Signature::try_from("((so)(so)(so)iiassusau)").unwrap()
-    );
-    assert_eq!(
-        *<EventBody<'_> as Type>::SIGNATURE,
-        Signature::try_from("(siiva{sv})").unwrap()
-    );
-    assert_eq!(
-        *<DocumentTextSelection as Type>::SIGNATURE,
-        Signature::try_from("((so)i(so)ib)").unwrap()
-    );
-    assert_eq!(*<CoordType as Type>::SIGNATURE, Signature::U32);
-    assert_eq!(*<Granularity as Type>::SIGNATURE, Signature::U32);
-    assert_eq!(*<ScrollType as Type>::SIGNATURE, Signature::U32);
-    assert_eq!(*<Layer as Type>::SIGNATURE, Signature::U32);
-    assert_eq!(*<AtspiRole as Type>::SIGNATURE, Signature::U32);
-    assert_eq!(*<RelationType as Type>::SIGNATURE, Signature::U32);
+    assert_eq!(sig_of::<ObjectAddress>(), "(so)");
+    assert_eq!(sig_of::<AtspiRect>(), "(iiii)");
+    assert_eq!(sig_of::<AtspiAction>(), "(sss)");
+    assert_eq!(sig_of::<CacheItem>(), "((so)(so)(so)iiassusau)");
+    assert_eq!(sig_of::<EventBody<'_>>(), "(siiva{sv})");
+    assert_eq!(<EventBody<'_> as EncodeBody>::body_signature().as_str(), "siiva{sv}");
+    assert_eq!(sig_of::<DocumentTextSelection>(), "((so)i(so)ib)");
+    assert_eq!(sig_of::<CoordType>(), "u");
+    assert_eq!(sig_of::<Granularity>(), "u");
+    assert_eq!(sig_of::<ScrollType>(), "u");
+    assert_eq!(sig_of::<Layer>(), "u");
+    assert_eq!(sig_of::<AtspiRole>(), "u");
+    assert_eq!(sig_of::<RelationType>(), "u");
 
-    // Verify Socket.Embed 1-tuple request body has signature `(so)` and return deserializes as `ObjectAddress`.
-    let plug = (":1.5", ObjectPath::from_static_str_unchecked("/org/a11y/atspi/accessible/root"));
-    let call_msg = zbus::Message::method_call("/org/a11y/atspi/accessible/root", "Embed")
-        .unwrap()
-        .interface("org.a11y.atspi.Socket")
-        .unwrap()
-        .build(&(plug,))
-        .unwrap();
-    assert_eq!(call_msg.body().signature(), "(so)");
+    // Verify Socket.Embed 1-tuple request body has signature `(so)` and return decodes as `ObjectAddress`.
+    let plug = (":1.5", ObjectPath::from_static("/org/a11y/atspi/accessible/root"));
+    let call_msg = Message::method_call(
+        1,
+        Some("org.a11y.atspi.Registry"),
+        "/org/a11y/atspi/accessible/root",
+        Some("org.a11y.atspi.Socket"),
+        "Embed",
+        MessageFlags::NONE,
+        &(plug,),
+    )
+    .unwrap();
+    assert_eq!(call_msg.header.signature.as_str(), "(so)");
 
-    let reply_msg = zbus::Message::method_return(&call_msg.header())
-        .unwrap()
-        .build(&(desktop_addr(),))
-        .unwrap();
-    assert_eq!(reply_msg.body().signature(), "(so)");
-    let decoded_desktop: ObjectAddress = reply_msg.body().deserialize().unwrap();
+    let reply_body = EncodedBody::encode(&(desktop_addr(),)).unwrap();
+    let reply_msg = Message::method_return_encoded(2, 1, Some(":1.5"), reply_body);
+    assert_eq!(reply_msg.header.signature.as_str(), "(so)");
+    let decoded_desktop: ObjectAddress = reply_msg.decode_body().unwrap();
     assert_eq!(decoded_desktop, desktop_addr());
+}
+
+#[test]
+fn atspi_interfaces_expose_pascal_case_properties_and_skip_unsupported_in_get_all() {
+    let mut slider = Node::new(Role::Slider);
+    slider.set_label("Volume");
+    slider.set_numeric_value(0.5);
+    slider.set_min_numeric_value(0.0);
+    slider.set_max_numeric_value(1.0);
+    let (adapter, _log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+            (NodeId(1), slider),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+
+    // ApplicationInterface Id read/write through &self (re-entrant Socket.Embed target).
+    let app_iface = ApplicationInterface(adapter.platform_root());
+    assert_eq!(app_iface.get_property("AtspiVersion").unwrap().unwrap(), Value::Str("2.1".into()));
+    assert_eq!(app_iface.get_property("Id").unwrap().unwrap(), Value::I32(-1));
+    app_iface.set_property("Id", Value::I32(77)).unwrap().unwrap();
+    assert_eq!(app_iface.get_property("Id").unwrap().unwrap(), Value::I32(77));
+
+    // RootAccessibleInterface properties.
+    let desktop = Arc::new(OnceLock::new());
+    desktop.set(desktop_addr()).unwrap();
+    let root_iface = RootAccessibleInterface::new(BUS_NAME.to_owned(), adapter.platform_root(), desktop);
+    assert_eq!(root_iface.get_property("ChildCount").unwrap().unwrap(), Value::I32(1));
+
+    // NodeAccessibleInterface & ValueInterface properties.
+    let node_iface = NodeAccessibleInterface::new(BUS_NAME.to_owned(), adapter.platform_node(NodeId(1)));
+    assert_eq!(node_iface.get_property("Name").unwrap().unwrap(), Value::Str("Volume".into()));
+
+    let val_iface = ValueInterface::new(adapter.platform_node(NodeId(1)));
+    assert_eq!(val_iface.get_property("CurrentValue").unwrap().unwrap(), Value::F64(0.5));
+    val_iface.set_property("CurrentValue", Value::F64(0.75)).unwrap().unwrap();
+
+    // ImageInterface & DocumentInterface omit NotSupported properties from GetAll.
+    let img_iface = ImageInterface::new(adapter.platform_node(NodeId(1)));
+    assert!(img_iface.get_property("ImageLocale").unwrap().is_err());
+    let mut img_props = rune_dbus::VarDict::new();
+    img_iface.get_all_properties(&mut img_props);
+    assert!(img_props.contains_key("ImageDescription"));
+    assert!(!img_props.contains_key("ImageLocale"));
+
+    let doc_iface = DocumentInterface::new(adapter.platform_node(NodeId(1)));
+    assert!(doc_iface.get_property("PageCount").unwrap().is_err());
+    let mut doc_props = rune_dbus::VarDict::new();
+    doc_iface.get_all_properties(&mut doc_props);
+    assert!(doc_props.is_empty());
+
+    // Introspect XML advertises readwrite properties and AT-SPI2 methods.
+    let mut app_xml = String::new();
+    app_iface.introspect_xml(&mut app_xml);
+    assert!(app_xml.contains(r#"<property name="Id" type="i" access="readwrite"/>"#));
+    assert!(app_xml.contains(r#"<property name="ToolkitName" type="s" access="read"/>"#));
+
+    let mut val_xml = String::new();
+    val_iface.introspect_xml(&mut val_xml);
+    assert!(val_xml.contains(r#"<property name="CurrentValue" type="d" access="readwrite"/>"#));
+    assert!(val_xml.contains(r#"<property name="MinimumValue" type="d" access="read"/>"#));
+
+    let mut node_xml = String::new();
+    node_iface.introspect_xml(&mut node_xml);
+    assert!(node_xml.contains(r#"<method name="GetChildren">"#));
+    assert!(node_xml.contains(r#"<property name="Name" type="s" access="read"/>"#));
 }
 
 #[test]
@@ -412,7 +470,6 @@ fn focusing_previously_filtered_node_registers_interfaces_before_focus_signal() 
     adapter.update_window_focus_state(true);
     log.lock().unwrap().clear();
 
-    // Focus moves to GenericContainer `NodeId(2)` in a FocusOnly update (no node data changed).
     adapter.update(TreeUpdate {
         nodes: Vec::new(),
         tree: None,
@@ -460,7 +517,6 @@ fn reparenting_cell_into_row_emits_parent_change_and_registers_table_cell_interf
     assert!(!adapter.platform_node(NodeId(1)).interfaces().unwrap().contains(Interface::TableCell));
     log.lock().unwrap().clear();
 
-    // Reparent unchanged `NodeId(1)` from root into Row `NodeId(3)` (which provides row_index=0).
     let mut row2 = Node::new(Role::Row);
     row2.set_row_index(0);
     row2.set_children(vec![NodeId(1)]);
@@ -527,19 +583,19 @@ fn dropping_tree_adapter_unregisters_interfaces_and_removes_cache_entries() {
 fn pending_adapter_ignores_incremental_update_until_initial_tree() {
     let (mut adapter, rx) = Adapter::new_pending_for_test(NoOpActionHandler);
     assert!(adapter.is_pending_for_test());
-    assert!(rx.try_recv().is_err());
+    assert!(matches!(rx.try_recv(), TryRecv::Empty));
 
     // Incremental update with `tree: None` while Pending must not panic or emit messages.
     adapter.update_if_active(|| update(vec![(NodeId(1), Node::new(Role::Button))]));
     assert!(adapter.is_pending_for_test());
-    assert!(rx.try_recv().is_err());
+    assert!(matches!(rx.try_recv(), TryRecv::Empty));
 
     // Full initial tree promotes Pending -> Active and registers the initial tree.
     adapter.update_if_active(initial_tree);
     assert!(adapter.is_active_for_test());
     let mut saw_register = false;
-    while let Ok(msg) = rx.try_recv() {
-        if matches!(msg, Message::RegisterInterfaces { .. }) {
+    while let TryRecv::Item(msg) = rx.try_recv() {
+        if matches!(msg, ContextMessage::RegisterInterfaces { .. }) {
             saw_register = true;
         }
     }
@@ -553,8 +609,8 @@ fn pending_adapter_ignores_incremental_update_until_initial_tree() {
         ])
     });
     let mut saw_cache_add = false;
-    while let Ok(msg) = rx.try_recv() {
-        if matches!(msg, Message::EmitCacheAdd { .. }) {
+    while let TryRecv::Item(msg) = rx.try_recv() {
+        if matches!(msg, ContextMessage::EmitCacheAdd { .. }) {
             saw_cache_add = true;
         }
     }

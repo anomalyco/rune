@@ -11,15 +11,7 @@ default = []
 # compiled only on Android directly over `jni-sys`.
 android = ["dep:jni-sys"]
 # Native Linux/Unix AT-SPI2 D-Bus bridge (`rune_a11y::linux`), compiled on desktop Unix targets.
-linux = [
-    "dep:async-channel",
-    "dep:async-executor",
-    "dep:async-io",
-    "dep:futures-lite",
-    "dep:serde",
-    "dep:zbus",
-    "dep:zvariant",
-]
+linux = ["dep:rune-dbus"]
 # Native macOS NSAccessibility bridge (`rune_a11y::macos`), compiled only on macOS.
 macos = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 # Native Windows UI Automation bridge (`rune_a11y::windows`), compiled only on Windows.
@@ -62,13 +54,7 @@ objc2-foundation = { workspace = true, optional = true, features = [
 ] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
-async-channel = { version = "2", optional = true }
-async-executor = { version = "1", optional = true }
-async-io = { version = "2", optional = true }
-futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
-serde = { workspace = true, features = ["derive"], optional = true }
-zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
-zvariant = { version = "5", default-features = false, optional = true }
+rune-dbus = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, optional = true, features = [

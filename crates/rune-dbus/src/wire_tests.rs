@@ -1,0 +1,337 @@
+//! Cross-platform D-Bus v1 wire codec, alignment, nesting depth, message framing, and match rule tests.
+
+use std::collections::HashMap;
+
+use crate::{
+    DbusDecode, DbusEncode, Decoder, EncodeBody, EncodedBody, Encoder, Error, MatchRule, Message,
+    MessageFlags, MessageType, ObjectPath, Signature, Value, VarDict, is_unavailable_error_name,
+};
+
+#[test]
+fn empty_array_pads_to_element_alignment_for_8byte_elements() {
+    // At offset 0, write an empty `a{sv}` (length=0 at bytes 0..4, then 4 zero pad bytes to align 8),
+    // followed by a trailing `u8` marker at offset 8.
+    let mut enc = Encoder::new();
+    let empty: VarDict = HashMap::new();
+    empty.encode(&mut enc).unwrap();
+    enc.write_u8(0xAA);
+    let bytes = enc.into_bytes();
+    assert_eq!(bytes, &[0, 0, 0, 0, 0, 0, 0, 0, 0xAA]);
+
+    let mut dec = new_decoder(&bytes, false);
+    let decoded = VarDict::decode(&mut dec).unwrap();
+    assert!(decoded.is_empty());
+    assert_eq!(dec.read_u8().unwrap(), 0xAA);
+}
+
+#[test]
+fn struct_always_aligns_to_8_bytes_with_no_trailing_padding() {
+    let mut enc = Encoder::new();
+    enc.write_u8(1); // offset 0 -> 1
+    (2u8, 3u16).encode(&mut enc).unwrap(); // struct aligns to 8: y at 8, pad 9, q at 10..12
+    enc.write_u8(4); // offset 12 (no trailing struct pad!)
+    let bytes = enc.into_bytes();
+    assert_eq!(bytes.len(), 13);
+    assert_eq!(bytes[0], 1);
+    assert_eq!(&bytes[1..8], &[0; 7]);
+    assert_eq!(bytes[8], 2);
+    assert_eq!(bytes[9], 0);
+    assert_eq!(&bytes[10..12], &3u16.to_le_bytes());
+    assert_eq!(bytes[12], 4);
+
+    let mut dec = new_decoder(&bytes, false);
+    assert_eq!(dec.read_u8().unwrap(), 1);
+    assert_eq!(<(u8, u16)>::decode(&mut dec).unwrap(), (2, 3));
+    assert_eq!(dec.read_u8().unwrap(), 4);
+}
+
+#[test]
+fn big_endian_decoder_matches_little_endian_values() {
+    // Hand-craft a big-endian buffer: u16(0x1234), u32(0xdeadbeef), i64(-42), str("hi").
+    let mut be = Vec::new();
+    be.extend_from_slice(&0x1234u16.to_be_bytes());
+    be.extend_from_slice(&[0, 0]); // pad to 4
+    be.extend_from_slice(&0xdead_beefu32.to_be_bytes());
+    be.extend_from_slice(&(-42i64).to_be_bytes());
+    be.extend_from_slice(&2u32.to_be_bytes());
+    be.extend_from_slice(b"hi\0");
+
+    let mut dec = new_decoder(&be, true);
+    assert_eq!(dec.read_u16().unwrap(), 0x1234);
+    assert_eq!(dec.read_u32().unwrap(), 0xdead_beef);
+    assert_eq!(dec.read_i64().unwrap(), -42);
+    assert_eq!(dec.read_str().unwrap(), "hi");
+}
+
+#[test]
+fn nested_variants_and_dynamic_containers_round_trip() {
+    let double_wrapped = Value::Variant(Box::new(Value::Struct(vec![
+        Value::F64(0.25),
+        Value::F64(0.5),
+        Value::F64(0.75),
+    ])));
+    let variant_array = Value::Array(
+        Signature::from_static("v"),
+        vec![Value::Str("alpha".into()), Value::U32(99), double_wrapped.clone()],
+    );
+    let mut dict = VarDict::new();
+    dict.insert("nested".into(), double_wrapped.clone());
+    dict.insert("items".into(), variant_array.clone());
+    dict.insert("raw".into(), Value::Bytes(vec![1, 2, 3, 4]));
+
+    let body = EncodedBody::encode(&("org.freedesktop.appearance", dict.clone())).unwrap();
+    assert_eq!(body.signature.as_str(), "sa{sv}");
+
+    let mut dec = new_decoder(&body.bytes, false);
+    let ns = String::decode(&mut dec).unwrap();
+    let decoded_dict = VarDict::decode(&mut dec).unwrap();
+    assert_eq!(ns, "org.freedesktop.appearance");
+    assert_eq!(decoded_dict.get("nested"), Some(&double_wrapped));
+    assert_eq!(decoded_dict.get("items"), Some(&variant_array));
+    assert_eq!(decoded_dict.get("raw"), Some(&Value::Bytes(vec![1, 2, 3, 4])));
+
+    // `unwrap_variants()` peels nested variant wrappers cleanly.
+    let unwrapped = decoded_dict.get("nested").unwrap().unwrap_variants();
+    assert_eq!(
+        unwrapped.as_struct(),
+        Some([Value::F64(0.25), Value::F64(0.5), Value::F64(0.75)].as_slice())
+    );
+}
+
+#[test]
+fn depth_limit_rejects_deeply_nested_variants_without_overflow() {
+    // 66 nested variants exceed MAX_DEPTH (64).
+    let mut wire = Vec::new();
+    for _ in 0..66 {
+        wire.extend_from_slice(&[1, b'v', 0]);
+    }
+    wire.extend_from_slice(&[1, b'y', 0, 42]);
+
+    let mut dec = new_decoder(&wire, false);
+    let err = dec.read_value().unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "expected Protocol error, got {err:?}");
+}
+
+#[test]
+fn signature_and_object_path_validation() {
+    assert!(ObjectPath::new("/").is_ok());
+    assert!(ObjectPath::new("/org/a11y/atspi/accessible/root").is_ok());
+    assert!(ObjectPath::new("").is_err());
+    assert!(ObjectPath::new("org/a11y").is_err());
+    assert!(ObjectPath::new("/org/a11y/").is_err());
+    assert!(ObjectPath::new("/org//a11y").is_err());
+    assert!(ObjectPath::new("/org/bad-dash").is_err());
+
+    assert!(Signature::new("").is_ok());
+    assert!(Signature::new("sa{sv}as").is_ok());
+    assert!(Signature::new_single("((so)(so)(so)iiassusau)").is_ok());
+    assert!(Signature::new_single("sa{sv}").is_err());
+    assert!(Signature::new("()").is_err());
+    assert!(Signature::new("{sv}").is_err());
+    assert!(Signature::new("a{vs}").is_err()); // variant cannot be dict key
+    assert!(Signature::new("a{sv").is_err());
+    assert!(Signature::new(&"(".repeat(70)).is_err());
+}
+
+#[test]
+fn message_wire_framing_round_trips_and_pads_header_to_8_bytes() {
+    let msg = Message::method_call(
+        7,
+        Some("org.a11y.atspi.Registry"),
+        "/org/a11y/atspi/accessible/root",
+        Some("org.a11y.atspi.Socket"),
+        "Embed",
+        MessageFlags::NONE,
+        &((":1.42", ObjectPath::from_static("/org/a11y/atspi/accessible/root")),),
+    )
+    .unwrap();
+    let wire = msg.to_wire_bytes().unwrap();
+    let prefix: [u8; 16] = wire[..16].try_into().unwrap();
+    let (header_len, total_len) = Message::parse_frame_lengths(&prefix).unwrap();
+    assert_eq!(header_len % 8, 0);
+    assert_eq!(total_len, wire.len());
+
+    #[cfg(unix)]
+    let parsed = Message::from_wire(&wire, Vec::new(), false).unwrap();
+    #[cfg(not(unix))]
+    let parsed = Message::from_wire(&wire, false).unwrap();
+
+    assert_eq!(parsed.header.msg_type, MessageType::MethodCall);
+    assert_eq!(parsed.header.serial, 7);
+    assert_eq!(parsed.header.destination.as_deref(), Some("org.a11y.atspi.Registry"));
+    assert_eq!(parsed.header.path.as_deref(), Some("/org/a11y/atspi/accessible/root"));
+    assert_eq!(parsed.header.interface.as_deref(), Some("org.a11y.atspi.Socket"));
+    assert_eq!(parsed.header.member.as_deref(), Some("Embed"));
+    assert_eq!(parsed.header.signature.as_str(), "(so)");
+    let ((bus_name, path),): ((String, ObjectPath),) = parsed.decode_body().unwrap();
+    assert_eq!(bus_name, ":1.42");
+    assert_eq!(path.as_str(), "/org/a11y/atspi/accessible/root");
+}
+
+#[test]
+fn error_reply_maps_to_unified_method_error() {
+    let err_msg = Message::error_reply(
+        9,
+        7,
+        Some(":1.42"),
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "The name org.a11y.Bus was not provided",
+    )
+    .unwrap();
+    let err = err_msg.into_method_error();
+    assert_eq!(err.error_name(), Some("org.freedesktop.DBus.Error.ServiceUnknown"));
+    assert!(err.is_service_unavailable());
+    assert!(is_unavailable_error_name("org.freedesktop.portal.Error.NotFound"));
+    assert!(!is_unavailable_error_name("org.freedesktop.DBus.Error.Failed"));
+}
+
+#[test]
+fn match_rule_formatting_and_client_side_matching() {
+    let rule = MatchRule::signal()
+        .sender("org.a11y.Bus")
+        .path("/org/a11y/bus")
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .arg(0, "org.a11y.Status");
+    assert_eq!(
+        rule.to_rule_string(),
+        "type='signal',sender='org.a11y.Bus',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/a11y/bus',arg0='org.a11y.Status'"
+    );
+
+    let mut sig = Message::signal(
+        1,
+        None,
+        "/org/a11y/bus",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        &("org.a11y.Status", VarDict::new(), Vec::<String>::new()),
+    )
+    .unwrap();
+    // Bus daemon delivers well-known sender signals stamped with the owner's unique name.
+    sig.header.sender = Some(":1.15".to_owned());
+    assert!(rule.matches(&sig));
+
+    // Unique-name sender rules enforce exact match.
+    let unique_rule = MatchRule::signal().sender(":1.99");
+    assert!(!unique_rule.matches(&sig));
+
+    // arg0namespace + arg2 matching (used for NameOwnerChanged).
+    let ns_rule = MatchRule::signal()
+        .interface("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .arg0namespace("dev.rune.App")
+        .arg(2, "");
+    let noc = Message::signal(
+        2,
+        None,
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        &("dev.rune.App.child", ":1.5", ""),
+    )
+    .unwrap();
+    assert!(ns_rule.matches(&noc));
+    let other_noc = Message::signal(
+        3,
+        None,
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        &("dev.rune.AppOther", ":1.5", ""),
+    )
+    .unwrap();
+    assert!(!ns_rule.matches(&other_noc));
+}
+
+#[test]
+fn big_endian_message_reserialization_preserves_endianness_and_body() {
+    // Build a valid big-endian D-Bus SIGNAL frame with body `(u32(0x12345678), str("be"))`.
+    let mut enc = Encoder::with_options(64, true, false);
+    enc.write_u32(0x1234_5678);
+    enc.write_str("be").unwrap();
+    let body = enc.into_bytes();
+
+    let mut hdr = Encoder::with_options(128, true, false);
+    hdr.write_u8(b'B');
+    hdr.write_u8(MessageType::Signal as u8);
+    hdr.write_u8(MessageFlags::NO_REPLY_EXPECTED.0);
+    hdr.write_u8(1);
+    hdr.write_u32(body.len() as u32);
+    hdr.write_u32(11);
+    hdr.write_array(8, |e| {
+        e.write_struct(|e| {
+            e.write_u8(1); // Path
+            e.write_variant(&Signature::from_static("o"), |e| {
+                e.write_object_path(&ObjectPath::from_static("/be"))
+            })
+        })?;
+        e.write_struct(|e| {
+            e.write_u8(8); // Signature
+            e.write_variant(&Signature::from_static("g"), |e| {
+                e.write_signature(&Signature::from_static("us"))
+            })
+        })
+    })
+    .unwrap();
+    hdr.align(8);
+    let mut raw = hdr.into_bytes();
+    raw.extend_from_slice(&body);
+
+    #[cfg(unix)]
+    let parsed = Message::from_wire(&raw, Vec::new(), false).unwrap();
+    #[cfg(not(unix))]
+    let parsed = Message::from_wire(&raw, false).unwrap();
+
+    assert_eq!(parsed.decode_body::<(u32, String)>().unwrap(), (0x1234_5678, "be".into()));
+
+    // Reserializing must keep big-endian header byte `'B'` so the raw body remains valid.
+    let reserialized = parsed.to_wire_bytes().unwrap();
+    assert_eq!(reserialized[0], b'B');
+    #[cfg(unix)]
+    let reparsed = Message::from_wire(&reserialized, Vec::new(), false).unwrap();
+    #[cfg(not(unix))]
+    let reparsed = Message::from_wire(&reserialized, false).unwrap();
+    assert_eq!(reparsed.decode_body::<(u32, String)>().unwrap(), (0x1234_5678, "be".into()));
+}
+
+#[test]
+fn decode_body_rejects_mismatched_signature_and_trailing_bytes() {
+    let msg = Message::signal(1, None, "/p", "dev.rune.T", "Sig", &(42u32, "extra")).unwrap();
+    // Signature mismatch: message is "us", caller tries to decode as u32 ("u").
+    let err = msg.decode_body::<u32>().unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "expected Protocol error, got {err:?}");
+
+    // Signature matches "u" but frame carries extra trailing bytes -> rejected.
+    let mut wire = Message::signal(2, None, "/p", "dev.rune.T", "Sig", &(7u32,))
+        .unwrap()
+        .to_wire_bytes()
+        .unwrap();
+    // Increase body_len in header (bytes 4..8 LE) from 4 to 8 and append 4 garbage bytes.
+    wire[4..8].copy_from_slice(&8u32.to_le_bytes());
+    wire.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    #[cfg(unix)]
+    let bad = Message::from_wire(&wire, Vec::new(), false).unwrap();
+    #[cfg(not(unix))]
+    let bad = Message::from_wire(&wire, false).unwrap();
+    let err = bad.decode_body::<u32>().unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "expected trailing-byte error, got {err:?}");
+}
+
+#[test]
+fn encode_body_tuples_have_no_outer_struct_parens() {
+    assert_eq!(<() as EncodeBody>::body_signature().as_str(), "");
+    assert_eq!(<(u32,) as EncodeBody>::body_signature().as_str(), "u");
+    assert_eq!(<((&str, ObjectPath),) as EncodeBody>::body_signature().as_str(), "(so)");
+    assert_eq!(<(&str, u32, &str, &str) as EncodeBody>::body_signature().as_str(), "suss");
+}
+
+fn new_decoder(bytes: &[u8], big_endian: bool) -> Decoder<'_> {
+    #[cfg(unix)]
+    {
+        Decoder::new(bytes, big_endian, &[])
+    }
+    #[cfg(not(unix))]
+    {
+        Decoder::new(bytes, big_endian)
+    }
+}

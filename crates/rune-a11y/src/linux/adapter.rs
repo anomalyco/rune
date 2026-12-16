@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use async_channel::Sender;
+use rune_dbus::WakeSender;
 
 use crate::filter::{FilterResult, common_filter as filter};
 use crate::geometry::Rect;
@@ -43,7 +43,7 @@ pub(crate) enum TestSignal {
 }
 
 pub(crate) enum EventSink {
-    Channel(Sender<Message>),
+    Channel(WakeSender<Message>),
     #[cfg(test)]
     Test(Arc<Mutex<Vec<TestSignal>>>),
 }
@@ -559,11 +559,11 @@ impl Debug for AdapterState {
 
 /// Top-level Linux AT-SPI2 adapter for one window or layer-shell surface.
 ///
-/// The D-Bus session connection and `async-io` worker thread start lazily on the first
+/// The D-Bus session connection and `poll(2)` worker thread start lazily on the first
 /// [`Adapter::new`] call, never during process startup before a window opens.
 #[derive(Debug)]
 pub struct Adapter {
-    messages: Sender<Message>,
+    messages: WakeSender<Message>,
     id: usize,
     state: Arc<Mutex<AdapterState>>,
 }
@@ -688,8 +688,8 @@ impl Adapter {
     #[cfg(test)]
     pub(crate) fn new_pending_for_test(
         action_handler: impl ActionHandler + Send + 'static,
-    ) -> (Self, async_channel::Receiver<Message>) {
-        let (messages, rx) = async_channel::unbounded();
+    ) -> (Self, rune_dbus::WakeReceiver<Message>) {
+        let (messages, rx) = rune_dbus::wake_channel().expect("create test wakeup channel");
         let id = next_adapter_id();
         let state = Arc::new(Mutex::new(AdapterState::Pending {
             is_window_focused: false,

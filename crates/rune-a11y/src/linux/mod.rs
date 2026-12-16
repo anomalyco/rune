@@ -1,5 +1,5 @@
 //! Native Linux/Unix AT-SPI2 D-Bus accessibility bridge built directly on [`crate::A11yTree`],
-//! [`crate::long_text`], `zbus 5`, `async-io`, and `futures-lite`.
+//! [`crate::long_text`], and `rune-dbus`.
 
 #![forbid(unsafe_code)]
 

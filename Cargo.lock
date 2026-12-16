@@ -3773,20 +3773,14 @@ dependencies = [
 name = "rune-a11y"
 version = "0.0.1"
 dependencies = [
- "async-channel",
- "async-executor",
- "async-io",
- "futures-lite",
  "jni-sys 0.3.1",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "rune-core",
- "serde",
+ "rune-dbus",
  "windows",
  "windows-core",
- "zbus",
- "zvariant",
 ]
 
 [[package]]
@@ -3820,6 +3814,14 @@ dependencies = [
  "web-sys",
  "web-time",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rune-dbus"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "rune-core",
 ]
 
 [[package]]
