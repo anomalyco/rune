@@ -184,10 +184,7 @@ impl UploadRing {
         size: u64,
         align: u64,
     ) -> Result<(UploadRef, UploadSliceGuard<'a>), VulkanError> {
-        if size == 0 {
-            return Err(VulkanError::InvalidArgument("upload slice size must be > 0"));
-        }
-        let align = align.max(4).next_power_of_two();
+        let (slice_len, align) = validate_upload_slice_request(size, align)?;
 
         let mut dead: Vec<Arc<UploadSlab>> = Vec::new();
         let mut reused: Option<(Arc<UploadSlab>, NonNull<u8>, u64)> = None;
@@ -257,7 +254,7 @@ impl UploadRing {
             // SAFETY: `[aligned..aligned+size)` is uniquely carved out of `slab_arc`
             // and pinned by `active_leases > 0` plus external `Arc<UploadSlab>` ownership.
             let slice = unsafe {
-                core::slice::from_raw_parts_mut(ptr.as_ptr().add(aligned as usize), size as usize)
+                core::slice::from_raw_parts_mut(ptr.as_ptr().add(aligned as usize), slice_len)
             };
             return Ok((
                 UploadRef {
@@ -343,7 +340,7 @@ impl UploadRing {
         };
 
         // SAFETY: `[0..size)` is exclusively reserved at the start of `slab` (`active_leases == 1`).
-        let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), size as usize) };
+        let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), slice_len) };
         Ok((
             UploadRef {
                 slab: Arc::clone(&slab),
@@ -433,4 +430,22 @@ impl UploadRing {
     pub fn live_slab_count(&self) -> usize {
         lock_unpoison(&self.state).slabs.len()
     }
+}
+
+pub(crate) fn validate_upload_slice_request(
+    size: u64,
+    align: u64,
+) -> Result<(usize, u64), VulkanError> {
+    if size == 0 {
+        return Err(VulkanError::InvalidArgument("upload slice size must be > 0"));
+    }
+    let slice_len = usize::try_from(size)
+        .ok()
+        .filter(|&len| len <= isize::MAX as usize)
+        .ok_or(VulkanError::OutOfMemory)?;
+    let align = align
+        .max(4)
+        .checked_next_power_of_two()
+        .ok_or(VulkanError::InvalidArgument("upload slice alignment overflow"))?;
+    Ok((slice_len, align))
 }
