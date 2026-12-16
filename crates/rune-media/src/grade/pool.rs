@@ -384,15 +384,24 @@ pub(crate) struct LutTextureCache {
     entries: Vec<CachedLut>,
     max_entries: usize,
     stamp: u64,
+    evictions: u64,
 }
 
 impl LutTextureCache {
     pub(crate) fn new(max_entries: usize) -> Self {
-        Self { entries: Vec::new(), max_entries: max_entries.max(1), stamp: 0 }
+        Self { entries: Vec::new(), max_entries: max_entries.max(1), stamp: 0, evictions: 0 }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub(crate) fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    pub(crate) fn contains(&self, content_hash: u64, format: rune_gpu::TextureFormat) -> bool {
+        self.entries.iter().any(|e| e.content_hash == content_hash && e.format == format)
     }
 
     pub(crate) fn get_or_upload(
@@ -457,6 +466,7 @@ impl LutTextureCache {
                 .map(|(i, _)| i)
         {
             self.entries.swap_remove(victim);
+            self.evictions = self.evictions.saturating_add(1);
         }
         let view_clone = view.clone();
         self.entries.push(CachedLut {

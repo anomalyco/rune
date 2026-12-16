@@ -109,6 +109,7 @@ pub use hdr::{
 };
 #[doc(hidden)]
 pub use pipeline::Building;
+pub(crate) use pipeline::ImportedToken;
 pub use pipeline::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
     ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,

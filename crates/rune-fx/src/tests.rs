@@ -503,8 +503,8 @@ fn motion_blur_in_place_sample_update_packs_identically() {
     let (k_reused, mut i_reused, b_reused) = reused.pack().unwrap();
     let (k_fresh, mut i_fresh, b_fresh) = fresh.pack().unwrap();
     let (mut xf_reused, mut xf_fresh) = (Vec::new(), Vec::new());
-    reused.fill(&mut i_reused, &mut xf_reused);
-    fresh.fill(&mut i_fresh, &mut xf_fresh);
+    reused.fill(&mut i_reused, &mut xf_reused, &mut None);
+    fresh.fill(&mut i_fresh, &mut xf_fresh, &mut None);
 
     assert_eq!(k_reused, k_fresh);
     assert_eq!(b_reused, b_fresh);
@@ -599,4 +599,152 @@ fn src_includes_stay_within_crate_root() {
         "rune-fx source files must not include files outside the crate root:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn warm_mask_deduplicates_and_orders_pairs_across_both_words() {
+    use crate::pack::KINDS;
+    use crate::pipes::{BLENDS, WARM_SLOTS, WarmMask};
+
+    let mut mask = WarmMask::default();
+    assert!(mask.is_empty());
+    let mut out = [(0usize, 0usize); WARM_SLOTS];
+    assert_eq!(mask.write_pairs(&mut out), 0);
+
+    // Insert unsorted duplicates covering first and last valid slots.
+    let last_k = KINDS - 1;
+    let last_b = BLENDS - 1;
+    for &(k, b) in &[(last_k, last_b), (0, 1), (3, 0), (0, 1), (0, 0), (last_k, last_b), (3, 1)] {
+        mask.insert(k, b);
+    }
+    assert!(!mask.is_empty());
+    let n = mask.write_pairs(&mut out);
+    assert_eq!(&out[..n], &[(0, 0), (0, 1), (3, 0), (3, 1), (last_k, last_b)]);
+
+    // Cross-word bits (63 and 64) sit in distinct u64 words of the [u64; 2] bitset.
+    let cross = WarmMask::from_raw_bits([0, 63, 64, 127, 63]);
+    assert_eq!(cross.raw_words(), [1u64 | (1u64 << 63), 1u64 | (1u64 << 63)]);
+}
+
+#[test]
+fn blue_noise_tile_is_uploaded_once_per_frame_across_multiple_layers() {
+    let mut dither = DitherParams::bayer();
+    dither.pattern = DitherPattern::BlueNoise;
+    let mut data = Vec::new();
+    let mut blue_noise = None;
+
+    let layer_a = Fx::fill(dither.clone()).on(card()).at(0.25);
+    let layer_b = Fx::fill(dither.clone()).on(card()).at(0.75);
+    let layer_c = Fx::fill(dither).on(card()).at(1.25);
+
+    let (_, mut ia, _) = layer_a.pack().unwrap();
+    let (_, mut ib, _) = layer_b.pack().unwrap();
+    let (_, mut ic, _) = layer_c.pack().unwrap();
+
+    layer_a.fill(&mut ia, &mut data, &mut blue_noise);
+    let len_after_first = data.len();
+    let first_offset = blue_noise.expect("blue-noise tile appended");
+    assert_eq!(ia.xf[2], first_offset as f32);
+    assert_eq!(ia.xf[3], crate::cpu::BLUE_N as f32);
+
+    layer_b.fill(&mut ib, &mut data, &mut blue_noise);
+    let len_after_second = data.len();
+    layer_c.fill(&mut ic, &mut data, &mut blue_noise);
+    let len_after_third = data.len();
+
+    assert_eq!(ib.xf[2], first_offset as f32);
+    assert_eq!(ic.xf[2], first_offset as f32);
+    let tile_len = crate::cpu::blue_noise().len();
+    // Subsequent layers append only their own color stops, never another copy of the tile.
+    assert!(len_after_second - len_after_first < tile_len);
+    assert!(len_after_third - len_after_second < tile_len);
+    assert_eq!(&data[first_offset as usize..first_offset as usize + tile_len], crate::cpu::blue_noise());
+}
+
+#[test]
+fn plan_blur_weight_defers_pool_allocation_until_fractional_crossfade() {
+    use crate::renderer::{BLUR_STATIC_ONE_SLOT, BLUR_STATIC_ZERO_SLOT, BlurWeightPlan, plan_blur_weight};
+
+    let mut weights = Vec::new();
+    // Exact endpoints 0.0, -0.0, and 1.0 stay on the tiny static buffer without promoting.
+    assert_eq!(
+        plan_blur_weight(false, &mut weights, 1.0),
+        Some(BlurWeightPlan { slot: BLUR_STATIC_ONE_SLOT, upload: false, promote_pool: false })
+    );
+    assert_eq!(
+        plan_blur_weight(false, &mut weights, 0.0),
+        Some(BlurWeightPlan { slot: BLUR_STATIC_ZERO_SLOT, upload: false, promote_pool: false })
+    );
+    assert_eq!(
+        plan_blur_weight(false, &mut weights, -0.0),
+        Some(BlurWeightPlan { slot: BLUR_STATIC_ZERO_SLOT, upload: false, promote_pool: false })
+    );
+    assert!(weights.is_empty());
+
+    // First fractional weight requests promotion and allocates slot 1.
+    assert_eq!(
+        plan_blur_weight(false, &mut weights, 0.35),
+        Some(BlurWeightPlan { slot: 1, upload: true, promote_pool: true })
+    );
+    // Once promoted, repeated weights reuse their slot and 0.0 uses a dynamic slot in the pool.
+    assert_eq!(
+        plan_blur_weight(true, &mut weights, 0.35),
+        Some(BlurWeightPlan { slot: 1, upload: false, promote_pool: false })
+    );
+    assert_eq!(
+        plan_blur_weight(true, &mut weights, 0.0),
+        Some(BlurWeightPlan { slot: 2, upload: true, promote_pool: false })
+    );
+    assert_eq!(
+        plan_blur_weight(true, &mut weights, 1.0),
+        Some(BlurWeightPlan { slot: 0, upload: false, promote_pool: false })
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn blur_uniform_pool_is_allocated_lazily_on_first_fractional_crossfade() {
+    let Some(gpu) = rune::render::Gpu::test_headless() else { return };
+    let mut fx = FxRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8UnormSrgb, FxOptions::default());
+    assert!(!fx.has_blur_uniform_buffer(), "no blur buffer before first frosted layer");
+    assert!(!fx.has_blur_uniform_pool());
+
+    let bd = gpu
+        .device
+        .create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("fx-lazy-blur-bd"),
+            size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba8UnormSrgb,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+
+    let shape = Shape::rounded(8.0, 8.0, 48.0, 48.0, 8.0);
+    // blur_px = 2.0 -> frac = 0.0; blur_px = 4.0 -> frac = 1.0; blur_px = 6.0 -> frac ~ 0.585.
+    let layers = [
+        Fx::lens(LensParams { frost: 1.0, frost_sigma: 2.0, ..Default::default() }).on(shape),
+        Fx::lens(LensParams { frost: 1.0, frost_sigma: 4.0, ..Default::default() }).on(shape),
+        Fx::lens(LensParams { frost: 1.0, frost_sigma: 6.0, ..Default::default() }).on(shape),
+    ];
+    fx.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &FxFrame { viewport: [64, 64], scale: 1.0, layers: &layers, backdrop: None, sources: &[] },
+    );
+    assert!(fx.has_blur_uniform_buffer(), "static buffer created with pyramid");
+    assert!(!fx.has_blur_uniform_pool(), "prepare alone must not allocate 64 KiB pool");
+
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    assert!(fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, &bd, 0));
+    assert!(!fx.has_blur_uniform_pool(), "frac == 0.0 must stay on static buffer");
+    assert!(fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, &bd, 1));
+    assert!(!fx.has_blur_uniform_pool(), "frac == 1.0 must stay on static buffer");
+    assert!(fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, &bd, 2));
+    assert!(fx.has_blur_uniform_pool(), "fractional crossfade promotes to 64 KiB pool");
+    gpu.queue.submit([enc.finish()]);
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }

@@ -12,7 +12,7 @@ fn every_preset() -> impl Iterator<Item = (&'static StyleInfo, &'static Preset)>
 fn packed(l: &FxLayer) -> Option<(InstRaw, Vec<[f32; 4]>)> {
     let (_, mut i, _) = l.pack()?;
     let mut data = Vec::new();
-    l.fill(&mut i, &mut data);
+    l.fill(&mut i, &mut data, &mut None);
     Some((i, data))
 }
 

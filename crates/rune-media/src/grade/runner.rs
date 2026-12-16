@@ -2,6 +2,7 @@
 //! video frames without CPU readback, with pooled ping-pong intermediates, cached 3D LUT textures,
 //! uniform-invariant pipeline caching, and single-turn external-texture execution.
 
+mod binds;
 mod passes;
 
 use super::config::{GradeConfig, GradeError};
@@ -83,6 +84,7 @@ pub struct GradeRunner {
     sampler_lut: rune_gpu::Sampler,
     uniform_buffers: Vec<rune_staging::OwnedBuffer>,
     lut_cache: LutTextureCache,
+    bind_cache: binds::BindCache,
 }
 
 impl GradeRunner {
@@ -120,6 +122,7 @@ impl GradeRunner {
             sampler_lut: make_sampler("grade 3d lut sampler"),
             uniform_buffers: Vec::new(),
             lut_cache: LutTextureCache::new(config.max_cached_luts),
+            bind_cache: binds::BindCache::new(),
             config,
         }
     }
@@ -152,11 +155,24 @@ impl GradeRunner {
     pub fn set_pool_budget_bytes(&mut self, budget_bytes: u64) {
         self.config.pool_budget_bytes = budget_bytes;
         self.pool.set_budget_bytes(budget_bytes);
+        self.bind_cache.sync_pool_evictions(self.pool.stats().evictions);
     }
 
-    /// Immediately releases all pooled intermediate textures.
+    /// Immediately releases all pooled intermediate textures and cached pass bind groups.
     pub fn clear_pool(&mut self) {
         self.pool.clear();
+        self.bind_cache.clear();
+        self.bind_cache.sync_pool_evictions(self.pool.stats().evictions);
+    }
+
+    #[cfg(test)]
+    fn bind_cache_stats(&self) -> binds::BindCacheStats {
+        self.bind_cache.stats
+    }
+
+    #[cfg(test)]
+    fn bind_cache_counts(&self) -> binds::BindCacheCounts {
+        self.bind_cache.counts()
     }
 
     /// Encodes the ordered grading and compositing chain into `encoder` without CPU readback.
@@ -175,8 +191,10 @@ impl GradeRunner {
         output: GradeOutput<'_>,
     ) -> Result<GradePassReport, GradeError> {
         rune_staging::track_encoder(encoder);
+        self.bind_cache.begin_frame(self.pool.stats().evictions);
         let res = self.encode_inner(device, queue, encoder, primary, secondary, chain, output);
         self.pool.release_all();
+        self.bind_cache.end_frame(self.pool.stats().evictions);
         res.map(|(passes_executed, bypassed)| GradePassReport {
             passes_executed,
             bypassed,
