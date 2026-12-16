@@ -7,11 +7,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::wgsl::ast::{AttrArg, Attribute, Expr, FnDecl, TypeExpr};
+use std::collections::{HashMap, HashSet};
+
+use crate::wgsl::ast::{AttrArg, Attribute, Expr, FnDecl, Module, TypeExpr, is_entry_point_fn};
 use crate::wgsl::lexer::Span;
 use crate::wgsl::{WgslError, WgslStage};
 
-use super::{CheckCtx, EntryPointInfo, FieldBinding, Scalar, Type};
+use super::{CheckCtx, EntryPointInfo, FieldBinding, GlobalBindingInfo, Scalar, Type};
 
 /// WGSL `@interpolate(...)` interpolation type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -292,4 +294,65 @@ pub(super) fn collect_entry_point(
         inputs,
         output,
     })
+}
+
+/// Validates that no entry point statically references two distinct globals with the same
+/// `(@group, @binding)` coordinates, per WGSL's entry-point resource interface rules.
+pub(super) fn validate_entry_point_bindings<'a>(
+    ast: &'a Module,
+    globals: &[GlobalBindingInfo],
+    fn_usage: &HashMap<&'a str, (Vec<usize>, Vec<&'a str>)>,
+) -> Result<(), WgslError> {
+    if globals.len() < 2 {
+        return Ok(());
+    }
+    let mut visited: HashSet<&'a str> = HashSet::new();
+    let mut stack: Vec<&'a str> = Vec::new();
+    let mut reachable_globals = vec![false; globals.len()];
+    let mut seen_bindings: HashMap<(u32, u32), usize> = HashMap::new();
+
+    for ep in &ast.functions {
+        if !is_entry_point_fn(ep) {
+            continue;
+        }
+        visited.clear();
+        stack.clear();
+        reachable_globals.fill(false);
+        seen_bindings.clear();
+
+        let ep_name = ep.name.as_str();
+        visited.insert(ep_name);
+        stack.push(ep_name);
+        while let Some(fn_name) = stack.pop() {
+            let Some((used, callees)) = fn_usage.get(fn_name) else {
+                continue;
+            };
+            for &g_idx in used {
+                reachable_globals[g_idx] = true;
+            }
+            for &callee in callees {
+                if visited.insert(callee) {
+                    stack.push(callee);
+                }
+            }
+        }
+
+        for (g_idx, g) in globals.iter().enumerate() {
+            if !reachable_globals[g_idx] {
+                continue;
+            }
+            if let (Some(gr), Some(bi)) = (g.group, g.binding)
+                && let Some(prev_idx) = seen_bindings.insert((gr, bi), g_idx)
+            {
+                return Err(WgslError::at(
+                    ast.globals[g_idx].span,
+                    format!(
+                        "duplicate @group({gr}) @binding({bi}) on '{}' (also used by '{}' in entry point '{}')",
+                        g.name, globals[prev_idx].name, ep.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }

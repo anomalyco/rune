@@ -338,8 +338,17 @@ pub fn validate_module(
 
     // 4. Resolve globals & binding coordinates.
     let mut globals = Vec::with_capacity(ast.globals.len());
-    let mut seen_bindings = HashSet::new();
+    let mut seen_global_names = HashSet::with_capacity(ast.globals.len());
     for g in &ast.globals {
+        if !seen_global_names.insert(g.name.as_str()) {
+            return Err(WgslError::at(g.span, format!("duplicate global '{}'", g.name)));
+        }
+        if ctx.consts.contains_key(&g.name) || ctx.composite_consts.contains(&g.name)
+            || ctx.overrides.contains_key(&g.name) || ctx.structs.contains_key(&g.name)
+            || ctx.aliases.contains_key(&g.name)
+        {
+            return Err(WgslError::at(g.span, format!("duplicate global declaration '{}' (conflicts with module declaration)", g.name)));
+        }
         if let Some(init) = &g.init {
             if g.space != AddressSpace::Private {
                 return Err(WgslError::at(g.span, format!("global '{}' cannot have an initializer in {:?} address space", g.name, g.space)));
@@ -359,13 +368,13 @@ pub fn validate_module(
         if g.space != AddressSpace::Storage && matrix::contains_runtime_sized_array(&ctx.structs, &ty) {
             return Err(WgslError::at(g.span, format!("runtime-sized array in global '{}' is only valid in storage address space", g.name)));
         }
+        for attr in ["group", "binding"] {
+            if g.attrs.iter().filter(|a| a.name == attr).count() > 1 {
+                return Err(WgslError::at(g.span, format!("duplicate @{attr} attribute on '{}'", g.name)));
+            }
+        }
         let group = ctx.attr_u32(&g.attrs, "group")?;
         let binding = ctx.attr_u32(&g.attrs, "binding")?;
-        if let (Some(gr), Some(bi)) = (group, binding)
-            && !seen_bindings.insert((gr, bi))
-        {
-            return Err(WgslError::at(g.span, format!("duplicate @group({gr}) @binding({bi}) on '{}'", g.name)));
-        }
         if g.space == AddressSpace::Immediate && !caps.contains(WgslCapabilities::IMMEDIATES) {
             return Err(WgslError::at(g.span, "var<immediate> requires WgslCapabilities::IMMEDIATES"));
         }
@@ -392,6 +401,9 @@ pub fn validate_module(
     for f in &ast.functions {
         if !seen_fns.insert(f.name.clone()) {
             return Err(WgslError::at(f.span, format!("duplicate function '{}'", f.name)));
+        }
+        if seen_global_names.contains(f.name.as_str()) {
+            return Err(WgslError::at(f.span, format!("duplicate function declaration '{}' (conflicts with global)", f.name)));
         }
         let mut stage = None;
         let mut wg_size = [1u32, 1, 1];

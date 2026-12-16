@@ -52,8 +52,8 @@ pub(super) fn validate_all_bodies(
         fn_sigs.insert(&f.name, FnSig { param_tys, ret_ty });
     }
 
-    let mut global_bindings: HashMap<&str, Binding> = HashMap::new();
-    for g in globals {
+    let mut global_bindings: HashMap<&str, (usize, Binding)> = HashMap::with_capacity(globals.len());
+    for (idx, g) in globals.iter().enumerate() {
         let view = match g.space {
             AddressSpace::Private | AddressSpace::Workgroup => {
                 Some((g.space, AccessMode::ReadWrite))
@@ -62,10 +62,12 @@ pub(super) fn validate_all_bodies(
             AddressSpace::Uniform => Some((g.space, AccessMode::Read)),
             AddressSpace::Function | AddressSpace::Immediate | AddressSpace::Handle => None,
         };
-        global_bindings.insert(&g.name, Binding { ty: g.ty.clone(), view, const_val: None });
+        global_bindings.insert(&g.name, (idx, Binding { ty: g.ty.clone(), view, const_val: None }));
     }
     let const_types = resolve_const_types(ast, ctx)?;
     validate_call_graph(&ast.functions)?;
+    let mut fn_usage: HashMap<&str, (Vec<usize>, Vec<&str>)> =
+        HashMap::with_capacity(ast.functions.len());
 
     for f in &ast.functions {
         let stage = f.attrs.iter().find_map(|a| match a.name.as_str() {
@@ -92,6 +94,8 @@ pub(super) fn validate_all_bodies(
             continuing_loop_floor: 0,
             switch_depth: 0,
             depth: 0,
+            used_globals: Vec::new(),
+            called_fns: Vec::new(),
         };
         bc.check_block(&f.body)?;
         if bc.ret_ty != Type::Void && !ops::block_always_returns(&f.body) {
@@ -100,14 +104,15 @@ pub(super) fn validate_all_bodies(
                 format!("function '{}' does not return a value on all control paths", f.name),
             ));
         }
+        fn_usage.insert(f.name.as_str(), (bc.used_globals, bc.called_fns));
     }
-    Ok(())
+    super::io::validate_entry_point_bindings(ast, globals, &fn_usage)
 }
 
 pub(super) struct BodyChecker<'a> {
     ctx: &'a CheckCtx,
     fn_sigs: &'a HashMap<&'a str, FnSig>,
-    globals: &'a HashMap<&'a str, Binding>,
+    globals: &'a HashMap<&'a str, (usize, Binding)>,
     const_types: &'a HashMap<&'a str, Type>,
     scopes: Vec<HashMap<String, Binding>>,
     ret_ty: Type,
@@ -116,13 +121,15 @@ pub(super) struct BodyChecker<'a> {
     continuing_loop_floor: u32,
     switch_depth: u32,
     depth: u32,
+    used_globals: Vec<usize>,
+    called_fns: Vec<&'a str>,
 }
 
 impl<'a> BodyChecker<'a> {
     pub(super) fn new_probe(
         ctx: &'a CheckCtx,
         fn_sigs: &'a HashMap<&'a str, FnSig>,
-        globals: &'a HashMap<&'a str, Binding>,
+        globals: &'a HashMap<&'a str, (usize, Binding)>,
         const_types: &'a HashMap<&'a str, Type>,
     ) -> Self {
         Self {
@@ -137,6 +144,8 @@ impl<'a> BodyChecker<'a> {
             continuing_loop_floor: 0,
             switch_depth: 0,
             depth: 0,
+            used_globals: Vec::new(),
+            called_fns: Vec::new(),
         }
     }
 
@@ -176,13 +185,14 @@ impl<'a> BodyChecker<'a> {
         (consts, composites)
     }
 
-    fn lookup(&self, name: &str) -> Option<Binding> {
+    fn lookup(&mut self, name: &str) -> Option<Binding> {
         for s in self.scopes.iter().rev() {
             if let Some(b) = s.get(name) {
                 return Some(b.clone());
             }
         }
-        if let Some(g) = self.globals.get(name) {
+        if let Some((idx, g)) = self.globals.get(name) {
+            self.used_globals.push(*idx);
             return Some(g.clone());
         }
         if let Some(ty) = self.const_types.get(name) {
@@ -679,7 +689,13 @@ impl<'a> BodyChecker<'a> {
                 for a in args {
                     arg_tys.push(self.check_expr(a, span)?);
                 }
-                if let Some(sig) = self.fn_sigs.get(callee.as_str()) {
+                if self.scopes.iter().rev().any(|s| s.contains_key(callee.as_str())) {
+                    return Err(WgslError::at(
+                        span,
+                        format!("cannot call shadowed local '{callee}' as a function"),
+                    ));
+                }
+                if let Some((&callee_name, sig)) = self.fn_sigs.get_key_value(callee.as_str()) {
                     if args.len() != sig.param_tys.len() {
                         return Err(WgslError::at(
                             span,
@@ -704,7 +720,9 @@ impl<'a> BodyChecker<'a> {
                             ));
                         }
                     }
-                    return Ok(sig.ret_ty.clone());
+                    let ret_ty = sig.ret_ty.clone();
+                    self.called_fns.push(callee_name);
+                    return Ok(ret_ty);
                 }
                 if let Some(sl) = self.ctx.structs.get(callee) {
                     let lookup = |n: &str| self.lookup_scalar_const(n);
