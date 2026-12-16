@@ -2,15 +2,15 @@
 //! Minimal flat-core runtime entry point for lean `rune` builds.
 //!
 //! Mirrors the full runtime's [`AppSpec`] literal layout and [`run`] entry point with
-//! type-erased state, driving one native window through `FlatScene`, `SpringTable`,
+//! type-erased state, driving one desktop window through `FlatScene`, `SpringTable`,
 //! `FlatLayoutText`, and `FlatGpu`.
 
 mod gpu_pass;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod layout_text;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod scene;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod spring;
 
 use std::any::Any;
@@ -66,7 +66,7 @@ impl<S: 'static> AppSpec<S> {
     }
 }
 
-type ViewFn = Box<dyn Fn(&dyn Any, &mut CxCore) -> El>;
+type ViewFn = Box<dyn Fn(&dyn Any, CxCore) -> El>;
 
 /// Runs `spec` in a single-window flat-core event loop, erasing `S` before entering the loop.
 pub fn run<S: 'static>(spec: AppSpec<S>) {
@@ -76,10 +76,8 @@ pub fn run<S: 'static>(spec: AppSpec<S>) {
         let Some(s) = any.downcast_ref::<S>() else {
             return rune_el::el();
         };
-        let mut typed = Cx::from_core(core.clone());
-        let root = (view_fn)(s, &mut typed);
-        core.absorb(typed.core);
-        root
+        let mut typed = Cx::from_core(core);
+        (view_fn)(s, &mut typed)
     });
     let _ = (
         spec.scenes,
@@ -92,7 +90,7 @@ pub fn run<S: 'static>(spec: AppSpec<S>) {
     run_erased(spec.title, spec.size, spec.min_size, state, view);
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 fn run_erased(
     title: &'static str,
     size: (f32, f32),
@@ -103,14 +101,16 @@ fn run_erased(
     let _ = (title, size, min_size, state, view);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use native::run_erased;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod native {
     use std::any::Any;
+    use std::mem;
     use std::sync::Arc;
 
+    use rune_core::machine::Effects;
     use rune_core::time::{Instant, now};
     use rune_el::Tx;
     use rune_el::runtime::{CxCore, Env, ViewportMetrics};
@@ -138,22 +138,184 @@ mod native {
         let Ok(event_loop) = EventLoop::new() else {
             return;
         };
-        let mut app = FlatApp::Pending(Some((title, size, min_size, state, view)));
+        let launch = LaunchSpec {
+            title,
+            size,
+            min_size,
+            payload: AppPayload { state, view },
+        };
+        let mut app = FlatApp {
+            state: State::Pending(Box::new(launch)),
+        };
         event_loop.run_app(&mut app).ok();
     }
 
-    type PendingArgs = (
-        &'static str,
-        (f32, f32),
-        Option<(f32, f32)>,
-        Box<dyn Any>,
-        ViewFn,
-    );
+    struct AppPayload {
+        state: Box<dyn Any>,
+        view: ViewFn,
+    }
 
-    enum FlatApp {
-        Pending(Option<PendingArgs>),
+    struct LaunchSpec {
+        title: &'static str,
+        size: (f32, f32),
+        min_size: Option<(f32, f32)>,
+        payload: AppPayload,
+    }
+
+    enum State {
+        Pending(Box<LaunchSpec>),
+        CreatingWindow(AppPayload),
+        InitializingGpu(Arc<Window>, [u32; 2], f32, AppPayload),
         Ready(Box<Ready>),
-        Failed,
+        Closed,
+    }
+
+    enum Event {
+        Resumed,
+        WindowCreated(Arc<Window>, [u32; 2], f64),
+        GpuReady(Box<FlatGpu>),
+        InitFailed,
+        Window(WindowEvent, Option<[u32; 2]>),
+    }
+
+    enum Effect {
+        CreateWindow(&'static str, (f32, f32), Option<(f32, f32)>),
+        InitGpu(Arc<Window>, u32, u32),
+        ResizeGpu(u32, u32),
+        Redraw,
+        RequestRedraw,
+        Exit,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FrameSync {
+        Clean,
+        PaintOnly,
+        Rebuild,
+    }
+
+    fn step(state: &mut State, event: Event) -> Effects<Effect> {
+        match mem::replace(state, State::Closed) {
+            State::Pending(spec) => match event {
+                Event::Resumed => {
+                    let LaunchSpec {
+                        title,
+                        size,
+                        min_size,
+                        payload,
+                    } = *spec;
+                    *state = State::CreatingWindow(payload);
+                    Effects::one(Effect::CreateWindow(title, size, min_size))
+                }
+                _ => {
+                    *state = State::Pending(spec);
+                    Effects::none()
+                }
+            },
+            State::CreatingWindow(payload) => match event {
+                Event::WindowCreated(window, phys, scale) => {
+                    let (pw, ph) = (phys[0].max(1), phys[1].max(1));
+                    let sc = sanitize_scale(scale);
+                    *state = State::InitializingGpu(Arc::clone(&window), [pw, ph], sc, payload);
+                    Effects::one(Effect::InitGpu(window, pw, ph))
+                }
+                Event::InitFailed => Effects::one(Effect::Exit),
+                _ => {
+                    *state = State::CreatingWindow(payload);
+                    Effects::none()
+                }
+            },
+            State::InitializingGpu(window, phys, scale, payload) => match event {
+                Event::GpuReady(gpu) => {
+                    *state = State::Ready(Box::new(Ready::new(window, *gpu, payload, phys, scale)));
+                    Effects::one(Effect::RequestRedraw)
+                }
+                Event::InitFailed => Effects::one(Effect::Exit),
+                _ => {
+                    *state = State::InitializingGpu(window, phys, scale, payload);
+                    Effects::none()
+                }
+            },
+            State::Ready(mut app) => match event {
+                Event::Window(WindowEvent::CloseRequested, _) => Effects::one(Effect::Exit),
+                Event::Window(ev, scale_inner_size) => {
+                    let effects = app.handle_event(ev, scale_inner_size);
+                    *state = State::Ready(app);
+                    effects
+                }
+                _ => {
+                    *state = State::Ready(app);
+                    Effects::none()
+                }
+            },
+            State::Closed => Effects::none(),
+        }
+    }
+
+    struct FlatApp {
+        state: State,
+    }
+
+    impl FlatApp {
+        fn dispatch(&mut self, event_loop: &ActiveEventLoop, initial: Event) {
+            let mut queue = Effects::one(initial);
+            while !queue.is_empty() {
+                let batch = mem::take(&mut queue);
+                for ev in batch {
+                    for eff in step(&mut self.state, ev) {
+                        match eff {
+                            Effect::CreateWindow(title, size, min_size) => {
+                                queue.push(create_window(event_loop, title, size, min_size));
+                            }
+                            Effect::InitGpu(window, w, h) => {
+                                let next = match FlatGpu::new(window, w, h, ATLAS_INIT_ROWS) {
+                                    Ok(gpu) => Event::GpuReady(Box::new(gpu)),
+                                    Err(_) => Event::InitFailed,
+                                };
+                                queue.push(next);
+                            }
+                            Effect::ResizeGpu(w, h) => {
+                                if let State::Ready(app) = &mut self.state {
+                                    app.gpu.resize(w, h);
+                                }
+                            }
+                            Effect::Redraw => {
+                                if let State::Ready(app) = &mut self.state
+                                    && app.redraw()
+                                {
+                                    app.window.request_redraw();
+                                }
+                            }
+                            Effect::RequestRedraw => {
+                                if let State::Ready(app) = &mut self.state {
+                                    app.window.request_redraw();
+                                }
+                            }
+                            Effect::Exit => event_loop.exit(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    impl ApplicationHandler for FlatApp {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            self.dispatch(event_loop, Event::Resumed);
+        }
+
+        fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+            let scale_inner_size = match &self.state {
+                State::Ready(app) if id == app.window.id() => {
+                    matches!(event, WindowEvent::ScaleFactorChanged { .. }).then(|| {
+                        let sz = app.window.inner_size();
+                        [sz.width, sz.height]
+                    })
+                }
+                _ => return,
+            };
+            self.dispatch(event_loop, Event::Window(event, scale_inner_size));
+        }
     }
 
     struct Ready {
@@ -161,226 +323,295 @@ mod native {
         gpu: FlatGpu,
         state: Box<dyn Any>,
         view: ViewFn,
-        cx: CxCore,
         scene: FlatScene,
         layout: FlatLayoutText,
         springs: SpringTable,
         draw: DrawList,
         phys: [u32; 2],
         scale: f32,
-        cursor: Option<[f32; 2]>,
+        cursor: Option<[f64; 2]>,
         hovered: Option<u64>,
         focused: Option<u64>,
         pressed: Option<u64>,
         modifiers: ModifiersState,
-        dirty: bool,
+        sync: FrameSync,
         last_tick: Option<Instant>,
     }
 
-    impl ApplicationHandler for FlatApp {
-        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            let Self::Pending(slot) = self else { return };
-            let Some((title, size, min_size, state, view)) = slot.take() else {
-                return;
-            };
-            let mut attrs = Window::default_attributes()
-                .with_title(title)
-                .with_inner_size(LogicalSize::new(size.0.max(1.0), size.1.max(1.0)));
-            if let Some((mw, mh)) = min_size {
-                attrs = attrs.with_min_inner_size(LogicalSize::new(mw.max(1.0), mh.max(1.0)));
-            }
-            let Ok(win) = event_loop.create_window(attrs) else {
-                *self = Self::Failed;
-                event_loop.exit();
-                return;
-            };
-            let window = Arc::new(win);
-            let phys = window.inner_size();
-            let scale = sanitize_scale(window.scale_factor());
-            let (pw, ph) = (phys.width.max(1), phys.height.max(1));
-            let Some(gpu) = FlatGpu::new(Arc::clone(&window), pw, ph, ATLAS_INIT_ROWS) else {
-                *self = Self::Failed;
-                event_loop.exit();
-                return;
-            };
-            let cx = new_cx_core((pw as f32 / scale, ph as f32 / scale), scale);
-            window.request_redraw();
-            *self = Self::Ready(Box::new(Ready {
+    impl Ready {
+        fn new(
+            window: Arc<Window>,
+            gpu: FlatGpu,
+            payload: AppPayload,
+            phys: [u32; 2],
+            scale: f32,
+        ) -> Self {
+            Self {
                 window,
                 gpu,
-                state,
-                view,
-                cx,
+                state: payload.state,
+                view: payload.view,
                 scene: FlatScene::default(),
                 layout: FlatLayoutText::default(),
                 springs: SpringTable::default(),
                 draw: DrawList::default(),
-                phys: [pw, ph],
+                phys,
                 scale,
                 cursor: None,
                 hovered: None,
                 focused: None,
                 pressed: None,
                 modifiers: ModifiersState::empty(),
-                dirty: true,
+                sync: FrameSync::Rebuild,
                 last_tick: None,
-            }));
+            }
         }
 
-        fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-            let Self::Ready(app) = self else { return };
-            if id != app.window.id() {
-                return;
-            }
+        fn cursor_pt(&self) -> Option<[f32; 2]> {
+            self.cursor
+                .map(|[x, y]| [x as f32 / self.scale, y as f32 / self.scale])
+        }
+
+        fn handle_event(
+            &mut self,
+            event: WindowEvent,
+            scale_inner_size: Option<[u32; 2]>,
+        ) -> Effects<Effect> {
+            let mut effects = Effects::none();
+            let mut request_redraw = false;
             match event {
-                WindowEvent::CloseRequested => event_loop.exit(),
-                WindowEvent::Resized(sz) => app.set_phys(sz.width, sz.height),
+                WindowEvent::Resized(sz) => {
+                    request_redraw |= self.set_phys(sz.width, sz.height, &mut effects);
+                }
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     let next = sanitize_scale(scale_factor);
-                    if (next - app.scale).abs() > f32::EPSILON {
-                        app.scale = next;
-                        app.mark_dirty();
+                    if (next - self.scale).abs() > f32::EPSILON {
+                        self.scale = next;
+                        self.sync = FrameSync::Rebuild;
+                        request_redraw = true;
                     }
-                    let sz = app.window.inner_size();
-                    if sz.width > 0 && sz.height > 0 {
-                        app.set_phys(sz.width, sz.height);
+                    if let Some([w, h]) = scale_inner_size
+                        && w > 0
+                        && h > 0
+                    {
+                        request_redraw |= self.set_phys(w, h, &mut effects);
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
-                    let pt = [position.x as f32 / app.scale, position.y as f32 / app.scale];
-                    app.cursor = Some(pt);
-                    app.set_hovered(hit_hover(&app.scene, pt));
+                    self.cursor = Some([position.x, position.y]);
+                    if self.sync != FrameSync::Rebuild
+                        && let Some(pt) = self.cursor_pt()
+                    {
+                        request_redraw = self.set_hovered(hit_hover(&self.scene, pt));
+                    }
                 }
                 WindowEvent::CursorLeft { .. } => {
-                    app.cursor = None;
-                    app.set_hovered(None);
+                    self.cursor = None;
+                    request_redraw = self.set_hovered(None);
                 }
                 WindowEvent::MouseInput {
                     state,
                     button: MouseButton::Left,
                     ..
                 } => {
-                    app.on_left_mouse(state);
+                    request_redraw = self.on_left_mouse(state);
                 }
-                WindowEvent::ModifiersChanged(mods) => app.modifiers = mods.state(),
+                WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
                 {
                     match &event.logical_key {
                         Key::Named(NamedKey::Tab) => {
-                            let next = app
-                                .scene
-                                .cycle_focus(app.focused, app.modifiers.shift_key());
-                            app.set_focused(next);
-                        }
-                        Key::Named(NamedKey::Enter | NamedKey::Space) if !event.repeat => {
-                            if let Some(target) = app.focused {
-                                app.activate(target);
+                            self.rebuild_if_needed();
+                            if self.sync != FrameSync::Rebuild {
+                                let next = self
+                                    .scene
+                                    .cycle_focus(self.focused, self.modifiers.shift_key());
+                                request_redraw = self.set_focused(next);
                             }
                         }
-                        Key::Named(NamedKey::Escape) => app.set_focused(None),
+                        Key::Named(NamedKey::Enter | NamedKey::Space) if !event.repeat => {
+                            request_redraw = self.activate_focused();
+                        }
+                        Key::Named(NamedKey::Escape) => {
+                            request_redraw = self.set_focused(None);
+                        }
                         _ => {}
                     }
                 }
-                WindowEvent::RedrawRequested => app.redraw(),
+                WindowEvent::RedrawRequested => effects.push(Effect::Redraw),
                 _ => {}
             }
+            if request_redraw {
+                effects.push(Effect::RequestRedraw);
+            }
+            effects
         }
-    }
 
-    impl Ready {
-        fn set_phys(&mut self, w: u32, h: u32) {
+        fn set_phys(&mut self, w: u32, h: u32, effects: &mut Effects<Effect>) -> bool {
             if self.phys == [w, h] {
-                return;
+                return false;
             }
             self.phys = [w, h];
             if w > 0 && h > 0 {
-                self.gpu.resize(w, h);
-                self.mark_dirty();
+                self.sync = FrameSync::Rebuild;
+                effects.push(Effect::ResizeGpu(w, h));
+                true
+            } else {
+                false
             }
         }
 
-        fn mark_dirty(&mut self) {
-            self.dirty = true;
-            self.window.request_redraw();
-        }
-
-        fn set_hovered(&mut self, next: Option<u64>) {
-            if next != self.hovered {
-                self.hovered = next;
-                self.scene
-                    .sync_springs(&mut self.springs, self.hovered, self.focused);
-                self.window.request_redraw();
+        fn mark_paint(&mut self) {
+            if self.sync == FrameSync::Clean {
+                self.sync = FrameSync::PaintOnly;
             }
         }
 
-        fn set_focused(&mut self, next: Option<u64>) {
-            if next != self.focused {
-                self.focused = next;
-                self.scene
-                    .sync_springs(&mut self.springs, self.hovered, self.focused);
-                self.window.request_redraw();
+        fn set_hovered(&mut self, next: Option<u64>) -> bool {
+            if next == self.hovered {
+                return false;
             }
+            self.hovered = next;
+            self.scene
+                .sync_springs(&mut self.springs, self.hovered, self.focused);
+            self.mark_paint();
+            true
         }
 
-        fn on_left_mouse(&mut self, state: ElementState) {
-            let hit = self.cursor.and_then(|pt| self.scene.hit_pressable(pt));
+        fn set_focused(&mut self, next: Option<u64>) -> bool {
+            if next == self.focused {
+                return false;
+            }
+            self.focused = next;
+            self.scene
+                .sync_springs(&mut self.springs, self.hovered, self.focused);
+            self.mark_paint();
+            true
+        }
+
+        fn refresh_hover(&mut self) -> bool {
+            let next = self.cursor_pt().and_then(|pt| hit_hover(&self.scene, pt));
+            if next == self.hovered {
+                return false;
+            }
+            self.hovered = next;
+            self.scene
+                .sync_springs(&mut self.springs, self.hovered, self.focused);
+            self.scene.apply_world_rects(&self.springs);
+            true
+        }
+
+        fn rebuild_if_needed(&mut self) -> bool {
+            if self.sync != FrameSync::Rebuild {
+                return false;
+            }
+            let [pw, ph] = self.phys;
+            if pw == 0 || ph == 0 {
+                return false;
+            }
+            let vp = [pw as f32 / self.scale, ph as f32 / self.scale];
+            let root = (self.view)(self.state.as_ref(), new_cx_core((vp[0], vp[1]), self.scale));
+            self.scene.flatten(root);
+            if let Some(id) = self.focused
+                && !is_focusable_key(&self.scene, id)
+            {
+                self.focused = None;
+            }
+            if let Some(id) = self.pressed
+                && !is_pressable_key(&self.scene, id)
+            {
+                self.pressed = None;
+            }
+            self.layout.layout(&mut self.scene, vp, self.scale);
+            self.scene
+                .sync_springs(&mut self.springs, self.hovered, self.focused);
+            self.scene.apply_world_rects(&self.springs);
+            self.refresh_hover();
+            self.sync = FrameSync::PaintOnly;
+            true
+        }
+
+        fn on_left_mouse(&mut self, state: ElementState) -> bool {
+            self.rebuild_if_needed();
+            if self.sync == FrameSync::Rebuild {
+                if state == ElementState::Released {
+                    self.pressed = None;
+                }
+                return false;
+            }
+            let hit = self.cursor_pt().and_then(|pt| self.scene.hit_pressable(pt));
             let key = hit.map(|i| self.scene.key_hash[i as usize]);
             match state {
                 ElementState::Pressed => {
                     self.pressed = key;
-                    self.set_focused(
-                        hit.filter(|&i| self.scene.paint[i as usize].focusable)
-                            .and(key),
-                    );
+                    let next = hit
+                        .filter(|&i| {
+                            let np = &self.scene.paint[i as usize];
+                            !np.inert && !np.disabled && np.focusable
+                        })
+                        .and(key);
+                    self.set_focused(next)
                 }
                 ElementState::Released => {
                     if let Some(down) = self.pressed.take()
                         && key == Some(down)
+                        && let Some(idx) = hit
                     {
-                        self.activate(down);
+                        return self.invoke_press(idx as usize);
                     }
+                    false
                 }
             }
         }
 
-        fn activate(&mut self, id: u64) {
-            let handler = self
-                .scene
-                .key_hash
-                .iter()
-                .position(|&k| k == id)
-                .and_then(|i| self.scene.on_press[i].clone());
-            if let Some(handler) = handler {
-                let mut tx = Tx::default();
-                handler(States::one(self.state.as_mut()), &mut tx);
-                self.mark_dirty();
+        fn activate_focused(&mut self) -> bool {
+            self.rebuild_if_needed();
+            if self.sync == FrameSync::Rebuild {
+                return false;
             }
+            let Some(id) = self.focused else {
+                return false;
+            };
+            let Some(idx) = find_node(&self.scene, id) else {
+                return self.set_focused(None);
+            };
+            let np = &self.scene.paint[idx];
+            if np.inert || np.disabled || !np.focusable {
+                return self.set_focused(None);
+            }
+            self.invoke_press(idx)
         }
 
-        fn redraw(&mut self) {
+        fn invoke_press(&mut self, idx: usize) -> bool {
+            if self.scene.paint[idx].inert || self.scene.paint[idx].disabled {
+                return false;
+            }
+            let Some(handler) = self.scene.on_press[idx].clone() else {
+                return false;
+            };
+            let mut tx = Tx::default();
+            handler(States::one(self.state.as_mut()), &mut tx);
+            self.sync = FrameSync::Rebuild;
+            true
+        }
+
+        fn redraw(&mut self) -> bool {
             let [pw, ph] = self.phys;
             if pw == 0 || ph == 0 {
-                return;
+                return false;
             }
             let tick = now();
             let dt = self.last_tick.map_or(0.0, |p| {
                 tick.saturating_duration_since(p).as_secs_f32().min(0.05)
             });
-            if self.dirty {
-                self.dirty = false;
-                let vp = [pw as f32 / self.scale, ph as f32 / self.scale];
-                self.cx.env.scale = self.scale;
-                self.cx.set_window_size((vp[0], vp[1]));
-                let root = (self.view)(self.state.as_ref(), &mut self.cx);
-                self.scene.flatten(root);
-                self.layout.layout(&mut self.scene, vp, self.scale);
-                self.scene
-                    .sync_springs(&mut self.springs, self.hovered, self.focused);
-            }
+            let was_moving = self.last_tick.is_some();
+            let did_rebuild = self.rebuild_if_needed();
             let moving = self.springs.advance(dt);
-            self.last_tick = moving.then_some(tick);
             self.scene.apply_world_rects(&self.springs);
+            let hover_changed = (was_moving || moving) && self.refresh_hover();
+            let still_moving = moving || (hover_changed && self.springs.advance(0.0));
+            self.last_tick = still_moving.then_some(tick);
             let srgb = self.gpu.srgb_blend();
             self.layout
                 .build_draw_list(&self.scene, self.scale, srgb, &mut self.draw);
@@ -390,16 +621,41 @@ mod native {
             if let Some(rect) = self.layout.atlas.take_dirty_rect() {
                 self.gpu.upload_atlas_dirty(&self.layout.atlas.pixels, rect);
             }
-            let retry = self.gpu.render(
+            let outcome = self.gpu.render(
                 [pw as f32, ph as f32],
                 &self.draw.rects,
                 &self.draw.glyphs,
                 &self.draw.styles,
                 &self.draw.cmds,
             );
-            if moving || retry {
-                self.window.request_redraw();
+            if outcome.presented() {
+                self.sync = FrameSync::Clean;
+            } else if did_rebuild {
+                self.sync = FrameSync::Rebuild;
             }
+            still_moving || outcome.should_retry()
+        }
+    }
+
+    fn create_window(
+        event_loop: &ActiveEventLoop,
+        title: &'static str,
+        size: (f32, f32),
+        min_size: Option<(f32, f32)>,
+    ) -> Event {
+        let mut attrs = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(size.0.max(1.0), size.1.max(1.0)));
+        if let Some((mw, mh)) = min_size {
+            attrs = attrs.with_min_inner_size(LogicalSize::new(mw.max(1.0), mh.max(1.0)));
+        }
+        match event_loop.create_window(attrs) {
+            Ok(win) => {
+                let phys = win.inner_size();
+                let scale = win.scale_factor();
+                Event::WindowCreated(Arc::new(win), [phys.width, phys.height], scale)
+            }
+            Err(_) => Event::InitFailed,
         }
     }
 
@@ -408,13 +664,33 @@ mod native {
         if s.is_finite() && s > 0.0 { s } else { 1.0 }
     }
 
+    fn find_node(scene: &FlatScene, id: u64) -> Option<usize> {
+        scene.key_hash.iter().position(|&k| k == id)
+    }
+
+    fn is_focusable_key(scene: &FlatScene, id: u64) -> bool {
+        find_node(scene, id).is_some_and(|i| {
+            let np = &scene.paint[i];
+            !np.inert && !np.disabled && np.focusable
+        })
+    }
+
+    fn is_pressable_key(scene: &FlatScene, id: u64) -> bool {
+        find_node(scene, id).is_some_and(|i| {
+            let np = &scene.paint[i];
+            !np.inert && !np.disabled && scene.on_press[i].is_some()
+        })
+    }
+
     fn hit_hover(scene: &FlatScene, pt: [f32; 2]) -> Option<u64> {
         let mut cur = scene.hit_test(pt)?;
         while cur != NO_NODE {
             let i = cur as usize;
-            if !scene.paint[i].inert
-                && (scene.paint[i].hover_fill.is_some() || scene.paint[i].hover.a > 0.0)
-            {
+            let np = &scene.paint[i];
+            if np.inert || np.disabled {
+                return None;
+            }
+            if np.hover_fill.is_some() || np.hover.a > 0.0 {
                 return Some(scene.key_hash[i]);
             }
             cur = scene.parent[i];

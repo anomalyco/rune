@@ -5,7 +5,7 @@
 //! sentinels without registering the lazy uber or effects shader libraries, sharing the exact
 //! 7-entry `WindfoilGroup0` group-0 layout so precompiled DXBC/SPIR-V/MSL bindings match.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod imp {
     use std::borrow::Cow;
     use std::future::Future;
@@ -27,6 +27,8 @@ mod imp {
     const GLYPH_COMPACT_UNFADED_SENTINEL: &str =
         "b3:974b1b252772c7c72398eb3559b45e686163064b178cfa2768a913a261224f00";
     const STYLE_BLOCK_BYTES: u64 = 4096;
+    /// Uniform buffers required by `glyph_compact_unfaded` (`g`, `projection`, and `style_block`).
+    const MIN_UNIFORM_BUFFERS_PER_STAGE: u32 = 3;
     const RECT_ATTRS: [g::VertexAttribute; 8] = g::vertex_attr_array![
         0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
         4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32x4,
@@ -39,6 +41,27 @@ mod imp {
         assert!(size_of::<RawCompactGlyph>() == 24);
         assert!(STYLE_BLOCK_LEN * size_of::<RawCompactStyle>() == 4096);
     };
+
+    /// Explicit result of one [`FlatGpu::render`] submission attempt.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RenderOutcome {
+        Presented,
+        Suboptimal,
+        Retry,
+        Skipped,
+    }
+
+    impl RenderOutcome {
+        #[inline]
+        pub(crate) const fn presented(self) -> bool {
+            matches!(self, Self::Presented | Self::Suboptimal)
+        }
+
+        #[inline]
+        pub(crate) const fn should_retry(self) -> bool {
+            matches!(self, Self::Suboptimal | Self::Retry)
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ActivePipe {
@@ -73,24 +96,44 @@ mod imp {
     }
 
     impl FlatGpu {
-        pub(crate) fn new(window: Arc<Window>, w: u32, h: u32, rows: u32) -> Option<Self> {
+        pub(crate) fn new(
+            window: Arc<Window>,
+            w: u32,
+            h: u32,
+            rows: u32,
+        ) -> Result<Self, &'static str> {
             let inst = g::Instance::new(g::InstanceDescriptor::new_without_display_handle());
-            let surface = inst.create_surface(window).ok()?;
+            let surface = inst
+                .create_surface(window)
+                .map_err(|_| "failed to create GPU surface")?;
             let req = g::RequestAdapterOptions {
                 compatible_surface: Some(&surface),
                 ..Default::default()
             };
-            let adapter = poll_ready(inst.request_adapter(&req))?.ok()?;
+            let adapter = poll_ready(inst.request_adapter(&req))
+                .ok_or("GPU adapter request did not complete synchronously")?
+                .map_err(|_| "no compatible GPU adapter")?;
+            if !supports_compact_glyphs(&adapter.get_info(), &adapter.limits()) {
+                return Err("GPU adapter does not support compact glyph pipeline");
+            }
             let desc = g::DeviceDescriptor {
                 required_limits: adapter.limits(),
                 ..Default::default()
             };
-            let (device, queue) = poll_ready(adapter.request_device(&desc))?.ok()?;
-            let mut config = surface.get_default_config(&adapter, w.max(1), h.max(1))?;
+            let (device, queue) = poll_ready(adapter.request_device(&desc))
+                .ok_or("GPU device request did not complete synchronously")?
+                .map_err(|_| "failed to open GPU device")?;
+            let limits = device.limits();
+            if !supports_compact_glyphs(&device.adapter_info(), &limits) {
+                return Err("GPU device does not support compact glyph pipeline");
+            }
+            let mut config = surface
+                .get_default_config(&adapter, w.max(1), h.max(1))
+                .ok_or("GPU surface has no compatible configuration")?;
             config.present_mode = g::PresentMode::Fifo;
             surface.configure(&device, &config);
 
-            let align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(1));
+            let align = u64::from(limits.min_uniform_buffer_offset_alignment.max(1));
             let proj_offset = align.max(32);
             let style_stride = STYLE_BLOCK_BYTES.next_multiple_of(align);
             let globals_buf = mk_buf(&device, proj_offset + 16, BU::UNIFORM);
@@ -142,7 +185,7 @@ mod imp {
             );
             let rect_buf = (mk_buf(&device, 64 * 128, BU::VERTEX), 64 * 128);
             let glyph_buf = (mk_buf(&device, 128 * 24, BU::VERTEX), 128 * 24);
-            Some(Self {
+            Ok(Self {
                 surface,
                 config,
                 device,
@@ -233,7 +276,8 @@ mod imp {
             self.queue.write_texture(dst, &data[start..], layout, size);
         }
 
-        /// Uploads frame buffers and submits `cmds`; returns `true` when the surface should redraw.
+        /// Uploads frame buffers, submits `cmds`, and returns whether the frame was presented or
+        /// requires a retry redraw.
         pub(crate) fn render(
             &mut self,
             viewport: [f32; 2],
@@ -241,20 +285,21 @@ mod imp {
             glyphs: &[RawCompactGlyph],
             styles: &[RawCompactStyle],
             cmds: &[DrawCmd],
-        ) -> bool {
+        ) -> RenderOutcome {
             if self.config.width == 0 || self.config.height == 0 {
-                return false;
+                return RenderOutcome::Skipped;
             }
             let (frame, suboptimal) = match self.surface.get_current_texture() {
                 g::CurrentSurfaceTexture::Success(f) => (f, false),
                 g::CurrentSurfaceTexture::Suboptimal(f) => (f, true),
                 g::CurrentSurfaceTexture::Outdated | g::CurrentSurfaceTexture::Lost => {
                     self.surface.configure(&self.device, &self.config);
-                    return true;
+                    return RenderOutcome::Retry;
                 }
-                g::CurrentSurfaceTexture::Timeout
-                | g::CurrentSurfaceTexture::Occluded
-                | g::CurrentSurfaceTexture::Validation => return false,
+                g::CurrentSurfaceTexture::Timeout => return RenderOutcome::Retry,
+                g::CurrentSurfaceTexture::Occluded | g::CurrentSurfaceTexture::Validation => {
+                    return RenderOutcome::Skipped;
+                }
             };
             let vp_bits = viewport.map(f32::to_bits);
             if self.last_viewport_bits != Some(vp_bits) {
@@ -290,8 +335,10 @@ mod imp {
             frame.present();
             if suboptimal {
                 self.surface.configure(&self.device, &self.config);
+                RenderOutcome::Suboptimal
+            } else {
+                RenderOutcome::Presented
             }
-            suboptimal
         }
 
         fn upload_styles(&mut self, styles: &[RawCompactStyle]) {
@@ -378,6 +425,16 @@ mod imp {
                 }
             }
         }
+    }
+
+    /// Mirrors `rune-render`'s `supports_compact_glyphs` guard (rejecting pre-27 / Haswell Intel
+    /// DX12 drivers and adapters lacking the 2-group, 3-uniform, `4 KiB` dynamic style limits).
+    fn supports_compact_glyphs(info: &g::AdapterInfo, limits: &g::Limits) -> bool {
+        !g::present_policy::dx12_disables_compact_glyphs(info)
+            && limits.max_bind_groups >= 2
+            && limits.max_uniform_buffers_per_shader_stage >= MIN_UNIFORM_BUFFERS_PER_STAGE
+            && limits.max_uniform_buffer_binding_size >= STYLE_BLOCK_BYTES
+            && limits.max_dynamic_uniform_buffers_per_pipeline_layout >= 1
     }
 
     fn poll_ready<F: Future>(fut: F) -> Option<F::Output> {
@@ -599,9 +656,9 @@ mod imp {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use imp::FlatGpu;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) use imp::{FlatGpu, RenderOutcome};
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 #[allow(dead_code)]
 pub(crate) struct FlatGpu;
