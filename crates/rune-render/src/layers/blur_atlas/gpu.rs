@@ -755,6 +755,7 @@ impl Renderer {
                 page.work_gen = 0;
             }
         }
+        scratch.recycle_plan(plan);
         self.layers.blur_atlas.scratch = scratch;
         self.layers.blur_atlas.prev_pool_clobbered = !pool_exclusive;
         #[cfg(any(test, feature = "test-hooks"))]

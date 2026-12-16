@@ -1,13 +1,24 @@
+use std::mem::size_of;
+
 use bytemuck::Zeroable;
 use rune_core::{Blend, BlendMode};
 
+use super::super::Layers;
 use super::super::cutout::InlineCutout;
 use super::super::plan::{Layer, Planned};
 use super::gpu::quads_bytes_eq_3;
+use super::pack::{
+    GUTTER, area_u64, bucket_dim, emit_one_page_into, measure_one_page, pack_depth_pages,
+    pack_depth_pages_into, pack_reduced_layout, pack_reduced_layout_into, padded_tile_area,
+};
 use super::plan::has_blur_atlas_candidate;
+use super::plan::reuse::{
+    Depth0PageView, MAX_POOLED_PLAN_PAGES, pack_depth0_with_cohort_into, try_reuse_depth0_cohort,
+};
 use super::{
-    ActiveAtlasTile, BlurAtlasQuad, BlurAtlasState, BlurCompositeSource, BlurTier, CaptureCmd,
-    PackInput,
+    ActiveAtlasTile, BlurAtlasPlan, BlurAtlasQuad, BlurAtlasScratch, BlurAtlasState,
+    BlurCohortSlot, BlurCompositeSource, BlurTier, CaptureCmd, CohortSlotPlacement, PackInput,
+    PackedPage, PackedTile,
 };
 use crate::{BatchBind, Instance, NO_CLIP};
 
@@ -182,4 +193,598 @@ fn release_targets_shrinks_blur_atlas_scratch_to_zero_bytes() {
     assert!(state.pages.is_empty());
     assert!(state.layer_map.is_empty());
     assert!(!state.prev_pool_clobbered);
+}
+
+fn next_u32(seed: &mut u64) -> u32 {
+    let mut x = *seed;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *seed = x;
+    (x >> 32) as u32
+}
+
+fn ref_pack_one_page(
+    rem: &[PackInput],
+    page_w: u32,
+    max_dim: u32,
+) -> (Vec<PackedTile>, [u32; 2], Vec<usize>) {
+    let mut tiles = Vec::new();
+    let mut placed = Vec::new();
+    let (mut sx, mut sy, mut sh, mut uw, mut uh) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    for (idx, &item) in rem.iter().enumerate() {
+        if item.width > page_w || item.height > max_dim {
+            continue;
+        }
+        let (ax, ay, nx, ny, nh) = if sx == 0 {
+            if sy.saturating_add(item.height) > max_dim {
+                continue;
+            }
+            (0, sy, item.width.saturating_add(GUTTER), sy, item.height)
+        } else if sx.saturating_add(item.width) <= page_w
+            && sy.saturating_add(sh.max(item.height)) <= max_dim
+        {
+            (
+                sx,
+                sy,
+                sx.saturating_add(item.width).saturating_add(GUTTER),
+                sy,
+                sh.max(item.height),
+            )
+        } else {
+            let new_y = sy.saturating_add(sh).saturating_add(GUTTER);
+            if new_y.saturating_add(item.height) > max_dim {
+                continue;
+            }
+            (0, new_y, item.width.saturating_add(GUTTER), new_y, item.height)
+        };
+        uw = uw.max(ax.saturating_add(item.width));
+        uh = uh.max(ay.saturating_add(item.height));
+        (sx, sy, sh) = (nx, ny, nh);
+        tiles.push(PackedTile {
+            layer_index: item.layer_index,
+            atlas_pos: [ax, ay],
+            size: [item.width, item.height],
+            capture_rect: [0, 0, item.width as i32, item.height as i32],
+            sub_offset: [0, 0],
+            sub_size: [item.width, item.height],
+        });
+        placed.push(idx);
+    }
+    let size = if tiles.is_empty() {
+        [0, 0]
+    } else {
+        [bucket_dim(uw, max_dim), bucket_dim(uh, max_dim)]
+    };
+    (tiles, size, placed)
+}
+
+fn ref_best_page(rem: &[PackInput], max_dim: u32) -> (Vec<PackedTile>, [u32; 2], Vec<usize>) {
+    if rem.len() == 1 {
+        let item = rem[0];
+        if item.width > max_dim || item.height > max_dim {
+            return Default::default();
+        }
+        return (
+            vec![PackedTile {
+                layer_index: item.layer_index,
+                atlas_pos: [0, 0],
+                size: [item.width, item.height],
+                capture_rect: [0, 0, item.width as i32, item.height as i32],
+                sub_offset: [0, 0],
+                sub_size: [item.width, item.height],
+            }],
+            [bucket_dim(item.width, max_dim), bucket_dim(item.height, max_dim)],
+            vec![0],
+        );
+    }
+    let mut max_w = 1u32;
+    let mut total_area = 0u64;
+    for &item in rem {
+        max_w = max_w.max(item.width);
+        total_area = total_area.saturating_add(padded_tile_area([item.width, item.height]));
+    }
+    let sqrt_w = (total_area as f64).sqrt().ceil().clamp(1.0, max_dim as f64) as u32;
+    let step_w = max_w.saturating_add(GUTTER).max(1);
+    let base_cols = (sqrt_w / step_w).max(1);
+    let mut candidates = Vec::new();
+    let mut push_cand = |w: u32| {
+        let clamped = bucket_dim(w.max(max_w), max_dim);
+        if !candidates.contains(&clamped) && candidates.len() < 12 {
+            candidates.push(clamped);
+        }
+    };
+    push_cand(sqrt_w);
+    for delta in -3i32..=4i32 {
+        let cols = (base_cols as i32 + delta).max(1) as u32;
+        push_cand(cols.saturating_mul(step_w).saturating_sub(GUTTER).min(max_dim));
+    }
+    push_cand(max_dim);
+    let mut best: Option<(Vec<PackedTile>, [u32; 2], Vec<usize>)> = None;
+    for cw in candidates {
+        let (tiles, size, placed) = ref_pack_one_page(rem, cw, max_dim);
+        if tiles.is_empty() {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((bt, bs, _)) => {
+                tiles.len() > bt.len()
+                    || (tiles.len() == bt.len() && area_u64(size) < area_u64(*bs))
+            }
+        };
+        if better {
+            best = Some((tiles, size, placed));
+        }
+    }
+    best.unwrap_or_default()
+}
+
+fn ref_pack_depth_pages(items: &[PackInput], depth: u16, max_dim: u32) -> Vec<PackedPage> {
+    if items.is_empty() || max_dim == 0 {
+        return Vec::new();
+    }
+    let mut rem: Vec<PackInput> = items
+        .iter()
+        .copied()
+        .filter(|i| i.width > 0 && i.height > 0 && i.width <= max_dim && i.height <= max_dim)
+        .collect();
+    rem.sort_unstable_by(|a, b| {
+        b.height
+            .cmp(&a.height)
+            .then_with(|| b.width.cmp(&a.width))
+            .then_with(|| a.layer_index.cmp(&b.layer_index))
+    });
+    let mut pages = Vec::new();
+    while !rem.is_empty() {
+        let (mut tiles, size, placed) = ref_best_page(&rem, max_dim);
+        if tiles.is_empty() {
+            break;
+        }
+        let reserved_padded_area = tiles
+            .iter()
+            .fold(0u64, |acc, t| acc.saturating_add(padded_tile_area(t.size)));
+        tiles.sort_unstable_by_key(|t| t.layer_index);
+        pages.push(PackedPage {
+            depth,
+            size,
+            reserved_padded_area,
+            tiles,
+            ..Default::default()
+        });
+        if placed.len() == rem.len() {
+            break;
+        }
+        let mut keep = Vec::new();
+        let mut cursor = 0usize;
+        for (i, item) in rem.into_iter().enumerate() {
+            if cursor < placed.len() && placed[cursor] == i {
+                cursor += 1;
+            } else {
+                keep.push(item);
+            }
+        }
+        rem = keep;
+    }
+    pages
+}
+
+fn ref_pack_reduced_layout(
+    items: &[PackInput],
+    max_dim: u32,
+) -> Option<(Vec<(usize, [u32; 2], [u32; 2])>, [u32; 2])> {
+    if items.is_empty() || max_dim == 0 {
+        return None;
+    }
+    let mut sorted = items.to_vec();
+    sorted.sort_unstable_by(|a, b| {
+        b.height
+            .cmp(&a.height)
+            .then_with(|| b.width.cmp(&a.width))
+            .then_with(|| a.layer_index.cmp(&b.layer_index))
+    });
+    let (mut tiles, size, placed) = ref_best_page(&sorted, max_dim);
+    if placed.len() != sorted.len() || tiles.is_empty() {
+        return None;
+    }
+    tiles.sort_unstable_by_key(|t| t.layer_index);
+    Some((tiles.into_iter().map(|t| (t.layer_index, t.atlas_pos, t.size)).collect(), size))
+}
+
+#[test]
+fn shelf_packer_zero_candidate_alloc_bit_identical_across_mixed_and_overflow_inputs() {
+    let edge_cases = [
+        (vec![], 0u16, 1024u32),
+        (vec![PackInput { layer_index: 0, width: 64, height: 64 }], 0, 0),
+        (vec![PackInput { layer_index: 3, width: 0, height: 16 }], 0, 128),
+        (vec![PackInput { layer_index: 4, width: 20, height: 12 }], 1, 32),
+        (vec![PackInput { layer_index: 5, width: 129, height: 64 }], 0, 128),
+        (vec![PackInput { layer_index: 6, width: 128, height: 128 }], 2, 128),
+        (
+            vec![
+                PackInput { layer_index: 9, width: 64, height: 64 },
+                PackInput { layer_index: 2, width: 256, height: 16 },
+                PackInput { layer_index: 4, width: 16, height: 64 },
+            ],
+            0,
+            128,
+        ),
+        (
+            (0..30).map(|i| PackInput { layer_index: i * 3 + 1, width: 500, height: 500 }).collect(),
+            0,
+            1024,
+        ),
+        (
+            (0..100).map(|i| PackInput { layer_index: i, width: 478, height: 324 }).collect(),
+            0,
+            8192,
+        ),
+    ];
+
+    let mut scratch = BlurAtlasScratch::default();
+    let mut red_out = Vec::new();
+    for (items, depth, max_dim) in &edge_cases {
+        assert_eq!(pack_depth_pages(items, *depth, *max_dim), ref_pack_depth_pages(items, *depth, *max_dim));
+        let expected_red = ref_pack_reduced_layout(items, *max_dim);
+        assert_eq!(pack_reduced_layout(items, *max_dim), expected_red);
+        let got_size = pack_reduced_layout_into(
+            items,
+            *max_dim,
+            &mut scratch.pack_sort,
+            &mut scratch.pack_keep,
+            &mut scratch.pack_tiles,
+            &mut red_out,
+        );
+        assert_eq!(got_size.map(|sz| (red_out.clone(), sz)), expected_red);
+    }
+
+    // Randomized deterministic mixed and overflow workloads across widths and aspect ratios.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut largest_items = Vec::new();
+    for &max_dim in &[64u32, 256, 512, 1024, 2048, 8192] {
+        for &n in &[2usize, 3, 7, 15, 32, 64, 128, 256] {
+            let mut items = Vec::with_capacity(n);
+            for i in 0..n {
+                let r = next_u32(&mut seed);
+                let (w, h) = match r % 7 {
+                    0 => (0, 32),
+                    1 => (max_dim + 1 + (r % 16), 24),
+                    2 => (1 + (r % max_dim), 1 + ((r >> 11) % 32)),
+                    3 => (1 + (r % 32), 1 + ((r >> 11) % max_dim)),
+                    4 => (63 + (r % 3), 63 + ((r >> 3) % 3)),
+                    _ => (1 + (r % (max_dim / 2).max(1)), 1 + ((r >> 10) % (max_dim / 2).max(1))),
+                };
+                items.push(PackInput { layer_index: i ^ 0xA5, width: w, height: h });
+            }
+            let expected = ref_pack_depth_pages(&items, 1, max_dim);
+            let mut pages = scratch.take_plan_vec();
+            pack_depth_pages_into(
+                &items,
+                1,
+                max_dim,
+                &mut scratch.pack_sort,
+                &mut scratch.pack_keep,
+                &mut scratch.plan_pages_pool,
+                &mut pages,
+            );
+            assert_eq!(pages, expected, "depth pack mismatch for n={n} max_dim={max_dim}");
+            scratch.recycle_plan(BlurAtlasPlan { pages });
+
+            if n <= 32 {
+                let valid: Vec<PackInput> = items.iter().copied().filter(|i| i.width > 0 && i.height > 0).collect();
+                let exp_red = ref_pack_reduced_layout(&valid, max_dim);
+                let sz = pack_reduced_layout_into(
+                    &valid,
+                    max_dim,
+                    &mut scratch.pack_sort,
+                    &mut scratch.pack_keep,
+                    &mut scratch.pack_tiles,
+                    &mut red_out,
+                );
+                assert_eq!(sz.map(|s| (red_out.clone(), s)), exp_red);
+            }
+            if max_dim == 1024 && n == 256 {
+                largest_items = items;
+            }
+        }
+    }
+
+    // Saturating GUTTER arithmetic at u32::MAX must never wrap and measure must match emit.
+    let sat_items = [
+        PackInput { layer_index: 1, width: u32::MAX, height: 10 },
+        PackInput { layer_index: 2, width: u32::MAX - 1, height: u32::MAX },
+        PackInput { layer_index: 3, width: 4, height: u32::MAX - 1 },
+    ];
+    let mut emit_tiles = Vec::new();
+    let mut emit_keep = Vec::new();
+    for &(pw, md) in &[(u32::MAX, u32::MAX), (u32::MAX - 1, u32::MAX), (u32::MAX, 16)] {
+        let (m_placed, m_size) = measure_one_page(&sat_items, pw, md);
+        let e_size = emit_one_page_into(&sat_items, pw, md, &mut emit_tiles, &mut emit_keep);
+        assert_eq!((m_placed, m_size), (emit_tiles.len(), e_size));
+        assert_eq!(emit_tiles.len() + emit_keep.len(), sat_items.len());
+    }
+
+    // Warm steady-state scratch packing must incur zero capacity growth across repeated calls.
+    let mut warm_scratch = BlurAtlasScratch::default();
+    let warm_red: Vec<PackInput> = (0..64)
+        .map(|i| PackInput { layer_index: i, width: 48 + (i as u32 % 19), height: 40 + (i as u32 % 13) })
+        .collect();
+    let mut warm_red_out = Vec::new();
+    let warm_pages = {
+        let mut pages = warm_scratch.take_plan_vec();
+        pack_depth_pages_into(
+            &largest_items,
+            0,
+            2048,
+            &mut warm_scratch.pack_sort,
+            &mut warm_scratch.pack_keep,
+            &mut warm_scratch.plan_pages_pool,
+            &mut pages,
+        );
+        pages
+    };
+    assert!(warm_pages.len() <= MAX_POOLED_PLAN_PAGES);
+    warm_scratch.recycle_plan(BlurAtlasPlan { pages: warm_pages });
+    // Run warm-up passes so swapped `pack_sort`/`pack_keep` and recycled page shells settle.
+    for _ in 0..4 {
+        let mut pages = warm_scratch.take_plan_vec();
+        pack_depth_pages_into(
+            &largest_items,
+            0,
+            2048,
+            &mut warm_scratch.pack_sort,
+            &mut warm_scratch.pack_keep,
+            &mut warm_scratch.plan_pages_pool,
+            &mut pages,
+        );
+        warm_scratch.recycle_plan(BlurAtlasPlan { pages });
+        assert!(
+            pack_reduced_layout_into(
+                &warm_red,
+                2048,
+                &mut warm_scratch.pack_sort,
+                &mut warm_scratch.pack_keep,
+                &mut warm_scratch.pack_tiles,
+                &mut warm_red_out,
+            )
+            .is_some()
+        );
+    }
+    let baseline = warm_scratch.heap_bytes();
+    let plan_ptr = warm_scratch.recycled_plan_vec.as_ptr();
+    let red_ptr = warm_red_out.as_ptr();
+    let red_cap = warm_red_out.capacity();
+    for _ in 0..32 {
+        let mut pages = warm_scratch.take_plan_vec();
+        pack_depth_pages_into(
+            &largest_items,
+            0,
+            2048,
+            &mut warm_scratch.pack_sort,
+            &mut warm_scratch.pack_keep,
+            &mut warm_scratch.plan_pages_pool,
+            &mut pages,
+        );
+        warm_scratch.recycle_plan(BlurAtlasPlan { pages });
+        assert!(
+            pack_reduced_layout_into(
+                &warm_red,
+                2048,
+                &mut warm_scratch.pack_sort,
+                &mut warm_scratch.pack_keep,
+                &mut warm_scratch.pack_tiles,
+                &mut warm_red_out,
+            )
+            .is_some()
+        );
+        assert_eq!(warm_scratch.heap_bytes(), baseline);
+        assert_eq!(warm_scratch.recycled_plan_vec.as_ptr(), plan_ptr);
+        assert_eq!((warm_red_out.as_ptr(), warm_red_out.capacity()), (red_ptr, red_cap));
+    }
+}
+
+#[test]
+fn cohort_256_reuse_and_scratch_accounting_zero_growth_and_clean_release() {
+    const N: usize = 256;
+    let cohort: Vec<BlurCohortSlot> = (0..N)
+        .map(|i| BlurCohortSlot {
+            node_id: ((i * 73 + 19) % N + 1000) as u64,
+            rect: [(i as i32) * 200, 0, 120, 60],
+            needs_direct_scratch: i % 3 == 0,
+        })
+        .collect();
+    let active_sorted: Vec<(usize, [i32; 4])> = (0..128)
+        .map(|i| (i * 2, [(i as i32) * 200 + 4, 2, 112, 56]))
+        .collect();
+    let mut active_unsorted = active_sorted.clone();
+    active_unsorted.reverse();
+
+    // Unsorted `active` must produce the exact same sorted plan via the `active_meta` sort guard.
+    let mut scratch = BlurAtlasScratch::default();
+    let mut pages_sorted = scratch.take_plan_vec();
+    pack_depth0_with_cohort_into(&active_sorted, &cohort, 1024, 8192, |_| [0; 4], &mut scratch, &mut pages_sorted);
+    let mut pages_unsorted = Vec::new();
+    let mut scratch_u = BlurAtlasScratch::default();
+    pack_depth0_with_cohort_into(&active_unsorted, &cohort, 1024, 8192, |_| [0; 4], &mut scratch_u, &mut pages_unsorted);
+    assert_eq!(pages_sorted, pages_unsorted);
+    assert_eq!(pages_sorted.iter().map(|p| p.cohort_slots.len()).sum::<usize>(), N);
+    assert_eq!(pages_sorted.iter().map(|p| p.tiles.len()).sum::<usize>(), 128);
+
+    // Snapshot physical page layouts, recycle Frame 1, and warm-up 256-slot cohort reuse.
+    let layouts: Vec<([u32; 2], Vec<CohortSlotPlacement>)> = pages_sorted
+        .iter()
+        .map(|p| (p.size, p.cohort_slots.clone()))
+        .collect();
+    scratch.recycle_plan(BlurAtlasPlan { pages: pages_sorted });
+    assert_eq!(scratch.plan_pages_pool.len(), layouts.len());
+    assert!(scratch.recycled_plan_vec.is_empty());
+
+    let all_active: Vec<(usize, [i32; 4])> = (0..N)
+        .map(|i| (i, [(i as i32) * 200 + 6, 4, 108, 52]))
+        .collect();
+    let mut updated_cohort = cohort.clone();
+    for (i, cs) in updated_cohort.iter_mut().enumerate() {
+        if i % 5 == 0 {
+            cs.needs_direct_scratch = !cs.needs_direct_scratch;
+        }
+    }
+    let view_at = |pi: usize| Depth0PageView {
+        active_size: layouts[pi].0,
+        tex_size: layouts[pi].0,
+        cohort_layout: &layouts[pi].1,
+    };
+    for _ in 0..2 {
+        let mut pages = scratch.take_plan_vec();
+        let ok = try_reuse_depth0_cohort(layouts.len(), view_at, &all_active, &updated_cohort, 8192, &mut scratch, &mut pages);
+        assert!(ok);
+        assert_eq!(pages.iter().map(|p| p.tiles.len()).sum::<usize>(), N);
+        for p in &pages {
+            for slot in &p.cohort_slots {
+                let want = updated_cohort.iter().find(|cs| cs.node_id == slot.node_id).unwrap().needs_direct_scratch;
+                assert_eq!(slot.needs_direct_scratch, want);
+            }
+        }
+        scratch.recycle_plan(BlurAtlasPlan { pages });
+    }
+
+    // Steady-state 256-slot reuse must keep heap_bytes and pooled buffer pointers strictly flat.
+    assert_eq!(layouts.len(), 1);
+    let baseline = scratch.heap_bytes();
+    assert!(baseline > 0);
+    let plan_ptr = scratch.recycled_plan_vec.as_ptr();
+    let cohort_idx_ptr = scratch.cohort_by_node.as_ptr();
+    let first_tile_ptr = scratch.plan_pages_pool[0].tiles.as_ptr();
+    for _ in 0..64 {
+        let mut pages = scratch.take_plan_vec();
+        assert!(try_reuse_depth0_cohort(layouts.len(), view_at, &all_active, &updated_cohort, 8192, &mut scratch, &mut pages));
+        scratch.recycle_plan(BlurAtlasPlan { pages });
+        assert_eq!(scratch.heap_bytes(), baseline);
+        assert_eq!(scratch.recycled_plan_vec.as_ptr(), plan_ptr);
+        assert_eq!(scratch.cohort_by_node.as_ptr(), cohort_idx_ptr);
+        assert_eq!(scratch.plan_pages_pool[0].tiles.as_ptr(), first_tile_ptr);
+    }
+
+    // Fail-closed reuse checks: missing node, outgrown rect, unmatched active, oversized tex, >1.25x slack.
+    let mut missing_node = updated_cohort.clone();
+    missing_node[123].node_id = 999_999;
+    let mut grown_rect = updated_cohort.clone();
+    grown_rect[77].rect[2] += 1;
+    let mut bad_active = all_active.clone();
+    bad_active[42].1 = [999_999, 0, 10, 10];
+    let shrunk_cohort = updated_cohort[..N / 2].to_vec();
+    for (act, coh, max_d) in [
+        (&all_active[..], &missing_node[..], 8192u32),
+        (&all_active[..], &grown_rect[..], 8192u32),
+        (&bad_active[..], &updated_cohort[..], 8192u32),
+        (&all_active[..], &updated_cohort[..], 64u32),
+        (&all_active[..N / 2], &shrunk_cohort[..], 8192u32),
+    ] {
+        let mut pages = scratch.take_plan_vec();
+        let ok = try_reuse_depth0_cohort(layouts.len(), view_at, act, coh, max_d, &mut scratch, &mut pages);
+        assert!(!ok);
+        assert!(pages.is_empty());
+        assert_eq!(scratch.plan_pages_pool.len(), layouts.len());
+        scratch.recycle_plan(BlurAtlasPlan { pages });
+    }
+
+    // Duplicate `node_id` parity: matches each entry against first fitting slot and takes first `ci` flag.
+    let dup_layout = [
+        CohortSlotPlacement { node_id: 7, rect: [0, 0, 40, 40], atlas_pos: [0, 0], size: [40, 40], needs_direct_scratch: false },
+        CohortSlotPlacement { node_id: 7, rect: [100, 0, 60, 60], atlas_pos: [41, 0], size: [60, 60], needs_direct_scratch: false },
+    ];
+    let dup_cohort = [
+        BlurCohortSlot { node_id: 7, rect: [100, 0, 50, 50], needs_direct_scratch: true },
+        BlurCohortSlot { node_id: 7, rect: [0, 0, 30, 30], needs_direct_scratch: false },
+    ];
+    let dup_view = |_pi: usize| Depth0PageView { active_size: [128, 64], tex_size: [128, 64], cohort_layout: &dup_layout };
+    let mut dup_pages = scratch.take_plan_vec();
+    assert!(try_reuse_depth0_cohort(1, dup_view, &[], &dup_cohort, 8192, &mut scratch, &mut dup_pages));
+    assert!(dup_pages[0].cohort_slots.iter().all(|s| s.needs_direct_scratch));
+    scratch.recycle_plan(BlurAtlasPlan { pages: dup_pages });
+
+    // Pool cap retains at most MAX_POOLED_PLAN_PAGES (16) cleared shells with retained inner capacity.
+    let mut cap_scratch = BlurAtlasScratch::default();
+    let burst: Vec<PackedPage> = (0..24)
+        .map(|i| PackedPage {
+            depth: 1,
+            size: [64, 64],
+            reserved_padded_area: 4225,
+            tiles: vec![PackedTile {
+                layer_index: i,
+                atlas_pos: [0, 0],
+                size: [64, 64],
+                capture_rect: [0, 0, 64, 64],
+                sub_offset: [0, 0],
+                sub_size: [64, 64],
+            }],
+            cohort_slots: vec![dup_layout[0]],
+            reduced_tiles: vec![(0, [0, 0], [32, 32])],
+            ..Default::default()
+        })
+        .collect();
+    cap_scratch.recycle_plan(BlurAtlasPlan { pages: burst });
+    assert_eq!(cap_scratch.plan_pages_pool.len(), MAX_POOLED_PLAN_PAGES);
+    assert!(cap_scratch.plan_pages_pool.iter().all(|p| {
+        p.tiles.is_empty()
+            && p.cohort_slots.is_empty()
+            && p.reduced_tiles.is_empty()
+            && p.tiles.capacity() > 0
+            && p.cohort_slots.capacity() > 0
+            && p.reduced_tiles.capacity() > 0
+    }));
+
+    // Exact `heap_bytes()` accounting for every new scratch buffer + inner `PackedPage` capacities,
+    // plus clean zeroing on `release_targets()` and `Layers::cpu_heap_bytes()`.
+    let mut layers = Layers::default();
+    let s = &mut layers.blur_atlas.scratch;
+    assert_eq!(s.heap_bytes(), 0);
+    s.pack_inputs.reserve_exact(3);
+    s.pack_sort.reserve_exact(5);
+    s.pack_keep.reserve_exact(7);
+    s.pack_tiles.reserve_exact(2);
+    s.depth0_page_indices.reserve_exact(4);
+    s.flat_matched.reserve_exact(11);
+    s.page_slot_offsets.reserve_exact(6);
+    s.per_page_reserved.reserve_exact(8);
+    s.per_page_live.reserve_exact(9);
+    s.cohort_by_node.reserve_exact(10);
+    s.active_meta.reserve_exact(12);
+    let mut pooled_page = PackedPage::default();
+    pooled_page.tiles.reserve_exact(13);
+    pooled_page.cohort_slots.reserve_exact(14);
+    pooled_page.reduced_tiles.reserve_exact(15);
+    let mut direct_recycled = PackedPage::default();
+    direct_recycled.tiles.reserve_exact(16);
+    direct_recycled.cohort_slots.reserve_exact(17);
+    direct_recycled.reduced_tiles.reserve_exact(18);
+    s.plan_pages_pool.push(pooled_page);
+    s.recycled_plan_vec.push(direct_recycled);
+
+    let expected_bytes = s.pack_inputs.capacity() * size_of::<PackInput>()
+        + s.pack_sort.capacity() * size_of::<PackInput>()
+        + s.pack_keep.capacity() * size_of::<PackInput>()
+        + s.pack_tiles.capacity() * size_of::<PackedTile>()
+        + s.depth0_page_indices.capacity() * size_of::<usize>()
+        + s.flat_matched.capacity() * size_of::<bool>()
+        + s.page_slot_offsets.capacity() * size_of::<usize>()
+        + s.per_page_reserved.capacity() * size_of::<u64>()
+        + s.per_page_live.capacity() * size_of::<usize>()
+        + s.cohort_by_node.capacity() * size_of::<(u64, usize)>()
+        + s.active_meta.capacity() * size_of::<(usize, [i32; 4], [i32; 4], Option<(u64, bool)>)>()
+        + s.plan_pages_pool.capacity() * size_of::<PackedPage>()
+        + s.recycled_plan_vec.capacity() * size_of::<PackedPage>()
+        + s.plan_pages_pool[0].tiles.capacity() * size_of::<PackedTile>()
+        + s.plan_pages_pool[0].cohort_slots.capacity() * size_of::<CohortSlotPlacement>()
+        + s.plan_pages_pool[0].reduced_tiles.capacity() * size_of::<(usize, [u32; 2], [u32; 2])>()
+        + s.recycled_plan_vec[0].tiles.capacity() * size_of::<PackedTile>()
+        + s.recycled_plan_vec[0].cohort_slots.capacity() * size_of::<CohortSlotPlacement>()
+        + s.recycled_plan_vec[0].reduced_tiles.capacity() * size_of::<(usize, [u32; 2], [u32; 2])>();
+    assert_eq!(s.heap_bytes(), expected_bytes);
+    assert_eq!(layers.cpu_heap_bytes(), expected_bytes);
+
+    layers.blur_atlas.release_targets();
+    assert_eq!(layers.blur_atlas.scratch.heap_bytes(), 0);
+    assert_eq!(layers.blur_atlas.scratch.plan_pages_pool.capacity(), 0);
+    assert_eq!(layers.blur_atlas.scratch.recycled_plan_vec.capacity(), 0);
+    assert_eq!(layers.cpu_heap_bytes(), 0);
 }

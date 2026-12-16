@@ -453,6 +453,11 @@ impl AtlasPage {
     }
 }
 
+#[inline]
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(size_of::<T>())
+}
+
 /// Pooled transient planning and GPU-preparation scratch buffers reused across blur-atlas frames
 /// and shrunk back to `0 B` in [`BlurAtlasState::release_targets`].
 #[derive(Default)]
@@ -460,6 +465,19 @@ pub(super) struct BlurAtlasScratch {
     pub(super) eligible: Vec<bool>,
     pub(super) rects: Vec<[i32; 4]>,
     pub(super) by_depth: Vec<Vec<(usize, [i32; 4])>>,
+    pub(super) pack_inputs: Vec<PackInput>,
+    pub(super) pack_sort: Vec<PackInput>,
+    pub(super) pack_keep: Vec<PackInput>,
+    pub(super) pack_tiles: Vec<PackedTile>,
+    pub(super) depth0_page_indices: Vec<usize>,
+    pub(super) flat_matched: Vec<bool>,
+    pub(super) page_slot_offsets: Vec<usize>,
+    pub(super) per_page_reserved: Vec<u64>,
+    pub(super) per_page_live: Vec<usize>,
+    pub(super) cohort_by_node: Vec<(u64, usize)>,
+    pub(super) active_meta: Vec<(usize, [i32; 4], [i32; 4], Option<(u64, bool)>)>,
+    pub(super) plan_pages_pool: Vec<PackedPage>,
+    pub(super) recycled_plan_vec: Vec<PackedPage>,
     pub(super) red_inputs: Vec<PackInput>,
     pub(super) page_reused: Vec<bool>,
     pub(super) inner_sigs: Vec<Option<(u64, u64)>>,
@@ -484,30 +502,37 @@ impl BlurAtlasScratch {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        let by_depth_inner: usize = self
-            .by_depth
+        let by_depth_inner: usize = self.by_depth.iter().map(vec_cap_bytes).sum();
+        let pages_inner: usize = self
+            .plan_pages_pool
             .iter()
-            .map(|v| v.capacity() * size_of::<(usize, [i32; 4])>())
+            .chain(&self.recycled_plan_vec)
+            .map(|p| {
+                vec_cap_bytes(&p.tiles)
+                    + vec_cap_bytes(&p.cohort_slots)
+                    + vec_cap_bytes(&p.reduced_tiles)
+            })
             .sum();
-        self.eligible.capacity() * size_of::<bool>()
-            + self.rects.capacity() * size_of::<[i32; 4]>()
-            + self.by_depth.capacity() * size_of::<Vec<(usize, [i32; 4])>>()
-            + by_depth_inner
-            + self.red_inputs.capacity() * size_of::<PackInput>()
-            + self.page_reused.capacity() * size_of::<bool>()
-            + self.inner_sigs.capacity() * size_of::<Option<(u64, u64)>>()
-            + self.tile_sigs.capacity() * size_of::<((u64, u64), u64, bool)>()
-            + self.tile_dirty.capacity() * size_of::<bool>()
-            + self.red_rect_by_slot.capacity() * size_of::<Option<[f32; 4]>>()
-            + self.capture_inst_scratch.capacity() * size_of::<Instance>()
-            + self.nested_quad_scratch.capacity() * size_of::<Instance>()
-            + self.capture_cmd_scratch.capacity() * size_of::<CaptureCmd>()
-            + self.direct_scratch.capacity() * size_of::<BlurAtlasQuad>()
-            + self.red_pre.capacity() * size_of::<BlurAtlasQuad>()
-            + self.red_h.capacity() * size_of::<BlurAtlasQuad>()
-            + self.red_v.capacity() * size_of::<BlurAtlasQuad>()
-            + self.comp_scratch.capacity() * size_of::<Instance>()
-            + self.active_tiles.capacity() * size_of::<ActiveAtlasTile>()
+        [
+            vec_cap_bytes(&self.eligible), vec_cap_bytes(&self.rects),
+            vec_cap_bytes(&self.by_depth), by_depth_inner,
+            vec_cap_bytes(&self.pack_inputs), vec_cap_bytes(&self.pack_sort),
+            vec_cap_bytes(&self.pack_keep), vec_cap_bytes(&self.pack_tiles),
+            vec_cap_bytes(&self.depth0_page_indices), vec_cap_bytes(&self.flat_matched),
+            vec_cap_bytes(&self.page_slot_offsets), vec_cap_bytes(&self.per_page_reserved),
+            vec_cap_bytes(&self.per_page_live), vec_cap_bytes(&self.cohort_by_node),
+            vec_cap_bytes(&self.active_meta), vec_cap_bytes(&self.plan_pages_pool),
+            vec_cap_bytes(&self.recycled_plan_vec), pages_inner,
+            vec_cap_bytes(&self.red_inputs), vec_cap_bytes(&self.page_reused),
+            vec_cap_bytes(&self.inner_sigs), vec_cap_bytes(&self.tile_sigs),
+            vec_cap_bytes(&self.tile_dirty), vec_cap_bytes(&self.red_rect_by_slot),
+            vec_cap_bytes(&self.capture_inst_scratch), vec_cap_bytes(&self.nested_quad_scratch),
+            vec_cap_bytes(&self.capture_cmd_scratch), vec_cap_bytes(&self.direct_scratch),
+            vec_cap_bytes(&self.red_pre), vec_cap_bytes(&self.red_h), vec_cap_bytes(&self.red_v),
+            vec_cap_bytes(&self.comp_scratch), vec_cap_bytes(&self.active_tiles),
+        ]
+        .into_iter()
+        .sum()
     }
 }
 
