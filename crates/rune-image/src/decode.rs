@@ -258,7 +258,11 @@ fn decode_jobs() {
                                 Image::new(state).populate_decoded_from_canonical(&canonical, true);
                             }
                             AttachState::Done => {
-                                Image::new(state).finish_from_canonical(&canonical, Some(&job.waker));
+                                let pending = Image::new(state).finish_from_canonical_pending(&canonical);
+                                drop(canonical);
+                                if let Some(pending) = pending {
+                                    pending.complete(Some(&job.waker));
+                                }
                             }
                         }
                     }

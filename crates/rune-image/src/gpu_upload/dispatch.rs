@@ -280,12 +280,12 @@ pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
             return;
         };
         if !st.gpu_budget_active() {
-            finalize_ready_without_tail(&st);
+            finalize_ready_without_tail(st);
             return;
         }
         if st.has_any_live_uploader() {
             if !crate::decode::publish_tail_later(state) {
-                finalize_ready_without_tail(&st);
+                finalize_ready_without_tail(st);
             }
         } else {
             defer_pre_device_tail(state);
@@ -311,7 +311,7 @@ fn flush_pending_pre_device_tails() {
                 continue;
             };
             if !state.gpu_budget_active() {
-                finalize_ready_without_tail(&state);
+                finalize_ready_without_tail(state);
                 continue;
             }
             if !state.has_any_live_uploader() {
@@ -319,7 +319,7 @@ fn flush_pending_pre_device_tails() {
                 continue;
             }
             if !crate::decode::publish_tail_later(weak) {
-                finalize_ready_without_tail(&state);
+                finalize_ready_without_tail(state);
             }
         }
         if requeue.is_empty() {
@@ -346,8 +346,8 @@ fn flush_pending_pre_device_tails() {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn finalize_ready_without_tail(state: &Arc<State>) {
-    let Some(_notify) = state.begin_ready_notify() else {
+fn finalize_ready_without_tail(state: Arc<State>) {
+    let Some(notify) = state.begin_ready_notify() else {
         return;
     };
     let mut first_panic = None;
@@ -359,21 +359,19 @@ fn finalize_ready_without_tail(state: &Arc<State>) {
             first_panic = Some(panic);
         }
         if state.gpu.warm_requested() {
-            let _queued = dispatch_gpu_upload(state, None);
+            let _queued = dispatch_gpu_upload(&state, None);
         }
     }
+    let mut followers = Vec::new();
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::Image::new(Arc::clone(state)).drain_followers();
+        crate::Image::new(Arc::clone(&state)).drain_followers_into(&mut followers);
     })) && first_panic.is_none()
     {
         first_panic = Some(panic);
     }
-    if let Some(waker) = &state.waker {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
-    }
-    if let Some(panic) = first_panic {
-        std::panic::resume_unwind(panic);
-    }
+    let waker = state.waker.clone();
+    drop(state);
+    crate::image::PendingReady::new(notify, followers, first_panic).complete(waker.as_ref());
 }
 
 /// Runs off the UI thread on a decode worker to publish a deferred image's device-shared tail,
@@ -384,31 +382,29 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
         return;
     }
     if !state.gpu_budget_active() {
-        finalize_ready_without_tail(&state);
+        finalize_ready_without_tail(state);
         return;
     }
-    let Some(Ok(slot)) = state.decoded.get() else {
-        finalize_ready_without_tail(&state);
-        return;
-    };
-    let (decoded, gpu_only) = match slot {
-        DecodedSlot::Retained(d) if d.motion.is_none() && d.is_non_empty() => (Arc::clone(d), None),
-        DecodedSlot::GpuOnly(h) => match h.snapshot() {
-            Some(d) if d.motion.is_none() && d.is_non_empty() => (d, Some(Arc::clone(h))),
-            _ => {
-                finalize_ready_without_tail(&state);
-                return;
-            }
-        },
-        _ => {
-            finalize_ready_without_tail(&state);
-            return;
+    let snapshot = match state.decoded.get() {
+        Some(Ok(DecodedSlot::Retained(d))) if d.motion.is_none() && d.is_non_empty() => {
+            Some((Arc::clone(d), None))
         }
+        Some(Ok(DecodedSlot::GpuOnly(h))) => h
+            .snapshot()
+            .filter(|d| d.motion.is_none() && d.is_non_empty())
+            .map(|d| (d, Some(Arc::clone(h)))),
+        _ => None,
+    };
+    let Some((decoded, gpu_only)) = snapshot else {
+        finalize_ready_without_tail(state);
+        return;
     };
     let plan = match publish_budget_tails_on_decode(&state, &decoded, gpu_only.as_ref()) {
         BudgetTailPublish::Published(plan) => plan,
         BudgetTailPublish::NotBudgeted => {
-            finalize_ready_without_tail(&state);
+            drop(gpu_only);
+            drop(decoded);
+            finalize_ready_without_tail(state);
             return;
         }
         BudgetTailPublish::NoUploader => {
@@ -420,7 +416,7 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
             return;
         }
     };
-    let Some(_notify) = state.begin_ready_notify() else {
+    let Some(notify) = state.begin_ready_notify() else {
         return;
     };
     let mut first_panic = None;
@@ -430,18 +426,18 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
         first_panic = Some(panic);
     }
     start_budget_heads_after_decode(&state, plan);
+    let mut followers = Vec::new();
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::Image::new(Arc::clone(&state)).drain_followers();
+        crate::Image::new(Arc::clone(&state)).drain_followers_into(&mut followers);
     })) && first_panic.is_none()
     {
         first_panic = Some(panic);
     }
-    if let Some(waker) = &state.waker {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
-    }
-    if let Some(panic) = first_panic {
-        std::panic::resume_unwind(panic);
-    }
+    let waker = state.waker.clone();
+    drop(gpu_only);
+    drop(decoded);
+    drop(state);
+    crate::image::PendingReady::new(notify, followers, first_panic).complete(waker.as_ref());
 }
 
 /// Returns `true` when `device_key` currently has a live registered off-thread GPU uploader.
