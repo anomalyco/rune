@@ -61,7 +61,9 @@ fn compute_leaf_layout_inner(
     let inset_sum = finite_sum_axes(content_inset);
 
     // Match Taffy/CSS leaf semantics: under `SizingMode::ContentSize`, the caller (flex/OOF)
-    // has already applied the node's own `size`, `min_size`, `max_size`, and `aspect_ratio`.
+    // has already applied the node's own `size`, `min_size`, and `max_size`. Preserve
+    // `aspect_ratio` transfer only when exactly one axis is known and the other is unresolved
+    // (suppressing it when the target axis is already resolved or both axes are unset).
     let (style_size, min_size, max_size, aspect_ratio) = if sizing_mode == SizingMode::InherentSize
     {
         let ov = container_aspect_override(style, parent_size, known_dimensions, sizing_mode);
@@ -96,7 +98,26 @@ fn compute_leaf_layout_inner(
         .maybe_clamp(min_size, max_size);
         (style_size, min_size, max_size, aspect_ratio)
     } else {
-        (Size::NONE, Size::NONE, Size::NONE, None)
+        let transferred = match (
+            known_dimensions.width,
+            known_dimensions.height,
+            style.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0),
+        ) {
+            (Some(w), None, Some(r)) => {
+                let adj =
+                    if style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+                let basis = finite_non_neg(w.max(pb_sum.width) - adj.width);
+                Size { width: None, height: finite_opt(Some(basis / r + adj.height)) }
+            }
+            (None, Some(h), Some(r)) => {
+                let adj =
+                    if style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+                let basis = finite_non_neg(h.max(pb_sum.height) - adj.height);
+                Size { width: finite_opt(Some(basis * r + adj.width)), height: None }
+            }
+            _ => Size::NONE,
+        };
+        (transferred, Size::NONE, Size::NONE, None)
     };
     let known = finite_size_opt(
         known_dimensions

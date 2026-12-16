@@ -412,3 +412,27 @@ fn grid_and_main_cross_limits_match_chromium() {
     assert_eq!(&rect(&rt, "non_leaf")[2..], &[400.0, 64.0]);
     assert_eq!(&rect(&rt, "nl")[2..], &[64.0, 64.0]);
 }
+
+#[test]
+fn non_stretched_flex_basis_empty_child_transfers_aspect_ratio() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full()
+            .child(
+                row().key("wrap").w(400.0).h(200.0).items_start().child(with_style(
+                    el().key("child").aspect_ratio(2.0),
+                    |s| s.flex_basis = length(100.0),
+                )),
+            )
+            .child(
+                col().key("wrap_col").w(400.0).h(200.0).items_start().child(with_style(
+                    el().key("col_child").aspect_ratio(2.0),
+                    |s| s.flex_basis = length(100.0),
+                )),
+            )
+    }
+    let rt = run(view);
+    let child = rect(&rt, "child");
+    assert_eq!(child[2], 100.0);
+    assert_eq!(child[3], 50.0);
+    assert_eq!(&rect(&rt, "col_child")[2..], &[200.0, 100.0]);
+}
