@@ -8,8 +8,8 @@ use rune_headless::{
 
 use super::date::{MAX_YEAR, MIN_YEAR};
 
-/// Leap reference year used when capping day digits before the year slot is entered.
-const UNKNOWN_YEAR_LEAP_REF: i32 = 2000;
+/// Mirrors `rune_headless::date_time::slots::DEFAULT_STEP_YEAR` when the year slot is empty.
+const UNKNOWN_YEAR_REF: i32 = 2026;
 
 #[derive(Clone, Copy)]
 struct DateDraft {
@@ -149,7 +149,7 @@ fn date_phase_disabled_digits(
             let max_in_month = draft
                 .month
                 .map_or(31, |m| {
-                    DateValue::days_in_month(draft.year.unwrap_or(UNKNOWN_YEAR_LEAP_REF), m)
+                    DateValue::days_in_month(draft.year.unwrap_or(UNKNOWN_YEAR_REF), m)
                 })
                 .max(28);
             let lo = match (draft.year, draft.month, min) {
@@ -243,13 +243,18 @@ fn h12_hour_disabled_mask(
     }
     let min_h = min.map_or(0, TimeValue::hour);
     let max_h = max.map_or(23, TimeValue::hour);
+    // `TimeFieldState::apply_segment_number` defaults an unset period to AM on the first digit,
+    // so mid-entry falls back to checking both periods when the active period has no valid hour
+    // in `[min_h, max_h]` (e.g. typing `1` then `2` for `12:00..=12:59`).
+    let period_has_valid = |pm: bool| if pm { max_h >= 12 } else { min_h < 12 };
+    let effective_pm = is_pm.filter(|&pm| typed == 0 || period_has_valid(pm));
     let allowed = |h: u32| -> bool {
         if !(1..=12).contains(&h) {
             return false;
         }
         let am = (h % 12) as u8;
         let in_range = |h24: u8| h24 >= min_h && h24 <= max_h;
-        match is_pm {
+        match effective_pm {
             Some(false) => in_range(am),
             Some(true) => in_range(am + 12),
             None => in_range(am) || in_range(am + 12),

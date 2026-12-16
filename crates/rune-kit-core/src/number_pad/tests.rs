@@ -849,13 +849,13 @@ fn runtime_keyboard_entry_and_arrow_navigation_when_focusable() {
     assert_eq!(rt.state.hits, vec![PadKey::Digit(8), PadKey::Decimal, PadKey::Backspace]);
 }
 
-fn enter<S: 'static>(rt: &mut Runtime<S>, key: &str, text: &str) {
-    click(rt, key);
+fn type_text<S: 'static>(rt: &mut Runtime<S>, text: &str) {
     for ch in text.chars() {
         rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
         rt.frame(1.0 / 60.0);
     }
 }
+fn enter<S: 'static>(rt: &mut Runtime<S>, key: &str, text: &str) { click(rt, key); type_text(rt, text); }
 
 #[test]
 fn hold_state_rejects_invalid_repeat_interval_and_suppresses_on_overflow() {
@@ -900,22 +900,19 @@ fn runtime_segment_disabled_digits_use_partial_drafts_when_value_is_none() {
             .child(DateField::new(&s.nl).key("nl").date_order(DateOrder::Ymd).on_edit(|a: &mut App| &mut a.nl).build(&k, &mut layer))
             .child(DateField::new(&s.mdy).key("mdy").date_order(DateOrder::Mdy).on_edit(|a: &mut App| &mut a.mdy).build(&k, &mut layer))
             .child(TimeField::new(&s.t24).key("t24").hour_cycle(HourCycle::H24).show_seconds(true).width(Some(240.0)).on_edit(|a: &mut App| &mut a.t24).build(&k))
-            .child(DateTimeField::new(&s.dt).key("dt").date_order(DateOrder::Ymd).hour_cycle(HourCycle::H24).width(Some(360.0)).on_edit(|a: &mut App| &mut a.dt).build(&k));
+            .child(DateTimeField::new(&s.dt).key("dt").date_order(DateOrder::Ymd).hour_cycle(HourCycle::H24).width(Some(360.0)).on_edit(|a: &mut App| &mut a.dt).build(&k))
+            .child(NumberPad::for_date_field(&s.mdy, None, None).key("dp").build(&k));
         root(body, layer)
     }
-    let mut rt = Runtime::new(App::default(), view, (460.0, 600.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(App::default(), view, (460.0, 820.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    enter(&mut rt, "ymd-year", "2024");
-    click(&mut rt, "ymd-month");
-    assert_eq!(rt.state.ymd.value(), None);
+    enter(&mut rt, "ymd-year", "2024"); click(&mut rt, "ymd-month");
     let m = date_disabled_digits(&rt.state.ymd, DateValue::new(2024, 5, 10), DateValue::new(2024, 8, 20));
-    assert!(!m[0] && m[1] && m[4] && !m[5] && !m[8] && m[9]);
-    enter(&mut rt, "ymd-month", "02");
-    click(&mut rt, "ymd-day");
-    assert_eq!(rt.state.ymd.value(), None);
+    assert!(rt.state.ymd.value().is_none() && !m[0] && m[1] && m[4] && !m[5] && !m[8] && m[9]);
+    enter(&mut rt, "ymd-month", "02"); click(&mut rt, "ymd-day");
     let m = date_disabled_digits(&rt.state.ymd, DateValue::new(2024, 2, 15), None);
-    assert!(m[0] && !m[1] && !m[2] && m[3]);
+    assert!(rt.state.ymd.value().is_none() && m[0] && !m[1] && !m[2] && m[3]);
     enter(&mut rt, "ymd-day", "2");
     assert!(!date_disabled_digits(&rt.state.ymd, None, None)[9]);
 
@@ -925,69 +922,74 @@ fn runtime_segment_disabled_digits_use_partial_drafts_when_value_is_none() {
     let m = date_disabled_digits(&rt.state.nl, None, None);
     assert!(!m[8] && m[9]);
 
+    // Unknown year matches `DateSlots::max_day` (`2026` -> Feb 28): keypad blocks `9`, field clamps `29` to `28`.
     enter(&mut rt, "mdy-month", "02");
     assert_eq!((rt.state.mdy.year(), rt.state.mdy.month(), rt.state.mdy.value()), (None, Some(2), None));
-    enter(&mut rt, "mdy-day", "2");
-    assert!(!date_disabled_digits(&rt.state.mdy, None, None)[9]);
+    click(&mut rt, "mdy-day"); click(&mut rt, "dp-2");
+    let m = date_disabled_digits(&rt.state.mdy, None, None);
+    assert!(!m[8] && m[9]);
+    click(&mut rt, "dp-9"); assert_eq!(rt.state.mdy.day(), Some(2));
+    type_text(&mut rt, "9"); assert_eq!(rt.state.mdy.day(), Some(28));
 
     let (t_lo, t_hi) = (TimeValue::new(9, 30, 40), TimeValue::new(17, 10, 20));
     for (k, v, next, lo_ok) in [("t24-hour", "09", "t24-minute", 3usize), ("t24-minute", "30", "t24-second", 4)] {
-        enter(&mut rt, k, v);
-        click(&mut rt, next);
-        assert_eq!(rt.state.t24.value(), None);
+        enter(&mut rt, k, v); click(&mut rt, next);
         let m = time_disabled_digits(&rt.state.t24, HourCycle::H24, t_lo, t_hi);
-        assert!(m[lo_ok - 1] && !m[lo_ok] && !m[5] && m[6]);
+        assert!(rt.state.t24.value().is_none() && m[lo_ok - 1] && !m[lo_ok] && !m[5] && m[6]);
     }
-
     let dt_lo = Some(DateTimeValue::new(DateValue::new(2024, 6, 10).unwrap(), TimeValue::hm(9, 30).unwrap()));
     let dt_hi = Some(DateTimeValue::new(DateValue::new(2024, 8, 20).unwrap(), TimeValue::hm(17, 0).unwrap()));
-    enter(&mut rt, "dt-year", "2024");
-    click(&mut rt, "dt-month");
-    assert_eq!(rt.state.dt.date(), None);
+    enter(&mut rt, "dt-year", "2024"); click(&mut rt, "dt-month");
     let m = date_time_disabled_digits(&rt.state.dt, HourCycle::H24, dt_lo, dt_hi);
-    assert!(m[5] && !m[6] && !m[8] && m[9]);
+    assert!(rt.state.dt.date().is_none() && m[5] && !m[6] && !m[8] && m[9]);
     for (k, v) in [("dt-month", "06"), ("dt-day", "10"), ("dt-hour", "09")] { enter(&mut rt, k, v); }
     click(&mut rt, "dt-minute");
-    assert_eq!(rt.state.dt.time(), None);
     let m = date_time_disabled_digits(&rt.state.dt, HourCycle::H24, dt_lo, dt_hi);
-    assert!(m[2] && !m[3]);
+    assert!(rt.state.dt.time().is_none() && m[2] && !m[3]);
 }
 
 #[test]
 fn runtime_h12_hour_disabled_digits_respect_bounds_and_period() {
-    let allow = |digits: &[usize]| {
-        let mut mask = [true; 10];
-        for &d in digits { mask[d] = false; }
-        mask
-    };
-    fn view(s: &TimeFieldState, _: &mut Cx<TimeFieldState>) -> El {
-        col().w(300.0).child(TimeField::new(s).key("t12").hour_cycle(HourCycle::H12).on_edit(|a: &mut TimeFieldState| a).build(&Kit::neutral(true)))
+    #[derive(Default)]
+    struct App { t12: TimeFieldState, noon: TimeFieldState }
+    let allow = |d: &[usize]| -> [bool; 10] { std::array::from_fn(|i| !d.contains(&i)) };
+    let (lo, hi, n_lo, n_hi) = (TimeValue::hm(9, 30), TimeValue::hm(17, 0), TimeValue::hm(12, 0), TimeValue::hm(12, 59));
+    let mask = |s: &TimeFieldState, a, b| time_disabled_digits(s, HourCycle::H12, a, b);
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let (k, lo, hi) = (Kit::neutral(true), TimeValue::hm(12, 0), TimeValue::hm(12, 59));
+        col().w(340.0).gap(8.0)
+            .child(TimeField::new(&s.t12).key("t12").hour_cycle(HourCycle::H12).on_edit(|a: &mut App| &mut a.t12).build(&k))
+            .child(TimeField::new(&s.noon).key("noon").hour_cycle(HourCycle::H12).min(lo.unwrap()).max(hi.unwrap()).on_edit(|a: &mut App| &mut a.noon).build(&k))
+            .child(NumberPad::for_time_field(&s.noon, HourCycle::H12, lo, hi).key("tp").build(&k))
     }
-    let mut rt = Runtime::new(TimeFieldState::empty(), view, (320.0, 200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(App::default(), view, (380.0, 560.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let (lo, hi) = (TimeValue::hm(9, 30), TimeValue::hm(17, 0));
-
     click(&mut rt, "t12-hour");
-    assert_eq!(rt.state.is_pm(), None);
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, lo, hi), allow(&[0, 1, 2, 3, 4, 5, 9]));
+    assert_eq!((rt.state.t12.is_pm(), mask(&rt.state.t12, lo, hi)), (None, allow(&[0, 1, 2, 3, 4, 5, 9])));
     enter(&mut rt, "t12-hour", "0");
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, lo, hi), allow(&[1, 2, 3, 4, 5, 9]));
-
-    enter(&mut rt, "t12-period", "p");
-    click(&mut rt, "t12-hour");
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, lo, hi), allow(&[0, 1, 2, 3, 4, 5]));
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, hi, hi), allow(&[0, 5]));
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, TimeValue::hm(13, 0), TimeValue::hm(14, 0)), allow(&[0, 1, 2]));
+    assert_eq!(mask(&rt.state.t12, lo, hi), allow(&[1, 2, 3, 4, 5, 9]));
+    enter(&mut rt, "t12-period", "p"); click(&mut rt, "t12-hour");
+    assert_eq!(mask(&rt.state.t12, lo, hi), allow(&[0, 1, 2, 3, 4, 5]));
+    assert_eq!(mask(&rt.state.t12, hi, hi), allow(&[0, 5]));
+    assert_eq!(mask(&rt.state.t12, TimeValue::hm(13, 0), TimeValue::hm(14, 0)), allow(&[0, 1, 2]));
     enter(&mut rt, "t12-hour", "1");
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, lo, hi), allow(&[2]));
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, TimeValue::hm(13, 0), TimeValue::hm(14, 0)), [true; 10]);
-
-    enter(&mut rt, "t12-period", "a");
-    click(&mut rt, "t12-hour");
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, lo, hi), allow(&[0, 1, 9]));
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, TimeValue::hm(13, 0), hi), [true; 10]);
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, TimeValue::hm(0, 15), TimeValue::hm(0, 45)), allow(&[1]));
+    assert_eq!((mask(&rt.state.t12, lo, hi), mask(&rt.state.t12, n_lo, n_hi)), (allow(&[2]), allow(&[2])));
+    assert_eq!(mask(&rt.state.t12, TimeValue::hm(13, 0), TimeValue::hm(14, 0)), [true; 10]);
+    enter(&mut rt, "t12-period", "a"); click(&mut rt, "t12-hour");
+    assert_eq!(mask(&rt.state.t12, lo, hi), allow(&[0, 1, 9]));
+    assert_eq!(mask(&rt.state.t12, TimeValue::hm(13, 0), hi), [true; 10]);
+    assert_eq!(mask(&rt.state.t12, TimeValue::hm(0, 15), TimeValue::hm(0, 45)), allow(&[1]));
     enter(&mut rt, "t12-hour", "1");
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, lo, hi), allow(&[0, 1]));
-    assert_eq!(time_disabled_digits(&rt.state, HourCycle::H12, TimeValue::hm(0, 15), TimeValue::hm(0, 45)), allow(&[2]));
+    assert_eq!(mask(&rt.state.t12, lo, hi), allow(&[0, 1]));
+    assert_eq!(mask(&rt.state.t12, TimeValue::hm(0, 15), TimeValue::hm(0, 45)), allow(&[2]));
+    // Empty PM-only 12:00..=12:59: typing `1` defaults period to AM, so `2` must stay enabled.
+    click(&mut rt, "noon-hour");
+    assert_eq!((rt.state.noon.is_pm(), mask(&rt.state.noon, n_lo, n_hi)), (None, allow(&[1])));
+    click(&mut rt, "tp-1");
+    assert_eq!((rt.state.noon.is_pm(), mask(&rt.state.noon, n_lo, n_hi)), (Some(false), allow(&[2])));
+    click(&mut rt, "tp-2");
+    assert_eq!((rt.state.noon.hour(), rt.state.noon.is_pm()), (Some(0), Some(false)));
+    for k in ["tp-3", "tp-0"] { click(&mut rt, k); }
+    enter(&mut rt, "noon-period", "p");
+    assert_eq!((rt.state.noon.hour(), rt.state.noon.is_pm(), rt.state.noon.value()), (Some(12), Some(true), TimeValue::hm(12, 30)));
 }
