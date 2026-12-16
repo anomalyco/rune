@@ -18,6 +18,7 @@ members = [
     "crates/rune-json",
     "crates/rune-media",
     "crates/rune-paint",
+    "crates/rune-patch",
     "crates/rune-present",
     "crates/rune-preview",
     "crates/rune-render",
@@ -182,6 +183,7 @@ rune-justify = { path = "crates/rune-justify" }
 rune-motion = { path = "crates/rune-motion" }
 rune-notify = { path = "crates/rune-notify" }
 rune-paint = { path = "crates/rune-paint" }
+rune-patch = { path = "crates/rune-patch" }
 rune-perf = { path = "crates/rune-perf" }
 rune-present = { path = "crates/rune-present" }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }

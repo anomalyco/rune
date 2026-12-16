@@ -2915,6 +2915,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-patch"
+version = "0.1.0"
+
+[[package]]
 name = "rune-perf"
 version = "0.1.0"
 dependencies = [
