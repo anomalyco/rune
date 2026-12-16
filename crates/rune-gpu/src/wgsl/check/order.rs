@@ -124,6 +124,46 @@ fn find_cycle_error(
     WgslError::at(span, format!("cyclic {what} declaration involving '{name}'"))
 }
 
+fn sort_decl_nodes(slice: &mut [DeclNode], ast: &Module) {
+    let lt = |a: DeclNode, b: DeclNode| {
+        let (ka, _, sa) = a.meta(ast);
+        let (kb, _, sb) = b.meta(ast);
+        (sa.start, sa.end, ka.tie_rank(), a.index()) < (sb.start, sb.end, kb.tie_rank(), b.index())
+    };
+    if slice.len() <= 20 {
+        for i in 1..slice.len() {
+            let mut j = i;
+            while j > 0 && lt(slice[j], slice[j - 1]) {
+                slice.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        return;
+    }
+    let sift_down = |s: &mut [DeclNode], mut root: usize, end: usize| {
+        loop {
+            let left = root * 2 + 1;
+            if left >= end {
+                break;
+            }
+            let right = left + 1;
+            let largest = if right < end && lt(s[left], s[right]) { right } else { left };
+            if !lt(s[root], s[largest]) {
+                break;
+            }
+            s.swap(root, largest);
+            root = largest;
+        }
+    };
+    for start in (0..slice.len() / 2).rev() {
+        sift_down(slice, start, slice.len());
+    }
+    for end in (2..=slice.len()).rev() {
+        slice.swap(0, end - 1);
+        sift_down(slice, 0, end - 1);
+    }
+}
+
 pub(super) fn resolve_module_declarations(
     ast: &mut Module,
     ctx: &mut CheckCtx,
@@ -135,12 +175,8 @@ pub(super) fn resolve_module_declarations(
     ordered_roots.extend((0..ast.aliases.len()).map(DeclNode::Alias));
     ordered_roots.extend((0..ast.structs.len()).map(DeclNode::Struct));
     // `(kind.tie_rank(), index)` is unique across every declaration, so ordering is strictly total
-    // and `small_sort_unstable_by` matches `sort_by_key` without monomorphizing `driftsort`.
-    rune_core::sort::small_sort_unstable_by(&mut ordered_roots, |&a, &b| {
-        let (ka, _, sa) = a.meta(ast);
-        let (kb, _, sb) = b.meta(ast);
-        (sa.start, sa.end, ka.tie_rank(), a.index()) < (sb.start, sb.end, kb.tie_rank(), b.index())
-    });
+    // and `sort_decl_nodes` matches `sort_by_key` without pulling in `rune_core` or `driftsort`.
+    sort_decl_nodes(&mut ordered_roots, ast);
 
     let mut nodes: HashMap<&str, usize> = HashMap::with_capacity(total);
     for (rank, &node) in ordered_roots.iter().enumerate() {

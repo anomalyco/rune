@@ -265,7 +265,7 @@ fn dynamic_buffer_offset_alignment_and_bounds_validation() {
 
 #[cfg(feature = "wgsl-compiler")]
 fn open_test_vulkan_device() -> Option<(exports::Device, exports::Queue)> {
-    crate::wgsl::register_runtime_hooks();
+    crate::register_wgsl_compiler();
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
     let adapter = rune_core::task::block_on(
         instance.request_adapter(&RequestAdapterOptions::default()),

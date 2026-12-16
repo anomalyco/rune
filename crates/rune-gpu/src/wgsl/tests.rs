@@ -4,6 +4,9 @@ use super::{
     parse_and_validate_with_caps, register_runtime_hooks, runtime_hooks, struct_layout,
 };
 
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
+
 const GPU_COMPUTE_SHADER: &str = r#"
 struct Params { size: vec2<u32>, time: f32, pad: f32 }
 @group(0) @binding(0) var<uniform> params: Params;
@@ -299,8 +302,8 @@ fn translates_custom_shaders_to_msl_hlsl_and_spirv_and_verifies_native_toolchain
                     let spv = compile_to_spv(src, &SpvOptions::default())
                         .unwrap_or_else(|e| panic!("{name}: compile_to_spv failed: {e}"));
                     assert!(spv.len() >= 10, "{name}: SPIR-V too short");
-                    assert_eq!(spv[0], crate::builtin_spv::SPIRV_MAGIC, "{name}: bad SPIR-V magic");
-                    assert_eq!(spv[1], crate::builtin_spv::SPIRV_VERSION_1_3, "{name}: bad SPIR-V version");
+                    assert_eq!(spv[0], SPIRV_MAGIC, "{name}: bad SPIR-V magic");
+                    assert_eq!(spv[1], SPIRV_VERSION_1_3, "{name}: bad SPIR-V version");
 
                     // Differential native toolchain validation when available on the host OS:
                     verify_spirv_with_spirv_val(name, &spv);
@@ -323,7 +326,45 @@ fn runtime_hooks_register_idempotently() {
     let hooks = runtime_hooks().expect("runtime hooks installed");
     let spv = (hooks.to_spv)(DOUBLE_COMPUTE_SHADER, &SpvOptions::default())
         .expect("hook to_spv succeeded");
-    assert_eq!(spv[0], crate::builtin_spv::SPIRV_MAGIC);
+    assert_eq!(spv[0], SPIRV_MAGIC);
+
+    let table = super::hooks::wgsl_hooks().expect("pure-data wgsl hook table installed");
+    assert!(!super::hooks::install_wgsl_hooks(table), "first hook install must win");
+    let parsed = (table.parse_msl)("double", DOUBLE_COMPUTE_SHADER).expect("hook parse_msl");
+    let msl_req = super::hooks::MslEmitRequest {
+        stage: super::hooks::HookShaderStage::Compute,
+        entry_point: None,
+        constants: &[],
+        bindings: &[],
+        immediates_buffer: None,
+    };
+    let msl = (table.emit_msl)(&parsed, &msl_req).expect("hook emit_msl");
+    assert!(!msl.source.is_empty() && !msl.function.is_empty() && msl.workgroup == [4, 1, 1]);
+    let wrong_stage =
+        super::hooks::MslEmitRequest { stage: super::hooks::HookShaderStage::Vertex, ..msl_req };
+    assert!(
+        (table.emit_msl)(&parsed, &wrong_stage)
+            .expect_err("missing vertex stage")
+            .contains("no single Vertex entry point")
+    );
+    let bogus: super::hooks::ParsedWgsl = Box::new(0u8);
+    assert!((table.emit_msl)(&bogus, &msl_req).is_err());
+    let hlsl_req = super::hooks::HlslEmitRequest {
+        source: DOUBLE_COMPUTE_SHADER,
+        entry_point: Some("main"),
+        resource_map: &[],
+        sampler_index_buffers: &[],
+        immediates_register: None,
+        constants: &[],
+    };
+    assert!(!(table.emit_hlsl)(&hlsl_req).expect("hook emit_hlsl").source.is_empty());
+    let spv_req = super::hooks::SpvEmitRequest {
+        source: DOUBLE_COMPUTE_SHADER,
+        constants: &[],
+        entry_point: None,
+    };
+    let hook_spv = (table.emit_spv)(&spv_req).expect("hook emit_spv");
+    assert_eq!(hook_spv.words[0], SPIRV_MAGIC);
 }
 
 pub(super) fn verify_spirv_with_spirv_val(label: &str, words: &[u32]) {
@@ -435,7 +476,8 @@ pub(super) fn verify_hlsl_with_fxc(label: &str, hlsl_src: &str, eps: &[(String, 
     for (entry, _stage, profile) in eps {
         let bytes = crate::dx12::shader::compile_hlsl_fxc(hlsl_src, entry, profile)
             .unwrap_or_else(|e| panic!("{label}::{entry} ({profile}) FXC failed: {e}\n--- HLSL ---\n{hlsl_src}"));
-        assert_eq!(&bytes[..4], crate::builtin_dxbc::DXBC_MAGIC);
+        const DXBC_MAGIC: &[u8; 4] = b"DXBC";
+        assert_eq!(&bytes[..4], DXBC_MAGIC);
     }
 }
 

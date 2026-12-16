@@ -12,6 +12,7 @@
 pub mod ast;
 pub mod check;
 pub mod hlsl;
+pub mod hooks;
 pub mod lexer;
 pub mod msl;
 pub mod parser;
@@ -166,11 +167,110 @@ pub struct WgslRuntimeHooks {
 
 static RUNTIME_HOOKS: OnceLock<WgslRuntimeHooks> = OnceLock::new();
 
+fn parse_msl_hook(label: &str, source: &str) -> Result<hooks::ParsedWgsl, String> {
+    let module = parse_and_validate_with_caps(source, WgslCapabilities::all())
+        .map_err(|e| format!("{label}: {e}"))?;
+    Ok(Box::new(module))
+}
+
+fn emit_msl_hook(
+    parsed: &hooks::ParsedWgsl,
+    req: &hooks::MslEmitRequest<'_>,
+) -> Result<hooks::MslEmitResponse, String> {
+    let module = parsed
+        .downcast_ref::<ValidatedModule>()
+        .ok_or_else(|| "unexpected Metal shader IR representation".to_owned())?;
+    let stage = match req.stage {
+        hooks::HookShaderStage::Vertex => WgslStage::Vertex,
+        hooks::HookShaderStage::Fragment => WgslStage::Fragment,
+        hooks::HookShaderStage::Compute => WgslStage::Compute,
+    };
+    let name = match req.entry_point {
+        Some(name) => name.to_owned(),
+        None => {
+            let mut eps = module.entry_points().iter().filter(|e| e.stage == stage);
+            match (eps.next(), eps.next()) {
+                (Some(ep), None) => ep.name.clone(),
+                _ => return Err(format!("no single {:?} entry point", req.stage)),
+            }
+        }
+    };
+    let mut opts = MslOptions {
+        immediates_buffer: req.immediates_buffer,
+        entry_point: Some(name.clone()),
+        ..Default::default()
+    };
+    for b in req.bindings {
+        opts.binding_map.insert(
+            (b.group, b.binding),
+            MslBindTarget {
+                buffer: b.buffer,
+                texture: b.texture,
+                sampler: b.sampler,
+                mutable: b.mutable,
+            },
+        );
+    }
+    for &(k, v) in req.constants {
+        opts.overrides.insert(k.to_owned(), v);
+    }
+    let out = msl::emit_msl(module, &opts).map_err(|e| format!("{name}: {e}"))?;
+    let (function, workgroup) = out
+        .entry_points
+        .first()
+        .map(|(n, _, wg)| (n.clone(), *wg))
+        .unwrap_or((name, [0; 3]));
+    Ok(hooks::MslEmitResponse { source: out.source, function, workgroup })
+}
+
+fn emit_hlsl_hook(req: &hooks::HlslEmitRequest<'_>) -> Result<hooks::HlslEmitResponse, String> {
+    let mut opts = HlslOptions {
+        entry_point: req.entry_point.map(str::to_owned),
+        immediates_register: req.immediates_register,
+        ..Default::default()
+    };
+    for &(k, v) in req.constants {
+        opts.overrides.insert(k.to_owned(), v);
+    }
+    for &(gb, sr) in req.resource_map {
+        opts.resource_map.insert(gb, sr);
+    }
+    for &(g, sr) in req.sampler_index_buffers {
+        opts.sampler_index_buffers.insert(g, sr);
+    }
+    compile_to_hlsl(req.source, &opts)
+        .map(|out| hooks::HlslEmitResponse { source: out.source })
+        .map_err(|e| e.to_string())
+}
+
+fn emit_spv_hook(req: &hooks::SpvEmitRequest<'_>) -> Result<hooks::SpvEmitResponse, String> {
+    let mut opts = SpvOptions {
+        entry_point: req.entry_point.map(str::to_owned),
+        ..Default::default()
+    };
+    for &(k, v) in req.constants {
+        opts.overrides.insert(k.to_owned(), v);
+    }
+    compile_to_spv(req.source, &opts)
+        .map(|words| hooks::SpvEmitResponse { words })
+        .map_err(|e| e.to_string())
+}
+
+fn install_builtin_hook_table() -> bool {
+    hooks::install_wgsl_hooks(hooks::WgslHookTable {
+        parse_msl: parse_msl_hook,
+        emit_msl: emit_msl_hook,
+        emit_hlsl: emit_hlsl_hook,
+        emit_spv: emit_spv_hook,
+    })
+}
+
 /// Registers the first-party zero-dependency `rune_gpu::wgsl` translator into the process-wide
 /// lazy `OnceLock` hook table (and installs the DX12 WGSL hook on Windows).
 pub fn register_runtime_hooks() -> bool {
+    let _ = install_builtin_hook_table();
     #[cfg(target_os = "windows")]
-    install_dx12_hook();
+    let _ = install_dx12_hook();
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     crate::metal::register_wgsl_compiler();
     RUNTIME_HOOKS
@@ -210,12 +310,9 @@ pub fn compile_wgsl_to_spirv(
     source: &str,
     constants: &[(&str, f64)],
 ) -> Option<Result<Vec<u32>, String>> {
-    let hooks = runtime_hooks()?;
-    let mut opts = SpvOptions::default();
-    for &(k, v) in constants {
-        opts.overrides.insert(k.to_owned(), v);
-    }
-    Some((hooks.to_spv)(source, &opts).map_err(|e| e.to_string()))
+    let table = hooks::wgsl_hooks_or_lazy()?;
+    let req = hooks::SpvEmitRequest { source, constants, entry_point: None };
+    Some((table.emit_spv)(&req).map(|resp| resp.words))
 }
 
 /// Builds [`HlslOptions`] seeded from a DX12 [`crate::dx12::shader::RootSignatureBindings`]
@@ -260,27 +357,6 @@ pub fn compile_to_hlsl_with_bindings(
 /// runtime WGSL compiler hook on the direct DX12 backend.
 #[cfg(target_os = "windows")]
 pub fn install_dx12_hook() -> bool {
-    use crate::dx12::shader::{
-        Dx12WgslCompilerHooks, RootSignatureBindings, ShaderStageKind, compile_hlsl_fxc,
-        register_wgsl_compiler,
-    };
-
-    fn compile_dx12(
-        source: &str,
-        entry_point: &str,
-        stage: ShaderStageKind,
-        bindings: &RootSignatureBindings,
-        constants: &[(&str, f64)],
-    ) -> Result<Vec<u8>, String> {
-        let hlsl = compile_to_hlsl_with_bindings(source, Some(entry_point), bindings, constants)
-            .map_err(|e| e.to_string())?;
-        let profile = match stage {
-            ShaderStageKind::Vertex => "vs_5_1",
-            ShaderStageKind::Fragment => "ps_5_1",
-            ShaderStageKind::Compute => "cs_5_1",
-        };
-        compile_hlsl_fxc(&hlsl.source, entry_point, profile).map_err(|e| e.to_string())
-    }
-
-    register_wgsl_compiler(Dx12WgslCompilerHooks { compile: compile_dx12 })
+    let _ = install_builtin_hook_table();
+    crate::dx12::shader::install_hook_bridge()
 }

@@ -538,7 +538,7 @@ fn vulkan_exports_write_texture_sampled_draw_and_readback() {
         TextureSampleType, TextureViewDescriptor, TextureViewDimension,
     };
 
-    crate::wgsl::register_runtime_hooks();
+    crate::register_wgsl_compiler();
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) = rune_core::task::block_on(
         instance.request_adapter(&RequestAdapterOptions::default()),
