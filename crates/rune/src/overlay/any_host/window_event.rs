@@ -3,6 +3,75 @@
 use super::*;
 
 impl OverlayCore {
+    /// Whether a native touch event should be delivered: `Started` and `Moved` require
+    /// `input_enabled`, while `Ended` and `Cancelled` still finish an active contact if input was
+    /// disabled mid-touch.
+    pub(in crate::overlay) fn accepts_touch(
+        phase: winit::event::TouchPhase,
+        input_enabled: bool,
+        touching: bool,
+    ) -> bool {
+        input_enabled
+            || (touching && matches!(phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled))
+    }
+
+    /// Routes a native touch event, claiming native pointer ownership while a contact is active,
+    /// ignoring new touches when input is disabled or injected input owns the pointer (while still
+    /// forwarding `Ended` / `Cancelled` when a contact is already active), cancelling the contact
+    /// if it starts a native window drag, and releasing ownership plus flushing deferred
+    /// input/cursor on end or cancel.
+    pub(in crate::overlay) fn handle_touch(&mut self, app: &mut dyn OverlayApp, touch: &winit::event::Touch) {
+        let is_end = matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled);
+        let input_enabled = self.options.input.resolved(self.interactive) != OverlayInput::None;
+        if !Self::accepts_touch(touch.phase, input_enabled && !self.pointer_owner.is_injected(), app.rt().touching()) {
+            return;
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved)
+            && let Some(window) = self.live_window()
+        {
+            crate::platform::wayland::pointer::note_window_motion(window, touch.location.x, touch.location.y);
+        }
+        let is_start = touch.phase == winit::event::TouchPhase::Started;
+        let is_edge = is_end || is_start;
+        app.touch(touch);
+        if is_start && app.rt().touching() {
+            let _ = self.pointer_owner.step(super::super::pointer_inject::OwnershipEvent::TouchStart);
+        }
+        if self.take_titlebar_action(app) {
+            if touch.phase != winit::event::TouchPhase::Cancelled {
+                let cancelled = winit::event::Touch { phase: winit::event::TouchPhase::Cancelled, ..*touch };
+                app.touch(&cancelled);
+            }
+            app.rt_mut().cancel_pointer();
+            let rt = app.rt();
+            self.apply_input(rt);
+            self.apply_cursor(rt);
+        } else {
+            self.begin_drag_out(app.rt_mut());
+        }
+        if is_end {
+            self.step_position_owner(input::PositionEvent::LeftReleased);
+        }
+        self.dirty = true;
+        if !(is_edge && self.dispatch_immediate_pointer(app)) {
+            self.release_frame_hold();
+        }
+        if is_end {
+            if !app.rt().touching() && !self.pointer_owner.is_injected() {
+                let ev = if app.rt().any_button_down() {
+                    super::super::pointer_inject::OwnershipEvent::TouchEnd
+                } else {
+                    super::super::pointer_inject::OwnershipEvent::Reset
+                };
+                let _ = self.pointer_owner.step(ev);
+            }
+            let rt = app.rt();
+            self.apply_input(rt);
+            self.apply_cursor(rt);
+        }
+    }
+
     /// Routes one window event `AnyHost::window_event` passed on after its focus, theme and
     /// geometry handling; `input_enabled` is whether the overlay takes pointer input now.
     pub(super) fn route_window_input(
@@ -155,29 +224,8 @@ impl OverlayCore {
                     core.release_frame_hold();
                 }
             }
-            WindowEvent::Touch(touch) if input_enabled => {
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved)
-                    && let Some(window) = core.live_window()
-                {
-                    crate::platform::wayland::pointer::note_window_motion(window, touch.location.x, touch.location.y);
-                }
-                let is_edge = matches!(
-                    touch.phase,
-                    winit::event::TouchPhase::Started
-                        | winit::event::TouchPhase::Ended
-                        | winit::event::TouchPhase::Cancelled
-                );
-                app.touch(&touch);
-                core.take_titlebar_action(app);
-                core.begin_drag_out(app.rt_mut());
-                if matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled) {
-                    core.step_position_owner(input::PositionEvent::LeftReleased);
-                }
-                core.dirty = true;
-                if !(is_edge && core.dispatch_immediate_pointer(app)) {
-                    core.release_frame_hold();
-                }
+            WindowEvent::Touch(touch) if Self::accepts_touch(touch.phase, input_enabled, app.rt().touching()) => {
+                core.handle_touch(app, &touch);
             }
             WindowEvent::ModifiersChanged(m) => {
                 if app.modifiers(&mut core.mods, m.state()) {

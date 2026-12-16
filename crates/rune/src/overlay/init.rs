@@ -181,6 +181,8 @@ impl OverlayCore {
             #[cfg(test)]
             test_window_backing: false,
             #[cfg(test)]
+            test_window_drag_fail: false,
+            #[cfg(test)]
             test_window_drags: 0,
             #[cfg(test)]
             test_activation_source: None,
