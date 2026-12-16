@@ -152,7 +152,7 @@ mod tar_zst_fixtures {
     use super::*;
     #[cfg(any(target_os = "macos", windows))]
     pub(super) fn pack_and_hash(src: &std::path::Path, out: &std::path::Path) -> (Vec<u8>, String) {
-        use sha2::{Digest as _, Sha256};
+        use rune_sha::Sha256;
         crate::tar_zst::pack_dir(src, out, &crate::tar_zst::PackOptions::default()).unwrap();
         let bytes = std::fs::read(out).unwrap();
         let sha = Sha256::digest(&bytes)

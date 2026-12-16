@@ -22,9 +22,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use rune_sha::Sha256;
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::retry_on_intr;
-use sha2::{Digest as _, Sha256};
 
 use crate::engine::UpdateEngine;
 use crate::feed::FeedCandidate;

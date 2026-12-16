@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 use crate::config::UpdaterConfig;
 use crate::feed::{CheckCtx, Feed, FeedCandidate, FeedOutcome};
@@ -47,7 +47,7 @@ impl Feed for FixedFeed {
 fn sha256_of(bytes: &[u8]) -> Checksum {
     let mut h = Sha256::new();
     h.update(bytes);
-    Checksum::Sha256(h.finalize().into())
+    Checksum::Sha256(h.finalize())
 }
 
 #[test]

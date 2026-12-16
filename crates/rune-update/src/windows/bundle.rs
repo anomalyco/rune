@@ -10,8 +10,8 @@ use std::os::windows::{
 use std::path::Path;
 use std::{fs, io};
 
+use rune_sha::Sha256;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
     Storage::FileSystem::{

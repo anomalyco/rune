@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 use crate::config::UpdaterConfig;
 use crate::engine::UpdateEngine;
@@ -36,7 +36,7 @@ use crate::trust::SignatureMode;
 use super::loopback_server::{FaultBehavior, LoopbackFaultServer};
 
 fn sha256_of(bytes: &[u8]) -> Checksum {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let digest: [u8; 32] = Sha256::digest(bytes);
     Checksum::Sha256(digest)
 }
 

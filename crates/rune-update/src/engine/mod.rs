@@ -726,8 +726,7 @@ fn derive_rollout_bucket(app_slug: &str, bundle_id: &str) -> u8 {
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     {
-        use sha2::Digest as _;
-        let mut h = sha2::Sha256::new();
+        let mut h = rune_sha::Sha256::new();
         h.update(nanos.to_le_bytes());
         h.update(pid.to_le_bytes());
         h.update(salt.to_le_bytes());
