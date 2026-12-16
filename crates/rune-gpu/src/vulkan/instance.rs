@@ -284,9 +284,9 @@ impl VulkanInstance {
         let surface_loader = extensions
             .contains(&khr::surface::NAME)
             .then(|| khr::surface::Instance::new(&entry, &raw));
-        let get_props2_loader = (api_version < vk::API_VERSION_1_1
-            && extensions.contains(&khr::get_physical_device_properties2::NAME))
-        .then(|| khr::get_physical_device_properties2::Instance::new(&entry, &raw));
+        let get_props2_loader = extensions
+            .contains(&khr::get_physical_device_properties2::NAME)
+            .then(|| khr::get_physical_device_properties2::Instance::new(&entry, &raw));
         let debug_utils_loader = extensions
             .contains(&ext::debug_utils::NAME)
             .then(|| ext::debug_utils::Instance::new(&entry, &raw));
@@ -395,7 +395,7 @@ fn enumerate_instance_extensions(
 /// Pure extension filter used both by the normal loader path and direct-driver loading.
 pub(crate) fn filter_desired_instance_extensions(
     available: &[vk::ExtensionProperties],
-    api_version: u32,
+    _api_version: u32,
     flags: InstanceFlags,
 ) -> Vec<&'static CStr> {
     let has = |target: &CStr| {
@@ -406,7 +406,11 @@ pub(crate) fn filter_desired_instance_extensions(
         })
     };
 
-    let mut desired: Vec<&'static CStr> = vec![khr::surface::NAME, ext::swapchain_colorspace::NAME];
+    let mut desired: Vec<&'static CStr> = vec![
+        khr::surface::NAME,
+        ext::swapchain_colorspace::NAME,
+        khr::get_physical_device_properties2::NAME,
+    ];
     #[cfg(target_os = "linux")]
     {
         desired.push(khr::wayland_surface::NAME);
@@ -416,9 +420,6 @@ pub(crate) fn filter_desired_instance_extensions(
     #[cfg(target_os = "android")]
     {
         desired.push(khr::android_surface::NAME);
-    }
-    if api_version < vk::API_VERSION_1_1 {
-        desired.push(khr::get_physical_device_properties2::NAME);
     }
     if flags.intersects(InstanceFlags::DEBUG | InstanceFlags::VALIDATION) {
         desired.push(ext::debug_utils::NAME);

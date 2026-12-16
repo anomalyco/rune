@@ -133,6 +133,39 @@ fn query_pci_bus_id_uses_khr_loader_pre_1_1_and_handles_missing_loader_or_extens
 }
 
 #[test]
+fn vulkan_1_3_instance_enables_khr_props2_and_queries_vulkan_1_0_device_via_khr() {
+    let mut ext_prop = vk::ExtensionProperties::default();
+    let name_bytes = khr::get_physical_device_properties2::NAME.to_bytes_with_nul();
+    for (dst, &src) in ext_prop.extension_name.iter_mut().zip(name_bytes) {
+        *dst = src as c_char;
+    }
+
+    let enabled = filter_desired_instance_extensions(
+        &[ext_prop],
+        vk::API_VERSION_1_3,
+        InstanceFlags::empty(),
+    );
+    assert!(
+        enabled.contains(&khr::get_physical_device_properties2::NAME),
+        "Vulkan 1.3 instance must still enable VK_KHR_get_physical_device_properties2 when advertised",
+    );
+
+    let device_api_version = vk::API_VERSION_1_0.min(vk::API_VERSION_1_3);
+    let mut khr_called = false;
+    let id = query_pci_bus_id_with(
+        true,
+        device_api_version,
+        |_| panic!("core 1.1 path must not run for a Vulkan 1.0 device on a 1.3 instance"),
+        Some(props2_query(|props2| {
+            khr_called = true;
+            write_pci_bus_info(props2, 0, 1, 0, 0);
+        })),
+    );
+    assert!(khr_called);
+    assert_eq!(id, "0000:01:00.0");
+}
+
+#[test]
 fn pick_selects_compositor_nvidia_dgpu_over_amd_igpu_using_queried_pci_bus_id() {
     let nvidia_pci = query_pci_bus_id_with(
         true,
