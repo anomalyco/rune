@@ -111,11 +111,12 @@ impl EagerCullViewport {
         if ord == 0
             || (ord_u32 >= self.active_start && ord_u32 < self.active_end)
             || self.pinned_children.binary_search(&ord_u32).is_ok()
+            || self.revealed_rows.binary_search(&ord_u32).is_ok()
         {
             return None;
         }
-        // Extend across consecutive unpinned offscreen rows up to the active window, the next
-        // pinned row, or the end of the list.
+        // Extend across consecutive unpinned, unrevealed offscreen rows up to the active window,
+        // the next pinned or revealed row, or the end of the list.
         let stop_ord = if ord_u32 < self.active_start {
             self.active_start as usize
         } else {
@@ -126,7 +127,12 @@ impl EagerCullViewport {
             .pinned_children
             .get(next_pin_pos)
             .map_or(stop_ord, |&p| (p as usize).min(stop_ord));
-        let end_ord = pin_stop.min(rows.len());
+        let next_rev_pos = self.revealed_rows.partition_point(|&r| r <= ord_u32);
+        let rev_stop = self
+            .revealed_rows
+            .get(next_rev_pos)
+            .map_or(pin_stop, |&r| (r as usize).min(pin_stop));
+        let end_ord = rev_stop.min(rows.len());
         if end_ord <= ord {
             return None;
         }

@@ -314,6 +314,44 @@ impl RuntimeCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prune_revealed_rows(
+        &mut self,
+        entry: &mut EagerCullViewport,
+        rows: &[RowSpan],
+        band_start: usize,
+        band_end: usize,
+        ret_start: usize,
+        ret_end: usize,
+        park: bool,
+    ) -> bool {
+        if entry.revealed_rows.is_empty() {
+            return false;
+        }
+        let row_count = rows.len();
+        let mut revealed = std::mem::take(&mut entry.revealed_rows);
+        let pinned = &entry.pinned_children;
+        let mut released = false;
+        revealed.retain(|&ord_u32| {
+            let k = ord_u32 as usize;
+            if k >= row_count
+                || ord_u32 == 0
+                || pinned.binary_search(&ord_u32).is_ok()
+                || (k >= band_start && k < band_end)
+            {
+                return false;
+            }
+            if k >= ret_start && k < ret_end {
+                return true;
+            }
+            let r = rows[k];
+            released |= self.release_row_in_place(r.start as usize, r.end as usize, park);
+            false
+        });
+        entry.revealed_rows = revealed;
+        released
+    }
+
     fn release_row_in_place(&mut self, row_start: usize, row_end: usize, park: bool) -> bool {
         let has_live_desc = self.tree.nodes[(row_start + 1)..row_end]
             .iter()
@@ -502,7 +540,8 @@ impl RuntimeCore {
                 .scrolls
                 .get(&entry.vp_id)
                 .map_or(0.0, |s| s.offset.max(0.0) as f32);
-            if !entry.needs_materialize(cur_scroll_y, cur_vp_h) {
+            let needs_mat = entry.needs_materialize(cur_scroll_y, cur_vp_h);
+            if !needs_mat && entry.revealed_rows.is_empty() {
                 continue;
             }
 
@@ -528,11 +567,27 @@ impl RuntimeCore {
             let row_count = rows.len();
             let raw_y0 = cur_scroll_y - entry.list_top;
             let raw_y1 = raw_y0 + cur_vp_h;
+            let ret_pad = cur_vp_h * RELEASE_VIEWPORTS;
+            let (ret_start, ret_end) = row_range(
+                &rows,
+                &self.tree.nodes,
+                (raw_y0 - ret_pad).max(0.0),
+                (raw_y1 + ret_pad).max(0.0),
+            );
+            if !needs_mat {
+                let band_start = (entry.active_start as usize).min(row_count);
+                let band_end = (entry.active_end as usize).min(row_count).max(band_start);
+                let park = can_park_epoch && self.text.text_epoch() == epoch_before;
+                any_released |= self.prune_revealed_rows(
+                    entry, &rows, band_start, band_end, ret_start, ret_end, park,
+                );
+                continue;
+            }
+
             let vis_y0 = raw_y0.max(0.0);
             let vis_y1 = raw_y1.max(vis_y0);
             let mand_pad = cur_vp_h * MANDATORY_OVERSCAN_VIEWPORTS;
             let mat_pad = cur_vp_h * OVERSCAN_VIEWPORTS;
-            let ret_pad = cur_vp_h * RELEASE_VIEWPORTS;
             let mat_y0_target = (raw_y0 - mat_pad).max(0.0);
             let mat_y1_target = (raw_y1 + mat_pad).max(0.0);
 
@@ -544,12 +599,6 @@ impl RuntimeCore {
             );
             let (mat_start, mat_end) =
                 row_range(&rows, &self.tree.nodes, mat_y0_target, mat_y1_target);
-            let (ret_start, ret_end) = row_range(
-                &rows,
-                &self.tree.nodes,
-                (raw_y0 - ret_pad).max(0.0),
-                (raw_y1 + ret_pad).max(0.0),
-            );
 
             // Clamp the previous active band to `entry.mat_y0..entry.mat_y1` so any overscan rows
             // previously trimmed at idle rest outside the contiguous band are never treated as live.
@@ -650,27 +699,10 @@ impl RuntimeCore {
             };
 
             if !entry.revealed_rows.is_empty() {
-                let mut revealed = std::mem::take(&mut entry.revealed_rows);
-                let pinned = &entry.pinned_children;
                 let park_revealed = can_park_epoch && self.text.text_epoch() == epoch_before;
-                revealed.retain(|&ord_u32| {
-                    let k = ord_u32 as usize;
-                    if k >= row_count
-                        || ord_u32 == 0
-                        || pinned.binary_search(&ord_u32).is_ok()
-                        || (k >= band_start && k < band_end)
-                    {
-                        return false;
-                    }
-                    if k >= ret_start && k < ret_end {
-                        return true;
-                    }
-                    let r = rows[k];
-                    any_released |=
-                        self.release_row_in_place(r.start as usize, r.end as usize, park_revealed);
-                    false
-                });
-                entry.revealed_rows = revealed;
+                any_released |= self.prune_revealed_rows(
+                    entry, &rows, band_start, band_end, ret_start, ret_end, park_revealed,
+                );
             }
 
             entry.viewport_h = cur_vp_h;

@@ -504,3 +504,78 @@ fn idle_rest_excludes_pinned_row_zero_and_clears_revealed_rows() {
         e.active_start,
     );
 }
+#[test]
+fn reveal_redirected_within_overscan_releases_old_reveal_and_splits_offscreen_run() {
+    let count = 400usize;
+    let vp_h = 340.0_f32;
+    let (mut culled, _reference) = paired_runtimes(make_list_state(count), (960.0, vp_h));
+    let vp_id = viewport_id(&culled);
+    let unlimited = Duration::from_secs(60);
+
+    let (prev_start, prev_end) = {
+        let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+        (e.active_start, e.active_end)
+    };
+
+    // Reveal row 300 while scrolled at row 0.
+    culled
+        .core_mut()
+        .materialize_deferred_for_reveal(None, "row-300", None);
+    assert!(
+        !node_by_key(&culled, "title-300").deferred_offscreen()
+            && node_by_key(&culled, "title-300").text_layout().is_some()
+    );
+
+    let (idx_290, idx_300) = {
+        let nodes = &culled.core().tree.nodes;
+        let find = |k: &str| nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+        let (i290, i299, i300, i301) = (find("row-290"), find("row-299"), find("row-300"), find("row-301"));
+        let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+        assert_eq!(e.revealed_rows, vec![300]);
+        // `unpinned_offscreen_run_at` must exclude the revealed row at both start and interior.
+        assert_eq!(e.unpinned_offscreen_run_at(nodes, i300), None);
+        let before = e
+            .unpinned_offscreen_run_at(nodes, i290)
+            .expect("deferred run starting before revealed row 300");
+        assert_eq!(before, (i290, super::subtree_end(nodes, i299)));
+        assert!(before.1 <= i300);
+        let after = e
+            .unpinned_offscreen_run_at(nodes, i301)
+            .expect("deferred run starting after revealed row 300");
+        assert_eq!(after.0, i301);
+        (i290, i300)
+    };
+
+    // Redirect scroll to row 5 (y = 170), strictly inside the existing 1.0 vp overscan band
+    // where `needs_materialize` is false: row 300 must still be released without spinning wakes.
+    let row5_y = 5.0 * ROW_H;
+    assert!(
+        !culled.core().commit.eager_scroll_cull.viewports()[0].needs_materialize(row5_y, vp_h),
+        "row 5 must stay inside existing overscan trigger margin",
+    );
+    culled
+        .core_mut()
+        .scroll
+        .scrolls
+        .entry(vp_id)
+        .or_default()
+        .offset = f64::from(row5_y);
+    let materialized = culled
+        .core_mut()
+        .materialize_eager_scroll_culls_within(unlimited, usize::MAX);
+    assert!(!materialized);
+
+    let title300 = node_by_key(&culled, "title-300");
+    assert!(
+        title300.deferred_offscreen() && title300.text_layout().is_none(),
+        "row 300 must be released when redirected to row 5 inside existing overscan",
+    );
+    let nodes = &culled.core().tree.nodes;
+    let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+    assert!(e.revealed_rows.is_empty());
+    assert_eq!((e.active_start, e.active_end), (prev_start, prev_end));
+    let merged = e
+        .unpinned_offscreen_run_at(nodes, idx_290)
+        .expect("offscreen run must merge past released row 300");
+    assert!(merged.1 > idx_300);
+}
