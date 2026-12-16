@@ -497,3 +497,45 @@ fn linux_follow_symlinks_watches_linked_dir_and_skips_cycles() {
         has_file_name(ev, "later.ts")
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_rename_over_watched_dir_relocates_subtree_and_detaches_target() {
+    let tmp = TempDir::new("linux-rename-overwrite");
+    let root = tmp.path();
+    let src = root.join("src");
+    let src_nested = src.join("nested");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src_nested).expect("mkdir src/nested");
+    fs::create_dir(&dst).expect("mkdir dst");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(move |event| {
+        tx.send(event).ok();
+    })
+    .expect("create watcher");
+    watcher
+        .watch(root, RecursiveMode::Recursive)
+        .expect("watch root");
+
+    fs::rename(&src, &dst).expect("rename src over empty dst");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Rename
+            && ev.paths.len() == 2
+            && ev.paths[0].ends_with("src")
+            && ev.paths[1].ends_with("dst")
+    });
+
+    fs::write(dst.join("nested/after.txt"), "ok").expect("write dst/nested/after.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        assert!(
+            !ev.paths.iter().any(|p| p.ends_with("src/nested/after.txt")),
+            "received stale source path after rename overwrite: {ev:?}"
+        );
+        assert!(
+            !(ev.kind.is_remove() && ev.paths.iter().any(|p| p.ends_with("dst"))),
+            "received stale remove from overwritten target directory: {ev:?}"
+        );
+        ev.paths.iter().any(|p| p.ends_with("dst/nested/after.txt"))
+    });
+}

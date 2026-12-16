@@ -338,62 +338,139 @@ impl WatchTable {
         }
     }
 
-    /// Updates cached alias paths for `from` and all descendant watches after an intra-tree
-    /// directory rename to `to`. Returns `true` if at least one watch alias was updated.
-    pub(super) fn rename_subtree(&mut self, from: &Path, to: &Path) -> bool {
-        if from == to {
-            return self.path_to_wd.contains_key(to);
-        }
-        let mut updates: Vec<(libc::c_int, PathBuf, PathBuf)> = Vec::new();
+    /// Relocates watch aliases matching `from_paths` (registered at or before `move_generation`)
+    /// onto recursive `targets` after a paired directory rename, detaching non-root aliases
+    /// displaced at or under `targets` and retiring the old source aliases (including aliases
+    /// matching explicit entries in `self.roots`, without removing those root records) at
+    /// `move_generation`.
+    ///
+    /// Returns recursive destination paths to register via [`Self::register_recursive_tree`] when
+    /// no recursive source alias matched any `from_paths` root directly.
+    pub(super) fn relocate_moved_subtree(
+        &mut self,
+        inotify_fd: RawFd,
+        from_paths: &[PathBuf],
+        targets: &[(PathBuf, bool)],
+        move_generation: u64,
+    ) -> Vec<PathBuf> {
+        let mut seen_sources: HashSet<(libc::c_int, PathBuf)> = HashSet::new();
+        let mut source_wds: Vec<(libc::c_int, PathBuf)> = Vec::new();
+        let mut had_recursive_source = false;
         for (&wd, info) in &self.wds {
             for alias in &info.aliases {
-                if let Ok(rel) = alias.path.strip_prefix(from) {
-                    let next = if rel.as_os_str().is_empty() {
-                        to.to_path_buf()
-                    } else {
-                        to.join(rel)
-                    };
-                    updates.push((wd, alias.path.clone(), next));
+                if alias.generation > move_generation {
+                    continue;
+                }
+                for from_path in from_paths {
+                    if let Ok(rel) = alias.path.strip_prefix(from_path) {
+                        if alias.recursive && rel.as_os_str().is_empty() {
+                            had_recursive_source = true;
+                        }
+                        let key = (wd, rel.to_path_buf());
+                        if seen_sources.insert(key.clone()) {
+                            source_wds.push(key);
+                        }
+                    }
                 }
             }
         }
-        let moved_any = !updates.is_empty();
-        for (wd, old_path, new_path) in updates {
-            if self.path_to_wd.get(&old_path) == Some(&wd) {
-                self.path_to_wd.remove(&old_path);
+
+        let mut attachments: Vec<(libc::c_int, PathBuf)> = Vec::new();
+        let mut preserved: HashSet<(libc::c_int, PathBuf)> = HashSet::new();
+        for (to_path, is_recursive) in targets {
+            if !*is_recursive {
+                continue;
             }
-            if let Some(info) = self.wds.get_mut(&wd) {
-                let mut seen = false;
-                for alias in &mut info.aliases {
-                    if alias.path == old_path {
-                        alias.path = new_path.clone();
-                    }
+            for (wd, rel) in &source_wds {
+                let dest = if rel.as_os_str().is_empty() {
+                    to_path.clone()
+                } else {
+                    to_path.join(rel)
+                };
+                if preserved.insert((*wd, dest.clone())) {
+                    attachments.push((*wd, dest));
                 }
-                info.aliases.retain(|alias| {
-                    if alias.path == new_path {
-                        let keep = !seen;
-                        seen = true;
-                        keep
-                    } else {
-                        true
-                    }
-                });
             }
-            self.path_to_wd.insert(new_path, wd);
         }
-        moved_any
+
+        let mut displaced: Vec<(libc::c_int, PathBuf)> = Vec::new();
+        for (&wd, info) in &self.wds {
+            for alias in &info.aliases {
+                if targets.iter().any(|(to_path, _)| alias.path.starts_with(to_path))
+                    && !self.roots.contains_key(&alias.path)
+                    && !preserved.contains(&(wd, alias.path.clone()))
+                {
+                    displaced.push((wd, alias.path.clone()));
+                }
+            }
+        }
+        for (wd, path) in displaced {
+            self.detach_alias(inotify_fd, wd, &path);
+        }
+
+        if !attachments.is_empty() {
+            self.next_generation = self.next_generation.max(move_generation).wrapping_add(1);
+            let cur_gen = self.next_generation;
+            for (wd, dest) in attachments {
+                if let Some(&old_wd) = self.path_to_wd.get(&dest)
+                    && old_wd != wd
+                {
+                    self.detach_alias(inotify_fd, old_wd, &dest);
+                }
+                let info = self.wds.entry(wd).or_default();
+                if let Some(existing) = info.aliases.iter_mut().find(|a| a.path == dest) {
+                    existing.recursive = true;
+                    existing.generation = cur_gen;
+                } else {
+                    info.aliases.push(WatchAlias {
+                        path: dest.clone(),
+                        recursive: true,
+                        generation: cur_gen,
+                    });
+                }
+                self.path_to_wd.insert(dest, wd);
+            }
+        }
+
+        for from_path in from_paths {
+            self.retire_subtree_inner(inotify_fd, from_path, move_generation, true);
+        }
+
+        if had_recursive_source {
+            Vec::new()
+        } else {
+            targets
+                .iter()
+                .filter_map(|(to_path, is_recursive)| is_recursive.then(|| to_path.clone()))
+                .collect()
+        }
     }
 
     /// Removes non-root watch aliases for a directory moved outside watched roots (and its
     /// descendants registered at or before `move_generation`), calling `inotify_rm_watch` when a
     /// descriptor has no remaining aliases.
-    pub(super) fn retire_subtree(&mut self, inotify_fd: RawFd, moved_dir: &Path, move_generation: u64) {
+    pub(super) fn retire_subtree(
+        &mut self,
+        inotify_fd: RawFd,
+        moved_dir: &Path,
+        move_generation: u64,
+    ) {
+        self.retire_subtree_inner(inotify_fd, moved_dir, move_generation, false);
+    }
+
+    fn retire_subtree_inner(
+        &mut self,
+        inotify_fd: RawFd,
+        moved_dir: &Path,
+        move_generation: u64,
+        include_roots: bool,
+    ) {
         let mut to_detach: Vec<(libc::c_int, PathBuf)> = Vec::new();
         for (&wd, info) in &self.wds {
             for alias in &info.aliases {
                 if alias.path.starts_with(moved_dir)
                     && alias.generation <= move_generation
-                    && !self.roots.contains_key(&alias.path)
+                    && (include_roots || !self.roots.contains_key(&alias.path))
                 {
                     to_detach.push((wd, alias.path.clone()));
                 }
@@ -475,4 +552,202 @@ fn is_ignorable_watch_error(err: &Error, follow_symlinks: bool) -> bool {
                 || code == libc::ENOTDIR
                 || (follow_symlinks && code == libc::ELOOP)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn insert_alias(
+        table: &mut WatchTable,
+        wd: libc::c_int,
+        path: &str,
+        recursive: bool,
+        generation: u64,
+    ) {
+        let owned = PathBuf::from(path);
+        table.wds.entry(wd).or_default().aliases.push(WatchAlias {
+            path: owned.clone(),
+            recursive,
+            generation,
+        });
+        table.path_to_wd.insert(owned, wd);
+    }
+
+    #[test]
+    fn relocate_moved_subtree_detaches_displaced_preserves_newer_and_handles_aliases() {
+        let mut table = WatchTable::new(false);
+        table.roots.insert(PathBuf::from("/r"), RecursiveMode::Recursive);
+        table.roots.insert(PathBuf::from("/r/pinned"), RecursiveMode::NonRecursive);
+        insert_alias(&mut table, 1, "/r/src", true, 1);
+        insert_alias(&mut table, 2, "/r/src/child", true, 2);
+        insert_alias(&mut table, 3, "/r/dst", true, 3);
+        insert_alias(&mut table, 4, "/r/dst/stale", true, 4);
+        insert_alias(&mut table, 5, "/r/src/recreated", true, 10);
+        table.next_generation = 10;
+
+        let to_register = table.relocate_moved_subtree(
+            -1,
+            &[PathBuf::from("/r/src")],
+            &[(PathBuf::from("/r/dst"), true)],
+            4,
+        );
+        assert!(to_register.is_empty());
+        assert!(!table.has_watch_path(Path::new("/r/src")));
+        assert!(!table.has_watch_path(Path::new("/r/src/child")));
+        assert!(!table.has_watch_path(Path::new("/r/dst/stale")));
+        assert!(!table.wds.contains_key(&3));
+        assert!(!table.wds.contains_key(&4));
+        assert_eq!(table.resolve_targets(1, OsStr::new("f")), vec![(PathBuf::from("/r/dst/f"), true)]);
+        assert_eq!(
+            table.resolve_targets(2, OsStr::new("g")),
+            vec![(PathBuf::from("/r/dst/child/g"), true)]
+        );
+        assert!(table.wds[&1].aliases.iter().all(|a| a.generation > 4));
+        assert!(table.wds[&2].aliases.iter().all(|a| a.generation > 4));
+        // A newer-generation watch at the old path is neither moved nor retired.
+        assert_eq!(table.path_to_wd.get(Path::new("/r/src/recreated")), Some(&5));
+        assert!(!table.has_watch_path(Path::new("/r/dst/recreated")));
+
+        // Self-rename preserves the existing descriptor instead of detaching its only alias.
+        let move_gen = table.generation();
+        let to_register = table.relocate_moved_subtree(
+            -1,
+            &[PathBuf::from("/r/dst")],
+            &[(PathBuf::from("/r/dst"), true)],
+            move_gen,
+        );
+        assert!(to_register.is_empty());
+        assert_eq!(table.path_to_wd.get(Path::new("/r/dst")), Some(&1));
+        assert!(table.wds[&1].aliases.iter().all(|a| a.generation > move_gen));
+
+        // Moving into a non-recursive target retires the source and leaves an explicit root intact.
+        insert_alias(&mut table, 6, "/r/pinned", false, 20);
+        insert_alias(&mut table, 7, "/r/moving", true, 21);
+        table.next_generation = 21;
+        let to_register = table.relocate_moved_subtree(
+            -1,
+            &[PathBuf::from("/r/moving")],
+            &[(PathBuf::from("/r/pinned"), false)],
+            21,
+        );
+        assert!(to_register.is_empty());
+        assert!(!table.wds.contains_key(&7));
+        assert_eq!(table.path_to_wd.get(Path::new("/r/pinned")), Some(&6));
+
+        // Multi-alias move updates one watch descriptor across all recursive destination aliases.
+        insert_alias(&mut table, 8, "/a/s", true, 22);
+        insert_alias(&mut table, 8, "/b/s", true, 22);
+        table.next_generation = 22;
+        let to_register = table.relocate_moved_subtree(
+            -1,
+            &[PathBuf::from("/a/s"), PathBuf::from("/b/s")],
+            &[(PathBuf::from("/a/t"), true), (PathBuf::from("/b/t"), true)],
+            22,
+        );
+        assert!(to_register.is_empty());
+        assert!(!table.has_watch_path(Path::new("/a/s")));
+        assert!(!table.has_watch_path(Path::new("/b/s")));
+        assert_eq!(table.path_to_wd.get(Path::new("/a/t")), Some(&8));
+        assert_eq!(table.path_to_wd.get(Path::new("/b/t")), Some(&8));
+
+        // An unwatched source returns only recursive destination paths for tree registration.
+        let to_register = table.relocate_moved_subtree(
+            -1,
+            &[PathBuf::from("/unwatched/dir")],
+            &[
+                (PathBuf::from("/r/new_rec"), true),
+                (PathBuf::from("/r/new_flat"), false),
+            ],
+            23,
+        );
+        assert_eq!(to_register, vec![PathBuf::from("/r/new_rec")]);
+    }
+
+    #[test]
+    fn relocate_moved_subtree_requests_registration_without_recursive_source_root() {
+        let mut table = WatchTable::new(false);
+        table.roots.insert(PathBuf::from("/r"), RecursiveMode::Recursive);
+        table.roots.insert(PathBuf::from("/flat/src"), RecursiveMode::NonRecursive);
+        insert_alias(&mut table, 1, "/flat/src", false, 1);
+        table.next_generation = 1;
+
+        let to_register = table.relocate_moved_subtree(
+            -1,
+            &[PathBuf::from("/flat/src")],
+            &[(PathBuf::from("/r/dst"), true), (PathBuf::from("/flat/dst"), false)],
+            1,
+        );
+        assert_eq!(to_register, vec![PathBuf::from("/r/dst")]);
+        assert!(!table.has_watch_path(Path::new("/flat/src")));
+        assert_eq!(
+            table.resolve_targets(1, OsStr::new("f")),
+            vec![(PathBuf::from("/r/dst/f"), true)]
+        );
+        assert_eq!(table.roots.get(Path::new("/flat/src")), Some(&RecursiveMode::NonRecursive));
+
+        // Watching only a recursive descendant (not the moved root itself) still needs a walk.
+        insert_alias(&mut table, 2, "/flat/partial/child", true, 5);
+        table.next_generation = 5;
+        let to_register = table.relocate_moved_subtree(
+            -1,
+            &[PathBuf::from("/flat/partial")],
+            &[(PathBuf::from("/r/partial_dst"), true)],
+            5,
+        );
+        assert_eq!(to_register, vec![PathBuf::from("/r/partial_dst")]);
+        assert!(!table.has_watch_path(Path::new("/flat/partial/child")));
+        assert_eq!(
+            table.resolve_targets(2, OsStr::new("g")),
+            vec![(PathBuf::from("/r/partial_dst/child/g"), true)]
+        );
+    }
+
+    #[test]
+    fn relocate_moved_subtree_detaches_explicit_root_source_aliases() {
+        let mut table = WatchTable::new(false);
+        table.roots.insert(PathBuf::from("/r"), RecursiveMode::Recursive);
+        table.roots.insert(PathBuf::from("/r/src"), RecursiveMode::Recursive);
+        table.roots.insert(PathBuf::from("/r/src/sub"), RecursiveMode::NonRecursive);
+        insert_alias(&mut table, 1, "/r/src", true, 1);
+        insert_alias(&mut table, 2, "/r/src/sub", true, 1);
+        table.next_generation = 1;
+
+        let to_register = table.relocate_moved_subtree(
+            -1,
+            &[PathBuf::from("/r/src")],
+            &[(PathBuf::from("/r/dst"), true)],
+            1,
+        );
+        assert!(to_register.is_empty());
+        assert!(!table.has_watch_path(Path::new("/r/src")));
+        assert!(!table.has_watch_path(Path::new("/r/src/sub")));
+        assert_eq!(
+            table.resolve_targets(1, OsStr::new("f")),
+            vec![(PathBuf::from("/r/dst/f"), true)]
+        );
+        assert_eq!(
+            table.resolve_targets(2, OsStr::new("g")),
+            vec![(PathBuf::from("/r/dst/sub/g"), true)]
+        );
+        assert_eq!(table.roots.get(Path::new("/r/src")), Some(&RecursiveMode::Recursive));
+        assert_eq!(table.roots.get(Path::new("/r/src/sub")), Some(&RecursiveMode::NonRecursive));
+
+        // Self-rename of an explicit root bumps its generation and keeps its alias attached.
+        table.roots.insert(PathBuf::from("/r/dst"), RecursiveMode::Recursive);
+        let move_gen = table.generation();
+        let to_register = table.relocate_moved_subtree(
+            -1,
+            &[PathBuf::from("/r/dst")],
+            &[(PathBuf::from("/r/dst"), true)],
+            move_gen,
+        );
+        assert!(to_register.is_empty());
+        assert_eq!(table.path_to_wd.get(Path::new("/r/dst")), Some(&1));
+
+        // Unmatched retire_subtree continues to leave explicit roots attached.
+        let retire_gen = table.generation();
+        table.retire_subtree(-1, Path::new("/r/dst"), retire_gen);
+        assert_eq!(table.path_to_wd.get(Path::new("/r/dst")), Some(&1));
+    }
 }

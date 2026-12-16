@@ -523,6 +523,8 @@ fn parse_notify_buffer(
 
         if !units.is_empty() && file_filter.is_none_or(|f| eq_wide_ascii_nocase(&units, f)) {
             push_win32_event(base_dir.join(OsString::from_wide(&units)), action, &mut pending_rename, events);
+        } else if let Some(prev) = pending_rename.take() {
+            events.push(WatchEvent::new(EventKind::Rename, vec![prev]));
         }
 
         match next {
@@ -583,5 +585,68 @@ fn ascii_lower_u16(unit: u16) -> u16 {
         unit + u16::from(b'a' - b'A')
     } else {
         unit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    fn push_record(buf: &mut Vec<u8>, action: u32, name: &str, has_next: bool) {
+        let wide: Vec<u16> = OsStr::new(name).encode_wide().collect();
+        let name_len = wide.len() * 2;
+        let record_len = FILE_NOTIFY_HEADER_BYTES + name_len;
+        let aligned_len = record_len.next_multiple_of(4);
+        let next_offset = if has_next { aligned_len as u32 } else { 0 };
+        buf.extend_from_slice(&next_offset.to_le_bytes());
+        buf.extend_from_slice(&action.to_le_bytes());
+        buf.extend_from_slice(&(name_len as u32).to_le_bytes());
+        for unit in wide {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+        if has_next {
+            buf.resize(buf.len() + (aligned_len - record_len), 0);
+        }
+    }
+
+    #[test]
+    fn parse_notify_buffer_flushes_pending_rename_on_rejected_records() {
+        let base = Path::new(r"C:\watched");
+
+        // A record rejected by `file_filter` must flush a preceding `RENAMED_OLD_NAME` instead
+        // of pairing it with a later matching `RENAMED_NEW_NAME`.
+        let filter: Vec<u16> = OsStr::new("target.txt").encode_wide().collect();
+        let mut filtered_buf = Vec::new();
+        push_record(&mut filtered_buf, FILE_ACTION_RENAMED_OLD_NAME, "target.txt", true);
+        push_record(&mut filtered_buf, FILE_ACTION_RENAMED_NEW_NAME, "other.txt", true);
+        push_record(&mut filtered_buf, FILE_ACTION_RENAMED_NEW_NAME, "target.txt", false);
+
+        let mut events = Vec::new();
+        parse_notify_buffer(base, Some(&filter), &filtered_buf, &mut events);
+        assert_eq!(
+            events,
+            vec![
+                WatchEvent::new(EventKind::Rename, vec![base.join("target.txt")]),
+                WatchEvent::new(EventKind::Rename, vec![base.join("target.txt")]),
+            ]
+        );
+
+        // An empty-filename record must also flush a preceding `RENAMED_OLD_NAME`.
+        let mut empty_buf = Vec::new();
+        push_record(&mut empty_buf, FILE_ACTION_RENAMED_OLD_NAME, "a.txt", true);
+        push_record(&mut empty_buf, FILE_ACTION_MODIFIED, "", true);
+        push_record(&mut empty_buf, FILE_ACTION_RENAMED_NEW_NAME, "b.txt", false);
+
+        events.clear();
+        parse_notify_buffer(base, None, &empty_buf, &mut events);
+        assert_eq!(
+            events,
+            vec![
+                WatchEvent::new(EventKind::Rename, vec![base.join("a.txt")]),
+                WatchEvent::new(EventKind::Rename, vec![base.join("b.txt")]),
+            ]
+        );
     }
 }
