@@ -18,6 +18,10 @@
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::ptr;
+use std::sync::OnceLock;
+
+use rune_win32::Win32::Foundation::{FreeLibrary, HMODULE};
+use rune_win32::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
 pub use rune_core::com::{
     ComInterface, ComPtr, ComResult, FreeThreaded, Guid, HResult, IUnknown, IUnknownVtbl,
@@ -202,6 +206,39 @@ pub fn is_invalid_handle(handle: rune_win32::Win32::Foundation::HANDLE) -> bool 
     handle.is_null() || handle == rune_win32::Win32::Foundation::INVALID_HANDLE_VALUE
 }
 
+static SYSTEM_DLLS: OnceLock<system_dll::SystemDllCache> = OnceLock::new();
+
+/// Loads a Windows system DLL from System32 only, never from the application directory or CWD,
+/// caching successful `HMODULE` handles process-wide by ASCII-lowercased filename.
+///
+/// Rejects empty names or names containing path separators, drive prefixes, or embedded NULs.
+/// Returned handles stay loaded for the process's lifetime; callers must not call `FreeLibrary`
+/// on them.
+pub fn load_system_dll(name: &str) -> Option<HMODULE> {
+    let cache = SYSTEM_DLLS.get_or_init(system_dll::SystemDllCache::new);
+    let raw = cache.get_or_load(
+        name,
+        |dll| {
+            let wide = wide_nul(dll);
+            // SAFETY: `wide` is NUL-terminated and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the
+            // search path to System32.
+            let h = unsafe {
+                LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            };
+            (!h.is_null()).then(|| h.addr())
+        },
+        |dup| {
+            // SAFETY: `dup` is a redundant `HMODULE` reference from a racing `LoadLibraryExW`
+            // above; freeing it outside the cache mutex keeps one process-wide loader reference.
+            // `HMODULE` is an opaque OS loader handle never dereferenced by Rust.
+            unsafe {
+                FreeLibrary(ptr::without_provenance_mut(dup));
+            }
+        },
+    )?;
+    Some(ptr::without_provenance_mut(raw))
+}
+
 /// Defines a `#[repr(transparent)]` Win32 enum wrapper with `Default`, `Copy`, `Eq`, `Debug`.
 macro_rules! dx_enum {
     ($(#[$meta:meta])* $vis:vis struct $name:ident(pub $ty:ty);) => {
@@ -336,6 +373,7 @@ pub mod d3d11;
 pub mod d3d12;
 pub mod dcomp;
 pub mod dxgi;
+pub(crate) mod system_dll;
 
 pub use d3d11::*;
 pub use d3d12::*;

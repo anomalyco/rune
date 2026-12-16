@@ -7,12 +7,12 @@ use crate::types::{
     BufferAsyncError, COPY_BYTES_PER_ROW_ALIGNMENT, Extent3d, Origin3d, TextureAspect,
     TextureDimension,
 };
+use crate::vulkan::buffer::{UploadRef, UploadSlab, UploadSliceGuard, VulkanBuffer};
 use crate::vulkan::command::{
     SubresourceTransition, VulkanCommandBuffer, VulkanCommandEncoder,
 };
 use crate::vulkan::device::{VulkanDeviceShared, VulkanTexture, VulkanTextureInner};
 use crate::vulkan::query::QueryStateOp;
-use crate::vulkan::readback::{UploadRef, UploadSlab, UploadSliceGuard, VulkanBuffer};
 use crate::vulkan::swapchain::VulkanSurfaceTexture;
 use crate::vulkan::texture::initial_texture_layout;
 use crate::vulkan::vk_ffi as vk;

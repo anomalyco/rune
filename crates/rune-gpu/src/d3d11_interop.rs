@@ -8,24 +8,18 @@
 
 #![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::sync::Mutex;
-#[cfg(target_os = "windows")]
-use std::sync::OnceLock;
-
 #[cfg(target_os = "windows")]
 use std::ffi::CStr;
 #[cfg(target_os = "windows")]
 use std::ptr;
+#[cfg(target_os = "windows")]
+use std::sync::OnceLock;
 
 #[cfg(target_os = "windows")]
-use rune_win32::Win32::Foundation::{CloseHandle, FreeLibrary, GENERIC_ALL, HMODULE, LUID};
+use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, HMODULE, LUID};
 #[cfg(target_os = "windows")]
-use rune_win32::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
+
 #[cfg(target_os = "windows")]
 use crate::win_com::{
     ComInterface, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL,
@@ -38,81 +32,20 @@ use crate::win_com::{
     D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT, DXGI_SAMPLE_DESC, DxWrapper, Guid, HResult,
     ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4,
     ID3D11Fence, ID3D11Multithread, ID3D11Texture2D, ID3D12Device, ID3D12Fence, ID3D12Resource,
-    IDXGIAdapter, IDXGIFactory2, IDXGIFactory4, hr_message, wide_nul,
+    IDXGIAdapter, IDXGIFactory2, IDXGIFactory4, hr_message,
 };
-
-fn is_valid_system_dll_name(name: &str) -> bool {
-    !name.is_empty() && !name.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'/' | b':' | 0))
-}
-
-/// Validates a bare Windows System32 DLL filename (non-empty, no path separators, drive prefixes,
-/// or embedded NULs) and returns its ASCII-lowercased cache key.
-#[cfg(test)]
-pub(crate) fn system_dll_cache_key(name: &str) -> Option<String> {
-    if !is_valid_system_dll_name(name) {
-        return None;
-    }
-    Some(name.to_ascii_lowercase())
-}
-
-/// Process-wide cache of System32 `HMODULE`s keyed by ASCII-lowercased DLL filename.
-///
-/// Both `load` and `free` run outside the internal mutex so a Windows PEB loader lock inside
-/// `LoadLibraryExW`/`FreeLibrary` can never invert lock order with this cache. If two threads race
-/// to load the same DLL, the losing thread frees its duplicate handle outside the lock so the
-/// process holds one loader reference per cached DLL. Failed loads are not cached.
-pub(crate) struct SystemDllCache {
-    modules: Mutex<HashMap<String, usize>>,
-}
-
-impl SystemDllCache {
-    pub(crate) fn new() -> Self {
-        Self { modules: Mutex::new(HashMap::new()) }
-    }
-
-    pub(crate) fn get_or_load(
-        &self,
-        name: &str,
-        load: impl FnOnce(&str) -> Option<usize>,
-        free: impl FnOnce(usize),
-    ) -> Option<usize> {
-        if !is_valid_system_dll_name(name) {
-            return None;
-        }
-        let key: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(name.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(name)
-        };
-        let cached = self
-            .modules
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key.as_ref())
-            .copied();
-        if let Some(handle) = cached {
-            return Some(handle);
-        }
-        let loaded = load(name).filter(|&h| h != 0)?;
-        let (winner, duplicate) = {
-            let mut map = self.modules.lock().unwrap_or_else(|e| e.into_inner());
-            match map.entry(key.into_owned()) {
-                Entry::Vacant(slot) => {
-                    slot.insert(loaded);
-                    (loaded, None)
-                }
-                Entry::Occupied(slot) => (*slot.get(), Some(loaded)),
-            }
-        };
-        if let Some(dup) = duplicate {
-            free(dup);
-        }
-        Some(winner)
-    }
-}
-
 #[cfg(target_os = "windows")]
-static SYSTEM_DLLS: OnceLock<SystemDllCache> = OnceLock::new();
+pub use crate::win_com::load_system_dll;
+#[cfg(all(target_os = "windows", test))]
+use crate::win_com::system_dll::{SystemDllCache, system_dll_cache_key};
+
+// `win_com` is `cfg(target_os = "windows")` in `lib.rs`; mount the pure-Rust cache directly so
+// `d3d11_interop_tests` exercises the same implementation on non-Windows targets.
+#[cfg(all(not(target_os = "windows"), test))]
+#[path = "win_com/system_dll.rs"]
+mod system_dll;
+#[cfg(all(not(target_os = "windows"), test))]
+use self::system_dll::{SystemDllCache, system_dll_cache_key};
 
 #[cfg(target_os = "windows")]
 type CreateDeviceFn = unsafe extern "system" fn(
@@ -163,36 +96,6 @@ pub struct SharedRenderTarget {
     pub d3d11: ID3D11Texture2D,
     pub size: (u32, u32),
     pub format: DXGI_FORMAT,
-}
-
-/// Loads a Windows system DLL from System32 only, never from the application directory or CWD,
-/// caching successful `HMODULE` handles process-wide by ASCII-lowercased filename.
-///
-/// Rejects empty names or names containing path separators, drive prefixes, or embedded NULs.
-/// Returned handles stay loaded for the process's lifetime; callers must not call `FreeLibrary`
-/// on them.
-#[cfg(target_os = "windows")]
-pub fn load_system_dll(name: &str) -> Option<HMODULE> {
-    let cache = SYSTEM_DLLS.get_or_init(SystemDllCache::new);
-    let raw = cache.get_or_load(
-        name,
-        |dll| {
-            let wide = wide_nul(dll);
-            // SAFETY: `wide` is NUL-terminated and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the
-            // search path to System32.
-            let h = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-            (!h.is_null()).then(|| h.addr())
-        },
-        |dup| {
-            // SAFETY: `dup` is a redundant `HMODULE` reference from a racing `LoadLibraryExW`
-            // above; freeing it outside the cache mutex keeps one process-wide loader reference.
-            // `HMODULE` is an opaque OS loader handle never dereferenced by Rust.
-            unsafe {
-                FreeLibrary(ptr::without_provenance_mut(dup));
-            }
-        },
-    )?;
-    Some(ptr::without_provenance_mut(raw))
 }
 
 /// Looks up `name` in `module` and casts it to function pointer type `F`.

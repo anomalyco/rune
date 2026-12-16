@@ -12,9 +12,9 @@ use crate::retire::{CallbackRetireGuard, CallbackRetireTracker, run_sorted_batch
 use super::vk_ffi as vk;
 use super::{VulkanError, lock_unpoison};
 use super::allocator::VulkanAllocation;
+use super::buffer::UploadSlab;
 use super::command::VulkanCommandPool;
 use super::device::VulkanDeviceShared;
-use super::readback::UploadSlab;
 use super::swapchain::SwapchainRetired;
 
 mod fixup;

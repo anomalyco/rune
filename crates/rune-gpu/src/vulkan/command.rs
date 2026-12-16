@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use super::vk_ffi as vk;
 use super::{VulkanError, check_same_device, copy_check::{CopyTextureMeta, build_buf_img_copy_checked}, lock_unpoison, state_for_layout, validate_buffer_span};
+use super::buffer::{UploadRef, UploadSlab, VulkanBuffer};
 use super::descriptors::{VulkanBindGroup, VulkanTextureView};
 use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
 use super::pipeline::{
@@ -15,7 +16,6 @@ use super::pipeline::{
     RenderPassKey, VulkanComputePipeline, VulkanRenderPipeline, get_or_create_render_pass,
     load_op_code, store_op_code,
 };
-use super::readback::{UploadRef, UploadSlab, VulkanBuffer};
 use super::swapchain::VulkanSurfaceTexture;
 use crate::types::{BufferUsages, Color, Extent3d, IndexFormat, LoadOp, Operations, Origin3d, TextureAspect, TextureUsages};
 

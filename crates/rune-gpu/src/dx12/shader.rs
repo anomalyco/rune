@@ -15,9 +15,7 @@ use std::sync::OnceLock;
 use rune_win32::Win32::Foundation::HMODULE;
 use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
-use crate::win_com::{DxWrapper, HResult, ID3DBlob};
-
-use crate::d3d11_interop::load_system_dll;
+use crate::win_com::{DxWrapper, HResult, ID3DBlob, load_system_dll};
 
 /// FourCC magic header shared by both FXC DXBC and DXC DXIL containers (`"DXBC"`).
 const DXBC_MAGIC: &[u8; 4] = b"DXBC";

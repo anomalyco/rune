@@ -26,8 +26,9 @@ use rune_win32::Win32::Foundation::{HANDLE, LUID};
 use rune_win32::Win32::Security::SECURITY_ATTRIBUTES;
 use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
-use crate::d3d11_interop::load_system_dll;
-use crate::win_com::{ComArg, ComResult, D3D_FEATURE_LEVEL, DxWrapper, Guid, HResult};
+use crate::win_com::{
+    ComArg, ComResult, D3D_FEATURE_LEVEL, DxWrapper, Guid, HResult, load_system_dll,
+};
 
 dx_interface!(pub struct ID3D12Object : FreeThreaded, vtbl = ID3D12ObjectVtbl, iid = 0xc4fec28f_7966_4e95_9f94_f431cb56c3b8);
 dx_interface!(pub struct ID3D12DeviceChild : FreeThreaded, vtbl = ID3D12DeviceChildVtbl, iid = 0x905db94b_a00c_4140_9df5_2b64ca9ea357);
