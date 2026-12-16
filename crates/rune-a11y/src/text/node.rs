@@ -4,9 +4,7 @@
 
 use crate::geometry::Point;
 use crate::model::Node;
-use crate::roles::{
-    Color, Role, TextAlign, TextDecoration, TextDirection, VerticalOffset,
-};
+use crate::roles::{Role, TextDirection};
 use crate::tree::{NodeRef, PASSWORD_MASKING_CHARACTER, has_distinct_items};
 
 use super::range::{TextRange, TextRangePropertyValue, character_index_at_point, text_node_filter};
@@ -43,46 +41,9 @@ macro_rules! inherited_text_properties {
 
 inherited_text_properties! {
     (text_direction, TextDirection),
-    (font_family, &'a str),
-    (language, &'a str),
-    (font_size, f32),
-    (font_weight, f32),
-    (background_color, Color),
-    (foreground_color, Color),
-    (overline, TextDecoration),
-    (strikethrough, TextDecoration),
-    (underline, TextDecoration),
-    (text_align, TextAlign),
-    (vertical_offset, VerticalOffset),
-}
-
-impl<'a> TextRange<'a> {
-    #[inline]
-    pub fn is_italic(&self) -> TextRangePropertyValue<bool> {
-        self.fetch_property(NodeRef::is_italic)
-    }
 }
 
 impl<'a> NodeRef<'a> {
-    #[inline]
-    pub fn is_italic(&self) -> bool {
-        self.fetch_inherited_flag(Node::is_italic)
-    }
-
-    pub(crate) fn text_attributes_differ(&self, other: &Self) -> bool {
-        self.font_family() != other.font_family()
-            || self.language() != other.language()
-            || self.font_size() != other.font_size()
-            || self.font_weight() != other.font_weight()
-            || self.is_italic() != other.is_italic()
-            || self.background_color() != other.background_color()
-            || self.foreground_color() != other.foreground_color()
-            || self.overline() != other.overline()
-            || self.strikethrough() != other.strikethrough()
-            || self.underline() != other.underline()
-            || self.text_align() != other.text_align()
-            || self.vertical_offset() != other.vertical_offset()
-    }
 
     pub(crate) fn text_runs(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
         let id = self.id();

@@ -182,6 +182,7 @@ pub(crate) fn register_virtual() {
 #[cold]
 #[inline(never)]
 fn register_virtual_cold() {
+    rune_render::layers::register_layer_effects();
     VIRTUAL_HOOK.register(VirtualHooks {
         window_tree: window_tree_fn,
         window_tree_inner: window_tree_inner_fn,

@@ -63,13 +63,8 @@ impl Measurement<'_> {
         // `aspect_fit` elements so `solve` re-fits both against the new viewport. When no cached
         // scan is available yet, discover `aspect_fit`, `trailing_last_line`, and auto
         // `line_widgets` presence in a single pass so subsequent relayouts skip all three scans.
-        let scan = if let Some(cached) = prev_scan {
-            let has_aspect_fit = restore_fit_styles(
-                &mut taffy,
-                &nodes,
-                prev_above_fit.iter().cloned(),
-                cached.has_aspect_fit,
-            );
+        let scan = restore_fit_styles_with_scan(&mut taffy, &nodes, prev_above_fit.iter().cloned(), prev_scan);
+        if let Some(cached) = prev_scan {
             debug_assert!(
                 cached.has_aspect_fit
                     || !nodes
@@ -94,10 +89,7 @@ impl Measurement<'_> {
                     || !nodes.iter().any(|n| n.text_spec().is_some_and(inline::has_auto_line_widgets)),
                 "RelayoutScanCache missed an auto line_widget node"
             );
-            RelayoutScanCache { has_aspect_fit, ..cached }
-        } else {
-            restore_fit_styles_and_scan(&mut taffy, &nodes, prev_above_fit.iter().cloned())
-        };
+        }
         // As flattening does: secure leaves don't keep a measurement, and text leaves shaped at
         // an older font/fallback epoch must re-measure in the new fonts.
         text.sync_external_fonts();
@@ -596,7 +588,7 @@ impl Measurement<'_> {
             if let Some(orig) = &orig_root_style {
                 taffy.set_style_and_mark_ancestors(root_id, orig.clone(), std::iter::empty());
             }
-            restore_fit_styles(&mut taffy, &nodes, above_fit_styles.drain(..), has_aspect_fit);
+            restore_fit_styles_with_scan(&mut taffy, &nodes, above_fit_styles.drain(..), Some(RelayoutScanCache { has_aspect_fit, ..RelayoutScanCache::default() }));
             dirty_text_nodes(&mut taffy, &nodes, |n| !n.deferred_offscreen() && n.text().is_some());
         }
         taffy.clear_scroll_cull_targets();
@@ -683,49 +675,27 @@ fn dirty_text_nodes(taffy: &mut LayoutEngine, nodes: &[Node], pred: impl Fn(&Nod
     }
 }
 
-fn restore_fit_styles(
+/// Restores fitted overlay styles and, according to `cached`, either skips the node scan
+/// (`Some(c)` with `!c.has_aspect_fit`), restores `aspect_fit` room styles only (`Some(c)` with
+/// `c.has_aspect_fit`), or performs one combined restore + presence scan (`None`) so subsequent
+/// `Relayout` passes on the same tree skip all three full-tree scans when absent.
+fn restore_fit_styles_with_scan(
     taffy: &mut LayoutEngine,
     nodes: &[Node],
     above_fit: impl IntoIterator<Item = (usize, CompactStyle)>,
-    scan_aspect_fit: bool,
-) -> bool {
-    for (i, orig) in above_fit {
-        if let Some(n) = nodes.get(i) {
-            taffy.set_style_and_mark_ancestors(n.taffy, orig, taffy_ancestors(nodes, n.parent()));
-        }
-    }
-    if !scan_aspect_fit {
-        return false;
-    }
-    let mut any_aspect_fit = false;
-    for n in nodes {
-        if let Some(fit) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.aspect_fit.as_deref()) {
-            let parent_row = n.parent().is_some_and(|p| {
-                matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
-            });
-            taffy.set_style_and_mark_ancestors(n.taffy, fit_room(&fit.1, parent_row), taffy_ancestors(nodes, n.parent()));
-            any_aspect_fit = true;
-        }
-    }
-    any_aspect_fit
-}
-
-/// Restores fitted overlay and `aspect_fit` styles while scanning once for `aspect_fit`,
-/// `trailing_last_line`, and auto `line_widgets` presence so subsequent `Relayout` passes on
-/// the same tree skip all three full-tree scans when absent.
-fn restore_fit_styles_and_scan(
-    taffy: &mut LayoutEngine,
-    nodes: &[Node],
-    above_fit: impl IntoIterator<Item = (usize, CompactStyle)>,
+    cached: Option<RelayoutScanCache>,
 ) -> RelayoutScanCache {
     for (i, orig) in above_fit {
         if let Some(n) = nodes.get(i) {
             taffy.set_style_and_mark_ancestors(n.taffy, orig, taffy_ancestors(nodes, n.parent()));
         }
     }
+    let full_scan = cached.is_none();
+    let mut out = cached.unwrap_or_default();
+    if !full_scan && !out.has_aspect_fit {
+        return out;
+    }
     let mut has_aspect_fit = false;
-    let mut has_trailing = false;
-    let mut has_auto_line_widgets = false;
     for n in nodes {
         if let Some(fit) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.aspect_fit.as_deref()) {
             let parent_row = n.parent().is_some_and(|p| {
@@ -734,23 +704,20 @@ fn restore_fit_styles_and_scan(
             taffy.set_style_and_mark_ancestors(n.taffy, fit_room(&fit.1, parent_row), taffy_ancestors(nodes, n.parent()));
             has_aspect_fit = true;
         }
-        if let Some(spec) = n.text_spec()
+        if full_scan
+            && let Some(spec) = n.text_spec()
             && let Some(rare) = spec.cold.get().and_then(|c| c.rare.get())
         {
             if rare.trailing_last_line.is_some() {
-                has_trailing = true;
+                out.has_trailing = true;
             }
-            if !has_auto_line_widgets && rare.line_widgets.iter().any(|w| w.auto) {
-                has_auto_line_widgets = true;
+            if !out.has_auto_line_widgets && rare.line_widgets.iter().any(|w| w.auto) {
+                out.has_auto_line_widgets = true;
             }
         }
     }
-    RelayoutScanCache {
-        has_aspect_fit,
-        has_trailing,
-        has_auto_line_widgets,
-        ..RelayoutScanCache::default()
-    }
+    out.has_aspect_fit = has_aspect_fit;
+    out
 }
 
 thread_local! {

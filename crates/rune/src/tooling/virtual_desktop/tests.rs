@@ -126,7 +126,7 @@ fn two_windows() -> (Desk, Log) {
         .collect();
     let desk = Desk {
         members, opened_on_frame: vec![None; 2], z: vec![0, 1], focus: Focus::of(Some(1), true),
-        pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0, script_prefs: Default::default(),
+        pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0, clipboard: rune_transfer::clipboard::memory(), script_prefs: Default::default(),
     };
     (desk, log)
 }
@@ -830,6 +830,7 @@ fn virtual_desktop_window_opacity_spring_binding_and_zero_hit_passthrough() {
         files: Files::None,
         origin: (0.0, 0.0),
         scale: 1.0,
+        clipboard: rune_transfer::clipboard::memory(),
         script_prefs: Default::default(),
     };
 

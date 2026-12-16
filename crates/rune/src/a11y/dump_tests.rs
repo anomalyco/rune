@@ -10,17 +10,14 @@ use crate::{Cx, El, Env, Link, Runtime, TextEdit, col, el, rich, row, text, text
 
 /// Every variant of `rune_a11y::Action`, kept exhaustive by the match below so an
 /// upgrade that adds a new action variant cannot silently escape the check.
-const ALL_A11Y_ACTIONS: [Action; 22] = [
+const ALL_A11Y_ACTIONS: [Action; 18] = [
     Action::Click,
     Action::Focus,
-    Action::Blur,
     Action::Collapse,
     Action::Expand,
     Action::CustomAction,
     Action::Decrement,
     Action::Increment,
-    Action::HideTooltip,
-    Action::ShowTooltip,
     Action::ReplaceSelectedText,
     Action::ScrollDown,
     Action::ScrollLeft,
@@ -30,7 +27,6 @@ const ALL_A11Y_ACTIONS: [Action; 22] = [
     Action::ScrollToPoint,
     Action::SetScrollOffset,
     Action::SetTextSelection,
-    Action::SetSequentialFocusNavigationStartingPoint,
     Action::SetValue,
     Action::ShowContextMenu,
 ];
@@ -41,14 +37,11 @@ const _: () = {
         match ALL_A11Y_ACTIONS[i] {
             Action::Click
             | Action::Focus
-            | Action::Blur
             | Action::Collapse
             | Action::Expand
             | Action::CustomAction
             | Action::Decrement
             | Action::Increment
-            | Action::HideTooltip
-            | Action::ShowTooltip
             | Action::ReplaceSelectedText
             | Action::ScrollDown
             | Action::ScrollLeft
@@ -58,7 +51,6 @@ const _: () = {
             | Action::ScrollToPoint
             | Action::SetScrollOffset
             | Action::SetTextSelection
-            | Action::SetSequentialFocusNavigationStartingPoint
             | Action::SetValue
             | Action::ShowContextMenu => (),
         };

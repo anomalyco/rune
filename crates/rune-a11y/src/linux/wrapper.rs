@@ -76,13 +76,10 @@ impl NodeWrapper<'_> {
         match self.0.role() {
             Role::Alert => AtspiRole::Notification,
             Role::AlertDialog => AtspiRole::Alert,
-            Role::Comment | Role::Suggestion => AtspiRole::Section,
-            Role::Application => AtspiRole::Embedded,
+            Role::Comment => AtspiRole::Section,
             Role::Article => AtspiRole::Article,
-            Role::Audio => AtspiRole::Audio,
             Role::Banner | Role::Header => AtspiRole::Landmark,
             Role::Blockquote => AtspiRole::BlockQuote,
-            Role::Caret => AtspiRole::Unknown,
             Role::Button => {
                 if self.0.toggled().is_some() {
                     AtspiRole::ToggleButton
@@ -92,7 +89,6 @@ impl NodeWrapper<'_> {
             }
             Role::DefaultButton => AtspiRole::Button,
             Role::Canvas => AtspiRole::Canvas,
-            Role::Caption => AtspiRole::Caption,
             Role::Cell | Role::GridCell => AtspiRole::TableCell,
             Role::CheckBox => AtspiRole::CheckBox,
             Role::Switch => AtspiRole::ToggleButton,
@@ -100,82 +96,29 @@ impl NodeWrapper<'_> {
             Role::ColumnHeader => AtspiRole::ColumnHeader,
             Role::ComboBox | Role::EditableComboBox => AtspiRole::ComboBox,
             Role::Complementary => AtspiRole::Landmark,
-            Role::ContentDeletion => AtspiRole::ContentDeletion,
-            Role::ContentInsertion => AtspiRole::ContentInsertion,
             Role::ContentInfo | Role::Footer => AtspiRole::Landmark,
             Role::Definition => AtspiRole::DescriptionValue,
             Role::DescriptionList => AtspiRole::DescriptionList,
             Role::Details => AtspiRole::Panel,
             Role::Dialog => AtspiRole::Dialog,
-            Role::DisclosureTriangle => AtspiRole::ToggleButton,
-            Role::DocCover => AtspiRole::Image,
-            Role::DocBackLink | Role::DocBiblioRef | Role::DocGlossRef | Role::DocNoteRef => {
-                AtspiRole::Link
-            }
-            Role::DocBiblioEntry | Role::DocEndnote => AtspiRole::ListItem,
-            Role::DocNotice | Role::DocTip => AtspiRole::Comment,
-            Role::DocFootnote => AtspiRole::Footnote,
-            Role::DocPageBreak => AtspiRole::Separator,
-            Role::DocPageFooter => AtspiRole::Footer,
-            Role::DocPageHeader => AtspiRole::Header,
-            Role::DocAcknowledgements
-            | Role::DocAfterword
-            | Role::DocAppendix
-            | Role::DocBibliography
-            | Role::DocChapter
-            | Role::DocConclusion
-            | Role::DocCredits
-            | Role::DocEndnotes
-            | Role::DocEpilogue
-            | Role::DocErrata
-            | Role::DocForeword
-            | Role::DocGlossary
-            | Role::DocIndex
-            | Role::DocIntroduction
-            | Role::DocPageList
-            | Role::DocPart
-            | Role::DocPreface
-            | Role::DocPrologue
-            | Role::DocToc => AtspiRole::Landmark,
-            Role::DocAbstract
-            | Role::DocColophon
-            | Role::DocCredit
-            | Role::DocDedication
-            | Role::DocEpigraph
-            | Role::DocExample
-            | Role::DocPullquote
-            | Role::DocQna => AtspiRole::Section,
-            Role::DocSubtitle => AtspiRole::Heading,
             Role::Document => AtspiRole::DocumentFrame,
-            Role::EmbeddedObject => AtspiRole::Embedded,
             Role::Form => AtspiRole::Form,
             Role::Figure | Role::Feed => AtspiRole::Panel,
-            Role::GenericContainer | Role::Ruby => AtspiRole::Section,
-            Role::GraphicsDocument => AtspiRole::DocumentFrame,
-            Role::GraphicsObject => AtspiRole::Panel,
-            Role::GraphicsSymbol => AtspiRole::Image,
+            Role::GenericContainer => AtspiRole::Section,
             Role::Grid => AtspiRole::Table,
             Role::Group => AtspiRole::Panel,
             Role::Heading => AtspiRole::Heading,
-            Role::Iframe | Role::IframePresentational => AtspiRole::InternalFrame,
             Role::Image => AtspiRole::Image,
             Role::TextRun => AtspiRole::Static,
-            Role::Legend => AtspiRole::Label,
-            Role::LayoutTable | Role::LayoutTableCell | Role::LayoutTableRow => AtspiRole::Section,
-            Role::LineBreak => AtspiRole::Static,
             Role::Link => AtspiRole::Link,
             Role::List => AtspiRole::List,
             Role::ListBox => AtspiRole::ListBox,
             Role::ListBoxOption => AtspiRole::ListItem,
-            Role::ListGrid => AtspiRole::Table,
             Role::ListItem => AtspiRole::ListItem,
             Role::ListMarker => AtspiRole::Static,
             Role::Log => AtspiRole::Log,
             Role::Main => AtspiRole::Landmark,
-            Role::Mark => AtspiRole::Static,
-            Role::Math => AtspiRole::Math,
-            Role::Marquee => AtspiRole::Marquee,
-            Role::Menu | Role::MenuListPopup => AtspiRole::Menu,
+            Role::Menu => AtspiRole::Menu,
             Role::MenuBar => AtspiRole::MenuBar,
             Role::MenuItem | Role::MenuListOption => AtspiRole::MenuItem,
             Role::MenuItemCheckBox => AtspiRole::CheckMenuItem,
@@ -185,9 +128,6 @@ impl NodeWrapper<'_> {
             Role::Note => AtspiRole::Comment,
             Role::Pane | Role::ScrollView => AtspiRole::Panel,
             Role::Paragraph => AtspiRole::Paragraph,
-            Role::PdfActionableHighlight => AtspiRole::Button,
-            Role::PdfRoot => AtspiRole::DocumentFrame,
-            Role::PluginObject => AtspiRole::Embedded,
             Role::ProgressIndicator => AtspiRole::ProgressBar,
             Role::RadioButton => AtspiRole::RadioButton,
             Role::RadioGroup => AtspiRole::Panel,
@@ -196,7 +136,6 @@ impl NodeWrapper<'_> {
             Role::Row => AtspiRole::TableRow,
             Role::RowGroup => AtspiRole::Panel,
             Role::RowHeader => AtspiRole::RowHeader,
-            Role::RubyAnnotation => AtspiRole::Static,
             Role::Section => AtspiRole::Section,
             Role::SectionFooter => AtspiRole::Footer,
             Role::SectionHeader => AtspiRole::Header,
@@ -213,7 +152,6 @@ impl NodeWrapper<'_> {
             Role::TabList => AtspiRole::PageTabList,
             Role::TabPanel => AtspiRole::ScrollPane,
             Role::Term => AtspiRole::DescriptionTerm,
-            Role::TitleBar => AtspiRole::TitleBar,
             Role::TextInput
             | Role::MultilineTextInput
             | Role::SearchInput
@@ -227,21 +165,15 @@ impl NodeWrapper<'_> {
             | Role::MonthInput
             | Role::TimeInput => AtspiRole::DateEditor,
             Role::PasswordInput => AtspiRole::PasswordText,
-            Role::Abbr | Role::Code | Role::Emphasis | Role::Strong | Role::Time => {
-                AtspiRole::Static
-            }
+            Role::Code => AtspiRole::Static,
             Role::Timer => AtspiRole::Timer,
             Role::Toolbar => AtspiRole::ToolBar,
             Role::Tooltip => AtspiRole::ToolTip,
             Role::Tree => AtspiRole::Tree,
             Role::TreeItem => AtspiRole::TreeItem,
             Role::TreeGrid => AtspiRole::TreeTable,
-            Role::Video => AtspiRole::Video,
             Role::Window => AtspiRole::Frame,
-            Role::WebView => AtspiRole::Panel,
-            Role::FigureCaption => AtspiRole::Caption,
             Role::Unknown => AtspiRole::Unknown,
-            Role::ImeCandidate | Role::Keyboard => AtspiRole::RedundantObject,
             Role::Terminal => AtspiRole::Terminal,
         }
     }
@@ -368,15 +300,6 @@ impl NodeWrapper<'_> {
         if let Some(size_of_set) = self.size_of_set() {
             attributes.insert("setsize", size_of_set);
         }
-        if let Some(html_id) = self.0.html_id() {
-            attributes.insert("id", html_id.to_string());
-        }
-        if let Some(label) = self.0.braille_label() {
-            attributes.insert("braillelabel", label.to_string());
-        }
-        if let Some(role_description) = self.0.braille_role_description() {
-            attributes.insert("brailleroledescription", role_description.to_string());
-        }
         if let Some(current) = self.aria_current() {
             attributes.insert("current", current.to_string());
         }
@@ -410,7 +333,7 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn supports_document(&self) -> bool {
-        matches!(self.0.role(), Role::RootWebArea | Role::PdfRoot)
+        self.0.role() == Role::RootWebArea
     }
 
     pub(crate) fn supports_editable_text(&self) -> bool {
@@ -422,10 +345,7 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn supports_image(&self) -> bool {
-        matches!(
-            self.0.role(),
-            Role::Canvas | Role::DocCover | Role::GraphicsSymbol | Role::Image | Role::SvgRoot
-        )
+        matches!(self.0.role(), Role::Canvas | Role::Image | Role::SvgRoot)
     }
 
     pub(crate) fn supports_selection(&self) -> bool {

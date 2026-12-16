@@ -140,143 +140,49 @@ pub(crate) struct IncomingRemoteNotification {
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-type Sink<T> = Arc<dyn Fn(T) + Send + Sync>;
-
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-enum Funnel<T> {
-    /// Before `prepare()`: deliveries are buffered for the first listener (e.g. embedded hosts).
-    Unprepared { kept: Vec<T> },
-    /// `prepare()` ran before `UIApplicationMain`: deliveries stay buffered until `listen()` or
-    /// `settle()`.
-    Launch { kept: Vec<T> },
-    /// One or more hosts are listening; deliveries go to the first listener in registration order.
-    Listening { listeners: Vec<(u64, Sink<T>)> },
-    /// Launch settled with no listener; deliveries are dropped immediately outside the lock.
-    Closed,
-}
-
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-struct ChannelState<T> {
-    funnel: Funnel<T>,
-    next_id: u64,
-}
+use crate::open_url::incoming::{ColdLaunchGuard, ColdLaunchInbox, Sink};
 
 /// Buffered, ordered inbox for one category of incoming remote-notification callback.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub(crate) struct Channel<T: Send + 'static> {
-    state: Mutex<ChannelState<T>>,
+    inner: ColdLaunchInbox<T, ()>,
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 impl<T: Send + 'static> Channel<T> {
     pub(crate) const fn new() -> Self {
-        Self {
-            state: Mutex::new(ChannelState {
-                funnel: Funnel::Unprepared { kept: Vec::new() },
-                next_id: 0,
-            }),
-        }
+        Self { inner: ColdLaunchInbox::new() }
     }
 
     /// Marks startup as begun so incoming callbacks stay buffered until a listener attaches or
     /// [`Self::settle`] is called.
     pub(crate) fn prepare(&self) {
-        let mut state = lock_unpoisoned(&self.state);
-        state.funnel = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-            Funnel::Unprepared { kept } => Funnel::Launch { kept },
-            other => other,
-        };
+        self.inner.prepare_with(false, || false, || true);
     }
 
     /// Subscribes `sink`, draining any buffered items in FIFO order outside the channel lock.
     pub(crate) fn listen(&'static self, sink: Sink<T>) -> ChannelGuard<T> {
-        let (id, kept) = {
-            let mut state = lock_unpoisoned(&self.state);
-            let (mut listeners, kept) = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-                Funnel::Listening { listeners } => (listeners, Vec::new()),
-                Funnel::Unprepared { kept } | Funnel::Launch { kept } => (Vec::new(), kept),
-                Funnel::Closed => (Vec::new(), Vec::new()),
-            };
-            let id = state.next_id;
-            state.next_id += 1;
-            listeners.push((id, sink.clone()));
-            state.funnel = Funnel::Listening { listeners };
-            (id, kept)
-        };
-        for item in kept {
-            sink(item);
-        }
-        ChannelGuard { channel: self, id }
+        self.inner
+            .listen_with(false, false, (), || true, |_, _| true, sink)
+            .expect("infallible install")
     }
 
     /// Ends launch-time buffering when no listener is registered, dropping any unconsumed items
     /// outside the mutex so completion tokens run without holding the lock.
     pub(crate) fn settle(&self) {
-        let dropped = {
-            let mut state = lock_unpoisoned(&self.state);
-            match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-                Funnel::Listening { listeners } if !listeners.is_empty() => {
-                    state.funnel = Funnel::Listening { listeners };
-                    Vec::new()
-                }
-                Funnel::Unprepared { kept } | Funnel::Launch { kept } => {
-                    state.funnel = Funnel::Closed;
-                    kept
-                }
-                Funnel::Listening { .. } | Funnel::Closed => {
-                    state.funnel = Funnel::Closed;
-                    Vec::new()
-                }
-            }
-        };
-        drop(dropped);
+        self.inner.settle_with(|| {});
     }
 
     /// Delivers `item` to the first active listener, or buffers it before [`Self::settle`].
     /// Returns `true` if delivered or buffered, or `false` if dropped (outside the mutex).
     pub(crate) fn try_receive(&self, item: T) -> bool {
-        let sink = {
-            let mut state = lock_unpoisoned(&self.state);
-            match &mut state.funnel {
-                Funnel::Unprepared { kept } | Funnel::Launch { kept } => {
-                    kept.push(item);
-                    return true;
-                }
-                Funnel::Listening { listeners } => match listeners.first() {
-                    Some((_, sink)) => sink.clone(),
-                    None => {
-                        drop(state);
-                        drop(item);
-                        return false;
-                    }
-                },
-                Funnel::Closed => {
-                    drop(state);
-                    drop(item);
-                    return false;
-                }
-            }
-        };
-        sink(item);
-        true
+        self.inner.try_receive_with(item, None, |_, _| true)
     }
 }
 
 /// Subscription guard removing a host's listener on drop so the next listening host takes over.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-pub(crate) struct ChannelGuard<T: Send + 'static> {
-    channel: &'static Channel<T>,
-    id: u64,
-}
-
-impl<T: Send + 'static> Drop for ChannelGuard<T> {
-    fn drop(&mut self) {
-        let mut state = lock_unpoisoned(&self.channel.state);
-        if let Funnel::Listening { listeners } = &mut state.funnel {
-            listeners.retain(|(id, _)| *id != self.id);
-        }
-    }
-}
+pub(crate) type ChannelGuard<T> = ColdLaunchGuard<T, ()>;
 
 /// Non-generic queue and subscription owner shared across all `RemoteNotificationHost<S>`.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]

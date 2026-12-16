@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::time::Duration;
 
-use super::{Job, LINGER, PoolHandle};
+use super::{Job, LINGER, PoolHandle, TaskName};
 
 /// Retry delay when `rune-timer` fails to dispatch a due job because the OS refused to spawn the
 /// first pool worker (`threads == 0`).
@@ -111,7 +111,7 @@ impl PoolHandle {
     /// of parking a full-stack worker thread inside `std::thread::sleep`.
     pub(super) fn run_after(
         &self,
-        name: String,
+        name: TaskName,
         delay: Duration,
         work: Box<dyn FnOnce() + Send>,
     ) -> std::io::Result<()> {

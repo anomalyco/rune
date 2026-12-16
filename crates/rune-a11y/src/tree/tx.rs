@@ -230,7 +230,6 @@ impl<'a> TreeTx<'a> {
                 && prev_node.role() == entry.node.role()
                 && prev_node.flags() == entry.node.flags()
                 && prev_node.action_mask() == entry.node.action_mask()
-                && prev_node.child_action_mask() == entry.node.child_action_mask()
                 && prev_node.label() == entry.node.label()
                 && prev_node.value() == entry.node.value()
                 && prev_node.text_direction() == entry.node.text_direction()
@@ -681,7 +680,6 @@ pub(super) fn diff_node(old: &Node, new: &Node) -> ChangeFlags {
     if old.role() != new.role()
         || old.flags() != new.flags()
         || old.action_mask() != new.action_mask()
-        || old.child_action_mask() != new.child_action_mask()
     {
         f |= ChangeFlags::ROLE_OR_FLAGS.0;
     }
@@ -720,18 +718,13 @@ pub(super) fn diff_node(old: &Node, new: &Node) -> ChangeFlags {
                 || old.min_numeric_value() != new.min_numeric_value()
                 || old.max_numeric_value() != new.max_numeric_value()
                 || old.numeric_value_step() != new.numeric_value_step()
-                || old.numeric_value_jump() != new.numeric_value_jump()
             {
                 f |= ChangeFlags::NUMERIC_OR_SCROLL.0;
             }
             if old.description() != new.description()
                 || old.placeholder() != new.placeholder()
-                || old.tooltip() != new.tooltip()
                 || old.url() != new.url()
                 || old.role_description() != new.role_description()
-                || old.state_description() != new.state_description()
-                || old.braille_label() != new.braille_label()
-                || old.braille_role_description() != new.braille_role_description()
             {
                 f |= ChangeFlags::TEXT_OR_VALUE.0;
             }
@@ -757,38 +750,14 @@ pub(super) fn diff_node(old: &Node, new: &Node) -> ChangeFlags {
                 f |= ChangeFlags::SELECTION_OR_STATE.0;
             }
             if old.controls() != new.controls()
-                || old.details() != new.details()
-                || old.described_by() != new.described_by()
-                || old.flow_to() != new.flow_to()
                 || old.labelled_by() != new.labelled_by()
                 || old.owns() != new.owns()
-                || old.radio_group() != new.radio_group()
                 || old.active_descendant() != new.active_descendant()
-                || old.error_message() != new.error_message()
-                || old.in_page_link_target() != new.in_page_link_target()
-                || old.member_of() != new.member_of()
-                || old.popup_for() != new.popup_for()
-                || old.access_key() != new.access_key()
                 || old.author_id() != new.author_id()
                 || old.class_name() != new.class_name()
-                || old.font_family() != new.font_family()
-                || old.html_id() != new.html_id()
                 || old.keyboard_shortcut() != new.keyboard_shortcut()
-                || old.language() != new.language()
-                || old.row_index_text() != new.row_index_text()
-                || old.column_index_text() != new.column_index_text()
-                || old.font_size() != new.font_size()
-                || old.font_weight() != new.font_weight()
-                || old.color_value() != new.color_value()
-                || old.background_color() != new.background_color()
-                || old.foreground_color() != new.foreground_color()
-                || old.overline() != new.overline()
-                || old.strikethrough() != new.strikethrough()
-                || old.underline() != new.underline()
                 || old.orientation() != new.orientation()
                 || old.list_style() != new.list_style()
-                || old.text_align() != new.text_align()
-                || old.vertical_offset() != new.vertical_offset()
                 || old.tree_id() != new.tree_id()
             {
                 f |= ChangeFlags::RELATIONS_OR_META.0;

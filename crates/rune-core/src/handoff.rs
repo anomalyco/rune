@@ -540,24 +540,13 @@ impl ReadyReceipt {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(dir)?;
 
-        let name = self.file_name();
-        let path = dir.join(&name);
-        let temp = dir.join([".", name.as_str(), ".tmp"].concat());
-        let mut file = io::BufWriter::with_capacity(256, std::fs::File::create(&temp)?);
-        let write_res = (|| -> io::Result<()> {
-            self.write_json(&mut file)?;
-            file.write_all(b"\n")?;
-            file.flush()
-        })();
-        drop(file);
-        if let Err(err) = write_res {
-            std::fs::remove_file(&temp).ok();
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&temp, &path) {
-            std::fs::remove_file(&temp).ok();
-            return Err(err);
-        }
+        let path = dir.join(self.file_name());
+        crate::fs::write_atomic_with(&path, false, |file| {
+            let mut writer = io::BufWriter::with_capacity(256, file);
+            self.write_json(&mut writer)?;
+            writer.write_all(b"\n")?;
+            writer.flush()
+        })?;
         Ok(path)
     }
 }

@@ -1,0 +1,139 @@
+//! Compact per-tree index of sticky node indices (`n.sticky.is_some()`) and painted positive
+//! vertical sticky shifts (`stuck_xy[1] > 0.0`), so `stuck_cover_for` and
+//! `sticky_cover_in_viewport` iterate only the handful of active sticky elements (`O(sticky)`)
+//! instead of scanning all nodes.
+
+use super::super::*;
+
+/// Compact index of nodes carrying `El::sticky_*` in the current tree plus the exact node indices
+/// that received a positive painted vertical sticky shift (`stuck_xy[1] > 0.0`) on the last paint
+/// pass.
+#[derive(Default)]
+pub(in crate::runtime) struct StickyIndex {
+    stamp: Option<(u64, usize, usize)>,
+    indices: Vec<usize>,
+    painted_stamp: Option<(usize, usize)>,
+    painted: Vec<usize>,
+}
+
+impl StickyIndex {
+    #[inline]
+    pub(in crate::runtime) fn update(
+        &mut self,
+        nodes_gen: u64,
+        nodes: &[Node],
+        present_sticky: &[usize],
+        present_len: usize,
+    ) {
+        self.indices.clear();
+        self.indices.extend_from_slice(present_sticky);
+        for (offset, n) in nodes[present_len..].iter().enumerate() {
+            if n.sticky.is_some() {
+                self.indices.push(present_len + offset);
+            }
+        }
+        self.stamp = Some((nodes_gen, nodes.len(), nodes.as_ptr() as usize));
+    }
+
+    #[inline]
+    pub(super) fn indices_for(&self, nodes_gen: u64, nodes: &[Node]) -> Option<&[usize]> {
+        (self.stamp == Some((nodes_gen, nodes.len(), nodes.as_ptr() as usize)))
+            .then_some(self.indices.as_slice())
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_painted(&mut self) {
+        self.painted.clear();
+        self.painted_stamp = None;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn begin_paint(&mut self, stuck: &[[f32; 2]]) {
+        self.painted.clear();
+        self.painted_stamp = Some((stuck.as_ptr() as usize, stuck.len()));
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn record_painted(&mut self, idx: usize) {
+        self.painted.push(idx);
+    }
+
+    #[inline]
+    pub(super) fn painted_for(&self, stuck: &[[f32; 2]]) -> Option<&[usize]> {
+        (self.painted_stamp == Some((stuck.as_ptr() as usize, stuck.len())))
+            .then_some(self.painted.as_slice())
+    }
+
+    /// Trims oversized scratch capacity on idle rest without invalidating live entries.
+    #[inline]
+    pub(in crate::runtime) fn shrink_to_fit(&mut self) {
+        crate::runtime::rest::shrink_vec(&mut self.indices, 16);
+        crate::runtime::rest::shrink_vec(&mut self.painted, 16);
+    }
+}
+
+impl RuntimeCore {
+    /// Visits every node index that received a positive painted vertical sticky shift
+    /// (`scroll.stuck[j][1] > 0.0`) on the last paint pass in `O(painted)` time, falling back to
+    /// `0..self.tree.nodes.len()` if `scroll.stuck` was swapped/cloned externally.
+    #[inline]
+    pub(super) fn for_each_painted_stuck_y(&self, mut visit: impl FnMut(usize)) {
+        if let Some(painted) = self.scroll.sticky_nodes.painted_for(&self.scroll.stuck) {
+            for &j in painted {
+                visit(j);
+            }
+            return;
+        }
+        for j in 0..self.tree.nodes.len() {
+            visit(j);
+        }
+    }
+
+    /// Visits candidate sticky node indices in `self.tree.nodes` in `O(sticky + holds)` when
+    /// `sticky_nodes` matches the current tree, falling back to a tree scan otherwise. May visit
+    /// a `Hold` node that also has `sticky.is_some()` twice; callers combine via idempotent `max`.
+    #[inline]
+    pub(super) fn for_each_sticky_candidate(
+        &self,
+        min_exclusive: Option<usize>,
+        mut visit: impl FnMut(usize),
+    ) {
+        let nodes = &self.tree.nodes;
+        if let Some(indices) = self.scroll.sticky_nodes.indices_for(self.tree.nodes_gen(), nodes) {
+            let start = match min_exclusive {
+                Some(s) => indices.partition_point(|&j| j <= s),
+                None => 0,
+            };
+            for &j in &indices[start..] {
+                visit(j);
+            }
+            if self.scroll.requests.has_keeps() {
+                for keep in self.scroll.requests.keeps() {
+                    if let Some(hold) = &keep.hold
+                        && let Some(j) = self.tree.find_path(&hold.path, |_| true)
+                        && min_exclusive.is_none_or(|s| j > s)
+                    {
+                        visit(j);
+                    }
+                }
+            }
+            return;
+        }
+        match min_exclusive {
+            Some(s) => {
+                for j in (s + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(s)) {
+                    visit(j);
+                }
+            }
+            None => {
+                for j in 0..nodes.len() {
+                    visit(j);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "index_tests.rs"]
+mod tests;

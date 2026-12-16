@@ -106,8 +106,8 @@ impl AdapterContext {
 #[derive(Debug)]
 pub(crate) struct AppContext {
     pub(crate) name: Option<String>,
-    pub(crate) toolkit_name: Option<String>,
-    pub(crate) toolkit_version: Option<String>,
+    pub(crate) toolkit_name: Option<&'static str>,
+    pub(crate) toolkit_version: Option<&'static str>,
     pub(crate) id: Option<i32>,
     pub(crate) adapters: Vec<(usize, Arc<AdapterContext>)>,
 }

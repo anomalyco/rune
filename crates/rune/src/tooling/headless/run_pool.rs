@@ -318,6 +318,11 @@ pub(super) fn run_headless_pool(
                 Kind::Reopen => {}
                 Kind::Power(event) => for w in &mut pool.windows { if !w.finished() { w.app.run_power(*event); } },
                 Kind::ClipboardChange => for w in &mut pool.windows { if !w.finished() { w.app.run_clipboard_change(); } },
+                Kind::Clipboard(content) => crate::tooling::seed_script_clipboard(
+                    pool.windows[target_idx].app.rt_mut(),
+                    Some(&pool.clipboard),
+                    content,
+                ),
                 Kind::CloseRequest if !pool.quitting() => { pool.close_requested_at(target_idx, real_t); }
                 Kind::CloseRequest => {}
                 Kind::QuitRequest(reason) => {

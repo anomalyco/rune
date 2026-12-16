@@ -98,10 +98,23 @@ pub(crate) trait MobileInspectHost {
 
 pub(super) enum PendingKind {
     Wait,
-    InputAck { dispatched: usize },
+    InputAck { dispatched: usize, touched_keys: Vec<String> },
     ActionAck { action: &'static str, revision: u64 },
     ClockAdvance { advanced: f64 },
     WindowAppearance,
+}
+
+fn is_mobile_runtime_settled(rt: &RuntimeCore) -> bool {
+    !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
+}
+
+impl PendingKind {
+    fn is_settled(&self, rt: &RuntimeCore) -> bool {
+        match self {
+            Self::InputAck { .. } | Self::ActionAck { .. } => is_mobile_runtime_settled(rt),
+            Self::Wait | Self::ClockAdvance { .. } | Self::WindowAppearance => true,
+        }
+    }
 }
 
 struct PendingWait {
@@ -183,7 +196,7 @@ impl MobileInspectBridge {
             let idle = host.is_idle(&item.window);
             let matched = host.with_rt(&item.window, |rt| {
                 (
-                    item.condition.matches(rt, frame, idle),
+                    item.condition.matches(rt, frame, idle) && item.kind.is_settled(rt),
                     rt.commit_generation(),
                     rt.clock,
                     rt.t,
@@ -198,13 +211,54 @@ impl MobileInspectBridge {
                 );
                 continue;
             };
-            if is_match {
+            let all_touched_settled = if is_match
+                && let PendingKind::InputAck { touched_keys, .. } = &item.kind
+            {
+                let mut ok = true;
+                let mut need_redraw = false;
+                for key in touched_keys {
+                    if key == &item.window {
+                        continue;
+                    }
+                    if host.with_rt(key, is_mobile_runtime_settled) == Some(false) {
+                        if host.is_shown(key) {
+                            need_redraw = true;
+                            ok = false;
+                        } else {
+                            let settled_after = host.with_rt_driver(key, |rt, app| {
+                                if rt.has_pending_clipboard() || rt.stale() {
+                                    rt.hidden_timer_frame(app);
+                                    let wake_clock = rt.polled_at();
+                                    rt.drain_hidden_input(app, wake_clock);
+                                } else {
+                                    rt.hidden_wake(app);
+                                }
+                                if rt.has_pending_input() {
+                                    rt.hidden_timer_frame(app);
+                                }
+                                is_mobile_runtime_settled(rt)
+                            });
+                            if settled_after == Some(false) {
+                                need_redraw = true;
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+                if need_redraw {
+                    host.request_redraw();
+                }
+                ok
+            } else {
+                true
+            };
+            if is_match && all_touched_settled {
                 match item.kind {
                     PendingKind::Wait => item.reply.send_ok(json!({
                         "frame": frame, "window": item.window, "idle": idle,
                         "matched": true, "offscreen": false,
                     })),
-                    PendingKind::InputAck { dispatched } => item.reply.send_ok(json!({
+                    PendingKind::InputAck { dispatched, .. } => item.reply.send_ok(json!({
                         "frame": frame, "window": item.window, "dispatched": dispatched,
                         "presented": true, "offscreen": false,
                     })),

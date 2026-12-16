@@ -555,6 +555,7 @@ pub(super) struct WindowPool {
     pub(super) scale: f32,
     pub(super) dark: bool,
     pub(super) wake: HeadlessWake,
+    pub(super) clipboard: crate::clipboard::MemoryClipboard,
     pub(super) script_prefs: crate::tooling::LivePrefs,
     quit: quit::PoolQuit,
     consent: quit::PoolConsent,

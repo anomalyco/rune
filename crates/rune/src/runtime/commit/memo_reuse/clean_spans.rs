@@ -171,7 +171,7 @@ impl CommitState {
         assume_present: bool,
         has_entering: bool,
         has_live_rows: bool,
-        has_flights: bool,
+        flying: &super::super::apply::flying::FlyingIndex,
         has_aspect_snap: bool,
         span_has_matched_or_loop: bool,
         span_has_reveal_text: bool,
@@ -216,7 +216,7 @@ impl CommitState {
                     .get()
                     .is_none_or(|c| c.matched.is_none() && c.looping.is_none()))
             && (!has_live_rows || !live_rows.contains_key(&new_n.id))
-            && (!has_flights || !motion.flying.iter().any(|f| f.0 == new_n.id))
+            && !flying.contains(new_n.id)
             && !motion.has_retreating_shadows(new_n.id)
             && (!has_aspect_snap || !tree.aspect_snap.contains(&new_n.id))
             && (!span_has_reveal_text
@@ -269,10 +269,12 @@ impl CommitState {
         out: &mut Vec<CleanApplySpan>,
     ) {
         let empty_entering = HashSet::default();
+        let flying = super::super::apply::flying::FlyingIndex::new(&motion.flying);
         self.clean_apply_spans_with_summary(
             tree,
             scene,
             motion,
+            &flying,
             live_rows,
             None,
             &empty_entering,
@@ -288,11 +290,12 @@ impl CommitState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime) fn clean_apply_spans_with_summary(
+    pub(in crate::runtime::commit) fn clean_apply_spans_with_summary(
         &self,
         tree: &types::TreeState,
         scene: &Scene,
         motion: &tracks::MotionState,
+        flying: &super::super::apply::flying::FlyingIndex,
         live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
         summary: Option<&super::super::apply::scan::TreeScanSummary>,
         entering_ids: &HashSet<NodeId>,
@@ -313,7 +316,7 @@ impl CommitState {
         let any_animating = scene.store().active_len() > 0;
         let has_entering = !entering_ids.is_empty();
         let has_live_rows = !live_rows.is_empty();
-        let has_flights = !motion.flying.is_empty();
+        let has_flights = !flying.is_empty();
         let has_aspect_snap = !tree.aspect_snap.is_empty();
         let has_culls = !eager_culls.is_empty();
         let mut offscreen_run: Option<(usize, usize)> = None;
@@ -409,7 +412,7 @@ impl CommitState {
                     span_assume_present,
                     has_entering,
                     has_live_rows,
-                    has_flights,
+                    flying,
                     has_aspect_snap,
                     span_has_matched_or_loop,
                     span_has_reveal_text,
@@ -425,10 +428,7 @@ impl CommitState {
                 if !root_clean {
                     continue;
                 }
-                let span_has_flying = (1..span.len).any(|k| {
-                    let id = nodes[span.new_start + k].id;
-                    motion.flying.iter().any(|f| f.0 == id)
-                });
+                let span_has_flying = (1..span.len).any(|k| flying.contains(nodes[span.new_start + k].id));
                 if span_has_flying {
                     continue;
                 }
@@ -508,7 +508,7 @@ impl CommitState {
                         span_assume_present,
                         has_entering,
                         has_live_rows,
-                        has_flights,
+                        flying,
                         has_aspect_snap,
                         span_has_matched_or_loop,
                         span_has_reveal_text,

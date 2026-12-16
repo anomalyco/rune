@@ -415,8 +415,8 @@ impl TreeAdapter {
         let (adapter_index, root_id) = {
             let tree = self.context.read_tree();
             let mut app_context = self.context.write_app_context();
-            app_context.toolkit_name = Some(tree.toolkit_name().to_string());
-            app_context.toolkit_version = tree.toolkit_version().map(str::to_string);
+            app_context.toolkit_name = Some(tree.toolkit_name());
+            app_context.toolkit_version = tree.toolkit_version();
             let adapter_index = app_context.adapter_index(self.id).unwrap();
             let root = tree.root();
             let root_id = root.id();

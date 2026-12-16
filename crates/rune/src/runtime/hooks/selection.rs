@@ -143,6 +143,7 @@ pub(crate) fn register_selection() {
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
+    rune_render::layers::register_layer_effects();
     crate::clipboard::register_clipboard();
     crate::popup_menu::register_popup_menu();
     SELECTION_HOOK.register(SelectionHooks {

@@ -123,8 +123,10 @@ pub enum ScriptEvent {
     /// `{"type": "ime", "preedit": ., "cursor": [a, b]}` or `{"type": "ime", "commit": .}`: what an input
     /// method composes or commits, as the platform's IME hands it over.
     Ime(crate::Ime),
-    /// A paste with HTML or RTF beside the text (`{"paste": {"text": …, "html": …}}`).
+    /// A paste with HTML, RTF, image, or custom MIME formats beside the text (`{"paste": {"text": …, "html": …, "formats": …}}`).
     PasteContent(crate::ClipboardContent),
+    /// `{"clipboard": ...}` or `{"type": "clipboard", ...}`: seeds the in-memory clipboard for subsequent app-driven clipboard reads.
+    Clipboard(crate::ClipboardContent),
     /// A registered global shortcut chord. Only its handler runs; it never reaches `on_key`.
     Shortcut(crate::Shortcut),
     /// A hardware key or modifier change (`{"physical": …}`).

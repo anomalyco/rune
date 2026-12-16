@@ -13,11 +13,12 @@
 //! still exercise handlers via `{"service": {"message": "...", ...}}`.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::app::App;
 use crate::el::Tx;
-use crate::sync::lock_unpoisoned;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+use crate::open_url::incoming::{ColdLaunchGuard, ColdLaunchInbox, Sink};
 
 /// Maximum byte length of an `NSServices` `NSMessage` selector segment.
 pub(crate) const MAX_SERVICE_MESSAGE_LEN: usize = 256;
@@ -219,9 +220,6 @@ fn collect_app_service_messages(
     out
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-type Sink = Arc<dyn Fn(ServiceRequest) + Send + Sync>;
-
 /// Platform glue backing [`ServiceInbox`].
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) trait ServiceGlue {
@@ -234,50 +232,21 @@ pub(crate) trait ServiceGlue {
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-struct Listener {
-    id: u64,
-    messages: Vec<String>,
-    sink: Sink,
-}
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-enum Funnel {
-    Unprepared {
-        kept: Vec<ServiceRequest>,
-    },
-    Launch {
-        kept: Vec<ServiceRequest>,
-    },
-    Listening {
-        listeners: Vec<Listener>,
-        kept: Vec<ServiceRequest>,
-        launching: bool,
-    },
-    Closed,
-}
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-struct State {
-    funnel: Funnel,
-    next: u64,
+fn matches_service(messages: &Vec<String>, req: &ServiceRequest) -> bool {
+    messages.iter().any(|m| m == &req.message)
 }
 
 /// Incoming `NSServices` inbox with cold-launch buffering, per-message routing, and multi-window
 /// failover matching [`crate::open_url::incoming::Inbox`].
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct ServiceInbox {
-    state: Mutex<State>,
+    inner: ColdLaunchInbox<ServiceRequest, Vec<String>>,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl ServiceInbox {
     pub(crate) const fn new() -> Self {
-        Self {
-            state: Mutex::new(State {
-                funnel: Funnel::Unprepared { kept: Vec::new() },
-                next: 0,
-            }),
-        }
+        Self { inner: ColdLaunchInbox::new() }
     }
 
     /// Before the event loop calls `finishLaunching`: install the provider for `messages` unless
@@ -287,25 +256,8 @@ impl ServiceInbox {
         if valid.is_empty() {
             return;
         }
-        let mut state = lock_unpoisoned(&self.state);
-        state.funnel = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-            Funnel::Unprepared { kept } => {
-                if !glue.handled_elsewhere() && glue.install(&valid) {
-                    Funnel::Launch { kept }
-                } else {
-                    Funnel::Unprepared { kept }
-                }
-            }
-            Funnel::Launch { kept } => {
-                let _ = glue.install(&valid);
-                Funnel::Launch { kept }
-            }
-            Funnel::Listening { listeners, kept, launching } => {
-                let _ = glue.install(&valid);
-                Funnel::Listening { listeners, kept, launching }
-            }
-            Funnel::Closed => Funnel::Closed,
-        };
+        self.inner
+            .prepare_with(true, || glue.handled_elsewhere(), || glue.install(&valid));
     }
 
     /// Subscribes a window's handlers for `messages` while the returned guard lives, flushing any
@@ -314,58 +266,21 @@ impl ServiceInbox {
         &'static self,
         messages: Vec<String>,
         glue: &dyn ServiceGlue,
-        sink: Sink,
+        sink: Sink<ServiceRequest>,
     ) -> Option<ServiceListening> {
         let valid = filter_valid(&messages);
         if valid.is_empty() {
             return None;
         }
-        let mut state = lock_unpoisoned(&self.state);
-        let (mut listeners, mut kept, launching) = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-            Funnel::Unprepared { kept } => {
-                if !glue.install(&valid) {
-                    state.funnel = Funnel::Unprepared { kept };
-                    return None;
-                }
-                (Vec::new(), kept, true)
-            }
-            Funnel::Launch { kept } => {
-                if !glue.install(&valid) {
-                    state.funnel = Funnel::Launch { kept };
-                    return None;
-                }
-                (Vec::new(), kept, true)
-            }
-            Funnel::Listening { listeners, kept, launching } => {
-                if !glue.install(&valid) {
-                    state.funnel = Funnel::Listening { listeners, kept, launching };
-                    return None;
-                }
-                (listeners, kept, launching)
-            }
-            Funnel::Closed => {
-                if !glue.install(&valid) {
-                    state.funnel = Funnel::Closed;
-                    return None;
-                }
-                (Vec::new(), Vec::new(), false)
-            }
-        };
-        let matched: Vec<_> = kept
-            .extract_if(.., |item| valid.iter().any(|m| m == &item.message))
-            .collect();
-        if kept.is_empty() {
-            kept.shrink_to(0);
-        }
-        let id = state.next;
-        state.next = state.next.wrapping_add(1);
-        listeners.push(Listener { id, messages: valid, sink: Arc::clone(&sink) });
-        state.funnel = Funnel::Listening { listeners, kept, launching };
-        drop(state);
-        for item in matched {
-            sink(item);
-        }
-        Some(ServiceListening { inbox: self, id })
+        let install_msgs = valid.clone();
+        self.inner.listen_with(
+            true,
+            true,
+            valid,
+            || glue.install(&install_msgs),
+            matches_service,
+            sink,
+        )
     }
 
     /// Routes matching service invocations into `app`'s shared update queue while the guard lives.
@@ -396,39 +311,13 @@ impl ServiceInbox {
     /// Every initial window has started: stop buffering unmatched requests and remove the provider
     /// if no window listens.
     pub(crate) fn settle(&self, glue: &dyn ServiceGlue) {
-        let (dropped, remove) = {
-            let mut state = lock_unpoisoned(&self.state);
-            match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-                Funnel::Listening { listeners, kept, .. } if !listeners.is_empty() => {
-                    state.funnel = Funnel::Listening { listeners, kept: Vec::new(), launching: false };
-                    (kept, false)
-                }
-                Funnel::Launch { kept } | Funnel::Listening { kept, .. } => (kept, true),
-                Funnel::Unprepared { kept } => (kept, false),
-                Funnel::Closed => (Vec::new(), false),
-            }
-        };
-        drop(dropped);
-        if remove {
-            glue.remove();
-        }
+        self.inner.settle_with(|| glue.remove());
     }
 
     /// Event-loop teardown: clears any installed provider and resets the inbox for subsequent runs.
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     pub(crate) fn shutdown(&self, glue: &dyn ServiceGlue) {
-        let (dropped, remove) = {
-            let mut state = lock_unpoisoned(&self.state);
-            match std::mem::replace(&mut state.funnel, Funnel::Unprepared { kept: Vec::new() }) {
-                Funnel::Launch { kept } | Funnel::Listening { kept, .. } => (kept, true),
-                Funnel::Unprepared { kept } => (kept, false),
-                Funnel::Closed => (Vec::new(), false),
-            }
-        };
-        drop(dropped);
-        if remove {
-            glue.remove();
-        }
+        self.inner.shutdown_with(|| glue.remove());
     }
 
     /// Delivers `req` to the first active listener handling `req.message`, buffers it before
@@ -438,34 +327,8 @@ impl ServiceInbox {
         if !is_valid_service_message(&req.message) {
             return false;
         }
-        let sink = {
-            let mut state = lock_unpoisoned(&self.state);
-            match &mut state.funnel {
-                Funnel::Unprepared { kept } | Funnel::Launch { kept } => {
-                    if kept.len() >= MAX_BUFFERED_SERVICES {
-                        return false;
-                    }
-                    kept.push(req);
-                    return true;
-                }
-                Funnel::Listening { listeners, kept, launching } => {
-                    if let Some(listener) = listeners
-                        .iter()
-                        .find(|l| l.messages.iter().any(|m| m == &req.message))
-                    {
-                        Arc::clone(&listener.sink)
-                    } else if *launching && kept.len() < MAX_BUFFERED_SERVICES {
-                        kept.push(req);
-                        return true;
-                    } else {
-                        return false;
-                    }
-                }
-                Funnel::Closed => return false,
-            }
-        };
-        sink(req);
-        true
+        self.inner
+            .try_receive_with(req, Some(MAX_BUFFERED_SERVICES), matches_service)
     }
 }
 
@@ -483,19 +346,7 @@ fn filter_valid(messages: &[String]) -> Vec<String> {
 /// Guard representing one window's service subscriptions; dropping it stops further deliveries to
 /// that window and hands off to the next matching listener.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) struct ServiceListening {
-    inbox: &'static ServiceInbox,
-    id: u64,
-}
-
-impl Drop for ServiceListening {
-    fn drop(&mut self) {
-        let mut state = lock_unpoisoned(&self.inbox.state);
-        if let Funnel::Listening { listeners, .. } = &mut state.funnel {
-            listeners.retain(|l| l.id != self.id);
-        }
-    }
-}
+pub(crate) type ServiceListening = ColdLaunchGuard<ServiceRequest, Vec<String>>;
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 static SERVICE_INBOX: ServiceInbox = ServiceInbox::new();
