@@ -330,9 +330,12 @@ pub(super) fn sample_placement() -> PopupPlacement {
     )
 }
 
+/// Creates a `PopupHost` paired with a deterministic `MockBackend` and a pinned clock so
+/// non-motion tests (including default 100 ms `hover_fill` exit fades) never race wall-clock
+/// ticks between consecutive `poll_events()` calls.
 pub(super) fn host_with_mock() -> (PopupHost, Rc<RefCell<MockShared>>) {
-    let (backend, shared) = MockBackend::create();
-    (PopupHost::with_mock_backend(backend), shared)
+    let (host, shared, _) = host_with_mock_and_clock();
+    (host, shared)
 }
 
 pub(super) fn host_with_mock_and_clock() -> (PopupHost, Rc<RefCell<MockShared>>, Rc<Cell<Instant>>) {
