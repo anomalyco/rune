@@ -45,6 +45,7 @@ pub(super) fn emit<'a>(
         footnotes,
         ref_budget: src.len().saturating_mul(16).max(65_536),
     };
+    let mut autocompleted_cells = 0usize;
     let mut stack = Vec::new();
     let mut children = Vec::new();
     stack.push(Frame::Enter {
@@ -239,7 +240,6 @@ pub(super) fn emit<'a>(
                             out.push((Event::End(TagEnd::TableCell), cr));
                         }
                         out.push((Event::End(TagEnd::TableHead), header_range));
-                        let mut autocompleted_cells = 0usize;
                         for (row_range, cells) in rows {
                             out.push((Event::Start(Tag::TableRow), row_range.clone()));
                             let mut col = 0usize;

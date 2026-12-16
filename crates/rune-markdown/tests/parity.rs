@@ -626,3 +626,113 @@ fn backtick_index_handles_inline_and_overflow_run_lengths() {
     unclosed_small.push_str(&"x".repeat(5_000));
     assert!(codes(&unclosed_small).is_empty());
 }
+
+#[test]
+fn table_autocomplete_cap_applies_across_multiple_tables_in_one_document() {
+    const COLS: usize = 1024;
+    const TABLES: usize = 4;
+    const ROWS_PER_TABLE: usize = 100;
+    const MAX_AUTO: usize = 1 << 18;
+
+    let mut header = "|a".repeat(COLS);
+    header.push_str("|\n");
+    let mut delim = "|-".repeat(COLS);
+    delim.push_str("|\n");
+
+    let mut src = String::with_capacity(
+        TABLES * (header.len() + delim.len() + ROWS_PER_TABLE * 4 + 1) + 32,
+    );
+    for _ in 0..TABLES {
+        src.push_str(&header);
+        src.push_str(&delim);
+        for _ in 0..ROWS_PER_TABLE {
+            src.push_str("|x|\n");
+        }
+        src.push('\n');
+    }
+    src.push_str("|h1|h2|\n|-|-|\n|p|\n|r|s|\n");
+
+    let mut tables = 0usize;
+    let mut cells = 0usize;
+    let mut cur_table_cells = 0usize;
+    let mut last_table_cells = 0usize;
+    let mut depth = 0usize;
+    let mut real_x = 0usize;
+    let mut tail = Vec::new();
+    for ev in Parser::new_ext(&src, Options::ENABLE_TABLES) {
+        match ev {
+            Event::Start(Tag::Table(_)) => {
+                tables += 1;
+                cur_table_cells = 0;
+            }
+            Event::End(TagEnd::Table) => {
+                last_table_cells = cur_table_cells;
+            }
+            Event::Start(Tag::TableCell) => {
+                cells += 1;
+                cur_table_cells += 1;
+                depth += 1;
+            }
+            Event::End(TagEnd::TableCell) => {
+                depth -= 1;
+            }
+            Event::Text(t) if t == "x" => real_x += 1,
+            Event::Text(t) if matches!(t.as_ref(), "p" | "r" | "s") => {
+                tail.push(t.into_owned());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(tables, TABLES + 1);
+    assert_eq!(depth, 0);
+    assert_eq!(real_x, TABLES * ROWS_PER_TABLE);
+    assert_eq!(tail, vec!["p", "r", "s"]);
+    assert_eq!(last_table_cells, 5);
+    assert_eq!(cells, TABLES * (COLS + ROWS_PER_TABLE) + 5 + MAX_AUTO);
+}
+
+#[test]
+fn unclosed_html_tag_with_quoted_gt_does_not_suppress_inner_tags_autolinks_or_angle_dests() {
+    let inline_html = |src: &str| -> Vec<String> {
+        Parser::new(src)
+            .filter_map(|e| match e {
+                Event::InlineHtml(h) => Some(h.into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    let inline_links = |src: &str| -> Vec<String> {
+        Parser::new(src)
+            .filter_map(|e| match e {
+                Event::Start(Tag::Link {
+                    link_type: rune_markdown::LinkType::Inline,
+                    dest_url,
+                    ..
+                }) => Some(dest_url.into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let dq = r#"<a title="<b>ok</b> <https://ex.com/a> [l](<https://ex.com/b>)""#;
+    assert_eq!(inline_html(dq), vec!["<b>", "</b>"]);
+    assert_eq!(collect_autolinks(dq, Options::empty()), vec!["https://ex.com/a"]);
+    assert_eq!(inline_links(dq), vec!["https://ex.com/b"]);
+
+    let sq = "<a title='<em>ok</em> <https://ex.com/c> [l](<https://ex.com/d>)' data-x=";
+    assert_eq!(inline_html(sq), vec!["<em>", "</em>"]);
+    assert_eq!(collect_autolinks(sq, Options::empty()), vec!["https://ex.com/c"]);
+    assert_eq!(inline_links(sq), vec!["https://ex.com/d"]);
+
+    let multi = r#"<a title="<i>1</i>" class="plain" "#;
+    assert_eq!(inline_html(multi), vec!["<i>", "</i>"]);
+
+    let no_gt = r#"<a title="<b <https://ex.com/x [l](<https://ex.com/y)" data-x="#;
+    assert!(inline_html(no_gt).is_empty());
+    assert!(collect_autolinks(no_gt, Options::empty()).is_empty());
+    assert!(inline_links(no_gt).is_empty());
+    assert!(inline_html(r#"<a title="<b <https://ex.com/x""#).is_empty());
+
+    let adv = format!("<a x=\"{}>\"", "<b y=\"".repeat(4_000));
+    assert_eq!(inline_html(&adv), vec![r#"<b y="<b y=">"#]);
+}

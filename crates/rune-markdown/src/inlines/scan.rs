@@ -286,8 +286,10 @@ pub(super) fn scan_inline_html(buf: &str, start: usize, cache: &mut FailCache) -
     ) {
         TagScan::Matched(len) => Some(start + len),
         TagScan::NoMatch => None,
-        TagScan::EofAngle => {
-            cache.no_angle_close = bytes.len();
+        TagScan::EofAngle { saw_gt_in_quote } => {
+            if !saw_gt_in_quote {
+                cache.no_angle_close = bytes.len();
+            }
             None
         }
         TagScan::EofSingleQuote => {
