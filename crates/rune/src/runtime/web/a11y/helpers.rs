@@ -148,15 +148,22 @@ impl RuntimeCore {
     /// `El::selectable` text a descendant's `true` reopens selects). Empty outside a page. A
     /// parent always comes before its children.
     pub(crate) fn page_text_selects(&self) -> Vec<bool> {
+        let mut out = Vec::new();
+        self.fill_page_text_selects(&mut out);
+        out
+    }
+
+    /// Reuses `out` to compute [`Self::page_text_selects`] without reallocating across syncs.
+    pub(super) fn fill_page_text_selects(&self, out: &mut Vec<bool>) {
+        out.clear();
         if self.host.page.is_none() {
-            return Vec::new();
+            return;
         }
-        let mut out = vec![false; self.tree.nodes.len()];
+        out.resize(self.tree.nodes.len(), false);
         for (i, n) in self.tree.nodes.iter().enumerate() {
             let inherited = n.parent().is_none_or(|p| out[p]);
             out[i] = inherited && !n.a11y.unselectable && !n.selection_off() && !takes_pointer(n);
         }
-        out
     }
 
     pub(crate) fn descendant_label(&self, root: usize, end: usize) -> String {

@@ -7,8 +7,13 @@
 
 #[cfg(any(target_arch = "wasm32", test))]
 use std::borrow::Cow;
+#[cfg(any(target_arch = "wasm32", test))]
+use std::rc::Rc;
 
 use serde_json::{Value, json};
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod cached;
 
 use super::A11yItem;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -65,7 +70,7 @@ pub(crate) fn item_tag(item: &A11yItem) -> Cow<'static, str> {
 /// Appends the stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`, suffixed with
 /// `\x1f${item.ca}` for custom accessibility action buttons) into `out` and returns its byte span.
 #[cfg(any(target_arch = "wasm32", test))]
-fn push_item_key(out: &mut String, item: &A11yItem) -> (usize, usize) {
+pub(super) fn push_item_key(out: &mut String, item: &A11yItem) -> (usize, usize) {
     let start = out.len();
     let tag = item_tag(item);
     out.push_str(&tag);
@@ -107,6 +112,55 @@ impl SentItem {
         item.scroll = item.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]);
         item.parent = None;
         Self(item)
+    }
+
+    /// Zero-clone equality against an unnormalized `raw` item shifted by `parent_origin`.
+    pub(super) fn matches_ref(&self, raw: &A11yItem, parent_origin: [f32; 2]) -> bool {
+        let expected_rect = [
+            clean_zero(round1(raw.rect[0] - parent_origin[0])),
+            clean_zero(round1(raw.rect[1] - parent_origin[1])),
+            raw.rect[2],
+            raw.rect[3],
+        ];
+        let expected_scroll = raw.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]);
+        let A11yItem {
+            kind, path, rect, font_size, level, expanded, text, runs, tag, role, parent: _,
+            id, href, font, selectable, description, value, pressed, selected, checked, set,
+            live, range, value_text, disabled, disabled_pressable, busy, scroll, aria, dir,
+            custom_action, test_id, secure,
+        } = &self.0;
+        *kind == raw.kind
+            && *path == raw.path
+            && *rect == expected_rect
+            && *font_size == raw.font_size
+            && *level == raw.level
+            && *expanded == raw.expanded
+            && *text == raw.text
+            && *runs == raw.runs
+            && *tag == raw.tag
+            && *role == raw.role
+            && *id == raw.id
+            && *href == raw.href
+            && *font == raw.font
+            && *selectable == raw.selectable
+            && *description == raw.description
+            && *value == raw.value
+            && *pressed == raw.pressed
+            && *selected == raw.selected
+            && *checked == raw.checked
+            && *set == raw.set
+            && *live == raw.live
+            && *range == raw.range
+            && *value_text == raw.value_text
+            && *disabled == raw.disabled
+            && *disabled_pressable == raw.disabled_pressable
+            && *busy == raw.busy
+            && *scroll == expected_scroll
+            && *aria == raw.aria
+            && *dir == raw.dir
+            && *custom_action == raw.custom_action
+            && *test_id == raw.test_id
+            && *secure == raw.secure
     }
 
     pub(crate) fn to_patch_json(&self) -> Value {
@@ -209,11 +263,21 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     obj
 }
 
+/// Deterministic diff counters for unit tests verifying tier selection and `O(changed)` work.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PatchDiffStats {
+    pub(crate) tier: u8,
+    pub(crate) sent_compared: usize,
+    pub(crate) orders_rebuilt: usize,
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 struct SentEntry {
     item: SentItem,
     seen_epoch: u64,
     dirty_epoch: u64,
+    drop_epoch: u64,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -227,18 +291,48 @@ struct OrderEntry {
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 struct DiffScratch {
+    #[cfg(test)]
     key_arena: String,
+    #[cfg(test)]
     key_spans: Vec<(usize, usize)>,
+    #[cfg(test)]
     origins: Vec<[f32; 2]>,
+    #[cfg(test)]
     parent_spans: Vec<(usize, usize)>,
     /// True only for the final occurrence of each key in `items` (handles duplicate keys cleanly).
     is_final: Vec<bool>,
     /// Ordered list of distinct parent spans observed in this pass (`(start, len)` in `key_arena`).
+    #[cfg(test)]
     order_parents: Vec<(usize, usize)>,
-    /// Per-parent child item indices (`key_spans` indices), reusing inner `Vec` capacities.
+    /// Ordered list of distinct parent keys observed in the cached diff path.
+    order_parents_rc: Vec<Rc<str>>,
+    /// Per-parent child item indices, reusing inner `Vec` capacities.
     order_lists: Vec<Vec<usize>>,
     /// First-seen item indices whose keys may need an upsert check.
     upsert_order: Vec<usize>,
+    /// Reusable parent-key to `order_lists` slot map (`usize::MAX` marks dirty-not-yet-slotted).
+    parent_slot: HashMap<Rc<str>, usize>,
+    /// Reusable key to `(last_item_idx, last_parent_slot)` map for deduplication and removal checks.
+    key_seen: HashMap<Rc<str>, (usize, usize)>,
+    /// Reused `(old_start, len)` spans sorted by `old_start` when scanning Tier 3 old gaps.
+    old_spans: Vec<(usize, usize)>,
+    /// Cached empty root parent key (`""`).
+    empty_key: Option<Rc<str>>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl DiffScratch {
+    #[inline]
+    fn empty_key(&mut self) -> Rc<str> {
+        Rc::clone(self.empty_key.get_or_insert_with(|| Rc::from("")))
+    }
+
+    #[inline]
+    fn clear_rc_maps(&mut self) {
+        self.parent_slot.clear();
+        self.key_seen.clear();
+        self.order_parents_rc.clear();
+    }
 }
 
 /// Previously sent web accessibility mirror state, used to emit compact incremental patches.
@@ -252,7 +346,13 @@ pub(crate) struct PatchState {
     root_dir: Option<&'static str>,
     root_lang: Option<String>,
     field_labels: Option<(String, String)>,
+    /// [`super::tree::MirrorTreeCache`] build id matching the current `sent` and `orders` maps.
+    synced_build_id: Option<u64>,
+    /// Whether the snapshot currently stored in `sent` contained duplicate item keys.
+    sent_has_dup_keys: bool,
     scratch: DiffScratch,
+    #[cfg(test)]
+    last_stats: PatchDiffStats,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -286,31 +386,62 @@ impl PatchState {
         self.diff_owned(items.to_vec(), None, None, None)
     }
 
-    /// Diffs owned `items` together with the mirror root's `dir`, optional BCP 47 `lang`, and
-    /// hidden input fallback labels, moving changed items directly into the cache without cloning
-    /// unchanged or changed entries.
-    pub(crate) fn diff_owned_with_root(
-        &mut self,
-        items: Vec<A11yItem>,
-        root_dir: &'static str,
-        root_lang: Option<&str>,
-        field_labels: (&str, &str),
-    ) -> Option<Value> {
-        self.diff_owned(items, Some(root_dir), Some(root_lang), Some(field_labels))
+    #[inline]
+    pub(super) fn synced_build_id(&self) -> Option<u64> {
+        self.synced_build_id
     }
 
-    fn prepare_scratch(&mut self, items: &[A11yItem]) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn last_stats(&self) -> PatchDiffStats {
+        self.last_stats
+    }
+
+    fn bump_epoch(&mut self) -> u64 {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.epoch = 1;
             for entry in self.sent.values_mut() {
                 entry.seen_epoch = 0;
                 entry.dirty_epoch = 0;
+                entry.drop_epoch = 0;
             }
             for entry in self.orders.values_mut() {
                 entry.seen_epoch = 0;
             }
         }
+        self.epoch
+    }
+
+    fn update_root_meta(
+        &mut self,
+        next_root_dir: Option<&'static str>,
+        next_root_lang: Option<Option<&str>>,
+        next_field_labels: Option<(&str, &str)>,
+    ) -> (bool, bool, bool) {
+        let dir_changed = next_root_dir.is_some_and(|dir| self.root_dir != Some(dir));
+        if let Some(dir) = next_root_dir {
+            self.root_dir = Some(dir);
+        }
+        let lang_changed = next_root_lang.is_some_and(|lang| self.root_lang.as_deref() != lang);
+        if let Some(lang) = next_root_lang
+            && self.root_lang.as_deref() != lang
+        {
+            self.root_lang = lang.map(str::to_owned);
+        }
+        let cur_fl = match self.field_labels.as_ref() {
+            Some((text, password)) => (text.as_str(), password.as_str()),
+            None => (DEFAULT_TEXT_INPUT_LABEL, DEFAULT_PASSWORD_INPUT_LABEL),
+        };
+        let fl_changed = next_field_labels.is_some_and(|next| next != cur_fl);
+        if fl_changed && let Some((text, password)) = next_field_labels {
+            self.field_labels = Some((text.to_owned(), password.to_owned()));
+        }
+        (dir_changed, lang_changed, fl_changed)
+    }
+
+    #[cfg(test)]
+    fn prepare_scratch(&mut self, items: &[A11yItem]) -> u64 {
+        let epoch = self.bump_epoch();
         let s = &mut self.scratch;
         s.key_arena.clear();
         s.key_spans.clear();
@@ -335,9 +466,10 @@ impl PatchState {
             s.origins.push(origin);
             s.parent_spans.push(pspan);
         }
-        self.epoch
+        epoch
     }
 
+    #[cfg(test)]
     fn diff_owned(
         &mut self,
         items: Vec<A11yItem>,
@@ -345,17 +477,13 @@ impl PatchState {
         next_root_lang: Option<Option<&str>>,
         next_field_labels: Option<(&str, &str)>,
     ) -> Option<Value> {
+        self.synced_build_id = None;
+        let item_count = items.len();
         let epoch = self.prepare_scratch(&items);
-        {
+        let has_dup = {
             let DiffScratch {
-                key_arena,
-                key_spans,
-                origins,
-                parent_spans,
-                is_final,
-                order_parents,
-                order_lists,
-                upsert_order,
+                key_arena, key_spans, origins, parent_spans, is_final,
+                order_parents, order_lists, upsert_order, ..
             } = &mut self.scratch;
             let key_arena: &str = key_arena.as_str();
             let mut parent_slot: HashMap<&str, usize> = HashMap::default();
@@ -363,7 +491,7 @@ impl PatchState {
             // deduplicated once before comparing against `self.sent`.
             let mut key_seen: HashMap<&str, (usize, usize)> = HashMap::default();
 
-            for idx in 0..items.len() {
+            for idx in 0..item_count {
                 let (ks, ke) = key_spans[idx];
                 let key = &key_arena[ks..ke];
                 let (ps, pe) = parent_spans[idx];
@@ -394,6 +522,7 @@ impl PatchState {
                 order_lists[slot].push(idx);
             }
 
+            let has_dup = key_seen.len() < item_count;
             for (idx, item) in items.into_iter().enumerate() {
                 if !is_final[idx] {
                     continue;
@@ -410,15 +539,18 @@ impl PatchState {
                 } else {
                     self.sent.insert(
                         key.to_owned(),
-                        SentEntry { item: normalized, seen_epoch: epoch, dirty_epoch: epoch },
+                        SentEntry { item: normalized, seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0 },
                     );
                 }
             }
-        }
+            has_dup
+        };
+        self.sent_has_dup_keys = has_dup;
 
         self.finish_diff(epoch, next_root_dir, next_root_lang, next_field_labels)
     }
 
+    #[cfg(test)]
     fn finish_diff(
         &mut self,
         epoch: u64,
@@ -482,56 +614,51 @@ impl PatchState {
         }
         self.orders.retain(|_, entry| entry.seen_epoch == epoch);
 
-        let dir_changed = next_root_dir.is_some_and(|dir| self.root_dir != Some(dir));
-        if let Some(dir) = next_root_dir {
-            self.root_dir = Some(dir);
-        }
-        let lang_changed = next_root_lang.is_some_and(|lang| self.root_lang.as_deref() != lang);
-        if let Some(lang) = next_root_lang
-            && self.root_lang.as_deref() != lang
-        {
-            self.root_lang = lang.map(str::to_owned);
-        }
-        let cur_fl = match self.field_labels.as_ref() {
-            Some((text, password)) => (text.as_str(), password.as_str()),
-            None => (DEFAULT_TEXT_INPUT_LABEL, DEFAULT_PASSWORD_INPUT_LABEL),
-        };
-        let fl_changed = next_field_labels.is_some_and(|next| next != cur_fl);
-        if fl_changed && let Some((text, password)) = next_field_labels {
-            self.field_labels = Some((text.to_owned(), password.to_owned()));
-        }
-
-        if removed.is_empty()
-            && upserts.is_empty()
-            && changed_orders.is_empty()
-            && !dir_changed
-            && !lang_changed
-            && !fl_changed
-        {
-            return None;
-        }
-        let mut patch = serde_json::Map::new();
-        patch.insert("p".into(), json!(1));
-        if dir_changed && let Some(dir) = next_root_dir {
-            patch.insert("dir".into(), json!(dir));
-        }
-        if lang_changed && let Some(lang) = next_root_lang {
-            patch.insert("lang".into(), json!(lang.unwrap_or("")));
-        }
-        if fl_changed && let Some((text, password)) = next_field_labels {
-            patch.insert("fl".into(), json!([text, password]));
-        }
-        if !removed.is_empty() {
-            patch.insert("d".into(), json!(removed));
-        }
-        if !upserts.is_empty() {
-            patch.insert("u".into(), Value::Array(upserts));
-        }
-        if !changed_orders.is_empty() {
-            patch.insert("o".into(), Value::Object(changed_orders));
-        }
-        Some(Value::Object(patch))
+        let meta = self.update_root_meta(next_root_dir, next_root_lang, next_field_labels);
+        build_patch_value(removed, upserts, changed_orders, next_root_dir, next_root_lang, next_field_labels, meta)
     }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn build_patch_value(
+    removed: Vec<String>,
+    upserts: Vec<Value>,
+    changed_orders: serde_json::Map<String, Value>,
+    next_root_dir: Option<&'static str>,
+    next_root_lang: Option<Option<&str>>,
+    next_field_labels: Option<(&str, &str)>,
+    (dir_changed, lang_changed, fl_changed): (bool, bool, bool),
+) -> Option<Value> {
+    if removed.is_empty()
+        && upserts.is_empty()
+        && changed_orders.is_empty()
+        && !dir_changed
+        && !lang_changed
+        && !fl_changed
+    {
+        return None;
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert("p".into(), json!(1));
+    if dir_changed && let Some(dir) = next_root_dir {
+        patch.insert("dir".into(), json!(dir));
+    }
+    if lang_changed && let Some(lang) = next_root_lang {
+        patch.insert("lang".into(), json!(lang.unwrap_or("")));
+    }
+    if fl_changed && let Some((text, password)) = next_field_labels {
+        patch.insert("fl".into(), json!([text, password]));
+    }
+    if !removed.is_empty() {
+        patch.insert("d".into(), json!(removed));
+    }
+    if !upserts.is_empty() {
+        patch.insert("u".into(), Value::Array(upserts));
+    }
+    if !changed_orders.is_empty() {
+        patch.insert("o".into(), Value::Object(changed_orders));
+    }
+    Some(Value::Object(patch))
 }
 
 #[cfg(test)]
