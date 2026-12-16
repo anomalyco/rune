@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use objc2_core_video::{CVTime, CVTimeFlags};
+use rune_objc::core_video::{CVTime, CVTimeFlags};
 
 use super::backend::{create_cv_link, detach_cv_link, host_clock_frequency, on_ca_tick};
 use super::callback::Callback;

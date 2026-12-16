@@ -28,7 +28,7 @@ const ALPHA_NONE_SKIP_FIRST: u32 = 6;
 
 #[cfg(target_os = "macos")]
 const _: () = {
-    use objc2_core_graphics::{CGImageAlphaInfo, CGImageByteOrderInfo};
+    use rune_objc::core_graphics::{CGImageAlphaInfo, CGImageByteOrderInfo};
     assert!(CGImageByteOrderInfo::Order32Little.0 == BYTE_ORDER_32_LITTLE);
     assert!(CGImageAlphaInfo::PremultipliedFirst.0 == ALPHA_PREMULTIPLIED_FIRST);
     assert!(CGImageAlphaInfo::NoneSkipFirst.0 == ALPHA_NONE_SKIP_FIRST);
@@ -201,33 +201,41 @@ impl<S: LayerSink> Drop for MacFrames<S> {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod core_animation {
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_core_foundation::{CFData, CFRetained, CGRect};
-    use objc2_core_graphics::{
+    use rune_objc::cf::{CFDataCreate, kCFAllocatorDefault};
+    use rune_objc::core_graphics::{
         CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
-        kCGColorSpaceSRGB,
+    };
+    use rune_objc::{
+        AnyObject, CGRect, CfRef, NO, Retained, YES, lookup_class, msg_send, objc_bool,
     };
 
     use super::{FrameUpload, LayerSink, MacFrames, sanitize_scale};
 
+    // TODO(rune-objc): remove once `platform::macos::{disable_layer_actions,
+    // set_layer_contents_gravity}` accept `&rune_objc::AnyObject`.
+    #[inline]
+    fn as_objc2_object(obj: &AnyObject) -> &objc2::runtime::AnyObject {
+        // SAFETY: both `rune_objc::AnyObject` and `objc2::runtime::AnyObject` are align-1
+        // zero-sized opaque `#[repr(C)]` wrappers around a live Objective-C `objc_object`.
+        unsafe { &*std::ptr::from_ref(obj).cast::<objc2::runtime::AnyObject>() }
+    }
+
     /// Runs `f` inside a `CATransaction` with implicit animations disabled so frame swaps, scale
     /// changes, and resizes land immediately without Core Animation's 0.25 s cross-fade.
     unsafe fn with_disabled_actions(f: impl FnOnce()) {
-        let tx = AnyClass::get(c"CATransaction");
+        let tx = lookup_class(c"CATransaction");
         if let Some(tx) = tx {
             // SAFETY: `CATransaction` class methods called on the AppKit main thread.
             unsafe {
-                let _: () = msg_send![tx, begin];
-                let _: () = msg_send![tx, setDisableActions: Bool::YES];
+                let (): () = msg_send![tx, begin];
+                let (): () = msg_send![tx, setDisableActions: YES];
             }
         }
         f();
         if let Some(tx) = tx {
             // SAFETY: paired with `begin` above.
             unsafe {
-                let _: () = msg_send![tx, commit];
+                let (): () = msg_send![tx, commit];
             }
         }
     }
@@ -235,7 +243,7 @@ mod core_animation {
     pub(crate) struct CoreAnimationSink {
         root_layer: Retained<AnyObject>,
         layer: Retained<AnyObject>,
-        color_space: CFRetained<CGColorSpace>,
+        color_space: CfRef<CGColorSpace>,
     }
 
     impl CoreAnimationSink {
@@ -246,15 +254,14 @@ mod core_animation {
             color_space: crate::MacColorSpace,
             anchor: crate::ResizeAnchor,
         ) -> Option<Self> {
-            let layer_cls = AnyClass::get(c"CALayer")?;
-            // SAFETY: `+[CALayer new]` returns a retained `CALayer`.
-            let layer: Option<Retained<AnyObject>> = unsafe { msg_send![layer_cls, new] };
-            let layer = layer?;
+            let layer_cls = lookup_class(c"CALayer")?;
+            // SAFETY: `+[CALayer new]` returns a `+1` retained `CALayer` (or nil).
+            let layer_raw: *mut AnyObject = unsafe { msg_send![layer_cls, new] };
+            // SAFETY: `layer_raw` is null or `+1` retained per the `new` method family.
+            let layer = unsafe { Retained::from_retained(layer_raw) }?;
             let color_space = match color_space {
                 crate::MacColorSpace::Srgb => {
-                    // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics static color space name constant.
-                    CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-                        .or_else(CGColorSpace::new_device_rgb)
+                    CGColorSpace::srgb().or_else(CGColorSpace::new_device_rgb)
                 }
                 crate::MacColorSpace::Unmanaged => CGColorSpace::new_device_rgb(),
             }?;
@@ -262,15 +269,18 @@ mod core_animation {
             // SAFETY: `root_layer` and `layer` are live `CALayer` instances on the main thread.
             unsafe {
                 with_disabled_actions(|| {
-                    crate::platform::macos::disable_layer_actions(&layer);
-                    let _: () = msg_send![&*layer, setOpaque: Bool::new(!alpha)];
-                    let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: Bool::NO];
-                    let _: () = msg_send![&*layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
+                    crate::platform::macos::disable_layer_actions(as_objc2_object(&layer));
+                    let (): () = msg_send![&*layer, setOpaque: objc_bool(!alpha)];
+                    let (): () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: NO];
+                    let (): () = msg_send![&*layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
                     let bounds: CGRect = msg_send![&*root_layer, bounds];
-                    let _: () = msg_send![&*layer, setFrame: bounds];
-                    let _: () = msg_send![&*root_layer, addSublayer: &*layer];
-                    crate::platform::macos::set_layer_contents_gravity(&layer, anchor);
-                    let _: () = msg_send![&*layer, setContentsScale: scale];
+                    let (): () = msg_send![&*layer, setFrame: bounds];
+                    let (): () = msg_send![&*root_layer, addSublayer: &*layer];
+                    crate::platform::macos::set_layer_contents_gravity(
+                        as_objc2_object(&layer),
+                        anchor,
+                    );
+                    let (): () = msg_send![&*layer, setContentsScale: scale];
                 });
             }
             Some(Self { root_layer, layer, color_space })
@@ -285,8 +295,15 @@ mod core_animation {
         ) -> Option<Self> {
             let view = crate::platform::macos::content_view(window)?;
             view.setWantsLayer(true);
-            // SAFETY: `view` is a live layer-backed `NSView` on the main thread.
-            let root_layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, layer] };
+            // TODO(rune-objc): use `rune_objc::app_kit::NSView` directly once
+            // `platform::macos::content_view` migrates off `objc2`.
+            let view_ptr = objc2::rc::Retained::as_ptr(&view).cast::<AnyObject>();
+            // SAFETY: `view_ptr` is a live layer-backed `NSView` on the main thread; `layer`
+            // returns a borrowed/autoreleased `+0` `CALayer *` retained before returning.
+            let root_layer = unsafe {
+                let raw: *mut AnyObject = msg_send![view_ptr, layer];
+                Retained::retain_raw(raw)
+            };
             Self::from_root_layer(root_layer?, alpha, scale, color_space, anchor)
         }
 
@@ -310,7 +327,10 @@ mod core_animation {
             // SAFETY: `self.layer` is a live `CALayer` on the main thread.
             unsafe {
                 with_disabled_actions(|| {
-                    crate::platform::macos::set_layer_contents_gravity(&self.layer, anchor);
+                    crate::platform::macos::set_layer_contents_gravity(
+                        as_objc2_object(&self.layer),
+                        anchor,
+                    );
                 });
             }
         }
@@ -319,19 +339,27 @@ mod core_animation {
             // SAFETY: `self.layer` is a live `CALayer` on the main thread.
             unsafe {
                 with_disabled_actions(|| {
-                    let _: () = msg_send![&*self.layer, setOpaque: Bool::new(!alpha)];
+                    let (): () = msg_send![&*self.layer, setOpaque: objc_bool(!alpha)];
                 });
             }
         }
 
         fn present(&mut self, upload: FrameUpload<'_>) -> bool {
             let Ok(len) = isize::try_from(upload.bytes.len()) else { return false };
-            // SAFETY: `upload.bytes` is valid for `len` bytes; `CFData::new` copies the pixels so
-            // Core Animation owns an immutable snapshot independent of `MacFrames::buffer`.
-            let Some(cf_data) = (unsafe { CFData::new(None, upload.bytes.as_ptr(), len) }) else {
+            let data_ptr = if upload.bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                upload.bytes.as_ptr()
+            };
+            // SAFETY: `upload.bytes` is valid for `len` bytes (or null when empty); `CFDataCreate`
+            // copies the pixels per the Create Rule so Core Animation owns an immutable snapshot
+            // independent of `MacFrames::buffer`.
+            let Some(cf_data) = (unsafe {
+                CfRef::from_create_rule(CFDataCreate(kCFAllocatorDefault, data_ptr, len))
+            }) else {
                 return false;
             };
-            let Some(provider) = CGDataProvider::with_cf_data(Some(&cf_data)) else {
+            let Some(provider) = CGDataProvider::with_cf_data(&cf_data) else {
                 return false;
             };
             let bitmap_info = CGBitmapInfo(upload.bitmap_info);

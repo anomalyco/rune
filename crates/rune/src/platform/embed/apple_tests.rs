@@ -7,9 +7,11 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{MainThreadMarker, msg_send};
+// TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!`
+// migrates off `objc2`.
+use objc2::MainThreadMarker;
+use rune_objc::Retained;
+use rune_objc::quartz_core::CAMetalLayer;
 
 use super::{LayerHost, LayerHostOptions};
 use crate::tooling::AppSpec;
@@ -19,14 +21,8 @@ use crate::{App, WideColorBlend, WideColorDepth, col};
 fn layer_host_honors_frame_latency_across_resize_and_reattach() { crate::testing::on_main(); }
 
 fn layer_host_honors_frame_latency_across_resize_and_reattach_on_main(_mtm: MainThreadMarker) {
-    let make_layer = || -> Retained<AnyObject> {
-        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
-    };
-    let max_drawables = |layer: &AnyObject| -> usize {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `maximumDrawableCount` returns `NSUInteger`.
-        unsafe { msg_send![layer, maximumDrawableCount] }
-    };
+    let make_layer = CAMetalLayer::new;
+    let max_drawables = |layer: &CAMetalLayer| -> usize { layer.maximum_drawable_count() };
     let spec = || AppSpec::new("embed-frame-latency", (120.0, 80.0), || (), |_: &(), _| col());
 
     // 1. Default `App::new(spec)` keeps 3 drawables (`desired_maximum_frame_latency = 2`).
@@ -172,10 +168,7 @@ fn layer_host_attaches_large_state_on_main_thread_on_main(_mtm: MainThreadMarker
         col().size(120.0, 80.0)
     }
 
-    let make_layer = || -> Retained<AnyObject> {
-        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
-    };
+    let make_layer = CAMetalLayer::new;
 
     // 1. Public `from_core_animation_layer_app` path with a 256 KiB state.
     let layer_app = make_layer();

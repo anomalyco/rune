@@ -3,12 +3,14 @@
 
 #![allow(unsafe_code)]
 
-use super::{CURRENT, LAUNCHED, decode};
-use objc2::{ClassType, MainThreadMarker, msg_send, rc::autoreleasepool, sel};
-use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
-use objc2_app_kit::NSApplication;
-use objc2_foundation::{NSArray, NSObject, NSString, ns_string};
-use std::{cell::Cell, ffi::c_void, sync::{OnceLock, atomic::Ordering}};
+use super::{CURRENT, LAUNCHED, decode_image};
+use rune_objc::app_kit::NSApplication;
+use rune_objc::foundation::{NSArray, NSNotificationCenter, NSThread};
+use rune_objc::{
+    AnyObject, ClassBuilder, Imp, NSString, Sel, autoreleasepool, class, lookup_class, msg_send,
+    sel,
+};
+use std::{cell::Cell, ffi::c_void, mem, sync::{OnceLock, atomic::Ordering}};
 
 /// What the Dock shows, so a repeated call or an Appearance change that doesn't change the
 /// side sets nothing: which request it came from, and for a pair whether it's the dark side.
@@ -22,9 +24,10 @@ thread_local! {
 
 /// Shows the icon the app asked for as the app's Appearance draws it. Main thread.
 pub(super) fn apply() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let app = NSApplication::sharedApplication(mtm);
-    autoreleasepool(|_| {
+    if !NSThread::is_main_thread() { return; }
+    // SAFETY: verified main thread above.
+    let app = unsafe { NSApplication::shared_application() };
+    autoreleasepool(|| {
         // Only the bytes are copied under the lock, so `set_app_icon_choice` on another thread
         // never waits for a decode.
         let (shown, bytes) = {
@@ -39,25 +42,28 @@ pub(super) fn apply() {
         if shown.dark.is_some() { watch(&app); }
         let image = match bytes {
             None => None,
-            Some(bytes) => match decode(&bytes) { Some(image) => Some(image), None => return },
+            Some(bytes) => match decode_image(&bytes) { Some(image) => Some(image), None => return },
         };
         SHOWN.set(Some(shown));
-        // SAFETY: on the main thread, with an image AppKit decoded or nil for the bundle's icon.
-        unsafe { app.setApplicationIconImage(image.as_deref()) };
+        app.set_application_icon_image(image.as_deref());
     });
 }
 
 /// Whether the app's effective appearance is dark: the app's own `appearance` when it forces
 /// Light or Dark, else the system's.
 fn is_dark(app: &NSApplication) -> bool {
-    let names = NSArray::from_slice(&[ns_string!("NSAppearanceNameAqua"), ns_string!("NSAppearanceNameDarkAqua")]);
+    let aqua = NSString::from_str("NSAppearanceNameAqua");
+    let dark = NSString::from_str("NSAppearanceNameDarkAqua");
+    // SAFETY: `aqua` and `dark` are live non-null `NSString` pointers.
+    let names = unsafe { NSArray::from_ptrs(&[aqua.as_objc_ptr(), dark.as_objc_ptr()]) };
     // SAFETY: main thread; `effectiveAppearance` returns an `NSAppearance`, and
     // `bestMatchFromAppearancesWithNames:` takes an array of names and returns one of them or nil.
     unsafe {
         let appearance: *mut AnyObject = msg_send![app, effectiveAppearance];
-        let Some(appearance) = appearance.as_ref() else { return false };
-        let best: *mut NSString = msg_send![appearance, bestMatchFromAppearancesWithNames: &*names];
-        best.as_ref().is_some_and(|name| name.to_string() == "NSAppearanceNameDarkAqua")
+        if appearance.is_null() { return false; }
+        let best: *const AnyObject =
+            msg_send![appearance, bestMatchFromAppearancesWithNames: names.as_ptr()];
+        !best.is_null() && NSString::read_ptr(best) == "NSAppearanceNameDarkAqua"
     }
 }
 
@@ -66,10 +72,11 @@ fn is_dark(app: &NSApplication) -> bool {
 fn watch(app: &NSApplication) {
     if WATCHING.replace(true) { return; }
     let Some(observer) = observer() else { return };
+    let key_path = NSString::from_str("effectiveAppearance");
     // SAFETY: main thread; `NSApplication` is KVO-compliant for `effectiveAppearance`, and the
     // observer lives for the process, so it is never removed.
     unsafe {
-        let _: () = msg_send![app, addObserver: observer, forKeyPath: ns_string!("effectiveAppearance"),
+        let (): () = msg_send![app, addObserver: observer, forKeyPath: key_path.as_objc_ptr(),
             options: 0usize, context: std::ptr::null_mut::<c_void>()];
     }
 }
@@ -78,12 +85,30 @@ fn observer() -> Option<*mut AnyObject> {
     static OBSERVER: OnceLock<usize> = OnceLock::new();
     let made = *OBSERVER.get_or_init(|| {
         const NAME: &std::ffi::CStr = c"RuneAppIconAppearanceObserver";
-        let class = AnyClass::get(NAME).or_else(|| {
-            let mut builder = ClassBuilder::new(NAME, NSObject::class())?;
+        let class = lookup_class(NAME).or_else(|| {
+            let mut builder = ClassBuilder::new(class!(NSObject), NAME)?;
             // SAFETY: `changed` matches `observeValueForKeyPath:ofObject:change:context:` (three
             // objects and a pointer, void).
+            let imp = unsafe {
+                mem::transmute::<
+                    unsafe extern "C-unwind" fn(
+                        *mut AnyObject,
+                        Sel,
+                        *mut AnyObject,
+                        *mut AnyObject,
+                        *mut AnyObject,
+                        *mut c_void,
+                    ),
+                    Imp,
+                >(changed)
+            };
+            // SAFETY: `v@:@@@^v` matches the registered function pointer and KVO selector ABI.
             unsafe {
-                builder.add_method(sel!(observeValueForKeyPath:ofObject:change:context:), changed as extern "C" fn(_, _, _, _, _, _));
+                builder.add_method(
+                    sel!(observeValueForKeyPath:ofObject:change:context:),
+                    imp,
+                    c"v@:@@@^v",
+                );
             }
             Some(builder.register())
         });
@@ -97,10 +122,10 @@ fn observer() -> Option<*mut AnyObject> {
 
 /// The app's appearance changed. Reads it again rather than the change dictionary, whose values
 /// can be `NSNull` while AppKit rebuilds.
-extern "C" fn changed(_: &AnyObject, _: Sel, _key: *mut AnyObject, _object: *mut AnyObject, _change: *mut AnyObject, _context: *mut c_void) {
+unsafe extern "C-unwind" fn changed(_: *mut AnyObject, _: Sel, _key: *mut AnyObject, _object: *mut AnyObject, _change: *mut AnyObject, _context: *mut c_void) {
     // A panic must not unwind into AppKit.
     drop(std::panic::catch_unwind(|| {
-        if MainThreadMarker::new().is_some() { apply() } else { crate::platform::main_queue::on_main(apply) }
+        if NSThread::is_main_thread() { apply() } else { crate::platform::main_queue::on_main(apply) }
     }));
 }
 
@@ -109,11 +134,18 @@ static LAUNCH_OBSERVER: OnceLock<usize> = OnceLock::new();
 fn launch_observer() -> Option<*mut AnyObject> {
     let made = *LAUNCH_OBSERVER.get_or_init(|| {
         const NAME: &std::ffi::CStr = c"RuneAppIconLaunchObserver";
-        let class = AnyClass::get(NAME).or_else(|| {
-            let mut builder = ClassBuilder::new(NAME, NSObject::class())?;
+        let class = lookup_class(NAME).or_else(|| {
+            let mut builder = ClassBuilder::new(class!(NSObject), NAME)?;
             // SAFETY: `did_finish_launching` matches `didFinishLaunching:` (one object, void).
+            let imp = unsafe {
+                mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(did_finish_launching)
+            };
+            // SAFETY: `v@:@` matches the registered function pointer and notification selector ABI.
             unsafe {
-                builder.add_method(sel!(didFinishLaunching:), did_finish_launching as extern "C" fn(_, _, _));
+                builder.add_method(sel!(didFinishLaunching:), imp, c"v@:@");
             }
             Some(builder.register())
         });
@@ -129,16 +161,13 @@ fn remove_launch_observer() {
     let Some(&made) = LAUNCH_OBSERVER.get() else { return };
     if made == 0 { return; }
     let observer = made as *mut AnyObject;
-    autoreleasepool(|_| {
-        let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else { return };
-        // SAFETY: Foundation call on the main thread; `observer` is the process-lifetime singleton.
-        unsafe {
-            let center: *mut AnyObject = msg_send![center_cls, defaultCenter];
-            if let Some(center) = center.as_ref() {
-                let name = ns_string!("NSApplicationDidFinishLaunchingNotification");
-                let _: () = msg_send![center, removeObserver: observer, name: name, object: std::ptr::null_mut::<AnyObject>()];
-            }
-        }
+    autoreleasepool(|| {
+        if lookup_class(c"NSNotificationCenter").is_none() { return; }
+        let center = NSNotificationCenter::default_center();
+        let name = NSString::from_str("NSApplicationDidFinishLaunchingNotification");
+        // SAFETY: `observer` is the live non-null process-lifetime singleton.
+        let obs = unsafe { &*observer };
+        center.remove_observer_name_object(obs, Some(&name), None);
     });
 }
 
@@ -150,20 +179,19 @@ pub(super) fn observe_launch() {
         crate::platform::main_queue::on_main(apply);
         return;
     }
-    if MainThreadMarker::new().is_none() { return; }
+    if !NSThread::is_main_thread() { return; }
     let Some(observer) = launch_observer() else { return };
-    autoreleasepool(|_| {
-        let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else { return };
-        // SAFETY: Foundation calls on the main thread; remove any prior registration on this
-        // singleton before adding it so repeated calls never double-register.
-        unsafe {
-            let center: *mut AnyObject = msg_send![center_cls, defaultCenter];
-            if let Some(center) = center.as_ref() {
-                let name = ns_string!("NSApplicationDidFinishLaunchingNotification");
-                let _: () = msg_send![center, removeObserver: observer, name: name, object: std::ptr::null_mut::<AnyObject>()];
-                let _: () = msg_send![center, addObserver: observer, selector: sel!(didFinishLaunching:), name: name, object: std::ptr::null_mut::<AnyObject>()];
-            }
-        }
+    autoreleasepool(|| {
+        if lookup_class(c"NSNotificationCenter").is_none() { return; }
+        let center = NSNotificationCenter::default_center();
+        let name = NSString::from_str("NSApplicationDidFinishLaunchingNotification");
+        // SAFETY: `observer` is the live non-null process-lifetime singleton implementing
+        // `didFinishLaunching:`; remove any prior registration before adding it so repeated
+        // calls never double-register.
+        let obs = unsafe { &*observer };
+        center.remove_observer_name_object(obs, Some(&name), None);
+        // SAFETY: `obs` implements `didFinishLaunching:` with `void (NSNotification *)` ABI.
+        unsafe { center.add_observer_selector(obs, sel!(didFinishLaunching:), Some(&name), None) };
     });
 }
 
@@ -180,7 +208,7 @@ pub(super) fn finish_launch() {
     }
 }
 
-extern "C" fn did_finish_launching(_: &AnyObject, _: Sel, _notification: *mut AnyObject) {
+unsafe extern "C-unwind" fn did_finish_launching(_: *mut AnyObject, _: Sel, _notification: *mut AnyObject) {
     // A panic must not unwind into AppKit.
     drop(std::panic::catch_unwind(finish_launch));
 }

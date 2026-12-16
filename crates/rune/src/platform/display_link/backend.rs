@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use objc2_core_foundation::CFRetained;
-use objc2_core_video::{
+use rune_objc::CfRef;
+use rune_objc::core_video::{
     CVDisplayLink, CVGetCurrentHostTime, CVGetHostClockFrequency, CVOptionFlags, CVReturn,
     CVTimeStamp, CVTimeStampFlags,
 };
@@ -31,7 +31,7 @@ pub(super) enum NativeBackend {
     /// macOS 12–13 (or headless views without `NSView`): background-thread `CVDisplayLink`
     /// fallback paired with `PromotionHint`.
     Cv {
-        link: CFRetained<CVDisplayLink>,
+        link: CfRef<CVDisplayLink>,
         promotion: PromotionHint,
     },
 }
@@ -145,24 +145,15 @@ impl NativeBackend {
 }
 
 pub(super) fn host_clock_frequency() -> f64 {
-    CVGetHostClockFrequency()
+    // SAFETY: `CVGetHostClockFrequency` is a thread-safe CoreVideo function with no preconditions.
+    unsafe { CVGetHostClockFrequency() }
 }
 
 pub(super) fn create_cv_link(
     callback: &Callback,
-) -> Result<CFRetained<CVDisplayLink>, (&'static str, i32)> {
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: valid out pointer; the Create Rule transfers one retained reference on status == 0.
-    let status = unsafe { CVDisplayLink::create_with_active_cg_displays(NonNull::from(&mut raw)) };
-    if status != 0 {
-        return Err(("creation", status));
-    }
-    let Some(raw) = NonNull::new(raw) else {
-        return Err(("creation", -1));
-    };
-    // SAFETY: `create_with_active_cg_displays` succeeded (`status == 0`), so non-null `raw` is a
-    // +1 retained `CVDisplayLink` per the Create Rule.
-    let link = unsafe { CFRetained::from_raw(raw) };
+) -> Result<CfRef<CVDisplayLink>, (&'static str, i32)> {
+    let link = CVDisplayLink::create_with_active_cg_displays()
+        .map_err(|status| ("creation", status))?;
     // SAFETY: `tick` matches `CVDisplayLinkOutputCallback`, and `callback` stays at a stable heap
     // address (accessed only through interior-mutable atomics) until `detach_cv_link` stops
     // `link`, clears its output callback, and releases `link`.
@@ -180,7 +171,7 @@ pub(super) fn detach_cv_link(link: &CVDisplayLink) {
     // CoreVideo joins any active callback thread before we detach `tick` and free `Box<Callback>`.
     link.stop();
     // SAFETY: passing `None` and null user info detaches the output callback so CoreVideo cannot
-    // invoke `tick` with a dangling `Callback` pointer while releasing `CFRetained<CVDisplayLink>`.
+    // invoke `tick` with a dangling `Callback` pointer while releasing `CfRef<CVDisplayLink>`.
     unsafe {
         link.set_output_callback(None, std::ptr::null_mut());
     }
@@ -189,19 +180,14 @@ pub(super) fn detach_cv_link(link: &CVDisplayLink) {
 /// Reads macOS Low Power Mode and thermal pressure (`NSProcessInfo`), applying to both
 /// built-in and external displays.
 pub(super) fn power_state() -> (bool, ThermalState) {
-    use objc2_foundation::{NSObjectProtocol, NSProcessInfo, NSProcessInfoThermalState};
-    let info = NSProcessInfo::processInfo();
-    let low_power =
-        info.respondsToSelector(objc2::sel!(isLowPowerModeEnabled)) && info.isLowPowerModeEnabled();
-    let thermal = if info.respondsToSelector(objc2::sel!(thermalState)) {
-        match info.thermalState() {
-            NSProcessInfoThermalState::Fair => ThermalState::Fair,
-            NSProcessInfoThermalState::Serious => ThermalState::Serious,
-            NSProcessInfoThermalState::Critical => ThermalState::Critical,
-            _ => ThermalState::Nominal,
-        }
-    } else {
-        ThermalState::Nominal
+    use rune_objc::foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    let info = NSProcessInfo::process_info();
+    let low_power = info.is_low_power_mode_enabled();
+    let thermal = match info.thermal_state() {
+        NSProcessInfoThermalState::Fair => ThermalState::Fair,
+        NSProcessInfoThermalState::Serious => ThermalState::Serious,
+        NSProcessInfoThermalState::Critical => ThermalState::Critical,
+        _ => ThermalState::Nominal,
     };
     (low_power, thermal)
 }
@@ -224,7 +210,8 @@ unsafe extern "C-unwind" fn tick(
     if let Some(ns) = cv_period_ns(output.videoRefreshPeriod, output.videoTimeScale) {
         callback.period_ns.store(ns, Ordering::Relaxed);
     }
-    let host_now = CVGetCurrentHostTime();
+    // SAFETY: `CVGetCurrentHostTime` is a thread-safe CoreVideo function with no preconditions.
+    let host_now = unsafe { CVGetCurrentHostTime() };
     let target = if output.flags & CVTimeStampFlags::HostTimeValid.0 != 0 {
         output.hostTime
     } else {
@@ -337,7 +324,8 @@ pub(super) fn resolve_tick(
             ca_phase_shift,
         ),
         Some(NativeBackend::Cv { .. }) | None => {
-            let host_now = CVGetCurrentHostTime();
+            // SAFETY: `CVGetCurrentHostTime` is a thread-safe CoreVideo function with no preconditions.
+            let host_now = unsafe { CVGetCurrentHostTime() };
             let age = if raw_fired != 0 && host_now >= raw_fired {
                 Duration::from_secs_f64((host_now - raw_fired) as f64 / host_frequency)
             } else {

@@ -1,9 +1,10 @@
 use super::{SystemScrollBars, parse_show_scroll_bars};
-use objc2::MainThreadMarker;
-use objc2_app_kit::{
+use rune_objc::app_kit::{
     NSApplication, NSPreferredScrollerStyleDidChangeNotification, NSScroller, NSScrollerStyle,
+    NSWindow,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSString, NSUserDefaults};
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread, NSUserDefaults};
+use rune_objc::{NSString, RcBlock};
 use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -49,31 +50,32 @@ pub(super) fn current() -> SystemScrollBars {
         }
         return state;
     }
-    let Some(mtm) = MainThreadMarker::new() else {
+    if !NSThread::is_main_thread() {
         return SystemScrollBars::DEFAULT;
-    };
-    ensure_watched(mtm);
-    let state = read(mtm);
+    }
+    ensure_watched();
+    let state = read();
     store(state);
     state
 }
 
 pub(super) fn reread() -> SystemScrollBars {
-    let Some(mtm) = MainThreadMarker::new() else {
+    if !NSThread::is_main_thread() {
         return current();
-    };
-    let state = read(mtm);
+    }
+    let state = read();
     store(state);
     state
 }
 
-fn read(mtm: MainThreadMarker) -> SystemScrollBars {
-    let defaults = NSUserDefaults::standardUserDefaults();
+fn read() -> SystemScrollBars {
+    let defaults = NSUserDefaults::standard_user_defaults();
     let pref = defaults
-        .stringForKey(&NSString::from_str("AppleShowScrollBars"))
-        .map(|s| s.to_string());
-    let style = NSScroller::preferredScrollerStyle(mtm);
-    let jump_to_click = defaults.boolForKey(&NSString::from_str("AppleScrollerPagingBehavior"));
+        .string_for_key(&NSString::from_str("AppleShowScrollBars"))
+        .map(|s| s.to_string_utf8());
+    // SAFETY: callers verify `NSThread::is_main_thread()`.
+    let style = unsafe { NSScroller::preferred_scroller_style() };
+    let jump_to_click = defaults.bool_for_key(&NSString::from_str("AppleScrollerPagingBehavior"));
     SystemScrollBars {
         bars: parse_show_scroll_bars(pref.as_deref()),
         scroller_overlay: style == NSScrollerStyle::Overlay,
@@ -81,43 +83,47 @@ fn read(mtm: MainThreadMarker) -> SystemScrollBars {
     }
 }
 
-fn ensure_watched(_mtm: MainThreadMarker) {
+fn ensure_watched() {
     thread_local! { static WATCHING: Cell<bool> = const { Cell::new(false) }; }
     if WATCHING.replace(true) {
         return;
     }
-    let block = block2::RcBlock::new(|_: NonNull<NSNotification>| {
-        let Some(mtm) = MainThreadMarker::new() else {
+    let block = RcBlock::new(|_: NonNull<NSNotification>| {
+        if !NSThread::is_main_thread() {
             return;
-        };
-        store(read(mtm));
-        for window in NSApplication::sharedApplication(mtm).windows().iter() {
-            if let Some(view) = window.contentView() {
-                view.setNeedsDisplay(true);
+        }
+        store(read());
+        // SAFETY: verified main thread above.
+        let windows = unsafe { NSApplication::shared_application() }.windows();
+        for i in 0..windows.count() {
+            if let Some(win_obj) = windows.object_at_index(i) {
+                // SAFETY: `NSApplication.windows` contains live `NSWindow` instances kept alive by `win_obj`.
+                let window = unsafe { &*win_obj.as_ptr().cast::<NSWindow>() };
+                if let Some(view) = window.content_view() {
+                    view.set_needs_display(true);
+                }
             }
         }
     });
-    let center = NSNotificationCenter::defaultCenter();
-    // SAFETY: `NSPreferredScrollerStyleDidChangeNotification` is an immutable AppKit constant;
-    // nil object/queue observes synchronously and `block` checks `MainThreadMarker` and owns
-    // no non-`Send` state. The observer lives for the process, so its token is leaked.
-    let token = unsafe {
-        center.addObserverForName_object_queue_usingBlock(
-            Some(NSPreferredScrollerStyleDidChangeNotification),
-            None,
-            None,
-            &block,
-        )
+    let center = NSNotificationCenter::default_center();
+    // SAFETY: `NSPreferredScrollerStyleDidChangeNotification` is an immutable AppKit constant.
+    let Some(name) = (unsafe { NSString::retain_ptr(NSPreferredScrollerStyleDidChangeNotification) })
+    else {
+        return;
     };
+    // SAFETY: `name` is the immutable AppKit notification constant; nil object/queue observes
+    // synchronously and `block` checks `NSThread::is_main_thread()` and owns no non-`Send` state.
+    // The observer lives for the process, so its token is leaked.
+    let token = unsafe { center.add_observer_for_name(Some(&name), None, None, &block) };
     std::mem::forget(token);
 }
 
 pub(super) fn watch() {
-    let Some(mtm) = MainThreadMarker::new() else {
+    if !NSThread::is_main_thread() {
         return;
-    };
-    ensure_watched(mtm);
+    }
+    ensure_watched();
     if GENERATION.load(Ordering::Acquire) == 0 {
-        store(read(mtm));
+        store(read());
     }
 }

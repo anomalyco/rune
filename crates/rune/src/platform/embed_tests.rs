@@ -1,12 +1,11 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use objc2::{
-    MainThreadMarker,
-    msg_send,
-    rc::Retained,
-    runtime::{AnyClass, AnyObject},
-};
+// TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!`
+// migrates off `objc2`.
+use objc2::MainThreadMarker;
+use rune_objc::Retained;
+use rune_objc::quartz_core::CAMetalLayer;
 
 use super::LayerHost;
 use crate::compose::{Compositor, Frame};
@@ -29,9 +28,8 @@ impl Compositor<()> for MarkProbe {
 
 /// A fresh `CAMetalLayer` and the host core made on it, or `None` without a GPU.
 #[allow(clippy::type_complexity)]
-fn layer_core() -> Option<(Retained<AnyObject>, Box<super::LayerHostCore>, (f32, f32), f32, crate::time::Instant)> {
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+fn layer_core() -> Option<(Retained<CAMetalLayer>, Box<super::LayerHostCore>, (f32, f32), f32, crate::time::Instant)> {
+    let layer = CAMetalLayer::new();
     // SAFETY: `layer` is a valid retained `CAMetalLayer` the caller keeps alive past the core.
     let made = unsafe { super::LayerHostCore::from_core_animation_layer(Retained::as_ptr(&layer) as *mut std::ffi::c_void, (120.0, 80.0), 2.0) };
     let (core, size, scale, now) = made.ok()?;
@@ -85,8 +83,7 @@ fn layer_host_keeps_a_runtime_that_blends_linear_on_main(_mtm: MainThreadMarker)
 fn layer_host_runs_compositor_with_tracked_marks() { crate::testing::on_main(); }
 
 fn layer_host_runs_compositor_with_tracked_marks_on_main(_mtm: MainThreadMarker) {
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let layer = CAMetalLayer::new();
     let seen = Arc::new(AtomicU32::new(0));
     let view = |_: &(), _: &mut Cx<()>| -> El { col().size(120.0, 80.0).child(effect(42).size(60.0, 20.0)) };
     let spec = AppSpec::new("embed-test", (120.0, 80.0), || (), view);
@@ -133,8 +130,7 @@ fn layer_host_compositor_receives_instance_and_adapter_on_main(_mtm: MainThreadM
             f.draw_ui();
         }
     }
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let layer = CAMetalLayer::new();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let view = |_: &(), _: &mut Cx<()>| -> El { col().size(120.0, 80.0) };
     let spec = AppSpec::new("embed-host-probe", (120.0, 80.0), || (), view);
@@ -170,9 +166,8 @@ fn layer_host_compositor_receives_instance_and_adapter_on_main(_mtm: MainThreadM
 fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode() { crate::testing::on_main(); }
 
 fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode_on_main(_mtm: MainThreadMarker) {
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer1: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-    let layer2: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let layer1 = CAMetalLayer::new();
+    let layer2 = CAMetalLayer::new();
     let view = |s: &u32, _: &mut Cx<u32>| -> El { col().size(100.0, 60.0).child(crate::text(format!("{s}"))) };
     let (_, state, _, mut cfg) = crate::App::new(AppSpec::new("embed-reattach", (100.0, 60.0), || 7u32, view))
         .srgb_blend(false)
@@ -221,21 +216,13 @@ fn layer_host_default_enforces_opaque_metal_layer_across_resize() {
 }
 
 fn layer_host_default_enforces_opaque_metal_layer_across_resize_on_main(_mtm: MainThreadMarker) {
-    use objc2::runtime::Bool;
-
     if !crate::render::Gpu::test_adapter_available() {
         return;
     }
 
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-    // SAFETY: `layer` is a live `CAMetalLayer`; `setOpaque:` takes `BOOL`.
-    let _: () = unsafe { msg_send![&*layer, setOpaque: Bool::NO] };
-    let is_opaque = || -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `isOpaque` returns `BOOL`.
-        let opaque: Bool = unsafe { msg_send![&*layer, isOpaque] };
-        opaque.as_bool()
-    };
+    let layer = CAMetalLayer::new();
+    layer.set_opaque(false);
+    let is_opaque = || -> bool { layer.is_opaque() };
 
     let view = |_: &(), _: &mut Cx<()>| -> El { col().size(120.0, 80.0) };
     let spec = AppSpec::new("embed-opaque-default", (120.0, 80.0), || (), view);
@@ -285,8 +272,6 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
 fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text_on_main(
     _mtm: MainThreadMarker,
 ) {
-    use objc2::runtime::Bool;
-
     use crate::{Color, FontSmoothing, SubpixelOrder};
     use super::LayerHostOptions;
 
@@ -294,18 +279,12 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
         return;
     }
 
-    let make_opaque_layer = || -> Retained<AnyObject> {
-        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-        // SAFETY: `layer` is a live `CAMetalLayer`; `setOpaque:` takes `BOOL`.
-        let _: () = unsafe { msg_send![&*layer, setOpaque: Bool::YES] };
+    let make_opaque_layer = || -> Retained<CAMetalLayer> {
+        let layer = CAMetalLayer::new();
+        layer.set_opaque(true);
         layer
     };
-    let is_opaque = |layer: &AnyObject| -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `isOpaque` returns `BOOL`.
-        let opaque: Bool = unsafe { msg_send![layer, isOpaque] };
-        opaque.as_bool()
-    };
+    let is_opaque = |layer: &CAMetalLayer| -> bool { layer.is_opaque() };
 
     // Synthetic transparent panel: transparent outer margins around an opaque centered control.
     let view = |blur: &bool, _: &mut Cx<bool>| -> El {
@@ -348,7 +327,7 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
         }
     };
 
-    let assert_transparent = |host: &LayerHost<bool>, layer: &AnyObject, stage: &str| {
+    let assert_transparent = |host: &LayerHost<bool>, layer: &CAMetalLayer, stage: &str| {
         assert!(host.is_transparent(), "{stage}: LayerHost::is_transparent must remain true");
         assert!(host.runtime().transparent(), "{stage}: Runtime::transparent must remain true");
         assert_eq!(host.runtime().clear_color(), [0.0, 0.0, 0.0, 0.0], "{stage}: clear_color must be transparent");
@@ -441,14 +420,8 @@ fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThre
         return;
     }
 
-    let make_layer = || -> Retained<AnyObject> {
-        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
-    };
-    let pixel_format = |layer: &AnyObject| -> usize {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `pixelFormat` returns `MTLPixelFormat` (`NSUInteger`).
-        unsafe { msg_send![layer, pixelFormat] }
-    };
+    let make_layer = CAMetalLayer::new;
+    let pixel_format = |layer: &CAMetalLayer| -> usize { layer.pixel_format().0 };
 
     let view = |_: &(), _: &mut Cx<()>| -> El {
         col().w_full().h_full().fill(Color::p3(1.0, 0.0, 0.0))
@@ -480,7 +453,7 @@ fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThre
     #[cfg(not(feature = "metal-backend"))]
     let supports_xr = false;
 
-    let assert_compact_state = |host: &LayerHost<()>, layer: &AnyObject, expected: WideColorDepth, stage: &str| {
+    let assert_compact_state = |host: &LayerHost<()>, layer: &CAMetalLayer, expected: WideColorDepth, stage: &str| {
         assert_eq!(host.core.wide_color_depth, expected, "{stage}: cached wide_color_depth mismatch");
         assert_eq!(host.runtime().wide_color_depth(), expected, "{stage}: runtime wide_color_depth mismatch");
         assert!(!host.needs_depth_reblend(), "{stage}: depth should already match attached surface");
@@ -634,8 +607,7 @@ fn layer_host_from_core_animation_layer_app_recovers_view_panic_on_main(_mtm: Ma
         col().key("embed-custom-fallback").size(120.0, 80.0).child(text(report.details()))
     });
 
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let layer = CAMetalLayer::new();
     // SAFETY: `layer` is a valid retained `CAMetalLayer` owned by this test and dropped after `host`.
     let host = unsafe {
         LayerHost::from_core_animation_layer_app(
@@ -697,8 +669,7 @@ fn layer_host_frame_emits_balanced_runtime_before_acquire_stages_on_main(_mtm: M
         .on_frame_stage(move |e| outer_cb.borrow_mut().push(e.stage()));
     let outer_obs = new_host_observability(outer_app.observability.take(), Some("outer"));
 
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let layer = CAMetalLayer::new();
     // SAFETY: `layer` outlives `host` (dropped before `layer`); `on_main` guarantees UI thread.
     let host = unsafe { LayerHost::from_core_animation_layer_app(Retained::as_ptr(&layer) as *mut std::ffi::c_void, app, (120.0, 80.0), 2.0, true, Arc::new(|| {})) };
     let Ok(mut host) = host else { return };
@@ -729,20 +700,13 @@ fn layer_host_frame_emits_balanced_runtime_before_acquire_stages_on_main(_mtm: M
 fn layer_host_prestep_backdrop_blur_and_srgb_blend_switch_present_cleanly() { crate::testing::on_main(); }
 
 fn layer_host_prestep_backdrop_blur_and_srgb_blend_switch_present_cleanly_on_main(_mtm: MainThreadMarker) {
-    use objc2::runtime::Bool;
-
     use crate::platform::embed_frame::EmbedSurface;
 
     #[derive(Default)]
     struct SwitchState { blur: bool, switch_linear: bool }
 
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-    let framebuffer_only = || -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
-        let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
-        on.as_bool()
-    };
+    let layer = CAMetalLayer::new();
+    let framebuffer_only = || -> bool { layer.framebuffer_only() };
     let view = |s: &SwitchState, _: &mut Cx<SwitchState>| -> El {
         let root = col().size(120.0, 80.0);
         if s.blur { root.child(crate::el().size(60.0, 40.0).backdrop_blur(4.0)) } else { root }

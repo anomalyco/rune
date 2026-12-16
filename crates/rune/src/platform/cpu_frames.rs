@@ -225,10 +225,25 @@ impl Frames {
     }
 
     /// The macOS `CALayer` sublayer displaying CPU frames, kept above native material views.
+    // TODO(rune-objc): return `&rune_objc::Retained<rune_objc::AnyObject>` once
+    // `system_material::macos::update_cpu` migrates off `objc2`.
     #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
     pub(crate) fn macos_layer(&self) -> &objc2::rc::Retained<objc2::runtime::AnyObject> {
         let Frames::MacOs(frames) = self;
-        frames.layer()
+        let layer = frames.layer();
+        const {
+            assert!(
+                std::mem::size_of::<rune_objc::Retained<rune_objc::AnyObject>>()
+                    == std::mem::size_of::<objc2::rc::Retained<objc2::runtime::AnyObject>>()
+                    && std::mem::align_of::<rune_objc::Retained<rune_objc::AnyObject>>()
+                        == std::mem::align_of::<objc2::rc::Retained<objc2::runtime::AnyObject>>()
+            );
+        }
+        // SAFETY: both `Retained` wrappers are `#[repr(transparent)]` over a single non-null
+        // `+1` Objective-C object pointer; borrowing through the pointer preserves the lifetime
+        // of `&self` without changing the retain count.
+        unsafe { &*std::ptr::from_ref(layer).cast::<objc2::rc::Retained<objc2::runtime::AnyObject>>() }
     }
 
     /// Whether these buffers composite premultiplied alpha (`wl_shm::Format::Argb8888` on

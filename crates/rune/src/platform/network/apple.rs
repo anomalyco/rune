@@ -11,7 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use block2::RcBlock;
+use rune_objc::RcBlock;
 
 use super::{
     NW_INTERFACE_TYPE_CELLULAR, NW_INTERFACE_TYPE_OTHER, NW_INTERFACE_TYPE_WIFI,
