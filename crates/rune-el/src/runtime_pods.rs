@@ -5,7 +5,7 @@
 
 pub mod titlebar;
 
-/// App configuration normalization helpers and pure memory PODs.
+/// App configuration normalization helpers and pure app PODs.
 pub mod app {
     /// Normalizes a wheel-notch scroll distance (window points per line/notch): positive finite
     /// values override the platform default; zero, negative, NaN, and infinite values normalize
@@ -57,6 +57,18 @@ pub mod app {
                 .saturating_add(self.text_caches_bytes)
                 .saturating_add(self.cpu_glyph_atlas_bytes)
         }
+    }
+
+    /// Direction or cause when keyboard focus exits a Rune surface back to the host page under
+    /// `App::preserve_host_focus` or `WebIsland::preserve_host_focus`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum FocusExit {
+        /// `Tab` reached the end of Rune's focusable controls and is advancing to the next host element.
+        Forward,
+        /// `Shift+Tab` reached the start of Rune's focusable controls and is returning to the previous host element.
+        Backward,
+        /// An unhandled `Escape` released Rune focus back to the host page.
+        Escape,
     }
 }
 
@@ -431,7 +443,7 @@ pub mod overlay {
     }
 }
 
-/// Headless quit-cleanup status POD.
+/// Quit consent and headless quit-cleanup status PODs.
 pub mod quit {
     /// Phase of `App::on_quit_cleanup` observed on a headless `Runtime` via
     /// `Runtime::quit_cleanup_status`.
@@ -454,6 +466,38 @@ pub mod quit {
         TimedOut,
         /// An in-progress interactive cleanup phase was cut short by `QuitReason::SessionEnd`.
         SessionEnd,
+    }
+
+    /// Decision returned by `App::on_quit_request`, `App::on_quit_request_with_reason`,
+    /// `WindowSpec::on_quit_request`, and `WindowSpec::on_quit_request_with_reason` when macOS
+    /// asks whether the application should terminate (Dock Quit, the default Quit menu item /
+    /// unhandled ⌘Q, logout, restart, or shutdown).
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, QuitResponse, el};
+    ///
+    /// App::new(AppSpec::new("Notes", (480.0, 320.0), || (true, false), |_, _| el()))
+    ///     .on_quit_request(|(dirty, confirm), _| {
+    ///         if *dirty { *confirm = true; QuitResponse::Defer } else { QuitResponse::Quit }
+    ///     })
+    ///     .run();
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum QuitResponse {
+        /// Allow the application quit to proceed (running `App::on_quit` and `App::on_close`
+        /// as usual, and letting a macOS logout or shutdown continue).
+        Quit,
+        /// Cancel this quit request, keep the app running, and commit any state or `Tx` changes
+        /// made in the hook (for example showing an unsaved-changes confirmation dialog). Resume
+        /// later with `Tx::request_quit` / `Tx::quit` or cancel with `Tx::cancel_quit`.
+        Defer,
+    }
+
+    impl QuitResponse {
+        /// Alias for [`QuitResponse::Quit`] expressing consent to proceed with a quit, relaunch,
+        /// last-window close, or update handoff.
+        #[allow(non_upper_case_globals)]
+        pub const Allow: Self = Self::Quit;
     }
 }
 
