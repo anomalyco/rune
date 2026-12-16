@@ -245,9 +245,18 @@ impl TextSystem {
                 InlineAlign::TextTop => (crate::engine::VerticalAlign::TEXT_TOP, None),
                 InlineAlign::TextBottom => (crate::engine::VerticalAlign::TEXT_BOTTOM, None),
             };
-            scratch
-                .placed_boxes
-                .push((i, at, w_px, h_px, vertical_align, baseline));
+            scratch.placed_boxes.push(crate::engine::InlineBox {
+                id: crate::INLINE_BOX | (i as u64),
+                kind: crate::engine::InlineBoxKind::InFlow,
+                index: at,
+                width: w_px,
+                height: h_px,
+                baseline,
+                vertical_align,
+                keep_with_prev: ib.slot.keeps_with_prev(),
+                keep_with_next: ib.slot.keeps_with_next(),
+                transparent_break: ib.slot.width() == 0.0,
+            });
         }
         if spans
             .iter()

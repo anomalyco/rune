@@ -706,6 +706,8 @@ impl NodePrint {
                     b.slot.height().to_bits(),
                     b.slot.alignment(),
                     b.slot.baseline_offset().map(f32::to_bits),
+                    b.slot.keeps_with_prev(),
+                    b.slot.keeps_with_next(),
                     b.child,
                 ).hash(h);
             }), None),

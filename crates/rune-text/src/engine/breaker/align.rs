@@ -8,7 +8,8 @@ use rune_core::fx::FxHashMap;
 
 use super::super::shaped::{L1Class, LogicalItem, ShapedParagraph};
 use super::super::unicode::Whitespace;
-use super::super::{Alignment, AlignmentOptions, BidiLevel, BreakReason};
+use super::super::{Alignment, AlignmentOptions, BidiLevel, BreakReason, InlineBoxKind};
+use super::step::{KeepPrevCursor, has_zero_keep_next_in, is_horizontal_ws};
 use super::{LineExtra, LineRecord, PendingItem};
 
 /// Configuration for `rune-justify` total-fit paragraph justification.
@@ -51,10 +52,27 @@ pub fn plan_total_fit(
     let mut out = FxHashMap::default();
     let mut para = FitBuilder::new(cfg.base_narrowing, cfg.options);
     let mut para_idx = 0_usize;
+    let mut glue_next = false;
+    let mut keep_prev = KeepPrevCursor::new(shaped);
+    let mut no_wrap = NoWrapCursor::new(cfg.no_wrap_ranges);
+    let has_zero_keep_next = shaped.inline_boxes.iter().any(|b| {
+        b.inline_box.is_transparent_overlay() && b.inline_box.keep_with_next
+    });
 
-    for &item in &shaped.logical_items {
+    for (item_pos, &item) in shaped.logical_items.iter().enumerate() {
         match item {
-            LogicalItem::InlineBox(bi) => para.ink(shaped.inline_boxes[bi as usize].inline_box.width),
+            LogicalItem::InlineBox(bi) => {
+                let ib = shaped.inline_boxes[bi as usize].inline_box;
+                if ib.kind == InlineBoxKind::OutOfFlow || ib.is_transparent_overlay() {
+                    continue;
+                }
+                para.ink(ib.width);
+                if ib.keep_with_next {
+                    glue_next = true;
+                } else if !ib.transparent_break {
+                    glue_next = false;
+                }
+            }
             LogicalItem::TextRun(ri) => {
                 let run = &shaped.runs[ri as usize];
                 let (mut ci, end) = (run.cluster_start as usize, run.cluster_end as usize);
@@ -67,13 +85,29 @@ pub fn plan_total_fit(
                         para.finish(para_idx, &room_for, &mut out);
                         para = FitBuilder::new(cfg.base_narrowing, cfg.options);
                         para_idx += 1;
+                        glue_next = false;
                     } else if c.is_space_or_nbsp() {
-                        let at = c.byte_start as usize;
-                        let breaks = text.as_bytes().get(at) == Some(&b' ')
-                            && !cfg.no_wrap_ranges.iter().any(|&(s, e)| s <= at && at + 1 < e);
+                        let cr = shaped.cluster_byte_range(ci);
+                        if has_zero_keep_next && has_zero_keep_next_in(shaped, cr.start, cr.end) {
+                            glue_next = true;
+                        }
+                        let at = cr.start;
+                        let breaks = !glue_next
+                            && text.as_bytes().get(at) == Some(&b' ')
+                            && !no_wrap.contains_space(at)
+                            && !keep_prev.at(shaped, item_pos as u32, atom_end as u32);
                         para.space(adv, breaks);
+                    } else if is_horizontal_ws(c.whitespace()) {
+                        if has_zero_keep_next {
+                            let cr = shaped.cluster_byte_range(ci);
+                            if has_zero_keep_next_in(shaped, cr.start, cr.end) {
+                                glue_next = true;
+                            }
+                        }
+                        para.ink(adv);
                     } else {
                         para.ink(adv);
+                        glue_next = false;
                     }
                     ci = atom_end;
                 }
@@ -82,6 +116,74 @@ pub fn plan_total_fit(
     }
     para.finish(para_idx, &room_for, &mut out);
     out
+}
+
+enum NoWrapRanges<'a> {
+    Borrowed(&'a [(usize, usize)]),
+    Owned(Vec<(usize, usize)>),
+}
+
+impl<'a> NoWrapRanges<'a> {
+    fn new(ranges: &'a [(usize, usize)]) -> Self {
+        let sorted_disjoint = ranges.iter().all(|&(s, e)| s + 1 < e)
+            && ranges.windows(2).all(|w| w[0].1 <= w[1].0);
+        if sorted_disjoint {
+            return Self::Borrowed(ranges);
+        }
+        let mut merged: Vec<(usize, usize)> =
+            ranges.iter().copied().filter(|&(s, e)| s + 1 < e).collect();
+        merged.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut write = 0_usize;
+        for i in 0..merged.len() {
+            let (s, e) = merged[i];
+            if write > 0 && s < merged[write - 1].1 {
+                merged[write - 1].1 = merged[write - 1].1.max(e);
+            } else {
+                merged[write] = (s, e);
+                write += 1;
+            }
+        }
+        merged.truncate(write);
+        Self::Owned(merged)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+/// Strictly `O(N)` monotonic membership cursor for `no_wrap_ranges` (`s <= at && at + 1 < e`).
+struct NoWrapCursor<'a> {
+    ranges: NoWrapRanges<'a>,
+    idx: usize,
+    last_at: usize,
+}
+
+impl<'a> NoWrapCursor<'a> {
+    #[inline]
+    fn new(ranges: &'a [(usize, usize)]) -> Self {
+        Self { ranges: NoWrapRanges::new(ranges), idx: 0, last_at: 0 }
+    }
+
+    #[inline]
+    fn contains_space(&mut self, at: usize) -> bool {
+        let slice = self.ranges.as_slice();
+        if slice.is_empty() {
+            return false;
+        }
+        if at < self.last_at {
+            self.idx = slice.partition_point(|&(_, e)| e <= at + 1);
+        }
+        self.last_at = at;
+        while self.idx < slice.len() && slice[self.idx].1 <= at + 1 {
+            self.idx += 1;
+        }
+        slice.get(self.idx).is_some_and(|&(s, e)| s <= at && at + 1 < e)
+    }
 }
 
 struct FitBuilder {
@@ -229,7 +331,13 @@ pub(super) fn apply_line_l1(
     let mut committed: Option<(usize, u32)> = None;
     'scan: for i in (0..logical_items.len()).rev() {
         match logical_items[i] {
-            PendingItem::Box { .. } => break 'scan,
+            PendingItem::Box { box_idx, .. } => {
+                let ib = shaped.inline_boxes[box_idx as usize].inline_box;
+                if ib.transparent_break && ib.width == 0.0 {
+                    continue;
+                }
+                break 'scan;
+            }
             PendingItem::Text { cluster_start, cluster_end, .. } => {
                 let mut cur = cluster_end;
                 while cur > cluster_start {
@@ -250,8 +358,14 @@ pub(super) fn apply_line_l1(
     }
     if let Some((commit_idx, split_cluster)) = committed {
         for item in &mut logical_items[(commit_idx + 1)..] {
-            if let PendingItem::Text { bidi_level, .. } = item {
-                *bidi_level = para_level;
+            match item {
+                PendingItem::Text { bidi_level, .. } => *bidi_level = para_level,
+                PendingItem::Box { box_idx, bidi_level, .. } => {
+                    let ib = shaped.inline_boxes[*box_idx as usize].inline_box;
+                    if ib.transparent_break && ib.width == 0.0 {
+                        *bidi_level = para_level;
+                    }
+                }
             }
         }
         if let PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } = logical_items[commit_idx]
@@ -300,7 +414,13 @@ pub(super) fn compute_hanging_whitespace(
 
     'outer: for &item in logical_items.iter().rev() {
         match item {
-            PendingItem::Box { .. } => break,
+            PendingItem::Box { box_idx, .. } => {
+                let ib = shaped.inline_boxes[box_idx as usize].inline_box;
+                if ib.transparent_break && ib.width == 0.0 {
+                    continue;
+                }
+                break;
+            }
             PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } => {
                 if bidi_level != para_level { break; }
                 let mut ci = cluster_end as usize;
