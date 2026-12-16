@@ -573,3 +573,191 @@ fn instance_flags_with_env_parses_falsy_and_truthy_wgpu_validation() {
         assert_eq!(parse_env_bool(truthy), Some(true), "expected Some(true) for {truthy:?}");
     }
 }
+
+#[test]
+fn dx12_wait_for_queue_idle_preserves_fence_serial_for_map_buffer_on_submit() {
+    use super::super::device::Dx12Instance;
+    use crate::types::{BufferDescriptor, InstanceFlags};
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance.request_warp_adapter().expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_idle_fence_serial_test"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+
+    let src = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("idle_map_src"),
+            size: 16,
+            usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        })
+        .expect("create src buffer");
+    {
+        let mut w = src.get_mapped_range_mut(0..16).expect("map src write");
+        w.fill(0xAB);
+    }
+    src.unmap().expect("unmap src");
+
+    let dst = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("idle_map_dst"),
+            size: 16,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .expect("create dst buffer");
+
+    let serial_before = device.sync.fence.last_submitted();
+    let mapped = Arc::new(AtomicBool::new(false));
+    let map_ok = Arc::new(AtomicBool::new(false));
+    let mapped_cb = Arc::clone(&mapped);
+    let map_ok_cb = Arc::clone(&map_ok);
+    dst.map_buffer_on_submit(MapMode::Read, 0..16, move |res| {
+        map_ok_cb.store(res.is_ok(), Ordering::Release);
+        mapped_cb.store(true, Ordering::Release);
+    });
+    assert!(!mapped.load(Ordering::Acquire), "map_buffer_on_submit must stay pending before submit");
+
+    device.wait_for_queue_idle().expect("wait_for_queue_idle before submit");
+    assert_eq!(
+        device.sync.fence.last_submitted(),
+        serial_before,
+        "wait_for_queue_idle must not advance the submission fence serial",
+    );
+    assert!(
+        !mapped.load(Ordering::Acquire),
+        "wait_for_queue_idle must not prematurely complete map_buffer_on_submit",
+    );
+
+    let mut enc = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("idle_map_copy") })
+        .expect("create copy encoder");
+    enc.copy_buffer_to_buffer(&src, 0, &dst, 0, 16).expect("record copy");
+    queue
+        .submit([enc.finish().expect("finish copy encoder")])
+        .expect("submit must accept buffer with pending map_buffer_on_submit after idle wait");
+
+    device.wait_for_queue_idle().expect("wait_for_queue_idle after submit");
+    assert!(mapped.load(Ordering::Acquire), "map_buffer_on_submit callback must fire after submit");
+    assert!(map_ok.load(Ordering::Acquire), "map_buffer_on_submit must succeed");
+    {
+        let r = dst.get_mapped_range(0..16).expect("read mapped dst");
+        assert_eq!(&r[..], &[0xABu8; 16]);
+    }
+    dst.unmap().expect("unmap dst");
+}
+
+#[test]
+fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
+    use core::ffi::c_void;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::HWND;
+
+    use super::super::device::Dx12Instance;
+    use super::super::sync::{PendingMapCallback, PendingWorkCallback};
+    use crate::types::{CompositeAlphaMode, InstanceFlags};
+
+    const WS_POPUP: u32 = 0x8000_0000;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: HWND,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *const c_void,
+        ) -> HWND;
+        fn DestroyWindow(h_wnd: HWND) -> i32;
+    }
+
+    struct HwndGuard(HWND);
+    impl Drop for HwndGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was created by `CreateWindowExW` in this test on this thread.
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    static CLASS: [u16; 7] =
+        [b'S' as u16, b'T' as u16, b'A' as u16, b'T' as u16, b'I' as u16, b'C' as u16, 0];
+    // SAFETY: built-in `"STATIC"` class, hidden popup window with no parent or menu.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            CLASS.as_ptr(),
+            ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            64,
+            64,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return;
+    }
+    let window = HwndGuard(hwnd);
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance.request_warp_adapter().expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_unconfigure_callbacks_test"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+
+    // SAFETY: `surface` is declared after `window` and dropped before `DestroyWindow`.
+    let surface = unsafe { instance.create_surface_for_hwnd(window.0) };
+    let mut cfg = surface.get_default_config(&adapter, 64, 64).expect("default config");
+    cfg.alpha_mode = CompositeAlphaMode::Opaque;
+    if surface.configure(&device, &queue, &cfg).is_err() {
+        return;
+    }
+
+    let enc = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder");
+    queue.submit([enc.finish().expect("finish encoder")]).expect("submit");
+    let serial = device.sync.fence.last_submitted();
+
+    let work_fired = Arc::new(AtomicBool::new(false));
+    let work_cb = Arc::clone(&work_fired);
+    device.sync.work_callbacks.lock().unwrap().push(PendingWorkCallback {
+        submission: serial,
+        callback: Box::new(move || work_cb.store(true, Ordering::Release)),
+    });
+    let map_fired = Arc::new(AtomicBool::new(false));
+    let map_cb = Arc::clone(&map_fired);
+    device.sync.map_callbacks.lock().unwrap().push(PendingMapCallback {
+        submission: serial,
+        callback: Box::new(move |res| {
+            assert!(res.is_ok());
+            map_cb.store(true, Ordering::Release);
+        }),
+    });
+
+    assert!(!work_fired.load(Ordering::Acquire));
+    assert!(!map_fired.load(Ordering::Acquire));
+    surface.unconfigure();
+    assert!(work_fired.load(Ordering::Acquire), "unconfigure must invoke reaped work callbacks");
+    assert!(map_fired.load(Ordering::Acquire), "unconfigure must invoke reaped map callbacks");
+    drop(surface);
+    drop(window);
+}

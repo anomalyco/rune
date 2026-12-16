@@ -8,6 +8,7 @@
 mod policy;
 
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LUID, RECT};
@@ -276,6 +277,20 @@ impl Dx12Surface {
         if device.is_lost() {
             return Err(SurfaceError::Lost);
         }
+        // Drain any different device owning this surface before draining `device` or inspecting
+        // backbuffer strong counts, so its in-flight `"dx12_present"` references drop first.
+        let mut drained_foreign = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match &g.state {
+                SwapchainState::Configured(sc) if !Arc::ptr_eq(&sc.sync, &device.sync) => {
+                    Some(Arc::clone(&sc.sync))
+                }
+                _ => None,
+            }
+        };
+        if let Some(ref old_sync) = drained_foreign {
+            old_sync.drain_idle_and_reap();
+        }
         device.wait_for_queue_idle().map_err(|e| {
             if e.is_device_lost() {
                 SurfaceError::Lost
@@ -301,53 +316,66 @@ impl Dx12Surface {
         let buffer_count = (max_latency + 1).clamp(2, 16);
         let non_srgb = map_texture_format_nosrgb(config.format);
 
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Refuse resize/reconfigure if any externally acquired backbuffer texture is still held!
+        // Declared before `guard` so any replaced device's `Arc<Dx12SyncState>` drops outside the lock.
+        let mut retired_sync: Option<Arc<Dx12SyncState>> = None;
+        let mut guard = loop {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let foreign = match &g.state {
+                SwapchainState::Configured(sc) if !Arc::ptr_eq(&sc.sync, &device.sync) => {
+                    Some(Arc::clone(&sc.sync))
+                }
+                _ => None,
+            };
+            match foreign {
+                Some(old_sync)
+                    if !drained_foreign.as_ref().is_some_and(|d| Arc::ptr_eq(d, &old_sync)) =>
+                {
+                    drop(g);
+                    old_sync.drain_idle_and_reap();
+                    drained_foreign = Some(old_sync);
+                }
+                _ => break g,
+            }
+        };
+        let same_device = matches!(
+            &guard.state,
+            SwapchainState::Configured(sc) if Arc::ptr_eq(&sc.sync, &device.sync)
+        );
+        // Refuse resize/reconfigure if any externally acquired backbuffer texture is still held
+        // (unless replacing a swapchain owned by a different, already-removed device).
         if let SwapchainState::Configured(ref sc) = guard.state {
-            if sc.buffers.iter().any(|b| Arc::strong_count(&b.inner) > 1) {
+            if (same_device || !sc.sync.removed.load(Ordering::Acquire))
+                && sc.buffers.iter().any(|b| Arc::strong_count(&b.inner) > 1)
+            {
                 return Err(SurfaceError::Other(
                     "cannot configure swapchain while an acquired backbuffer texture is still held"
                         .into(),
                 ));
             }
         }
-        // Clear any stale dirty rects from the previous resolution/configuration.
         guard.dirty_rects.clear();
-        // Detach DirectComposition visual cleanly when switching back to opaque HWND mode.
-        if !is_composition && guard.dcomp.is_bound() {
+        // Detach DirectComposition when switching back to opaque HWND or switching devices.
+        if (!is_composition || !same_device) && guard.dcomp.is_bound() {
             let _ = guard.dcomp.step(DCompEvent::Reset);
         }
-        // Release any previous swapchain and its backbuffers after the queue-idle wait before
-        // creating a replacement swapchain on the same target.
+        // Never `ResizeExisting` across different devices; drop the old swapchain before `CreateFresh`.
         let replace_existing = matches!(
             &guard.state,
             SwapchainState::Configured(sc)
-                if !can_resize_swapchain(
-                    sc.allow_tearing,
-                    sc.is_composition,
-                    sc.has_waitable,
-                    allow_tearing,
-                    is_composition,
-                    has_waitable,
-                )
+                if !same_device
+                    || !can_resize_swapchain(
+                        sc.allow_tearing, sc.is_composition, sc.has_waitable,
+                        allow_tearing, is_composition, has_waitable,
+                    )
         );
         if replace_existing {
-            if let SwapchainState::Configured(mut old) =
+            if let SwapchainState::Configured(old) =
                 std::mem::replace(&mut guard.state, SwapchainState::Unconfigured)
             {
-                if !Arc::ptr_eq(&old.sync, &device.sync) {
-                    drop(guard);
-                    let old_sync = Arc::clone(&old.sync);
-                    if let Ok(serial) = old_sync.wait_for_queue_idle() {
-                        drop(old_sync.reap_completed(serial));
-                    }
-                    old.buffers.clear();
-                    drop(old);
-                    guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                } else {
-                    old.buffers.clear();
-                    drop(old);
-                }
+                let ConfiguredSwapchain { mut buffers, raw, waitable, sync, .. } = *old;
+                buffers.clear();
+                drop((buffers, raw, waitable));
+                retired_sync = Some(sync);
             }
         }
 
@@ -529,11 +557,13 @@ impl Dx12Surface {
             waitable,
             sync: Arc::clone(&device.sync),
         }));
+        drop(guard);
+        drop(retired_sync);
         Ok(())
     }
 
-    /// Detaches any active swapchain, drains and reaps the owning queue outside the surface mutex,
-    /// and releases backbuffers and `IDXGISwapChain3` before returning.
+    /// Detaches any active swapchain, drains and reaps the owning queue (dispatching completed
+    /// callbacks) outside the surface mutex, and releases backbuffers and `IDXGISwapChain3`.
     pub(crate) fn unconfigure(&self) {
         let taken = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -546,9 +576,7 @@ impl Dx12Surface {
         };
         if let Some(mut sc) = taken {
             let sync = Arc::clone(&sc.sync);
-            if let Ok(serial) = sync.wait_for_queue_idle() {
-                drop(sync.reap_completed(serial));
-            }
+            sync.drain_idle_and_reap();
             sc.buffers.clear();
             drop(sc);
         }

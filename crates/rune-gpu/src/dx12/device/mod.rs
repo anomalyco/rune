@@ -700,10 +700,7 @@ impl Dx12Device {
                     Ok(true) => {}
                     Ok(false) => return Err(types::PollError::Timeout),
                     Err(e) if e.is_device_lost() => {
-                        let failed = self.sync.fail_pending_maps_on_loss();
-                        for cb in failed {
-                            cb(Err(types::BufferAsyncError));
-                        }
+                        self.sync.fail_and_run_pending_maps_on_loss();
                         return Ok(types::PollStatus::Poll);
                     }
                     Err(_) => return Err(types::PollError::Timeout),
@@ -713,20 +710,11 @@ impl Dx12Device {
 
         let Some(completed) = self.sync.fence.reached(&self.raw) else {
             // Device removed: fail pending map callbacks cleanly and NEVER fire work-done callbacks.
-            let failed = self.sync.fail_pending_maps_on_loss();
-            for cb in failed {
-                cb(Err(types::BufferAsyncError));
-            }
+            self.sync.fail_and_run_pending_maps_on_loss();
             return Ok(types::PollStatus::Poll);
         };
 
-        let (work_cbs, map_cbs) = self.sync.reap_completed(completed);
-        for cb in map_cbs {
-            cb(Ok(()));
-        }
-        for cb in work_cbs {
-            cb();
-        }
+        self.sync.reap_and_run_callbacks(completed);
         if completed >= last_submitted {
             Ok(types::PollStatus::QueueEmpty)
         } else if wait_target.is_some() {
@@ -741,9 +729,7 @@ impl Dx12Device {
     pub(crate) fn wait_for_queue_idle(&self) -> Result<(), Dx12Error> {
         if let Err(err) = self.sync.wait_for_queue_idle() {
             if err.is_device_lost() {
-                for cb in self.sync.fail_pending_maps_on_loss() {
-                    cb(Err(types::BufferAsyncError));
-                }
+                self.sync.fail_and_run_pending_maps_on_loss();
             }
             return Err(err);
         }

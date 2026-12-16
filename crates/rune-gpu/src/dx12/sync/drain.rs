@@ -175,6 +175,11 @@ impl Dx12Fence {
     }
 
     #[inline]
+    pub(crate) fn completed(&self) -> u64 {
+        self.last_completed.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn next_serial(&self) -> u64 {
         self.last_submitted.fetch_add(1, Ordering::AcqRel) + 1
     }
