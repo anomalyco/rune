@@ -513,7 +513,7 @@ impl Host {
         let dib = Dib::new(capacity.0, capacity.1)?;
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
         Some((
-            Prefault::start(dib, size.1),
+            Prefault::start(dib, size),
             capacity,
             CpuPainter::new(crate::window::cpu_first::painter_threads()),
         ))
