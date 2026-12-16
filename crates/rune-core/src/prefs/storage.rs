@@ -130,9 +130,9 @@ fn navigator_storage() -> Option<wasm_bindgen::JsValue> {
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 async fn call_storage_promise(method: &str) -> Option<wasm_bindgen::JsValue> {
+    use crate::web_promise::JsFuture;
     use js_sys::{Function, Promise, Reflect};
     use wasm_bindgen::{JsCast, JsValue};
-    use wasm_bindgen_futures::JsFuture;
 
     let storage = navigator_storage()?;
     let func = Reflect::get(&storage, &JsValue::from_str(method))

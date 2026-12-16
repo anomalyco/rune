@@ -166,10 +166,10 @@ pub(super) fn start_runners() {
             // can wait. 12 shared fibers serve drains, foreground, and background work; 4
             // foreground-reserve fibers serve drains and foreground work only.
             for _ in 0..SHARED_RUNNERS {
-                wasm_bindgen_futures::spawn_local(fiber(FiberKind::Shared));
+                js_sys::futures::spawn_local(fiber(FiberKind::Shared));
             }
             for _ in 0..FOREGROUND_RESERVE {
-                wasm_bindgen_futures::spawn_local(fiber(FiberKind::Foreground));
+                js_sys::futures::spawn_local(fiber(FiberKind::Foreground));
             }
         }
     }
