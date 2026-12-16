@@ -68,6 +68,7 @@ pub(super) fn validate_all_bodies(
     validate_call_graph(&ast.functions)?;
     let mut fn_usage: HashMap<&str, (Vec<usize>, Vec<&str>)> =
         HashMap::with_capacity(ast.functions.len());
+    let mut deriv_fns: HashMap<&str, (String, Span)> = HashMap::new();
 
     for f in &ast.functions {
         let stage = f.attrs.iter().find_map(|a| match a.name.as_str() {
@@ -96,6 +97,7 @@ pub(super) fn validate_all_bodies(
             depth: 0,
             used_globals: Vec::new(),
             called_fns: Vec::new(),
+            first_deriv: None,
         };
         bc.check_block(&f.body)?;
         if bc.ret_ty != Type::Void && !ops::block_always_returns(&f.body) {
@@ -104,8 +106,12 @@ pub(super) fn validate_all_bodies(
                 format!("function '{}' does not return a value on all control paths", f.name),
             ));
         }
+        if let Some(deriv) = bc.first_deriv {
+            deriv_fns.insert(f.name.as_str(), deriv);
+        }
         fn_usage.insert(f.name.as_str(), (bc.used_globals, bc.called_fns));
     }
+    super::io::validate_entry_point_derivatives(ast, &fn_usage, &deriv_fns)?;
     super::io::validate_entry_point_bindings(ast, globals, &fn_usage)
 }
 
@@ -123,6 +129,7 @@ pub(super) struct BodyChecker<'a> {
     depth: u32,
     used_globals: Vec<usize>,
     called_fns: Vec<&'a str>,
+    first_deriv: Option<(String, Span)>,
 }
 
 impl<'a> BodyChecker<'a> {
@@ -146,6 +153,7 @@ impl<'a> BodyChecker<'a> {
             depth: 0,
             used_globals: Vec::new(),
             called_fns: Vec::new(),
+            first_deriv: None,
         }
     }
 
@@ -738,20 +746,37 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn resolve_builtin_or_ctor(
-        &self,
+        &mut self,
         callee: &str,
         template_args: &[TemplateArg],
         args: &[Expr],
         arg_tys: &[Type],
         span: Span,
     ) -> Result<Option<Type>, WgslError> {
-        let lookup = |n: &str| self.lookup_scalar_const(n);
-        if let Some(ty) = ops::resolve_type_ctor(
-            self.ctx, callee, template_args, args, arg_tys, &lookup, span,
-        )? {
-            return Ok(Some(ty));
-        }
-        if let Some(ty) = ops::resolve_std_builtin_return(callee, args, arg_tys, &lookup, span)? {
+        let resolved = {
+            let lookup = |n: &str| self.lookup_scalar_const(n);
+            if let Some(ty) = ops::resolve_type_ctor(
+                self.ctx, callee, template_args, args, arg_tys, &lookup, span,
+            )? {
+                return Ok(Some(ty));
+            }
+            if let Some(ty) = ops::resolve_std_builtin_return(callee, args, arg_tys, &lookup, span)? {
+                return Ok(Some(ty));
+            }
+            tex_builtins::resolve_math_or_derivative_builtin(callee, args, arg_tys, &lookup, span)?
+        };
+        if let Some(ty) = resolved {
+            if tex_builtins::is_derivative_builtin(callee) {
+                if matches!(self.stage, Some(WgslStage::Vertex | WgslStage::Compute)) {
+                    return Err(WgslError::at(
+                        span,
+                        format!("`{callee}` is only valid in fragment shaders"),
+                    ));
+                }
+                if self.stage.is_none() {
+                    self.first_deriv.get_or_insert_with(|| (callee.to_owned(), span));
+                }
+            }
             return Ok(Some(ty));
         }
         Ok(tex_builtins::resolve_texture_builtin_return(callee, arg_tys))

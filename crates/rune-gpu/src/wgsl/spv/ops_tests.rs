@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use super::ops::{OP_LOGICAL_EQUAL, OP_LOGICAL_NOT_EQUAL};
 use super::super::builtins_tests::for_each_spv_inst;
 use super::super::{
-    DEC_BINDING, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
-    OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT, OP_CONVERT_F_TO_S,
+    CAP_DERIVATIVE_CONTROL, DEC_BINDING, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND,
+    OP_BITWISE_OR, OP_BITWISE_XOR, OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT, OP_CONVERT_F_TO_S,
     OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE, OP_DOT, OP_EXT_INST,
     OP_F_ADD, OP_F_DIV, OP_F_MUL, OP_F_NEGATE, OP_F_ORD_EQUAL, OP_F_ORD_GREATER_THAN,
     OP_F_ORD_GREATER_THAN_EQUAL, OP_F_ORD_LESS_THAN, OP_F_ORD_LESS_THAN_EQUAL, OP_F_REM, OP_F_SUB,
@@ -24,12 +24,14 @@ use super::super::{
     OP_U_MOD, OP_VARIABLE, OP_VECTOR_SHUFFLE, SpvOptions,
 };
 use super::{
-    GLSL_CEIL, GLSL_COS, GLSL_EXP, GLSL_F_ABS, GLSL_F_CLAMP, GLSL_F_MAX, GLSL_F_MIN, GLSL_F_MIX,
-    GLSL_F_SIGN, GLSL_FLOOR, GLSL_FRACT, GLSL_INV_SQRT, GLSL_LENGTH, GLSL_LOG, GLSL_NORMALIZE,
-    GLSL_PACK_HALF_2X16, GLSL_PACK_SNORM_2X16, GLSL_PACK_SNORM_4X8, GLSL_PACK_UNORM_2X16,
-    GLSL_PACK_UNORM_4X8, GLSL_S_ABS, GLSL_S_CLAMP, GLSL_S_MAX, GLSL_S_MIN, GLSL_S_SIGN, GLSL_SIN,
-    GLSL_SQRT, GLSL_U_MAX, GLSL_UNPACK_HALF_2X16, GLSL_UNPACK_SNORM_2X16, GLSL_UNPACK_SNORM_4X8,
-    GLSL_UNPACK_UNORM_2X16, GLSL_UNPACK_UNORM_4X8, OP_ARRAY_LENGTH,
+    GLSL_ATAN, GLSL_CEIL, GLSL_COS, GLSL_CROSS, GLSL_EXP, GLSL_F_ABS, GLSL_F_CLAMP, GLSL_F_MAX,
+    GLSL_F_MIN, GLSL_F_MIX, GLSL_F_SIGN, GLSL_FLOOR, GLSL_FRACT, GLSL_INV_SQRT, GLSL_LENGTH,
+    GLSL_LOG, GLSL_NORMALIZE, GLSL_PACK_HALF_2X16, GLSL_PACK_SNORM_2X16, GLSL_PACK_SNORM_4X8,
+    GLSL_PACK_UNORM_2X16, GLSL_PACK_UNORM_4X8, GLSL_S_ABS, GLSL_S_CLAMP, GLSL_S_MAX, GLSL_S_MIN,
+    GLSL_S_SIGN, GLSL_SIN, GLSL_SINH, GLSL_SQRT, GLSL_U_MAX, GLSL_UNPACK_HALF_2X16,
+    GLSL_UNPACK_SNORM_2X16, GLSL_UNPACK_SNORM_4X8, GLSL_UNPACK_UNORM_2X16, GLSL_UNPACK_UNORM_4X8,
+    OP_ARRAY_LENGTH, OP_DPDX, OP_DPDX_COARSE, OP_DPDX_FINE, OP_DPDY, OP_DPDY_COARSE, OP_DPDY_FINE,
+    OP_FWIDTH, OP_FWIDTH_COARSE, OP_FWIDTH_FINE,
 };
 use crate::wgsl::compile_to_spv;
 use crate::wgsl::tests::verify_spirv_with_spirv_val;
@@ -825,4 +827,166 @@ fn cs_main() {
     assert!(s_to_f >= 4 && f_to_s == 0 && f_to_u == 0);
     assert_eq!((i_add, shr_a, shr_l), (2, 1, 0));
     verify_spirv_with_spirv_val("symmetric_abstract_int_binary_coercion", &spv);
+}
+
+#[test]
+fn atan_sinh_and_cross_scalar_vec_f16_abstract_and_const_pass_spirv_val() {
+    assert_eq!([GLSL_ATAN, GLSL_SINH, GLSL_CROSS], [18, 19, 68]);
+    let src = r#"
+enable f16;
+const C_ATAN: f32 = atan(1.0);
+const C_SINH = sinh(0.5);
+const C_CROSS: vec3<f32> = cross(vec3(1, 0, 0), vec3(0, 1, 0));
+struct CrossIn { a: vec3<f32>, s: f32, b: vec3<f32>, _p0: f32, v2: vec2<f32>, _p1: vec2<f32>, v4: vec4<f32> }
+@group(0) @binding(0) var<uniform> u: CrossIn;
+@group(0) @binding(1) var<storage, read_write> out: vec4<f32>;
+@compute @workgroup_size(1) fn cs_main() {
+    let c0: vec3<f32> = cross(u.a, u.b);
+    let a1: f32 = atan(u.s); let a2: vec2<f32> = atan(u.v2);
+    let a3: vec3<f32> = atan(u.a); let a4: vec4<f32> = atan(u.v4);
+    let s1: f32 = sinh(u.s); let s2: vec2<f32> = sinh(u.v2);
+    let s3: vec3<f32> = sinh(u.a); let s4: vec4<f32> = sinh(u.v4);
+    let ai: f32 = atan(1) + sinh(0); let av2: vec2<f32> = atan(vec2(1, 2));
+    let ac: vec3<f32> = cross(vec3(1, 0, 0), vec3(0, 1, 0));
+    let ah: f16 = atan(f16(u.s));
+    let ah2: u32 = bitcast<u32>(atan(vec2h(1.0h, 2.0h)));
+    let sh2: u32 = bitcast<u32>(sinh(vec2h(0.5h, -0.5h)));
+    let ch: vec3<f16> = cross(vec3<f16>(u.a), vec3(0, 1, 0));
+    let ch_pack: u32 = bitcast<u32>(ch.xy);
+    out = vec4<f32>(
+        a1 + a2.x + a3.x + a4.x + c0.x + ac.x + C_ATAN + C_CROSS.z,
+        s1 + s2.y + s3.y + s4.y + c0.y + ai + av2.y + C_SINH,
+        a3.z + s3.z + c0.z + f32(ah) + f32(ch.z),
+        a4.w + s4.w + f32(ah2 ^ sh2 ^ ch_pack),
+    );
+}
+"#;
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("atan/sinh/cross shader compiles");
+    let (mut f32_t, mut v3f_t, mut deriv_caps, mut pack_half) = (None, None, 0usize, 0usize);
+    let (mut int_tys, mut float_tys) = (HashSet::new(), HashSet::new());
+    let (mut const_u, mut ptr_member, mut load_member, mut val_ty) = (
+        HashMap::<u32, u32>::new(), HashMap::<u32, u32>::new(),
+        HashMap::<u32, u32>::new(), HashMap::<u32, u32>::new(),
+    );
+    let (mut atan_tys, mut sinh_tys, mut crosses) = (Vec::new(), Vec::new(), Vec::new());
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_CAPABILITY if inst.len() >= 2 && inst[1] == CAP_DERIVATIVE_CONTROL => deriv_caps += 1,
+        OP_TYPE_INT if inst.len() >= 4 => { int_tys.insert(inst[1]); }
+        OP_TYPE_FLOAT if inst.len() >= 3 => {
+            assert_eq!(inst[2], 32, "widened f16 must not emit 16-bit OpTypeFloat");
+            f32_t = Some(inst[1]); float_tys.insert(inst[1]);
+        }
+        OP_TYPE_VECTOR if inst.len() >= 4 && Some(inst[2]) == f32_t => {
+            float_tys.insert(inst[1]);
+            if inst[3] == 3 { v3f_t = Some(inst[1]); }
+        }
+        OP_CONSTANT if inst.len() >= 4 => {
+            if int_tys.contains(&inst[1]) { const_u.insert(inst[2], inst[3]); }
+            val_ty.insert(inst[2], inst[1]);
+        }
+        OP_ACCESS_CHAIN if inst.len() >= 5 => {
+            if let Some(&m) = const_u.get(&inst[4]) { ptr_member.insert(inst[2], m); }
+        }
+        OP_LOAD if inst.len() >= 4 => {
+            if let Some(&m) = ptr_member.get(&inst[3]) { load_member.insert(inst[2], m); }
+            val_ty.insert(inst[2], inst[1]);
+        }
+        OP_COMPOSITE_CONSTRUCT | OP_CONVERT_S_TO_F | OP_VECTOR_SHUFFLE if inst.len() >= 3 => {
+            val_ty.insert(inst[2], inst[1]);
+        }
+        OP_EXT_INST if inst.len() >= 6 && inst[3] == 1 => {
+            val_ty.insert(inst[2], inst[1]);
+            match inst[4] {
+                GLSL_ATAN | GLSL_SINH => {
+                    assert_eq!(inst.len(), 6);
+                    assert!(float_tys.contains(&inst[1]) && val_ty.get(&inst[5]) == Some(&inst[1]));
+                    if inst[4] == GLSL_ATAN { atan_tys.push(inst[1]); } else { sinh_tys.push(inst[1]); }
+                }
+                GLSL_CROSS => {
+                    assert_eq!(inst.len(), 7);
+                    assert_eq!(Some(inst[1]), v3f_t);
+                    assert_eq!((val_ty.get(&inst[5]), val_ty.get(&inst[6])), (v3f_t.as_ref(), v3f_t.as_ref()));
+                    crosses.push((inst[5], inst[6]));
+                }
+                GLSL_PACK_HALF_2X16 => pack_half += 1,
+                _ => {}
+            }
+        }
+        _ => {}
+    });
+    assert_eq!((atan_tys.len(), sinh_tys.len(), crosses.len(), pack_half, deriv_caps), (9, 7, 4, 3, 0));
+    assert_eq!(atan_tys.iter().collect::<HashSet<_>>().len(), 4);
+    assert_eq!(sinh_tys.iter().collect::<HashSet<_>>().len(), 4);
+    assert_eq!((load_member.get(&crosses[0].0), load_member.get(&crosses[0].1)), (Some(&0), Some(&2)));
+    verify_spirv_with_spirv_val("atan_sinh_and_cross", &spv);
+}
+
+#[test]
+fn fragment_derivatives_emit_core_and_derivative_control_opcodes_and_pass_spirv_val() {
+    assert_eq!(CAP_DERIVATIVE_CONTROL, 51);
+    let ctrl_list = [
+        ("dpdxFine", OP_DPDX_FINE), ("dpdyFine", OP_DPDY_FINE), ("fwidthFine", OP_FWIDTH_FINE),
+        ("dpdxCoarse", OP_DPDX_COARSE), ("dpdyCoarse", OP_DPDY_COARSE), ("fwidthCoarse", OP_FWIDTH_COARSE),
+    ];
+    assert_eq!(
+        [OP_DPDX, OP_DPDY, OP_FWIDTH, OP_DPDX_FINE, OP_DPDY_FINE, OP_FWIDTH_FINE, OP_DPDX_COARSE, OP_DPDY_COARSE, OP_FWIDTH_COARSE],
+        [207, 208, 209, 210, 211, 212, 213, 214, 215]
+    );
+    let inspect = |spv: &[u32]| {
+        let (mut f32_t, mut caps) = (None, 0usize);
+        let (mut float_tys, mut val_ty, mut counts) =
+            (HashSet::new(), HashMap::<u32, u32>::new(), HashMap::<u16, usize>::new());
+        for_each_spv_inst(spv, |op, inst| match op {
+            OP_CAPABILITY if inst.len() >= 2 && inst[1] == CAP_DERIVATIVE_CONTROL => caps += 1,
+            OP_TYPE_FLOAT if inst.len() >= 3 && inst[2] == 32 => { f32_t = Some(inst[1]); float_tys.insert(inst[1]); }
+            OP_TYPE_VECTOR if inst.len() >= 4 && Some(inst[2]) == f32_t => { float_tys.insert(inst[1]); }
+            OP_DPDX | OP_DPDY | OP_FWIDTH | OP_DPDX_FINE | OP_DPDY_FINE | OP_FWIDTH_FINE
+            | OP_DPDX_COARSE | OP_DPDY_COARSE | OP_FWIDTH_COARSE => {
+                assert_eq!(inst.len(), 4);
+                assert!(float_tys.contains(&inst[1]) && val_ty.get(&inst[3]) == Some(&inst[1]));
+                *counts.entry(op).or_insert(0) += 1;
+                val_ty.insert(inst[2], inst[1]);
+            }
+            OP_CONSTANT | OP_LOAD | OP_COMPOSITE_CONSTRUCT | OP_CONVERT_S_TO_F
+            | OP_FUNCTION_PARAMETER if inst.len() >= 3 => { val_ty.insert(inst[2], inst[1]); }
+            _ => {}
+        });
+        (caps, counts)
+    };
+    let core_src = r#"
+fn aa_helper(d: f32) -> f32 { return fwidth(d); }
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u), 0.0, 1.0);
+}
+@fragment fn fs(@location(0) s: f32, @location(1) v2: vec2<f32>, @location(2) v3: vec3<f32>, @location(3) v4: vec4<f32>) -> @location(0) vec4<f32> {
+    let d1 = dpdx(s) + dpdy(s) + fwidth(s) + aa_helper(s) + dpdx(1) + fwidth(1.0);
+    let d2 = dpdx(v2) + dpdy(v2) + fwidth(v2) + dpdx(vec2(1, 2));
+    let d3 = dpdx(v3) + dpdy(v3) + fwidth(v3); let d4 = dpdx(v4) + dpdy(v4) + fwidth(v4);
+    return vec4<f32>(d1 + d2.x + d3.x + d4.x, d2.y + d3.y + d4.y, d3.z + d4.z, d4.w);
+}
+"#;
+    let core_spv = compile_to_spv(core_src, &SpvOptions::default()).expect("core derivs compile");
+    let (core_caps, core_ops) = inspect(&core_spv);
+    assert_eq!(core_caps, 0, "core-only derivatives must omit DerivativeControl");
+    assert_eq!((core_ops.get(&OP_DPDX), core_ops.get(&OP_DPDY), core_ops.get(&OP_FWIDTH)), (Some(&6), Some(&4), Some(&6)));
+    for (_, op) in ctrl_list { assert!(!core_ops.contains_key(&op), "unexpected opcode {op}"); }
+    verify_spirv_with_spirv_val("fragment_derivatives_core", &core_spv);
+    let ctrl_src = r#"
+@fragment fn fs(@location(0) s: f32, @location(1) v2: vec2<f32>, @location(2) v3: vec3<f32>, @location(3) v4: vec4<f32>) -> @location(0) vec4<f32> {
+    let a = dpdxFine(s) + dpdyFine(s) + fwidthFine(s) + dpdxCoarse(s) + dpdyCoarse(s) + fwidthCoarse(s);
+    let b = dpdxFine(v2) + dpdyCoarse(v2); let c = fwidthFine(v3) + fwidthCoarse(v3);
+    let d = dpdyFine(v4) + dpdxCoarse(v4);
+    return vec4<f32>(a + b.x + c.x + d.x, b.y + c.y + d.y, c.z + d.z, d.w);
+}
+"#;
+    let ctrl_spv = compile_to_spv(ctrl_src, &SpvOptions::default()).expect("ctrl derivs compile");
+    let (ctrl_caps, ctrl_ops) = inspect(&ctrl_spv);
+    assert_eq!(ctrl_caps, 1, "DerivativeControl must be emitted exactly once");
+    for (name, op) in ctrl_list {
+        assert_eq!(ctrl_ops.get(&op), Some(&2), "missing {name}");
+        let one = format!("@fragment fn fs(@location(0) x: f32) -> @location(0) vec4<f32> {{ return vec4<f32>({name}(x), 0.0, 0.0, 1.0); }}");
+        let (caps, ops) = inspect(&compile_to_spv(&one, &SpvOptions::default()).expect(name));
+        assert_eq!((caps, ops.get(&op).copied()), (1, Some(1)), "{name}");
+    }
+    verify_spirv_with_spirv_val("fragment_derivatives_fine_coarse", &ctrl_spv);
 }

@@ -91,7 +91,7 @@ fn is_abstract_float_vec_expr_in(
     )
 }
 
-fn operand_abstractness(
+pub(super) fn operand_abstractness(
     ty: &Type,
     expr: &Expr,
     consts: &dyn Fn(&str) -> Option<ConstValue>,
@@ -507,20 +507,19 @@ pub(super) fn resolve_std_builtin_return(
             | Type::Vec(_, Scalar::F32 | Scalar::F16 | Scalar::I32)) => ty,
             other => return Err(WgslError::at(span, format!("sign() requires float or signed integer operand, got {other:?}"))),
         },
-        "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "ceil" | "cos"
-        | "cosh" | "degrees" | "exp" | "exp2" | "floor" | "fract" | "inverseSqrt" | "log"
-        | "log2" | "normalize" | "radians" | "round" | "saturate" | "sin" | "sinh" | "sqrt"
-        | "tan" | "tanh" | "trunc" | "dpdx" | "dpdxCoarse" | "dpdxFine" | "dpdy" | "dpdyCoarse"
-        | "dpdyFine" | "fwidth" | "fwidthCoarse" | "fwidthFine" | "countLeadingZeros"
-        | "countOneBits" | "countTrailingZeros" | "firstLeadingBit" | "firstTrailingBit"
-        | "reverseBits" | "quantizeToF16" if arg_tys.len() == 1 => first_ty(),
+        "abs" | "acos" | "acosh" | "asin" | "asinh" | "atanh" | "ceil" | "cos" | "cosh"
+        | "degrees" | "exp" | "exp2" | "floor" | "fract" | "inverseSqrt" | "log" | "log2"
+        | "normalize" | "radians" | "round" | "saturate" | "sin" | "sqrt" | "tan" | "tanh"
+        | "trunc" | "countLeadingZeros" | "countOneBits" | "countTrailingZeros"
+        | "firstLeadingBit" | "firstTrailingBit" | "reverseBits" | "quantizeToF16"
+            if arg_tys.len() == 1 => first_ty(),
         "atan2" if arg_tys.len() == 2 => match (&arg_tys[0], &arg_tys[1]) {
             (Type::Vec(n, s), _) | (_, Type::Vec(n, s)) => Type::Vec(*n, if *s == Scalar::F16 { Scalar::F16 } else { Scalar::F32 }),
             (Type::Scalar(Scalar::F16), _) | (_, Type::Scalar(Scalar::F16)) => Type::Scalar(Scalar::F16),
             _ => Type::Scalar(Scalar::F32),
         },
         "min" | "max" | "pow" | "step" if arg_tys.len() == 2 => vec_or_first(),
-        "cross" | "ldexp" | "reflect" if arg_tys.len() == 2 => first_ty(),
+        "ldexp" | "reflect" if arg_tys.len() == 2 => first_ty(),
         "clamp" | "fma" | "mix" | "smoothstep" if arg_tys.len() == 3 => vec_or_first(),
         "faceForward" | "refract" | "extractBits" if arg_tys.len() == 3 => first_ty(),
         "insertBits" if arg_tys.len() == 4 => first_ty(),

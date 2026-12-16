@@ -12,7 +12,7 @@ use crate::wgsl::spv::{DEC_BINDING, OP_DECORATE, OP_ENTRY_POINT};
 use crate::wgsl::tests::{verify_hlsl_with_fxc, verify_spirv_with_spirv_val};
 use crate::wgsl::{
     HlslOptions, SpvOptions, WgslCapabilities, WgslStage, compile_to_hlsl, compile_to_spv,
-    parse_and_validate,
+    parse_and_validate, parse_and_validate_with_caps,
 };
 
 fn assert_invalid(label: &str, src: &str) {
@@ -619,5 +619,134 @@ fn duplicate_global_names_and_duplicate_binding_attrs_are_rejected() {
             panic!("{label}: expected validation error for:\n{src}");
         };
         assert!(err.message.contains(expected), "{label}: unexpected error: {err}");
+    }
+}
+
+#[test]
+fn atan_sinh_cross_and_derivatives_enforce_types_and_fragment_stage() {
+    let all = WgslCapabilities::all();
+    let derivs = [
+        "dpdx", "dpdy", "fwidth", "dpdxFine", "dpdyFine", "fwidthFine",
+        "dpdxCoarse", "dpdyCoarse", "fwidthCoarse",
+    ];
+    let ok = r#"
+enable f16;
+fn frag_helper(d: f32) -> f32 {
+    return max(fwidth(d), dpdxFine(d));
+}
+fn uncalled_helper(d: f32) -> f32 {
+    return dpdyCoarse(d);
+}
+@vertex
+fn vs() -> @builtin(position) vec4<f32> {
+    let a: f32 = atan(1) + sinh(0);
+    let c: vec3<f32> = cross(vec3(1, 0, 0), vec3(0, 1, 0));
+    return vec4<f32>(a + c.x, c.y, c.z, 1.0);
+}
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let a = atan(1) + atan(1.0) + atan(1.0f) + sinh(0) + sinh(0.5);
+    let av = atan(vec2(1, 2)) + sinh(vec2f(0.0, 1.0));
+    let ah: f16 = atan(1.0h) + sinh(0.5h);
+    let c0: vec3<f32> = cross(vec3(1, 0, 0), vec3(0, 1, 0));
+    let c1: vec3<f16> = cross(vec3h(1.0h, 0.0h, 0.0h), vec3(0, 1, 0));
+    let c2: vec3<f16> = cross(vec3(1.0, 0.0, 0.0), vec3h(0.0h, 1.0h, 0.0h));
+    let d0 = dpdx(1) + dpdy(1.0) + fwidth(uv.x) + frag_helper(uv.y);
+    let d1 = dpdx(vec2(1, 2)) + dpdyFine(uv) + fwidthCoarse(uv);
+    let d2 = dpdxCoarse(vec3f(0.0)) + fwidthFine(vec4f(0.0)).xyz;
+    return vec4<f32>(a + av.x + f32(ah) + c0.z + f32(c1.z + c2.z), d0 + d1.x, d1.y + d2.x, 1.0);
+}
+@compute @workgroup_size(1)
+fn cs() {
+    let _x: vec3<f32> = cross(vec3(1, 0, 0), vec3(0, 1, 0));
+    let _y: f32 = atan(1) + sinh(0);
+}
+"#;
+    parse_and_validate_with_caps(ok, all)
+        .expect("valid atan/sinh/cross, abstract args, and fragment-only/uncalled derivative helpers must pass");
+
+    for name in derivs {
+        let vs_src = format!(
+            "@vertex fn vs() -> @builtin(position) vec4<f32> {{ _ = {name}(1.0); return vec4<f32>(0.0); }}"
+        );
+        let Err(err) = parse_and_validate_with_caps(&vs_src, all) else {
+            panic!("{name} in @vertex must fail");
+        };
+        assert!(err.message.contains("only valid in fragment shaders"), "{name} in @vertex: {err}");
+        let cs_src = format!("@compute @workgroup_size(1) fn cs() {{ _ = {name}(1.0); }}");
+        assert_invalid(&format!("{name} in @compute"), &cs_src);
+
+        let f16_src = format!(
+            "enable f16; @fragment fn fs() -> @location(0) vec4<f32> {{ _ = {name}(1.0h); return vec4<f32>(0.0); }}"
+        );
+        let Err(err) = parse_and_validate_with_caps(&f16_src, all) else {
+            panic!("{name}(1.0h) must be rejected");
+        };
+        assert!(err.message.contains("f32"), "{name}(1.0h): {err}");
+    }
+
+    for (label, src) in [
+        (
+            "transitive vertex 0-global",
+            "fn leaf(x: f32) -> f32 { return dpdx(x); } fn mid(x: f32) -> f32 { return leaf(x); } @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(mid(1.0)); }",
+        ),
+        (
+            "transitive compute 0-global",
+            "fn leaf(x: f32) -> f32 { return fwidthCoarse(x); } @compute @workgroup_size(1) fn cs() { _ = leaf(1.0); }",
+        ),
+        (
+            "shared helper reached by vertex and fragment",
+            "fn h(x: f32) -> f32 { return fwidth(x); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(h(1.0)); } @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(h(1.0)); }",
+        ),
+    ] {
+        let err = parse_and_validate_with_caps(src, all).expect_err(label);
+        assert!(err.message.contains("only valid in fragment shaders"), "{label}: {err}");
+    }
+
+    let bad_stmts = [
+        ("atan i32", "_ = atan(1i);"),
+        ("atan u32", "_ = atan(1u);"),
+        ("atan bool", "_ = atan(true);"),
+        ("atan vec2i", "_ = atan(vec2i(1, 2));"),
+        ("atan mat", "_ = atan(mat2x2f());"),
+        ("atan struct", "_ = atan(S(1.0));"),
+        ("atan array", "_ = atan(array<f32, 2>(1.0, 2.0));"),
+        ("atan 0 args", "_ = atan();"),
+        ("atan 2 args", "_ = atan(1.0, 2.0);"),
+        ("atan as i32", "let _x: i32 = atan(1);"),
+        ("atan const i32", "const CI = 1i; _ = atan(CI);"),
+        ("sinh i32", "_ = sinh(1i);"),
+        ("sinh u32", "_ = sinh(1u);"),
+        ("sinh vec2 bool", "_ = sinh(vec2<bool>(true, false));"),
+        ("sinh 0 args", "_ = sinh();"),
+        ("cross vec2", "_ = cross(vec2f(1.0), vec2f(1.0));"),
+        ("cross vec4", "_ = cross(vec4f(1.0), vec4f(1.0));"),
+        ("cross scalar", "_ = cross(1.0, 2.0);"),
+        ("cross vec3i", "_ = cross(vec3i(1), vec3i(2));"),
+        ("cross vec3u", "_ = cross(vec3u(1u), vec3u(2u));"),
+        ("cross vec3 bool", "_ = cross(vec3<bool>(true), vec3<bool>(false));"),
+        ("cross mixed f32 f16", "_ = cross(vec3f(1.0), vec3h(1.0h));"),
+        ("cross mixed f16 f32", "_ = cross(vec3h(1.0h), vec3f(1.0));"),
+        ("cross mixed i32 abs", "_ = cross(vec3i(1), vec3(0, 1, 0));"),
+        ("cross shape mismatch", "_ = cross(vec3f(1.0), vec2f(1.0));"),
+        ("cross 1 arg", "_ = cross(vec3f(1.0));"),
+        ("cross 3 args", "_ = cross(vec3f(1.0), vec3f(1.0), vec3f(1.0));"),
+        ("dpdx f16 local", "let h: f16 = 1.0h; _ = dpdx(h);"),
+        ("dpdx f16 vec", "_ = dpdx(vec2h(1.0h, 2.0h));"),
+        ("dpdx i32", "_ = dpdx(1i);"),
+        ("dpdx u32", "_ = dpdx(1u);"),
+        ("dpdx bool", "_ = dpdx(true);"),
+        ("dpdx vec2i", "_ = dpdx(vec2i(1, 2));"),
+        ("dpdx mat", "_ = dpdx(mat2x2f());"),
+        ("dpdx struct", "_ = dpdx(S(1.0));"),
+        ("dpdx array", "_ = dpdx(array<f32, 2>(1.0, 2.0));"),
+        ("dpdx 0 args", "_ = dpdx();"),
+        ("dpdx 2 args", "_ = dpdx(1.0, 2.0);"),
+    ];
+    for (label, stmt) in bad_stmts {
+        let src = format!(
+            "enable f16; struct S {{ x: f32 }} @fragment fn fs() -> @location(0) vec4<f32> {{ {stmt} return vec4<f32>(0.0); }}"
+        );
+        assert!(parse_and_validate_with_caps(&src, all).is_err(), "{label}: must fail");
     }
 }
