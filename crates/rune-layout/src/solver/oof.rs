@@ -12,7 +12,10 @@ use crate::types::{
     OofPositioningArea, Overflow, Position, RequestedAxis, RunMode, SizingMode,
 };
 
-use super::aspect::container_aspect_override;
+use super::aspect::{
+    container_aspect_override, finite_non_neg, finite_opt, finite_or_zero, finite_rect,
+    finite_rect_non_neg, finite_size_non_neg, finite_size_opt, finite_sum_axes, sanitize_min_max,
+};
 use super::{LayoutSolver, StepOutcome};
 
 #[derive(Debug, Clone, Copy)]
@@ -137,11 +140,13 @@ fn candidate_cb_area(
     pos_area: OofPositioningArea,
     child: SlotId,
 ) -> Rect<f32> {
+    let ox = finite_or_zero(pos_area.offset.x);
+    let oy = finite_or_zero(pos_area.offset.y);
     let mut area = Rect {
-        left: pos_area.offset.x,
-        top: pos_area.offset.y,
-        right: pos_area.offset.x + pos_area.size.width,
-        bottom: pos_area.offset.y + pos_area.size.height,
+        left: ox,
+        top: oy,
+        right: finite_or_zero(ox + finite_non_neg(pos_area.size.width)),
+        bottom: finite_or_zero(oy + finite_non_neg(pos_area.size.height)),
     };
     if !solver.store.grid_infos.is_empty()
         && let Some(DetailedLayoutInfo::Grid(info)) = solver.store.grid_infos.get(&(container.0 as u64))
@@ -151,14 +156,14 @@ fn candidate_cb_area(
         let gr = cs.grid_row();
         if !matches!(gc.start, GridPlacement::Auto) || !matches!(gc.end, GridPlacement::Auto) {
             let (l, r) = resolve_grid_axis_area(&info.columns, gc, area.left, area.right);
-            if r >= l {
+            if l.is_finite() && r.is_finite() && r >= l {
                 area.left = l;
                 area.right = r;
             }
         }
         if !matches!(gr.start, GridPlacement::Auto) || !matches!(gr.end, GridPlacement::Auto) {
             let (t, b) = resolve_grid_axis_area(&info.rows, gr, area.top, area.bottom);
-            if b >= t {
+            if t.is_finite() && b.is_finite() && b >= t {
                 area.top = t;
                 area.bottom = b;
             }
@@ -176,13 +181,17 @@ fn resolve_axis_pos(
     cb_width: f32,
     static_pos: AxisStaticPosition,
 ) -> (f32, Line<f32>) {
-    let m_start = margin.start.resolve_to_option(Some(cb_width));
-    let m_end = margin.end.resolve_to_option(Some(cb_width));
-    let cb_len = (area.end - area.start).max(0.0);
+    let area = area.map(finite_or_zero);
+    let size = finite_non_neg(size);
+    let cb_width = finite_non_neg(cb_width);
+    let inset = inset.map(finite_opt);
+    let m_start = finite_opt(margin.start.resolve_to_option(Some(cb_width)));
+    let m_end = finite_opt(margin.end.resolve_to_option(Some(cb_width)));
+    let cb_len = finite_non_neg(area.end - area.start);
     match (inset.start, inset.end) {
         (Some(l), Some(r)) => {
-            let non_auto = m_start.unwrap_or(0.0) + m_end.unwrap_or(0.0);
-            let free = cb_len - size - l - r - non_auto;
+            let non_auto = finite_or_zero(m_start.unwrap_or(0.0) + m_end.unwrap_or(0.0));
+            let free = finite_or_zero(cb_len - size - l - r - non_auto);
             let (ms, me) = match (m_start, m_end) {
                 (Some(a), Some(b)) => (a, b),
                 (None, Some(b)) => (free, b),
@@ -191,23 +200,23 @@ fn resolve_axis_pos(
                     if free >= 0.0 { (free * 0.5, free * 0.5) } else { (0.0, free) }
                 }
             };
-            (area.start + l + ms, Line { start: ms, end: me })
+            (finite_or_zero(area.start + l + ms), Line { start: ms, end: me })
         }
         (Some(l), None) => {
             let ms = m_start.unwrap_or(0.0);
             let me = m_end.unwrap_or(0.0);
-            (area.start + l + ms, Line { start: ms, end: me })
+            (finite_or_zero(area.start + l + ms), Line { start: ms, end: me })
         }
         (None, Some(r)) => {
             let ms = m_start.unwrap_or(0.0);
             let me = m_end.unwrap_or(0.0);
-            (area.end - r - me - size, Line { start: ms, end: me })
+            (finite_or_zero(area.end - r - me - size), Line { start: ms, end: me })
         }
         (None, None) => {
             let ms = m_start.unwrap_or(0.0);
             let me = m_end.unwrap_or(0.0);
-            let sa = static_pos.area;
-            let free = (sa.end - sa.start) - (size + ms + me);
+            let sa = static_pos.area.map(finite_or_zero);
+            let free = finite_or_zero((sa.end - sa.start) - (size + ms + me));
             let edge = if matches!(static_pos.align.safety, AlignmentSafety::Safe) && free < 0.0 {
                 static_pos.align.fallback
             } else {
@@ -218,7 +227,7 @@ fn resolve_axis_pos(
                 AxisStaticEdge::Center => sa.start + free * 0.5 + ms,
                 AxisStaticEdge::End => sa.end - me - size,
             };
-            (pos, Line { start: ms, end: me })
+            (finite_or_zero(pos), Line { start: ms, end: me })
         }
     }
 }
@@ -236,20 +245,26 @@ pub(crate) fn begin_oof_pass(
         return None;
     }
     let ci = container.0 as usize;
+    let parent_width = finite_opt(parent_width);
     let (cb_pos, cb_contain, cb_border, cb_scroll) = {
         let st = &solver.store.styles[ci];
         let ov = st.overflow();
         (
             st.position(),
             st.contain(),
-            st.border().resolve_or_zero(parent_width),
+            finite_rect_non_neg(st.border().resolve_or_zero(parent_width)),
             ov.x.is_scroll_container() || ov.y.is_scroll_container(),
         )
     };
-    let pos_area = out.oof_positioning_area.unwrap_or(OofPositioningArea {
-        size: out.size - cb_border.sum_axes(),
+    let cb_border_sum = finite_sum_axes(cb_border);
+    let raw_area = out.oof_positioning_area.unwrap_or(OofPositioningArea {
+        size: finite_size_non_neg(out.size - cb_border_sum),
         offset: Point { x: cb_border.left, y: cb_border.top },
     });
+    let pos_area = OofPositioningArea {
+        size: finite_size_non_neg(raw_area.size),
+        offset: Point { x: finite_or_zero(raw_area.offset.x), y: finite_or_zero(raw_area.offset.y) },
+    };
     let incoming = out.oof_candidates.take().into_vec();
     let base = solver.store.scratch.oof_list.len() as u32;
     let mut remaining = OofCandidates::new();
@@ -310,47 +325,83 @@ pub(crate) fn step_oof_pass(
                 OofPhase::Ready => {
                     let area = candidate_cb_area(solver, state.container, state.pos_area, child);
                     let cb_size = Size {
-                        width: (area.right - area.left).max(0.0),
-                        height: (area.bottom - area.top).max(0.0),
+                        width: finite_non_neg(area.right - area.left),
+                        height: finite_non_neg(area.bottom - area.top),
                     };
                     let cs = &solver.store.styles[child.0 as usize];
-                    let pad = cs.padding().resolve_or_zero(Some(cb_size.width));
-                    let border = cs.border().resolve_or_zero(Some(cb_size.width));
-                    let pb = (pad + border).sum_axes();
-                    let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb } else { Size::ZERO };
+                    let pad = finite_rect_non_neg(cs.padding().resolve_or_zero(Some(cb_size.width)));
+                    let border = finite_rect_non_neg(cs.border().resolve_or_zero(Some(cb_size.width)));
+                    let pb = finite_sum_axes(finite_rect_non_neg(pad + border));
+                    let is_content_box = cs.box_sizing() == BoxSizing::ContentBox;
+                    let adj = if is_content_box { pb } else { Size::ZERO };
                     let ov = container_aspect_override(cs, cb_size.map(Some), Size::NONE, SizingMode::InherentSize);
                     let raw_size = ov.map_or_else(|| cs.size(), |o| o.size);
-                    let ratio = ov.map_or_else(|| cs.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0), |o| o.aspect_ratio);
-                    let min_sz = cs
-                        .min_size()
-                        .maybe_resolve(cb_size)
-                        .maybe_apply_aspect_ratio(ratio)
-                        .maybe_add(adj)
-                        .or(pb.map(Some))
-                        .maybe_max(pb);
-                    let max_sz = cs.max_size().maybe_resolve(cb_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj);
-                    let mut style_sz = raw_size.maybe_resolve(cb_size).maybe_add(adj);
+                    let ratio = ov.map_or_else(
+                        || cs.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0),
+                        |o| o.aspect_ratio,
+                    );
+                    let (min_raw, max_raw) = sanitize_min_max(
+                        cs.min_size().maybe_resolve(cb_size).map(finite_opt).maybe_apply_aspect_ratio(ratio).maybe_add(adj),
+                        cs.max_size().maybe_resolve(cb_size).map(finite_opt).maybe_apply_aspect_ratio(ratio).maybe_add(adj),
+                    );
+                    let min_sz = min_raw.or(pb.map(Some)).maybe_max(pb);
+                    let max_sz = min_sz.zip_map(max_raw, |lo, hi| match (lo, hi) {
+                        (Some(lo), Some(hi)) => Some(hi.max(lo)),
+                        (_, hi) => hi,
+                    });
+                    let mut style_sz = finite_size_opt(
+                        raw_size.maybe_resolve(cb_size).map(finite_opt).maybe_add(adj),
+                    );
                     let ins = cs.inset();
-                    let il = ins.left.resolve_to_option(Some(cb_size.width));
-                    let ir = ins.right.resolve_to_option(Some(cb_size.width));
-                    let it = ins.top.resolve_to_option(Some(cb_size.height));
-                    let ib = ins.bottom.resolve_to_option(Some(cb_size.height));
-                    let m = cs.margin().resolve_or_zero(Some(cb_size.width));
+                    let il = finite_opt(ins.left.resolve_to_option(Some(cb_size.width)));
+                    let ir = finite_opt(ins.right.resolve_to_option(Some(cb_size.width)));
+                    let it = finite_opt(ins.top.resolve_to_option(Some(cb_size.height)));
+                    let ib = finite_opt(ins.bottom.resolve_to_option(Some(cb_size.height)));
+                    let m = finite_rect(cs.margin().resolve_or_zero(Some(cb_size.width)));
+                    let m_h = finite_or_zero(m.horizontal_axis_sum());
+                    let m_v = finite_or_zero(m.vertical_axis_sum());
                     if style_sz.width.is_none() && let (Some(l), Some(r)) = (il, ir) {
-                        style_sz.width = Some((cb_size.width - l - r - m.horizontal_axis_sum()).max(0.0));
+                        style_sz.width = Some(finite_non_neg(cb_size.width - l - r - m_h));
                     }
                     if style_sz.height.is_none() && let (Some(t), Some(b)) = (it, ib) {
-                        style_sz.height = Some((cb_size.height - t - b - m.vertical_axis_sum()).max(0.0));
+                        style_sz.height = Some(finite_non_neg(cb_size.height - t - b - m_v));
                     }
-                    let known = style_sz.maybe_apply_aspect_ratio(ratio).maybe_clamp(min_sz, max_sz);
+                    if let Some(r) = ratio {
+                        match (style_sz.width, style_sz.height) {
+                            (Some(w), None) => {
+                                let cw = w.maybe_clamp(min_sz.width, max_sz.width).max(pb.width);
+                                let basis = if is_content_box { (cw - pb.width).max(0.0) } else { cw };
+                                let transferred = basis / r;
+                                if transferred.is_finite() {
+                                    let h = if is_content_box { transferred + pb.height } else { transferred };
+                                    if h.is_finite() {
+                                        style_sz.height = Some(h);
+                                    }
+                                }
+                            }
+                            (None, Some(h)) => {
+                                let ch = h.maybe_clamp(min_sz.height, max_sz.height).max(pb.height);
+                                let basis = if is_content_box { (ch - pb.height).max(0.0) } else { ch };
+                                let transferred = basis * r;
+                                if transferred.is_finite() {
+                                    let w = if is_content_box { transferred + pb.width } else { transferred };
+                                    if w.is_finite() {
+                                        style_sz.width = Some(w);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let known = style_sz.maybe_clamp(min_sz, max_sz);
                     let avail = Size {
                         width: known
                             .width
-                            .unwrap_or((cb_size.width - il.unwrap_or(0.0) - ir.unwrap_or(0.0) - m.horizontal_axis_sum()).max(0.0))
+                            .unwrap_or_else(|| finite_non_neg(cb_size.width - il.unwrap_or(0.0) - ir.unwrap_or(0.0) - m_h))
                             .maybe_clamp(min_sz.width, max_sz.width),
                         height: known
                             .height
-                            .unwrap_or((cb_size.height - it.unwrap_or(0.0) - ib.unwrap_or(0.0) - m.vertical_axis_sum()).max(0.0))
+                            .unwrap_or_else(|| finite_non_neg(cb_size.height - it.unwrap_or(0.0) - ib.unwrap_or(0.0) - m_v))
                             .maybe_clamp(min_sz.height, max_sz.height),
                     }
                     .map(AvailableSpace::Definite);
@@ -376,11 +427,11 @@ pub(crate) fn step_oof_pass(
                     }
                 }
                 OofPhase::Measuring { known, avail } => {
-                    let measured = child_out.take().expect("oof measure output").size;
+                    let measured = finite_size_non_neg(child_out.take().expect("oof measure output").size);
                     let final_size = known.unwrap_or(measured).maybe_clamp(state.pending_min, state.pending_max);
                     let cb_size = Size {
-                        width: (state.pending_area.right - state.pending_area.left).max(0.0),
-                        height: (state.pending_area.bottom - state.pending_area.top).max(0.0),
+                        width: finite_non_neg(state.pending_area.right - state.pending_area.left),
+                        height: finite_non_neg(state.pending_area.bottom - state.pending_area.top),
                     };
                     let input = oof_layout_input(RunMode::PerformLayout, final_size.map(Some), cb_size, avail);
                     state.phase = OofPhase::LayingOut { final_size };
@@ -396,8 +447,8 @@ pub(crate) fn step_oof_pass(
         };
         state.phase = OofPhase::Ready;
         let area = state.pending_area;
-        let cb_w = (area.right - area.left).max(0.0);
-        let cb_h = (area.bottom - area.top).max(0.0);
+        let cb_w = finite_non_neg(area.right - area.left);
+        let cb_h = finite_non_neg(area.bottom - area.top);
         let (x, y, margin, overflow, contain, sw) = {
             let cs = &solver.store.styles[child.0 as usize];
             let ins = cs.inset();
@@ -430,20 +481,21 @@ pub(crate) fn step_oof_pass(
                 Rect { left: mx.start, right: mx.end, top: my.start, bottom: my.end },
                 cs.overflow(),
                 cs.contain(),
-                cs.scrollbar_width(),
+                finite_non_neg(cs.scrollbar_width()),
             )
         };
         let scrollbar_size = Size {
             width: if overflow.y == Overflow::Scroll { sw } else { 0.0 },
             height: if overflow.x == Overflow::Scroll { sw } else { 0.0 },
         };
+        let child_overflow = finite_rect(c_out.scrollable_overflow_rect);
         solver.store.set_box_layout(
             child.0 as usize,
             &Layout {
                 order: cand.order,
                 location: Point { x, y },
                 size,
-                scrollable_overflow_rect: c_out.scrollable_overflow_rect,
+                scrollable_overflow_rect: child_overflow,
                 scrollbar_size,
                 border: state.pending_border,
                 padding: state.pending_pad,
@@ -451,9 +503,12 @@ pub(crate) fn step_oof_pass(
             },
         );
         let contrib = compute_scrollable_overflow_contribution(
-            Point { x: x - state.container_border.left, y: y - state.container_border.top },
+            Point {
+                x: finite_or_zero(x - state.container_border.left),
+                y: finite_or_zero(y - state.container_border.top),
+            },
             size,
-            c_out.scrollable_overflow_rect,
+            child_overflow,
             overflow,
             contain,
             state.container_is_scroll,
@@ -473,7 +528,7 @@ pub(crate) fn step_oof_pass(
             }
         }
         state.in_flow_out.scrollable_overflow_rect =
-            state.in_flow_out.scrollable_overflow_rect.union(contrib);
+            finite_rect(state.in_flow_out.scrollable_overflow_rect.union(contrib));
         state.cursor += 1;
     }
     solver.store.scratch.oof_list.truncate(state.base as usize);

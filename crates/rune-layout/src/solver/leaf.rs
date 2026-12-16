@@ -7,7 +7,11 @@ use crate::types::{
     RequestedAxis, RunMode, SizingMode,
 };
 
-use super::aspect::container_aspect_override;
+use super::aspect::{
+    container_aspect_override, finite_non_neg, finite_opt, finite_rect_non_neg,
+    finite_size_non_neg, finite_size_opt, finite_sum_axes, sanitize_available_space,
+    sanitize_min_max,
+};
 
 /// Computes layout for a leaf node, applying CSS Sizing 4 post-clamp `aspect_ratio` transfer
 /// before invoking `measure_function` (always under `RunMode::PerformLayout` so callers preserve
@@ -36,53 +40,67 @@ fn compute_leaf_layout_inner(
 ) -> LayoutOutput {
     let LayoutInput { known_dimensions, parent_size, available_space, sizing_mode, run_mode, .. } =
         inputs;
+    let parent_size = finite_size_opt(parent_size);
+    let known_dimensions = finite_size_opt(known_dimensions);
+    let available_space = available_space.map(sanitize_available_space);
     let ov = container_aspect_override(style, parent_size, known_dimensions, sizing_mode);
     let raw_size = ov.map_or_else(|| style.size(), |o| o.size);
     let aspect_ratio =
         ov.map_or_else(|| style.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0), |o| o.aspect_ratio);
 
-    let padding = style.padding().resolve_or_zero(parent_size.width);
-    let border = style.border().resolve_or_zero(parent_size.width);
-    let pb_sum = padding.sum_axes() + border.sum_axes();
+    let padding = finite_rect_non_neg(style.padding().resolve_or_zero(parent_size.width));
+    let border = finite_rect_non_neg(style.border().resolve_or_zero(parent_size.width));
+    let pb_rect = finite_rect_non_neg(padding + border);
+    let pb_sum = finite_sum_axes(pb_rect);
     let box_sizing_adj =
         if style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
 
     let overflow = style.overflow();
     let is_scroll = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
-    let gutter = overflow.transpose().map(|o| if o == Overflow::Scroll { style.scrollbar_width() } else { 0.0 });
-    let mut content_inset = padding + border;
-    content_inset.bottom += gutter.y;
+    let sw = finite_non_neg(style.scrollbar_width());
+    let gutter = overflow.transpose().map(|o| if o == Overflow::Scroll { sw } else { 0.0 });
+    let mut content_inset = pb_rect;
+    content_inset.bottom = finite_non_neg(content_inset.bottom + gutter.y);
     match style.direction() {
-        Direction::Ltr => content_inset.right += gutter.x,
-        Direction::Rtl => content_inset.left += gutter.x,
+        Direction::Ltr => content_inset.right = finite_non_neg(content_inset.right + gutter.x),
+        Direction::Rtl => content_inset.left = finite_non_neg(content_inset.left + gutter.x),
     }
-    let inset_sum = content_inset.sum_axes();
+    let inset_sum = finite_sum_axes(content_inset);
 
-    let min_size = style
-        .min_size()
-        .maybe_resolve(parent_size)
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adj);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(parent_size)
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adj);
+    let (min_size, max_size) = sanitize_min_max(
+        style
+            .min_size()
+            .maybe_resolve(parent_size)
+            .map(finite_opt)
+            .maybe_apply_aspect_ratio(aspect_ratio)
+            .maybe_add(box_sizing_adj),
+        style
+            .max_size()
+            .maybe_resolve(parent_size)
+            .map(finite_opt)
+            .maybe_apply_aspect_ratio(aspect_ratio)
+            .maybe_add(box_sizing_adj),
+    );
 
     let style_size = if sizing_mode == SizingMode::InherentSize {
-        raw_size
-            .maybe_resolve(parent_size)
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adj)
-            .maybe_clamp(min_size, max_size)
+        finite_size_opt(
+            raw_size
+                .maybe_resolve(parent_size)
+                .map(finite_opt)
+                .maybe_apply_aspect_ratio(aspect_ratio)
+                .maybe_add(box_sizing_adj),
+        )
+        .maybe_clamp(min_size, max_size)
     } else {
         Size::NONE
     };
-    let known = known_dimensions
-        .or(style_size)
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_clamp(min_size, max_size)
-        .maybe_max(pb_sum);
+    let known = finite_size_opt(
+        known_dimensions
+            .or(style_size)
+            .maybe_apply_aspect_ratio(aspect_ratio),
+    )
+    .maybe_clamp(min_size, max_size)
+    .maybe_max(pb_sum);
 
     let (top_margin, bottom_margin, collapse_through) = leaf_collapsible_margins(
         style,
@@ -130,37 +148,47 @@ fn compute_leaf_layout_inner(
             .maybe_clamp(min_size.height, max_size.height)
             .maybe_sub(inset_sum.height)
             .maybe_max(0.0),
-    };
-    let measured = measure(known_for_measure, avail);
+    }
+    .map(sanitize_available_space);
+    let measured = finite_size_non_neg(measure(known_for_measure, avail));
     let measured_outer = Size {
-        width: known.width.unwrap_or(measured.width + inset_sum.width),
-        height: known.height.unwrap_or(measured.height + inset_sum.height),
+        width: known.width.unwrap_or_else(|| finite_non_neg(measured.width + inset_sum.width)),
+        height: known.height.unwrap_or_else(|| finite_non_neg(measured.height + inset_sum.height)),
     };
     let resolved = Size {
         width: known.width.or_else(|| {
-            if known.height.is_some() { aspect_ratio.map(|r| measured_outer.height * r) } else { None }
+            if known.height.is_some() {
+                aspect_ratio.and_then(|r| finite_opt(Some(measured_outer.height * r)))
+            } else {
+                None
+            }
         }),
         height: known.height.or_else(|| {
-            if known.width.is_some() { aspect_ratio.map(|r| measured_outer.width / r) } else { None }
+            if known.width.is_some() {
+                aspect_ratio.and_then(|r| finite_opt(Some(measured_outer.width / r)))
+            } else {
+                None
+            }
         }),
     }
     .unwrap_or(measured_outer)
     .maybe_clamp(min_size, max_size)
     .zip_map(pb_sum, f32::max);
 
+    let pad_sum = finite_sum_axes(padding);
     let overflow_rect = if is_scroll {
         Rect {
             left: 0.0,
             top: 0.0,
-            right: (measured.width + padding.left + padding.right).max(0.0),
-            bottom: (measured.height + padding.top + padding.bottom).max(0.0),
+            right: finite_non_neg(measured.width + pad_sum.width),
+            bottom: finite_non_neg(measured.height + pad_sum.height),
         }
     } else {
         Rect {
             left: 0.0,
             top: 0.0,
-            right: resolved.width.max(measured.width + padding.horizontal_axis_sum()),
-            bottom: resolved.height.max(measured.height + padding.vertical_axis_sum()),
+            right: resolved.width.max(finite_non_neg(measured.width + pad_sum.width)),
+            bottom: resolved.height.max(finite_non_neg(measured.height + pad_sum.height)),
         }
     };
     let (_, _, can_collapse) = leaf_collapsible_margins(
