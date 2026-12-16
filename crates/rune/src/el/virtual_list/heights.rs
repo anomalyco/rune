@@ -72,6 +72,14 @@ impl HeightsCache {
         self.restored_pending = false;
         self.restored_check_cross = None;
     }
+
+    /// Heap bytes owned by boxed known-height and estimate invalidation stamps.
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.known
+            .heap_bytes()
+            .saturating_add(self.estimates.heap_bytes())
+    }
 }
 
 impl VirtualList {

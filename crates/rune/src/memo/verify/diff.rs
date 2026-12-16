@@ -81,7 +81,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
             Some(format!("{:?} -> {:?}", a.key.as_deref(), b.key.as_deref())),
         ));
     }
-    if a.role_name() != b.role_name() {
+    if a.role_name() != b.role_name() || a.explicit_group() != b.explicit_group() {
         return Some(diff(
             path,
             "role",

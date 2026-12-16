@@ -693,21 +693,40 @@ impl VirtualList {
     /// key string bytes (`O(1)` per row key), extent B-tree nodes, and offscreen selection pins,
     /// omitting shared `Rc<[usize]>` sticky headers already accounted elsewhere.
     pub(crate) fn estimated_bytes(&self) -> usize {
-        let entering = self.entering.estimated_bytes();
+        // Deduplicate spilled `Rc<str>` keys shared with `self.keys` (already counted in
+        // `self.places.keys_heap_bytes()`) or across auxiliary sets/fields.
+        let mut extra_seen: Option<HashSet<usize>> = None;
+        let mut aux_key_heap = |k: &RowKey| -> usize {
+            let Some(addr) = k.spilled_addr() else {
+                return 0;
+            };
+            if self.index_of(k).is_some_and(|i| k.ptr_eq(&self.keys[i])) {
+                return 0;
+            }
+            if extra_seen.get_or_insert_with(HashSet::default).insert(addr) {
+                k.heap_bytes()
+            } else {
+                0
+            }
+        };
+        let entering = self.entering.iter().fold(
+            self.entering.capacity().saturating_mul(size_of::<RowKey>() + 1),
+            |acc, k| acc.saturating_add(aux_key_heap(k)),
+        );
         let shown = self.shown.iter().fold(
             self.shown.capacity().saturating_mul(size_of::<RowKey>() + 1),
-            |acc, k| acc.saturating_add(k.heap_bytes()),
+            |acc, k| acc.saturating_add(aux_key_heap(k)),
         );
         let drawn = self.drawn.iter().fold(
             self.drawn.capacity().saturating_mul(size_of::<RowKey>()),
-            |acc, k| acc.saturating_add(k.heap_bytes()),
+            |acc, k| acc.saturating_add(aux_key_heap(k)),
         );
         let strings = [
             self.scroll_path.capacity(),
-            self.focused_row.as_ref().map_or(0, String::capacity),
-            self.selected_row.as_ref().map_or(0, String::capacity),
-            self.reveal_selected.as_ref().map_or(0, String::capacity),
-            self.anchor.as_ref().map_or(0, |(k, _)| k.capacity()),
+            self.focused_row.as_ref().map_or(0, &mut aux_key_heap),
+            self.selected_row.as_ref().map_or(0, &mut aux_key_heap),
+            self.reveal_selected.as_ref().map_or(0, &mut aux_key_heap),
+            self.anchor.as_ref().map_or(0, |(k, _)| aux_key_heap(k)),
         ]
         .into_iter()
         .fold(0usize, usize::saturating_add);
@@ -748,6 +767,8 @@ impl VirtualList {
             self.selection.estimated_bytes(),
             self.splice_scratch.estimated_bytes(),
             self.grid_style_cache.estimated_bytes(),
+            self.heights_cache.heap_bytes(),
+            crate::memo::reads_heap_bytes(&self.row_reads),
         ]
         .into_iter()
         .fold(0usize, usize::saturating_add)

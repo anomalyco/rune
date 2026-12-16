@@ -209,7 +209,7 @@ impl RuntimeCore {
             // A labelled `group` (a game's surface naming its keys, a set of controls), an
             // explicit `role("group")` with a role description, or a group carrying custom actions
             // is a div with `role="group"`.
-            let explicit_group_rd = n.role() == "group" && n.a11y.explicit_group && self.a11y_role_description(i).is_some();
+            let explicit_group_rd = n.role() == "group" && n.explicit_group() && self.a11y_role_description(i).is_some();
             let has_custom = n.handlers.get().is_some_and(|h| h.custom_a11y_actions.as_deref().is_some_and(|a| !a.is_empty()));
             // WAI-ARIA `role("none")` / `role("presentation")` suppresses only this element's own
             // role/wrapper while still walking its accessible descendants (matching native

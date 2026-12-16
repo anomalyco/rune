@@ -225,7 +225,7 @@ impl VirtualList {
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
         on_dropped: impl FnMut(&str),
-    ) -> Option<Option<(String, f64)>> {
+    ) -> Option<Option<(RowKey, f64)>> {
         self.try_splice_rekey_with_buf(
             old_range,
             &mut new_keys,
@@ -247,7 +247,7 @@ impl VirtualList {
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
         mut on_dropped: impl FnMut(&str),
-    ) -> Option<Option<(String, f64)>> {
+    ) -> Option<Option<(RowKey, f64)>> {
         let old_len = self.keys.len();
         if self.grid_cols > 0
             || old_len == 0

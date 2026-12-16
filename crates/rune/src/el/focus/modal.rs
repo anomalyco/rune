@@ -161,12 +161,12 @@ impl El {
     }
     #[inline]
     fn modal_mut(&mut self) -> Option<&mut ModalSpec> {
-        if !self.handlers.get().is_some_and(|h| h.rare.get().is_some_and(|r| r.modal.is_some())) {
+        if !self.handlers.get().is_some_and(|h| h.rare_get().is_some_and(|r| r.modal.is_some())) {
             return None;
         }
         self.handlers
             .get_mut_if_some()
-            .and_then(|h| h.rare.get_mut_if_some())
+            .and_then(|h| h.rare_mut_if_some())
             .and_then(|r| r.modal.as_mut())
     }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
@@ -232,7 +232,7 @@ impl El {
     /// An enclosing whole-window modal still takes precedence. Empty or unresolved `host` falls
     /// back to whole-window isolation. Ignored on non-modals.
     pub fn modal_scope(self, host: impl Into<String>) -> Self {
-        if self.handlers.get().is_none_or(|h| h.rare.get().is_none_or(|r| r.modal.is_none())) {
+        if self.handlers.get().is_none_or(|h| h.rare_get().is_none_or(|r| r.modal.is_none())) {
             return self;
         }
         self.set_modal_scope_inner(host.into())

@@ -1,0 +1,148 @@
+use std::rc::Rc;
+
+use super::derived_tests::scope;
+use super::*;
+use crate::{GrowthSpec, Tracked, col, el, region};
+
+#[test]
+fn entry_cold_and_reads_stay_unallocated_for_live_leaf_memos_and_collapse_on_revive() {
+    #[cfg(target_pointer_width = "64")]
+    assert!(
+        std::mem::size_of::<Entry>() <= 128,
+        "Entry must stay <= 128 B on 64-bit, got {}",
+        std::mem::size_of::<Entry>()
+    );
+
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = scope(cache);
+    drop(memo("leaf", 1u32, el));
+    cache = g.finish().0;
+    cache.keep_since(since, 1.0);
+
+    let leaf = &cache.entries["leaf"];
+    assert!(leaf.cold.is_empty(), "live leaf memo must not allocate EntryCold");
+    assert!(leaf.reads.is_empty(), "read-free leaf memo must not allocate Reads");
+
+    // Going cold allocates EntryCold for cold_since/cold_at_s, then warm revival collapses it back.
+    let since = cache.next_pass();
+    let g = scope(cache);
+    drop(memo("other", 1u32, el));
+    cache = g.finish().0;
+    cache.keep_since(since, 2.0);
+    assert!(!cache.entries["leaf"].cold.is_empty());
+    assert_ne!(cache.entries["leaf"].cold.cold_since, 0);
+
+    let since = cache.next_pass();
+    let g = scope(cache);
+    drop(memo("leaf", 1u32, el));
+    cache = g.finish().0;
+    cache.keep_since(since, 3.0);
+    assert!(
+        cache.entries["leaf"].cold.is_empty(),
+        "reviving a plain leaf memo must collapse default EntryCold back to Cold::NONE"
+    );
+}
+
+#[test]
+fn read_keys_share_rc_str_across_nested_memo_propagation() {
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = scope(cache);
+    drop(memo("outer", 0u32, || {
+        col().child(memo("inner", 0u32, || {
+            let _ = super::layout("shared-layout-key-longer-than-inline");
+            el()
+        }))
+    }));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    let outer_key = match &cache.entries["outer"].reads.cx[0] {
+        reads::Read::Layout(k, _) => k,
+        _ => panic!("expected Layout read on outer"),
+    };
+    let inner_key = match &cache.entries["outer/inner"].reads.cx[0] {
+        reads::Read::Layout(k, _) => k,
+        _ => panic!("expected Layout read on inner"),
+    };
+    assert!(
+        Rc::ptr_eq(outer_key, inner_key),
+        "propagated Read::Layout key must share the same Rc<str> allocation"
+    );
+
+    // Shared Rc<str> key splits across outer + inner instead of double-charging 2x.
+    let rc_hdr = 2 * std::mem::size_of::<usize>();
+    let key_alloc = rc_hdr + outer_key.len();
+    let vec_overhead = |r: &Reads| {
+        r.cx.capacity() * std::mem::size_of::<reads::Read>()
+            + r.states.capacity() * std::mem::size_of::<(u64, u64)>()
+            + r.deps.capacity() * std::mem::size_of::<crate::tracked::RecordedDep>()
+            + r.deferred.capacity() * std::mem::size_of::<deferred::Deferred>()
+    };
+    let outer_payload = reads_heap_bytes(&cache.entries["outer"].reads) - vec_overhead(&cache.entries["outer"].reads);
+    let inner_payload = reads_heap_bytes(&cache.entries["outer/inner"].reads) - vec_overhead(&cache.entries["outer/inner"].reads);
+    assert!(
+        outer_payload + inner_payload <= key_alloc,
+        "shared Rc<str> read key must not double-charge across ancestors ({} + {} <= {key_alloc})",
+        outer_payload,
+        inner_payload
+    );
+}
+
+#[test]
+fn reads_pool_bytes_drain_on_rest_and_virtual_list_rest_shrinks_row_reads() {
+    let mut cache = MemoCache::default();
+    let mut seed = Reads::default();
+    seed.states.reserve(8);
+    reads::recycle_reads(seed);
+    assert!(reads::reads_pool_bytes() > 0, "recycled Reads capacity is accounted in READS_POOL");
+
+    cache.rest();
+    assert_eq!(reads::reads_pool_bytes(), 0, "MemoCache::rest() drains READS_POOL back to 0 B");
+
+    let mut v = crate::el::virtual_list::VirtualList::default();
+    v.row_reads.states.reserve(16);
+    v.row_reads.states.push((1, 1));
+    assert!(v.row_reads.states.capacity() > v.row_reads.states.len());
+    v.rest();
+    assert_eq!(
+        v.row_reads.states.capacity(),
+        v.row_reads.states.len(),
+        "VirtualList::rest() must shrink standalone row_reads slack"
+    );
+}
+
+#[test]
+fn deferred_record_reuses_reads_buffers_across_row_rebuilds() {
+    let inputs: Vec<Tracked<u32>> = (0..8).map(Tracked::new).collect();
+    let g = scope(MemoCache::default());
+    let mut list = region("list-owner", || {
+        col().growth(GrowthSpec::default()).virtual_rows(
+            1,
+            24.0,
+            |_: &Vec<Tracked<u32>>, _| "row-0".into(),
+            |s: &Vec<Tracked<u32>>, _| {
+                let mut sum = 0u32;
+                for t in s {
+                    sum = sum.wrapping_add(**t);
+                }
+                el().w(sum as f32)
+            },
+        )
+    });
+    list.expand_memo();
+    let source = list.cold.virtual_rows.as_ref().unwrap().clone();
+    let state = crate::states::StatesRef::one(&inputs);
+
+    // First build establishes row 0's Reads buffer inside Deferred.
+    source.build_row(state, 0);
+    // Second rebuild reuses row 0's Reads vec buffer without allocating a fresh states Vec
+    // or running shrink_to_fit on the hot path.
+    source.build_row(state, 0);
+    let cache = g.finish().0;
+    assert_eq!(cache.entries["list-owner"].reads.deferred.len(), 1);
+    assert!(cache.entries["list-owner"].reads.hold());
+    Tracked::touch(&inputs[3]);
+    assert!(!cache.entries["list-owner"].reads.hold());
+}

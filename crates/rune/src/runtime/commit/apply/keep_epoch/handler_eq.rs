@@ -247,7 +247,7 @@ pub(super) fn same_handlers(
         return true;
     }
     let crate::el::Handlers {
-        rare,
+        mid,
         on_press,
         on_secondary_press,
         on_hover,
@@ -270,6 +270,39 @@ pub(super) fn same_handlers(
         && a.cursor == *cursor
         && a.no_disabled_cursor == *no_disabled_cursor
         && a.press_on_down == *press_on_down
+        && (crate::cold::Cold::ptr_eq(&a.mid, mid) || same_handlers_mid(&a.mid, mid))
+}
+
+fn same_handlers_mid(a: &crate::el::HandlersMid, b: &crate::el::HandlersMid) -> bool {
+    let crate::el::HandlersMid {
+        rare,
+        on_double_press,
+        on_middle_press,
+        on_focus_change,
+        on_focus_within_change,
+        on_pressing_change,
+        on_pointer_move,
+        on_escape,
+        on_layout,
+        on_visible,
+        hover_delay,
+        hover_tracks_bounds,
+        wheel_passes_below,
+        on_layout_exact,
+    } = b;
+    a.on_double_press.is_some() == on_double_press.is_some()
+        && a.on_middle_press.is_some() == on_middle_press.is_some()
+        && a.on_focus_change.is_some() == on_focus_change.is_some()
+        && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
+        && a.on_pressing_change.is_some() == on_pressing_change.is_some()
+        && a.on_pointer_move.is_some() == on_pointer_move.is_some()
+        && a.on_escape.is_some() == on_escape.is_some()
+        && a.on_layout.is_some() == on_layout.is_some()
+        && a.on_visible.is_some() == on_visible.is_some()
+        && a.hover_delay == *hover_delay
+        && a.hover_tracks_bounds == *hover_tracks_bounds
+        && a.wheel_passes_below == *wheel_passes_below
+        && a.on_layout_exact == *on_layout_exact
         && (crate::cold::Cold::ptr_eq(&a.rare, rare) || same_handlers_rare(&a.rare, rare))
 }
 
@@ -283,25 +316,15 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_spellcheck,
         on_spellcheck_languages,
         modal,
-        on_escape,
         on_back_gesture,
         key_layer,
         key_layer_up,
         menu_bar_key,
         menu_shortcut,
         menu_shortcut_fallback,
-        on_double_press,
-        on_middle_press,
         modified_presses,
         on_any_press,
-        on_pressing_change,
-        on_focus_change,
-        on_focus_within_change,
-        hover_delay,
-        hover_tracks_bounds,
-        wheel_passes_below,
         secondary_repost,
-        on_pointer_move,
         pointer_lock,
         gestures,
         on_drag,
@@ -331,11 +354,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_visible_rows,
         on_fully_visible_rows,
         on_visible_rows_detail,
-        on_layout,
-        on_layout_exact,
         on_screen_layout,
         on_drawn_layout,
-        on_visible,
         on_intersection,
         on_mount,
         on_unmount,
@@ -368,15 +388,12 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.on_spellcheck.as_ref().map(|(on, _)| *on) == on_spellcheck.as_ref().map(|(on, _)| *on)
         && a.on_spellcheck_languages.is_some() == on_spellcheck_languages.is_some()
         && same_modal(&a.modal, modal)
-        && a.on_escape.is_some() == on_escape.is_some()
         && a.on_back_gesture.is_some() == on_back_gesture.is_some()
         && a.key_layer.is_some() == key_layer.is_some()
         && a.key_layer_up.is_some() == key_layer_up.is_some()
         && a.menu_bar_key.is_some() == menu_bar_key.is_some()
         && a.menu_shortcut.is_some() == menu_shortcut.is_some()
         && a.menu_shortcut_fallback.is_some() == menu_shortcut_fallback.is_some()
-        && a.on_double_press.is_some() == on_double_press.is_some()
-        && a.on_middle_press.is_some() == on_middle_press.is_some()
         && match (&a.modified_presses, modified_presses) {
             (None, None) => true,
             (Some(ma), Some(mb)) => {
@@ -385,14 +402,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && a.on_any_press.is_some() == on_any_press.is_some()
-        && a.on_pressing_change.is_some() == on_pressing_change.is_some()
-        && a.on_focus_change.is_some() == on_focus_change.is_some()
-        && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
-        && a.hover_delay == *hover_delay
-        && a.hover_tracks_bounds == *hover_tracks_bounds
-        && a.wheel_passes_below == *wheel_passes_below
         && a.secondary_repost == *secondary_repost
-        && a.on_pointer_move.is_some() == on_pointer_move.is_some()
         && a.pointer_lock.is_some() == pointer_lock.is_some()
         && same_gestures(&a.gestures, gestures)
         && a.on_drag.is_some() == on_drag.is_some()
@@ -444,11 +454,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.on_visible_rows.is_some() == on_visible_rows.is_some()
         && a.on_fully_visible_rows.is_some() == on_fully_visible_rows.is_some()
         && a.on_visible_rows_detail.is_some() == on_visible_rows_detail.is_some()
-        && a.on_layout.is_some() == on_layout.is_some()
-        && a.on_layout_exact == *on_layout_exact
         && a.on_screen_layout.is_some() == on_screen_layout.is_some()
         && a.on_drawn_layout.is_some() == on_drawn_layout.is_some()
-        && a.on_visible.is_some() == on_visible.is_some()
         && match (&a.on_intersection, on_intersection) {
             (None, None) => true,
             (Some(ia), Some(ib)) => ia.same_spec(ib),

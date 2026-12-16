@@ -461,14 +461,16 @@ pub(super) fn node_pins_row(nodes: &[Node], start: usize, j: usize, ctx: &PinCon
         if ctx.web_focus && h.on_press.is_some() && node_focus_eligible(nodes, start, j) {
             return true;
         }
-        if let Some(r) = h.rare.get()
-            && (r.on_layout.is_some()
-                || r.on_screen_layout.is_some()
-                || r.on_drawn_layout.is_some()
-                || r.on_visible.is_some()
-                || r.on_intersection.is_some()
-                || r.drawn_rect.is_some()
-                || r.reveal_caret.is_some())
+        if let Some(m) = h.mid.get()
+            && (m.on_layout.is_some()
+                || m.on_visible.is_some()
+                || m.rare.get().is_some_and(|r| {
+                    r.on_screen_layout.is_some()
+                        || r.on_drawn_layout.is_some()
+                        || r.on_intersection.is_some()
+                        || r.drawn_rect.is_some()
+                        || r.reveal_caret.is_some()
+                }))
         {
             return true;
         }

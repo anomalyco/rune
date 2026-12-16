@@ -488,7 +488,7 @@ impl El {
         if !focus.opt_out && !focus.disabled {
             focus.enabled = true;
         }
-        if self.role == RoleTag::GROUP {
+        if self.role.is_group() {
             self.role = RoleTag::SLIDER;
         }
         self

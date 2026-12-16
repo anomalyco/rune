@@ -133,7 +133,7 @@ pub(super) struct NestedSnapshot {
     tail_omitted: f64,
     pinned_headers: crate::el::virtual_list::PinnedHeaders,
     overscan_fill: crate::el::virtual_list::OverscanFill,
-    anchor: Option<(String, f64)>,
+    anchor: Option<(crate::el::virtual_list::RowKey, f64)>,
     anchor_offset: Option<f64>,
 }
 

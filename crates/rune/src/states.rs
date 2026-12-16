@@ -21,11 +21,9 @@ impl<'a> States<'a> {
     }
 
     /// None when neither is an `S`: a deferred callback whose stage the playground has dropped.
+    #[inline]
     pub(crate) fn cast<S: 'static>(self) -> Option<&'a mut S> {
-        if self.app.is::<S>() {
-            return self.app.downcast_mut();
-        }
-        self.extra?.downcast_mut()
+        self.app.downcast_mut().or_else(|| self.extra?.downcast_mut())
     }
 
     pub(crate) fn reborrow(&mut self) -> States<'_> {

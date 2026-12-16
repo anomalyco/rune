@@ -67,7 +67,10 @@ impl RuntimeCore {
                     limit -= 1;
                     let Some(p) = self.tree.nodes[i].parent() else { break };
                     if self.tree.nodes[p].path == *path {
-                        v.focused_row = self.tree.nodes[i].key.as_deref().map(str::to_owned);
+                        v.focused_row = self.tree.nodes[i]
+                            .key
+                            .as_deref()
+                            .map(crate::el::virtual_list::RowKey::from);
                         break;
                     }
                     if let Some(oi) = crate::runtime::commit::portal::portal_owner_index(&self.tree, i) {
@@ -81,7 +84,7 @@ impl RuntimeCore {
                 let decoded = crate::runtime::commit::path::decode_key_segment(seg);
                 let matches = |k: &str| decoded.as_deref() == Some(k);
                 if !v.focused_row.as_deref().is_some_and(matches) {
-                    v.focused_row = v.keys.iter().find(|k| matches(k)).map(|k| k.as_str().to_owned());
+                    v.focused_row = v.keys.iter().find(|k| matches(k)).cloned();
                 }
             }
         }

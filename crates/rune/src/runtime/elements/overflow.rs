@@ -434,7 +434,7 @@ impl RuntimeCore {
             }
             let pins = self.tree.tables.node_inset(parent);
             let parent_inner_w = (parent.target[2] - parent.target[0] - pins[0] - pins[2]).max(0.0);
-            let in_field_group = parent.a11y.explicit_group
+            let in_field_group = parent.explicit_group()
                 && (parent_inner_w - DEFAULT_FIELD_WIDTH_PT).abs() > OVERFLOW_THRESHOLD_PT;
             let in_wide_column = parent_inner_w >= WIDE_COLUMN_MIN_PT;
             if in_field_group || in_wide_column {

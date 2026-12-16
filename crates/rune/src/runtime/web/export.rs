@@ -488,7 +488,7 @@ impl RuntimeCore {
         if !n.a11y.hidden && let Some(rd) = self.a11y_role_description(i) {
             let implicit_role = !matches!(tag, "div" | "span");
             if !implicit_role && !has_aria_role {
-                let extra_role = if n.role() == "group" && n.a11y.explicit_group {
+                let extra_role = if n.role() == "group" && n.explicit_group() {
                     Some("group")
                 } else if n.role() == "button" {
                     Some("button")
@@ -643,7 +643,7 @@ fn is_layout_only_node(n: &Node) -> bool {
         && n.text().is_none()
         && n.native_view.is_none()
         && matches!(n.role(), "group" | "none" | "presentation")
-        && !n.a11y.explicit_group
+        && !n.explicit_group()
         && n.label.as_deref().is_none_or(|s| s.trim().is_empty())
         && n.a11y.more.as_deref().is_none_or(|m| m.href.is_none())
         && n.vis.cold.get().is_none_or(|c| {

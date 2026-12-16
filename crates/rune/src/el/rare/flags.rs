@@ -118,7 +118,22 @@ impl RoleTag {
     pub(crate) const IMAGE: RoleTag = RoleTag::known("image");
     pub(crate) const TEXTBOX: RoleTag = RoleTag::known("textbox");
     pub(crate) const SLIDER: RoleTag = RoleTag::known("slider");
+    /// Explicit `.role("group")` packed in `RoleTag` so calling `.role("group")` allocates
+    /// neither `ElCold` nor `NodeCold` while remaining distinct from a default layout container.
+    pub(crate) const EXPLICIT_GROUP: RoleTag = RoleTag(u8::MAX - 1);
     pub(crate) const CUSTOM: RoleTag = RoleTag(u8::MAX);
+
+    /// Whether this tag represents an explicit `.role("group")`.
+    #[inline(always)]
+    pub(crate) const fn is_explicit_group(self) -> bool {
+        self.0 == Self::EXPLICIT_GROUP.0
+    }
+
+    /// Whether this tag is either the default layout `"group"` or an explicit `.role("group")`.
+    #[inline(always)]
+    pub(crate) const fn is_group(self) -> bool {
+        self.0 == Self::GROUP.0 || self.0 == Self::EXPLICIT_GROUP.0
+    }
 
     /// The tag for `role`, or `None` when it isn't in the canonical role table.
     #[inline]
@@ -132,11 +147,22 @@ impl RoleTag {
     /// The role's name; `CUSTOM` has none of its own.
     #[inline(always)]
     pub(crate) fn name(self) -> Option<&'static str> {
+        if self.0 == Self::EXPLICIT_GROUP.0 {
+            return Some("group");
+        }
         crate::a11y::roles::ROLES.get(self.0 as usize).map(|r| r.name)
     }
 }
 
+const _: () = assert!(crate::a11y::roles::ROLES.len() < RoleTag::EXPLICIT_GROUP.0 as usize);
+
 impl crate::El {
+    /// Whether `.role("group")` was called explicitly on this element.
+    #[inline(always)]
+    pub(crate) fn explicit_group(&self) -> bool {
+        self.role.is_explicit_group()
+    }
+
     /// The accessible role, as [`role`](crate::El::role) set it.
     #[inline]
     pub(crate) fn role_name(&self) -> &'static str {

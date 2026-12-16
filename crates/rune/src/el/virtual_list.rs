@@ -171,13 +171,13 @@ pub(crate) struct VirtualList {
     /// The rows drawn inside the viewport on the last frame (`Runtime::note_drawn_rows`).
     pub drawn: Vec<RowKey>,
     /// The row holding the focused element, kept while that row is scrolled out.
-    pub focused_row: Option<String>,
+    pub focused_row: Option<RowKey>,
     /// Offscreen row state for text selection: the rows its anchor and focus pin, their texts
     /// and their row source, plus the kept rows a stored list builds from.
     pub selection: crate::runtime::selectable::virtual_selection::PinnedSelection,
     /// The selected row on the last commit of an `El::reveal_selected(true)` stack.
-    pub selected_row: Option<String>,
-    pub reveal_selected: Option<String>,
+    pub selected_row: Option<RowKey>,
+    pub reveal_selected: Option<RowKey>,
     pub scroll_path: String,
     pub viewport: f32,
     /// Last committed non-zero scroll viewport main-axis extent (points), preserved across
@@ -218,7 +218,7 @@ pub(crate) struct VirtualList {
     /// `El::scroll_anchor_off_top` on the virtual list or its scroll viewport: anchors only when
     /// scrolled past the start edge (`offset > 0.5`).
     pub anchor_off_top: bool,
-    pub anchor: Option<(String, f64)>,
+    pub anchor: Option<(RowKey, f64)>,
     pub(crate) anchor_offset: Option<f64>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
@@ -519,10 +519,12 @@ impl VirtualList {
         Some(self.first_item_of_row(idx).min(self.keys.len() - 1))
     }
 
-    /// Releases pooled splice scratch buffers and the cached grid style while idle or parked.
+    /// Releases pooled splice scratch buffers, the cached grid style, and `row_reads` slack
+    /// while idle or parked.
     pub(crate) fn rest(&mut self) {
         self.splice_scratch.rest();
         self.grid_style_cache.0 = None;
+        self.row_reads.shrink_to_fit();
     }
 
     /// Applies `Display::Grid` column tracks and vertical window padding to `style`, reusing the

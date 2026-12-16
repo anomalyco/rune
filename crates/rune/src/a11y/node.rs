@@ -184,7 +184,7 @@ fn role_with_text(
     roles::map(n.role(), &cx).or_else(|| {
         let more = n.a11y.more.as_deref();
         let explicit_group_rd = n.role() == "group"
-            && n.a11y.explicit_group
+            && n.explicit_group()
             && more.and_then(|m| m.role_description.as_deref()).is_some_and(|s| !s.trim().is_empty());
         let viewport = n.role() == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
         let can_focus = can_focus_override.unwrap_or_else(|| view.can_focus(i));
@@ -206,7 +206,7 @@ pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&
         return None;
     }
     let has_role = if n.role() == "group" {
-        n.a11y.explicit_group || !matches!(resolved, Role::Group | Role::ScrollView)
+        n.explicit_group() || !matches!(resolved, Role::Group | Role::ScrollView)
     } else {
         n.input.is_some() || roles::spec(n.role()).is_some()
     };
@@ -228,7 +228,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
     let mut h = rune_core::fx::FxHasher::default();
     (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.node_press_disabled(i),
-        view.has_image_menu(i), n.a11y.live, n.a11y.explicit_group).hash(&mut h);
+        view.has_image_menu(i), n.a11y.live, n.explicit_group()).hash(&mut h);
     if let Some(m) = n.a11y.more.as_deref() {
         (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.sorted,
             m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);

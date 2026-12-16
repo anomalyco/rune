@@ -8,9 +8,13 @@ use std::rc::Rc;
 use crate::El;
 
 use super::key::{DigestKey, EntryKey, MemoKeySlot};
-use super::reads::{DepScratch, Read, Reads, Replayed, Seen, dedup_deps, dedup_states, note_reads};
+use super::reads::{
+    DepScratch, Read, Reads, Replayed, Seen, dedup_deps, dedup_states, note_reads, recycle_reads,
+    take_pooled_reads,
+};
 use super::{
-    Built, BuiltRc, Entry, MemoCache, SCOPES, Scope, hash_of, keep_nested_rows, provided, retention,
+    Built, BuiltRc, Entry, EntryCold, MemoCache, SCOPES, Scope, hash_of, keep_nested_rows,
+    provided, retention,
 };
 
 const SCOPE_TAG_RETAINED: u64 = 0x7265_7461_696e_6564;
@@ -81,23 +85,21 @@ fn record_hit_on_entry(
     }
     retention::revive_entry(gauges, e);
     e.virtual_row = virtual_row;
-    e.retained_region = retained_region;
-    e.reads.replay_cx(replayed);
+    e.set_retained_region(retained_region);
+    if let Some(r) = e.reads.get() {
+        r.replay_cx(replayed);
+        note_reads(reads, &r.cx, &r.states, &r.deps, &r.deferred);
+    }
     if e.built.has_retained {
         replayed.retained_seen = true;
     }
-    note_reads(
-        reads,
-        &e.reads.cx,
-        &e.reads.states,
-        &e.reads.deps,
-        &e.reads.deferred,
-    );
     if let Some(parent) = nested_stack.last_mut() {
         parent.push(e.id.clone());
     }
-    if !e.nested.is_empty() {
-        nested_scratch.extend(e.nested.iter().map(|id| (id.clone(), virtual_row)));
+    if let Some(c) = e.cold.get()
+        && !c.nested.is_empty()
+    {
+        nested_scratch.extend(c.nested.iter().map(|id| (id.clone(), virtual_row)));
     }
     (e.built.clone(), e.key.clone())
 }
@@ -126,8 +128,8 @@ fn finish_entry_reuse(
     if e.pass == pass
         || e.built.id != built_id
         || e.version != version
-        || !provided::ids_eq(&e.provided, &s.provided)
-        || !e.reads.holds_sync(Some(&s.seen))
+        || !provided::ids_eq(&e.cold.provided, &s.provided)
+        || e.reads.get().is_some_and(|r| !r.holds_sync(Some(&s.seen)))
     {
         return None;
     }
@@ -220,7 +222,7 @@ fn push_build_frame(s: &mut Scope, key: &EntryKey) {
     };
     s.path.push(frame);
     s.nested.push(Vec::new());
-    s.reads.push(Reads::default());
+    s.reads.push(take_pooled_reads());
 }
 
 /// Lazily formats a `\0`-prefixed scope path ending with `/` for `path[path.len() - 1]` (which
@@ -337,76 +339,23 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
         let mut store = true;
         let mut validate: Option<(EntryKey, u64)> = None;
         let mut reused: Option<(BuiltRc, Option<Rc<str>>)> = None;
-        match &mut step_key {
+        let (prefixed, digest_key, miss_label, hit_entry) = match &mut step_key {
             StepKey::Named { key, .. } => {
+                let name = key.as_str();
                 let prefixed = write_scope_prefix(
                     &mut s.cache.id_scratch,
                     &mut s.path,
                     s.retained_region,
                     virtual_row,
-                    key.as_str().len(),
+                    name.len(),
                 );
-                let hit_entry = if prefixed {
-                    s.cache.id_scratch.push_str(key.as_str());
+                let hit = if prefixed {
+                    s.cache.id_scratch.push_str(name);
                     s.cache.entries.get_mut(s.cache.id_scratch.as_str())
                 } else {
-                    s.cache.entries.get_mut(key.as_str())
+                    s.cache.entries.get_mut(name)
                 };
-                if let Some(e) = hit_entry {
-                    if e.pass == pass {
-                        store = false;
-                    } else {
-                        let same_version = e.version == version;
-                        let same_provided = provided::ids_eq(&e.provided, &s.provided);
-                        report_miss(key.as_str(), same_version, same_provided, &e.reads, &s.seen);
-                        if same_version && same_provided && e.reads.holds_sync(Some(&s.seen)) {
-                            match e.reads.check_deps_inline() {
-                                crate::tracked::DepsCheck::Hold => {
-                                    // Single-lookup, zero-allocation fast path (also handles clean `Selector<T>` deps).
-                                    reused = Some(record_hit_on_entry(
-                                        e,
-                                        &mut s.cache.gauges,
-                                        &mut s.replayed,
-                                        &mut s.reads,
-                                        &mut s.nested,
-                                        &mut s.cache.nested_scratch,
-                                        pass,
-                                        s.cache.keep_epoch as u32,
-                                        virtual_row,
-                                        s.retained_region,
-                                    ));
-                                }
-                                crate::tracked::DepsCheck::Missed(dep_id, rev) => {
-                                    report_miss_selector(key.as_str(), dep_id, rev);
-                                }
-                                crate::tracked::DepsCheck::NeedsPull => {
-                                    e.reads.collect_deps(&mut deps);
-                                    validate = Some((e.id.clone(), e.built.id));
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some((built, cached_key)) = reused {
-                    finish_hit(&mut s.cache, pass);
-                    return Ok(PrepStep::Reuse(built, cached_key));
-                }
-                if let Some((id, built_id)) = validate {
-                    #[cfg(test)]
-                    {
-                        s.cache.dep_pull_validations += 1;
-                    }
-                    return Err((id, built_id, prefixed));
-                }
-                let (id, root_key) = if prefixed {
-                    let id: Rc<str> = s.cache.id_scratch.as_str().into();
-                    (EntryKey::Named(id), None)
-                } else {
-                    let rc = key.take_rc();
-                    (EntryKey::Named(rc.clone()), Some(rc))
-                };
-                push_build_frame(s, &id);
-                Ok(PrepStep::Build { id, root_key, version, store })
+                (prefixed, None, Some(name), hit)
             }
             StepKey::Digest { h1, h2 } => {
                 let (h1, h2) = (*h1, *h2);
@@ -417,21 +366,33 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                     .entry((scope, virtual_row, h1, h2))
                     .and_modify(|c| *c += 1)
                     .or_insert(0);
-                let digest_key = DigestKey {
-                    scope,
-                    virtual_row,
-                    h1,
-                    h2,
-                    occ,
-                };
-                if let Some(e) = s.cache.digest_entries.get_mut(&digest_key)
-                    && e.pass != pass
-                    && e.version == version
-                    && provided::ids_eq(&e.provided, &s.provided)
-                    && e.reads.holds_sync(Some(&s.seen))
+                let dk = DigestKey { scope, virtual_row, h1, h2, occ };
+                let hit = s.cache.digest_entries.get_mut(&dk);
+                (false, Some(dk), None, hit)
+            }
+        };
+        if let Some(e) = hit_entry {
+            if e.pass == pass {
+                if miss_label.is_some() {
+                    store = false;
+                }
+            } else {
+                let same_version = e.version == version;
+                let same_provided = provided::ids_eq(&e.cold.provided, &s.provided);
+                if let Some(label) = miss_label {
+                    report_miss(label, same_version, same_provided, &e.reads, &s.seen);
+                }
+                if same_version
+                    && same_provided
+                    && e.reads.get().is_none_or(|r| r.holds_sync(Some(&s.seen)))
                 {
-                    match e.reads.check_deps_inline() {
+                    let deps_check = e
+                        .reads
+                        .get()
+                        .map_or(crate::tracked::DepsCheck::Hold, Reads::check_deps_inline);
+                    match deps_check {
                         crate::tracked::DepsCheck::Hold => {
+                            // Single-lookup, zero-allocation fast path (also handles clean `Selector<T>` deps).
                             reused = Some(record_hit_on_entry(
                                 e,
                                 &mut s.cache.gauges,
@@ -445,29 +406,50 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                                 s.retained_region,
                             ));
                         }
-                        crate::tracked::DepsCheck::Missed(..) => {}
+                        crate::tracked::DepsCheck::Missed(dep_id, rev) => {
+                            if let Some(label) = miss_label {
+                                report_miss_selector(label, dep_id, rev);
+                            }
+                        }
                         crate::tracked::DepsCheck::NeedsPull => {
-                            e.reads.collect_deps(&mut deps);
-                            validate = Some((EntryKey::Digest(digest_key), e.built.id));
+                            if let Some(r) = e.reads.get() {
+                                r.collect_deps(&mut deps);
+                            }
+                            let key = digest_key.map_or_else(|| e.id.clone(), EntryKey::Digest);
+                            validate = Some((key, e.built.id));
                         }
                     }
                 }
-                if let Some((built, cached_key)) = reused {
-                    finish_hit(&mut s.cache, pass);
-                    return Ok(PrepStep::Reuse(built, cached_key));
-                }
-                if let Some((id, built_id)) = validate {
-                    #[cfg(test)]
-                    {
-                        s.cache.dep_pull_validations += 1;
-                    }
-                    return Err((id, built_id, false));
-                }
-                let id = EntryKey::Digest(digest_key);
-                push_build_frame(s, &id);
-                Ok(PrepStep::Build { id, root_key: None, version, store: true })
             }
         }
+        if let Some((built, cached_key)) = reused {
+            finish_hit(&mut s.cache, pass);
+            return Ok(PrepStep::Reuse(built, cached_key));
+        }
+        if let Some((id, built_id)) = validate {
+            #[cfg(test)]
+            {
+                s.cache.dep_pull_validations += 1;
+            }
+            return Err((id, built_id, prefixed));
+        }
+        let (id, root_key) = match &mut step_key {
+            StepKey::Named { key, .. } => {
+                if prefixed {
+                    let id: Rc<str> = s.cache.id_scratch.as_str().into();
+                    (EntryKey::Named(id), None)
+                } else {
+                    let rc = key.take_rc();
+                    (EntryKey::Named(rc.clone()), Some(rc))
+                }
+            }
+            StepKey::Digest { .. } => (
+                EntryKey::Digest(digest_key.expect("digest key computed")),
+                None,
+            ),
+        };
+        push_build_frame(s, &id);
+        Ok(PrepStep::Build { id, root_key, version, store })
     });
     match first {
         Ok(step) => step,
@@ -530,35 +512,64 @@ pub(super) fn finish_build(
             Some(ScopeFrame::Digest { owner_path, .. }) => owner_path,
             _ => None,
         };
-        let mut nested = s.nested.pop().unwrap_or_default();
+        let nested = s.nested.pop().unwrap_or_default();
         let mut reads = s.reads.pop().unwrap_or_default();
         if !states.is_empty() {
-            reads.states.extend(states);
+            if reads.states.capacity() == 0 {
+                reads.states = states;
+            } else {
+                reads.states.extend(states);
+            }
         }
         dedup_states(&mut reads.states);
         if !deps.is_empty() {
-            reads.deps.extend(deps);
+            if reads.deps.capacity() == 0 {
+                reads.deps = deps;
+            } else {
+                reads.deps.extend(deps);
+            }
         }
         dedup_deps(&mut reads.deps);
-        note_reads(
-            &mut s.reads,
-            &reads.cx,
-            &reads.states,
-            &reads.deps,
-            &reads.deferred,
-        );
+        if !reads.is_empty() {
+            note_reads(
+                &mut s.reads,
+                &reads.cx,
+                &reads.states,
+                &reads.deps,
+                &reads.deferred,
+            );
+        }
         s.cache.misses = s.cache.misses.wrapping_add(1);
         #[cfg(test)]
         {
             s.cache.builds += 1;
         }
         if !store {
+            recycle_reads(reads);
             return el;
         }
-        reads.shrink_to_fit();
-        if nested.capacity() > nested.len() {
-            nested.shrink_to_fit();
-        }
+        let entry_reads = if reads.is_empty() {
+            recycle_reads(reads);
+            crate::cold::Cold::NONE
+        } else {
+            crate::cold::Cold::from_owned(reads)
+        };
+        let entry_cold = if owner_path.is_none()
+            && s.provided.is_none()
+            && nested.is_empty()
+            && s.retained_region == 0
+        {
+            crate::cold::Cold::NONE
+        } else {
+            crate::cold::Cold::from_owned(EntryCold {
+                owner_path,
+                provided: s.provided.clone(),
+                nested,
+                cold_since: 0,
+                cold_at_s: super::cold_age::UNSET,
+                retained_region: s.retained_region,
+            })
+        };
         let meta = match &id {
             EntryKey::Named(name) if named => Some((public_memo_id(name), version)),
             _ => None,
@@ -570,18 +581,13 @@ pub(super) fn finish_build(
         let el = built.placeholder(key.clone());
         let entry = Entry {
             id: id.clone(),
-            owner_path,
             version,
-            provided: s.provided.clone(),
             built,
             key,
-            reads,
-            nested,
+            reads: entry_reads,
+            cold: entry_cold,
             pass: s.cache.pass,
-            cold_since: 0,
-            cold_at_s: super::cold_age::UNSET,
             virtual_row: current_virtual_row(),
-            retained_region: s.retained_region,
             depth,
             promoted: false,
             commit: s.cache.keep_epoch as u32,

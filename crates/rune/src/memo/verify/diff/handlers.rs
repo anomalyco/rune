@@ -375,7 +375,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
 
 pub(super) fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
     let Handlers {
-        rare,
+        mid,
         on_press,
         on_secondary_press,
         on_hover,
@@ -408,6 +408,52 @@ pub(super) fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<Me
     if !hot_presence {
         return Some(diff(path, "handler presence", None));
     }
+    if crate::cold::Cold::ptr_eq(&a.mid, mid) {
+        return None;
+    }
+    diff_handlers_mid(&a.mid, mid, path)
+}
+
+fn diff_handlers_mid(
+    a: &crate::el::HandlersMid,
+    b: &crate::el::HandlersMid,
+    path: &str,
+) -> Option<MemoDiff> {
+    let crate::el::HandlersMid {
+        rare,
+        on_double_press,
+        on_middle_press,
+        on_focus_change,
+        on_focus_within_change,
+        on_pressing_change,
+        on_pointer_move,
+        on_escape,
+        on_layout,
+        on_visible,
+        hover_delay,
+        hover_tracks_bounds,
+        wheel_passes_below,
+        on_layout_exact,
+    } = b;
+    let same_mid_options = a.hover_delay == *hover_delay
+        && a.hover_tracks_bounds == *hover_tracks_bounds
+        && a.wheel_passes_below == *wheel_passes_below
+        && a.on_layout_exact == *on_layout_exact;
+    if !same_mid_options {
+        return Some(diff(path, "handler options", None));
+    }
+    let same_mid_presence = a.on_double_press.is_some() == on_double_press.is_some()
+        && a.on_middle_press.is_some() == on_middle_press.is_some()
+        && a.on_focus_change.is_some() == on_focus_change.is_some()
+        && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
+        && a.on_pressing_change.is_some() == on_pressing_change.is_some()
+        && a.on_pointer_move.is_some() == on_pointer_move.is_some()
+        && a.on_escape.is_some() == on_escape.is_some()
+        && a.on_layout.is_some() == on_layout.is_some()
+        && a.on_visible.is_some() == on_visible.is_some();
+    if !same_mid_presence {
+        return Some(diff(path, "handler presence", None));
+    }
     if crate::cold::Cold::ptr_eq(&a.rare, rare) {
         return None;
     }
@@ -428,25 +474,15 @@ fn diff_handlers_rare(
         on_spellcheck,
         on_spellcheck_languages,
         modal,
-        on_escape,
         on_back_gesture,
         key_layer,
         key_layer_up,
         menu_bar_key,
         menu_shortcut,
         menu_shortcut_fallback,
-        on_double_press,
-        on_middle_press,
         modified_presses,
         on_any_press,
-        on_pressing_change,
-        on_focus_change,
-        on_focus_within_change,
-        hover_delay,
-        hover_tracks_bounds,
-        wheel_passes_below,
         secondary_repost,
-        on_pointer_move,
         pointer_lock,
         gestures,
         on_drag,
@@ -476,11 +512,8 @@ fn diff_handlers_rare(
         on_visible_rows,
         on_fully_visible_rows,
         on_visible_rows_detail,
-        on_layout,
-        on_layout_exact,
         on_screen_layout,
         on_drawn_layout,
-        on_visible,
         on_intersection,
         on_mount,
         on_unmount,
@@ -494,11 +527,7 @@ fn diff_handlers_rare(
         local_only,
         sites: _,
     } = b;
-    let same_options = a.on_layout_exact == *on_layout_exact
-        && a.local_only == *local_only
-        && a.hover_delay == *hover_delay
-        && a.hover_tracks_bounds == *hover_tracks_bounds
-        && a.wheel_passes_below == *wheel_passes_below
+    let same_options = a.local_only == *local_only
         && a.secondary_repost == *secondary_repost
         && a.drag_threshold == *drag_threshold
         && opt_f32_eq(a.click_slop, *click_slop)
@@ -576,20 +605,13 @@ fn diff_handlers_rare(
         && a.on_magic_tap.is_some() == on_magic_tap.is_some()
         && a.on_window_focus.is_some() == on_window_focus.is_some()
         && a.on_spellcheck_languages.is_some() == on_spellcheck_languages.is_some()
-        && a.on_escape.is_some() == on_escape.is_some()
         && a.on_back_gesture.is_some() == on_back_gesture.is_some()
         && a.key_layer.is_some() == key_layer.is_some()
         && a.key_layer_up.is_some() == key_layer_up.is_some()
         && a.menu_bar_key.is_some() == menu_bar_key.is_some()
         && a.menu_shortcut.is_some() == menu_shortcut.is_some()
         && a.menu_shortcut_fallback.is_some() == menu_shortcut_fallback.is_some()
-        && a.on_double_press.is_some() == on_double_press.is_some()
-        && a.on_middle_press.is_some() == on_middle_press.is_some()
         && a.on_any_press.is_some() == on_any_press.is_some()
-        && a.on_pressing_change.is_some() == on_pressing_change.is_some()
-        && a.on_focus_change.is_some() == on_focus_change.is_some()
-        && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
-        && a.on_pointer_move.is_some() == on_pointer_move.is_some()
         && a.pointer_lock.is_some() == pointer_lock.is_some()
         && a.on_drag.is_some() == on_drag.is_some()
         && a.drag_out.is_some() == drag_out.is_some()
@@ -608,10 +630,8 @@ fn diff_handlers_rare(
         && a.on_visible_rows.is_some() == on_visible_rows.is_some()
         && a.on_fully_visible_rows.is_some() == on_fully_visible_rows.is_some()
         && a.on_visible_rows_detail.is_some() == on_visible_rows_detail.is_some()
-        && a.on_layout.is_some() == on_layout.is_some()
         && a.on_screen_layout.is_some() == on_screen_layout.is_some()
         && a.on_drawn_layout.is_some() == on_drawn_layout.is_some()
-        && a.on_visible.is_some() == on_visible.is_some()
         && a.on_intersection.is_some() == on_intersection.is_some()
         && a.on_mount.is_some() == on_mount.is_some()
         && a.on_unmount.is_some() == on_unmount.is_some()

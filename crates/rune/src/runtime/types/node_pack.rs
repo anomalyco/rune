@@ -492,6 +492,12 @@ impl std::ops::DerefMut for NodeColdSlot {
 }
 
 impl super::Node {
+    /// Whether `.role("group")` was set explicitly on this node.
+    #[inline(always)]
+    pub(crate) fn explicit_group(&self) -> bool {
+        self.role_tag.is_explicit_group()
+    }
+
     /// Accessible role name, reading `NodeCold::custom_role` only for non-canonical roles.
     #[inline(always)]
     pub(crate) fn role(&self) -> &'static str {

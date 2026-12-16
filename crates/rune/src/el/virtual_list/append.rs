@@ -16,7 +16,7 @@ impl VirtualList {
         state: crate::states::StatesRef<'_>,
         commit: u64,
         offset: Option<f64>,
-    ) -> Option<Option<(String, f64)>> {
+    ) -> Option<Option<(RowKey, f64)>> {
         let logical_len = self.logical_item_count();
         if self.keys.is_empty() || rows.count <= logical_len {
             return None;
@@ -124,7 +124,7 @@ impl VirtualList {
         new: Vec<String>,
         commit: u64,
         offset: Option<f64>,
-    ) -> Option<Option<(String, f64)>> {
+    ) -> Option<Option<(RowKey, f64)>> {
         self.append_row_keys(new.into_iter().map(RowKey::from).collect(), commit, offset)
     }
 
@@ -135,7 +135,7 @@ impl VirtualList {
         new: Vec<RowKey>,
         fallback_commit: u64,
         offset: Option<f64>,
-    ) -> Option<Option<(String, f64)>> {
+    ) -> Option<Option<(RowKey, f64)>> {
         let prefix_born = self.born.front().copied().unwrap_or(fallback_commit);
         self.append_row_keys_inner(new, prefix_born, offset, false)
     }
@@ -149,7 +149,7 @@ impl VirtualList {
         new: Vec<RowKey>,
         commit: u64,
         offset: Option<f64>,
-    ) -> Option<Option<(String, f64)>> {
+    ) -> Option<Option<(RowKey, f64)>> {
         self.append_row_keys_inner(new, commit, offset, true)
     }
 
@@ -159,7 +159,7 @@ impl VirtualList {
         commit: u64,
         offset: Option<f64>,
         mark_append_only: bool,
-    ) -> Option<Option<(String, f64)>> {
+    ) -> Option<Option<(RowKey, f64)>> {
         let vp = f64::from(self.viewport);
         if new.is_empty() {
             return Some(
