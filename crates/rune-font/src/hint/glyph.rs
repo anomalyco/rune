@@ -4,6 +4,7 @@ use crate::be::{
 use crate::error::FontError;
 use crate::glyf::{GlyphScratch, MAX_COMPOSITE_DEPTH};
 use crate::gvar::{Gvar, GvarInput, PHANTOM_POINTS, Point};
+use crate::hint::autohint;
 use crate::hint::math::{F26Dot6, Point26, PointI32, mul_16dot16, scale_funit};
 use crate::hint::state::{MAX_INSTRUCTIONS, Vm};
 use crate::hint::zone::{DefTable, ON_CURVE, ProgramKind};
@@ -31,7 +32,19 @@ pub fn outline_glyph_hinted(
     scratch: &mut GlyphScratch,
     sink: &mut dyn OutlineSink,
 ) -> Result<GlyphMetrics, HintError> {
-    if !instance.has_glyf || instance.mode() == HintMode::None {
+    if let Some(metrics) = instance.autohint_metrics() {
+        return autohint::outline_glyph_autohinted(
+            font,
+            instance.ppem(),
+            instance.units_per_em(),
+            instance.coords(),
+            metrics,
+            gid,
+            scratch,
+            sink,
+        );
+    }
+    if !instance.has_glyf || instance.effective_mode() == HintMode::None {
         let scale = instance.ppem() / instance.units_per_em().max(1) as f32;
         return outline_glyph_scaled(font, gid, instance.coords(), scale, scratch, sink)
             .map_err(HintError::Font);

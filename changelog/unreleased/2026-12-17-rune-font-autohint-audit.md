@@ -1,0 +1,1 @@
+- Added light vertical-only stem and blue-zone autohinting (`HintMode::AutoLight`, `HintMode::AutoFallback`, `rune_font::hint::AutoHintMetrics`) plus zero-copy, fail-closed `GDEF`/`GSUB`/`GPOS`/`FeatureVariations` audit views (`rune_font::audit`) and `Kern::subtables()` (Format 0 pairs, Format 2 class tables, and coverage/state-machine/variation flags) to `rune-font`.
