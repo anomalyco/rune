@@ -282,3 +282,199 @@ fn storage_gather_cube_and_spirv_typed_textures() {
     assert_spv_image_int_result(&spv, OP_IMAGE_GATHER, 1);
     verify_spirv_with_spirv_val("spv_i32_load_and_gather", &spv);
 }
+
+#[test]
+fn dx12_sampler_heap_emits_comparison_heap_and_passes_fxc() {
+    let src = r#"
+@group(0) @binding(0) var t_col: texture_2d<f32>;
+@group(0) @binding(1) var t_dep: texture_depth_2d_array;
+@group(0) @binding(2) var s_reg: sampler;
+@group(0) @binding(3) var s_cmp: sampler_comparison;
+
+fn shadow(uv: vec2<f32>) -> f32 {
+    return textureSampleCompareLevel(t_dep, s_cmp, uv, 0, 0.5);
+}
+
+@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let c = textureSample(t_col, s_reg, uv);
+    let g = textureGatherCompare(t_dep, s_cmp, uv, 1, 0.5);
+    return vec4<f32>(c.rgb * shadow(uv), g.x);
+}
+"#;
+    let mut opts = HlslOptions::default();
+    opts.resource_map.insert((0, 0), (0, 0));
+    opts.resource_map.insert((0, 1), (0, 1));
+    opts.sampler_index_buffers.insert(0, (0, 2));
+    let hlsl = compile_to_hlsl(src, &opts).expect("compile DX12 heap comparison sampler HLSL");
+    for needle in [
+        "SamplerState _SamplerHeap[2048] : register(s0, space0);",
+        "SamplerComparisonState _SamplerCmpHeap[2048] : register(s2048, space0);",
+        "#define s_reg _SamplerHeap[_SamplerIdx_0[0]]",
+        "#define s_cmp _SamplerCmpHeap[_SamplerIdx_0[1]]",
+    ] {
+        assert!(hlsl.source.contains(needle), "missing `{needle}` in HLSL:\n{}", hlsl.source);
+    }
+    verify_hlsl_with_fxc("dx12_sampler_heap_comparison", &hlsl.source, &hlsl.entry_points);
+
+    let reg_only = r#"
+@group(0) @binding(0) var t_col: texture_2d<f32>;
+@group(0) @binding(1) var s_reg: sampler;
+@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return textureSample(t_col, s_reg, uv);
+}
+"#;
+    let mut reg_opts = HlslOptions::default();
+    reg_opts.resource_map.insert((0, 0), (0, 0));
+    reg_opts.sampler_index_buffers.insert(0, (0, 1));
+    let reg_hlsl = compile_to_hlsl(reg_only, &reg_opts).expect("compile regular heap HLSL");
+    assert!(
+        !reg_hlsl.source.contains("_SamplerCmpHeap"),
+        "unexpected _SamplerCmpHeap without comparison sampler:\n{}",
+        reg_hlsl.source
+    );
+}
+
+#[test]
+fn texture_gather_cube_array_and_3d_load_pass_fxc() {
+    let src = r#"
+const CH_B: u32 = 2u;
+
+@group(0) @binding(0) var t2u: texture_2d<u32>;
+@group(0) @binding(1) var t2i: texture_2d<i32>;
+@group(0) @binding(2) var t2a: texture_2d_array<f32>;
+@group(0) @binding(3) var tc: texture_cube<f32>;
+@group(0) @binding(4) var tca: texture_cube_array<f32>;
+@group(0) @binding(5) var t3: texture_3d<f32>;
+@group(0) @binding(6) var d2: texture_depth_2d;
+@group(0) @binding(7) var da: texture_depth_2d_array;
+@group(0) @binding(8) var dc: texture_depth_cube;
+@group(0) @binding(9) var smp: sampler;
+@group(0) @binding(10) var cmp: sampler_comparison;
+
+@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let dir = vec3<f32>(uv, 1.0);
+    let g0 = textureGather(0, t2u, smp, uv);
+    let g1 = textureGather(1u, t2i, smp, uv, vec2<i32>(1, -1));
+    let g2 = textureGather(CH_B, t2a, smp, uv, 1, vec2<i32>(-1, 0));
+    let g3 = textureGather(3, tc, smp, dir);
+    let g4 = textureGather(0, tca, smp, dir, 2);
+    let gd2 = textureGather(d2, smp, uv);
+    let gda = textureGather(da, smp, uv, 1);
+    let gdc = textureGather(dc, smp, dir);
+    let c2 = textureGatherCompare(d2, cmp, uv, 0.5, vec2<i32>(1, 0));
+    let ca = textureGatherCompare(da, cmp, uv, 1, 0.5);
+    let cc = textureGatherCompare(dc, cmp, dir, 0.5);
+    let s0 = textureSample(tca, smp, dir, 1);
+    let s1 = textureSampleLevel(tca, smp, dir, 1, 0.0);
+    let v3 = textureLoad(t3, vec3<i32>(1, 2, 3), 0);
+    return vec4<f32>(
+        f32(g0.x) + f32(g1.y) + g2.z + g3.w,
+        g4.x + gd2.y + gda.z + gdc.w,
+        c2.x + ca.y + cc.z + s0.w,
+        s1.x + v3.y
+    );
+}
+"#;
+    parse_and_validate(src).expect("gather/cube_array/3d shader must validate");
+    let hlsl = compile_to_hlsl(src, &HlslOptions::default()).expect("compile HLSL");
+    for needle in [
+        "const uint4 g0 = t2u.GatherRed(smp, uv);",
+        "const int4 g1 = t2i.GatherGreen(smp, uv, int2(1, (-1)));",
+        "t2a.GatherBlue(smp, float3(uv, (float)(1)), int2((-1), 0))",
+        "tc.GatherAlpha(smp, dir)",
+        "tca.GatherRed(smp, float4(dir, (float)(2)))",
+        "const float4 gd2 = d2.GatherRed(smp, uv);",
+        "da.GatherRed(smp, float3(uv, (float)(1)))",
+        "dc.GatherRed(smp, dir)",
+        "d2.GatherCmpRed(cmp, uv, 0.5, int2(1, 0))",
+        "da.GatherCmpRed(cmp, float3(uv, (float)(1)), 0.5)",
+        "dc.GatherCmpRed(cmp, dir, 0.5)",
+        "tca.Sample(smp, float4(dir, (float)(1)))",
+        "tca.SampleLevel(smp, float4(dir, (float)(1)), 0.0)",
+        "t3.Load(int4(int3(1, 2, 3), (int)(0)))",
+    ] {
+        assert!(hlsl.source.contains(needle), "missing `{needle}` in HLSL:\n{}", hlsl.source);
+    }
+    verify_hlsl_with_fxc("texture_gather_cube_array_and_3d_load", &hlsl.source, &hlsl.entry_points);
+
+    let bad_comp = r#"
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return textureGather(4, t, s, vec2<f32>(0.5, 0.5));
+}
+"#;
+    if let Ok(bad_hlsl) = compile_to_hlsl(bad_comp, &HlslOptions::default()) {
+        assert!(!bad_hlsl.source.contains("GatherRed"), "out-of-range channel must not map to GatherRed:\n{}", bad_hlsl.source);
+    }
+}
+
+#[test]
+fn multisampled_2d_hlsl_and_spirv() {
+    let hlsl_src = r#"
+alias MsU32 = texture_multisampled_2d<u32>;
+@group(0) @binding(0) var ms_f: texture_multisampled_2d<f32>;
+@group(0) @binding(1) var ms_u: MsU32;
+
+fn read_ms(t: texture_multisampled_2d<u32>, c: vec2<i32>, s: i32) -> u32 {
+    let v = textureLoad(t, c, s);
+    return v.x;
+}
+
+@fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = vec2<i32>(p.xy);
+    let vf = textureLoad(ms_f, c, 0);
+    let vu = read_ms(ms_u, c, 1);
+    return vec4<f32>(vf.rgb, f32(vu));
+}
+"#;
+    parse_and_validate(hlsl_src).expect("multisampled 2D shader must validate");
+    let hlsl = compile_to_hlsl(hlsl_src, &HlslOptions::default()).expect("compile MS HLSL");
+    for needle in [
+        "Texture2DMS<float4> ms_f",
+        "Texture2DMS<uint4> ms_u",
+        "uint read_ms(Texture2DMS<uint4> t",
+        "const uint4 v = t.Load(int2(c), (int)(s));",
+        "const float4 vf = ms_f.Load(int2(c), (int)(0));",
+    ] {
+        assert!(hlsl.source.contains(needle), "missing `{needle}` in HLSL:\n{}", hlsl.source);
+    }
+    verify_hlsl_with_fxc("multisampled_2d_load", &hlsl.source, &hlsl.entry_points);
+
+    let spv_src = r#"
+@group(0) @binding(0) var ms_u: texture_multisampled_2d<u32>;
+fn read_ms(t: texture_multisampled_2d<u32>, c: vec2<i32>, s: i32) -> u32 {
+    return textureLoad(t, c, s).x;
+}
+@fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = textureDimensions(ms_u);
+    let c = vec2<i32>(p.xy);
+    let v = read_ms(ms_u, c, 1) + textureLoad(ms_u, c, 0).y + dims.x;
+    return vec4<f32>(f32(v));
+}
+"#;
+    let spv = compile_to_spv(spv_src, &SpvOptions::default()).expect("compile MS SPIR-V");
+    assert_spv_image_int_result(&spv, OP_IMAGE_FETCH, 0);
+    let mut saw_ms_image = false;
+    let mut saw_sample_fetch = false;
+    let mut saw_query_size = false;
+    let mut i = 5;
+    while i < spv.len() {
+        let count = (spv[i] >> 16) as usize;
+        let op = (spv[i] & 0xffff) as u16;
+        match op {
+            OP_TYPE_IMAGE if count >= 7 && spv[i + 6] == 1 => saw_ms_image = true,
+            OP_IMAGE_FETCH if count >= 6 => {
+                assert_eq!(spv[i + 5], 0x40, "MS OpImageFetch must use Sample mask 0x40");
+                saw_sample_fetch = true;
+            }
+            104 => saw_query_size = true, // OpImageQuerySize
+            _ => {}
+        }
+        i += count;
+    }
+    assert!(saw_ms_image, "expected OpTypeImage with MS=1");
+    assert!(saw_sample_fetch, "expected OpImageFetch with Sample operand");
+    assert!(saw_query_size, "expected OpImageQuerySize for MS texture");
+    verify_spirv_with_spirv_val("multisampled_2d_load", &spv);
+}

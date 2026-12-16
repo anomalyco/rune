@@ -9,11 +9,11 @@ use std::fmt::Write as _;
 use super::HlslWriter;
 use super::helpers::{
     assign_bin_op_str, assign_op_str, bin_op_str, hlsl_emitted_type_size, hlsl_ident, hlsl_scalar,
-    hlsl_storage_tex_elem, hlsl_type_from_resolved,
+    hlsl_type_from_resolved,
 };
 use super::io::hlsl_field_io;
 use crate::wgsl::ast::{
-    AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl, TypeExpr, module_calls_builtin,
+    AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl, module_calls_builtin,
 };
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
@@ -245,101 +245,17 @@ const HLSL_UNPACK_HELPERS: &[(&str, &str)] = &[
     ),
 ];
 
-fn fmt_hlsl_sample(method: &str, a: &[String], arr2d: bool, extra: usize) -> Option<String> {
-    let rest_start = if arr2d { 4 } else { 3 };
-    if a.len() < rest_start + extra {
-        return None;
-    }
-    let loc = if arr2d { format!("float3({}, (float)({}))", a[2], a[3]) } else { a[2].clone() };
-    let mut out = format!("{}.{method}({}, {loc}", a[0], a[1]);
-    for arg in a[rest_start..].iter().take(extra + 1) {
-        out.push_str(", ");
-        out.push_str(arg);
-    }
-    out.push(')');
-    Some(out)
-}
-
-fn hlsl_elem_from_tex_type_name(ty: &str) -> Option<&'static str> {
-    if !(ty.starts_with("Texture") || ty.starts_with("RWTexture")) {
-        return None;
-    }
-    let start = ty.find('<')? + 1;
-    let end = ty.rfind('>')?;
-    Some(match ty.get(start..end)? {
-        "uint4" => "uint4",
-        "int4" => "int4",
-        "float" => "float",
-        _ => "float4",
-    })
-}
-
 impl<'a> HlslWriter<'a> {
-    fn is_hlsl_texture_2d_array(&self, expr: Option<&Expr>) -> bool {
-        let Some(Expr::Ident(name)) = expr else { return false };
-        if let Some(lt) = self.locals.get(name) {
-            return lt.starts_with("Texture2DArray<");
-        }
-        let Some(g) = self.module.globals().iter().find(|g| g.name == *name) else {
-            return false;
-        };
-        match &g.ty {
-            Type::Texture2dArray(_) => true,
-            Type::TextureDepth2d => matches!(
-                self.global_ast_type(name),
-                Some(TypeExpr::Named(n)) if n == "texture_depth_2d_array"
-            ),
-            _ => false,
-        }
-    }
-
-    fn hlsl_texture_elem_type(&self, expr: Option<&Expr>) -> Option<&'static str> {
-        let Expr::Ident(name) = expr? else { return None };
-        if let Some(lt) = self.locals.get(name) {
-            return hlsl_elem_from_tex_type_name(lt);
-        }
-        let g = self.module.globals().iter().find(|g| g.name == *name)?;
-        match &g.ty {
-            Type::Texture2d(s)
-            | Type::Texture3d(s)
-            | Type::Texture2dArray(s)
-            | Type::TextureCube(s) => Some(match *s {
-                Scalar::U32 => "uint4",
-                Scalar::I32 => "int4",
-                _ => "float4",
-            }),
-            Type::TextureDepth2d => Some("float"),
-            Type::TextureStorage2d { format, .. } => Some(hlsl_storage_tex_elem(format)),
-            _ => None,
-        }
-    }
-
     pub(super) fn emit_hlsl_builtin_call(
         &self,
         callee: &str,
         args: &[Expr],
         a: &[String],
     ) -> Option<String> {
-        let arr2d = self.is_hlsl_texture_2d_array(args.first());
-        match callee {
-            "textureSample" => return fmt_hlsl_sample("Sample", a, arr2d, 0),
-            "textureSampleBias" => return fmt_hlsl_sample("SampleBias", a, arr2d, 1),
-            "textureSampleLevel" => return fmt_hlsl_sample("SampleLevel", a, arr2d, 1),
-            "textureSampleGrad" => return fmt_hlsl_sample("SampleGrad", a, arr2d, 2),
-            "textureSampleCompare" => return fmt_hlsl_sample("SampleCmp", a, arr2d, 1),
-            "textureSampleCompareLevel" => {
-                return fmt_hlsl_sample("SampleCmpLevelZero", a, arr2d, 1);
-            }
-            _ => {}
+        if let Some(tex) = self.emit_hlsl_texture_call(callee, args, a) {
+            return Some(tex);
         }
         Some(match callee {
-            "textureLoad" if arr2d && a.len() >= 4 => {
-                format!("{}.Load(int4({}, (int)({}), (int)({})))", a[0], a[1], a[2], a[3])
-            }
-            "textureLoad" if a.len() >= 3 => {
-                format!("{}.Load(int3({}, (int)({})))", a[0], a[1], a[2])
-            }
-            "textureLoad" if a.len() == 2 => format!("{}[{}]", a[0], a[1]),
             "textureStore" if a.len() >= 3 => format!("{}[{}] = {}", a[0], a[1], a[2]),
             "textureDimensions" if a.len() >= 2 => {
                 format!("_rune_tex_dims_2d_lod({}, (uint)({}))", a[0], a[1])

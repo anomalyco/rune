@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::matrix::{HlslShape, infer_hlsl_binary_type, is_hlsl_matrix, parse_hlsl_shape};
+use super::texture::hlsl_storage_tex_elem;
 use super::HlslWriter;
 use crate::wgsl::WgslStage;
 use crate::wgsl::ast::*;
@@ -144,16 +145,6 @@ pub(super) fn hlsl_scalar(s: Scalar) -> &'static str {
         Scalar::U32 => "uint",
         Scalar::F32 => "float",
         Scalar::F16 => "half",
-    }
-}
-
-pub(super) fn hlsl_storage_tex_elem(format: &str) -> &'static str {
-    if format.ends_with("uint") {
-        "uint4"
-    } else if format.ends_with("sint") {
-        "int4"
-    } else {
-        "float4"
     }
 }
 
@@ -405,7 +396,7 @@ impl<'a> HlslWriter<'a> {
         match ty {
             TypeExpr::Named(n) => {
                 if let Some(aliased) = self.module.aliases.get(n) {
-                    if matches!(aliased, Type::TextureDepth2d | Type::TextureCube(_))
+                    if matches!(aliased, Type::Texture2d(_) | Type::TextureDepth2d | Type::TextureCube(_))
                         && let Some(a) = self.module.ast.aliases.iter().find(|a| a.name == *n)
                     {
                         let r = self.resolve_ast_type_expr(&a.ty);
@@ -459,6 +450,7 @@ impl<'a> HlslWriter<'a> {
                     format!("{s}{}", &name[3..])
                 }
                 "texture_2d"
+                | "texture_multisampled_2d"
                 | "texture_3d"
                 | "texture_2d_array"
                 | "texture_cube"
@@ -469,6 +461,7 @@ impl<'a> HlslWriter<'a> {
                     };
                     let kind = match name.as_str() {
                         "texture_2d" => "Texture2D",
+                        "texture_multisampled_2d" => "Texture2DMS",
                         "texture_3d" => "Texture3D",
                         "texture_2d_array" => "Texture2DArray",
                         "texture_cube" => "TextureCube",
@@ -662,7 +655,7 @@ impl<'a> HlslWriter<'a> {
                     return lt.clone();
                 }
                 if let Some(g) = self.module.globals().iter().find(|g| g.name == *n) {
-                    if matches!(g.ty, Type::TextureDepth2d | Type::TextureCube(_))
+                    if matches!(g.ty, Type::Texture2d(_) | Type::TextureDepth2d | Type::TextureCube(_))
                         && let Some(te) = self.global_ast_type(n)
                     {
                         return self.hlsl_type_expr(te);

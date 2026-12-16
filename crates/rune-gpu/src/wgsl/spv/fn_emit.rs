@@ -16,7 +16,7 @@ pub(super) enum LocalSlot {
     /// Mutable `OpVariable ... Function` pointer.
     Var { ptr_id: u32, ty: Type },
     /// `OpTypePointer UniformConstant` handle parameter (texture or sampler passed to helper fn).
-    HandlePtr { ptr_id: u32, ty: Type },
+    HandlePtr { ptr_id: u32, ty: Type, ms: bool },
 }
 
 pub(super) enum OutputSink {
@@ -44,16 +44,18 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     };
     let mut param_tys = Vec::with_capacity(f.params.len());
     let mut spv_param_tys = Vec::with_capacity(f.params.len());
+    let mut param_ms = Vec::with_capacity(f.params.len());
     for p in &f.params {
         let pt = resolve_ast_type(b.module, &p.ty)?;
-        let base_spv = b.spv_type_for(&pt, false)?;
+        let ms = is_ast_ms_2d(b.module, &p.ty);
         let spt = if is_handle_type(&pt) {
-            SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(base_spv))
+            SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, ms)?))
         } else {
-            base_spv
+            b.spv_type_for(&pt, false)?
         };
         spv_param_tys.push(spt);
         param_tys.push(pt);
+        param_ms.push(ms);
     }
     let spv_ret = b.spv_type_for(&ret_ty, false)?;
     let ret_ty_id = b.intern_type(spv_ret.clone())?;
@@ -64,12 +66,12 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     let mut header = Vec::new();
     push_inst(&mut header, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
     let mut locals = HashMap::new();
-    for (p, (pt, spt)) in f.params.iter().zip(param_tys.into_iter().zip(spv_param_tys)) {
+    for ((p, ms), (pt, spt)) in f.params.iter().zip(param_ms).zip(param_tys.into_iter().zip(spv_param_tys)) {
         let pt_id = b.intern_type(spt)?;
         let pid = b.alloc_id();
         push_inst(&mut header, OP_FUNCTION_PARAMETER, &[pt_id, pid]);
         if is_handle_type(&pt) {
-            locals.insert(p.name.clone(), LocalSlot::HandlePtr { ptr_id: pid, ty: pt });
+            locals.insert(p.name.clone(), LocalSlot::HandlePtr { ptr_id: pid, ty: pt, ms });
         } else {
             locals.insert(p.name.clone(), LocalSlot::Value(Val { id: pid, ty: pt }));
         }
@@ -614,8 +616,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 if let Some(slot) = self.locals.get(name).cloned() {
                     return match slot {
                         LocalSlot::Value(v) => Ok(v),
-                        LocalSlot::Var { ptr_id, ty } | LocalSlot::HandlePtr { ptr_id, ty } => {
-                            let spv_ty = self.b.intern_type(self.b.spv_type_for(&ty, false)?)?;
+                        LocalSlot::Var { ptr_id, ty } => self.load_from_ptr(ptr_id, &ty, SC_FUNCTION),
+                        LocalSlot::HandlePtr { ptr_id, ty, ms } => {
+                            let spv_ty = self.b.intern_type(self.b.handle_spv_type(&ty, ms)?)?;
                             let id = self.b.alloc_id();
                             push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, ptr_id]);
                             Ok(Val { id, ty })
@@ -623,6 +626,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
+                    if g.ms {
+                        let spv_ty = self.b.intern_type(self.b.handle_spv_type(&g.ty, true)?)?;
+                        let id = self.b.alloc_id();
+                        push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, g.var_id]);
+                        return Ok(Val { id, ty: g.ty });
+                    }
                     if g.storage_class == SC_UNIFORM && g.wrapped_block && let Type::Mat(c, 2, _) = g.ty {
                         return self.load_split_uniform_mat(g.var_id, 0, c);
                     }

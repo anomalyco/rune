@@ -13,6 +13,7 @@ mod bindings;
 mod helpers;
 mod io;
 mod matrix;
+mod texture;
 #[cfg(test)]
 mod binding_tests;
 use bindings::{Reachability, collect_reachability, collect_stmt_local_names};

@@ -32,7 +32,12 @@ fn assert_no_duplicate_registers(hlsl: &str) {
                 seen.insert((kind, reg, space)),
                 "duplicate HLSL register({reg_part}, space{space}) in:\n{hlsl}"
             );
-            if has_heap && kind == 's' && space == 0 && !line.contains("_SamplerHeap[2048]") {
+            if has_heap
+                && kind == 's'
+                && space == 0
+                && !line.contains("_SamplerHeap[2048]")
+                && !line.contains("_SamplerCmpHeap[2048]")
+            {
                 assert!(
                     reg >= 4096,
                     "non-heap sampler register(s{reg}, space0) overlaps _SamplerHeap in:\n{hlsl}"
