@@ -211,7 +211,11 @@ impl RuntimeCore {
             &mut ran_other,
         );
         if self.pointer.cancel_pointer_seq != cancel_seq {
-            queue.retain(|a| !matches!(a, Action::Gesture(_, g) if g.is_phased()));
+            let mut unended = self.pointer.cancelled_gesture_owners.take();
+            queue.retain_mut(|a| match a {
+                Action::Gesture(chain, g) => g.retain_after_cancel(chain, unended.as_deref_mut()),
+                _ => true,
+            });
         }
         // A host settle (an uncover, a restore, a shown window) lands the tree the frame began
         // with, before this frame's input runs. The input's own commit below then animates, so

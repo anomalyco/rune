@@ -512,14 +512,10 @@ impl RuntimeCore {
         drag_cancelled: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
-        let replay = std::mem::take(&mut self.pointer.touch.raw.replay);
-        let cancel_seq = self.pointer.cancel_pointer_seq;
-        for q in replay {
-            if self.pointer.cancel_pointer_seq != cancel_seq
-                && matches!(&q.action, Action::Gesture(_, g) if g.is_phased())
-            {
-                continue;
-            }
+        let mut replay = std::collections::VecDeque::from(std::mem::take(&mut self.pointer.touch.raw.replay));
+        let mut cancel_seq = self.pointer.cancel_pointer_seq;
+        let mut carry: Option<Box<capture::GestureOwners>> = None;
+        while let Some(q) = replay.pop_front() {
             if *drag_cancelled {
                 match &q.action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,
@@ -551,6 +547,25 @@ impl RuntimeCore {
                 #[cfg(debug_assertions)] ran_other,
             );
             if self.commit.panic.caught_in_frame() { break; }
+            if self.pointer.cancel_pointer_seq != cancel_seq {
+                cancel_seq = self.pointer.cancel_pointer_seq;
+                if let Some(fresh) = self.pointer.cancelled_gesture_owners.take() {
+                    if let Some(c) = carry.as_deref_mut() {
+                        if matches!(fresh.magnify, capture::GestureOwner::Owned(_)) { c.magnify = fresh.magnify; }
+                        if matches!(fresh.rotate, capture::GestureOwner::Owned(_)) { c.rotate = fresh.rotate; }
+                        if matches!(fresh.touch_wheel, capture::GestureOwner::Owned(_)) { c.touch_wheel = fresh.touch_wheel; }
+                    } else {
+                        carry = Some(fresh);
+                    }
+                }
+                replay.retain_mut(|q| match &mut q.action {
+                    Action::Gesture(chain, g) => g.retain_after_cancel(chain, carry.as_deref_mut()),
+                    _ => true,
+                });
+            }
+        }
+        if carry.is_some() {
+            self.pointer.cancelled_gesture_owners = carry;
         }
     }
 

@@ -357,7 +357,7 @@ fn post_pinch_keeps_touching_emits_no_tap_or_second_ended_and_supports_ratchetin
     assert_eq!(rt.state.magnifies.len(), 3);
     assert_eq!(rt.state.magnifies[2].phase, GesturePhase::Ended);
     assert!(rt.touching());
-    assert_eq!(rt.pointer.touch.state(), TouchState::PostPinch(Contact { id: 1, pos: (100.0, 150.0) }));
+    assert_eq!(rt.pointer.touch.state(), &TouchState::PostPinch(Contact { id: 1, pos: (100.0, 150.0) }));
 
     // Moving the remaining finger in PostPinch emits nothing (no drag, no pan, no hover).
     let drags_before = rt.state.drags.len();
@@ -366,7 +366,7 @@ fn post_pinch_keeps_touching_emits_no_tap_or_second_ended_and_supports_ratchetin
     assert_eq!(rt.state.magnifies.len(), 3);
     assert_eq!(rt.state.drags.len(), drags_before);
     assert_eq!(rt.pointer(), None);
-    assert_eq!(rt.pointer.touch.state(), TouchState::PostPinch(Contact { id: 1, pos: (130.0, 150.0) }));
+    assert_eq!(rt.pointer.touch.state(), &TouchState::PostPinch(Contact { id: 1, pos: (130.0, 150.0) }));
 
     // Ratcheting: a new second finger lands while finger 1 is in PostPinch -> fresh pinch!
     rt.touch(3, TouchPhase::Started, 190.0, 150.0, 0.05); // initial_span = 60 from updated pos (130, 150)
@@ -386,7 +386,7 @@ fn post_pinch_keeps_touching_emits_no_tap_or_second_ended_and_supports_ratchetin
     assert_eq!(rt.state.magnifies.len(), 6);
     assert_eq!(rt.state.taps, 0);
     assert!(!rt.touching());
-    assert_eq!(rt.pointer.touch.state(), TouchState::Idle);
+    assert_eq!(rt.pointer.touch.state(), &TouchState::Idle);
 }
 
 #[test]

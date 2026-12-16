@@ -408,6 +408,10 @@ impl ActionQueue {
         self.items.retain(|q| keep(&q.action));
         self.paste_resolved_len = self.paste_resolved_len.min(self.items.len());
     }
+    pub(in crate::runtime) fn retain_mut(&mut self, mut keep: impl FnMut(&mut Action) -> bool) {
+        self.items.retain_mut(|q| keep(&mut q.action));
+        self.paste_resolved_len = self.paste_resolved_len.min(self.items.len());
+    }
     pub(in crate::runtime) fn retain_queued(&mut self, keep: impl FnMut(&Queued) -> bool) {
         self.items.retain(keep);
         self.paste_resolved_len = self.paste_resolved_len.min(self.items.len());

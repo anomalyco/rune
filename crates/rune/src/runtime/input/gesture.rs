@@ -24,12 +24,28 @@ pub(in crate::runtime) enum Gesture {
 }
 
 impl Gesture {
-    /// Whether this action belongs to a phased gesture stream (`TouchWheel`, non-wheel `Magnify`,
-    /// or `Rotate`) tracked in `PointerState::gesture_owners`.
-    #[inline]
-    pub(in crate::runtime) const fn is_phased(&self) -> bool {
-        matches!(self, Self::TouchWheel(_) | Self::Rotate(_))
-            || matches!(self, Self::Magnify(ev) if !ev.wheel)
+    /// Prunes a queued phased gesture after a reentrant `cancel_pointer()`, preserving the first
+    /// `Ended` for each channel still owning an unended `Began` (for example when both fingers
+    /// lifted before frame dispatch) and redirecting it to that owner with `cancelled = true`.
+    pub(in crate::runtime) fn retain_after_cancel(&mut self, chain: &mut Vec<String>, unended: Option<&mut capture::GestureOwners>) -> bool {
+        let (channel, phase, cancelled) = match self {
+            Self::TouchWheel(ev) => (PhasedChannel::TouchWheel, ev.phase, &mut ev.cancelled),
+            Self::Rotate(ev) => (PhasedChannel::Rotate, ev.phase, &mut ev.cancelled),
+            Self::Magnify(ev) if !ev.wheel => (PhasedChannel::Magnify, ev.phase, &mut ev.cancelled),
+            Self::Magnify(_) | Self::SmartMagnify(..) | Self::Button { .. } => return true,
+        };
+        if phase != GesturePhase::Ended { return false; }
+        if *cancelled && !chain.is_empty() { return true; }
+        let Some(unended) = unended else { return false };
+        let slot = match channel {
+            PhasedChannel::Magnify => &mut unended.magnify,
+            PhasedChannel::Rotate => &mut unended.rotate,
+            PhasedChannel::TouchWheel => &mut unended.touch_wheel,
+        };
+        let capture::GestureOwner::Owned(owner) = std::mem::take(slot) else { return false };
+        *cancelled = true;
+        *chain = vec![owner];
+        true
     }
 }
 

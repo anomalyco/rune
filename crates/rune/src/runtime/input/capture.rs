@@ -191,6 +191,9 @@ pub(in crate::runtime) struct PointerState {
     pub(super) gesture_arena: super::arena::GestureArenaState,
     /// Monotonic counter incremented whenever `flush_cancel_pointer` executes `cancel_pointer()`.
     pub(in crate::runtime) cancel_pointer_seq: u64,
+    /// Phased gesture owners left `Owned` after `cancel_touch_contacts(false)` in the latest
+    /// `flush_cancel_pointer`, consumed when pruning the detached pending action batch.
+    pub(in crate::runtime) cancelled_gesture_owners: Option<Box<GestureOwners>>,
     /// Path of the topmost live hover hit (`top_hover_hit`), held across `HoverHold`.
     pub(in crate::runtime) hover_hit: Option<String>,
     /// Marked when pointer/capture/hover state mutates before `update_interaction` runs.
@@ -259,6 +262,7 @@ impl PointerState {
             gesture_owners: GestureOwners::default(),
             gesture_arena: super::arena::GestureArenaState::default(),
             cancel_pointer_seq: 0,
+            cancelled_gesture_owners: None,
             hover_hit: None,
             hover_dirty: true,
             last_interaction: None,
@@ -296,6 +300,7 @@ impl PointerState {
     const BTN_MIDDLE: u8 = 1 << 2;
     const BTN_BACK: u8 = 1 << 3;
     const BTN_FORWARD: u8 = 1 << 4;
+    const BTN_TOUCH_PRIMARY: u8 = 1 << 5;
 
     #[inline]
     const fn button_bit(button: PointerButton) -> u8 {
@@ -336,6 +341,16 @@ impl PointerState {
         } else {
             self.buttons_down &= !Self::button_bit(button);
         }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn note_primary_down(&mut self, touch: bool) {
+        self.buttons_down |= if touch { Self::BTN_TOUCH_PRIMARY } else { Self::BTN_PRIMARY };
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn note_primary_up(&mut self, touch: bool) {
+        self.buttons_down &= if touch { !Self::BTN_TOUCH_PRIMARY } else { !Self::BTN_PRIMARY };
     }
 
     #[inline]
@@ -750,6 +765,7 @@ impl PointerState {
         self.pointer_lock
             .step(super::pointer_lock::LockEvent::Released);
         self.gesture_owners.clear();
+        self.cancelled_gesture_owners = None;
         self.gesture_arena.clear();
         self.touch.clear_edge_state();
         self.touch.raw.clear();

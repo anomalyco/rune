@@ -4,10 +4,23 @@ use super::*;
 
 impl RuntimeCore {
     pub(crate) fn cancel_pointer(&mut self) {
+        let _ = self.cancel_pointer_unended();
+    }
+
+    /// Like [`Self::cancel_pointer`], returning any phased gesture owners left `Owned` after
+    /// `cancel_touch_contacts(false)` (no `Ended` was synthesized because the touch contacts had
+    /// already lifted or the gesture came from a trackpad).
+    pub(in crate::runtime) fn cancel_pointer_unended(&mut self) -> Option<Box<capture::GestureOwners>> {
         self.cancel_touch_contacts(false);
         self.cancel_raw_touches();
         self.cancel_gesture_arena();
+        let owners = &self.pointer.gesture_owners;
+        let has_owned = matches!(owners.magnify, capture::GestureOwner::Owned(_))
+            || matches!(owners.rotate, capture::GestureOwner::Owned(_))
+            || matches!(owners.touch_wheel, capture::GestureOwner::Owned(_));
+        let unended = has_owned.then(|| Box::new(std::mem::take(&mut self.pointer.gesture_owners)));
         self.cancel_pointer_keep_raw_touches();
+        unended
     }
 
     /// Cancels single-pointer / gesture capture without disturbing unrelated per-finger

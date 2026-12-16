@@ -9,11 +9,11 @@ use super::super::gesture::{PhasedChannel, QueuedPhased};
 use super::super::touch_machine::ExtraContacts;
 use super::*;
 
-fn snapshot_contacts(state: TouchState) -> ExtraContacts {
+fn snapshot_contacts(state: &TouchState) -> ExtraContacts {
     match state {
         TouchState::Idle => ExtraContacts::default(),
         TouchState::Single(f) => {
-            let mut extra = f.extra;
+            let mut extra = f.extra.clone();
             extra.insert_draining(f.id);
             extra
         }
@@ -28,7 +28,7 @@ fn snapshot_contacts(state: TouchState) -> ExtraContacts {
             extra.insert(c.id);
             extra
         }
-        TouchState::Draining(extra) => extra,
+        TouchState::Draining(extra) => extra.clone(),
     }
 }
 
@@ -47,7 +47,7 @@ impl RuntimeCore {
     /// `pending_actions` ahead of a reentrant `Tx::cancel_pointer()`), no orphan `Ended` is queued.
     pub(in crate::runtime) fn cancel_touch_contacts(&mut self, drain_contacts: bool) {
         if self.pointer.touch.state.is_active() {
-            let drain = drain_contacts.then(|| snapshot_contacts(self.pointer.touch.state));
+            let drain = drain_contacts.then(|| snapshot_contacts(&self.pointer.touch.state));
             let single_id = self.pointer.touch.state.single().map(|f| f.id);
             if single_id.is_some() {
                 self.finish_touch_keyboard_dismiss(true);
@@ -73,12 +73,6 @@ impl RuntimeCore {
         {
             self.touch_scroll_end(Some(ts.id()), 0.0);
         }
-    }
-
-    fn mouse_holds_primary(&self) -> bool {
-        self.pointer
-            .press_held()
-            .is_some_and(|h| !h.touch && h.button == crate::PointerButton::Primary)
     }
 
     fn cancel_phased_touch_gesture(
@@ -119,9 +113,7 @@ impl RuntimeCore {
                     }
                 }
                 TouchEffect::ReleaseWithoutClick => {
-                    if !preserve_pointer || !self.mouse_holds_primary() {
-                        self.pointer.note_button_up(crate::PointerButton::Primary);
-                    }
+                    self.pointer.note_primary_up(true);
                     self.drop_press();
                     if !preserve_pointer {
                         self.pointer_leave();
@@ -131,11 +123,8 @@ impl RuntimeCore {
                     let _ = self.cancel_drag();
                 }
                 TouchEffect::CancelPointer if preserve_pointer => {
-                    let mouse_primary = self.mouse_holds_primary();
                     self.cancel_pointer_gestures();
-                    if !mouse_primary {
-                        self.pointer.note_button_up(crate::PointerButton::Primary);
-                    }
+                    self.pointer.note_primary_up(true);
                 }
                 TouchEffect::CancelPointer => self.cancel_pointer_keep_raw_touches(),
                 TouchEffect::EdgeDrag { phase: crate::Phase::Up, cancelled: true, .. } => {

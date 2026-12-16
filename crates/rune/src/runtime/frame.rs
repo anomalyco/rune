@@ -688,7 +688,7 @@ impl RuntimeCore {
             .press_held()
             .is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
-        self.cancel_pointer();
+        self.pointer.cancelled_gesture_owners = self.cancel_pointer_unended();
         self.pointer.mark_gesture_arena_cancelled_through();
         self.pointer.cancel_pointer_seq = self.pointer.cancel_pointer_seq.wrapping_add(1);
         let queued = self.frame.queue.split_off(start);

@@ -121,7 +121,7 @@ impl RuntimeCore {
         let (x, y) = self.locked_point(x, y);
         if !touch { self.interrupt_scroll_coast(None); }
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
-        self.pointer.note_button_down(crate::PointerButton::Primary);
+        self.pointer.note_primary_down(touch);
         // A press ends a middle-click autoscroll, and does nothing else.
         if self.pointer.autoscroll_press(crate::PointerButton::Primary) {
             let _ = self.disarm_space_for_pointer(None);
@@ -380,7 +380,7 @@ impl RuntimeCore {
             return;
         }
         let (x, y) = self.locked_point(x, y);
-        self.pointer.note_button_up(crate::PointerButton::Primary);
+        self.pointer.note_primary_up(self.pointer.touch.in_touch);
         if !self.pointer.is_touch_input() && self.pointer.gesture_arena.has_mouse_contact() {
             let left = self.pointer.left();
             let now = self.input_clock();

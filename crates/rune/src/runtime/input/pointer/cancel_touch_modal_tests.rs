@@ -401,6 +401,30 @@ fn reentrant_cancel_pointer_in_on_wheel_began_drops_pending_magnify_and_rotate()
     assert_eq!(rt.pointer.gesture_owners.touch_wheel, capture::GestureOwner::Idle);
     assert_eq!(rt.pointer.gesture_owners.magnify, capture::GestureOwner::Idle);
     assert_eq!(rt.pointer.gesture_owners.rotate, capture::GestureOwner::Idle);
+
+    // 3. When both fingers lift before frame dispatch (TouchState already Idle), tx.cancel_pointer()
+    //    inside on_wheel(Began) still delivers the queued Ended (marked cancelled) to on_wheel while
+    //    dropping unmatched pending Magnify/Rotate Began+Moved+Ended.
+    rt.update(|s, _| {
+        s.wheels.clear();
+        s.magnifies.clear();
+        s.rotates.clear();
+        s.cancel_wheel_began = true;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.touch(5, TouchPhase::Started, 120.0, 200.0, 0.20);
+    rt.touch(6, TouchPhase::Started, 200.0, 200.0, 0.21);
+    rt.touch(5, TouchPhase::Moved, 150.0, 230.0, 0.22);
+    rt.touch(5, TouchPhase::Ended, 150.0, 230.0, 0.23);
+    rt.touch(6, TouchPhase::Ended, 200.0, 200.0, 0.24);
+    assert!(!rt.touching(), "both fingers lifted before frame dispatch");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.wheels, vec![(GesturePhase::Began, false), (GesturePhase::Ended, true)]);
+    assert!(rt.state.magnifies.is_empty(), "pending Magnify must stay dropped: {:?}", rt.state.magnifies);
+    assert!(rt.state.rotates.is_empty(), "pending Rotate must stay dropped: {:?}", rt.state.rotates);
+    assert_eq!(rt.pointer.gesture_owners.touch_wheel, capture::GestureOwner::Idle);
+    assert_eq!(rt.pointer.gesture_owners.magnify, capture::GestureOwner::Idle);
+    assert_eq!(rt.pointer.gesture_owners.rotate, capture::GestureOwner::Idle);
 }
 
 #[test]
@@ -478,6 +502,29 @@ fn modal_open_during_touch_preserves_mouse_buttons_and_pointer_pos() {
     rt.pointer_up(40.0, 25.0);
     rt.frame(1.0 / 60.0);
     assert!(!rt.core().any_button_down());
+
+    // 4. Mouse primary down followed by touch down replaces press_held() with the touch capture;
+    //    modal cancellation must still preserve the held mouse button and pointer.pos.
+    rt.update(|s, _| s.modal_open = false);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(40.0, 25.0);
+    rt.touch(5, TouchPhase::Started, 200.0, 200.0, 3.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.pointer.press_held().is_some_and(|h| h.touch), "touch should replace press_held()");
+    let pos_before = rt.pointer();
+    assert!(pos_before.is_some());
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.touching());
+    assert!(rt.core().any_button_down(), "mouse primary held before touch-down must survive modal cancel");
+    assert_eq!(rt.pointer(), pos_before, "pointer.pos must survive modal cancel");
+    rt.touch(5, TouchPhase::Ended, 200.0, 200.0, 3.02);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.touching());
+    assert!(rt.core().any_button_down(), "mouse primary stays held after draining touch lifts");
+    rt.pointer_up(40.0, 25.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().any_button_down());
 }
 
 #[test]
@@ -531,4 +578,27 @@ fn modal_open_with_full_and_overflow_extra_contacts_drains_until_primary_lifts()
     assert!(rt.touching(), "primary finger must stay tracked after lifting 14 extras");
     rt.touch(100, TouchPhase::Ended, 10.0, 10.0, 1.2);
     assert!(!rt.touching(), "lifting final primary finger after overflow returns TouchState to Idle");
+
+    // 3. Stray unknown lifts (and duplicate lifts) must NOT prematurely exit Draining while an
+    //    overflow finger remains down.
+    rt.update(|s, _| s.modal_open = false);
+    rt.frame(1.0 / 60.0);
+    rt.touch(200, TouchPhase::Started, 10.0, 10.0, 2.0);
+    for id in 201u64..=214 {
+        rt.touch(id, TouchPhase::Started, 20.0, 10.0, 2.0 + (id - 200) as f64 * 0.001);
+    }
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    for stray in [999u64, 998, 997] {
+        rt.touch(stray, TouchPhase::Ended, 0.0, 0.0, 2.05);
+    }
+    rt.touch(200, TouchPhase::Ended, 10.0, 10.0, 2.06);
+    for id in 201u64..=213 {
+        rt.touch(id, TouchPhase::Ended, 20.0, 10.0, 2.1 + (id - 200) as f64 * 0.001);
+    }
+    rt.touch(996, TouchPhase::Ended, 0.0, 0.0, 2.2);
+    rt.touch(201, TouchPhase::Ended, 20.0, 10.0, 2.21);
+    assert!(rt.touching(), "stray and duplicate lifts must not clear remaining overflow finger 214");
+    rt.touch(214, TouchPhase::Ended, 20.0, 10.0, 2.3);
+    assert!(!rt.touching(), "lifting final overflow finger returns TouchState to Idle");
 }
