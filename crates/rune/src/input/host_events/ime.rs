@@ -545,7 +545,7 @@ fn windows_active_layout_uses_ime() -> bool {
 #[cfg(target_os = "windows")]
 #[inline]
 pub(crate) fn prewarm_win32_ime(window: &Window, rt: &RuntimeCore, ime_state: &mut ImeSync) {
-    crate::runtime::hooks::prewarm_win32_ime(window, rt, ime_state);
+    super::ime_hooks::prewarm_win32_ime(window, rt, ime_state);
 }
 
 #[cfg(target_os = "windows")]
@@ -579,7 +579,7 @@ pub(crate) fn sync_ime(
     ime_state: &mut ImeSync,
     focused: bool,
 ) {
-    crate::runtime::hooks::sync_ime(window, rt, ime_state, focused);
+    super::ime_hooks::sync_ime(window, rt, ime_state, focused);
 }
 
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
