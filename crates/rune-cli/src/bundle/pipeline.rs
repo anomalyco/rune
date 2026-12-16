@@ -34,7 +34,7 @@ pub fn run(args: &BundleArgs) -> Result<(), CliError> {
         );
         for art in &receipt.artifacts {
             let hash_info = match &art.sha256 {
-                Some(sha) => format!(" ({} bytes, sha256:{})", art.bytes, &sha[..12]),
+                Some(sha) => format!(" ({} bytes, sha256:{})", art.bytes, short_sha_prefix(sha)),
                 None => " (dir)".to_string(),
             };
             println!("  [{:<9}] {}{hash_info}", art.format.as_str(), art.path.display());
@@ -44,6 +44,18 @@ pub fn run(args: &BundleArgs) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+/// Returns up to the first 12 Unicode scalar values of `s` on a valid UTF-8 boundary.
+pub(crate) fn short_sha_prefix(s: &str) -> &str {
+    if s.is_ascii() {
+        &s[..s.len().min(12)]
+    } else {
+        match s.char_indices().nth(12) {
+            Some((idx, _)) => &s[..idx],
+            None => s,
+        }
+    }
 }
 
 /// Returns the deterministic path for `<out_dir>/<stem>.bundle.json`.

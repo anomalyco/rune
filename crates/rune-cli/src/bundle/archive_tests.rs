@@ -6,6 +6,7 @@ use crate::bundle::archive::{
     ArchiveEntry, blake3_hex, gunzip_bytes, normalize_archive_path, sha256_hex, write_bundle_zip,
     write_deb_archive, write_tar_gz,
 };
+use crate::bundle::pipeline::short_sha_prefix;
 
 fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([bytes[off], bytes[off + 1]])
@@ -287,4 +288,15 @@ fn deb_archive_has_valid_ar_framing_and_deterministic_tarballs() {
     let data_tar = parse_tar_entries(&gunzip_bytes(&members[2].2).unwrap());
     assert!(data_tar.iter().any(|e| e.0 == "./usr/bin/demo" && e.1 == 0o755 && e.7 == b"ELF-DEMO"));
     assert!(data_tar.iter().any(|e| e.0 == "./usr/share/applications/com.example.demo.desktop" && e.1 == 0o644));
+}
+
+#[test]
+fn short_sha_prefix_handles_short_and_utf8_inputs() {
+    assert_eq!(short_sha_prefix(""), "");
+    assert_eq!(short_sha_prefix("deadbeef"), "deadbeef");
+    assert_eq!(short_sha_prefix("0123456789ab"), "0123456789ab");
+    assert_eq!(short_sha_prefix("0123456789abcdef"), "0123456789ab");
+    assert_eq!(short_sha_prefix("\u{00e9}\u{00e9}\u{00e9}"), "\u{00e9}\u{00e9}\u{00e9}");
+    assert_eq!(short_sha_prefix("0123456789a\u{00e9}bc"), "0123456789a\u{00e9}");
+    assert_eq!(short_sha_prefix("🦀🦀🦀🦀"), "🦀🦀🦀🦀");
 }

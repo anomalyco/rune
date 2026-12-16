@@ -166,7 +166,18 @@ impl SplitManifest {
 /// Computes the deterministic 12-hex-char content hash `blake3(logical_name || "\0" || bytes)[..12]`.
 pub fn chunk_hash12(logical_name: &str, chunk_wasm_bytes: &[u8]) -> String {
     let hex = chunk_hash_hex(logical_name, chunk_wasm_bytes);
-    hex[..12].to_string()
+    safe_prefix12(&hex).to_string()
+}
+
+fn safe_prefix12(s: &str) -> &str {
+    if s.is_ascii() {
+        &s[..s.len().min(12)]
+    } else {
+        match s.char_indices().nth(12) {
+            Some((idx, _)) => &s[..idx],
+            None => s,
+        }
+    }
 }
 
 /// Formats `<logical>.<hash12>.wasm` when `chunk_tag` is `None`, or
@@ -176,7 +187,7 @@ pub fn format_chunk_filename(
     hash_hex: &str,
     chunk_tag: Option<&str>,
 ) -> String {
-    let h12 = &hash_hex[..12];
+    let h12 = safe_prefix12(hash_hex);
     match chunk_tag {
         Some(tag) => format!("{logical_name}.{tag}.{h12}.wasm"),
         None => format!("{logical_name}.{h12}.wasm"),

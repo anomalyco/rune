@@ -1,0 +1,4 @@
+- **Validate WASM split relocation bounds and slice digest prefixes safely (`rune-cli`):**
+  - Replaced unchecked relocation offset/extent additions with checked arithmetic and buffer-length validation in `patch_code_relocs`, `patch_data_relocs`, `apply_deferred_func_offsets`, and `attach_relocs`, added range-checked `FunctionOffset` addend evaluation (`checked_func_offset`) across data and deferred code patches, and switched `resolve_memory_addr` to checked `i64` addition.
+  - Verified in `rewrite_body_ops` that every deferred `FunctionOffset` relocation starts at or after the function locals header and fits completely within a single instruction, returning an error instead of dropping unmapped entries.
+  - Replaced direct `..12` byte slicing in `split::manifest::format_chunk_filename` / `chunk_hash12` and `bundle::pipeline::run` with UTF-8 char-boundary-safe prefix helpers (`safe_prefix12` and `short_sha_prefix`), preventing panics on short or multi-byte inputs.

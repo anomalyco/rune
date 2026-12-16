@@ -44,15 +44,14 @@ pub fn patch_code_relocs(
     for reloc in relocs {
         let off = reloc.body_offset;
         let extent = reloc.entry.ty.extent();
-        let end = off + extent;
-        if end > body_buf.len() {
-            return Err(error_fmt(format_args!(
-                "`reloc.CODE` {:?} range {off}..{end} out of bounds for body length {} in `{}`",
+        let end = off.checked_add(extent).filter(|&e| e <= body_buf.len()).ok_or_else(|| {
+            error_fmt(format_args!(
+                "`reloc.CODE` {:?} range at offset {off} (width {extent}) out of bounds for body length {} in `{}`",
                 reloc.entry.ty,
                 body_buf.len(),
                 maps.module_name
-            )));
-        }
+            ))
+        })?;
 
         match reloc.entry.ty {
             RelocationType::FunctionIndexLeb => {
@@ -179,15 +178,14 @@ pub fn patch_data_relocs(
     for reloc in relocs {
         let off = reloc.data_offset;
         let extent = reloc.entry.ty.extent();
-        let end = off + extent;
-        if end > data_buf.len() {
-            return Err(error_fmt(format_args!(
-                "`reloc.DATA` {:?} range {off}..{end} out of bounds for data length {} in `{}`",
+        let end = off.checked_add(extent).filter(|&e| e <= data_buf.len()).ok_or_else(|| {
+            error_fmt(format_args!(
+                "`reloc.DATA` {:?} range at offset {off} (width {extent}) out of bounds for data length {} in `{}`",
                 reloc.entry.ty,
                 data_buf.len(),
                 maps.module_name
-            )));
-        }
+            ))
+        })?;
 
         match reloc.entry.ty {
             RelocationType::TableIndexI32 => {
@@ -232,9 +230,11 @@ pub fn patch_data_relocs(
                     "FunctionOffset",
                     maps.module_name,
                 )?;
-                let val = (code_off as i64) + reloc.entry.addend;
-                if matches!(reloc.entry.ty, RelocationType::FunctionOffsetI64) {
-                    data_buf[off..end].copy_from_slice(&(val as u64).to_le_bytes());
+                let is_64 = matches!(reloc.entry.ty, RelocationType::FunctionOffsetI64);
+                let val =
+                    checked_func_offset(code_off, reloc.entry.addend, is_64, maps.module_name)?;
+                if is_64 {
+                    data_buf[off..end].copy_from_slice(&val.to_le_bytes());
                 } else {
                     data_buf[off..end].copy_from_slice(&(val as u32).to_le_bytes());
                 }
@@ -264,15 +264,50 @@ pub fn apply_deferred_func_offsets(
             "FunctionOffset",
             module_name,
         )?;
-        let val = (target_off as i64) + patch.addend;
-        let pos = sec_base + patch.offset;
+        let val = checked_func_offset(target_off, patch.addend, patch.is_64, module_name)?;
+        let width = if patch.is_64 { 8usize } else { 4usize };
+        let pos = sec_base.checked_add(patch.offset).ok_or_else(|| {
+            error_fmt(format_args!(
+                "deferred FunctionOffset offset {sec_base} + {} overflows usize in `{module_name}`",
+                patch.offset
+            ))
+        })?;
+        let end = pos.checked_add(width).filter(|&e| e <= code_sec.len()).ok_or_else(|| {
+            error_fmt(format_args!(
+                "deferred FunctionOffset range at offset {pos} (width {width}) out of bounds for code section length {} in `{module_name}`",
+                code_sec.len()
+            ))
+        })?;
         if patch.is_64 {
-            code_sec[pos..pos + 8].copy_from_slice(&(val as u64).to_le_bytes());
+            code_sec[pos..end].copy_from_slice(&val.to_le_bytes());
         } else {
-            code_sec[pos..pos + 4].copy_from_slice(&(val as u32).to_le_bytes());
+            code_sec[pos..end].copy_from_slice(&(val as u32).to_le_bytes());
         }
     }
     Ok(())
+}
+
+fn checked_func_offset(
+    base_off: u32,
+    addend: i64,
+    is_64: bool,
+    module_name: &str,
+) -> Result<u64, CliError> {
+    let kind = if is_64 { "FunctionOffsetI64" } else { "FunctionOffsetI32" };
+    let sum = i64::from(base_off).checked_add(addend).ok_or_else(|| {
+        error_fmt(format_args!(
+            "{kind} offset {base_off} + addend {addend} overflows i64 in `{module_name}`"
+        ))
+    })?;
+    if is_64 {
+        u64::try_from(sum).map_err(|_| {
+            error_fmt(format_args!("{kind} offset {sum} out of u64 range in `{module_name}`"))
+        })
+    } else {
+        u32::try_from(sum).map(u64::from).map_err(|_| {
+            error_fmt(format_args!("{kind} offset {sum} out of u32 range in `{module_name}`"))
+        })
+    }
 }
 
 fn resolve_func_sym(module: &ParsedModule, sym_idx: u32) -> Result<u32, CliError> {
@@ -322,14 +357,23 @@ fn resolve_memory_addr(
                 return Ok(None);
             };
             let base = match seg.kind {
-                ParsedDataKind::Active { offset_const: Some(b), .. } => b as i64,
+                ParsedDataKind::Active { offset_const: Some(b), .. } => i64::from(b),
                 _ => {
                     return Err(error_fmt(format_args!(
                         "MemoryAddr relocation targets non-constant or passive data segment {index}"
                     )));
                 }
             };
-            Ok(Some(base + (*offset as i64) + entry.addend))
+            let addr = base
+                .checked_add(i64::from(*offset))
+                .and_then(|v| v.checked_add(entry.addend))
+                .ok_or_else(|| {
+                    error_fmt(format_args!(
+                        "MemoryAddr relocation address {base} + {offset} + {} overflows i64",
+                        entry.addend
+                    ))
+                })?;
+            Ok(Some(addr))
         }
         _ => Err(error_fmt(format_args!(
             "MemoryAddr relocation symbol index {} is not a data symbol",
