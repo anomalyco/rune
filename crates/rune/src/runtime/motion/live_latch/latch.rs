@@ -472,21 +472,10 @@ fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
     let Some(node) = nodes.get(i) else { return false };
     let Some(st) = taffy.mounted_style(node.id.0, node.taffy) else { return false };
     let sz = st.size();
-    if !crate::runtime::commit::live_size::is_fixed_length(sz.width)
-        || !crate::runtime::commit::live_size::is_fixed_length(sz.height)
-        || st.aspect_ratio().is_some()
-        || st.align_self() == Some(AlignSelf::BASELINE)
-    {
-        return false;
-    }
-    node.parent().is_none_or(|p| {
-        nodes
-            .get(p)
-            .and_then(|pn| taffy.mounted_style(pn.id.0, pn.taffy))
-            .is_some_and(|pst| {
-                FlexboxContainerStyle::align_items(pst) != AlignItems::BASELINE
-            })
-    })
+    crate::runtime::commit::live_size::is_fixed_length(sz.width)
+        && crate::runtime::commit::live_size::is_fixed_length(sz.height)
+        && st.aspect_ratio().is_none()
+        && crate::runtime::commit::live_size::outside_baseline_alignment(taffy, nodes, i, st, false)
 }
 
 #[cfg(test)]
