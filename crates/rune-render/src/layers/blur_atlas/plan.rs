@@ -1,7 +1,6 @@
 //! Eligibility planning, arbitrary-depth isolation ordering, Frame-1 cohort pre-packing (including
 //! delayed-only pages) with strict `1.25×` padded-area shrink checking, and unchanged-layer validation.
 
-pub(super) mod bvh;
 pub(super) mod reuse;
 
 use super::super::plan::{Planned, rect_of};

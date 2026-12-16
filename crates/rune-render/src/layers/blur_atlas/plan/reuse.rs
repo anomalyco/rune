@@ -11,12 +11,132 @@ use super::super::{
     BlurAtlasPlan, BlurAtlasScratch, BlurCohortSlot, CapturedTileRecord, CohortSlotPlacement,
     PackInput, PackedPage, PackedTile,
 };
-use super::bvh::{PlacedSlot, query_slot_bvh, rebuild_slot_bvh, remove_bvh_leaf};
 use super::{rect_contains, rect_to_i32};
 
 /// Maximum recycled [`PackedPage`] shells retained in [`BlurAtlasScratch::plan_pages_pool`] so
 /// one-off multi-page bursts do not pin excess CPU heap between frames.
 pub(in super::super) const MAX_POOLED_PLAN_PAGES: usize = 16;
+
+/// Maximum contiguous equal-`node_id` run length allowed in depth-0 cohort reuse; longer runs
+/// fail closed to a fresh repack so duplicate-ID matching stays strictly `O(C log C)`.
+pub(in super::super) const MAX_DUPLICATE_NODE_ID_RUN: usize = 16;
+
+/// Maximum primary-axis overlapping placed slots scanned per active layer during depth-0 cohort
+/// reuse; denser overlaps fail closed to a fresh repack so active matching stays `O(C log C)`.
+const MAX_ACTIVE_SLOT_SCAN: usize = 64;
+
+#[inline]
+fn has_oversized_node_id_run<T>(sorted: &[T], key: impl Fn(&T) -> u64) -> bool {
+    sorted
+        .windows(MAX_DUPLICATE_NODE_ID_RUN + 1)
+        .any(|w| key(&w[0]) == key(&w[MAX_DUPLICATE_NODE_ID_RUN]))
+}
+
+/// Matches each active layer rect to the earliest-`(page, slot)` unused placed slot with minimum
+/// `(width + height)` span using `scratch.placed_by_node` re-sorted along the sparser axis and a
+/// pooled max-end segment tree (`scratch.slot_max_end`). Fails closed if any active rect has no
+/// containing slot or overlaps more than [`MAX_ACTIVE_SLOT_SCAN`] slots on the chosen axis,
+/// guaranteeing strictly `O(C log C)` worst-case time (`active.len() <= total_slots`).
+fn match_active_slots<'a>(
+    active: &[(usize, [i32; 4])],
+    total_slots: usize,
+    page_at: &impl Fn(usize) -> Depth0PageView<'a>,
+    scratch: &mut BlurAtlasScratch,
+    pages: &mut [PackedPage],
+) -> bool {
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    let (mut sum_w, mut sum_h) = (0u128, 0u128);
+    for &(_, pi_u, si_u) in &scratch.placed_by_node {
+        let r = page_at(pi_u as usize).cohort_layout[si_u as usize].rect;
+        let ex = r[0].saturating_add(r[2]);
+        let ey = r[1].saturating_add(r[3]);
+        min_x = min_x.min(r[0]);
+        max_x = max_x.max(ex);
+        min_y = min_y.min(r[1]);
+        max_y = max_y.max(ey);
+        sum_w = sum_w.saturating_add((i64::from(ex) - i64::from(r[0])).max(0) as u128);
+        sum_h = sum_h.saturating_add((i64::from(ey) - i64::from(r[1])).max(0) as u128);
+    }
+    let span_x = (i64::from(max_x) - i64::from(min_x)).max(1) as u128;
+    let span_y = (i64::from(max_y) - i64::from(min_y)).max(1) as u128;
+    let axis = usize::from(sum_w.saturating_mul(span_y) > sum_h.saturating_mul(span_x));
+    let other = 1 - axis;
+    scratch.placed_by_node.sort_unstable_by_key(|&(_, pi_u, si_u)| {
+        let r = page_at(pi_u as usize).cohort_layout[si_u as usize].rect;
+        (r[axis], r[other], pi_u, si_u)
+    });
+    let cap = total_slots.next_power_of_two();
+    scratch.slot_max_end.clear();
+    scratch.slot_max_end.resize(cap * 2, i32::MIN);
+    for (i, &(_, pi_u, si_u)) in scratch.placed_by_node.iter().enumerate() {
+        let r = page_at(pi_u as usize).cohort_layout[si_u as usize].rect;
+        scratch.slot_max_end[cap + i] = r[axis].saturating_add(r[axis + 2]);
+    }
+    for i in (1..cap).rev() {
+        scratch.slot_max_end[i] =
+            scratch.slot_max_end[i * 2].max(scratch.slot_max_end[i * 2 + 1]);
+    }
+    scratch.flat_matched.clear();
+    scratch.flat_matched.resize(total_slots, false);
+
+    let mut stack = [(0usize, 0usize, 0usize); 64];
+    for &(layer_index, r) in active {
+        let rp0 = r[axis];
+        let rp1 = rp0.saturating_add(r[axis + 2]);
+        let hi = scratch.placed_by_node.partition_point(|&(_, pi_u, si_u)| {
+            page_at(pi_u as usize).cohort_layout[si_u as usize].rect[axis] <= rp0
+        });
+        let mut best: Option<(usize, i64, u32, u32)> = None;
+        let mut scanned = 0usize;
+        stack[0] = (1, 0, cap);
+        let mut sp = usize::from(hi > 0 && scratch.slot_max_end[1] >= rp1);
+        while sp > 0 {
+            sp -= 1;
+            let (node, l, r_end) = stack[sp];
+            if r_end - l == 1 {
+                scanned += 1;
+                if scanned > MAX_ACTIVE_SLOT_SCAN {
+                    return false;
+                }
+                if !scratch.flat_matched[l] {
+                    let (_, pi_u, si_u) = scratch.placed_by_node[l];
+                    let slot = page_at(pi_u as usize).cohort_layout[si_u as usize];
+                    if rect_contains(slot.rect, r) {
+                        let span = i64::from(slot.rect[2]) + i64::from(slot.rect[3]);
+                        if best.is_none_or(|(_, bs, bp, bsi)| (span, pi_u, si_u) < (bs, bp, bsi)) {
+                            best = Some((l, span, pi_u, si_u));
+                        }
+                    }
+                }
+                continue;
+            }
+            let mid = l.midpoint(r_end);
+            if mid < hi && scratch.slot_max_end[node * 2 + 1] >= rp1 {
+                stack[sp] = (node * 2 + 1, mid, r_end);
+                sp += 1;
+            }
+            if scratch.slot_max_end[node * 2] >= rp1 {
+                stack[sp] = (node * 2, l, mid);
+                sp += 1;
+            }
+        }
+        let Some((pos, _, pi_u, si_u)) = best else {
+            return false;
+        };
+        scratch.flat_matched[pos] = true;
+        let pi = pi_u as usize;
+        let slot = page_at(pi).cohort_layout[si_u as usize];
+        pages[pi].tiles.push(PackedTile {
+            layer_index,
+            atlas_pos: slot.atlas_pos,
+            size: slot.size,
+            capture_rect: slot.rect,
+            sub_offset: [(r[0] - slot.rect[0]) as u32, (r[1] - slot.rect[1]) as u32],
+            sub_size: [r[2] as u32, r[3] as u32],
+        });
+    }
+    true
+}
 
 /// Read-only view of one candidate depth-0 atlas page's cohort layout, captured tiles, and
 /// physical texture bounds.
@@ -98,10 +218,11 @@ impl BlurAtlasScratch {
     }
 }
 
-/// Attempts cohort-backed stable layout reuse across `page_count` depth-0 pages using `O(C log C)`
-/// sorted `(node_id, cohort_idx)` lookups and pooled scratch buffers. On any mismatch or `1.25×`
-/// shrink-budget breach, recycles speculative pages back to `scratch.plan_pages_pool` and returns
-/// `false` (fail-closed).
+/// Attempts cohort-backed stable layout reuse across `page_count` depth-0 pages in strict worst-case
+/// `O(C log C)` time using pooled scratch buffers. Fails closed (recycling any speculative pages
+/// back to `scratch.plan_pages_pool` and returning `false`) on any mismatch, `1.25×` shrink-budget
+/// breach, equal-`node_id` run longer than [`MAX_DUPLICATE_NODE_ID_RUN`], or active-layer overlap
+/// exceeding [`MAX_ACTIVE_SLOT_SCAN`].
 pub(in super::super) fn try_reuse_depth0_cohort<'a>(
     page_count: usize,
     page_at: impl Fn(usize) -> Depth0PageView<'a>,
@@ -116,55 +237,19 @@ pub(in super::super) fn try_reuse_depth0_cohort<'a>(
     if active.len() > total_slots {
         return false;
     }
-    for _ in 0..page_count {
-        pages.push(scratch.take_page());
-    }
 
-    // Active layers carry only geometric rects (no `node_id`), so index all placed slots once in
-    // the scratch-pooled containment BVH keyed by `(w + h, flat_index)` for exact min-slack,
-    // earliest-`(pi, si)` matching without an `O(A * C)` scan.
-    if !active.is_empty() {
-        scratch.placed_slots.clear();
-        scratch.placed_slots.reserve(total_slots);
-        let mut flat = 0u32;
-        for pi in 0..page_count {
-            for (si, slot) in page_at(pi).cohort_layout.iter().enumerate() {
-                let span = i64::from(slot.rect[2]) + i64::from(slot.rect[3]);
-                scratch.placed_slots.push(PlacedSlot::from_rect(slot.rect, span, flat, pi as u32, si as u32));
-                flat += 1;
-            }
-        }
-        rebuild_slot_bvh(&mut scratch.placed_slots, &mut scratch.slot_bvh);
-        for &(layer_index, r) in active {
-            let Some(leaf_idx) = query_slot_bvh(&scratch.slot_bvh, r) else {
-                recycle_tail(pages, base, &mut scratch.plan_pages_pool);
-                return false;
-            };
-            let entry = scratch.placed_slots[scratch.slot_bvh[leaf_idx as usize].right as usize];
-            remove_bvh_leaf(&mut scratch.slot_bvh, leaf_idx);
-            let pi = entry.page as usize;
-            let slot = page_at(pi).cohort_layout[entry.slot as usize];
-            pages[base + pi].tiles.push(PackedTile {
-                layer_index,
-                atlas_pos: slot.atlas_pos,
-                size: slot.size,
-                capture_rect: slot.rect,
-                sub_offset: [(r[0] - slot.rect[0]) as u32, (r[1] - slot.rect[1]) as u32],
-                sub_size: [r[2] as u32, r[3] as u32],
-            });
-        }
-    }
-
-    // Index `cohort` by `(node_id, ci)` and placed slots by `(node_id, page_pos, slot_idx)` so
-    // every cohort entry resolves its earliest `(page_pos, slot_idx)` containing slot via sorted
-    // merge (using `slot_bvh` keyed by run rank when duplicate `node_id`s appear on both sides to
-    // avoid `O(k^2)` rescanning).
+    // Index `cohort` by `(node_id, ci)` and placed slots by `(node_id, page_pos, slot_idx)`.
+    // Real frames carry unique `node_id`s; fail closed immediately if either side has a contiguous
+    // duplicate run longer than `MAX_DUPLICATE_NODE_ID_RUN` so every remaining run scan is `O(1)`.
     scratch.cohort_by_node.clear();
     scratch.cohort_by_node.reserve(cohort.len());
     for (ci, cs) in cohort.iter().enumerate() {
         scratch.cohort_by_node.push((cs.node_id, ci));
     }
     scratch.cohort_by_node.sort_unstable();
+    if has_oversized_node_id_run(&scratch.cohort_by_node, |&(nid, _)| nid) {
+        return false;
+    }
 
     scratch.placed_by_node.clear();
     scratch.placed_by_node.reserve(total_slots);
@@ -174,6 +259,9 @@ pub(in super::super) fn try_reuse_depth0_cohort<'a>(
         }
     }
     scratch.placed_by_node.sort_unstable();
+    if has_oversized_node_id_run(&scratch.placed_by_node, |&(nid, _, _)| nid) {
+        return false;
+    }
 
     scratch.per_page_reserved.clear();
     scratch.per_page_reserved.resize(page_count, 0);
@@ -189,34 +277,25 @@ pub(in super::super) fn try_reuse_depth0_cohort<'a>(
         }
         p_start += scratch.placed_by_node[p_start..].partition_point(|&(pn, _, _)| pn < nid);
         if p_start == scratch.placed_by_node.len() || scratch.placed_by_node[p_start].0 != nid {
-            recycle_tail(pages, base, &mut scratch.plan_pages_pool);
             return false;
         }
         let mut p_end = p_start + 1;
         while p_end < scratch.placed_by_node.len() && scratch.placed_by_node[p_end].0 == nid {
             p_end += 1;
         }
-        let (c_len, p_len) = (c_end - c_start, p_end - p_start);
-        if p_len == 1 {
-            let (_, pi_u, si_u) = scratch.placed_by_node[p_start];
-            let pi = pi_u as usize;
-            let placed = page_at(pi).cohort_layout[si_u as usize];
-            if scratch.cohort_by_node[c_start..c_end]
+        debug_assert!(c_end - c_start <= MAX_DUPLICATE_NODE_ID_RUN);
+        debug_assert!(p_end - p_start <= MAX_DUPLICATE_NODE_ID_RUN);
+        for &(_, ci) in &scratch.cohort_by_node[c_start..c_end] {
+            let cs_rect = cohort[ci].rect;
+            let Some(&(_, pi_u, si_u)) = scratch.placed_by_node[p_start..p_end]
                 .iter()
-                .any(|&(_, ci)| !rect_contains(placed.rect, cohort[ci].rect))
-            {
-                recycle_tail(pages, base, &mut scratch.plan_pages_pool);
-                return false;
-            }
-            let add_area = padded_tile_area(placed.size).saturating_mul(c_len as u64);
-            scratch.per_page_reserved[pi] = scratch.per_page_reserved[pi].saturating_add(add_area);
-            scratch.per_page_live[pi] += c_len;
-        } else if c_len == 1 {
-            let cs = cohort[scratch.cohort_by_node[c_start].1];
-            let Some(&(_, pi_u, si_u)) = scratch.placed_by_node[p_start..p_end].iter().find(|&&(_, pi_u, si_u)| {
-                rect_contains(page_at(pi_u as usize).cohort_layout[si_u as usize].rect, cs.rect)
-            }) else {
-                recycle_tail(pages, base, &mut scratch.plan_pages_pool);
+                .find(|&&(_, pi_u, si_u)| {
+                    rect_contains(
+                        page_at(pi_u as usize).cohort_layout[si_u as usize].rect,
+                        cs_rect,
+                    )
+                })
+            else {
                 return false;
             };
             let pi = pi_u as usize;
@@ -224,26 +303,6 @@ pub(in super::super) fn try_reuse_depth0_cohort<'a>(
             scratch.per_page_reserved[pi] =
                 scratch.per_page_reserved[pi].saturating_add(padded_tile_area(placed.size));
             scratch.per_page_live[pi] += 1;
-        } else {
-            scratch.placed_slots.clear();
-            scratch.placed_slots.reserve(p_len);
-            for (rank, &(_, pi_u, si_u)) in scratch.placed_by_node[p_start..p_end].iter().enumerate() {
-                let placed = page_at(pi_u as usize).cohort_layout[si_u as usize];
-                scratch.placed_slots.push(PlacedSlot::from_rect(placed.rect, 0, rank as u32, pi_u, si_u));
-            }
-            rebuild_slot_bvh(&mut scratch.placed_slots, &mut scratch.slot_bvh);
-            for &(_, ci) in &scratch.cohort_by_node[c_start..c_end] {
-                let Some(leaf_idx) = query_slot_bvh(&scratch.slot_bvh, cohort[ci].rect) else {
-                    recycle_tail(pages, base, &mut scratch.plan_pages_pool);
-                    return false;
-                };
-                let entry = scratch.placed_slots[scratch.slot_bvh[leaf_idx as usize].right as usize];
-                let pi = entry.page as usize;
-                let placed = page_at(pi).cohort_layout[entry.slot as usize];
-                scratch.per_page_reserved[pi] =
-                    scratch.per_page_reserved[pi].saturating_add(padded_tile_area(placed.size));
-                scratch.per_page_live[pi] += 1;
-            }
         }
         (c_start, p_start) = (c_end, p_end);
     }
@@ -254,7 +313,6 @@ pub(in super::super) fn try_reuse_depth0_cohort<'a>(
         let view = page_at(pi);
         let have_tex = view.tex_size;
         if have_tex[0] > atlas_max_dim || have_tex[1] > atlas_max_dim {
-            recycle_tail(pages, base, &mut scratch.plan_pages_pool);
             return false;
         }
         let reserved = scratch.per_page_reserved[pi];
@@ -263,12 +321,25 @@ pub(in super::super) fn try_reuse_depth0_cohort<'a>(
         if !unchanged_cohort
             && area_u64(have_tex).saturating_mul(4) > reserved.saturating_mul(5)
         {
-            recycle_tail(pages, base, &mut scratch.plan_pages_pool);
             return false;
         }
+    }
+
+    for _ in 0..page_count {
+        pages.push(scratch.take_page());
+    }
+    if !active.is_empty()
+        && !match_active_slots(active, total_slots, &page_at, scratch, &mut pages[base..])
+    {
+        recycle_tail(pages, base, &mut scratch.plan_pages_pool);
+        return false;
+    }
+
+    for pi in 0..page_count {
         if pages[base + pi].tiles.is_empty() && scratch.per_page_live[pi] == 0 {
             continue;
         }
+        let view = page_at(pi);
         let dst = &mut pages[base + pi];
         dst.tiles.sort_unstable_by_key(|t| t.layer_index);
         dst.cohort_slots.clear();
@@ -288,7 +359,7 @@ pub(in super::super) fn try_reuse_depth0_cohort<'a>(
         }
         dst.depth = 0;
         dst.size = view.active_size;
-        dst.reserved_padded_area = reserved;
+        dst.reserved_padded_area = scratch.per_page_reserved[pi];
     }
     retain_non_empty_pages(pages, base, &mut scratch.plan_pages_pool);
     pages.len() > base

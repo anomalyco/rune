@@ -11,10 +11,9 @@ use super::pack::{
     GUTTER, area_u64, bucket_dim, emit_one_page_into, measure_one_page, pack_depth_pages,
     pack_depth_pages_into, pack_reduced_layout, pack_reduced_layout_into, padded_tile_area,
 };
-use super::plan::bvh::{PlacedSlot, SlotBvhNode};
 use super::plan::reuse::{
-    Depth0PageView, MAX_POOLED_PLAN_PAGES, pack_depth0_with_cohort_into, try_reuse_depth0_cohort,
-    try_reuse_depth0_pages_into,
+    Depth0PageView, MAX_DUPLICATE_NODE_ID_RUN, MAX_POOLED_PLAN_PAGES, pack_depth0_with_cohort_into,
+    try_reuse_depth0_cohort, try_reuse_depth0_pages_into,
 };
 use super::plan::{finalize_packed_range, has_blur_atlas_candidate};
 use super::{
@@ -657,8 +656,7 @@ fn cohort_256_reuse_and_scratch_accounting_zero_growth_and_clean_release() {
     let plan_ptr = scratch.recycled_plan_vec.as_ptr();
     let cohort_idx_ptr = scratch.cohort_by_node.as_ptr();
     let placed_idx_ptr = scratch.placed_by_node.as_ptr();
-    let placed_slots_ptr = scratch.placed_slots.as_ptr();
-    let slot_bvh_ptr = scratch.slot_bvh.as_ptr();
+    let slot_max_end_ptr = scratch.slot_max_end.as_ptr();
     let first_tile_ptr = scratch.plan_pages_pool[0].tiles.as_ptr();
     for _ in 0..64 {
         let mut pages = scratch.take_plan_vec();
@@ -668,8 +666,7 @@ fn cohort_256_reuse_and_scratch_accounting_zero_growth_and_clean_release() {
         assert_eq!(scratch.recycled_plan_vec.as_ptr(), plan_ptr);
         assert_eq!(scratch.cohort_by_node.as_ptr(), cohort_idx_ptr);
         assert_eq!(scratch.placed_by_node.as_ptr(), placed_idx_ptr);
-        assert_eq!(scratch.placed_slots.as_ptr(), placed_slots_ptr);
-        assert_eq!(scratch.slot_bvh.as_ptr(), slot_bvh_ptr);
+        assert_eq!(scratch.slot_max_end.as_ptr(), slot_max_end_ptr);
         assert_eq!(scratch.plan_pages_pool[0].tiles.as_ptr(), first_tile_ptr);
     }
 
@@ -713,53 +710,28 @@ fn cohort_256_reuse_and_scratch_accounting_zero_growth_and_clean_release() {
 
     // Pool cap retains at most MAX_POOLED_PLAN_PAGES (16) cleared shells with retained inner capacity.
     let mut cap_scratch = BlurAtlasScratch::default();
-    let burst: Vec<PackedPage> = (0..24)
-        .map(|i| PackedPage {
-            depth: 1,
-            size: [64, 64],
-            reserved_padded_area: 4225,
-            tiles: vec![PackedTile {
-                layer_index: i,
-                atlas_pos: [0, 0],
-                size: [64, 64],
-                capture_rect: [0, 0, 64, 64],
-                sub_offset: [0, 0],
-                sub_size: [64, 64],
-            }],
-            cohort_slots: vec![dup_layout[0]],
-            reduced_tiles: vec![(0, [0, 0], [32, 32])],
-            ..Default::default()
-        })
-        .collect();
+    let burst: Vec<PackedPage> = (0..24).map(|i| PackedPage {
+        depth: 1, size: [64, 64], reserved_padded_area: 4225,
+        tiles: vec![PackedTile { layer_index: i, atlas_pos: [0, 0], size: [64, 64], capture_rect: [0, 0, 64, 64], sub_offset: [0, 0], sub_size: [64, 64] }],
+        cohort_slots: vec![dup_layout[0]], reduced_tiles: vec![(0, [0, 0], [32, 32])], ..Default::default()
+    }).collect();
     cap_scratch.recycle_plan(BlurAtlasPlan { pages: burst });
     assert_eq!(cap_scratch.plan_pages_pool.len(), MAX_POOLED_PLAN_PAGES);
-    assert!(cap_scratch.plan_pages_pool.iter().all(|p| {
-        p.tiles.is_empty()
-            && p.cohort_slots.is_empty()
-            && p.reduced_tiles.is_empty()
-            && p.tiles.capacity() > 0
-            && p.cohort_slots.capacity() > 0
-            && p.reduced_tiles.capacity() > 0
-    }));
+    assert!(cap_scratch.plan_pages_pool.iter().all(|p| p.tiles.is_empty() && p.cohort_slots.is_empty()
+        && p.reduced_tiles.is_empty() && p.tiles.capacity() > 0 && p.cohort_slots.capacity() > 0
+        && p.reduced_tiles.capacity() > 0));
 
     // Exact `heap_bytes()` accounting for every new scratch buffer + inner `PackedPage` capacities,
     // plus clean zeroing on `release_targets()` and `Layers::cpu_heap_bytes()`.
     let mut layers = Layers::default();
     let s = &mut layers.blur_atlas.scratch;
     assert_eq!(s.heap_bytes(), 0);
-    s.pack_inputs.reserve_exact(3);
-    s.pack_sort.reserve_exact(5);
-    s.pack_keep.reserve_exact(7);
-    s.pack_tiles.reserve_exact(2);
-    s.depth0_page_indices.reserve_exact(4);
-    s.flat_matched.reserve_exact(11);
-    s.per_page_reserved.reserve_exact(8);
-    s.per_page_live.reserve_exact(9);
-    s.cohort_by_node.reserve_exact(10);
-    s.placed_by_node.reserve_exact(6);
-    s.placed_slots.reserve_exact(19);
-    s.slot_bvh.reserve_exact(21);
-    s.active_meta.reserve_exact(12);
+    s.pack_inputs.reserve_exact(3); s.pack_sort.reserve_exact(5);
+    s.pack_keep.reserve_exact(7); s.pack_tiles.reserve_exact(2);
+    s.depth0_page_indices.reserve_exact(4); s.flat_matched.reserve_exact(11);
+    s.per_page_reserved.reserve_exact(8); s.per_page_live.reserve_exact(9);
+    s.cohort_by_node.reserve_exact(10); s.placed_by_node.reserve_exact(6);
+    s.slot_max_end.reserve_exact(19); s.active_meta.reserve_exact(12);
     let make_page = |a, b, c| {
         let mut p = PackedPage::default();
         p.tiles.reserve_exact(a);
@@ -786,8 +758,7 @@ fn cohort_256_reuse_and_scratch_accounting_zero_growth_and_clean_release() {
         + s.per_page_live.capacity() * size_of::<usize>()
         + s.cohort_by_node.capacity() * size_of::<(u64, usize)>()
         + s.placed_by_node.capacity() * size_of::<(u64, u32, u32)>()
-        + s.placed_slots.capacity() * size_of::<PlacedSlot>()
-        + s.slot_bvh.capacity() * size_of::<SlotBvhNode>()
+        + s.slot_max_end.capacity() * size_of::<i32>()
         + s.active_meta.capacity() * size_of::<(usize, [i32; 4], [i32; 4], Option<(u64, bool)>)>()
         + s.plan_pages_pool.capacity() * size_of::<PackedPage>()
         + s.recycled_plan_vec.capacity() * size_of::<PackedPage>()
@@ -799,13 +770,9 @@ fn cohort_256_reuse_and_scratch_accounting_zero_growth_and_clean_release() {
     assert_eq!(layers.cpu_heap_bytes(), expected_bytes);
 
     layers.blur_atlas.release_targets();
-    assert_eq!(layers.blur_atlas.scratch.heap_bytes(), 0);
-    assert_eq!(layers.blur_atlas.scratch.plan_pages_pool.capacity(), 0);
-    assert_eq!(layers.blur_atlas.scratch.recycled_plan_vec.capacity(), 0);
-    assert_eq!(layers.blur_atlas.scratch.split_reduced_out.capacity(), 0);
-    assert_eq!(layers.blur_atlas.scratch.placed_by_node.capacity(), 0);
-    assert_eq!(layers.blur_atlas.scratch.placed_slots.capacity(), 0);
-    assert_eq!(layers.blur_atlas.scratch.slot_bvh.capacity(), 0);
+    let s = &layers.blur_atlas.scratch;
+    assert_eq!((s.heap_bytes(), s.plan_pages_pool.capacity(), s.recycled_plan_vec.capacity()), (0, 0, 0));
+    assert_eq!((s.split_reduced_out.capacity(), s.placed_by_node.capacity(), s.slot_max_end.capacity()), (0, 0, 0));
     assert_eq!(layers.cpu_heap_bytes(), 0);
 }
 
@@ -822,7 +789,7 @@ fn page_view<'a>(sz: [u32; 2], cohort_layout: &'a [CohortSlotPlacement], occupie
 }
 
 #[test]
-fn cohort_reuse_bvh_matches_brute_force_and_handles_duplicate_node_ids() {
+fn cohort_reuse_matches_brute_force_and_caps_duplicate_node_ids() {
     let contains = |o: [i32; 4], i: [i32; 4]| {
         i[0] >= o[0] && i[1] >= o[1]
             && i[0].saturating_add(i[2]) <= o[0].saturating_add(o[2])
@@ -890,19 +857,20 @@ fn cohort_reuse_bvh_matches_brute_force_and_handles_duplicate_node_ids() {
         scratch.recycle_plan(BlurAtlasPlan { pages });
     }
 
-    // 256 duplicate `node_id`s across 2 pages in reverse order stay exact and zero-growth.
+    // Equal-`node_id` runs at `MAX_DUPLICATE_NODE_ID_RUN` (16) across 2 pages stay exact & zero-growth.
+    let half = MAX_DUPLICATE_NODE_ID_RUN / 2;
     let dup_in: [Vec<CohortSlotPlacement>; 2] = std::array::from_fn(|pi| {
-        (0..128usize).map(|si| placed_slot(7, [((pi * 128 + si) as i32) * 100, 0, 80, 40], [(si * 81) as u32, 0])).collect()
+        (0..half).map(|si| placed_slot(7, [((pi * half + si) as i32) * 100, 0, 80, 40], [(si * 81) as u32, 0])).collect()
     });
-    let dup_cohort: Vec<BlurCohortSlot> = (0..256usize).rev()
-        .map(|i| cohort_slot(7, [(i as i32) * 100 + 2, 2, 76, 36], i == 255))
+    let dup_cohort: Vec<BlurCohortSlot> = (0..MAX_DUPLICATE_NODE_ID_RUN).rev()
+        .map(|i| cohort_slot(7, [(i as i32) * 100 + 2, 2, 76, 36], i + 1 == MAX_DUPLICATE_NODE_ID_RUN))
         .collect();
-    let dup_view = |pi: usize| page_view([2048, 2048], &dup_in[pi], &[]);
+    let dup_view = |pi: usize| page_view([1024, 128], &dup_in[pi], &[]);
     for _ in 0..2 {
         let mut pages = scratch.take_plan_vec();
         assert!(try_reuse_depth0_cohort(2, dup_view, &[], &dup_cohort, 8192, &mut scratch, &mut pages));
         assert_eq!((pages.len(), pages[0].reserved_padded_area, pages[1].reserved_padded_area),
-            (2, 128 * padded_tile_area([80, 40]), 128 * padded_tile_area([80, 40])));
+            (2, half as u64 * padded_tile_area([80, 40]), half as u64 * padded_tile_area([80, 40])));
         assert!(pages.iter().flat_map(|p| &p.cohort_slots).all(|s| s.needs_direct_scratch));
         scratch.recycle_plan(BlurAtlasPlan { pages });
     }
@@ -913,6 +881,33 @@ fn cohort_reuse_bvh_matches_brute_force_and_handles_duplicate_node_ids() {
         scratch.recycle_plan(BlurAtlasPlan { pages });
         assert_eq!(scratch.heap_bytes(), base_bytes);
     }
+
+    // 256 same-`node_id` overlapping slots (and `MAX + 1` on either side) fail closed in bounded visits.
+    let ov_in: [Vec<CohortSlotPlacement>; 2] = std::array::from_fn(|pi| {
+        (0..128usize).map(|si| placed_slot(7, [0, 0, 80 + si as i32, 80], [(si * 81) as u32, pi as u32])).collect()
+    });
+    let ov_cohort: Vec<BlurCohortSlot> = (0..256).map(|_| cohort_slot(7, [4, 4, 60, 60], false)).collect();
+    let ov_active: Vec<(usize, [i32; 4])> = (0..256).map(|i| (i, [4, 4, 60, 60])).collect();
+    let (visits, pool_n, mut pages) = (std::cell::Cell::new(0usize), scratch.plan_pages_pool.len(), scratch.take_plan_vec());
+    let ov_view = |pi: usize| { visits.set(visits.get() + 1); page_view([2048, 2048], &ov_in[pi], &[]) };
+    assert!(!try_reuse_depth0_cohort(2, ov_view, &ov_active, &ov_cohort, 8192, &mut scratch, &mut pages));
+    assert!(pages.is_empty() && scratch.plan_pages_pool.len() == pool_n && visits.get() <= 4);
+    visits.set(0);
+    assert!(!try_reuse_depth0_cohort(2, ov_view, &ov_active[..1], &ov_cohort[..1], 8192, &mut scratch, &mut pages));
+    assert!(pages.is_empty() && scratch.plan_pages_pool.len() == pool_n && visits.get() <= 4);
+    assert!(!try_reuse_depth0_cohort(1, |_| page_view([2048, 2048], &ov_in[0][..MAX_DUPLICATE_NODE_ID_RUN + 1], &[]), &[], &ov_cohort[..1], 8192, &mut scratch, &mut pages));
+    assert!(!try_reuse_depth0_cohort(1, |_| page_view([2048, 2048], &ov_in[0][..1], &[]), &[], &ov_cohort[..MAX_DUPLICATE_NODE_ID_RUN + 1], 8192, &mut scratch, &mut pages));
+    // 256 unique-`node_id` overlapping active slots fail closed; 1 wide backdrop + 255 disjoint still reuse.
+    let u_ov: Vec<_> = (1..=256u64).map(|id| placed_slot(id, [0, 0, 80, 80], [0, 0])).collect();
+    let u_coh: Vec<_> = (1..=256u64).map(|id| cohort_slot(id, [4, 4, 60, 60], false)).collect();
+    assert!(!try_reuse_depth0_cohort(1, |_| page_view([2048, 2048], &u_ov, &[]), &ov_active, &u_coh, 8192, &mut scratch, &mut pages));
+    assert!(pages.is_empty() && scratch.plan_pages_pool.len() == pool_n);
+    let mix_p: Vec<_> = (0..256usize).map(|i| placed_slot(i as u64 + 1, if i == 0 { [0, 0, 52000, 100] } else { [i as i32 * 200, 0, 120, 60] }, [0, 0])).collect();
+    let mix_c: Vec<_> = mix_p.iter().map(|p| cohort_slot(p.node_id, p.rect, false)).collect();
+    let mix_a: Vec<_> = (0..256usize).map(|i| (i, if i == 0 { [10, 10, 51000, 80] } else { [i as i32 * 200 + 4, 4, 112, 52] })).collect();
+    assert!(try_reuse_depth0_cohort(1, |_| page_view([2048, 2048], &mix_p, &[]), &mix_a, &mix_c, 8192, &mut scratch, &mut pages));
+    assert_eq!((pages[0].tiles.len(), pages[0].tiles[0].capture_rect, pages[0].tiles[128].capture_rect), (256, [0, 0, 52000, 100], [25600, 0, 120, 60]));
+    scratch.recycle_plan(BlurAtlasPlan { pages });
 
     // Multiplicity branches: p_len=1/c_len=2, p_len=2/c_len=1, and p_len=2/c_len=2 (earliest slot wins).
     let one = [placed_slot(7, [0, 0, 40, 40], [0, 0])];
