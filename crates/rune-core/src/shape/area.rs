@@ -4,9 +4,7 @@
 use std::sync::Arc;
 
 use super::planar::{is_filled, winding_number};
-#[cfg(any(feature = "json", test))]
-use super::{rounded_rect_points, triangulate};
-use super::{FillRule, Path, triangulate_compound};
+use super::{FillRule, Path, rounded_rect_points, triangulate, triangulate_compound};
 
 /// Every subpath of a [`Path`] filled as one region under a [`FillRule`]: an outline with holes,
 /// a group of islands, contours that cross. It is triangulated once, by [`Area::new`]; clones
@@ -86,8 +84,8 @@ impl Area {
     /// Builds a pre-triangulated rounded rectangle directly from `rect = [x, y, w, h]` and
     /// `radii = [tl, tr, br, bl]`, skipping compound intersection checks and preserving the exact
     /// rectangle for axis-aligned positive SDF fast paths.
-    #[cfg(any(feature = "json", test))]
-    pub(crate) fn from_rounded_rect(rect: [f32; 4], radii: [f32; 4], rule: FillRule) -> Area {
+    #[doc(hidden)]
+    pub fn from_rounded_rect(rect: [f32; 4], radii: [f32; 4], rule: FillRule) -> Area {
         let [x, y, w, h] = rect;
         if !(w > 0.0
             && h > 0.0
@@ -106,8 +104,8 @@ impl Area {
     /// `rounded_rect_points(rect, radii)`), skipping duplicate flattening and compound
     /// intersection checks while preserving the exact rectangle for axis-aligned positive SDF fast
     /// paths.
-    #[cfg(any(feature = "json", test))]
-    pub(crate) fn from_rounded_rect_points(
+    #[doc(hidden)]
+    pub fn from_rounded_rect_points(
         rect: [f32; 4],
         radii: [f32; 4],
         pts: Vec<[f32; 2]>,
@@ -139,12 +137,13 @@ impl Area {
         }))
     }
 
-    pub(crate) fn rounded_rect(&self) -> Option<([f32; 4], [f32; 4])> {
+    #[doc(hidden)]
+    pub fn rounded_rect(&self) -> Option<([f32; 4], [f32; 4])> {
         self.0.rect
     }
 
-    #[cfg(any(feature = "json", test))]
-    pub(crate) fn vertex_count(&self) -> usize {
+    #[doc(hidden)]
+    pub fn vertex_count(&self) -> usize {
         self.0
             .contours
             .iter()
@@ -153,8 +152,8 @@ impl Area {
             .max(self.0.verts.len())
     }
 
-    #[cfg(any(feature = "json", test))]
-    pub(crate) fn ptr_id(&self) -> usize {
+    #[doc(hidden)]
+    pub fn ptr_id(&self) -> usize {
         Arc::as_ptr(&self.0).addr()
     }
 
@@ -168,7 +167,8 @@ impl Area {
         self.0.tris.is_empty()
     }
 
-    pub(crate) fn retained_bytes(&self) -> usize {
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
         let inner = &*self.0;
         let contours_inner: usize = inner
             .contours

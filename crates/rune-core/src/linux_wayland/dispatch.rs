@@ -11,10 +11,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::fx::FxHashMap;
-
 use super::backend::{Backend, ProxyUserData};
 use super::ffi::{RUNE_MANAGED, WlArgument, WlMessage, WlProxy};
+use super::fx::FxHashMap;
 use super::types::{
     ANONYMOUS_INTERFACE, Arg, ArgType, Interface, ObjectId, RawMessage, UninitObjectData,
     same_interface,

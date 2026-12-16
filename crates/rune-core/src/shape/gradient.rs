@@ -317,7 +317,8 @@ impl Gradient {
     }
 
     /// Constructs a gradient from a pre-validated [`GradientKind`] and raw stop list.
-    pub(crate) fn from_kind_and_stops(kind: GradientKind, stops: &[(f32, Color)]) -> Gradient {
+    #[doc(hidden)]
+    pub fn from_kind_and_stops(kind: GradientKind, stops: &[(f32, Color)]) -> Gradient {
         Gradient { kind, stops: normalize_stops(stops) }
     }
 

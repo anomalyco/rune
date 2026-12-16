@@ -28,8 +28,7 @@ pub use diagram::{
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
 pub use path::{Path, PathSample};
 #[doc(hidden)]
-pub use path::PathSampler;
-pub(crate) use path::Subpath;
+pub use path::{PathSampler, Subpath};
 pub use stroke::{
     DEFAULT_MITER_LIMIT, LineJoin, MAX_MITER_LIMIT, MAX_STROKE_COORD, MAX_STROKE_DASH_ARRAY,
     MAX_STROKE_DASH_SEGMENTS, MAX_STROKE_DASH_VALUE, MAX_STROKE_SPAN, MAX_STROKE_WIDTH,
@@ -132,7 +131,8 @@ const _: () = assert!(std::mem::size_of::<Op>() == 48);
 
 impl Op {
     #[inline]
-    pub(crate) fn rect_with_radii(rect: [f32; 4], radii: [f32; 4], color: Color) -> Self {
+    #[doc(hidden)]
+    pub fn rect_with_radii(rect: [f32; 4], radii: [f32; 4], color: Color) -> Self {
         if radii[0] == radii[1] && radii[0] == radii[2] && radii[0] == radii[3] {
             Self::Rect { rect, radius: radii[0], color }
         } else {
@@ -681,7 +681,8 @@ pub const DRAW_RAMP: f32 = 8.0;
 const TOLERANCE: f32 = 0.1;
 
 /// The polyline `points` from `from` to `to` along its length (`from` < `to`).
-pub(crate) fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
+#[doc(hidden)]
+pub fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
     let lerp = |a: [f32; 2], b: [f32; 2], at: f32, d: f32| {
         let k = if d > 0.0 { (at / d).clamp(0.0, 1.0) } else { 0.0 };
         [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
@@ -705,7 +706,8 @@ pub(crate) fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
     out
 }
 
-pub(crate) fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+#[doc(hidden)]
+pub fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     (dx * dx + dy * dy).sqrt()
 }

@@ -9,13 +9,12 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::fx::FxHashSet;
-
 use super::dispatch::{raw_dispatcher, register_live_proxy, unregister_live_proxy, with_active_backend};
 use super::marshal::{MAX_SEND_ARGS, MAX_SEND_ARRAYS, pack_and_validate_args};
 use super::ffi::{
     RUNE_MANAGED, WaylandLib, WlArgument, WlArray, WlDisplay, WlEventQueue, WlProxy,
 };
+use super::fx::FxHashSet;
 use super::proto::all::wl_display::WL_DISPLAY_DESC;
 use super::types::{
     ANONYMOUS_INTERFACE, ArgType, ConnectError, DumbObjectData, Interface, MessageDesc, SendArg,

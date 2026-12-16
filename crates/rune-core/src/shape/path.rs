@@ -10,10 +10,11 @@ const MAX_ARC_SEGMENTS: usize = 4096;
 /// Chord-error tolerance (in path units) when flattening circular arcs in [`Path::arc`].
 const ARC_CHORD_TOLERANCE: f64 = 0.25;
 
+#[doc(hidden)]
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Subpath {
-    pub(crate) points: Vec<[f32; 2]>,
-    pub(crate) closed: bool,
+pub struct Subpath {
+    pub points: Vec<[f32; 2]>,
+    pub closed: bool,
 }
 
 /// A point and unit forward tangent sampled along a [`Path`].
@@ -90,7 +91,8 @@ impl PathSampler {
 /// [`Shape`](super::Shape) and text-on-a-path layout.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Path {
-    pub(crate) subpaths: Vec<Subpath>,
+    #[doc(hidden)]
+    pub subpaths: Vec<Subpath>,
 }
 
 impl Path {

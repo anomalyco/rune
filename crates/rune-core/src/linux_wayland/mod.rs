@@ -322,5 +322,76 @@ pub mod plasma {
     }
 }
 
+/// Compact `FxHasher` subset matching `rune_core::fx` so `linux_wayland` has zero `rune-core` deps.
+mod fx {
+    use std::collections::{HashMap, HashSet};
+    use std::hash::{BuildHasherDefault, Hasher};
+
+    #[cfg(target_pointer_width = "64")]
+    const MULTIPLIER: usize = 0xf135_7aea_2e62_a9c5;
+    #[cfg(target_pointer_width = "32")]
+    const MULTIPLIER: usize = 0x93d7_65dd;
+    #[cfg(target_pointer_width = "64")]
+    const ROTATE: u32 = 26;
+    #[cfg(target_pointer_width = "32")]
+    const ROTATE: u32 = 15;
+
+    pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+    pub(super) type FxHashSet<V> = HashSet<V, BuildHasherDefault<FxHasher>>;
+
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct FxHasher {
+        hash: usize,
+    }
+
+    impl FxHasher {
+        #[inline]
+        fn add_to_hash(&mut self, i: usize) {
+            self.hash = self.hash.wrapping_add(i).wrapping_mul(MULTIPLIER);
+        }
+    }
+
+    impl Hasher for FxHasher {
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.add_to_hash(usize::from(b));
+            }
+        }
+
+        #[inline]
+        fn write_u8(&mut self, i: u8) {
+            self.add_to_hash(usize::from(i));
+        }
+
+        #[inline]
+        fn write_u16(&mut self, i: u16) {
+            self.add_to_hash(usize::from(i));
+        }
+
+        #[inline]
+        fn write_u32(&mut self, i: u32) {
+            self.add_to_hash(i as usize);
+        }
+
+        #[inline]
+        fn write_u64(&mut self, i: u64) {
+            self.add_to_hash(i as usize);
+            #[cfg(target_pointer_width = "32")]
+            self.add_to_hash((i >> 32) as usize);
+        }
+
+        #[inline]
+        fn write_usize(&mut self, i: usize) {
+            self.add_to_hash(i);
+        }
+
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.hash.rotate_left(ROTATE) as u64
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

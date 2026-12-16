@@ -249,18 +249,18 @@ impl Connection {
     /// Connects using `WAYLAND_SOCKET` or `WAYLAND_DISPLAY` + `XDG_RUNTIME_DIR` (matching
     /// `wayland-client`: never falls back to `wayland-0` when `WAYLAND_DISPLAY` is unset).
     pub fn connect_to_env() -> Result<Self, ConnectError> {
-        if crate::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty()) {
+        if std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty()) {
             let backend = Backend::connect_default_socket()?;
             return Ok(Self { backend });
         }
-        let socket_name = crate::env::var_os("WAYLAND_DISPLAY")
+        let socket_name = std::env::var_os("WAYLAND_DISPLAY")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .ok_or(ConnectError::NoCompositor)?;
         let socket_path = if socket_name.is_absolute() {
             socket_name
         } else {
-            let mut dir = crate::env::var_os("XDG_RUNTIME_DIR")
+            let mut dir = std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .ok_or(ConnectError::NoCompositor)?;
             if !dir.is_absolute() {

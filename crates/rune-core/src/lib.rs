@@ -116,8 +116,6 @@ pub use color::oklcha;
 pub use color::oklcha_mapped;
 pub use color::oklcha_wide;
 pub use color_matrix::ColorMatrix;
-#[doc(hidden)]
-pub use vector::lottie::deflate;
 pub use diagnostic::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, clear_diagnostic_hook, on_diagnostic, tap_diagnostics};
 pub use fx::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 pub use gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
