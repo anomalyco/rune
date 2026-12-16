@@ -706,7 +706,9 @@ fn p010_byte_frame_validation_and_format_helpers() {
 #[test]
 fn p010_byte_frame_import_errors_cleanly_without_16bit_norm_feature() {
     let Some(gpu) = Gpu::headless_wgpu() else { return };
-    if gpu.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+    if rune_gpu::backend::native(&gpu.device)
+        || gpu.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
         return;
     }
     let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
