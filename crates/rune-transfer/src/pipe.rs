@@ -103,6 +103,9 @@ pub fn read_bounded<D: Driver>(
                 if driver.cancelled() {
                     return None;
                 }
+                if deadline.is_some_and(|dl| driver.now() >= dl) {
+                    return Some(ReadOutcome::TimedOut);
+                }
                 let budget = max_bytes - out.len();
                 let cap = budget.saturating_add(1).min(chunk.len());
                 match driver.read(&mut chunk[..cap]) {

@@ -96,6 +96,9 @@ pub fn write_bounded(
         };
         match driver.poll_writable(poll_ms) {
             Poll::Writable => {
+                if deadline.is_some_and(|dl| driver.now() >= dl) {
+                    return WriteOutcome::TimedOut;
+                }
                 let rem_slice = &payload[offset..];
                 match driver.write(rem_slice) {
                     Write::Bytes(0) => return WriteOutcome::Error,

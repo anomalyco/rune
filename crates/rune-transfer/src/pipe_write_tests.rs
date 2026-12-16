@@ -253,6 +253,71 @@ fn pipe_read_and_write_guard_zero_overflow_timeouts_and_oversized_counts() {
     }
 }
 
+#[test]
+fn pipe_read_and_write_recheck_deadline_before_io() {
+    use crate::pipe::{Driver as ReadDriver, Poll as ReadPoll, Read, ReadOutcome, read_bounded};
+
+    struct TickingReadDriver {
+        now: Instant,
+        poll_dt: Duration,
+        reads: VecDeque<(Read, Duration)>,
+        read_calls: usize,
+    }
+
+    impl ReadDriver for TickingReadDriver {
+        fn now(&mut self) -> Instant { self.now }
+        fn cancelled(&self) -> bool { false }
+        fn poll(&mut self, _timeout_ms: i32) -> ReadPoll {
+            self.now += self.poll_dt;
+            ReadPoll::Readable
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Read {
+            self.read_calls += 1;
+            let (res, dt) = self.reads.pop_front().unwrap_or((Read::Eof, Duration::ZERO));
+            if let Read::Bytes(n) = res {
+                buf[..n].fill(b'a');
+            }
+            self.now += dt;
+            res
+        }
+    }
+
+    // Inner read loop stops at the deadline on late poll, continuous reads, and Interrupted.
+    for (poll_ms, first, expected_calls) in [
+        (50, Read::Eof, 0),
+        (0, Read::Bytes(1), 1),
+        (0, Read::Interrupted, 1),
+    ] {
+        let mut r = TickingReadDriver {
+            now: rune_core::time::now(),
+            poll_dt: Duration::from_millis(poll_ms),
+            reads: VecDeque::from([
+                (first, Duration::from_millis(50)),
+                (Read::Eof, Duration::ZERO),
+            ]),
+            read_calls: 0,
+        };
+        assert_eq!(
+            read_bounded(&mut r, 16, Duration::from_millis(50)),
+            Some(ReadOutcome::TimedOut),
+        );
+        assert_eq!(r.read_calls, expected_calls);
+    }
+
+    // Poll::Writable returning at or after the deadline times out without calling write.
+    for elapsed_ms in [50, 60] {
+        let mut d = FakeDriver::new();
+        d.polls.push_back((Poll::Writable, Duration::from_millis(elapsed_ms)));
+        d.writes.push_back(Write::Bytes(2));
+        assert_eq!(
+            write_bounded(&mut d, b"hi", 64, Duration::from_millis(50)),
+            WriteOutcome::TimedOut,
+        );
+        assert!(d.written.is_empty());
+        assert_eq!(d.writes.len(), 1);
+    }
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 mod unix_pipe_tests {
