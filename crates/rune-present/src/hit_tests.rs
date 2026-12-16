@@ -620,3 +620,76 @@ fn presented_frame_ring_and_presenter_count_evictions_on_capacity_overflow() {
     assert_eq!(presenter.history_evictions(), 2);
     assert_eq!(presenter.stats().history_evictions, 2);
 }
+
+#[test]
+fn presented_frame_ring_eviction_priority_prefers_older_confirmed_over_submitted() {
+    let vp = PresentRect::new(0.0, 0.0, 300.0, 200.0);
+    let mut presenter = InlinePresenter::new(
+        PresenterConfig::default()
+            .with_refresh_hz(60.0)
+            .with_history_capacity(16),
+        vp,
+        1.0,
+    );
+    let snap = SceneSnapshot::new(
+        SceneGeneration(1),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+        1,
+        vp,
+        1.0,
+        vec![card(1, 1, 10, 1, 0.0, 80.0, vp)],
+    );
+    let f1 = presenter.apply_snapshot(snap, 0.0).unwrap();
+    let patch = ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(1),
+        target: Vec2::new(200.0, 0.0),
+        spring: Some(Spring::new(0.6, 0.0)),
+    });
+    let f2 = presenter.apply_patch(patch, 0.010).unwrap().unwrap();
+    let mut frames = vec![f1, f2];
+    while frames.len() < 7 {
+        let t = presenter.next_wake_time().unwrap();
+        frames.push(presenter.sample_at(t).unwrap());
+    }
+
+    let mut ring = PresentedFrameRing::new(4, 0.0, 0.25, true);
+    assert!(ring.push(std::sync::Arc::clone(&frames[0])).is_none());
+    assert!(ring.confirm(frames[0].frame_id, 0.010));
+    assert!(ring.push(std::sync::Arc::clone(&frames[1])).is_none());
+    assert!(ring.confirm(frames[1].frame_id, 0.020));
+    assert!(ring.push(std::sync::Arc::clone(&frames[2])).is_none());
+    assert!(ring.push(std::sync::Arc::clone(&frames[3])).is_none());
+    assert!(ring.discard(frames[3].frame_id));
+
+    // 1. Oldest Discarded (f3) is evicted before older Confirmed (f0) and Submitted (f2).
+    assert_eq!(
+        ring.push(std::sync::Arc::clone(&frames[4])).map(|f| f.frame_id),
+        Some(frames[3].frame_id)
+    );
+    // 2. Oldest older Confirmed (f0) is evicted before pending Submitted (f2) or newest Confirmed (f1).
+    assert_eq!(
+        ring.push(std::sync::Arc::clone(&frames[5])).map(|f| f.frame_id),
+        Some(frames[0].frame_id)
+    );
+    assert_eq!(ring.status_of(frames[1].frame_id), Some(FrameStatus::Confirmed));
+    assert_eq!(ring.status_of(frames[2].frame_id), Some(FrameStatus::Submitted));
+    // 3. With only the newest Confirmed (f1) remaining, oldest Submitted (f2) is evicted; f1 survives.
+    assert_eq!(
+        ring.push(std::sync::Arc::clone(&frames[6])).map(|f| f.frame_id),
+        Some(frames[2].frame_id)
+    );
+    assert_eq!(ring.status_of(frames[1].frame_id), Some(FrameStatus::Confirmed));
+    assert_eq!(ring.status_of(frames[4].frame_id), Some(FrameStatus::Submitted));
+    assert_eq!(ring.status_of(frames[5].frame_id), Some(FrameStatus::Submitted));
+    assert_eq!(ring.status_of(frames[6].frame_id), Some(FrameStatus::Submitted));
+    assert!(ring.get(frames[0].frame_id).is_none());
+    assert!(ring.get(frames[2].frame_id).is_none());
+    assert!(ring.get(frames[3].frame_id).is_none());
+}

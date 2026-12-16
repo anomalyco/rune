@@ -496,6 +496,7 @@ fn app_spec(single_layer: bool) -> AppSpec<DemoState> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "independent_present/stall_check.rs"]
 mod stall_check;
 
 fn main() -> std::process::ExitCode {

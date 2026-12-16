@@ -459,6 +459,20 @@ impl AfterPresentedTracker {
         self.in_flight.iter().any(|entry| matches!(entry.wait, TrackedWait::Drawable { .. }))
     }
 
+    /// Highest pending platform drawable sequence registered across in-flight drawable waits.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn max_pending_drawable_seq(&self) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for entry in &self.in_flight {
+            if let TrackedWait::Drawable { seqs, .. } = &entry.wait {
+                seqs.for_each(|seq| {
+                    best = Some(best.map_or(seq, |prev| prev.max(seq)));
+                });
+            }
+        }
+        best
+    }
+
     /// Attaches a superseding platform drawable sequence `seq` from a newly submitted frame on a
     /// live, shown surface to every pending `Drawable` batch so a skipped earlier drawable
     /// (`presentedTime == 0.0`) carries the batch forward onto `seq` instead of reporting a false

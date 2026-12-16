@@ -2,6 +2,7 @@
 
 use super::Host;
 use crate::time::Instant;
+use crate::window::DriverBridge;
 use crate::window::state::Cover;
 #[cfg(target_os = "macos")]
 use crate::window::surface::TIMEOUT_RETRY;

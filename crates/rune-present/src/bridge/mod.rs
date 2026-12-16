@@ -540,6 +540,15 @@ impl PresentBridge {
         self.pending_present.len()
     }
 
+    /// Highest `drawable_seq` currently awaiting scanout confirmation, if any.
+    #[inline]
+    pub fn max_pending_drawable_seq(&self) -> Option<u64> {
+        self.pending_present
+            .iter()
+            .filter_map(|p| p.drawable_seq)
+            .max()
+    }
+
     /// Returns `true` when any live committed retained layer opted into `independent_present`.
     #[inline]
     pub fn has_independent_present_layer(&self) -> bool {

@@ -170,6 +170,20 @@ impl Host {
     /// log, mapping skipped Metal drawables (`presentedTime == 0.0`) to
     /// [`PresentedOutcome::Discarded`].
     #[cfg(target_os = "macos")]
+    fn max_registered_macos_drawable_seq(&self) -> Option<u64> {
+        let a = self.frame_presented.max_pending_drawable_seq();
+        let b = self.after_presented.max_pending_drawable_seq();
+        let c = self
+            .app
+            .rt()
+            .paint
+            .present
+            .as_deref()
+            .and_then(crate::present::PresentBridge::max_pending_drawable_seq);
+        [a, b, c].into_iter().flatten().max()
+    }
+
+    #[cfg(target_os = "macos")]
     pub(in crate::window) fn drain_macos_after_presented_only(&mut self) {
         if !self.after_presented.has_pending_drawable() && !self.app.rt().has_pending_present_confirmations() {
             return;
@@ -177,8 +191,11 @@ impl Host {
         let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.clone()) else {
             return;
         };
+        let Some(max_seq) = self.max_registered_macos_drawable_seq() else {
+            return;
+        };
         let mut raw = self.after_presented.take_raw_callbacks_scratch();
-        log.poll_callbacks(&mut raw, true);
+        log.poll_callbacks_up_to(&mut raw, true, max_seq);
         if !raw.is_empty() {
             let mut outcomes = self.after_presented.take_outcomes_scratch();
             outcomes.extend(
@@ -328,14 +345,16 @@ impl Host {
         #[cfg(target_os = "macos")]
         {
             let lease_flags = self.drain_metal_pose_lease_records();
-            let mut comps = self.after_presented.take_outcomes_scratch();
-            self.frame_presented.drain_with(|seq, at| {
-                comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
-            });
-            self.apply_drawable_after_presented(&comps);
-            self.after_presented.recycle_outcomes_scratch(comps);
-            if (self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()) && !self.frame_presented.has_pending() {
-                self.drain_macos_after_presented_only();
+            if let Some(max_seq) = self.max_registered_macos_drawable_seq() {
+                let mut comps = self.after_presented.take_outcomes_scratch();
+                self.frame_presented.drain_up_to_with(max_seq, |seq, at| {
+                    comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
+                });
+                self.apply_drawable_after_presented(&comps);
+                self.after_presented.recycle_outcomes_scratch(comps);
+                if (self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()) && !self.frame_presented.has_pending() {
+                    self.drain_macos_after_presented_only();
+                }
             }
             self.finish_metal_pose_lease_drain(lease_flags);
         }

@@ -485,7 +485,7 @@ fn post_entry_changed_positive_presents_rejects_prequeued_same_pose_and_boundari
     let attempts = vec![
         drawn_pose(1, base, 80_000, 1, 1, -0.0),
         drawn_pose(2, base, 95_000, 2, 2, 20.0),
-        drawn_pose(3, base, 100_000, 3, 3, 20.0),
+        drawn_pose(3, base, 100_000, 3, 3, 0.0),
         drawn_pose(4, base, 110_000, 4, 4, 35.0),
         drawn_pose(5, base, 118_000, 5, 5, 35.0),
         drawn_pose(6, base, 125_000, 6, 6, 50.0),
@@ -534,4 +534,53 @@ fn post_entry_changed_positive_presents_rejects_prequeued_same_pose_and_boundari
 
     let arm = summarize_arm(&[s, s_no_pre]);
     assert_eq!(arm.total_post_entry_changed_positive_presents, 2);
+}
+
+#[test]
+fn prequeued_drawable_presenting_at_or_after_start_does_not_set_baseline() {
+    let base = now();
+    let window = StallTrialWindow {
+        start: at_us(base, 100_000),
+        nominal_duration: Duration::from_millis(50),
+        actual_callback: Duration::from_millis(50),
+        start_s: None,
+        end_s: None,
+        evicted_before: 0,
+        evicted_after: None,
+    };
+
+    // Only prequeued frames (at < start) whose presentations land at/after start -> fail closed.
+    let only_prequeued = vec![
+        drawn_pose(1, base, 90_000, 1, 1, 10.0),
+        drawn_pose(2, base, 95_000, 2, 2, 20.0),
+        drawn_pose(3, base, 105_000, 3, 3, 35.0),
+    ];
+    let fb_only = HashMap::from([
+        (1, PresentFeedback::Positive(at_us(base, 100_000))),
+        (2, PresentFeedback::Positive(at_us(base, 104_000))),
+        (3, PresentFeedback::Positive(at_us(base, 115_000))),
+    ]);
+    let s_only = analyze_stall_trial(&window, &[], &only_prequeued, &fb_only);
+    assert_eq!(s_only.pre_entry_positive_presents, 2);
+    assert_eq!(s_only.post_entry_positive_presents, 1);
+    assert_eq!(s_only.post_entry_changed_positive_presents, 0);
+
+    // A prequeued frame presenting after start must not overwrite an earlier ts < start baseline:
+    // redrawing the true pre-pause pose (10.0) is rejected, while advancing to 20.0 counts once.
+    let with_true_base = vec![
+        drawn_pose(1, base, 80_000, 1, 1, 10.0),
+        drawn_pose(2, base, 95_000, 2, 2, 20.0),
+        drawn_pose(3, base, 105_000, 3, 3, 10.0),
+        drawn_pose(4, base, 112_000, 4, 4, 20.0),
+    ];
+    let fb_true = HashMap::from([
+        (1, PresentFeedback::Positive(at_us(base, 90_000))),
+        (2, PresentFeedback::Positive(at_us(base, 104_000))),
+        (3, PresentFeedback::Positive(at_us(base, 114_000))),
+        (4, PresentFeedback::Positive(at_us(base, 122_000))),
+    ]);
+    let s_true = analyze_stall_trial(&window, &[], &with_true_base, &fb_true);
+    assert_eq!(s_true.pre_entry_positive_presents, 1);
+    assert_eq!(s_true.post_entry_positive_presents, 2);
+    assert_eq!(s_true.post_entry_changed_positive_presents, 1);
 }

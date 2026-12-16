@@ -451,6 +451,45 @@ fn metal_log_tracks_scanout_cadence_and_gated_completed_present_times() {
     assert_eq!(sc.metal_skipped_drawables, 1);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_poll_up_to_retains_unregistered_completions_for_next_drain() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::new(false, true);
+    let now = crate::time::now();
+
+    // Interleaved worker completions (including an out-of-order seq 3 arriving before seq 1 and 2).
+    assert!(!log.record_presented_with(3, 100.375, || (now, 100.0)));
+    assert!(!log.record_presented_with(1, 100.125, || (now, 100.0)));
+    assert!(!log.record_presented_with(2, 100.250, || (now, 100.0)));
+
+    // Below all buffered seqs: nothing drained, clock not called, watch flag still updated.
+    let mut out = Vec::new();
+    let mut clock_calls = 0usize;
+    log.poll_and_watch_up_to_with(&mut out, true, 0, || {
+        clock_calls += 1;
+        (now, 100.0)
+    });
+    assert!(out.is_empty());
+    assert_eq!(clock_calls, 0);
+    assert!(log.callback_watching());
+
+    // Drain up to registered seq 1: keeps 2 and 3 buffered for later passes.
+    log.poll_and_watch_up_to_with(&mut out, true, 1, || (now, 100.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(125)))]);
+    out.clear();
+
+    // Register seq 2 and drain: keeps 3 buffered.
+    log.poll_and_watch_up_to_with(&mut out, true, 2, || (now, 100.0));
+    assert_eq!(out, vec![(2, Some(now + Duration::from_millis(250)))]);
+    out.clear();
+
+    // Register seq 3 and drain with watch=false: delivers 3 and clears watch.
+    log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 100.0));
+    assert_eq!(out, vec![(3, Some(now + Duration::from_millis(375)))]);
+    assert!(!log.callback_watching());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_wake_main_signals_shared_source_from_any_thread() {

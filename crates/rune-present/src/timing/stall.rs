@@ -139,7 +139,8 @@ pub struct TrialStageSummary {
     pub post_entry_positive_presents: u64,
     /// Stage 3: `Drawn` frames strictly inside `start <= at < end` whose `presented_at()` landed in
     /// `[start, end)` AND whose `translation_x_bits` differed from the latest pre-pause confirmed
-    /// (and any previously counted) pose (fail-closed: `0` when no pre-pause confirmed pose is
+    /// frame whose `presented_at()` landed strictly before `start` (`ts < start`, plus any
+    /// previously counted pose) (fail-closed: `0` when no pre-pause confirmed pose is
     /// known or when an identical pose is redrawn).
     pub post_entry_changed_positive_presents: u64,
     /// Stage 3: `Drawn` frames in `[start, end)` whose feedback was `PresentFeedback::NoneReported`.
@@ -369,7 +370,8 @@ pub fn analyze_stall_trial(
 
     for &(_seq, at, fb, tx_bits) in &drawn_all {
         if at < start
-            && matches!(fb, PresentFeedback::Positive(_))
+            && let PresentFeedback::Positive(ts) = fb
+            && ts < start
             && let Some(bits) = tx_bits
         {
             last_confirmed_x = Some(bits);

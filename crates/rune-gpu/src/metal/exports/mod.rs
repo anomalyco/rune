@@ -16,6 +16,8 @@ mod pipeline_direct;
 pub mod resources;
 pub mod surface;
 
+#[cfg(direct_metal)]
+pub use surface::MetalSurfaceLease;
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
 
 use core::ffi::c_void;

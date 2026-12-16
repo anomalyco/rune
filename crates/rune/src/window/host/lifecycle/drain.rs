@@ -4,7 +4,6 @@ use winit::event_loop::ActiveEventLoop;
 
 use super::Host;
 use crate::app::{Activation, WindowRequest};
-#[cfg(target_os = "linux")]
 use crate::window::DriverBridge;
 use crate::window::state::{MinimizeEvent, WakeFacts, WakeWork};
 use crate::window::surface::Win;

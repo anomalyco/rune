@@ -2,12 +2,10 @@
 
 use std::sync::Arc;
 
-use super::{
-    LeaseDrainBatch, PoseLeaseCore, apply_lease_drain_records, available_lease_permits,
-};
+use super::{LeaseDrainBatch, PoseLeaseCore, apply_lease_drain_records};
 use crate::present::PresentBridge;
 #[cfg(all(feature = "metal-backend", not(feature = "test-gpu-noop")))]
-use super::{LeaseAcquireResult, LeaseGateInputs, can_grant_lease};
+use super::{LeaseAcquireResult, LeaseGateInputs, available_lease_permits, can_grant_lease};
 #[cfg(all(feature = "metal-backend", not(feature = "test-gpu-noop")))]
 use crate::present::{
     PoseFastPathEffect, PoseFastPathEvent, PoseFastPathState, PoseFrameInput, PoseTelemetry,
@@ -286,8 +284,13 @@ impl crate::window::host::Host {
         let Some(core) = self.metal_pose_lease.as_ref().map(|l| Arc::clone(&l.core)) else {
             return (false, false);
         };
+        // Clear the coalesced wake flag before draining so any worker push arriving after
+        // `drain_into` releases `inner` posts a fresh host wake instead of coalescing into none.
+        if let Some(b) = self.app.rt_mut().paint.present.as_deref_mut() {
+            b.clear_wake_pending();
+        }
         let mut batch = LeaseDrainBatch::default();
-        core.drain_into(&mut batch, None);
+        core.drain_into(&mut batch);
         if !batch.records.is_empty()
             || batch.discarded_range.is_some()
             || batch.last_drawn.is_some()
@@ -326,9 +329,9 @@ impl crate::window::host::Host {
             }
             return;
         }
-        let permits = available_lease_permits(self.host_in_flight_present_pending());
+        let host_pending = self.host_in_flight_present_pending();
         if let Some(lease) = self.metal_pose_lease.as_ref() {
-            lease.core.set_max_permits(permits);
+            lease.core.set_reserved_for_host_pending(host_pending);
         }
     }
 
@@ -345,8 +348,11 @@ impl crate::window::host::Host {
             let _ = crate::gpu::set_metal_surface_off_main_lease(surface, false);
         }
         if emit_reports {
+            if let Some(b) = self.app.rt_mut().paint.present.as_deref_mut() {
+                b.clear_wake_pending();
+            }
             let mut batch = LeaseDrainBatch::default();
-            lease.core.drain_into(&mut batch, None);
+            lease.core.drain_into(&mut batch);
             if !batch.records.is_empty()
                 || batch.discarded_range.is_some()
                 || batch.last_drawn.is_some()

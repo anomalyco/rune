@@ -14,8 +14,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 use rune_motion::{NodeId, Vec2};
-use rune_present::HitStalenessPolicy;
-use rune_present::geom::ClampedEdges;
+use rune_present::{ClampedEdges, HitStalenessPolicy};
 use rune_present::timing::stall::{
     EncodedAttempt, PresentFeedback, StallTrialWindow, analyze_stall_trial,
 };
@@ -158,6 +157,22 @@ impl PresentSource for FakePresentSource {
     fn poll_and_watch(&self, out: &mut Vec<(u64, Option<Instant>)>, _watch: bool) {
         out.extend(self.ready.lock().unwrap().drain(..));
     }
+    fn poll_and_watch_up_to(
+        &self,
+        out: &mut Vec<(u64, Option<Instant>)>,
+        _watch: bool,
+        max_drawable_seq: u64,
+    ) {
+        let mut ready = self.ready.lock().unwrap();
+        let mut i = 0;
+        while i < ready.len() {
+            if ready[i].0 <= max_drawable_seq {
+                out.push(ready.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
     fn set_watch(&self, _watch: bool) {}
 }
 
@@ -294,7 +309,7 @@ fn pause_50ms_delivers_changed_poses_and_orders_encoded_before_presented() {
 
     // Drain order: ALL lease on_frame_encoded MUST fire before on_frame_presented!
     let mut batch = LeaseDrainBatch::default();
-    lease.drain_into(&mut batch, None);
+    lease.drain_into(&mut batch);
     assert_eq!(batch.records.len(), 3);
     apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
     presented.drain();
@@ -360,8 +375,11 @@ fn forty_ticks_cap_at_16_with_host_reservation_and_collapse_discards() {
 
     assert_eq!(acquires.load(Ordering::Relaxed), 12);
     let mut batch = LeaseDrainBatch::default();
-    lease.drain_into(&mut batch, Some(LEASE_REPORT_CAP));
+    lease.drain_into(&mut batch);
     assert_eq!(batch.records.len(), 12);
+    assert_eq!(lease.reserved_for_host_pending(), LEASE_REPORT_CAP);
+    assert_eq!(lease.available_permits(), 0);
+    lease.set_reserved_for_host_pending(0);
     let drawn_n = batch.records.iter().filter(|r| matches!(r, LeaseRecord::Drawn { .. })).count();
     let skip_n = batch
         .records
@@ -504,7 +522,7 @@ fn zero_redraws_at_rest_and_identical_signed_zero_pose() {
     }
     assert_eq!(acquires.load(Ordering::Relaxed), 0);
     let mut batch = LeaseDrainBatch::default();
-    lease.drain_into(&mut batch, None);
+    lease.drain_into(&mut batch);
     assert!(batch.records.is_empty());
     assert!(batch.worker_settled);
 }
@@ -588,4 +606,184 @@ fn mid_motion_revoke_waits_for_in_flight_draw_and_blocks_subsequent_ticks() {
     assert_eq!(late_acq.load(Ordering::Relaxed), 0);
 
     let _ = FrameOutcome::Drawn;
+}
+
+#[test]
+fn atomic_permit_transfer_never_exceeds_cap_across_concurrent_drain() {
+    let base = crate::time::now();
+    // Deterministic phase: 4 host-in-flight pending -> 12 available permits.
+    let lease = new_lease(available_lease_permits(4));
+    assert_eq!(lease.reserved_for_host_pending(), 4);
+    assert_eq!(lease.available_permits(), 12);
+    let acq = AtomicUsize::new(0);
+    let dseq = AtomicU64::new(1);
+    for i in 0..10u64 {
+        let f = make_frame(i + 2, 0.016 * (i + 1) as f64, (i + 1) as f32 * 4.0, true);
+        let _ = lease.on_frame(
+            &f,
+            || base,
+            |()| {
+                acq.fetch_add(1, Ordering::SeqCst);
+                LeaseAcquireResult::Ready(((), Some(dseq.fetch_add(1, Ordering::SeqCst))))
+            },
+            |(), &(), _| true,
+            |(), ()| {},
+        );
+    }
+    assert_eq!(acq.load(Ordering::SeqCst), 10);
+
+    // Draining MUST transfer those 10 permits into reserved_for_host_pending (4 + 10 = 14)
+    // without releasing them before FramePresentReports confirms completions.
+    let mut batch = LeaseDrainBatch::default();
+    lease.drain_into(&mut batch);
+    assert_eq!(batch.records.len(), 10);
+    assert_eq!(lease.reserved_for_host_pending(), 14);
+    assert_eq!(lease.available_permits(), 2);
+
+    // Before confirmations drain, worker can acquire at most 2 more (14 + 2 == 16).
+    for i in 10..20u64 {
+        let f = make_frame(i + 2, 0.016 * (i + 1) as f64, (i + 1) as f32 * 4.0, true);
+        let _ = lease.on_frame(
+            &f,
+            || base,
+            |()| {
+                acq.fetch_add(1, Ordering::SeqCst);
+                LeaseAcquireResult::Ready(((), Some(dseq.fetch_add(1, Ordering::SeqCst))))
+            },
+            |(), &(), _| true,
+            |(), ()| {},
+        );
+    }
+    assert_eq!(acq.load(Ordering::SeqCst), 12);
+
+    // Confirming 6 pending frames reduces host_pending from 14 to 8 -> available becomes 8.
+    lease.set_reserved_for_host_pending(8);
+    assert_eq!(lease.available_permits(), 8);
+
+    // Concurrent phase: worker pushes 250 distinct frames while UI thread drains, yields before
+    // confirming, and only releases reserved permits after decrementing `in_flight`.
+    let initial_host = 3usize;
+    let conc_lease = Arc::new(new_lease(available_lease_permits(initial_host)));
+    let in_flight = Arc::new(AtomicUsize::new(initial_host));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (wl, wi, wd) = (Arc::clone(&conc_lease), Arc::clone(&in_flight), Arc::clone(&done));
+    std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            for i in 0..250u64 {
+                let f = make_frame(i + 2, 0.008 * (i + 1) as f64, (i + 1) as f32 * 2.0, true);
+                let _ = wl.on_frame(
+                    &f,
+                    || base,
+                    |()| {
+                        let now_live = wi.fetch_add(1, Ordering::SeqCst) + 1;
+                        assert!(
+                            now_live <= LEASE_REPORT_CAP,
+                            "in-flight + queued exceeded cap: {now_live} > {LEASE_REPORT_CAP}"
+                        );
+                        LeaseAcquireResult::Ready(((), Some(i + 1)))
+                    },
+                    |(), &(), _| true,
+                    |(), ()| {},
+                );
+                if i % 5 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            wd.store(true, Ordering::Release);
+        });
+
+        let mut host_pending = initial_host;
+        let mut drained_batch = LeaseDrainBatch::default();
+        loop {
+            conc_lease.drain_into(&mut drained_batch);
+            let moved = drained_batch.records.drain(..).count();
+            drained_batch.discarded_range = None;
+            drained_batch.last_drawn = None;
+            host_pending += moved;
+            // Hold drained permits before confirming so the worker runs against the transferred cap.
+            std::thread::yield_now();
+            if host_pending > 0 {
+                let confirm = host_pending.div_ceil(2);
+                let prev = in_flight.fetch_sub(confirm, Ordering::SeqCst);
+                assert!(prev >= confirm);
+                host_pending -= confirm;
+                conc_lease.set_reserved_for_host_pending(host_pending);
+            }
+            if done.load(Ordering::Acquire) && moved == 0 && host_pending == 0 {
+                break;
+            }
+        }
+        worker.join().unwrap();
+    });
+    let _ = conc_lease.revoke();
+    let mut tail = LeaseDrainBatch::default();
+    conc_lease.drain_into(&mut tail);
+    assert_eq!(in_flight.load(Ordering::SeqCst), tail.records.len());
+}
+
+#[test]
+fn interleaved_late_registered_drawable_completion_is_not_lost() {
+    let base = crate::time::now();
+    let lease = new_lease(LEASE_REPORT_CAP);
+    let source = Arc::new(FakePresentSource::default());
+    let events: Rc<RefCell<Vec<(&'static str, u64)>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_e = Rc::clone(&events);
+    let mut reports = FrameReports::with_presented_seq(
+        Some(Box::new(move |f| ev_e.borrow_mut().push(("encoded", f.seq())))),
+        true,
+        Some("main"),
+    );
+    let ev_p = Rc::clone(&events);
+    let mut presented = FramePresentReports::new(
+        Some(Box::new(move |p| ev_p.borrow_mut().push(("presented", p.seq())))),
+        Some("main"),
+    );
+    presented.set_source(Arc::clone(&source) as Arc<dyn PresentSource>);
+
+    // Worker submits drawable 11 and completes it.
+    let f2 = make_frame(2, 0.016, 12.0, true);
+    let _ = lease.on_frame(
+        &f2,
+        || base + Duration::from_millis(16),
+        |()| LeaseAcquireResult::Ready(((), Some(11))),
+        |(), &(), _| true,
+        |(), ()| {},
+    );
+    source.push(11, Some(base + Duration::from_millis(24)));
+
+    // UI drains and registers drawable 11.
+    let mut batch = LeaseDrainBatch::default();
+    lease.drain_into(&mut batch);
+    apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
+    let max_reg = presented.max_pending_drawable_seq().expect("11 pending");
+    assert_eq!(max_reg, 11);
+
+    // Interleave: worker submits drawable 12 and Metal completes it BEFORE presented drains!
+    let f3 = make_frame(3, 0.032, 24.0, true);
+    let _ = lease.on_frame(
+        &f3,
+        || base + Duration::from_millis(32),
+        |()| LeaseAcquireResult::Ready(((), Some(12))),
+        |(), &(), _| true,
+        |(), ()| {},
+    );
+    source.push(12, Some(base + Duration::from_millis(40)));
+
+    // Bounded drain consumes only <= 11, leaving 12 buffered in the source.
+    let mut seen_raw = Vec::new();
+    presented.drain_up_to_with(max_reg, |seq, _| seen_raw.push(seq));
+    assert_eq!(seen_raw, vec![11]);
+    assert_eq!(*events.borrow(), vec![("encoded", 0), ("presented", 0)]);
+
+    // Next drain pass registers drawable 12 and delivers its buffered completion in order.
+    lease.drain_into(&mut batch);
+    apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
+    let max_reg2 = presented.max_pending_drawable_seq().expect("12 pending");
+    assert_eq!(max_reg2, 12);
+    presented.drain_up_to_with(max_reg2, |seq, _| seen_raw.push(seq));
+    assert_eq!(seen_raw, vec![11, 12]);
+    assert_eq!(
+        *events.borrow(),
+        vec![("encoded", 0), ("presented", 0), ("encoded", 1), ("presented", 1)]
+    );
 }

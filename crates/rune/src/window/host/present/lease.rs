@@ -35,6 +35,7 @@ use crate::time::Instant;
 pub(in crate::window) const LEASE_REPORT_CAP: usize = 16;
 
 /// Computes remaining worker report permits given `host_in_flight_pending` unconfirmed host draws.
+#[cfg_attr(not(all(target_os = "macos", feature = "metal-backend", not(feature = "test-gpu-noop"))), allow(dead_code))]
 #[inline]
 pub(in crate::window) const fn available_lease_permits(host_in_flight_pending: usize) -> usize {
     LEASE_REPORT_CAP.saturating_sub(host_in_flight_pending)
@@ -160,6 +161,7 @@ struct LeaseInner<R> {
     last_translation_bits: [u32; 2],
     last_frame_id: FrameId,
     max_permits: usize,
+    reserved_for_host_pending: usize,
     records: Vec<LeaseRecord>,
     discarded_range: Option<(FrameId, FrameId)>,
     last_drawn: Option<(FrameId, Vec2)>,
@@ -169,6 +171,11 @@ struct LeaseInner<R> {
 }
 
 impl<R> LeaseInner<R> {
+    #[inline]
+    const fn available_permits(&self) -> usize {
+        self.max_permits.saturating_sub(self.reserved_for_host_pending)
+    }
+
     #[inline]
     fn record_discarded(&mut self, id: FrameId) {
         self.discarded_range = Some(match self.discarded_range {
@@ -236,7 +243,8 @@ impl<R: Send> PoseLeaseCore<R> {
                     norm_f32_bits(initial_translation.y),
                 ],
                 last_frame_id: initial_frame_id,
-                max_permits: cap,
+                max_permits: LEASE_REPORT_CAP,
+                reserved_for_host_pending: LEASE_REPORT_CAP.saturating_sub(cap),
                 records: Vec::with_capacity(cap),
                 discarded_range: None,
                 last_drawn: None,
@@ -267,20 +275,37 @@ impl<R: Send> PoseLeaseCore<R> {
         crate::sync::lock_unpoisoned(&self.inner).resources.take()
     }
 
-    /// Updates the worker's remaining buffered-record cap (clamped to [`LEASE_REPORT_CAP`]).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(in crate::window) fn set_max_permits(&self, cap: usize) {
-        crate::sync::lock_unpoisoned(&self.inner).max_permits = cap.min(LEASE_REPORT_CAP);
+    /// Updates `reserved_for_host_pending` after `FramePresentReports` drains completed
+    /// confirmations, clamped to `max_permits` ([`LEASE_REPORT_CAP`]).
+    pub(in crate::window) fn set_reserved_for_host_pending(&self, host_pending: usize) {
+        let mut g = crate::sync::lock_unpoisoned(&self.inner);
+        g.reserved_for_host_pending = host_pending.min(g.max_permits);
     }
 
-    /// Moves all buffered records, collapsed discard range, and worker status flags into `out`.
-    pub(in crate::window) fn drain_into(
-        &self,
-        out: &mut LeaseDrainBatch,
-        next_max_permits: Option<usize>,
-    ) {
+    #[cfg(test)]
+    pub(in crate::window) fn reserved_for_host_pending(&self) -> usize {
+        crate::sync::lock_unpoisoned(&self.inner).reserved_for_host_pending
+    }
+
+    #[cfg(test)]
+    pub(in crate::window) fn available_permits(&self) -> usize {
+        crate::sync::lock_unpoisoned(&self.inner).available_permits()
+    }
+
+    /// Atomically moves all buffered records, collapsed discard range, and worker status flags
+    /// into `out` while transferring drained records' permits into `reserved_for_host_pending` so
+    /// `host_in_flight_pending + queued_lease_records <= LEASE_REPORT_CAP` holds before the UI
+    /// thread registers and drains confirmations on `FramePresentReports`.
+    pub(in crate::window) fn drain_into(&self, out: &mut LeaseDrainBatch) {
         let mut g = crate::sync::lock_unpoisoned(&self.inner);
-        out.records.append(&mut g.records);
+        let drained = g.records.len();
+        if drained > 0 {
+            g.reserved_for_host_pending = g
+                .reserved_for_host_pending
+                .saturating_add(drained)
+                .min(g.max_permits);
+            out.records.append(&mut g.records);
+        }
         if let Some((lo, hi)) = g.discarded_range.take() {
             out.discarded_range = Some(match out.discarded_range {
                 Some((plo, phi)) => (plo.min(lo), phi.max(hi)),
@@ -292,9 +317,6 @@ impl<R: Send> PoseLeaseCore<R> {
         }
         out.worker_revoked |= g.worker_revoked;
         out.worker_settled |= g.worker_settled;
-        if let Some(cap) = next_max_permits {
-            g.max_permits = cap.min(LEASE_REPORT_CAP);
-        }
     }
 
     /// Handles one worker-emitted [`PresentedFrame`]. Returns `true` when the lease consumed the
@@ -316,16 +338,17 @@ impl<R: Send> PoseLeaseCore<R> {
             return false;
         }
         let mut g = crate::sync::lock_unpoisoned(&self.inner);
-        if self.revoked.load(Ordering::Acquire) || g.worker_revoked || g.resources.is_none() {
+        let inner = &mut *g;
+        if self.revoked.load(Ordering::Acquire) || inner.worker_revoked || inner.resources.is_none() {
             return false;
         }
-        if frame.frame_id <= g.last_frame_id {
+        if frame.frame_id <= inner.last_frame_id {
             return true;
         }
-        let prev_state = g.pose_state.clone();
-        let prev_telemetry = g.pose_telemetry;
+        let prev_state = inner.pose_state.clone();
+        let prev_telemetry = inner.pose_telemetry;
         if frame.layers.len() != 1 {
-            return g.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry);
+            return inner.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry);
         }
 
         let sample = frame.layers[0];
@@ -336,57 +359,57 @@ impl<R: Send> PoseLeaseCore<R> {
             device_gen: frame.device_gen,
             viewport: frame.viewport,
             dpi_scale: frame.dpi_scale,
-            target_size_px: g.target_size_px,
-            atlas_epoch: g.atlas_epoch,
-            binding_epoch: g.binding_epoch,
+            target_size_px: inner.target_size_px,
+            atlas_epoch: inner.atlas_epoch,
+            binding_epoch: inner.binding_epoch,
             sample,
         };
         let plan = match step_pose_fast_path(
-            &mut g.pose_state,
+            &mut inner.pose_state,
             PoseFastPathEvent::BeginPose(input),
-            &mut g.pose_telemetry,
+            &mut inner.pose_telemetry,
         ) {
             PoseFastPathEffect::DrawPose(plan) if plan.chrome_count == 0 => plan,
-            _ => return g.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry),
+            _ => return inner.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry),
         };
 
         // Rest / identical-pose guard: never acquire or redraw an unchanged rendered pose.
         let proj_bits = plan.projection.map(norm_f32_bits);
         let tx = sample.snapped_translation;
         let tx_bits = [norm_f32_bits(tx.x), norm_f32_bits(tx.y)];
-        if proj_bits == g.last_projection_bits
-            && plan.scissor_px == g.last_scissor_px
-            && tx_bits == g.last_translation_bits
+        if proj_bits == inner.last_projection_bits
+            && plan.scissor_px == inner.last_scissor_px
+            && tx_bits == inner.last_translation_bits
         {
-            g.pose_state = prev_state;
-            g.pose_telemetry = prev_telemetry;
-            g.record_discarded(frame.frame_id);
-            g.last_frame_id = frame.frame_id;
+            inner.pose_state = prev_state;
+            inner.pose_telemetry = prev_telemetry;
+            inner.record_discarded(frame.frame_id);
+            inner.last_frame_id = frame.frame_id;
             if !frame.has_active_motion {
-                g.worker_settled = true;
+                inner.worker_settled = true;
                 return false;
             }
             return true;
         }
 
         // Permit check strictly BEFORE calling `get_current_texture()`.
-        if g.records.len() >= g.max_permits {
-            g.pose_state = prev_state;
-            g.pose_telemetry = prev_telemetry;
-            g.record_discarded(frame.frame_id);
-            g.last_frame_id = frame.frame_id;
+        if inner.records.len() >= inner.available_permits() {
+            inner.pose_state = prev_state;
+            inner.pose_telemetry = prev_telemetry;
+            inner.record_discarded(frame.frame_id);
+            inner.last_frame_id = frame.frame_id;
             if !frame.has_active_motion {
-                g.worker_settled = true;
+                inner.worker_settled = true;
             }
             return false;
         }
 
         let started_at = now();
-        let acquired = match g.resources.as_ref() {
+        let acquired = match inner.resources.as_ref() {
             Some(res) => acquire(res),
             None => {
-                g.pose_state = prev_state;
-                g.pose_telemetry = prev_telemetry;
+                inner.pose_state = prev_state;
+                inner.pose_telemetry = prev_telemetry;
                 return false;
             }
         };
@@ -394,50 +417,50 @@ impl<R: Send> PoseLeaseCore<R> {
             LeaseAcquireResult::Ready((drawable, Some(seq))) => (drawable, seq),
             LeaseAcquireResult::Ready((drawable, None)) => {
                 drop(drawable);
-                return g.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry);
+                return inner.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry);
             }
             LeaseAcquireResult::Timeout => {
-                g.pose_state = prev_state;
-                g.pose_telemetry = prev_telemetry;
+                inner.pose_state = prev_state;
+                inner.pose_telemetry = prev_telemetry;
                 let at = now();
-                let was_empty = g.records.is_empty();
-                g.records.push(LeaseRecord::Skipped {
+                let was_empty = inner.records.is_empty();
+                inner.records.push(LeaseRecord::Skipped {
                     at,
                     reason: FrameSkip::Timeout,
                 });
-                g.record_discarded(frame.frame_id);
-                g.last_frame_id = frame.frame_id;
+                inner.record_discarded(frame.frame_id);
+                inner.last_frame_id = frame.frame_id;
                 return !was_empty && frame.has_active_motion;
             }
             LeaseAcquireResult::Revoke => {
-                return g.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry);
+                return inner.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry);
             }
         };
 
-        if !g.resources.as_ref().is_some_and(|res| encode(res, &drawable, &plan)) {
+        if !inner.resources.as_ref().is_some_and(|res| encode(res, &drawable, &plan)) {
             drop(drawable);
-            return g.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry);
+            return inner.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry);
         }
         let encoded_at = now();
-        if let Some(res) = g.resources.as_ref() {
+        if let Some(res) = inner.resources.as_ref() {
             present(res, drawable);
         } else {
             drop(drawable);
-            g.pose_state = prev_state;
-            g.pose_telemetry = prev_telemetry;
+            inner.pose_state = prev_state;
+            inner.pose_telemetry = prev_telemetry;
             return false;
         }
         let present_returned = now();
 
         let _ = step_pose_fast_path(
-            &mut g.pose_state,
+            &mut inner.pose_state,
             PoseFastPathEvent::SubmitSucceeded {
                 encoded_frame_id: plan.encoded_frame_id,
             },
-            &mut g.pose_telemetry,
+            &mut inner.pose_telemetry,
         );
-        let was_empty = g.records.is_empty();
-        g.records.push(LeaseRecord::Drawn {
+        let was_empty = inner.records.is_empty();
+        inner.records.push(LeaseRecord::Drawn {
             frame_id: plan.encoded_frame_id,
             drawable_seq,
             translation: tx,
@@ -445,15 +468,16 @@ impl<R: Send> PoseLeaseCore<R> {
             encoded_at,
             present_returned,
         });
-        g.last_projection_bits = proj_bits;
-        g.last_scissor_px = plan.scissor_px;
-        g.last_translation_bits = tx_bits;
-        g.last_frame_id = frame.frame_id;
-        g.last_drawn = Some((plan.encoded_frame_id, tx));
+        inner.last_projection_bits = proj_bits;
+        inner.last_scissor_px = plan.scissor_px;
+        inner.last_translation_bits = tx_bits;
+        inner.last_frame_id = frame.frame_id;
+        inner.last_drawn = Some((plan.encoded_frame_id, tx));
         if !frame.has_active_motion {
-            g.worker_settled = true;
+            inner.worker_settled = true;
         }
-        let should_wake = was_empty || g.records.len() >= g.max_permits || g.worker_settled;
+        let should_wake =
+            was_empty || inner.records.len() >= inner.available_permits() || inner.worker_settled;
         !should_wake
     }
 }
@@ -519,7 +543,6 @@ pub(in crate::window) fn apply_lease_drain_records(
         }
     }
     if let Some(b) = bridge.as_deref_mut() {
-        b.clear_wake_pending();
         if let Some((frame_id, translation)) = batch.last_drawn.take() {
             b.note_lease_frame_presented(frame_id, translation);
         }

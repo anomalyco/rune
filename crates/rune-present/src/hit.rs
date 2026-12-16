@@ -255,20 +255,20 @@ impl PresentedFrameRing {
     }
 
     /// Selects the lowest-priority slot index to evict: oldest `Discarded` first, then oldest
-    /// `Submitted`, then oldest `Confirmed` strictly older than the newest `Confirmed` slot.
+    /// `Confirmed` strictly older than the newest `Confirmed` slot, then oldest `Submitted`.
     /// Returns `None` only when the ring's sole slot is the newest `Confirmed` frame.
     fn pick_eviction_index(&self) -> Option<usize> {
         let newest_confirmed = self.slots.iter().rposition(RingSlot::is_confirmed);
         self.slots
             .iter()
             .position(RingSlot::is_discarded)
-            .or_else(|| self.slots.iter().position(|s| s.status == FrameStatus::Submitted))
             .or_else(|| {
                 self.slots
                     .iter()
                     .enumerate()
                     .position(|(i, s)| s.is_confirmed() && Some(i) != newest_confirmed)
             })
+            .or_else(|| self.slots.iter().position(|s| s.status == FrameStatus::Submitted))
     }
 
     /// Updates the ring capacity (clamped to `1..=MAX_HISTORY_CAPACITY`), evicting lowest-priority
@@ -294,8 +294,8 @@ impl PresentedFrameRing {
         self.update_gauge();
     }
 
-    /// Pushes a newly submitted frame, evicting `Discarded` before `Submitted`/`Confirmed` when at
-    /// capacity and never evicting the newest `Confirmed` slot.
+    /// Pushes a newly submitted frame, evicting `Discarded`, then older `Confirmed` (never the
+    /// newest `Confirmed`), then `Submitted` when at capacity.
     pub fn push(&mut self, frame: Arc<PresentedFrame>) -> Option<Arc<PresentedFrame>> {
         self.current_surface_gen = self.current_surface_gen.max(frame.surface_gen);
         self.current_device_gen = self.current_device_gen.max(frame.device_gen);

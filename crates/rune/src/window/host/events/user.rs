@@ -228,18 +228,32 @@ impl Host {
                 self.set_logical_position(event_loop, position)
             }
             WakeEvent::OuterFrame(_, position, size) => {
-                self.set_outer_frame(event_loop, position, size)
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.set_outer_frame(event_loop, position, size);
             }
-            WakeEvent::Zoom(_) => self.zoom(),
-            WakeEvent::Place(_, place) => self.place(event_loop, *place),
+            WakeEvent::Zoom(_) => {
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.zoom();
+            }
+            WakeEvent::Place(_, place) => {
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.place(event_loop, *place);
+            }
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
             WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
             WakeEvent::WindowBackdrop(_, backdrop) => {
-                self.set_window_backdrop(event_loop, backdrop)
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.set_window_backdrop(event_loop, backdrop);
             }
             WakeEvent::WindowTransparent(_, transparent) => {
-                self.set_window_transparent(event_loop, transparent)
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.set_window_transparent(event_loop, transparent);
             }
             WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
