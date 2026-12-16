@@ -183,11 +183,13 @@ impl<'a> Decoder<'a> {
     }
 
     pub fn read_byte_slice(&mut self) -> Result<&'a [u8]> {
-        let len = self.read_u32()? as usize;
-        if len > MAX_ARRAY_LEN {
-            return Err(Error::Protocol("D-Bus byte array exceeds 64 MiB limit".into()));
-        }
-        self.take_bytes(len)
+        self.enter_depth(|dec| {
+            let len = dec.read_u32()? as usize;
+            if len > MAX_ARRAY_LEN {
+                return Err(Error::Protocol("D-Bus byte array exceeds 64 MiB limit".into()));
+            }
+            dec.take_bytes(len)
+        })
     }
 
     /// Reads an array length prefix and aligns to `elem_align` (even for empty arrays),

@@ -527,6 +527,21 @@ fn bytes_and_nested_dict_match_max_depth_across_encoder_and_signature() {
             enc.write_struct(|e| nest_byte_vec(e, count - 1))
         }
     }
+    fn decode_byte_vec(dec: &mut Decoder<'_>, count: usize) -> crate::Result<Vec<u8>> {
+        if count == 0 {
+            Vec::<u8>::decode(dec)
+        } else {
+            dec.read_struct(|d| decode_byte_vec(d, count - 1))
+        }
+    }
+    fn variant_bytes_wire(variants: usize) -> Vec<u8> {
+        let mut wire = [1u8, b'v', 0].repeat(variants - 1);
+        wire.extend_from_slice(&[2, b'a', b'y', 0]);
+        wire.resize(wire.len().next_multiple_of(4), 0);
+        wire.extend_from_slice(&1u32.to_le_bytes());
+        wire.push(7);
+        wire
+    }
     fn nest_typed_dicts(mut val: Value, count: usize) -> Value {
         for _ in 0..count {
             let v_sig = val.value_signature().unwrap();
@@ -552,20 +567,61 @@ fn bytes_and_nested_dict_match_max_depth_across_encoder_and_signature() {
     // `Value::Bytes`, `Vec<u8>`, and `Array("ay", [Bytes])` count 1 container per array.
     let bytes_64 = wrap_structs(Value::Bytes(vec![7]), 63);
     let bytes_65 = wrap_structs(Value::Bytes(vec![7]), 64);
-    assert!(bytes_64.value_signature().is_ok());
-    assert!(Encoder::new().write_value_raw(&bytes_64).is_ok());
+    let bytes_64_sig = bytes_64.value_signature().unwrap();
+    let bytes_65_sig = format!("{}ay{}", "(".repeat(64), ")".repeat(64));
+    let mut bytes_64_raw = Encoder::new();
+    assert!(bytes_64_raw.write_value_raw(&bytes_64).is_ok());
+    assert_eq!(
+        new_decoder(bytes_64_raw.as_bytes(), false)
+            .decode_value_with_sig(bytes_64_sig.as_str())
+            .unwrap(),
+        bytes_64
+    );
     assert!(matches!(bytes_65.value_signature(), Err(Error::Protocol(_))));
     assert!(matches!(Encoder::new().write_value_raw(&bytes_65), Err(Error::Protocol(_))));
-    assert!(nest_byte_vec(&mut Encoder::new(), 63).is_ok());
+    assert!(matches!(
+        new_decoder(bytes_64_raw.as_bytes(), false).decode_value_with_sig(&bytes_65_sig),
+        Err(Error::Protocol(msg)) if msg.contains("wire nesting")
+    ));
+    let mut vec_64_raw = Encoder::new();
+    assert!(nest_byte_vec(&mut vec_64_raw, 63).is_ok());
+    assert_eq!(
+        decode_byte_vec(&mut new_decoder(vec_64_raw.as_bytes(), false), 63).unwrap(),
+        vec![7]
+    );
     assert!(matches!(nest_byte_vec(&mut Encoder::new(), 64), Err(Error::Protocol(_))));
+    assert!(matches!(
+        decode_byte_vec(&mut new_decoder(vec_64_raw.as_bytes(), false), 64),
+        Err(Error::Protocol(msg)) if msg.contains("wire nesting")
+    ));
+    assert_eq!(
+        new_decoder(&variant_bytes_wire(63), false).read_value().unwrap().unwrap_variants(),
+        &Value::Bytes(vec![7])
+    );
+    assert!(matches!(
+        new_decoder(&variant_bytes_wire(64), false).read_value(),
+        Err(Error::Protocol(msg)) if msg.contains("wire nesting")
+    ));
 
     let bytes_arr = Value::Array(Signature::from_static("ay"), vec![Value::Bytes(vec![7])]);
     let bytes_arr_64 = wrap_structs(bytes_arr.clone(), 62);
     let bytes_arr_65 = wrap_structs(bytes_arr, 63);
-    assert!(bytes_arr_64.value_signature().is_ok());
-    assert!(Encoder::new().write_value_raw(&bytes_arr_64).is_ok());
+    let bytes_arr_64_sig = bytes_arr_64.value_signature().unwrap();
+    let bytes_arr_65_sig = format!("{}aay{}", "(".repeat(63), ")".repeat(63));
+    let mut bytes_arr_64_raw = Encoder::new();
+    assert!(bytes_arr_64_raw.write_value_raw(&bytes_arr_64).is_ok());
+    assert_eq!(
+        new_decoder(bytes_arr_64_raw.as_bytes(), false)
+            .decode_value_with_sig(bytes_arr_64_sig.as_str())
+            .unwrap(),
+        bytes_arr_64
+    );
     assert!(matches!(bytes_arr_65.value_signature(), Err(Error::Protocol(_))));
     assert!(matches!(Encoder::new().write_value_raw(&bytes_arr_65), Err(Error::Protocol(_))));
+    assert!(matches!(
+        new_decoder(bytes_arr_64_raw.as_bytes(), false).decode_value_with_sig(&bytes_arr_65_sig),
+        Err(Error::Protocol(msg)) if msg.contains("wire nesting")
+    ));
 
     // Typed `Value::Dict` counts +2 (array + dict entry struct): 32 * 2 = 64.
     let dict_64 = nest_typed_dicts(Value::U8(1), 32);
