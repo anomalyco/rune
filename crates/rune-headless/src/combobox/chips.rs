@@ -26,6 +26,11 @@ pub struct ComboboxChipState<'a> {
     pub focused: bool,
     /// Whether the owning combobox is disabled.
     pub disabled: bool,
+    /// Whether the owning combobox is effectively read-only.
+    ///
+    /// `disabled(true)` overrides `read_only(true)`, so `read_only` is `false` when `disabled` is
+    /// `true`, matching existing built-in chip rendering.
+    pub read_only: bool,
 }
 
 /// Localizable accessible labels and polite live-region announcements for multi-select chips.
@@ -174,6 +179,13 @@ impl ComboboxChipRemove {
     /// Localized accessible label for this chip's remove button (for example `"Remove Rust"`).
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Returns whether this chip's remove button is disabled (for example when the owning combobox
+    /// is disabled or read-only).
+    #[inline]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
     }
 
     /// Wires `button` with canonical key, `role("button")`, localized label, disabled state,
