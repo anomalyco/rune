@@ -1,4 +1,4 @@
-//! Pure-Rust strict `.zip` extractor using `miniz_oxide`, enforcing CRC-32 verification, entry
+//! Pure-Rust strict `.zip` extractor using `rune_deflate`, enforcing CRC-32 verification, entry
 //! and total extracted byte caps, path confinement (refusing `..`, absolute paths, backslashes,
 //! drive letters, control bytes, trailing dots/spaces, and Windows reserved device names),
 //! case-insensitive duplicate rejection, and symlink/reparse-point refusal.
@@ -20,7 +20,7 @@ const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_METHOD_STORED: u16 = 0;
 const ZIP_METHOD_DEFLATED: u16 = 8;
 
-/// Strictly extracts a `.zip` byte slice into `dest_dir` using `miniz_oxide`, verifying CRC-32,
+/// Strictly extracts a `.zip` byte slice into `dest_dir` using `rune_deflate`, verifying CRC-32,
 /// entry/total byte caps, path safety, duplicate rejection, and symlink/reparse-point refusal.
 pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
     if data.len() < 22 {
@@ -156,8 +156,8 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
             ZIP_METHOD_DEFLATED => {
                 let limit = usize::try_from(uncomp_size)
                     .map_err(|_| format!("ZIP entry {raw_name:?} size overflow"))?;
-                let buf = miniz_oxide::inflate::decompress_to_vec_with_limit(compressed, limit)
-                    .map_err(|e| format!("inflating ZIP entry {raw_name:?}: {e:?}"))?;
+                let buf = rune_deflate::decompress_raw_limit(compressed, limit)
+                    .map_err(|e| format!("inflating ZIP entry {raw_name:?}: {e}"))?;
                 std::borrow::Cow::Owned(buf)
             }
             other => {
@@ -173,7 +173,7 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
                 inflated.len()
             ));
         }
-        let actual_crc = crc32_ieee(&inflated);
+        let actual_crc = rune_deflate::crc32(&inflated);
         if actual_crc != expected_crc {
             return Err(format!(
                 "ZIP entry {raw_name:?} CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
@@ -357,18 +357,6 @@ fn ensure_safe_dir_chain(root: &Path, rel: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
 /// Builds a deterministic `.zip` archive in memory from `(relative_path, data)` pairs.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -376,13 +364,13 @@ pub fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cd = Vec::new();
     for &(name, data) in entries {
         let offset = out.len() as u32;
-        let deflated = miniz_oxide::deflate::compress_to_vec(data, 6);
+        let deflated = rune_deflate::compress_raw(data, rune_deflate::DEFAULT_LEVEL);
         let (method, body) = if deflated.len() < data.len() {
             (ZIP_METHOD_DEFLATED, deflated.as_slice())
         } else {
             (ZIP_METHOD_STORED, data)
         };
-        let crc = crc32_ieee(data);
+        let crc = rune_deflate::crc32(data);
         let name_b = name.as_bytes();
         out.extend_from_slice(&ZIP_LFH_SIG.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());

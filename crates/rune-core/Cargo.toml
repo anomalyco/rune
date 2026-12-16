@@ -28,6 +28,7 @@ wayland = []
 x11 = []
 
 [dependencies]
+rune-deflate = { workspace = true, default-features = false }
 rune-motion = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

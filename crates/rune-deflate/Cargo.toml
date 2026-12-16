@@ -4,7 +4,6 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 description = "Zero-dependency, pure-Rust RFC 1951 DEFLATE, RFC 1950 zlib, and RFC 1952 gzip compression with IEEE 802.3 CRC-32 and Adler-32."
-publish = false
 
 [features]
 default = ["std"]
