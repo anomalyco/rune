@@ -143,6 +143,7 @@ fn kit_env_theme_caching_opt_out_and_live_pointer_switching() {
 
     // Touch input flips Cx::touch_controls -> KitCx::kit -> 44 pt buttons; opt-out stays 24 pt.
     tap_at(&mut rt, 1, 200.0, 150.0, 0.05);
+    settle(&mut rt);
     assert!(rt.touch_controls());
     assert!(seen_auto.get());
     assert!(!seen_opt_out.get());
@@ -152,17 +153,20 @@ fn kit_env_theme_caching_opt_out_and_live_pointer_switching() {
     // Mouse movement restores desktop sizing.
     rt.pointer_move(210.0, 150.0);
     rt.frame(0.15);
+    settle(&mut rt);
     assert!(!rt.touch_controls());
     assert!(!seen_auto.get());
     assert!(close(find_el(&rt, "auto-btn").rect[3], 24.0));
 
     // Touch again, then mouse wheel restores desktop sizing.
     tap_at(&mut rt, 2, 200.0, 150.0, 0.2);
+    settle(&mut rt);
     assert!(rt.touch_controls());
     assert!(close(find_el(&rt, "auto-btn").rect[3], TOUCH_TARGET_MIN));
 
     rt.wheel(200.0, 150.0, -24.0);
     rt.frame(0.3);
+    settle(&mut rt);
     assert!(!rt.touch_controls());
     assert!(!seen_auto.get());
     assert!(close(find_el(&rt, "auto-btn").rect[3], 24.0));
@@ -170,6 +174,7 @@ fn kit_env_theme_caching_opt_out_and_live_pointer_switching() {
     // Deterministic Runtime::set_touch_controls.
     rt.set_touch_controls(true);
     rt.frame(0.35);
+    settle(&mut rt);
     assert!(seen_auto.get());
     assert!(!seen_opt_out.get());
     assert!(close(find_el(&rt, "auto-btn").rect[3], TOUCH_TARGET_MIN));
@@ -472,6 +477,7 @@ fn compact_chrome_hit_halos_preserve_visuals_and_fire_outside_taps() {
     fn view(s: &App, _: &mut Cx<App>) -> El {
         let k = Kit::neutral(true).with_touch_controls(s.touch);
         col()
+            .items_start()
             .padding(16.0)
             .gap(16.0)
             .child(

@@ -465,12 +465,17 @@ impl RuntimeCore {
         fade_origin: [f32; 4],
     ) -> (bool, bool) {
         let n = &self.tree.nodes[i];
-        let soft_fade_isolate = in_fade([r[0], r[1], r[0] + w, r[1] + h], clip, fade, fade_origin) && {
-            let paints = self.live_own_paints(i, pmod_group)
-                + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id));
-            let parent = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
-            paints >= 2 || (paints == 1 && parent)
-        };
+        // Keep horizontal soft fades on ancestors of stuck columns inside their own `below_sticky`
+        // horizontal viewport so `fade_beside_sticky` can inset the band clip/fade and exempt them.
+        let defers_to_sticky_x = self.defers_soft_fade_to_sticky_x(i, fade);
+        let soft_fade_isolate = !defers_to_sticky_x
+            && in_fade([r[0], r[1], r[0] + w, r[1] + h], clip, fade, fade_origin)
+            && {
+                let paints = self.live_own_paints(i, pmod_group)
+                    + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id));
+                let parent = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
+                paints >= 2 || (paints == 1 && parent)
+            };
         let text_fade_isolate = n.text().is_some_and(|t| t.truncate_fade)
             && fade.iter().any(|&f| f < 0.0 || f > crate::render::STOP_FADE_BIAS)
             && self.text_truncate_fade_mixed(i, (r, r_exact), sc, clip, fade, fade_origin);

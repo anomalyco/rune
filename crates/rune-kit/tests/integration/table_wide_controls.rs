@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rune::render::{Instance, KIND_GLYPH, KIND_RECT, unpack_fade};
+use rune::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, KIND_RECT, NO_CLIP, unpack_fade};
 use rune::runtime::ElementInfo;
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, ScrollBars, ScrollFade, col};
 use rune_kit::{Cell, Kit, ScrollBarStyle, Table, TableColumn, TableState};
@@ -395,7 +395,36 @@ fn table_column_label_sets_accessible_name_in_tree_and_accesskit() {
 }
 
 fn rect_close(a: [f32; 4], b: [f32; 4]) -> bool {
-    (0..4).all(|i| (a[i] - b[i]).abs() < 0.5)
+    // Compare left, top, right, and bottom edges individually at 1x (at most 1 snapped pixel per
+    // edge for per-edge / parent-centered snapping) so origin and size rounding cannot stack.
+    let edges = |r: [f32; 4]| [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+    edges(a).into_iter().zip(edges(b)).all(|(ae, be)| (ae - be).abs() <= 1.0)
+}
+
+fn effective_clip_fade(instances: &[Instance], target_idx: usize) -> ([f32; 4], [f32; 4]) {
+    let mut stack: Vec<usize> = Vec::new();
+    for (idx, inst) in instances[..target_idx].iter().enumerate() {
+        if inst.params[1] == KIND_LAYER {
+            stack.push(idx);
+        } else if inst.params[1] == KIND_LAYER_END {
+            stack.pop();
+        }
+    }
+    let mut clip = NO_CLIP;
+    let mut fade = [0.0f32; 4];
+    for idx in stack.into_iter().chain(std::iter::once(target_idx)) {
+        let inst = &instances[idx];
+        clip[0] = clip[0].max(inst.clip[0]);
+        clip[1] = clip[1].max(inst.clip[1]);
+        clip[2] = clip[2].min(inst.clip[2]);
+        clip[3] = clip[3].min(inst.clip[3]);
+        for (dst, src) in fade.iter_mut().zip(unpack_fade(inst.fade).0) {
+            if src != 0.0 {
+                *dst = src;
+            }
+        }
+    }
+    (clip, fade)
 }
 
 fn glyphs_in<S>(rt: &Runtime<S>, bounds: [f32; 4]) -> Vec<&Instance> {
@@ -522,22 +551,22 @@ fn table_scroll_fade_wide_below_sticky_and_end_only() {
     }
 
     let c0_hdr = header_by_id(&rt, "c0").expect("frozen c0 header").rect;
-    let c0_hdr_fill = rt
+    let c0_hdr_idx = rt
         .instances()
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && rect_close(i.rect, c0_hdr) && i.fill[3] >= 0.99)
+        .position(|i| i.params[1] == KIND_RECT && rect_close(i.rect, c0_hdr) && i.fill[3] >= 0.99)
         .expect("frozen c0 header fill");
-    let c0_hdr_fade = unpack_fade(c0_hdr_fill.fade).0;
+    let (_, c0_hdr_fade) = effective_clip_fade(rt.instances(), c0_hdr_idx);
     assert_eq!((c0_hdr_fade[0], c0_hdr_fade[1]), (0.0, 0.0), "frozen c0 header exempt from left & top fade: {c0_hdr_fade:?}");
 
     let r5_c0 = find_suffix(&rt, "/r5/c0").expect("frozen r5/c0").rect;
-    let c0_row_fill = rt
+    let c0_row_idx = rt
         .instances()
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && rect_close(i.rect, r5_c0) && i.fill[3] >= 0.99)
+        .position(|i| i.params[1] == KIND_RECT && rect_close(i.rect, r5_c0) && i.fill[3] >= 0.99)
         .expect("frozen r5/c0 fill");
-    assert!((c0_row_fill.clip[1] - 30.0).abs() < 0.5, "frozen body cell clips at sticky header bottom 30.0: {:?}", c0_row_fill.clip);
-    let c0_row_fade = unpack_fade(c0_row_fill.fade).0;
+    let (c0_row_clip, c0_row_fade) = effective_clip_fade(rt.instances(), c0_row_idx);
+    assert!((c0_row_clip[1] - 30.0).abs() < 0.5, "frozen body cell clips at sticky header bottom 30.0: {c0_row_clip:?}");
     assert_eq!(c0_row_fade[0], 0.0, "frozen c0 body cell left fade stays 0.0: {c0_row_fade:?}");
     assert!(c0_row_fade[1] > 0.0, "frozen c0 body cell still fades under sticky header: {c0_row_fade:?}");
 
@@ -637,19 +666,20 @@ fn table_scroll_fade_wide_frozen_leading_and_trailing_bands() {
         ("r5/c0 body", find_suffix(&rt, "/r5/c0").expect("frozen r5/c0").rect, true),
         ("r5/c9 body", find_suffix(&rt, "/r5/c9").expect("frozen r5/c9").rect, true),
     ] {
-        let fill = rt
+        let idx = rt
             .instances()
             .iter()
-            .find(|i| i.params[1] == KIND_RECT && rect_close(i.rect, rect) && i.fill[3] >= 0.99)
+            .position(|i| i.params[1] == KIND_RECT && rect_close(i.rect, rect) && i.fill[3] >= 0.99)
             .unwrap_or_else(|| panic!("missing opaque fill for {label}: {rect:?}"));
-        assert!((fill.clip[0] - c0_hdr[0]).abs() < 0.5, "{label} keeps viewport left clip: {:?}", fill.clip);
-        assert!((fill.clip[2] - c9_right).abs() < 0.5, "{label} keeps viewport right clip: {:?}", fill.clip);
-        let [l, t, r, _] = unpack_fade(fill.fade).0;
-        assert_eq!((l, r), (0.0, 0.0), "{label} stays unfaded horizontally: {:?}", unpack_fade(fill.fade).0);
+        let (clip, fade) = effective_clip_fade(rt.instances(), idx);
+        assert!((clip[0] - c0_hdr[0]).abs() < 0.5, "{label} keeps viewport left clip: {clip:?}");
+        assert!((clip[2] - c9_right).abs() < 0.5, "{label} keeps viewport right clip: {clip:?}");
+        let [l, t, r, _] = fade;
+        assert_eq!((l, r), (0.0, 0.0), "{label} stays unfaded horizontally: {fade:?}");
         if is_body {
-            assert!(t > 0.0, "{label} still fades under sticky header: {:?}", unpack_fade(fill.fade).0);
+            assert!(t > 0.0, "{label} still fades under sticky header: {fade:?}");
         } else {
-            assert_eq!(t, 0.0, "{label} header stays unfaded vertically: {:?}", unpack_fade(fill.fade).0);
+            assert_eq!(t, 0.0, "{label} header stays unfaded vertically: {fade:?}");
         }
     }
 

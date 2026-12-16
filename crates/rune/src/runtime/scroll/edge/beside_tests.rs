@@ -376,3 +376,92 @@ fn fade_beside_sticky_scaled_paint_and_progressive_blur_parity() {
         assert!(f[0] > 0.0 && f[2] > 0.0, "blur+below_sticky keeps alpha fades beside frozen columns: {f:?}");
     }
 }
+
+#[test]
+fn soft_fade_isolation_stays_scoped_to_below_sticky_x_subtree() {
+    fn scroller(key: &'static str, fade: ScrollFade, sticky_x: bool) -> El {
+        let sticky_child = if sticky_x {
+            el().key("sticky").size(60.0, 40.0).fill(RED).sticky_left(0.0)
+        } else {
+            el().key("sticky").size(60.0, 40.0).fill(RED).sticky_top(0.0)
+        };
+        let band = row()
+            .key("band")
+            .size(600.0, 40.0)
+            .fill(BLUE)
+            .child(sticky_child)
+            .child(el().key("mid").size(540.0, 40.0).fill(GREEN));
+        col().key(key).size(300.0, 100.0).scroll_xy().scroll_fade(fade).child(band)
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let below = ScrollFade::strength(24.0).below_sticky();
+        let plain = ScrollFade::strength(24.0);
+        // Wrapper inside `nested_outer` holds a nested horizontal scroller with a `sticky_left`
+        // descendant; that sticky node belongs to `nested_inner`, not `nested_outer`.
+        let nested_outer = col()
+            .key("nested_outer")
+            .size(300.0, 100.0)
+            .scroll_xy()
+            .scroll_fade(below)
+            .child(
+                row().key("wrap").size(600.0, 40.0).fill(BLUE).child(
+                    col()
+                        .key("nested_inner")
+                        .size(300.0, 40.0)
+                        .scroll_x()
+                        .child(el().key("inner_sticky").size(60.0, 40.0).fill(RED).sticky_left(0.0)),
+                ),
+            );
+        col()
+            .size(300.0, 420.0)
+            .child(scroller("active", below, true))
+            .child(scroller("plain", plain, true))
+            .child(scroller("vert_sticky", below, false))
+            .child(nested_outer)
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 420.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        for key in ["active", "plain", "vert_sticky", "nested_outer"] {
+            tx.scroll_to_instant(key, 120.0, 0.0);
+        }
+    });
+    rt.frame(0.0);
+
+    let active_mids: Vec<&Instance> = rt
+        .core()
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, false, true, false) && i.rect[1] < 50.0)
+        .collect();
+    assert!(!active_mids.is_empty(), "active below_sticky scroller emits visible middle cell");
+    for m in &active_mids {
+        assert!((m.clip[0] - 60.0).abs() <= 0.5, "active middle cell clips at sticky_left edge 60: {:?}", m.clip);
+        assert!(crate::render::unpack_fade(m.fade).0[0] > 0.0, "active middle cell keeps left fade");
+    }
+
+    let layer_ys: Vec<f32> = rt
+        .core()
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == crate::render::KIND_LAYER)
+        .map(|i| i.rect[1])
+        .collect();
+    assert!(
+        !layer_ys.iter().any(|&y| y < 50.0),
+        "active below_sticky sticky_left row defers soft_fade_isolate: {layer_ys:?}",
+    );
+    for (label, expected_y) in [
+        ("non-below_sticky sibling scroller", 100.0_f32),
+        ("below_sticky sibling with only sticky_top", 200.0_f32),
+        ("outer wrapper of nested horizontal scroller", 300.0_f32),
+    ] {
+        assert!(
+            layer_ys.iter().any(|&y| (y - expected_y).abs() <= 0.5),
+            "{label} must retain soft_fade_isolate at y={expected_y}: {layer_ys:?}",
+        );
+    }
+    assert_eq!(layer_ys.len(), 3, "unexpected soft_fade_isolate layer count: {layer_ys:?}");
+}

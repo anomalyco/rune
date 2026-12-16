@@ -284,6 +284,7 @@ pub(in crate::runtime) struct StickyFrameTable {
     idx: Vec<u16>,
     overflow: Vec<(u32, u32)>,
     ancestors: paint_state::BitVec,
+    sticky_x_ancestors: paint_state::BitVec,
     ancestors_gen: Option<(u64, u64)>,
     has_below_sticky_x: bool,
 }
@@ -377,6 +378,7 @@ impl StickyFrameTable {
         self.idx.clear();
         self.overflow.clear();
         self.ancestors.clear();
+        self.sticky_x_ancestors.clear();
         self.ancestors_gen = None;
         self.has_below_sticky_x = false;
     }
@@ -404,6 +406,40 @@ impl StickyFrameTable {
     #[inline(always)]
     pub(in crate::runtime) fn is_ancestor(&self, i: usize) -> bool {
         self.ancestors.get(i).copied().unwrap_or(false)
+    }
+
+    /// Marks node `i` as a strict ancestor (strictly beneath its enclosing horizontal scroll
+    /// viewport) of a horizontal sticky node pinned to `side` (`0` = physical Left, `1` = physical
+    /// Right). Lazily allocates `2 * n_nodes` bits only when a horizontal sticky node exists, and
+    /// returns `true` when that `(i, side)` bit was already set.
+    #[inline]
+    pub(in crate::runtime) fn mark_sticky_x_ancestor(
+        &mut self,
+        i: usize,
+        side: usize,
+        n_nodes: usize,
+    ) -> bool {
+        let bits = n_nodes * 2;
+        if self.sticky_x_ancestors.len() != bits {
+            self.sticky_x_ancestors.clear_and_resize(bits);
+        }
+        let bit = i * 2 + side;
+        if self.sticky_x_ancestors[bit] {
+            return true;
+        }
+        self.sticky_x_ancestors.set(bit, true);
+        false
+    }
+
+    /// Two-bit physical-side mask (`1` = Left, `2` = Right) of horizontal sticky descendants
+    /// strictly beneath node `i` owned by `i`'s nearest enclosing horizontal scroll viewport.
+    #[inline(always)]
+    pub(in crate::runtime) fn sticky_x_ancestor_mask(&self, i: usize) -> u8 {
+        let bit = i * 2;
+        if bit + 1 >= self.sticky_x_ancestors.len() {
+            return 0;
+        }
+        u8::from(self.sticky_x_ancestors[bit]) | (u8::from(self.sticky_x_ancestors[bit + 1]) << 1)
     }
 
     #[inline(always)]
@@ -476,6 +512,7 @@ impl StickyFrameTable {
             return false;
         }
         self.ancestors.clear_and_resize(n);
+        self.sticky_x_ancestors.clear();
         self.ancestors_gen = key;
         true
     }
@@ -686,6 +723,8 @@ impl StickyFrameTable {
         paint_keep::shrink_live_vec(&mut self.idx, floor, idle_rest);
         paint_keep::shrink_live_vec(&mut self.overflow, 0, idle_rest);
         self.ancestors.shrink_tight(floor);
+        let sticky_x_floor = if self.sticky_x_ancestors.len() == 0 { 0 } else { floor * 2 };
+        self.sticky_x_ancestors.shrink_tight(sticky_x_floor);
     }
 
     /// Clears all entries and shrinks capacities down to `node_floor` / `frames_floor`.
@@ -694,6 +733,7 @@ impl StickyFrameTable {
         paint_keep::shrink_tight_clear(&mut self.idx, node_floor);
         paint_keep::shrink_tight_clear(&mut self.overflow, 0);
         self.ancestors.shrink_tight_clear(node_floor);
+        self.sticky_x_ancestors.shrink_tight_clear(0);
         self.ancestors_gen = None;
     }
 
@@ -704,5 +744,6 @@ impl StickyFrameTable {
             + self.idx.capacity().saturating_mul(std::mem::size_of::<u16>())
             + self.overflow.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>())
             + self.ancestors.heap_bytes()
+            + self.sticky_x_ancestors.heap_bytes()
     }
 }

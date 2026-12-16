@@ -41,7 +41,9 @@ fn an_open_bold_never_shows_its_stars() {
 
 #[test]
 fn a_header_line_draws_nothing_until_it_is_a_table() {
-    let deltas = ["| File", " |", " Change |\n", "|---|---|\n", "| a.rs | x |"];
+    // Streaming tables intentionally measure the first open body row as it arrives, so keep
+    // the sample cell narrower than the `File` header to verify no resize on row arrival.
+    let deltas = ["| File", " |", " Change |\n", "|---|---|\n", "| a | x |"];
     let mut width = None;
     stream(&deltas, |src, rt| {
         for e in rt.elements() {

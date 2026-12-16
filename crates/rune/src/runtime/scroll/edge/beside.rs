@@ -71,6 +71,57 @@ pub(in crate::runtime) fn upsert_sticky_band(bands: &mut Vec<StickyBand>, band: 
 }
 
 impl RuntimeCore {
+    /// Whether node `i` must defer `soft_fade_isolate` so an enclosing horizontal
+    /// [`crate::ScrollFade::below_sticky`] viewport's side fade reaches a descendant
+    /// [`crate::El::sticky_left`] / [`crate::El::sticky_right`] row intact for
+    /// [`Self::fade_beside_sticky`] to inset the band clip/fade and exempt stuck cells.
+    ///
+    /// Restricted strictly to ancestors between an active horizontal `below_sticky` scroll viewport
+    /// and a physical left/right sticky descendant owned by that same viewport, on a side currently
+    /// carrying horizontal fade and hidden scroll extent. Unrelated scrollers, outer wrappers of
+    /// nested horizontal scrollers, and vertical-only sticky/held subtrees retain fade isolation.
+    pub(in crate::runtime) fn defers_soft_fade_to_sticky_x(
+        &self,
+        i: usize,
+        fade: [f32; 4],
+    ) -> bool {
+        if (fade[0] == 0.0 && fade[2] == 0.0) || !self.scroll.sticky_frame.has_below_sticky_x() {
+            return false;
+        }
+        let mask = self.scroll.sticky_frame.sticky_x_ancestor_mask(i);
+        let want_left = fade[0] != 0.0 && (mask & 1) != 0;
+        let want_right = fade[2] != 0.0 && (mask & 2) != 0;
+        if !want_left && !want_right {
+            return false;
+        }
+        let Some(viewport) =
+            std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+                .find(|&a| {
+                    let nd = &self.tree.nodes[a];
+                    nd.scroll.is_some() && nd.scroll_axes.x()
+                })
+        else {
+            return false;
+        };
+        let vp_node = &self.tree.nodes[viewport];
+        let edges = vp_node.scroll_edges;
+        if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
+            return false;
+        }
+        let Some(st) = self.scroll.scrolls.get(&vp_node.id) else {
+            return false;
+        };
+        if st.x.max <= 0.0 {
+            return false;
+        }
+        let (left_hidden, right_hidden) = match st.x.flow {
+            crate::el::Flow::Ltr => (st.x.offset, (st.x.max - st.x.offset).max(0.0)),
+            crate::el::Flow::Rtl => ((st.x.max - st.x.offset).max(0.0), st.x.offset),
+        };
+        (want_left && !edges.fade_style.end_only && left_hidden > 0.0)
+            || (want_right && right_hidden > 0.0)
+    }
+
     /// Under [`crate::ScrollFade::below_sticky`], insets the horizontal paint clip and fade of
     /// `row` to the inner edges of any direct [`crate::El::sticky_left`] /
     /// [`crate::El::sticky_right`] children currently stuck against their horizontal scroll

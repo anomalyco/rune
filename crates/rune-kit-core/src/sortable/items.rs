@@ -653,6 +653,7 @@ pub(crate) fn drop_indicator_bar_with(list_key: &str, radius_xs: f32, border_foc
         .fill(border_focus)
         .transition(Transition::none())
         .motion_intent(MotionIntent::CUT)
+        .a11y_hidden()
 }
 
 pub(crate) fn build_group_header_el(
