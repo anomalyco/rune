@@ -571,7 +571,7 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
                 for i in 0..8 {
                     c = c.child(text(&format!("chip-{i}")).key(&format!("chip-{i}")));
                 }
-                c.child(text_input(&s.draft, TextStyle::new(13.0, 400.0)).key("field").w(180.0).h(28.0))
+                c.child(text_input(&s.draft, TextStyle::new(13.0, 400.0)).key("field").w(180.0).h(28.0).on_edit(|a: &mut App| &mut a.draft))
                     .child(text("after").key("sib-after"))
             }))
     }

@@ -43,9 +43,10 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.vis.paint_alpha.to_bits(), b.vis.paint_alpha.to_bits(), "{step}: node[{idx}] paint_alpha ({})", a.path);
         assert_eq!(a.vis.fill, b.vis.fill, "{step}: node[{idx}] fill ({})", a.path);
         assert_eq!(a.vis.radii(), b.vis.radii(), "{step}: node[{idx}] radius ({})", a.path);
+        assert_eq!(a.deferred_offscreen(), b.deferred_offscreen(), "{step}: node[{idx}] deferred ({})", a.path);
         assert_eq!(
-            a.text().map(|t| (&t.content, t.color, t.shape())),
-            b.text().map(|t| (&t.content, t.color, t.shape())),
+            a.text().map(|t| (&t.content, t.color, if a.deferred_offscreen() { None } else { t.shape() })),
+            b.text().map(|t| (&t.content, t.color, if b.deferred_offscreen() { None } else { t.shape() })),
             "{step}: node[{idx}] text ({})",
             a.path,
         );

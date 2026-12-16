@@ -279,7 +279,7 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
     let painted_row6_glyphs = rt.instances.iter().any(|inst| {
         inst.kind() == Some(crate::render::Kind::Glyph)
             && inst.rect[1] < row6_bot
-            && inst.rect[3] > row6_top
+            && inst.rect[1] + inst.rect[3] > row6_top
     });
     assert!(painted_row6_glyphs, "re-materialized row 6 must paint glyph quads inside {row6_top}..{row6_bot}");
 
