@@ -472,8 +472,10 @@ impl Drop for Dx12SyncState {
                     Self::run_reaped_callbacks(work_cbs, map_cbs);
                     self.fail_and_run_pending_maps_on_loss();
                 } else {
-                    // GPU completion is unproven: detach and forget remaining submissions BEFORE
-                    // dropping or invoking any user callback so unwinding cannot drop live GPU work.
+                    // GPU completion is unproven: leak the WARP drain-marker buffer and detach and
+                    // forget remaining submissions BEFORE dropping or invoking any user callback so
+                    // unwinding cannot unmap or release potentially live GPU resources.
+                    self.drain.leak_marker();
                     let mut remaining = std::mem::take(
                         &mut *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()),
                     );

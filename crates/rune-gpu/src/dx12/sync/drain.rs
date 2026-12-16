@@ -308,6 +308,14 @@ impl DrainTracker {
         self.removed.store(true, Ordering::Release);
     }
 
+    /// Leaks the GPU-written marker buffer without unmapping or releasing it when teardown cannot
+    /// prove all submitted `WriteBufferImmediate` commands have finished on the GPU.
+    pub(crate) fn leak_marker(&mut self) {
+        if let Some(marker) = self.marker.take() {
+            std::mem::forget(marker);
+        }
+    }
+
     pub fn record(&self, list: &ID3D12GraphicsCommandList) -> Option<(u32, u32)> {
         let state = self.marker.as_ref()?;
         let list2 = list.cast::<ID3D12GraphicsCommandList2>().ok()?;
