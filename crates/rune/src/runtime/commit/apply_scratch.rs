@@ -288,6 +288,7 @@ impl CommitState {
     #[cfg(test)] #[inline] pub(crate) fn unseen_visited_nodes(&self) -> u64 { self.apply_scratch.unseen.visited_nodes }
     #[cfg(test)] #[inline] pub(crate) fn old_finder_map_builds(&self) -> usize { self.apply_scratch.old_finder.map_builds() }
     #[cfg(test)] #[inline] pub(crate) fn old_finder_indexed_nodes(&self) -> u64 { self.apply_scratch.old_finder.indexed_nodes() }
+    #[cfg(test)] #[inline] pub(crate) fn unseen_last_old_at(&self, i: usize) -> Option<usize> { self.apply_scratch.unseen.olds.get(i).copied().flatten() }
 
     #[cfg(test)]
     #[inline]

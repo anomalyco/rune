@@ -94,25 +94,48 @@ impl Finder {
             _ => {
                 if !self.built || (self.partial && !allow_partial) {
                     self.map.clear();
-                    let ordered = allow_partial
-                        && skip.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start);
-                    if ordered {
-                        let mut skip_idx = 0usize;
-                        let mut i = 0usize;
+                    if allow_partial && !skip.is_empty() {
                         let n_old = old.len();
-                        while i < n_old {
-                            while skip_idx < skip.len() && skip[skip_idx].old_start + skip[skip_idx].len <= i {
-                                skip_idx += 1;
+                        let ordered = skip.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start);
+                        if ordered {
+                            let mut cur = 0usize;
+                            for sp in skip {
+                                if sp.len == 0 { continue; }
+                                let s = sp.old_start.min(n_old);
+                                let e = sp.old_start.saturating_add(sp.len).min(n_old);
+                                for idx in cur..s {
+                                    self.map.insert(old[idx].id, idx);
+                                    #[cfg(test)]
+                                    { self.indexed += 1; }
+                                }
+                                cur = cur.max(e);
                             }
-                            if let Some(sp) = skip.get(skip_idx) && sp.old_start == i && sp.len > 0 {
-                                i = (sp.old_start + sp.len).min(n_old);
-                                skip_idx += 1;
-                                continue;
+                            for idx in cur..n_old {
+                                self.map.insert(old[idx].id, idx);
+                                #[cfg(test)]
+                                { self.indexed += 1; }
                             }
-                            self.map.insert(old[i].id, i);
-                            #[cfg(test)]
-                            { self.indexed += 1; }
-                            i += 1;
+                        } else {
+                            let mut ranges: Vec<(usize, usize)> = skip
+                                .iter()
+                                .filter(|sp| sp.len > 0)
+                                .map(|sp| (sp.old_start.min(n_old), sp.old_start.saturating_add(sp.len).min(n_old)))
+                                .collect();
+                            ranges.sort_unstable_by_key(|&(s, _)| s);
+                            let mut cur = 0usize;
+                            for (s, e) in ranges {
+                                for idx in cur..s {
+                                    self.map.insert(old[idx].id, idx);
+                                    #[cfg(test)]
+                                    { self.indexed += 1; }
+                                }
+                                cur = cur.max(e);
+                            }
+                            for idx in cur..n_old {
+                                self.map.insert(old[idx].id, idx);
+                                #[cfg(test)]
+                                { self.indexed += 1; }
+                            }
                         }
                         self.partial = true;
                     } else {

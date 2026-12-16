@@ -16,7 +16,7 @@ pub(in crate::runtime) struct UnseenScratch {
     seen: Vec<bool>,
     stamp: Vec<u32>,
     generation: u32,
-    olds: Vec<Option<usize>>,
+    pub(in crate::runtime) olds: Vec<Option<usize>>,
     inner: Vec<([f32; 4], [f64; 2], [f64; 2])>,
     after: Vec<bool>,
     alpha: Vec<f32>,
@@ -542,15 +542,26 @@ impl RuntimeCore {
             stamp[i] = cur_gen;
             after[i] = false;
             let n = &nodes[i];
-            #[cfg(test)]
-            let indexed_before = last.indexed_nodes();
-            let old_i = if lazy_seen {
-                last.find_skipping(&self.tree.nodes, n.id, skip)
+            let span_old = skip
+                .get(skip_idx)
+                .filter(|sp| i >= sp.new_start && i < sp.new_start + sp.len)
+                .map(|sp| sp.old_start + (i - sp.new_start))
+                .filter(|&o| self.tree.nodes.get(o).is_some_and(|old| old.id == n.id));
+            let old_i = if let Some(o) = span_old {
+                last.advance(o + 1);
+                Some(o)
             } else {
-                last.find(&self.tree.nodes, n.id)
+                #[cfg(test)]
+                let indexed_before = last.indexed_nodes();
+                let found = if lazy_seen {
+                    last.find_skipping(&self.tree.nodes, n.id, skip)
+                } else {
+                    last.find(&self.tree.nodes, n.id)
+                };
+                #[cfg(test)]
+                { *visited_nodes += last.indexed_nodes() - indexed_before; }
+                found
             };
-            #[cfg(test)]
-            { *visited_nodes += last.indexed_nodes() - indexed_before; }
             olds[i] = old_i;
             let self_seen = old_i.is_some_and(|o| {
                 if lazy_seen {
