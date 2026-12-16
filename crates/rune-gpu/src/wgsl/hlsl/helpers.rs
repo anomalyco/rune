@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use super::HlslWriter;
 use super::matrix::{HlslShape, infer_hlsl_binary_type, parse_hlsl_shape};
@@ -256,7 +257,7 @@ impl<'a> HlslWriter<'a> {
         "float".to_owned()
     }
 
-    fn eval_array_len_arg(&self, arg: Option<&TemplateArg>) -> Option<u32> {
+    pub(super) fn eval_array_len_arg(&self, arg: Option<&TemplateArg>) -> Option<u32> {
         match arg? {
             TemplateArg::Expr(e) => self.module.eval_const_u32(e).filter(|&n| n > 0),
             TemplateArg::Type(TypeExpr::Named(c)) => self.module.const_u32(c).filter(|&n| n > 0),
@@ -352,6 +353,36 @@ impl<'a> HlslWriter<'a> {
             }
         }
         resolved
+    }
+
+    pub(super) fn resolve_hlsl_type_array_dims(&self, ty: &TypeExpr) -> Option<(String, String, String)> {
+        let (mut dims, mut cur) = (String::new(), ty);
+        let base_ty = loop {
+            match cur {
+                TypeExpr::Template { name, args } if name == "array" => {
+                    write!(dims, "[{}]", self.eval_array_len_arg(args.get(1))?).ok();
+                    match args.first() {
+                        Some(TemplateArg::Type(inner)) => cur = inner,
+                        _ => break "float".to_owned(),
+                    }
+                }
+                TypeExpr::Named(n) => {
+                    let Some(mut rcur) = self.module.aliases.get(n) else {
+                        break self.hlsl_type_expr(cur);
+                    };
+                    while let Type::Array { elem, len: Some(len), .. } = rcur {
+                        write!(dims, "[{len}]").ok();
+                        rcur = elem.as_ref();
+                    }
+                    if matches!(rcur, Type::Array { len: None, .. }) {
+                        return None;
+                    }
+                    break hlsl_type_from_resolved(rcur);
+                }
+                _ => break self.hlsl_type_expr(cur),
+            }
+        };
+        (!dims.is_empty()).then(|| (base_ty.clone(), dims, base_ty))
     }
 
     fn resolve_direct_array_spec(

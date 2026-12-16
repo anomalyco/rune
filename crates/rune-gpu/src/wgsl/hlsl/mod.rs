@@ -301,14 +301,20 @@ impl<'a> HlslWriter<'a> {
             if idx > 0 {
                 self.out.push_str(", ");
             }
-            let ty = self.hlsl_type_expr(&p.ty);
-            self.locals.insert(p.name.clone(), ty.clone());
             let (mods, sem) = if let Some(st) = stage {
                 hlsl_param_io(ep.and_then(|e| e.inputs.get(idx)), &p.attrs, st)
             } else {
                 ("", String::new())
             };
-            write!(self.out, "{mods}{ty} {}{sem}", hlsl_ident(&p.name)).ok();
+            if let Some((base_ty, dims, elem_ty)) = self.resolve_hlsl_type_array_dims(&p.ty) {
+                self.locals.remove(&p.name);
+                self.local_array_elems.insert(p.name.clone(), elem_ty);
+                write!(self.out, "{mods}{base_ty} {}{dims}{sem}", hlsl_ident(&p.name)).ok();
+            } else {
+                let ty = self.hlsl_type_expr(&p.ty);
+                self.locals.insert(p.name.clone(), ty.clone());
+                write!(self.out, "{mods}{ty} {}{sem}", hlsl_ident(&p.name)).ok();
+            }
         }
         writeln!(self.out, "){ret_sem} {{").ok();
         self.in_function_body = true;
@@ -405,17 +411,7 @@ impl<'a> HlslWriter<'a> {
                 let r = self.emit_expr(rhs);
                 self.flush_hoisted(&pad);
                 if !r.is_empty() {
-                    let ty = self.infer_hlsl_expr_type(rhs);
-                    let is_struct = self.struct_names.contains(&ty)
-                        || matches!(
-                            ty.as_str(),
-                            "_rune_atomic_cmp_exch_u32" | "_rune_atomic_cmp_exch_i32"
-                        );
-                    if is_struct {
-                        writeln!(self.out, "{pad}{r};").ok();
-                    } else {
-                        writeln!(self.out, "{pad}(void)({r});").ok();
-                    }
+                    writeln!(self.out, "{pad}{r};").ok();
                 }
             }
             Stmt::IncrDecr { lhs, incr, .. } => {
