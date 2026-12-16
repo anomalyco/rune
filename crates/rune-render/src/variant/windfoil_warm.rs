@@ -2,7 +2,7 @@
 //! launch and zero-invalidation atlas adoption when glyph atlas pages already carry
 //! `RENDER_ATTACHMENT`.
 
-use super::{Atlas, Event, Renderer};
+use super::{Event, GlyphAtlas, Renderer};
 #[cfg(any(target_os = "android", test))]
 use super::{Uber, register_windfoil_render};
 use crate::{ATLAS_PAGE0_START_ROWS, ATLAS_SIZE, ATLAS_START_ROWS};
@@ -41,17 +41,17 @@ pub(crate) fn atlas_needs_replacement(usage: rune_gpu::TextureUsages) -> bool {
 pub(crate) fn adopt_windfoil_preserving_atlas(
     renderer: &mut Renderer,
     device: &rune_gpu::Device,
-    atlas: &mut Atlas,
+    atlas: &mut dyn GlyphAtlas,
 ) -> (bool, bool, bool) {
     if !renderer.select_without_rebind(device, Event::OutlinesWanted) {
         return (false, false, false);
     }
     let mut glyph_dropped_or_replaced = false;
     let mut atlas_changed = false;
-    if renderer.atlas_pages.len() > atlas.pages.len() {
-        renderer.atlas_pages.truncate(atlas.pages.len());
-        renderer.uploads.atlas_external_rows.truncate(1 + atlas.pages.len());
-        renderer.layers.truncate_glyph_versions(atlas.pages.len());
+    if renderer.atlas_pages.len() > atlas.overflow_page_count() {
+        renderer.atlas_pages.truncate(atlas.overflow_page_count());
+        renderer.uploads.atlas_external_rows.truncate(1 + atlas.overflow_page_count());
+        renderer.layers.truncate_glyph_versions(atlas.overflow_page_count());
         glyph_dropped_or_replaced = true;
         atlas_changed = true;
     }
@@ -394,14 +394,14 @@ impl Drop for WindfoilWarmCoordinator {
 /// is already warm) until Windfoil is actually adopted at the start-of-frame boundary.
 #[inline]
 pub(crate) const fn effective_outline_support_for(
-    base: rune_text::outline::Support,
+    base: rune_paint::atlas::OutlineSupport,
     is_android_classic: bool,
     retain_cpu: bool,
-) -> rune_text::outline::Support {
+) -> rune_paint::atlas::OutlineSupport {
     if is_android_classic {
-        rune_text::outline::Support::Unavailable
+        rune_paint::atlas::OutlineSupport::Unavailable
     } else if retain_cpu && base.draws_outlines() {
-        rune_text::outline::Support::MasksOnly
+        rune_paint::atlas::OutlineSupport::MasksOnly
     } else {
         base
     }
@@ -719,7 +719,7 @@ impl Renderer {
     pub(crate) fn try_adopt_warmed_windfoil(
         &mut self,
         device: &rune_gpu::Device,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
     ) -> (bool, bool, bool) {
         if !should_adopt_windfoil_on_android(
             matches!(self.uber, Uber::Classic),

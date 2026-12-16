@@ -92,7 +92,7 @@ impl Renderer {
             ..Default::default()
         });
         // Subpixel text waits for the subpixel pipeline (`lcd_ready`), not just the feature.
-        if !device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) { rune_text::note_dual_source(false); }
+        if !device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) { rune_paint::atlas::note_dual_source(false); }
         let vertex_entry = "vs";
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
         let mut uber_check = UberCheck::default();

@@ -6,7 +6,7 @@ use rune_image::pixels::ImageAtlas;
 use rune_image::pixels::Pixels;
 #[cfg(feature = "media")]
 use rune_media::native_surface::SurfaceDraw;
-use rune_text::{Atlas, FontSmoothing};
+use rune_paint::atlas::GlyphAtlas;
 
 use crate::backdrop_blur::BackdropFilterDraw;
 use crate::effect_backdrop::EffectBackdropDraw;
@@ -238,12 +238,12 @@ impl ScaledPaint {
 /// Isolated paint stream for a single keyed element subtree, translated so its top-left sits at
 /// `(0, 0)` in a `size` (device pixels) transparent target.
 #[doc(hidden)]
-pub struct SubtreeCapture {
+pub struct SubtreeCapture<S = ()> {
     pub instances: Vec<Instance>,
     pub size: (u32, u32),
     pub srgb_blend: bool,
     pub fade_stops: [f32; 2],
-    pub font_smoothing: FontSmoothing,
+    pub font_smoothing: S,
     pub has_surfaces: bool,
     pub element_shaders: Vec<ElementShaderDraw>,
     pub layer_masks: Vec<LayerMaskDraw>,
@@ -267,7 +267,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         scaled: &ScaledPaint,
     ) {
         self.upload_images(device, queue, images);
@@ -310,7 +310,7 @@ impl Renderer {
         queue: &rune_gpu::Queue,
         encoder: &mut rune_gpu::CommandEncoder,
         images: &mut ImageAtlas,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         scaled: &ScaledPaint,
         view: &rune_gpu::TextureView,
         format: rune_gpu::TextureFormat,
@@ -505,7 +505,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         size: (u32, u32),
     ) {
@@ -550,13 +550,13 @@ impl Renderer {
     /// Renders an isolated `SubtreeCapture` into a fresh transparent `target_format` texture,
     /// copies it into a newly allocated `rune_staging::Readback` buffer, and submits on `queue`.
     #[doc(hidden)]
-    pub fn render_subtree_to_readback(
+    pub fn render_subtree_to_readback<S>(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
-        atlas: &mut Atlas,
-        capture: &SubtreeCapture,
+        atlas: &mut dyn GlyphAtlas,
+        capture: &SubtreeCapture<S>,
         target_format: rune_gpu::TextureFormat,
     ) -> rune_staging::Readback {
         let (w, h) = capture.size;
@@ -659,13 +659,13 @@ impl Renderer {
     /// [`Pixels`].
     #[doc(hidden)]
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn capture_prepared_subtree_pixels(
+    pub fn capture_prepared_subtree_pixels<S>(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
-        atlas: &mut Atlas,
-        capture: &SubtreeCapture,
+        atlas: &mut dyn GlyphAtlas,
+        capture: &SubtreeCapture<S>,
     ) -> Result<Pixels, String> {
         let (w, h) = capture.size;
         if w == 0 || h == 0 {

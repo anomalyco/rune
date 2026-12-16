@@ -316,11 +316,11 @@ impl Uber {
     }
 
     /// What text can expect of outlines from this renderer.
-    pub fn support(&self) -> rune_text::outline::Support {
+    pub fn support(&self) -> rune_paint::atlas::OutlineSupport {
         match self {
-            Uber::Classic => rune_text::outline::Support::Untried,
-            Uber::Windfoil { .. } => rune_text::outline::Support::Drawn,
-            Uber::Unavailable => rune_text::outline::Support::Unavailable,
+            Uber::Classic => rune_paint::atlas::OutlineSupport::Untried,
+            Uber::Windfoil { .. } => rune_paint::atlas::OutlineSupport::Drawn,
+            Uber::Unavailable => rune_paint::atlas::OutlineSupport::Unavailable,
         }
     }
 }
@@ -417,14 +417,14 @@ impl Renderer {
     /// Tells `atlas` what this renderer does with outlines (`text::outline::Support`) before it
     /// first draws, so the first frame's glyph masks are queued for the GPU fill rather than
     /// filled on the CPU. `prepare` tells it again every frame.
-    pub fn attach_text(&self, atlas: &mut Atlas) {
+    pub fn attach_text(&self, atlas: &mut dyn GlyphAtlas) {
         if self.retains_cpu_outlines() {
             atlas.ensure_cpu_outlines();
         }
         atlas
-            .outlines
+            .outlines_mut()
             .set_support(self.effective_outline_support(self.uploads.retain_cpu_for_handover));
-        atlas.outlines.limit_rows(self.max_texture_dim);
+        atlas.outlines_mut().limit_rows(self.max_texture_dim);
     }
 
     /// Marks Windfoil permanently unavailable on a Classic renderer after an external link check
@@ -606,7 +606,7 @@ impl Renderer {
     pub(crate) fn adopt_windfoil_for_atlas(
         &mut self,
         device: &rune_gpu::Device,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
     ) -> (bool, bool, bool) {
         #[cfg(target_os = "android")]
         if matches!(self.uber, Uber::Classic) {
@@ -615,7 +615,7 @@ impl Renderer {
             }
             return (false, false, false);
         }
-        if !atlas.outlines.has_records() {
+        if !atlas.outlines().has_records() {
             return (false, false, false);
         }
         register_windfoil_render();
@@ -628,7 +628,7 @@ impl Renderer {
     pub(crate) fn adopt_windfoil_for_atlas_impl(
         &mut self,
         device: &rune_gpu::Device,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
     ) -> (bool, bool, bool) {
         windfoil_warm::adopt_windfoil_preserving_atlas(self, device, atlas)
     }

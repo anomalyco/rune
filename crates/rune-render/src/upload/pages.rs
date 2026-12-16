@@ -2,7 +2,7 @@
 
 use rune_staging::Staging;
 
-use crate::{ATLAS_PAGE0_START_ROWS, ATLAS_SIZE, ATLAS_START_ROWS, Atlas, Renderer};
+use crate::{ATLAS_PAGE0_START_ROWS, ATLAS_SIZE, ATLAS_START_ROWS, GlyphAtlas, Renderer};
 
 /// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
 /// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
@@ -78,7 +78,7 @@ impl Renderer {
     pub(super) fn upload_atlas_page(
         staging: &Staging,
         texture: &rune_gpu::Texture,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         page: usize,
         force_full: bool,
         scratch: &mut Vec<u8>,
@@ -99,7 +99,7 @@ impl Renderer {
                 false
             }
         } else {
-            atlas.drain_sparse_uploads(page, force_full, scratch, |x, y, w, h, bytes| {
+            atlas.drain_sparse_uploads(page, force_full, scratch, &mut |x, y, w, h, bytes| {
                 wrote = true;
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             })
@@ -118,7 +118,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         staging: &Staging,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         staging_lost: bool,
         retain_cpu: bool,
         allow_lcd_frame: bool,
@@ -153,9 +153,9 @@ impl Renderer {
             self.rebind_all(device);
             atlas_mutated = true;
         }
-        atlas.outlines.set_support(self.effective_outline_support(retain_cpu));
-        let lcd_ready = self.lcd_ready(device, atlas.lcd_wanted);
-        self.lcd_frame = allow_lcd_frame && lcd_ready && atlas.lcd;
+        atlas.outlines_mut().set_support(self.effective_outline_support(retain_cpu));
+        let lcd_ready = self.lcd_ready(device, atlas.lcd_wanted());
+        self.lcd_frame = allow_lcd_frame && lcd_ready && atlas.lcd();
         let mut atlas_overwrote = false;
         let (wrote0, overwrote0) = Self::upload_atlas_page(
             staging,
@@ -170,20 +170,20 @@ impl Renderer {
         }
         atlas_mutated |= wrote0;
         atlas_overwrote |= overwrote0;
-        if self.atlas_pages.len() > atlas.pages.len() {
-            self.atlas_pages.truncate(atlas.pages.len());
+        if self.atlas_pages.len() > atlas.overflow_page_count() {
+            self.atlas_pages.truncate(atlas.overflow_page_count());
             self.uploads
                 .atlas_external_rows
-                .truncate(1 + atlas.pages.len());
+                .truncate(1 + atlas.overflow_page_count());
             self.uploads
                 .atlas_page_epochs
-                .truncate(1 + atlas.pages.len());
-            self.layers.truncate_glyph_versions(atlas.pages.len());
+                .truncate(1 + atlas.overflow_page_count());
+            self.layers.truncate_glyph_versions(atlas.overflow_page_count());
             glyph_dropped_or_replaced = true;
             atlas_changed = true;
             existing_atlas_changed = true;
         }
-        for index in 0..atlas.pages.len() {
+        for index in 0..atlas.overflow_page_count() {
             let page_rows = atlas.page_rows(index + 1);
             let needed = page_rows
                 .next_power_of_two()

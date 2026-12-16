@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use rune_core::{Blend, BlendMode};
 pub(crate) use rune_image::pixels::ImageAtlas;
-pub(crate) use rune_text::{ATLAS_SIZE, Atlas};
+pub(crate) use rune_paint::atlas::{ATLAS_SIZE, GlyphAtlas, OutlineSurface};
 
 #[doc(hidden)]
 pub mod backdrop_blur;

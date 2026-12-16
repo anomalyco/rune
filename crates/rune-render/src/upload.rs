@@ -74,7 +74,7 @@ pub(crate) const fn is_software_device_type(device_type: rune_gpu::DeviceType) -
 /// all pending fills when `cpu_atlas_fills` is `true` (software adapters or legacy Intel DX12),
 /// or CPU-only BGR fills on hardware GPUs.
 #[inline]
-pub(crate) fn flush_pre_upload_fills(atlas: &mut Atlas, cpu_atlas_fills: bool) -> bool {
+pub(crate) fn flush_pre_upload_fills(atlas: &mut dyn GlyphAtlas, cpu_atlas_fills: bool) -> bool {
     if cpu_atlas_fills {
         let flushed = atlas.flush_all_fills_on_cpu();
         atlas.ensure_cpu_outlines();
@@ -263,7 +263,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         lists: &[&[Instance]],
         viewport: (u32, u32),
     ) -> Vec<std::ops::Range<u32>> {
@@ -336,7 +336,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
@@ -360,7 +360,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
@@ -381,7 +381,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
@@ -397,7 +397,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
         byte_source: bool,
@@ -420,7 +420,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
         byte_source: bool,
@@ -444,7 +444,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
         byte_source: bool,
@@ -470,7 +470,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
         byte_source: bool,
@@ -513,13 +513,13 @@ impl Renderer {
             && ((0..atlas.page_count()).any(|p| atlas.page_needs_upload(p))
                 || atlas.has_pending_fills()
                 || atlas.page_rows(0) > self.atlas.height()
-                || self.atlas_pages.len() != atlas.pages.len()
+                || self.atlas_pages.len() != atlas.overflow_page_count()
                 || self
                     .atlas_pages
                     .iter()
                     .enumerate()
                     .any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
-                || self.outlines_need_upload(&atlas.outlines, staging_lost));
+                || self.outlines_need_upload(atlas.outlines(), staging_lost));
         let mut glyph_atlas_stage = if atlas_work {
             StageGuard::enter(FrameStage::GlyphAtlas)
         } else {

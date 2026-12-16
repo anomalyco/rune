@@ -501,7 +501,7 @@ impl Renderer {
     /// Windfoil/untried renderers on `Support::MasksOnly` so CPU frames never emit direct outline
     /// quads or bypass `fill_masks` until handover commits.
     #[inline]
-    pub(crate) fn effective_outline_support(&self, retain_cpu: bool) -> rune_text::outline::Support {
+    pub(crate) fn effective_outline_support(&self, retain_cpu: bool) -> rune_paint::atlas::OutlineSupport {
         variant::windfoil_warm::effective_outline_support_for(
             self.uber.support(),
             cfg!(target_os = "android") && matches!(self.uber, variant::Uber::Classic),

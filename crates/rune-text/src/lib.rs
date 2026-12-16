@@ -52,6 +52,8 @@ mod measurer;
 #[doc(hidden)]
 pub mod outline;
 #[cfg(feature = "text-full")]
+mod paint_impl;
+#[cfg(feature = "text-full")]
 mod paragraphs;
 #[cfg(feature = "text-full")]
 pub(crate) use rune_svg::path_stroke;

@@ -9,6 +9,7 @@
 // implementation on `Globals` and `Instance` in `instance.rs`.
 #![deny(unsafe_code)]
 
+pub mod atlas;
 mod bounds;
 mod f16;
 mod homography;
@@ -17,6 +18,12 @@ mod layer;
 mod place;
 pub mod shader_consts;
 
+pub use atlas::{
+    ATLAS_SIZE, AtlasCpuResidency, COVERAGE_LCD_BGR, COVERAGE_LCD_RGB, Fill, FillDriftSource,
+    GlyphAtlas, OUTLINE_MIN_ROWS, OUTLINE_WIDTH, OutlineBacking, OutlineSupport, OutlineSurface,
+    QueuedFill, ResidentTileEntry, dual_source_state, is_fill_bench_recording, note_dual_source,
+    with_dual_source_for_test,
+};
 pub use bounds::{
     LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds,
     unturn_point_2x3,

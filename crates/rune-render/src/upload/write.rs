@@ -662,7 +662,7 @@ impl Renderer {
 
     /// The staging lost writes (an encoder holding them was dropped unsubmitted): forget what
     /// the buffers are thought to hold, so this frame writes it all again.
-    pub fn resend_uploads(&mut self, atlas: &mut Atlas) {
+    pub fn resend_uploads(&mut self, atlas: &mut dyn GlyphAtlas) {
         self.forget_instances();
         self.uploads.viewport.store(u64::MAX, Ordering::Relaxed);
         self.uploads.srgb = None;

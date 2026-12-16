@@ -10,8 +10,10 @@ use rune_present::{
 #[cfg(not(feature = "test-gpu-noop"))]
 use rune_staging::Readback;
 
+use rune_text::Atlas;
+
 use super::PoseLeaseEncoder;
-use crate::{Atlas, Instance, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
+use crate::{Instance, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
 
 fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
     let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();

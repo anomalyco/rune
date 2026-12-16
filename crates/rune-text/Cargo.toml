@@ -24,6 +24,7 @@ text-full = [
     "dep:rune-image",
     "dep:rune-justify",
     "dep:rune-motion",
+    "dep:rune-paint",
     "dep:rune-svg",
     "dep:rune-unicode",
     "dep:skrifa",
@@ -97,6 +98,7 @@ rune-core = { workspace = true, optional = true }
 rune-image = { workspace = true, optional = true }
 rune-justify = { workspace = true, optional = true }
 rune-motion = { workspace = true, optional = true }
+rune-paint = { workspace = true, optional = true }
 rune-svg = { workspace = true, optional = true }
 # Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
 rune-unicode = { workspace = true, optional = true }

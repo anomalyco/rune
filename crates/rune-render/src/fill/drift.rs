@@ -1,7 +1,10 @@
 //! Diagnostic fill-pass stats and GPU-vs-CPU atlas mask drift readback.
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{ATLAS_SIZE, Renderer};
+use rune_paint::atlas::FillDriftSource;
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{ATLAS_SIZE, GlyphAtlas, Renderer};
 
 /// Whether `RUNE_FILL_STATS` is set, read once per process instead of every frame.
 pub(super) fn fill_stats_enabled() -> bool {
@@ -71,7 +74,7 @@ impl Renderer {
     /// [`FillDrift::unavailable`] rather than compared against blank masks; call
     /// [`Self::fill_drift_with_text`] to reconstruct them on demand from font blobs.
     #[doc(hidden)]
-    pub fn fill_drift(&self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &rune_text::Atlas) -> FillDrift {
+    pub fn fill_drift(&self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &dyn GlyphAtlas) -> FillDrift {
         let (fills, unavailable) = atlas.gpu_fills_with_unavailable();
         self.compare_gpu_fills(device, queue, fills, unavailable)
     }
@@ -84,7 +87,7 @@ impl Renderer {
         &self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        text: &rune_text::TextSystem,
+        text: &dyn FillDriftSource,
     ) -> FillDrift {
         let (fills, unavailable) = text.gpu_fills_reconstructed();
         self.compare_gpu_fills(device, queue, fills, unavailable)

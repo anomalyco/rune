@@ -16,38 +16,8 @@ pub(crate) use cpu_flush::trim_scratch as trim_cpu_flush_scratch;
 use crate::*;
 use rune_core::machine::Effects;
 
-/// Coverage mode for RGB LCD subpixel atlas masks (3 texels per pixel, `-1/3, 0, +1/3`).
-pub(crate) const COVERAGE_LCD_RGB: u32 = 3;
-/// Coverage mode for BGR LCD subpixel atlas masks queued for CPU `fill_masks` (3 texels per
-/// pixel, outer R/B subpixels swapped inside parallel CPU workers).
-pub(crate) const COVERAGE_LCD_BGR: u32 = 5;
-
-/// One mask the renderer fills: its outline record and hint, scale (px per font unit), dilation
-/// radius (px) and pen relative to the mask's top-left texel (px, y down).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fill {
-    pub record: u32,
-    pub hint: u32,
-    pub scale: f32,
-    pub radius: f32,
-    pub pen: [f32; 2],
-    /// The coverage function (`text::Outline::coverage`).
-    pub coverage: u32,
-}
-
-impl Fill {
-    /// Whether this fill writes a 3-texel-per-pixel horizontal LCD subpixel mask (RGB or BGR).
-    #[inline]
-    pub const fn is_lcd(self) -> bool {
-        self.coverage == COVERAGE_LCD_RGB || self.coverage == COVERAGE_LCD_BGR
-    }
-
-    /// Whether this fill writes a BGR-swapped 3-texel-per-pixel horizontal LCD subpixel mask.
-    #[inline]
-    pub const fn is_lcd_bgr(self) -> bool {
-        self.coverage == COVERAGE_LCD_BGR
-    }
-}
+pub(crate) use rune_paint::atlas::{COVERAGE_LCD_BGR, COVERAGE_LCD_RGB};
+pub use rune_paint::atlas::{Fill, QueuedFill};
 
 /// Tracks the CoreGraphics [`crate::ApplePipeline`] that rasterized GPU-filled Windfoil masks
 /// currently resident in [`Atlas`], so settled `Residency::GpuMask` reconstruction uses the exact
@@ -221,14 +191,6 @@ pub(crate) enum OutlineEpochEffect {
     /// Promote `Residency::Filled(g, _)` to `Residency::GpuMask(g)` and call
     /// `outlines.release_keeping_backing()`.
     PromoteAndRelease,
-}
-
-/// One fill for the renderer: the mask's place on its page and its outline.
-#[derive(Clone, Copy, Debug)]
-pub struct QueuedFill {
-    /// Texels `[x, y, w, h]`, the one-texel border not included.
-    pub rect: [u32; 4],
-    pub fill: Fill,
 }
 
 impl Atlas {

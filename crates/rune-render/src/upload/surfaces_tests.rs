@@ -1,4 +1,6 @@
 use super::{SurfaceDamagePlan, changed_surfaces_in_plain_scopes};
+use rune_text::Atlas;
+
 use crate::*;
 use rune_media::native_surface::{
     ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit,
