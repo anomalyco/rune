@@ -376,8 +376,10 @@ impl RowStorage {
     }
 
     pub(super) fn merge_sorted(&mut self, mut staged: StagedRows, row_budget: usize, max_bytes: usize) {
+        let fixed = max_bytes.saturating_sub(row_budget);
+        note_merge_peak(fixed.saturating_add(self.allocated_bytes()).saturating_add(staged.allocated_bytes()));
         staged.flush_slabs();
-        let (fixed, raw_sum) = (max_bytes.saturating_sub(row_budget), self.len().saturating_add(staged.len()));
+        let raw_sum = self.len().saturating_add(staged.len());
         let max_chunked = if max_bytes >= CHUNK_MIN_BUDGET { max_chunked_rows(row_budget) } else { 0 };
         let use_chunked = max_chunked > CHUNK_MIN_ROWS && raw_sum > CHUNK_MIN_ROWS && self.merged_row_count(&staged, CHUNK_MIN_ROWS + 1) > CHUNK_MIN_ROWS;
         let keep_old = |s: &StagedRows, j: usize, old_g: &[u16]| s.tag_is_keep(j) || (!s.tag_is_none(j) && !old_g.is_empty());

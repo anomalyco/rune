@@ -449,17 +449,19 @@ fn shared_cap_cow_chunks_gauge_and_clear_caches_stay_byte_exact() {
     let m = FixedWrapMetrics { height: 20.0, widths: [200.0, 200.0], lines: 1, has_tab: false, w_lo: 200.0, w_hi: f32::INFINITY };
     let words = [0x8100_u16; 24];
 
-    // 1. Tight flat and chunked caps keep `staging + built <= cap` transiently and in steady state.
+    // 1. Tight flat and chunked caps keep `staging + scratch + built <= cap` continuously across
+    // staging, normalization, and merge (never resetting the peak counter after staging).
     for cap in [4096usize, 64 * 1024, 96 * 1024] {
+        let _ = take_wrap_cache_merge_peak_bytes();
         let mut stage = WrapStage::with_max_bytes(cap);
         for i in 0..4_000usize {
             stage.push_row_with_groups(i * 64, 60, m, true, false, &words);
         }
-        assert!(rc_box_bytes() + stage.allocated_bytes() <= cap, "stage exceeded cap {cap}");
-        let _ = take_wrap_cache_merge_peak_bytes();
+        let pre_norm = rc_box_bytes() + stage.allocated_bytes();
+        assert!(pre_norm <= cap, "stage exceeded cap {cap}: {pre_norm}");
         let rc = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, stage).expect("cache");
         let peak = take_wrap_cache_merge_peak_bytes();
-        assert!(peak > 0 && peak <= cap, "cap {cap}: transient staging+built peak {peak} > {cap}");
+        assert!(peak >= pre_norm && peak <= cap, "cap {cap}: transient peak {peak} outside {pre_norm}..={cap}");
         let c = rc.borrow();
         assert!(c.heap_bytes() <= cap, "cache {} > {cap}", c.heap_bytes());
         assert_eq!(c.gauge_bytes(), c.heap_bytes(), "cap {cap}: gauge != heap");
@@ -471,31 +473,33 @@ fn shared_cap_cow_chunks_gauge_and_clear_caches_stay_byte_exact() {
     {
         let cap = 64 * 1024;
         let wide_words = [0x8100_u16; 120];
+        let _ = take_wrap_cache_merge_peak_bytes();
         let mut stage = WrapStage::with_max_bytes(cap);
         for i in 0..450usize {
             stage.push_row_with_groups(i * 64, 60, m, true, false, &wide_words);
         }
-        assert!(rc_box_bytes() + stage.allocated_bytes() <= cap);
-        let _ = take_wrap_cache_merge_peak_bytes();
+        let pre_norm = rc_box_bytes() + stage.allocated_bytes();
+        assert!(pre_norm <= cap, "slab->flat pre-norm {pre_norm} > {cap}");
         let rc = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, stage).expect("flat-from-slabs");
         let peak = take_wrap_cache_merge_peak_bytes();
-        assert!(peak > 0 && peak <= cap, "slab->flat peak {peak} > {cap}");
+        assert!(peak >= pre_norm && peak <= cap, "slab->flat peak {peak} outside {pre_norm}..={cap}");
         let c = rc.borrow();
         assert!(!c.is_chunked() && c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes());
     }
-    // Unsorted (reverse + duplicate-start) stages stay strictly `<= cap` through normalization and
-    // merge across flat, slab-with-groups, and interval-only slab paths.
+    // Unsorted (reverse + duplicate-start) stages stay strictly `<= cap` through staging,
+    // normalization, and merge across flat, slab-with-groups, and interval-only slab paths.
     for cap in [4096usize, 64 * 1024, 96 * 1024] {
+        let _ = take_wrap_cache_merge_peak_bytes();
         let mut stage = WrapStage::with_max_bytes(cap);
         stage.push_row_with_groups(3_999 * 64, 60, m, true, false, &words);
         for i in (0..4_000usize).rev() {
             stage.push_row_with_groups(i * 64, 60, m, true, false, &words);
         }
-        assert!(rc_box_bytes() + stage.allocated_bytes() <= cap, "unsorted stage cap {cap}");
-        let _ = take_wrap_cache_merge_peak_bytes();
+        let pre_norm = rc_box_bytes() + stage.allocated_bytes();
+        assert!(pre_norm <= cap, "unsorted stage cap {cap}: {pre_norm}");
         let rc = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, stage).expect("unsorted");
         let peak = take_wrap_cache_merge_peak_bytes();
-        assert!(peak > 0 && peak <= cap, "unsorted cap {cap}: peak {peak} > {cap}");
+        assert!(peak >= pre_norm && peak <= cap, "unsorted cap {cap}: peak {peak} outside {pre_norm}..={cap}");
         let c = rc.borrow();
         let snap = c.row_snapshot();
         assert!(snap.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "unsorted cap {cap}: must be sorted/disjoint");
@@ -503,24 +507,28 @@ fn shared_cap_cow_chunks_gauge_and_clear_caches_stay_byte_exact() {
     }
     {
         let cap = 64 * 1024;
+        let _ = take_wrap_cache_merge_peak_bytes();
         let mut stage = WrapStage::with_max_bytes(cap);
         for i in (0..4_000usize).rev() {
             stage.push_row(i * 64, 60, m, true, false);
         }
-        assert!(rc_box_bytes() + stage.allocated_bytes() <= cap);
-        let _ = take_wrap_cache_merge_peak_bytes();
+        let pre_norm = rc_box_bytes() + stage.allocated_bytes();
+        assert!(pre_norm <= cap, "unsorted-plain pre-norm {pre_norm} > {cap}");
         let rc = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, stage).expect("unsorted-plain");
         let peak = take_wrap_cache_merge_peak_bytes();
-        assert!(peak > 0 && peak <= cap, "unsorted-plain peak {peak} > {cap}");
+        assert!(peak >= pre_norm && peak <= cap, "unsorted-plain peak {peak} outside {pre_norm}..={cap}");
         let c = rc.borrow();
         let snap = c.row_snapshot();
         assert!(snap.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
         assert!(c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes());
     }
-    // Non-empty merges enforce `existing_live + stage_live + new_built <= cap` across flat,
-    // flat-to-chunked, chunked-to-chunked, unsorted, saturated, and interval-only paths.
+    // Non-empty merges deduct `existing_live` from the staging budget and enforce
+    // `existing_live + stage_live + scratch + new_built <= cap` continuously across staging,
+    // unsorted normalization, and merge (flat, flat-to-chunked, chunked-to-chunked, saturated,
+    // and interval-only paths).
     for (cap, first_n, second_start, with_groups, reverse_second) in [
         (4096usize, 40usize, 500usize, true, false),
+        (4096, 20, 500, true, true),
         (64 * 1024, 360, 1_000, true, false),
         (64 * 1024, 360, 1_000, true, true),
         (96 * 1024, 600, 1_500, true, false),
@@ -533,20 +541,71 @@ fn shared_cap_cow_chunks_gauge_and_clear_caches_stay_byte_exact() {
             else { s1.push_row(i * 64, 60, m, true, false); }
         }
         let rc1 = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, s1).expect("base");
-        let mut s2 = WrapStage::with_max_bytes(cap);
+        let existing_live = rc1.borrow().heap_bytes();
+        let _ = take_wrap_cache_merge_peak_bytes();
+        let mut s2 = WrapStage::with_existing_bytes(cap, existing_live);
         for off in 0..first_n {
             let i = second_start + if reverse_second { first_n - 1 - off } else { off };
             if with_groups { s2.push_row_with_groups(i * 64, 60, m, true, false, &words); }
             else { s2.push_row(i * 64, 60, m, true, false); }
         }
-        let _ = take_wrap_cache_merge_peak_bytes();
+        let pre_norm = existing_live + s2.allocated_bytes();
+        assert!(pre_norm <= cap, "non-empty cap {cap} n={first_n} g={with_groups} rev={reverse_second}: pre-norm {pre_norm} > {cap}");
+        if first_n < 4_000 {
+            assert!(s2.row_len() > 0, "non-empty cap {cap} n={first_n} g={with_groups} rev={reverse_second}: expected staged rows");
+        }
         let rc2 = finish_layout_wrap_cache(Some(rc1), Some((stamp, stamp)), None, s2).expect("merged");
         let peak = take_wrap_cache_merge_peak_bytes();
-        assert!(peak > 0 && peak <= cap, "non-empty cap {cap} n={first_n} g={with_groups} rev={reverse_second}: peak {peak} > {cap}");
+        assert!(peak >= pre_norm && peak <= cap, "non-empty cap {cap} n={first_n} g={with_groups} rev={reverse_second}: peak {peak} outside {pre_norm}..={cap}");
         let c = rc2.borrow();
         let snap = c.row_snapshot();
         assert!(snap.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "non-empty cap {cap}: must be sorted/disjoint");
         assert!(c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes(), "non-empty cap {cap}: heap {}", c.heap_bytes());
+    }
+    // Unsorted run-digest normalization and non-empty run-digest merges stay strictly `<= cap`
+    // both when tight headroom requires in-place merging and when a combined `Vec` fits.
+    {
+        let cap = 4096usize;
+        let base_rows = (cap - rc_box_bytes() - 32 * 16) / 24;
+        let mut s1 = WrapStage::with_max_bytes(cap);
+        for i in 0..16usize { s1.push_run(i * 100, i * 100 + 40, i as u64); }
+        for r in 0..base_rows { s1.push_row(r * 64, 2, m, false, false); }
+        let rc1 = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, s1).expect("run-base");
+        let existing_live = rc1.borrow().heap_bytes();
+        let _ = take_wrap_cache_merge_peak_bytes();
+        let mut s2 = WrapStage::with_existing_bytes(cap, existing_live);
+        for i in (0..16usize).rev() { s2.push_run(i * 100 + 50, i * 100 + 90, 100 + i as u64); }
+        let pre_norm = existing_live + s2.allocated_bytes();
+        assert!(s2.allocated_bytes() > 0 && pre_norm <= cap, "run-tight pre-norm {pre_norm} > {cap}");
+        let rc2 = finish_layout_wrap_cache(Some(rc1), Some((stamp, stamp)), None, s2).expect("run-tight");
+        let peak = take_wrap_cache_merge_peak_bytes();
+        assert!(peak >= pre_norm && peak <= cap, "run-tight peak {peak} outside {pre_norm}..={cap}");
+        let c = rc2.borrow();
+        assert_eq!(c.run_count(), 16);
+        assert_eq!(c.lookup_run_digest(&stamp, 0, 40), Some(0));
+        assert_eq!(c.lookup_run_digest(&stamp, 50, 90), Some(100));
+        assert!(c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes());
+    }
+    {
+        let cap = 4096usize;
+        let mut s1 = WrapStage::with_max_bytes(cap);
+        for i in 0..16usize { s1.push_run(i * 100, i * 100 + 40, i as u64); }
+        for r in 0..32usize { s1.push_row(r * 64, 2, m, false, false); }
+        let rc1 = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, s1).expect("run-grow-base");
+        let existing_live = rc1.borrow().heap_bytes();
+        let _ = take_wrap_cache_merge_peak_bytes();
+        let mut s2 = WrapStage::with_existing_bytes(cap, existing_live);
+        for i in (0..8usize).rev() { s2.push_run(i * 100 + 50, i * 100 + 90, 100 + i as u64); }
+        s2.push_run(50, 90, 999);
+        let pre_norm = existing_live + s2.allocated_bytes();
+        assert!(s2.allocated_bytes() > 0 && pre_norm <= cap, "run-grow pre-norm {pre_norm} > {cap}");
+        let rc2 = finish_layout_wrap_cache(Some(rc1), Some((stamp, stamp)), None, s2).expect("run-grow");
+        let peak = take_wrap_cache_merge_peak_bytes();
+        assert!(peak > pre_norm && peak <= cap, "run-grow peak {peak} outside ({pre_norm}, {cap}]");
+        let c = rc2.borrow();
+        assert_eq!(c.run_count(), 24);
+        assert_eq!(c.lookup_run_digest(&stamp, 50, 90), Some(999));
+        assert!(c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes());
     }
 
     // 2. Chunked cap enforcement sheds tail GroupBlocks first, then downgrades cleanly to Flat.

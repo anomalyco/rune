@@ -530,8 +530,8 @@ impl TextSystem {
             (std::mem::take(&mut k.shifts), k.exact_int_y, k.style_key, k.disjoint_spans, k.spans.clone().unwrap_or_else(|| Rc::from(&[][..])))
         };
         let mut retired: Vec<Paragraph> = Vec::new();
-        let mut wrap_stage = WrapStage::default();
         let wc_stamp = fixed_wrap.filter(|_| spans_rc.is_empty()).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), style_key, self.shaped_epoch, self.family_features_hash, &ascii, fw));
+        let mut wrap_stage = WrapStage::for_existing(old_lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()), wc_stamp.as_ref());
         let group_plan = fixed_wrap.and_then(|fw| BreakGroupPlan::from_ascii_cfg(&ascii, fw));
         (stats.inspected, stats.exhausted) = (0, false);
         let next_cursor = {

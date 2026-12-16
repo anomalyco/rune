@@ -138,7 +138,7 @@ fn split_fixed_wrap_run(
     let a = top.saturating_sub(room).min(n.saturating_sub(SPLIT_LINES));
     let b = (bottom + room).max(a + SPLIT_LINES).min(n);
     let mut out = Vec::with_capacity(b - a + 2);
-    let mut stage = WrapStage::default();
+    let mut stage = WrapStage::for_existing(lazy.wrap_cache.as_ref(), Some(&stamp));
     let mut y = base_y;
     let push_subrun = |out: &mut Vec<Paragraph>, slice: &[(usize, usize, [f32; 2], u32, bool, usize)], y: &mut f64, line_offset: &mut u32, stage: &mut WrapStage| {
         let mut idx = 0usize;

@@ -393,7 +393,13 @@ impl TextSystem {
         let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0) && scale.is_finite() && scale > 0.0;
         let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
         let pair_cache = lazy::AsciiPairCache::default();
-        let mut wrap_stage = lazy::WrapStage::default();
+        let mut wrap_stage = lazy::WrapStage::for_existing(
+            source.prev()
+                .filter(|p| !rebreak_first && can_fw_now && !spec.by_line && bounds.is_some() && p.shaped_epoch.get() == self.shaped_epoch)
+                .and_then(|p| p.lazy.as_deref().filter(|l| l.has_config_parity(spec, scale, style_key, forced, start_flow)))
+                .and_then(|l| l.wrap_cache.as_ref()),
+            None,
+        );
         let runs = if let Some(m) = ascii.as_ref().and_then(|a| a.as_deref()) {
             let fw = fw_cfg(m);
             Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup: None })

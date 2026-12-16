@@ -122,7 +122,7 @@ impl SlabStage {
         Self::fixed_overhead().saturating_add(self.charged_slabs).saturating_add(vec_b).saturating_add(need) <= rem
     }
 
-    fn try_push(&mut self, row: FixedWrapRow, ws: Option<&[u16]>, keep: bool, rem: usize) -> bool {
+    fn try_push(&mut self, row: FixedWrapRow, ws: Option<&[u16]>, keep: bool, rem: usize, peak_base: usize) -> bool {
         let (base, cur_tlen) = (Self::fixed_overhead().saturating_add(self.charged_slabs), self.tail.as_ref().map_or(0, |t| t.len as usize));
         let (ws_len, need_slots) = (ws.map_or(0, |w| w.len()), self.slabs.len().saturating_add(1));
         let next_w = self.tail_words.len().saturating_add(ws_len);
@@ -147,18 +147,19 @@ impl SlabStage {
         tail.offs[cur_tlen + 1] = self.tail_words.len() as u16;
         tail.len = (cur_tlen + 1) as u8;
         self.len += 1;
+        note_merge_peak(peak_base.saturating_add(self.allocated_bytes()));
         if cur_tlen + 1 == CHUNK_ROWS { self.flush_tail(); }
         true
     }
 
-    fn push(&mut self, row: FixedWrapRow, words: Option<&[u16]>, keep: bool, rem: usize) {
+    fn push(&mut self, row: FixedWrapRow, words: Option<&[u16]>, keep: bool, rem: usize, peak_base: usize) {
         let cur_w = self.tail_words.len();
         if let Some(ws) = words.filter(|w| !w.is_empty() && w.len() <= MAX_ROW_GROUP_WORDS && cur_w.saturating_add(w.len()) <= u16::MAX as usize)
-            && self.try_push(row, Some(ws), false, rem)
+            && self.try_push(row, Some(ws), false, rem, peak_base)
         {
             return;
         }
-        let _ = self.try_push(row, None, keep, rem);
+        let _ = self.try_push(row, None, keep, rem, peak_base);
     }
 
     pub(super) fn flush_tail(&mut self) {
@@ -513,12 +514,12 @@ impl StagedRows {
     }
 
     #[inline]
-    pub(super) fn push(&mut self, row: FixedWrapRow, words: Option<&[u16]>, keep: bool, rem: usize, max_bytes: usize) {
+    pub(super) fn push(&mut self, row: FixedWrapRow, words: Option<&[u16]>, keep: bool, rem: usize, max_bytes: usize, peak_base: usize) {
         if max_bytes >= CHUNK_MIN_BUDGET && matches!(self, Self::Flat(r, g) if r.capacity() == 0 && g.tags.capacity() == 0 && g.words.capacity() == 0) {
             if SlabStage::fixed_overhead().saturating_add(SLAB_PTR_BYTES).saturating_add(slab_charge_bytes(0)) > rem { return; }
             *self = Self::Slabs(Box::new(SlabStage::new()));
         }
-        match self { Self::Flat(r, g) => push_staged_row(r, g, row, words, keep, rem), Self::Slabs(s) => s.push(row, words, keep, rem) }
+        match self { Self::Flat(r, g) => push_staged_row(r, g, row, words, keep, rem), Self::Slabs(s) => s.push(row, words, keep, rem, peak_base) }
     }
 
     #[inline]
@@ -589,6 +590,7 @@ impl StagedRows {
     }
 
     pub(super) fn normalize(&mut self, budget: usize, fixed_live: usize) {
+        note_merge_peak(fixed_live.saturating_add(self.allocated_bytes()));
         let dirty = match self {
             Self::Flat(rows, groups) => normalize_flat_in_place(rows, &mut groups.tags),
             Self::Slabs(s) => s.normalize(budget, fixed_live),
