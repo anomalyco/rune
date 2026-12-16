@@ -1,20 +1,26 @@
 //! IMM32 CJK composition reading, UTF-16 -> UTF-8 caret mapping, and candidate window anchoring.
 
 pub(crate) mod candidate;
+#[cfg(test)]
+mod tests;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
+use std::mem;
 use std::os::windows::ffi::OsStringExt;
 use std::ptr;
+use std::sync::Mutex;
 
 use rune_win32::Win32::Foundation::{HWND, LPARAM};
 use rune_win32::Win32::UI::Input::Ime::{
-    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR,
-    GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IACE_CHILDREN, IACE_DEFAULT, IME_COMPOSITION_STRING,
-    ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
-    ImmSetCandidateWindow, ImmSetCompositionWindow,
+    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
+    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IACE_CHILDREN, IACE_DEFAULT,
+    IME_COMPOSITION_STRING, ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext,
+    ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+    NI_COMPOSITIONSTR,
 };
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use rune_win32::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
 
 use crate::dpi::{Position, Size};
@@ -25,7 +31,9 @@ use self::candidate::{
     CandidateWindowState, build_candidate_form, build_composition_form, candidate_area_rect,
     candidate_indices,
 };
-use super::state::ImeState;
+use super::hooks;
+use super::hwnd_to_window_id;
+use super::state::{ImeState, WindowState};
 use super::wndproc::WindowData;
 
 thread_local! {
@@ -217,6 +225,57 @@ impl ImeContext {
         let flags = if allowed { IACE_DEFAULT } else { IACE_CHILDREN };
         // SAFETY: associates or disassociates the default IMM32 context on `hwnd`.
         crate::win32::ignore(unsafe { ImmAssociateContextEx(hwnd, ptr::null_mut(), flags) });
+    }
+
+    /// Applies an `ime_allowed` change on the UI thread, cancelling and detaching any active
+    /// IMM32 composition when disabling and emitting teardown [`Ime`] events without holding
+    /// `state`.
+    ///
+    /// # Safety
+    /// Must be called on the UI thread owning `hwnd` (or with a null `hwnd`).
+    pub(crate) unsafe fn apply_set_ime_allowed(
+        hwnd: HWND,
+        allowed: bool,
+        state: &Mutex<WindowState>,
+    ) {
+        if allowed {
+            state.lock().unwrap_or_else(|e| e.into_inner()).ime_allowed = true;
+            // SAFETY: associates the default IMM32 context on `hwnd` on the UI thread.
+            unsafe { Self::set_ime_allowed(hwnd, true) };
+            return;
+        }
+
+        // SAFETY: standard Win32 IMM availability and focus checks on the UI thread.
+        if !hwnd.is_null() && unsafe { Self::system_has_ime() && GetFocus() == hwnd } {
+            // SAFETY: `hwnd` is a live focused window on this UI thread.
+            let himc = unsafe { ImmGetContext(hwnd) };
+            if !himc.is_null() {
+                // SAFETY: cancels any in-flight composition string before detaching `himc`.
+                crate::win32::ignore(unsafe {
+                    ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0)
+                });
+                // SAFETY: balances `ImmGetContext(hwnd)` above before detaching.
+                crate::win32::ignore(unsafe { ImmReleaseContext(hwnd, himc) });
+            }
+        }
+        // SAFETY: clears cached candidate state and detaches the default IMM32 context on `hwnd`.
+        unsafe { Self::set_ime_allowed(hwnd, false) };
+
+        let prev = {
+            let mut ws = state.lock().unwrap_or_else(|e| e.into_inner());
+            ws.ime_allowed = false;
+            mem::replace(&mut ws.ime_state, ImeState::Disabled)
+        };
+        if prev == ImeState::Disabled || hwnd.is_null() {
+            return;
+        }
+        let window_id = hwnd_to_window_id(hwnd);
+        crate::win32::ignore(hooks::with_live_window(hwnd as isize, |wd| {
+            if prev == ImeState::Preedit {
+                wd.send_window_event(window_id, WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+            }
+            wd.send_window_event(window_id, WindowEvent::Ime(Ime::Disabled));
+        }));
     }
 
     unsafe fn system_has_ime() -> bool {

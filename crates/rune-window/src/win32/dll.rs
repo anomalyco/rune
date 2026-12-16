@@ -196,3 +196,10 @@ pub(crate) fn should_apps_use_dark_mode_fn() -> Option<ShouldAppsUseDarkModeFn> 
         Some(unsafe { std::mem::transmute::<*const c_void, ShouldAppsUseDarkModeFn>(ptr) })
     })
 }
+
+/// Returns whether this process is running under Wine or Proton (`ntdll.dll` exports
+/// `wine_get_version`).
+pub(crate) fn is_wine() -> bool {
+    static IS_WINE: OnceLock<bool> = OnceLock::new();
+    *IS_WINE.get_or_init(|| proc_by_name(ntdll(), b"wine_get_version\0").is_some())
+}

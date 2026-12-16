@@ -348,16 +348,31 @@ impl LayoutCache {
         layout
     }
 
-    fn to_unicode_string(key_state: &[u8; 256], vkey: u32, scancode: u32, hkl: HKL) -> ToUnicodeResult {
+    pub(super) fn to_unicode_string(
+        key_state: &[u8; 256],
+        vkey: u32,
+        scancode: u32,
+        hkl: HKL,
+    ) -> ToUnicodeResult {
         let mut buf = [0u16; 8];
+        let preserve_state = preserves_dead_key_state();
+        let flags = if preserve_state { 0x0000_0004 } else { 0 };
         // SAFETY: `key_state` is 256 bytes and `buf` is an 8-element writable UTF-16 slice.
-        let mut len = unsafe { ToUnicodeEx(vkey, scancode, key_state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0, hkl) };
+        let mut len = unsafe {
+            ToUnicodeEx(vkey, scancode, key_state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, flags, hkl)
+        };
         if len < 0 {
-            // Consume the dead key by calling `ToUnicodeEx` again.
+            if preserve_state {
+                return decode_dead_key(&buf, len);
+            }
+            // Consume the dead key by calling `ToUnicodeEx` again on builds lacking `0x4`.
             // SAFETY: same buffer and keyboard state.
-            len = unsafe { ToUnicodeEx(vkey, scancode, key_state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0, hkl) };
+            len = unsafe {
+                ToUnicodeEx(vkey, scancode, key_state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0, hkl)
+            };
             if len > 0 {
-                if let Ok(s) = OsString::from_wide(&buf[..len as usize]).into_string() {
+                let count = (len as usize).min(buf.len());
+                if let Ok(s) = OsString::from_wide(&buf[..count]).into_string() {
                     if let Some(ch) = s.chars().next() {
                         return ToUnicodeResult::Dead(Some(ch));
                     }
@@ -366,7 +381,8 @@ impl LayoutCache {
             return ToUnicodeResult::Dead(None);
         }
         if len > 0 {
-            if let Ok(s) = OsString::from_wide(&buf[..len as usize]).into_string() {
+            let count = (len as usize).min(buf.len());
+            if let Ok(s) = OsString::from_wide(&buf[..count]).into_string() {
                 return ToUnicodeResult::Str(s);
             }
         }
@@ -374,10 +390,34 @@ impl LayoutCache {
     }
 }
 
-enum ToUnicodeResult {
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(super) enum ToUnicodeResult {
     Str(String),
     Dead(Option<char>),
     None,
+}
+
+pub(super) fn decode_dead_key(buf: &[u16], len: i32) -> ToUnicodeResult {
+    let count = (len.unsigned_abs() as usize).min(buf.len());
+    let ch = char::decode_utf16(buf[..count].iter().copied()).next().and_then(Result::ok);
+    ToUnicodeResult::Dead(ch)
+}
+
+/// Returns whether `ToUnicodeEx` honors `wFlags` bit 2 (`0x4`) without mutating the calling
+/// thread's kernel dead-key state.
+///
+/// Windows 10 Anniversary Update (build 14393) introduced `0x4`; Wine reports build 14393+ while
+/// not reliably honoring bit 2, so fall back to the dead-key-clearing path under Wine.
+#[inline]
+pub(super) fn preserves_dead_key_state_for(build: Option<u32>, is_wine: bool) -> bool {
+    build.is_some_and(|b| b >= 14393) && !is_wine
+}
+
+pub(super) fn preserves_dead_key_state() -> bool {
+    preserves_dead_key_state_for(
+        crate::win32::dark_mode::win10_build_version(),
+        crate::win32::dll::is_wine(),
+    )
 }
 
 fn is_numpad_specific(vk: VIRTUAL_KEY) -> bool {
