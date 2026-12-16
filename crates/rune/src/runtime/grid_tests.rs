@@ -851,3 +851,52 @@ fn grid_row_pinned_cells_match_el_in_ltr_and_rtl_and_byte_order_is_order_indepen
         "LTR and RTL container renders with bidi-sensitive cells must produce distinct pixels",
     );
 }
+
+#[test]
+fn grid_row_reading_line_accounts_for_retained_bytes_without_changing_painted_pixels() {
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+    let make_row = |reading: Option<&str>| {
+        let over = crate::Shape::new().stroke([[4.0, 0.0], [4.0, 9.0], [20.0, 9.0]], 1.0, Color::WHITE);
+        let row = GridRow::new("    alpha  ", Vec::new(), style)
+            .shape(over)
+            .cell(9, 2, "漢", style, Color::WHITE);
+        Rc::new(match reading {
+            Some(text) => row.reading_line(text),
+            None => row,
+        })
+    };
+    let make_grid = |row: Rc<GridRow>| crate::el::grid::Grid {
+        cols: 24,
+        cell: [8.0, 18.0],
+        rows: vec![row],
+        caret: None,
+    };
+
+    let base = make_row(None);
+    let empty_override = make_row(Some(""));
+    let reading_text = "├── alpha  ";
+    let with_reading = make_row(Some(reading_text));
+
+    let base_bytes = make_grid(Rc::clone(&base)).retained_bytes();
+    assert_eq!(
+        make_grid(Rc::clone(&empty_override)).retained_bytes(),
+        base_bytes,
+        "empty reading_line(\"\") override must contribute +0 retained bytes",
+    );
+    assert_eq!(empty_override.reading_line.as_deref(), Some(""));
+    assert_eq!(
+        make_grid(Rc::clone(&with_reading)).retained_bytes(),
+        base_bytes + reading_text.len(),
+        "reading_line must add its exact UTF-8 byte length to retained_bytes",
+    );
+
+    let vp = (192.0, 18.0);
+    let mut rt_base = Runtime::new(Screen { rows: vec![base] }, view, vp, Env::new(true, 1.0));
+    let (px_base, masks_base) = render_grid_pixels_and_masks(&mut rt_base, vp, 1.0);
+    let mut rt_read = Runtime::new(Screen { rows: vec![with_reading] }, view, vp, Env::new(true, 1.0));
+    let (px_read, masks_read) = render_grid_pixels_and_masks(&mut rt_read, vp, 1.0);
+    assert!(!masks_base.is_empty(), "test row must emit glyph instances");
+    assert_eq!(placed_full(&rt_read), placed_full(&rt_base));
+    assert_eq!(masks_read, masks_base);
+    assert_eq!(px_read, px_base);
+}
