@@ -29,12 +29,16 @@ pub struct GridRow {
     pub(crate) cells: Vec<GridCell>,
     pub(crate) fills: Vec<GridFill>,
     pub(crate) over: Option<Shape>,
+    /// [`GridRow::reading_line`].
+    pub(crate) reading_line: Option<Box<str>>,
     /// The row's shaped line and cells at the scale, width, and text epoch they were shaped for.
     pub(crate) laid: RefCell<Option<LaidRow>>,
     /// What the row drew last, to draw again while nothing it depends on changed.
     pub(crate) drawn: RefCell<Option<DrawnRow>>,
     /// [`GridRow::wraps`].
     pub(crate) wraps: bool,
+    /// [`GridRow::wrap_spacer`].
+    pub(crate) wrap_spacer: bool,
     /// [`GridRow::byte_order`].
     pub(crate) byte_order: bool,
 }
@@ -130,9 +134,11 @@ impl GridRow {
             cells: Vec::new(),
             fills: Vec::new(),
             over: None,
+            reading_line: None,
             laid: RefCell::new(None),
             drawn: RefCell::new(None),
             wraps: false,
+            wrap_spacer: false,
             byte_order: false,
         }
     }
@@ -191,16 +197,13 @@ impl GridRow {
         self
     }
 
-    /// What a reader reads of the row: the line with each pinned cell's text in its columns,
-    /// trailing spaces dropped, and for each character the column it starts in and how many it
-    /// spans.
+    /// What a reader reads of the row: [`Self::reading_line`] (or the drawn line) with each
+    /// pinned cell's text in its columns, trailing spaces dropped, and for each character the
+    /// column it starts in and how many it spans.
     pub(crate) fn reading(&self) -> (String, Vec<(u16, u16)>) {
-        let mut cols: Vec<(&str, u16)> = self
-            .line
-            .content
-            .char_indices()
-            .map(|(i, c)| (&self.line.content[i..i + c.len_utf8()], 1))
-            .collect();
+        let line = self.reading_line.as_deref().unwrap_or(&self.line.content);
+        let mut cols: Vec<(&str, u16)> = line
+            .char_indices().map(|(i, c)| (&line[i..i + c.len_utf8()], 1)).collect();
         for c in &self.cells {
             let (at, w) = (usize::from(c.col), usize::from(c.width));
             if cols.len() < at + w {
@@ -231,12 +234,6 @@ pub(crate) struct Grid {
     pub(crate) caret: Option<(u16, u16)>,
 }
 
-impl std::fmt::Debug for Grid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Grid").field("cell", &self.cell).field("rows", &self.rows.len()).finish()
-    }
-}
-
 impl GridRow {
     fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
@@ -248,6 +245,9 @@ impl GridRow {
         }
         if let Some(shape) = &self.over {
             bytes = bytes.saturating_add(shape.retained_bytes());
+        }
+        if let Some(reading) = &self.reading_line {
+            bytes = bytes.saturating_add(reading.len());
         }
         if let Ok(drawn) = self.drawn.try_borrow()
             && let Some(d) = drawn.as_ref()
@@ -309,11 +309,38 @@ impl El {
     }
 }
 
+impl std::fmt::Debug for Grid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grid").field("cell", &self.cell).field("rows", &self.rows.len()).finish()
+    }
+}
+
 impl GridRow {
+    /// Marks the row's last column as left empty so a wide glyph could start the next row.
+    /// When paired with [`Self::wraps`], accessibility padding stops at `cols - 1` instead of
+    /// inserting a trailing space for that column.
+    pub fn wrap_spacer(mut self) -> GridRow {
+        self.wrap_spacer = true;
+        self
+    }
+
+    /// Text a reader reads in place of the drawn line: one scalar per column (for example a
+    /// vector glyph's character drawn via [`Self::shape`], or a space elsewhere). Pinned cells
+    /// still supply their own text and widths, and painting stays unchanged.
+    #[inline]
+    pub fn reading_line(mut self, text: impl Into<Box<str>>) -> GridRow {
+        self.set_reading_line_inner(text.into());
+        self
+    }
+
+    fn set_reading_line_inner(&mut self, text: Box<str>) {
+        self.reading_line = Some(text);
+    }
+
     /// The index in [`Self::reading`]'s text of the character at column `col`: the one that
     /// starts there or covers it, or the end of the text past it.
     pub(crate) fn char_at(places: &[(u16, u16)], col: u16) -> usize {
-        places.iter().position(|&(c, w)| c + w.max(1) > col).unwrap_or(places.len())
+        places.iter().position(|&(c, w)| c.saturating_add(w.max(1)) > col).unwrap_or(places.len())
     }
 }
 

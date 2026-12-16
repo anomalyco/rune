@@ -404,21 +404,23 @@ pub(crate) fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::G
             break;
         }
         let (mut text, mut places) = row.reading();
-        let read = places.len();
+        let mut read = places.len();
         let y = k as f32 * ch;
         // A row's line ends in a line break, as a text field's does, so a reader's text
         // calls (and braille, and say-all) keep rows apart; a wrapped row runs on into the
         // next. The break takes no room, at the row's end.
-        let end = places.last().map_or(0, |&(c, w)| c + w.max(1));
+        let end = places.iter().rev().find(|&&(_, w)| w != 0).map_or(0, |&(c, w)| c.saturating_add(w));
         if !row.wraps && k + 1 < shown {
             text.push('\n');
             places.push((end, 0));
         }
         // A wrapped row keeps the spaces at its end: they are the line's, between its words
-        // ("echo" at the edge, "ab" on the next row).
+        // ("echo" at the edge, "ab" on the next row), stopping before a wrap spacer if set.
         if row.wraps {
-            text.extend((end..g.cols).map(|_| ' '));
-            places.extend((end..g.cols).map(|col| (col, 1)));
+            let pad_end = g.cols.saturating_sub(u16::from(row.wrap_spacer));
+            text.extend((end..pad_end).map(|_| ' '));
+            places.extend((end..pad_end).map(|col| (col, 1)));
+            read = places.len();
         }
         let lengths: Vec<u8> = text.chars().map(|ch| ch.len_utf8() as u8).collect();
         let positions: Vec<f32> = places.iter().map(|&(col, _)| f32::from(col) * cw).collect();
