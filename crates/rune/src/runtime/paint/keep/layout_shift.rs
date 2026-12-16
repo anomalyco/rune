@@ -266,7 +266,7 @@ fn plan_layout_shift(
         && cur_drawn0[0].to_bits() == old_drawn0[0].to_bits()
         && cur_drawn0[2].to_bits() != old_drawn0[2].to_bits()
     {
-        let patch = check_slack_text_leaf(rt, i, r, sr, &p0, rect_pt0, old_drawn0, cur_drawn0, sr0, pinh, pcold, old_ent.snap_parent, s)?;
+        let patch = check_slack_text_leaf(rt, i, r, sr, &p0, rect_pt0, old_drawn0, cur_drawn0, sr0, pinh, pcold, old_ent.snap_parent, vis_clip, s)?;
         (0.0f32, 0.0f32, Some(patch))
     } else {
         let ddx = if pow2 { cur_drawn0[0] - old_drawn0[0] } else { grid(cur_drawn0[0] - old_drawn0[0], s) };
@@ -699,6 +699,9 @@ pub(super) fn check_layout_shifted(rt: &mut RuntimeCore, r: usize, o: usize, pla
         let act_sr = k.shift[r];
         if act_sr.bounds.map(f32::to_bits) != sw.new_bounds.map(f32::to_bits)
             || act_sr.cull.map(f32::to_bits) != sw.new_cull.map(f32::to_bits)
+            || act_sr.flags != sp.flags
+            || act_sr.contain != sp.contain
+            || !now.layout_vis()
         {
             differ.push("shift bounds");
         }

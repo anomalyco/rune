@@ -225,3 +225,17 @@ impl super::Parent {
             && eq(self.now.at[3], other.now.at[3])
     }
 }
+
+impl super::Rest {
+    /// Resting snapped device-pixel edges `[x0, y0, x1, y1]` (less rigid translation).
+    #[inline]
+    pub(in crate::runtime) fn at(&self) -> [f32; 4] {
+        self.at
+    }
+
+    /// Exact-minus-snapped top-left offset `[exact_x - at_x, exact_y - at_y]` with zero steady rigid shift.
+    #[inline]
+    pub(in crate::runtime) fn unshifted_exact_off(&self) -> [f32; 2] {
+        [self.exact[0] - self.at[0], self.exact[1] - self.at[1]]
+    }
+}
