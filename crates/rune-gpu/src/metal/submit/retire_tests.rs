@@ -10,17 +10,43 @@ use super::*;
 const BOUND: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(30);
 
+#[derive(Default)]
+struct TestState {
+    retired: u64,
+    callbacks: VecDeque<(u64, Callback)>,
+    running: usize,
+    dispatch: Option<(ThreadId, u64)>,
+}
+
+impl TestState {
+    fn queue_empty(&self) -> bool {
+        self.callbacks.is_empty() && self.running == 0 && self.dispatch.is_none()
+    }
+}
+
+impl DispatchState for TestState {
+    fn dispatch_view(&mut self) -> DispatchView<'_> {
+        DispatchView {
+            retired: self.retired,
+            callbacks: &mut self.callbacks,
+            running: &mut self.running,
+            dispatch: &mut self.dispatch,
+        }
+    }
+}
+
 struct Harness {
-    state: Mutex<State>,
+    state: Mutex<TestState>,
     lost: Mutex<Lost>,
     tracker: CallbackRetireTracker,
 }
 
 impl Harness {
     fn new(retired: u64) -> Arc<Self> {
-        let mut st = State::default();
-        st.last = retired;
-        st.retired = retired;
+        let st = TestState {
+            retired,
+            ..TestState::default()
+        };
         Arc::new(Self {
             state: Mutex::new(st),
             lost: Mutex::new(Lost::default()),
@@ -367,6 +393,162 @@ fn priority_zero_lost_callback_behind_higher_serial_blocks_lower_waiter() {
     t_b.join().expect("join waiter");
     assert!(map_failed.load(Ordering::Acquire));
     assert!(h.state.lock().queue_empty());
+}
+
+#[test]
+fn priority_zero_lost_callback_wakes_lower_waiter_before_next_higher_serial() {
+    let h = Harness::new(5);
+    let lost_ran = Arc::new(AtomicBool::new(false));
+    let done5b = Arc::new(AtomicBool::new(false));
+    let (enter5a_tx, enter5a_rx) = mpsc::channel();
+    let (rel5a_tx, rel5a_rx) = mpsc::channel::<()>();
+    let (enter_lost_tx, enter_lost_rx) = mpsc::channel();
+    let (rel_lost_tx, rel_lost_rx) = mpsc::channel::<()>();
+    let (enter5b_tx, enter5b_rx) = mpsc::channel();
+    let (rel5b_tx, rel5b_rx) = mpsc::channel::<()>();
+
+    h.push_done(5, move || {
+        enter5a_tx.send(()).ok();
+        rel5a_rx.recv().ok();
+    });
+
+    let h_a = Arc::clone(&h);
+    let t_a = std::thread::spawn(move || h_a.dispatch());
+    enter5a_rx.recv_timeout(BOUND).expect("cb5a entered");
+
+    {
+        let mut st = h.state.lock();
+        h.lost.lock().message = Some("simulated device loss".to_owned());
+        let lost_flag = Arc::clone(&lost_ran);
+        st.callbacks.push_front((
+            0,
+            Callback::Done(Box::new(move || {
+                enter_lost_tx.send(()).ok();
+                rel_lost_rx.recv().ok();
+                lost_flag.store(true, Ordering::Release);
+            })),
+        ));
+        let done5b_flag = Arc::clone(&done5b);
+        st.callbacks.push_back((
+            5,
+            Callback::Done(Box::new(move || {
+                enter5b_tx.send(()).ok();
+                rel5b_rx.recv().ok();
+                done5b_flag.store(true, Ordering::Release);
+            })),
+        ));
+    }
+
+    assert!(!h.wait(1, Some(rune_core::time::now())));
+
+    let (wait_tx, wait_rx) = mpsc::channel();
+    let h_b = Arc::clone(&h);
+    let t_b = std::thread::spawn(move || {
+        let ok = h_b.wait(1, None);
+        wait_tx.send(ok).ok();
+    });
+    assert!(matches!(
+        wait_rx.recv_timeout(QUIET),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    rel5a_tx.send(()).expect("release cb5a");
+    enter_lost_rx.recv_timeout(BOUND).expect("lost entered");
+    assert!(matches!(
+        wait_rx.recv_timeout(QUIET),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    rel_lost_tx.send(()).expect("release lost");
+    enter5b_rx.recv_timeout(BOUND).expect("cb5b entered");
+
+    // Once priority-0 loss finishes and the next serial-5 callback begins, serial-1 waiters must
+    // wake immediately without blocking on cb5b.
+    assert!(wait_rx.recv_timeout(BOUND).expect("waiter finished"));
+    assert!(lost_ran.load(Ordering::Acquire));
+    assert!(!done5b.load(Ordering::Acquire));
+
+    rel5b_tx.send(()).expect("release cb5b");
+    t_a.join().expect("join dispatcher");
+    t_b.join().expect("join waiter");
+    assert!(done5b.load(Ordering::Acquire));
+    assert!(h.state.lock().queue_empty());
+}
+
+#[test]
+fn panic_on_higher_serial_wakes_lower_waiter_for_priority_zero_lost() {
+    let h = Harness::new(5);
+    let lost_ran = Arc::new(AtomicBool::new(false));
+    let (enter_tx, enter_rx) = mpsc::channel();
+    let (rel_tx, rel_rx) = mpsc::channel::<()>();
+
+    h.push_done(5, move || {
+        enter_tx.send(()).ok();
+        rel_rx.recv().ok();
+        panic!("intentional panic ahead of priority-0 loss");
+    });
+
+    let h_a = Arc::clone(&h);
+    let t_a = std::thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h_a.dispatch())).is_err()
+    });
+    enter_rx.recv_timeout(BOUND).expect("cb5 entered");
+
+    {
+        let mut st = h.state.lock();
+        h.lost.lock().message = Some("simulated device loss".to_owned());
+        let lost_flag = Arc::clone(&lost_ran);
+        st.callbacks.push_front((
+            0,
+            Callback::Done(Box::new(move || lost_flag.store(true, Ordering::Release))),
+        ));
+    }
+
+    let (wait_tx, wait_rx) = mpsc::channel();
+    let h_b = Arc::clone(&h);
+    let t_b = std::thread::spawn(move || {
+        let ok = h_b.wait(1, None);
+        wait_tx.send(ok).ok();
+    });
+    assert!(matches!(
+        wait_rx.recv_timeout(QUIET),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    rel_tx.send(()).expect("release cb5");
+    assert!(t_a.join().expect("join panicking dispatcher"));
+    assert!(wait_rx.recv_timeout(BOUND).expect("waiter finished"));
+    assert!(lost_ran.load(Ordering::Acquire));
+    t_b.join().expect("join waiter");
+    assert!(h.state.lock().queue_empty());
+}
+
+#[test]
+fn poll_until_respects_deadline_and_immediate_completion() {
+    let now = rune_core::time::now();
+    assert!(poll_until(|| true, now));
+    assert!(!poll_until(|| false, now));
+
+    let start = rune_core::time::now();
+    let short = start
+        .checked_add(Duration::from_millis(5))
+        .expect("short deadline");
+    assert!(!poll_until(|| false, short));
+    assert!(start.elapsed() >= Duration::from_millis(5));
+    assert!(start.elapsed() < BOUND);
+
+    let mut polls = 0u32;
+    let generous = rune_core::time::now()
+        .checked_add(BOUND)
+        .expect("generous deadline");
+    assert!(poll_until(
+        || {
+            polls += 1;
+            polls >= 3
+        },
+        generous
+    ));
+    assert_eq!(polls, 3);
 }
 
 #[test]
