@@ -60,6 +60,11 @@ pub(super) fn layout_options(wrap_width: Option<f32>, wrap_anywhere: bool) -> Ri
 }
 
 #[inline]
+pub(super) fn height_bits(h: f32) -> u32 {
+    if h == 0.0 { 0.0_f32.to_bits() } else { h.to_bits() }
+}
+
+#[inline]
 fn push_override_if_needed(
     idx: usize,
     vis: u32,
@@ -69,7 +74,7 @@ fn push_override_if_needed(
     out: &mut Vec<(u32, f32, f32)>,
 ) {
     let expected_lh = (f64::from(vis) * f64::from(default_h)) as f32;
-    if ((lh - expected_lh).abs() > 1e-4 || (fh - default_h).abs() > 1e-4)
+    if (height_bits(lh) != height_bits(expected_lh) || height_bits(fh) != height_bits(default_h))
         && let Ok(idx_u32) = u32::try_from(idx)
     {
         out.push((idx_u32, lh, fh));
@@ -77,7 +82,7 @@ fn push_override_if_needed(
 }
 
 fn pick_modal_bits(counts: HashMap<u32, usize>, fallback: f32) -> f32 {
-    let fb = fallback.to_bits();
+    let fb = height_bits(fallback);
     counts
         .into_iter()
         .max_by(|&(ba, ca), &(bb, cb)| ca.cmp(&cb).then_with(|| (ba == fb).cmp(&(bb == fb))).then_with(|| bb.cmp(&ba)))
@@ -105,15 +110,15 @@ fn rebase_overrides(
     let mut counts: HashMap<u32, usize> = HashMap::new();
     let non_overridden = line_count.saturating_sub(overrides.len());
     if non_overridden > 0 && old_default.is_finite() && old_default > 0.0 {
-        counts.insert(old_default.to_bits(), non_overridden);
+        counts.insert(height_bits(old_default), non_overridden);
     }
     for &(_, _, fh) in overrides.iter() {
         if fh.is_finite() && fh > 0.0 {
-            *counts.entry(fh.to_bits()).or_insert(0) += 1;
+            *counts.entry(height_bits(fh)).or_insert(0) += 1;
         }
     }
     let new_default = pick_modal_bits(counts, line_px);
-    if new_default.to_bits() == old_default.to_bits() {
+    if height_bits(new_default) == height_bits(old_default) {
         return;
     }
     let mut rebased = Vec::new();
@@ -262,15 +267,15 @@ impl StreamingMetricsBuilder {
             }
         };
         if fh.is_finite() && fh > 0.0 {
-            if fh.to_bits() == base.to_bits() {
+            if height_bits(fh) == height_bits(base) {
                 self.base_count += 1;
             } else {
-                *self.extra_counts.get_or_insert_with(HashMap::new).entry(fh.to_bits()).or_insert(0) += 1;
+                *self.extra_counts.get_or_insert_with(HashMap::new).entry(height_bits(fh)).or_insert(0) += 1;
             }
         }
 
         let expected_lh = (f64::from(r) * f64::from(base)) as f32;
-        if (m.line_height.to_bits() != expected_lh.to_bits() || fh.to_bits() != base.to_bits())
+        if (height_bits(m.line_height) != height_bits(expected_lh) || height_bits(fh) != height_bits(base))
             && let Ok(idx_u32) = u32::try_from(idx)
         {
             self.deviations.push((idx_u32, m.line_height, fh));
@@ -308,14 +313,14 @@ impl StreamingMetricsBuilder {
             }
             Some(mut counts) => {
                 if self.base_count > 0 {
-                    *counts.entry(base.to_bits()).or_insert(0) += self.base_count;
+                    *counts.entry(height_bits(base)).or_insert(0) += self.base_count;
                 }
                 pick_modal_bits(counts, line_px)
             }
         };
 
         let mut overrides = Vec::new();
-        if default_row_height.to_bits() == base.to_bits() {
+        if height_bits(default_row_height) == height_bits(base) {
             for (idx_u32, lh, fh) in self.deviations {
                 let idx = idx_u32 as usize;
                 let vis = rows.get(idx).max(1);
@@ -416,14 +421,31 @@ fn metrics_match_old(old: &CachedLineMetrics, idx: usize, lm: LineRowMetrics, de
         return false;
     }
     let expected_lh = (f64::from(vis) * f64::from(default_h)) as f32;
-    let need_ov = (lm.line_height - expected_lh).abs() > 1e-4 || (lm.first_subrow_height - default_h).abs() > 1e-4;
+    let need_ov = height_bits(lm.line_height) != height_bits(expected_lh)
+        || height_bits(lm.first_subrow_height) != height_bits(default_h);
     match (old.override_at(idx), need_ov) {
         (None, false) => true,
         (Some((olh, ofh)), true) => {
-            olh.to_bits() == lm.line_height.to_bits() && ofh.to_bits() == lm.first_subrow_height.to_bits()
+            height_bits(olh) == height_bits(lm.line_height)
+                && height_bits(ofh) == height_bits(lm.first_subrow_height)
         }
         _ => false,
     }
+}
+
+fn rebase_unchanged(old: &CachedLineMetrics, line_px: f32) -> CachedLineMetrics {
+    let mut default_row_height = old.default_row_height();
+    let old_ov = old.height_overrides();
+    if old_ov.is_empty() || is_strict_majority_default(old.line_count(), old_ov.len(), default_row_height) {
+        return old.clone();
+    }
+    let mut rebased = old_ov.to_vec();
+    let before = height_bits(default_row_height);
+    rebase_overrides(old.rows_ref(), &mut default_row_height, &mut rebased, line_px);
+    if height_bits(default_row_height) == before {
+        return old.clone();
+    }
+    CachedLineMetrics::from_parts(old.rows_ref().clone(), default_row_height, rebased.into())
 }
 
 /// Patches sorted, non-overlapping same-length spans `(lo, start_in_changed, end_in_changed)` onto
@@ -441,19 +463,10 @@ pub(super) fn patch_measured_spans(
             .enumerate()
             .all(|(off, &lm)| metrics_match_old(old, lo + off, lm, default_row_height))
     });
-    let old_ov = old.height_overrides();
     if unchanged {
-        if old_ov.is_empty() || is_strict_majority_default(old.line_count(), old_ov.len(), default_row_height) {
-            return old.clone();
-        }
-        let mut rebased = old_ov.to_vec();
-        let before = default_row_height.to_bits();
-        rebase_overrides(old.rows_ref(), &mut default_row_height, &mut rebased, line_px);
-        if default_row_height.to_bits() == before {
-            return old.clone();
-        }
-        return CachedLineMetrics::from_parts(old.rows_ref().clone(), default_row_height, rebased.into());
+        return rebase_unchanged(old, line_px);
     }
+    let old_ov = old.height_overrides();
 
     let vis_buf: Vec<u32> = changed.iter().map(|m| m.visual_rows.max(1)).collect();
     let patches: Vec<(usize, &[u32])> = span_offsets.iter().map(|&(lo, s, e)| (lo, &vis_buf[s..e])).collect();
@@ -596,7 +609,7 @@ pub(super) fn build_spliced(
             .enumerate()
             .all(|(off, &lm)| metrics_match_old(old, lo + off, lm, default_row_height));
     if unchanged {
-        return old.clone();
+        return rebase_unchanged(old, line_px);
     }
 
     let mid_vis: Vec<u32> = scratch.changed.iter().map(|m| m.visual_rows.max(1)).collect();

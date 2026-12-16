@@ -458,35 +458,44 @@ fn incremental_edit_modal_tie_then_widen_matches_oracle() {
         }
     }
 
-    std::thread::spawn(|| {
-        let style = Kit::neutral(true).ty.mono;
-        let short_h = style.line_px() + 1.0;
-        let tall_h = style.line_px() + 7.0;
-        let mut ts = TextSystem::default().with_measurer(Rc::new(TwoHeightMeasurer { short_h, tall_h }));
-        rune::text::lend(&mut ts, || {
-            for (label, n, seed_tall, edit_idx, expected_measured) in [
-                ("tier1_splice", 8usize, 5usize, 1usize, 1usize),
-                ("tier2_blocks", 22_000, 11_001, 0, 32),
-            ] {
-                let mut lines: Vec<&str> = (0..n).map(|i| if i < seed_tall { "T" } else { "S" }).collect();
-                let doc0 = lines.join("\n");
-                let seeded = line_metrics_per_logical_line(&doc0, n, style, Some(600.0), false, None);
-                assert_eq!(seeded.default_row_height().to_bits(), tall_h.to_bits(), "{label}: seeded majority");
-
-                lines[edit_idx] = "S";
-                let doc1 = lines.join("\n");
-                take_measured_logical_lines();
-                let edited = line_metrics_per_logical_line(&doc1, n, style, Some(600.0), false, None);
-                assert_eq!(take_measured_logical_lines(), expected_measured, "{label}: incremental line count");
-                let oracle = line_metrics_per_logical_line_uncached(&doc1, n, style, Some(600.0), false, None);
-                take_measured_logical_lines();
-                assert_eq!(edited.default_row_height().to_bits(), short_h.to_bits(), "{label}: 50/50 tie must rebase");
-                assert_metrics_eq(&edited, &oracle, label);
+    for (pair_label, one_ulp) in [("wide_gap", false), ("one_ulp", true)] {
+        std::thread::spawn(move || {
+            let style = Kit::neutral(true).ty.mono;
+            let short_h = style.line_px() + 1.0;
+            let tall_h = if one_ulp { f32::from_bits(short_h.to_bits() + 1) } else { style.line_px() + 7.0 };
+            assert!(tall_h.is_finite() && tall_h > short_h, "{pair_label}: expected tall_h > short_h");
+            if one_ulp {
+                assert!(tall_h - short_h < 1e-4, "one_ulp: expected sub-1e-4 height delta");
             }
-        });
-    })
-    .join()
-    .unwrap();
+            let mut ts = TextSystem::default().with_measurer(Rc::new(TwoHeightMeasurer { short_h, tall_h }));
+            rune::text::lend(&mut ts, || {
+                for (path_label, n, seed_tall, edit_idx, expected_measured) in [
+                    ("tier1_splice", 8usize, 5usize, 1usize, 1usize),
+                    ("tier2_blocks", 22_000, 11_001, 0, 32),
+                ] {
+                    let label = format!("{pair_label}/{path_label}");
+                    let mut lines: Vec<&str> = (0..n).map(|i| if i < seed_tall { "T" } else { "S" }).collect();
+                    let doc0 = lines.join("\n");
+                    let seeded = line_metrics_per_logical_line(&doc0, n, style, Some(600.0), false, None);
+                    assert_eq!(seeded.default_row_height().to_bits(), tall_h.to_bits(), "{label}: seeded majority");
+                    assert_eq!(seeded.height_overrides().len(), n - seed_tall, "{label}: seeded overrides");
+
+                    lines[edit_idx] = "S";
+                    let doc1 = lines.join("\n");
+                    take_measured_logical_lines();
+                    let edited = line_metrics_per_logical_line(&doc1, n, style, Some(600.0), false, None);
+                    assert_eq!(take_measured_logical_lines(), expected_measured, "{label}: incremental line count");
+                    let oracle = line_metrics_per_logical_line_uncached(&doc1, n, style, Some(600.0), false, None);
+                    take_measured_logical_lines();
+                    assert_eq!(edited.default_row_height().to_bits(), short_h.to_bits(), "{label}: 50/50 tie must rebase");
+                    assert_eq!(edited.height_overrides().len(), n / 2, "{label}: rebased overrides");
+                    assert_metrics_eq(&edited, &oracle, &label);
+                }
+            });
+        })
+        .join()
+        .unwrap();
+    }
 }
 
 #[test]
