@@ -284,17 +284,24 @@ struct BoxVec { v: vec4<f32> }
 
 @fragment
 fn fs_main() -> @location(0) vec4<f32> {
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     let g_init = g_init.v;
     {
         let g_after = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-        _ = g_after;
+        acc += g_after;
     }
-    return g_init + g_after.v;
+    return acc + g_init + g_after.v;
 }
 "#;
     let init_hlsl = compile_to_hlsl(init_src, &opts).expect("compile shadow init/exit");
     assert!(init_hlsl.source.contains("cbuffer _U_g_init"), "HLSL:\n{}", init_hlsl.source);
     assert!(init_hlsl.source.contains("cbuffer _U_g_after"), "HLSL:\n{}", init_hlsl.source);
+    assert!(
+        init_hlsl.source.contains("const float4 _rune_loc_g_init_0 = g_init.v;"),
+        "HLSL:\n{}",
+        init_hlsl.source
+    );
+    verify_hlsl_with_fxc("shadowed_init_and_exit", &init_hlsl.source, &init_hlsl.entry_points);
 }
 
 #[test]
@@ -601,28 +608,48 @@ fn cs_arr() {
     let s = array<f32, 1>(s[0u]);
     out_buf[0u] = s[0u];
 }
+
+@compute @workgroup_size(1)
+fn cs_reserved() {
+    let s = s[0u];
+    let _rune_loc_s_0 = 4.0;
+    out_buf[0u] = s + _rune_loc_s_0;
+}
 "#;
     let out = compile_to_hlsl(self_init_src, &HlslOptions::default()).expect("compile self-init");
     assert!(
-        out.source.contains("const float s = asfloat(s.Load(((uint)(0u) * 4u)));"),
-        "missing raw-buffer load in `let s = s[0u]`:\n{}",
+        out.source.contains("const float _rune_loc_s_0 = asfloat(s.Load(((uint)(0u) * 4u)));"),
+        "missing renamed raw-buffer load in `let s = s[0u]`:\n{}",
         out.source
     );
     assert!(
-        out.source.contains("float s = asfloat(s.Load(((uint)(1u) * 4u)));"),
-        "missing raw-buffer load in `var s = s[1u]`:\n{}",
+        out.source.contains("float _rune_loc_s_0 = asfloat(s.Load(((uint)(1u) * 4u)));"),
+        "missing renamed raw-buffer load in `var s = s[1u]`:\n{}",
         out.source
     );
     assert!(
-        out.source.contains("const float s[1] = { asfloat(s.Load(((uint)(0u) * 4u))) };"),
-        "missing raw-buffer load in array self-init:\n{}",
+        out.source
+            .contains("const float _rune_loc_s_0[1] = { asfloat(s.Load(((uint)(0u) * 4u))) };"),
+        "missing renamed raw-buffer load in array self-init:\n{}",
         out.source
     );
     assert!(
-        out.source.contains("out_buf.Store(((uint)(0u) * 4u), asuint(s[0u]));"),
-        "local array read after self-init should not become raw-buffer load:\n{}",
+        out.source.contains("out_buf.Store(((uint)(0u) * 4u), asuint(_rune_loc_s_0[0u]));"),
+        "local array read after self-init should use renamed local array:\n{}",
         out.source
     );
+    assert!(
+        out.source.contains("const float _rune_loc_s_1 = asfloat(s.Load(((uint)(0u) * 4u)));"),
+        "pre-reserved user local `_rune_loc_s_0` must advance rename counter:\n{}",
+        out.source
+    );
+    assert!(
+        out.source
+            .contains("out_buf.Store(((uint)(0u) * 4u), asuint((_rune_loc_s_1 + _rune_loc_s_0)));"),
+        "HLSL:\n{}",
+        out.source
+    );
+    verify_hlsl_with_fxc("raw_storage_self_init", &out.source, &out.entry_points);
 
     let scoped_src = r#"
 @group(0) @binding(0) var<storage, read> s: array<f32>;
@@ -651,7 +678,7 @@ fn cs_scoped(@builtin(global_invocation_id) id: vec3<u32>) {
         "raw-buffer load after shadowing if/else/for must be restored:\n{}",
         scoped.source
     );
-    assert!(scoped.source.contains("acc += s;"), "HLSL:\n{}", scoped.source);
-    assert!(scoped.source.contains("acc += s[0u];"), "HLSL:\n{}", scoped.source);
+    assert!(scoped.source.contains("acc += _rune_loc_s_0;"), "HLSL:\n{}", scoped.source);
+    assert!(scoped.source.contains("acc += _rune_loc_s_1[0u];"), "HLSL:\n{}", scoped.source);
     verify_hlsl_with_fxc("raw_storage_post_if_shadowing", &scoped.source, &scoped.entry_points);
 }

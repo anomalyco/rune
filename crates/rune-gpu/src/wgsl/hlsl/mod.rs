@@ -14,7 +14,7 @@ mod helpers;
 mod matrix;
 #[cfg(test)]
 mod binding_tests;
-use bindings::{Reachability, collect_reachability};
+use bindings::{Reachability, collect_reachability, collect_stmt_local_names};
 use helpers::*;
 use matrix::*;
 use super::{WgslError, WgslStage};
@@ -72,6 +72,9 @@ pub(super) struct HlslWriter<'a> {
     pub(super) raw_storage: HashMap<String, Type>,
     pub(super) locals: HashMap<String, String>,
     pub(super) local_array_elems: HashMap<String, String>,
+    local_renames: HashMap<String, String>,
+    reserved_names: HashSet<String>,
+    local_rename_counter: u64,
     pub(super) const_visiting: RefCell<HashSet<String>>,
     continuing_stack: Vec<HlslLoopFrame>,
 }
@@ -132,6 +135,9 @@ impl<'a> HlslWriter<'a> {
             raw_storage,
             locals: HashMap::new(),
             local_array_elems: HashMap::new(),
+            local_renames: HashMap::new(),
+            reserved_names: HashSet::new(),
+            local_rename_counter: 0,
             const_visiting: RefCell::new(HashSet::new()),
             continuing_stack: Vec::new(),
         }
@@ -227,7 +233,31 @@ impl<'a> HlslWriter<'a> {
     fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) {
         self.locals.clear();
         self.local_array_elems.clear();
+        self.local_renames.clear();
+        self.reserved_names.clear();
+        self.local_rename_counter = 0;
         self.continuing_stack.clear();
+        for g in self.module.globals() {
+            self.reserved_names.insert(g.name.clone());
+            self.reserved_names.insert(hlsl_ident(&g.name));
+        }
+        for c in &self.module.ast.consts {
+            self.reserved_names.insert(c.name.clone());
+        }
+        for o in &self.module.ast.overrides {
+            self.reserved_names.insert(o.name.clone());
+        }
+        for s in &self.module.ast.structs {
+            self.reserved_names.insert(s.name.clone());
+        }
+        for decl in &self.module.ast.functions {
+            self.reserved_names.insert(decl.name.clone());
+        }
+        for p in &f.params {
+            self.reserved_names.insert(p.name.clone());
+            self.reserved_names.insert(hlsl_ident(&p.name));
+        }
+        collect_stmt_local_names(&f.body, &mut self.reserved_names);
         if stage == Some(WgslStage::Compute)
             && let Some(ep) = self.module.entry_point(&f.name)
         {
@@ -265,14 +295,44 @@ impl<'a> HlslWriter<'a> {
         self.out.push_str("}\n\n");
     }
 
+    fn alloc_local_ident(&mut self, name: &str) -> String {
+        let shadows = self.locals.contains_key(name)
+            || self.local_array_elems.contains_key(name)
+            || self
+                .module
+                .globals()
+                .iter()
+                .any(|g| g.name == name && self.reachable.includes_global(&g.name))
+            || self.module.ast.consts.iter().any(|c| c.name == name)
+            || self.module.ast.overrides.iter().any(|o| o.name == name);
+        if !shadows {
+            self.local_renames.remove(name);
+            return hlsl_ident(name);
+        }
+        loop {
+            let candidate = format!("_rune_loc_{name}_{}", self.local_rename_counter);
+            self.local_rename_counter += 1;
+            if self.reserved_names.insert(candidate.clone()) {
+                self.local_renames.insert(name.to_owned(), candidate.clone());
+                return candidate;
+            }
+        }
+    }
+
+    fn emit_local_ident(&self, name: &str) -> String {
+        self.local_renames.get(name).cloned().unwrap_or_else(|| hlsl_ident(name))
+    }
+
     fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize) {
         let saved_locals = self.locals.clone();
         let saved_arrays = self.local_array_elems.clone();
+        let saved_renames = self.local_renames.clone();
         for s in stmts {
             self.write_stmt(s, indent);
         }
         self.locals = saved_locals;
         self.local_array_elems = saved_arrays;
+        self.local_renames = saved_renames;
     }
 
     fn write_stmt(&mut self, stmt: &Stmt, indent: usize) {
@@ -295,12 +355,12 @@ impl<'a> HlslWriter<'a> {
                             .unwrap_or_else(|| "float".to_owned()),
                     };
                     let elems: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
+                    let decl_name = self.alloc_local_ident(name);
                     self.locals.remove(name);
                     self.local_array_elems.insert(name.clone(), elem_ty.clone());
                     writeln!(
                         self.out,
-                        "{pad}const {elem_ty} {}[{}] = {{ {} }};",
-                        hlsl_ident(name),
+                        "{pad}const {elem_ty} {decl_name}[{}] = {{ {} }};",
                         elems.len(),
                         elems.join(", ")
                     )
@@ -312,9 +372,10 @@ impl<'a> HlslWriter<'a> {
                     .map(|t| self.hlsl_type_expr(t))
                     .unwrap_or_else(|| self.infer_hlsl_expr_type(init));
                 let rhs = self.emit_expr(init);
+                let decl_name = self.alloc_local_ident(name);
                 self.local_array_elems.remove(name);
                 self.locals.insert(name.clone(), ty_str.clone());
-                writeln!(self.out, "{pad}const {ty_str} {} = {rhs};", hlsl_ident(name)).ok();
+                writeln!(self.out, "{pad}const {ty_str} {decl_name} = {rhs};").ok();
             }
             Stmt::Var { name, ty, init, .. } => {
                 if let Some(Expr::Call { callee, template_args, args }) = init
@@ -328,12 +389,12 @@ impl<'a> HlslWriter<'a> {
                             .unwrap_or_else(|| "float".to_owned()),
                     };
                     let elems: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
+                    let decl_name = self.alloc_local_ident(name);
                     self.locals.remove(name);
                     self.local_array_elems.insert(name.clone(), elem_ty.clone());
                     writeln!(
                         self.out,
-                        "{pad}{elem_ty} {}[{}] = {{ {} }};",
-                        hlsl_ident(name),
+                        "{pad}{elem_ty} {decl_name}[{}] = {{ {} }};",
                         elems.len(),
                         elems.join(", ")
                     )
@@ -346,12 +407,13 @@ impl<'a> HlslWriter<'a> {
                     .or_else(|| init.as_ref().map(|e| self.infer_hlsl_expr_type(e)))
                     .unwrap_or_else(|| "float".to_owned());
                 let rhs = init.as_ref().map(|e| self.emit_expr(e));
+                let decl_name = self.alloc_local_ident(name);
                 self.local_array_elems.remove(name);
                 self.locals.insert(name.clone(), ty_str.clone());
                 if let Some(rhs) = rhs {
-                    writeln!(self.out, "{pad}{ty_str} {} = {rhs};", hlsl_ident(name)).ok();
+                    writeln!(self.out, "{pad}{ty_str} {decl_name} = {rhs};").ok();
                 } else {
-                    writeln!(self.out, "{pad}{ty_str} {} = ({ty_str})0;", hlsl_ident(name)).ok();
+                    writeln!(self.out, "{pad}{ty_str} {decl_name} = ({ty_str})0;").ok();
                 }
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
@@ -402,6 +464,7 @@ impl<'a> HlslWriter<'a> {
             Stmt::For { init, cond, update, body, .. } => {
                 let saved_locals = self.locals.clone();
                 let saved_arrays = self.local_array_elems.clone();
+                let saved_renames = self.local_renames.clone();
                 let init_s = init
                     .as_deref()
                     .map(|s| self.inline_simple_stmt(s))
@@ -417,6 +480,7 @@ impl<'a> HlslWriter<'a> {
                 self.continuing_stack.pop();
                 self.locals = saved_locals;
                 self.local_array_elems = saved_arrays;
+                self.local_renames = saved_renames;
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::While { cond, body, .. } => {
@@ -504,12 +568,13 @@ impl<'a> HlslWriter<'a> {
                     .or_else(|| init.as_ref().map(|e| self.infer_hlsl_expr_type(e)))
                     .unwrap_or_else(|| "uint".to_owned());
                 let rhs = init.as_ref().map(|e| self.emit_expr(e));
+                let decl_name = self.alloc_local_ident(name);
                 self.local_array_elems.remove(name);
                 self.locals.insert(name.clone(), ty_str.clone());
                 if let Some(rhs) = rhs {
-                    format!("{ty_str} {} = {rhs}", hlsl_ident(name))
+                    format!("{ty_str} {decl_name} = {rhs}")
                 } else {
-                    format!("{ty_str} {} = ({ty_str})0", hlsl_ident(name))
+                    format!("{ty_str} {decl_name} = ({ty_str})0")
                 }
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
@@ -533,7 +598,8 @@ impl<'a> HlslWriter<'a> {
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, _)) => format_hlsl_f32(*v),
             Expr::Ident(name) => {
-                self.try_emit_raw_storage_ident_load(name).unwrap_or_else(|| hlsl_ident(name))
+                self.try_emit_raw_storage_ident_load(name)
+                    .unwrap_or_else(|| self.emit_local_ident(name))
             }
             Expr::Unary { op, expr } => {
                 let op_s = match op {

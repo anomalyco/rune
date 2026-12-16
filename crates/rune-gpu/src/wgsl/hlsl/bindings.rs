@@ -203,6 +203,59 @@ impl<'a> ReachabilityWalker<'a, '_> {
     }
 }
 
+/// Pre-collects every user-declared local identifier inside `stmts` (plus its escaped HLSL form)
+/// so alpha-renamed shadowing locals never collide with a declaration later in the same function.
+pub(super) fn collect_stmt_local_names(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        collect_one_stmt_local_names(stmt, out);
+    }
+}
+
+fn collect_one_stmt_local_names(stmt: &Stmt, out: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Block(stmts) => collect_stmt_local_names(stmts, out),
+        Stmt::Let { name, .. } | Stmt::Const { name, .. } | Stmt::Var { name, .. } => {
+            out.insert(name.clone());
+            out.insert(hlsl_ident(name));
+        }
+        Stmt::If { then_body, else_body, .. } => {
+            collect_stmt_local_names(then_body, out);
+            if let Some(eb) = else_body {
+                collect_stmt_local_names(eb, out);
+            }
+        }
+        Stmt::For { init, update, body, .. } => {
+            if let Some(init_stmt) = init {
+                collect_one_stmt_local_names(init_stmt, out);
+            }
+            if let Some(update_stmt) = update {
+                collect_one_stmt_local_names(update_stmt, out);
+            }
+            collect_stmt_local_names(body, out);
+        }
+        Stmt::While { body, .. } => collect_stmt_local_names(body, out),
+        Stmt::Loop { body, continuing, .. } => {
+            collect_stmt_local_names(body, out);
+            if let Some(cont) = continuing {
+                collect_stmt_local_names(cont, out);
+            }
+        }
+        Stmt::Switch { cases, .. } => {
+            for case in cases {
+                collect_stmt_local_names(&case.body, out);
+            }
+        }
+        Stmt::Assign { .. }
+        | Stmt::PhonyAssign { .. }
+        | Stmt::IncrDecr { .. }
+        | Stmt::Return { .. }
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Discard(_)
+        | Stmt::Expr(_) => {}
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RegisterClass {
     Cbv,
