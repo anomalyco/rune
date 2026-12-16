@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -2934,6 +2934,411 @@ PY
             assert.equal(entry.kind, 'chunk', `${chunkFile} must be classified as kind="chunk"`);
             assert.equal('logical' in entry, false, `${chunkFile} must not carry a side-module logical mapping`);
         }
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+function writeI18nFixture(i18nDir, locales) {
+    mkdirSync(i18nDir, { recursive: true });
+    const entries = locales.map(({ id, tag = id, embedded, txt, spans }) => {
+        const txtBuf = Buffer.from(txt);
+        const spansBuf = Buffer.from(spans);
+        const txtHash = createHash('sha256').update(txtBuf).digest('hex').slice(0, 16);
+        const spansHash = createHash('sha256').update(spansBuf).digest('hex').slice(0, 16);
+        writeFileSync(join(i18nDir, `${id}.txt`), txtBuf);
+        writeFileSync(join(i18nDir, `${id}.spans`), spansBuf);
+        return {
+            id,
+            tag,
+            embedded,
+            txt: {
+                file: `${id}.txt`,
+                asset: `i18n/${id}.${txtHash}.txt`,
+                sha256_16: txtHash,
+            },
+            spans: {
+                file: `${id}.spans`,
+                asset: `i18n/${id}.${spansHash}.spans`,
+                sha256_16: spansHash,
+            },
+        };
+    });
+    const manifest = { version: 1, later: entries.some((e) => !e.embedded), locales: entries };
+    writeFileSync(join(i18nDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    return manifest;
+}
+
+test('copy_i18n_blobs stages deferred locale blobs, tracks manifest, prunes stale hashes, and preserves untracked i18n files (#8013)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        // Include a space in the OUT_DIR path to verify Make-escaped space + Windows backslash handling.
+        const outDir = join(ws.dir, 'target', 'build', 'demo out', 'out');
+        const i18nDir = join(outDir, 'i18n');
+        const manV1 = writeI18nFixture(i18nDir, [
+            { id: 'en', embedded: true, txt: 'Hello world', spans: Buffer.from([0, 0, 0, 0, 11, 0, 0, 0]) },
+            { id: 'ar', embedded: false, txt: 'مرحبا', spans: Buffer.from([0, 0, 0, 0, 10, 0, 0, 0]) },
+            { id: 'fr', embedded: false, txt: 'Bonjour', spans: Buffer.from([0, 0, 0, 0, 7, 0, 0, 0]) },
+        ]);
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const escapedEnTxt = join(i18nDir, 'en.txt').replace(/ /g, '\\ ');
+        const escapedRs = join(outDir, 'i18n.rs').replace(/ /g, '\\ ');
+        writeFileSync(
+            cargoPath,
+            origCargo.replace(
+                ': > "$artifact_dir/demo.d"',
+                `printf 'demo.wasm: %s %s\\r\\n' '${escapedEnTxt}' '${escapedRs}' > "$artifact_dir/demo.d"`,
+            ),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        // Pre-existing untracked user file inside out/i18n/.
+        mkdirSync(join(ws.out, 'i18n'), { recursive: true });
+        writeFileSync(join(ws.out, 'i18n', 'custom.json'), '{"keep":true}\n');
+
+        // Build 1: stages ar and fr hashed blobs, skips embedded en, updates manifest and assets.json.
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        const arV1 = manV1.locales[1];
+        const frV1 = manV1.locales[2];
+        const enV1 = manV1.locales[0];
+
+        assert.equal(existsSync(join(ws.out, enV1.txt.asset)), false, 'embedded locale txt must not be staged');
+        assert.equal(existsSync(join(ws.out, enV1.spans.asset)), false, 'embedded locale spans must not be staged');
+        assert.equal(readFileSync(join(ws.out, arV1.txt.asset), 'utf8'), 'مرحبا');
+        assert.deepEqual(readFileSync(join(ws.out, arV1.spans.asset)), Buffer.from([0, 0, 0, 0, 10, 0, 0, 0]));
+        assert.equal(readFileSync(join(ws.out, frV1.txt.asset), 'utf8'), 'Bonjour');
+        assert.deepEqual(readFileSync(join(ws.out, frV1.spans.asset)), Buffer.from([0, 0, 0, 0, 7, 0, 0, 0]));
+        assert.equal(readFileSync(join(ws.out, 'i18n', 'custom.json'), 'utf8'), '{"keep":true}\n');
+
+        const manifestV1 = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
+        assert.deepEqual(
+            manifestV1,
+            ['app.js', 'app_bg.wasm', 'assets.json', arV1.txt.asset, arV1.spans.asset, frV1.txt.asset, frV1.spans.asset].sort(),
+        );
+
+        const assetsDocV1 = JSON.parse(readFileSync(join(ws.out, 'assets.json'), 'utf8'));
+        for (const rel of [arV1.txt.asset, arV1.spans.asset, frV1.txt.asset, frV1.spans.asset]) {
+            const entry = assetsDocV1.files.find((f) => f.path === rel);
+            assert.ok(entry, `assets.json missing staged i18n blob ${rel}`);
+            assert.equal(entry.kind, 'i18n');
+            assert.match(entry.sha256, /^[0-9a-f]{64}$/);
+        }
+
+        // Build 2: update ar.txt -> new ar hash staged, old ar hash pruned, custom.json preserved.
+        const manV2 = writeI18nFixture(i18nDir, [
+            { id: 'en', embedded: true, txt: 'Hello world', spans: Buffer.from([0, 0, 0, 0, 11, 0, 0, 0]) },
+            { id: 'ar', embedded: false, txt: 'أهلا وسهلا', spans: Buffer.from([0, 0, 0, 0, 10, 0, 0, 0]) },
+            { id: 'fr', embedded: false, txt: 'Bonjour', spans: Buffer.from([0, 0, 0, 0, 7, 0, 0, 0]) },
+        ]);
+        const arV2 = manV2.locales[1];
+        assert.notEqual(arV2.txt.asset, arV1.txt.asset);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        assert.equal(existsSync(join(ws.out, arV1.txt.asset)), false, 'stale ar.txt hash must be pruned');
+        assert.equal(readFileSync(join(ws.out, arV2.txt.asset), 'utf8'), 'أهلا وسهلا');
+        assert.equal(readFileSync(join(ws.out, frV1.txt.asset), 'utf8'), 'Bonjour');
+        assert.equal(readFileSync(join(ws.out, 'i18n', 'custom.json'), 'utf8'), '{"keep":true}\n');
+
+        const manifestV2 = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
+        assert.deepEqual(
+            manifestV2,
+            ['app.js', 'app_bg.wasm', 'assets.json', arV2.txt.asset, arV2.spans.asset, frV1.txt.asset, frV1.spans.asset].sort(),
+        );
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('copy_i18n_blobs is a no-op creating no out/i18n directory when dep-info has no rune-i18n manifest (#8013)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        assert.equal(existsSync(join(ws.out, 'i18n')), false, 'out/i18n must not be created when no i18n manifest exists');
+        const manifest = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
+        assert.deepEqual(manifest, ['app.js', 'app_bg.wasm', 'assets.json']);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('copy_i18n_blobs fails closed on tampered manifest.json (path traversal, symlink, or SHA-256 mismatch) (#8013)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const outDir = join(ws.dir, 'target', 'build', 'demo-123', 'out');
+        const i18nDir = join(outDir, 'i18n');
+        mkdirSync(i18nDir, { recursive: true });
+        writeFileSync(join(ws.dir, 'escape.txt'), 'secret');
+        mkdirSync(ws.out, { recursive: true });
+        writeFileSync(join(ws.out, 'app.js'), '// previous build\n');
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const depRef = toPosix(join(i18nDir, 'en.txt'));
+        writeFileSync(
+            cargoPath,
+            origCargo.replace(
+                ': > "$artifact_dir/demo.d"',
+                `printf 'demo.wasm: %s\\n' '${depRef}' > "$artifact_dir/demo.d"`,
+            ),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        // Case 1: path traversal in file / asset (`../escape.txt`).
+        const escHash = createHash('sha256').update('secret').digest('hex').slice(0, 16);
+        writeFileSync(join(i18nDir, 'en.txt'), 'Hello');
+        writeFileSync(
+            join(i18nDir, 'manifest.json'),
+            JSON.stringify({
+                version: 1,
+                later: true,
+                locales: [
+                    {
+                        id: 'ar',
+                        tag: 'ar',
+                        embedded: false,
+                        txt: { file: '../escape.txt', asset: `i18n/ar.${escHash}.txt`, sha256_16: escHash },
+                        spans: { file: 'ar.spans', asset: `i18n/ar.${escHash}.spans`, sha256_16: escHash },
+                    },
+                ],
+            }),
+        );
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env, stdio: 'pipe' }),
+            /unsafe i18n source filename/,
+        );
+        assert.equal(existsSync(join(ws.out, 'i18n')), false);
+        assert.equal(readFileSync(join(ws.out, 'app.js'), 'utf8'), '// previous build\n');
+
+        // Case 2: mismatched SHA-256 digest.
+        writeI18nFixture(i18nDir, [
+            { id: 'en', embedded: true, txt: 'Hello', spans: Buffer.from([0, 0, 0, 0, 5, 0, 0, 0]) },
+            { id: 'ar', embedded: false, txt: 'مرحبا', spans: Buffer.from([0, 0, 0, 0, 10, 0, 0, 0]) },
+        ]);
+        writeFileSync(join(i18nDir, 'ar.txt'), 'tampered-bytes');
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env, stdio: 'pipe' }),
+            /i18n blob digest mismatch/,
+        );
+        assert.equal(existsSync(join(ws.out, 'i18n')), false);
+
+        // Case 3: path traversal in asset field (`i18n/../escape.txt`).
+        const manAssetEscape = writeI18nFixture(i18nDir, [
+            { id: 'en', embedded: true, txt: 'Hello', spans: Buffer.from([0, 0, 0, 0, 5, 0, 0, 0]) },
+            { id: 'ar', embedded: false, txt: 'مرحبا', spans: Buffer.from([0, 0, 0, 0, 10, 0, 0, 0]) },
+        ]);
+        manAssetEscape.locales[1].txt.asset = 'i18n/../escape.txt';
+        writeFileSync(join(i18nDir, 'manifest.json'), JSON.stringify(manAssetEscape, null, 2) + '\n');
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env, stdio: 'pipe' }),
+            /unsafe i18n asset path/,
+        );
+        assert.equal(existsSync(join(ws.out, 'i18n')), false);
+
+        // Case 4: symlinked blob file.
+        const manSym = writeI18nFixture(i18nDir, [
+            { id: 'en', embedded: true, txt: 'Hello', spans: Buffer.from([0, 0, 0, 0, 5, 0, 0, 0]) },
+            { id: 'ar', embedded: false, txt: 'secret', spans: Buffer.from([0, 0, 0, 0, 6, 0, 0, 0]) },
+        ]);
+        assert.equal(manSym.locales[1].txt.sha256_16, escHash);
+        rmSync(join(i18nDir, 'ar.txt'));
+        symlinkSync(join(ws.dir, 'escape.txt'), join(i18nDir, 'ar.txt'));
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env, stdio: 'pipe' }),
+            /refusing symlink in i18n blob/,
+        );
+        assert.equal(existsSync(join(ws.out, 'i18n')), false);
+        assert.equal(readFileSync(join(ws.out, 'app.js'), 'utf8'), '// previous build\n');
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('copy_i18n_blobs stages and deduplicates blobs from both WebGPU and WebGL2 builds in --split --dual-gpu (#8013)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const gpuOutDir = join(ws.dir, 'target', 'wasm32-unknown-unknown', 'release', 'build', 'demo-webgpu', 'out');
+        const glOutDir = join(ws.dir, 'target', 'wasm32-unknown-unknown', 'release', 'build', 'demo-webgl', 'out');
+        const manGpu = writeI18nFixture(join(gpuOutDir, 'i18n'), [
+            { id: 'en', embedded: true, txt: 'Hello', spans: Buffer.from([0, 0, 0, 0, 5, 0, 0, 0]) },
+            { id: 'ar', embedded: false, txt: 'مرحبا', spans: Buffer.from([0, 0, 0, 0, 10, 0, 0, 0]) },
+            { id: 'fr', embedded: false, txt: 'Bonjour', spans: Buffer.from([0, 0, 0, 0, 7, 0, 0, 0]) },
+        ]);
+        const manGl = writeI18nFixture(join(glOutDir, 'i18n'), [
+            { id: 'en', embedded: true, txt: 'Hello', spans: Buffer.from([0, 0, 0, 0, 5, 0, 0, 0]) },
+            { id: 'fr', embedded: false, txt: 'Bonjour', spans: Buffer.from([0, 0, 0, 0, 7, 0, 0, 0]) },
+            { id: 'ja', embedded: false, txt: 'こんにちは', spans: Buffer.from([0, 0, 0, 0, 15, 0, 0, 0]) },
+        ]);
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const gpuDep = toPosix(join(gpuOutDir, 'i18n', 'en.txt'));
+        const glDep = toPosix(join(glOutDir, 'i18n', 'en.txt'));
+        writeFileSync(
+            cargoPath,
+            origCargo.replace(
+                ': > "$artifact_dir/demo.d"',
+                `if [[ "$*" == *webgl* ]]; then printf 'demo.wasm: %s\\n' '${glDep}' > "$artifact_dir/demo.d"; else printf 'demo.wasm: %s\\n' '${gpuDep}' > "$artifact_dir/demo.d"; fi`,
+            ),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        const fakeRune = join(ws.dir, 'bin', 'rune');
+        writeFileSync(
+            fakeRune,
+            `#!/usr/bin/env bash
+set -euo pipefail
+shift # split
+finalize_dir=
+out_dir=
+chunk_tag=
+while (($#)); do
+    case "$1" in
+        --finalize-manifest) finalize_dir=$2; shift 2 ;;
+        --out-dir|-o) out_dir=$2; shift 2 ;;
+        --chunk-tag) chunk_tag=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [[ -n $finalize_dir ]]; then
+    exit 0
+fi
+mkdir -p "$out_dir"
+python3 - "$out_dir" "$chunk_tag" <<'PY'
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+tag = sys.argv[2] or None
+wasm = b"\\x00asm\\x01\\x00\\x00\\x00"
+(out / "main.wasm").write_bytes(wasm)
+cf = f"settings.{tag}.000000000002.wasm" if tag else "settings.000000000002.wasm"
+(out / cf).write_bytes(wasm)
+man = {
+    "build_id": "0000000000000001",
+    "main": {"file": "main.wasm", "hash": "0"*64, "raw_bytes": len(wasm), "brotli_bytes": None},
+    "shared": None,
+    "chunks": [{"name": "settings", "file": cf, "hash": "2"*64, "raw_bytes": len(wasm), "brotli_bytes": None, "imports": ["main"], "split_points": []}],
+}
+if tag:
+    man["chunk_tag"] = tag
+(out / "split-manifest.json").write_text(json.dumps(man, indent=2) + "\\n", encoding="utf-8")
+PY
+`,
+        );
+        chmodSync(fakeRune, 0o755);
+
+        const env = { ...ws.env, RUNE_CLI: toPosix(fakeRune) };
+        execFileSync('bash', [SCRIPT, 'demo', '--split', '--dual-gpu', '--no-html', '--out', ws.out], { cwd: ws.dir, env });
+
+        const expected = [
+            manGpu.locales[1].txt.asset,
+            manGpu.locales[1].spans.asset,
+            manGpu.locales[2].txt.asset,
+            manGpu.locales[2].spans.asset,
+            manGl.locales[2].txt.asset,
+            manGl.locales[2].spans.asset,
+        ];
+        for (const rel of expected) {
+            assert.ok(existsSync(join(ws.out, rel)), `expected staged dual-gpu i18n blob: ${rel}`);
+        }
+        assert.equal(existsSync(join(ws.out, manGpu.locales[0].txt.asset)), false, 'embedded en must not be staged');
+
+        const buildManifest = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
+        for (const rel of expected) {
+            assert.ok(buildManifest.includes(rel), `.rune-web-build-manifest missing ${rel}`);
+        }
+        const assetsDoc = JSON.parse(readFileSync(join(ws.out, 'assets.json'), 'utf8'));
+        for (const rel of expected) {
+            const entry = assetsDoc.files.find((f) => f.path === rel);
+            assert.ok(entry && entry.kind === 'i18n', `assets.json missing i18n entry for ${rel}`);
+        }
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('publish_staged_output rejects symlinked out/i18n and untracked colliding i18n files without mutating $out (#8013)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const outDir = join(ws.dir, 'target', 'build', 'demo-guard', 'out');
+        const i18nDir = join(outDir, 'i18n');
+        const man = writeI18nFixture(i18nDir, [
+            { id: 'en', embedded: true, txt: 'Hello', spans: Buffer.from([0, 0, 0, 0, 5, 0, 0, 0]) },
+            { id: 'ar', embedded: false, txt: 'مرحبا', spans: Buffer.from([0, 0, 0, 0, 10, 0, 0, 0]) },
+        ]);
+        const arTxtRel = man.locales[1].txt.asset;
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const depRef = toPosix(join(i18nDir, 'en.txt'));
+        writeFileSync(
+            cargoPath,
+            origCargo.replace(
+                ': > "$artifact_dir/demo.d"',
+                `printf 'demo.wasm: %s\\n' '${depRef}' > "$artifact_dir/demo.d"`,
+            ),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        // Case 1: $out/i18n is a symlink to an outside directory.
+        const outsideDir = join(ws.dir, 'outside-i18n');
+        mkdirSync(outsideDir, { recursive: true });
+        mkdirSync(ws.out, { recursive: true });
+        writeFileSync(join(ws.out, 'app.js'), '// keep-original\n');
+        symlinkSync(outsideDir, join(ws.out, 'i18n'), 'dir');
+
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env, stdio: 'pipe' }),
+            /refusing symlinked i18n output directory/,
+        );
+        assert.deepEqual(readdirSync(outsideDir), [], 'symlink target directory must remain untouched');
+        assert.equal(readFileSync(join(ws.out, 'app.js'), 'utf8'), '// keep-original\n');
+
+        // Case 2: $out/i18n/<name> already exists as an untracked user file (not in .rune-web-build-manifest).
+        rmSync(join(ws.out, 'i18n'));
+        mkdirSync(join(ws.out, 'i18n'), { recursive: true });
+        writeFileSync(join(ws.out, arTxtRel), 'user-owned-content\n');
+
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env, stdio: 'pipe' }),
+            /refusing to overwrite untracked existing file/,
+        );
+        assert.equal(readFileSync(join(ws.out, arTxtRel), 'utf8'), 'user-owned-content\n');
+        assert.equal(readFileSync(join(ws.out, 'app.js'), 'utf8'), '// keep-original\n');
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('copy_i18n_blobs ignores application src/i18n.rs and src/i18n/manifest.json outside Cargo OUT_DIR (#8013)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const srcDir = join(ws.dir, 'src');
+        const srcI18nDir = join(srcDir, 'i18n');
+        mkdirSync(srcI18nDir, { recursive: true });
+        writeFileSync(join(srcDir, 'i18n.rs'), '// user application module\n');
+        // Deliberately non-Rune manifest.json that would fail validation if misidentified as generated OUT_DIR output.
+        writeFileSync(join(srcI18nDir, 'manifest.json'), '{"appCustom": true}\n');
+        writeFileSync(join(srcI18nDir, 'en.txt'), 'not-generated\n');
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const depRefs = [
+            toPosix(join(srcDir, 'i18n.rs')),
+            toPosix(join(srcI18nDir, 'manifest.json')),
+            toPosix(join(srcI18nDir, 'en.txt')),
+        ].join(' ');
+        writeFileSync(
+            cargoPath,
+            origCargo.replace(
+                ': > "$artifact_dir/demo.d"',
+                `printf 'demo.wasm: %s\\n' '${depRefs}' > "$artifact_dir/demo.d"`,
+            ),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        assert.equal(existsSync(join(ws.out, 'i18n')), false, 'user src/i18n must never be treated as generated Cargo OUT_DIR');
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }

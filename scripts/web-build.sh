@@ -1843,6 +1843,8 @@ for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
                     kind = "snippet"
                 elif rel.startswith("math/"):
                     kind = "math"
+                elif rel.startswith("i18n/"):
+                    kind = "i18n"
                 elif rel.endswith(".ttf") or rel.endswith(".woff2"):
                     kind = "font"
         entry = {"path": rel, "kind": kind, "bytes": len(data), "sha256": sha}
@@ -2209,8 +2211,170 @@ sys.stdout.write(next(iter(dirs)))
     fi
 }
 
+# Stages deferred `rune-i18n` locale blobs (`i18n/<id>.<hash16>.{txt,spans}`) from Cargo build
+# script `OUT_DIR/i18n/manifest.json` outputs discovered in the build's dep-info. Embedded locales
+# (`"embedded": true`) are skipped, every staged filename and 16-hex SHA-256 digest is verified
+# fail-closed, and symlinks or path traversal entries are rejected.
+copy_i18n_blobs() {
+    local dep=$1 dest=$2
+    [[ -f $dep ]] || return 0
+    python3 - "$dep" "$dest" "${root:-}" <<'PY'
+import hashlib, json, os, pathlib, re, sys
+
+dep_path = pathlib.Path(sys.argv[1])
+dest_dir = pathlib.Path(sys.argv[2])
+root_dir = sys.argv[3]
+
+OUT_DIR_PREFIX = r"(?:.+/)?build/[^/]+/out"
+BLOB_REF_RE = re.compile(rf"^{OUT_DIR_PREFIX}/(?:.+/)?i18n/[^/]+\.(?:txt|spans)$")
+MANIFEST_REF_RE = re.compile(rf"^{OUT_DIR_PREFIX}/(?:.+/)?i18n/manifest\.json$")
+RS_REF_RE = re.compile(rf"^{OUT_DIR_PREFIX}/i18n\.rs$")
+LOCALE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+SHA16_RE = re.compile(r"^[0-9a-f]{16}$")
+HASHED_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+\.[0-9a-f]{16}\.(?:txt|spans)$")
+SRC_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+\.(?:txt|spans)$")
+
+candidate_dirs = []
+seen_raw = set()
+
+for raw_line in dep_path.read_text(encoding="utf-8", errors="surrogateescape").splitlines():
+    line = raw_line.rstrip("\r")
+    # Match `copy_inter_faces`: preserve Make-escaped spaces before normalizing Windows slashes.
+    line = line.replace("\\ ", "\x1c").replace("\\", "/")
+    for tok in re.split(r"[ \t]+", line):
+        if not tok:
+            continue
+        tok = tok.replace("\x1c", " ")
+        if tok.endswith(":"):
+            tok = tok[:-1]
+        if BLOB_REF_RE.fullmatch(tok) or MANIFEST_REF_RE.fullmatch(tok):
+            cand = tok.rsplit("/", 1)[0]
+        elif RS_REF_RE.fullmatch(tok):
+            cand = tok[:-3]
+        else:
+            continue
+        if cand not in seen_raw:
+            seen_raw.add(cand)
+            candidate_dirs.append(cand)
+
+seen_real = set()
+out_i18n = dest_dir / "i18n"
+
+for raw_dir in candidate_dirs:
+    p = pathlib.Path(raw_dir)
+    if not p.is_absolute() and root_dir:
+        candidate_under_root = pathlib.Path(root_dir) / p
+        if candidate_under_root.exists() or candidate_under_root.is_symlink():
+            p = candidate_under_root
+    if p.is_symlink():
+        if (p / "manifest.json").exists() or (p / "manifest.json").is_symlink():
+            sys.exit(f"refusing symlink i18n directory: {p}")
+        continue
+    if not p.is_dir():
+        continue
+    manifest_path = p / "manifest.json"
+    if manifest_path.is_symlink():
+        sys.exit(f"refusing symlink in i18n manifest: {manifest_path}")
+    if not manifest_path.exists():
+        continue
+    if not manifest_path.is_file():
+        sys.exit(f"invalid i18n manifest (not a regular file): {manifest_path}")
+
+    real_dir = os.path.realpath(str(p))
+    if real_dir in seen_real:
+        continue
+    seen_real.add(real_dir)
+
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        sys.exit(f"invalid i18n manifest {manifest_path}: {exc}")
+
+    if not isinstance(doc, dict) or type(doc.get("version")) is not int or doc.get("version") != 1:
+        sys.exit(f"unsupported i18n manifest version in {manifest_path}")
+    locales = doc.get("locales")
+    if not isinstance(locales, list):
+        sys.exit(f"invalid i18n manifest locales list in {manifest_path}")
+
+    for entry in locales:
+        if not isinstance(entry, dict):
+            sys.exit(f"invalid i18n locale entry in {manifest_path}")
+        embedded = entry.get("embedded")
+        if not isinstance(embedded, bool):
+            sys.exit(f"invalid i18n locale embedded flag in {manifest_path}")
+        if embedded:
+            continue
+
+        locale_id = entry.get("id")
+        if not isinstance(locale_id, str) or not LOCALE_ID_RE.fullmatch(locale_id):
+            sys.exit(f"invalid i18n locale id {locale_id!r} in {manifest_path}")
+
+        for field, ext in (("txt", "txt"), ("spans", "spans")):
+            blob = entry.get(field)
+            if not isinstance(blob, dict):
+                sys.exit(f"missing i18n {field!r} object for locale {locale_id!r} in {manifest_path}")
+
+            src_name = blob.get("file")
+            if (
+                not isinstance(src_name, str)
+                or "/" in src_name
+                or "\\" in src_name
+                or ".." in src_name
+                or not SRC_NAME_RE.fullmatch(src_name)
+                or src_name != f"{locale_id}.{ext}"
+            ):
+                sys.exit(f"unsafe i18n source filename {src_name!r} in {manifest_path}")
+
+            sha16 = blob.get("sha256_16")
+            if not isinstance(sha16, str) or not SHA16_RE.fullmatch(sha16):
+                sys.exit(f"invalid i18n sha256_16 {sha16!r} for {src_name!r} in {manifest_path}")
+
+            asset_rel = blob.get("asset")
+            if (
+                not isinstance(asset_rel, str)
+                or "\\" in asset_rel
+                or ".." in asset_rel
+                or not asset_rel.startswith("i18n/")
+            ):
+                sys.exit(f"unsafe i18n asset path {asset_rel!r} in {manifest_path}")
+            hashed_name = asset_rel[len("i18n/"):]
+            if (
+                "/" in hashed_name
+                or "\\" in hashed_name
+                or ".." in hashed_name
+                or not HASHED_NAME_RE.fullmatch(hashed_name)
+                or hashed_name != f"{locale_id}.{sha16}.{ext}"
+            ):
+                sys.exit(f"unsafe i18n hashed filename {hashed_name!r} in {manifest_path}")
+
+            src_path = p / src_name
+            if src_path.is_symlink():
+                sys.exit(f"refusing symlink in i18n blob: {src_path}")
+            if not src_path.is_file():
+                sys.exit(f"missing i18n blob file: {src_path}")
+            if os.path.realpath(str(src_path.parent)) != real_dir:
+                sys.exit(f"i18n blob escapes manifest directory: {src_path}")
+
+            data = src_path.read_bytes()
+            actual_sha16 = hashlib.sha256(data).hexdigest()[:16]
+            if actual_sha16 != sha16:
+                sys.exit(
+                    f"i18n blob digest mismatch for {src_path}: "
+                    f"expected {sha16}, got {actual_sha16}"
+                )
+
+            out_i18n.mkdir(parents=True, exist_ok=True)
+            dst_path = out_i18n / hashed_name
+            if dst_path.exists():
+                if dst_path.is_symlink() or dst_path.read_bytes() != data:
+                    sys.exit(f"conflicting i18n blob target: {dst_path}")
+            else:
+                dst_path.write_bytes(data)
+PY
+}
+
 # Publishes staged files from `$next` into `$out` non-destructively (installing each file
-# individually without `rm -rf` on shared directories such as `math/` or `snippets/`), records
+# individually without `rm -rf` on shared directories such as `math/`, `snippets/`, or `i18n/`), records
 # sorted relative POSIX file paths in `.rune-web-build-manifest`, prunes only exact stale file
 # paths from the previous manifest, and removes now-empty subdirectories bottom-up with `rmdir`.
 publish_staged_output() {
@@ -2249,7 +2413,7 @@ MANAGED_FILES = {
     "mermaid.wasm",
     "spell.wasm",
 }
-MANAGED_DIRS = {"snippets", "math"}
+MANAGED_DIRS = {"snippets", "math", "i18n"}
 SPLIT_CHUNK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)?\.[0-9a-f]{12}\.wasm$")
 SIDE_WASM_RE = re.compile(r"^(?:highlights|mermaid|spell)\.[0-9a-f]{12}\.wasm$")
 
@@ -2366,6 +2530,24 @@ if keep_n > 0:
     updated_history = {"current": current_chunks, "retained": cleaned_gens}
 
 to_prune = [rel for rel in sorted(prev_entries) if rel not in new_set and rel not in retained_set]
+
+if any(rel.startswith("i18n/") for rel in new_files) or any(rel.startswith("i18n/") for rel in to_prune):
+    out_i18n = out_dir / "i18n"
+    if out_i18n.is_symlink():
+        sys.exit(f"refusing symlinked i18n output directory: {out_i18n}")
+    if out_i18n.exists() and not out_i18n.is_dir():
+        sys.exit(f"refusing non-directory i18n output path: {out_i18n}")
+
+for rel in new_files:
+    if not rel.startswith("i18n/"):
+        continue
+    dst = out_dir / rel
+    if rel not in prev_entries and (dst.exists() or dst.is_symlink()):
+        sys.exit(
+            f"refusing to overwrite untracked existing file {dst}: "
+            f"not tracked in .rune-web-build-manifest"
+        )
+
 tracked_files = sorted(new_set | retained_set)
 next_manifest.write_text("".join(f"{rel}\n" for rel in tracked_files), encoding="utf-8", newline="\n")
 
@@ -2443,6 +2625,7 @@ build_once() {
     copy_highlights_wasm "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_mermaid_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_spell_wasm "${artifact%.wasm}.d" "$next" "$run_wasm_opt" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_i18n_blobs "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $dual_gpu; then
         if $split; then
             build_split_wasm app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
@@ -2450,6 +2633,7 @@ build_once() {
         else
             build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         fi
+        copy_i18n_blobs "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
     if $split; then
         if [[ ! -f "$script_dir/web-chunk-loader.mjs" ]]; then

@@ -1,0 +1,1 @@
+- Stage deferred `rune-i18n` content-hashed locale blobs (`i18n/<id>.<hash16>.{txt,spans}`) in `scripts/web-build.sh` from Cargo dep-info `OUT_DIR/i18n/manifest.json`, validating filenames, symlinks, and SHA-256 digests fail-closed while tracking `i18n/` in `.rune-web-build-manifest` and `assets.json` for non-destructive pruning (`#8013`).
