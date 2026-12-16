@@ -308,7 +308,7 @@ fn merge_dynamic_pins(
         }
     }
     if added {
-        pinned.sort_unstable();
+        rune_core::sort::sort_u32(&mut pinned);
     }
     pinned
 }

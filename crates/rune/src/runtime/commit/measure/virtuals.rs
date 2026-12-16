@@ -82,7 +82,7 @@ impl Measurement<'_> {
             let ci = node_at(ctx.path_ids, ctx.node_index, nodes, p, |n| n.virtual_list())?;
             (!nodes[ci].hidden()).then(|| (ci, p.clone()))
         }).collect();
-        if ordered.len() > 1 { ordered.sort_unstable_by_key(|(ci, _)| *ci); }
+        if ordered.len() > 1 { rune_core::sort::small_sort_unstable_by(&mut ordered, |a, b| a.0 < b.0); }
         for (ci, path) in ordered { retry |= measure_one_virtual(&mut ctx, virtuals, path.as_str(), ci); }
         retry
     }

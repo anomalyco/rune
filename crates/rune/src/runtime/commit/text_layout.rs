@@ -238,7 +238,7 @@ pub(in crate::runtime) fn release_kept_layouts(
     let ordered = reused.windows(2).all(|w| w[0].old_start <= w[1].old_start);
     if !ordered {
         sorted_buf.extend(reused.iter().map(|s| (s.old_start, s.len, s.moved)));
-        sorted_buf.sort_unstable_by_key(|s| s.0);
+        rune_core::sort::small_sort_unstable_by(&mut sorted_buf, |a, b| a.0 < b.0);
     }
     let span_len = if ordered { reused.len() } else { sorted_buf.len() };
     let span_at = |k: usize| if ordered { (reused[k].old_start, reused[k].len, reused[k].moved) } else { sorted_buf[k] };

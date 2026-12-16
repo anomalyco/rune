@@ -172,7 +172,7 @@ impl<'a> SkipRanges<'a> {
                 (start + 1, start + s.len)
             })
             .collect();
-        ranges.sort_unstable_by_key(|r| r.0);
+        rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| a.0 < b.0);
         Self::Sorted(ranges)
     }
 

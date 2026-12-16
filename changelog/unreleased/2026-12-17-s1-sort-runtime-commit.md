@@ -1,0 +1,1 @@
+- Replace 16 `core::slice::sort_unstable*` call sites across 13 `rune::runtime::commit` modules with `rune_core::sort::sort_u32` (1) and `rune_core::sort::small_sort_unstable_by` (15) to drop per-closure `ipnsort` monomorphizations without changing ordering semantics.

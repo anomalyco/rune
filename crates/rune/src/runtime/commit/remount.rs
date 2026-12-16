@@ -162,7 +162,7 @@ impl Measurement<'_> {
             }
         }
         // Plan outer lists before nested ones, matching `window_tree` pre-order.
-        ordered_virtuals.sort_unstable_by_key(|(idx, _)| *idx);
+        rune_core::sort::small_sort_unstable_by(&mut ordered_virtuals, |a, b| a.0 < b.0);
         let mut had_eligible = !ordered_virtuals.is_empty();
         let mut plans: Vec<Plan> = Vec::with_capacity(ordered_virtuals.len() + self.virtual_items.keys().count());
         for (old_list_idx, path) in ordered_virtuals {
@@ -365,7 +365,7 @@ impl Measurement<'_> {
             self.virtual_items.clear_staged();
             return RemountOutcome::Fallback;
         }
-        plans.sort_unstable_by_key(Plan::old_idx);
+        rune_core::sort::small_sort_unstable_by(&mut plans, |a, b| a.old_idx() < b.old_idx());
 
         // If an outer list unmounts a row containing a nested virtual list (planned or skipped),
         // fall back to a full rebuild so pruning and exits tear down the nested list cleanly.
