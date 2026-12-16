@@ -487,12 +487,16 @@ pub(crate) fn owns(queue: &crate::Queue) -> bool {
     { let _ = queue; false }
 }
 
-/// Staging's in-place writer: a Metal buffer the GPU only reads takes writes into its storage.
-fn write_in_place(buffer: &crate::Buffer, offset: u64, data: &[u8]) -> bool {
-    let Some(b) = as_metal_buffer(buffer) else { return false };
+pub(super) fn write_metal_buffer_in_place(b: &resource::MetalBuffer, offset: u64, data: &[u8]) -> bool {
     if !b.store.is_valid() { return true }
     if offset.checked_add(data.len() as u64).is_none_or(|end| end > b.store.size()) { return false }
     b.store.write_ahead(&b.shared, offset, data, || true)
+}
+
+/// Staging's in-place writer: a Metal buffer the GPU only reads takes writes into its storage.
+fn write_in_place(buffer: &crate::Buffer, offset: u64, data: &[u8]) -> bool {
+    let Some(b) = as_metal_buffer(buffer) else { return false };
+    write_metal_buffer_in_place(b, offset, data)
 }
 
 /// Staging's in-place texture rectangle writer: an Apple Silicon shared texture takes an

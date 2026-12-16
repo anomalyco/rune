@@ -397,4 +397,9 @@ pub(super) mod custom_test {
             ..Default::default()
         })
     }
+
+    pub(super) fn write_in_place(buffer: &wgpu::Buffer, offset: u64, data: &[u8]) -> bool {
+        let Some(b) = buffer.as_custom::<super::resource::MetalBuffer>() else { return false };
+        super::interop::write_metal_buffer_in_place(b, offset, data)
+    }
 }

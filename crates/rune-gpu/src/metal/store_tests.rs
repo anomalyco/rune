@@ -1,6 +1,6 @@
 #[cfg(feature = "metal-wgsl-compiler")]
 use super::custom_test::clear;
-use super::custom_test::gpu;
+use super::custom_test::{gpu, write_in_place};
 use super::resource::MetalBuffer;
 use super::*;
 
