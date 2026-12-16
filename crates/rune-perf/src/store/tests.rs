@@ -1,6 +1,46 @@
 use super::*;
 use crate::{Frame, Outcome, Recorder};
-use std::sync::{Arc, mpsc::sync_channel};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU64, mpsc::sync_channel},
+};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        std::fs::create_dir_all(&base)?;
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let seq = NEXT.fetch_add(1, Relaxed);
+            let path = base.join(format!("rune-perf-test-{pid}-{seq}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create unique temp directory",
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Ignore cleanup errors (e.g. already removed); `.ok()` satisfies `let_underscore_must_use`.
+        std::fs::remove_dir_all(&self.path).ok();
+    }
+}
 
 fn frame(at_ms: u64) -> Sample {
     Sample { at_ms, frame: Frame::new(0, at_ms, Outcome::Drawn).update_ms(300.0).render_ms(1.0) }
@@ -8,7 +48,7 @@ fn frame(at_ms: u64) -> Sample {
 
 #[test]
 fn writer_publishes_snapshot_and_bounded_incidents_even_when_hook_is_full() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let (tx, rx) = sync_channel(1);
     let config = Config::new(dir.path(), "fixture").build("1.0").incidents(tx);
     let health = Health::default();
@@ -38,7 +78,7 @@ fn writer_publishes_snapshot_and_bounded_incidents_even_when_hook_is_full() {
 
 #[test]
 fn logs_rotate_and_failed_writes_are_visible() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let mut log = Log { dir: dir.path(), file: None, size: 0, limit: 128 };
     for n in 0..50 { log.append(&json!({"seq": n})).unwrap(); }
     for name in ["perf.log", "perf.log.1"] {
@@ -63,7 +103,7 @@ fn logs_rotate_and_failed_writes_are_visible() {
 
 #[test]
 fn replacement_wait_is_cancellable_without_touching_owner_files() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.path().join(".perf.lock")).unwrap();
     lock.lock().unwrap();
     let recorder = Recorder::start(Config::new(dir.path(), "replacement")).unwrap();
@@ -75,7 +115,7 @@ fn replacement_wait_is_cancellable_without_touching_owner_files() {
 
 #[test]
 fn replacement_acquires_after_old_owner_releases() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.path().join(".perf.lock")).unwrap();
     lock.lock().unwrap();
     let (tx, rx) = sync_channel(1);
@@ -92,7 +132,7 @@ fn replacement_acquires_after_old_owner_releases() {
 
 #[test]
 fn dropped_recorder_cancels_lock_wait() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.path().join(".perf.lock")).unwrap();
     lock.lock().unwrap();
     let health = Arc::new(Health::default());
@@ -117,7 +157,7 @@ fn logged_frames(dir: &Path) -> usize {
 
 #[test]
 fn a_short_burst_waits_for_quiet_and_writes_once() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let config = Config::new(dir.path(), "fixture");
     let health = Health::default();
     let mut w = Writer::new(&config, crate::now(), &health);
@@ -131,7 +171,7 @@ fn a_short_burst_waits_for_quiet_and_writes_once() {
 
 #[test]
 fn a_sustained_burst_holds_a_bounded_backlog_and_loses_no_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let config = Config::new(dir.path(), "fixture");
     let health = Health::default();
     let mut w = Writer::new(&config, crate::now(), &health);
@@ -150,7 +190,7 @@ fn a_sustained_burst_holds_a_bounded_backlog_and_loses_no_line() {
 #[test]
 #[ignore = "manual optimized background cost measurement"]
 fn instrumentation_overhead_writer() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let config = Config::new(dir.path(), "benchmark");
     let health = Health::default();
     let mut w = Writer::new(&config, crate::now(), &health);
