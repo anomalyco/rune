@@ -29,6 +29,7 @@ pub(super) struct Runs<'a> {
     pub(super) edit: bool,
     pub(super) eager: (usize, usize),
     pub(super) fixed_wrap: Option<lazy::FixedWrapCfg>,
+    pub(super) pairs: Option<&'a lazy::AsciiPairCache>,
 }
 
 /// Hashes layout-affecting spans overlapping `a..b` onto `h`.
@@ -91,6 +92,10 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
     let mut record = (runs.is_some() && cache.is_none()).then(|| LineScan { key, ends: Vec::with_capacity(lines), flags: Vec::with_capacity(lines) });
     let mut split = spec.content[a..z].split('\n');
     let is_narrow = !spec.wrap_anywhere && runs.is_some_and(|r| r.ascii.narrow(r.max_width));
+    let allow_pairs = !is_narrow && runs.is_some_and(|r| r.max_width.is_none_or(|w| w > 0.0));
+    if allow_pairs && let Some(pairs) = runs.and_then(|r| r.pairs) {
+        pairs.add_scan_bytes(z.saturating_sub(a));
+    }
     let line_h = runs.map_or(0.0, |r| r.ascii.height);
     // The run being gathered: (a, b, narrow_h, widths, vis_lines, src_lines, flow, fixed_wrap).
     let mut run: Option<(usize, usize, f32, [f32; 2], u32, u32, Flow, bool)> = None;
@@ -137,14 +142,15 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             let floor = run.map_or(0.0, |r| r.3[0]);
             let printable = known.map(|f| f & PRINTABLE != 0);
             let tab_ok = known.map(|f| f & (PRINTABLE | TAB_ASCII) != 0);
-            let letter = || known.map_or_else(|| words.bytes().any(|b| b.is_ascii_alphabetic()), |f| f & LETTER != 0);
+            let mut has_letter: Option<bool> = None;
+            let mut letter = || *has_letter.get_or_insert_with(|| known.map_or_else(|| words.bytes().any(|b| b.is_ascii_alphabetic()), |f| f & LETTER != 0));
             let flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
             let mut has_tab = false;
             let fits = if near || has_span || words.is_empty() || (spec.by_line && flow == Flow::Rtl) {
                 None
             } else if is_narrow {
                 (printable != Some(false) && spec.hanging_indent.is_none()).then(|| r.ascii.narrowest(words, floor)).flatten().map(|(h, w)| (h, [w, w], 1u32, false))
-            } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line(words, r.max_width, floor, printable == Some(true)) {
+            } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), if allow_pairs { r.pairs } else { None }) {
                 Some((h, [w, w], 1u32, false))
             } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && let Some(m) = fw.measure_line(r.ascii, words, tab_ok == Some(true)) {
                 has_tab = m.has_tab;

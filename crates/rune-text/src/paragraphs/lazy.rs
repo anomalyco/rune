@@ -6,13 +6,17 @@ use std::hash::{Hash, Hasher};
 use super::*;
 
 mod ascii;
+#[cfg(test)]
+mod ascii_tests;
 mod content;
 mod evict;
 mod fixed_wrap;
 mod split;
 pub use ascii::AsciiLine;
 use ascii::AsciiKern;
-pub(super) use ascii::{advance_waiting_y, printable, printable_or_tab, tab_advance};
+pub(super) use ascii::{AsciiPairCache, advance_waiting_y, printable, printable_or_tab, tab_advance};
+#[cfg(test)]
+pub(super) use ascii::take_pair_table_builds;
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
 pub(super) use fixed_wrap::FixedWrapCfg;
 
