@@ -121,13 +121,19 @@ impl fmt::Debug for SurfaceTexture {
     }
 }
 
+fn mark_device_lost(device: &Dx12Device, message: String) {
+    device.sync.removed.store(true, Ordering::Release);
+    device.sync.fail_and_run_pending_maps_on_loss();
+    device.error_hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, message);
+}
+
 impl SurfaceTexture {
     fn report_transition_error(&self, err: &Dx12Error) {
         if err.is_device_lost() {
-            self.device.sync.removed.store(true, Ordering::Release);
-            self.device.sync.fail_and_run_pending_maps_on_loss();
+            mark_device_lost(&self.device, format!("In SurfaceTexture::present: {err}"));
+        } else {
+            resources::report_dx12_error(&self.device.error_hub, err);
         }
-        resources::report_dx12_error(&self.device.error_hub, err);
     }
 
     /// Transitions the acquired backbuffer into `D3D12_RESOURCE_STATE_PRESENT` (flushing any
@@ -154,12 +160,7 @@ impl SurfaceTexture {
         }
         if let Err(err) = st.present() {
             if matches!(err, SurfaceError::Lost) {
-                self.device.sync.removed.store(true, Ordering::Release);
-                self.device.sync.fail_and_run_pending_maps_on_loss();
-                self.device.error_hub.mark_lost_now(
-                    crate::types::DeviceLostReason::Unknown,
-                    format!("In SurfaceTexture::present: {err}"),
-                );
+                mark_device_lost(&self.device, format!("In SurfaceTexture::present: {err}"));
             } else {
                 self.device
                     .error_hub
@@ -255,6 +256,9 @@ impl<'window> Surface<'window> {
         match self.raw.configure(&device.0, &queue, config) {
             Ok(()) => {
                 *self.bound.lock().unwrap_or_else(|e| e.into_inner()) = Some(device.0.clone());
+            }
+            Err(SurfaceError::Lost) => {
+                mark_device_lost(&device.0, format!("In Surface::configure: {}", SurfaceError::Lost));
             }
             Err(err) => device.0.error_hub.report_validation(format!("In Surface::configure: {err}")),
         }

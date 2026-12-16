@@ -76,6 +76,7 @@ pub struct ConfiguredSwapchain {
     waitable: Option<Arc<WaitableHandle>>,
     permit: FramePermitState,
     generation: u64,
+    waitable_gen: u64,
     pub(crate) sync: Arc<Dx12SyncState>,
 }
 
@@ -172,6 +173,7 @@ struct SurfaceInner {
     dcomp: DCompState,
     dirty_rects: Vec<RECT>,
     next_generation: u64,
+    next_waitable_gen: u64,
 }
 
 /// Concrete zero-vtable DX12 presentation surface.
@@ -199,6 +201,7 @@ impl Dx12Surface {
                 dcomp: DCompState::Cold,
                 dirty_rects: Vec::new(),
                 next_generation: 0,
+                next_waitable_gen: 0,
             })),
         }
     }
@@ -355,7 +358,7 @@ impl Dx12Surface {
 
         let effect = guard.state.step_configure(allow_tearing, is_composition, has_waitable);
 
-        let (swapchain3, waitable, permit) = match effect {
+        let (swapchain3, waitable, permit, waitable_gen) = match effect {
             SwapchainEffect::ResizeExisting => {
                 let SwapchainState::Configured(mut existing) =
                     std::mem::replace(&mut guard.state, SwapchainState::Unconfigured)
@@ -390,10 +393,10 @@ impl Dx12Surface {
                     // SAFETY: `max_latency` is clamped to `1..=15` and `FRAME_LATENCY_WAITABLE_OBJECT` is set.
                     unsafe { existing.raw.SetMaximumFrameLatency(max_latency) }.ok();
                 }
-                // Preserve the waitable handle and any cached permit across `ResizeBuffers` while
-                // clearing `acquired` so a superseded waiter or stale frame cannot block acquire.
-                existing.permit.on_drop_unpresented();
-                (existing.raw, existing.waitable, existing.permit)
+                // Preserve the waitable handle, its waitable generation, any in-flight wait, and
+                // any cached permit across `ResizeBuffers` while clearing `acquired`.
+                existing.permit.on_resize_existing();
+                (existing.raw, existing.waitable, existing.permit, existing.waitable_gen)
             }
             SwapchainEffect::CreateFresh => {
                 ensure_factory_has_adapter_luid(&self.factory, device.adapter_luid())?;
@@ -478,7 +481,8 @@ impl Dx12Surface {
                 } else {
                     None
                 };
-                (sc3, waitable, FramePermitState::default())
+                guard.next_waitable_gen = guard.next_waitable_gen.wrapping_add(1);
+                (sc3, waitable, FramePermitState::default(), guard.next_waitable_gen)
             }
             _ => return Err(SurfaceError::Lost),
         };
@@ -524,6 +528,7 @@ impl Dx12Surface {
             waitable,
             permit,
             generation: guard.next_generation,
+            waitable_gen,
             sync: Arc::clone(&device.sync),
         }));
         drop(guard);
@@ -567,7 +572,7 @@ impl Dx12Surface {
             SwapchainEffect::RejectNotConfigured => return Err(SurfaceError::Outdated),
             _ => return Err(SurfaceError::Lost),
         }
-        let (generation, pending_wait) = {
+        let (generation, waitable_gen, pending_wait) = {
             let SwapchainState::Configured(sc) = &mut guard.state else {
                 return Err(SurfaceError::Lost);
             };
@@ -575,29 +580,30 @@ impl Dx12Surface {
                 .then(|| sc.waitable.clone())
                 .flatten();
             let need_wait = sc.permit.begin_acquire(waitable.is_some())?;
-            (sc.generation, need_wait.then_some(waitable).flatten())
+            (sc.generation, sc.waitable_gen, need_wait.then_some(waitable).flatten())
         };
         if let Some(waitable) = pending_wait {
             drop(guard);
             let wait_res = wait_for_frame_latency(&self.waitable_mode, Some(waitable.raw()), 1_000);
+            drop(waitable);
             guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let SwapchainState::Configured(sc) = &mut guard.state else {
-                return Err(match wait_res {
-                    Err(e) => e,
-                    Ok(()) if guard.state.is_lost() => SurfaceError::Lost,
-                    Ok(()) => SurfaceError::Outdated,
+                return Err(if guard.state.is_lost() {
+                    SurfaceError::Lost
+                } else {
+                    SurfaceError::Outdated
                 });
             };
-            if sc.generation != generation {
-                if wait_res.is_ok()
-                    && sc.waitable.as_ref().is_some_and(|w| Arc::ptr_eq(w, &waitable))
-                {
-                    sc.permit.record_waitable_permit();
-                }
-                return Err(wait_res.err().unwrap_or(SurfaceError::Outdated));
+            if sc.waitable_gen != waitable_gen {
+                return Err(SurfaceError::Outdated);
             }
-            sc.permit.finish_wait(&wait_res);
-            wait_res?;
+            match wait_res {
+                Ok(()) => sc.permit.on_wait_succeeded(sc.generation == generation)?,
+                Err(err) => {
+                    sc.permit.on_wait_failed();
+                    return Err(err);
+                }
+            }
         }
         let SwapchainState::Configured(sc) = &mut guard.state else {
             return Err(SurfaceError::Lost);
@@ -726,37 +732,44 @@ impl Dx12SurfaceTexture {
     /// Presents this frame via `IDXGISwapChain1::Present1`, clamping staged dirty rects to the
     /// current swapchain extent and passing `DXGI_PRESENT_ALLOW_TEARING` when `Immediate` + tearing.
     pub fn present(mut self) -> Result<(), SurfaceError> {
-        let state = self.texture.committed_subresource_state(0);
-        if state != D3D12_RESOURCE_STATE_PRESENT {
-            return Err(SurfaceError::Other(format!(
-                "cannot present DX12 backbuffer in state {state:?}; expected D3D12_RESOURCE_STATE_PRESENT"
-            )));
-        }
+        let sync;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
-        let SwapchainState::Configured(sc) = &mut inner.state else {
-            return Err(SurfaceError::Lost);
+        let sc = match &mut inner.state {
+            SwapchainState::Configured(sc) if sc.generation == self.generation => sc,
+            SwapchainState::Configured(_) | SwapchainState::Unconfigured => {
+                return Err(SurfaceError::Outdated);
+            }
+            SwapchainState::Lost => return Err(SurfaceError::Lost),
         };
-        if sc.generation != self.generation {
-            return Err(SurfaceError::Outdated);
-        }
-        let raw_dirty = std::mem::take(&mut inner.dirty_rects);
-        let mut dirty = clamp_dirty_rects(&raw_dirty, sc.width, sc.height);
-        let (sync_interval, flags) = present_sync_and_flags(sc.present_mode, sc.allow_tearing);
-        let params = DXGI_PRESENT_PARAMETERS {
-            DirtyRectsCount: dirty.len() as u32,
-            pDirtyRects: if dirty.is_empty() { std::ptr::null_mut() } else { dirty.as_mut_ptr() },
-            pScrollRect: std::ptr::null_mut(),
-            pScrollOffset: std::ptr::null_mut(),
+        sync = Arc::clone(&sc.sync);
+        let hr = {
+            // Lock order: `Dx12Surface::inner` -> `Dx12SyncState::submit_lock` -> `subresource_states`.
+            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.texture.committed_subresource_state(0);
+            if state != D3D12_RESOURCE_STATE_PRESENT {
+                return Err(SurfaceError::Other(format!(
+                    "cannot present DX12 backbuffer in state {state:?}; expected D3D12_RESOURCE_STATE_PRESENT"
+                )));
+            }
+            let raw_dirty = std::mem::take(&mut inner.dirty_rects);
+            let mut dirty = clamp_dirty_rects(&raw_dirty, sc.width, sc.height);
+            let (sync_interval, flags) = present_sync_and_flags(sc.present_mode, sc.allow_tearing);
+            let params = DXGI_PRESENT_PARAMETERS {
+                DirtyRectsCount: dirty.len() as u32,
+                pDirtyRects: if dirty.is_empty() { std::ptr::null_mut() } else { dirty.as_mut_ptr() },
+                pScrollRect: std::ptr::null_mut(),
+                pScrollOffset: std::ptr::null_mut(),
+            };
+            self.presented = true;
+            sc.permit.on_present_called();
+            // SAFETY: `sc.raw` is a live `IDXGISwapChain3`; `params` and `dirty` outlive `Present1`.
+            unsafe { sc.raw.Present1(sync_interval, flags, &params) }
         };
-        self.presented = true;
-        sc.permit.on_present_called();
-        // SAFETY: `sc.raw` is a live `IDXGISwapChain3`; `params` and `dirty` outlive `Present1`.
-        let hr = unsafe { sc.raw.Present1(sync_interval, flags, &params) };
         if hr.is_err() {
             let code = hr.0 as u32;
             if super::is_dxgi_device_lost_hresult(code) {
-                sc.sync.removed.store(true, Ordering::Release);
+                sync.removed.store(true, Ordering::Release);
                 let _ = inner.state.step(SwapchainEvent::SurfaceLost);
                 return Err(SurfaceError::Lost);
             }

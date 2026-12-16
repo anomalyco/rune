@@ -173,40 +173,55 @@ impl Drop for WaitableHandle {
     }
 }
 
-/// Tracks the single outstanding swapchain frame and whether a `FRAME_LATENCY_WAITABLE_OBJECT`
-/// semaphore permit was already consumed without a matching `Present1` call.
+/// Tracks the single outstanding swapchain frame, any in-flight wait on the
+/// `FRAME_LATENCY_WAITABLE_OBJECT` handle, and whether a semaphore permit was already consumed
+/// without a matching `Present1` call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FramePermitState {
     acquired: bool,
+    wait_in_flight: bool,
     cached_waitable_permit: bool,
 }
 
 impl FramePermitState {
     /// Reserves the active-frame slot and returns `Ok(true)` when the caller must wait on the
     /// frame-latency waitable handle outside the surface mutex before completing acquisition.
+    /// Sets `wait_in_flight` when returning `Ok(true)`, or `acquired` immediately when returning
+    /// `Ok(false)` (including when reusing a cached permit).
     pub(crate) fn begin_acquire(&mut self, uses_wait: bool) -> Result<bool, SurfaceError> {
-        if self.acquired {
+        if self.acquired || self.wait_in_flight {
             return Err(SurfaceError::Other(
                 "cannot acquire a second DX12 surface texture while one is still active".into(),
             ));
         }
-        self.acquired = true;
-        Ok(uses_wait && !self.cached_waitable_permit)
-    }
-
-    /// Completes a wait started by [`Self::begin_acquire`] for the same swapchain generation.
-    pub(crate) fn finish_wait(&mut self, waited: &Result<(), SurfaceError>) {
-        if waited.is_ok() {
-            self.cached_waitable_permit = true;
+        if uses_wait && !self.cached_waitable_permit {
+            self.wait_in_flight = true;
+            Ok(true)
         } else {
-            self.acquired = false;
+            self.acquired = true;
+            Ok(false)
         }
     }
 
-    /// Records a waitable permit consumed against a retained waitable handle after a concurrent
-    /// in-place `ResizeBuffers` replaced the swapchain generation while a waiter was blocked.
-    pub(crate) fn record_waitable_permit(&mut self) {
+    /// Completes a successful wait started by [`Self::begin_acquire`] for the same waitable
+    /// handle generation: clears `wait_in_flight`, caches the consumed permit, and marks
+    /// `acquired` only when `same_swapchain_gen` is true (returning `Outdated` otherwise so a
+    /// concurrent in-place resize keeps the permit without returning a stale-generation acquire).
+    pub(crate) fn on_wait_succeeded(&mut self, same_swapchain_gen: bool) -> Result<(), SurfaceError> {
+        self.wait_in_flight = false;
         self.cached_waitable_permit = true;
+        if same_swapchain_gen {
+            self.acquired = true;
+            Ok(())
+        } else {
+            Err(SurfaceError::Outdated)
+        }
+    }
+
+    /// Completes a failed wait started by [`Self::begin_acquire`] for the same waitable handle
+    /// generation, clearing `wait_in_flight` without caching a permit.
+    pub(crate) fn on_wait_failed(&mut self) {
+        self.wait_in_flight = false;
     }
 
     /// Acquires the active-frame slot synchronously, invoking `wait_fn` at most once per
@@ -218,11 +233,22 @@ impl FramePermitState {
         wait_fn: impl FnOnce() -> Result<(), SurfaceError>,
     ) -> Result<(), SurfaceError> {
         if self.begin_acquire(uses_wait)? {
-            let res = wait_fn();
-            self.finish_wait(&res);
-            res?;
+            match wait_fn() {
+                Ok(()) => self.on_wait_succeeded(true),
+                Err(err) => {
+                    self.on_wait_failed();
+                    Err(err)
+                }
+            }
+        } else {
+            Ok(())
         }
-        Ok(())
+    }
+
+    /// Clears `acquired` across an in-place `ResizeBuffers` (which reuses the same waitable
+    /// handle) while preserving both `wait_in_flight` and `cached_waitable_permit`.
+    pub(crate) fn on_resize_existing(&mut self) {
+        self.acquired = false;
     }
 
     /// Clears both the active-frame flag and any cached waitable permit when `Present1` runs.
@@ -417,5 +443,40 @@ mod tests {
         state.on_present_called();
         assert_eq!(state.acquire_with(true, || { waits += 1; Ok(()) }), Ok(()));
         assert_eq!(waits, 3);
+    }
+
+    #[test]
+    fn frame_permit_state_keeps_wait_in_flight_across_resize_and_caches_permit_on_completion() {
+        let mut state = FramePermitState::default();
+        assert_eq!(state.begin_acquire(true), Ok(true));
+
+        // In-place resize clears acquired but must preserve wait_in_flight so a second waiter
+        // cannot enter WaitForSingleObject on the reused handle concurrently.
+        state.on_resize_existing();
+        assert!(matches!(state.begin_acquire(true), Err(SurfaceError::Other(_))));
+        assert!(matches!(state.begin_acquire(false), Err(SurfaceError::Other(_))));
+
+        // Original waiter succeeding after the resize reports Outdated while caching its permit.
+        assert_eq!(state.on_wait_succeeded(false), Err(SurfaceError::Outdated));
+        assert_eq!(state.begin_acquire(true), Ok(false));
+
+        state.on_present_called();
+        assert_eq!(state.begin_acquire(true), Ok(true));
+    }
+
+    #[test]
+    fn frame_permit_state_wait_failed_clears_wait_in_flight_without_caching_permit() {
+        let mut state = FramePermitState::default();
+        assert_eq!(state.begin_acquire(true), Ok(true));
+
+        state.on_resize_existing();
+        assert!(matches!(state.begin_acquire(true), Err(SurfaceError::Other(_))));
+
+        state.on_wait_failed();
+        assert_eq!(state.begin_acquire(true), Ok(true));
+        assert_eq!(state.on_wait_succeeded(true), Ok(()));
+
+        state.on_drop_unpresented();
+        assert_eq!(state.begin_acquire(true), Ok(false));
     }
 }
