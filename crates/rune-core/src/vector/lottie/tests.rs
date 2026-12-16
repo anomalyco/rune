@@ -73,6 +73,9 @@ fn first_rect_x(shape: &crate::shape::Shape) -> Option<f32> {
             .iter()
             .flat_map(|c| c.iter().map(|p| p[0]))
             .reduce(f32::min),
+        Op::FillArea { area, .. } | Op::FillAreaGradient { area, .. } => {
+            area.bounds().map(|b| b[0])
+        }
         _ => None,
     })
 }
@@ -88,6 +91,9 @@ fn max_x(shape: &crate::shape::Shape) -> Option<f32> {
             .iter()
             .flat_map(|c| c.iter().map(|p| p[0]))
             .reduce(f32::max),
+        Op::FillArea { area, .. } | Op::FillAreaGradient { area, .. } => {
+            area.bounds().map(|b| b[2])
+        }
         Op::Stroke { points, .. } => points.iter().map(|p| p[0]).reduce(f32::max),
         Op::StrokeStyled(s) => s.points.iter().map(|p| p[0]).reduce(f32::max),
         _ => None,
@@ -211,7 +217,9 @@ fn lowers_gradients_strokes_dashes_trim_paths_polystar_and_parent_chains() {
     let shape1 = anim.sample_shape(1.0);
     // Parent null has opacity=0, which must NOT hide child (AE/Lottie inherits transform only).
     assert!(
-        shape0.ops.iter().any(|op| matches!(op, Op::FillCompoundGradient { .. })),
+        shape0.ops.iter().any(|op| {
+            matches!(op, Op::FillCompoundGradient { .. } | Op::FillAreaGradient { .. })
+        }),
         "gradient fill emitted"
     );
     assert!(

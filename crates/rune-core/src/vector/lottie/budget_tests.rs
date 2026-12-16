@@ -1,4 +1,9 @@
-use crate::vector::{LottieAnimation, LottieError};
+use crate::color::Color;
+use crate::shape::{Area, FillRule, Op, Path};
+use crate::vector::{
+    LottieAnimation, LottieError, LottieLimits, Transform2D, VectorClip, VectorGeometry,
+    VectorGroup, VectorNode, VectorScene, VectorShape,
+};
 
 #[test]
 fn rejects_per_shape_paint_copy_and_gradient_stop_amplification() {
@@ -151,4 +156,246 @@ fn rejects_hidden_precomp_non_object_dag_and_matte_walk_dos() {
         LottieAnimation::from_json_str(&reused_matte).is_ok(),
         "cached matte source extraction must handle 500 consumers without re-walking"
     );
+}
+
+fn collect_shapes<'a>(nodes: &'a [VectorNode], out: &mut Vec<&'a VectorShape>) {
+    for node in nodes {
+        match node {
+            VectorNode::Group(g) => collect_shapes(&g.children, out),
+            VectorNode::Shape(s) => out.push(s),
+        }
+    }
+}
+
+fn first_area(anim: &LottieAnimation) -> &Area {
+    let mut shapes = Vec::new();
+    collect_shapes(anim.scene().nodes(), &mut shapes);
+    shapes
+        .into_iter()
+        .find_map(|s| match &s.geometry {
+            VectorGeometry::Area(a) => Some(a),
+            _ => None,
+        })
+        .expect("expected at least one VectorGeometry::Area")
+}
+
+#[test]
+fn caches_static_lottie_geometry_and_preserves_sdf_and_animated_paths() {
+    let rotating = r#"{
+      "w": 120, "h": 120, "fr": 60, "ip": 0, "op": 60,
+      "layers": [{
+        "ind": 1, "ty": 4, "ip": 0, "op": 60,
+        "shapes": [{
+          "ty": "gr",
+          "it": [
+            { "ty": "rc", "p": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [30, 20] }, "r": { "a": 0, "k": 0 } },
+            { "ty": "el", "p": { "a": 0, "k": [20, 0] }, "s": { "a": 0, "k": [24, 16] } },
+            { "ty": "fl", "c": { "a": 0, "k": [1, 0, 0, 1] }, "o": { "a": 0, "k": 100 } },
+            { "ty": "rd", "r": { "a": 0, "k": 6 } },
+            { "ty": "tr", "p": { "a": 0, "k": [50, 50] }, "a": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [100, 100] }, "r": { "a": 1, "k": [{ "t": 0, "s": [0] }, { "t": 60, "s": [180] }] }, "o": { "a": 0, "k": 100 } }
+          ]
+        }]
+      }]
+    }"#;
+    let anim = LottieAnimation::from_json_str(rotating).expect("valid rotating group");
+    let s0 = anim.sample_shape(0.0);
+    let [Op::FillArea { area: e0, .. }, Op::Rect { radius, .. }] = s0.ops.as_slice() else {
+        panic!("expected FillArea ellipse then SDF Op::Rect at t=0, got {:?}", s0.ops);
+    };
+    assert!((*radius - 6.0).abs() <= 1e-4, "expected rd radius 6, got {radius}");
+    assert!(e0.rounded_rect().is_none());
+
+    let s1 = anim.sample_shape(0.25);
+    let [Op::FillArea { area: e1, .. }, Op::FillArea { area: r1, .. }] = s1.ops.as_slice() else {
+        panic!("expected two FillArea ops at t=0.25, got {:?}", s1.ops);
+    };
+    let s2 = anim.sample_shape(0.5);
+    let [Op::FillArea { area: e2, .. }, Op::FillArea { area: r2, .. }] = s2.ops.as_slice() else {
+        panic!("expected two FillArea ops at t=0.5, got {:?}", s2.ops);
+    };
+    assert_eq!(e0.triangles().1.as_ptr(), e1.triangles().1.as_ptr());
+    assert_eq!(e1.triangles().1.as_ptr(), e2.triangles().1.as_ptr());
+    assert_eq!(r1.triangles().1.as_ptr(), r2.triangles().1.as_ptr());
+    assert!(!e1.shares(e2) && !r1.shares(r2));
+    assert!(r1.rounded_rect().is_none());
+
+    // Non-uniform rounded-rect Area keeps Op::RectCorners SDF fast path without squaring opacity.
+    let corners = Area::from_rounded_rect([0.0, 0.0, 20.0, 10.0], [2.0, 4.0, 0.0, 6.0], FillRule::NonZero);
+    let corners_shape = VectorScene::new(40.0, 40.0)
+        .shape(VectorShape::area(corners).fill_color(Color::WHITE).opacity(0.5))
+        .sample_shape(0.0);
+    let [Op::RectCorners(rc)] = corners_shape.ops.as_slice() else {
+        panic!("expected Op::RectCorners, got {:?}", corners_shape.ops);
+    };
+    assert_eq!(rc.radii, [2.0, 4.0, 0.0, 6.0]);
+    assert!((rc.color.a - 0.5).abs() <= 1e-4, "opacity must not be squared, got {}", rc.color.a);
+
+    // Offset static ellipse keeps identity local transform (group-local gradients), shares Arc
+    // across duplicate fills with the same rule, and uses Path for its stroke.
+    let multi = r#"{
+      "w": 120, "h": 120, "fr": 60, "ip": 0, "op": 60,
+      "layers": [{
+        "ind": 1, "ty": 4, "ip": 0, "op": 60,
+        "shapes": [{
+          "ty": "gr",
+          "it": [
+            { "ty": "el", "p": { "a": 0, "k": [25, 15] }, "s": { "a": 0, "k": [40, 24] } },
+            { "ty": "fl", "c": { "a": 0, "k": [1, 0, 0, 1] }, "o": { "a": 0, "k": 100 } },
+            { "ty": "gf", "t": 1, "s": { "a": 0, "k": [0, 0] }, "e": { "a": 0, "k": [40, 0] }, "g": { "p": 2, "k": { "a": 0, "k": [0, 1, 0, 0, 1, 0, 0, 1] } }, "o": { "a": 0, "k": 100 } },
+            { "ty": "st", "c": { "a": 0, "k": [1, 1, 1, 1] }, "o": { "a": 0, "k": 100 }, "w": { "a": 0, "k": 2 } },
+            { "ty": "tr", "p": { "a": 0, "k": [0, 0] }, "a": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [100, 100] }, "r": { "a": 1, "k": [{ "t": 0, "s": [0] }, { "t": 60, "s": [90] }] }, "o": { "a": 0, "k": 100 } }
+          ]
+        }]
+      }]
+    }"#;
+    let multi_anim = LottieAnimation::from_json_str(multi).expect("valid multi-painted ellipse");
+    let mut shapes = Vec::new();
+    collect_shapes(multi_anim.scene().nodes(), &mut shapes);
+    let mut fill_areas = Vec::new();
+    let mut stroke_paths = 0usize;
+    for s in shapes {
+        assert_eq!(s.transform.as_constant(), Some(&Transform2D::IDENTITY));
+        if s.fill.is_some() {
+            let VectorGeometry::Area(a) = &s.geometry else { panic!("expected Area for fill") };
+            fill_areas.push(a);
+        } else {
+            assert!(matches!(s.geometry, VectorGeometry::Path(_)));
+            stroke_paths += 1;
+        }
+    }
+    assert_eq!(fill_areas.len(), 2);
+    assert_eq!(stroke_paths, 1);
+    assert!(fill_areas[0].shares(fill_areas[1]));
+    let grad_ptr = |t: f64| {
+        multi_anim
+            .sample_shape(t)
+            .ops
+            .into_iter()
+            .find_map(|op| match op {
+                Op::FillAreaGradient { area, .. } => Some(area.triangles().1.as_ptr()),
+                _ => None,
+            })
+            .expect("expected FillAreaGradient")
+    };
+    assert_eq!(grad_ptr(0.25), grad_ptr(0.5));
+
+    // Animated ellipse, animated rect, and static rect with animated `rd` stay parametric.
+    let animated = r#"{
+      "w": 100, "h": 100, "fr": 30, "ip": 0, "op": 30,
+      "layers": [{
+        "ind": 1, "ty": 4, "ip": 0, "op": 30,
+        "shapes": [
+          { "ty": "gr", "it": [
+            { "ty": "el", "p": { "a": 0, "k": [0, 0] }, "s": { "a": 1, "k": [{ "t": 0, "s": [10, 10] }, { "t": 30, "s": [30, 30] }] } },
+            { "ty": "fl", "c": { "a": 0, "k": [1, 0, 0, 1] }, "o": { "a": 0, "k": 100 } }
+          ]},
+          { "ty": "gr", "it": [
+            { "ty": "rc", "p": { "a": 0, "k": [0, 0] }, "s": { "a": 1, "k": [{ "t": 0, "s": [10, 10] }, { "t": 30, "s": [30, 30] }] }, "r": { "a": 0, "k": 0 } },
+            { "ty": "fl", "c": { "a": 0, "k": [0, 1, 0, 1] }, "o": { "a": 0, "k": 100 } }
+          ]},
+          { "ty": "gr", "it": [
+            { "ty": "rc", "p": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [20, 20] }, "r": { "a": 0, "k": 0 } },
+            { "ty": "fl", "c": { "a": 0, "k": [0, 0, 1, 1] }, "o": { "a": 0, "k": 100 } },
+            { "ty": "rd", "r": { "a": 1, "k": [{ "t": 0, "s": [0] }, { "t": 30, "s": [8] }] } }
+          ]}
+        ]
+      }]
+    }"#;
+    let anim_dyn = LottieAnimation::from_json_str(animated).expect("valid animated shapes");
+    let mut dyn_shapes = Vec::new();
+    collect_shapes(anim_dyn.scene().nodes(), &mut dyn_shapes);
+    let ellipses = dyn_shapes.iter().filter(|s| matches!(s.geometry, VectorGeometry::Ellipse { .. })).count();
+    let rects = dyn_shapes.iter().filter(|s| matches!(s.geometry, VectorGeometry::Rect { .. })).count();
+    assert_eq!((ellipses, rects), (1, 2));
+}
+
+#[test]
+fn clipped_even_odd_area_and_reflected_area_preserve_rule_and_winding() {
+    let ring = Path::new()
+        .polygon([[10.0, 10.0], [90.0, 10.0], [90.0, 90.0], [10.0, 90.0]])
+        .polygon([[30.0, 30.0], [70.0, 30.0], [70.0, 70.0], [30.0, 70.0]]);
+    let eo = Area::new(&ring, FillRule::EvenOdd);
+    let clip = Path::new().polygon([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]);
+    let clipped = VectorScene::new(100.0, 100.0)
+        .group(
+            VectorGroup::new()
+                .clip(VectorClip::new(clip))
+                .shape(VectorShape::area(eo.clone()).fill_color(Color::WHITE)),
+        )
+        .sample_shape(0.0);
+    assert!(
+        matches!(clipped.ops.as_slice(), [Op::FillCompound { rule: FillRule::EvenOdd, .. }]),
+        "clipped EvenOdd Area must preserve fill rule, got {:?}",
+        clipped.ops
+    );
+
+    let reflected = VectorScene::new(100.0, 100.0)
+        .group(
+            VectorGroup::new()
+                .transform(Transform2D::new().scaled_xy([-1.0, 1.0]).translated([100.0, 0.0]))
+                .shape(VectorShape::area(eo.clone()).fill_color(Color::WHITE)),
+        )
+        .sample_shape(0.0);
+    let [Op::FillArea { area: flipped, .. }] = reflected.ops.as_slice() else {
+        panic!("expected Op::FillArea for reflected Area, got {:?}", reflected.ops);
+    };
+    let (base_tris, flip_tris) = (eo.triangles().1, flipped.triangles().1);
+    assert_ne!(flip_tris.as_ptr(), base_tris.as_ptr());
+    assert_eq!(flip_tris.len(), base_tris.len());
+    for (&([a, b, c], aa), &(idx_f, aa_f)) in base_tris.iter().zip(flip_tris) {
+        assert_eq!(idx_f, [a, c, b]);
+        assert_eq!(aa_f, (aa & 0b010) | ((aa & 0b001) << 2) | ((aa & 0b100) >> 2));
+    }
+}
+
+#[test]
+fn static_ellipse_and_repeater_enforce_vertex_budget_and_dedup_estimated_bytes() {
+    let el = r#"{"ty":"el","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[400,400]}}"#;
+    let fl = r#"{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}"#;
+    let rp = r#"{"ty":"rp","c":{"a":0,"k":64},"o":{"a":0,"k":0},"tr":{"p":{"a":0,"k":[1,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"so":{"a":0,"k":100},"eo":{"a":0,"k":100}}}"#;
+    let wrap = |it: &str| {
+        format!(
+            r#"{{"w":500,"h":500,"fr":30,"ip":0,"op":30,"layers":[{{"ind":1,"ty":4,"ip":0,"op":30,"shapes":[{{"ty":"gr","it":[{it}]}}]}}]}}"#
+        )
+    };
+
+    let one_json = wrap(&format!("{el},{fl}"));
+    let one = LottieAnimation::from_json_str(&one_json).expect("single static ellipse parses");
+    let area = first_area(&one);
+    let single_verts = area.vertex_count();
+    let area_bytes = area.retained_bytes();
+    assert!(single_verts > 16 && area_bytes > 0);
+
+    let tight_single = LottieLimits { max_total_vertices: single_verts - 1, ..LottieLimits::default() };
+    assert!(matches!(
+        LottieAnimation::from_json_str_with_limits(&one_json, &tight_single),
+        Err(LottieError::VertexLimitExceeded { max }) if max == single_verts - 1
+    ));
+
+    let dup_paint_json = wrap(&format!("{el},{fl},{fl}"));
+    let tight_dup = LottieLimits { max_total_vertices: single_verts, ..LottieLimits::default() };
+    assert!(matches!(
+        LottieAnimation::from_json_str_with_limits(&dup_paint_json, &tight_dup),
+        Err(LottieError::VertexLimitExceeded { max }) if max == single_verts
+    ));
+
+    let repeated_json = wrap(&format!("{el},{fl},{rp}"));
+    let tight_rep = LottieLimits { max_total_vertices: single_verts * 10, ..LottieLimits::default() };
+    assert!(matches!(
+        LottieAnimation::from_json_str_with_limits(&repeated_json, &tight_rep),
+        Err(LottieError::VertexLimitExceeded { max }) if max == single_verts * 10
+    ));
+
+    let repeated = LottieAnimation::from_json_str(&repeated_json).expect("64x repeater parses");
+    let many_els: Vec<&str> = std::iter::repeat_n(el, 64).collect();
+    let many_json = wrap(&format!("{},{fl}", many_els.join(",")));
+    let many_distinct = LottieAnimation::from_json_str(&many_json).expect("64 distinct ellipses parse");
+
+    assert!(one.estimated_bytes() >= area_bytes);
+    assert!(many_distinct.estimated_bytes() >= one.estimated_bytes() + 63 * area_bytes);
+    assert_eq!(
+        repeated.estimated_bytes(),
+        one.estimated_bytes() + 127 * std::mem::size_of::<VectorNode>()
+    );
+    assert!(repeated.estimated_bytes() < many_distinct.estimated_bytes());
 }

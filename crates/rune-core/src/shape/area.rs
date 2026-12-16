@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use super::planar::{is_filled, winding_number};
+#[cfg(any(feature = "json", test))]
+use super::{rounded_rect_points, triangulate};
 use super::{FillRule, Path, triangulate_compound};
 
 /// Every subpath of a [`Path`] filled as one region under a [`FillRule`]: an outline with holes,
@@ -38,10 +40,35 @@ struct Inner {
     /// `[min_x, min_y, max_x, max_y]` of the contours, if any.
     bounds: Option<[f32; 4]>,
     verts: Vec<[f32; 2]>,
-    tris: Vec<Triangle>,
+    tris: Arc<[Triangle]>,
+    /// Original local `[x, y, w, h]` and sanitized `[tl, tr, br, bl]` radii for rounded-rect
+    /// areas, cleared on transformed copies so axis-aligned positive draws keep the SDF fast path.
+    rect: Option<([f32; 4], [f32; 4])>,
+}
+
+fn contour_bounds(contours: &[Vec<[f32; 2]>]) -> Option<[f32; 4]> {
+    contours
+        .iter()
+        .flatten()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .fold(None, |b: Option<[f32; 4]>, p| {
+            let [x0, y0, x1, y1] = b.unwrap_or([p[0], p[1], p[0], p[1]]);
+            Some([x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])])
+        })
 }
 
 impl Area {
+    fn empty(rule: FillRule) -> Area {
+        Area(Arc::new(Inner {
+            contours: Vec::new(),
+            rule,
+            bounds: None,
+            verts: Vec::new(),
+            tris: Arc::from([]),
+            rect: None,
+        }))
+    }
+
     /// Triangulates the closed and open subpaths of `path` (open ones close back to their start)
     /// together under `rule`. Subpaths of fewer than three points add nothing.
     pub fn new(path: &Path, rule: FillRule) -> Area {
@@ -52,15 +79,61 @@ impl Area {
             .map(|sub| sub.points.clone())
             .collect();
         let (verts, tris) = if contours.is_empty() { (Vec::new(), Vec::new()) } else { triangulate_compound(&contours, rule) };
-        let bounds = contours
+        let bounds = contour_bounds(&contours);
+        Area(Arc::new(Inner { contours, rule, bounds, verts, tris: Arc::from(tris), rect: None }))
+    }
+
+    /// Builds a pre-triangulated rounded rectangle directly from `rect = [x, y, w, h]` and
+    /// `radii = [tl, tr, br, bl]`, skipping compound intersection checks and preserving the exact
+    /// rectangle for axis-aligned positive SDF fast paths.
+    #[cfg(any(feature = "json", test))]
+    pub(crate) fn from_rounded_rect(rect: [f32; 4], radii: [f32; 4], rule: FillRule) -> Area {
+        let [x, y, w, h] = rect;
+        if !(w > 0.0
+            && h > 0.0
+            && rect.iter().all(|v| v.is_finite())
+            && (x + w).is_finite()
+            && (y + h).is_finite())
+        {
+            return Self::empty(rule);
+        }
+        let clean_radii = radii.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
+        let pts = rounded_rect_points(rect, clean_radii);
+        if pts.len() < 3 {
+            return Self::empty(rule);
+        }
+        let tris = triangulate(&pts);
+        if tris.is_empty() {
+            return Self::empty(rule);
+        }
+        let bounds = contour_bounds(std::slice::from_ref(&pts));
+        Area(Arc::new(Inner {
+            contours: vec![pts.clone()],
+            rule,
+            bounds,
+            verts: pts,
+            tris: Arc::from(tris),
+            rect: Some((rect, clean_radii)),
+        }))
+    }
+
+    pub(crate) fn rounded_rect(&self) -> Option<([f32; 4], [f32; 4])> {
+        self.0.rect
+    }
+
+    #[cfg(any(feature = "json", test))]
+    pub(crate) fn vertex_count(&self) -> usize {
+        self.0
+            .contours
             .iter()
-            .flatten()
-            .filter(|p| p[0].is_finite() && p[1].is_finite())
-            .fold(None, |b: Option<[f32; 4]>, p| {
-                let [x0, y0, x1, y1] = b.unwrap_or([p[0], p[1], p[0], p[1]]);
-                Some([x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])])
-            });
-        Area(Arc::new(Inner { contours, rule, bounds, verts, tris }))
+            .map(Vec::len)
+            .fold(0usize, usize::saturating_add)
+            .max(self.0.verts.len())
+    }
+
+    #[cfg(any(feature = "json", test))]
+    pub(crate) fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
     }
 
     /// The rule it was filled under.
@@ -73,7 +146,7 @@ impl Area {
         self.0.tris.is_empty()
     }
 
-    pub(super) fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         let inner = &*self.0;
         let contours_inner: usize = inner
             .contours
@@ -84,7 +157,7 @@ impl Area {
             .saturating_add(inner.contours.capacity().saturating_mul(std::mem::size_of::<Vec<[f32; 2]>>()))
             .saturating_add(contours_inner)
             .saturating_add(inner.verts.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>()))
-            .saturating_add(inner.tris.capacity().saturating_mul(std::mem::size_of::<Triangle>()))
+            .saturating_add(inner.tris.len().saturating_mul(std::mem::size_of::<Triangle>()))
     }
 
     /// `[min_x, min_y, max_x, max_y]` of its contours, or `None` when it has none.
@@ -141,20 +214,14 @@ impl Area {
         let rot = |p: [f32; 2]| super::gradient::rotate_point(p, pivot, sin, cos);
         let contours: Vec<Vec<[f32; 2]>> = self.0.contours.iter().map(|c| c.iter().copied().map(rot).collect()).collect();
         let verts: Vec<[f32; 2]> = self.0.verts.iter().copied().map(rot).collect();
-        let bounds = contours
-            .iter()
-            .flatten()
-            .filter(|p| p[0].is_finite() && p[1].is_finite())
-            .fold(None, |b: Option<[f32; 4]>, p| {
-                let [x0, y0, x1, y1] = b.unwrap_or([p[0], p[1], p[0], p[1]]);
-                Some([x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])])
-            });
+        let bounds = contour_bounds(&contours);
         Area(Arc::new(Inner {
             contours,
             rule: self.0.rule,
             bounds,
             verts,
-            tris: self.0.tris.clone(),
+            tris: Arc::clone(&self.0.tris),
+            rect: None,
         }))
     }
 
@@ -168,13 +235,7 @@ impl Area {
         }
         let [a, b, c, d, tx, ty] = affine;
         if !affine.iter().all(|v| v.is_finite()) {
-            return Area(Arc::new(Inner {
-                contours: Vec::new(),
-                rule: self.0.rule,
-                bounds: None,
-                verts: Vec::new(),
-                tris: Vec::new(),
-            }));
+            return Self::empty(self.0.rule);
         }
         if (a - 1.0).abs() <= 1e-6
             && b.abs() <= 1e-6
@@ -187,27 +248,14 @@ impl Area {
         }
         let det = a * d - b * c;
         if !det.is_finite() || det.abs() <= 1e-12 {
-            return Area(Arc::new(Inner {
-                contours: Vec::new(),
-                rule: self.0.rule,
-                bounds: None,
-                verts: Vec::new(),
-                tris: Vec::new(),
-            }));
+            return Self::empty(self.0.rule);
         }
         let xform = |p: [f32; 2]| [a * p[0] + c * p[1] + tx, b * p[0] + d * p[1] + ty];
         let contours: Vec<Vec<[f32; 2]>> =
             self.0.contours.iter().map(|ctr| ctr.iter().copied().map(xform).collect()).collect();
         let verts: Vec<[f32; 2]> = self.0.verts.iter().copied().map(xform).collect();
-        let bounds = contours
-            .iter()
-            .flatten()
-            .filter(|p| p[0].is_finite() && p[1].is_finite())
-            .fold(None, |acc: Option<[f32; 4]>, p| {
-                let [x0, y0, x1, y1] = acc.unwrap_or([p[0], p[1], p[0], p[1]]);
-                Some([x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])])
-            });
-        let tris = if det < 0.0 {
+        let bounds = contour_bounds(&contours);
+        let tris: Arc<[Triangle]> = if det < 0.0 {
             self.0
                 .tris
                 .iter()
@@ -217,9 +265,9 @@ impl Area {
                 })
                 .collect()
         } else {
-            self.0.tris.clone()
+            Arc::clone(&self.0.tris)
         };
-        Area(Arc::new(Inner { contours, rule: self.0.rule, bounds, verts, tris }))
+        Area(Arc::new(Inner { contours, rule: self.0.rule, bounds, verts, tris, rect: None }))
     }
 
     /// Whether `self` and `other` share one triangulation (one is a clone of the other).

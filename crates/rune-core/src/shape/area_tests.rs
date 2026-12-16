@@ -78,3 +78,82 @@ fn polygon_replaces_a_dangling_move_to_and_ignores_short_input() {
     assert_eq!(Path::new().polygon([[1.0, 1.0]]), Path::new());
     assert_eq!(Area::new(&p, FillRule::NonZero).bounds(), Some([0.0, 0.0, 10.0, 10.0]));
 }
+
+#[test]
+fn from_rounded_rect_matches_bounds_sanitizes_radii_and_rejects_degenerate() {
+    let sharp = Area::from_rounded_rect([10.0, 20.0, 30.0, 40.0], [0.0; 4], FillRule::NonZero);
+    assert!(!sharp.is_empty());
+    assert_eq!(sharp.rule(), FillRule::NonZero);
+    assert_eq!(sharp.rounded_rect(), Some(([10.0, 20.0, 30.0, 40.0], [0.0; 4])));
+    assert_eq!(sharp.vertex_count(), 4);
+    assert_eq!(sharp.bounds(), Some([10.0, 20.0, 40.0, 60.0]));
+    assert_eq!(sharp.triangles().1.len(), 2);
+    assert!(sharp.retained_bytes() > 0);
+    assert!(sharp.contains([25.0, 40.0]));
+    assert!(!sharp.contains([5.0, 40.0]));
+
+    let rounded = Area::from_rounded_rect(
+        [0.0, 0.0, 40.0, 20.0],
+        [6.0, -3.0, f32::NAN, f32::INFINITY],
+        FillRule::EvenOdd,
+    );
+    assert_eq!(rounded.rule(), FillRule::EvenOdd);
+    assert_eq!(rounded.rounded_rect(), Some(([0.0, 0.0, 40.0, 20.0], [6.0, 0.0, 0.0, 0.0])));
+    assert!(rounded.vertex_count() > 4);
+    assert!(!rounded.triangles().1.is_empty());
+    assert!(rounded.contains([20.0, 10.0]));
+    assert!(!rounded.contains([0.1, 0.1]));
+
+    assert_eq!(sharp.clone().ptr_id(), sharp.ptr_id());
+    assert_ne!(rounded.ptr_id(), sharp.ptr_id());
+
+    for bad in [
+        [0.0, 0.0, 0.0, 10.0],
+        [0.0, 0.0, 10.0, -2.0],
+        [f32::NAN, 0.0, 10.0, 10.0],
+        [0.0, 0.0, f32::INFINITY, 10.0],
+        [3e38, 0.0, 2e38, 10.0],
+    ] {
+        let empty = Area::from_rounded_rect(bad, [4.0; 4], FillRule::NonZero);
+        assert!(empty.is_empty(), "expected empty Area for {bad:?}");
+        assert!(empty.rounded_rect().is_none());
+        assert_eq!(empty.vertex_count(), 0);
+    }
+}
+
+#[test]
+fn transformed_and_rotated_share_triangle_slice_and_flip_reflections() {
+    let base = Area::from_rounded_rect([0.0, 0.0, 20.0, 10.0], [4.0; 4], FillRule::NonZero);
+    let base_tris = base.triangles().1;
+    let base_ptr = base_tris.as_ptr();
+    assert!(!base_tris.is_empty());
+
+    let ident = base.transformed([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert!(ident.shares(&base));
+    assert!(ident.rounded_rect().is_some());
+
+    let moved = base.transformed([0.0, 1.0, -1.0, 0.0, 50.0, 10.0]);
+    assert!(!moved.shares(&base));
+    assert!(moved.rounded_rect().is_none());
+    assert_eq!(moved.triangles().1.as_ptr(), base_ptr);
+    assert_eq!(moved.triangles().1, base_tris);
+
+    let rotated = base.rotated(std::f32::consts::FRAC_PI_4, [10.0, 5.0]);
+    assert!(rotated.rounded_rect().is_none());
+    assert_eq!(rotated.triangles().1.as_ptr(), base_ptr);
+
+    let flipped = base.transformed([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert!(flipped.rounded_rect().is_none());
+    assert_ne!(flipped.triangles().1.as_ptr(), base_ptr);
+    assert_eq!(flipped.triangles().1.len(), base_tris.len());
+    for (&([a, b, c], aa), &(idx_f, aa_f)) in base_tris.iter().zip(flipped.triangles().1) {
+        assert_eq!(idx_f, [a, c, b]);
+        assert_eq!(aa_f, (aa & 0b010) | ((aa & 0b001) << 2) | ((aa & 0b100) >> 2));
+    }
+
+    for bad in [[0.0; 6], [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]] {
+        let empty = base.transformed(bad);
+        assert!(empty.is_empty());
+        assert!(empty.rounded_rect().is_none());
+    }
+}
