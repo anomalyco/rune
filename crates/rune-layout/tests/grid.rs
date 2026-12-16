@@ -866,6 +866,48 @@ fn grid_fr_tracks_handle_non_finite_constraints_and_min_gt_max() {
             approx(st_u.box_layout(ur).w, 300.0);
         }
     }
+
+    // ComputeSize early return in enter_grid ignores min_width = +inf so max_width = 180 wins.
+    for cols in [[(100.0, 0.0), (100.0, 0.0)], [(100.0, 0.0), (120.0, 0.0)]] {
+        let mut st_cs = LayoutStore::new();
+        st_cs.begin_commit();
+        let m0 = st_cs.begin_children();
+        let (c0, _) = st_cs.sync_node(10, 1, LayoutStyle::rune_base(FlexDirection::Row), None, false, m0, false);
+        let m1 = st_cs.begin_children();
+        let (c1, _) = st_cs.sync_node(11, 2, LayoutStyle::rune_base(FlexDirection::Row), None, false, m1, false);
+        let gm = st_cs.begin_children();
+        st_cs.push_child(c0);
+        st_cs.push_child(c1);
+        let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+        gs.set_grid_columns(&cols);
+        gs.set_grid_auto_rows(&[GridTrack::fixed(40.0)]);
+        gs.set_height(length(40.0));
+        gs.set_min_width(length(f32::INFINITY));
+        gs.set_max_width(length(180.0));
+        let (grid, _) = st_cs.sync_node(2, 0, gs, None, false, gm, false);
+        let bm = st_cs.begin_children();
+        st_cs.push_child(grid);
+        let mut bs = LayoutStyle::rune_base(FlexDirection::Row);
+        bs.set_display(Display::Block);
+        let (blk, _) = st_cs.sync_node(3, 0, bs, None, false, bm, false);
+        let sm = st_cs.begin_children();
+        let mut ss = LayoutStyle::rune_base(FlexDirection::Row);
+        ss.set_width(length(10.0));
+        ss.set_height(length(10.0));
+        let (sib, _) = st_cs.sync_node(4, 0, ss, None, false, sm, false);
+        let rm = st_cs.begin_children();
+        st_cs.push_child(blk);
+        st_cs.push_child(sib);
+        let (root, _) = st_cs.sync_node(1, 0, LayoutStyle::rune_base(FlexDirection::Row), None, false, rm, false);
+        st_cs.finish_flatten();
+        st_cs.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+        assert_box_finite(st_cs.box_layout(root));
+        assert_box_finite(st_cs.box_layout(blk));
+        assert_box_finite(st_cs.box_layout(grid));
+        approx(st_cs.box_layout(grid).w, 180.0);
+        approx(st_cs.box_layout(blk).w, 180.0);
+        approx(st_cs.box_layout(sib).x, 180.0);
+    }
 }
 
 #[test]

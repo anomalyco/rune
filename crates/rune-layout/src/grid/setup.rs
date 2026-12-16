@@ -60,10 +60,11 @@ pub(crate) fn enter_grid(
     let border = st.border().resolve_or_zero(inputs.parent_size.width);
     let pb_sum = (padding + border).sum_axes();
     let adj = if st.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
-    let min_size = st.min_size().maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj);
-    let max_size = st.max_size().maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj);
+    let finite = |v: Option<f32>| v.filter(|x| x.is_finite());
+    let min_size = st.min_size().maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj).map(finite);
+    let max_size = st.max_size().maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj).map(finite);
     let clamped_style = if inputs.sizing_mode == SizingMode::InherentSize {
-        eff_size.maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj).maybe_clamp(min_size, max_size)
+        eff_size.maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(ratio).maybe_add(adj).map(finite).maybe_clamp(min_size, max_size)
     } else {
         Size::NONE
     };
@@ -71,7 +72,8 @@ pub(crate) fn enter_grid(
         (Some(a), Some(b)) if b <= a => Some(a),
         _ => None,
     });
-    let known_outer = inputs.known_dimensions.or(mm_def.or(clamped_style).maybe_max(pb_sum));
+    let finite_pb = pb_sum.map(|v| if v.is_finite() { v } else { 0.0 });
+    let known_outer = inputs.known_dimensions.map(finite).or(mm_def.or(clamped_style).maybe_max(finite_pb));
     if inputs.run_mode == RunMode::ComputeSize {
         if let Size { width: Some(w), height: Some(h) } = known_outer {
             return (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: w, height: h })));
