@@ -36,6 +36,7 @@ pub struct PngStreamReader<'a> {
     next_y: usize,
     max_bytes: usize,
     verified_end: bool,
+    failed: Option<CodecError>,
 }
 
 impl<'a> PngStreamReader<'a> {
@@ -94,6 +95,7 @@ impl<'a> PngStreamReader<'a> {
             next_y: 0,
             max_bytes: limits.max_bytes,
             verified_end: false,
+            failed: None,
         })
     }
 
@@ -119,7 +121,21 @@ impl<'a> PngStreamReader<'a> {
         Ok(&self.bytes[self.cur_start..self.cur_end])
     }
 
-    fn advance_unfiltered(&mut self) -> Result<bool, CodecError> {
+    fn latch_step<F>(&mut self, f: F) -> Result<bool, CodecError>
+    where
+        F: FnOnce(&mut Self) -> Result<bool, CodecError>,
+    {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        let res = f(self);
+        if let Err(err) = res {
+            self.failed = Some(err);
+        }
+        res
+    }
+
+    fn unfilter_next_row(&mut self) -> Result<bool, CodecError> {
         let height = self.info.height as usize;
         if self.next_y >= height {
             return Ok(false);
@@ -141,8 +157,7 @@ impl<'a> PngStreamReader<'a> {
         let filter = self.raw_row[0];
         let prev = if self.next_y == 0 { &[][..] } else { self.prev_row.as_slice() };
         unfilter_row(filter, self.bpp, prev, &self.raw_row[1..], &mut self.cur_row)?;
-        self.next_y += 1;
-        if self.next_y == height {
+        if self.next_y + 1 == height {
             self.verify_zlib_end()?;
         }
         Ok(true)
@@ -182,25 +197,28 @@ impl<'a> PngStreamReader<'a> {
         if out.len() != expected {
             return Err(CodecError::InvalidBufferLength { expected, actual: out.len() });
         }
-        if !self.advance_unfiltered()? {
-            return Ok(false);
-        }
-        let lut = match alpha {
-            AlphaMode::Straight => self.palette_straight.as_ref(),
-            AlphaMode::Premultiplied => self.palette_premul.as_ref(),
-        };
-        expand_row_rgba8(
-            self.info.color_type,
-            self.info.bit_depth,
-            self.info.trns.as_ref(),
-            lut,
-            self.info.width as usize,
-            alpha,
-            &self.cur_row,
-            out,
-        )?;
-        core::mem::swap(&mut self.prev_row, &mut self.cur_row);
-        Ok(true)
+        self.latch_step(|this| {
+            if !this.unfilter_next_row()? {
+                return Ok(false);
+            }
+            let lut = match alpha {
+                AlphaMode::Straight => this.palette_straight.as_ref(),
+                AlphaMode::Premultiplied => this.palette_premul.as_ref(),
+            };
+            expand_row_rgba8(
+                this.info.color_type,
+                this.info.bit_depth,
+                this.info.trns.as_ref(),
+                lut,
+                this.info.width as usize,
+                alpha,
+                &this.cur_row,
+                out,
+            )?;
+            core::mem::swap(&mut this.prev_row, &mut this.cur_row);
+            this.next_y += 1;
+            Ok(true)
+        })
     }
 
     /// Decodes the next scanline of an opaque PNG into `out` (`width * 3` bytes) as RGB8.
@@ -215,18 +233,21 @@ impl<'a> PngStreamReader<'a> {
         if out.len() != expected {
             return Err(CodecError::InvalidBufferLength { expected, actual: out.len() });
         }
-        if !self.advance_unfiltered()? {
-            return Ok(false);
-        }
-        expand_row_rgb8(
-            self.info.color_type,
-            self.info.bit_depth,
-            self.palette_straight.as_ref(),
-            self.info.width as usize,
-            &self.cur_row,
-            out,
-        )?;
-        core::mem::swap(&mut self.prev_row, &mut self.cur_row);
-        Ok(true)
+        self.latch_step(|this| {
+            if !this.unfilter_next_row()? {
+                return Ok(false);
+            }
+            expand_row_rgb8(
+                this.info.color_type,
+                this.info.bit_depth,
+                this.palette_straight.as_ref(),
+                this.info.width as usize,
+                &this.cur_row,
+                out,
+            )?;
+            core::mem::swap(&mut this.prev_row, &mut this.cur_row);
+            this.next_y += 1;
+            Ok(true)
+        })
     }
 }

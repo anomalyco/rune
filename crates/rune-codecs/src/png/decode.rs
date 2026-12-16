@@ -434,6 +434,7 @@ pub struct PngRowReader {
     row_bytes: usize,
     bpp: usize,
     next_y: usize,
+    failed: Option<CodecError>,
 }
 
 impl PngRowReader {
@@ -473,6 +474,7 @@ impl PngRowReader {
             palette_premul,
             row_bytes,
             next_y: 0,
+            failed: None,
         })
     }
 
@@ -488,7 +490,21 @@ impl PngRowReader {
         self.row_bytes
     }
 
-    fn advance_unfiltered(&mut self) -> Result<bool, CodecError> {
+    fn latch_step<F>(&mut self, f: F) -> Result<bool, CodecError>
+    where
+        F: FnOnce(&mut Self) -> Result<bool, CodecError>,
+    {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        let res = f(self);
+        if let Err(err) = res {
+            self.failed = Some(err);
+        }
+        res
+    }
+
+    fn unfilter_next_row(&mut self) -> Result<bool, CodecError> {
         if self.next_y >= self.info.height as usize {
             return Ok(false);
         }
@@ -497,7 +513,6 @@ impl PngRowReader {
         let filter = self.inflated[s];
         let prev = if self.next_y == 0 { &[][..] } else { self.prev_row.as_slice() };
         unfilter_row(filter, self.bpp, prev, &self.inflated[s + 1..s + stride], &mut self.cur_row)?;
-        self.next_y += 1;
         Ok(true)
     }
 
@@ -509,25 +524,28 @@ impl PngRowReader {
         if out.len() != expected {
             return Err(CodecError::InvalidBufferLength { expected, actual: out.len() });
         }
-        if !self.advance_unfiltered()? {
-            return Ok(false);
-        }
-        let lut = match alpha {
-            AlphaMode::Straight => self.palette_straight.as_ref(),
-            AlphaMode::Premultiplied => self.palette_premul.as_ref(),
-        };
-        expand_row_rgba8(
-            self.info.color_type,
-            self.info.bit_depth,
-            self.info.trns.as_ref(),
-            lut,
-            self.info.width as usize,
-            alpha,
-            &self.cur_row,
-            out,
-        )?;
-        core::mem::swap(&mut self.prev_row, &mut self.cur_row);
-        Ok(true)
+        self.latch_step(|this| {
+            if !this.unfilter_next_row()? {
+                return Ok(false);
+            }
+            let lut = match alpha {
+                AlphaMode::Straight => this.palette_straight.as_ref(),
+                AlphaMode::Premultiplied => this.palette_premul.as_ref(),
+            };
+            expand_row_rgba8(
+                this.info.color_type,
+                this.info.bit_depth,
+                this.info.trns.as_ref(),
+                lut,
+                this.info.width as usize,
+                alpha,
+                &this.cur_row,
+                out,
+            )?;
+            core::mem::swap(&mut this.prev_row, &mut this.cur_row);
+            this.next_y += 1;
+            Ok(true)
+        })
     }
 
     /// Decodes the next scanline of an opaque PNG into `out` (`width * 3` bytes) as RGB8.
@@ -541,19 +559,22 @@ impl PngRowReader {
         if out.len() != expected {
             return Err(CodecError::InvalidBufferLength { expected, actual: out.len() });
         }
-        if !self.advance_unfiltered()? {
-            return Ok(false);
-        }
-        expand_row_rgb8(
-            self.info.color_type,
-            self.info.bit_depth,
-            self.palette_straight.as_ref(),
-            self.info.width as usize,
-            &self.cur_row,
-            out,
-        )?;
-        core::mem::swap(&mut self.prev_row, &mut self.cur_row);
-        Ok(true)
+        self.latch_step(|this| {
+            if !this.unfilter_next_row()? {
+                return Ok(false);
+            }
+            expand_row_rgb8(
+                this.info.color_type,
+                this.info.bit_depth,
+                this.palette_straight.as_ref(),
+                this.info.width as usize,
+                &this.cur_row,
+                out,
+            )?;
+            core::mem::swap(&mut this.prev_row, &mut this.cur_row);
+            this.next_y += 1;
+            Ok(true)
+        })
     }
 
     /// Reads the next unfiltered native scanline into `out` ([`Self::raw_row_bytes`] bytes).
@@ -564,11 +585,14 @@ impl PngRowReader {
                 actual: out.len(),
             });
         }
-        if !self.advance_unfiltered()? {
-            return Ok(false);
-        }
-        out.copy_from_slice(&self.cur_row);
-        core::mem::swap(&mut self.prev_row, &mut self.cur_row);
-        Ok(true)
+        self.latch_step(|this| {
+            if !this.unfilter_next_row()? {
+                return Ok(false);
+            }
+            out.copy_from_slice(&this.cur_row);
+            core::mem::swap(&mut this.prev_row, &mut this.cur_row);
+            this.next_y += 1;
+            Ok(true)
+        })
     }
 }

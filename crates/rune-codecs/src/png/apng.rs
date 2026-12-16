@@ -139,6 +139,7 @@ struct ApngCore {
     expected_seq: u32,
     default_is_frame_zero: bool,
     finished: bool,
+    failed: Option<CodecError>,
 }
 
 impl ApngCore {
@@ -168,6 +169,7 @@ impl ApngCore {
             expected_seq,
             default_is_frame_zero,
             finished: false,
+            failed: None,
         })
     }
 
@@ -190,6 +192,21 @@ impl ApngCore {
     }
 
     fn next_frame(&mut self, bytes: &[u8], alpha: AlphaMode) -> Result<Option<ApngFrame>, CodecError> {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        let res = self.next_frame_inner(bytes, alpha);
+        if let Err(err) = &res {
+            self.failed = Some(*err);
+        }
+        res
+    }
+
+    fn next_frame_inner(
+        &mut self,
+        bytes: &[u8],
+        alpha: AlphaMode,
+    ) -> Result<Option<ApngFrame>, CodecError> {
         if self.finished {
             return Ok(None);
         }

@@ -464,3 +464,77 @@ fn gif_frame_bounds_limits_and_lzw_exact_count_regressions() {
     g_kwkwk.push(0x3B);
     assert_eq!(decode_first_frame_rgba8(&g_kwkwk, limits).unwrap_err(), CodecError::TrailingData);
 }
+
+#[test]
+fn gif_decoder_latches_frame_errors_and_skips_duplicate_icc_allocations() {
+    let limits = DecodeLimits::default();
+    let gct = [[0, 0, 0], [255, 0, 0]];
+
+    // Invalid LZW min_code_size immediately before a trailer (0x3B) must latch instead of
+    // returning Ok(None) on retry.
+    let mut bad_lzw = Vec::new();
+    push_gif_header(&mut bad_lzw, b"GIF89a", 1, 1, Some(&gct));
+    bad_lzw.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 9, 0x3B]);
+    let mut dec = GifDecoder::new(&bad_lzw, limits).unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(dec.next_frame_into(&mut buf).unwrap_err(), CodecError::InvalidLzwCode);
+    buf.extend_from_slice(&[7, 8]);
+    let saved = buf.clone();
+    assert_eq!(dec.next_frame_into(&mut buf).unwrap_err(), CodecError::InvalidLzwCode);
+    assert_eq!(buf, saved);
+    assert_eq!(dec.next_frame().unwrap_err(), CodecError::InvalidLzwCode);
+
+    // Out-of-bounds frame descriptor immediately before a trailer byte latches InvalidDimensions.
+    let mut bad_dim = Vec::new();
+    push_gif_header(&mut bad_dim, b"GIF89a", 1, 1, Some(&gct));
+    bad_dim.extend_from_slice(&[0x2C, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0x3B]);
+    let mut dec = GifDecoder::new(&bad_dim, limits).unwrap();
+    assert_eq!(dec.next_frame().unwrap_err(), CodecError::InvalidDimensions);
+    assert_eq!(dec.next_frame().unwrap_err(), CodecError::InvalidDimensions);
+
+    // Missing palette latches InvalidPalette across retries.
+    let mut no_pal = Vec::new();
+    push_gif_header(&mut no_pal, b"GIF89a", 1, 1, None);
+    push_gif_frame(&mut no_pal, 0, 0, 1, 1, false, None, 2, &lzw_encode_gif(&[0], 2, false, true), 5);
+    no_pal.push(0x3B);
+    let mut dec = GifDecoder::new(&no_pal, limits).unwrap();
+    assert_eq!(dec.next_frame().unwrap_err(), CodecError::InvalidPalette);
+    assert_eq!(dec.next_frame().unwrap_err(), CodecError::InvalidPalette);
+
+    // Malformed GCE after a valid frame whose block-size byte is 0x3B latches InvalidChunk.
+    let mut bad_gce = Vec::new();
+    push_gif_header(&mut bad_gce, b"GIF89a", 1, 1, Some(&gct));
+    push_gif_frame(&mut bad_gce, 0, 0, 1, 1, false, None, 2, &lzw_encode_gif(&[1], 2, false, true), 5);
+    bad_gce.extend_from_slice(&[0x21, 0xF9, 0x3B, 0, 0, 0, 0, 0]);
+    let mut dec = GifDecoder::new(&bad_gce, limits).unwrap();
+    let frame = dec.next_frame().unwrap().unwrap();
+    assert_eq!(frame.pixels, [255, 0, 0, 255]);
+    assert_eq!(dec.next_frame().unwrap_err(), CodecError::InvalidChunk);
+    assert_eq!(dec.next_frame().unwrap_err(), CodecError::InvalidChunk);
+
+    // Duplicate ICCRGBG1012 is skipped without allocating or charging max_bytes, keeping the first
+    // non-empty profile (while an earlier empty ICCRGBG1012 still yields to it).
+    let first_icc = prng_bytes(707, 16);
+    let dup_icc = vec![0xAAu8; 512];
+    let mut dup_g = Vec::new();
+    push_gif_header(&mut dup_g, b"GIF89a", 1, 1, Some(&gct));
+    push_app_ext(&mut dup_g, b"ICCRGBG1012", &[], 1);
+    push_app_ext(&mut dup_g, b"ICCRGBG1012", &first_icc, 16);
+    push_app_ext(&mut dup_g, b"ICCRGBG1012", &dup_icc, 200);
+    dup_g.push(0x3B);
+    let tight = DecodeLimits::new(16, 16, 256, 64);
+    let mut dec = GifDecoder::new(&dup_g, tight).unwrap();
+    assert_eq!(dec.icc_profile(), Some(first_icc.as_slice()));
+    assert!(dec.next_frame().unwrap().is_none());
+
+    // Duplicate ICCRGBG1012 still validates sub-block framing and terminator bytes.
+    let mut trunc_dup = Vec::new();
+    push_gif_header(&mut trunc_dup, b"GIF89a", 1, 1, Some(&gct));
+    push_app_ext(&mut trunc_dup, b"ICCRGBG1012", &first_icc, 16);
+    trunc_dup.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+    trunc_dup.extend_from_slice(b"ICCRGBG1012");
+    trunc_dup.extend_from_slice(&[4, 1, 2]);
+    assert_eq!(GifDecoder::new(&trunc_dup, tight).unwrap_err(), CodecError::UnexpectedEof);
+    trunc_dup.extend_from_slice(&[3, 4]);
+    assert_eq!(GifDecoder::new(&trunc_dup, tight).unwrap_err(), CodecError::UnexpectedEof);
+}
