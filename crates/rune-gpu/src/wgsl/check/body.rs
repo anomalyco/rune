@@ -689,6 +689,12 @@ impl<'a> BodyChecker<'a> {
                 for a in args {
                     arg_tys.push(self.check_expr(a, span)?);
                 }
+                if self.scopes.iter().rev().any(|s| s.contains_key(callee.as_str())) {
+                    return Err(WgslError::at(
+                        span,
+                        format!("cannot call shadowed local '{callee}' as a function"),
+                    ));
+                }
                 if let Some((&callee_name, sig)) = self.fn_sigs.get_key_value(callee.as_str()) {
                     if args.len() != sig.param_tys.len() {
                         return Err(WgslError::at(
