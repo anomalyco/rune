@@ -327,14 +327,14 @@ fn non_rgb_oversized_empty_and_corrupt_profiles_fall_back_safely() {
     let oversized = vec![0u8; MAX_PROFILE_BYTES + 1];
     assert!(Transform::to_srgb(&oversized).is_none());
 
-    // Grayscale ICC profile is non-RGB -> safe no-op.
+    // Non-sRGB Grayscale ICC profile (gamma 1.8) converts luminance to sRGB while preserving alpha.
     let gray_icc = crate::test_fixtures::icc_gray_gamma(1.8);
-    assert!(Transform::to_srgb(&gray_icc).is_none());
-    let src = vec![200, 120, 60, 255, 80, 80, 80, 255];
+    assert!(Transform::to_srgb(&gray_icc).is_some());
+    let src = vec![128, 128, 128, 255, 80, 80, 80, 255];
     let gray_png = encode_png_rgba(2, 1, &src, Some(gray_icc));
     let dec_gray = decode(&gray_png).unwrap();
     assert_eq!(dec_gray.gamut, ColorGamut::Srgb);
-    assert_eq!(dec_gray.mips[0].pixels.as_ref(), src);
+    assert!(dec_gray.mips[0].pixels[0].abs_diff(146) <= 1 && dec_gray.mips[0].pixels[3] == 255);
 
     // CMYK colour space header ('CMYK' at offset 16..20) -> safe no-op.
     let mut cmyk_icc = display_p3_icc();
@@ -430,7 +430,7 @@ fn apng_preserves_display_p3_and_converts_adobe_rgb_across_frames() {
     assert_eq!(&adobe_dec.mips[0].pixels[0..4], &[224, 121, 53, 255]);
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
 #[test]
 fn jpeg_preserves_display_p3_with_exif_orientation() {
     let rgb = [0u8, 200, 0].repeat(16 * 8);
@@ -460,7 +460,7 @@ fn jpeg_preserves_display_p3_with_exif_orientation() {
     assert!(rb[0] <= 2 && rb[1].abs_diff(204) <= 2 && rb[2] <= 2 && rb[3] == 255, "readback must convert to sRGB: {:?}", &rb[0..4]);
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 fn build_lossless_gif(palette: &[[u8; 3]; 8], frames: &[&[u8]], icc: Option<&[u8]>) -> Vec<u8> {
     let w = frames[0].len() as u16;
     let h = 1u16;
@@ -515,7 +515,7 @@ fn build_lossless_gif(palette: &[[u8; 3]; 8], frames: &[&[u8]], icc: Option<&[u8
     out
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 #[test]
 fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let palette: [[u8; 3]; 8] = [
@@ -574,7 +574,7 @@ fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     assert_eq!(&adobe_dec.mips[0].pixels[0..4], &[224, 121, 53, 255]);
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(fourcc);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -584,7 +584,7 @@ fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     }
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let still = crate::test_fixtures::encode_webp_rgba(w, h, rgba, None);
     // Skip 12-byte RIFF....WEBP header and return the VP8L chunk (header + payload + optional pad).
@@ -592,7 +592,7 @@ fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     still[12..].to_vec()
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 fn build_animated_webp(w: u32, h: u32, frame0: &[u8], frame1: &[u8], icc: Option<&[u8]>) -> Vec<u8> {
     let mut body = b"WEBP".to_vec();
     let mut vp8x = [0u8; 10];
@@ -622,7 +622,7 @@ fn build_animated_webp(w: u32, h: u32, frame0: &[u8], frame1: &[u8], icc: Option
     riff
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 #[test]
 fn webp_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let f0: Vec<u8> = [[200, 120, 60, 255], [0, 200, 0, 255], [128, 128, 128, 255], [250, 250, 250, 255]]
@@ -671,7 +671,7 @@ fn rgb_icc_conversion_matches_rgba_byte_for_byte_and_handles_edge_cases() {
     assert!(RgbTransform::to_srgb(&vec![0u8; MAX_PROFILE_BYTES + 1]).is_none());
     assert!(RgbTransform::to_srgb(&srgb_icc()).is_none(), "sRGB profile must be skipped by RGB probe");
     let gray_icc = crate::test_fixtures::icc_gray_gamma(1.8);
-    assert!(RgbTransform::to_srgb(&gray_icc).is_none());
+    assert!(RgbTransform::to_srgb(&gray_icc).is_some());
     let mut cmyk_icc = display_p3_icc();
     cmyk_icc[16..20].copy_from_slice(b"CMYK");
     assert!(RgbTransform::to_srgb(&cmyk_icc).is_none());
@@ -742,7 +742,7 @@ fn load_scaled_preserves_display_p3_rgb_png_and_exif_jpeg() {
     assert_eq!(cicp_scaled.gamut, ColorGamut::DisplayP3);
     assert_eq!(cicp_scaled.mips[0].pixels, scaled_rgb.mips[0].pixels);
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
     {
         let solid_rgb = [0u8, 200, 0].repeat(64 * 32);
         let encoded = crate::test_fixtures::encode_jpeg_rgb(64, 32, &solid_rgb, 100, Some(&display_p3_icc()));

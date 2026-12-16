@@ -54,8 +54,17 @@ const PROBE_RGB: [u8; 125 * 3] = {
     buf
 };
 
-/// Returns `true` when `compiled` maps the 125-colour 5×5×5 RGB probe identically to itself.
+/// Returns `true` when `compiled` maps the sRGB probe identically to itself (125-colour RGB cube
+/// for RGB profiles; neutral 5-step gray ramp for Gray profiles).
 fn is_srgb_identity(compiled: &CompiledTransform) -> bool {
+    if matches!(compiled, CompiledTransform::Gray(_)) {
+        let mut gray_probe = [
+            0, 0, 0, 32, 32, 32, 128, 128, 128, 192, 192, 192, 255, 255, 255,
+        ];
+        let orig = gray_probe;
+        compiled.apply_rgb_in_place(&mut gray_probe);
+        return gray_probe == orig;
+    }
     let mut probe = PROBE_RGB;
     compiled.apply_rgb_in_place(&mut probe);
     probe == PROBE_RGB
@@ -124,12 +133,12 @@ pub(crate) fn png_cicp_gamut(bytes: &[u8]) -> Option<ColorGamut> {
     None
 }
 
-fn parse_rgb_profile(icc: &[u8]) -> Option<Profile> {
+fn parse_decode_profile(icc: &[u8]) -> Option<Profile> {
     let profile = parse_profile(icc)?;
-    if profile.color_space != DataColorSpace::Rgb {
-        return None;
+    match profile.color_space {
+        DataColorSpace::Rgb | DataColorSpace::Gray => Some(profile),
+        DataColorSpace::Cmyk => None,
     }
-    Some(profile)
 }
 
 /// A validated RGB-to-sRGB 8-bit RGBA transform that differs from identity.
@@ -143,8 +152,8 @@ impl Transform {
     /// not an RGB profile, or maps the 125-colour probe identically to sRGB.
     #[allow(dead_code)]
     pub(crate) fn to_srgb(icc: &[u8]) -> Option<Self> {
-        let profile = parse_rgb_profile(icc)?;
-        let compiled = CompiledTransform::compile_rgb(&profile, TargetSpace::Srgb)?;
+        let profile = parse_decode_profile(icc)?;
+        let compiled = CompiledTransform::compile(&profile, TargetSpace::Srgb)?;
         if is_srgb_identity(&compiled) {
             return None;
         }
@@ -168,9 +177,10 @@ impl RgbTransform {
     /// Returns `None` when `icc` is empty, exceeds [`MAX_PROFILE_BYTES`], cannot be parsed, is
     /// not an RGB profile, or maps the 125-colour probe identically to sRGB.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn to_srgb(icc: &[u8]) -> Option<Self> {
-        let profile = parse_rgb_profile(icc)?;
-        let compiled = CompiledTransform::compile_rgb(&profile, TargetSpace::Srgb)?;
+        let profile = parse_decode_profile(icc)?;
+        let compiled = CompiledTransform::compile(&profile, TargetSpace::Srgb)?;
         if is_srgb_identity(&compiled) {
             return None;
         }
@@ -210,16 +220,16 @@ pub(crate) fn classify_rgba(icc: Option<&[u8]>, cicp: Option<ColorGamut>) -> Rgb
     if let Some(gamut) = cicp {
         return RgbaColorAction::Keep(gamut);
     }
-    let Some(profile) = icc.and_then(parse_rgb_profile) else {
+    let Some(profile) = icc.and_then(parse_decode_profile) else {
         return RgbaColorAction::Keep(ColorGamut::Srgb);
     };
-    let Some(compiled) = CompiledTransform::compile_rgb(&profile, TargetSpace::Srgb) else {
+    let Some(compiled) = CompiledTransform::compile(&profile, TargetSpace::Srgb) else {
         return RgbaColorAction::Keep(ColorGamut::Srgb);
     };
     if is_srgb_identity(&compiled) {
         return RgbaColorAction::Keep(ColorGamut::Srgb);
     }
-    if is_display_p3_profile(&profile) {
+    if profile.color_space == DataColorSpace::Rgb && is_display_p3_profile(&profile) {
         return RgbaColorAction::Keep(ColorGamut::DisplayP3);
     }
     RgbaColorAction::Convert(Transform(Arc::new(compiled)))
@@ -233,16 +243,16 @@ pub(crate) fn classify_rgb(icc: Option<&[u8]>, cicp: Option<ColorGamut>) -> RgbC
     if let Some(gamut) = cicp {
         return RgbColorAction::Keep(gamut);
     }
-    let Some(profile) = icc.and_then(parse_rgb_profile) else {
+    let Some(profile) = icc.and_then(parse_decode_profile) else {
         return RgbColorAction::Keep(ColorGamut::Srgb);
     };
-    let Some(compiled) = CompiledTransform::compile_rgb(&profile, TargetSpace::Srgb) else {
+    let Some(compiled) = CompiledTransform::compile(&profile, TargetSpace::Srgb) else {
         return RgbColorAction::Keep(ColorGamut::Srgb);
     };
     if is_srgb_identity(&compiled) {
         return RgbColorAction::Keep(ColorGamut::Srgb);
     }
-    if is_display_p3_profile(&profile) {
+    if profile.color_space == DataColorSpace::Rgb && is_display_p3_profile(&profile) {
         return RgbColorAction::Keep(ColorGamut::DisplayP3);
     }
     RgbColorAction::Convert(RgbTransform(Arc::new(compiled)))
@@ -290,6 +300,7 @@ pub(crate) fn convert_rgba_to_srgb(icc: Option<&[u8]>, rgba: &mut [u8]) {
 
 /// Converts `rgb` in place to sRGB when `icc` carries a non-identity RGB ICC profile.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn convert_rgb_to_srgb(icc: Option<&[u8]>, rgb: &mut [u8]) {
     if let Some(transform) = icc.and_then(RgbTransform::to_srgb) {
         transform.apply_rgb(rgb);

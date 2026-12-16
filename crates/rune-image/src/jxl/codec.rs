@@ -7,7 +7,7 @@
 //!   right after `ImageHeader` initialization, and before allocating the final RGBA8 buffer, while
 //!   `jxl-oxide`'s `AllocTracker` receives a working-plane budget sized for the validated pixel
 //!   count so multi-megapixel photos (e.g. 12 MP under 256 MiB RGBA8) decode cleanly.
-//! - Wide-gamut, linear, HDR, and embedded-ICC images convert to sRGB in floating point via
+//! - Wide-gamut, linear, HDR, CMYK, and embedded-ICC images convert to sRGB in floating point via
 //!   `jxl-oxide` + Rune's ICC engine; already-sRGB and sRGB-grey images take the fast path.
 //! - Associated (premultiplied) alpha is unpremultiplied in f32 into straight-alpha sRGB RGBA8.
 //! - Animated JPEG XL stops feeding once keyframe 0 is loaded and renders frame 0 (matching web).
@@ -85,7 +85,6 @@ pub(super) fn decode_jxl(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32,
     if !limits.fits(image.width(), image.height(), 4) {
         return Err(too_large());
     }
-    #[cfg(feature = "icc")]
     image.set_cms(RuneCms);
 
     // 3. Configure output colour encoding to sRGB while keeping already-sRGB / sRGB-grey fast.
@@ -290,13 +289,10 @@ fn unpremultiply_sample(c: f32, a: f32) -> u8 {
     }
 }
 
-#[cfg(feature = "icc")]
 struct RuneCms;
 
-#[cfg(feature = "icc")]
 struct RuneJxlTransform(crate::icc::transform::F32Transform);
 
-#[cfg(feature = "icc")]
 impl jxl_oxide::ColorManagementSystem for RuneCms {
     fn prepare_transform(
         &self,
@@ -319,7 +315,6 @@ impl jxl_oxide::ColorManagementSystem for RuneCms {
     }
 }
 
-#[cfg(feature = "icc")]
 impl jxl_oxide::PreparedTransform for RuneJxlTransform {
     fn num_input_channels(&self) -> usize {
         self.0.num_input_channels()

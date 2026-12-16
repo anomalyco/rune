@@ -12,8 +12,9 @@ use super::math::{Mat3, Mat3f, mat3_to_f32, rgb_to_xyz_d50, D65_XY};
 const MAX_TAGS: usize = 1024;
 /// Maximum number of entries in a 1D `curv` or `mft2` LUT table.
 const MAX_CURVE_ENTRIES: usize = 65_536;
-/// Maximum grid points per dimension in an `mft1`/`mft2`/`mAB ` CLUT.
-const MAX_CLUT_GRID: usize = 64;
+/// Maximum grid points per dimension in an `mft1`/`mft2`/`mAB ` CLUT (supports standard 65³ RGB
+/// CLUTs while `MAX_CLUT_SAMPLES` bounds total table size via checked multiplication).
+const MAX_CLUT_GRID: usize = 129;
 /// Maximum total f32 samples stored in a parsed CLUT (`~8 MiB` ceiling).
 const MAX_CLUT_SAMPLES: usize = 2_000_000;
 
@@ -22,6 +23,7 @@ const MAX_CLUT_SAMPLES: usize = 2_000_000;
 pub(crate) enum DataColorSpace {
     Rgb,
     Gray,
+    Cmyk,
 }
 
 /// Profile Connection Space declared in the ICC header (bytes `20..24`).
@@ -141,8 +143,9 @@ pub(crate) struct LutAToB {
 /// Multi-dimensional CLUT grid storing 3-channel output samples normalized to `[0.0, 1.0]`.
 #[derive(Clone, Debug)]
 pub(crate) struct ClutTable {
-    /// Grid points per input axis: `[n, 1, 1]` for 1-channel Gray, `[nr, ng, nb]` for 3-channel RGB.
-    pub(crate) grid: [usize; 3],
+    /// Grid points per input axis: `[n, 1, 1, 1]` for Gray, `[nr, ng, nb, 1]` for RGB,
+    /// `[nc, nm, ny, nk]` for 4-channel CMYK.
+    pub(crate) grid: [usize; 4],
     pub(crate) data: Vec<f32>,
 }
 
@@ -372,7 +375,11 @@ fn parse_mft1(tag: &[u8], expected_in: usize) -> Option<LutAToB> {
         pos += 256;
     }
 
-    let grid_arr = if in_ch == 3 { [grid, grid, grid] } else { [grid, 1, 1] };
+    let grid_arr = match in_ch {
+        4 => [grid, grid, grid, grid],
+        3 => [grid, grid, grid, 1],
+        _ => [grid, 1, 1, 1],
+    };
     Some(LutAToB {
         in_channels: in_ch,
         a_curves: Some(a_curves),
@@ -444,7 +451,11 @@ fn parse_mft2(tag: &[u8], expected_in: usize) -> Option<LutAToB> {
         b_curves.push(ToneCurve::Lut(lut));
     }
 
-    let grid_arr = if in_ch == 3 { [grid, grid, grid] } else { [grid, 1, 1] };
+    let grid_arr = match in_ch {
+        4 => [grid, grid, grid, grid],
+        3 => [grid, grid, grid, 1],
+        _ => [grid, 1, 1, 1],
+    };
     Some(LutAToB {
         in_channels: in_ch,
         a_curves: Some(a_curves),
@@ -519,7 +530,7 @@ fn parse_mab(tag: &[u8], expected_in: usize) -> Option<LutAToB> {
         if clut_off.checked_add(20)? > tag.len() {
             return None;
         }
-        let mut grid = [1usize; 3];
+        let mut grid = [1usize; 4];
         let mut nodes = 1usize;
         for ax in 0..in_ch {
             let g = usize::from(tag[clut_off + ax]);
@@ -647,6 +658,7 @@ pub(crate) fn parse_profile(bytes: &[u8]) -> Option<Profile> {
     let color_space = match &bytes[16..20] {
         b"RGB " => DataColorSpace::Rgb,
         b"GRAY" => DataColorSpace::Gray,
+        b"CMYK" => DataColorSpace::Cmyk,
         _ => return None,
     };
     let pcs = match &bytes[20..24] {
@@ -667,6 +679,7 @@ pub(crate) fn parse_profile(bytes: &[u8]) -> Option<Profile> {
     let expected_in = match color_space {
         DataColorSpace::Rgb => 3,
         DataColorSpace::Gray => 1,
+        DataColorSpace::Cmyk => 4,
     };
 
     let mut r_xyz = None;

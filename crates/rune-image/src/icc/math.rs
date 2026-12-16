@@ -347,6 +347,56 @@ pub(crate) fn eval_clut_3d(
     ]
 }
 
+/// Evaluates 4D quadrilinear interpolation across 16 hypercube corners on a 4-input (CMYK),
+/// 3-output CLUT stored in `[c][m][y][k][ch]` row-major order (`k` varies fastest).
+#[inline]
+pub(crate) fn eval_clut_4d(clut: &[f32], grid: [usize; 4], input: [f32; 4]) -> [f32; 3] {
+    let [nc, nm, ny, nk] = grid;
+    let fc = input[0].clamp(0.0, 1.0) * (nc - 1) as f32;
+    let fm = input[1].clamp(0.0, 1.0) * (nm - 1) as f32;
+    let fy = input[2].clamp(0.0, 1.0) * (ny - 1) as f32;
+    let fk = input[3].clamp(0.0, 1.0) * (nk - 1) as f32;
+
+    let c0 = (fc as usize).min(nc - 2);
+    let m0 = (fm as usize).min(nm - 2);
+    let y0 = (fy as usize).min(ny - 2);
+    let k0 = (fk as usize).min(nk - 2);
+
+    let rc = fc - c0 as f32;
+    let rm = fm - m0 as f32;
+    let ry = fy - y0 as f32;
+    let rk = fk - k0 as f32;
+
+    let sk = 3usize;
+    let sy = nk * sk;
+    let sm = ny * sy;
+    let sc = nm * sm;
+    let base = c0 * sc + m0 * sm + y0 * sy + k0 * sk;
+
+    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+    let at = |off: usize| -> [f32; 3] {
+        let i = base + off;
+        [clut[i], clut[i + 1], clut[i + 2]]
+    };
+
+    let interp_y_k = |off: usize| -> [f32; 3] {
+        let k_y0 = lerp3(at(off), at(off + sk), rk);
+        let k_y1 = lerp3(at(off + sy), at(off + sy + sk), rk);
+        lerp3(k_y0, k_y1, ry)
+    };
+    let c0_m0 = interp_y_k(0);
+    let c0_m1 = interp_y_k(sm);
+    let c1_m0 = interp_y_k(sc);
+    let c1_m1 = interp_y_k(sc + sm);
+    lerp3(lerp3(c0_m0, c0_m1, rm), lerp3(c1_m0, c1_m1, rm), rc)
+}
+
 /// Evaluates 1D linear interpolation on a 1-input, 3-output CLUT.
 #[inline]
 pub(crate) fn eval_clut_1d(clut: &[f32], n: usize, input: f32) -> [f32; 3] {

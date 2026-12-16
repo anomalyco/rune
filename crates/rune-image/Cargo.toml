@@ -86,7 +86,7 @@ avif = ["dep:avif-parse", "dep:libc", "dep:rav1d", "dep:yuv"]
 # natively by `jxl-oxide` (pure Rust) with orientation, ICC/colour-space conversion to sRGB, and
 # per-load pixel budgets handled inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL
 # bytes resolve to `Image::error`. No effect on web, where the browser decodes JPEG XL.
-jxl = ["dep:jxl-oxide"]
+jxl = ["icc", "dep:jxl-oxide"]
 # OpenEXR stills (`ImageCache::load`, `file`, and `file_scaled_with_limits` on `.exr` bytes),
 # decoded natively via direct `exr` (pure Rust with `rayon` off so decoding stays on the
 # caller's decode thread and spawns no pool), clamping linear float samples to `[0, 1]` with

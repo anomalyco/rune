@@ -150,7 +150,7 @@ fn image_limits_source_limits_opt_in_commutativity_and_cache_keys() {
     assert_eq!(huge_src.rav1d_frame_size_limit(), Some(u32::MAX));
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 mod first_frame_tests {
     use std::sync::Arc;
 

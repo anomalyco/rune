@@ -10,9 +10,10 @@ use crate::icc::parse::{Intent, ToneCurve, parse_profile};
 use crate::icc::transform::{CompiledTransform, F32Transform, GrayTransform, TargetSpace};
 use crate::icc::{RgbaColorAction, Transform, classify_rgba};
 use crate::test_fixtures::{
-    assemble_icc, encode_chad_tag, encode_curv_identity_tag,
-    encode_curv_lut_tag, encode_para_tag, encode_xyz_tag, icc_adobe_rgb, icc_bt2020, icc_dci_p3,
-    icc_display_p3, icc_gray_gamma, icc_linear_srgb, icc_prophoto, icc_srgb,
+    assemble_icc, assemble_icc_v2, encode_chad_tag, encode_curv_gamma_tag,
+    encode_curv_identity_tag, encode_curv_lut_tag, encode_para_tag, encode_xyz_tag,
+    icc_adobe_rgb, icc_bt2020, icc_dci_p3, icc_display_p3, icc_gray_gamma, icc_linear_srgb,
+    icc_prophoto, icc_srgb,
 };
 
 fn build_mft1_rgb_profile(pcs: &[u8; 4], grid: u8, eval_grid: impl Fn(f32, f32, f32) -> [u8; 3]) -> Vec<u8> {
@@ -211,25 +212,44 @@ fn parametric_curves_types_0_through_4_evaluate_accurately() {
 
 #[test]
 fn unadapted_v2_rgb_profile_applies_bradford_chromatic_adaptation_to_d50() {
-    // Build an unadapted D65 sRGB matrix (columns sum to D65 instead of D50) with no `chad` tag.
+    // Build a genuine ICC v2.1 (0x0210_0000) unadapted Adobe RGB matrix (columns sum to D65
+    // instead of D50) with non-D50 `wtpt = D65` and NO `chad` tag.
     let d65 = xy_to_xyz(D65_XY.0, D65_XY.1).unwrap();
     let d50_to_d65 = bradford_adapt(D50_XYZ, d65).unwrap();
-    let srgb_d50 = rgb_to_xyz_d50((0.64, 0.33), (0.30, 0.60), (0.15, 0.06), D65_XY).unwrap();
-    let srgb_unadapted_d65 = mat3_mul(d50_to_d65, srgb_d50);
+    let adobe_d50 = rgb_to_xyz_d50((0.64, 0.33), (0.21, 0.71), (0.15, 0.06), D65_XY).unwrap();
+    let adobe_unadapted_d65 = mat3_mul(d50_to_d65, adobe_d50);
 
-    let r = encode_xyz_tag([srgb_unadapted_d65[0][0], srgb_unadapted_d65[1][0], srgb_unadapted_d65[2][0]]);
-    let g = encode_xyz_tag([srgb_unadapted_d65[0][1], srgb_unadapted_d65[1][1], srgb_unadapted_d65[2][1]]);
-    let b = encode_xyz_tag([srgb_unadapted_d65[0][2], srgb_unadapted_d65[1][2], srgb_unadapted_d65[2][2]]);
+    let r = encode_xyz_tag([adobe_unadapted_d65[0][0], adobe_unadapted_d65[1][0], adobe_unadapted_d65[2][0]]);
+    let g = encode_xyz_tag([adobe_unadapted_d65[0][1], adobe_unadapted_d65[1][1], adobe_unadapted_d65[2][1]]);
+    let b = encode_xyz_tag([adobe_unadapted_d65[0][2], adobe_unadapted_d65[1][2], adobe_unadapted_d65[2][2]]);
     let wp = encode_xyz_tag(d65);
-    let trc = encode_para_tag(3, &[2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]);
+    let gamma_trc = encode_curv_gamma_tag(563.0 / 256.0);
 
-    let unadapted_profile = assemble_icc(
+    let unadapted_v2 = assemble_icc_v2(
         b"RGB ",
         b"XYZ ",
-        &[(b"wtpt", &wp), (b"rXYZ", &r), (b"gXYZ", &g), (b"bXYZ", &b), (b"rTRC", &trc), (b"gTRC", &trc), (b"bTRC", &trc)],
+        &[
+            (b"wtpt", &wp),
+            (b"rXYZ", &r),
+            (b"gXYZ", &g),
+            (b"bXYZ", &b),
+            (b"rTRC", &gamma_trc),
+            (b"gTRC", &gamma_trc),
+            (b"bTRC", &gamma_trc),
+        ],
     );
-    // After Bradford adaptation to D50, it should classify as sRGB identity (within ±0)!
-    assert!(matches!(classify_rgba(Some(&unadapted_profile), None), RgbaColorAction::Keep(ColorGamut::Srgb)));
+    assert_eq!(&unadapted_v2[8..12], &0x0210_0000u32.to_be_bytes());
+    // Must build a live Some(Transform) (not fallback None) and match D50-adapted Adobe RGB.
+    let tf = Transform::to_srgb(&unadapted_v2)
+        .expect("genuine ICC v2.1 unadapted Adobe RGB must compile a non-None transform");
+    let mut px = [200u8, 120, 60, 255, 128, 128, 128, 255, 255, 255, 255, 255];
+    tf.apply_rgba(&mut px);
+    assert_eq!(&px[0..4], &[224, 121, 53, 255], "v2.1 Bradford adaptation must match Adobe RGB");
+    // Mid-gray and white remain strictly neutral after D65->D50 Bradford adaptation.
+    assert!(px[4] == px[5] && px[5] == px[6], "neutral gray must not tint: {:?}", &px[4..8]);
+    assert_eq!(&px[8..12], &[255, 255, 255, 255]);
+
+    let trc = encode_para_tag(3, &[2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]);
 
     // Also verify explicit `chad` tag parses cleanly on a Display P3 profile.
     let chad = encode_chad_tag(bradford_adapt(d65, D50_XYZ).unwrap());
@@ -405,4 +425,108 @@ fn hostile_and_malformed_clut_and_header_profiles_are_rejected_without_panicking
         &[(b"wtpt", &wp), (b"rXYZ", &z), (b"gXYZ", &z), (b"bXYZ", &z), (b"rTRC", &bad_para), (b"gTRC", &bad_para), (b"bTRC", &bad_para)],
     );
     assert!(parse_profile(&bad_para_prof).is_none());
+}
+#[test]
+fn cmyk_4d_a2b0_mft2_clut_transforms_accurately_for_jxl_cms() {
+    // Build a 5x5x5x5 CMYK `mft2` A2B0 profile (XYZ PCS) mapping subtractive CMYK -> sRGB -> D50 XYZ.
+    let srgb_to_xyz = rgb_to_xyz_d50((0.64, 0.33), (0.30, 0.60), (0.15, 0.06), D65_XY).unwrap();
+    let grid = 5usize;
+    let mut tag = Vec::new();
+    tag.extend_from_slice(b"mft2");
+    tag.extend_from_slice(&[0u8; 4]);
+    tag.push(4); // in_ch = CMYK
+    tag.push(3); // out_ch = XYZ
+    tag.push(grid as u8);
+    tag.push(0);
+    for i in 0..9 {
+        let v = if i % 4 == 0 { 0x0001_0000i32 } else { 0 };
+        tag.extend_from_slice(&v.to_be_bytes());
+    }
+    tag.extend_from_slice(&2u16.to_be_bytes()); // in_entries
+    tag.extend_from_slice(&2u16.to_be_bytes()); // out_entries
+    for _ in 0..4 {
+        tag.extend_from_slice(&0u16.to_be_bytes());
+        tag.extend_from_slice(&65535u16.to_be_bytes());
+    }
+    let denom = (grid - 1) as f64;
+    for ic in 0..grid {
+        for im in 0..grid {
+            for iy in 0..grid {
+                for ik in 0..grid {
+                    let c = ic as f64 / denom;
+                    let m = im as f64 / denom;
+                    let y = iy as f64 / denom;
+                    let k = ik as f64 / denom;
+                    let r = (1.0 - c) * (1.0 - k);
+                    let g = (1.0 - m) * (1.0 - k);
+                    let b = (1.0 - y) * (1.0 - k);
+                    let lin = [
+                        f64::from(rune_core::color::srgb_decode(r as f32)),
+                        f64::from(rune_core::color::srgb_decode(g as f32)),
+                        f64::from(rune_core::color::srgb_decode(b as f32)),
+                    ];
+                    let xyz = mat3_vec(srgb_to_xyz, lin);
+                    for comp in xyz {
+                        let u16v = (comp * 32768.0).clamp(0.0, 65535.0).round() as u16;
+                        tag.extend_from_slice(&u16v.to_be_bytes());
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..3 {
+        tag.extend_from_slice(&0u16.to_be_bytes());
+        tag.extend_from_slice(&65535u16.to_be_bytes());
+    }
+    let wp = encode_xyz_tag(D50_XYZ);
+    let cmyk_icc = assemble_icc(b"CMYK", b"XYZ ", &[(b"wtpt", &wp), (b"A2B0", &tag)]);
+
+    // RGB8/RGBA8 image decode skips CMYK safely; float CMS bridge compiles 4 -> 3 channels.
+    assert!(Transform::to_srgb(&cmyk_icc).is_none());
+    let f32_tf = crate::icc::compile_f32_transform(&cmyk_icc, &icc_srgb(), Intent::RelativeColorimetric)
+        .expect("CMYK A2B0 profile must compile via compile_f32_transform");
+    assert_eq!((f32_tf.num_input_channels(), f32_tf.num_output_channels()), (4, 3));
+
+    // White (0,0,0,0), Cyan (1,0,0,0), Magenta (0,1,0,0), Yellow (0,0,1,0), Black (0,0,0,1), Mid (0.25,0.5,0.25,0.0)
+    let mut ch_c = [0.0f32, 1.0, 0.0, 0.0, 0.0, 0.25];
+    let mut ch_m = [0.0f32, 0.0, 1.0, 0.0, 0.0, 0.5];
+    let mut ch_y = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.25];
+    let mut ch_k = [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0];
+    f32_tf.transform_planar(&mut [&mut ch_c, &mut ch_m, &mut ch_y, &mut ch_k]);
+
+    let to_u8 = |v: f32| (v * 255.0).round() as u8;
+    let rgb = |i: usize| [to_u8(ch_c[i]), to_u8(ch_m[i]), to_u8(ch_y[i])];
+    assert_eq!(rgb(0), [255, 255, 255], "CMYK white");
+    assert!(rgb(1)[0] <= 2 && rgb(1)[1] >= 253 && rgb(1)[2] >= 253, "CMYK cyan: {:?}", rgb(1));
+    assert!(rgb(2)[0] >= 253 && rgb(2)[1] <= 2 && rgb(2)[2] >= 253, "CMYK magenta: {:?}", rgb(2));
+    assert!(rgb(3)[0] >= 253 && rgb(3)[1] >= 253 && rgb(3)[2] <= 2, "CMYK yellow: {:?}", rgb(3));
+    assert_eq!(rgb(4), [0, 0, 0], "CMYK black");
+    assert!(
+        rgb(5)[0].abs_diff(191) <= 2 && rgb(5)[1].abs_diff(128) <= 2 && rgb(5)[2].abs_diff(191) <= 2,
+        "CMYK mid-tone: {:?}",
+        rgb(5)
+    );
+}
+
+#[test]
+fn standard_65_cubed_rgb_clut_parses_and_transforms_cleanly() {
+    // 65x65x65x3 = 823,875 samples (<= 2_000_000 aggregate cap): standard 16-bit 65^3 RGB CLUT.
+    let p3_to_xyz = rgb_to_xyz_d50((0.68, 0.32), (0.265, 0.69), (0.15, 0.06), D65_XY).unwrap();
+    let mft2_65 = build_mft2_rgb_profile(b"XYZ ", 65, |r, g, b| {
+        let lin = [
+            f64::from(rune_core::color::srgb_decode(r)),
+            f64::from(rune_core::color::srgb_decode(g)),
+            f64::from(rune_core::color::srgb_decode(b)),
+        ];
+        let xyz = mat3_vec(p3_to_xyz, lin);
+        let to_u16 = |v: f64| (v * 32768.0).clamp(0.0, 65535.0).round() as u16;
+        [to_u16(xyz[0]), to_u16(xyz[1]), to_u16(xyz[2])]
+    });
+    let tf = Transform::to_srgb(&mft2_65).expect("65^3 RGB CLUT profile must parse and compile");
+    let mut px = [200u8, 120, 60, 255];
+    tf.apply_rgba(&mut px);
+    assert!(
+        px[0].abs_diff(213) <= 1 && px[1].abs_diff(115) <= 1 && px[2].abs_diff(42) <= 1 && px[3] == 255,
+        "65^3 CLUT Display P3 [200,120,60] -> {px:?}",
+    );
 }

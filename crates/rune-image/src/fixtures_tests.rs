@@ -83,8 +83,10 @@ pub(crate) fn encode_para_tag(kind: u16, params: &[f64]) -> Vec<u8> {
     out
 }
 
-/// Assembles a valid ICC v4 binary profile from a header colour space, PCS, and tag list.
-pub(crate) fn assemble_icc(
+/// Assembles a valid ICC binary profile with an explicit 32-bit version field (e.g. `0x0430_0000`
+/// for ICC v4.3 or `0x0210_0000` for ICC v2.1).
+pub(crate) fn assemble_icc_with_version(
+    version_be: u32,
     color_space: &[u8; 4],
     pcs: &[u8; 4],
     tags: &[(&[u8; 4], &[u8])],
@@ -103,8 +105,7 @@ pub(crate) fn assemble_icc(
 
     let mut out = vec![0u8; cursor];
     out[0..4].copy_from_slice(&(cursor as u32).to_be_bytes());
-    out[8] = 4; // ICC v4.3
-    out[9] = 0x30;
+    out[8..12].copy_from_slice(&version_be.to_be_bytes());
     out[12..16].copy_from_slice(b"mntr");
     out[16..20].copy_from_slice(color_space);
     out[20..24].copy_from_slice(pcs);
@@ -124,6 +125,24 @@ pub(crate) fn assemble_icc(
         out[start..start + body.len()].copy_from_slice(body);
     }
     out
+}
+
+/// Assembles a valid ICC v4.3 binary profile from a header colour space, PCS, and tag list.
+pub(crate) fn assemble_icc(
+    color_space: &[u8; 4],
+    pcs: &[u8; 4],
+    tags: &[(&[u8; 4], &[u8])],
+) -> Vec<u8> {
+    assemble_icc_with_version(0x0430_0000, color_space, pcs, tags)
+}
+
+/// Assembles a valid ICC v2.1 binary profile (`0x0210_0000`).
+pub(crate) fn assemble_icc_v2(
+    color_space: &[u8; 4],
+    pcs: &[u8; 4],
+    tags: &[(&[u8; 4], &[u8])],
+) -> Vec<u8> {
+    assemble_icc_with_version(0x0210_0000, color_space, pcs, tags)
 }
 
 fn build_rgb_matrix_profile(m: Mat3, trc: &[u8], wtpt: [f64; 3]) -> Vec<u8> {
