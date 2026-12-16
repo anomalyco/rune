@@ -277,8 +277,10 @@ impl MeasureCache {
         if hashbrown_map_bytes(self.entries.capacity(), SLOT_BYTES) > MAX_MAP_BYTES {
             evicted_self |= self.compact_to_map_budget(keep_hash, max_cap);
         }
+        let mut compacted_final = false;
         while self.entries.len() > MAX_ENTRIES || self.heap_bytes() > MAX_BYTES {
-            if self.entries.len() < self.entries.capacity() / 2 && self.heap_bytes() > MAX_BYTES {
+            let over_bytes = self.heap_bytes() > MAX_BYTES;
+            if over_bytes && self.entries.len() < self.entries.capacity() / 2 {
                 let prev_cap = self.entries.capacity();
                 let target = self.entries.len();
                 if prev_cap > crate::hash_usable_cap(target) {
@@ -286,6 +288,28 @@ impl MeasureCache {
                     if self.entries.capacity() < prev_cap {
                         continue;
                     }
+                }
+            }
+            if over_bytes && self.order.capacity() > self.order.len().saturating_mul(2).max(16) {
+                let prev_cap = self.order.capacity();
+                self.order.shrink_to(self.order.len().max(16));
+                if self.order.capacity() < prev_cap {
+                    continue;
+                }
+            }
+            // Before evicting the sole surviving entry, release any remaining slack in `entries`,
+            // `order`, and (only if still over budget) the duplicate `last` buffer so an
+            // admissible large entry after a burst of short keys is not drained away.
+            if over_bytes && self.entries.len() == 1 && !compacted_final {
+                compacted_final = true;
+                let before = self.heap_bytes();
+                self.entries.shrink_to_fit();
+                self.order.shrink_to_fit();
+                if self.heap_bytes() > MAX_BYTES {
+                    self.last = None;
+                }
+                if self.heap_bytes() < before {
+                    continue;
                 }
             }
             let Some(was_self) = self.evict_oldest(keep_hash) else {
@@ -298,10 +322,6 @@ impl MeasureCache {
         }
         if self.order.is_empty() && self.order.capacity() > 0 {
             self.order = VecDeque::new();
-        } else if self.heap_bytes() > MAX_BYTES
-            && self.order.capacity() > self.order.len().saturating_mul(2).max(16)
-        {
-            self.order.shrink_to(self.order.len().max(16));
         }
         if self.heap_bytes() > MAX_BYTES {
             self.last = None;

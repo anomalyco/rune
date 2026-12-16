@@ -281,3 +281,45 @@ fn tombstone_churn_and_oversized_table_compact_without_draining_to_zero() {
     assert_eq!(empty.entries.capacity(), 0);
     assert_eq!(empty.heap_bytes(), 0);
 }
+
+#[test]
+fn admissible_large_entry_after_short_churn_stays_cached() {
+    let style = TextStyle::new(14.0, 400.0);
+    let mut cache = MeasureCache::default();
+    let meta = MeasureKey {
+        kind: MeasureKind::Measure,
+        max_width_bits: None,
+        options_bits: encode_options(RichLayoutOptions::default()),
+        style,
+    };
+    for i in 0..400 {
+        let s = format!("s-{i}");
+        let h = MeasureCache::hash_key(&s, meta);
+        cache.insert(h, &s, meta, (i as f32, 16.0));
+    }
+
+    let big = "a".repeat(64_000);
+    assert!(
+        big.len() + SLOT_BYTES + size_of::<u64>() <= MAX_BYTES / 2,
+        "64,000-byte entry must remain admissible",
+    );
+    let big_h = MeasureCache::hash_key(&big, meta);
+    cache.insert(big_h, &big, meta, (640.0, 16.0));
+    assert!(cache.entries.contains_key(&big_h), "admissible 64,000-byte entry must remain cached");
+    assert!(cache.heap_bytes() <= MAX_BYTES, "heap_bytes {} exceeded MAX_BYTES", cache.heap_bytes());
+    assert_eq!(cache.lease.bytes(), cache.heap_bytes());
+    assert_eq!(cache.get(big_h, &big, meta), Some((640.0, 16.0)));
+    assert!(cache.heap_bytes() <= MAX_BYTES);
+
+    // Even a maximal admissible entry (and `last` growth overshoot) stays cached without
+    // exceeding `MAX_BYTES`.
+    let max_len = (MAX_BYTES / 2).saturating_sub(SLOT_BYTES).saturating_sub(size_of::<u64>());
+    let max_text = "b".repeat(max_len);
+    let max_h = MeasureCache::hash_key(&max_text, meta);
+    cache.insert(max_h, &max_text, meta, (655.0, 16.0));
+    assert!(cache.entries.contains_key(&max_h), "maximal admissible entry must remain cached");
+    assert!(cache.heap_bytes() <= MAX_BYTES, "heap_bytes {} exceeded MAX_BYTES", cache.heap_bytes());
+    assert_eq!(cache.get(max_h, &max_text, meta), Some((655.0, 16.0)));
+    assert!(cache.entries.contains_key(&max_h));
+    assert!(cache.heap_bytes() <= MAX_BYTES);
+}
