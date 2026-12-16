@@ -746,38 +746,43 @@ mod color_reexport_tests {
     }
 }
 
-pub(crate) fn init_rune_el_hooks() {
+#[inline]
+pub(crate) fn ensure_el_hooks() {
     static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        rune_el::hooks::register_platform(rune_el::hooks::PlatformHooks {
-            cached_languages: platform::languages::cached,
-            cached_hour_cycle: platform::hour_cycle::cached,
-            scoped_scroll_bars: platform::scroll_bars::scoped,
-            offscreen_dialogs_suppressed: compose::offscreen_dialogs_suppressed,
-            clipboard_hook_registered: clipboard::clipboard_hook_registered,
-            waker: |at, wait| {
-                #[cfg(feature = "frame-profile")]
-                frame::live_log::waker(at, wait);
-                #[cfg(not(feature = "frame-profile"))]
-                let _ = (at, wait);
-            },
-        });
-        rune_el::hooks::register_perf_warn(rune_el::hooks::PerfWarnHooks {
-            live_text_ignored: |site, reason| { #[cfg(debug_assertions)] tooling::perf_warn::live_text_ignored(site, reason); #[cfg(not(debug_assertions))] let _ = (site, reason); },
-            text_wrap_ignored: |method, site| { #[cfg(debug_assertions)] tooling::perf_warn::text_wrap_ignored(method, site); #[cfg(not(debug_assertions))] let _ = (method, site); },
-            virtual_rows_append_broken: |path, site, index, expected, actual| { #[cfg(debug_assertions)] tooling::perf_warn::virtual_rows_append_broken(path, site, index, expected, actual); #[cfg(not(debug_assertions))] let _ = (path, site, index, expected, actual); },
-            reveal_selected_on_virtual_rows: |path, site| { #[cfg(debug_assertions)] tooling::perf_warn::reveal_selected_on_virtual_rows(path, site); #[cfg(not(debug_assertions))] let _ = (path, site); },
-            memo_key_replaced: |id, existing, site| { #[cfg(debug_assertions)] tooling::perf_warn::memo_key_replaced(id, existing, site); #[cfg(not(debug_assertions))] let _ = (id, existing, site); },
-            memo_id_reused: |id, site| { #[cfg(debug_assertions)] tooling::perf_warn::memo_id_reused(id, site); #[cfg(not(debug_assertions))] let _ = (id, site); },
-        });
-        rune_el::hooks::register_write_png(render::write_png);
-        #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-        rune_el::hooks::register_macos_shortcut_label(shortcuts::macos_shortcut_label);
-        #[cfg(target_arch = "wasm32")]
-        rune_el::hooks::register_web(rune_el::hooks::WebHooks {
-            safe_area: platform::web::safe_area,
-            hover_none: platform::web::hover_none,
-            touch_controls: platform::web::touch_controls,
-        });
+    INIT.call_once(init_rune_el_hooks_cold);
+}
+
+#[cold]
+#[inline(never)]
+fn init_rune_el_hooks_cold() {
+    rune_el::hooks::register_platform(rune_el::hooks::PlatformHooks {
+        cached_languages: platform::languages::cached,
+        cached_hour_cycle: platform::hour_cycle::cached,
+        scoped_scroll_bars: platform::scroll_bars::scoped,
+        offscreen_dialogs_suppressed: compose::offscreen_dialogs_suppressed,
+        clipboard_hook_registered: clipboard::clipboard_hook_registered,
+        waker: |at, wait| {
+            #[cfg(feature = "frame-profile")]
+            frame::live_log::waker(at, wait);
+            #[cfg(not(feature = "frame-profile"))]
+            let _ = (at, wait);
+        },
+    });
+    rune_el::hooks::register_perf_warn(rune_el::hooks::PerfWarnHooks {
+        live_text_ignored: |site, reason| { #[cfg(debug_assertions)] tooling::perf_warn::live_text_ignored(site, reason); #[cfg(not(debug_assertions))] let _ = (site, reason); },
+        text_wrap_ignored: |method, site| { #[cfg(debug_assertions)] tooling::perf_warn::text_wrap_ignored(method, site); #[cfg(not(debug_assertions))] let _ = (method, site); },
+        virtual_rows_append_broken: |path, site, index, expected, actual| { #[cfg(debug_assertions)] tooling::perf_warn::virtual_rows_append_broken(path, site, index, expected, actual); #[cfg(not(debug_assertions))] let _ = (path, site, index, expected, actual); },
+        reveal_selected_on_virtual_rows: |path, site| { #[cfg(debug_assertions)] tooling::perf_warn::reveal_selected_on_virtual_rows(path, site); #[cfg(not(debug_assertions))] let _ = (path, site); },
+        memo_key_replaced: |id, existing, site| { #[cfg(debug_assertions)] tooling::perf_warn::memo_key_replaced(id, existing, site); #[cfg(not(debug_assertions))] let _ = (id, existing, site); },
+        memo_id_reused: |id, site| { #[cfg(debug_assertions)] tooling::perf_warn::memo_id_reused(id, site); #[cfg(not(debug_assertions))] let _ = (id, site); },
+    });
+    rune_el::hooks::register_write_png(render::write_png);
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
+    rune_el::hooks::register_macos_shortcut_label(shortcuts::macos_shortcut_label);
+    #[cfg(target_arch = "wasm32")]
+    rune_el::hooks::register_web(rune_el::hooks::WebHooks {
+        safe_area: platform::web::safe_area,
+        hover_none: platform::web::hover_none,
+        touch_controls: platform::web::touch_controls,
     });
 }

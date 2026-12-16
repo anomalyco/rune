@@ -402,16 +402,16 @@ pub type LanguagesFn = Rc<dyn Fn(crate::states::States<'_>, Vec<String>, &mut Tx
 #[derive(Clone)]
 pub struct El {
     #[doc(hidden)] pub style: CompactStyle,
-    pub vis: Visual,
+    #[doc(hidden)] pub vis: Visual,
     #[doc(hidden)] pub children: Vec<El>,
-    pub key: ElKey,
+    #[doc(hidden)] pub key: ElKey,
     #[doc(hidden)] pub text: Option<crate::cold::SharedBox<TextSpec>>,
-    pub handlers: crate::cold::Cold<Handlers>,
+    #[doc(hidden)] pub handlers: crate::cold::Cold<Handlers>,
     /// Combined cold element metadata and cached [`memo`](crate::memo) subtree placeholder.
     #[doc(hidden)] pub cold: ElColdSlot,
-    pub scale: f32,
+    #[doc(hidden)] pub scale: f32,
     #[doc(hidden)] pub flags: ElFlags,
-    pub role: RoleTag,
+    #[doc(hidden)] pub role: RoleTag,
     #[doc(hidden)] pub vis_flags: VisualFlags,
 }
 

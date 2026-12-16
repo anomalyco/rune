@@ -98,6 +98,7 @@ pub use web::{
 
 /// Registers host-owned platform callbacks in `rune-transfer` once.
 pub(crate) fn ensure_host_hooks() {
+    crate::ensure_el_hooks();
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         #[cfg(all(
@@ -181,6 +182,7 @@ pub(crate) fn register_clipboard() {
 #[cold]
 #[inline(never)]
 fn register_clipboard_cold() {
+    crate::ensure_el_hooks();
     #[cfg(target_os = "macos")]
     register_tiff_to_png();
     CLIPBOARD_HOOK.register(ClipboardHooks {

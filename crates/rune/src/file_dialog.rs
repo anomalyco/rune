@@ -422,7 +422,10 @@ async fn native_choice(_: FileDialogKind, _: bool, _: FileDialogOptions) -> File
 }
 
 
-
-
 pub use rune_el::file_dialog::{FileDialogError, FileDialogKind, FileDialogOptions};
 pub(crate) use rune_el::file_dialog::{AnswerFn, Call, DialogState, Pending, Request};
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod scripted_tests;

@@ -382,7 +382,7 @@ impl CxCore {
 /// Passed to view functions: the environment, plus runtime settings a view may declare.
 pub struct Cx<S> {
     #[doc(hidden)] pub core: CxCore,
-    pub _s: PhantomData<fn(&S)>,
+    #[doc(hidden)] pub _s: PhantomData<fn(&S)>,
 }
 
 impl<S> Cx<S> {

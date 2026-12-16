@@ -246,8 +246,8 @@ impl KeyDiagnostics {
 /// `slots` has grown past `2 * widest_parent`.
 #[derive(Default)]
 #[doc(hidden)] pub struct SeenHashes {
-    slots: Vec<(u32, u64)>,
-    stamp: u32,
+    #[doc(hidden)] pub slots: Vec<(u32, u64)>,
+    #[doc(hidden)] pub stamp: u32,
 }
 
 impl SeenHashes {

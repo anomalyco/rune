@@ -62,6 +62,7 @@ fn menu_index_of_item(menu: &NSMenu, item: &NSMenuItem) -> NSInteger {
 /// Preserve any existing menu, including an app-supplied empty menu. AppKit owns
 /// the fallback for the app's lifetime; removing Rune's custom items leaves it alone.
 pub(crate) fn ensure_objc(app: &NSApplication) -> Retained<NSMenu> {
+    crate::ensure_el_hooks();
     if let Some(root) = app.main_menu() {
         return root;
     }
@@ -74,6 +75,7 @@ pub(crate) fn ensure_objc(app: &NSApplication) -> Retained<NSMenu> {
 
 /// `ensure` for an app showing its Dock icon: a standard-menus bar gets its app menu now.
 pub(crate) fn promote_objc(app: &NSApplication) {
+    crate::ensure_el_hooks();
     ensure_objc(app);
     if let Some(menu) = PENDING.with(|p| p.borrow_mut().take()) {
         add_app_items(app, &menu);

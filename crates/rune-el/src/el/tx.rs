@@ -89,9 +89,9 @@ pub struct Tx {
     #[doc(hidden)] pub input_waiting: bool,
     /// `Tx::input_cause`.
     #[doc(hidden)] pub input_cause: Option<InputCause>,
-    pub physical_key: Option<crate::PhysicalKeyCode>,
+    #[doc(hidden)] pub physical_key: Option<crate::PhysicalKeyCode>,
     #[doc(hidden)] pub key_base: Option<char>,
-    pub focused: Option<Box<str>>,
+    #[doc(hidden)] pub focused: Option<Box<str>>,
     /// `Tx::text_focused`.
     #[doc(hidden)] pub text_focused: bool,
     /// Full tree path of the focused element, for [`Tx::focused_path`] and [`Tx::focus_within`].
@@ -114,14 +114,14 @@ pub struct Tx {
     #[doc(hidden)] pub asked_motion: bool,
     /// A resting poll changed the model but hasn't committed its tree yet.
     #[doc(hidden)] pub polled_change: bool,
-    pub color_motion: Option<Spring>,
+    #[doc(hidden)] pub color_motion: Option<Spring>,
     #[doc(hidden)] pub relayout: bool,
     /// Internal bookkeeping commit (virtual-window remount, stale-extent pass, focus follow-up)
     /// that snaps newly mounted layout without landing active stick-to-bottom scroll `Slack`.
     #[doc(hidden)] pub preserve_scroll_slack: bool,
     /// The viewport moved only because the window's own resize animation stepped it.
     #[doc(hidden)] pub window_step: bool,
-    pub wakes: Vec<std::time::Duration>,
+    #[doc(hidden)] pub wakes: Vec<std::time::Duration>,
     /// `Tx::request_poll`: asks for another `poll` round in this frame (or a wake on the next
     /// turn when called outside a frame, such as from `AppHandle::update`).
     #[doc(hidden)] pub request_poll: bool,
@@ -141,7 +141,7 @@ pub struct Tx {
     #[doc(hidden)] pub button: crate::PointerButton,
     /// Whether any mouse button was held down anywhere in the window ([`Tx::pressing`]).
     #[doc(hidden)] pub pressing: bool,
-    pub touch_tap: bool,
+    #[doc(hidden)] pub touch_tap: bool,
     /// [`Tx::press_activation`].
     #[doc(hidden)] pub press_activation: Option<PressActivation>,
     /// `Tx::press_point`.
@@ -152,7 +152,7 @@ pub struct Tx {
     #[doc(hidden)] pub key_modifier_state: crate::KeyModifierState,
     /// Per-runtime [`KeyPlatform`](crate::KeyPlatform) override (`Tx::key_platform`).
     #[doc(hidden)] pub key_platform: Option<crate::KeyPlatform>,
-    pub blur: bool,
+    #[doc(hidden)] pub blur: bool,
     /// `Tx::focus_visible`.
     #[doc(hidden)] pub focus_visible: bool,
     /// `Tx::keyboard_focus_only`.

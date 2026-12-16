@@ -317,6 +317,7 @@ impl<S: 'static> WebIsland<S> {
     /// Creates an inline web island that renders `view` into `<canvas id="canvas_id">` while
     /// sharing state `S` with its owning [`crate::App<S>`].
     pub fn new(canvas_id: impl Into<String>, view: fn(&S, &mut Cx<S>) -> El) -> Self {
+        crate::ensure_el_hooks();
         Self {
             canvas_id: canvas_id.into(),
             view,

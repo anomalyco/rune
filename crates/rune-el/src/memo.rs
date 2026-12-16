@@ -314,7 +314,7 @@ impl MemoCache {
 }
 
 
-struct Scope {
+#[doc(hidden)] pub struct Scope {
     /// Debug comparison can query the environment but never changes cache or dependency state.
     #[doc(hidden)] pub verifying: bool,
     #[doc(hidden)] pub cache: MemoCache,

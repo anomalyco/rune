@@ -495,5 +495,6 @@ mod hold_tests_wrap {
 
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) fn macos_shortcut_label(shortcut: &Shortcut, name: &str) -> Option<String> {
+    crate::ensure_el_hooks();
     macos::keycode(name).and_then(|key| layout_macos::label(key, macos::carbon_mods(shortcut)))
 }

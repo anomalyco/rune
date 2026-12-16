@@ -261,6 +261,7 @@ impl<S> Clone for MenuItem<S> {
 
 impl<S> MenuItem<S> {
     pub fn new(title: impl Into<String>, action: fn(&mut S, &mut Tx)) -> Self {
+        crate::ensure_el_hooks();
         rune_render::layers::register_layer_effects();
         Self { meta: ItemMeta::new(title.into()), kind: ItemKind::Action(MenuAction::Fn(action)) }
     }
@@ -287,6 +288,7 @@ impl<S> MenuItem<S> {
         title: impl Into<String>,
         action: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
     ) -> Self {
+        crate::ensure_el_hooks();
         rune_render::layers::register_layer_effects();
         Self {
             meta: ItemMeta::new(title.into()),

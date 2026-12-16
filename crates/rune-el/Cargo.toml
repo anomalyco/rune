@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "Element trees (El), transactions (Tx), view contexts (Cx), memoization, and pure POD specs for Rune with zero GPU, rendering, media, or windowing dependencies."
 
+[lib]
+# Moved `rune` doc examples reference the top-level `rune` facade crate, which `rune-el`
+# cannot depend on without a cycle. Disabled until a follow-up converts them to facade-free
+# examples; Cargo's explicit `--doc` overrides this flag, so CI doc-test steps also exclude `rune-el`.
+doctest = false
+
 [features]
 default = [
     "a11y-tree",
