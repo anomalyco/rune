@@ -106,6 +106,11 @@ impl Analysis {
     }
 }
 
+/// Maximum element capacity retained in reusable per-call scratch buffers (`dict_scratch`,
+/// `no_wrap_scratch`) after a call returns, bounding post-spike retention while keeping
+/// steady-state calls allocation-free.
+const MAX_RETAINED_SCRATCH_ELEMS: usize = 4_096;
+
 /// Reusable single-pass text analyzer.
 pub struct Analyzer {
     bidi: BidiResolver,
@@ -494,6 +499,7 @@ impl Analyzer {
                 }
             }
         }
+        reset_scratch(scratch);
     }
 
     fn collect_dictionary_runs(
@@ -521,6 +527,7 @@ impl Analyzer {
         if let Some((start, lang, sa)) = open {
             push_dict_run(text, start, text.len(), lang, sa, &mut self.dict_scratch, &mut self.dict_runs, &mut self.dict_bounds, segment_dict);
         }
+        reset_scratch(&mut self.dict_scratch);
     }
 
     fn resolve_bidi(&mut self, text: &str, base_dir: BaseDirection, byte_order_ltr: bool, needs_bidi: bool, out: &mut Analysis) {
@@ -563,6 +570,14 @@ impl Analyzer {
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn reset_scratch<T>(buf: &mut Vec<T>) {
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_SCRATCH_ELEMS {
+        buf.shrink_to(MAX_RETAINED_SCRATCH_ELEMS);
     }
 }
 
@@ -1063,15 +1078,19 @@ mod tests {
         let mut out = Analysis::default();
         analyzer.analyze(&ascii, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &ranges, &mut out);
         assert_eq!(soft_wrap_bytes(&ascii, &out.info), expected_ascii);
+        assert!(analyzer.no_wrap_scratch.is_empty());
+        assert!(analyzer.no_wrap_scratch.capacity() <= MAX_RETAINED_SCRATCH_ELEMS);
+
+        // Steady-state calls within `MAX_RETAINED_SCRATCH_ELEMS` reuse `no_wrap_scratch` in place.
+        let warm_ranges = &ranges[..4_000];
+        analyzer.analyze(&ascii, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), warm_ranges, &mut out);
         let nw_cap = analyzer.no_wrap_scratch.capacity();
         let nw_ptr = analyzer.no_wrap_scratch.as_ptr();
-        assert!(nw_cap >= ranges.len());
-
-        // Repeat with equal-sized input: `no_wrap_scratch` buffer is reused in place.
-        analyzer.analyze(&ascii, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &ranges, &mut out);
-        assert_eq!(soft_wrap_bytes(&ascii, &out.info), expected_ascii);
+        assert!(nw_cap >= warm_ranges.len() && nw_cap <= MAX_RETAINED_SCRATCH_ELEMS);
+        analyzer.analyze(&ascii, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), warm_ranges, &mut out);
         assert_eq!(analyzer.no_wrap_scratch.capacity(), nw_cap);
         assert_eq!(analyzer.no_wrap_scratch.as_ptr(), nw_ptr);
+        assert!(analyzer.no_wrap_scratch.is_empty());
 
         // Large multi-byte Unicode input exercising the single-pass `r_idx` cursor.
         const UNI_PAIRS: usize = 4_000;
@@ -1181,5 +1200,55 @@ mod tests {
             true
         });
         assert_eq!(analyzer.line_bounds, ja_base);
+    }
+
+    #[test]
+    fn scratch_buffers_shrink_after_spike_above_retained_cap() {
+        const SPIKE: usize = 8_192;
+        let mut text = String::with_capacity(SPIKE * 4);
+        let mut ranges = Vec::with_capacity(SPIKE);
+        let mut expected = Vec::with_capacity(SPIKE - 1);
+        for i in 0..SPIKE {
+            let base = text.len();
+            text.push_str("a b ");
+            if i > 0 {
+                expected.push(base);
+            }
+            ranges.push((base, base + 4));
+        }
+
+        let mut analyzer = Analyzer::new();
+        let mut out = Analysis::default();
+        analyzer.analyze(&text, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &ranges, &mut out);
+        assert_eq!(soft_wrap_bytes(&text, &out.info), expected);
+        assert!(analyzer.no_wrap_scratch.is_empty());
+        assert!(analyzer.no_wrap_scratch.capacity() <= MAX_RETAINED_SCRATCH_ELEMS);
+
+        // A single dictionary run yielding `SPIKE` interior breaks also bounds `dict_scratch`.
+        let dict_run = "日".repeat(SPIKE + 1);
+        let mut observed_cap = 0_usize;
+        out.clear();
+        analyzer.analyze_full_with(
+            &dict_run,
+            0,
+            BaseDirection::Ltr,
+            false,
+            LineBreakConfig::default(),
+            &[],
+            &mut out,
+            &mut |run, lang, bounds| {
+                assert_eq!(lang, "ja");
+                assert_eq!(run.len(), (SPIKE + 1) * 3);
+                for i in 1..=SPIKE {
+                    bounds.push(i * 3);
+                }
+                observed_cap = bounds.capacity();
+                true
+            },
+        );
+        assert!(observed_cap >= SPIKE);
+        assert!(analyzer.dict_scratch.is_empty());
+        assert!(analyzer.dict_scratch.capacity() <= MAX_RETAINED_SCRATCH_ELEMS);
+        assert_eq!(analyzer.dict_bounds.len(), SPIKE);
     }
 }
