@@ -95,19 +95,34 @@ impl<S: 'static> SharedCtx<S> {
                 true
             }
             MediaViewerKeyAction::StepFrames(delta) => {
+                let prev_frame = mv.playhead();
+                let next_frame = prev_frame.saturating_add(delta).max(0);
+                let settled_erase =
+                    next_frame != prev_frame && mv.settle_active_annotation_gesture();
                 let next = mv.step_playhead(delta);
                 tx.live_only();
                 if let Some(cb) = &self.on_playhead {
                     cb(state, next, tx);
                 }
+                if settled_erase
+                    && let Some(cb) = &self.on_annotation_change
+                {
+                    cb(state, tx);
+                }
                 true
             }
             MediaViewerKeyAction::SetMode(mode) => {
                 if mv.mode() != mode {
+                    let settled_erase = mv.settle_active_annotation_gesture();
                     mv.set_mode(mode);
                     tx.instant();
                     if let Some(cb) = &self.on_mode_change {
                         cb(state, mode, tx);
+                    }
+                    if settled_erase
+                        && let Some(cb) = &self.on_annotation_change
+                    {
+                        cb(state, tx);
                     }
                 }
                 true
@@ -135,35 +150,42 @@ impl<S: 'static> SharedCtx<S> {
                 }
                 true
             }
-            MediaViewerKeyAction::Undo => {
+            MediaViewerKeyAction::Undo | MediaViewerKeyAction::Redo => {
                 if self.read_only {
                     return false;
                 }
-                if mv.undo() {
-                    tx.live_only();
-                    if let Some(cb) = &self.on_annotation_change {
-                        cb(state, tx);
-                    }
+                let had_gesture = mv.phase().is_drawing() || mv.phase().is_erasing();
+                let settled = mv.settle_active_annotation_gesture();
+                let changed = if matches!(action, MediaViewerKeyAction::Undo) {
+                    mv.undo()
+                } else {
+                    mv.redo()
+                };
+                if !changed && had_gesture {
+                    mv.sync_live_shapes();
                 }
-                true
-            }
-            MediaViewerKeyAction::Redo => {
-                if self.read_only {
-                    return false;
-                }
-                if mv.redo() {
+                if settled || changed || had_gesture {
                     tx.live_only();
-                    if let Some(cb) = &self.on_annotation_change {
-                        cb(state, tx);
-                    }
+                }
+                if (settled || changed)
+                    && let Some(cb) = &self.on_annotation_change
+                {
+                    cb(state, tx);
                 }
                 true
             }
             MediaViewerKeyAction::Escape => {
                 if !matches!(mv.phase(), MediaViewerPhase::Idle) {
+                    let prev_wipe = mv.wipe_position();
                     let cancelled = mv.cancel_interaction(tx);
+                    let next_wipe = mv.wipe_position();
                     if cancelled {
                         tx.announce("Cancelled viewer gesture", LiveRegion::Polite);
+                        if (next_wipe - prev_wipe).abs() > f32::EPSILON
+                            && let Some(cb) = &self.on_wipe_change
+                        {
+                            cb(state, next_wipe, tx);
+                        }
                     }
                     true
                 } else if mv.camera().zoom > 1.0 {
