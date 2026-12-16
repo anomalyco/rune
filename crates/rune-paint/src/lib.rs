@@ -16,6 +16,8 @@ mod f16;
 mod homography;
 mod instance;
 mod layer;
+#[doc(hidden)]
+pub mod needs_gpu;
 mod place;
 pub mod shader_consts;
 pub mod shader_spec;

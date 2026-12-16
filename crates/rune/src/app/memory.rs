@@ -64,37 +64,7 @@ impl SurfaceConfigSummary {
     }
 }
 
-/// Per-island CPU heap memory estimate (in bytes), excluding shared font collections.
-///
-/// Values are order-of-magnitude estimates derived from the island's live retained tree, layout
-/// and virtual-list arenas, paint/interaction tables, shaped text caches, and CPU glyph atlas.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct RuntimeMemory {
-    /// Retained element tree arenas, node tables, paths, keys, boxes, and deduplicated handlers.
-    pub retained_tree_bytes: u64,
-    /// Taffy layout storage, commit apply scratch, layout-read tables, and mounted/parked virtuals.
-    pub layout_bytes: u64,
-    /// Paint instance/mark buffers, paint scratch/keep, hit-test/motion/scroll tables, animation
-    /// scene, and CPU image backing pages.
-    pub paint_interaction_bytes: u64,
-    /// Per-instance shaped text caches, glyph/icon caches, and private font metadata (excluding
-    /// shared font collections reported in [`SharedIslandMemory::font_collection_bytes`]).
-    pub text_caches_bytes: u64,
-    /// CPU glyph mask atlas shadow pages, sparse masks, and CPU Windfoil outline texels.
-    pub cpu_glyph_atlas_bytes: u64,
-}
-
-impl RuntimeMemory {
-    /// Total estimated per-island CPU heap bytes across all five buckets.
-    #[inline]
-    pub const fn total_bytes(&self) -> u64 {
-        self.retained_tree_bytes
-            .saturating_add(self.layout_bytes)
-            .saturating_add(self.paint_interaction_bytes)
-            .saturating_add(self.text_caches_bytes)
-            .saturating_add(self.cpu_glyph_atlas_bytes)
-    }
-}
+pub use rune_el::runtime_pods::app::RuntimeMemory;
 
 /// Which backing resources an island currently shares with sibling islands of the same app.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

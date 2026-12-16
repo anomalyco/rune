@@ -74,7 +74,7 @@ impl GpuFallback {
 }
 
 /// Default HTML attribute name emitted for [`El::test_id`](crate::El::test_id).
-pub(crate) const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
+pub(crate) use rune_core::runtime_pods::app::DEFAULT_TEST_ID_ATTRIBUTE;
 
 /// Default idle delay before a Chromium WebGPU canvas reconfigures its swapchain to release spare
 /// swap-chain buffers back down to a single backing texture ([`App::web_idle_surface_reconfigure`]).

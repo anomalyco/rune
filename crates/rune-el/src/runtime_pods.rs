@@ -5,7 +5,7 @@
 
 pub mod titlebar;
 
-/// App configuration normalization helpers.
+/// App configuration normalization helpers and pure memory PODs.
 pub mod app {
     /// Normalizes a wheel-notch scroll distance (window points per line/notch): positive finite
     /// values override the platform default; zero, negative, NaN, and infinite values normalize
@@ -24,6 +24,38 @@ pub mod app {
             fps.max(1.0)
         } else {
             0.0
+        }
+    }
+
+    /// Per-island CPU heap memory estimate (in bytes), excluding shared font collections.
+    ///
+    /// Values are order-of-magnitude estimates derived from the island's live retained tree, layout
+    /// and virtual-list arenas, paint/interaction tables, shaped text caches, and CPU glyph atlas.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct RuntimeMemory {
+        /// Retained element tree arenas, node tables, paths, keys, boxes, and deduplicated handlers.
+        pub retained_tree_bytes: u64,
+        /// Taffy layout storage, commit apply scratch, layout-read tables, and mounted/parked virtuals.
+        pub layout_bytes: u64,
+        /// Paint instance/mark buffers, paint scratch/keep, hit-test/motion/scroll tables, animation
+        /// scene, and CPU image backing pages.
+        pub paint_interaction_bytes: u64,
+        /// Per-instance shaped text caches, glyph/icon caches, and private font metadata (excluding
+        /// shared font collections reported in `SharedIslandMemory::font_collection_bytes`).
+        pub text_caches_bytes: u64,
+        /// CPU glyph mask atlas shadow pages, sparse masks, and CPU Windfoil outline texels.
+        pub cpu_glyph_atlas_bytes: u64,
+    }
+
+    impl RuntimeMemory {
+        /// Total estimated per-island CPU heap bytes across all five buckets.
+        #[inline]
+        pub const fn total_bytes(&self) -> u64 {
+            self.retained_tree_bytes
+                .saturating_add(self.layout_bytes)
+                .saturating_add(self.paint_interaction_bytes)
+                .saturating_add(self.text_caches_bytes)
+                .saturating_add(self.cpu_glyph_atlas_bytes)
         }
     }
 }
@@ -228,6 +260,154 @@ pub mod input {
     }
 }
 
+/// Window minimize-request state machine and transition types.
+pub mod minimize {
+    use rune_core::machine::Effects;
+
+    /// A minimize the app asked for, and one a hidden poll holds for the show in the same turn.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum Minimize {
+        /// Nothing asked.
+        #[default]
+        None,
+        /// Asked; a shell minimizes at its next step.
+        Asked,
+        /// A hidden poll in a show turn took the ask out of the shell's hands for its own shell,
+        /// and holds it for after. `field` is what is in the field meanwhile: an ask that arrived
+        /// while that shell ran (a pop-up's callback, say), which the shell takes first.
+        #[cfg(not(target_arch = "wasm32"))]
+        Held { field: bool },
+    }
+
+    /// What became of a minimize.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MinimizeEvent {
+        /// `Tx::minimize`, `AppHandle::minimize`, or the standard minimize key.
+        Asked,
+        /// A poll of a hidden window, in a turn that shows it: it holds the ask for after its
+        /// shell.
+        #[cfg(not(target_arch = "wasm32"))]
+        HeldForShow,
+        /// That poll's shell is done: the ask it held is due again.
+        #[cfg(not(target_arch = "wasm32"))]
+        Returned,
+        /// A shell took what waits.
+        #[cfg(not(target_arch = "wasm32"))]
+        Taken,
+        /// The window hid or closed: it takes what waits back out.
+        Lost,
+    }
+
+    /// What a transition asks for.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MinimizeEffect {
+        /// Minimize the window now (`Host::minimize`).
+        #[cfg(not(target_arch = "wasm32"))]
+        Minimize,
+    }
+
+    impl Minimize {
+        /// Whether an ask waits at all, held or not.
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn latched(self) -> bool {
+            !matches!(self, Minimize::None)
+        }
+
+        /// What waits for a shell now, dev's `minimize_request`. An ask a hidden poll holds is out
+        /// of it until that poll's shell is done.
+        pub fn field(self) -> bool {
+            match self {
+                Minimize::None => false,
+                Minimize::Asked => true,
+                #[cfg(not(target_arch = "wasm32"))]
+                Minimize::Held { field } => field,
+            }
+        }
+
+        /// Steps the minimize state machine, returning whether this shell carries it out now.
+        pub fn apply(&mut self, event: MinimizeEvent) -> bool {
+            let effects = step(self, event);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                effects
+                    .into_iter()
+                    .any(|effect| effect == MinimizeEffect::Minimize)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = effects;
+                false
+            }
+        }
+    }
+
+    /// The one transition. An ask latches in the field. A hidden poll in a show turn takes it and
+    /// holds it across its own shell, so that shell takes only what arrives meanwhile; when it
+    /// returns the held ask is due again, and the shell after the show takes it once. Hiding or
+    /// closing takes what waits back out.
+    pub fn step(state: &mut Minimize, event: MinimizeEvent) -> Effects<MinimizeEffect> {
+        use Minimize as M;
+        use MinimizeEvent as E;
+        match (*state, event) {
+            (M::None, E::Asked) => {
+                *state = M::Asked;
+                Effects::none()
+            }
+            (M::None, _) => Effects::none(),
+            (M::Asked, E::Asked) => Effects::none(),
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Asked, E::HeldForShow) => {
+                *state = M::Held { field: false };
+                Effects::none()
+            }
+            // A second poll in the turn would take the field again, and hold what it finds.
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Held { field: true }, E::HeldForShow) => {
+                *state = M::Held { field: false };
+                Effects::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Held { field: false }, E::HeldForShow) => {
+                *state = M::None;
+                Effects::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Held { .. }, E::Asked) => {
+                *state = M::Held { field: true };
+                Effects::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Asked, E::Taken) => {
+                *state = M::None;
+                Effects::one(MinimizeEffect::Minimize)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Held { field: true }, E::Taken) => {
+                *state = M::Held { field: false };
+                Effects::one(MinimizeEffect::Minimize)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Held { field: false }, E::Taken) => Effects::none(),
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Held { .. }, E::Returned) => {
+                *state = M::Asked;
+                Effects::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Asked, E::Returned) => Effects::none(),
+            (M::Asked, E::Lost) => {
+                *state = M::None;
+                Effects::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (M::Held { .. }, E::Lost) => {
+                *state = M::Held { field: false };
+                Effects::none()
+            }
+        }
+    }
+}
+
 /// Native-menu string normalization helpers.
 pub mod native_menu {
     /// Normalizes an optional app-menu title (`App::app_menu_title` /
@@ -249,4 +429,35 @@ pub mod overlay {
     pub fn contains(rect: [f32; 4], x: f32, y: f32) -> bool {
         x >= rect[0] && y >= rect[1] && x < rect[2] && y < rect[3]
     }
+}
+
+/// Headless quit-cleanup status POD.
+pub mod quit {
+    /// Phase of `App::on_quit_cleanup` observed on a headless `Runtime` via
+    /// `Runtime::quit_cleanup_status`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum QuitCleanupStatus {
+        /// No quit cleanup phase has started (the app is still running, quit was deferred, no
+        /// `on_quit_cleanup` hook was registered, or `QuitReason::SessionEnd` skipped cleanup up
+        /// front).
+        #[default]
+        Idle,
+        /// `on_quit_cleanup` ran and its `QuitCleanup` token is still outstanding before the
+        /// configured timeout expires on the runtime clock.
+        Waiting,
+        /// The `QuitCleanup` token finished (via `QuitCleanup::finish` or `Drop`) before the
+        /// timeout expired.
+        Completed,
+        /// The configured `on_quit_cleanup` timeout expired on the runtime clock before the
+        /// `QuitCleanup` token completed.
+        TimedOut,
+        /// An in-progress interactive cleanup phase was cut short by `QuitReason::SessionEnd`.
+        SessionEnd,
+    }
+}
+
+/// Window-spec normalization re-exports.
+pub mod window {
+    pub use crate::window::limits::normalize_represented_file;
 }

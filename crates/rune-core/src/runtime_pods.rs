@@ -151,3 +151,25 @@ pub mod text_scale {
         (scale.is_finite() && scale > 0.0).then(|| scale.clamp(MIN, MAX))
     }
 }
+
+/// Application default constants.
+pub mod app {
+    /// Default HTML attribute name emitted for `El::test_id`.
+    pub const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
+}
+
+/// Frame-pacing constants for surfaces without a display link.
+pub mod pacing {
+    use std::time::Duration;
+
+    /// Motion's frame interval when no display link paces a surface.
+    pub const TIMER_FRAME: Duration = Duration::from_micros(16_667);
+}
+
+/// Window idle-rest timeout constants.
+pub mod rest {
+    use std::time::Duration;
+
+    /// How long a window or overlay draws nothing before it gives back what its screen doesn't use.
+    pub const REST_AFTER: Duration = Duration::from_secs(2);
+}

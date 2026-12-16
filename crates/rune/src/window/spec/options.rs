@@ -665,7 +665,7 @@ pub(crate) fn sanitize_aspect_ratio(ratio: Option<(f32, f32)>) -> Option<(f32, f
 /// Normalizes a represented-file path so empty paths clear the represented file, matching AppKit's
 /// `NSWindow.representedFilename = ""` semantics.
 pub(crate) fn normalize_represented_file(path: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
-    path.filter(|p| !p.as_os_str().is_empty())
+    rune_el::runtime_pods::window::normalize_represented_file(path)
 }
 
 /// Normalizes a per-window desktop application id: trims surrounding whitespace and turns empty
