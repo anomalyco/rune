@@ -19,7 +19,7 @@ pub(super) use hair::render as hairline;
 #[cfg(test)]
 pub(super) use raster::{fill_quad_edges, fill_triangles};
 #[cfg(test)]
-pub(super) use tess::stroke;
+pub(super) use tess::{Mesh, stroke};
 use rune_svg::{Join, Transform};
 
 /// Reusable thread-local scratch buffers for convex path fills, hairlines, and stroke meshes.
@@ -310,12 +310,15 @@ pub(super) fn direction(path: &[El]) -> Option<i32> {
 
 /// `Convexicator::IsConcaveBySign`: the direction's signs flip more than three times.
 fn concave_by_sign(path: &[El]) -> bool {
-    if path.iter().map(|el| el.points().len as usize).sum::<usize>() <= 3 {
+    if path.iter().map(|el| el.points().as_slice().len()).sum::<usize>() <= 3 {
         return false;
     }
+    let mut iter = path.iter().flat_map(El::points);
+    let Some(first) = iter.next() else {
+        return false;
+    };
     let (mut dxes, mut dyes, mut last_sx, mut last_sy) = (0, 0, 2, 2);
-    let mut first: Option<V> = None;
-    let mut cur = V::default();
+    let mut cur = first;
     let mut step = |q: V| {
         let v = q - cur;
         if v.x != 0.0 || v.y != 0.0 {
@@ -333,17 +336,7 @@ fn concave_by_sign(path: &[El]) -> bool {
         cur = q;
         false
     };
-    for el in path {
-        for &q in el.points().as_slice() {
-            if first.is_none() {
-                first = Some(q);
-                cur = q;
-            } else if step(q) {
-                return true;
-            }
-        }
-    }
-    first.is_some_and(step)
+    iter.any(&mut step) || step(first)
 }
 
 /// `Convexicator`, for one contour: `first_dir` 1 clockwise, -1 counter, 0 unknown.

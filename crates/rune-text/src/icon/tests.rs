@@ -850,4 +850,30 @@ fn optimized_ganesh_ops_and_raster_match_reference_bit_for_bit() {
         assert_eq!(cov[0], 0);
         assert!((126..=129).contains(&cov[(px as usize / 2) * px as usize + (px as usize / 2)]));
     }
+
+    // Degenerate butt-stroke quad whose short edges underflow to zero in `f32` must fall back to
+    // the full canvas and exact scalar `inside_quad` (pixel (50, 50) == 128).
+    let degen_els = [convex::El::Move(convex::V::new(0.0, 0.0)), convex::El::Line(convex::V::new(-0.000001, 0.000001))];
+    let degen_op = area::op(&area::Shape::Path(&degen_els), Transform::IDENTITY, Some(&pen(128.0, Cap::Butt, Join::Miter)));
+    assert!(matches!(degen_op, area::Op::Quad(_)));
+    let dpx = 64u32;
+    let want_degen = ref_op_render(&degen_op, dpx);
+    assert_eq!(want_degen[50 * dpx as usize + 50], 128);
+    let mut got_degen = vec![0xAAu8; (dpx * dpx) as usize];
+    assert_eq!(degen_op.render(dpx, &mut got_degen), Some([0, 0, dpx, dpx]));
+    assert_eq!(got_degen, want_degen, "degenerate quad must match scalar reference bit-for-bit");
+
+    // Exact 0-ULP barycentric division: `1644167119 / 3288334336` must quantize to 128 (not 127).
+    let ulp_mesh = convex::Mesh {
+        pts: vec![
+            convex::V::new(-1063.0 / 256.0, -106063.0 / 256.0),
+            convex::V::new(11481.0 / 256.0, -106063.0 / 256.0),
+            convex::V::new(-1062.0 / 256.0, 156081.0 / 256.0),
+        ],
+        coverage: vec![1.0, 0.0, 0.0],
+        indices: vec![0, 1, 2],
+    };
+    let mut ulp_out = [0u8; 1];
+    assert_eq!(convex::fill_triangles(&ulp_mesh, [0.0, 0.0], 1, &mut ulp_out), Some([0, 0, 1, 1]));
+    assert_eq!(ulp_out[0], 128);
 }

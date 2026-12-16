@@ -752,14 +752,16 @@ fn steady_state_animation_reuses_scratch_and_shrinks_to_zero_on_idle() {
     assert!(warm_bytes > 0, "expected nonzero retained TLS scratch after warmup");
     let warm_snap = area::scratch_snapshot();
     assert!(
-        warm_snap.iter().filter(|&&(_, cap)| cap > 0).count() >= 18,
-        "expected pooled scratch vectors to be populated, got {warm_snap:?}"
+        warm_snap.iter().filter(|&&(_, cap)| cap > 0).count() >= 22,
+        "expected pooled TLS scratch vectors (including tess ring/candidate buffers) to be populated, got {warm_snap:?}"
     );
     let buf_snap = (buf.as_ptr(), buf.capacity());
     let acc_snap = (acc.as_ptr(), acc.capacity());
 
-    // Steady-state 32 frames: every pooled TLS pointer/capacity and frame scratch stays unchanged,
-    // and reused poisoned `buf` never leaks stale bytes outside dirty rects.
+    // Steady-state 32 frames: every pooled `rune-text` TLS scratch buffer and frame scratch keeps
+    // its pointer and capacity (non-convex paths still delegate to `rune-svg::aaa::fill`, which
+    // owns its own internal vectors), and reused poisoned `buf` never leaks stale bytes outside
+    // dirty rects.
     for i in 0..32 {
         let t = i as f64 / 32.0;
         buf.fill(0xA5);

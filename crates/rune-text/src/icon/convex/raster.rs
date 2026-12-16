@@ -170,7 +170,7 @@ pub(super) fn rasterize<T>(
             continue;
         }
         let tri_data = prepare_tri(tri, [a, b, c]);
-        let inv_area = 1.0 / (area as f64);
+        let area_f64 = area as f64;
         let (dxa, dya, min_a) = edge_setup(b, c);
         let (dxb, dyb, min_b) = edge_setup(c, a);
         let (dxc, dyc, min_c) = edge_setup(a, b);
@@ -191,7 +191,7 @@ pub(super) fn rasterize<T>(
                     min_y = min_y.min(uy);
                     max_x = max_x.max(ux + 1);
                     max_y = max_y.max(uy + 1);
-                    let w = [wa as f64 * inv_area, wb as f64 * inv_area, wc as f64 * inv_area];
+                    let w = [wa as f64 / area_f64, wb as f64 / area_f64, wc as f64 / area_f64];
                     let cov = shade(tri, w, &tri_data).clamp(0.0, 1.0);
                     let d = &mut acc[row + ux];
                     *d = cov + *d * (1.0 - cov);

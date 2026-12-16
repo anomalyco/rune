@@ -119,7 +119,7 @@ pub(super) fn scratch_snapshot() -> Vec<(usize, usize)> {
     use super::convex::push_vec_snap;
     ICON_SCRATCH.with(|cell| {
         let s = cell.borrow();
-        let mut out = Vec::with_capacity(28);
+        let mut out = Vec::with_capacity(32);
         push_vec_snap(&s.els, &mut out);
         push_vec_snap(&s.mask, &mut out);
         s.convex.push_snapshot(&mut out);
@@ -349,26 +349,23 @@ impl Op {
         if n == 0 || out.len() < n.checked_mul(n)? {
             return None;
         }
+        let quad_eq = match self {
+            Op::Quad(quad) => quad_edges(quad),
+            _ => None,
+        };
         let rect = match self {
             Op::Rect { outer, .. } => clamp_rect(outer[0].x, outer[0].y, outer[1].x, outer[1].y, 0.5, px),
             Op::StrokeRect { outside, hw, .. } => clamp_rect(outside[0].x, outside[0].y, outside[1].x, outside[1].y, 1.0 - hw.min(0.5), px),
-            Op::Quad(quad) => {
-                if quad.iter().any(|p| p.x.is_nan() || p.y.is_nan()) {
-                    Some([0, 0, px, px])
-                } else {
-                    let (lo, hi) = bounds(quad);
-                    // A 90-degree rotated corner can extend up to `0.5 * sqrt(2)` past its AABB.
-                    clamp_rect(lo.x, lo.y, hi.x, hi.y, 1.0, px)
-                }
+            Op::Quad(quad) if quad_eq.is_some() => {
+                let (lo, hi) = bounds(quad);
+                // Every verified corner has `sin(theta) >= 0.9`, so `ramp > 0` stays within 1 px.
+                clamp_rect(lo.x, lo.y, hi.x, hi.y, 1.0, px)
             }
+            Op::Quad(_) => Some([0, 0, px, px]),
             Op::Round { outer, .. } => clamp_rect(outer.lo.x, outer.lo.y, outer.hi.x, outer.hi.y, 0.5, px),
             Op::Hairline(_) | Op::Path | Op::ConvexStroke => None,
         }?;
         let [x0, y0, x1, y1] = rect.map(|v| v as usize);
-        let quad_eq = match self {
-            Op::Quad(quad) => Some(quad_edges(quad)),
-            _ => None,
-        };
         let stroke_params = match self {
             Op::StrokeRect { hw, .. } => {
                 let inset = hw.min(0.5);
@@ -402,14 +399,10 @@ impl Op {
                         });
                         full * a.min(b)
                     }
-                    Op::Quad(_) => {
-                        let (wind, edges) = quad_eq.unwrap_or((1.0, [(Point::ZERO, 0.0, 0.0, 1.0); 4]));
-                        let mut dist = f32::MAX;
-                        for (a, dx, dy, len) in edges {
-                            dist = dist.min(wind * (dx * (q.y - a.y) - dy * (q.x - a.x)) / len);
-                        }
-                        ramp(dist)
-                    }
+                    Op::Quad(quad) => ramp(match quad_eq {
+                        Some((wind, edges)) => edges.into_iter().fold(f32::MAX, |d, (a, dx, dy, len)| d.min(wind * (dx * (q.y - a.y) - dy * (q.x - a.x)) / len)),
+                        None => inside_quad(quad, q),
+                    }),
                     Op::Round { outer, inner } => ramp(outer.inside(q)) * inner.map_or(1.0, |r| ramp(-r.inside(q))),
                     Op::Hairline(_) | Op::Path | Op::ConvexStroke => 0.0,
                 };
@@ -421,12 +414,8 @@ impl Op {
 }
 
 fn clamp_rect(min_x: f32, min_y: f32, max_x: f32, max_y: f32, pad: f32, px: u32) -> Option<[u32; 4]> {
-    if px == 0 {
-        return None;
-    }
-    if min_x.is_nan() || min_y.is_nan() || max_x.is_nan() || max_y.is_nan() || pad.is_nan() {
-        return Some([0, 0, px, px]);
-    }
+    if px == 0 { return None; }
+    if min_x.is_nan() || min_y.is_nan() || max_x.is_nan() || max_y.is_nan() || pad.is_nan() { return Some([0, 0, px, px]); }
     let limit = px as f64;
     let pad = pad as f64;
     let x0 = (min_x as f64 - pad).floor().clamp(0.0, limit) as u32;
@@ -465,18 +454,41 @@ fn inside_rect([lo, hi]: &[Point; 2], q: Point) -> f32 {
     (q.x - lo.x).min(hi.x - q.x).min(q.y - lo.y).min(hi.y - q.y)
 }
 
-/// Precomputes winding and the 4 edge vectors + lengths for a convex quad once per op so the
-/// scanline loop avoids `4 × hypot` per pixel. Keeping `(dx, dy)` separate from the per-pixel
-/// division preserves identical `f32` rounding to the unhoisted signed-distance formula.
-fn quad_edges(quad: &[Point; 4]) -> (f32, [(Point, f32, f32, f32); 4]) {
+/// Precomputes winding and 4 edge vectors + lengths for a well-conditioned convex quad once per op
+/// (hoisting `4 × hypot` while keeping `/ len` per pixel for exact rounding). Returns `None` for
+/// non-finite, zero/sub-epsilon edge, or collinear/nearly-collinear quads so callers use the full
+/// canvas and scalar [`inside_quad`].
+fn quad_edges(quad: &[Point; 4]) -> Option<(f32, [(Point, f32, f32, f32); 4])> {
     let (a, b, c) = (quad[0], quad[1], quad[2]);
-    let wind = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).signum();
+    let cross0 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if quad.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) || !cross0.is_finite() || cross0 == 0.0 {
+        return None;
+    }
+    let wind = cross0.signum();
     let edges = std::array::from_fn(|i| {
         let (p0, p1) = (quad[i], quad[(i + 1) % 4]);
         let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
-        (p0, dx, dy, dx.hypot(dy).max(1e-6))
+        (p0, dx, dy, dx.hypot(dy))
     });
-    (wind, edges)
+    for i in 0..4 {
+        let (_, dx0, dy0, l0) = edges[i];
+        let (_, dx1, dy1, l1) = edges[(i + 1) % 4];
+        let (corner, prod) = (wind * (dx0 * dy1 - dy0 * dx1), l0 * l1);
+        if !l0.is_finite() || l0 < 1e-6 || !corner.is_finite() || !prod.is_finite() || corner < 0.9 * prod {
+            return None;
+        }
+    }
+    Some((wind, edges))
+}
+
+/// Exact scalar signed distance inside a convex quad's nearest edge (fallback for degenerate quads).
+fn inside_quad(quad: &[Point; 4], q: Point) -> f32 {
+    let (a, b, c) = (quad[0], quad[1], quad[2]);
+    let wind = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).signum();
+    (0..4).fold(f32::MAX, |m, i| {
+        let (a, b) = (quad[i], quad[(i + 1) % 4]);
+        m.min(wind * ((b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)) / (b.x - a.x).hypot(b.y - a.y).max(1e-6))
+    })
 }
 
 /// Covers `out` (`px` × `px`, cleared first) with `shape` under `ctm` as Skia's analytic scan

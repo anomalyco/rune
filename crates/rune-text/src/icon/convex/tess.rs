@@ -59,6 +59,10 @@ pub(super) struct TessScratch {
     flat: Vec<V>,
     outer: Ring,
     outer_aa: Ring,
+    ring_cur: Ring,
+    ring_next: Ring,
+    cands: Vec<ring::Candidate>,
+    dst: Vec<usize>,
 }
 
 impl TessScratch {
@@ -70,6 +74,10 @@ impl TessScratch {
         super::shrink_vec(&mut self.flat, max_cap);
         super::shrink_vec(&mut self.outer.0, max_cap);
         super::shrink_vec(&mut self.outer_aa.0, max_cap);
+        super::shrink_vec(&mut self.ring_cur.0, max_cap);
+        super::shrink_vec(&mut self.ring_next.0, max_cap);
+        super::shrink_vec(&mut self.cands, max_cap);
+        super::shrink_vec(&mut self.dst, max_cap);
     }
 
     #[cfg(test)]
@@ -81,6 +89,10 @@ impl TessScratch {
             + super::cap_bytes(&self.flat)
             + super::cap_bytes(&self.outer.0)
             + super::cap_bytes(&self.outer_aa.0)
+            + super::cap_bytes(&self.ring_cur.0)
+            + super::cap_bytes(&self.ring_next.0)
+            + super::cap_bytes(&self.cands)
+            + super::cap_bytes(&self.dst)
     }
 
     #[cfg(test)]
@@ -92,6 +104,10 @@ impl TessScratch {
         super::push_vec_snap(&self.flat, out);
         super::push_vec_snap(&self.outer.0, out);
         super::push_vec_snap(&self.outer_aa.0, out);
+        super::push_vec_snap(&self.ring_cur.0, out);
+        super::push_vec_snap(&self.ring_next.0, out);
+        super::push_vec_snap(&self.cands, out);
+        super::push_vec_snap(&self.dst, out);
     }
 }
 
@@ -144,6 +160,10 @@ pub(super) fn stroke_into(
     work.flat.clear();
     work.outer.0.clear();
     work.outer_aa.0.clear();
+    work.ring_cur.0.clear();
+    work.ring_next.0.clear();
+    work.cands.clear();
+    work.dst.clear();
     let mut t = Tess {
         pts: std::mem::take(&mut out.pts),
         coverage: std::mem::take(&mut out.coverage),
@@ -158,16 +178,16 @@ pub(super) fn stroke_into(
         accum_error: 0.0,
         flat: std::mem::take(&mut work.flat),
     };
-    let ok = if let Some(initial) = t.extract(path, ctm, conic_buf) {
+    let ok = if t.extract(path, ctm, conic_buf, &mut work.ring_cur) {
         let w = scale * width;
-        t.outer_ring(&initial, w / 2.0 - AA_RADIUS, 1.0, &mut work.outer);
+        t.outer_ring(&work.ring_cur, w / 2.0 - AA_RADIUS, 1.0, &mut work.outer);
         t.init_ring(&mut work.outer);
         t.outer_ring(&work.outer, AA_RADIUS * 2.0, 0.0, &mut work.outer_aa);
         t.bisectors.clear();
-        if initial.0.len() > 2 {
+        if work.ring_cur.0.len() > 2 {
             let depth = w / 2.0 - AA_RADIUS;
-            if let Some(inset) = t.inset_rings(initial, 0.0, 1.0, depth, 1.0) {
-                t.inset_rings(inset, depth, 1.0, depth + AA_RADIUS * 2.0, 0.0);
+            if t.inset_rings(&mut work.ring_cur, &mut work.ring_next, &mut work.cands, &mut work.dst, 0.0, 1.0, depth, 1.0) {
+                t.inset_rings(&mut work.ring_cur, &mut work.ring_next, &mut work.cands, &mut work.dst, depth, 1.0, depth + AA_RADIUS * 2.0, 0.0);
             }
         }
         true
@@ -277,7 +297,7 @@ impl Tess {
     }
 
     /// `extractFromPath`: the polygon, its normals and bisectors, and the initial ring.
-    fn extract(&mut self, path: &[El], ctm: Transform, conic_buf: &mut Vec<V>) -> Option<Ring> {
+    fn extract(&mut self, path: &[El], ctm: Transform, conic_buf: &mut Vec<V>, initial: &mut Ring) -> bool {
         let map = |p: V| map(ctm, p);
         let (mut start, mut cur) = (V::new(0.0, 0.0), V::new(0.0, 0.0));
         let mut open = false;
@@ -340,7 +360,7 @@ impl Tess {
             self.line_to(start, Curve::Sharp);
         }
         if self.pts.len() < 2 {
-            return None;
+            return false;
         }
         if duplicate(self.pts[self.pts.len() - 1], self.pts[0]) {
             self.pop_last();
@@ -373,10 +393,11 @@ impl Tess {
                 self.bisectors.clear();
                 self.bisectors.resize(2, V::new(0.0, 0.0));
             }
-            _ => return None,
+            _ => return false,
         }
-        let ring = (0..self.pts.len()).map(|i| RingPt { norm: self.norms[i], bisector: self.bisectors[i], index: i, orig_edge: i }).collect();
-        Some(Ring(ring))
+        initial.0.clear();
+        initial.0.extend((0..self.pts.len()).map(|i| RingPt { norm: self.norms[i], bisector: self.bisectors[i], index: i, orig_edge: i }));
+        true
     }
 
     fn compute_normals(&mut self) {
