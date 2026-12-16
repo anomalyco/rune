@@ -617,6 +617,7 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     // 4. Mid-growth transition (active spring `row_dy`/`row_h`/`row_mask` on one runtime vs
     //    settled on the other) must STILL produce byte-for-byte identical snapshot JSON.
     let mut rt_growing = make(SHORT_SECRET);
+    rt_growing.update(|s, _| s.after_h = 24.0);
     let _ = rt_growing.frame(0.0);
     rt_growing.update(|s, _| s.multi = TextEdit::new(MULTI_LONG).secure().revealed(true));
     let _ = rt_growing.frame(1.0 / 60.0);

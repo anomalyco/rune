@@ -68,7 +68,8 @@ fn zero_atlas_rasterization_and_geometry_hit_clip_rounded_parity() {
                 text_input(&s.edit, TextStyle::new(14.0, 400.0))
                     .key("editor")
                     .size(200.0, 32.0)
-                    .fill(Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 }),
+                    .fill(Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 })
+                    .on_edit(|st: &mut State| &mut st.edit),
             )
             .child(
                 col()
@@ -307,6 +308,9 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     let mut fresh = Runtime::new(State { count: 0 }, view, (220.0, 120.0), Env::new(true, 1.0));
 
     assert!(!rt.frame(0.0));
+    // Prime `fresh` with the same initial `count = 0` frame so both runtimes share identical
+    // glyph-atlas allocation history before comparing rebuilt GPU instances for `count = 42`.
+    assert!(!fresh.frame(0.0));
     assert!(!rt.core().instances.is_empty());
     assert!(!rt.core().paint.keep.off_once);
     assert!(!rt.core().paint.fast.headless_geom_only);
@@ -329,8 +333,14 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     assert_eq!(instance_bytes(&rt.core().instances), gpu_bytes0);
 
     // Mutating step_headless runs geometry-only build(), invalidating PaintKeep for GPU recovery.
-    rt.update(|s, _| s.count = 42);
-    fresh.update(|s, _| s.count = 42);
+    rt.update(|s, tx| {
+        s.count = 42;
+        tx.instant();
+    });
+    fresh.update(|s, tx| {
+        s.count = 42;
+        tx.instant();
+    });
     assert!(rt.step_headless(DT));
     assert!(rt.core().instances.is_empty());
     assert!(rt.core().paint.keep.off_once);

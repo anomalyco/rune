@@ -3,7 +3,13 @@
 //! and atlas-replacement page-epoch stamp invalidation.
 
 use super::tests::{font_px, instance_bytes};
+use crate::render::Instance;
 use crate::{Align, Color, Cx, El, Env, Live, Runtime, ScrollSpec, Side, col, el, text};
+
+fn fill_matches(inst: &Instance, color: Color, srgb_blend: bool) -> bool {
+    let want = if srgb_blend { color.premul_srgb(1.0) } else { color.premul(1.0) };
+    (0..4).all(|k| (inst.fill[k] - want[k]).abs() < 0.01)
+}
 
 #[test]
 fn paint_rect_at_scale_zero_side_table_growth_and_preserves_live_scratch() {
@@ -207,10 +213,11 @@ fn paint_rect_at_scale_scroll_clip_in_scroll_exercises_saved_scroll_drawn_withou
     );
     // Scroll viewport at [10, 10, 180, 100] scaled 2x clamps rounded-child clip bottom to 220.0 px
     // (NOT unscaled live rect bottom 110.0 px).
+    let child_color = Color { r: 0.2, g: 0.5, b: 0.8, a: 1.0 };
     let child_inst = sparse_shot
         .instances
         .iter()
-        .find(|inst| (inst.fill[2] - 0.8).abs() < 0.05)
+        .find(|inst| fill_matches(inst, child_color, sparse_shot.srgb_blend))
         .expect("rounded-child rect must be painted");
     assert!(
         (child_inst.clip[3] - 220.0).abs() <= 1.0,
@@ -245,8 +252,9 @@ fn paint_rect_at_scale_preserves_anchored_overlay_position_and_drawn_state() {
     let shot = rt.paint_rect_at_scale([0.0, 0.0, 240.0, 220.0], 2.0).expect("scaled crop");
     assert_eq!(rt.core().paint.drawn, drawn_before, "drawn restored after above walk");
     // Popover sits below anchor-btn at 2x scale: y = (130 + 28 + 4) * 2 = 324.
+    let popover_color = Color { r: 0.9, g: 0.2, b: 0.4, a: 1.0 };
     let has_popover = shot.instances.iter().any(|inst| {
-        (inst.fill[0] - 0.9).abs() < 0.05
+        fill_matches(inst, popover_color, shot.srgb_blend)
             && (inst.rect[1] - 324.0).abs() <= 2.0
             && (inst.rect[2] - 180.0).abs() <= 2.0
     });
@@ -333,12 +341,14 @@ fn paint_rect_at_scale_does_not_cull_settled_live_w_frac_or_screen_box_subtrees(
         instance_bytes(&oracle.instances),
         "live_w_frac and screen_box subtrees must match unculled oracle bit-for-bit"
     );
+    let visible_child_color = Color { r: 0.2, g: 0.85, b: 0.4, a: 1.0 };
+    let screen_box_color = Color { r: 0.9, g: 0.3, b: 0.7, a: 1.0 };
     assert!(
-        culled.instances.iter().any(|inst| (inst.fill[1] - 0.85).abs() < 0.05),
+        culled.instances.iter().any(|inst| fill_matches(inst, visible_child_color, culled.srgb_blend)),
         "in-flow child of live_w_frac-shrunk parent must remain visible"
     );
     assert!(
-        culled.instances.iter().any(|inst| (inst.fill[0] - 0.9).abs() < 0.05 && (inst.fill[2] - 0.7).abs() < 0.05),
+        culled.instances.iter().any(|inst| fill_matches(inst, screen_box_color, culled.srgb_blend)),
         "screen_box child cancelling ancestor zoom must remain visible"
     );
 }

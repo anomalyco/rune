@@ -62,7 +62,11 @@ impl RuntimeCore {
     }
 
     fn capture_reflow_caret_inner(&mut self) {
-        if !self.tree.built || self.edit.caret_follow || self.edit.reflow_caret.is_some() {
+        if !self.tree.built
+            || self.edit.caret_follow
+            || self.edit.reflow_caret.is_some()
+            || self.scroll.scrolls.is_empty()
+        {
             return;
         }
         let Some(i) = self.focused_index() else { return };
@@ -73,7 +77,7 @@ impl RuntimeCore {
         let Some(inp) = n.input.as_deref().filter(|inp| inp.edit.focused) else {
             return;
         };
-        let Some(caret) = self.caret_rect_f64(i) else { return };
+        let mut caret_box: Option<[f64; 4]> = None;
         let mut viewports = Vec::new();
         let mut cur = Some(i);
         let mut inner_y: Option<usize> = None;
@@ -86,6 +90,13 @@ impl RuntimeCore {
             let vn = &self.tree.nodes[v];
             if vn.scroll.is_none() { continue; }
             let Some(st) = self.scroll.scrolls.get(&vn.id) else { continue };
+            let caret = if let Some(c) = caret_box {
+                c
+            } else {
+                let Some(c) = self.caret_rect_f64(i) else { return };
+                caret_box = Some(c);
+                c
+            };
             let [vx0, vy0, vx1, vy1] = self.viewport_visible_rect_f64(v);
             clip_x0 = clip_x0.max(vx0);
             clip_y0 = clip_y0.max(vy0);
