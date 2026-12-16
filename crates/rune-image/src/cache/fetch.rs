@@ -506,7 +506,7 @@ impl ImageCache {
         {
             let weak = Arc::downgrade(image.state());
             let wake = self.waker.clone();
-            wasm_bindgen_futures::spawn_local(async move {
+            rune_core::web_promise::spawn_local(async move {
                 let alive = || wanted(&weak);
                 if !alive() {
                     return;
