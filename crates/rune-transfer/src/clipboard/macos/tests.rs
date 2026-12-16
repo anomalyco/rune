@@ -576,3 +576,284 @@ fn web_urls_write_public_url_and_url_name_and_round_trip() {
     assert_eq!(file_back.files(), &files[..]);
     assert_eq!(file_back.url(), None);
 }
+
+#[test]
+fn custom_format_uti_mapping_handles_mime_params_apple_utis_and_invalid_names() {
+    assert_eq!(
+        uti::custom_format_to_uti("com.example.rune-offered-only").map(|s| s.to_string()),
+        Some("com.example.rune-offered-only".to_owned()),
+    );
+    assert_eq!(
+        uti::custom_format_to_uti("org.nspasteboard.TransientType").map(|s| s.to_string()),
+        Some("org.nspasteboard.TransientType".to_owned()),
+    );
+    assert_eq!(
+        uti::custom_format_to_uti("  com.example.rune-offered-only  ").map(|s| s.to_string()),
+        Some("com.example.rune-offered-only".to_owned()),
+    );
+    assert_eq!(
+        uti::uti_to_mime("com.example.rune-offered-only"),
+        "com.example.rune-offered-only"
+    );
+    assert_eq!(
+        uti::uti_to_mime("org.nspasteboard.TransientType"),
+        "org.nspasteboard.TransientType"
+    );
+
+    let app_uti = uti::custom_format_to_uti("application/x-my-app")
+        .expect("custom MIME maps to deterministic UTI")
+        .to_string();
+    assert!(app_uti.starts_with("dyn."), "expected dyn.* UTI, got {app_uti}");
+    assert_eq!(uti::uti_to_mime(&app_uti), "application/x-my-app");
+
+    let param_uti = uti::custom_format_to_uti("Application/X-My-App; version=2")
+        .expect("parameterized custom MIME maps to UTI")
+        .to_string();
+    assert_eq!(param_uti, app_uti);
+    assert_eq!(uti::uti_to_mime(&param_uti), "application/x-my-app");
+
+    let json_uti = uti::custom_format_to_uti("application/json")
+        .expect("registered MIME maps to system UTI")
+        .to_string();
+    assert_eq!(uti::uti_to_mime(&json_uti), "application/json");
+
+    assert_eq!(uti::uti_to_mime("public.utf8-plain-text"), MIME_TEXT_UTF8);
+    assert_eq!(uti::uti_to_mime("public.jpeg"), MIME_PNG);
+    assert_eq!(uti::uti_to_mime("public.url"), MIME_URI_LIST);
+
+    assert!(uti::custom_format_to_uti("text/plain").is_some());
+    assert!(uti::custom_format_to_uti("text/plain;charset=utf-8").is_some());
+    assert!(uti::custom_format_to_uti("text/plain; format=flowed").is_some());
+
+    for bad in [
+        "text/plain;charset=iso-8859-1",
+        "text/plain;charset=utf-16",
+        r#"text/plain; charset="ISO-8859-1""#,
+        "TEXT/PLAIN; CHARSET=latin1",
+        "",
+        "   ",
+        "bad:format:no-slash",
+        "singleword",
+        ".leading",
+        "trailing.",
+        "a..b",
+        "/sub",
+        "type/",
+        "a/b/c",
+        "bad:type/sub",
+        "-bad/sub",
+    ] {
+        assert!(
+            uti::custom_format_to_uti(bad).is_none(),
+            "invalid format name should map to None: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn custom_mime_offer_and_content_round_trip_on_pasteboard() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+
+    // Exact #8033 repro via ClipboardOffer: text + custom MIME copy atomically and round-trip.
+    let offer = ClipboardOffer::new()
+        .text("fallback")
+        .mime("application/x-my-app", b"payload".to_vec());
+    write_offer(&pb, &offer).expect("offer with text and custom MIME succeeds");
+    let back = read(&pb, true).expect("read back custom MIME offer");
+    assert_eq!(back.text(), "fallback");
+    assert!(back.offered_types().iter().any(|t| t == "application/x-my-app"));
+    assert!(available_formats(&pb).iter().any(|t| t == "application/x-my-app"));
+    assert_eq!(
+        read_format(&pb, "application/x-my-app").as_deref(),
+        Some(b"payload".as_slice())
+    );
+    assert_eq!(
+        read_format(&pb, "Application/X-My-App; version=2").as_deref(),
+        Some(b"payload".as_slice())
+    );
+
+    // Same custom MIME flow through ClipboardContent::with_type.
+    let content = ClipboardContent::new("content-fallback")
+        .with_type("application/x-my-app", b"content-payload".to_vec());
+    write(&pb, &content).expect("content with text and custom MIME succeeds");
+    let back_content = read(&pb, true).expect("read back custom MIME content");
+    assert_eq!(back_content.text(), "content-fallback");
+    assert!(available_formats(&pb).iter().any(|t| t == "application/x-my-app"));
+    assert_eq!(
+        read_format(&pb, "application/x-my-app").as_deref(),
+        Some(b"content-payload".as_slice())
+    );
+
+    // Parameterized MIME written on offer strips params and normalizes to lowercase MIME.
+    let param_offer = ClipboardOffer::new()
+        .text("param-fallback")
+        .mime("Application/X-My-App;version=2", b"v2-payload".to_vec());
+    write_offer(&pb, &param_offer).expect("parameterized custom MIME succeeds");
+    assert!(available_formats(&pb).iter().any(|t| t == "application/x-my-app"));
+    assert_eq!(
+        read_format(&pb, "application/x-my-app").as_deref(),
+        Some(b"v2-payload".as_slice())
+    );
+    assert_eq!(
+        read_format(&pb, "Application/X-My-App; version=2").as_deref(),
+        Some(b"v2-payload".as_slice())
+    );
+
+    // External app's dyn.* UTI with a different supertype (public.content vs public.data) still
+    // resolves through available_formats and read_format's pb.types() scan fallback.
+    let ext_mime = "application/x-external-supertype";
+    let our_uti = uti::custom_format_to_uti(ext_mime).expect("public.data dyn UTI");
+    let ext_uti = uti::mime_to_uti_conforming_to(ext_mime, Some("public.content"))
+        .expect("public.content dyn UTI");
+    assert_ne!(
+        ext_uti.to_string(),
+        our_uti.to_string(),
+        "different supertype must produce a distinct dyn.* UTI"
+    );
+    set_pb_data(&pb, &ext_uti.to_string(), b"external-payload");
+    assert!(available_formats(&pb).iter().any(|t| t == ext_mime));
+    assert_eq!(
+        read_format(&pb, ext_mime).as_deref(),
+        Some(b"external-payload".as_slice())
+    );
+    assert_eq!(
+        read_format(&pb, "Application/X-External-Supertype; version=1").as_deref(),
+        Some(b"external-payload".as_slice())
+    );
+}
+
+#[test]
+fn custom_mime_partial_skip_and_total_refusal_preserve_valid_formats() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+
+    let partial_offer = ClipboardOffer::new()
+        .text("kept")
+        .mime("bad:format:no-slash", b"ignored".to_vec());
+    write_offer(&pb, &partial_offer).expect("refused custom format must not abort text copy");
+    let back = read(&pb, true).expect("kept text survives refused custom format");
+    assert_eq!(back.text(), "kept");
+    assert!(!available_formats(&pb).iter().any(|t| t == "bad:format:no-slash"));
+
+    let bad_first = ClipboardOffer::new()
+        .mime("bad:format:no-slash", b"ignored".to_vec())
+        .text("kept-after-bad");
+    write_offer(&pb, &bad_first).expect("refused custom format before text still writes text");
+    assert_eq!(read(&pb, false).unwrap().text(), "kept-after-bad");
+
+    let partial_content = ClipboardContent::new("kept-content")
+        .with_type("bad:format:no-slash", b"ignored".to_vec());
+    write(&pb, &partial_content).expect("content write skips unmappable custom format");
+    assert_eq!(read(&pb, false).unwrap().text(), "kept-content");
+
+    // Zero writable formats must fail without clearing the previous pasteboard contents.
+    let refused_offer = ClipboardOffer::new().mime("bad:format:no-slash", b"only".to_vec());
+    let offer_err = write_offer(&pb, &refused_offer).expect_err("total refusal must error");
+    assert!(
+        offer_err.contains("bad:format:no-slash"),
+        "error should name refused format: {offer_err}"
+    );
+    assert_eq!(
+        read(&pb, false).unwrap().text(),
+        "kept-content",
+        "total refusal must leave previous pasteboard contents intact"
+    );
+
+    let refused_content =
+        ClipboardContent::default().with_type("bad:format:no-slash", b"only".to_vec());
+    let content_err =
+        write(&pb, &refused_content).expect_err("content with zero writable formats must error");
+    assert!(
+        content_err.contains("bad:format:no-slash"),
+        "error should name refused format: {content_err}"
+    );
+
+    // Reverse-DNS Apple UTIs keep passing through verbatim alongside standard text.
+    let passthrough = ClipboardOffer::new()
+        .text("with-uti")
+        .mime("com.example.rune-offered-only", b"raw-uti".to_vec());
+    write_offer(&pb, &passthrough).expect("reverse-DNS Apple UTI passes through");
+    assert!(available_formats(&pb).iter().any(|t| t == "com.example.rune-offered-only"));
+    assert_eq!(
+        read_format(&pb, "com.example.rune-offered-only").as_deref(),
+        Some(b"raw-uti".as_slice())
+    );
+}
+
+#[test]
+fn non_utf8_text_plain_read_fallback_and_malformed_image_partial_write() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+
+    // Catch 1: non-UTF-8 text/plain never aliases onto UTF-8 public.plain-text on write or read.
+    let latin1_with_text = ClipboardOffer::new()
+        .text("kept-utf8")
+        .mime("text/plain;charset=iso-8859-1", b"caf\xe9".to_vec());
+    write_offer(&pb, &latin1_with_text).expect("non-UTF-8 text/plain is skipped without failing UTF-8 text");
+    assert_eq!(read(&pb, false).unwrap().text(), "kept-utf8");
+    assert_eq!(
+        read_format(&pb, "text/plain;charset=iso-8859-1"),
+        None,
+        "non-UTF-8 text/plain query must not read UTF-8 plain text"
+    );
+    assert_eq!(
+        read_format(&pb, "text/plain;charset=utf-16"),
+        None,
+        "UTF-16 text/plain query must not read UTF-8 plain text"
+    );
+
+    let latin1_only = ClipboardOffer::new().mime("text/plain;charset=iso-8859-1", b"caf\xe9".to_vec());
+    let err = write_offer(&pb, &latin1_only).expect_err("non-UTF-8 text/plain alone must refuse");
+    assert!(err.contains("text/plain;charset=iso-8859-1"), "unexpected error: {err}");
+
+    // Catch 2: standard MIME branches fall through to custom UTI + pb.types() scan when native
+    // AppKit types are absent, while never returning raw bytes for aliased corrupt/unsafe types.
+    let dyn_uri_uti = uti::mime_to_uti_conforming_to(MIME_URI_LIST, Some("public.content"))
+        .expect("public.content dyn UTI for text/uri-list");
+    set_pb_data(&pb, &dyn_uri_uti.to_string(), b"https://example.com/dyn-uri\r\n");
+    assert_eq!(
+        read_format(&pb, MIME_URI_LIST).as_deref(),
+        Some(b"https://example.com/dyn-uri\r\n".as_slice()),
+        "standard MIME read should fall through to dyn.* UTI when native types are absent"
+    );
+    set_pb_data(&pb, "public.url", b"javascript:alert(1)");
+    assert_eq!(
+        read_format(&pb, MIME_URI_LIST),
+        None,
+        "rejected public.url must not leak raw bytes through fallback scan"
+    );
+    set_pb_data(&pb, "public.jpeg", b"not-a-jpeg");
+    assert_eq!(
+        read_format(&pb, MIME_PNG),
+        None,
+        "corrupt public.jpeg must not leak raw JPEG bytes through image/png fallback scan"
+    );
+
+    // Catch 3: valid text paired with a malformed PNG accepted by ClipboardImage::from_png still
+    // writes the text instead of aborting the whole copy; malformed PNG alone still fails.
+    let mut truncated_png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+    truncated_png.extend_from_slice(&2u32.to_be_bytes());
+    truncated_png.extend_from_slice(&2u32.to_be_bytes());
+    let malformed = ClipboardImage::from_png(truncated_png)
+        .expect("24-byte PNG header is accepted by ClipboardImage::from_png");
+    assert!(png_to_tiff(malformed.png()).is_none(), "truncated PNG fails TIFF conversion");
+
+    let text_and_bad_png = ClipboardContent::new("kept").with_image(malformed.clone());
+    write(&pb, &text_and_bad_png).expect("malformed PNG must not abort sibling text copy");
+    let back = read(&pb, true).expect("kept text survives malformed PNG");
+    assert_eq!(back.text(), "kept");
+    assert!(back.image().is_none());
+
+    let bad_png_only = ClipboardContent::default().with_image(malformed);
+    let img_err = write(&pb, &bad_png_only).expect_err("malformed PNG alone must error");
+    assert!(img_err.contains("TIFF"), "error should mention TIFF conversion failure: {img_err}");
+    assert_eq!(
+        read(&pb, false).unwrap().text(),
+        "kept",
+        "total failure must leave prior pasteboard contents intact"
+    );
+}
