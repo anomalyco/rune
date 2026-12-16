@@ -34,10 +34,11 @@ pub(super) use glyph::lcd_mean_exact;
 pub(super) use scratch::ScratchPool;
 #[cfg(test)]
 pub(super) use scratch::ScratchPoolStats;
+pub(super) use shadow_spans::{safe_solid_radii, ulp_pad};
 
 use super::backdrop;
 use super::bin::{Barrier, Bins, Solid, TILE_H, TILE_W, interior};
-use super::blend::q;
+use super::blend::{self, q};
 use super::cache::LayerCache;
 use super::effect::{self, CpuEffectHook, CpuEffectLayer, CpuEffectScratch};
 use super::shade::{self, Clip};
@@ -229,7 +230,12 @@ pub(super) fn run_with_cache(
                     if shown {
                         blur.compute(*at, rec, scene.size, wide, |x, y| {
                             let off = y as usize * stride + x as usize * 4;
-                            [px[off + 2] as f32 / 255.0, px[off + 1] as f32 / 255.0, px[off] as f32 / 255.0, px[off + 3] as f32 / 255.0]
+                            [
+                                backdrop::BYTE_TO_UNORM[px[off + 2] as usize],
+                                backdrop::BYTE_TO_UNORM[px[off + 1] as usize],
+                                backdrop::BYTE_TO_UNORM[px[off] as usize],
+                                backdrop::BYTE_TO_UNORM[px[off + 3] as usize],
+                            ]
                         });
                     } else {
                         blur.clear_current();
@@ -569,14 +575,115 @@ impl Painter<'_, '_> {
     /// A `KIND_BACKDROP_BLUR`'s composite, from the blur painted before it.
     fn backdrop(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let Some(b) = self.blurred.valid_for(self.n) else { return };
+        let opacity = i.fill[3];
+        if !(opacity > 0.0) || (self.depth == 0 && blend::steps(opacity) <= 0.0) { return; }
         let filter = (i.params[2] == crate::render::BACKDROP_FILTER_PARAM)
             .then(|| self.scene.backdrop_filter_at(self.n))
             .flatten();
         let srgb_blend = self.scene.srgb_blend;
-        for y in r[1]..r[3] {
-            for x in r[0]..r[2] {
-                let (col, cov) = backdrop::composite(b, i, clip, [x as f32 + 0.5, y as f32 + 0.5], filter, srgb_blend);
-                if cov > 0.0 { self.put_lerp(x, y, col, cov); }
+        let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
+        let segs = self.segments(r, backdrop::interior(i), clip);
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
+            if seg.vis.is_empty() { continue; }
+            let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if !(row_alpha > 0.0) { continue; }
+            let cov = opacity * row_alpha;
+            if !(cov > 0.0) { continue; }
+            let (steps_cov, keep) = if self.depth == 0 {
+                let sc = blend::steps(cov);
+                if sc <= 0.0 { continue; }
+                (sc, if sc == 255.0 { 0.0 } else { 1.0 - sc / 255.0 })
+            } else {
+                (0.0, 1.0 - cov)
+            };
+            let Some(mut row) = backdrop::BlurredRow::new(b, py) else { break };
+            let qy = py - i.rect[1] - half[1];
+            let (whole, (ia, ib)) = (seg.whole, seg.solid);
+            for (va, vb) in seg.vis.iter() {
+                let left_end = ia.clamp(va, vb);
+                if va < left_end {
+                    self.backdrop_edge(&mut row, i, half, qy, clip, whole, row_alpha, opacity, filter, srgb_blend, py, y, va..left_end);
+                }
+                let mid_a = ia.max(va);
+                let mid_b = ib.min(vb);
+                if mid_b > mid_a {
+                    self.backdrop_interior(&mut row, mid_a, mid_b, y, cov, steps_cov, keep, filter, srgb_blend);
+                }
+                let right_start = ib.clamp(va, vb);
+                if right_start < vb {
+                    self.backdrop_edge(&mut row, i, half, qy, clip, whole, row_alpha, opacity, filter, srgb_blend, py, y, right_start..vb);
+                }
+            }
+        }
+        self.segs = segs;
+    }
+
+    #[inline]
+    fn backdrop_edge(
+        &mut self,
+        row: &mut backdrop::BlurredRow<'_>,
+        i: &Instance,
+        half: [f32; 2],
+        qy: f32,
+        clip: &Clip,
+        whole: (f32, f32),
+        row_alpha: f32,
+        opacity: f32,
+        filter: Option<crate::color_matrix::ColorMatrix>,
+        srgb_blend: bool,
+        py: f32,
+        y: u32,
+        xs: std::ops::Range<u32>,
+    ) {
+        for x in xs {
+            let (col, cov) = row.composite_edge(
+                x as f32 + 0.5, py, qy, i, half, clip, whole, row_alpha, opacity, filter, srgb_blend,
+            );
+            if cov > 0.0 {
+                self.stats.shaded_px += 1;
+                self.put_lerp(x, y, col, cov);
+            }
+        }
+    }
+
+    #[inline]
+    fn backdrop_interior(
+        &mut self,
+        row: &mut backdrop::BlurredRow<'_>,
+        x0: u32,
+        x1: u32,
+        y: u32,
+        cov: f32,
+        steps_cov: f32,
+        keep: f32,
+        filter: Option<crate::color_matrix::ColorMatrix>,
+        srgb_blend: bool,
+    ) {
+        self.stats.span_px += u64::from(x1 - x0);
+        let mut sample = |idx: usize| row.sample_filtered((x0 + idx as u32) as f32 + 0.5, filter, srgb_blend);
+        if self.depth == 0 {
+            if steps_cov == 255.0 {
+                if cov == 1.0 {
+                    self.surface.write_opaque_row(x0, x1, y, sample);
+                } else {
+                    self.surface.write_opaque_row(x0, x1, y, |idx| sample(idx).map(|v| v * cov));
+                }
+            } else {
+                self.surface.lerp_row_const_cov(x0, x1, y, cov, keep, sample);
+            }
+            return;
+        }
+        let top = &mut self.layers[self.depth - 1];
+        let row_off = ((y - self.tile[1]) * TILE_W) as usize;
+        let x0t = self.tile[0];
+        let dst = &mut top.px[row_off + (x0 - x0t) as usize..row_off + (x1 - x0t) as usize];
+        if cov == 1.0 {
+            for (idx, d) in dst.iter_mut().enumerate() { *d = f16x4(sample(idx)); }
+        } else {
+            for (idx, d) in dst.iter_mut().enumerate() {
+                let src = f16x4(sample(idx).map(|v| v * cov));
+                *d = f16x4(std::array::from_fn(|ch| src[ch] + d[ch] * keep));
             }
         }
     }
@@ -588,4 +695,68 @@ fn hole_alpha(p: [f32; 2], h: [f32; 4]) -> f32 {
     if h[3] <= 0.0 { return 1.0; }
     let (dx, dy) = (p[0] - h[0], p[1] - h[1]);
     (((dx * dx + dy * dy).sqrt() - (h[2] + h[3]) * 0.5) / (h[3] - h[2]).max(1.0) + 0.5).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+pub(super) fn run_backdrop_tile_test(
+    scene: &Scene<'_>,
+    bins: &Bins,
+    blurred: &backdrop::BlurredSlot,
+    inst_idx: u32,
+    pixels: &mut [u8],
+    mut layer: Option<&mut [[f32; 4]]>,
+    segs_prealloc: usize,
+) -> (Report, usize) {
+    let (w, h) = scene.size;
+    assert!(w <= TILE_W && h <= TILE_H);
+    let stride = w as usize * 4;
+    let surface = Surface { base: pixels.as_mut_ptr(), len: pixels.len(), stride };
+    let mut stats = Report::default();
+    let mut guard = ScratchPool::checkout_detached();
+    let scratch = &mut *guard;
+    scratch.segs.reserve(segs_prealloc);
+    let depth = if let Some(src) = layer.as_deref() {
+        scratch.layers.push(Scratch { px: vec![[0.0; 4]; TILE_PX], additive: false, plan: 0 });
+        for y in 0..h as usize {
+            let dst_row = &mut scratch.layers[0].px[y * TILE_W as usize..y * TILE_W as usize + w as usize];
+            dst_row.copy_from_slice(&src[y * w as usize..(y + 1) * w as usize]);
+        }
+        1
+    } else {
+        0
+    };
+    let tile = [0, 0, w, h];
+    let mut painter = Painter {
+        scene,
+        bins,
+        surface,
+        stats: &mut stats,
+        pow: &mut scratch.pow,
+        layers: &mut scratch.layers,
+        depth,
+        tile,
+        occ: &mut scratch.occ,
+        occ_row_mask: std::mem::take(&mut scratch.occ_row_mask),
+        occ_cursor: 0,
+        active_occ: std::mem::take(&mut scratch.active_occ),
+        n: inst_idx,
+        breaks: std::mem::take(&mut scratch.breaks),
+        segs: std::mem::take(&mut scratch.segs),
+        blurred,
+        turned: &[],
+        effect_layers: &[],
+        cached: None,
+    };
+    let i = &scene.instances[inst_idx as usize];
+    let clip = Clip::of_stops(i, scene.fade_stops);
+    painter.backdrop(i, tile, &clip);
+    let segs_cap = painter.segs.capacity();
+    if let Some(dst) = layer.as_deref_mut() {
+        for y in 0..h as usize {
+            let src_row = &painter.layers[0].px[y * TILE_W as usize..y * TILE_W as usize + w as usize];
+            dst[y * w as usize..(y + 1) * w as usize].copy_from_slice(src_row);
+        }
+    }
+    drop(painter);
+    (stats, segs_cap)
 }

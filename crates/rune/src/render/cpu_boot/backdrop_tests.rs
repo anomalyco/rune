@@ -331,3 +331,306 @@ fn blur_scoped_tile_partitioning_matches_single_thread_and_partial_updates() {
         assert_eq!(live_buf, ref_1, "frame {idx}: incremental CpuPainter diverged from 1-thread ref");
     }
 }
+
+#[test]
+fn byte_to_unorm_matches_runtime_division_bit_for_bit() {
+    for b in 0u8..=255 {
+        assert_eq!(
+            super::BYTE_TO_UNORM[b as usize].to_bits(),
+            (b as f32 / 255.0).to_bits(),
+            "BYTE_TO_UNORM[{b}] drifted from runtime division",
+        );
+    }
+}
+
+fn synthetic_blurred(w: u32, h: u32, origin: [f32; 2]) -> super::Blurred {
+    use super::super::raster::f32x4_to_f16_bits;
+
+    let alphas = [0.0f32, 0.25, 0.5, 0.75, 0.99, 1.0];
+    let mut px = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let rgba = if y % 4 == 0 && x % 2 == 0 {
+                // Exact 0 and 2/255 pair hits the fx = 0.25 rounding midpoint on odd widths.
+                [0.0, 0.5, 0.25, 0.5]
+            } else if y % 4 == 0 {
+                [2.0 / 255.0, 0.5, 0.75, 1.0]
+            } else {
+                let a = alphas[((x * 5 + y * 3) as usize) % alphas.len()];
+                let r = a * (((x * 37 + y * 13 + 7) % 101) as f32 / 100.0);
+                let g = a * (((x * 19 + y * 41 + 3) % 101) as f32 / 100.0);
+                let b = a * (((x * 29 + y * 17 + 11) % 101) as f32 / 100.0);
+                [r, g, b, a]
+            };
+            px.push(f32x4_to_f16_bits(rgba));
+        }
+    }
+    super::Blurred {
+        up: super::Level { w, h, px, peak_px: (w * h) as usize },
+        place: [origin[0], origin[1], w as f32 * 2.0, h as f32 * 2.0],
+    }
+}
+
+#[test]
+fn blurred_row_matches_level_sample_zero_ulp_for_non_pow2_extents() {
+    assert!(super::BlurredRow::new(&super::Blurred::default(), 0.5).is_none());
+
+    for &w in &[1u32, 2, 3, 5, 7, 13, 14, 24, 31, 48, 49, 64] {
+        for &h in &[1u32, 3, 7] {
+            for &origin in &[[0.0f32, 0.0], [10.0, 4.0], [10.75, 2.25]] {
+                let b = synthetic_blurred(w, h, origin);
+                let max_x = (w as i32) * 2 + 12;
+                let max_y = (h as i32) * 2 + 6;
+                for y in -2..=max_y {
+                    let py = y as f32 + 0.5;
+                    let mut row = super::BlurredRow::new(&b, py).expect("non-empty blurred");
+                    for x in -2..=max_x {
+                        let px = x as f32 + 0.5;
+                        let uv = [(px - b.place[0]) / b.place[2], (py - b.place[1]) / b.place[3]];
+                        let got = row.sample(px);
+                        let want = b.up.sample(uv);
+                        assert_eq!(
+                            got.map(f32::to_bits),
+                            want.map(f32::to_bits),
+                            "BlurredRow drifted at w={w} h={h} origin={origin:?} ({px}, {py})",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn backdrop_interior_rejects_degenerate_and_non_finite_rects() {
+    assert!(super::interior(&blur_instance([4.0, 4.0, 20.0, 16.0], 4.0)).is_some());
+    for rect in [
+        [4.0, 4.0, 0.0, 16.0],
+        [4.0, 4.0, 20.0, 0.0],
+        [4.0, 4.0, -5.0, 16.0],
+        [f32::NAN, 4.0, 20.0, 16.0],
+        [4.0, 4.0, f32::INFINITY, 16.0],
+        [f32::MAX, 0.0, f32::MAX, 16.0],
+    ] {
+        assert!(super::interior(&blur_instance(rect, 4.0)).is_none(), "rect={rect:?}");
+    }
+    for radii in [[f32::NAN, 0.0, 0.0, 0.0], [0.0, f32::NEG_INFINITY, 0.0, 0.0]] {
+        let inst = Instance { radii, ..blur_instance([4.0, 4.0, 20.0, 16.0], 4.0) };
+        assert!(super::interior(&inst).is_none(), "radii={radii:?}");
+    }
+}
+
+#[test]
+fn backdrop_segments_match_scalar_oracle_across_geometry_clips_filters_and_depths() {
+    use super::super::Scene;
+    use super::super::bin::Bins;
+    use super::super::blend::lerp_rgba;
+    use super::super::raster::{f16x4, run_backdrop_tile_test};
+    use super::super::shade::Clip;
+    use crate::color_matrix::ColorMatrix;
+    use crate::pixels::ImageAtlas;
+    use crate::render::{BACKDROP_FILTER_PARAM, BackdropFilterDraw, pack_clip_radii, pack_fade};
+    use crate::text::Atlas;
+
+    let (w, h) = (64u32, 32u32);
+    let slot = super::BlurredSlot {
+        valid: true,
+        instance: 0,
+        blurred: synthetic_blurred(31, 15, [0.0, 0.0]),
+    };
+    let mut seed_bgra = vec![0u8; (w * h * 4) as usize];
+    for (idx, byte) in seed_bgra.iter_mut().enumerate() {
+        *byte = ((idx * 53 + 17) & 0xff) as u8;
+    }
+    let seed_layer: Vec<[f32; 4]> = (0..(w * h) as usize)
+        .map(|idx| {
+            f16x4([
+                ((idx * 17 + 11) % 256) as f32 / 255.0,
+                ((idx * 31 + 23) % 256) as f32 / 255.0,
+                ((idx * 43 + 5) % 256) as f32 / 255.0,
+                0.75,
+            ])
+        })
+        .collect();
+
+    let clip_r = [6.0, 4.0, 56.0, 28.0];
+    let clip_f = [4.0, 2.0, 60.0, 30.0];
+    let mut combo_fade = pack_fade([0.0, 9.0, 0.0, 9.0], clip_r, clip_r);
+    combo_fade[3] = pack_clip_radii(clip_r, [8.0; 4]);
+    let shapes: &[(&str, [f32; 4], [f32; 4], [f32; 4], [u32; 4])] = &[
+        ("sharp", [4.0, 3.0, 52.0, 24.0], [0.0; 4], NO_CLIP, [0; 4]),
+        ("round-uniform", [4.0, 3.0, 52.0, 24.0], [8.0; 4], NO_CLIP, [0; 4]),
+        ("round-asym", [4.0, 3.0, 52.0, 24.0], [10.0, 4.0, 12.0, 6.0], NO_CLIP, [0; 4]),
+        ("cont-uniform", [4.0, 3.0, 52.0, 24.0], [-8.0; 4], NO_CLIP, [0; 4]),
+        ("cont-midline", [4.0, 3.0, 52.0, 25.0], [-12.5, 0.0, -6.0, 0.0], NO_CLIP, [0; 4]),
+        ("mixed-radii", [4.0, 3.0, 52.0, 24.0], [0.0, -12.0, 7.0, -4.0], NO_CLIP, [0; 4]),
+        ("fractional", [5.3, 4.7, 46.4, 19.2], [5.5, 3.25, -4.5, 2.0], NO_CLIP, [0; 4]),
+        ("clip-round-pos", [2.0, 1.0, 58.0, 28.0], [0.0; 4], clip_r, [0, 0, 0, pack_clip_radii(clip_r, [9.0; 4])]),
+        ("clip-round-neg", [2.0, 1.0, 58.0, 28.0], [0.0; 4], clip_r, [0, 0, 0, pack_clip_radii(clip_r, [-8.0; 4])]),
+        ("scroll-fade-v", [2.0, 1.0, 58.0, 28.0], [4.0; 4], clip_f, pack_fade([0.0, 9.0, 0.0, 9.0], clip_f, clip_f)),
+        ("scroll-fade-4", [2.0, 1.0, 58.0, 28.0], [4.0; 4], clip_f, pack_fade([8.0, -9.0, 6.0, 7.0], clip_f, clip_f)),
+        ("clip-round-fade", [2.0, 1.0, 58.0, 28.0], [4.0; 4], clip_r, combo_fade),
+    ];
+    let opacities = [0.0f32, 0.5 / 255.0, 0.001, 1.0 / 255.0, 0.37, 254.6 / 255.0, 1.0];
+    let filters = [
+        None,
+        Some(ColorMatrix::saturate(1.4).then(ColorMatrix::brightness(0.9))),
+        Some(ColorMatrix::sepia(0.8)),
+    ];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let norm = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
+
+    for &(label, rect, radii, clip_rect, fade) in shapes {
+        for &opacity in &opacities {
+            for &filter in &filters {
+                for &srgb_blend in &[true, false] {
+                    if filter.is_none() && !srgb_blend {
+                        continue;
+                    }
+                    let inst = Instance {
+                        rect,
+                        radii,
+                        fill: [0.0, 0.0, 0.0, opacity],
+                        params: [4.0, KIND_BACKDROP_BLUR, if filter.is_some() { BACKDROP_FILTER_PARAM } else { 0.0 }, 1.0],
+                        clip: clip_rect,
+                        fade,
+                        ..Instance::zeroed()
+                    };
+                    let insts = [inst];
+                    let filter_draws = filter.map(|m| [BackdropFilterDraw::new(0, m)]);
+                    let mut scene = Scene::new(&insts, &atlas, &images, (w, h), [0.0; 4]).srgb_blend(srgb_blend);
+                    if let Some(ref draws) = filter_draws {
+                        scene = scene.backdrop_filters(draws);
+                    }
+                    let bins = Bins::of(&scene);
+                    let clip = Clip::of(&inst);
+
+                    let mut want_bgra = seed_bgra.clone();
+                    let mut want_layer = seed_layer.clone();
+                    for y in 0..h {
+                        for x in 0..w {
+                            let (col, cov) = super::composite(
+                                &slot.blurred, &inst, &clip, [x as f32 + 0.5, y as f32 + 0.5], filter, srgb_blend,
+                            );
+                            if cov > 0.0 {
+                                let idx = (y * w + x) as usize;
+                                if cov * 255.0 > 0.5 {
+                                    lerp_rgba(&mut want_bgra[idx * 4..idx * 4 + 4], col, cov);
+                                }
+                                let d = &mut want_layer[idx];
+                                let src = f16x4(col.map(|v| v * cov));
+                                let keep = 1.0 - cov;
+                                *d = f16x4(std::array::from_fn(|ch| src[ch] + d[ch] * keep));
+                            }
+                        }
+                    }
+
+                    let mut got_bgra = seed_bgra.clone();
+                    let (rep0, cap0) = run_backdrop_tile_test(&scene, &bins, &slot, 0, &mut got_bgra, None, 16);
+                    assert!(cap0 >= 16, "{label} opacity={opacity}: depth 0 dropped Scratch::segs");
+                    assert_eq!(got_bgra, want_bgra, "{label} opacity={opacity} srgb={srgb_blend} depth 0 drifted");
+                    if label == "sharp" && opacity == 1.0 && filter.is_none() {
+                        assert!(rep0.span_px > 0, "sharp interior must take span fast path");
+                    }
+                    if label == "sharp" && opacity == 0.5 / 255.0 && filter.is_none() {
+                        assert_eq!(got_bgra, seed_bgra, "steps(cov) == 0 must skip depth 0 writes");
+                    }
+
+                    let mut scratch_bgra = seed_bgra.clone();
+                    let mut got_layer = seed_layer.clone();
+                    let (_, cap1) = run_backdrop_tile_test(
+                        &scene, &bins, &slot, 0, &mut scratch_bgra, Some(&mut got_layer), 16,
+                    );
+                    assert!(cap1 >= 16, "{label} opacity={opacity}: depth 1 dropped Scratch::segs");
+                    for (px_idx, (got, want)) in got_layer.iter().zip(&want_layer).enumerate() {
+                        assert_eq!(
+                            got.map(norm),
+                            want.map(norm),
+                            "{label} opacity={opacity} srgb={srgb_blend} depth 1 px {px_idx} drifted",
+                        );
+                    }
+                    if label == "sharp" && opacity == 0.5 / 255.0 && filter.is_none() {
+                        assert_ne!(got_layer, seed_layer, "depth > 0 must not skip sub-half-step cov");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn backdrop_foreground_opaque_rect_culls_occluded_pixels_and_matches_oracle() {
+    use super::super::blend::opaque;
+    use super::super::{Scene, Target, paint};
+    use crate::pixels::ImageAtlas;
+    use crate::render::KIND_RECT;
+    use crate::text::Atlas;
+
+    let size = (128u32, 64u32);
+    let bytes = (size.0 * size.1 * 4) as usize;
+    let rect = |r: [f32; 4], fill: [f32; 4]| Instance {
+        rect: r,
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let mut base = Vec::new();
+    for col in 0..16u32 {
+        let fill = if col % 2 == 0 { [0.85, 0.15, 0.2, 1.0] } else { [0.1, 0.75, 0.3, 1.0] };
+        base.push(rect([col as f32 * 8.0, 0.0, 8.0, 64.0], fill));
+    }
+    base.push(blur_instance([8.0, 6.0, 112.0, 52.0], 4.0));
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let run = |insts: &[Instance]| {
+        let mut buf = vec![0u8; bytes];
+        let scene = Scene::new(insts, &atlas, &images, size, [0.0; 4]).srgb_blend(true);
+        let rep = paint(&scene, &mut Target::new(&mut buf, size.0, size.1), 1).expect("paint");
+        (buf, rep)
+    };
+
+    let (base_buf, rep_base) = run(&base);
+    assert!(rep_base.span_px > 0);
+
+    // Partial opaque cover spanning all four tiles (32x16 per tile >= MIN_OCCLUDER_PX).
+    let partial_fill = [0.2, 0.4, 0.8, 1.0];
+    let mut partial = base.clone();
+    partial.push(rect([32.0, 16.0, 64.0, 32.0], partial_fill));
+    let mut partial_almost = base.clone();
+    partial_almost.push(rect([32.0, 16.0, 64.0, 32.0], [0.2, 0.4, 0.8, 254.0 / 255.0]));
+    let (partial_buf, rep_partial) = run(&partial);
+    let (_, rep_partial_almost) = run(&partial_almost);
+    let mut want_partial = base_buf;
+    let cover_px = opaque(partial_fill);
+    for y in 16..48usize {
+        for x in 32..96usize {
+            want_partial[(y * 128 + x) * 4..(y * 128 + x) * 4 + 4].copy_from_slice(&cover_px);
+        }
+    }
+    assert_eq!(partial_buf, want_partial, "partial opaque occluder changed rendered pixels");
+    assert!(
+        rep_partial.span_px < rep_partial_almost.span_px,
+        "partial opaque occluder must cull covered blur interior: {} vs {}",
+        rep_partial.span_px,
+        rep_partial_almost.span_px,
+    );
+
+    // Full opaque cover strictly enclosing the blur culls every blur edge and interior pixel.
+    let full_fill = [0.15, 0.25, 0.55, 1.0];
+    let mut full = base.clone();
+    full.push(rect([0.0, 0.0, 128.0, 64.0], full_fill));
+    let mut full_almost = base;
+    full_almost.push(rect([0.0, 0.0, 128.0, 64.0], [0.15, 0.25, 0.55, 254.0 / 255.0]));
+    let (full_buf, rep_full) = run(&full);
+    let (_, rep_full_almost) = run(&full_almost);
+    let full_px = opaque(full_fill);
+    assert!(full_buf.as_chunks::<4>().0.iter().all(|&p| p == full_px));
+    assert_eq!(rep_full.shaded_px, 0, "fully occluded blur must shade 0 edge pixels");
+    assert!(
+        rep_full.span_px < rep_full_almost.span_px,
+        "fully occluded blur must cull interior spans: {} vs {}",
+        rep_full.span_px,
+        rep_full_almost.span_px,
+    );
+}

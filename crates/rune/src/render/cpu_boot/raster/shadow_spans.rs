@@ -14,7 +14,7 @@ use crate::render::{Instance, corner_extent};
 /// Conservative ULP margin so float rounding in `p - center` never admits a boundary pixel of an
 /// AA ring into a skipped or fast-filled interior span.
 #[inline]
-pub(super) fn ulp_pad(edges: [f32; 4]) -> f32 {
+pub(in super::super) fn ulp_pad(edges: [f32; 4]) -> f32 {
     let max_c = edges[0].abs().max(edges[1].abs()).max(edges[2].abs()).max(edges[3].abs());
     (max_c * 1e-5).max(1e-3)
 }
@@ -24,7 +24,7 @@ pub(super) fn ulp_pad(edges: [f32; 4]) -> f32 {
 /// corners. Taking the larger corner reach on each side keeps the `Solid` span strictly inside
 /// the true interior on every row.
 #[inline]
-pub(super) fn safe_solid_radii(radii: [f32; 4], edges: [f32; 4]) -> [f32; 4] {
+pub(in super::super) fn safe_solid_radii(radii: [f32; 4], edges: [f32; 4]) -> [f32; 4] {
     if radii.iter().any(|&r| r < 0.0) && (radii[0] != radii[3] || radii[1] != radii[2]) {
         let m = ((edges[2] - edges[0]) * 0.5).min((edges[3] - edges[1]) * 0.5);
         let reach = |r: f32| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) };
