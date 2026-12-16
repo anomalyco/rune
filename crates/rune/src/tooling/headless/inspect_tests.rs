@@ -664,7 +664,15 @@ fn headless_drain_requests_propagates_wake_and_urgent_for_visible_and_hidden() {
     assert_eq!(urx.try_recv().unwrap(), "vis-urgent");
     assert!(!super::pacing::window_needs_immediate_work(&pool.windows[0]));
 
-    // Hidden AppHandle::wake schedules immediate hidden poll without rendering, then settles.
+    // Flush the unopened window's initial dirty commit first so the wake starts clean
+    // (`poll_hidden_window` runs `hidden_timer_frame` when `rt.stale()` is already true so
+    // inspect `InputAck` can settle hidden touched windows).
+    super::pacing::poll_hidden_window(&mut pool.windows[1], &mut clocks[1], now);
+    assert_eq!(polls_hid.load(Ordering::Acquire), 1);
+    assert!(!pool.windows[1].app.rt().stale());
+    let hidden_commits_before = pool.windows[1].app.rt().stats.commits;
+
+    // Hidden AppHandle::wake schedules immediate hidden poll without rendering or committing, then settles.
     let (htx, hrx) = mpsc::channel();
     tx_hid.send(("hid-wake", htx)).unwrap();
     handle_hid.wake();
@@ -675,7 +683,8 @@ fn headless_drain_requests_propagates_wake_and_urgent_for_visible_and_hidden() {
     assert!(std::mem::take(&mut pool.windows[1].inspect.woken));
     super::pacing::poll_hidden_window(&mut pool.windows[1], &mut clocks[1], now + Duration::from_millis(50));
     assert_eq!(hrx.try_recv().unwrap(), "hid-wake");
-    assert_eq!(polls_hid.load(Ordering::Acquire), 1);
+    assert_eq!(polls_hid.load(Ordering::Acquire), 2);
+    assert_eq!(pool.windows[1].app.rt().stats.commits, hidden_commits_before);
     assert!(!super::pacing::window_needs_immediate_work(&pool.windows[1]));
     assert!(pool.windows[1].app.rt().stale());
 }
