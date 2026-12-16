@@ -972,3 +972,7 @@ fn focused_initial_activation_registers_all_descendants_before_window_created_an
         })
     ));
 }
+
+#[cfg(test)]
+#[path = "adapter_subtree_tests.rs"]
+mod adapter_subtree_tests;
