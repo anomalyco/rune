@@ -215,7 +215,9 @@ impl Shaders {
 #[cfg(target_os = "windows")]
 pub const WGSL: &str = "compiling WGSL";
 
-/// Whether the bytecode was compiled from the WGSL this build joined (render/uber_wgsl.rs).
+/// Whether the bytecode matches the checked-in `uber_wgsl_gen.rs.inc` Windfoil WGSL digest.
+/// Runtime callers (`uber_fresh`, `stale`) compare against the live `uber_wgsl::windfoil_blake3()`
+/// so editing a `.wgsl` file invalidates stale bytecode immediately without regenerating first.
 #[cfg(target_os = "windows")]
 pub const WGSL_MATCHES: bool = super::uber_wgsl::same(super::uber_wgsl::WINDFOIL_BLAKE3, UBER_DXBC_WGSL_BLAKE3);
 
@@ -223,14 +225,28 @@ pub const WGSL_MATCHES: bool = super::uber_wgsl::same(super::uber_wgsl::WINDFOIL
 #[cfg(target_os = "windows")]
 pub const ABI_MATCHES: bool = super::variant::windfoil_abi_hash() == UBER_DXBC_ABI_FNV64;
 
-// A build whose layout isn't the bytecode's warns, as build.rs does for the WGSL.
+// A build whose layout isn't the bytecode's warns, as uber_wgsl_gen_tests does for the WGSL.
 #[cfg(target_os = "windows")]
 const _: () = Layout::<ABI_MATCHES>::check();
-#[cfg(all(target_os = "windows", rune_require_precompiled_shaders))]
-const _: () = assert!(
-    ABI_MATCHES,
-    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 uber shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
-);
+#[cfg(target_os = "windows")]
+const _: () = if super::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
+    assert!(
+        ABI_MATCHES,
+        "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 uber shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+    );
+    assert!(
+        WGSL_MATCHES,
+        "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 uber shader was compiled from other WGSL: run `cargo run -p rune --example regen_dxbc` on Windows"
+    );
+    let mut at = 0;
+    while at < PINNED_FRESH.len() {
+        assert!(
+            PINNED_FRESH[at],
+            "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and a pinned precompiled DX12 uber fragment is stale: run `cargo run -p rune --example regen_dxbc` on Windows"
+        );
+        at += 1;
+    }
+};
 
 #[cfg(target_os = "windows")]
 struct Layout<const MATCHES: bool>;
@@ -355,10 +371,31 @@ pub(super) fn emit_precompiled_fallback(message: &str) {
     );
 }
 
-/// [`PINNED_FRESH`] for the fragment at `at`; says once for each stale slot (build.rs warns too).
+/// Live [`PINNED_FRESH`] combining the checked-in snapshot with `variant::pinned_spec_wgsl_blake3`
+/// once via `OnceLock`, so editing a `.wgsl` file falls back to the general uber shader without
+/// requiring a prior `uber_wgsl_gen.rs.inc` regeneration.
+#[cfg(target_os = "windows")]
+fn pinned_fresh_live() -> &'static [bool; super::variant::DXBC_PINNED.len()] {
+    static FRESH: std::sync::OnceLock<[bool; super::variant::DXBC_PINNED.len()]> =
+        std::sync::OnceLock::new();
+    FRESH.get_or_init(|| {
+        let mut out = PINNED_FRESH;
+        for (at, slot) in out.iter_mut().enumerate() {
+            if *slot {
+                let spec = super::variant::DXBC_PINNED[at];
+                *slot = super::variant::pinned_spec_wgsl_blake3(spec).as_deref()
+                    == Some(UBER_DXBC_PINNED_WGSL_BLAKE3[at]);
+            }
+        }
+        out
+    })
+}
+
+/// Live pinned-fragment freshness for slot `at`; says once for each stale slot.
 #[cfg(target_os = "windows")]
 fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
-    if !PINNED_FRESH[at] {
+    let is_fresh = pinned_fresh_live()[at];
+    if !is_fresh {
         static STALE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
         let first = {
             let mut said = STALE.lock().unwrap_or_else(|e| e.into_inner());
@@ -378,7 +415,7 @@ fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
             emit_precompiled_fallback(&msg);
         }
     }
-    PINNED_FRESH[at]
+    is_fresh
 }
 #[cfg(target_os = "windows")]
 pub(super) fn load<T>(
@@ -449,10 +486,11 @@ pub fn checked<T>(device: &rune_gpu::Device, what: &str, otherwise: &str, make: 
 /// Whether the uber bytecode matches this build's Windfoil WGSL and layout; says why once when not.
 #[cfg(target_os = "windows")]
 fn uber_fresh() -> bool {
-    if !WGSL_MATCHES || !ABI_MATCHES {
+    let wgsl_ok = super::uber_wgsl::windfoil_blake3() == UBER_DXBC_WGSL_BLAKE3;
+    if !wgsl_ok || !ABI_MATCHES {
         stale();
     }
-    WGSL_MATCHES && ABI_MATCHES
+    wgsl_ok && ABI_MATCHES
 }
 
 /// Says once why the shipped bytecode can't be used, and how to rebuild it.
@@ -461,10 +499,11 @@ pub fn stale() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let mut diag = None;
     ONCE.call_once(|| {
-        let why = if WGSL_MATCHES {
+        let live_wgsl = super::uber_wgsl::windfoil_blake3();
+        let why = if live_wgsl == UBER_DXBC_WGSL_BLAKE3 {
             format!("the uber pipeline layout changed (it hashes {:#018x}; the bytecode's was {UBER_DXBC_ABI_FNV64:#018x})", super::variant::windfoil_abi_hash())
         } else {
-            format!("the WGSL changed (blake3 {}; the bytecode's was {UBER_DXBC_WGSL_BLAKE3})", super::uber_wgsl::WINDFOIL_BLAKE3)
+            format!("the WGSL changed (blake3 {live_wgsl}; the bytecode's was {UBER_DXBC_WGSL_BLAKE3})")
         };
         let msg = format!("the precompiled DX12 uber shader doesn't match this build: {why}. FXC compiles the WGSL instead, \
             which takes seconds on every launch; rebuild the bytecode with `cargo run -p rune --example regen_dxbc` on Windows");

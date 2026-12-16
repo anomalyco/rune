@@ -19,11 +19,11 @@ gles = []
 media = ["dep:rune-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (precompiled native metallibs and raw device checks).
 metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend"]
-# Apple: opt-in direct native Metal backend (`cfg(direct_metal)`).
+# Apple: opt-in direct native Metal backend (standard `target_vendor = "apple"` + `metal-backend` cfg).
 direct-metal = ["metal-backend"]
-# Windows: opt-in direct static DX12 backend (`cfg(direct_dx12)`), forwarded to `rune-gpu/direct-dx12`.
+# Windows: opt-in direct static DX12 backend, forwarded to `rune-gpu/direct-dx12`.
 direct-dx12 = ["rune-gpu/direct-dx12"]
-# Linux/Android: opt-in direct static Vulkan backend (`cfg(direct_vulkan)`).
+# Linux/Android: opt-in direct static Vulkan backend.
 direct-vulkan = []
 # Runtime WGSL shader compiler (`naga`) for custom shaders on direct native backends.
 # Off on lean direct-backend builds (`direct-metal`, `direct-dx12`, `direct-vulkan`),

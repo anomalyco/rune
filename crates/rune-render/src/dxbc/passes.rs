@@ -290,15 +290,24 @@ macro_rules! paired_dxbc_pass {
         rec_abi = $rec_abi:ident $(,)?
     ) => {
         pub const $abi_const: bool = ($abi_fn) == $rec_abi;
-        #[cfg(rune_require_precompiled_shaders)]
-        const _: () = assert!(
-            $abi_const,
-            concat!(
-                "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
-                $what,
-                " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
-            )
-        );
+        const _: () = if crate::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
+            assert!(
+                $abi_const,
+                concat!(
+                    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                    $what,
+                    " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+                )
+            );
+            assert!(
+                $fresh_const,
+                concat!(
+                    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                    $what,
+                    " shader is missing or stale: run `cargo run -p rune --example regen_dxbc` on Windows"
+                )
+            );
+        };
         pub const $fresh_const: bool = {
             use crate::uber_wgsl::same;
             glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
@@ -546,15 +555,24 @@ macro_rules! paired_inline_dxbc_pass {
         rec_abi = $rec_abi:ident $(,)?
     ) => {
         pub const $abi_const: bool = ($abi_fn) == $rec_abi;
-        #[cfg(rune_require_precompiled_shaders)]
-        const _: () = assert!(
-            $abi_const,
-            concat!(
-                "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
-                $what,
-                " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
-            )
-        );
+        const _: () = if crate::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
+            assert!(
+                $abi_const,
+                concat!(
+                    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                    $what,
+                    " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+                )
+            );
+            assert!(
+                $fresh_const,
+                concat!(
+                    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                    $what,
+                    " shader is missing or stale: run `cargo run -p rune --example regen_dxbc` on Windows"
+                )
+            );
+        };
         pub const $fresh_const: bool = {
             use crate::uber_wgsl::same;
             glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
