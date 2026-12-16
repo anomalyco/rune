@@ -337,7 +337,7 @@ fn cjk_common_punctuation_falls_back_to_cjk_script_while_latin_stays_in_inter() 
     use crate::engine::unicode::{is_cjk_common_char, is_cjk_script};
     use crate::fonts::locale::{FallbackKey, Script};
     use crate::fonts::system_fonts::tests::make_test_font;
-    use icu_properties::props::Script as IcuScript;
+    use rune_unicode::Script as IcuScript;
 
     assert!(is_cjk_script(IcuScript::Han));
     assert!(is_cjk_script(IcuScript::Hiragana));

@@ -81,11 +81,10 @@ pub enum TextDir {
 /// element's text.
 #[doc(hidden)]
 pub fn first_strong_char(text: &str, across: bool) -> Option<Direction> {
-    use icu_properties::{CodePointMapData, props::BidiClass};
-    let classes = CodePointMapData::<BidiClass>::new();
+    use rune_unicode::BidiClass;
     let mut isolates = 0u32;
     for c in text.chars() {
-        match classes.get(c) {
+        match rune_unicode::bidi_class(c) {
             BidiClass::LeftToRightIsolate | BidiClass::RightToLeftIsolate | BidiClass::FirstStrongIsolate => isolates += 1,
             BidiClass::PopDirectionalIsolate => isolates = isolates.saturating_sub(1),
             BidiClass::ParagraphSeparator if across => isolates = 0,
@@ -102,13 +101,12 @@ pub fn first_strong_char(text: &str, across: bool) -> Option<Direction> {
 /// paragraph separator (a newline) ends each but the last, CR LF as one.
 #[doc(hidden)]
 pub fn paragraph_ranges(content: &str) -> Vec<(usize, usize)> {
-    use icu_properties::{CodePointMapData, props::BidiClass};
-    let classes = CodePointMapData::<BidiClass>::new();
+    use rune_unicode::BidiClass;
     let mut out = Vec::new();
     let mut start = 0;
     let mut chars = content.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if classes.get(c) != BidiClass::ParagraphSeparator {
+        if rune_unicode::bidi_class(c) != BidiClass::ParagraphSeparator {
             continue;
         }
         let end = match chars.peek() {

@@ -364,7 +364,7 @@ impl<S: 'static> App<S> {
             }
         };
         // Windows' word dictionaries start loading now, on their own thread (`rune_text::segmenter`).
-        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+        #[cfg(target_os = "windows")]
         rune_text::segmenter::install();
         if args.headless() {
             #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]

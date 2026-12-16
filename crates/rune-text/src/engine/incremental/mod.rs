@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use icu_properties::props::{BidiClass, BidiPairedBracketType, GeneralCategory};
+use rune_unicode::{BidiClass, BidiPairedBracketType, GeneralCategory, Script};
 
 use crate::fonts::collection::FontCollection;
 
@@ -576,7 +576,7 @@ fn snap_win_end_cluster(
                 let dict_ok = match dict_language(prev_script) {
                     None => true,
                     Some((lang, _)) => {
-                        next_script != icu_properties::props::Script::Inherited
+                        next_script != Script::Inherited
                             && !matches!(
                                 next_gc,
                                 GeneralCategory::NonspacingMark

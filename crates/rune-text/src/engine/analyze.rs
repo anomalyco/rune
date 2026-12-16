@@ -1,25 +1,21 @@
 //! Single-pass text [`Analyzer`] with explicit [`AnalysisMode`] (`byte_order_ltr`, `no_wrap`),
-//! plain-ASCII fast path, cached `'static` `icu_segmenter`s, `no_wrap_ranges`, Chromium line-break
-//! overrides, and OS dictionary boundary integration via [`crate::segmenter::dictionary_words`].
+//! plain-ASCII fast path, single-lookup `rune-unicode` property queries, zero-allocation
+//! segmentation, `no_wrap_ranges`, Chromium line-break overrides, and OS dictionary boundary
+//! integration via [`crate::segmenter::dictionary_words`].
 
 #![forbid(unsafe_code)]
 
-use icu_locale_core::{LanguageIdentifier, langid};
-use icu_properties::props::{BidiClass, GeneralCategory, Script as IcuScript};
-use icu_segmenter::options::{
-    LineBreakOptions, LineBreakStrictness as IcuStrictness,
-    LineBreakWordOption as IcuWordOption, WordBreakInvariantOptions,
-};
-use icu_segmenter::{
-    GraphemeClusterSegmenter, GraphemeClusterSegmenterBorrowed, LineSegmenter,
-    LineSegmenterBorrowed, WordSegmenter, WordSegmenterBorrowed,
+use rune_unicode::{
+    BidiClass, BidiMirroringGlyph, GeneralCategory, LineBreakOptions,
+    LineBreakStrictness as RuStrictness, LineBreakWordOption as RuWordOption,
+    Script as UnicodeScript, bidi_mirroring_glyph, grapheme_boundaries, line_break_boundaries,
+    lookup, word_break_boundaries,
 };
 
 use super::bidi::{BidiResolver, needs_bidi_resolution};
 use super::break_table::chromium_break_override;
 use super::unicode::{
-    EmojiSegmentationCategory, UnicodeData, Whitespace, contributes_to_shaping,
-    should_force_normalize,
+    EmojiSegmentationCategory, Whitespace, contributes_to_shaping, should_force_normalize,
 };
 use super::{AnalysisMode, BaseDirection, BidiLevel};
 
@@ -42,7 +38,7 @@ pub struct LineBreakConfig {
 /// Per-character analysis metadata produced by [`Analyzer::analyze`].
 #[derive(Clone, Copy, Debug)]
 pub struct CharInfo {
-    pub script: IcuScript,
+    pub script: UnicodeScript,
     pub whitespace: Whitespace,
     pub emoji_cat: EmojiSegmentationCategory,
     flags: u16,
@@ -192,7 +188,7 @@ impl Analyzer {
             && line_break.word_break == WordBreakMode::Normal
             && self.try_analyze_ascii_fast(text, base_direction, mode.byte_order_ltr, no_wrap_ranges, out))
         {
-            self.analyze_full_icu(text, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
+            self.analyze_full(text, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
         }
         out.analyzed_text_len = Some(text.len());
     }
@@ -239,7 +235,7 @@ impl Analyzer {
                 out,
             ))
         {
-            self.analyze_full_icu(
+            self.analyze_full(
                 win_text,
                 base_direction,
                 mode.byte_order_ltr,
@@ -253,7 +249,6 @@ impl Analyzer {
     }
 
     fn analyze_no_wrap(&mut self, text: &str, base_dir: BaseDirection, byte_order_ltr: bool, out: &mut Analysis) {
-        let data = UnicodeData::new();
         let mut needs_bidi = false;
         if text.is_ascii() {
             self.reserve_ascii_info(out, text.len());
@@ -267,14 +262,14 @@ impl Analyzer {
                 out.info.push(info);
             }
         } else {
-            let mut g_iter = grapheme_segmenter().segment_str(text).peekable();
+            let mut g_iter = grapheme_boundaries(text).peekable();
             for (byte_pos, ch) in text.char_indices() {
                 while g_iter.peek().is_some_and(|&p| p < byte_pos) { g_iter.next(); }
                 let is_g = g_iter.peek() == Some(&byte_pos);
-                needs_bidi |= push_unicode_info(&mut out.info, ch, &data, is_g, false, false);
+                needs_bidi |= push_unicode_info(&mut out.info, ch, is_g, false, false);
             }
         }
-        self.resolve_bidi(text, base_dir, byte_order_ltr, needs_bidi, &data, out);
+        self.resolve_bidi(text, base_dir, byte_order_ltr, needs_bidi, out);
     }
 
     fn try_analyze_ascii_fast(
@@ -325,13 +320,12 @@ impl Analyzer {
         }
         apply_no_wrap_ranges(text, no_wrap_ranges, &mut out.info);
         if !byte_order_ltr && base_dir == BaseDirection::Rtl {
-            let data = UnicodeData::new();
-            self.resolve_bidi(text, base_dir, byte_order_ltr, false, &data, out);
+            self.resolve_bidi(text, base_dir, byte_order_ltr, false, out);
         }
         true
     }
 
-    fn analyze_full_icu(
+    fn analyze_full(
         &mut self,
         text: &str,
         base_dir: BaseDirection,
@@ -340,14 +334,36 @@ impl Analyzer {
         no_wrap_ranges: &[(usize, usize)],
         out: &mut Analysis,
     ) {
-        let data = UnicodeData::new();
+        self.analyze_full_with(
+            text,
+            base_dir,
+            byte_order_ltr,
+            line_break,
+            no_wrap_ranges,
+            out,
+            &mut crate::segmenter::dictionary_words,
+        );
+    }
+
+    fn analyze_full_with(
+        &mut self,
+        text: &str,
+        base_dir: BaseDirection,
+        byte_order_ltr: bool,
+        line_break: LineBreakConfig,
+        no_wrap_ranges: &[(usize, usize)],
+        out: &mut Analysis,
+        segment_dict: &mut impl FnMut(&str, &str, &mut Vec<usize>) -> bool,
+    ) {
         self.line_bounds.clear();
-        for pos in line_segmenter(line_break).segment_str(text) {
-            if pos > 0 && pos < text.len() {
-                self.line_bounds.push(pos);
+        if line_break.strictness != LineBreakStrictness::Anywhere {
+            for pos in line_break_boundaries(text, line_break_options(line_break)) {
+                if pos > 0 && pos < text.len() {
+                    self.line_bounds.push(pos);
+                }
             }
         }
-        self.collect_dictionary_runs(text, &data);
+        self.collect_dictionary_runs(text, segment_dict);
         let before_dict = self.line_bounds.len();
         for &(start, end, is_sa) in &self.dict_runs {
             if is_sa {
@@ -359,8 +375,8 @@ impl Analyzer {
             self.line_bounds.dedup();
         }
 
-        let mut g_iter = grapheme_segmenter().segment_str(text).peekable();
-        let mut w_iter = word_segmenter().segment_str(text).peekable();
+        let mut g_iter = grapheme_boundaries(text).peekable();
+        let mut w_iter = word_break_boundaries(text).peekable();
         let (mut lb_cur, mut d_run, mut d_bnd) = (0_usize, 0_usize, 0_usize);
         let (mut pp_ch, mut p_ch, mut prev_mand, mut needs_bidi) = (None, None, false, false);
 
@@ -373,52 +389,69 @@ impl Analyzer {
                 is_w = dw;
             }
             while self.line_bounds.get(lb_cur).is_some_and(|&p| p < byte_pos) { lb_cur += 1; }
-            let icu_lb = self.line_bounds.get(lb_cur) == Some(&byte_pos);
+            let rule_lb = self.line_bounds.get(lb_cur) == Some(&byte_pos);
             let cur_mand = Whitespace::from_char(ch) == Whitespace::Newline;
             let is_sw = if cur_mand || prev_mand || byte_pos == 0 {
                 false
             } else if line_break.strictness == LineBreakStrictness::Anywhere {
                 is_g
             } else if let Some(prev) = p_ch {
-                chromium_break_override(pp_ch, prev, ch).unwrap_or(icu_lb)
+                chromium_break_override(pp_ch, prev, ch).unwrap_or(rule_lb)
             } else {
                 false
             };
-            needs_bidi |= push_unicode_info(&mut out.info, ch, &data, is_g, is_w, is_sw);
+            needs_bidi |= push_unicode_info(&mut out.info, ch, is_g, is_w, is_sw);
             pp_ch = p_ch;
             p_ch = Some(ch);
             prev_mand = cur_mand;
         }
         apply_no_wrap_ranges(text, no_wrap_ranges, &mut out.info);
-        self.resolve_bidi(text, base_dir, byte_order_ltr, needs_bidi, &data, out);
+        self.resolve_bidi(text, base_dir, byte_order_ltr, needs_bidi, out);
     }
 
-    fn collect_dictionary_runs(&mut self, text: &str, data: &UnicodeData) {
+    fn collect_dictionary_runs(
+        &mut self,
+        text: &str,
+        segment_dict: &mut impl FnMut(&str, &str, &mut Vec<usize>) -> bool,
+    ) {
         self.dict_runs.clear();
         self.dict_bounds.clear();
         let mut open: Option<(usize, &'static str, bool)> = None;
         let mut scratch = Vec::new();
         for (at, ch) in text.char_indices() {
-            let script = data.script(ch);
-            let gc = data.general_category(ch);
+            let props = lookup(ch);
+            let script = props.script();
+            let gc = props.general_category();
             if let Some((start, lang, sa)) = open {
-                let continues = script == IcuScript::Inherited
-                    || matches!(gc, GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark)
+                let continues = script == UnicodeScript::Inherited
+                    || gc.is_mark()
                     || matches!(ch, '\u{200C}' | '\u{200D}' | '\u{30FC}')
                     || dict_language(script).is_some_and(|(l, _)| l == lang);
                 if continues { continue; }
-                push_dict_run(text, start, at, lang, sa, &mut scratch, &mut self.dict_runs, &mut self.dict_bounds);
+                push_dict_run(text, start, at, lang, sa, &mut scratch, &mut self.dict_runs, &mut self.dict_bounds, segment_dict);
             }
             open = dict_language(script).map(|(lang, sa)| (at, lang, sa));
         }
         if let Some((start, lang, sa)) = open {
-            push_dict_run(text, start, text.len(), lang, sa, &mut scratch, &mut self.dict_runs, &mut self.dict_bounds);
+            push_dict_run(text, start, text.len(), lang, sa, &mut scratch, &mut self.dict_runs, &mut self.dict_bounds, segment_dict);
         }
     }
 
-    fn resolve_bidi(&mut self, text: &str, base_dir: BaseDirection, byte_order_ltr: bool, needs_bidi: bool, data: &UnicodeData, out: &mut Analysis) {
+    fn resolve_bidi(&mut self, text: &str, base_dir: BaseDirection, byte_order_ltr: bool, needs_bidi: bool, out: &mut Analysis) {
         if !byte_order_ltr && (needs_bidi || base_dir == BaseDirection::Rtl) {
-            self.bidi.resolve(text.chars().map(|ch| (ch, data.bidi_class(ch), data.bracket(ch))), base_dir, false);
+            self.bidi.resolve(
+                text.chars().map(|ch| {
+                    let props = lookup(ch);
+                    let bracket = if props.is_bidi_mirrored() {
+                        bidi_mirroring_glyph(ch)
+                    } else {
+                        BidiMirroringGlyph::default()
+                    };
+                    (ch, props.bidi_class(), bracket)
+                }),
+                base_dir,
+                false,
+            );
             std::mem::swap(&mut out.levels, &mut self.bidi.levels);
             std::mem::swap(&mut out.para_levels, &mut self.bidi.para_base_levels);
             out.paragraph_level = self.bidi.base_level();
@@ -448,12 +481,23 @@ impl Analyzer {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_dict_run(text: &str, start: usize, end: usize, lang: &'static str, sa: bool, scratch: &mut Vec<usize>, runs: &mut Vec<(usize, usize, bool)>, bounds: &mut Vec<usize>) {
+fn push_dict_run(
+    text: &str,
+    start: usize,
+    end: usize,
+    lang: &'static str,
+    sa: bool,
+    scratch: &mut Vec<usize>,
+    runs: &mut Vec<(usize, usize, bool)>,
+    bounds: &mut Vec<usize>,
+    segment_dict: &mut impl FnMut(&str, &str, &mut Vec<usize>) -> bool,
+) {
     let run = &text[start..end];
     if run.chars().nth(1).is_none() { return; }
     scratch.clear();
-    let handled = crate::segmenter::dictionary_words(run, lang, scratch);
-    if !handled || scratch.is_empty() { return; }
+    // Distinguish unavailable backend (`false` -> keep rule-based WB999 fallback) from a backend
+    // that succeeded with zero interior breaks (`true` + empty `scratch`, e.g. single word `日本語`).
+    if !segment_dict(run, lang, scratch) { return; }
     for &b in scratch.iter() {
         if b > 0 && b < run.len() && run.is_char_boundary(b) {
             bounds.push(start + b);
@@ -462,13 +506,13 @@ fn push_dict_run(text: &str, start: usize, end: usize, lang: &'static str, sa: b
     runs.push((start, end, sa));
 }
 
-pub(crate) fn dict_language(script: IcuScript) -> Option<(&'static str, bool)> {
+pub(crate) fn dict_language(script: UnicodeScript) -> Option<(&'static str, bool)> {
     Some(match script {
-        IcuScript::Thai => ("th", true),
-        IcuScript::Lao => ("lo", true),
-        IcuScript::Khmer => ("km", true),
-        IcuScript::Myanmar => ("my", true),
-        IcuScript::Han | IcuScript::Hiragana | IcuScript::Katakana => ("ja", false),
+        UnicodeScript::Thai => ("th", true),
+        UnicodeScript::Lao => ("lo", true),
+        UnicodeScript::Khmer => ("km", true),
+        UnicodeScript::Myanmar => ("my", true),
+        UnicodeScript::Han | UnicodeScript::Hiragana | UnicodeScript::Katakana => ("ja", false),
         _ => return None,
     })
 }
@@ -493,12 +537,15 @@ fn apply_no_wrap_ranges(text: &str, no_wrap_ranges: &[(usize, usize)], info: &mu
 }
 
 #[inline]
-fn push_unicode_info(out: &mut Vec<CharInfo>, ch: char, data: &UnicodeData, is_g: bool, is_w: bool, is_sw: bool) -> bool {
-    let script = data.script(ch);
-    let gc = data.general_category(ch);
-    let gcb = data.grapheme_cluster_break(ch);
-    let is_vs = data.is_variation_selector(ch);
-    let bidi_class = data.bidi_class(ch);
+fn push_unicode_info(out: &mut Vec<CharInfo>, ch: char, is_g: bool, is_w: bool, is_sw: bool) -> bool {
+    let props = lookup(ch);
+    let script = props.script();
+    let gc = props.general_category();
+    let gcb = props.grapheme_cluster_break();
+    let is_vs = props.is_variation_selector();
+    let is_emoji_pres = props.is_emoji_presentation();
+    let is_reg_ind = props.is_regional_indicator();
+    let bidi_class = props.bidi_class();
     let mut flags = 0_u16;
     if is_g { flags |= F_GRAPHEME_START; }
     if is_w { flags |= F_WORD_BOUNDARY; }
@@ -506,9 +553,9 @@ fn push_unicode_info(out: &mut Vec<CharInfo>, ch: char, data: &UnicodeData, is_g
     if gc == GeneralCategory::Control { flags |= F_CONTROL; }
     if contributes_to_shaping(gc, script) { flags |= F_CONTRIBUTES; }
     if should_force_normalize(ch, gcb, is_vs) { flags |= F_FORCE_NORM; }
-    if data.is_emoji_presentation(ch) { flags |= F_EMOJI_PRES; }
+    if is_emoji_pres { flags |= F_EMOJI_PRES; }
     if is_vs { flags |= F_VAR_SEL; }
-    if data.is_region_indicator(ch) { flags |= F_REG_IND; }
+    if is_reg_ind { flags |= F_REG_IND; }
     match bidi_class {
         BidiClass::WhiteSpace
         | BidiClass::SegmentSeparator
@@ -525,14 +572,22 @@ fn push_unicode_info(out: &mut Vec<CharInfo>, ch: char, data: &UnicodeData, is_g
         | BidiClass::BoundaryNeutral => flags |= F_L1_X9_TRANSPARENT,
         _ => {}
     }
-    out.push(CharInfo { script, whitespace: Whitespace::from_char(ch), emoji_cat: data.emoji_category(ch), flags });
+    let emoji_cat = EmojiSegmentationCategory::from_codepoint(
+        ch as u32,
+        props.is_emoji(),
+        is_emoji_pres,
+        props.is_emoji_modifier(),
+        props.is_emoji_modifier_base(),
+        is_reg_ind,
+    );
+    out.push(CharInfo { script, whitespace: Whitespace::from_char(ch), emoji_cat, flags });
     needs_bidi_resolution(bidi_class)
 }
 
 #[inline]
 const fn ascii_base_info(b: u8) -> CharInfo {
     let is_ctrl = b < 0x20 || b == 0x7F;
-    let script = if b.is_ascii_alphabetic() { IcuScript::Latin } else { IcuScript::Common };
+    let script = if b.is_ascii_alphabetic() { UnicodeScript::Latin } else { UnicodeScript::Common };
     let emoji_cat = match b {
         b'0'..=b'9' | b'#' | b'*' => EmojiSegmentationCategory::KeycapBase,
         _ => EmojiSegmentationCategory::Other,
@@ -591,70 +646,125 @@ const fn ascii_is_word_boundary(pp: u8, p: u8, c: u8, n: u8) -> bool {
 }
 
 #[inline]
-const fn grapheme_segmenter() -> GraphemeClusterSegmenterBorrowed<'static> {
-    GraphemeClusterSegmenter::new()
-}
-
-#[inline]
-fn word_segmenter() -> WordSegmenterBorrowed<'static> {
-    #[cfg(not(any(
-        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
-        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
-        all(
-            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
-            not(feature = "segmenter-dictionaries"),
-        ),
-    )))]
-    {
-        return WordSegmenter::new_dictionary(WordBreakInvariantOptions::default());
-    }
-    #[cfg(any(
-        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
-        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
-        all(
-            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
-            not(feature = "segmenter-dictionaries"),
-        ),
-    ))]
-    {
-        WordSegmenter::new_for_non_complex_scripts(WordBreakInvariantOptions::default())
+const fn line_break_options(cfg: LineBreakConfig) -> LineBreakOptions {
+    LineBreakOptions {
+        strictness: match cfg.strictness {
+            LineBreakStrictness::Strict => RuStrictness::Strict,
+            LineBreakStrictness::Loose => RuStrictness::Loose,
+            LineBreakStrictness::Normal => RuStrictness::Normal,
+            LineBreakStrictness::Anywhere => RuStrictness::Anywhere,
+        },
+        word_option: match cfg.word_break {
+            WordBreakMode::BreakAll => RuWordOption::BreakAll,
+            WordBreakMode::KeepAll => RuWordOption::KeepAll,
+            WordBreakMode::Normal => RuWordOption::Normal,
+        },
+        ja_zh: cfg.is_cj,
     }
 }
 
-fn line_segmenter(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
-    static JA: LanguageIdentifier = langid!("ja");
-    let mut opts = LineBreakOptions::default();
-    opts.strictness = Some(match cfg.strictness {
-        LineBreakStrictness::Strict => IcuStrictness::Strict,
-        LineBreakStrictness::Loose => IcuStrictness::Loose,
-        LineBreakStrictness::Normal | LineBreakStrictness::Anywhere => IcuStrictness::Normal,
-    });
-    opts.word_option = Some(match cfg.word_break {
-        WordBreakMode::BreakAll => IcuWordOption::BreakAll,
-        WordBreakMode::KeepAll => IcuWordOption::KeepAll,
-        WordBreakMode::Normal => IcuWordOption::Normal,
-    });
-    opts.content_locale = cfg.is_cj.then_some(&JA);
-    #[cfg(not(any(
-        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
-        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
-        all(
-            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
-            not(feature = "segmenter-dictionaries"),
-        ),
-    )))]
-    {
-        return LineSegmenter::new_dictionary(opts);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words_of<'a>(text: &'a str, info: &[CharInfo]) -> Vec<&'a str> {
+        let starts: Vec<usize> = text
+            .char_indices()
+            .zip(info)
+            .filter_map(|((at, _), ci)| ci.is_word_boundary().then_some(at))
+            .chain([text.len()])
+            .collect();
+        starts.windows(2).map(|w| &text[w[0]..w[1]]).collect()
     }
-    #[cfg(any(
-        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
-        all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser"), not(feature = "segmenter-dictionaries")),
-        all(
-            any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
-            not(feature = "segmenter-dictionaries"),
-        ),
-    ))]
-    {
-        LineSegmenter::new_for_non_complex_scripts(opts)
+
+    #[test]
+    fn single_word_dictionary_run_stays_unified_while_unavailable_falls_back() {
+        let mut analyzer = Analyzer::new();
+        let mut out = Analysis::default();
+
+        // Backend succeeded with zero interior breaks (`true`, empty out): `日本語` stays one word.
+        let sample = "xx 日本語 yy";
+        out.clear();
+        analyzer.analyze_full_with(
+            sample,
+            BaseDirection::Ltr,
+            false,
+            LineBreakConfig::default(),
+            &[],
+            &mut out,
+            &mut |run, lang, _| {
+                assert_eq!((run, lang), ("日本語", "ja"));
+                true
+            },
+        );
+        assert_eq!(words_of(sample, &out.info), vec!["xx", " ", "日本語", " ", "yy"]);
+
+        // Standalone single-word CJK and Thai runs stay unified without spurious interior breaks.
+        for (single, expected_lang) in [("日本語", "ja"), ("ไทย", "th")] {
+            out.clear();
+            analyzer.analyze_full_with(
+                single,
+                BaseDirection::Ltr,
+                false,
+                LineBreakConfig::default(),
+                &[],
+                &mut out,
+                &mut |run, lang, _| {
+                    assert_eq!((run, lang), (single, expected_lang));
+                    true
+                },
+            );
+            assert_eq!(words_of(single, &out.info), vec![single]);
+            if expected_lang == "th" {
+                // `SA` scripts stay unbroken under UAX #14 when the dictionary emits no interior breaks;
+                // CJK (`ID ÷ ID`) remains a single word while still allowing soft line wraps.
+                assert!(out.info.iter().all(|ci| !ci.is_soft_wrap_before()));
+            }
+        }
+
+        // Adjacent single-word CJK + multi-word Thai: CJK stays unified, Thai splits at 12.
+        let mixed = "日本語ภาษาไทย";
+        out.clear();
+        analyzer.analyze_full_with(
+            mixed,
+            BaseDirection::Ltr,
+            false,
+            LineBreakConfig::default(),
+            &[],
+            &mut out,
+            &mut |_, lang, bounds| {
+                if lang == "th" {
+                    bounds.push(12);
+                }
+                true
+            },
+        );
+        assert_eq!(words_of(mixed, &out.info), vec!["日本語", "ภาษา", "ไทย"]);
+
+        // Unavailable backend (`false`): falls back cleanly to UAX #29 WB999 boundaries.
+        out.clear();
+        analyzer.analyze_full_with(
+            sample,
+            BaseDirection::Ltr,
+            false,
+            LineBreakConfig::default(),
+            &[],
+            &mut out,
+            &mut |_, _, _| false,
+        );
+        assert_eq!(words_of(sample, &out.info), vec!["xx", " ", "日", "本", "語", " ", "yy"]);
+
+        // When the platform ICU backend handles `日本語`, end-to-end `Analyzer::analyze` keeps it unified.
+        if crate::segmenter::dictionary_words("日本語", "ja", &mut Vec::new()) {
+            analyzer.analyze(
+                sample,
+                BaseDirection::Ltr,
+                AnalysisMode::default(),
+                LineBreakConfig::default(),
+                &[],
+                &mut out,
+            );
+            assert_eq!(words_of(sample, &out.info), vec!["xx", " ", "日本語", " ", "yy"]);
+        }
     }
 }

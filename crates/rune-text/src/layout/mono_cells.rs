@@ -4,8 +4,7 @@
 
 use std::ops::Range;
 
-use icu_properties::CodePointMapData;
-use icu_properties::props::{EastAsianWidth, GeneralCategory, Script};
+use rune_unicode::{EastAsianWidth, GeneralCategory, Script, lookup};
 use rune_core::tok::{Family, TextStyle};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider, Tag};
@@ -95,7 +94,8 @@ pub(crate) fn cluster_cell_count(cluster: &str) -> Option<u8> {
             && !is_zero_width_format_control(c)
             && !matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
     })?;
-    let gc = CodePointMapData::<GeneralCategory>::new().get(first);
+    let props = lookup(first);
+    let gc = props.general_category();
     if matches!(
         gc,
         GeneralCategory::Control
@@ -116,14 +116,10 @@ pub(crate) fn cluster_cell_count(cluster: &str) -> Option<u8> {
     }
     let has_vs16 = cluster.contains('\u{FE0F}');
     let has_vs15 = cluster.contains('\u{FE0E}');
-    let eaw = CodePointMapData::<EastAsianWidth>::new().get(first);
-    match eaw {
+    match props.east_asian_width() {
         EastAsianWidth::Wide | EastAsianWidth::Fullwidth => {
-            if has_vs15 {
-                let script = CodePointMapData::<Script>::new().get(first);
-                if !is_cjk_or_hangul_script(script) {
-                    return Some(1);
-                }
+            if has_vs15 && !is_cjk_or_hangul_script(props.script()) {
+                return Some(1);
             }
             Some(2)
         }
@@ -136,14 +132,12 @@ pub(crate) fn cluster_cell_count(cluster: &str) -> Option<u8> {
             if matches!(first, '\u{2500}'..='\u{259F}' | '\u{2800}'..='\u{28FF}') {
                 return Some(1);
             }
-            let script = CodePointMapData::<Script>::new().get(first);
-            if is_cell_quantizable_script(script) {
+            if is_cell_quantizable_script(props.script()) {
                 Some(1)
             } else {
                 None
             }
         }
-        _ => None,
     }
 }
 

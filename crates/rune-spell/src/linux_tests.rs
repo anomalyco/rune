@@ -323,8 +323,12 @@ fn manifest_gates_spellbook_behind_hunspell_feature() {
         "rune-spell must enable hunspell by default"
     );
     assert!(
-        spell_manifest.contains("\"dep:spellbook\"") && spell_manifest.contains("\"dep:icu_properties\""),
-        "rune-spell hunspell feature must gate optional spellbook and icu_properties"
+        spell_manifest.contains("\"dep:spellbook\"") && spell_manifest.contains("\"dep:rune-unicode\""),
+        "rune-spell hunspell feature must gate optional spellbook and rune-unicode"
+    );
+    assert!(
+        !spell_manifest.contains("icu_properties"),
+        "rune-spell must not depend on icu_properties"
     );
     assert!(
         !spell_manifest.contains("unicode-segmentation"),

@@ -79,7 +79,7 @@ pub(super) fn scan_ident_from(line: &str, start: usize) -> usize {
             i += 1;
         } else if b >= 0x80 {
             let ch = line[i..].chars().next().unwrap_or('\0');
-            if unicode_ident::is_xid_continue(ch) {
+            if rune_unicode::is_xid_continue(ch) {
                 i += ch.len_utf8();
             } else {
                 break;
@@ -102,7 +102,7 @@ pub(super) fn scan_strict_ident(line: &str, start: usize) -> usize {
         scan_ascii_or_unicode_ident(line, start)
     } else if b >= 0x80 {
         let ch = line[start..].chars().next().unwrap_or('\0');
-        if unicode_ident::is_xid_start(ch) {
+        if rune_unicode::is_xid_start(ch) {
             scan_ident_from(line, start + ch.len_utf8())
         } else {
             start

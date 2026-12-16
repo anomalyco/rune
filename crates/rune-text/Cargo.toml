@@ -13,7 +13,7 @@ default = ["embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
 # `fonts/collate/web.js`, `raster/browser_platform.js`, `segmenter/web.js`, and Canvas 2D color
 # SVG icons via `web-sys`). Off (for example with `default-features = false`), `rune-text` emits
 # no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`, using the built-in Latin collator,
-# non-complex ICU4X word segmentation, and app/embedded fonts. No effect on native or WASI targets.
+# rule-based `rune-unicode` word segmentation, and app/embedded fonts. No effect on native or WASI targets.
 web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
@@ -30,12 +30,10 @@ embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
 # No effect on native or WASI targets (which discover installed monospace fonts on demand).
 embedded-mono = []
-# Windows, Apple (macOS/iOS), and Linux: link ICU4X's complex-script word and line dictionaries
-# (~3.8 MB: ~2.0 MB CJK word data plus ~1.8 MB Thai/Lao/Khmer/Burmese word and line data) instead
-# of delegating to the OS (`icu.dll` on Windows 10 1903+, `/usr/lib/libicucore.A.dylib` on macOS
-# and iOS, `libicuuc.so` on Linux). Useful for Windows Server Core / pre-1903 hosts or minimal /
-# air-gapped Linux containers without `libicuuc.so`. Other native platforms (such as Android)
-# always link ICU4X complex-script dictionaries.
+# Compatibility feature alias retained after retiring ICU4X's bundled complex-script dictionaries
+# (~3.8 MB). `rune-text` now uses `rune-unicode` for rule-based UAX #29/#14 segmentation plus
+# OS system ICU delegation (`icu.dll` on Windows, `libicucore.A.dylib` on Apple, `libicu.so` on
+# Android, `libicuuc.so` on Linux/BSD) and browser `Intl.Segmenter` on web.
 segmenter-dictionaries = []
 # Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
 # Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
@@ -58,18 +56,14 @@ autohint-shaping = ["skrifa/autohint_shaping"]
 [dependencies]
 bytemuck = { workspace = true }
 harfrust = { workspace = true }
-icu_locale_core = { version = "2.4", default-features = false }
-icu_normalizer = { workspace = true }
-# Bidi classes and script/property tables for first-party text analysis (`Direction::Auto`, `engine::analyze`).
-icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
-# Word, grapheme, and UAX #14 line segmentation (`engine::analyze`, double-click words, pretty line breaks).
-icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
 procwatch = { workspace = true }
 rune-core = { workspace = true }
 rune-image = { workspace = true }
 rune-justify = { workspace = true }
 rune-motion = { workspace = true }
 rune-svg = { workspace = true }
+# Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
+rune-unicode = { workspace = true }
 skrifa = { workspace = true }
 zeroize = { workspace = true }
 
@@ -118,8 +112,6 @@ libc = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-# Differential UAX #29 oracle in unit tests (`segmenter/grapheme_tests.rs`, `fonts/fallback_tests.rs`, `measure/middle_tests.rs`).
-unicode-segmentation = { workspace = true }
 
 [lints]
 workspace = true

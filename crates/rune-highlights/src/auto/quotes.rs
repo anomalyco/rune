@@ -201,7 +201,7 @@ fn is_word_char_before(line: &str, idx: usize) -> bool {
     if prev < 0x80 {
         is_ascii_ident_continue(prev)
     } else {
-        line[..idx].chars().next_back().is_some_and(unicode_ident::is_xid_continue)
+        line[..idx].chars().next_back().is_some_and(rune_unicode::is_xid_continue)
     }
 }
 
@@ -214,7 +214,7 @@ fn is_word_char_at(line: &str, idx: usize) -> bool {
     if b < 0x80 {
         is_ascii_ident_continue(b)
     } else {
-        line[idx..].chars().next().is_some_and(unicode_ident::is_xid_continue)
+        line[idx..].chars().next().is_some_and(rune_unicode::is_xid_continue)
     }
 }
 

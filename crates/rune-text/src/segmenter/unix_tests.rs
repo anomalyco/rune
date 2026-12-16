@@ -38,7 +38,7 @@ fn manifest_omits_ios_and_linux_baked_complex_scripts_by_default() {
     );
 }
 
-#[cfg(all(target_os = "linux", not(feature = "segmenter-dictionaries")))]
+#[cfg(target_os = "linux")]
 mod linux_live {
     use super::super::{word_ends, words};
     use super::slices;

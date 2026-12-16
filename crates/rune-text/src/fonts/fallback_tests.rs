@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use unicode_segmentation::UnicodeSegmentation;
+use crate::segmenter::grapheme_indices;
 
 use super::{Route, is_emoji, is_keyboard_symbol, is_math_alphanumeric, is_math_operator, is_math_symbol, routes, routes_into};
 
@@ -14,7 +14,7 @@ fn naive_routes(text: &str) -> Vec<(Range<usize>, Route)> {
         Some((last, r)) if *r == route && last.end == range.start => last.end = range.end,
         _ => out.push((range, route)),
     };
-    for (i, g) in text.grapheme_indices(true) {
+    for (i, g) in grapheme_indices(text) {
         if is_emoji(g) {
             push(i..i + g.len(), Route::Emoji);
             continue;

@@ -10,14 +10,14 @@
 //! Code's find do. Hiragana and katakana stay apart, as Chrome's find keeps them. Matches are byte
 //! ranges of the text as given, whatever folding changed in length.
 //!
-//! The decomposition is `icu_normalizer`'s NFD (already linked by Parley) over UAX #29 extended
-//! grapheme clusters (`rune::text::segmenter::grapheme_indices`); the rest is the few tables below.
-//! No other data. `Case::Folded` finds the same way in rendered Markdown.
+//! The decomposition is `rune-unicode`'s NFD over UAX #29 extended grapheme clusters
+//! (`rune::text::segmenter::grapheme_indices`); the rest is the few tables below. No other data.
+//! `Case::Folded` finds the same way in rendered Markdown.
 
 use std::ops::Range;
 
-use icu_normalizer::DecomposingNormalizerBorrowed;
 use rune::text::segmenter::grapheme_indices;
+use rune_unicode::decompose_nfd;
 
 /// Map sentinel for bytes inside a single grapheme (combining marks, Hangul Jamo tails, multi-byte
 /// UTF-8 continuations): strictly rejected as match boundaries so queries never half-match a
@@ -64,7 +64,7 @@ impl Fold {
             }
             return matches;
         }
-        let folder = Folder { turkic: self.turkic, nfd: DecomposingNormalizerBorrowed::new_nfd() };
+        let mut folder = Folder { turkic: self.turkic, scratch: String::new(), nfd: String::new() };
         let strip = !folder.accented(query);
         let (needle, _) = folder.fold(query, strip);
         if needle.is_empty() {
@@ -182,25 +182,25 @@ fn find_kmp(
 
 struct Folder {
     turkic: bool,
-    nfd: DecomposingNormalizerBorrowed<'static>,
+    scratch: String,
+    nfd: String,
 }
 
 impl Folder {
     /// Whether `query` names an accent or a letter that folds to plain Latin (`ł`, `ø`, `æ`):
     /// then the text must have it too. `"İ"` and its NFD form `"I\u{0307}"` stay unaccented so
     /// `"İ"` still folds to plain `'i'`.
-    fn accented(&self, query: &str) -> bool {
+    fn accented(&mut self, query: &str) -> bool {
         if query.is_ascii() {
             return false;
         }
-        let mut scratch = String::new();
         for (_, g) in grapheme_indices(query) {
             if g.is_ascii() {
                 continue;
             }
-            normalize_width_kana(g, &mut scratch);
-            let norm = self.nfd.normalize(&scratch);
-            let rest = norm.strip_prefix("I\u{0307}").unwrap_or(&norm);
+            normalize_width_kana(g, &mut self.scratch);
+            decompose_nfd(&self.scratch, &mut self.nfd);
+            let rest = self.nfd.strip_prefix("I\u{0307}").unwrap_or(&self.nfd);
             if rest.chars().any(|c| is_mark(c) || c.to_lowercase().any(|lc| plain_letter(lc).is_some())) {
                 return true;
             }
@@ -211,10 +211,9 @@ impl Folder {
     /// `s` folded, and for each byte of the result (plus one past the end) the source byte where
     /// its grapheme starts, `MID_LIGATURE` at an internal letter boundary of a multi-letter
     /// expansion, or `MID_GRAPHEME` inside a grapheme.
-    fn fold(&self, s: &str, strip: bool) -> (String, Vec<usize>) {
+    fn fold(&mut self, s: &str, strip: bool) -> (String, Vec<usize>) {
         let mut out = String::with_capacity(s.len());
         let mut map = Vec::with_capacity(s.len() + 1);
-        let mut scratch = String::new();
         for (at, g) in grapheme_indices(s) {
             if g.len() == 1 {
                 let b = g.as_bytes()[0];
@@ -234,37 +233,36 @@ impl Folder {
                 map.push(at + 1);
                 continue;
             }
-            self.fold_grapheme(at, g, strip, &mut scratch, &mut out, &mut map);
+            self.fold_grapheme(at, g, strip, &mut out, &mut map);
         }
         map.push(s.len());
         (out, map)
     }
 
     fn fold_grapheme(
-        &self,
+        &mut self,
         at: usize,
         g: &str,
         strip: bool,
-        scratch: &mut String,
         out: &mut String,
         map: &mut Vec<usize>,
     ) {
-        normalize_width_kana(g, scratch);
-        let norm = self.nfd.normalize(scratch);
+        normalize_width_kana(g, &mut self.scratch);
+        decompose_nfd(&self.scratch, &mut self.nfd);
         let mut first = true;
         let mut has_alpha = false;
 
-        if self.turkic && norm.as_ref() == "I" {
+        if self.turkic && self.nfd == "I" {
             push_char(out, map, 'ı', at, &mut first);
             return;
         }
 
-        let rest = if let Some(after) = norm.strip_prefix("I\u{0307}") {
+        let rest = if let Some(after) = self.nfd.strip_prefix("I\u{0307}") {
             push_char(out, map, 'i', at, &mut first);
             has_alpha = true;
             after
         } else {
-            norm.as_ref()
+            self.nfd.as_str()
         };
 
         for c in rest.chars() {

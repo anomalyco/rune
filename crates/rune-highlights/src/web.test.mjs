@@ -28,16 +28,8 @@ import {
 } from './web.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ENV_RS_PATH = path.join(HERE, 'env.rs');
 const LANGS_RS_PATH = path.join(HERE, 'langs.rs');
 const HIGHLIGHTS_WASM_PATH = path.join(HERE, '..', 'vendor', 'highlights.wasm');
-
-function parseRustHexArray(src, constName) {
-    const re = new RegExp(`const\\s+${constName}:\\s*&\\[u32\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`);
-    const m = src.match(re);
-    assert.ok(m, `could not locate ${constName} in env.rs`);
-    return [...m[1].matchAll(/0x([0-9a-fA-F]+)/g)].map((hit) => Number.parseInt(hit[1], 16));
-}
 
 function parseLangId(langsRs, alias) {
     const m = langsRs.match(new RegExp(`\\("${alias}",\\s*(\\d+)\\)`));
@@ -93,15 +85,24 @@ function withGlobals(overrides, fn) {
         });
 }
 
-test('is_id_start and is_id_continue match env.rs including all 23 supplemental codepoints and BOM preservation', () => {
-    const envRs = fs.readFileSync(ENV_RS_PATH, 'utf8');
-    const rustStartOnly = parseRustHexArray(envRs, 'ID_START_ONLY');
-    const rustContinueOnly = parseRustHexArray(envRs, 'ID_CONTINUE_ONLY');
-
-    assert.equal(rustStartOnly.length, 23, 'env.rs ID_START_ONLY has 23 codepoints');
-    assert.equal(rustContinueOnly.length, 19, 'env.rs ID_CONTINUE_ONLY has 19 codepoints');
-    assert.deepEqual([...ID_START_ONLY], rustStartOnly, 'web.js ID_START_ONLY matches env.rs exactly');
-    assert.deepEqual([...ID_CONTINUE_ONLY], rustContinueOnly, 'web.js ID_CONTINUE_ONLY matches env.rs exactly');
+test('is_id_start and is_id_continue match Unicode ID_Start / ID_Continue (incl. 23/19 UAX #31 supplemental codepoints) and BOM preservation', () => {
+    // UAX #31 `ID_Start \ XID_Start` (23) and `ID_Continue \ XID_Continue` (19); native `env.rs`
+    // resolves full Unicode `ID_Start` / `ID_Continue` directly via `rune-unicode`.
+    const expectedStartOnly = [
+        0x037a, 0x0e33, 0x0eb3, 0x309b, 0x309c,
+        0xfc5e, 0xfc5f, 0xfc60, 0xfc61, 0xfc62, 0xfc63,
+        0xfdfa, 0xfdfb,
+        0xfe70, 0xfe72, 0xfe74, 0xfe76, 0xfe78, 0xfe7a, 0xfe7c, 0xfe7e,
+        0xff9e, 0xff9f,
+    ];
+    const expectedContinueOnly = [
+        0x037a, 0x309b, 0x309c,
+        0xfc5e, 0xfc5f, 0xfc60, 0xfc61, 0xfc62, 0xfc63,
+        0xfdfa, 0xfdfb,
+        0xfe70, 0xfe72, 0xfe74, 0xfe76, 0xfe78, 0xfe7a, 0xfe7c, 0xfe7e,
+    ];
+    assert.deepEqual([...ID_START_ONLY], expectedStartOnly, 'web.js ID_START_ONLY has the 23 supplemental codepoints');
+    assert.deepEqual([...ID_CONTINUE_ONLY], expectedContinueOnly, 'web.js ID_CONTINUE_ONLY has the 19 supplemental codepoints');
 
     const enc = new TextEncoder();
     const checkStart = (str) => {
@@ -113,23 +114,29 @@ test('is_id_start and is_id_continue match env.rs including all 23 supplemental 
         return isIdContinueBytes(b, 0, b.byteLength);
     };
 
-    // Every single one of the 23 supplemental ID_START_ONLY codepoints must return 1.
-    for (const cp of rustStartOnly) {
+    const reIdStart = /^\p{ID_Start}$/u;
+    const reIdContinue = /^[\u200C\u200D\p{ID_Continue}]$/u;
+
+    // Every single one of the 23 supplemental ID_START_ONLY codepoints must match both the shim and Unicode `ID_Start`/`ID_Continue`.
+    for (const cp of expectedStartOnly) {
         const ch = String.fromCodePoint(cp);
-        assert.equal(
-            checkStart(ch),
-            1,
-            `U+${cp.toString(16).toUpperCase()} must satisfy is_id_start`,
-        );
+        assert.equal(reIdStart.test(ch), true, `U+${cp.toString(16).toUpperCase()} must be \\p{ID_Start}`);
+        assert.equal(checkStart(ch), 1, `U+${cp.toString(16).toUpperCase()} must satisfy is_id_start`);
+        assert.equal(checkCont(ch), 1, `U+${cp.toString(16).toUpperCase()} must satisfy is_id_continue`);
     }
-    // Every single one of the 19 supplemental ID_CONTINUE_ONLY codepoints must return 1.
-    for (const cp of rustContinueOnly) {
+    // Every single one of the 19 supplemental ID_CONTINUE_ONLY codepoints must match both the shim and Unicode `ID_Continue`.
+    for (const cp of expectedContinueOnly) {
         const ch = String.fromCodePoint(cp);
-        assert.equal(
-            checkCont(ch),
-            1,
-            `U+${cp.toString(16).toUpperCase()} must satisfy is_id_continue`,
-        );
+        assert.equal(reIdContinue.test(ch), true, `U+${cp.toString(16).toUpperCase()} must be \\p{ID_Continue}`);
+        assert.equal(checkCont(ch), 1, `U+${cp.toString(16).toUpperCase()} must satisfy is_id_continue`);
+    }
+    // Full behavioral parity against ECMAScript Unicode `ID_Start` / `ID_Continue` across representative BMP & astral ranges.
+    for (const [lo, hi] of [[0x0000, 0x0400], [0x0e00, 0x0f00], [0x2000, 0x2070], [0x3040, 0x30ff], [0xfe50, 0xffff], [0x1d400, 0x1d460]]) {
+        for (let cp = lo; cp <= hi; cp++) {
+            const ch = String.fromCodePoint(cp);
+            assert.equal(checkStart(ch), reIdStart.test(ch) ? 1 : 0, `start parity U+${cp.toString(16)}`);
+            assert.equal(checkCont(ch), reIdContinue.test(ch) ? 1 : 0, `continue parity U+${cp.toString(16)}`);
+        }
     }
 
     // ZWNJ (U+200C) and ZWJ (U+200D) continue identifiers but do not start them.
