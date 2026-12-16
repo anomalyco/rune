@@ -321,10 +321,13 @@ impl RuntimeCore {
                 self.dispatch_text_hover_offset(app, &path, offset, one)
             }
             Action::SecondaryPress(path, point, clicks) => {
-                let Some(n) = self.node(&path).filter(|n| !self.is_exiting(n.id)) else {
+                let Some(i) = self
+                    .node_index(&path)
+                    .filter(|&i| !self.is_exiting(self.tree.nodes[i].id) && !self.node_disabled(i))
+                else {
                     return false;
                 };
-                if let Some(f) = n.handlers.on_secondary_press.clone() {
+                if let Some(f) = self.tree.nodes[i].handlers.on_secondary_press.clone() {
                     log_event!(self, "secondary press {path}");
                     one.press_clicks = clicks;
                     f(app.states(), point, one);

@@ -490,6 +490,13 @@ fn on_focus_group_move_honors_live_only_on_eager_and_virtual_groups() {
     virt_rt.frame(0.0);
     virt_rt.update(|_, tx| tx.focus("r-0", true));
     virt_rt.frame(0.0);
+    for _ in 0..16 {
+        if !virt_rt.core().virtual_window_changed() {
+            break;
+        }
+        virt_rt.frame(1.0 / 60.0);
+    }
+    assert!(!virt_rt.core().virtual_window_changed(), "initial virtual overscan fill must settle");
 
     let commits_before = virt_rt.stats.commits;
     let skips_before = virt_rt.frame.live_only_skips;

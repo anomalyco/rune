@@ -801,7 +801,7 @@ fn input_indices_parity_key_layers_press_modal_key_up_textbox_and_fallback() {
                 el().key("tb-single")
                     .role("textbox")
                     .size(200.0, 36.0)
-                    .child(text_input(&s.edit_a, st).key("in-a").on_edit(|s: &mut S| &mut s.edit_a)),
+                    .child(text_input(&s.edit_a, st).key("in-a").size(200.0, 36.0).on_edit(|s: &mut S| &mut s.edit_a)),
             )
             .child(
                 el().key("tb-multi")

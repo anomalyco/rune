@@ -35,7 +35,7 @@ struct Harness {
 fn view(s: &Harness, _: &mut Cx<Harness>) -> El {
     col()
         .size(360.0, 220.0)
-        .on_key(|s: &mut Harness, _, tx| {
+        .on_key_preview(|s: &mut Harness, _, tx| {
             s.app_keys.push(tx.input_cause());
             false
         })
@@ -228,7 +228,8 @@ fn keyboard_typing_linebreak_delete_undo_redo_and_non_change_scoping() {
     rt.frame(0.0);
     assert_eq!(rt.state.submits, [None]);
 
-    // Unhandled key while focused sees None in element on_key.
+    // Key while a text field is focused sees None in ancestor on_key_preview (element on_key skips focused inputs).
+    rt.state.app_keys.clear();
     rt.key(KeyEvent { key: Key::Function(2), mods: Mods::NONE });
     rt.frame(0.0);
     assert!(!rt.state.app_keys.is_empty());
