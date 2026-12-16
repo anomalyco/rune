@@ -427,7 +427,7 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
 
         let mid = text.len() / 2;
         let mut next = text.clone();
-        next.insert_str(mid, "q");
+        next.insert(mid, 'q');
         let l1 = ts.layout_rich(&next, &[], style, 1.0, max_w);
         let (inc_hits, _) = take_incremental_hits();
         let d_analyzed = ts.engine_scratch.analyzer.analyzed_bytes() - before_analyzed;
@@ -494,7 +494,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
 
         let _ = take_incremental_hits();
         let mut edited = base.clone();
-        edited.insert_str(edited.len() / 2, "m");
+        edited.insert(edited.len() / 2, 'm');
         ts.supersede(sk0);
         // Pass 1: Taffy MinContent probe (Some(0.0)).
         let min_l = ts.layout_rich(&edited, &[], style, 1.0, Some(0.0));
@@ -558,7 +558,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
 
         let _ = take_incremental_hits();
         let mut p1_edit = p1.clone();
-        p1_edit.insert_str(p1_edit.len() / 2, "m");
+        p1_edit.insert(p1_edit.len() / 2, 'm');
         let doc1 = format!("{p0}\n{p1_edit}\n{p2}");
         let h1 = fx_hash_bytes(doc1.as_bytes());
         let edit_at = p0.len() + 1 + p1.len() / 2;
@@ -623,7 +623,7 @@ fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions()
     // Subsequent edit at the new indentation hits incremental with 0-ULP parity.
     ts.end_commit();
     let mut edited2 = edited.clone();
-    edited2.insert_str(edited2.len() / 2, "m");
+    edited2.insert(edited2.len() / 2, 'm');
     let in2 = TextInput {
         text_indent: 4.0,
         hanging_indent: HangingIndent::Points(24.0),

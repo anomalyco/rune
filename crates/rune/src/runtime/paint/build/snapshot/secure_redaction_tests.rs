@@ -703,7 +703,7 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
     // advances and caret x positions across 3-char, 6-char wide, and 19-char secrets.
     let raw_caret_x = |rt: &Runtime<SingleState>, byte: usize| -> f32 {
         let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pw")).unwrap();
-        node.text_layout().unwrap().view().caret(byte, crate::text::Affinity::Downstream, 1.5).x0 as f32
+        node.text_layout().unwrap().view().caret(byte, crate::text::Affinity::Downstream, 1.5).x0
     };
     assert!(raw_caret_x(&rt_wide, 3) - raw_caret_x(&rt_short, 1) > 10.0);
     assert!(raw_caret_x(&rt_long, 12) - raw_caret_x(&rt_wide, 3) > 10.0);

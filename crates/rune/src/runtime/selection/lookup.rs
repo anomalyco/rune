@@ -272,15 +272,15 @@ impl RuntimeCore {
                 let (word, da, db, style_byte) = resolve_drawn_word(n, spec, drawn_byte)?;
                 let (bb, baseline) =
                     flow.range_boxes(da, db, false).into_iter().find(|(bb, _)| {
-                        fx >= bb.x0 as f32
-                            && fx < bb.x1 as f32
-                            && fy >= bb.y0 as f32
-                            && fy < bb.y1 as f32
+                        fx >= bb.x0
+                            && fx < bb.x1
+                            && fy >= bb.y0
+                            && fy < bb.y1
                     })?;
                 Some((word, style_byte, bb, baseline))
             })?;
 
-        let bx = ox + bb.x0 as f32 / px;
+        let bx = ox + bb.x0 / px;
         let by = oy + baseline / px;
         let baseline_origin = self.map_unturned_point(i, [bx, by]);
         let span_size = spec

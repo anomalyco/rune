@@ -62,9 +62,9 @@ impl RuntimeCore {
     ) -> [f32; 4] {
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
         let bb = flow.caret(byte, affinity, width_pt * s);
-        let line_h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+        let line_h = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
         let glide_x = gliding.then(|| pixel_snap::text_glide(r0));
-        helpers::caret_pixel_rect(origin[0], origin[1], bb.x0 as f32, bb.y0 as f32, line_h, tk, s, glide_x, style)
+        helpers::caret_pixel_rect(origin[0], origin[1], bb.x0, bb.y0, line_h, tk, s, glide_x, style)
     }
 
     /// Walks focused field primary/secondary selections and secondary carets for node `n`, invoking
@@ -377,10 +377,10 @@ impl RuntimeCore {
                 for clause in e.preedit_clauses() {
                     let (a, b, thick) = (pa + clause.range().start, pa + clause.range().end, if clause.is_target() { 2.0 } else { 1.0 });
                     for (bb, _) in flow.range_boxes(a, b, false) {
-                        let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
+                        let (x0, x1) = (origin[0] + bb.x0 * tk, origin[0] + bb.x1 * tk);
                         let inset = if !is_custom && x1 - x0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
-                        let rect = [x0 + inset, origin[1] + bb.y1 as f32 * tk - h, (x1 - x0 - 2.0 * inset).max(0.0), h];
+                        let rect = [x0 + inset, origin[1] + bb.y1 * tk - h, (x1 - x0 - 2.0 * inset).max(0.0), h];
                         if rect[2] > 0.0 {
                             self.instances.push(rect_inst(rect, premul(color, o, srgb), 0.0, clip, fade));
                         }
@@ -422,7 +422,7 @@ impl RuntimeCore {
                         for (bb, baseline) in flow.range_boxes(pa, pb, false) {
                             // Its top a point under the baseline, as Chromium's.
                             let top = origin[1] + (baseline + s) * tk;
-                            let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
+                            let (x0, x1) = (origin[0] + bb.x0 * tk, origin[0] + bb.x1 * tk);
                             push_spelling_marker(&mut self.instances, x0, x1, top, s * tk, color, clip, fade);
                         }
                     }

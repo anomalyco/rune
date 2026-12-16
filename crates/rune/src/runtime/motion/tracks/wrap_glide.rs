@@ -26,7 +26,7 @@ pub(in crate::runtime) fn record_departing_glide(glides: &mut DepartingGlides, n
     {
         glides
             .entry(n.id)
-            .or_insert_with(|| (layout.clone(), spec.style.clone(), spec.align));
+            .or_insert_with(|| (layout.clone(), spec.style, spec.align));
     }
 }
 

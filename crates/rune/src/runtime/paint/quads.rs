@@ -267,8 +267,6 @@ fn try_match_entry(
 /// Each still text piece's quads as it last drew them, keyed by `(NodeId, piece_index)` so a
 /// changing text drops its superseded quads immediately instead of holding every recent value
 /// until the 64-frame sweep. Bounded in entries and heap bytes with least-recently-used eviction.
-
-
 pub(in crate::runtime) struct TextQuads {
     entries: HashMap<Slot, Entry>,
     by_layout: HashMap<(LayoutId, u8), Slot>,

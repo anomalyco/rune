@@ -242,9 +242,7 @@ impl RuntimeCore {
             {
                 return Some(link.id.as_str());
             }
-            if n.input.is_none() {
-                return None;
-            }
+            n.input.as_ref()?;
         }
         n.key.as_deref()
     }
@@ -405,13 +403,13 @@ impl RuntimeCore {
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
         let h = if bb.y1 > bb.y0 {
-            ((bb.y1 - bb.y0) as f32 / s) * z
+            ((bb.y1 - bb.y0) / s) * z
         } else {
             spec.style.line_px() * z
         };
         Some([
-            ox + (bb.x0 as f32 / s) * z,
-            oy + (bb.y0 as f32 / s) * z,
+            ox + (bb.x0 / s) * z,
+            oy + (bb.y0 / s) * z,
             width_pt,
             h,
         ])

@@ -87,7 +87,7 @@ impl RuntimeCore {
         let py = if single || tx < 0.0 { (ty * s).clamp(0.0, max_y) } else { (ty * s).max(0.0) };
         l.range_boxes(da, db, true)
             .into_iter()
-            .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32)
+            .any(|(bb, _)| px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1)
     }
 
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not

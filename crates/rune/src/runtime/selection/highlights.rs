@@ -63,13 +63,13 @@ impl RuntimeCore {
         #[cfg(test)]
         super::links::note_span_box_query();
         let bb = flow.caret(drawn_byte, h.caret_affinity(), style.width * s);
-        let line_h_px = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+        let line_h_px = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
         let px = s / z;
-        let unshifted_x = bb.x0 as f32 / px;
+        let unshifted_x = bb.x0 / px;
         let local_x = if half_pt > 0.0 { (unshifted_x - half_pt).max(0.0) } else { unshifted_x };
         let x0 = ox + local_x;
         let (y0_px, h_px) = crate::runtime::paint::helpers::caret_vertical_span(
-            oy * s + bb.y0 as f32 * z,
+            oy * s + bb.y0 * z,
             line_h_px * z,
             z,
             s,

@@ -176,26 +176,26 @@ pub(crate) fn plan_cross_module_exports(
         main_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
     }
     for &f in &main_needed_funcs {
-        if !main_func_names.contains_key(&f) {
+        if let std::collections::btree_map::Entry::Vacant(e) = main_func_names.entry(f) {
             let base = module
                 .func_names
                 .get(&f)
                 .map(|s| format!("__rune_main_{s}"))
                 .unwrap_or_else(|| format!("__rune_main_fn_{f}"));
             let name = unique_export_name(&base, &mut used_main);
-            main_func_names.insert(f, name.clone());
+            e.insert(name.clone());
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
         }
     }
     for &g in &main_needed_globals {
-        if !main_global_names.contains_key(&g) {
+        if let std::collections::btree_map::Entry::Vacant(e) = main_global_names.entry(g) {
             let base = module
                 .global_names
                 .get(&g)
                 .cloned()
                 .unwrap_or_else(|| format!("__rune_main_global_{g}"));
             let name = unique_export_name(&base, &mut used_main);
-            main_global_names.insert(g, name.clone());
+            e.insert(name.clone());
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Global(g) });
         }
     }

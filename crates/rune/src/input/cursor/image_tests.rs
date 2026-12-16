@@ -414,8 +414,8 @@ fn rgba_rejects_invalid_dimensions_length_and_scale() {
     assert!(CursorImage::rgba(257, 1, &vec![0u8; 257 * 4], [0, 0], 1.0).is_none());
     assert!(CursorImage::rgba(1, 257, &vec![0u8; 257 * 4], [0, 0], 1.0).is_none());
     // Buffer length mismatch.
-    assert!(CursorImage::rgba(2, 2, &vec![0u8; 15], [0, 0], 1.0).is_none());
-    assert!(CursorImage::rgba(2, 2, &vec![0u8; 17], [0, 0], 1.0).is_none());
+    assert!(CursorImage::rgba(2, 2, &[0u8; 15], [0, 0], 1.0).is_none());
+    assert!(CursorImage::rgba(2, 2, &[0u8; 17], [0, 0], 1.0).is_none());
     assert!(CursorImage::rgba(1, 1, &[], [0, 0], 1.0).is_none());
     // Non-finite or non-positive scale.
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -1.0, -0.01] {

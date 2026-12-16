@@ -117,10 +117,10 @@ fn substring_box<S: 'static>(rt: &Runtime<S>, key: &str, needle: &str) -> [f32; 
         .next()
         .unwrap_or_else(|| panic!("missing range box for {needle:?}"));
     [
-        ox + bb.x0 as f32 / px,
-        oy + bb.y0 as f32 / px,
-        ox + bb.x1 as f32 / px,
-        oy + bb.y1 as f32 / px,
+        ox + bb.x0 / px,
+        oy + bb.y0 / px,
+        ox + bb.x1 / px,
+        oy + bb.y1 / px,
     ]
 }
 

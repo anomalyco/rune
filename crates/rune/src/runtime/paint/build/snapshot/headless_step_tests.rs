@@ -351,9 +351,9 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
 
 #[test]
 fn same_size_pixels_set_triggers_rebuild_after_step_headless_and_frame_snapshot() {
-    let red = vec![255u8, 0, 0, 255].repeat(16);
-    let green = vec![0u8, 255, 0, 255].repeat(16);
-    let blue = vec![0u8, 0, 255, 255].repeat(16);
+    let red = [255u8, 0, 0, 255].repeat(16);
+    let green = [0u8, 255, 0, 255].repeat(16);
+    let blue = [0u8, 0, 255, 255].repeat(16);
     let pixels = Pixels::from_rgba(4, 4, red);
 
     let mut rt = Runtime::new(

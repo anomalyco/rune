@@ -160,7 +160,7 @@ fn exhaustive_pair_matrix_and_negative_zero_match_zero_ulp() {
     let base_ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("inter ascii_line");
     let kern = base_ascii.kern.as_ref().expect("inter kern");
     let mut neg_zero_adv = base_ascii.advance;
-    for b in [b' ', b'A', b'V', b'W'] {
+    for b in *b" AVW" {
         neg_zero_adv[(b - 0x20) as usize] = -0.0_f32;
     }
     for px_scale in [kern.px_scale, -kern.px_scale, -0.0_f32] {

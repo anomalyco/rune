@@ -421,7 +421,7 @@ fn link_fx_decos_scans_each_lines_end_once_and_matches_underline_edges() {
     let expected: Vec<_> = boxes(&layout, src.len(), 0, src.len() as u32)
         .into_iter()
         .map(|(bb, _)| {
-            let (x0, x1) = crate::text::underline_edges(&line, origin[0], bb.x0 as f32, bb.x1 as f32);
+            let (x0, x1) = crate::text::underline_edges(&line, origin[0], bb.x0, bb.x1);
             ([x0, y, x1 - x0, scale.max(1.0)], Color::BLACK, 0.0f32)
         })
         .collect();
@@ -439,12 +439,12 @@ fn reference_link_decos(
 ) {
     for &(a, b, p, bg_pad, has_rings) in &fx.0 {
         for (bb, line) in boxes(layout, len, a, b) {
-            let (x0, w) = (origin[0] + bb.x0 as f32, (bb.x1 - bb.x0) as f32);
+            let (x0, w) = (origin[0] + bb.x0, bb.x1 - bb.x0);
             let l = layout.get(line);
             let byte = l.as_ref().map_or(b, |l| (l.text_range().end as u32).min(b)).saturating_sub(1);
             if p.bg.is_some() || p.ring.is_some() {
                 let pad = bg_pad * s;
-                let (mut y0, mut y1) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
+                let (mut y0, mut y1) = ((origin[1] + bb.y0).round(), (origin[1] + bb.y1).round());
                 if let Some(l) = &l {
                     let base = origin[1] + l.metrics().baseline;
                     let (mut asc, mut desc) = (0.0f32, 0.0f32);
@@ -507,7 +507,7 @@ fn reference_link_decos(
             }
             if let (Some(c), Some(l)) = (p.underline, &l) {
                 let y = (origin[1] + l.metrics().baseline + 2.0 * s).round();
-                let (x0, x1) = crate::text::underline_edges(l, origin[0], bb.x0 as f32, bb.x1 as f32);
+                let (x0, x1) = crate::text::underline_edges(l, origin[0], bb.x0, bb.x1);
                 let w = x1 - x0;
                 if let Some(d) = out.iter_mut().find(|d| {
                     d.is_line()

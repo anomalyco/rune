@@ -19,7 +19,7 @@ fn secure_input_masks_layout_inspector_and_unicode_pointer_indices() {
     let path = n.path.clone();
     let layout = rt.focused_layout().and_then(|l| l.single().cloned()).unwrap();
     let caret = Cursor::from_byte_index(&layout, 6, Affinity::Downstream).geometry(&layout, 1.0);
-    rt.frame.queue.push(Action::Focus(path.to_string(), caret.x0 as f32 + 0.1, ((caret.y0 + caret.y1) * 0.5) as f32));
+    rt.frame.queue.push(Action::Focus(path.to_string(), caret.x0 + 0.1, (caret.y0 + caret.y1) * 0.5));
     rt.frame(0.0);
     assert_eq!(rt.state.focus, 3);
     rt.paste("界"); rt.frame(0.0);

@@ -105,11 +105,11 @@ fn serialize_rich_copy_plain(rich: &RichCopySpec, range: Range<usize>) -> String
 }
 
 /// Resolves pre-case byte bounds `(pa, pb)` and the matching `uncopied` table for `start..end`.
-fn pre_case_bounds<'a>(
-    spec: &'a TextSpec,
+fn pre_case_bounds(
+    spec: &TextSpec,
     start: usize,
     end: usize,
-) -> Option<(usize, usize, &'a [(u32, u32)])> {
+) -> Option<(usize, usize, &[(u32, u32)])> {
     let len = spec.content_str().len();
     let (a, b) = (start.min(len), end.min(len));
     if b <= a {

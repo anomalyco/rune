@@ -93,10 +93,10 @@ fn virtual_sticky_headers_use_remount_fast_path_and_reuse_pinned_header() {
         assert_eq!(rt.stats.rebuilds, initial_rebuilds, "down step {step}: must stay on Remount fast path");
         let built = STICKY_BUILT.with_borrow_mut(std::mem::take);
         let v = &rt.commit.virtuals[list_path];
-        if v.pinned_headers.as_slice() == &[0] {
+        if v.pinned_headers.as_slice() == [0] {
             saw_sec0_pinned = true;
         }
-        if v.pinned_headers.as_slice() == &[100] {
+        if v.pinned_headers.as_slice() == [100] {
             saw_sec1_pinned = true;
         }
         if rt.stats.remounts > remounts0
