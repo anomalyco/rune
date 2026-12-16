@@ -687,3 +687,167 @@ fn cs_scoped(@builtin(global_invocation_id) id: vec3<u32>) {
     assert!(scoped.source.contains("acc += _rune_loc_s_1[0u];"), "HLSL:\n{}", scoped.source);
     verify_hlsl_with_fxc("raw_storage_post_if_shadowing", &scoped.source, &scoped.entry_points);
 }
+
+#[test]
+fn disjoint_sampler_aliases_share_heap_ordinal_and_skip_shadowed_slots() {
+    let alias_src = r#"
+@group(0) @binding(0) var s_a: sampler;
+@group(0) @binding(0) var s_b: sampler;
+@group(0) @binding(1) var s_extra: sampler;
+@group(0) @binding(2) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_a() -> @location(0) vec4<f32> {
+    return textureSample(tex, s_a, vec2<f32>(0.5, 0.5));
+}
+
+@fragment
+fn fs_b() -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(0.5, 0.5);
+    return textureSample(tex, s_b, uv) + textureSample(tex, s_extra, uv);
+}
+"#;
+    let mut opts_a = HlslOptions { entry_point: Some("fs_a".to_owned()), ..Default::default() };
+    opts_a.resource_map.insert((0, 2), (0, 0));
+    opts_a.sampler_index_buffers.insert(0, (0, 1));
+    let out_a = compile_to_hlsl(alias_src, &opts_a).expect("compile fs_a");
+    assert!(
+        out_a.source.contains("#define s_a _SamplerHeap[_SamplerIdx_0[0]]"),
+        "HLSL:\n{}",
+        out_a.source
+    );
+    assert!(!out_a.source.contains("#define s_b"), "HLSL:\n{}", out_a.source);
+    assert!(!out_a.source.contains("#define s_extra"), "HLSL:\n{}", out_a.source);
+    assert_no_duplicate_registers(&out_a.source);
+    verify_hlsl_with_fxc("disjoint_sampler_alias_fs_a", &out_a.source, &out_a.entry_points);
+
+    let opts_b = HlslOptions { entry_point: Some("fs_b".to_owned()), ..opts_a };
+    let out_b = compile_to_hlsl(alias_src, &opts_b).expect("compile fs_b");
+    assert!(
+        out_b.source.contains("#define s_b _SamplerHeap[_SamplerIdx_0[0]]"),
+        "aliased sampler must reuse ordinal 0:\n{}",
+        out_b.source
+    );
+    assert!(
+        out_b.source.contains("#define s_extra _SamplerHeap[_SamplerIdx_0[1]]"),
+        "following sampler must keep ordinal 1:\n{}",
+        out_b.source
+    );
+    assert!(!out_b.source.contains("#define s_a"), "HLSL:\n{}", out_b.source);
+    assert_no_duplicate_registers(&out_b.source);
+    verify_hlsl_with_fxc("disjoint_sampler_alias_fs_b", &out_b.source, &out_b.entry_points);
+
+    // An unreachable sampler at (0, 0) shadowed by a reachable non-sampler on the same slot
+    // must not shift fs_b's sampler at (0, 1) past its single-slot sampler index buffer.
+    let cross_src = r#"
+@group(0) @binding(0) var s_a: sampler;
+@group(0) @binding(0) var tex_b: texture_2d<f32>;
+@group(0) @binding(1) var s_b: sampler;
+@group(0) @binding(2) var tex_a: texture_2d<f32>;
+
+@fragment
+fn fs_a() -> @location(0) vec4<f32> {
+    return textureSample(tex_a, s_a, vec2<f32>(0.5, 0.5));
+}
+
+@fragment
+fn fs_b() -> @location(0) vec4<f32> {
+    return textureSample(tex_b, s_b, vec2<f32>(0.5, 0.5));
+}
+"#;
+    let mut cross_a = HlslOptions { entry_point: Some("fs_a".to_owned()), ..Default::default() };
+    cross_a.resource_map.insert((0, 2), (0, 0));
+    cross_a.sampler_index_buffers.insert(0, (0, 1));
+    let out_ca = compile_to_hlsl(cross_src, &cross_a).expect("compile cross fs_a");
+    assert!(
+        out_ca.source.contains("#define s_a _SamplerHeap[_SamplerIdx_0[0]]"),
+        "HLSL:\n{}",
+        out_ca.source
+    );
+    assert_no_duplicate_registers(&out_ca.source);
+    verify_hlsl_with_fxc("disjoint_sampler_cross_fs_a", &out_ca.source, &out_ca.entry_points);
+
+    let mut cross_b = HlslOptions { entry_point: Some("fs_b".to_owned()), ..Default::default() };
+    cross_b.resource_map.insert((0, 0), (0, 0));
+    cross_b.sampler_index_buffers.insert(0, (0, 1));
+    let out_cb = compile_to_hlsl(cross_src, &cross_b).expect("compile cross fs_b");
+    assert!(
+        out_cb.source.contains("#define s_b _SamplerHeap[_SamplerIdx_0[0]]"),
+        "shadowed unreachable sampler must not bump s_b to ordinal 1:\n{}",
+        out_cb.source
+    );
+    assert!(!out_cb.source.contains("#define s_a"), "HLSL:\n{}", out_cb.source);
+    assert_no_duplicate_registers(&out_cb.source);
+    verify_hlsl_with_fxc("disjoint_sampler_cross_fs_b", &out_cb.source, &out_cb.entry_points);
+}
+
+#[test]
+fn occupied_registers_ignores_unreachable_aliased_bindings() {
+    let src = r#"
+struct BoxVec { v: vec4<f32> }
+
+@group(0) @binding(0) var<uniform> u_b: BoxVec;
+@group(0) @binding(0) var tex_a: texture_2d<f32>;
+@group(1) @binding(0) var tex_b: texture_2d<f32>;
+@group(1) @binding(1) var<uniform> u_b_extra: BoxVec;
+@group(1) @binding(2) var<uniform> u_a_extra: BoxVec;
+
+@fragment
+fn fs_a(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(tex_a, vec2<i32>(pos.xy), 0) + u_a_extra.v;
+}
+
+@fragment
+fn fs_b(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return u_b.v + u_b_extra.v + textureLoad(tex_b, vec2<i32>(pos.xy), 0);
+}
+
+@fragment
+fn fs_c(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return u_b_extra.v + textureLoad(tex_b, vec2<i32>(pos.xy), 0);
+}
+"#;
+    // tex_a is declared after u_b on (0, 0); compiling fs_b must reserve b0 (not t0) for (0, 0).
+    let mut opts_b = HlslOptions { entry_point: Some("fs_b".to_owned()), ..Default::default() };
+    opts_b.resource_map.insert((0, 0), (0, 0));
+    let out_b = compile_to_hlsl(src, &opts_b).expect("compile fs_b");
+    for expected in [
+        "cbuffer _U_u_b : register(b0, space0)",
+        "Texture2D<float4> tex_b : register(t0, space0);",
+        "cbuffer _U_u_b_extra : register(b1, space0)",
+    ] {
+        assert!(out_b.source.contains(expected), "missing `{expected}` in:\n{}", out_b.source);
+    }
+    assert!(!out_b.source.contains("tex_a"), "HLSL:\n{}", out_b.source);
+    assert_no_duplicate_registers(&out_b.source);
+    verify_hlsl_with_fxc("occupied_regs_alias_fs_b", &out_b.source, &out_b.entry_points);
+
+    // Compiling fs_a reserves t0 (not b0) for (0, 0), leaving b0 free for unmapped u_a_extra.
+    let opts_a = HlslOptions { entry_point: Some("fs_a".to_owned()), ..opts_b };
+    let out_a = compile_to_hlsl(src, &opts_a).expect("compile fs_a");
+    for expected in [
+        "Texture2D<float4> tex_a : register(t0, space0);",
+        "cbuffer _U_u_a_extra : register(b0, space0)",
+    ] {
+        assert!(out_a.source.contains(expected), "missing `{expected}` in:\n{}", out_a.source);
+    }
+    assert!(!out_a.source.contains("_U_u_b"), "HLSL:\n{}", out_a.source);
+    assert_no_duplicate_registers(&out_a.source);
+    verify_hlsl_with_fxc("occupied_regs_alias_fs_a", &out_a.source, &out_a.entry_points);
+
+    // Compiling fs_c (which does not reach (0, 0)) skips the declared-but-unreachable (0, 0) map
+    // entry while still reserving truly undeclared external resource_map entries across classes.
+    let opts_c = HlslOptions { entry_point: Some("fs_c".to_owned()), ..opts_a };
+    let out_c = compile_to_hlsl(src, &opts_c).expect("compile fs_c");
+    assert!(out_c.source.contains("Texture2D<float4> tex_b : register(t0, space0);"));
+    assert!(out_c.source.contains("cbuffer _U_u_b_extra : register(b0, space0)"));
+    assert_no_duplicate_registers(&out_c.source);
+    verify_hlsl_with_fxc("occupied_regs_pruned_fs_c", &out_c.source, &out_c.entry_points);
+
+    let mut opts_ext = opts_c;
+    opts_ext.resource_map.insert((7, 7), (0, 0));
+    let out_ext = compile_to_hlsl(src, &opts_ext).expect("compile fs_c with external map entry");
+    assert!(out_ext.source.contains("Texture2D<float4> tex_b : register(t1, space0);"));
+    assert!(out_ext.source.contains("cbuffer _U_u_b_extra : register(b1, space0)"));
+    assert_no_duplicate_registers(&out_ext.source);
+}

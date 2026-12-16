@@ -306,19 +306,32 @@ struct OccupiedRegisters {
 }
 
 impl OccupiedRegisters {
-    fn from_options(globals: &[GlobalBindingInfo], opts: &HlslOptions) -> Self {
+    fn from_options(
+        globals: &[GlobalBindingInfo],
+        opts: &HlslOptions,
+        reachable: &Reachability,
+    ) -> Self {
         let mut occ = Self::default();
         for &sr in opts.sampler_index_buffers.values() {
             occ.srv.insert(sr);
         }
         let mut by_binding: HashMap<(u32, u32), Option<RegisterClass>> = HashMap::new();
+        let mut declared: HashSet<(u32, u32)> = HashSet::new();
         for g in globals {
             if let (Some(group), Some(binding)) = (g.group, g.binding) {
-                by_binding.insert((group, binding), global_register_class(g));
+                declared.insert((group, binding));
+                if reachable.includes_global(&g.name) {
+                    by_binding.insert((group, binding), global_register_class(g));
+                }
             }
         }
         for (&gb, &sr) in &opts.resource_map {
-            match by_binding.get(&gb).copied().flatten() {
+            let class = match by_binding.get(&gb) {
+                Some(&class) => class,
+                None if declared.contains(&gb) => continue,
+                None => None,
+            };
+            match class {
                 Some(RegisterClass::Cbv) => {
                     occ.cbv.insert(sr);
                 }
@@ -499,7 +512,7 @@ impl<'a> HlslWriter<'a> {
         let has_imm = globals
             .iter()
             .any(|g| g.space == AddressSpace::Immediate && self.reachable.includes_global(&g.name));
-        let mut occupied = OccupiedRegisters::from_options(globals, self.opts);
+        let mut occupied = OccupiedRegisters::from_options(globals, self.opts, &self.reachable);
         let mut emitted_any = false;
 
         if has_imm {
@@ -564,17 +577,33 @@ impl<'a> HlslWriter<'a> {
             emitted_any = true;
         }
 
-        // Pre-compute each sampler's within-group ordinal across all module globals before
-        // reachability pruning so earlier pruned bindings preserve `Dx12BindGroup::new` indices.
+        // Pre-compute each sampler's within-group ordinal across distinct `(group, binding)` slots
+        // so pruned earlier bindings keep `Dx12BindGroup::new` indices, while disjoint aliases
+        // share one ordinal and pruned samplers shadowed by a reachable non-sampler are skipped.
+        let non_sampler_slots: HashSet<(u32, u32)> = globals
+            .iter()
+            .filter(|g| {
+                self.reachable.includes_global(&g.name)
+                    && !matches!(g.ty, Type::Sampler | Type::SamplerComparison)
+            })
+            .filter_map(|g| g.group.zip(g.binding))
+            .collect();
         let mut sampler_counts: HashMap<u32, u32> = HashMap::new();
-        let mut sampler_ordinals: HashMap<&'a str, u32> = HashMap::new();
+        let mut sampler_ordinals: HashMap<(u32, u32), u32> = HashMap::new();
         for g in globals {
-            if matches!(g.ty, Type::Sampler | Type::SamplerComparison) {
-                let group = g.group.unwrap_or(0);
-                let ord = sampler_counts.entry(group).or_insert(0);
-                sampler_ordinals.insert(g.name.as_str(), *ord);
-                *ord += 1;
+            if !matches!(g.ty, Type::Sampler | Type::SamplerComparison) {
+                continue;
             }
+            let key = (g.group.unwrap_or(0), g.binding.unwrap_or(0));
+            if !self.reachable.includes_global(&g.name) && non_sampler_slots.contains(&key) {
+                continue;
+            }
+            sampler_ordinals.entry(key).or_insert_with(|| {
+                let ord = sampler_counts.entry(key.0).or_insert(0);
+                let cur = *ord;
+                *ord += 1;
+                cur
+            });
         }
 
         for g in globals {
@@ -616,7 +645,7 @@ impl<'a> HlslWriter<'a> {
             match &g.ty {
                 Type::Sampler | Type::SamplerComparison => {
                     if self.opts.sampler_index_buffers.contains_key(&key.0) {
-                        let ord = sampler_ordinals.get(g.name.as_str()).copied().unwrap_or(0);
+                        let ord = sampler_ordinals.get(&key).copied().unwrap_or(0);
                         let heap = if g.ty == Type::SamplerComparison {
                             "_SamplerCmpHeap"
                         } else {
