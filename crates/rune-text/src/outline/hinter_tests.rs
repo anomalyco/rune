@@ -76,18 +76,18 @@ fn trim_thread_scratch_shrinks_fill_scratch_and_clears_hinters_and_ink_on_idle()
     assert!(crate::ink("A", crate::TextStyle::new(14.0, 400.0)).is_some());
     assert!(crate::measure::ink::cache_len_for_test() > 0);
 
-    // Soft trim shrinks all 11 fill scratch vecs to small working floors while keeping hot hinters and ink cache.
+    // Soft trim shrinks all 12 fill scratch vecs to small working floors while keeping hot hinters and ink cache.
     trim_thread_scratch(false);
-    let soft_floors = [64, 64, 128, 128, 64, 128, 128, 64, 128, 32, 128];
+    let soft_floors = [64, 64, 128, 128, 64, 128, 128, 64, 128, 32, 32, 128];
     for (cap, floor) in fill::scratch_capacities_for_test().into_iter().zip(soft_floors) {
         assert!(cap <= floor, "soft trim must shrink fill scratch cap {cap} <= {floor}");
     }
     assert!(hinters_len_for_test() > 0, "soft trim keeps warm hinting instances");
     assert!(crate::measure::ink::cache_len_for_test() > 0, "soft trim keeps warm ink cache");
 
-    // Idle rest drops all 11 fill scratch vecs, hinting instances, and ink cache entries.
+    // Idle rest drops all 12 fill scratch vecs, hinting instances, and ink cache entries.
     trim_thread_scratch(true);
-    assert_eq!(fill::scratch_capacities_for_test(), [0; 11]);
+    assert_eq!(fill::scratch_capacities_for_test(), [0; 12]);
     assert_eq!(hinters_len_for_test(), 0);
     assert_eq!(crate::measure::ink::cache_len_for_test(), 0);
 
@@ -97,7 +97,7 @@ fn trim_thread_scratch_shrinks_fill_scratch_and_clears_hinters_and_ink_on_idle()
     assert!(crate::ink("B", crate::TextStyle::new(14.0, 400.0)).is_some());
     let mut ts = crate::TextSystem::default();
     ts.rest();
-    assert_eq!(fill::scratch_capacities_for_test(), [0; 11]);
+    assert_eq!(fill::scratch_capacities_for_test(), [0; 12]);
     assert_eq!(hinters_len_for_test(), 0);
     assert_eq!(crate::measure::ink::cache_len_for_test(), 0);
 }
@@ -117,7 +117,7 @@ fn release_hidden_clears_thread_scratch_and_feature_cache() {
 
     ts.release_hidden();
     assert_eq!(ts.feature_cache.len(), 0, "release_hidden must clear feature_cache");
-    assert_eq!(fill::scratch_capacities_for_test(), [0; 11], "release_hidden must shrink fill scratch");
+    assert_eq!(fill::scratch_capacities_for_test(), [0; 12], "release_hidden must shrink fill scratch");
     assert_eq!(hinters_len_for_test(), 0, "release_hidden must clear HINTERS");
     assert_eq!(crate::measure::ink::cache_len_for_test(), 0, "release_hidden must clear ink cache");
 }

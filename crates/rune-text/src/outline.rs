@@ -28,7 +28,7 @@ pub use diagram::{
 pub use fill::Census;
 pub(crate) use fill::fill_mask;
 #[doc(hidden)]
-pub use fill::{fill_shared, share_rows};
+pub use fill::{RowGroupsScratch, fill_shared, share_rows, share_rows_into};
 #[doc(hidden)]
 pub use lanes::{F4, F8, Lanes, Portable};
 pub(crate) use store::{Found, Glyph, Key};
