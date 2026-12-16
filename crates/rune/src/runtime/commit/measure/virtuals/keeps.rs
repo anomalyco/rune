@@ -731,7 +731,8 @@ pub(super) fn keeps_parked_windows(
     bounds_xy: (f32, f32), group: Option<&str>, parent_flow: crate::el::Flow, in_secure: bool,
 ) -> bool {
     if !parked_keep_eligible(m, path, tx, in_secure) { return false; }
-    let Some(metas) = crate::memo::parked_virtuals(crate::runtime::memo_reuse::ParkedKey::Memo(built.id)) else { return false; };
+    if crate::memo::is_dead_built_id(built.id) { return false; }
+    let Some(metas) = m.memo_reuse.parked.virtuals_for(crate::runtime::memo_reuse::ParkedKey::Memo(built.id)) else { return false; };
     let env = park_env(m);
     if metas.iter().any(|meta| meta.measured_env != env) { return false; }
     let mut lists = Vec::new();
@@ -772,7 +773,7 @@ pub(super) fn keeps_parked_list_window(
     tx: &super::Tx, force_all: bool, group: Option<&str>, flow: crate::el::Flow, in_secure: bool,
 ) -> bool {
     if !parked_keep_eligible(m, path, tx, in_secure) { return false; }
-    let Some(metas) = crate::memo::parked_virtuals(crate::runtime::memo_reuse::ParkedKey::List(rows_id.get())) else { return false; };
+    let Some(metas) = m.memo_reuse.parked.virtuals_for(crate::runtime::memo_reuse::ParkedKey::List(rows_id.get())) else { return false; };
     let env = park_env(m);
     if metas.len() != 1 || metas[0].path.as_ref() != path || metas[0].measured_env != env { return false; }
     let list_group = if el.flags.has(crate::el::ElFlags::SELECTION_GROUP) { Some(path) } else { group };

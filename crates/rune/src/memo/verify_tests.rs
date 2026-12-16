@@ -158,13 +158,6 @@ fn stale_text_label_detected_in_warn_and_panics_in_strict() {
 #[cfg(debug_assertions)]
 #[test]
 fn matched_crop_alignment_is_part_of_visual_identity() {
-    use crate::runtime::memo_reuse::same_visual;
-    let leading = el().matched_crop();
-    let centered = el().matched_crop_centered();
-    assert!(!same_visual(&el().vis, &centered.vis));
-    assert!(!same_visual(&leading.vis, &centered.vis));
-    assert!(same_visual(&leading.matched_crop_centered().vis, &centered.vis));
-
     fn view(centered: &bool, _: &mut Cx<bool>) -> El {
         memo("card", 0, || if *centered { el().matched_crop_centered() } else { el().matched_crop() })
     }

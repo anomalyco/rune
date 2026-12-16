@@ -76,7 +76,7 @@ fn memo_holding_live_text_reuses_nodes_copies_static_siblings_and_avoids_double_
         );
     }
     assert!(
-        !rt.core().commit.memo.flattened.is_empty(),
+        !rt.core().commit.memo_reuse.flattened.is_empty(),
         "memo holding LiveText must stay recorded as flatten-reusable across commits",
     );
 
@@ -108,7 +108,7 @@ fn memo_holding_live_text_reuses_nodes_copies_static_siblings_and_avoids_double_
         assert_eq!(val.text().unwrap().content, format!("{:6.2} bar", 210.0 + i as f64));
     }
     assert!(
-        !rt.core().commit.memo.flattened.is_empty(),
+        !rt.core().commit.memo_reuse.flattened.is_empty(),
         "memo holding LiveText must stay flatten-reusable when LiveText values update during a commit",
     );
 

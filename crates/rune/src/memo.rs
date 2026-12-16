@@ -114,6 +114,12 @@ use reads::dedup_states;
 
 pub(crate) use retention::note_dropped_virtual_row_active;
 
+/// Shared `rune.runtime.memo.live` gauge leased by live memo entries and cache/reuse tables.
+#[inline]
+pub(crate) fn live_gauge() -> &'static procwatch::Gauge {
+    &retention::MEMO_LIVE_GAUGE
+}
+
 /// Shared `rune.runtime.memo.cold` gauge leased by cold memo entries and parked subtrees.
 #[inline]
 pub(crate) fn cold_gauge() -> &'static procwatch::Gauge {
@@ -158,41 +164,15 @@ pub use verify::{
 
 
 
-/// Runtime-owned record of the scrollport whose interior subtree passed
-/// `validate_interior_subtree` on an accepted committing bounded remount.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CleanScrollport {
-    pub(crate) scroll_id: rune_motion::NodeId,
-    pub(crate) scroll_taffy: rune_layout::SlotId,
-    pub(crate) commit: u64,
-    pub(crate) scroll_idx: usize,
-    pub(crate) scroll_end: usize,
-}
-
 /// One window's cached subtrees.
 #[derive(Default)]
 pub(crate) struct MemoCache {
     entries: HashMap<Rc<str>, Entry>,
     digest_entries: HashMap<DigestKey, Entry>,
-    pub(crate) flattened: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
-    pub(crate) flattened_lists: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
-    pub(crate) flattened_siblings: crate::runtime::HashMap<crate::runtime::memo_reuse::SiblingSpanKey, crate::runtime::memo_reuse::FlattenedMemo>,
-    pub(crate) parked: crate::runtime::memo_reuse::ParkedSubtrees,
-    pub(crate) park_staging: Vec<crate::runtime::memo_reuse::ParkedFlatSubtree>,
-    pub(crate) park_staging_commit: Option<u64>,
-    pub(crate) committed_text_epoch: u64,
-    pub(crate) pending_scratch: Vec<crate::runtime::memo_reuse::PendingFlat>,
-    pub(crate) reused_scratch: Vec<crate::runtime::memo_reuse::ReusedSpan>,
-    pub(crate) skip_scratch: Vec<crate::runtime::memo_reuse::CleanApplySpan>,
-    pub(crate) split_scratch: Vec<bool>,
-    pub(crate) remount_spine: Vec<bool>,
-    pub(crate) remount_old_to_new: Vec<u32>,
-    pub(crate) remount_clean_scrollport: Option<CleanScrollport>,
-    pub(crate) path_scratch: String,
     id_scratch: String,
     pure_counts: HashMap<(u64, u64, u64, u64), u32>,
     nested_scratch: Vec<(EntryKey, u64)>,
-    live_ids_scratch: crate::runtime::HashSet<u64>,
+    dead_built_ids: crate::runtime::HashSet<u64>,
     dropped_virtual_rows: crate::runtime::HashSet<u64>,
     cold_evict_scratch: Vec<ColdEvictItem>,
     ghost: retention::GhostRing,
@@ -213,49 +193,23 @@ pub(crate) struct MemoCache {
     pub(crate) builds: usize,
     #[cfg(test)]
     pub(crate) dep_pull_validations: usize,
-    #[cfg(test)]
-    pub(crate) last_reused_nodes: usize,
-    #[cfg(test)]
-    pub(crate) remount_last_interior_visited: usize,
 }
 
 impl MemoCache {
     pub(crate) fn clear(&mut self) {
         self.entries = HashMap::default();
         self.digest_entries = HashMap::default();
-        self.flattened = crate::runtime::HashMap::default();
-        self.flattened_lists = crate::runtime::HashMap::default();
-        self.flattened_siblings = crate::runtime::HashMap::default();
         self.pure_counts = HashMap::default();
-        self.parked.clear();
-        self.park_staging = Vec::new();
-        self.park_staging_commit = None;
-        self.pending_scratch = Vec::new();
-        self.reused_scratch = Vec::new();
-        self.skip_scratch = Vec::new();
-        self.split_scratch = Vec::new();
-        self.remount_spine = Vec::new();
-        self.remount_old_to_new = Vec::new();
-        self.path_scratch = String::new();
         self.id_scratch = String::new();
         self.nested_scratch = Vec::new();
-        self.live_ids_scratch = crate::runtime::HashSet::default();
+        self.dead_built_ids = crate::runtime::HashSet::default();
         self.dropped_virtual_rows = crate::runtime::HashSet::default();
         self.cold_evict_scratch = Vec::new();
         self.ghost.clear();
-        self.remount_clean_scrollport = None;
         self.present_len = 0;
         self.last_since = 0;
         self.gauges.clear();
         self.sync_tables_gauge();
-    }
-
-    /// Flushes all parked flattened subtrees and staged snapshots (called on rest/hide).
-    #[inline]
-    pub(crate) fn clear_parked(&mut self) {
-        self.parked.clear();
-        self.park_staging = Vec::new();
-        self.park_staging_commit = None;
     }
 
     #[inline]
@@ -263,10 +217,29 @@ impl MemoCache {
         self.entries.is_empty() && self.digest_entries.is_empty()
     }
 
+    /// Visits every `Built::id` currently stored in `entries` or `digest_entries` (live or cold).
+    #[inline]
+    pub(crate) fn for_each_built_id(&self, mut f: impl FnMut(u64)) {
+        for e in self.entries.values().chain(self.digest_entries.values()) {
+            f(e.built.id);
+        }
+    }
+
+    /// `Built::id`s superseded by `insert_entry` whose runtime reuse spans still need eviction.
+    #[inline]
+    pub(crate) fn dead_built_ids(&self) -> &crate::runtime::HashSet<u64> {
+        &self.dead_built_ids
+    }
+
+    /// Clears the pending superseded `Built::id` set after runtime reuse spans are evicted.
+    #[inline]
+    pub(crate) fn clear_dead_built_ids(&mut self) {
+        self.dead_built_ids.clear();
+    }
+
     pub(crate) fn has_pixels(&self) -> bool {
         self.entries.values().any(|e| e.built.has_pixels)
             || self.digest_entries.values().any(|e| e.built.has_pixels)
-            || self.parked.has_pixels()
     }
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
@@ -323,8 +296,8 @@ impl MemoCache {
     }
 
     /// Drops the memos whose own id starts with `prefix`, wherever they nest, and those built
-    /// inside them (live and cold entries alike).
-    pub(crate) fn evict_prefix(&mut self, prefix: &str) {
+    /// inside them (live and cold entries alike). Returns `true` if at least one entry was dropped.
+    pub(crate) fn evict_prefix(&mut self, prefix: &str) -> bool {
         #[inline]
         fn id_matches_prefix(id: &str, prefix: &str) -> bool {
             id.starts_with(prefix)
@@ -350,11 +323,11 @@ impl MemoCache {
                 });
             }
         }
-        if self.entries.len() + self.digest_entries.len() < before {
-            self.prune_flattened();
-            self.flattened_lists.clear();
+        let evicted = self.entries.len() + self.digest_entries.len() < before;
+        if evicted {
             self.sync_gauges();
         }
+        evicted
     }
 }
 
@@ -761,17 +734,14 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
     }
 }
 
-/// Whether the memo built as `id` is in the last commit's nodes, so its subtree can be reused.
-pub(crate) fn flattened(id: u64) -> bool {
-    SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|s| s.cache.flattened.contains_key(&id)))
-}
-
-pub(crate) fn flattened_list(id: u64) -> bool {
-    SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|s| s.cache.flattened_lists.contains_key(&id)))
-}
-
-pub(crate) fn parked_virtuals(key: crate::runtime::memo_reuse::ParkedKey) -> Option<std::sync::Arc<[crate::runtime::memo_reuse::ParkedVirtualMeta]>> {
-    SCOPES.with_borrow(|scopes| scopes.last().and_then(|s| s.cache.parked.virtuals_for(key)))
+/// Whether `id` was superseded by a replacement in the innermost active memo scope.
+#[inline]
+pub(crate) fn is_dead_built_id(id: u64) -> bool {
+    SCOPES.with_borrow(|scopes| {
+        scopes
+            .last()
+            .is_some_and(|s| !s.cache.dead_built_ids.is_empty() && s.cache.dead_built_ids.contains(&id))
+    })
 }
 
 /// Marks the memos `virtual_rows` rows tagged `tags` built as used this pass, with the memos

@@ -194,7 +194,7 @@ impl RuntimeCore {
             && !culled_any
             && scratch.last_apply_scene_gen == Some(self.scene.mutation_gen());
         let mut flying_idx = flying::FlyingIndex::new(&self.motion.flying);
-        let mut skip_spans = std::mem::take(&mut self.commit.memo.skip_scratch);
+        let mut skip_spans = std::mem::take(&mut self.commit.memo_reuse.skip_scratch);
         self.commit.clean_apply_spans_with_summary(
             &self.tree, &self.scene, &self.motion, &flying_idx, &live_by_id, Some(&next_summary), &scratch.entering_ids, assume_old_present, old_present_len,
             eager_scroll_culls.as_deref().unwrap_or(&[]),

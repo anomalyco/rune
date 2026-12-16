@@ -3,12 +3,14 @@
 //! changed, rebasing node paths and ids only when its parent path moved.
 use super::*;
 
+mod cache;
 mod cache_commit;
 mod clean_spans;
 mod parked;
 mod same;
 mod siblings;
 mod spans;
+pub(crate) use cache::{CleanScrollport, MemoReuseCache};
 pub(crate) use clean_spans::CleanApplySpan;
 pub(in crate::runtime) use clean_spans::{any_outside_old_spans, for_each_outside_old_spans, is_in_clean_spans};
 pub(crate) use parked::{ParkedFlatSubtree, ParkedKey, ParkedSubtrees, ParkedVirtualMeta};

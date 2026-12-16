@@ -290,7 +290,7 @@ impl Measurement<'_> {
             rows.retain_rows(|i| v.is_mounted(i) || focused == Some(i) || pinned_rows.contains(&i));
 
             let keep_flat = window_unchanged
-                .then(|| self.memo.flattened_lists.get(&rows.id.get()))
+                .then(|| self.memo_reuse.flattened_lists.get(&rows.id.get()))
                 .flatten()
                 .map(|f| (rows.id.get(), f.inherited, f.hover_within));
             let pinned_tops = v.pinned_headers.map(|&h| v.pad_top + (v.item_offset(h) - v.layout_origin) as f32);

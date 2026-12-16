@@ -560,7 +560,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
             &format!("clean skip step {step}"),
         );
         if rt_cand.stats.bounded_remounts > bounded_before {
-            let v = rt_cand.core().commit.memo.remount_last_interior_visited;
+            let v = rt_cand.core().commit.memo_reuse.remount_last_interior_visited;
             if first_visited.is_none() {
                 first_visited = Some(v);
             } else if second_visited.is_none() {
@@ -632,7 +632,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
         rt_cand.frame(DT);
         rt_ref.frame(DT);
         if rt_cand.stats.bounded_remounts > bounded_before {
-            post_full_visited = Some(rt_cand.core().commit.memo.remount_last_interior_visited);
+            post_full_visited = Some(rt_cand.core().commit.memo_reuse.remount_last_interior_visited);
             break;
         }
     }
@@ -689,7 +689,7 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
         rt_ref.wheel(160.0, 120.0, -40.0);
         rt_cand.frame(DT);
         rt_ref.frame(DT);
-        if rt_cand.core().commit.memo.remount_clean_scrollport.is_some() {
+        if rt_cand.core().commit.memo_reuse.remount_clean_scrollport.is_some() {
             break;
         }
     }
@@ -729,7 +729,7 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
             ));
             saw_retry = true;
             assert!(
-                rt_cand.core().commit.memo.remount_clean_scrollport.is_none(),
+                rt_cand.core().commit.memo_reuse.remount_clean_scrollport.is_none(),
                 "Retry-aborted remount must never publish or retain a clean scrollport record"
             );
             break;

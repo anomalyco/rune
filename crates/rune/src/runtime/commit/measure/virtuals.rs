@@ -255,7 +255,7 @@ impl Measurement<'_> {
         if !built.region || !built.reusable || built.has_retained || !self.can_keep_at(path, force_all) || !memo_reuse::same_root_el(el, built, false) {
             return false;
         }
-        if !crate::memo::flattened(built.id) {
+        if !self.memo_reuse.flattened.contains_key(&built.id) || crate::memo::is_dead_built_id(built.id) {
             return keeps::keeps_parked_windows(self, el, built, path, scroll, tx, force_all, bounds_xy, group, parent_flow, in_secure);
         }
         let mut lists = Vec::new();
@@ -300,7 +300,7 @@ impl Measurement<'_> {
         if !self.can_keep_at(path, force_all) || !crate::memo::el_flatten_reusable(el) {
             return false;
         }
-        if !crate::memo::flattened_list(rows_id.get()) {
+        if !self.memo_reuse.flattened_lists.contains_key(&rows_id.get()) {
             return keeps::keeps_parked_list_window(self, el, rows_id, path, estimate, scroll, el_bound_w, tx, force_all, group, flow, in_secure);
         }
         let Some(nested_candidates) = keeps::collect_nested_for_list(self, path, tx.relayout) else {

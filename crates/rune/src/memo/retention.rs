@@ -277,29 +277,19 @@ fn built_has_secure(built: &Built) -> bool {
 }
 
 impl MemoCache {
-    /// O(1) capacity total for `MemoCache` map tables (`flattened`, `flattened_lists`,
-    /// `flattened_siblings`, `pure_counts`, and entry-map slack/key overhead) plus scratch
-    /// containers, leased on `MEMO_LIVE_GAUGE` when `procwatch::gauges_enabled()`.
+    /// O(1) capacity total for `MemoCache` map tables (`pure_counts` and entry-map slack/key
+    /// overhead) plus scratch containers, leased on `MEMO_LIVE_GAUGE` when
+    /// `procwatch::gauges_enabled()`. Runtime reuse maps/scratch hold a companion lease on
+    /// `MEMO_LIVE_GAUGE`.
     fn table_and_scratch_bytes(&self) -> usize {
         map_overhead_bytes(&self.entries)
             .saturating_add(map_overhead_bytes(&self.digest_entries))
-            .saturating_add(map_cap_bytes(&self.flattened))
-            .saturating_add(map_cap_bytes(&self.flattened_lists))
-            .saturating_add(map_cap_bytes(&self.flattened_siblings))
             .saturating_add(map_cap_bytes(&self.pure_counts))
-            .saturating_add(vec_cap_bytes(&self.pending_scratch))
-            .saturating_add(vec_cap_bytes(&self.reused_scratch))
-            .saturating_add(vec_cap_bytes(&self.skip_scratch))
-            .saturating_add(vec_cap_bytes(&self.split_scratch))
-            .saturating_add(vec_cap_bytes(&self.remount_spine))
-            .saturating_add(vec_cap_bytes(&self.remount_old_to_new))
-            .saturating_add(self.path_scratch.capacity())
             .saturating_add(self.id_scratch.capacity())
             .saturating_add(vec_cap_bytes(&self.nested_scratch))
-            .saturating_add(set_cap_bytes(&self.live_ids_scratch))
+            .saturating_add(set_cap_bytes(&self.dead_built_ids))
             .saturating_add(set_cap_bytes(&self.dropped_virtual_rows))
             .saturating_add(vec_cap_bytes(&self.cold_evict_scratch))
-            .saturating_add(vec_cap_bytes(&self.park_staging))
             .saturating_add(self.ghost.heap_bytes())
     }
 
@@ -308,27 +298,6 @@ impl MemoCache {
         if procwatch::gauges_enabled() {
             self.gauges.set_tables(self.table_and_scratch_bytes());
         }
-    }
-
-    /// Drops `flattened` spans whose `Built::id` is no longer present in `self.entries` or
-    /// `self.digest_entries`, reusing `self.live_ids_scratch` instead of allocating a fresh `HashSet`.
-    pub(super) fn prune_flattened(&mut self) {
-        if self.flattened.is_empty() && self.flattened_siblings.is_empty() && self.parked.is_empty() {
-            return;
-        }
-        self.live_ids_scratch.clear();
-        self.live_ids_scratch.extend(
-            self.entries
-                .values()
-                .chain(self.digest_entries.values())
-                .map(|e| e.built.id),
-        );
-        self.flattened.retain(|id, _| self.live_ids_scratch.contains(id));
-        self.flattened_siblings.retain(|key, _| self.live_ids_scratch.contains(&key.built_id));
-        let live = &self.live_ids_scratch;
-        self.parked.retain_built_ids(|id| live.contains(&id));
-        self.live_ids_scratch.clear();
-        self.sync_tables_gauge();
     }
 
     fn sync_closure_gauges(&mut self) {
@@ -387,12 +356,7 @@ impl MemoCache {
         if let Some(old) = prev.as_ref()
             && old.built.id != new_built_id
         {
-            let dead_id = old.built.id;
-            self.flattened.remove(&dead_id);
-            if !self.flattened_siblings.is_empty() {
-                self.flattened_siblings.retain(|k, _| k.built_id != dead_id);
-            }
-            self.parked.retain_built_ids(|id| id != dead_id);
+            self.dead_built_ids.insert(old.built.id);
         }
         if !gauges_on {
             return;
@@ -427,18 +391,18 @@ impl MemoCache {
 
     /// Immediately drops every entry not used by the last applied commit (`e.pass < last_since`).
     /// Live entries stay intact so hidden image-free `rest()` does not force a rebuild on show.
-    pub(crate) fn flush_cold(&mut self) {
+    /// Returns `true` if at least one entry was dropped.
+    pub(crate) fn flush_cold(&mut self) -> bool {
         let since = self.last_since;
         if since == 0 || (self.entries.is_empty() && self.digest_entries.is_empty()) {
-            return;
+            return false;
         }
         let before = self.entries.len() + self.digest_entries.len();
         self.entries.retain(|_, e| e.pass >= since);
         self.digest_entries.retain(|_, e| e.pass >= since);
-        if self.entries.len() + self.digest_entries.len() < before {
-            self.prune_flattened();
-        }
+        let dropped_any = self.entries.len() + self.digest_entries.len() < before;
         self.sync_gauges();
+        dropped_any
     }
 
     /// Keeps memos used since pass `since` (live) and retains eligible unmounted memos within the
@@ -447,15 +411,16 @@ impl MemoCache {
     /// `(VIRTUAL_ROW_COLD_MAX_ENTRIES, VIRTUAL_ROW_COLD_MAX_BYTES)`.
     ///
     /// `now_s` is one `RuntimeCore::now_clock()` sample stamped on entries that go cold in this
-    /// pass, for native age expiry on `TrimUnused` (`NaN` leaves them unstamped).
-    pub(crate) fn keep_since(&mut self, since: u64, now_s: f64) {
+    /// pass, for native age expiry on `TrimUnused` (`NaN` leaves them unstamped). Returns `true`
+    /// if at least one entry was dropped.
+    pub(crate) fn keep_since(&mut self, since: u64, now_s: f64) -> bool {
         self.keep_since_inner(
             since,
             now_s,
             COLD_GRACE_COMMITS,
             COLD_MAX_ENTRIES,
             COLD_MAX_BYTES,
-        );
+        )
     }
 
     #[cfg(test)]
@@ -481,11 +446,11 @@ impl MemoCache {
         grace: u64,
         max_cold: usize,
         max_cold_bytes: u64,
-    ) {
+    ) -> bool {
         // A commit that didn't build the view used no memos, and drops none.
         if self.pass < since {
             self.dropped_virtual_rows.clear();
-            return;
+            return false;
         }
         self.last_since = since;
         self.keep_epoch = self.keep_epoch.wrapping_add(1).max(1);
@@ -618,15 +583,15 @@ impl MemoCache {
                 max_cold_bytes,
             );
         }
-        if self.entries.len() + self.digest_entries.len() < before {
-            self.prune_flattened();
-        }
+        let dropped_any = self.entries.len() + self.digest_entries.len() < before;
+        self.dead_built_ids.clear();
         if procwatch::gauges_enabled() {
             let total_cold_bytes = view_cold_bytes.saturating_add(vrow_cold_bytes);
             self.gauges.set(live_bytes, total_cold_bytes);
             self.sync_closure_gauges();
             self.gauges.set_tables(self.table_and_scratch_bytes());
         }
+        dropped_any
     }
 
     #[inline]
@@ -648,34 +613,36 @@ impl MemoCache {
     /// Drops proven-cold memos aged `>= COLD_MAX_AGE_SECS` at `now_s` (with their cold parents),
     /// then shrinks table and scratch capacities to retained bounds, keeping younger in-grace cold
     /// memos warm for fast tab switches during sustained continuous drawing
-    /// (`RestEffect::TrimUnused`).
-    pub(crate) fn trim_unused(&mut self, now_s: f64) {
-        self.expire_aged_cold(now_s, super::cold_age::COLD_MAX_AGE_SECS);
+    /// (`RestEffect::TrimUnused`). Returns `true` if at least one entry expired.
+    pub(crate) fn trim_unused(&mut self, now_s: f64) -> bool {
+        let expired = self.expire_aged_cold(now_s, super::cold_age::COLD_MAX_AGE_SECS) > 0;
         self.shrink_sparse();
         super::reads::trim_reads_pool();
+        expired
     }
 
-    /// Immediately flushes cold (unmounted) memo entries and parked subtrees and shrinks
-    /// table/scratch capacities to live bounds (`Tx::request_cold_trim`), keeping mounted live
-    /// entries intact.
+    /// Immediately flushes cold (unmounted) memo entries and shrinks table/scratch capacities to
+    /// live bounds (`Tx::request_cold_trim`), keeping mounted live entries intact. Returns `true`
+    /// if at least one entry was dropped.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn flush_cold_after_view_close(&mut self) {
+    pub(crate) fn flush_cold_after_view_close(&mut self) -> bool {
         self.dropped_virtual_rows.clear();
-        self.flush_cold();
-        self.clear_parked();
+        let flushed = self.flush_cold();
         self.ghost.clear();
         self.shrink_sparse();
+        flushed
     }
 
     /// Flushes all cold (unmounted) entries and shrinks table/scratch capacities to live bounds.
-    pub(crate) fn rest(&mut self) {
+    /// Returns `true` if at least one entry was dropped.
+    pub(crate) fn rest(&mut self) -> bool {
         self.dropped_virtual_rows.clear();
-        self.flush_cold();
-        self.clear_parked();
+        let flushed = self.flush_cold();
         self.ghost.clear();
         self.shrink_sparse();
         super::reads::trim_dep_scratch_pool();
         super::reads::trim_reads_pool();
+        flushed
     }
 
     fn shrink_sparse(&mut self) {
@@ -693,26 +660,14 @@ impl MemoCache {
         }
         shrink_map(&mut self.entries, 64);
         shrink_map(&mut self.digest_entries, 64);
-        shrink_map(&mut self.flattened, 64);
-        shrink_map(&mut self.flattened_lists, 32);
-        shrink_map(&mut self.flattened_siblings, 32);
-        clear_vec(&mut self.pending_scratch, 32);
-        clear_vec(&mut self.reused_scratch, 32);
-        clear_vec(&mut self.skip_scratch, 32);
-        clear_vec(&mut self.split_scratch, 64);
-        clear_vec(&mut self.remount_spine, 64);
-        clear_vec(&mut self.remount_old_to_new, 64);
         clear_vec(&mut self.nested_scratch, 32);
         clear_vec(&mut self.cold_evict_scratch, 32);
-        shrink_vec(&mut self.park_staging, 16);
-        self.path_scratch.clear();
-        if self.path_scratch.capacity() > 256 { self.path_scratch.shrink_to(256); }
         self.id_scratch.clear();
         if self.id_scratch.capacity() > 256 { self.id_scratch.shrink_to(256); }
         self.pure_counts.clear();
         shrink_map(&mut self.pure_counts, 32);
-        self.live_ids_scratch.clear();
-        if self.live_ids_scratch.capacity() > 64 { self.live_ids_scratch.shrink_to(64); }
+        self.dead_built_ids.clear();
+        if self.dead_built_ids.capacity() > 64 { self.dead_built_ids.shrink_to(64); }
         self.dropped_virtual_rows.clear();
         if self.dropped_virtual_rows.capacity() > 64 { self.dropped_virtual_rows.shrink_to(64); }
         for e in self.entries.values_mut().chain(self.digest_entries.values_mut()) {

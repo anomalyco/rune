@@ -1,4 +1,4 @@
-//! Committing and pruning flattened [`MemoCache`](crate::memo::MemoCache) spans across frames.
+//! Committing and pruning flattened [`MemoReuseCache`] spans across frames.
 
 use super::*;
 
@@ -86,7 +86,7 @@ fn rebase_spine_split_flat(
     true
 }
 
-impl crate::memo::MemoCache {
+impl MemoReuseCache {
     /// Updates flattened subtree spans once `apply` installs `nodes` (`0..present_len`).
     /// `None` when `relayout` reused the previous commit's node array in place.
     #[cfg(test)]
@@ -111,7 +111,6 @@ impl crate::memo::MemoCache {
         mut reused: Vec<ReusedSpan>,
         frozen_texts: Option<&crate::runtime::selectable::freeze::FrozenMap>,
     ) {
-        self.present_len = present_len;
         self.parked.clear_pending_targets();
         let Some(mut pending) = pending else {
             self.parked.clear_live_cores();
@@ -265,9 +264,6 @@ impl crate::memo::MemoCache {
 
     /// Rebases flattened subtree indices after `prune_exited` compacts `self.nodes`.
     pub(crate) fn on_prune(&mut self, remap: &[Option<usize>]) {
-        self.present_len = remap
-            .get(..self.present_len.min(remap.len()))
-            .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());
         let rebase = |map: &mut crate::runtime::HashMap<u64, FlattenedMemo>| {
             map.retain(|_, flat| {
                 let Some(new_start) = remap.get(flat.start).copied().flatten() else {

@@ -190,11 +190,11 @@ impl Measurement<'_> {
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
         types::reserve_quarter_octave(&mut nodes, old_len.max(32));
-        let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+        let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
         pending.clear();
-        let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+        let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
         reused.clear();
-        let mut old_to_new = std::mem::take(&mut self.memo.remount_old_to_new);
+        let mut old_to_new = std::mem::take(&mut self.memo_reuse.remount_old_to_new);
         old_to_new.clear();
         old_to_new.resize(old_len, u32::MAX);
 
@@ -262,7 +262,7 @@ impl Measurement<'_> {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
+        self.memo_reuse.remount_old_to_new = old_to_new;
 
         if self.measure_virtuals(&nodes, false, None) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
@@ -272,15 +272,15 @@ impl Measurement<'_> {
             }
             nodes.clear(); *self.spare_nodes = nodes;
             pending.clear(); reused.clear();
-            self.memo.pending_scratch = pending;
-            self.memo.reused_scratch = reused;
+            self.memo_reuse.pending_scratch = pending;
+            self.memo_reuse.reused_scratch = reused;
             self.virtual_items.clear_staged();
-            self.memo.remount_clean_scrollport = None;
+            self.memo_reuse.remount_clean_scrollport = None;
             *self.layout = layout;
             return RemountOutcome::Retry;
         }
         if self.committing {
-            self.memo.remount_clean_scrollport = None;
+            self.memo_reuse.remount_clean_scrollport = None;
             if skipped_solve {
                 self.stats.layout_commit_kind = Some("remount_empty");
             } else {
@@ -525,7 +525,7 @@ impl Measurement<'_> {
         } else { build_rows(); }
         let (memo, replayed) = memo.finish();
         drop(view_time);
-        *self.memo = memo;
+        self.restore_memo(memo);
         if let Some(path) = retained_blocker {
             self.virtual_items.clear_staged();
             return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
@@ -585,7 +585,7 @@ impl Measurement<'_> {
         }
 
         let old_len = self.nodes.len();
-        let mut on_spine = std::mem::take(&mut self.memo.remount_spine);
+        let mut on_spine = std::mem::take(&mut self.memo_reuse.remount_spine);
         on_spine.clear();
         on_spine.resize(old_len, false);
         for plan in &plans {
@@ -619,13 +619,13 @@ impl Measurement<'_> {
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
         types::reserve_quarter_octave(&mut nodes, old_len.max(32));
-        let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+        let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
         pending.clear();
-        let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+        let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
         reused.clear();
-        let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
+        let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
         path_buf.clear();
-        let mut old_to_new = std::mem::take(&mut self.memo.remount_old_to_new);
+        let mut old_to_new = std::mem::take(&mut self.memo_reuse.remount_old_to_new);
         old_to_new.clear();
         old_to_new.resize(old_len, u32::MAX);
         let empty_committed = HashMap::default();
@@ -667,12 +667,12 @@ impl Measurement<'_> {
 
         on_spine.clear();
         types::reserve_quarter_octave(&mut on_spine, nodes.len());
-        self.memo.remount_spine = on_spine;
+        self.memo_reuse.remount_spine = on_spine;
         path_buf.clear();
-        self.memo.path_scratch = path_buf;
+        self.memo_reuse.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
-        let mut solved_boundary: Option<(usize, crate::memo::CleanScrollport)> = None;
+        let mut solved_boundary: Option<(usize, memo_reuse::CleanScrollport)> = None;
         let (mut layout, mut nodes, above_fit_styles, carried_non_reused) = if let Some(eb) = emit_boundary {
             let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
             match self.try_solve_remount_boundary(
@@ -723,7 +723,7 @@ impl Measurement<'_> {
         };
         old_to_new.clear();
         types::reserve_quarter_octave(&mut old_to_new, nodes.len());
-        self.memo.remount_old_to_new = old_to_new;
+        self.memo_reuse.remount_old_to_new = old_to_new;
         measure::virtuals::set_uniform_grid_cell_h(remount_uniform_grid);
         if self.measure_virtuals(&nodes, false, None) {
             if !allow_retry_preserve
@@ -738,21 +738,21 @@ impl Measurement<'_> {
             }
             nodes.clear(); *self.spare_nodes = nodes;
             pending.clear(); reused.clear();
-            self.memo.pending_scratch = pending;
-            self.memo.reused_scratch = reused;
+            self.memo_reuse.pending_scratch = pending;
+            self.memo_reuse.reused_scratch = reused;
             self.virtual_items.clear_staged();
-            self.memo.remount_clean_scrollport = None;
+            self.memo_reuse.remount_clean_scrollport = None;
             *self.layout = layout;
             return RemountOutcome::Retry;
         }
         if self.committing {
             if let Some((_, clean)) = solved_boundary {
-                self.memo.remount_clean_scrollport =
+                self.memo_reuse.remount_clean_scrollport =
                     (clean.scroll_id != NodeId(0)).then_some(clean);
                 self.stats.bounded_remounts += 1;
                 self.stats.layout_commit_kind = Some("remount_bounded");
             } else {
-                self.memo.remount_clean_scrollport = None;
+                self.memo_reuse.remount_clean_scrollport = None;
                 if let Some(blocker) = pre_blocker {
                     blocker.record(self.stats);
                 }

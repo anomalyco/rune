@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
-use crate::memo::MemoCache;
 use crate::render::Instance;
 use crate::{
     Color, Cx, El, Env, GrowthSpec, Provided, RetainedRegion, Runtime, ScrollSpec, TextEdit, TextStyle, Tx,
@@ -189,7 +188,7 @@ fn commit_flattened_rebases_multi_child_sibling_spans_and_rejects_gaps_or_rebase
         flags: FlattenedMemo::slice_flags(&old_nodes[start..start + len]),
     };
 
-    let mut cache = MemoCache::default();
+    let mut cache = MemoReuseCache::default();
     // Range 0 spans two adjacent direct children [2..5) + [5..8) shifted by +2 -> [4..10).
     let k0 = SiblingSpanKey {
         built_id: 10,
@@ -428,7 +427,7 @@ fn unchanged_siblings_around_fixed_retained_child_reuse_flattened_nodes_with_ful
     fresh_rt.frame(0.0);
     assert_same_state(&memo_rt, &fresh_rt, "initial");
     assert!(memo_rt.state.status_region.is_mounted());
-    assert_eq!(memo_rt.core().commit.memo.flattened_siblings.len(), 2);
+    assert_eq!(memo_rt.core().commit.memo_reuse.flattened_siblings.len(), 2);
     assert!(memo_rt.verify_retained_regions().is_empty());
 
     // Prefix: header (4 nodes: header, hdr-title, hdr-pill, text) + body (4 nodes: body, b1, b2, b3) = 8.
@@ -465,7 +464,7 @@ fn unchanged_siblings_around_fixed_retained_child_reuse_flattened_nodes_with_ful
         "retained child builder must still rebuild fresh on every full rebuild"
     );
     assert_eq!(
-        memo_rt.core().commit.memo.last_reused_nodes,
+        memo_rt.core().commit.memo_reuse.last_reused_nodes,
         expected_sibling_nodes,
         "all prefix and suffix sibling nodes must reuse flattened spans"
     );
@@ -498,7 +497,7 @@ fn unchanged_siblings_around_fixed_retained_child_reuse_flattened_nodes_with_ful
     assert_eq!(memo_rt.retained_stats().splices, 1);
     assert_same_state(&memo_rt, &fresh_rt, "after-isolated-splice");
     assert_eq!(
-        memo_rt.core().commit.memo.flattened_siblings.len(),
+        memo_rt.core().commit.memo_reuse.flattened_siblings.len(),
         2,
         "sibling spans must survive and rebase across isolated retained splices"
     );
@@ -515,7 +514,7 @@ fn unchanged_siblings_around_fixed_retained_child_reuse_flattened_nodes_with_ful
     }
     assert_same_state(&memo_rt, &fresh_rt, "warm-rebuild-after-splice");
     assert_eq!(
-        memo_rt.core().commit.memo.last_reused_nodes,
+        memo_rt.core().commit.memo_reuse.last_reused_nodes,
         expected_sibling_nodes
     );
     assert!(memo_rt.verify_retained_regions().is_empty());
@@ -532,7 +531,7 @@ fn unchanged_siblings_around_fixed_retained_child_reuse_flattened_nodes_with_ful
     }
     assert_same_state(&memo_rt, &fresh_rt, "reparent-move");
     assert_eq!(
-        memo_rt.core().commit.memo.last_reused_nodes,
+        memo_rt.core().commit.memo_reuse.last_reused_nodes,
         0,
         "reparent must not reuse old paths"
     );
@@ -547,7 +546,7 @@ fn unchanged_siblings_around_fixed_retained_child_reuse_flattened_nodes_with_ful
     }
     assert_same_state(&memo_rt, &fresh_rt, "steady-after-reparent");
     assert_eq!(
-        memo_rt.core().commit.memo.last_reused_nodes,
+        memo_rt.core().commit.memo_reuse.last_reused_nodes,
         expected_sibling_nodes
     );
 
@@ -560,7 +559,7 @@ fn unchanged_siblings_around_fixed_retained_child_reuse_flattened_nodes_with_ful
         rt.frame(1.0 / 60.0);
     }
     assert_same_state(&memo_rt, &fresh_rt, "duplicate-mount");
-    assert_eq!(memo_rt.core().commit.memo.last_reused_nodes, 0);
+    assert_eq!(memo_rt.core().commit.memo_reuse.last_reused_nodes, 0);
 
     // 6. Logical unmount disconnects the retained region immediately and fires on_unmount.
     let unmounted = Arc::new(AtomicUsize::new(0));
@@ -591,7 +590,7 @@ fn unchanged_siblings_around_fixed_retained_child_reuse_flattened_nodes_with_ful
     }
     assert_same_state(&memo_rt, &fresh_rt, "remounted");
     assert!(memo_rt.state.status_region.is_mounted());
-    assert_eq!(memo_rt.core().commit.memo.last_reused_nodes, 0);
+    assert_eq!(memo_rt.core().commit.memo_reuse.last_reused_nodes, 0);
 }
 
 struct MidBuildSiblingState {
@@ -665,7 +664,7 @@ fn mid_build_invalidation_survives_with_warm_sibling_reuse() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert_eq!(rt.core().commit.memo.flattened_siblings.len(), 2);
+    assert_eq!(rt.core().commit.memo_reuse.flattened_siblings.len(), 2);
 
     inject_once.store(true, Ordering::Relaxed);
     rt.update(|s, tx| {
@@ -674,7 +673,7 @@ fn mid_build_invalidation_survives_with_warm_sibling_reuse() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
-        rt.core().commit.memo.last_reused_nodes,
+        rt.core().commit.memo_reuse.last_reused_nodes,
         4,
         "prefix + suffix siblings reused"
     );
@@ -791,7 +790,7 @@ fn virtual_scrolling_sibling_stays_unaffected_and_keeps_list_reuse_with_retained
     }
     assert_same_state(&memo_rt, &fresh_rt, "virtual-initial");
     assert_eq!(
-        memo_rt.core().commit.memo.flattened_siblings.len(),
+        memo_rt.core().commit.memo_reuse.flattened_siblings.len(),
         2,
         "header and footer sibling ranges must be tracked around virtual_rows + retained"
     );
@@ -807,7 +806,7 @@ fn virtual_scrolling_sibling_stays_unaffected_and_keeps_list_reuse_with_retained
     }
     assert_same_state(&memo_rt, &fresh_rt, "virtual-warmup-rebuild");
     assert!(
-        memo_rt.core().commit.memo.last_reused_nodes >= 4,
+        memo_rt.core().commit.memo_reuse.last_reused_nodes >= 4,
         "header and footer sibling spans must reuse on warm-up rebuild"
     );
 
@@ -829,7 +828,7 @@ fn virtual_scrolling_sibling_stays_unaffected_and_keeps_list_reuse_with_retained
         "unchanged virtual_rows sibling inside region must keep its mounted window"
     );
     assert!(
-        memo_rt.core().commit.memo.last_reused_nodes > 4,
+        memo_rt.core().commit.memo_reuse.last_reused_nodes > 4,
         "header, footer, and kept virtual list nodes must all be reused"
     );
 
@@ -860,7 +859,7 @@ fn virtual_scrolling_sibling_stays_unaffected_and_keeps_list_reuse_with_retained
         rt.frame(1.0 / 60.0);
     }
     assert_same_state(&memo_rt, &fresh_rt, "virtual-rebuild-after-scroll");
-    assert!(memo_rt.core().commit.memo.last_reused_nodes >= 4);
+    assert!(memo_rt.core().commit.memo_reuse.last_reused_nodes >= 4);
     assert!(memo_rt.verify_retained_regions().is_empty());
 }
 
@@ -986,7 +985,7 @@ fn ineligible_retained_children_fall_back_to_normal_expansion_with_full_parity()
         }
         assert_same_state(&memo_rt, &fresh_rt, &format!("blocker-{kind:?}"));
         assert_eq!(
-            memo_rt.core().commit.memo.last_reused_nodes,
+            memo_rt.core().commit.memo_reuse.last_reused_nodes,
             0,
             "blocker {kind:?} must not reuse sibling spans"
         );

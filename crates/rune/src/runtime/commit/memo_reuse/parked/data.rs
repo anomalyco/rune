@@ -171,7 +171,7 @@ pub(crate) struct ParkedFlatCore {
     pub(super) estimated_bytes: usize,
 }
 
-/// Cold parked entry in [`super::ParkedSubtrees`] (or staged in `MemoCache::park_staging`),
+/// Cold parked entry in [`super::ParkedSubtrees`] (or staged in `MemoReuseCache::park_staging`),
 /// sharing its immutable payload via [`Arc<ParkedFlatCore>`].
 #[derive(Clone)]
 pub(crate) struct ParkedFlatSubtree {
@@ -186,5 +186,10 @@ impl ParkedFlatSubtree {
     pub(super) fn new_pending(core: Arc<ParkedFlatCore>) -> Self {
         let root_id = core.root_id;
         Self { root_id, core, parked_at: ParkedAt::Pending, path_ids_resident: true }
+    }
+
+    #[inline]
+    pub(crate) fn built_id(&self) -> Option<u64> {
+        self.core.key.built_id()
     }
 }

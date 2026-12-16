@@ -896,9 +896,9 @@ fn plain_reuse_marks_frame_damage_rebuilt_without_repaint_or_memo_reuse_count() 
         .epoch();
     assert_eq!(row_epoch_after, row_epoch_before, "plain reuse must keep epoch intact for PaintKeep");
     assert_eq!(
-        rt.core().commit.memo.last_reused_nodes,
+        rt.core().commit.memo_reuse.last_reused_nodes,
         0,
-        "plain reuse without memo(...) must not count toward MemoCache::last_reused_nodes"
+        "plain reuse without memo(...) must not count toward MemoReuseCache::last_reused_nodes"
     );
     let dmg = rt.frame_damage();
     assert!(
