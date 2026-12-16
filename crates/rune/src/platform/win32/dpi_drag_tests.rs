@@ -261,3 +261,21 @@ fn scheduled_interval_clamps_past_and_huge_deadlines_and_destroy_disarms() {
     assert_eq!(state, ModalTickState::Outside { demand: ModalDemand::Idle });
     assert!(collect(step_modal_tick(&mut state, ModalTickEvent::Destroy)).is_empty());
 }
+
+#[test]
+fn pending_surface_resize_flag_tracks_and_consumes_once_per_hwnd() {
+    use super::{set_pending_surface_resize, take_pending_surface_resize};
+
+    let hwnd_a = std::ptr::without_provenance_mut(0x1_0001);
+    let hwnd_b = std::ptr::without_provenance_mut(0x1_0002);
+
+    assert!(!take_pending_surface_resize(hwnd_a));
+    set_pending_surface_resize(hwnd_a, true);
+    assert!(!take_pending_surface_resize(hwnd_b));
+    assert!(take_pending_surface_resize(hwnd_a));
+    assert!(!take_pending_surface_resize(hwnd_a));
+
+    set_pending_surface_resize(hwnd_a, true);
+    set_pending_surface_resize(hwnd_a, false);
+    assert!(!take_pending_surface_resize(hwnd_a));
+}

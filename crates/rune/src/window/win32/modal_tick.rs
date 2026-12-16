@@ -6,7 +6,7 @@
 //! demand to `platform::win32::dpi_drag` so a single `WM_TIMER` keeps frames moving during held
 //! moves and resizes while idle windows arm zero timers.
 
-use crate::platform::win32::{ModalDemand, hwnd, set_modal_tick_demand};
+use crate::platform::win32::{ModalDemand, hwnd, set_modal_tick_demand, set_pending_surface_resize};
 use crate::time::Instant;
 use crate::window::host::Host;
 use crate::window::surface::Redraw;
@@ -46,6 +46,21 @@ pub(in crate::window) fn compute_modal_demand(inputs: ModalDemandInputs) -> Moda
     }
 }
 
+/// Whether a stale layout or pending surface resize requires `MODAL_TICK_TIMER`.
+///
+/// Staging a resize updates the runtime viewport and marks `rt.stale()` even when the
+/// compositor/vblank clock or DXGI waitable `Slot` already owns the next wake. Suppress the
+/// redundant `8 ms` modal timer while a pending resize's wake is already owned, keeping the timer
+/// for unpaced/fallback systems and non-resize stale or animating work.
+#[inline]
+pub(super) const fn needs_modal_resize_or_stale_tick(
+    stale: bool,
+    pending_resize: bool,
+    wake_owned: bool,
+) -> bool {
+    (stale || pending_resize) && !(pending_resize && wake_owned)
+}
+
 impl Host {
     /// Current modal size-move tick demand for this window.
     pub(in crate::window) fn modal_tick_demand(&self) -> ModalDemand {
@@ -62,15 +77,16 @@ impl Host {
         let rt = self.app.rt();
         let resize_sync_priming =
             w.native.resize_sync.is_dragging() && w.native.resize_sync.is_priming();
+        let wake_owned = w.paced() || w.waits_for_slot();
+        let pending_resize = w.has_pending_surface_resize();
         let active_motion = !self.idle
             || rt.animating
             || self.app.compositor_animating()
-            || rt.stale()
+            || needs_modal_resize_or_stale_tick(rt.stale(), pending_resize, wake_owned)
             || rt.live_pending()
             || rt.text.async_fallbacks_ready()
             || rt.has_pending_input()
-            || self.has_trace_frames()
-            || (w.has_pending_surface_resize() && !w.paced() && !w.waits_for_slot());
+            || self.has_trace_frames();
         let redraw_pending = matches!(
             w.redraw.get(),
             Redraw::Wants | Redraw::PaintingAgain | Redraw::Asked { .. }
@@ -104,6 +120,7 @@ impl Host {
     pub(in crate::window) fn sync_modal_tick(&self) {
         let Some(w) = self.win.as_ref() else { return };
         let Some(hwnd) = hwnd(&w.window) else { return };
+        set_pending_surface_resize(hwnd, w.has_pending_surface_resize());
         set_modal_tick_demand(hwnd, self.modal_tick_demand());
     }
 }
