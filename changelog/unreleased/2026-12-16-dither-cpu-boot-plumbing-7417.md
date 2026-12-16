@@ -1,0 +1,1 @@
+- **Added default-off CPU-boot gradient and soft-shadow dithering plumbing (Part A of #7417).** Introduced `rune_paint::dither` and wired element-local TPDF dithering behind `Scene::dither` (defaulting to `false` until Part B lands GPU WGSL and precompiled shader archives).

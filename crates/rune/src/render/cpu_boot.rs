@@ -85,6 +85,8 @@ mod cache_tests;
 #[cfg(all(test, feature = "cpu-boot"))]
 mod conic_tests;
 #[cfg(all(test, feature = "cpu-boot"))]
+mod dither_tests;
+#[cfg(all(test, feature = "cpu-boot"))]
 mod edge_coverage_tests;
 #[cfg(all(test, feature = "cpu-boot"))]
 mod effect_backdrop_tests;
@@ -222,6 +224,8 @@ pub struct Scene<'a> {
     /// When true, degradable GPU-only features paint live without their GPU-only modifier while a
     /// mid-session GPU handover builds off the UI thread (`NeedsGpu::is_degradable`).
     degraded: bool,
+    /// Apply element-local TPDF dithering to gradients and soft shadows on 8-bit targets.
+    dither: bool,
 }
 
 /// A scene's switches (`Scene::flags`).
@@ -236,6 +240,7 @@ struct Flags {
     fade_stops: [u32; 2],
     cpu_effects: bool,
     degraded: bool,
+    dither: bool,
 }
 
 /// An image atlas page: RGBA8 texels, `width * 4` bytes a row.
@@ -299,7 +304,7 @@ impl<'a> Scene<'a> {
                 }
             }
         }).collect();
-        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false }
+        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false, dither: false }
     }
 
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`).
@@ -360,7 +365,7 @@ impl<'a> Scene<'a> {
             backdrop_filters: self.backdrop_filters, backdrop_filter_offset: self.backdrop_filter_offset,
             effect_backdrops: self.effect_backdrops, root_instances: self.root_instances,
             root_index_offset: self.root_index_offset, origin: self.origin, in_layer: self.in_layer,
-            effects_unchanged: self.effects_unchanged, cpu_effects: on, degraded: self.degraded,
+            effects_unchanged: self.effects_unchanged, cpu_effects: on, degraded: self.degraded, dither: self.dither,
         }
     }
 
@@ -432,6 +437,12 @@ impl<'a> Scene<'a> {
         self
     }
 
+    #[doc(hidden)]
+    pub fn dither(mut self, on: bool) -> Self {
+        self.dither = on;
+        self
+    }
+
     /// The same frame's `instances` (starting at `index_offset` inside `self.instances`) in a
     /// `size` target cleared to nothing, with no subpixel text (it blends by channel only over the
     /// window): a turned or cached layer's contents (`raster::turn`, `cache`).
@@ -455,13 +466,13 @@ impl<'a> Scene<'a> {
             effect_backdrops: self.effect_backdrops, root_instances: self.root_instances,
             root_index_offset: self.root_index_offset.saturating_add(index_offset),
             origin, in_layer: true, effects_unchanged: self.effects_unchanged,
-            cpu_effects: self.cpu_effects, degraded: self.degraded,
+            cpu_effects: self.cpu_effects, degraded: self.degraded, dither: self.dither,
         }
     }
 
     /// The scene-wide switches, which a frame that only recolours keeps.
     fn flags(&self) -> Flags {
-        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], cpu_effects: self.cpu_effects, degraded: self.degraded }
+        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], cpu_effects: self.cpu_effects, degraded: self.degraded, dither: self.dither }
     }
 
     /// The text's font smoothing (`Runtime::font_smoothing`): Slug's coverage has no CPU form.

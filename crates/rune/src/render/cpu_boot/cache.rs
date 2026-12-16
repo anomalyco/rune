@@ -74,6 +74,7 @@ struct CacheFlags {
     srgb_blend: bool,
     smoothing: Option<FontSmoothing>,
     fade_stops: [u32; 2],
+    dither: bool,
 }
 
 impl CacheFlags {
@@ -83,6 +84,7 @@ impl CacheFlags {
             srgb_blend: scene.srgb_blend,
             smoothing: scene.smoothing,
             fade_stops: [scene.fade_stops[0].to_bits(), scene.fade_stops[1].to_bits()],
+            dither: scene.dither,
         }
     }
 }

@@ -485,8 +485,8 @@ fn continuous_corner_stationary_header_over_horizontal_slide_never_smears() {
 
     // Symmetric check on a vertical stationary continuous-corner rail for `rows_alike`.
     let rail = Instance { rect: [0.0, 18.0, 80.0, 412.0], ..header };
-    assert!(!rows_alike(&rail, [0.0, 64.0, 64.0, 112.0]));
-    assert!(rows_alike(&rail, [0.0, 128.0, 64.0, 192.0]));
+    assert!(!rows_alike(&rail, [0.0, 64.0, 64.0, 112.0], false));
+    assert!(rows_alike(&rail, [0.0, 128.0, 64.0, 192.0], false));
 
     let build = |shift_x: f32| -> Vec<Instance> {
         let mut out = horizontal_pane_scene(size, clip, shift_x);

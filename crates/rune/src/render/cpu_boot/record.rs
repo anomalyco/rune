@@ -202,6 +202,7 @@ impl Recording {
             effects_unchanged: false,
             cpu_effects: false,
             degraded: false,
+            dither: false,
         }
     }
 
