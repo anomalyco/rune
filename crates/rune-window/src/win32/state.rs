@@ -362,7 +362,17 @@ impl WindowFlags {
         if self.contains(Self::ON_TASKBAR) { style_ex |= WS_EX_APPWINDOW; }
         if self.contains(Self::ALWAYS_ON_TOP) { style_ex |= WS_EX_TOPMOST; }
         if self.contains(Self::NO_BACK_BUFFER) { style_ex |= WS_EX_NOREDIRECTIONBITMAP; }
-        if self.contains(Self::CHILD) { style |= WS_CHILD; }
+        if self.contains(Self::CHILD) {
+            style |= WS_CHILD;
+            // Strip frame style bits only for undecorated child windows; top-level borderless
+            // windows keep `WS_CAPTION | WS_BORDER | WS_EX_WINDOWEDGE` for taskbar
+            // click-to-minimize, Aero Snap, DWM animations, and `adjust_rect` parity while
+            // `WM_NCCALCSIZE` removes the visual chrome.
+            if !self.contains(Self::MARKER_DECORATIONS) {
+                style &= !(WS_CAPTION | WS_BORDER);
+                style_ex &= !WS_EX_WINDOWEDGE;
+            }
+        }
         if self.contains(Self::POPUP) { style |= WS_POPUP; }
         if self.contains(Self::MAXIMIZED) { style |= WS_MAXIMIZE; }
         if self.contains(Self::MINIMIZED) { style |= WS_MINIMIZE; }
@@ -372,10 +382,6 @@ impl WindowFlags {
         if self.contains(Self::TOOL_WINDOW) {
             style_ex |= WS_EX_TOOLWINDOW;
             style_ex &= !WS_EX_APPWINDOW;
-        }
-        if !self.contains(Self::MARKER_DECORATIONS) {
-            style &= !(WS_CAPTION | WS_BORDER);
-            style_ex &= !WS_EX_WINDOWEDGE;
         }
         if self.intersects(Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN) {
             style &= !WS_OVERLAPPEDWINDOW;
