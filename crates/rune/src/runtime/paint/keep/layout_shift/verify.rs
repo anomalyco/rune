@@ -1,7 +1,26 @@
-//! Debug-only parity verifier for 2D rigid layout-translation `PaintKeep` reuse.
+//! Hover `group_rect` shift helper and debug-only parity verifier for 2D rigid layout-translation `PaintKeep` reuse.
 
 use super::*;
 
+/// Translates a hover owner's `group_rect` by `(ddx, ddy)` points, matching `paint/build.rs`'s
+/// trailing-edge landing (`origin + grid(size, s)`) on non-power-of-two scales so shifted
+/// trailing edges keep the exact `f32` bits of a fresh paint.
+#[inline]
+pub(super) fn shift_group_rect(g: [f32; 4], ddx: f32, ddy: f32, s: f32, pow2: bool) -> [f32; 4] {
+    let shift_axis = |a: f32, b: f32, delta: f32| {
+        if delta == 0.0 { return (a, b); }
+        let (a1, b_shifted) = (shift_pt_coord(a, delta, s, pow2), shift_pt_coord(b, delta, s, pow2));
+        if !pow2 {
+            let b_grid = a1 + grid(b - a, s);
+            if (b_shifted - b_grid).abs() * s < 1.0 / 32.0 { return (a1, b_grid); }
+        }
+        (a1, b_shifted)
+    };
+    let ((x0, x1), (y0, y1)) = (shift_axis(g[0], g[2], ddx), shift_axis(g[1], g[3], ddy));
+    [x0, y0, x1, y1]
+}
+
+#[cfg(debug_assertions)]
 pub(in crate::runtime::paint::keep) fn check_layout_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: LayoutShiftPlan) {
     let (s, k, pow2, sp) = (rt.env.scale, &rt.paint.keep, shift::is_pow2_scale(rt.env.scale), plan.sp);
     let (now, was, len) = (k.recs[r], k.prev[o], k.end[r] as usize - r);
@@ -60,12 +79,7 @@ pub(in crate::runtime::paint::keep) fn check_layout_shifted(rt: &mut RuntimeCore
         let mut exp_cold = old_h.cold.checked_sub(1).map_or(InhCold::DEFAULT, |c| k.inh_cold[c as usize]);
         if has_hover || sp.group_rect_moved {
             exp_cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                [
-                    shift_pt_coord(exp_cold.group_rect[0], sp.ddx, s, pow2),
-                    shift_pt_coord(exp_cold.group_rect[1], sp.ddy, s, pow2),
-                    shift_pt_coord(exp_cold.group_rect[2], sp.ddx, s, pow2),
-                    shift_pt_coord(exp_cold.group_rect[3], sp.ddy, s, pow2),
-                ]
+                shift_group_rect(exp_cold.group_rect, sp.ddx, sp.ddy, s, pow2)
             } else { ent_gr };
         }
         if sp.fade_origin_changed { (exp_cold.fade_origin, exp_cold.paint_fade_origin) = (sp.outer_fade_origin, sp.outer_paint_fade_origin); }
@@ -103,4 +117,37 @@ pub(in crate::runtime::paint::keep) fn check_layout_shifted(rt: &mut RuntimeCore
     }
     if inh_diff { differ.push("inherited state"); }
     rt.check_kept_common_tails(r, now, was, &mut differ, true, sp.mode == shift::ShiftMode::Visible);
+}
+
+#[cfg(test)]
+mod tests {
+    use rune_motion::snap::grid;
+    use super::shift_group_rect;
+    use super::super::shift_pt_coord;
+
+    #[test]
+    fn shift_group_rect_matches_trailing_edge_grid_at_3x() {
+        let (s, ddx, ddy) = (3.0_f32, 16.0_f32, 48.0_f32);
+        let (w, h) = (grid(25.0 / 3.0, s), grid(97.0 / 3.0, s));
+        let g = [0.0, 0.0, w, h];
+        let (x0, y0) = (shift_pt_coord(g[0], ddx, s, false), shift_pt_coord(g[1], ddy, s, false));
+        let expected = [x0, y0, x0 + w, y0 + h];
+        let (naive_x, naive_y) = (shift_pt_coord(g[2], ddx, s, false), shift_pt_coord(g[3], ddy, s, false));
+        assert_ne!(naive_x.to_bits(), expected[2].to_bits());
+        assert_ne!(naive_y.to_bits(), expected[3].to_bits());
+        assert_eq!(shift_group_rect(g, ddx, ddy, s, false).map(f32::to_bits), expected.map(f32::to_bits));
+
+        let (fx0, fy0, fw) = (grid(10.0 / 3.0, s), grid(20.0 / 3.0, s), grid(10.0 / 3.0, s));
+        let fg = [fx0, fy0, fx0 + fw, fy0 + h];
+        let (nx0, ny0) = (shift_pt_coord(fx0, ddx, s, false), shift_pt_coord(fy0, ddy, s, false));
+        assert_ne!(shift_pt_coord(fg[2], ddx, s, false).to_bits(), (nx0 + fw).to_bits());
+        assert_eq!(shift_group_rect(fg, ddx, ddy, s, false).map(f32::to_bits), [nx0, ny0, nx0 + fw, ny0 + h].map(f32::to_bits));
+
+        let unlanded = [16.0, 48.0, naive_x, naive_y];
+        assert_eq!(shift_group_rect(unlanded, 0.0, 0.0, s, false).map(f32::to_bits), unlanded.map(f32::to_bits));
+        assert_eq!(
+            shift_group_rect([1.25_f32, 2.5, 10.75, 20.125], ddx, ddy, 2.0, true).map(f32::to_bits),
+            [17.25_f32, 50.5, 26.75, 68.125].map(f32::to_bits),
+        );
+    }
 }

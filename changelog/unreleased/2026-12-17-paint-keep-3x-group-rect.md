@@ -1,0 +1,1 @@
+- Fix `PaintKeep` 2D layout-shift `InhCold::group_rect` trailing-edge rounding on non-power-of-two DPI scales (such as `3.0x`) by sharing a `shift_group_rect` helper that matches `paint/build.rs`'s `origin + grid(size, s)` landing rule in both `copy_layout_shifted` and its debug verifier.

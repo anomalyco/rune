@@ -11,7 +11,6 @@ mod outline;
 mod slack_text;
 #[cfg(test)]
 mod sticky_tests;
-#[cfg(debug_assertions)]
 mod verify;
 #[cfg(test)]
 mod xy_tests;
@@ -20,6 +19,7 @@ use super::*;
 use offscreen::{offscreen_node_rect_px, offscreen_still_hidden_xy};
 #[cfg(debug_assertions)]
 pub(super) use verify::check_layout_shifted;
+use verify::shift_group_rect;
 pub(super) use outline::rebase_outline_glyph_x;
 use outline::validate_outline_text_x;
 use slack_text::{SlackTextPatch, check_slack_text_leaf};
@@ -718,7 +718,7 @@ impl RuntimeCore {
                 let (mut cold, n) = (old_c, &self.tree.nodes[idx]);
                 if has_hover || sp.group_rect_moved {
                     cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                        [shift_pt_coord(cold.group_rect[0], sp.ddx, s, pow2), shift_pt_coord(cold.group_rect[1], sp.ddy, s, pow2), shift_pt_coord(cold.group_rect[2], sp.ddx, s, pow2), shift_pt_coord(cold.group_rect[3], sp.ddy, s, pow2)]
+                        shift_group_rect(cold.group_rect, sp.ddx, sp.ddy, s, pow2)
                     } else if d == 0 { sp.outer_group_rect }
                     else { let pc = self.paint.inh_scratch[n.parent().unwrap()].cold; if pc == 0 { inh::DEFAULT_GROUP_RECT } else { self.paint.inh_cold[pc as usize - 1].group_rect } };
                 }
