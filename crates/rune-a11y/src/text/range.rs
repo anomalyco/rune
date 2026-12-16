@@ -162,8 +162,8 @@ impl<'a> TextRange<'a> {
         let mut result = Vec::new();
         self.walk(|node| {
             let mut rect = match node.data().bounds() {
-                Some(r) => r,
-                None => return Some(Vec::new()),
+                Some(r) if rect_is_finite(r) => r,
+                _ => return Some(Vec::new()),
             };
             let metrics = match CharacterMetrics::new(node, &self.node) {
                 Some(m) => m,
@@ -198,6 +198,9 @@ impl<'a> TextRange<'a> {
                 };
                 let ps = f64::from(pixel_start);
                 let pe = f64::from(pixel_end);
+                if !ps.is_finite() || !pe.is_finite() {
+                    return Some(Vec::new());
+                }
                 match direction {
                     TextDirection::LeftToRight => {
                         let left = rect.x0;
@@ -221,7 +224,14 @@ impl<'a> TextRange<'a> {
                     }
                 }
             }
-            result.push(node.transform().transform_rect_bbox(rect));
+            if !rect_is_finite(rect) {
+                return Some(Vec::new());
+            }
+            let transformed = node.transform().transform_rect_bbox(rect);
+            if !rect_is_finite(transformed) {
+                return Some(Vec::new());
+            }
+            result.push(transformed);
             None
         })
         .unwrap_or(result)
@@ -330,8 +340,8 @@ impl WeakRange {
 
     pub fn upgrade<'a>(&self, tree: &'a A11yTree) -> Option<TextRange<'a>> {
         let node = self.upgrade_node(tree)?;
-        let start = InnerPosition::upgrade(TreeView::Live(tree), self.start)?;
-        let end = InnerPosition::upgrade(TreeView::Live(tree), self.end)?;
+        let start = InnerPosition::upgrade(TreeView::Live(tree), node.id(), self.start)?;
+        let end = InnerPosition::upgrade(TreeView::Live(tree), node.id(), self.end)?;
         Some(TextRange { node, start, end })
     }
 }
@@ -401,7 +411,20 @@ impl<'a> CharacterMetrics<'a> {
     }
 }
 
+#[inline]
+fn rect_is_finite(rect: Rect) -> bool {
+    rect.x0.is_finite()
+        && rect.y0.is_finite()
+        && rect.x1.is_finite()
+        && rect.y1.is_finite()
+        && rect.width().is_finite()
+        && rect.height().is_finite()
+}
+
 pub(super) fn character_index_at_point(node: &NodeRef<'_>, root_node: &NodeRef<'_>, point: Point) -> usize {
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return 0;
+    }
     let Some(rect) = node.data().bounds() else {
         return 0;
     };
@@ -414,13 +437,17 @@ pub(super) fn character_index_at_point(node: &NodeRef<'_>, root_node: &NodeRef<'
     };
     for i in (0..lengths.len()).rev() {
         let (pos, width) = (metrics.position(i), metrics.width(i));
+        if !pos.is_finite() || !width.is_finite() || width < 0.0 {
+            continue;
+        }
         let rel = match direction {
             TextDirection::LeftToRight => point.x - rect.x0,
             TextDirection::RightToLeft => rect.x1 - point.x,
             TextDirection::TopToBottom => point.y - rect.y0,
             TextDirection::BottomToTop => rect.y1 - point.y,
         };
-        if rel >= f64::from(pos) && rel < f64::from(pos + width) {
+        let start = f64::from(pos);
+        if rel >= start && rel < start + f64::from(width) {
             return i;
         }
     }

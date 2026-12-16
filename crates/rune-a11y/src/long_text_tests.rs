@@ -1,4 +1,4 @@
-use crate::geometry::{Point, Rect};
+use crate::geometry::{Affine, Point, Rect};
 use crate::long_text::{
     LINE_CLASS, LINES_BOX_CLASS, Text, Unit, bounding_boxes, byte_at_point, drawn_state,
     long_text, long_text_selection, spelling_in_range, spelling_run_at, spelling_spans,
@@ -130,4 +130,138 @@ fn unkeyed_long_documents_never_alias_cached_checkpoints() {
     assert_eq!(ta.utf16(doc_a.len()), doc_a.len());
     assert_eq!(tb.utf16(doc_b.len()), prefix.len() + 20_000 * 2 + suffix.len());
     assert_eq!(tb.usv(doc_b.len()), prefix.len() + 20_000 + suffix.len());
+}
+
+#[test]
+fn line_in_overflow_and_nan_drawn_points_or_metrics_return_cleanly() {
+    let mut big = String::from("a\nb\n");
+    big.extend(core::iter::repeat_n('x', 70_000));
+    big.push_str("\ny");
+
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_value(big);
+    field.set_text_selection(long_text_selection(NodeId(1), 0, 0));
+    field.set_children([NodeId(10)]);
+    let mut lbox = Node::new(Role::GenericContainer);
+    lbox.set_class_name(LINES_BOX_CLASS);
+    lbox.set_author_id("1234:0");
+    lbox.set_children([NodeId(11)]);
+    let mut line0 = Node::new(Role::GenericContainer);
+    line0.set_class_name(LINE_CLASS);
+    line0.set_author_id("0:4");
+    line0.set_text_direction(TextDirection::LeftToRight);
+    line0.set_bounds(Rect::new(0.0, 0.0, 40.0, 20.0));
+
+    let big_tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), field),
+                (NodeId(10), lbox),
+                (NodeId(11), line0),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let big_node = big_tree.node_by_id(NodeId(1)).unwrap();
+    let (big_text, _) = long_text(&big_node).unwrap();
+    let big_state = drawn_state(&big_node, big_text);
+    assert_eq!(big_text.line_in(usize::MAX, &big_state), None);
+    assert_eq!(big_text.line_in(usize::MAX - 1, &big_state), None);
+
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_value("abc\ndef\nghi");
+    field.set_text_selection(long_text_selection(NodeId(1), 0, 0));
+    field.set_children([NodeId(10)]);
+    let mut lbox = Node::new(Role::GenericContainer);
+    lbox.set_class_name(LINES_BOX_CLASS);
+    lbox.set_author_id("5678:0");
+    lbox.set_children([NodeId(11), NodeId(12), NodeId(13)]);
+
+    let mut ln0 = Node::new(Role::GenericContainer);
+    ln0.set_class_name(LINE_CLASS);
+    ln0.set_author_id("0:4");
+    ln0.set_text_direction(TextDirection::LeftToRight);
+    ln0.set_bounds(Rect::new(0.0, 0.0, 40.0, 20.0));
+    ln0.set_character_lengths([1, 1, 1, 1]);
+    ln0.set_character_positions([f32::NAN, 10.0, 20.0, 30.0]);
+    ln0.set_character_widths([10.0, f32::INFINITY, 10.0, 10.0]);
+
+    let mut ln1 = Node::new(Role::GenericContainer);
+    ln1.set_class_name(LINE_CLASS);
+    ln1.set_author_id("4:8");
+    ln1.set_text_direction(TextDirection::LeftToRight);
+    ln1.set_bounds(Rect::new(f64::NAN, 20.0, 40.0, 40.0));
+    ln1.set_character_lengths([1, 1, 1, 1]);
+    ln1.set_character_positions([0.0, 10.0, 20.0, 30.0]);
+    ln1.set_character_widths([10.0; 4]);
+
+    let mut ln2 = Node::new(Role::GenericContainer);
+    ln2.set_class_name(LINE_CLASS);
+    ln2.set_author_id("8:11");
+    ln2.set_text_direction(TextDirection::LeftToRight);
+    ln2.set_bounds(Rect::new(0.0, 40.0, 30.0, 60.0));
+    ln2.set_transform(Affine::scale(f64::INFINITY));
+    ln2.set_character_lengths([1, 1, 1]);
+    ln2.set_character_positions([0.0, 10.0, 20.0]);
+    ln2.set_character_widths([10.0; 3]);
+
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), field),
+                (NodeId(10), lbox),
+                (NodeId(11), ln0),
+                (NodeId(12), ln1),
+                (NodeId(13), ln2),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let fnode = tree.node_by_id(NodeId(1)).unwrap();
+    let (text, _) = long_text(&fnode).unwrap();
+
+    assert_eq!(byte_at_point(&fnode, text, Point::new(f64::NAN, 10.0), true), None);
+    assert_eq!(byte_at_point(&fnode, text, Point::new(10.0, f64::INFINITY), true), None);
+    assert_eq!(byte_at_point(&fnode, text, Point::new(25.0, 10.0), true), Some(2));
+
+    let is_finite = |r: &Rect| {
+        r.x0.is_finite()
+            && r.y0.is_finite()
+            && r.x1.is_finite()
+            && r.y1.is_finite()
+            && r.width().is_finite()
+            && r.height().is_finite()
+    };
+    let caret = bounding_boxes(&fnode, text, 0, 0);
+    assert_eq!(caret.len(), 1);
+    assert!(caret.iter().all(is_finite));
+    let nan_span = bounding_boxes(&fnode, text, 0, 1);
+    assert_eq!(nan_span.len(), 1);
+    assert!(nan_span.iter().all(is_finite));
+    assert_eq!(
+        bounding_boxes(&fnode, text, 0, 3),
+        vec![Rect::new(20.0, 0.0, 30.0, 20.0)]
+    );
+    assert!(bounding_boxes(&fnode, text, 4, 8).is_empty());
+    assert!(bounding_boxes(&fnode, text, 4, 4).is_empty());
+    assert!(bounding_boxes(&fnode, text, 8, 11).is_empty());
+    assert!(bounding_boxes(&fnode, text, 8, 8).is_empty());
+    assert_eq!(
+        bounding_boxes(&fnode, text, 0, 11),
+        vec![Rect::new(0.0, 0.0, 40.0, 20.0)]
+    );
 }
