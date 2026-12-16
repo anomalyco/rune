@@ -39,6 +39,14 @@ impl Measurement<'_> {
                 nodes.push(copy);
             } else if slot.has_table_overflow() {
                 let mut n = Node::clone_moved(slot);
+                // Overflow slots are excluded from `ReusedSpan`, so `leaf_measure` skips recording
+                // their pre-measure paragraph id; bump to a fresh epoch so `preserve_unchanged_epochs`
+                // restores `slot.epoch` only if the original settled `ParagraphLayout` still matches.
+                if matches!(n.text_layout(), Some(TextLayout::Paragraphs(_)))
+                    || slot.text().is_some_and(|t| t.by_paragraph(false))
+                {
+                    n.epoch = crate::runtime::paint_keep::next_epoch();
+                }
                 n.set_virtual_mount(false);
                 nodes.push(n);
             } else {
