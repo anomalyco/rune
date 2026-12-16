@@ -297,7 +297,7 @@ impl RuntimeCore {
         }
         let reuse_text = scratch.reuse_text_layouts();
         {
-            let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
+            let _layout_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
             indices::compute_layout(
                 &mut taffy,
                 sub_id,

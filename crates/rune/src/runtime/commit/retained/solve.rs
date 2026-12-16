@@ -184,7 +184,7 @@ impl Measurement<'_> {
             };
             {
                 let _layout_time =
-                    crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
+                    crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
                 text_layout::compute_subtree_layout_with_trailing(
                     taffy,
                     container_taffy,

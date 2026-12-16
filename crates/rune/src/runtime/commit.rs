@@ -629,7 +629,7 @@ use fired::Fired;
 
 impl RuntimeCore {
     pub(super) fn commit(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
-        let _commit_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Commit);
+        let _commit_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Commit);
         let _first_view = crate::runtime::tooling_hooks::FirstView::start(self.commit.commits == 0);
         let budget = crate::runtime::tooling_hooks::BudgetCommit::start();
         self.apply_playground(app);

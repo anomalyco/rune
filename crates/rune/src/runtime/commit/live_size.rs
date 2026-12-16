@@ -348,7 +348,7 @@ impl RuntimeCore {
                 Vec::new()
             };
             {
-                let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
+                let _layout_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
                 indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 for _ in 0..2 {
                     let now_epoch = self.text.text_epoch();

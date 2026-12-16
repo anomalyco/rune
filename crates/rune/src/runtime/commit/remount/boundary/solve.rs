@@ -545,7 +545,7 @@ impl Measurement<'_> {
         relayout::reset_taffy_visits(taffy);
         {
             let _layout_time =
-                crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
+                crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
             text_layout::compute_subtree_layout_with_trailing(
                 taffy,
                 scroll_taffy,
