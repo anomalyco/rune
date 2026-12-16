@@ -22,6 +22,7 @@ mod submit;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use submit::submit_empty_drain;
 pub use submit::{VulkanQueue, VulkanQueueWait};
 
 /// Cycle-free raw GPU handle kept alive until its submission serial finishes on the GPU (P1-4).

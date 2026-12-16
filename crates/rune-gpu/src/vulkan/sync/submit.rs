@@ -583,6 +583,78 @@ fn record_compressed_zero_init(
     Ok(())
 }
 
+/// Submits an empty batch waiting on signaled binary `wait_sems` at `TOP_OF_PIPE` to consume them
+/// on discarded, dropped, or early-rejected swapchain frames (`VUID-00067`).
+pub(crate) fn submit_empty_drain(
+    dev: &VulkanDeviceShared,
+    wait_sems: &[vk::Semaphore],
+) -> Result<u64, VulkanError> {
+    let wait_stages = vec![vk::PipelineStageFlags::TOP_OF_PIPE; wait_sems.len()];
+    let wait_vals = vec![0u64; wait_sems.len()];
+    let (res, hardware_lost) = {
+        let _sub = lock_unpoison(&dev.submit_lock);
+        match dev.sync.prepare_submit(&dev.raw) {
+            Err(err) => {
+                let lost = matches!(err, VulkanError::DeviceLost);
+                if lost { dev.mark_hardware_lost_locked(); }
+                (Err(err), lost)
+            }
+            Ok((serial, signal)) => {
+                let (mut sig_sems, mut sig_vals) = (Vec::new(), Vec::new());
+                let fence = match &signal {
+                    SubmitSignal::Timeline { semaphore, value } => {
+                        sig_sems.push(*semaphore);
+                        sig_vals.push(*value);
+                        vk::Fence::null()
+                    }
+                    SubmitSignal::Fence { slot, .. } => slot.raw,
+                };
+                let mut tl = vk::TimelineSemaphoreSubmitInfo {
+                    wait_semaphore_value_count: wait_vals.len() as u32,
+                    p_wait_semaphore_values: wait_vals.as_ptr(),
+                    signal_semaphore_value_count: sig_vals.len() as u32,
+                    p_signal_semaphore_values: sig_vals.as_ptr(),
+                    ..Default::default()
+                };
+                let mut info = vk::SubmitInfo {
+                    wait_semaphore_count: wait_sems.len() as u32,
+                    p_wait_semaphores: wait_sems.as_ptr(),
+                    p_wait_dst_stage_mask: wait_stages.as_ptr(),
+                    signal_semaphore_count: sig_sems.len() as u32,
+                    p_signal_semaphores: sig_sems.as_ptr(),
+                    ..Default::default()
+                };
+                if matches!(signal, SubmitSignal::Timeline { .. }) {
+                    // SAFETY: `info`, `tl`, and wait/signal slices stay live across `vkQueueSubmit`.
+                    unsafe { vk::push_next(&mut info, &mut tl) };
+                }
+                let q_res = {
+                    let _q = lock_unpoison(&dev.queue_lock);
+                    // SAFETY: minimal empty submit consuming signaled acquire/present semaphores.
+                    unsafe { dev.raw.queue_submit(dev.graphics_queue, &[info], fence) }
+                };
+                match q_res {
+                    Ok(()) => {
+                        dev.sync.commit_submit(signal, Vec::new());
+                        (Ok(serial), false)
+                    }
+                    Err(err) => {
+                        dev.sync.rollback_submit(signal);
+                        let mapped = VulkanError::from_vk("vkQueueSubmit", err);
+                        let lost = matches!(mapped, VulkanError::DeviceLost);
+                        if lost { dev.mark_hardware_lost_locked(); }
+                        (Err(mapped), lost)
+                    }
+                }
+            }
+        }
+    };
+    if hardware_lost {
+        dev.notify_hardware_lost();
+    }
+    res
+}
+
 fn apply_final_image_states(transitions: &[SubresourceTransition]) {
     for tr in transitions {
         let idx = tr.texture.inner.subresource_index(tr.mip, tr.layer);

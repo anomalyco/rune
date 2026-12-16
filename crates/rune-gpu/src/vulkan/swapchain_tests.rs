@@ -1,21 +1,25 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::types::{
-    BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter,
-    Extent3d, InstanceDescriptor, Origin3d, PollType, RequestAdapterOptions, TexelCopyBufferInfo,
+    BufferDescriptor, BufferUsages, CommandEncoderDescriptor, CompositeAlphaMode, DeviceDescriptor,
+    ErrorFilter, Extent3d, InstanceDescriptor, Origin3d, PollType, PresentMode,
+    RequestAdapterOptions, SurfaceConfiguration, SurfaceStatus, TexelCopyBufferInfo,
     TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDimension, TextureFormat,
     TextureUsages,
 };
 
 use super::super::device::VulkanDeviceShared;
 use super::super::exports;
-use super::super::surface::VulkanSurfaceHandle;
-use super::super::sync::SubmitSignal;
+use super::super::surface::{VulkanSurface, VulkanSurfaceHandle};
+use super::super::sync::{RetainedObject, SubmitSignal};
 use super::super::vk_ffi as vk;
 use super::super::{VulkanError, lock_unpoison};
-use super::{BinarySemSlot, SwapchainGeneration, VulkanSurfaceTexture, compute_swapchain_extent};
+use super::{
+    AcquireOutcome, BinarySemSlot, PresentRects, SwapchainGeneration, SwapchainState,
+    VulkanSurfaceTexture, VulkanSwapchain, compute_swapchain_extent,
+};
 
 fn try_open_device() -> Option<(exports::Device, exports::Queue)> {
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
@@ -84,10 +88,7 @@ fn submit_binary_semaphore_op(
     serial
 }
 
-fn make_test_surface_texture(
-    shared: &Arc<VulkanDeviceShared>,
-    image: vk::Image,
-) -> VulkanSurfaceTexture {
+fn make_test_generation(shared: &Arc<VulkanDeviceShared>, image: vk::Image) -> Arc<SwapchainGeneration> {
     // SAFETY: `shared.raw` is a live logical device; both semaphores are owned by the generation.
     let acq_sem = unsafe { shared.raw.create_semaphore(&vk::SemaphoreCreateInfo::default()) }
         .expect("create acquire semaphore");
@@ -98,29 +99,65 @@ fn make_test_surface_texture(
         vk::SurfaceKHR::from_raw(0x5A1E),
         |_| {},
     ));
-    let generation = Arc::new(SwapchainGeneration {
+    Arc::new(SwapchainGeneration {
         device: Arc::clone(shared),
         raw: vk::SwapchainKHR::null(),
         format: TextureFormat::Bgra8UnormSrgb,
         extent: vk::Extent2D { width: 4, height: 4 },
         images: vec![image],
         views: Vec::new(),
-        acquire_semaphores: vec![Mutex::new(BinarySemSlot { raw: acq_sem, previously_used_serial: 0 })],
-        present_semaphores: vec![Mutex::new(BinarySemSlot { raw: pres_sem, previously_used_serial: 0 })],
+        acquire_semaphores: vec![Mutex::new(BinarySemSlot::new(acq_sem))],
+        present_semaphores: vec![Mutex::new(BinarySemSlot::new(pres_sem))],
         image_layouts: Mutex::new(vec![vk::ImageLayout::UNDEFINED]),
         last_used_serial: AtomicU64::new(0),
         has_presented: AtomicBool::new(false),
+        needs_recreate: AtomicBool::new(false),
         defer_retire: AtomicBool::new(false),
         surface_handle,
-    });
+    })
+}
+
+fn make_test_surface_texture(
+    shared: &Arc<VulkanDeviceShared>,
+    image: vk::Image,
+) -> VulkanSurfaceTexture {
     VulkanSurfaceTexture {
-        generation,
+        generation: make_test_generation(shared, image),
         index: 0,
         acquire_sem_idx: 0,
         suboptimal: false,
         acquire_consumed: false,
         present_signaled: false,
         presented: false,
+    }
+}
+
+fn make_test_swapchain(generation: Arc<SwapchainGeneration>) -> VulkanSwapchain {
+    let extent = generation.extent;
+    VulkanSwapchain {
+        generation,
+        presents_rects_supported: false,
+        retired: AtomicBool::new(false),
+        op_lock: Mutex::new(()),
+        state: Mutex::new(SwapchainState {
+            next_acquire_index: 0,
+            next_acquire_timeout: None,
+            present_rects: PresentRects::new(false, extent),
+        }),
+    }
+}
+
+fn make_test_surface_config() -> SurfaceConfiguration {
+    SurfaceConfiguration {
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        format: TextureFormat::Bgra8UnormSrgb,
+        color_space: Default::default(),
+        width: 4,
+        height: 4,
+        present_mode: PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: CompositeAlphaMode::Opaque,
+        view_formats: Vec::new(),
     }
 }
 
@@ -344,5 +381,244 @@ fn exports_failed_mapped_submit_preserves_active_surface_slot_for_retry_and_mult
     let taken = lock_unpoison(&slot).take();
     drop(taken);
     assert_eq!(shared.sync.last_submitted_serial(), serial_before_drop, "no pending semaphores to drain");
+    device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
+}
+
+#[test]
+fn failed_drain_preserves_pending_flags_poisons_slots_and_marks_needs_recreate() {
+    let Some((device, _queue)) = try_open_device() else { return };
+    let shared = &device.0.shared;
+
+    let mut st = make_test_surface_texture(shared, vk::Image::from_raw(0x3030));
+    st.present_signaled = true;
+    let generation = Arc::clone(&st.generation);
+    st.consume_pending_semaphores_with(|_, _| Err(VulkanError::OutOfMemory));
+    assert!(!st.acquire_consumed && st.present_signaled);
+    {
+        let acq = lock_unpoison(&generation.acquire_semaphores[0]);
+        assert!(acq.poisoned && acq.previously_used_serial == 0);
+        let pres = lock_unpoison(&generation.present_semaphores[0]);
+        assert!(pres.poisoned && pres.previously_used_serial == 0);
+    }
+    assert!(generation.needs_recreate.load(Ordering::Acquire));
+    assert!(generation.defer_retire.load(Ordering::Acquire));
+
+    let serial_before = shared.sync.last_submitted_serial();
+    st.consume_pending_semaphores_with(|_, _| panic!("poisoned slots must not be resubmitted"));
+    assert_eq!(shared.sync.last_submitted_serial(), serial_before);
+    assert!(!st.acquire_consumed && st.present_signaled);
+
+    generation.needs_recreate.store(false, Ordering::Release);
+    let sc = make_test_swapchain(Arc::clone(&generation));
+    assert!(matches!(sc.acquire(Some(Duration::ZERO)), Ok(AcquireOutcome::Status(SurfaceStatus::Outdated))));
+    assert!(generation.needs_recreate.load(Ordering::Acquire));
+
+    let mut lost_st = make_test_surface_texture(shared, vk::Image::from_raw(0x3031));
+    let lost_gen = Arc::clone(&lost_st.generation);
+    lost_st.consume_pending_semaphores_with(|_, _| Err(VulkanError::DeviceLost));
+    assert!(!lost_st.acquire_consumed);
+    assert!(lock_unpoison(&lost_gen.acquire_semaphores[0]).poisoned);
+    assert!(lost_gen.needs_recreate.load(Ordering::Acquire));
+    assert!(!lost_gen.defer_retire.load(Ordering::Acquire));
+
+    drop(st);
+    drop(sc);
+    drop(generation);
+    drop(lost_st);
+    drop(lost_gen);
+    device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
+}
+
+#[test]
+fn unpresented_discard_drop_and_present_wait_timeout_mark_needs_recreate() {
+    let Some((device, queue)) = try_open_device() else { return };
+    let shared = &device.0.shared;
+
+    // Explicit discard drains first, marks `needs_recreate`, and forces `Outdated` on next acquire.
+    let st_discard = make_test_surface_texture(shared, vk::Image::from_raw(0x4040));
+    let gen_discard = Arc::clone(&st_discard.generation);
+    assert!(submit_binary_semaphore_op(shared, None, Some(st_discard.acquire_semaphore())) > 0);
+    let sc_discard = make_test_swapchain(Arc::clone(&gen_discard));
+    sc_discard.discard(st_discard);
+    assert!(lock_unpoison(&gen_discard.acquire_semaphores[0]).previously_used_serial > 0);
+    assert!(gen_discard.needs_recreate.load(Ordering::Acquire));
+    assert!(matches!(sc_discard.acquire(Some(Duration::ZERO)), Ok(AcquireOutcome::Status(SurfaceStatus::Outdated))));
+
+    // Dropping without presenting also marks `needs_recreate` and returns `Outdated` on next acquire.
+    let st_drop = make_test_surface_texture(shared, vk::Image::from_raw(0x4041));
+    let gen_drop = Arc::clone(&st_drop.generation);
+    assert!(submit_binary_semaphore_op(shared, None, Some(st_drop.acquire_semaphore())) > 0);
+    let sc_drop = make_test_swapchain(Arc::clone(&gen_drop));
+    drop(st_drop);
+    assert!(lock_unpoison(&gen_drop.acquire_semaphores[0]).previously_used_serial > 0);
+    assert!(gen_drop.needs_recreate.load(Ordering::Acquire));
+    assert!(matches!(sc_drop.acquire(Some(Duration::ZERO)), Ok(AcquireOutcome::Status(SurfaceStatus::Outdated))));
+
+    // Dropping an already-presented texture leaves `needs_recreate` clear.
+    let mut st_presented = make_test_surface_texture(shared, vk::Image::from_raw(0x4042));
+    st_presented.acquire_consumed = true;
+    st_presented.present_signaled = true;
+    st_presented.presented = true;
+    let gen_presented = Arc::clone(&st_presented.generation);
+    drop(st_presented);
+    assert!(!gen_presented.needs_recreate.load(Ordering::Acquire));
+
+    // Discarding a stale-generation texture must not mark the new swapchain as needing recreation.
+    let mut st_stale = make_test_surface_texture(shared, vk::Image::from_raw(0x4043));
+    st_stale.acquire_consumed = true;
+    let gen_stale = Arc::clone(&st_stale.generation);
+    let gen_fresh = make_test_generation(shared, vk::Image::from_raw(0x4044));
+    let sc_fresh = make_test_swapchain(Arc::clone(&gen_fresh));
+    sc_fresh.discard(st_stale);
+    assert!(gen_stale.needs_recreate.load(Ordering::Acquire));
+    assert!(!gen_fresh.needs_recreate.load(Ordering::Acquire));
+
+    // Timing out while waiting on `present_semaphores[index]` drains acquire and forces `Outdated`.
+    let st_timeout = make_test_surface_texture(shared, vk::Image::from_raw(0x4045));
+    let gen_timeout = Arc::clone(&st_timeout.generation);
+    assert!(submit_binary_semaphore_op(shared, None, Some(st_timeout.acquire_semaphore())) > 0);
+    lock_unpoison(&gen_timeout.present_semaphores[0]).previously_used_serial = 1;
+    let sc_timeout = make_test_swapchain(Arc::clone(&gen_timeout));
+    assert!(matches!(
+        sc_timeout.finalize_acquired(st_timeout, |_| Ok(false)),
+        Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)),
+    ));
+    assert!(lock_unpoison(&gen_timeout.acquire_semaphores[0]).previously_used_serial > 0);
+    assert!(gen_timeout.needs_recreate.load(Ordering::Acquire));
+    assert!(matches!(sc_timeout.acquire(Some(Duration::ZERO)), Ok(AcquireOutcome::Status(SurfaceStatus::Outdated))));
+
+    // Poisoned `present_semaphores[index]` returns `Outdated` immediately without waiting.
+    let st_poison = make_test_surface_texture(shared, vk::Image::from_raw(0x4046));
+    let gen_poison = Arc::clone(&st_poison.generation);
+    assert!(submit_binary_semaphore_op(shared, None, Some(st_poison.acquire_semaphore())) > 0);
+    lock_unpoison(&gen_poison.present_semaphores[0]).poisoned = true;
+    let sc_poison = make_test_swapchain(Arc::clone(&gen_poison));
+    assert!(matches!(
+        sc_poison.finalize_acquired(st_poison, |_| panic!("must not wait on poisoned present slot")),
+        Ok(AcquireOutcome::Status(SurfaceStatus::Outdated)),
+    ));
+    assert!(lock_unpoison(&gen_poison.acquire_semaphores[0]).previously_used_serial > 0);
+    assert!(gen_poison.needs_recreate.load(Ordering::Acquire));
+
+    // Presenting against a concurrently retired swapchain drains present and returns `Outdated`.
+    let mut st_ret = make_test_surface_texture(shared, vk::Image::from_raw(0x4047));
+    st_ret.acquire_consumed = true;
+    st_ret.present_signaled = true;
+    let gen_ret = Arc::clone(&st_ret.generation);
+    assert!(submit_binary_semaphore_op(shared, None, Some(st_ret.present_semaphore())) > 0);
+    let sc_ret = make_test_swapchain(Arc::clone(&gen_ret));
+    sc_ret.retire_now();
+    assert!(matches!(sc_ret.present(&queue.0, st_ret), Ok(SurfaceStatus::Outdated)));
+    assert!(lock_unpoison(&gen_ret.present_semaphores[0]).previously_used_serial > 0);
+    assert!(!gen_ret.has_presented.load(Ordering::Acquire));
+
+    device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
+}
+
+#[test]
+fn surface_serializes_concurrent_creation_and_avoids_reentrant_acquire_deadlock() {
+    let Some((device, _queue)) = try_open_device() else { return };
+    let shared = &device.0.shared;
+    let cfg = make_test_surface_config();
+    let surface_handle = Arc::new(VulkanSurfaceHandle::new_for_test(
+        vk::SurfaceKHR::from_raw(0x5A1F),
+        |_| {},
+    ));
+    let surf = Arc::new(VulkanSurface::new_for_test(Arc::clone(&shared.instance), surface_handle));
+    surf.configure_with(shared, &cfg, |_, _, _| Ok(None)).expect("enter occluded state");
+
+    // Two concurrent `Occluded -> Active` promotions serialize on `config_lock` and create once.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let g1 = make_test_generation(shared, vk::Image::from_raw(0x6060));
+    let g2 = make_test_generation(shared, vk::Image::from_raw(0x6061));
+    let surf_t1 = Arc::clone(&surf);
+    let inf_t1 = Arc::clone(&in_flight);
+    let calls_t1 = Arc::clone(&calls);
+    let g1_t1 = Arc::clone(&g1);
+    let t1 = std::thread::spawn(move || {
+        surf_t1.promote_occluded_with(|_, _| {
+            assert_eq!(inf_t1.fetch_add(1, Ordering::AcqRel), 0, "concurrent swapchain creation");
+            calls_t1.fetch_add(1, Ordering::AcqRel);
+            entered_tx.send(()).expect("signal promote entered");
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(inf_t1.fetch_sub(1, Ordering::AcqRel), 1);
+            Ok(Some(make_test_swapchain(g1_t1)))
+        })
+    });
+    entered_rx.recv().expect("wait promote entered");
+    let sc2 = surf
+        .promote_occluded_with(|_, _| {
+            assert_eq!(in_flight.fetch_add(1, Ordering::AcqRel), 0, "concurrent swapchain creation");
+            calls.fetch_add(1, Ordering::AcqRel);
+            in_flight.fetch_sub(1, Ordering::AcqRel);
+            Ok(Some(make_test_swapchain(Arc::clone(&g2))))
+        })
+        .expect("promote 2 ok")
+        .expect("promote 2 active");
+    let sc1 = t1.join().expect("join t1").expect("promote 1 ok").expect("promote 1 active");
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(Arc::ptr_eq(&sc1, &sc2));
+
+    // Concurrent `configure_with` calls serialize and hand the first's swapchain as `old`.
+    let (cfg_tx, cfg_rx) = mpsc::channel();
+    let ga = make_test_generation(shared, vk::Image::from_raw(0x6062));
+    let gb = make_test_generation(shared, vk::Image::from_raw(0x6063));
+    let surf_ta = Arc::clone(&surf);
+    let shared_ta = Arc::clone(shared);
+    let cfg_ta = cfg.clone();
+    let inf_ta = Arc::clone(&in_flight);
+    let ga_ta = Arc::clone(&ga);
+    let g1_ta = Arc::clone(&g1);
+    let ta = std::thread::spawn(move || {
+        surf_ta.configure_with(&shared_ta, &cfg_ta, |_, _, old| {
+            assert!(old.is_some_and(|o| Arc::ptr_eq(&o.generation, &g1_ta)));
+            assert_eq!(inf_ta.fetch_add(1, Ordering::AcqRel), 0, "concurrent configure creation");
+            cfg_tx.send(()).expect("signal configure entered");
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(inf_ta.fetch_sub(1, Ordering::AcqRel), 1);
+            Ok(Some(make_test_swapchain(ga_ta)))
+        })
+    });
+    cfg_rx.recv().expect("wait configure entered");
+    surf.configure_with(shared, &cfg, |_, _, old| {
+        assert!(old.is_some_and(|o| Arc::ptr_eq(&o.generation, &ga)));
+        assert_eq!(in_flight.fetch_add(1, Ordering::AcqRel), 0, "concurrent configure creation");
+        assert_eq!(in_flight.fetch_sub(1, Ordering::AcqRel), 1);
+        Ok(Some(make_test_swapchain(Arc::clone(&gb))))
+    })
+    .expect("configure 2 ok");
+    ta.join().expect("join ta").expect("configure 1 ok");
+    assert!(sc1.retired.load(Ordering::Acquire));
+
+    // A completion callback firing inside `acquire_next_texture` must re-enter without deadlocking.
+    let g_re = make_test_generation(shared, vk::Image::from_raw(0x6064));
+    let sc_re = make_test_swapchain(Arc::clone(&g_re));
+    surf.configure_with(shared, &cfg, |_, _, _| Ok(Some(sc_re))).expect("active configure");
+    let s1 = submit_binary_semaphore_op(shared, None, None);
+    assert!(s1 > 0);
+    lock_unpoison(&g_re.acquire_semaphores[0]).previously_used_serial = s1;
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let surf_cb = Arc::clone(&surf);
+    shared.sync.retire_at(
+        shared,
+        s1,
+        RetainedObject::Callback(Box::new(move || {
+            assert!(!surf_cb.presents_rects());
+            surf_cb.set_present_rects(&[]);
+            assert!(surf_cb.set_next_acquire_timeout(None));
+            surf_cb.unconfigure();
+            fired_cb.store(true, Ordering::Release);
+        })),
+    );
+    let outcome = surf.acquire_next_texture(Some(Duration::from_secs(5)));
+    assert!(fired.load(Ordering::Acquire), "completion callback must run during acquire wait");
+    assert!(matches!(outcome, Ok(AcquireOutcome::Status(SurfaceStatus::Outdated))));
+
+    drop(sc1);
+    drop(sc2);
+    drop(surf);
     device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
 }
