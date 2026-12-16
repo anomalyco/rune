@@ -23,19 +23,18 @@ pub(crate) struct TableCellSlice {
     pub(crate) has_escaped_pipe: bool,
 }
 
-/// Parses a GFM table delimiter row (e.g. `| :--- | :---: | ---: |`), returning up to
-/// [`MAX_TABLE_COLUMNS`] parsed alignments alongside the total column count.
+/// Parses a GFM table delimiter row (e.g. `| :--- | :---: | ---: |`).
 ///
-/// Validates every unescaped-pipe cell even past [`MAX_TABLE_COLUMNS`], returning `None`
-/// if the line lacks a `|` or any cell is not `:?-{1,}:?`.
-pub(crate) fn parse_delimiter_row(line: &str) -> Option<(Vec<Alignment>, usize)> {
+/// Returns `None` if the line lacks a `|`, any cell is not `:?-{1,}:?`, or the row has
+/// more than [`MAX_TABLE_COLUMNS`] columns (stopping as soon as column
+/// `MAX_TABLE_COLUMNS + 1` begins).
+pub(crate) fn parse_delimiter_row(line: &str) -> Option<Vec<Alignment>> {
     let bytes = line.as_bytes();
     if !bytes.contains(&b'|') {
         return None;
     }
     let (s, e, _) = strip_outer_pipes(bytes, 0, bytes.len());
     let mut aligns = Vec::new();
-    let mut total_cols = 0usize;
     let mut cell_start = s;
     let mut has_escaped = false;
     let mut i = s;
@@ -44,23 +43,21 @@ pub(crate) fn parse_delimiter_row(line: &str) -> Option<(Vec<Alignment>, usize)>
             if i > s && bytes[i - 1] == b'\\' {
                 has_escaped = true;
             } else {
-                let align = parse_delimiter_cell(bytes, cell_start, i, has_escaped)?;
-                if aligns.len() < MAX_TABLE_COLUMNS {
-                    aligns.push(align);
+                // An unescaped pipe inside `s..e` terminates the current cell and starts
+                // another, so `MAX_TABLE_COLUMNS - 1` completed cells already implies at
+                // least `MAX_TABLE_COLUMNS + 1` columns.
+                if aligns.len() + 1 >= MAX_TABLE_COLUMNS {
+                    return None;
                 }
-                total_cols += 1;
+                aligns.push(parse_delimiter_cell(bytes, cell_start, i, has_escaped)?);
                 cell_start = i + 1;
                 has_escaped = false;
             }
         }
         i += 1;
     }
-    let align = parse_delimiter_cell(bytes, cell_start, e, has_escaped)?;
-    if aligns.len() < MAX_TABLE_COLUMNS {
-        aligns.push(align);
-    }
-    total_cols += 1;
-    Some((aligns, total_cols))
+    aligns.push(parse_delimiter_cell(bytes, cell_start, e, has_escaped)?);
+    Some(aligns)
 }
 
 fn parse_delimiter_cell(
@@ -113,8 +110,9 @@ pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableC
     split_table_row_counted(src, start, end).0
 }
 
-/// Like [`split_table_row`], capping the returned slices at [`MAX_TABLE_COLUMNS`] while
-/// also returning the exact total number of unescaped-pipe columns in the row.
+/// Like [`split_table_row`], capping the returned slices at [`MAX_TABLE_COLUMNS`] and
+/// returning the column count capped at `MAX_TABLE_COLUMNS + 1` (stopping early once the
+/// row exceeds [`MAX_TABLE_COLUMNS`]).
 pub(crate) fn split_table_row_counted(
     src: &str,
     start: usize,
@@ -123,7 +121,6 @@ pub(crate) fn split_table_row_counted(
     let bytes = src.as_bytes();
     let (s, e, has_trailing_pipe) = strip_outer_pipes(bytes, start, end);
     let mut cells = Vec::new();
-    let mut total_cols = 0usize;
     let mut cell_start = s;
     let mut has_escaped = false;
     let mut i = s;
@@ -132,33 +129,31 @@ pub(crate) fn split_table_row_counted(
             if i > s && bytes[i - 1] == b'\\' {
                 has_escaped = true;
             } else {
-                if cells.len() < MAX_TABLE_COLUMNS {
-                    let (cs, ce) = trim_span(bytes, cell_start, i);
-                    cells.push(TableCellSlice {
-                        raw_start: cell_start,
-                        raw_end: i,
-                        start: cs,
-                        end: ce,
-                        has_escaped_pipe: has_escaped,
-                    });
+                let (cs, ce) = trim_span(bytes, cell_start, i);
+                cells.push(TableCellSlice {
+                    raw_start: cell_start,
+                    raw_end: i,
+                    start: cs,
+                    end: ce,
+                    has_escaped_pipe: has_escaped,
+                });
+                if cells.len() >= MAX_TABLE_COLUMNS {
+                    return (cells, MAX_TABLE_COLUMNS + 1);
                 }
-                total_cols += 1;
                 cell_start = i + 1;
                 has_escaped = false;
             }
         }
         i += 1;
     }
-    if cells.len() < MAX_TABLE_COLUMNS {
-        let (cs, ce) = trim_span(bytes, cell_start, e);
-        cells.push(TableCellSlice {
-            raw_start: cell_start,
-            raw_end: if has_trailing_pipe { e } else { end },
-            start: cs,
-            end: ce,
-            has_escaped_pipe: has_escaped,
-        });
-    }
-    total_cols += 1;
+    let (cs, ce) = trim_span(bytes, cell_start, e);
+    cells.push(TableCellSlice {
+        raw_start: cell_start,
+        raw_end: if has_trailing_pipe { e } else { end },
+        start: cs,
+        end: ce,
+        has_escaped_pipe: has_escaped,
+    });
+    let total_cols = cells.len();
     (cells, total_cols)
 }

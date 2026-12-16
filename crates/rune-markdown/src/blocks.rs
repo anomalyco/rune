@@ -319,10 +319,9 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 }
             };
             if can_upgrade_table {
-                if let Some((alignments, delim_cols)) =
-                    parse_delimiter_row(&src[trimmed_c.pos..raw.content_end])
+                if let Some(alignments) = parse_delimiter_row(&src[trimmed_c.pos..raw.content_end])
                 {
-                    match try_upgrade_table(bp, src, tip, alignments, delim_cols, raw.end) {
+                    match try_upgrade_table(bp, src, tip, alignments, raw.end) {
                         TableUpgrade::Upgraded => return,
                         TableUpgrade::Cleared => {
                             bp.open.pop();
@@ -400,6 +399,13 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 bp.arena[ct].last_line_blank = true;
             }
             let keep_upto = (last_matched + 1).min(bp.open.len());
+            // Record the blank line on the kept container's last direct child as well so
+            // already-closed blocks (headings, thematic breaks, closed fenced code,
+            // single-line HTML) and just-closed blockquotes do not lose it when a later
+            // sibling clears open-ancestor flags (CommonMark §5.3).
+            if let Some(last_child) = bp.arena[bp.open[keep_upto - 1]].last_child {
+                bp.arena[last_child].last_line_blank = true;
+            }
             bp.mark_ancestors_blank(keep_upto);
         }
         return;
@@ -494,7 +500,6 @@ fn try_upgrade_table<'a>(
     src: &'a str,
     tip: NodeId,
     alignments: Vec<crate::event::Alignment>,
-    delim_cols: usize,
     raw_end: usize,
 ) -> TableUpgrade {
     let prev = mem::replace(&mut bp.arena[tip].kind, NodeKind::Removed);
@@ -513,7 +518,7 @@ fn try_upgrade_table<'a>(
     if lines.len() == 1 {
         let hdr_line = lines[0];
         let (header, header_cols) = split_table_row_counted(src, hdr_line.start, hdr_line.end);
-        if header_cols == delim_cols {
+        if header_cols == alignments.len() {
             bp.arena[tip].start = hdr_line.start;
             bp.arena[tip].end = raw_end;
             bp.arena[tip].kind = NodeKind::Table {

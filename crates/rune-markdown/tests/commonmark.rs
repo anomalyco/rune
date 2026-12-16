@@ -688,6 +688,41 @@ fn list_tightness_handles_indented_blank_lines_and_removed_refdefs() {
     assert!(has_para("- # h\n  [ref]: /u\n\n  para2\n"));
     assert!(!has_para("- # h\n  [ref]: /u\n  para2\n"));
 
+    // Blank lines after already-closed leaf blocks or just-closed blockquotes make the list loose.
+    assert!(has_para("- # h\n\n  para\n"));
+    assert!(!has_para("- # h\n  para\n"));
+    assert!(has_para("- # h\n\n  [ref]: /u\n  para\n"));
+    assert!(!has_para("- # h\n\n  [ref]: /u\n"));
+    assert!(has_para("- h\n  ---\n\n  para\n"));
+    assert!(has_para("- ***\n\n  para\n"));
+    assert!(has_para("- ```\n  x\n  ```\n\n  para\n"));
+    assert!(has_para("- <!-- c -->\n\n  para\n"));
+    let para_count = |src| {
+        events_only(src, Options::empty())
+            .iter()
+            .filter(|e| matches!(e, Event::Start(Tag::Paragraph)))
+            .count()
+    };
+    assert_eq!(para_count("- > q\n\n  para\n"), 2);
+    assert_eq!(para_count("- > q\n  >\n  > r\n- b\n"), 2);
+
+    // Blank lines inside fenced code blocks or nested sublists keep the enclosing list tight.
+    assert!(!has_para("- ```\n\n  ```\n"));
+    assert!(!has_para("- ```\n\n  ```\n  para\n"));
+    let mut depth = 0usize;
+    let mut outer_paras = 0usize;
+    let mut inner_paras = 0usize;
+    for ev in events_only("- a\n  - b\n\n  - c\n- d\n", Options::empty()) {
+        match ev {
+            Event::Start(Tag::List(_)) => depth += 1,
+            Event::End(TagEnd::List(_)) => depth -= 1,
+            Event::Start(Tag::Paragraph) if depth == 1 => outer_paras += 1,
+            Event::Start(Tag::Paragraph) if depth == 2 => inner_paras += 1,
+            _ => {}
+        }
+    }
+    assert_eq!((outer_paras, inner_paras), (0, 2));
+
     assert!(has_para("-     code\n        \n- item2\n"));
     assert_eq!(code_text("-     code\n        \n- item2\n"), "code\n");
     assert_eq!(code_text(">     code\n>   \t\n"), "code\n");
@@ -695,9 +730,11 @@ fn list_tightness_handles_indented_blank_lines_and_removed_refdefs() {
 }
 
 #[test]
-fn table_delimiter_validates_columns_past_1024_and_type7_accepts_closing_pre() {
+fn table_rejects_columns_past_1024_and_type7_accepts_closing_pre() {
     let mut hdr_1024 = "|a".repeat(1024);
     hdr_1024.push_str("|\n");
+    let mut delim_1024 = "|-".repeat(1024);
+    delim_1024.push_str("|\n");
     let mut hdr_1025 = "|a".repeat(1025);
     hdr_1025.push_str("|\n");
     let mut delim_1025 = "|-".repeat(1025);
@@ -707,18 +744,31 @@ fn table_delimiter_validates_columns_past_1024_and_type7_accepts_closing_pre() {
     let mut delim_esc = "|-".repeat(1024);
     delim_esc.push_str("|-\\|-|\n");
 
+    // Any header or delimiter row exceeding MAX_TABLE_COLUMNS (1,024) — including matching
+    // 1,025-column rows — is rejected as a table and falls back to a plain paragraph.
     for src in [
-        format!("{hdr_1025}{delim_bad}"),
+        format!("{hdr_1025}{delim_1025}"),
+        format!("{hdr_1025}{delim_1024}"),
         format!("{hdr_1024}{delim_1025}"),
+        format!("{hdr_1025}{delim_bad}"),
         format!("{hdr_1025}{delim_esc}"),
     ] {
         let evs = events_only(&src, Options::ENABLE_TABLES);
         assert!(!evs.iter().any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+        assert!(evs.iter().any(|e| matches!(e, Event::Start(Tag::Paragraph))));
     }
 
-    let ok_evs = events_only(&format!("{hdr_1025}{delim_1025}"), Options::ENABLE_TABLES);
+    // Exactly 1,024 columns still parses as a table, and a 1,025-column body row preserves
+    // its 1,024th cell while dropping the extra cell per GFM §4.10.
+    let mut body_1025 = "|a".repeat(1023);
+    body_1025.push_str("|last|extra|\n");
+    let ok_src = format!("{hdr_1024}{delim_1024}{body_1025}");
+    let ok_evs = events_only(&ok_src, Options::ENABLE_TABLES);
     assert!(ok_evs.iter().any(|e| matches!(e, Event::Start(Tag::Table(a)) if a.len() == 1024)));
+    assert!(ok_evs.iter().any(|e| matches!(e, Event::Text(t) if t == "last")));
+    assert!(!ok_evs.iter().any(|e| matches!(e, Event::Text(t) if t == "extra")));
 
+    // CommonMark 0.31.2 §4.6 Rule 7 excludes type-1 tag names only on opening tags.
     assert_eq!(
         events_only("</pre>\n", Options::empty()),
         vec![
