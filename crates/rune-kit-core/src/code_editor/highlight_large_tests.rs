@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::{Color, ColorSpan, Cx, El, Env, Ime, PaintCommand, Runtime, SharedSpans, Span, TextEdit, col};
+use rune::{Color, ColorSpan, Cx, El, Env, Ime, PaintCommand, Runtime, SharedSpans, Span, TextEdit};
 
 use super::highlight::session_cache::{
     editor_syntax_cache_stats, peek_editor_spans, resolve_editor_spans, rest_editor_syntax_cache,
@@ -396,7 +396,7 @@ fn syntax_gauge_returns_to_zero_on_rest_and_drops_prev_on_trim() {
 
         let theme = SyntaxTheme::neutral(true);
         let mut e1 = TextEdit::new(&make_large_tex(300));
-        let mut e2 = TextEdit::new(&make_large_tex(200));
+        let e2 = TextEdit::new(&make_large_tex(200));
 
         let _ = resolve_until_settled(&e1, "tex", &theme, 0);
         // Trigger a bulk delete so `prev` snapshot is populated for e1.

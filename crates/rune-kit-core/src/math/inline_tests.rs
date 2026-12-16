@@ -2,9 +2,9 @@ use super::*;
 
 #[test]
 fn inline_delimiters_pick_text_or_display_style() {
-    assert_eq!(inline_tex("$e^x$").as_deref(), Some("\\textstyle e^x"));
-    assert_eq!(inline_tex("\\( z_i \\)").as_deref(), Some("\\textstyle z_i"));
-    assert_eq!(inline_tex("$$\\frac{a}{b}$$").as_deref(), Some("\\frac{a}{b}"));
+    assert_eq!(inline_tex("$e^x$"), Some(("e^x", false)));
+    assert_eq!(inline_tex("\\( z_i \\)"), Some(("z_i", false)));
+    assert_eq!(inline_tex("$$\\frac{a}{b}$$"), Some(("\\frac{a}{b}", true)));
     assert_eq!(inline_tex("$ $"), None);
     assert_eq!(inline_tex("e^x"), None);
 }

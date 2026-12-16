@@ -452,7 +452,7 @@ fn run_job(
     let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         sandbox
             .as_mut()
-            .and_then(|sb| sb.render_one(&key.src, em_pt, ink, scale))
+            .and_then(|sb| sb.render_one(&key.ratex_tex(), em_pt, ink, scale))
     })) {
         Ok(r) => r,
         Err(_) => {

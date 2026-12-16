@@ -269,16 +269,18 @@ fn hit_test_line_byte(raw: &str, font: TextStyle, wrap: bool, avail_w: f32, lx: 
         return 0;
     }
     let (display_raw, _) = truncate_shaped_line(raw);
-    let (mut shown, _, _, _) = tabbed(display_raw, Vec::new(), Vec::new(), wrap);
-    if shown.len() > MAX_SHAPED_LINE_BYTES {
-        shown.truncate(shown.floor_char_boundary(MAX_SHAPED_LINE_BYTES));
-    }
+    let (shown, _, _, _) = tabbed(display_raw, Vec::new(), Vec::new(), wrap);
+    let shown: &str = if shown.len() > MAX_SHAPED_LINE_BYTES {
+        &shown[..shown.floor_char_boundary(MAX_SHAPED_LINE_BYTES)]
+    } else {
+        &shown
+    };
     if shown.is_empty() {
         return 0;
     }
     let opts = rune::text::RichLayoutOptions::new().direction(rune::Direction::Ltr);
     let max_w = (wrap && avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
-    let metrics = rune::text::measure_line_metrics_with(&shown, font, max_w, opts);
+    let metrics = rune::text::measure_line_metrics_with(shown, font, max_w, opts);
     let Some(first) = metrics.first() else { return 0 };
     let line = if ly <= first.block_min {
         first

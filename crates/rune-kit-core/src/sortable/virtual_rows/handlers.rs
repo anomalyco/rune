@@ -12,8 +12,7 @@ use super::super::handlers::{
     DragHandlers, DragTurnOutcome, LiftedKey, decode_lifted_key, direct_arrow_step, is_lift_trigger,
 };
 use super::super::items::{
-    SortableDragPresentation, SortableHandle, apply_slot_focus_ring, apply_slot_focus_ring_color, item_handle_key,
-    item_key,
+    SortableDragPresentation, SortableHandle, apply_slot_focus_ring_color, item_handle_key, item_key,
 };
 use super::super::labels::{SortableLabel, resolve as resolve_label};
 use super::super::layout::KeyboardStep;
@@ -22,7 +21,6 @@ use super::super::roles::host_item_key;
 use super::measure::{VirtualDragSnapshot, multi_move_from_ids};
 use super::step::VirtualDragSource;
 use super::{RowBuildFn, RowDraggableFn, RowIdFn, RowSelectedFn};
-use crate::Kit;
 
 /// Shared handlers and configuration cloned once per virtual list build.
 pub(crate) struct VirtualCtx<S: 'static> {
@@ -258,7 +256,7 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
     ctx: &Rc<VirtualCtx<S>>,
     is_kbd_lifted: bool,
     is_pointer_dragging: bool,
-    k: &Kit,
+    border_focus: Color,
 ) -> El {
     if is_pointer_dragging {
         let ctx = ctx.clone();
@@ -305,7 +303,7 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
             }
         });
     }
-    list = apply_slot_focus_ring(list.focusable(true), k);
+    list = super::super::items::apply_slot_focus_ring_color(list.focusable(true), border_focus);
     {
         let ctx = ctx.clone();
         list = list.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| handle_lifted_key(s, ev, &ctx, tx));

@@ -18,10 +18,7 @@ use super::ghost::{PendingGhost, build_ghost_el, fallback_ghost_size};
 use super::handlers::{
     CanDropOntoFn, DragHandlers, DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateAccess,
 };
-use super::items::{
-    ItemStyleCtx, SortableDragPresentation, SortableHandle, SortableItem, attach_drop_indicator,
-    attach_item_press_handlers, item_key, style_item_inner,
-};
+use super::items::{ItemStyleCtx, SortableDragPresentation, SortableHandle, SortableItem, item_key};
 use super::labels::LabelsFn;
 use super::list::{ListContent, SortableList};
 use super::machine::{SortableKeyboardMode, SortablePhase, SortableState};
@@ -29,7 +26,6 @@ use super::types::SortableLiftStyle;
 use super::measure::SortableMeasure;
 use super::roles::{
     ItemA11yMeta, SortableItemRole, apply_host_content_a11y, apply_slot_a11y, apply_wrapper_role,
-    attach_host_press_handlers,
 };
 use crate::Kit;
 
@@ -357,11 +353,17 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         })
     });
 
-    let kit = Rc::new(k.clone());
+    let row_tokens = super::items::SortableRowTokens::from_kit(k);
+    let lift_shadows: Option<Rc<[rune::Shadow]>> = (matches!(presentation, SortableDragPresentation::Lift)
+        && pointer_drag_info.is_some()
+        && !offscreen_lift)
+        .then(|| k.shadow_layers(&k.elevation.raised).collect());
     let container_ctx = ctx.clone();
-    let container_kit = kit.clone();
+    let container_border_focus = row_tokens.border_focus;
     let wire_container: Box<dyn FnOnce(El) -> El> = Box::new(move |list| match container_ctx {
-        Some(c) => wire_virtual_container_handlers(list, &c, is_kbd_lifted_any, is_pointer_dragging, &container_kit),
+        Some(c) => {
+            wire_virtual_container_handlers(list, &c, is_kbd_lifted_any, is_pointer_dragging, container_border_focus)
+        }
         None => list,
     });
 
@@ -426,7 +428,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     is_selected,
                     is_draggable,
                     can_move_row,
-                    kit.c.border_focus,
+                    row_tokens.border_focus,
                 )
             } else {
                 SortableHandle::inert()
@@ -462,12 +464,12 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
 
         if item_role.uses_host_item() {
             content = apply_host_content_a11y(content, meta);
-            content = attach_host_press_handlers(
+            content = super::roles::attach_host_press_handlers_color(
                 content,
                 item.on_press,
                 item.on_double_press,
                 !has_handle && kbd_focusable,
-                &kit,
+                row_tokens.border_focus,
             );
             if !has_handle
                 && let Some(ref c) = ctx
@@ -484,7 +486,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     can_move_row,
                 );
             }
-            let inner = style_item_inner(
+            let inner = super::items::style_item_inner_with(
                 content,
                 ItemStyleCtx {
                     list_key: &build_list_key,
@@ -505,7 +507,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     hide_inline_lift: offscreen_lift,
                     transparent_wrapper: true,
                 },
-                &kit,
+                row_tokens,
+                lift_shadows.as_deref().unwrap_or(&[]),
             );
             let mut slot = el()
                 .key(item_key(&build_list_key, &item_id))
@@ -517,7 +520,15 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                 slot = slot.min_h(min_h);
             }
             if show_drop_bar {
-                slot = attach_drop_indicator(slot, &build_list_key, gap, index, count, active_target.as_ref(), &kit);
+                slot = super::items::attach_drop_indicator_with(
+                    slot,
+                    &build_list_key,
+                    gap,
+                    index,
+                    count,
+                    active_target.as_ref(),
+                    row_tokens,
+                );
             }
             if let Some(ref c) = ctx {
                 if is_pointer_dragging {
@@ -530,7 +541,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
             return slot;
         }
 
-        let inner = style_item_inner(
+        let inner = super::items::style_item_inner_with(
             content,
             ItemStyleCtx {
                 list_key: &build_list_key,
@@ -551,7 +562,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                 hide_inline_lift: offscreen_lift,
                 transparent_wrapper: false,
             },
-            &kit,
+            row_tokens,
+            lift_shadows.as_deref().unwrap_or(&[]),
         );
 
         let mut slot = apply_slot_a11y(el().key(item_key(&build_list_key, &item_id)), item_role, meta)
@@ -562,11 +574,24 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
             slot = slot.min_h(min_h);
         }
 
-        slot =
-            attach_item_press_handlers(slot, item.on_press, item.on_double_press, !has_handle && kbd_focusable, &kit);
+        slot = super::items::attach_item_press_handlers_color(
+            slot,
+            item.on_press,
+            item.on_double_press,
+            !has_handle && kbd_focusable,
+            row_tokens.border_focus,
+        );
 
         if show_drop_bar {
-            slot = attach_drop_indicator(slot, &build_list_key, gap, index, count, active_target.as_ref(), &kit);
+            slot = super::items::attach_drop_indicator_with(
+                slot,
+                &build_list_key,
+                gap,
+                index,
+                count,
+                active_target.as_ref(),
+                row_tokens,
+            );
         }
 
         if let Some(ref c) = ctx {

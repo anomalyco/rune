@@ -399,7 +399,7 @@ fn draw_compare(key: &str, sides: &[(String, String)], k: &Kit) -> El {
         let pane = col()
             .key(format!("side-{idx}"))
             .role("group")
-            .label(label.clone())
+            .label(label.as_str())
             .grow(1.0)
             .shrink()
             .padding(12.0)
@@ -428,14 +428,14 @@ fn draw_steps(key: &str, steps: &[StepRow], k: &Kit) -> El {
     let mut wrap = col()
         .key(key)
         .role("list")
-        .label(summary.clone())
+        .label(summary.as_str())
         .w_full()
         .padding(12.0)
         .gap(8.0)
         .radius(8.0)
         .fill(c.layer_02)
         .border(1.0, c.border_weak)
-        .child(text(summary).font(k.text(CAPS)).color(c.text_muted).a11y_hidden());
+        .child(text(summary.as_str()).font(k.text(CAPS)).color(c.text_muted).a11y_hidden());
     for (idx, step) in steps.iter().enumerate() {
         let tone = status_color(&step.status, k);
         let done = is_done_status(&step.status);
@@ -505,7 +505,7 @@ fn draw_size(key: &str, size: &SizeBar, k: &Kit) -> El {
         legend =
             legend.child(
                 row().gap(5.0).center_y().child(el().w(k.text_size(7.0)).h(k.text_size(7.0)).radius(2.0).fill(fill)).child(
-                    text(format!("{name} +{adds} −{dels}")).font(k.text(TextStyle::new(12.0, 480.0))).color(c.text_base),
+                    text(format_args!("{name} +{adds} −{dels}")).font(k.text(TextStyle::new(12.0, 480.0))).color(c.text_base),
                 ),
             );
     }
@@ -564,7 +564,7 @@ fn draw_code(key: &str, title: Option<&str>, marks: &[RangeInclusive<usize>], li
                 .center_y()
                 .fill(bg)
                 .child(el().w(2.5).h(k.text_size(15.0)).radius(1.0).fill(bar))
-                .child(text(format!("{line_no:>2}")).font(k.text(CODE)).color(c.text_muted).a11y_hidden())
+                .child(text(format_args!("{line_no:>2}")).font(k.text(CODE)).color(c.text_muted).a11y_hidden())
                 .child(text(raw).font(k.text(CODE)).color(ink)),
         );
     }

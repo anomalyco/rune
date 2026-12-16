@@ -176,7 +176,7 @@ pub(super) fn tabbed(
     mut spans: Vec<Span>,
     highlights: Vec<TextHighlight>,
     wrap: bool,
-) -> (String, Vec<Span>, Vec<TextHighlight>, Vec<Range<usize>>) {
+) -> (Cow<'_, str>, Vec<Span>, Vec<TextHighlight>, Vec<Range<usize>>) {
     if !code.contains('\t') && !(wrap && code.contains(['.', '(', '[', '/'])) {
         let mapped = if highlights.is_empty() {
             Vec::new()
@@ -186,7 +186,7 @@ pub(super) fn tabbed(
                 .filter_map(|h| clamp_char_range(code, h.range()).map(|r| h.with_range(r)))
                 .collect()
         };
-        return (code.to_owned(), spans, mapped, Vec::new());
+        return (Cow::Borrowed(code), spans, mapped, Vec::new());
     }
     let mut shown = String::with_capacity(code.len() + 8);
     let mut shifts: Vec<Shift> = Vec::new();
@@ -250,7 +250,7 @@ pub(super) fn tabbed(
             })
             .collect()
     };
-    (shown, spans, mapped, pads)
+    (Cow::Owned(shown), spans, mapped, pads)
 }
 
 /// Maps a UTF-8 byte offset in the display string produced by [`tabbed`] back to the

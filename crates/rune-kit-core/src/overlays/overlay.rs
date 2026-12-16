@@ -144,57 +144,102 @@ pub struct TooltipStyle {
     text_scale: f32,
 }
 
+/// Copy-only surface metrics for painting one [`Tooltip`] appearance without allocating a
+/// `Vec<Shadow>` (shadows are streamed lazily from [`Kit::shadow_layers`] or `&[Shadow]`).
+#[derive(Clone, Copy)]
+struct TooltipMetrics {
+    fill: Color,
+    border: Option<(f32, Color)>,
+    radius: f32,
+    padding: (f32, f32),
+    max_w: Option<f32>,
+    font: TextStyle,
+    ink: Color,
+    motion: Spring,
+}
+
+#[inline]
+fn tooltip_font_ink(k: &Kit, appearance: TooltipAppearance) -> (TextStyle, Color) {
+    match appearance {
+        TooltipAppearance::Compact => (tabular(k.ty.small_medium), k.c.text_base),
+        TooltipAppearance::Large => (tabular(TextStyle { weight: 530.0, ..k.ty.ui_compact }), k.c.text_base),
+        TooltipAppearance::Standard => (k.ty.text_small_medium, k.c.text_invert_strong),
+    }
+}
+
+fn tooltip_metrics_from_kit(k: &Kit, appearance: TooltipAppearance) -> TooltipMetrics {
+    let c = &k.c;
+    let mm = k.menu_metrics();
+    let radius = k.radius_sm();
+    let (font, ink) = tooltip_font_ink(k, appearance);
+    match appearance {
+        TooltipAppearance::Compact | TooltipAppearance::Large => {
+            let fill = super::popover::resolve_popup_fill(k, mm.fill.unwrap_or(c.layer_01), None);
+            let border = (mm.border_width > 0.0)
+                .then(|| mm.border_color.unwrap_or_else(|| k.alpha(c.std_border, 0.5)))
+                .filter(|bc| bc.a > 0.0)
+                .map(|bc| (mm.border_width, bc));
+            TooltipMetrics {
+                fill,
+                border,
+                radius,
+                padding: if appearance == TooltipAppearance::Large { (12.0, 12.0) } else { (6.0, 5.0) },
+                max_w: None,
+                font,
+                ink,
+                motion: k.motion.overlay,
+            }
+        }
+        TooltipAppearance::Standard => {
+            let fill = super::popover::resolve_popup_fill(k, mm.fill.unwrap_or(c.surface_float), None);
+            let border = (mm.standard_inner_border > 0.0)
+                .then(|| mm.border_color.unwrap_or(c.border_weak))
+                .filter(|bc| bc.a > 0.0)
+                .map(|bc| (mm.standard_inner_border, bc));
+            TooltipMetrics {
+                fill,
+                border,
+                radius,
+                padding: (8.0, 2.0),
+                max_w: Some(320.0),
+                font,
+                ink,
+                motion: k.motion.overlay,
+            }
+        }
+    }
+}
+
 impl TooltipStyle {
     /// The kit's look for `appearance`.
     pub fn from_kit(k: &Kit, appearance: TooltipAppearance) -> TooltipStyle {
         let c = &k.c;
-        let mm = k.menu_metrics();
-        let radius = k.radius_sm();
-        let compact_fill = super::popover::resolve_popup_fill(k, mm.fill.unwrap_or(c.layer_01), None);
-        let compact_border = (mm.border_width > 0.0)
-            .then(|| mm.border_color.unwrap_or_else(|| k.alpha(c.std_border, 0.5)))
-            .filter(|bc| bc.a > 0.0)
-            .map(|bc| (mm.border_width, bc));
-        let base = TooltipStyle {
-            fill: compact_fill,
-            border: compact_border,
-            radius,
-            padding: (6.0, 5.0),
-            max_w: None,
-            font: tabular(k.ty.small_medium),
-            ink: c.text_base,
-            shadows: k.shadow_layers(&k.elevation.floating).collect(),
-            motion: k.motion.overlay,
-            keys: (c.layer_03, c.text_muted),
-            // The page's 13/24 line (`base.css` `html`, measured on the positioner).
-            line: Some(k.text(TextStyle { family: k.ty.small_medium.family, ..TextStyle::new(13.0, 400.0).lh(24.0) })),
-            text_scale: k.text_scale(),
+        let m = tooltip_metrics_from_kit(k, appearance);
+        let elevation = match appearance {
+            TooltipAppearance::Compact | TooltipAppearance::Large => &k.elevation.floating,
+            TooltipAppearance::Standard => &k.elevation.md,
         };
-        match appearance {
-            TooltipAppearance::Compact => base,
-            TooltipAppearance::Large => {
-                TooltipStyle { padding: (12.0, 12.0), font: tabular(TextStyle { weight: 530.0, ..k.ty.ui_compact }), ..base }
+        let line = match appearance {
+            TooltipAppearance::Compact | TooltipAppearance::Large => {
+                // The page's 13/24 line (`base.css` `html`, measured on the positioner).
+                Some(k.text(TextStyle { family: k.ty.small_medium.family, ..TextStyle::new(13.0, 400.0).lh(24.0) }))
             }
-            TooltipAppearance::Standard => {
-                let std_fill = super::popover::resolve_popup_fill(k, mm.fill.unwrap_or(c.surface_float), None);
-                let std_border = (mm.standard_inner_border > 0.0)
-                    .then(|| mm.border_color.unwrap_or(c.border_weak))
-                    .filter(|bc| bc.a > 0.0)
-                    .map(|bc| (mm.standard_inner_border, bc));
-                TooltipStyle {
-                    fill: std_fill,
-                    border: std_border,
-                    radius,
-                    padding: (8.0, 2.0),
-                    max_w: Some(320.0),
-                    font: k.ty.text_small_medium,
-                    ink: c.text_invert_strong,
-                    shadows: k.shadow_layers(&k.elevation.md).collect(),
-                    // `display: block`: it doesn't sit on the positioner's line.
-                    line: None,
-                    ..base
-                }
-            }
+            // `display: block`: it doesn't sit on the positioner's line.
+            TooltipAppearance::Standard => None,
+        };
+        TooltipStyle {
+            fill: m.fill,
+            border: m.border,
+            radius: m.radius,
+            padding: m.padding,
+            max_w: m.max_w,
+            font: m.font,
+            ink: m.ink,
+            shadows: k.shadow_layers(elevation).collect(),
+            motion: m.motion,
+            keys: (c.layer_03, c.text_muted),
+            line,
+            text_scale: k.text_scale(),
         }
     }
     /// The compact tooltip on Rune's neutral light or dark tokens, for apps without a kit.
@@ -362,7 +407,7 @@ impl Tooltip {
     }
     /// Plain text content. It wraps at the style's [`max_width`](TooltipStyle::max_width).
     pub fn text(mut self, k: &Kit, s: impl Into<String>) -> Self {
-        let look = (self.font(k), self.ink(k));
+        let look = tooltip_font_ink(k, self.appearance);
         self.value.push(Content::Text(s.into(), Some(look)));
         self
     }
@@ -406,13 +451,17 @@ impl Tooltip {
 
     /// The tooltip's type for its appearance (use it for extra spans).
     pub fn font(&self, k: &Kit) -> TextStyle {
-        TooltipStyle::from_kit(k, self.appearance).font
+        tooltip_font_ink(k, self.appearance).0
     }
     pub fn ink(&self, k: &Kit) -> Color {
-        TooltipStyle::from_kit(k, self.appearance).ink
+        tooltip_font_ink(k, self.appearance).1
     }
 
-    fn into_headless(self, style: &TooltipStyle) -> crate::headless::Tooltip {
+    fn into_headless_inner(
+        self,
+        style: TooltipMetrics,
+        shadows: impl IntoIterator<Item = Shadow>,
+    ) -> crate::headless::Tooltip {
         let mut floating = crate::headless::FloatingPlacement::new(self.placement).gap(self.gutter);
         if let Some(boundary) = self.boundary {
             floating = floating.boundary(boundary);
@@ -475,8 +524,8 @@ impl Tooltip {
         if let Some((w, c)) = style.border {
             body = body.border(w, c);
         }
-        for s in &style.shadows {
-            body = body.box_shadow(*s);
+        for s in shadows {
+            body = body.box_shadow(s);
         }
         let (side, align) = self.placement.split();
         body = body
@@ -485,9 +534,31 @@ impl Tooltip {
         tip.content(body)
     }
 
+    fn into_headless_from_kit(self, k: &Kit) -> crate::headless::Tooltip {
+        let m = tooltip_metrics_from_kit(k, self.appearance);
+        let elevation = match self.appearance {
+            TooltipAppearance::Compact | TooltipAppearance::Large => &k.elevation.floating,
+            TooltipAppearance::Standard => &k.elevation.md,
+        };
+        self.into_headless_inner(m, k.shadow_layers(elevation))
+    }
+
+    fn into_headless(self, style: &TooltipStyle) -> crate::headless::Tooltip {
+        let m = TooltipMetrics {
+            fill: style.fill,
+            border: style.border,
+            radius: style.radius,
+            padding: style.padding,
+            max_w: style.max_w,
+            font: style.font,
+            ink: style.ink,
+            motion: style.motion,
+        };
+        self.into_headless_inner(m, style.shadows.iter().copied())
+    }
+
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
-        let style = TooltipStyle::from_kit(k, self.appearance);
-        self.render(&style, layer)
+        self.into_headless_from_kit(k).build(layer)
     }
 
     /// Builds with `style` instead of a kit's tokens (the appearance is then up to the style).
@@ -502,8 +573,7 @@ impl Tooltip {
         if !self.open {
             return;
         }
-        let style = TooltipStyle::from_kit(k, self.appearance);
-        self.render_overlay(&style, layer);
+        self.into_headless_from_kit(k).build_overlay(layer);
     }
 
     /// Pushes only the open tooltip surface into `layer` styled with `style`, without rendering a

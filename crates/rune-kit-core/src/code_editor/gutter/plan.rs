@@ -717,9 +717,7 @@ impl GutterPlan {
             for _ in 0..rows {
                 row_to_source_line.push(src_line);
             }
-            for _ in 1..rows {
-                gutter_bytes.push(b'\n');
-            }
+            gutter_bytes.extend(std::iter::repeat_n(b'\n', rows.saturating_sub(1)));
             if vis_idx + 1 < vis_count {
                 gutter_bytes.push(b'\n');
             }

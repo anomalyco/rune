@@ -98,7 +98,7 @@ fn the_spring_is_rolling_numbers_critically_damped_curve() {
     }
 }
 
-fn plan(key: &str, text: &str) -> memory::Plan {
+fn plan(key: &str, text: &str) -> std::rc::Rc<memory::Plan> {
     memory::plan(key, text, FONT, OPTS)
 }
 

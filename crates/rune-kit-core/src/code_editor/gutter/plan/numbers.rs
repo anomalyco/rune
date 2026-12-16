@@ -32,7 +32,7 @@ pub(in crate::code_editor::gutter) fn uniform_gutter_num_range(first_line: usize
     }
     while target >= tier_end && tier_end < usize::MAX {
         digits += 1;
-        tier_end = tier_end.checked_mul(10).unwrap_or(usize::MAX);
+        tier_end = tier_end.saturating_mul(10);
     }
     byte_off..byte_off.saturating_add(digits)
 }

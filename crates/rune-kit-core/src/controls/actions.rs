@@ -7,6 +7,7 @@ use crate::{Acts, ControlSize, Kit, RollingText, State, headless};
 
 mod skin;
 
+pub(crate) use skin::BorrowedButtonSkin;
 pub use skin::{ButtonSkin, ButtonVariant};
 
 /// The older button sizes. A `Button` is 24, 28 or 32 points tall and an `IconButton` 20, 24
@@ -362,27 +363,6 @@ impl Button {
             && ghostly
             && self.common.state != State::Disabled
             && !self.common.aria_disabled;
-        let s = match self.common.skin.take() {
-            Some(SkinOverride::Fixed(mut custom)) => {
-                if ghost_active {
-                    custom.fill = custom.pressed;
-                }
-                custom
-            }
-            other => {
-                let mut s = ButtonSkin::for_variant(k, self.variant);
-                if ghost_active {
-                    s.fill = s.pressed;
-                    if self.variant == ButtonVariant::GhostMuted {
-                        (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
-                    }
-                }
-                match other {
-                    Some(SkinOverride::With(f)) => f(s),
-                    _ => s,
-                }
-            }
-        };
         let mut font = if self.variant == ButtonVariant::GhostMuted { k.ty.ui } else { k.ty.ui_medium };
         // AppKit sets small buttons in 11 points and mini ones in 9.
         let small = if self.variant == ButtonVariant::GhostMuted { k.ty.small } else { k.ty.small_medium };
@@ -391,7 +371,6 @@ impl Button {
             Some(ControlSize::Mini) => font = TextStyle { size: k.text_size(9.0), ..small },
             _ => {}
         }
-        let (ink, icon_c, disabled_alpha) = (s.ink, s.icon, s.disabled_opacity);
         let interactive = self.variant != ButtonVariant::Loading;
         let enabled = self.common.state != State::Disabled && interactive;
         let paint_interactive = interactive && (!self.common.aria_disabled || self.common.state == State::Focus);
@@ -399,7 +378,38 @@ impl Button {
         if k.touch_controls() {
             base = base.min_w(crate::tokens::metrics::TOUCH_TARGET_MIN);
         }
-        let mut e = s.paint(k, base, self.common.state, paint_interactive);
+        let (mut e, ink, icon_c, disabled_alpha) = match self.common.skin.take() {
+            None => {
+                let mut s = BorrowedButtonSkin::for_variant(k, self.variant);
+                if ghost_active {
+                    s.fill = s.pressed;
+                    if self.variant == ButtonVariant::GhostMuted {
+                        (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
+                    }
+                }
+                let el = s.paint(k, base, self.common.state, paint_interactive);
+                (el, s.ink, s.icon, s.disabled_opacity)
+            }
+            Some(SkinOverride::Fixed(mut custom)) => {
+                if ghost_active {
+                    custom.fill = custom.pressed;
+                }
+                let el = custom.paint(k, base, self.common.state, paint_interactive);
+                (el, custom.ink, custom.icon, custom.disabled_opacity)
+            }
+            Some(SkinOverride::With(f)) => {
+                let mut s = BorrowedButtonSkin::for_variant(k, self.variant);
+                if ghost_active {
+                    s.fill = s.pressed;
+                    if self.variant == ButtonVariant::GhostMuted {
+                        (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
+                    }
+                }
+                let s = f(s.into_owned());
+                let el = s.paint(k, base, self.common.state, paint_interactive);
+                (el, s.ink, s.icon, s.disabled_opacity)
+            }
+        };
         // The label says what the icon and text inside show: they stay out of the tree.
         let rolling = matches!(self.look, Label::Rolling(_));
         if let Some(lead) = self.leading {
@@ -414,14 +424,13 @@ impl Button {
         let formatted_shortcut = self.common.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty());
         let (mut e, a11y_label) = match self.look {
             Label::Text => {
-                let a11y_label = self.label.clone();
-                let mut e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
+                let mut e = e.child(text(self.label.as_str()).key("label").font(font).color(ink).a11y_hidden());
                 if self.show_shortcut
                     && let Some(sc) = &formatted_shortcut
                 {
-                    e = e.child(text(sc.clone()).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
+                    e = e.child(text(sc.as_str()).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
                 }
-                (e, a11y_label)
+                (e, self.label)
             }
             // The button's edges spring on the label's own curve, so the padding holds while
             // the label grows or shrinks.

@@ -866,3 +866,42 @@ fn code_view_unwrapped_by_line_preserves_layout_selection_and_folds() {
     assert_eq!(visual_line_text_and_x(&folded_snap, "code", 0).0, "fn main() {");
     assert_eq!(visual_line_text_and_x(&folded_snap, "code", 1).0, "}");
 }
+
+#[test]
+fn code_view_shared_renders_identically_to_borrowed() {
+    use std::rc::Rc;
+
+    const SRC: &str = "fn greet() {\n    println!(\"hello\");\n}\n";
+    let shared: Rc<str> = Rc::from(SRC);
+
+    fn build_borrowed(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        CodeView::new(SRC).line_numbers(true).build(&k)
+    }
+    fn build_shared(src: &Rc<str>, _: &mut Cx<Rc<str>>) -> El {
+        let k = Kit::neutral(true);
+        CodeView::shared(Rc::clone(src)).line_numbers(true).build(&k)
+    }
+    fn build_static(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        CodeView::from_static(SRC).line_numbers(true).build(&k)
+    }
+
+    let mut rt_a = Runtime::new((), build_borrowed, (360.0, 140.0), Env::new(true, 1.0));
+    let mut rt_b = Runtime::new(shared, build_shared, (360.0, 140.0), Env::new(true, 1.0));
+    let mut rt_c = Runtime::new((), build_static, (360.0, 140.0), Env::new(true, 1.0));
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+    rt_c.frame(0.0);
+
+    let a_code = find(&rt_a, "code").expect("borrowed code element");
+    let b_code = find(&rt_b, "code").expect("shared code element");
+    let c_code = find(&rt_c, "code").expect("static code element");
+    assert_eq!(a_code.rect, b_code.rect);
+    assert_eq!(a_code.rect, c_code.rect);
+    let a_gutter = find(&rt_a, "gutter-numbers").expect("borrowed gutter");
+    let b_gutter = find(&rt_b, "gutter-numbers").expect("shared gutter");
+    let c_gutter = find(&rt_c, "gutter-numbers").expect("static gutter");
+    assert_eq!(a_gutter.rect, b_gutter.rect);
+    assert_eq!(a_gutter.rect, c_gutter.rect);
+}

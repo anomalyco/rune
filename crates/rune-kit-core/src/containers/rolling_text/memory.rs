@@ -176,7 +176,7 @@ pub(crate) struct Col {
 
 /// What this build draws.
 pub(crate) struct Plan {
-    pub cols: Vec<Col>,
+    pub cols: Rc<[Col]>,
     /// Symbols are replaced and no digit leaves: what leaves crossfades with a small kiss.
     pub kiss: bool,
 }
@@ -192,17 +192,35 @@ pub(crate) struct Opts {
     pub reduced: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Memory {
     text: String,
     font: Option<TextStyle>,
-    cols: Vec<Col>,
+    cols: Rc<[Col]>,
+    steady_plan: Rc<Plan>,
     literals: Vec<Vec<(String, u64)>>,
     numbers: Vec<Magnitude>,
     total: f32,
     next: u64,
     seen: bool,
-    used: u64,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        let cols: Rc<[Col]> = Rc::from([]);
+        let steady_plan = Rc::new(Plan { cols: Rc::clone(&cols), kiss: false });
+        Self {
+            text: String::new(),
+            font: None,
+            cols,
+            steady_plan,
+            literals: Vec::new(),
+            numbers: Vec::new(),
+            total: 0.0,
+            next: 0,
+            seen: false,
+        }
+    }
 }
 
 impl Memory {
@@ -218,9 +236,21 @@ impl Memory {
     }
 }
 
+struct StoredLabel {
+    mem: Rc<Memory>,
+    used: u64,
+    bytes: usize,
+}
+
+impl Default for StoredLabel {
+    fn default() -> Self {
+        Self { mem: Rc::new(Memory::default()), used: 0, bytes: 0 }
+    }
+}
+
 #[derive(Default)]
 struct Store {
-    labels: HashMap<String, Memory>,
+    labels: HashMap<String, StoredLabel>,
     tick: u64,
     bytes: usize,
 }
@@ -232,10 +262,10 @@ impl Store {
         if self.labels.len() <= MAX_LABELS && self.bytes <= MAX_BYTES {
             return;
         }
-        if self.labels.get(keep_key).is_some_and(|m| m.bytes(keep_key) > MAX_BYTES)
+        if self.labels.get(keep_key).is_some_and(|m| m.bytes > MAX_BYTES)
             && let Some(oversized) = self.labels.remove(keep_key)
         {
-            self.bytes -= oversized.bytes(keep_key);
+            self.bytes -= oversized.bytes;
             return;
         }
         let mut order: Vec<(u64, String)> = self
@@ -252,7 +282,7 @@ impl Store {
                 break;
             }
             if let Some(m) = self.labels.remove(&k) {
-                self.bytes -= m.bytes(&k);
+                self.bytes -= m.bytes;
             }
         }
     }
@@ -270,53 +300,63 @@ pub(crate) fn stored() -> (usize, usize) {
 }
 
 fn plan_for_entry(
-    mem: &mut Memory,
+    entry: &mut StoredLabel,
     key: &str,
     text: &str,
     font: TextStyle,
     o: Opts,
     tick: u64,
     bytes: &mut usize,
-) -> Plan {
-    mem.used = tick;
-    let previous = rune::memo::snapshot(key, mem);
-    let mut next = (*previous).clone();
-    next.used = tick;
-    let unchanged = previous.seen && previous.text == text && previous.font == Some(font);
-    let plan = if unchanged {
-        Plan { cols: previous.cols.clone(), kiss: false }
-    } else {
-        change(&previous, &mut next, text, font, o)
-    };
-    if !unchanged {
-        next.seen = true;
-        next.text.clear();
-        next.text.push_str(text);
-        next.font = Some(font);
-        // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
-        next.cols.clear();
-        next.cols.extend(
-            plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }),
-        );
+) -> Rc<Plan> {
+    entry.used = tick;
+    let previous = rune::memo::snapshot(key, &entry.mem);
+    let prev_mem: &Memory = &previous;
+    if prev_mem.seen && prev_mem.text == text && prev_mem.font == Some(font) {
+        entry.mem = Rc::clone(&*previous);
+        entry.bytes = entry.mem.bytes(key);
+        *bytes += entry.bytes;
+        return Rc::clone(&prev_mem.steady_plan);
     }
-    *mem = next;
-    *bytes += mem.bytes(key);
+    let mut next = Memory {
+        text: text.to_owned(),
+        font: Some(font),
+        cols: Rc::from([]),
+        steady_plan: Rc::clone(&prev_mem.steady_plan),
+        literals: Vec::new(),
+        numbers: Vec::new(),
+        total: prev_mem.total,
+        next: prev_mem.next,
+        seen: true,
+    };
+    let plan = Rc::new(change(prev_mem, &mut next, text, font, o));
+    // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
+    let steady_cols: Rc<[Col]> = Rc::from(
+        plan.cols
+            .iter()
+            .map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() })
+            .collect::<Vec<_>>(),
+    );
+    next.steady_plan = Rc::new(Plan { cols: Rc::clone(&steady_cols), kiss: false });
+    next.cols = steady_cols;
+    entry.bytes = next.bytes(key);
+    entry.mem = Rc::new(next);
+    *bytes += entry.bytes;
     plan
 }
 
 /// Plans this build of label `key` showing `text` and remembers it.
-pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Plan {
+pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Rc<Plan> {
     let slot = memory_slot();
     let mut store = slot.borrow_mut();
     store.tick += 1;
     let tick = store.tick;
     let Store { labels, bytes, .. } = &mut *store;
-    let plan = if let Some(mem) = labels.get_mut(key) {
-        *bytes -= mem.bytes(key);
-        plan_for_entry(mem, key, text, font, o, tick, bytes)
+    let plan = if let Some(entry) = labels.get_mut(key) {
+        *bytes -= entry.bytes;
+        plan_for_entry(entry, key, text, font, o, tick, bytes)
     } else {
-        let mem = labels.entry(key.to_owned()).or_default();
-        plan_for_entry(mem, key, text, font, o, tick, bytes)
+        let entry = labels.entry(key.to_owned()).or_default();
+        plan_for_entry(entry, key, text, font, o, tick, bytes)
     };
     store.evict(key);
     plan
@@ -446,7 +486,7 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
         cols.push(col);
     }
     let leaving_digit = previous.cols.iter().any(|c| c.wheel.is_some() && !cols.iter().any(|n| n.token == c.token));
-    Plan { cols, kiss: kiss && !leaving_digit }
+    Plan { cols: Rc::from(cols), kiss: kiss && !leaving_digit }
 }
 
 fn fmt_lit_key(id: u64, buf: &mut [u8; 24]) -> &str {

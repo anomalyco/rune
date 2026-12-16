@@ -4,7 +4,7 @@
 use rune::{El, Tx};
 use rune_headless::{DateSegment, DateTimeSegment, TimeSegment};
 
-use super::picker::{BindPopover, style_picker_button};
+use super::picker::{BindPopover, PickerButtonTokens, style_picker_button};
 use super::segment_ui::{leading_icon, section_divider, separator_el, time_separator_el};
 use super::{DateTimeFieldState, DateTimeValue, SegmentedFieldChrome, impl_segmented_field_builders, segments_row};
 #[cfg(test)]
@@ -96,9 +96,8 @@ impl DateTimeField {
         let shell = prep.shell;
         let look = prep.look;
         let style = prep.style;
-        let height = prep.height;
         let sep_color = prep.sep_color;
-        let kit_btn = k.clone();
+        let btn_tokens = PickerButtonTokens::from_kit(k, prep.height);
 
         let base = if self.inner.has_hour_cycle_override() {
             self.inner
@@ -122,7 +121,7 @@ impl DateTimeField {
             })
             .render_date_separator_str(move |glyph| separator_el(glyph, style, sep_color))
             .render_time_separator(move |kind| time_separator_el(kind, style, sep_color))
-            .render_picker_button(move |btn| style_picker_button(&kit_btn, height, btn.disabled));
+            .render_picker_button(move |btn| style_picker_button(btn_tokens, btn.disabled));
 
         if let Some(label) = prep.label {
             inner = inner.label(label);

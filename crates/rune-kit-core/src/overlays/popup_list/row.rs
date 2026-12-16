@@ -200,6 +200,87 @@ impl From<ComboboxOption> for PopupItem {
     fn from(o: ComboboxOption) -> Self { Self::new(o.id, o.label).description(o.detail).disabled(o.disabled) }
 }
 
+/// Element slot that either borrows a pre-built [`El`] (cloning only on mount) or moves a
+/// freshly constructed [`El`] with zero clone overhead.
+pub(crate) enum SlotEl<'a> {
+    Borrowed(&'a El),
+    Owned(El),
+}
+
+impl SlotEl<'_> {
+    fn into_el(self) -> El {
+        match self {
+            Self::Borrowed(e) => e.clone(),
+            Self::Owned(e) => e,
+        }
+    }
+}
+
+/// Borrowed view of one popup row so virtualized sources like [`crate::Combobox`] pass option
+/// strings directly into [`build_row`] without allocating an intermediate [`PopupItem`].
+pub(crate) struct PopupRowRef<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) kind: PopupItemKind,
+    pub(crate) label: &'a str,
+    pub(crate) label_el: Option<SlotEl<'a>>,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) leading: Option<SlotEl<'a>>,
+    pub(crate) trailing: Option<SlotEl<'a>>,
+    pub(crate) trailing_actions: &'a [El],
+    pub(crate) selected: bool,
+    pub(crate) disabled: bool,
+    pub(crate) height: Option<f32>,
+}
+
+impl PopupRowRef<'_> {
+    #[inline]
+    pub(super) fn is_option(&self) -> bool {
+        self.kind == PopupItemKind::Option
+    }
+
+    #[inline]
+    pub(super) fn is_selectable(&self) -> bool {
+        self.kind == PopupItemKind::Option && !self.disabled
+    }
+}
+
+/// Copy-only visual tokens extracted from [`Kit`] for [`build_row`] so [`super::PopupListCore`]
+/// never clones [`Kit`] (and its elevation `Vec<Shadow>`s) into the virtual row builder closure.
+#[derive(Clone, Copy)]
+pub(super) struct PopupRowTokens {
+    hover: Color,
+    text_base: Color,
+    text_weak: Color,
+    border_weak: Color,
+    font: rune::TextStyle,
+    section_font: rune::TextStyle,
+    divider_thickness: f32,
+    hover_motion: Option<(rune::Anim, rune::Anim)>,
+}
+
+impl PopupRowTokens {
+    pub(super) fn from_kit(k: &Kit) -> Self {
+        Self {
+            hover: k.c.hover,
+            text_base: k.c.text_base,
+            text_weak: k.c.text_weak,
+            border_weak: k.c.border_weak,
+            font: k.ty.ui_compact,
+            section_font: k.ty.small_medium,
+            divider_thickness: k.divider_thickness(),
+            hover_motion: k.motion.hover,
+        }
+    }
+
+    #[inline]
+    fn apply_hover_motion(self, e: El) -> El {
+        match self.hover_motion {
+            Some((enter, exit)) => e.token_hover_motion(enter, exit),
+            None => e,
+        }
+    }
+}
+
 /// The rows a popup list shows. It builds only those in its mounted window, asking each for its
 /// item then.
 pub(crate) trait PopupRows {
@@ -213,6 +294,38 @@ pub(crate) trait PopupRows {
     fn has_non_options(&self) -> bool { false }
     /// True when row `i` carries sibling trailing actions outside `role="option"`.
     fn has_trailing_actions(&self, _i: usize) -> bool { false }
+    /// Feeds row `i` as a borrowed [`PopupRowRef`] into `f`, avoiding intermediate [`PopupItem`]
+    /// string allocations when the backing store already owns the strings.
+    fn with_row(&self, i: usize, f: &mut dyn FnMut(PopupRowRef<'_>) -> El) -> El {
+        match self.item(i) {
+            Cow::Borrowed(item) => f(PopupRowRef {
+                id: &item.id,
+                kind: item.kind,
+                label: &item.label,
+                label_el: item.label_el.as_ref().map(SlotEl::Borrowed),
+                description: item.description.as_deref(),
+                leading: item.leading.as_ref().map(SlotEl::Borrowed),
+                trailing: item.trailing.as_ref().map(SlotEl::Borrowed),
+                trailing_actions: &item.trailing_actions,
+                selected: item.selected,
+                disabled: item.disabled,
+                height: item.height,
+            }),
+            Cow::Owned(item) => f(PopupRowRef {
+                id: &item.id,
+                kind: item.kind,
+                label: &item.label,
+                label_el: item.label_el.map(SlotEl::Owned),
+                description: item.description.as_deref(),
+                leading: item.leading.map(SlotEl::Owned),
+                trailing: item.trailing.map(SlotEl::Owned),
+                trailing_actions: &item.trailing_actions,
+                selected: item.selected,
+                disabled: item.disabled,
+                height: item.height,
+            }),
+        }
+    }
     /// True when row element keys are purely index-based (`0..len`), so `virtual_rows_version`
     /// can skip O(n) key comparison across commits with the same list key and count.
     fn index_keyed(&self) -> bool { false }
@@ -298,20 +411,29 @@ fn apply_row_height(el: El, row_height: RowHeight) -> El {
     }
 }
 
-fn populate_option_body(k: &Kit, mut item: El, option: &PopupItem) -> El {
-    if let Some(leading) = &option.leading {
-        item = item.child(leading.clone());
+fn populate_option_body(
+    tok: PopupRowTokens,
+    mut item: El,
+    label_text: &str,
+    description: Option<&str>,
+    leading: Option<SlotEl<'_>>,
+    label_el: Option<SlotEl<'_>>,
+    trailing: Option<SlotEl<'_>>,
+) -> El {
+    if let Some(leading) = leading {
+        item = item.child(leading.into_el());
     }
-    let desc = option.description.as_deref().filter(|d| !d.is_empty());
-    let mut label = match &option.label_el {
-        Some(el) => el.clone(),
-        None => text(&option.label).font(k.ty.ui_compact).color(k.c.text_base),
+    let desc = description.filter(|d| !d.is_empty());
+    let has_custom_label = label_el.is_some();
+    let mut label = match label_el {
+        Some(el) => el.into_el(),
+        None => text(label_text).font(tok.font).color(tok.text_base),
     };
     if desc.is_none() {
         label = label.grow(1.0);
     }
     label = label.shrink();
-    if option.label_el.is_none() {
+    if !has_custom_label {
         label = label.truncate();
     }
     item = item.child(label.a11y_hidden());
@@ -319,16 +441,16 @@ fn populate_option_body(k: &Kit, mut item: El, option: &PopupItem) -> El {
         item = item.child(
             text(desc)
                 .key("description")
-                .font(k.ty.ui_compact)
-                .color(k.c.text_weak)
+                .font(tok.font)
+                .color(tok.text_weak)
                 .grow(1.0)
                 .shrink()
                 .truncate()
                 .a11y_hidden(),
         );
     }
-    if let Some(trailing) = &option.trailing {
-        item = item.child(trailing.clone());
+    if let Some(trailing) = trailing {
+        item = item.child(trailing.into_el());
     }
     item
 }
@@ -338,11 +460,11 @@ fn populate_option_body(k: &Kit, mut item: El, option: &PopupItem) -> El {
 /// highlighted when `active`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_row(
-    k: &Kit,
+    tok: PopupRowTokens,
     list_key: &str,
     row_id: &str,
     outer_is_row: bool,
-    option: &PopupItem,
+    option: PopupRowRef<'_>,
     i: usize,
     option_pos: Option<(usize, usize)>,
     active: bool,
@@ -357,20 +479,21 @@ pub(super) fn build_row(
                 row().w_full().px(8.0).gap(6.0).center_y().role("none"),
                 row_height,
             );
-            if let Some(leading) = &option.leading {
-                header = header.child(leading.clone());
+            if let Some(leading) = option.leading {
+                header = header.child(leading.into_el());
             }
-            let mut label = match &option.label_el {
-                Some(el) => el.clone(),
-                None => text(&option.label).font(k.ty.small_medium).color(k.c.text_weak),
+            let has_custom_label = option.label_el.is_some();
+            let mut label = match option.label_el {
+                Some(el) => el.into_el(),
+                None => text(option.label).font(tok.section_font).color(tok.text_weak),
             };
             label = label.grow(1.0).shrink();
-            if option.label_el.is_none() {
+            if !has_custom_label {
                 label = label.truncate();
             }
             header = header.child(label);
-            if let Some(trailing) = &option.trailing {
-                header = header.child(trailing.clone());
+            if let Some(trailing) = option.trailing {
+                header = header.child(trailing.into_el());
             }
             return bind.bind_disabled_item(header);
         }
@@ -385,8 +508,8 @@ pub(super) fn build_row(
                     .child(
                         el().key("line")
                             .w_full()
-                            .h(k.divider_thickness())
-                            .fill(k.c.border_weak)
+                            .h(tok.divider_thickness)
+                            .fill(tok.border_weak)
                             .a11y_hidden(),
                     ),
                 row_height,
@@ -396,14 +519,27 @@ pub(super) fn build_row(
         PopupItemKind::Option => {}
     }
     let active = active && option.is_selectable();
+    let PopupRowRef {
+        id,
+        label,
+        label_el,
+        description,
+        leading,
+        trailing,
+        trailing_actions,
+        selected,
+        disabled,
+        ..
+    } = option;
+    let has_actions = !trailing_actions.is_empty();
 
     let make_option = |visual: El| match option_pos {
         Some((opt_pos, opt_count)) => {
-            let mut h_item = headless::ListboxItem::new(&option.id, &option.label)
-                .disabled(option.disabled)
-                .selected(option.selected)
+            let mut h_item = headless::ListboxItem::new(id, label)
+                .disabled(disabled)
+                .selected(selected)
                 .visual(visual);
-            if let Some(desc) = option.description.as_deref() {
+            if let Some(desc) = description {
                 h_item = h_item.description(desc);
             }
             if multiselectable {
@@ -415,20 +551,18 @@ pub(super) fn build_row(
         None => {
             let mut row_el = visual
                 .role("option")
-                .label(&option.label)
-                .disabled(option.disabled)
+                .label(label)
+                .disabled(disabled)
                 .focus_selected(active);
             if multiselectable {
-                row_el = row_el.checked(option.selected);
+                row_el = row_el.checked(selected);
             }
-            if let Some(desc) = option.description.as_deref().and_then(crate::headless::nonblank) {
+            if let Some(desc) = description.and_then(crate::headless::nonblank) {
                 row_el = row_el.description(desc);
             }
             row_el
         }
     };
-
-    let has_actions = !option.trailing_actions.is_empty();
     if !has_actions && !outer_is_row {
         let mut item = apply_row_height(
             row()
@@ -438,17 +572,17 @@ pub(super) fn build_row(
                 .center_y()
                 .radius(row_r)
                 .transition(Transition::opacity())
-                .fill(if active { k.c.hover } else { Color::TRANSPARENT }),
+                .fill(if active { tok.hover } else { Color::TRANSPARENT }),
             row_height,
         );
-        if !active && !option.disabled {
-            item = k.apply_hover_motion(item.hover(k.c.hover));
+        if !active && !disabled {
+            item = tok.apply_hover_motion(item.hover(tok.hover));
         }
-        let item = make_option(populate_option_body(k, item, option));
-        return if option.disabled {
-            bind.bind_disabled_item(k.disabled_dim(item, true))
+        let item = make_option(populate_option_body(tok, item, label, description, leading, label_el, trailing));
+        return if disabled {
+            bind.bind_disabled_item(item.layer_opacity(0.5))
         } else {
-            bind.bind_item(item, i, option.id.clone())
+            bind.bind_item(item, i, id.to_owned())
         };
     }
 
@@ -465,17 +599,17 @@ pub(super) fn build_row(
         outer = outer
             .radius(row_r)
             .transition(Transition::opacity())
-            .fill(if active { k.c.hover } else { Color::TRANSPARENT });
-        if !active && !option.disabled {
-            outer = k.apply_hover_motion(outer.hover(k.c.hover));
+            .fill(if active { tok.hover } else { Color::TRANSPARENT });
+        if !active && !disabled {
+            outer = tok.apply_hover_motion(outer.hover(tok.hover));
         }
     } else {
         opt_visual = opt_visual
             .radius(row_r)
             .transition(Transition::opacity())
-            .fill(if active { k.c.hover } else { Color::TRANSPARENT });
-        if !active && !option.disabled {
-            opt_visual = k.apply_hover_motion(opt_visual.hover(k.c.hover));
+            .fill(if active { tok.hover } else { Color::TRANSPARENT });
+        if !active && !disabled {
+            opt_visual = tok.apply_hover_motion(opt_visual.hover(tok.hover));
         }
     }
     // When `outer_is_row` is true (always for eager lists and for lazy lists paired with
@@ -487,11 +621,13 @@ pub(super) fn build_row(
     } else {
         format!("{list_key}-option-{row_id}-content")
     };
-    let opt_el = make_option(populate_option_body(k, opt_visual, option)).key(inner_key);
-    let opt_el = if option.disabled {
-        bind.bind_disabled_item(k.disabled_dim(opt_el, true))
+    let opt_el =
+        make_option(populate_option_body(tok, opt_visual, label, description, leading, label_el, trailing))
+            .key(inner_key);
+    let opt_el = if disabled {
+        bind.bind_disabled_item(opt_el.layer_opacity(0.5))
     } else {
-        bind.bind_item(opt_el, i, option.id.clone())
+        bind.bind_item(opt_el, i, id.to_owned())
     };
     if has_actions {
         let actions = row()
@@ -500,7 +636,7 @@ pub(super) fn build_row(
             .gap(2.0)
             .center_y()
             .role("none")
-            .children(option.trailing_actions.iter().cloned());
+            .children(trailing_actions.iter().cloned());
         outer.child(opt_el).child(actions)
     } else {
         outer.child(opt_el)

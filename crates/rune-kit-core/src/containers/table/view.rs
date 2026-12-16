@@ -46,12 +46,19 @@ pub(super) struct RowSpec {
 pub(super) trait TableBind {
     fn can_mutate_state(&self) -> bool;
     fn bind_header_row_layout(&self, header: El) -> El;
-    fn bind_header_layout(&self, cell: El, id: String, live_only: bool) -> El;
-    fn bind_header_sort(&self, cell: El, id: String) -> El;
-    fn bind_header_secondary_press(&self, cell: El, id: String) -> El;
+    fn bind_header_layout(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize, live_only: bool) -> El;
+    fn bind_header_sort(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El;
+    fn bind_header_secondary_press(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El;
     fn bind_header_reorder(&self, cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El;
     fn needs_fit_measure(&self) -> bool;
-    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>, fit: FitTarget) -> El;
+    fn bind_resize(
+        &self,
+        handle: El,
+        columns: Rc<[TableColumn]>,
+        left_idx: usize,
+        right_idx: Option<usize>,
+        fit: FitTarget,
+    ) -> El;
     fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El;
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El;
     fn bind_content_layout(&self, content: El, band: BandParams) -> El;
@@ -93,31 +100,34 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         header.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| get_mut(s).report_header_width(r[2], tx))
     }
 
-    fn bind_header_layout(&self, cell: El, id: String, live_only: bool) -> El {
+    fn bind_header_layout(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize, live_only: bool) -> El {
         let Some(get_mut) = self.get_mut.clone() else {
             return cell;
         };
-        cell.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| get_mut(s).report_column_width(&id, r[2], live_only, tx))
+        cell.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
+            get_mut(s).report_column_width(&columns[idx].id, r[2], live_only, tx)
+        })
     }
 
-    fn bind_header_sort(&self, cell: El, id: String) -> El {
+    fn bind_header_sort(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El {
         let Some(get_mut) = self.get_mut.clone() else {
             return cell;
         };
         let on_sort = self.on_sort.clone();
         cell.on_press(move |s: &mut S, tx: &mut Tx| {
-            let dir = get_mut(s).sort_click(&id);
+            let id = &columns[idx].id;
+            let dir = get_mut(s).sort_click(id);
             if let Some(f) = &on_sort {
-                f(s, &id, dir, tx);
+                f(s, id, dir, tx);
             }
         })
     }
 
-    fn bind_header_secondary_press(&self, cell: El, id: String) -> El {
+    fn bind_header_secondary_press(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El {
         let Some(f) = self.on_header_secondary_press.clone() else {
             return cell;
         };
-        cell.on_secondary_press(move |s: &mut S, press, tx| f(s, &id, press, tx))
+        cell.on_secondary_press(move |s: &mut S, press, tx| f(s, &columns[idx].id, press, tx))
     }
 
     fn bind_header_reorder(&self, mut cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El {
@@ -145,17 +155,25 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         self.get_mut.is_some() && (self.fit_on_double_click || self.on_column_fit_with.is_some())
     }
 
-    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>, fit: FitTarget) -> El {
+    fn bind_resize(
+        &self,
+        handle: El,
+        columns: Rc<[TableColumn]>,
+        left_idx: usize,
+        right_idx: Option<usize>,
+        fit: FitTarget,
+    ) -> El {
         let Some(get_mut) = self.get_mut.clone() else {
             return handle;
         };
         let on_resize_end = self.on_column_resize_end.clone();
-        let left_drag = left.clone();
-        let right_drag = right.clone();
+        let drag_cols = Rc::clone(&columns);
         let handle = handle.on_drag({
             let get_mut = get_mut.clone();
             move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                let end = get_mut(s).resize_drag(&left_drag, right_drag.as_ref(), d);
+                let left = &drag_cols[left_idx];
+                let right = right_idx.map(|ri| &drag_cols[ri]);
+                let end = get_mut(s).resize_drag(left, right, d);
                 if let Some(f) = &on_resize_end {
                     let mut buf: [(&str, f32); 2] = [("", 0.0); 2];
                     let mut n = 0;
@@ -177,17 +195,17 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             && let Some(fit_dc) = FitDoubleClick::from_handlers(self)
         {
             handle.on_double_press(move |s: &mut S, tx: &mut Tx| {
-                fit_dc.clone().run(s, left.clone(), fit.clone(), tx);
+                fit_dc.clone().run(s, columns[left_idx].clone(), fit.clone(), tx);
             })
         } else {
-            let left_id = left.id;
-            let right_id = right.map(|c| c.id);
             let on_fit = self.on_column_fit.clone();
             handle.on_double_press(move |s: &mut S, tx: &mut Tx| {
+                let left_id = &columns[left_idx].id;
+                let right_id = right_idx.map(|ri| columns[ri].id.as_str());
                 if let Some(f) = &on_fit {
-                    f(s, &left_id, tx);
+                    f(s, left_id, tx);
                 } else {
-                    get_mut(s).reset_divider_widths(&left_id, right_id.as_deref());
+                    get_mut(s).reset_divider_widths(left_id, right_id);
                 }
             })
         }

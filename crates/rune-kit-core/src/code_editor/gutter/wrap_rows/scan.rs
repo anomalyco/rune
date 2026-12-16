@@ -530,11 +530,7 @@ fn locate_line_byte_start(
     let rem = target % bs;
     let mut pos = *block_byte_starts.get(b)?;
     for _ in 0..rem {
-        if let Some(nl) = find_next_newline(bytes, pos) {
-            pos = nl + 1;
-        } else {
-            return None;
-        }
+        pos = find_next_newline(bytes, pos)? + 1;
     }
     Some(pos)
 }

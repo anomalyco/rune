@@ -29,7 +29,7 @@ use self::chips::{MultiTriggerSpec, build_multi_trigger};
 pub(crate) use self::macros::{builder_setters, menu_width_setters, popup_surface_setters};
 use super::overlay::{anchor_trigger, trigger_key};
 use super::popover::{MenuWidth, PopupSurface};
-use super::popup_list::{PopupListCore, PopupRows};
+use super::popup_list::{PopupListCore, PopupRowRef, PopupRows, SlotEl};
 use crate::list_nav::page_size;
 use crate::{Kit, Placement, Popover, PopupItem, Select, SelectAppearance, TextInput};
 
@@ -67,10 +67,48 @@ struct ComboRows {
     render_option: Option<RowContentFn>,
 }
 
+impl ComboRows {
+    fn build_trailing(&self, option: &ComboboxOption, chosen: bool) -> Option<El> {
+        let check = self.show_check.then(|| {
+            icon(self.check, self.check_size).color(self.ink).opacity(if chosen { 1.0 } else { 0.0 })
+        });
+        let extra_trailing = self.trailing.as_ref().and_then(|f| f(option, chosen));
+        match (extra_trailing, check) {
+            (Some(extra), Some(check)) => Some(row().gap(6.0).center_y().child(extra).child(check)),
+            (Some(extra), None) => Some(extra),
+            (None, Some(check)) => Some(check),
+            (None, None) => None,
+        }
+    }
+}
+
 impl PopupRows for ComboRows {
     fn len(&self) -> usize { self.choices.len() }
     fn id(&self, i: usize) -> Cow<'_, str> { Cow::Borrowed(&self.options[self.choices[i]].id) }
     fn disabled(&self, i: usize) -> bool { self.options[self.choices[i]].disabled }
+    fn with_row(&self, i: usize, f: &mut dyn FnMut(PopupRowRef<'_>) -> El) -> El {
+        let option = &self.options[self.choices[i]];
+        let chosen = self.selection.contains(&option.id);
+        let leading = self.leading.as_ref().and_then(|g| g(option)).map(SlotEl::Owned);
+        let (label_el, description) = match &self.render_option {
+            Some(render) => (Some(SlotEl::Owned(render(option, chosen))), None),
+            None => (None, (!option.detail.is_empty()).then_some(option.detail.as_str())),
+        };
+        let trailing = self.build_trailing(option, chosen).map(SlotEl::Owned);
+        f(PopupRowRef {
+            id: &option.id,
+            kind: super::popup_list::PopupItemKind::Option,
+            label: &option.label,
+            label_el,
+            description,
+            leading,
+            trailing,
+            trailing_actions: &[],
+            selected: chosen,
+            disabled: option.disabled,
+            height: None,
+        })
+    }
     fn item(&self, i: usize) -> Cow<'_, PopupItem> {
         let option = &self.options[self.choices[i]];
         let chosen = self.selection.contains(&option.id);
@@ -85,17 +123,7 @@ impl PopupRows for ComboRows {
         } else {
             item = item.description(&option.detail);
         }
-        let check = self.show_check.then(|| {
-            icon(self.check, self.check_size).color(self.ink).opacity(if chosen { 1.0 } else { 0.0 })
-        });
-        let extra_trailing = self.trailing.as_ref().and_then(|f| f(option, chosen));
-        let trailing = match (extra_trailing, check) {
-            (Some(extra), Some(check)) => Some(row().gap(6.0).center_y().child(extra).child(check)),
-            (Some(extra), None) => Some(extra),
-            (None, Some(check)) => Some(check),
-            (None, None) => None,
-        };
-        if let Some(trailing) = trailing {
+        if let Some(trailing) = self.build_trailing(option, chosen) {
             item = item.trailing(trailing);
         }
         Cow::Owned(item)

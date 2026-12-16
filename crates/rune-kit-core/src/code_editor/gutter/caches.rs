@@ -377,15 +377,11 @@ impl GutterCaches {
                 rune::memo::track_generation(&slot.generation);
                 if let Some((e, _)) = slot.ordinal_entries.get(ordinal).and_then(|opt| opt.as_ref()) {
                     *e
-                } else if let Some(a) = site_entry {
-                    a
                 } else {
-                    return None;
+                    site_entry?
                 }
-            } else if let Some(a) = site_entry {
-                a
             } else {
-                return None;
+                site_entry?
             }
         } else {
             match (site_entry, single_fallback) {
@@ -407,6 +403,7 @@ impl GutterCaches {
 
     /// Records the observed `text_width` together with the `(gutter_width, pad_x2)` chrome active
     /// during that build, ignoring non-finite or non-positive text widths.
+    #[cfg(test)]
     pub(crate) fn record_wrap_width(&mut self, site: u64, text_width: f32, gutter_width: f32, pad_x2: f32) {
         let _ = self.record_wrap_width_entry(site, text_width, gutter_width, pad_x2);
     }
