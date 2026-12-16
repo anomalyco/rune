@@ -594,14 +594,12 @@ fn frame_step_ticks(
         return None;
     }
     let n = count as u64;
-    let ticks = duration
-        .filter(|&d| d > 0 && d % n == 0)
-        .map(|d| d / n)
-        .or_else(|| {
-            default_duration_ns
-                .filter(|&d| d > 0 && d % scale == 0)
-                .map(|d| d / scale)
-        })?;
+    let ticks = match duration {
+        Some(d) => (d > 0 && d % n == 0).then_some(d / n)?,
+        None => default_duration_ns
+            .filter(|&d| d > 0 && d % scale == 0)
+            .map(|d| d / scale)?,
+    };
     i64::try_from(ticks).ok()
 }
 

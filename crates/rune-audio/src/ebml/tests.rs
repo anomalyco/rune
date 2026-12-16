@@ -355,12 +355,14 @@ fn clamps_track_capacity_to_max_bytes_budget() {
         file
     };
 
-    let info = probe_ebml_with_limits(&build(3), &limits).unwrap();
+    let file3 = build(3);
+    let info = probe_ebml_with_limits(&file3, &limits).unwrap();
     assert_eq!(info.tracks.len(), 3);
     assert_eq!(info.tracks.capacity(), 3);
     assert!(info.tracks.capacity() * track_size <= limits.max_bytes);
+    let file4 = build(4);
     assert_eq!(
-        probe_ebml_with_limits(&build(4), &limits),
+        probe_ebml_with_limits(&file4, &limits),
         Err(AudioError::MemoryLimitExceeded {
             needed: Some(4 * track_size),
             max: 3 * track_size,
@@ -414,5 +416,7 @@ fn laced_frame_timestamps_advance_with_duration_or_return_none() {
     assert_eq!(collect_ts(&build(None, &sb)), unknown);
     let mut bg_odd = elem(&[0xA1], &block_bytes(1, 0, 0x04, b"\x02aabbcc"));
     bg_odd.extend_from_slice(&elem(&[0x9B], &[61]));
-    assert_eq!(collect_ts(&build(None, &elem(&[0xA0], &bg_odd))), unknown);
+    let bg_odd_elem = elem(&[0xA0], &bg_odd);
+    assert_eq!(collect_ts(&build(None, &bg_odd_elem)), unknown);
+    assert_eq!(collect_ts(&build(Some(20_000_000), &bg_odd_elem)), unknown);
 }
