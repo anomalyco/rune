@@ -5,14 +5,10 @@
 //! `UTTypeCopyPreferredTagWithClass` so unregistered custom MIME types receive deterministic
 //! `dyn.*` pasteboard UTIs and map back to lowercase MIME names on read.
 
-use std::ptr::NonNull;
-
-use objc2::msg_send;
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_app_kit::NSPasteboardType;
-use objc2_core_foundation::{CFRetained, CFString};
-use objc2_foundation::NSString;
+use rune_objc::app_kit::NSPasteboardType;
+use rune_objc::{
+    AnyObject, CFString, CfRef, NSString, Retained, autoreleasepool, lookup_class, msg_send,
+};
 
 use super::super::mime::{MIME_TEXT_PLAIN, apple_uti_to_mime, charset, media_type};
 
@@ -90,7 +86,7 @@ pub(super) fn is_non_utf8_text_plain(format: &str) -> bool {
 ///   `UTType` conforming to `public.data` (falling back to CoreServices
 ///   `UTTypeCreatePreferredIdentifierForTag`).
 /// - Returns `None` for names that are neither a valid Apple UTI nor a mappable MIME type.
-pub(super) fn custom_format_to_uti(format: &str) -> Option<Retained<NSPasteboardType>> {
+pub(super) fn custom_format_to_uti(format: &str) -> Option<NSPasteboardType> {
     let trimmed = format.trim_ascii();
     if trimmed.is_empty() {
         return None;
@@ -135,59 +131,64 @@ pub(super) fn uti_to_mime(uti: &str) -> String {
     uti_preferred_mime(uti).unwrap_or(mapped)
 }
 
-fn mime_to_uti_uttype(mime: &str) -> Option<Retained<NSPasteboardType>> {
-    let cls = AnyClass::get(c"UTType")?;
-    autoreleasepool(|_| {
+fn mime_to_uti_uttype(mime: &str) -> Option<NSPasteboardType> {
+    let cls = lookup_class(c"UTType")?;
+    autoreleasepool(|| {
         let ns_mime = NSString::from_str(mime);
         let data_id = NSString::from_str("public.data");
         // SAFETY: `UTType` is Apple's `UniformTypeIdentifiers` class; `typeWithIdentifier:` and
-        // `typeWithMIMEType:conformingToType:` return a `UTType` or nil, `identifier` returns an
-        // `NSString`, and `autoreleasepool` bounds autoreleased temporaries.
+        // `typeWithMIMEType:conformingToType:` return an autoreleased `UTType *` or nil,
+        // `identifier` returns an `NSString *`, and `autoreleasepool` bounds temporaries.
         unsafe {
-            let data_type: Option<Retained<AnyObject>> =
-                msg_send![cls, typeWithIdentifier: &*data_id];
-            let ut: Option<Retained<AnyObject>> = msg_send![
+            let data_type_raw: *mut AnyObject =
+                msg_send![cls, typeWithIdentifier: data_id.as_objc_ptr()];
+            let data_type = Retained::retain_raw(data_type_raw);
+            let data_type_ptr = data_type
+                .as_ref()
+                .map_or(std::ptr::null(), |d| d.as_ptr().cast_const());
+            let ut_raw: *mut AnyObject = msg_send![
                 cls,
-                typeWithMIMEType: &*ns_mime,
-                conformingToType: data_type.as_deref()
+                typeWithMIMEType: ns_mime.as_objc_ptr(),
+                conformingToType: data_type_ptr
             ];
-            let ut = ut?;
-            let id: Retained<NSString> = msg_send![&ut, identifier];
-            (id.length() > 0).then_some(id)
+            let ut = Retained::retain_raw(ut_raw)?;
+            let id_raw: *const AnyObject = msg_send![&ut, identifier];
+            let id = NSString::retain_ptr(id_raw)?;
+            (!id.is_empty()).then_some(id)
         }
     })
 }
 
-fn mime_to_uti_core_services(mime: &str) -> Option<Retained<NSPasteboardType>> {
+fn mime_to_uti_core_services(mime: &str) -> Option<NSPasteboardType> {
     let tag = CFString::from_str(mime);
     // SAFETY: `kUTTagClassMIMEType` and `kUTTypeData` are immutable CoreServices statics;
     // `UTTypeCreatePreferredIdentifierForTag` follows the Create Rule, returning either null or
-    // a +1 retained `CFString` which `CFRetained` releases on drop.
+    // a +1 retained `CFString` which `CfRef` releases on drop.
     let uti = unsafe {
         let raw = UTTypeCreatePreferredIdentifierForTag(
             kUTTagClassMIMEType,
-            (&*tag) as *const CFString,
+            tag.as_ptr(),
             kUTTypeData,
         );
-        CFRetained::from_raw(NonNull::new(raw)?)
+        CfRef::from_create_rule(raw.cast_const())?
     };
-    let s = uti.to_string();
-    (!s.is_empty()).then(|| NSString::from_str(&s))
+    (uti.utf16_len() > 0).then(|| NSString::from_cf(uti))
 }
 
 fn uti_to_mime_uttype(uti: &str) -> Option<String> {
-    let cls = AnyClass::get(c"UTType")?;
-    autoreleasepool(|_| {
+    let cls = lookup_class(c"UTType")?;
+    autoreleasepool(|| {
         let ns_id = NSString::from_str(uti);
         // SAFETY: `UTType` is Apple's `UniformTypeIdentifiers` class; `typeWithIdentifier:`
-        // returns a `UTType` or nil, `preferredMIMEType` returns a nullable `NSString`, and
-        // `autoreleasepool` bounds autoreleased temporaries.
-        let mime: Option<Retained<NSString>> = unsafe {
-            let ut: Option<Retained<AnyObject>> = msg_send![cls, typeWithIdentifier: &*ns_id];
-            let ut = ut?;
-            msg_send![&ut, preferredMIMEType]
+        // returns an autoreleased `UTType *` or nil, `preferredMIMEType` returns a nullable
+        // `NSString *`, and `autoreleasepool` bounds temporaries.
+        let mime = unsafe {
+            let ut_raw: *mut AnyObject = msg_send![cls, typeWithIdentifier: ns_id.as_objc_ptr()];
+            let ut = Retained::retain_raw(ut_raw)?;
+            let mime_raw: *const AnyObject = msg_send![&ut, preferredMIMEType];
+            NSString::retain_ptr(mime_raw)?
         };
-        let s = mime?.to_string();
+        let s = mime.to_string_utf8();
         (!s.is_empty()).then(|| s.to_ascii_lowercase())
     })
 }
@@ -196,15 +197,12 @@ fn uti_to_mime_core_services(uti: &str) -> Option<String> {
     let cf_uti = CFString::from_str(uti);
     // SAFETY: `kUTTagClassMIMEType` is an immutable CoreServices static;
     // `UTTypeCopyPreferredTagWithClass` follows the Copy Rule, returning either null or a +1
-    // retained `CFString` which `CFRetained` releases on drop.
+    // retained `CFString` which `CfRef` releases on drop.
     let tag = unsafe {
-        let raw = UTTypeCopyPreferredTagWithClass(
-            (&*cf_uti) as *const CFString,
-            kUTTagClassMIMEType,
-        );
-        CFRetained::from_raw(NonNull::new(raw)?)
+        let raw = UTTypeCopyPreferredTagWithClass(cf_uti.as_ptr(), kUTTagClassMIMEType);
+        CfRef::from_create_rule(raw.cast_const())?
     };
-    let s = tag.to_string();
+    let s = tag.to_string_utf8();
     (!s.is_empty()).then(|| s.to_ascii_lowercase())
 }
 
@@ -215,24 +213,21 @@ fn uti_to_mime_core_services(uti: &str) -> Option<String> {
 pub(super) fn mime_to_uti_conforming_to(
     mime: &str,
     conforming_to: Option<&str>,
-) -> Option<Retained<NSPasteboardType>> {
+) -> Option<NSPasteboardType> {
     let tag = CFString::from_str(mime);
     let supertype = conforming_to.map(CFString::from_str);
-    let supertype_ptr = supertype
-        .as_deref()
-        .map_or(std::ptr::null(), |cf| cf as *const CFString);
+    let supertype_ptr = supertype.as_ref().map_or(std::ptr::null(), CfRef::as_ptr);
     // SAFETY: `kUTTagClassMIMEType` is an immutable CoreServices static, `tag` and optional
     // `supertype` outlive the FFI call (nullable `in_conforming_to_uti` is documented by Apple),
     // and `UTTypeCreatePreferredIdentifierForTag` returns null or a +1 retained `CFString`
-    // released by `CFRetained` on drop.
+    // released by `CfRef` on drop.
     let uti = unsafe {
         let raw = UTTypeCreatePreferredIdentifierForTag(
             kUTTagClassMIMEType,
-            (&*tag) as *const CFString,
+            tag.as_ptr(),
             supertype_ptr,
         );
-        CFRetained::from_raw(NonNull::new(raw)?)
+        CfRef::from_create_rule(raw.cast_const())?
     };
-    let s = uti.to_string();
-    (!s.is_empty()).then(|| NSString::from_str(&s))
+    (uti.utf16_len() > 0).then(|| NSString::from_cf(uti))
 }

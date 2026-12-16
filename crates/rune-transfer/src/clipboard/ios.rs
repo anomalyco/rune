@@ -199,32 +199,38 @@ pub(super) fn assemble_content(
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit {
-    use objc2::msg_send;
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_foundation::{NSArray, NSData, NSDate, NSDictionary, NSNumber, NSString};
+    use std::ptr;
+
+    use rune_objc::foundation::{NSArray, NSData, NSDate, NSDictionary, NSNumber};
+    use rune_objc::{
+        AnyObject, BOOL, NSString, Retained, autoreleasepool, class, from_objc_bool, lookup_class,
+        msg_send,
+    };
 
     use super::super::offer::MAX_FORMAT_BYTES;
     use super::*;
 
     #[link(name = "UIKit", kind = "framework")]
     unsafe extern "C" {
-        static UIPasteboardOptionLocalOnly: *const NSString;
-        static UIPasteboardOptionExpirationDate: *const NSString;
+        static UIPasteboardOptionLocalOnly: *const AnyObject;
+        static UIPasteboardOptionExpirationDate: *const AnyObject;
         fn UIImagePNGRepresentation(image: *mut AnyObject) -> *mut NSData;
     }
 
     fn general_pasteboard() -> Option<Retained<AnyObject>> {
-        let cls = AnyClass::get(c"UIPasteboard")?;
-        // SAFETY: `+[UIPasteboard generalPasteboard]` is a standard thread-safe UIKit class method.
-        unsafe { msg_send![cls, generalPasteboard] }
+        let cls = lookup_class(c"UIPasteboard")?;
+        // SAFETY: `+[UIPasteboard generalPasteboard]` is a standard thread-safe UIKit class method
+        // returning an unowned/autoreleased `UIPasteboard *` or nil.
+        let raw: *mut AnyObject = unsafe { msg_send![cls, generalPasteboard] };
+        // SAFETY: `raw` is null or a valid `UIPasteboard` instance; retain for owned return.
+        unsafe { Retained::retain_raw(raw) }
     }
 
     pub(in super::super) fn revision() -> Option<u64> {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             let pb = general_pasteboard()?;
             // SAFETY: `changeCount` is a metadata-only `NSInteger` property (no iOS 16+ banner).
-            let count: isize = unsafe { msg_send![&*pb, changeCount] };
+            let count: isize = unsafe { msg_send![&pb, changeCount] };
             change_count_to_revision(count)
         })
     }
@@ -232,108 +238,121 @@ mod uikit {
     pub(in super::super) struct IosBoard;
 
     pub(in super::super) fn open() -> Option<IosBoard> {
-        autoreleasepool(|_| general_pasteboard().map(|_| IosBoard))
+        autoreleasepool(|| general_pasteboard().map(|_| IosBoard))
     }
 
     fn write_plan(pb: &AnyObject, plan: &IosWritePlan) -> Result<(), String> {
-        autoreleasepool(|_| {
-            let mut owned_keys: Vec<Retained<NSString>> = Vec::with_capacity(plan.entries.len());
-            let mut owned_vals: Vec<Retained<AnyObject>> = Vec::with_capacity(plan.entries.len());
-            for (ty, val) in &plan.entries {
-                owned_keys.push(NSString::from_str(ty));
-                let obj: Retained<AnyObject> = match val {
-                    IosItemValue::String(s) => {
-                        let ns = NSString::from_str(s);
-                        Retained::into_super(Retained::into_super(ns))
-                    }
-                    IosItemValue::Data(bytes) => {
-                        let data = NSData::with_bytes(bytes);
-                        Retained::into_super(Retained::into_super(data))
-                    }
-                };
-                owned_vals.push(obj);
-            }
-            let key_refs: Vec<&NSString> = owned_keys.iter().map(|k| &**k).collect();
-            let val_refs: Vec<&AnyObject> = owned_vals.iter().map(|v| &**v).collect();
-            let item = NSDictionary::from_slices(&key_refs, &val_refs);
-            let items = NSArray::from_retained_slice(&[item]);
-
-            let mut opt_keys: Vec<&NSString> = Vec::new();
-            let mut opt_owned: Vec<Retained<AnyObject>> = Vec::new();
-            if plan.local_only {
-                // SAFETY: `UIPasteboardOptionLocalOnly` is an immutable UIKit `NSString * const` static.
-                if let Some(opt_key) = unsafe { UIPasteboardOptionLocalOnly.as_ref() } {
-                    let yes = NSNumber::numberWithBool(true);
-                    opt_keys.push(opt_key);
-                    opt_owned.push(Retained::into_super(Retained::into_super(
-                        Retained::into_super(yes),
-                    )));
+        let mut owned_keys: Vec<NSString> = Vec::with_capacity(plan.entries.len());
+        let mut owned_vals: Vec<Retained<AnyObject>> = Vec::with_capacity(plan.entries.len());
+        for (ty, val) in &plan.entries {
+            owned_keys.push(NSString::from_str(ty));
+            let obj: Retained<AnyObject> = match val {
+                IosItemValue::String(s) => NSString::from_str(s).into_retained(),
+                IosItemValue::Data(bytes) => {
+                    let data = NSData::with_bytes(bytes);
+                    // SAFETY: `NSData` is a valid Objective-C object subtype of `AnyObject`.
+                    unsafe { data.cast::<AnyObject>() }
                 }
-            }
-            if let Some(secs) = plan.expiration_secs {
-                // SAFETY: `UIPasteboardOptionExpirationDate` is an immutable UIKit `NSString * const` static.
-                if let Some(opt_key) = unsafe { UIPasteboardOptionExpirationDate.as_ref() } {
-                    let date = NSDate::dateWithTimeIntervalSinceNow(secs);
-                    opt_keys.push(opt_key);
-                    opt_owned.push(Retained::into_super(Retained::into_super(date)));
-                }
-            }
-            let opt_vals: Vec<&AnyObject> = opt_owned.iter().map(|v| &**v).collect();
-            let options = if opt_keys.is_empty() {
-                NSDictionary::<NSString, AnyObject>::new()
-            } else {
-                NSDictionary::from_slices(&opt_keys, &opt_vals)
             };
+            owned_vals.push(obj);
+        }
+        let key_ptrs: Vec<*const AnyObject> =
+            owned_keys.iter().map(NSString::as_objc_ptr).collect();
+        let val_ptrs: Vec<*const AnyObject> =
+            owned_vals.iter().map(|v| v.as_ptr().cast_const()).collect();
+        // SAFETY: every key is a live `NSString` (conforming to `NSCopying`) and every value is a
+        // live `NSString` or `NSData` kept alive until after `from_pairs` returns.
+        let item = unsafe { NSDictionary::from_pairs(&key_ptrs, &val_ptrs) };
+        // SAFETY: `item` is a live, non-null `NSDictionary` retained by the new `NSArray`.
+        let items = unsafe { NSArray::from_ptrs(&[item.as_objc_ptr().cast_const()]) };
 
-            // SAFETY: `pb` is a live `UIPasteboard`; `items` and `options` are valid Foundation collections.
-            unsafe {
-                let _: () = msg_send![pb, setItems: &*items, options: &*options];
+        let mut opt_keys: Vec<*const AnyObject> = Vec::new();
+        let mut opt_owned: Vec<Retained<AnyObject>> = Vec::new();
+        if plan.local_only {
+            // SAFETY: `UIPasteboardOptionLocalOnly` is an immutable UIKit `NSString * const` static.
+            let opt_key = unsafe { UIPasteboardOptionLocalOnly };
+            if !opt_key.is_null() {
+                let yes = NSNumber::new_bool(true);
+                opt_keys.push(opt_key);
+                // SAFETY: `NSNumber` is a valid Objective-C object subtype of `AnyObject`.
+                opt_owned.push(unsafe { yes.cast::<AnyObject>() });
             }
-            Ok(())
-        })
+        }
+        if let Some(secs) = plan.expiration_secs {
+            // SAFETY: `UIPasteboardOptionExpirationDate` is an immutable UIKit `NSString * const` static.
+            let opt_key = unsafe { UIPasteboardOptionExpirationDate };
+            if !opt_key.is_null() {
+                let date = NSDate::with_time_interval_since_now(secs);
+                opt_keys.push(opt_key);
+                // SAFETY: `NSDate` is a valid Objective-C object subtype of `AnyObject`.
+                opt_owned.push(unsafe { date.cast::<AnyObject>() });
+            }
+        }
+        let opt_vals: Vec<*const AnyObject> =
+            opt_owned.iter().map(|v| v.as_ptr().cast_const()).collect();
+        let options = if opt_keys.is_empty() {
+            NSDictionary::new()
+        } else {
+            // SAFETY: every key is a non-null UIKit `NSString *` constant and every value is a
+            // live `NSNumber` or `NSDate` kept alive until after `from_pairs` returns.
+            unsafe { NSDictionary::from_pairs(&opt_keys, &opt_vals) }
+        };
+
+        // SAFETY: `pb` is a live `UIPasteboard`; `items` and `options` are valid Foundation collections.
+        unsafe {
+            let (): () = msg_send![pb, setItems: items.as_ptr(), options: options.as_ptr()];
+        }
+        Ok(())
     }
 
     fn clear_pasteboard(pb: &AnyObject) -> Result<(), String> {
-        autoreleasepool(|_| {
-            let empty_items = NSArray::<AnyObject>::from_slice(&[]);
-            let empty_opts = NSDictionary::<NSString, AnyObject>::new();
-            // SAFETY: clearing via empty `items` array replaces the pasteboard and bumps `changeCount`.
-            unsafe {
-                let _: () = msg_send![pb, setItems: &*empty_items, options: &*empty_opts];
-            }
-            Ok(())
-        })
+        let empty_items = NSArray::new();
+        let empty_opts = NSDictionary::new();
+        // SAFETY: clearing via empty `items` array replaces the pasteboard and bumps `changeCount`.
+        unsafe {
+            let (): () =
+                msg_send![pb, setItems: empty_items.as_ptr(), options: empty_opts.as_ptr()];
+        }
+        Ok(())
     }
 
     fn read_data_for_type(pb: &AnyObject, ty: &str, max_bytes: usize) -> Option<Vec<u8>> {
         let ns_ty = NSString::from_str(ty);
-        // SAFETY: `dataForPasteboardType:` returns `NSData *` or `nil`.
-        let data: Option<Retained<NSData>> = unsafe { msg_send![pb, dataForPasteboardType: &*ns_ty] };
-        if let Some(data) = data {
+        // SAFETY: `dataForPasteboardType:` returns an unowned/autoreleased `NSData *` or `nil`.
+        let raw: *mut NSData = unsafe { msg_send![pb, dataForPasteboardType: ns_ty.as_objc_ptr()] };
+        // SAFETY: `raw` is null or a valid `NSData` instance; retain before reading.
+        if let Some(data) = unsafe { Retained::retain_raw(raw) } {
             if !data.is_empty() && data.len() <= max_bytes {
                 return Some(data.to_vec());
             }
             return None;
         }
         // Fallback for items stored as `NSString` under a pasteboard type.
-        // SAFETY: `valueForPasteboardType:` returns an object or `nil`; class checked before casting.
-        let val: Option<Retained<AnyObject>> = unsafe { msg_send![pb, valueForPasteboardType: &*ns_ty] };
-        if let Some(val) = val
-            && let Some(s) = val.downcast_ref::<NSString>()
-        {
-            let bytes = s.to_string().into_bytes();
-            if !bytes.is_empty() && bytes.len() <= max_bytes {
-                return Some(bytes);
+        // SAFETY: `valueForPasteboardType:` returns an unowned/autoreleased object or `nil`;
+        // class is checked via `isKindOfClass:` before reading as `NSString`.
+        let raw_val: *mut AnyObject =
+            unsafe { msg_send![pb, valueForPasteboardType: ns_ty.as_objc_ptr()] };
+        if !raw_val.is_null() {
+            // SAFETY: `raw_val` is a valid non-null Objective-C object; `class!(NSString)` is loaded.
+            let is_str: BOOL =
+                unsafe { msg_send![raw_val, isKindOfClass: ptr::from_ref(class!(NSString))] };
+            if from_objc_bool(is_str) {
+                // SAFETY: `raw_val` was verified to be an `NSString` instance above.
+                let bytes = unsafe { NSString::read_ptr(raw_val.cast_const()) }.into_bytes();
+                if !bytes.is_empty() && bytes.len() <= max_bytes {
+                    return Some(bytes);
+                }
             }
         }
         None
     }
 
     fn read_text(pb: &AnyObject) -> Option<String> {
-        // SAFETY: `UIPasteboard.string` returns `NSString *` or `nil`.
-        let text: Option<Retained<NSString>> = unsafe { msg_send![pb, string] };
-        if let Some(s) = text {
-            return Some(s.to_string());
+        // SAFETY: `UIPasteboard.string` returns an unowned/autoreleased `NSString *` or `nil`.
+        let raw: *const AnyObject = unsafe { msg_send![pb, string] };
+        // SAFETY: `raw` is null or a valid `NSString *` alive in the enclosing `autoreleasepool`.
+        if let Some(s) = unsafe { NSString::retain_ptr(raw) } {
+            return Some(s.to_string_utf8());
         }
         read_data_for_type(pb, UTI_UTF8_PLAIN_TEXT, MAX_FORMAT_BYTES)
             .and_then(|b| String::from_utf8(b).ok())
@@ -344,17 +363,17 @@ mod uikit {
             return Some(png);
         }
         // SAFETY: `hasImages` is a metadata-only `BOOL` property on `UIPasteboard`.
-        let has_images: Bool = unsafe { msg_send![pb, hasImages] };
-        if !has_images.as_bool() {
+        let has_images: BOOL = unsafe { msg_send![pb, hasImages] };
+        if !from_objc_bool(has_images) {
             return None;
         }
-        // SAFETY: `image` returns an autoreleased `UIImage *` or `nil`; `UIImagePNGRepresentation`
-        // returns an autoreleased `NSData *` or `nil` inside this autoreleasepool.
-        let img: Option<Retained<AnyObject>> = unsafe { msg_send![pb, image] };
-        let img = img?;
+        // SAFETY: `image` returns an autoreleased `UIImage *` or `nil` inside this autoreleasepool.
+        let img_raw: *mut AnyObject = unsafe { msg_send![pb, image] };
+        // SAFETY: `img_raw` is null or a valid `UIImage` instance.
+        let img = unsafe { Retained::retain_raw(img_raw) }?;
         // SAFETY: `img` is a live retained `UIImage`; `UIImagePNGRepresentation` returns null or
         // an autoreleased `NSData *` in the enclosing `autoreleasepool`.
-        let data_ptr = unsafe { UIImagePNGRepresentation(Retained::as_ptr(&img) as *mut AnyObject) };
+        let data_ptr = unsafe { UIImagePNGRepresentation(img.as_ptr()) };
         if data_ptr.is_null() {
             return None;
         }
@@ -365,37 +384,58 @@ mod uikit {
 
     fn read_available_formats(pb: &AnyObject) -> Vec<String> {
         // SAFETY: `pasteboardTypes` is a metadata-only `NSArray<NSString *> *` property (no iOS 16+ banner).
-        let types: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![pb, pasteboardTypes] };
-        let Some(types) = types else { return Vec::new() };
-        map_pasteboard_types(types.iter().map(|t| t.to_string()))
+        let raw: *mut NSArray = unsafe { msg_send![pb, pasteboardTypes] };
+        // SAFETY: `raw` is null or a valid `NSArray` of `NSString` instances.
+        let Some(types) = (unsafe { Retained::retain_raw(raw) }) else {
+            return Vec::new();
+        };
+        let cls = class!(NSString);
+        let mut out = Vec::with_capacity(types.count());
+        for entry in types.to_vec() {
+            // SAFETY: `entry` is a live Objective-C object from `pasteboardTypes`.
+            let is_str: BOOL = unsafe { msg_send![&entry, isKindOfClass: ptr::from_ref(cls)] };
+            if from_objc_bool(is_str) {
+                // SAFETY: `entry` was verified to be an `NSString` instance above.
+                out.push(unsafe { NSString::read_ptr(entry.as_ptr().cast_const()) });
+            }
+        }
+        map_pasteboard_types(out)
     }
 
     impl Backend for IosBoard {
         fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
             let plan = prepare_write(copy)?;
-            let pb = general_pasteboard().ok_or_else(|| "UIPasteboard unavailable".to_string())?;
-            write_plan(&pb, &plan)
+            autoreleasepool(|| {
+                let pb = general_pasteboard()
+                    .ok_or_else(|| "UIPasteboard unavailable".to_string())?;
+                write_plan(&pb, &plan)
+            })
         }
 
         fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
             let plan = prepare_offer(offer, secret)?;
-            let pb = general_pasteboard().ok_or_else(|| "UIPasteboard unavailable".to_string())?;
-            write_plan(&pb, &plan)
+            autoreleasepool(|| {
+                let pb = general_pasteboard()
+                    .ok_or_else(|| "UIPasteboard unavailable".to_string())?;
+                write_plan(&pb, &plan)
+            })
         }
 
         fn text(&mut self) -> Option<Zeroizing<String>> {
-            autoreleasepool(|_| {
+            autoreleasepool(|| {
                 let pb = general_pasteboard()?;
                 read_text(&pb).map(Zeroizing::new)
             })
         }
 
         fn content(&mut self, all: bool) -> Option<ClipboardContent> {
-            autoreleasepool(|_| {
+            autoreleasepool(|| {
                 let pb = general_pasteboard()?;
                 let text = read_text(&pb);
-                let html = read_data_for_type(&pb, UTI_HTML, html::MAX_RICH_BYTES)
-                    .map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()));
+                let html = read_data_for_type(&pb, UTI_HTML, html::MAX_RICH_BYTES).map(|b| {
+                    String::from_utf8(b)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+                });
                 let rtf = read_data_for_type(&pb, UTI_RTF, html::MAX_RICH_BYTES)
                     .map(|b| String::from_utf8_lossy(&b).into_owned());
                 let png = if all { read_png(&pb) } else { None };
@@ -405,7 +445,7 @@ mod uikit {
         }
 
         fn available_formats(&mut self) -> Vec<String> {
-            autoreleasepool(|_| {
+            autoreleasepool(|| {
                 general_pasteboard()
                     .map(|pb| read_available_formats(&pb))
                     .unwrap_or_default()
@@ -413,18 +453,22 @@ mod uikit {
         }
 
         fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-            autoreleasepool(|_| {
+            autoreleasepool(|| {
                 let pb = general_pasteboard()?;
                 if let Some(exact) = read_data_for_type(&pb, mime, MAX_FORMAT_BYTES) {
                     return Some(exact);
                 }
-                if mime.eq_ignore_ascii_case(MIME_TEXT_UTF8) || mime.eq_ignore_ascii_case(MIME_TEXT_PLAIN) {
+                if mime.eq_ignore_ascii_case(MIME_TEXT_UTF8)
+                    || mime.eq_ignore_ascii_case(MIME_TEXT_PLAIN)
+                {
                     return read_text(&pb).map(String::into_bytes);
                 }
                 if mime.eq_ignore_ascii_case(MIME_HTML) {
                     return read_data_for_type(&pb, UTI_HTML, MAX_FORMAT_BYTES);
                 }
-                if mime.eq_ignore_ascii_case(MIME_RTF) || mime.eq_ignore_ascii_case("application/rtf") {
+                if mime.eq_ignore_ascii_case(MIME_RTF)
+                    || mime.eq_ignore_ascii_case("application/rtf")
+                {
                     return read_data_for_type(&pb, UTI_RTF, MAX_FORMAT_BYTES);
                 }
                 if mime.eq_ignore_ascii_case(MIME_PNG) {
@@ -443,11 +487,13 @@ mod uikit {
         }
 
         fn clear(&mut self) -> Result<(), String> {
-            let pb = general_pasteboard().ok_or_else(|| "UIPasteboard unavailable".to_string())?;
-            clear_pasteboard(&pb)
+            autoreleasepool(|| {
+                let pb = general_pasteboard()
+                    .ok_or_else(|| "UIPasteboard unavailable".to_string())?;
+                clear_pasteboard(&pb)
+            })
         }
     }
 }
-
 #[cfg(target_os = "ios")]
 pub(super) use uikit::{open, revision};

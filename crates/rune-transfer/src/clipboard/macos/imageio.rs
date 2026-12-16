@@ -1,20 +1,26 @@
 //! macOS ImageIO & `NSBitmapImageRep` raster transcoding for `clipboard::macos`.
 
 use std::ffi::c_void;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2_app_kit::{NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
-use objc2_core_foundation::{
-    CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType,
+use rune_objc::app_kit::{
+    NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeTIFF,
 };
-use objc2_foundation::{NSData, NSString};
+use rune_objc::cf::{
+    CFAllocatorRef, CFGetTypeID, CFNumberGetTypeID, CFRelease, kCFAllocatorDefault,
+};
+use rune_objc::foundation::NSData;
+use rune_objc::{
+    CFBoolean, CFData, CFDictionary, CFIndex, CFNumber, CFString, CfRef, NSString, Retained,
+    autoreleasepool,
+};
 
+use super::static_nsstring;
 use super::super::{ClipboardImage, MAX_IMAGE_BYTES, valid_image_size};
 
 /// TIFF for PNG bytes, through `NSBitmapImageRep`.
 pub(super) fn png_to_tiff(png: &[u8]) -> Option<Retained<NSData>> {
-    NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(png))?.TIFFRepresentation()
+    NSBitmapImageRep::with_data(&NSData::with_bytes(png))?.tiff_representation()
 }
 
 const MAX_TIFF_BYTES: usize = 8 * MAX_IMAGE_BYTES;
@@ -28,9 +34,14 @@ const IMAGEIO_PASTEBOARD_TYPES: [(&str, usize); 3] = [
     ("com.compuserve.gif", MAX_IMAGE_BYTES),
 ];
 
+#[repr(C)]
+struct CFMutableData {
+    _priv: [u8; 0],
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    fn CFRelease(cf: *const c_void);
+    fn CFDataCreateMutable(allocator: CFAllocatorRef, capacity: CFIndex) -> *mut CFMutableData;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -137,12 +148,23 @@ impl Drop for CgImage {
 }
 
 /// Reads an integer pixel dimension property from an ImageIO properties dictionary.
-fn cf_u32(dict: &CFDictionary<CFString, CFType>, key: *const CFString) -> Option<u32> {
-    // SAFETY: `key` is an immutable ImageIO `CFStringRef` static constant.
-    let key = unsafe { key.as_ref()? };
-    let val = dict.get(key)?;
-    let num = val.downcast::<CFNumber>().ok()?;
-    u32::try_from(num.as_i64()?).ok()
+fn cf_u32(dict: &CFDictionary, key: *const CFString) -> Option<u32> {
+    if key.is_null() {
+        return None;
+    }
+    // SAFETY: `dict` is an ImageIO properties dictionary keyed by `CFStringRef`, and `key` is a
+    // non-null immutable ImageIO `CFStringRef` static constant.
+    let val = unsafe { dict.get_raw(key.cast::<c_void>()) }?;
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: `val` is a non-null CoreFoundation object stored in `dict`.
+    if unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+        return None;
+    }
+    // SAFETY: `val` matched `CFNumber`'s runtime type ID above and stays alive with `dict`.
+    let num = unsafe { &*val.cast::<CFNumber>() };
+    u32::try_from(num.to_i64()?).ok()
 }
 
 /// Opens `bytes` as a `CGImageSource` and reads the primary image's header pixel dimensions
@@ -152,7 +174,7 @@ pub(super) fn image_source_primary(bytes: &[u8]) -> Option<(CfOwned, usize, (u32
     // SAFETY: `data` is a live `CFData`; `CGImageSourceCreateWithData` retains it internally
     // and returns null or a `+1` retained `CGImageSourceRef` owned by `CfOwned`.
     let source =
-        CfOwned::from_raw(unsafe { CGImageSourceCreateWithData(&*data, std::ptr::null()) })?;
+        CfOwned::from_raw(unsafe { CGImageSourceCreateWithData(data.as_ptr(), ptr::null()) })?;
     // SAFETY: `source` is a live `CGImageSourceRef`.
     let count = unsafe { CGImageSourceGetCount(source.as_ptr()) };
     if count == 0 {
@@ -162,18 +184,16 @@ pub(super) fn image_source_primary(bytes: &[u8]) -> Option<(CfOwned, usize, (u32
     let primary = unsafe { CGImageSourceGetPrimaryImageIndex(source.as_ptr()) };
     let index = if primary < count { primary } else { 0 };
     // SAFETY: `source` is live and `index < count`; returns null or a `+1` retained `CFDictionary`.
-    let props_raw = unsafe {
-        let ptr = CGImageSourceCopyPropertiesAtIndex(source.as_ptr(), index, std::ptr::null());
-        CFRetained::from_raw(NonNull::new(ptr)?)
+    let props = unsafe {
+        let raw = CGImageSourceCopyPropertiesAtIndex(source.as_ptr(), index, ptr::null());
+        CfRef::from_create_rule(raw.cast_const())?
     };
-    // SAFETY: ImageIO property dictionaries map `CFString` keys to `CFType` values.
-    let props: &CFDictionary<CFString, CFType> = unsafe { props_raw.cast_unchecked() };
     // SAFETY: `kCGImagePropertyPixelWidth` and `kCGImagePropertyPixelHeight` are immutable
     // ImageIO `CFStringRef` statics.
     let (w, h) = unsafe {
         (
-            cf_u32(props, kCGImagePropertyPixelWidth)?,
-            cf_u32(props, kCGImagePropertyPixelHeight)?,
+            cf_u32(&props, kCGImagePropertyPixelWidth)?,
+            cf_u32(&props, kCGImagePropertyPixelHeight)?,
         )
     };
     Some((source, index, (w, h)))
@@ -190,35 +210,51 @@ fn decode_thumbnail(
     // SAFETY: all four `kCGImageSource*` statics are immutable ImageIO `CFStringRef` constants.
     let (k_always, k_transform, k_max_size, k_cache) = unsafe {
         (
-            kCGImageSourceCreateThumbnailFromImageAlways.as_ref()?,
-            kCGImageSourceCreateThumbnailWithTransform.as_ref()?,
-            kCGImageSourceThumbnailMaxPixelSize.as_ref()?,
-            kCGImageSourceShouldCache.as_ref()?,
+            kCGImageSourceCreateThumbnailFromImageAlways,
+            kCGImageSourceCreateThumbnailWithTransform,
+            kCGImageSourceThumbnailMaxPixelSize,
+            kCGImageSourceShouldCache,
         )
     };
-    let max_size = CFNumber::new_i64(i64::from(max_dim));
-    let cf_true = CFBoolean::new(true);
-    let cf_false = CFBoolean::new(false);
-    let thumb_opts = if with_transform {
-        CFDictionary::<CFString, CFType>::from_slices(
-            &[k_always, k_transform, k_max_size, k_cache],
-            &[
-                cf_true.as_ref(),
-                cf_true.as_ref(),
-                max_size.as_ref(),
-                cf_false.as_ref(),
-            ],
-        )
-    } else {
-        CFDictionary::<CFString, CFType>::from_slices(
-            &[k_always, k_max_size, k_cache],
-            &[cf_true.as_ref(), max_size.as_ref(), cf_false.as_ref()],
-        )
+    if k_always.is_null() || k_transform.is_null() || k_max_size.is_null() || k_cache.is_null() {
+        return None;
+    }
+    let max_size = CFNumber::from_i64(i64::from(max_dim));
+    let cf_true = CFBoolean::from_bool(true);
+    let cf_false = CFBoolean::from_bool(false);
+    // SAFETY: every key is a non-null immutable ImageIO `CFStringRef` static and every value is a
+    // live `CFBoolean` or `CFNumber` kept alive until after `from_pairs` returns.
+    let thumb_opts = unsafe {
+        if with_transform {
+            CFDictionary::from_pairs(
+                &[
+                    k_always.cast(),
+                    k_transform.cast(),
+                    k_max_size.cast(),
+                    k_cache.cast(),
+                ],
+                &[
+                    cf_true.as_type_ref(),
+                    cf_true.as_type_ref(),
+                    max_size.as_type_ref(),
+                    cf_false.as_type_ref(),
+                ],
+            )
+        } else {
+            CFDictionary::from_pairs(
+                &[k_always.cast(), k_max_size.cast(), k_cache.cast()],
+                &[
+                    cf_true.as_type_ref(),
+                    max_size.as_type_ref(),
+                    cf_false.as_type_ref(),
+                ],
+            )
+        }
     };
     // SAFETY: `source` is a live `CGImageSourceRef`, `index` is within `CGImageSourceGetCount`,
     // `thumb_opts` is a valid `CFDictionary`, and the returned `+1` `CGImageRef` is owned by `CgImage`.
     CgImage::from_raw(unsafe {
-        CGImageSourceCreateThumbnailAtIndex(source.as_ptr(), index, thumb_opts.as_opaque())
+        CGImageSourceCreateThumbnailAtIndex(source.as_ptr(), index, thumb_opts.as_ptr())
     })
 }
 
@@ -226,27 +262,27 @@ fn decode_thumbnail(
 fn encode_cg_image(
     cg_image: &CgImage,
     uti: &CFString,
-    props: Option<&CFDictionary<CFString, CFType>>,
-) -> Option<CFRetained<CFMutableData>> {
-    let out = CFMutableData::new(None, 0)?;
-    // SAFETY: `out` is a live `CFMutableData`, `uti` is a valid `CFString` UTI,
-    // and `CGImageDestinationCreateWithData` returns null or a `+1` retained handle owned by `CfOwned`.
+    props: Option<&CFDictionary>,
+) -> Option<CfRef<CFData>> {
+    // SAFETY: `kCFAllocatorDefault` is valid; `CFDataCreateMutable` follows the Create Rule.
+    let out =
+        unsafe { CfRef::from_create_rule(CFDataCreateMutable(kCFAllocatorDefault, 0).cast_const()) }?;
+    // SAFETY: `out` is a live, exclusively owned `CFMutableData` with no active `&CFData` borrow,
+    // `uti` is a valid `CFString` UTI, and `CGImageDestinationCreateWithData` returns null or a
+    // `+1` retained handle owned by `CfOwned`.
     let dest = CfOwned::from_raw(unsafe {
-        CGImageDestinationCreateWithData(
-            (&*out as *const CFMutableData).cast_mut(),
-            uti,
-            1,
-            std::ptr::null(),
-        )
+        CGImageDestinationCreateWithData(out.as_mut_ptr(), ptr::from_ref(uti), 1, ptr::null())
     })?;
-    let props_ptr = props.map_or(std::ptr::null(), |d| d.as_opaque() as *const CFDictionary);
+    let props_ptr = props.map_or(ptr::null(), ptr::from_ref);
     // SAFETY: `dest` is a live `CGImageDestination`, `cg_image` is a live `CGImage`, and `props_ptr` is null or a valid `CFDictionary`.
     let finalized = unsafe {
         CGImageDestinationAddImage(dest.as_ptr(), cg_image.as_ptr(), props_ptr);
         CGImageDestinationFinalize(dest.as_ptr())
     };
     drop(dest);
-    finalized.then_some(out)
+    // SAFETY: `dest` has been dropped so no further mutation occurs, and `CFMutableData` is
+    // readable as `CFData` under CoreFoundation's toll-free mutability hierarchy.
+    finalized.then(|| unsafe { out.cast::<CFData>() })
 }
 
 /// Encodes an already-oriented `CGImage` into PNG bytes via `CGImageDestination`, enforcing
@@ -256,7 +292,7 @@ fn cg_image_to_png(cg_image: &CgImage) -> Option<ClipboardImage> {
     if !valid_image_size(w, h) {
         return None;
     }
-    let out = encode_cg_image(cg_image, &CFString::from_static_str("public.png"), None)?;
+    let out = encode_cg_image(cg_image, &CFString::from_str("public.png"), None)?;
     let len = out.len();
     if len == 0 || len > MAX_IMAGE_BYTES {
         return None;
@@ -284,32 +320,43 @@ pub(super) fn image_to_png(bytes: &[u8], max_input_bytes: usize) -> Option<Clipb
 /// ImageIO.
 pub(super) fn read_image(pb: &NSPasteboard) -> Option<ClipboardImage> {
     let fits = |d: &Retained<NSData>, max: usize| !d.is_empty() && d.len() <= max;
-    // SAFETY: `pb` is a live `NSPasteboard`, the PNG/TIFF type constants are immutable AppKit
-    // statics, `as_bytes_unchecked` is only borrowed while `d` is alive and unmutated, and
-    // `autoreleasepool` bounds autoreleased AppKit temporaries.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| {
+        // SAFETY: `NSPasteboardTypePNG` and `NSPasteboardTypeTIFF` are immutable AppKit statics.
+        let (ty_png, ty_tiff) = unsafe {
+            (
+                static_nsstring(NSPasteboardTypePNG),
+                static_nsstring(NSPasteboardTypeTIFF),
+            )
+        };
         if let Some(png) = pb
-            .dataForType(NSPasteboardTypePNG)
+            .data_for_type(&ty_png)
             .filter(|d| fits(d, MAX_IMAGE_BYTES))
-            .and_then(|d| ClipboardImage::from_png(d.as_bytes_unchecked()))
+            .and_then(|d| {
+                // SAFETY: `d` is alive and unmutated while `ClipboardImage::from_png` reads it.
+                ClipboardImage::from_png(unsafe { d.as_bytes() })
+            })
         {
             return Some(png);
         }
         for &(uti, max_bytes) in &IMAGEIO_PASTEBOARD_TYPES {
             let pb_type = NSString::from_str(uti);
             if let Some(img) = pb
-                .dataForType(&pb_type)
+                .data_for_type(&pb_type)
                 .filter(|d| fits(d, max_bytes))
-                .and_then(|d| image_to_png(d.as_bytes_unchecked(), max_bytes))
+                .and_then(|d| {
+                    // SAFETY: `d` is alive and unmutated while `image_to_png` reads it.
+                    image_to_png(unsafe { d.as_bytes() }, max_bytes)
+                })
             {
                 return Some(img);
             }
         }
         // TIFF is uncompressed more often than not: allow it more room than the PNG it becomes.
         let tiff = pb
-            .dataForType(NSPasteboardTypeTIFF)
+            .data_for_type(&ty_tiff)
             .filter(|d| fits(d, MAX_TIFF_BYTES))?;
-        image_to_png(tiff.as_bytes_unchecked(), MAX_TIFF_BYTES)
+        // SAFETY: `tiff` is alive and unmutated while `image_to_png` reads it.
+        image_to_png(unsafe { tiff.as_bytes() }, MAX_TIFF_BYTES)
     })
 }
 
@@ -329,12 +376,13 @@ pub(super) fn encode_with_imageio(
     let cg = decode_thumbnail(&source, index, w.max(h), false)?;
     let props = orientation.and_then(|o| {
         // SAFETY: `kCGImagePropertyOrientation` is an immutable ImageIO `CFStringRef` static.
-        let key = unsafe { kCGImagePropertyOrientation.as_ref()? };
-        let num = CFNumber::new_i32(o);
-        Some(CFDictionary::<CFString, CFType>::from_slices(
-            &[key],
-            &[num.as_ref()],
-        ))
+        let key = unsafe { kCGImagePropertyOrientation };
+        if key.is_null() {
+            return None;
+        }
+        let num = CFNumber::from_i32(o);
+        // SAFETY: `key` is a non-null `CFStringRef` static and `num` is a live `CFNumber`.
+        Some(unsafe { CFDictionary::from_pairs(&[key.cast()], &[num.as_type_ref()]) })
     });
     let out = encode_cg_image(&cg, &CFString::from_str(uti), props.as_deref())?;
     let bytes = out.to_vec();

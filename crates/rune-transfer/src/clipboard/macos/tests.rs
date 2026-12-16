@@ -9,8 +9,8 @@ const RTF: &str = r"{\rtf1\ansi\ansicpg1252\cocoartf2761
 \pard\f0\fs24 Hello \b bold\b0  and \i italic\i0  caf\'e9}";
 
 fn set_pb_data(pb: &NSPasteboard, uti: &str, bytes: &[u8]) {
-    pb.clearContents();
-    assert!(pb.setData_forType(Some(&NSData::with_bytes(bytes)), &NSString::from_str(uti)));
+    pb.clear_contents();
+    assert!(pb.set_data_for_type(Some(&NSData::with_bytes(bytes)), &NSString::from_str(uti)));
 }
 
 /// Off the main thread, as on the clipboard worker, and bounded so a main-thread wait in
@@ -49,25 +49,28 @@ fn every_form_round_trips_in_one_change() {
     let Some(pb) = test_pasteboard::unique() else {
         return;
     };
-    let before = pb.changeCount();
+    let before = pb.change_count();
     let content = ClipboardContent::new("Hi there")
         .with_html("<b>Hi</b> there")
         .with_rtf(RTF);
     write(&pb, &content).unwrap();
-    assert_eq!(pb.changeCount(), before + 1);
+    assert_eq!(pb.change_count(), before + 1);
     let back = read(&pb, true).unwrap();
     assert_eq!(back.text(), "Hi there");
     assert!(back.html().unwrap().ends_with("<b>Hi</b> there"));
     assert_eq!(back.rtf(), Some(RTF));
 
-    // SAFETY: `pb` is a live retained `NSPasteboard`, the `NSData` is valid, and `NSPasteboardTypeRTF` is an immutable static.
-    unsafe {
-        pb.clearContents();
-        pb.setData_forType(
-            Some(&NSData::with_bytes(RTF.as_bytes())),
-            NSPasteboardTypeRTF,
-        );
-    }
+    // SAFETY: `NSPasteboardType{RTF,TIFF,String,PNG}` are immutable AppKit statics.
+    let (ty_rtf, ty_tiff, ty_string, ty_png) = unsafe {
+        (
+            static_nsstring(NSPasteboardTypeRTF),
+            static_nsstring(NSPasteboardTypeTIFF),
+            static_nsstring(NSPasteboardTypeString),
+            static_nsstring(NSPasteboardTypePNG),
+        )
+    };
+    pb.clear_contents();
+    pb.set_data_for_type(Some(&NSData::with_bytes(RTF.as_bytes())), &ty_rtf);
     let rtf_only = read(&pb, true).unwrap();
     assert_eq!(
         rtf_only.text(),
@@ -77,11 +80,8 @@ fn every_form_round_trips_in_one_change() {
     assert!(rtf_only.html().unwrap().contains("bold"));
 
     let tiff = tiff_of(&png_2x3());
-    // SAFETY: `pb` is a live retained `NSPasteboard`, the `NSData` is valid, and `NSPasteboardTypeTIFF` is an immutable static.
-    unsafe {
-        pb.clearContents();
-        pb.setData_forType(Some(&NSData::with_bytes(&tiff)), NSPasteboardTypeTIFF);
-    }
+    pb.clear_contents();
+    pb.set_data_for_type(Some(&NSData::with_bytes(&tiff)), &ty_tiff);
     assert_eq!(
         read(&pb, true).unwrap().image().map(ClipboardImage::size),
         Some((2, 3)),
@@ -91,12 +91,9 @@ fn every_form_round_trips_in_one_change() {
         read(&pb, false).is_none(),
         "an image is read only when asked for"
     );
-    // SAFETY: `pb` is a live retained `NSPasteboard`, the `NSString`/`NSData` values are valid, and the type constants are immutable statics.
-    unsafe {
-        pb.clearContents();
-        pb.setString_forType(&NSString::from_str("shot.png"), NSPasteboardTypeString);
-        pb.setData_forType(Some(&NSData::with_bytes(&png_2x3())), NSPasteboardTypePNG);
-    }
+    pb.clear_contents();
+    pb.set_string_for_type(&NSString::from_str("shot.png"), &ty_string);
+    pb.set_data_for_type(Some(&NSData::with_bytes(&png_2x3())), &ty_png);
     let both = read(&pb, true).unwrap();
     assert_eq!(
         (both.text(), both.image().map(|i| i.png().to_vec())),
@@ -112,27 +109,36 @@ fn images_and_files_are_written_for_other_apps() {
     let Some(pb) = test_pasteboard::unique() else {
         return;
     };
-    let before = pb.changeCount();
+    let before = pb.change_count();
     let image = ClipboardImage::from_png(png_2x3()).unwrap();
     write(&pb, &ClipboardContent::default().with_image(image.clone())).unwrap();
-    assert_eq!(pb.changeCount(), before + 1);
-    // SAFETY: `pb` is a live retained `NSPasteboard` and the pasteboard type constants are immutable AppKit statics.
-    unsafe {
-        assert_eq!(
-            pb.dataForType(NSPasteboardTypePNG).map(|d| d.to_vec()),
-            Some(png_2x3())
-        );
-        assert_eq!(
-            pb.dataForType(NSPasteboardTypeTIFF)
-                .and_then(|d| tiff_to_png(d.as_bytes_unchecked()))
-                .map(|i| i.size()),
-            Some((2, 3))
-        );
-        assert!(
-            pb.stringForType(NSPasteboardTypeString).is_none(),
-            "an empty text isn't written beside the image"
-        );
-    }
+    assert_eq!(pb.change_count(), before + 1);
+    // SAFETY: `NSPasteboardType{PNG,TIFF,String,FileURL}` are immutable AppKit statics.
+    let (ty_png, ty_tiff, ty_string, ty_file_url) = unsafe {
+        (
+            static_nsstring(NSPasteboardTypePNG),
+            static_nsstring(NSPasteboardTypeTIFF),
+            static_nsstring(NSPasteboardTypeString),
+            static_nsstring(NSPasteboardTypeFileURL),
+        )
+    };
+    assert_eq!(
+        pb.data_for_type(&ty_png).map(|d| d.to_vec()),
+        Some(png_2x3())
+    );
+    assert_eq!(
+        pb.data_for_type(&ty_tiff)
+            .and_then(|d| {
+                // SAFETY: `d` is alive and unmutated while `tiff_to_png` reads it.
+                tiff_to_png(unsafe { d.as_bytes() })
+            })
+            .map(|i| i.size()),
+        Some((2, 3))
+    );
+    assert!(
+        pb.string_for_type(&ty_string).is_none(),
+        "an empty text isn't written beside the image"
+    );
     assert_eq!(
         read(&pb, true).unwrap(),
         ClipboardContent::default().with_image(image),
@@ -150,20 +156,12 @@ fn images_and_files_are_written_for_other_apps() {
             .with_files(files.clone()),
     )
     .unwrap();
-    let items = pb.pasteboardItems().unwrap();
-    assert_eq!(items.count(), 2, "one item per file");
-    // SAFETY: `items.count() == 2` was asserted above, so index 1 is in bounds, and `NSPasteboardTypeFileURL` is an immutable static.
-    let url = unsafe {
-        items
-            .objectAtIndex(1)
-            .stringForType(NSPasteboardTypeFileURL)
-    }
-    .unwrap()
-    .to_string();
+    let items = array_pasteboard_items(&pb);
+    assert_eq!(items.len(), 2, "one item per file");
+    let url = items[1].string_for_type(&ty_file_url).unwrap().to_string();
     assert_eq!(url, "file:///fixtures/b%20c.png");
-    // SAFETY: `items.count() == 2` was asserted above, so index 1 is in bounds, and `NSPasteboardTypeString` is an immutable static.
     assert!(
-        unsafe { items.objectAtIndex(1).stringForType(NSPasteboardTypeString) }.is_none(),
+        items[1].string_for_type(&ty_string).is_none(),
         "other forms ride on the first item"
     );
     let back = read(&pb, true).unwrap();
@@ -193,10 +191,10 @@ fn parallel_clipboard_boards_do_not_collide() {
                     let content = ClipboardContent::new(text.clone());
                     start.wait();
                     let pb = test_pasteboard::unique().expect("pasteboard available");
-                    let before = pb.changeCount();
+                    let before = pb.change_count();
                     write(&pb, &content).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(1));
-                    assert_eq!(pb.changeCount(), before + 1);
+                    assert_eq!(pb.change_count(), before + 1);
                     assert_eq!(
                         read(&pb, false).as_ref().map(ClipboardContent::text),
                         Some(text.as_str())
@@ -332,12 +330,11 @@ fn jpeg_heic_gif_only_pasteboards_decode_to_png() {
     }
 
     // PNG takes priority over JPEG when both are offered, passing through untouched.
-    pb.clearContents();
-    // SAFETY: `pb` is a live `NSPasteboard` and `NSPasteboardTypePNG` is an immutable AppKit static.
-    unsafe {
-        assert!(pb.setData_forType(Some(&NSData::with_bytes(&png)), NSPasteboardTypePNG));
-    }
-    assert!(pb.setData_forType(
+    // SAFETY: `NSPasteboardTypePNG` is an immutable AppKit static.
+    let ty_png = unsafe { static_nsstring(NSPasteboardTypePNG) };
+    pb.clear_contents();
+    assert!(pb.set_data_for_type(Some(&NSData::with_bytes(&png)), &ty_png));
+    assert!(pb.set_data_for_type(
         Some(&NSData::with_bytes(&jpeg)),
         &NSString::from_str("public.jpeg")
     ));
@@ -384,11 +381,10 @@ fn exif_orientation_rotates_jpeg_and_tiff_upright() {
         image_source_primary(&tiff_rot6).map(|(_, _, sz)| sz),
         Some((16, 8))
     );
-    pb.clearContents();
-    // SAFETY: `pb` is a live `NSPasteboard` and `NSPasteboardTypeTIFF` is an immutable AppKit static.
-    unsafe {
-        assert!(pb.setData_forType(Some(&NSData::with_bytes(&tiff_rot6)), NSPasteboardTypeTIFF));
-    }
+    // SAFETY: `NSPasteboardTypeTIFF` is an immutable AppKit static.
+    let ty_tiff = unsafe { static_nsstring(NSPasteboardTypeTIFF) };
+    pb.clear_contents();
+    assert!(pb.set_data_for_type(Some(&NSData::with_bytes(&tiff_rot6)), &ty_tiff));
     let upright_tiff = read_image(&pb).expect("rotated TIFF decodes");
     assert_eq!(
         upright_tiff.size(),
@@ -485,7 +481,7 @@ fn read_all_preserves_offered_types_for_custom_and_undecoded_pasteboards() {
     assert!(!bad_png.has_plain());
     assert!(bad_png.offered_types().iter().any(|t| t == MIME_PNG));
 
-    pb.clearContents();
+    pb.clear_contents();
     assert!(read(&pb, true).is_none(), "cleared pasteboard returns None");
 }
 
@@ -520,22 +516,26 @@ fn web_urls_write_public_url_and_url_name_and_round_trip() {
         .with_url_and_title("https://example.com/docs", "Example Docs");
     write(&pb, &content).unwrap();
 
-    // SAFETY: `pb` is a live private `NSPasteboard` and AppKit type constants are immutable statics.
-    unsafe {
-        assert_eq!(
-            pb.stringForType(NSPasteboardTypeURL).map(|s| s.to_string()),
-            Some("https://example.com/docs".to_owned()),
-        );
-        assert_eq!(
-            pb.stringForType(&NSString::from_str(UTI_URL_NAME))
-                .map(|s| s.to_string()),
-            Some("Example Docs".to_owned()),
-        );
-        assert_eq!(
-            pb.stringForType(NSPasteboardTypeString).map(|s| s.to_string()),
-            Some("https://example.com/docs".to_owned()),
-        );
-    }
+    // SAFETY: `NSPasteboardTypeURL` and `NSPasteboardTypeString` are immutable AppKit statics.
+    let (ty_url, ty_string) = unsafe {
+        (
+            static_nsstring(NSPasteboardTypeURL),
+            static_nsstring(NSPasteboardTypeString),
+        )
+    };
+    assert_eq!(
+        pb.string_for_type(&ty_url).map(|s| s.to_string()),
+        Some("https://example.com/docs".to_owned()),
+    );
+    assert_eq!(
+        pb.string_for_type(&NSString::from_str(UTI_URL_NAME))
+            .map(|s| s.to_string()),
+        Some("Example Docs".to_owned()),
+    );
+    assert_eq!(
+        pb.string_for_type(&ty_string).map(|s| s.to_string()),
+        Some("https://example.com/docs".to_owned()),
+    );
     assert!(available_formats(&pb).iter().any(|t| t == MIME_URI_LIST));
     assert_eq!(
         read_format(&pb, MIME_URI_LIST).as_deref(),
@@ -551,19 +551,16 @@ fn web_urls_write_public_url_and_url_name_and_round_trip() {
     // without putting a literal "text/uri-list" type on the macOS pasteboard.
     let offer = ClipboardOffer::new().mime(MIME_URI_LIST, b"https://example.com/from-offer\r\n".to_vec());
     write_offer(&pb, &offer).unwrap();
-    // SAFETY: `pb` is a live private `NSPasteboard` and AppKit type constants are immutable statics.
-    unsafe {
-        assert_eq!(
-            pb.stringForType(NSPasteboardTypeURL).map(|s| s.to_string()),
-            Some("https://example.com/from-offer".to_owned()),
-        );
-        assert_eq!(
-            pb.stringForType(NSPasteboardTypeString).map(|s| s.to_string()),
-            Some("https://example.com/from-offer".to_owned()),
-        );
-    }
+    assert_eq!(
+        pb.string_for_type(&ty_url).map(|s| s.to_string()),
+        Some("https://example.com/from-offer".to_owned()),
+    );
+    assert_eq!(
+        pb.string_for_type(&ty_string).map(|s| s.to_string()),
+        Some("https://example.com/from-offer".to_owned()),
+    );
     assert!(
-        pb.dataForType(&NSString::from_str(MIME_URI_LIST)).is_none(),
+        pb.data_for_type(&NSString::from_str(MIME_URI_LIST)).is_none(),
         "macOS pasteboard should use public.url rather than literal text/uri-list"
     );
     let back_offer = read(&pb, true).expect("offer URL round-trip");

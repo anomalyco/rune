@@ -2486,17 +2486,13 @@ version = "0.1.0"
 name = "rune-transfer"
 version = "0.0.1"
 dependencies = [
- "block2",
  "js-sys",
  "libc",
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-foundation",
  "rune-codecs",
  "rune-core",
  "rune-edit",
  "rune-image",
+ "rune-objc",
  "rune-win32",
  "serde_json",
  "wasm-bindgen",

@@ -21,54 +21,76 @@ use self::escape::{install_escape_monitor, primary_mouse_button_down, reset_esca
 use self::pasteboard::dragging_writers;
 use self::session::{Done, Ivars, LIVE, SessionPhase, Source, mask, report};
 use super::{DragImage, DragOutStart, DragOutcome, path_text};
-use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, msg_send,
-    rc::Retained,
-    runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
-    sel,
+use rune_objc::app_kit::{
+    NSApplication, NSDraggingFormation, NSDraggingItem, NSEvent, NSEventModifierFlags,
+    NSEventType, NSGraphicsContext, NSImage, NSView, NSWindow, NSWorkspace,
 };
-use objc2_app_kit::{
-    NSApplication, NSDraggingFormation, NSDraggingItem, NSEvent, NSEventModifierFlags, NSEventType,
-    NSImage, NSPasteboardType, NSView, NSWindow,
+use rune_objc::foundation::{NSArray, NSData, NSThread};
+use rune_objc::{
+    AnyObject, BOOL, NSInteger, NSPoint, NSRect, NSSize, NSString, Retained, class,
+    from_objc_bool, msg_send, sel,
 };
-use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
+use std::ptr;
 use std::sync::{Arc, atomic::AtomicBool};
 
-pub(self) type Muted = Vec<(Retained<NSWindow>, Retained<NSArray<NSPasteboardType>>)>;
+pub(self) type Muted = Vec<(Retained<NSWindow>, Retained<NSArray>)>;
 
 /// winit's windows accept any file drag and answer Copy whatever the source offers, ignoring an
 /// empty mask, so a drag let go over the app would end Copied without sliding back (and hand
 /// the app its own file). The app's drop-taking windows stop taking drops for the session.
-fn mute(mtm: MainThreadMarker) -> Muted {
-    let winit_types =
-        || NSArray::from_retained_slice(&[NSString::from_str("NSFilenamesPboardType")]);
-    // SAFETY: window and delegate calls on the main thread. NSWindow answers
-    // `registeredDraggedTypes` like NSView, though only NSView declares it; without it, the
-    // types are winit's.
-    unsafe {
-        NSApplication::sharedApplication(mtm)
-            .windows()
-            .into_iter()
-            .filter(|w| {
-                w.delegate()
-                    .is_some_and(|d| d.respondsToSelector(sel!(draggingEntered:)))
+fn mute() -> Muted {
+    let winit_types = || {
+        let ty = NSString::from_str("NSFilenamesPboardType");
+        // SAFETY: `ty` is a live `NSString` retained by the new `NSArray`.
+        unsafe { NSArray::from_ptrs(&[ty.as_objc_ptr()]) }
+    };
+    // SAFETY: caller (`begin_in`) verified the macOS main thread.
+    let app = unsafe { NSApplication::shared_application() };
+    let win_cls = class!(NSWindow);
+    app.windows()
+        .to_vec()
+        .into_iter()
+        .filter_map(|obj| {
+            // SAFETY: `obj` is a live element of `NSApplication.windows`.
+            let is_win: BOOL = unsafe { msg_send![&obj, isKindOfClass: ptr::from_ref(win_cls)] };
+            from_objc_bool(is_win).then(|| {
+                // SAFETY: verified `isKindOfClass: NSWindow` above.
+                unsafe { obj.cast::<NSWindow>() }
             })
-            .filter_map(|w| {
-                let types: Retained<NSArray<NSPasteboardType>> =
-                    if w.respondsToSelector(sel!(registeredDraggedTypes)) {
-                        msg_send![&*w, registeredDraggedTypes]
-                    } else {
-                        winit_types()
-                    };
-                if types.is_empty() {
-                    return None;
+        })
+        .filter(|w| {
+            w.delegate().is_some_and(|d| {
+                // SAFETY: `d` is a live window delegate object on the main thread.
+                let ok: BOOL =
+                    unsafe { msg_send![&d, respondsToSelector: sel!(draggingEntered:)] };
+                from_objc_bool(ok)
+            })
+        })
+        .filter_map(|w| {
+            // `NSWindow` answers `registeredDraggedTypes` like `NSView`, though only `NSView`
+            // declares it; without it, the types are winit's.
+            let types = if w.responds_to_selector(sel!(registeredDraggedTypes)) {
+                // SAFETY: verified above that `w` responds to `registeredDraggedTypes`, which
+                // returns an autoreleased `NSArray<NSPasteboardType> *` or nil.
+                unsafe {
+                    let raw: *mut NSArray = msg_send![&w, registeredDraggedTypes];
+                    Retained::retain_raw(raw)
                 }
-                w.unregisterDraggedTypes();
-                Some((w, types))
-            })
-            .collect()
-    }
+                .unwrap_or_else(winit_types)
+            } else {
+                winit_types()
+            };
+            if types.is_empty() {
+                return None;
+            }
+            // SAFETY: `w` is a live `NSWindow` on the main thread.
+            unsafe {
+                let (): () = msg_send![&w, unregisterDraggedTypes];
+            }
+            Some((w, types))
+        })
+        .collect()
 }
 
 /// Gives the windows back exactly the drag types they had.
@@ -76,7 +98,11 @@ pub(self) fn unmute(windows: Muted) {
     // `muted` is only filled on the main thread, and its owner, a main-thread-only source,
     // drops there.
     for (w, types) in windows {
-        w.registerForDraggedTypes(&types);
+        // SAFETY: `w` is a live `NSWindow` on the main thread and `types` is the `NSArray` of
+        // `NSPasteboardType` (`NSString`) values captured in `mute`.
+        unsafe {
+            let (): () = msg_send![&w, registerForDraggedTypes: types.as_ptr()];
+        }
     }
 }
 
@@ -97,76 +123,78 @@ pub fn begin_in(
         previous.ivars().cancel_stale();
     }
     reset_escape_state();
-    let Some(mtm) = MainThreadMarker::new() else {
+    if !NSThread::is_main_thread() {
         return report(done, DragOutcome::Cancelled);
-    };
+    }
     let Some(view) = content_view() else {
         return report(done, DragOutcome::Cancelled);
     };
-    let Some(event) = drag_event(mtm, &view) else {
+    let Some(event) = drag_event(&view) else {
         return report(done, DragOutcome::Cancelled);
     };
-    // SAFETY: AppKit calls on the main thread with live objects; the source outlives the
-    // session through LIVE.
-    unsafe {
-        let (image, frame) = image_and_frame(&start, picture.as_ref());
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let writers = dragging_writers(&start, &cancelled);
-        if writers.is_empty() {
-            return report(done, DragOutcome::Cancelled);
-        }
-        let dragging: Vec<Retained<NSDraggingItem>> = writers
-            .iter()
-            .enumerate()
-            .map(|(i, writer)| {
-                let d =
-                    NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &**writer);
-                // Extra files trail a little behind the first, as Finder stacks them.
-                let offset = (i.min(4) as f64) * 3.0;
-                let f = NSRect::new(
-                    NSPoint::new(frame.origin.x + offset, frame.origin.y + offset),
-                    frame.size,
-                );
-                d.setDraggingFrame_contents(f, image.as_deref().map(|i| &**i as &AnyObject));
-                d
-            })
-            .collect();
-        // A drag the app's windows take leaves their drop registration alone.
-        let within_app = start.item.drops_within_app();
-        let muted = if within_app { Muted::new() } else { mute(mtm) };
-        let monitor = install_escape_monitor();
-        let source = Source::new(
-            mtm,
-            Ivars {
-                done: RefCell::new(Some(done)),
-                mask: Cell::new(mask(&start.item)),
-                within_app: Cell::new(within_app),
-                muted: RefCell::new(muted),
-                phase: Cell::new(SessionPhase::Active),
-                cancelled,
-                monitor: RefCell::new(monitor),
-            },
-        );
-        LIVE.with(|live| *live.borrow_mut() = Some(source.clone()));
-        let session = view.beginDraggingSessionWithItems_event_source(
-            &NSArray::from_retained_slice(&dragging),
-            &event,
-            ProtocolObject::from_ref(&*source),
-        );
-        // A drop nowhere or Escape cancel slides the image back over the element.
-        session.setAnimatesToStartingPositionsOnCancelOrFail(true);
-        session.setDraggingFormation(NSDraggingFormation::None);
+    let (image, frame) = image_and_frame(&start, picture.as_ref());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let writers = dragging_writers(&start, &cancelled);
+    if writers.is_empty() {
+        return report(done, DragOutcome::Cancelled);
     }
+    let dragging: Vec<Retained<NSDraggingItem>> = writers
+        .iter()
+        .enumerate()
+        .map(|(i, writer)| {
+            // SAFETY: each `writer` is an `NSPasteboardItem` or `NSFilePromiseProvider` conforming
+            // to `NSPasteboardWriting`.
+            let d = unsafe { NSDraggingItem::with_pasteboard_writer(writer) };
+            // Extra files trail a little behind the first, as Finder stacks them.
+            let offset = (i.min(4) as f64) * 3.0;
+            let f = NSRect::new(
+                NSPoint::new(frame.origin.x + offset, frame.origin.y + offset),
+                frame.size,
+            );
+            let contents = image.as_deref().map(NSImage::as_any_object);
+            // SAFETY: `contents` is `None` or a live `NSImage` borrowed as `&AnyObject`.
+            unsafe { d.set_dragging_frame(f, contents) };
+            d
+        })
+        .collect();
+    // A drag the app's windows take leaves their drop registration alone.
+    let within_app = start.item.drops_within_app();
+    let muted = if within_app { Muted::new() } else { mute() };
+    let monitor = install_escape_monitor();
+    let source = Source::new(Ivars {
+        done: RefCell::new(Some(done)),
+        mask: Cell::new(mask(&start.item)),
+        within_app: Cell::new(within_app),
+        muted: RefCell::new(muted),
+        phase: Cell::new(SessionPhase::Active),
+        cancelled,
+        monitor: RefCell::new(monitor),
+    });
+    LIVE.with(|live| *live.borrow_mut() = Some(source.clone()));
+    let dragging_ptrs: Vec<*const AnyObject> = dragging
+        .iter()
+        .map(|d| d.as_objc_ptr().cast_const())
+        .collect();
+    // SAFETY: AppKit calls on the main thread with live `NSDraggingItem`s, `NSEvent`, and a
+    // `Source` implementing `NSDraggingSource` that outlives the session through `LIVE`.
+    let session = unsafe {
+        let items = NSArray::from_ptrs(&dragging_ptrs);
+        view.begin_dragging_session(&items, &event, source.as_any_object())
+    };
+    // A drop nowhere or Escape cancel slides the image back over the element.
+    session.set_animates_to_starting_positions_on_cancel_or_fail(true);
+    session.set_dragging_formation(NSDraggingFormation::None);
 }
 
 /// The mouse event the session starts from: the event being dispatched when it's a left-button
 /// press or drag, else one synthesised at the pointer (an overlay's polled pointer runs outside
 /// event dispatch).
-fn drag_event(mtm: MainThreadMarker, view: &NSView) -> Option<Retained<NSEvent>> {
-    let current = NSApplication::sharedApplication(mtm).currentEvent();
+fn drag_event(view: &NSView) -> Option<Retained<NSEvent>> {
+    // SAFETY: caller (`begin_in`) verified the macOS main thread.
+    let current = unsafe { NSApplication::shared_application() }.current_event();
     if let Some(event) = &current
         && matches!(
-            event.r#type(),
+            event.event_type(),
             NSEventType::LeftMouseDragged | NSEventType::LeftMouseDown
         )
     {
@@ -177,19 +205,32 @@ fn drag_event(mtm: MainThreadMarker, view: &NSView) -> Option<Retained<NSEvent>>
         return None;
     }
     let window = view.window()?;
-    let at = window.mouseLocationOutsideOfEventStream();
+    // SAFETY: `window` is a live `NSWindow` on the main thread.
+    let at: NSPoint = unsafe { msg_send![&window, mouseLocationOutsideOfEventStream] };
     let time = current.as_ref().map_or(0.0, |e| e.timestamp());
-    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-        NSEventType::LeftMouseDragged,
-        at,
-        NSEventModifierFlags::empty(),
-        time,
-        window.windowNumber(),
-        None,
-        0,
-        1,
-        1.0,
-    )
+    let ctx: *const NSGraphicsContext = ptr::null();
+    let event_number: NSInteger = 0;
+    let click_count: NSInteger = 1;
+    let pressure: f32 = 1.0;
+    // SAFETY: all 9 arguments match AppKit's `mouseEventWithType:location:modifierFlags:timestamp:
+    // windowNumber:context:eventNumber:clickCount:pressure:` ABI, returning an autoreleased
+    // `NSEvent *` or nil.
+    let raw: *mut NSEvent = unsafe {
+        msg_send![
+            class!(NSEvent),
+            mouseEventWithType: NSEventType::LeftMouseDragged,
+            location: at,
+            modifierFlags: NSEventModifierFlags::empty(),
+            timestamp: time,
+            windowNumber: window.window_number(),
+            context: ctx,
+            eventNumber: event_number,
+            clickCount: click_count,
+            pressure: pressure
+        ]
+    };
+    // SAFETY: `raw` is null or a valid autoreleased `NSEvent *`; retain before returning.
+    unsafe { Retained::retain_raw(raw) }
 }
 
 /// The drag image and where it starts, in the view's (flipped, top-left) points.
@@ -197,57 +238,61 @@ fn image_and_frame(
     start: &DragOutStart,
     picture: Option<&DragImage>,
 ) -> (Option<Retained<NSImage>>, NSRect) {
-    // SAFETY: NSImage and NSWorkspace calls on the main thread (`begin`'s only caller context).
-    unsafe {
-        let [x, y, w, h] = start.rect;
-        let image = picture.and_then(|p| {
-            let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(p.png_data()))?;
-            let natural = image.size();
-            let [fx, fy, fw, fh] = p.frame(
-                start.bounds,
-                start.press,
-                (natural.width as f32, natural.height as f32),
-            );
-            // The frame's size scales the picture; setting it on the image too keeps a
-            // high-resolution snapshot at its point size.
-            image.setSize(NSSize::new(fw as f64, fh as f64));
-            Some((
-                image,
-                NSRect::new(
-                    NSPoint::new(fx as f64, fy as f64),
-                    NSSize::new(fw as f64, fh as f64),
-                ),
-            ))
-        });
-        if let Some((image, frame)) = image {
-            return (Some(image), frame);
+    let [x, y, w, h] = start.rect;
+    let image = picture.and_then(|p| {
+        let image = NSImage::with_data(&NSData::with_bytes(p.png_data()))?;
+        let natural = image.size();
+        let [fx, fy, fw, fh] = p.frame(
+            start.bounds,
+            start.press,
+            (natural.width as f32, natural.height as f32),
+        );
+        // The frame's size scales the picture; setting it on the image too keeps a
+        // high-resolution snapshot at its point size.
+        // SAFETY: `image` is a live `NSImage`; `setSize:` takes `NSSize` and returns `void`.
+        unsafe {
+            let (): () = msg_send![&image, setSize: NSSize::new(fw as f64, fh as f64)];
         }
-        // No picture: the first file's Finder icon, else the element's outline only.
-        let icon = start.item.paths().first().map(|path| {
-            let workspace: Retained<AnyObject> =
-                msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
-            let icon: Retained<NSImage> = msg_send![
-                &workspace,
-                iconForFile: &*NSString::from_str(&path_text(path))
-            ];
-            icon.setSize(NSSize::new(64.0, 64.0));
-            icon
-        });
-        match icon {
-            Some(icon) => (
-                Some(icon),
-                NSRect::new(
-                    NSPoint::new(start.press.0 as f64 - 32.0, start.press.1 as f64 - 32.0),
-                    NSSize::new(64.0, 64.0),
-                ),
+        Some((
+            image,
+            NSRect::new(
+                NSPoint::new(fx as f64, fy as f64),
+                NSSize::new(fw as f64, fh as f64),
             ),
-            None => (
-                None,
-                NSRect::new(
-                    NSPoint::new(x as f64, y as f64),
-                    NSSize::new(w.max(1.0) as f64, h.max(1.0) as f64),
-                ),
-            ),
+        ))
+    });
+    if let Some((image, frame)) = image {
+        return (Some(image), frame);
+    }
+    // No picture: the first file's Finder icon, else the element's outline only.
+    let icon = start.item.paths().first().and_then(|path| {
+        let workspace = NSWorkspace::shared_workspace();
+        let file = NSString::from_str(&path_text(path));
+        // SAFETY: `workspace` is a live `NSWorkspace`; `iconForFile:` returns an autoreleased
+        // `NSImage *` or nil for the given file path.
+        let raw: *mut NSImage = unsafe { msg_send![&workspace, iconForFile: file.as_objc_ptr()] };
+        // SAFETY: `raw` is null or a valid `NSImage` instance; retain before sizing.
+        let icon = unsafe { Retained::retain_raw(raw) }?;
+        // SAFETY: `icon` is a live `NSImage`; `setSize:` takes `NSSize` and returns `void`.
+        unsafe {
+            let (): () = msg_send![&icon, setSize: NSSize::new(64.0, 64.0)];
         }
+        Some(icon)
+    });
+    match icon {
+        Some(icon) => (
+            Some(icon),
+            NSRect::new(
+                NSPoint::new(start.press.0 as f64 - 32.0, start.press.1 as f64 - 32.0),
+                NSSize::new(64.0, 64.0),
+            ),
+        ),
+        None => (
+            None,
+            NSRect::new(
+                NSPoint::new(x as f64, y as f64),
+                NSSize::new(w.max(1.0) as f64, h.max(1.0) as f64),
+            ),
+        ),
     }
 }
