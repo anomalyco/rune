@@ -631,6 +631,8 @@ fn atan_sinh_cross_and_derivatives_enforce_types_and_fragment_stage() {
     ];
     let ok = r#"
 enable f16;
+const V = vec3(1, 0, 0);
+const CV: vec3<f32> = cross(V, V);
 fn frag_helper(d: f32) -> f32 {
     return max(fwidth(d), dpdxFine(d));
 }
@@ -651,10 +653,14 @@ fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let c0: vec3<f32> = cross(vec3(1, 0, 0), vec3(0, 1, 0));
     let c1: vec3<f16> = cross(vec3h(1.0h, 0.0h, 0.0h), vec3(0, 1, 0));
     let c2: vec3<f16> = cross(vec3(1.0, 0.0, 0.0), vec3h(0.0h, 1.0h, 0.0h));
+    const LV = vec3(0, 1, 0);
+    let c3: vec3<f32> = cross(V, LV) + CV;
+    let c4: vec3<f16> = cross(V, vec3h(0.0h, 1.0h, 0.0h));
+    let an = atan(~1) + sinh(~1) + dpdx(~1) + atan(V).x + dpdx(V).y;
     let d0 = dpdx(1) + dpdy(1.0) + fwidth(uv.x) + frag_helper(uv.y);
     let d1 = dpdx(vec2(1, 2)) + dpdyFine(uv) + fwidthCoarse(uv);
     let d2 = dpdxCoarse(vec3f(0.0)) + fwidthFine(vec4f(0.0)).xyz;
-    return vec4<f32>(a + av.x + f32(ah) + c0.z + f32(c1.z + c2.z), d0 + d1.x, d1.y + d2.x, 1.0);
+    return vec4<f32>(a + av.x + f32(ah) + c0.z + f32(c1.z + c2.z), d0 + d1.x + c3.x + f32(c4.z) + an, d1.y + d2.x, 1.0);
 }
 @compute @workgroup_size(1)
 fn cs() {
@@ -664,6 +670,11 @@ fn cs() {
 "#;
     parse_and_validate_with_caps(ok, all)
         .expect("valid atan/sinh/cross, abstract args, and fragment-only/uncalled derivative helpers must pass");
+    parse_and_validate_with_caps(
+        "fn atan(x: f32) -> f32 { return x + 1.0; } fn dpdx(x: f32) -> f32 { return x; } @compute @workgroup_size(1) fn cs() { _ = atan(1.0) + dpdx(1.0); }",
+        all,
+    )
+    .expect("user-defined helpers may shadow atan/dpdx");
 
     for name in derivs {
         let vs_src = format!(
@@ -728,6 +739,11 @@ fn cs() {
         ("cross mixed f32 f16", "_ = cross(vec3f(1.0), vec3h(1.0h));"),
         ("cross mixed f16 f32", "_ = cross(vec3h(1.0h), vec3f(1.0));"),
         ("cross mixed i32 abs", "_ = cross(vec3i(1), vec3(0, 1, 0));"),
+        ("cross const vec3i", "const VI = vec3i(1, 0, 0); _ = cross(VI, VI);"),
+        ("cross typed const i32", "const VI: vec3<i32> = vec3(1, 0, 0); _ = cross(VI, VI);"),
+        ("cross typed const f32 vs f16", "const VF: vec3<f32> = vec3(1, 0, 0); _ = cross(VF, vec3h(0.0h, 1.0h, 0.0h));"),
+        ("cross shadowed abs vec const", "const V = vec3(1, 0, 0); { let V = vec3i(1, 0, 0); _ = cross(V, V); }"),
+        ("cross let-concretized abs vec const", "const V = vec3(1, 0, 0); let l = V; _ = cross(l, l);"),
         ("cross shape mismatch", "_ = cross(vec3f(1.0), vec2f(1.0));"),
         ("cross 1 arg", "_ = cross(vec3f(1.0));"),
         ("cross 3 args", "_ = cross(vec3f(1.0), vec3f(1.0), vec3f(1.0));"),

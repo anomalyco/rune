@@ -2,11 +2,56 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::Expr;
-use crate::wgsl::check::ops::operand_abstractness;
-use crate::wgsl::check::{ConstValue, Scalar, Type};
+use crate::wgsl::ast::{Expr, Module};
+use crate::wgsl::check::ops::{operand_abstractness_with_vecs, vec_abstractness};
+use crate::wgsl::check::{CheckCtx, ConstValue, Scalar, Type};
 use crate::wgsl::lexer::Span;
+
+thread_local! {
+    static PROBE_ABS_VECS: RefCell<Option<HashMap<String, (bool, bool)>>> = const { RefCell::new(None) };
+}
+
+struct ProbeGuard(Option<HashMap<String, (bool, bool)>>);
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        PROBE_ABS_VECS.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+/// Collects untyped module-level abstract vector `const` flags and exposes them to
+/// `BodyChecker::new_probe` while `f` (typically `resolve_const_types`) runs.
+pub(super) fn with_probe_abs_vecs<R>(
+    ast: &Module,
+    ctx: &CheckCtx,
+    f: impl FnOnce() -> R,
+) -> (HashMap<String, (bool, bool)>, R) {
+    let consts = |n: &str| ctx.consts.get(n).copied();
+    let mut map = HashMap::new();
+    for c in &ast.consts {
+        if c.ty.is_none() {
+            let flags = vec_abstractness(&consts, &|n| map.get(n).copied().unwrap_or((false, false)), &c.init);
+            if flags.0 || flags.1 {
+                map.insert(c.name.clone(), flags);
+            }
+        }
+    }
+    let prev = PROBE_ABS_VECS.with(|cell| cell.borrow_mut().replace(map));
+    let _guard = ProbeGuard(prev);
+    let res = f();
+    let map = PROBE_ABS_VECS.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+    (map, res)
+}
+
+pub(super) fn lookup_probe_abs_vec(name: &str) -> (bool, bool) {
+    PROBE_ABS_VECS.with(|cell| {
+        cell.borrow().as_ref().and_then(|m| m.get(name).copied()).unwrap_or((false, false))
+    })
+}
 
 fn sampled_scalar(ty: &Type) -> Option<Scalar> {
     match ty {
@@ -81,6 +126,7 @@ fn classify_float_operand(
     ty: &Type,
     expr: &Expr,
     consts: &dyn Fn(&str) -> Option<ConstValue>,
+    abs_vecs: &dyn Fn(&str) -> (bool, bool),
     allow_f16: bool,
 ) -> Option<(Option<u8>, Option<Scalar>)> {
     let (width, s) = match *ty {
@@ -88,7 +134,7 @@ fn classify_float_operand(
         Type::Vec(n, s) => (Some(n), s),
         _ => return None,
     };
-    let (_, is_abs_float) = operand_abstractness(ty, expr, consts);
+    let (_, is_abs_float) = operand_abstractness_with_vecs(ty, expr, consts, abs_vecs);
     if is_abs_float {
         return Some((width, None));
     }
@@ -104,6 +150,7 @@ pub(super) fn resolve_math_or_derivative_builtin(
     args: &[Expr],
     arg_tys: &[Type],
     consts: &dyn Fn(&str) -> Option<ConstValue>,
+    abs_vecs: &dyn Fn(&str) -> (bool, bool),
     span: Span,
 ) -> Result<Option<Type>, WgslError> {
     match callee {
@@ -114,7 +161,7 @@ pub(super) fn resolve_math_or_derivative_builtin(
                     format!("{callee}() expects 1 argument, got {}", arg_tys.len()),
                 ));
             }
-            let Some((width, concrete)) = classify_float_operand(&arg_tys[0], &args[0], consts, true) else {
+            let Some((width, concrete)) = classify_float_operand(&arg_tys[0], &args[0], consts, abs_vecs, true) else {
                 return Err(WgslError::at(
                     span,
                     format!(
@@ -134,8 +181,8 @@ pub(super) fn resolve_math_or_derivative_builtin(
                 ));
             }
             let (Some((Some(3), c0)), Some((Some(3), c1))) = (
-                classify_float_operand(&arg_tys[0], &args[0], consts, true),
-                classify_float_operand(&arg_tys[1], &args[1], consts, true),
+                classify_float_operand(&arg_tys[0], &args[0], consts, abs_vecs, true),
+                classify_float_operand(&arg_tys[1], &args[1], consts, abs_vecs, true),
             ) else {
                 return Err(WgslError::at(
                     span,
@@ -167,7 +214,7 @@ pub(super) fn resolve_math_or_derivative_builtin(
                     format!("{callee}() expects 1 argument, got {}", arg_tys.len()),
                 ));
             }
-            let Some((width, _)) = classify_float_operand(&arg_tys[0], &args[0], consts, false) else {
+            let Some((width, _)) = classify_float_operand(&arg_tys[0], &args[0], consts, abs_vecs, false) else {
                 return Err(WgslError::at(
                     span,
                     format!("{callee}() requires an f32 scalar or vector, got {:?}", arg_tys[0]),

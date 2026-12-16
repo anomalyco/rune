@@ -5,7 +5,7 @@
 use super::fn_emit::{FnCtx, LocalSlot};
 use super::*;
 use crate::wgsl::{WgslError, WgslStage};
-use crate::wgsl::ast::{Expr, TemplateArg, UnOp};
+use crate::wgsl::ast::{Expr, Literal, TemplateArg, UnOp};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
 #[path = "ops.rs"]
@@ -147,22 +147,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return self.emit_bitcast(template_args, &args[0]);
         }
 
-        // Builtin texture & math functions
-        if let Some(val) = self.emit_texture_call(callee, args)? {
-            return Ok(val);
-        }
-        if let Some(val) = self.emit_builtin_call(callee, args)? {
-            return Ok(val);
-        }
-
-        // User-defined helper function call
+        // User-defined helper function call (checked before builtins to match `check/body.rs`)
         if let Some((fn_id, ret_ty, param_tys)) = self.b.helper_fns.get(callee).cloned() {
             let mut arg_ids = Vec::with_capacity(args.len());
             for (a, pt) in args.iter().zip(&param_tys) {
                 if is_handle_type(pt) {
                     arg_ids.push(self.emit_handle_ptr(a)?);
                 } else {
-                    let v = self.emit_expr(a, Some(pt))?;
+                    let hint = (!is_float(pt) || accepts_f32_hint(a)).then_some(pt);
+                    let v = self.emit_expr(a, hint)?;
                     arg_ids.push(self.coerce(v, pt)?.id);
                 }
             }
@@ -173,6 +166,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             w.extend_from_slice(&arg_ids);
             push_inst(&mut self.body, OP_FUNCTION_CALL, &w);
             return Ok(Val { id, ty: ret_ty });
+        }
+
+        // Builtin texture & math functions
+        if let Some(val) = self.emit_texture_call(callee, args)? {
+            return Ok(val);
+        }
+        if let Some(val) = self.emit_builtin_call(callee, args)? {
+            return Ok(val);
         }
 
         Err(WgslError::msg(format!("SPIR-V: unsupported call '{callee}'")))
@@ -475,8 +476,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "dot" if args.len() == 2 => self.emit_dot(&args[0], &args[1])?,
             "cross" if args.len() == 2 => {
                 let v3f = Type::Vec(3, Scalar::F32);
-                let a = self.emit_expr(&args[0], Some(&v3f))?;
-                let b = self.emit_expr(&args[1], Some(&v3f))?;
+                let a = self.emit_expr(&args[0], None)?;
+                let b = self.emit_expr(&args[1], None)?;
                 if !matches!(a.ty, Type::Vec(3, s) if s != Scalar::Bool)
                     || !matches!(b.ty, Type::Vec(3, s) if s != Scalar::Bool)
                 {
@@ -504,7 +505,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             | "log" | "sqrt" | "inverseSqrt" | "normalize"
                 if args.len() == 1 =>
             {
-                let a = self.emit_expr(&args[0], Some(&f32_ty))?;
+                let a = self.emit_expr(&args[0], accepts_f32_hint(&args[0]).then_some(&f32_ty))?;
                 let is_half = self.is_logical_half_expr(&args[0], &a.ty);
                 let ok_shape = if callee == "normalize" {
                     matches!(a.ty, Type::Vec(_, s) if s != Scalar::Bool)
@@ -545,7 +546,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 if matches!(entry_stage(&self.cur_fn.attrs), Some(WgslStage::Vertex | WgslStage::Compute)) {
                     return Err(WgslError::msg(format!("SPIR-V: {callee}() is only valid in fragment shaders")));
                 }
-                let a = self.emit_expr(&args[0], Some(&f32_ty))?;
+                let a = self.emit_expr(&args[0], accepts_f32_hint(&args[0]).then_some(&f32_ty))?;
                 if self.is_logical_half_expr(&args[0], &a.ty) {
                     return Err(WgslError::msg(format!("SPIR-V: {callee}() does not support f16 operands")));
                 }
@@ -721,6 +722,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "SPIR-V: texture/sampler argument must be a resource variable or parameter",
         ))
     }
+}
+
+fn accepts_f32_hint(mut expr: &Expr) -> bool {
+    while let Expr::Unary { op: UnOp::Neg, expr: inner } = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Lit(Literal::Int(_, None)))
 }
 
 fn maybe_half_ty(ty: Type, is_half: bool) -> Type {

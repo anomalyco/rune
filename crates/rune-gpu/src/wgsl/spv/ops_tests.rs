@@ -14,8 +14,8 @@ use super::super::{
     OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE, OP_DOT, OP_EXT_INST,
     OP_F_ADD, OP_F_DIV, OP_F_MUL, OP_F_NEGATE, OP_F_ORD_EQUAL, OP_F_ORD_GREATER_THAN,
     OP_F_ORD_GREATER_THAN_EQUAL, OP_F_ORD_LESS_THAN, OP_F_ORD_LESS_THAN_EQUAL, OP_F_REM, OP_F_SUB,
-    OP_F_UNORD_NOT_EQUAL, OP_FUNCTION_PARAMETER, OP_I_ADD, OP_I_EQUAL, OP_I_MUL, OP_I_NOT_EQUAL,
-    OP_I_SUB, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_S_DIV, OP_S_GREATER_THAN,
+    OP_F_UNORD_NOT_EQUAL, OP_FUNCTION_CALL, OP_FUNCTION_PARAMETER, OP_I_ADD, OP_I_EQUAL, OP_I_MUL, OP_I_NOT_EQUAL,
+    OP_I_SUB, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_NOT, OP_S_DIV, OP_S_GREATER_THAN,
     OP_S_GREATER_THAN_EQUAL, OP_S_LESS_THAN, OP_S_LESS_THAN_EQUAL, OP_S_NEGATE, OP_S_REM,
     OP_SELECT, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_BOOL,
     OP_TYPE_FLOAT, OP_TYPE_INT,
@@ -919,6 +919,14 @@ struct CrossIn { a: vec3<f32>, s: f32, b: vec3<f32>, _p0: f32, v2: vec2<f32>, _p
     assert_eq!(sinh_tys.iter().collect::<HashSet<_>>().len(), 4);
     assert_eq!((load_member.get(&crosses[0].0), load_member.get(&crosses[0].1)), (Some(&0), Some(&2)));
     verify_spirv_with_spirv_val("atan_sinh_and_cross", &spv);
+    let edge_spv = compile_to_spv("const V = vec3(1, 0, 0); const CV = cross(V, V); @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(atan(~1) + sinh(~1) + dpdx(~1) + cross(V, V).x + CV.y, 0.0, 0.0, 1.0); }", &SpvOptions::default()).expect("bitnot/const vec compile");
+    let (mut i32_t, mut nots, mut stofs) = (None, 0usize, 0usize);
+    for_each_spv_inst(&edge_spv, |op, inst| match op { OP_TYPE_INT if inst.len() >= 4 && inst[2] == 32 && inst[3] == 1 => i32_t = Some(inst[1]), OP_NOT if inst.len() >= 2 => { assert_eq!(Some(inst[1]), i32_t); nots += 1; } OP_CONVERT_S_TO_F => stofs += 1, _ => {} });
+    assert!(nots == 3 && stofs >= 3, "got ({nots}, {stofs})"); verify_spirv_with_spirv_val("atan_bitnot_and_const_vec", &edge_spv);
+    let shad_spv = compile_to_spv("fn atan(x: f32) -> f32 { return x + 1.0; } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(atan(1.0), 0.0, 0.0, 1.0); }", &SpvOptions::default()).expect("shadowed atan compiles");
+    let (mut calls, mut ga) = (0usize, 0usize);
+    for_each_spv_inst(&shad_spv, |op, inst| match op { OP_FUNCTION_CALL => calls += 1, OP_EXT_INST if inst.len() >= 6 && inst[3] == 1 && inst[4] == GLSL_ATAN => ga += 1, _ => {} });
+    assert_eq!((calls, ga), (1, 0)); verify_spirv_with_spirv_val("shadowed_atan", &shad_spv);
 }
 
 #[test]
