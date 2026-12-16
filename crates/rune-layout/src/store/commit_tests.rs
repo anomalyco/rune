@@ -1,0 +1,355 @@
+//! Unit tests for `LayoutStore` commit slot insertion and `MUTATED_BIT` tracking.
+
+use crate::prelude::*;
+use crate::{CompactCache, compute_leaf_layout};
+
+use super::slot::MUTATED_BIT;
+
+fn fixed_style(w: f32, h: f32) -> LayoutStyle {
+    let mut style = LayoutStyle::rune_base(FlexDirection::Row);
+    style.set_size(Size::new(length(w), length(h)));
+    style
+}
+
+fn zero_leaf(inp: LayoutInput, _ctx: Option<usize>, st: &LayoutStyle) -> LayoutOutput {
+    compute_leaf_layout(inp, st, |_, _| Size::ZERO)
+}
+
+#[test]
+fn warm_clean_insert_skips_mutated_bit_while_dirty_and_cold_set_it() {
+    let mut st = LayoutStore::new();
+    let parent_style = fixed_style(120.0, 40.0);
+    let leaf_style = fixed_style(60.0, 24.0);
+
+    // Cold inserts (`warm == None`) set `MUTATED_BIT` and enqueue `mutated_slots`.
+    st.begin_commit();
+    let cm = st.begin_children();
+    let (leaf, leaf_dirty) = st.sync_node(11, 1, leaf_style.clone(), None, false, cm, false);
+    assert!(leaf_dirty);
+    assert!(st.meta[leaf.0 as usize].has_mutated());
+    assert_ne!(st.meta[leaf.0 as usize].len_and_flags & MUTATED_BIT, 0);
+    assert!(st.mutated_slots.contains(&leaf.0));
+
+    let pm = st.begin_children();
+    st.push_child(leaf);
+    let (parent, parent_dirty) =
+        st.sync_node(10, 0, parent_style.clone(), None, false, pm, leaf_dirty);
+    assert!(parent_dirty);
+    st.finish_flatten();
+
+    st.compute_layout(parent, Size::MAX_CONTENT, zero_leaf);
+    let parent_snap = st.snapshot_parked_slot(parent);
+    let leaf_snap = st.snapshot_parked_slot(leaf);
+    assert!(!parent_snap.cache.is_empty());
+    assert!(!leaf_snap.cache.is_empty());
+
+    // Unmount and drain `mutated_slots` so the next splice reuses freed slots first.
+    st.begin_commit();
+    st.finish_flatten();
+    st.compact_if_sparse(|_, _| {});
+    assert_eq!(st.live_count(), 0);
+    assert_eq!(st.free.len(), 2);
+    assert!(st.mutated_slots.is_empty());
+
+    // Warm clean splice (`!dirty`) leaves `MUTATED_BIT` cleared and skips `mutated_slots` on
+    // both recycled free slots (`10`, `11`) and a freshly pushed slot (`20`).
+    st.clear_box_written();
+    st.begin_commit();
+    let mut warm_nodes = [(10u64, SlotId(0)), (11u64, SlotId(0))];
+    let (warm_parent, warm_dirty) = st.splice_parked_subtree(
+        &mut warm_nodes,
+        0,
+        &[parent_style.clone(), leaf_style.clone()],
+        &[],
+        &[1, 1],
+        &[1],
+        Some(&[parent_snap, leaf_snap]),
+        |n| n.0,
+        |n| n.1,
+        |n, id| n.1 = id,
+    );
+    assert!(!warm_dirty);
+    assert_eq!(warm_parent, warm_nodes[0].1);
+    assert!(st.free.is_empty());
+
+    let mut fresh_warm = [(20u64, SlotId(0))];
+    let (s20, fresh_dirty) = st.splice_parked_subtree(
+        &mut fresh_warm,
+        2,
+        &[leaf_style.clone()],
+        &[],
+        &[0],
+        &[],
+        Some(&[leaf_snap]),
+        |n| n.0,
+        |n| n.1,
+        |n, id| n.1 = id,
+    );
+    assert!(!fresh_dirty);
+    for slot in [warm_nodes[0].1, warm_nodes[1].1, s20] {
+        assert!(!st.meta[slot.0 as usize].has_mutated());
+        assert_eq!(st.meta[slot.0 as usize].len_and_flags & MUTATED_BIT, 0);
+        assert!(st.is_box_written(slot));
+    }
+    assert!(st.mutated_slots.is_empty());
+    st.finish_flatten();
+
+    // Without draining `mutated_slots`, clean warm slots remain reusable on the next commit.
+    st.begin_commit();
+    assert!(st.can_reuse(10, warm_nodes[0].1));
+    assert!(st.can_reuse(11, warm_nodes[1].1));
+    assert!(st.can_reuse(20, s20));
+
+    // Cold splice (`None`), empty warm cache (`41`), and warm parent with a dirty child (`40`)
+    // all stay dirty and set `MUTATED_BIT` / enqueue `mutated_slots`.
+    let mut cold_node = [(30u64, SlotId(0))];
+    let (s30, cold_dirty) = st.splice_parked_subtree(
+        &mut cold_node,
+        0,
+        &[leaf_style.clone()],
+        &[],
+        &[0],
+        &[],
+        None,
+        |n| n.0,
+        |n| n.1,
+        |n, id| n.1 = id,
+    );
+    assert!(cold_dirty);
+
+    let mut empty_leaf_snap = leaf_snap;
+    empty_leaf_snap.cache = CompactCache::new();
+    let mut dirty_nodes = [(40u64, SlotId(0)), (41u64, SlotId(0))];
+    let (s40, dirty_tree) = st.splice_parked_subtree(
+        &mut dirty_nodes,
+        1,
+        &[parent_style, leaf_style],
+        &[],
+        &[1, 1],
+        &[1],
+        Some(&[parent_snap, empty_leaf_snap]),
+        |n| n.0,
+        |n| n.1,
+        |n, id| n.1 = id,
+    );
+    let s41 = dirty_nodes[1].1;
+    assert!(dirty_tree);
+    assert_eq!(s40, dirty_nodes[0].1);
+
+    for slot in [s30, s40, s41] {
+        assert!(st.meta[slot.0 as usize].has_mutated());
+        assert!(st.mutated_slots.contains(&slot.0));
+    }
+    st.finish_flatten();
+
+    st.begin_commit();
+    assert!(!st.can_reuse(30, s30));
+    assert!(!st.can_reuse(40, s40));
+    assert!(!st.can_reuse(41, s41));
+    st.finish_flatten();
+}
+
+#[test]
+fn warm_clean_same_key_recycle_during_retry_marks_mutated_and_recomputes() {
+    let style_a = fixed_style(60.0, 24.0);
+    let style_b = fixed_style(140.0, 52.0);
+
+    // Build a clean warm snapshot for key 10 with different geometry.
+    let mut other = LayoutStore::new();
+    other.begin_commit();
+    let om = other.begin_children();
+    let (other_slot, _) = other.sync_node(10, 0, style_b.clone(), None, false, om, false);
+    other.finish_flatten();
+    other.compute_layout(other_slot, Size::MAX_CONTENT, zero_leaf);
+    let snap_b = other.snapshot_parked_slot(other_slot);
+    assert!(!snap_b.cache.is_empty());
+
+    // Committed frame: key 10 owns `orig_slot` with `style_a` (60x24).
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m0 = st.begin_children();
+    let (orig_slot, _) = st.sync_node(10, 0, style_a.clone(), None, false, m0, false);
+    st.finish_flatten();
+    st.compute_layout(orig_slot, Size::MAX_CONTENT, zero_leaf);
+    st.compact_if_sparse(|_, _| {});
+    assert!(!st.meta[orig_slot.0 as usize].has_mutated());
+
+    // Retry pass 1 (aborted, no `compact_if_sparse`): unmount key 10 so `orig_slot` enters `free`.
+    st.begin_commit();
+    st.finish_flatten();
+    assert_eq!(st.live_count(), 0);
+    assert_eq!(st.free, vec![orig_slot.0]);
+    assert!(st.mutated_slots.is_empty());
+
+    // Retry pass 2 (aborted, no `compact_if_sparse`): clean warm splice regains `(10, orig_slot)`
+    // with `style_b` (140x52). Because `orig_slot` was freed after the last drain, `MUTATED_BIT`
+    // must be set even though the warm cache itself is clean (`!warm_dirty`).
+    st.begin_commit();
+    let mut warm_b = [(10u64, SlotId(0))];
+    let (recycled, warm_dirty) = st.splice_parked_subtree(
+        &mut warm_b,
+        0,
+        &[style_b.clone()],
+        &[],
+        &[0],
+        &[],
+        Some(&[snap_b]),
+        |n| n.0,
+        |n| n.1,
+        |n, id| n.1 = id,
+    );
+    assert_eq!(recycled, orig_slot);
+    assert!(!warm_dirty);
+    assert!(st.meta[recycled.0 as usize].has_mutated());
+    assert_ne!(st.meta[recycled.0 as usize].len_and_flags & MUTATED_BIT, 0);
+    assert!(st.mutated_slots.contains(&recycled.0));
+    assert_eq!(st.box_layout(recycled).w, 140.0);
+    assert_eq!(st.box_layout(recycled).h, 52.0);
+    st.finish_flatten();
+
+    // Retry pass 3: caller still holding the committed `(10, orig_slot)` handle must be rejected
+    // by `can_reuse`, forcing reconciliation and recomputation back to `style_a` (60x24).
+    st.begin_commit();
+    assert!(!st.can_reuse(10, orig_slot));
+    let m3 = st.begin_children();
+    let (reconciled, reconciled_dirty) = st.sync_node(10, 0, style_a, None, false, m3, false);
+    assert_eq!(reconciled, orig_slot);
+    assert!(reconciled_dirty);
+    st.finish_flatten();
+    st.compute_layout(reconciled, Size::MAX_CONTENT, zero_leaf);
+    assert_eq!(st.last_computed_nodes(), 1);
+    assert_eq!(st.box_layout(reconciled).w, 60.0);
+    assert_eq!(st.box_layout(reconciled).h, 24.0);
+
+    // Committing (draining `mutated_slots`) restores `can_reuse` for the committed slot.
+    st.compact_if_sparse(|_, _| {});
+    assert!(st.mutated_slots.is_empty());
+    assert!(!st.meta[reconciled.0 as usize].has_mutated());
+    st.begin_commit();
+    assert!(st.can_reuse(10, reconciled));
+    st.reuse_slot(reconciled, 0);
+    st.finish_flatten();
+
+    // Mid-retry `trim_in_place` clearing `free` after an uncommitted unmount still protects the
+    // reclaimed slot index when re-pushed on the non-free-list path, then resets after drain.
+    st.begin_commit();
+    st.finish_flatten();
+    st.trim_in_place(false);
+    assert!(st.meta.is_empty());
+    assert!(st.free.is_empty());
+
+    st.begin_commit();
+    let mut repushed_b = [(10u64, SlotId(0))];
+    let (repushed, repushed_dirty) = st.splice_parked_subtree(
+        &mut repushed_b,
+        0,
+        &[style_b.clone()],
+        &[],
+        &[0],
+        &[],
+        Some(&[snap_b]),
+        |n| n.0,
+        |n| n.1,
+        |n, id| n.1 = id,
+    );
+    assert_eq!(repushed, orig_slot);
+    assert!(!repushed_dirty);
+    assert!(st.meta[repushed.0 as usize].has_mutated());
+    assert!(st.mutated_slots.contains(&repushed.0));
+    st.finish_flatten();
+
+    st.begin_commit();
+    assert!(!st.can_reuse(10, orig_slot));
+    st.finish_flatten();
+    st.compact_if_sparse(|_, _| {});
+
+    // After draining, clean warm splices skip `MUTATED_BIT` again.
+    st.begin_commit();
+    let mut clean_after_drain = [(20u64, SlotId(0))];
+    let (fresh, fresh_dirty) = st.splice_parked_subtree(
+        &mut clean_after_drain,
+        0,
+        &[style_b],
+        &[],
+        &[0],
+        &[],
+        Some(&[snap_b]),
+        |n| n.0,
+        |n| n.1,
+        |n, id| n.1 = id,
+    );
+    assert!(!fresh_dirty);
+    assert!(!st.meta[fresh.0 as usize].has_mutated());
+    assert!(st.mutated_slots.is_empty());
+    st.finish_flatten();
+}
+
+#[test]
+fn trim_in_place_preserves_uncommitted_floor_across_mixed_free_slots() {
+    let style_a = fixed_style(40.0, 20.0);
+    let style_b = fixed_style(90.0, 30.0);
+
+    let mut other = LayoutStore::new();
+    other.begin_commit();
+    let om = other.begin_children();
+    let (os, _) = other.sync_node(10, 0, style_b.clone(), None, false, om, false);
+    other.finish_flatten();
+    other.compute_layout(os, Size::MAX_CONTENT, zero_leaf);
+    let snap_b = other.snapshot_parked_slot(os);
+
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m1 = st.begin_children();
+    let (s_anchor, _) = st.sync_node(1, 0, style_a.clone(), None, false, m1, false);
+    let m2 = st.begin_children();
+    let (s_keep, _) = st.sync_node(10, 1, style_a.clone(), None, false, m2, false);
+    let m3 = st.begin_children();
+    let _ = st.sync_node(11, 2, style_a, None, false, m3, false);
+    st.finish_flatten();
+    st.compact_if_sparse(|_, _| {});
+
+    // Drop key 11 and drain (slot 2 is a pre-drain committed free slot).
+    st.begin_commit();
+    st.reuse_slot(s_anchor, 0);
+    st.reuse_slot(s_keep, 1);
+    st.finish_flatten();
+    st.compact_if_sparse(|_, _| {});
+    assert_eq!(st.free.len(), 1);
+    assert_eq!(st.committed_free_len, 1);
+
+    // Drop key 10 without draining (slot 1 is freed after the drain), then truncate both tails.
+    st.begin_commit();
+    st.reuse_slot(s_anchor, 0);
+    st.finish_flatten();
+    assert_eq!(st.free.len(), 2);
+    assert_eq!(st.committed_free_len, 1);
+    st.trim_in_place(false);
+    assert_eq!(st.meta.len(), 1);
+    assert!(st.free.is_empty());
+
+    // Re-pushing slot 1 with a clean warm splice must still set `MUTATED_BIT` and block reuse.
+    st.begin_commit();
+    st.reuse_slot(s_anchor, 0);
+    let mut warm = [(10u64, SlotId(0))];
+    let (reclaimed, dirty) = st.splice_parked_subtree(
+        &mut warm,
+        1,
+        &[style_b],
+        &[],
+        &[0],
+        &[],
+        Some(&[snap_b]),
+        |n| n.0,
+        |n| n.1,
+        |n, id| n.1 = id,
+    );
+    assert_eq!(reclaimed, s_keep);
+    assert!(!dirty);
+    assert!(st.meta[reclaimed.0 as usize].has_mutated());
+    assert!(st.mutated_slots.contains(&reclaimed.0));
+    st.finish_flatten();
+
+    st.begin_commit();
+    assert!(!st.can_reuse(10, s_keep));
+    st.finish_flatten();
+}

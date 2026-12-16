@@ -440,10 +440,24 @@ impl LayoutStore {
             }
             None => (CompactCache::new(), None, BoxLayout::ZERO, true),
         };
-        let (s, reused_free) = match self.free.pop() {
-            Some(free_s) => (free_s, true),
-            None => (self.meta.len() as u32, false),
+        let (s, reused_free, recycled_since_drain) = match self.free.pop() {
+            Some(free_s) => {
+                let since_drain = self.free.len() >= self.committed_free_len;
+                if !since_drain {
+                    self.committed_free_len = self.free.len();
+                }
+                (free_s, true, since_drain)
+            }
+            None => {
+                let s = self.meta.len() as u32;
+                let since_drain = self.reclaim_floor.is_some_and(|floor| s >= floor);
+                (s, false, since_drain)
+            }
         };
+        // Keep `MUTATED_BIT` set when recycling a slot freed or trimmed since the last drain: an
+        // aborted retry can otherwise reclaim the same `(key, SlotId)` with a different warm
+        // snapshot and let `can_reuse` accept a stale committed reference.
+        let mutated = dirty || recycled_since_drain;
         let ov = match cold_final {
             Some(cf) => self.cache_overflows.alloc_cold_final(cf),
             None => NO_OVERFLOW,
@@ -452,7 +466,7 @@ impl LayoutStore {
             child_start,
             len_and_flags: child_len
                 | if measure.is_some() { HAS_CTX_BIT } else { 0 }
-                | MUTATED_BIT
+                | if mutated { MUTATED_BIT } else { 0 }
                 | if track_grids { COMMIT_DIRTY_BIT } else { 0 },
         };
         let hash = measure.unwrap_or(0);
@@ -489,7 +503,9 @@ impl LayoutStore {
         }
         reserve_quarter_octave(&mut self.curr_live_slots, 1);
         self.curr_live_slots.push(s);
-        self.mutated_slots.push(s);
+        if mutated {
+            self.mutated_slots.push(s);
+        }
         if track_grids {
             self.commit_dirty_slots.push(s);
         }
