@@ -2,15 +2,15 @@
 //! tracks, multi-span placement, and sparse/dense occupancy bitset auto-placement.
 
 use crate::geom::Line;
-use crate::length::{AutoRepeatMode, GridPlacement, GridTrack, LengthPercentage, TrackDef};
+use crate::length::{
+    AutoRepeatMode, GridPlacement, GridTrack, LengthPercentage, MAX_GRID_TRACKS, TrackDef,
+};
 use crate::scratch::{GridItemState, GridTrackState, SolverScratch};
 use crate::solver::LayoutSolver;
 use crate::solver::aspect::resolve_grid_child_sizing;
 use crate::store::SlotId;
 use crate::types::{AlignSelf, BoxGenerationMode, GridAutoFlow};
 
-/// Upper bound on tracks per axis in the general CSS Grid solver (matches `auto-fit`/`auto-fill`).
-const MAX_GRID_TRACKS: usize = 4096;
 const MAX_GRID_TRACKS_I32: i32 = MAX_GRID_TRACKS as i32;
 const MAX_OCC_WORDS: usize = (MAX_GRID_TRACKS * MAX_GRID_TRACKS).div_ceil(64);
 
@@ -35,8 +35,9 @@ pub(super) fn expand_axis(
             ExpandedAxis { tracks: tracks[..len].to_vec(), is_auto_fit: false }
         }
         Some(TrackDef::AutoRepeat { mode, min_px, share }) => {
-            let min_px = if min_px.is_finite() && *min_px > 0.0 { *min_px } else { 1.0 };
-            let stride = (min_px + gap.max(0.0)).max(1.0);
+            let track_min = if min_px.is_finite() && *min_px > 0.0 { *min_px } else { 0.0 };
+            let count_min = track_min.max(1.0);
+            let stride = (count_min + gap.max(0.0)).max(1.0);
             let count = if let Some(avail) = inner_size.or(max_inner) {
                 if avail.is_finite() {
                     ((avail + gap.max(0.0)) / stride).floor().max(1.0) as usize
@@ -52,7 +53,7 @@ pub(super) fn expand_axis(
             } else {
                 1
             };
-            let track = GridTrack::from_min_share(min_px, *share);
+            let track = GridTrack::from_min_share(track_min, *share);
             ExpandedAxis {
                 tracks: vec![track; count.min(MAX_GRID_TRACKS)],
                 is_auto_fit: *mode == AutoRepeatMode::AutoFit,

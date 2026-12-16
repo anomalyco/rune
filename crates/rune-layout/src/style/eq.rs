@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::length::{
-    AutoRepeatMode, GridTemplateComponent, GridTemplateRepetition, GridTrack, RepetitionCount,
-    TrackDef,
+    AutoRepeatMode, GridTemplateComponent, GridTemplateRepetition, GridTrack, MAX_GRID_TRACKS,
+    RepetitionCount, TrackDef, TrackTag,
 };
 use crate::types::{Display, Style};
 
@@ -48,25 +48,40 @@ fn components_to_track_def(comps: &[GridTemplateComponent]) -> Option<TrackDef> 
         };
         if let Some(mode) = mode {
             let t = rep.tracks[0];
-            let min_px = t.min_val.max(0.0);
-            let share = if t.max_raw().is_fr() { t.max_val } else { 0.0 };
-            return Some(TrackDef::AutoRepeat { mode, min_px, share });
+            if t.min_tag == TrackTag::Fixed && t.min_val.is_finite() && t.min_val >= 0.0 {
+                if t.max_tag == TrackTag::Fr && t.max_val.is_finite() && t.max_val > 0.0 {
+                    return Some(TrackDef::AutoRepeat { mode, min_px: t.min_val, share: t.max_val });
+                }
+                if t.max_tag == TrackTag::Fixed && t.max_val == t.min_val {
+                    return Some(TrackDef::AutoRepeat { mode, min_px: t.min_val, share: 0.0 });
+                }
+            }
         }
     }
     let mut flat = Vec::new();
     for c in comps {
+        if flat.len() == MAX_GRID_TRACKS {
+            break;
+        }
         match c {
             GridTemplateComponent::Single(t) => flat.push(*t),
-            GridTemplateComponent::Repeat(rep) => match rep.count {
-                RepetitionCount::Count(n) => {
-                    for _ in 0..n {
-                        flat.extend_from_slice(&rep.tracks);
+            GridTemplateComponent::Repeat(rep) => {
+                if rep.tracks.is_empty() {
+                    continue;
+                }
+                let reps = match rep.count {
+                    RepetitionCount::Count(n) => usize::from(n),
+                    RepetitionCount::AutoFit | RepetitionCount::AutoFill => 1,
+                };
+                for _ in 0..reps {
+                    let rem = MAX_GRID_TRACKS - flat.len();
+                    if rem == 0 {
+                        break;
                     }
+                    let take = rep.tracks.len().min(rem);
+                    flat.extend_from_slice(&rep.tracks[..take]);
                 }
-                RepetitionCount::AutoFit | RepetitionCount::AutoFill => {
-                    flat.extend_from_slice(&rep.tracks);
-                }
-            },
+            }
         }
     }
     if flat.is_empty() { None } else { Some(TrackDef::Explicit(flat.into_boxed_slice())) }
@@ -100,7 +115,21 @@ fn mark_style_mode_delta(prev_disp: Display, prev_has_grid: bool, next: &Style) 
 }
 
 impl LayoutStyle {
-    pub(super) fn from_style_unhooked(s: Style) -> Self {
+    pub(super) fn from_style_unhooked(mut s: Style) -> Self {
+        let auto_cols = core::mem::take(&mut s.grid_auto_columns);
+        let auto_rows = core::mem::take(&mut s.grid_auto_rows);
+        Self::from_style_parts(&s, auto_cols, auto_rows)
+    }
+
+    fn from_style_ref_unhooked(s: &Style) -> Self {
+        let auto_cols =
+            s.grid_auto_columns[..s.grid_auto_columns.len().min(MAX_GRID_TRACKS)].to_vec();
+        let auto_rows =
+            s.grid_auto_rows[..s.grid_auto_rows.len().min(MAX_GRID_TRACKS)].to_vec();
+        Self::from_style_parts(s, auto_cols, auto_rows)
+    }
+
+    fn from_style_parts(s: &Style, auto_cols: Vec<GridTrack>, auto_rows: Vec<GridTrack>) -> Self {
         let mut out = Self {
             box_flags: pack_box_flags(s.flex_direction, s.flex_wrap, s.overflow.x, s.overflow.y),
             align_items_u8: pack_align_items(s.align_items),
@@ -147,15 +176,11 @@ impl LayoutStyle {
         }
         let cols = components_to_track_def(&s.grid_template_columns);
         let rows = components_to_track_def(&s.grid_template_rows);
-        if cols.is_some()
-            || rows.is_some()
-            || !s.grid_auto_columns.is_empty()
-            || !s.grid_auto_rows.is_empty()
-        {
+        if cols.is_some() || rows.is_some() || !auto_cols.is_empty() || !auto_rows.is_empty() {
             out.modify_grid(|g| {
                 g.cols = cols;
                 g.rows = rows;
-                ColdStyle::set_auto_tracks(g, s.grid_auto_columns, s.grid_auto_rows);
+                ColdStyle::set_auto_tracks(g, auto_cols, auto_rows);
             });
         }
         let disp_code = match s.display {
@@ -197,7 +222,7 @@ impl LayoutStyle {
     #[inline(always)]
     pub fn from_style_ref(s: &Style) -> Self {
         mark_style_modes(s);
-        Self::from_style_unhooked(s.clone())
+        Self::from_style_ref_unhooked(s)
     }
 
     #[inline(always)]

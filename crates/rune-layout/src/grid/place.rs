@@ -11,6 +11,8 @@ use crate::types::{
     RunMode, SizingMode,
 };
 
+use super::{finite_or_zero, finite_pos_or_zero};
+
 #[inline]
 pub(super) fn item_grid_area(
     cols: &[GridTrackState],
@@ -46,10 +48,10 @@ pub(super) fn prepare_item_placement(item: &GridItemState, area: Rect<f32>) -> P
         width: (area.right - area.left).max(0.0),
         height: (area.bottom - area.top).max(0.0),
     };
-    let padding = item.padding.resolve_or_zero(Some(area_size.width));
-    let border = item.border.resolve_or_zero(Some(area_size.width));
+    let padding = item.padding.resolve_or_zero(Some(area_size.width)).map(finite_or_zero);
+    let border = item.border.resolve_or_zero(Some(area_size.width)).map(finite_or_zero);
     let finite = |v: Option<f32>| v.filter(|x| x.is_finite());
-    let pb = (padding + border).sum_axes().map(|v| if v.is_finite() { v } else { 0.0 });
+    let pb = (padding + border).sum_axes().map(finite_or_zero);
     let adj = if item.box_sizing == BoxSizing::ContentBox { pb } else { Size::ZERO };
     let inherent = item.size.maybe_resolve(area_size).maybe_add(adj).map(finite);
     let min_size = item.min_size.maybe_resolve(area_size).maybe_add(adj).map(finite).or(pb.map(Some)).maybe_max(pb);
@@ -62,10 +64,10 @@ pub(super) fn prepare_item_placement(item: &GridItemState, area: Rect<f32>) -> P
         AlignItemsKeyword::Normal => if inherent.height.is_some() { AlignSelf::START } else { AlignSelf::STRETCH },
         _ => item.align_self,
     };
-    let margin = item.margin.map(|m| m.resolve_to_option(Some(area_size.width)));
+    let margin = item.margin.map(|m| m.resolve_to_option(Some(area_size.width)).map(finite_or_zero));
     let area_minus_m = Size {
-        width: area_size.width.maybe_sub(margin.left).maybe_sub(margin.right).max(0.0),
-        height: area_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom).max(0.0),
+        width: finite_or_zero(area_size.width.maybe_sub(margin.left).maybe_sub(margin.right)).max(0.0),
+        height: finite_or_zero(area_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom)).max(0.0),
     };
     let width = inherent.width.or_else(|| {
         if margin.left.is_some() && margin.right.is_some() && align_h.keyword == AlignItemsKeyword::Stretch {
@@ -119,7 +121,7 @@ pub(super) fn finalize_item_layout(
     let b_shift = if item.align_self.keyword == AlignItemsKeyword::Baseline
         && let (Some(max_b), Some(own_b)) = (row_max_baseline, item.baseline)
     {
-        (max_b - own_b).max(0.0)
+        finite_or_zero(max_b - own_b).max(0.0)
     } else {
         0.0
     };
@@ -137,9 +139,12 @@ pub(super) fn finalize_item_layout(
         location: Point { x, y },
         size,
         scrollable_overflow_rect: out.scrollable_overflow_rect,
-        scrollbar_size: Size {
-            width: if item.overflow.y == Overflow::Scroll { item.scrollbar_width } else { 0.0 },
-            height: if item.overflow.x == Overflow::Scroll { item.scrollbar_width } else { 0.0 },
+        scrollbar_size: {
+            let sw = finite_pos_or_zero(item.scrollbar_width);
+            Size {
+                width: if item.overflow.y == Overflow::Scroll { sw } else { 0.0 },
+                height: if item.overflow.x == Overflow::Scroll { sw } else { 0.0 },
+            }
         },
         padding: prep.padding,
         border: prep.border,
@@ -159,6 +164,8 @@ pub(super) fn finalize_item_layout(
 
 #[inline]
 pub(super) fn grid_child_baseline(first: Option<f32>, height: f32, overflow_y: Overflow) -> f32 {
+    let height = finite_or_zero(height);
+    let first = first.filter(|v| v.is_finite());
     if overflow_y.is_scroll_container() {
         first.unwrap_or(height).min(height).max(0.0)
     } else {
@@ -176,9 +183,11 @@ pub(super) fn align_item_axis(
     margin: Line<Option<f32>>,
     baseline_shift: f32,
 ) -> (f32, f32, Line<f32>) {
-    let non_auto = margin.start.unwrap_or(0.0) + margin.end.unwrap_or(0.0);
+    let margin = margin.map(|m| m.map(finite_or_zero));
+    let inset = inset.map(|i| i.map(finite_or_zero));
+    let non_auto = finite_or_zero(margin.start.unwrap_or(0.0) + margin.end.unwrap_or(0.0));
     let area_len = (area.end - area.start).max(0.0);
-    let free = (area_len - resolved_size - non_auto).max(0.0);
+    let free = finite_or_zero(area_len - resolved_size - non_auto).max(0.0);
     let auto_cnt = margin.start.is_none() as u8 + margin.end.is_none() as u8;
     let auto_sz = if auto_cnt > 0 { free / auto_cnt as f32 } else { 0.0 };
     let rm = Line { start: margin.start.unwrap_or(auto_sz), end: margin.end.unwrap_or(auto_sz) };

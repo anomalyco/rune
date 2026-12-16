@@ -171,9 +171,12 @@ pub const fn minmax(min: GridTrack, max: GridTrack) -> GridTrack {
     GridTrack::minmax(min, max)
 }
 
+/// Upper bound on stored explicit/auto tracks per grid axis and general CSS Grid solver axis length.
+pub const MAX_GRID_TRACKS: usize = 4096;
+
 #[inline]
 pub fn evenly_sized_tracks(count: usize) -> Vec<GridTrack> {
-    vec![GridTrack::fr(1.0); count.max(1)]
+    vec![GridTrack::fr(1.0); count.clamp(1, MAX_GRID_TRACKS)]
 }
 
 /// Auto-repeat mode for CSS `repeat(auto-fit | auto-fill, ...)`.
