@@ -79,7 +79,7 @@ pub(crate) fn shortcuts_hook_registered() -> bool {
 
 #[cfg(target_os = "linux")]
 fn cancel_pending() {
-    #[cfg(feature = "dbus")]
+    #[cfg(all(feature = "desktop-shell", feature = "dbus"))]
     super::wayland::cancel_all();
 }
 

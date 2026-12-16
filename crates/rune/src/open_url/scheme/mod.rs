@@ -33,17 +33,17 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "linux")))]
 pub(crate) mod linux;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "macos")))]
 mod macos;
 pub(crate) mod token;
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "windows")))]
 mod windows;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "linux")))]
 mod xdg;
 
-#[cfg(test)]
+#[cfg(all(feature = "desktop-shell", test))]
 mod tests;
 
 pub use token::UrlSchemeRestoreToken;
@@ -493,28 +493,28 @@ pub(crate) fn dispatch_headless(host: &mut crate::runtime::HostState, request: R
 
 /// Dispatches a URL scheme request to the active desktop OS backend.
 pub(crate) fn dispatch_native(request: Request) {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     match request {
         Request::Register { scheme, reply } => macos::register(scheme, reply),
         Request::Status { scheme, reply } => macos::status(scheme, reply),
         Request::Claim { scheme, reply } => macos::claim(scheme, reply),
         Request::Restore { scheme, previous, reply } => macos::restore(scheme, previous, reply),
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
     match request {
         Request::Register { scheme, reply } => windows::register(scheme, reply),
         Request::Status { scheme, reply } => windows::status(scheme, reply),
         Request::Claim { scheme, reply } => windows::claim(scheme, reply),
         Request::Restore { scheme, previous, reply } => windows::restore(scheme, previous, reply),
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop-shell", target_os = "linux"))]
     match request {
         Request::Register { scheme, reply } => linux::register(scheme, reply),
         Request::Status { scheme, reply } => linux::status(scheme, reply),
         Request::Claim { scheme, reply } => linux::claim(scheme, reply),
         Request::Restore { scheme, previous, reply } => linux::restore(scheme, previous, reply),
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows", target_os = "linux"))))]
     {
         const MSG: &str =
             "this platform has no per-app default URL scheme handler Rune can manage";

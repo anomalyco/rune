@@ -24,51 +24,66 @@ use std::sync::Arc;
 use crate::{App, AppHandle, Shortcut, Tx};
 
 mod about_panel;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "macos")))]
 mod bar_wait;
 mod edit_actions;
 mod erased;
 #[cfg(test)]
 mod erased_tests;
+#[cfg(feature = "desktop-shell")]
 mod guard;
+#[cfg(feature = "desktop-shell")]
 pub(crate) mod hooks;
 mod hub;
-#[cfg(any(test, target_os = "ios"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "ios")))]
 pub(crate) mod ios;
-#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
+#[cfg(all(feature = "desktop-shell", any(test, all(target_os = "linux", feature = "dbus"))))]
 pub(crate) mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod default_macos;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "desktop-shell", target_os = "macos")), allow(dead_code))]
 mod key_equivalent;
-#[cfg(any(test, target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "windows", all(target_os = "linux", feature = "dbus"))))]
 mod plan;
 #[cfg(test)]
 mod fallback_tests;
-#[cfg(test)]
+#[cfg(all(feature = "desktop-shell", test))]
 mod key_equivalent_tests;
-#[cfg(test)]
+#[cfg(all(feature = "desktop-shell", test))]
 mod tests;
+#[cfg(feature = "desktop-shell")]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod standard;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod standard_macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod repeat_macos;
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "windows")))]
 pub(crate) mod win32;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "../desktop_shell_stubs/native_menu.rs"]
+mod stubs;
+#[cfg(not(feature = "desktop-shell"))]
+pub(crate) use stubs::hooks;
+#[cfg(not(feature = "desktop-shell"))]
+use stubs::guard;
+#[cfg(all(not(feature = "desktop-shell"), any(test, target_os = "ios")))]
+pub(crate) use stubs::ios;
 
 pub use about_panel::AboutPanel;
 pub use edit_actions::StandardEditAction;
 pub use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};
 
-const NATIVE_SUPPORTED: bool = cfg!(any(
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "ios",
-    all(target_os = "linux", feature = "dbus"),
+const NATIVE_SUPPORTED: bool = cfg!(all(
+    feature = "desktop-shell",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        all(target_os = "linux", feature = "dbus"),
+    )
 ));
 pub(crate) use hub::Hub;
 use hub::{HubCore, Presence, enqueue_core, validate};
@@ -76,13 +91,13 @@ use hub::{HubCore, Presence, enqueue_core, validate};
 pub(crate) use hub::fire;
 pub(crate) use guard::MenuGuard;
 pub(crate) use hooks::register_native_menu;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use guard::{bar_state, ensure_default_menu};
 #[cfg(target_os = "macos")]
 pub(crate) use hooks::{adopt_standard_view, promote_default_menu};
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use default_macos::set_layout_direction;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use key_equivalent::set_key_equivalent;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use hooks::shutdown;
@@ -581,7 +596,7 @@ impl<S: 'static> AppHandle<S> {
 }
 
 /// The jump list as the Dock menu (`set_jump_list` on macOS).
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
     register_native_menu();
     macos::set_jump_menu(list);

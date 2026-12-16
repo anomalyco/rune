@@ -273,6 +273,7 @@ pub(crate) use windows::{raise_front, released};
 /// What Windows' pipe and Linux's socket share: the message, its answers and their waits, and
 /// what the first process does with a launch it took (and macOS's, outside a bundle).
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(feature = "desktop-shell"), allow(dead_code))]
 mod handoff {
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -531,20 +532,43 @@ mod handoff {
 mod frame;
 pub use frame::LaunchArgs;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod windows;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
+#[allow(dead_code)]
+mod windows {
+    #[inline(always)]
+    pub(super) fn claim(_id: &str) -> bool { true }
+    #[inline(always)]
+    pub(super) fn release() {}
+    #[inline(always)]
+    pub(crate) fn released(_pid: u32) -> bool { true }
+    #[inline(always)]
+    pub(crate) fn raise_front() {}
+}
 
 /// Linux's socket, which a macOS process outside a bundle claims too.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", any(target_os = "linux", target_os = "macos")))]
 mod linux;
+#[cfg(all(not(feature = "desktop-shell"), any(target_os = "linux", target_os = "macos")))]
+#[allow(dead_code)]
+mod linux {
+    #[inline(always)]
+    pub(super) fn claim(_id: &str) -> bool { true }
+    #[inline(always)]
+    pub(super) fn release() {}
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    #[inline(always)]
+    pub(super) fn start_dbus(_enabled: bool) {}
+}
 
-#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "dbus"))]
 mod dbus;
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "linux"))]
 mod handoff_tests;
 
 #[cfg(target_os = "linux")]

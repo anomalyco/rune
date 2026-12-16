@@ -27,6 +27,7 @@ pub(crate) mod launch;
 pub(crate) mod launch_policy;
 pub(crate) mod lookup;
 mod pointer;
+#[cfg(feature = "desktop-shell")]
 pub(crate) mod popup;
 pub(crate) mod presence;
 mod presentation;

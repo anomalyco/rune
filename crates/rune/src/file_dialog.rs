@@ -41,7 +41,7 @@ pub(crate) fn claim_web_picked_file(id: u32) -> bool {
 
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 mod portal;
-#[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "linux"), test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "linux"), all(feature = "desktop-shell", test))))]
 mod portal_format;
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 pub(crate) use presenter::{window_focus, window_hidden};
@@ -52,7 +52,7 @@ use portal::{
     show_standalone_outcome as portal_show_standalone_outcome,
 };
 
-#[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "macos"), test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "macos"), all(feature = "desktop-shell", test))))]
 mod macos;
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 use macos::{
@@ -61,7 +61,7 @@ use macos::{
     show_standalone_outcome as macos_show_standalone_outcome,
 };
 
-#[cfg(any(all(feature = "native-file-dialog", target_os = "windows"), all(test, target_os = "windows")))]
+#[cfg(any(all(feature = "native-file-dialog", target_os = "windows"), all(feature = "desktop-shell", test, target_os = "windows")))]
 mod windows;
 #[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
 use windows::{

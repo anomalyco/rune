@@ -61,12 +61,15 @@ fn handle_clone_identity_equality_hash_and_support() {
     assert!(dbg.contains("NativeView"));
     assert_eq!(
         NativeView::is_supported(),
-        cfg!(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows",
-            target_arch = "wasm32",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        cfg!(all(
+            feature = "desktop-shell",
+            any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "windows",
+                target_arch = "wasm32",
+                all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            )
         ))
     );
     assert!(!a.in_window());

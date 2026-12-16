@@ -57,10 +57,10 @@ pub(crate) mod macos_display_link_recovery;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/launch_policy.rs"]
 pub(crate) mod macos_launch_policy;
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(feature = "desktop-shell", test, not(target_os = "macos")))]
 #[path = "platform/macos/popup/geometry.rs"]
 pub(crate) mod macos_popup_geometry;
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(feature = "desktop-shell", test, not(target_os = "macos")))]
 #[path = "platform/macos/popup/lifecycle.rs"]
 pub(crate) mod macos_popup_lifecycle;
 #[cfg(target_vendor = "apple")]
@@ -117,7 +117,7 @@ mod win32_maximize_no_activate_tests;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/paint_wake.rs"]
 pub(crate) mod win32_paint_wake;
-#[cfg(all(test, not(target_os = "windows")))]
+#[cfg(all(feature = "desktop-shell", test, not(target_os = "windows")))]
 #[path = "platform/win32/popup"]
 pub(crate) mod win32_popup {
     pub(crate) mod geometry;

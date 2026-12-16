@@ -4,24 +4,24 @@ mod double_tap;
 mod hold;
 mod parse;
 mod keys;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod layout_macos;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 pub(crate) use layout_macos::force as force_layout;
 pub use keys::{PhysicalKeyCode, modifier_keycaps};
 pub(crate) use keys::us_char;
 mod service;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod macos;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod windows;
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(feature = "desktop-shell", target_os = "linux", x11))]
 mod x11;
-#[cfg(any(all(target_os = "linux", x11), test))]
+#[cfg(all(feature = "desktop-shell", any(all(target_os = "linux", x11), test)))]
 mod x11_repeat;
-#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "dbus"))]
 mod wayland;
-#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+#[cfg(all(feature = "desktop-shell", any(all(target_os = "linux", feature = "dbus"), test)))]
 mod wayland_session;
 
 pub use double_tap::{DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, ShortcutModifier};
@@ -278,7 +278,7 @@ fn cached_linux_env() -> &'static CachedLinuxEnv {
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(any(x11, feature = "dbus")), allow(unused_variables))]
+#[cfg_attr(not(all(feature = "desktop-shell", any(x11, feature = "dbus"))), allow(unused_variables))]
 fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let cached = cached_linux_env();
     let env = LinuxEnv {
@@ -291,15 +291,15 @@ fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutErr
     open_linux_backend(
         env,
         || {
-            #[cfg(feature = "dbus")]
+            #[cfg(all(feature = "desktop-shell", feature = "dbus"))]
             { Ok(Box::new(wayland::Native::new(sink.clone())?) as NativeBackend) }
-            #[cfg(not(feature = "dbus"))]
+            #[cfg(not(all(feature = "desktop-shell", feature = "dbus")))]
             { Err(ShortcutError::Unsupported) }
         },
         || {
-            #[cfg(x11)]
+            #[cfg(all(feature = "desktop-shell", x11))]
             { Ok(Box::new(x11::Native::new(sink.clone())?) as NativeBackend) }
-            #[cfg(not(x11))]
+            #[cfg(not(all(feature = "desktop-shell", x11)))]
             { Err(ShortcutError::Unsupported) }
         },
     )
@@ -307,21 +307,21 @@ fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutErr
 
 fn backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let _ = wayland;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     return Ok(Box::new(macos::Native::new(sink)?));
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
     return Ok(Box::new(windows::Native::new(sink)?));
     #[cfg(target_os = "linux")]
     return linux_backend(wayland, sink);
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "linux", all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows")))))]
     { let _ = sink; Err(ShortcutError::Unsupported) }
 }
 
 /// The desktop's own claim on a chord. Only macOS publishes one (its symbolic hotkeys).
 fn system_owner(shortcut: &Shortcut) -> Option<String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     return macos::system_owner(shortcut);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(feature = "desktop-shell", target_os = "macos")))]
     { let _ = shortcut; None }
 }
 
