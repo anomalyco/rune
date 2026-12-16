@@ -10,7 +10,9 @@ impl<S: 'static> BoxedApp<S> {
         let Some(host) = self.host.as_mut() else {
             return;
         };
-        host.runtime_mut()
-            .with_scoped_driver(|core, app| apply_trackpad_output(core, &*app, output, mods));
+        let dispatch = &mut self.trackpad_dispatch;
+        host.runtime_mut().with_scoped_driver(|core, app| {
+            apply_trackpad_output(core, &*app, output, mods, dispatch);
+        });
     }
 }

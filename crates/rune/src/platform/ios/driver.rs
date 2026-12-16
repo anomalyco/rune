@@ -109,6 +109,7 @@ pub(super) struct BoxedApp<S: 'static> {
     incoming: Listeners,
     pub(super) remote_notifications: RemoteNotificationHost<S>,
     pub(super) menus: Option<crate::native_menu::MenuGuard>,
+    pub(super) trackpad_dispatch: super::trackpad::TrackpadDispatchState,
 }
 
 impl<S: 'static> BoxedApp<S> {
@@ -191,6 +192,7 @@ impl<S: 'static> BoxedApp<S> {
             incoming,
             remote_notifications,
             menus,
+            trackpad_dispatch: super::trackpad::TrackpadDispatchState::default(),
         })
     }
 
@@ -337,6 +339,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn detach_layer(&mut self) {
+        self.trackpad_dispatch = super::trackpad::TrackpadDispatchState::default();
         self.shared.set_visible(false);
         self.handle.set_non_winit_scale(None);
         if let Some(host) = &mut self.host {

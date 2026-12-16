@@ -100,10 +100,10 @@ pub(crate) enum TrackpadOutput {
         dy: f32,
         phase: GesturePhase,
         cancelled: bool,
-        mods: Mods,
+        mods: Option<Mods>,
     },
     /// Unphased discrete mouse-wheel notch delta in logical window points (always non-zero).
-    DiscreteScroll { x: f32, y: f32, dx: f32, dy: f32, mods: Mods },
+    DiscreteScroll { x: f32, y: f32, dx: f32, dy: f32, mods: Option<Mods> },
     /// Phased incremental magnification delta (`scale / prev_scale - 1.0`).
     Pinch { x: f32, y: f32, delta: f32, phase: GesturePhase, cancelled: bool },
     /// Phased incremental rotation delta in counterclockwise degrees.
@@ -130,19 +130,8 @@ fn finite_pair_delta(dx: f64, dy: f64) -> Option<(f32, f32)> {
 }
 
 #[inline]
-fn mods_from_opt(flags: Option<isize>) -> Mods {
-    flags.map_or_else(Mods::default, keys::map_mods)
-}
-
-#[inline]
-const fn merge_mods(a: Mods, b: Mods) -> Mods {
-    Mods {
-        shift: a.shift || b.shift,
-        cmd: a.cmd || b.cmd,
-        alt: a.alt || b.alt,
-        ctrl: a.ctrl || b.ctrl,
-        logo: a.logo || b.logo,
-    }
+fn mods_from_opt(flags: Option<isize>) -> Option<Mods> {
+    flags.map(keys::map_mods)
 }
 
 #[inline]
@@ -204,7 +193,7 @@ impl TrackpadState {
         if let Some(a) = self.continuous_scroll.take() {
             out.push(TrackpadOutput::ContinuousScroll {
                 x: a.last_pos.0, y: a.last_pos.1, dx: 0.0, dy: 0.0,
-                phase: GesturePhase::Ended, cancelled: true, mods: Mods::default(),
+                phase: GesturePhase::Ended, cancelled: true, mods: None,
             });
         }
         if let Some(a) = self.pinch.take() {
@@ -221,7 +210,7 @@ impl TrackpadState {
     }
 
     fn step_continuous_scroll(
-        &mut self, raw_state: isize, x: f32, y: f32, tx: f64, ty: f64, mods: Mods,
+        &mut self, raw_state: isize, x: f32, y: f32, tx: f64, ty: f64, mods: Option<Mods>,
     ) -> Effects<TrackpadOutput> {
         let mut out = Effects::none();
         match raw_state {
@@ -229,7 +218,7 @@ impl TrackpadState {
                 if let Some(prev) = self.continuous_scroll.take() {
                     out.push(TrackpadOutput::ContinuousScroll {
                         x: prev.last_pos.0, y: prev.last_pos.1, dx: 0.0, dy: 0.0,
-                        phase: GesturePhase::Ended, cancelled: true, mods: Mods::default(),
+                        phase: GesturePhase::Ended, cancelled: true, mods: None,
                     });
                 }
                 let (Some((x, y)), Some((dx, dy))) = (touch::sanitize_point(x, y), finite_pair_delta(tx, ty)) else {
@@ -286,7 +275,7 @@ impl TrackpadState {
     }
 
     fn step_discrete_scroll(
-        &mut self, raw_state: isize, x: f32, y: f32, tx: f64, ty: f64, mods: Mods,
+        &mut self, raw_state: isize, x: f32, y: f32, tx: f64, ty: f64, mods: Option<Mods>,
     ) -> Effects<TrackpadOutput> {
         let mut out = Effects::none();
         match raw_state {
@@ -440,31 +429,57 @@ fn sync_hover_if_idle(core: &mut RuntimeCore, app: &dyn ViewDriver, vx: f32, vy:
     }
 }
 
+/// Tracks the last on-plane mapped view point and active gesture deliveries across
+/// [`apply_trackpad_output`] calls so an active wheel, pinch, or rotation handler always receives
+/// its terminal `Ended` / `Cancelled` event even when `map_window_point` later returns `None`,
+/// without emitting orphan `Ended` events for gestures that never began on-plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TrackpadDispatchState {
+    last_mapped_pos: Option<(f32, f32)>,
+    wheel_delivered: bool,
+    pinch_delivered: bool,
+    rotate_delivered: bool,
+}
+
 /// Applies one decoded [`TrackpadOutput`] to `core`, mapping `locationInView:` through
-/// `core.map_window_point`, syncing hover when no pointer button is held, and dividing wheel
-/// deltas by `core.zoom()`.
+/// `core.map_window_point`, syncing hover when no pointer button is held (except on cancelled
+/// terminal events or off-plane fallback endings), and dividing wheel deltas by `core.zoom()`.
 pub(crate) fn apply_trackpad_output(
     core: &mut RuntimeCore,
     app: &dyn ViewDriver,
     output: TrackpadOutput,
     fallback_mods: Mods,
+    dispatch: &mut TrackpadDispatchState,
 ) {
     match output {
         TrackpadOutput::ContinuousScroll { x, y, dx, dy, phase, cancelled, mods } => {
-            let Some((vx, vy)) = core.map_window_point(app, x, y) else {
-                if phase == GesturePhase::Ended {
-                    if cancelled { core.wheel_cancelled(); } else { core.wheel_ended(); }
+            let effective_mods = mods.unwrap_or(fallback_mods);
+            let mapped = core.map_window_point(app, x, y);
+            let (vx, vy, sync_hover) = match mapped {
+                Some(pos) => {
+                    dispatch.last_mapped_pos = Some(pos);
+                    dispatch.wheel_delivered = phase != GesturePhase::Ended;
+                    (pos.0, pos.1, !cancelled)
                 }
-                return;
+                None => {
+                    if phase != GesturePhase::Ended || !dispatch.wheel_delivered {
+                        return;
+                    }
+                    dispatch.wheel_delivered = false;
+                    let (fx, fy) = dispatch.last_mapped_pos.unwrap_or((0.0, 0.0));
+                    (fx, fy, false)
+                }
             };
-            sync_hover_if_idle(core, app, vx, vy);
+            if sync_hover {
+                sync_hover_if_idle(core, app, vx, vy);
+            }
             let zoom = safe_zoom(core);
             let (zdx, zdy) = (clean_zero(dx / zoom), clean_zero(dy / zoom));
             if !zdx.is_finite() || !zdy.is_finite() { return; }
             core.wheel_event(
                 WheelEvent::new(zdx, zdy)
                     .at(vx, vy)
-                    .mods(merge_mods(mods, fallback_mods))
+                    .mods(effective_mods)
                     .phase(phase)
                     .cancelled(cancelled)
                     .momentum(false)
@@ -475,8 +490,9 @@ pub(crate) fn apply_trackpad_output(
         TrackpadOutput::DiscreteScroll { x, y, dx, dy, mods } => {
             if dx == 0.0 && dy == 0.0 { return; }
             let Some((vx, vy)) = core.map_window_point(app, x, y) else { return };
+            dispatch.last_mapped_pos = Some((vx, vy));
             sync_hover_if_idle(core, app, vx, vy);
-            let effective_mods = merge_mods(mods, fallback_mods);
+            let effective_mods = mods.unwrap_or(fallback_mods);
             let (raw_ticks_x, raw_ticks_y) = (clean_zero(dx / LINE_POINTS), clean_zero(dy / LINE_POINTS));
             let (scaled_dx, scaled_dy) = match core.wheel_line() {
                 Some(line) => (clean_zero(raw_ticks_x * line), clean_zero(raw_ticks_y * line)),
@@ -508,13 +524,47 @@ pub(crate) fn apply_trackpad_output(
             );
         }
         TrackpadOutput::Pinch { x, y, delta, phase, cancelled } => {
-            let Some((vx, vy)) = core.map_window_point(app, x, y) else { return };
-            sync_hover_if_idle(core, app, vx, vy);
+            let mapped = core.map_window_point(app, x, y);
+            let (vx, vy, sync_hover) = match mapped {
+                Some(pos) => {
+                    dispatch.last_mapped_pos = Some(pos);
+                    dispatch.pinch_delivered = phase != GesturePhase::Ended;
+                    (pos.0, pos.1, !cancelled)
+                }
+                None => {
+                    if phase != GesturePhase::Ended || !dispatch.pinch_delivered {
+                        return;
+                    }
+                    dispatch.pinch_delivered = false;
+                    let (fx, fy) = dispatch.last_mapped_pos.unwrap_or((0.0, 0.0));
+                    (fx, fy, false)
+                }
+            };
+            if sync_hover {
+                sync_hover_if_idle(core, app, vx, vy);
+            }
             core.magnify_event(MagnifyEvent::new(delta).at(vx, vy).phase(phase).cancelled(cancelled));
         }
         TrackpadOutput::Rotate { x, y, degrees, phase, cancelled } => {
-            let Some((vx, vy)) = core.map_window_point(app, x, y) else { return };
-            sync_hover_if_idle(core, app, vx, vy);
+            let mapped = core.map_window_point(app, x, y);
+            let (vx, vy, sync_hover) = match mapped {
+                Some(pos) => {
+                    dispatch.last_mapped_pos = Some(pos);
+                    dispatch.rotate_delivered = phase != GesturePhase::Ended;
+                    (pos.0, pos.1, !cancelled)
+                }
+                None => {
+                    if phase != GesturePhase::Ended || !dispatch.rotate_delivered {
+                        return;
+                    }
+                    dispatch.rotate_delivered = false;
+                    let (fx, fy) = dispatch.last_mapped_pos.unwrap_or((0.0, 0.0));
+                    (fx, fy, false)
+                }
+            };
+            if sync_hover {
+                sync_hover_if_idle(core, app, vx, vy);
+            }
             core.rotate_event(RotateEvent::new(degrees).at(vx, vy).phase(phase).cancelled(cancelled));
         }
     }
