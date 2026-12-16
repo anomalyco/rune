@@ -5,9 +5,17 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_app_kit::*;
-use objc2_foundation::{NSMutableDictionary, NSNumber, NSString};
+use rune_objc::app_kit::{
+    NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
+    NSAccessibilityFocusedUIElementChangedNotification, NSAccessibilityPostNotification,
+    NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
+    NSAccessibilityPriorityLevel, NSAccessibilityRowCollapsedNotification,
+    NSAccessibilityRowExpandedNotification, NSAccessibilitySelectedRowsChangedNotification,
+    NSAccessibilitySelectedTextChangedNotification, NSAccessibilityTitleChangedNotification,
+    NSAccessibilityUIElementDestroyedNotification, NSAccessibilityValueChangedNotification,
+};
+use rune_objc::foundation::{NSMutableDictionary, NSNumber};
+use rune_objc::{AnyObject, NSString};
 use rune_core::fx::FxHashSet;
 
 use crate::long_text::long_text;
@@ -25,7 +33,7 @@ use super::text_change::{
 pub(crate) enum QueuedEvent {
     Generic {
         node_id: NodeId,
-        notification: &'static NSAccessibilityNotificationName,
+        notification: *const AnyObject,
     },
     TextSelectionChanged {
         node_id: NodeId,
@@ -55,7 +63,9 @@ impl QueuedEvent {
             Self::Generic { node_id, notification } => {
                 let platform_node = context.get_or_create_platform_node(node_id);
                 // SAFETY: called on the main thread with a valid `PlatformNode` and AppKit static.
-                unsafe { NSAccessibilityPostNotification(&platform_node, notification) };
+                unsafe {
+                    NSAccessibilityPostNotification(platform_node.as_objc_ptr(), notification);
+                }
             }
             Self::TextSelectionChanged { node_id, change } => {
                 let platform_node = context.get_or_create_platform_node(node_id);
@@ -63,9 +73,9 @@ impl QueuedEvent {
                 // SAFETY: called on the main thread with a valid `PlatformNode` and userInfo map.
                 unsafe {
                     NSAccessibilityPostNotificationWithUserInfo(
-                        &platform_node,
+                        platform_node.as_objc_ptr(),
                         NSAccessibilitySelectedTextChangedNotification,
-                        Some(&**user_info),
+                        user_info.as_objc_ptr(),
                     );
                 }
             }
@@ -74,7 +84,7 @@ impl QueuedEvent {
                     // SAFETY: called on the main thread with a valid `PlatformNode`.
                     unsafe {
                         NSAccessibilityPostNotification(
-                            &platform_node,
+                            platform_node.as_objc_ptr(),
                             NSAccessibilityUIElementDestroyedNotification,
                         );
                     }
@@ -84,24 +94,21 @@ impl QueuedEvent {
                 let Some(view) = context.view.load() else { return };
                 let Some(window) = view.window() else { return };
 
-                let user_info = NSMutableDictionary::<_, AnyObject>::new();
-                let text = NSString::from_str(&text);
+                let user_info = NSMutableDictionary::with_capacity(2);
+                let text = NSString::from_str(&text).into_retained();
                 let priority = NSNumber::new_isize(priority.0);
                 // SAFETY: `NSAccessibilityAnnouncementKey`, `NSAccessibilityPriorityKey`, and
                 // `NSAccessibilityAnnouncementRequestedNotification` are immutable AppKit statics.
                 unsafe {
-                    user_info.setObject_forKey(
-                        &*text,
-                        ProtocolObject::from_ref(NSAccessibilityAnnouncementKey),
-                    );
-                    user_info.setObject_forKey(
-                        &*priority,
-                        ProtocolObject::from_ref(NSAccessibilityPriorityKey),
+                    user_info.set_object_for_key(&text, NSAccessibilityAnnouncementKey);
+                    user_info.set_object_for_key(
+                        priority.as_any_object(),
+                        NSAccessibilityPriorityKey,
                     );
                     NSAccessibilityPostNotificationWithUserInfo(
-                        &window,
+                        window.as_objc_ptr(),
                         NSAccessibilityAnnouncementRequestedNotification,
-                        Some(&**user_info),
+                        user_info.as_objc_ptr(),
                     );
                 }
             }

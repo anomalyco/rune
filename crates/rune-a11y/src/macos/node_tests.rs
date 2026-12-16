@@ -3,11 +3,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use objc2::rc::{Retained, Weak};
-use objc2::runtime::{Bool, Sel};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, msg_send, sel};
-use objc2_app_kit::*;
-use objc2_foundation::{NSArray, NSInteger, NSObject, NSRange, NSString};
+use rune_objc::foundation::{NSArray, NSInteger};
+use rune_objc::{BOOL, Retained, Sel, Weak, from_objc_bool, msg_send, objc_bool, sel};
 
 use crate::{
     A11yTree, Action, ActionData, ActionHandler, ActionRequest, Node, NodeId, Rect, Role,
@@ -38,85 +35,95 @@ fn make_context(update: TreeUpdate) -> (Rc<Context>, Rc<RefCell<Vec<ActionReques
         Weak::default(),
         tree,
         Rc::new(ActionHandlerWrapper::new(RecordingActions(Rc::clone(&actions)))),
-        // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { MainThreadMarker::new_unchecked() },
     );
     (ctx, actions)
 }
 
-
 fn platform_node(ctx: &Rc<Context>, target: NodeId) -> Retained<PlatformNode> {
     let id = {
         let tree = ctx.read_tree();
-        tree.node_by_id(target).map(|n| n.id())
+        tree.node_by_id(target)
+            .map(|n| n.id())
             .unwrap_or_else(|| panic!("missing node {target:?}"))
     };
     ctx.get_or_create_platform_node(id)
 }
 
 fn allowed(node: &PlatformNode, selector: Sel) -> bool {
-    let ok: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, isAccessibilitySelectorAllowed: selector] };
-    ok.as_bool()
+    // SAFETY: macOS test invoking `isAccessibilitySelectorAllowed:` on test-thread PlatformNode.
+    let ok: BOOL = unsafe { msg_send![node, isAccessibilitySelectorAllowed: selector] };
+    from_objc_bool(ok)
 }
 
 fn ax_index(node: &PlatformNode) -> NSInteger {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    // SAFETY: macOS test invoking `accessibilityIndex` on test-thread PlatformNode.
     unsafe { msg_send![node, accessibilityIndex] }
 }
 
 fn ax_disclosure_level(node: &PlatformNode) -> NSInteger {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    // SAFETY: macOS test invoking `accessibilityDisclosureLevel` on test-thread PlatformNode.
     unsafe { msg_send![node, accessibilityDisclosureLevel] }
 }
 
 fn ax_disclosed(node: &PlatformNode) -> bool {
-    let ok: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, isAccessibilityDisclosed] };
-    ok.as_bool()
+    // SAFETY: macOS test invoking `isAccessibilityDisclosed` on test-thread PlatformNode.
+    let ok: BOOL = unsafe { msg_send![node, isAccessibilityDisclosed] };
+    from_objc_bool(ok)
 }
 
 fn set_ax_disclosed(node: &PlatformNode, disclosed: bool) {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    // SAFETY: macOS test invoking `setAccessibilityDisclosed:` on test-thread PlatformNode.
     unsafe {
-        let () = msg_send![node, setAccessibilityDisclosed: Bool::new(disclosed)];
+        let () = msg_send![node, setAccessibilityDisclosed: objc_bool(disclosed)];
     }
 }
 
 fn ax_expanded(node: &PlatformNode) -> bool {
-    let ok: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, isAccessibilityExpanded] };
-    ok.as_bool()
+    // SAFETY: macOS test invoking `isAccessibilityExpanded` on test-thread PlatformNode.
+    let ok: BOOL = unsafe { msg_send![node, isAccessibilityExpanded] };
+    from_objc_bool(ok)
 }
 
-fn ax_rows(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityRows] }
+fn ax_rows(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilityRows` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityRows] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
-fn ax_visible_rows(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityVisibleRows] }
+fn ax_visible_rows(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilityVisibleRows` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityVisibleRows] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
-fn ax_selected_rows(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilitySelectedRows] }
+fn ax_selected_rows(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilitySelectedRows` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilitySelectedRows] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
-fn ax_column_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityColumnHeaderUIElements] }
+fn ax_column_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilityColumnHeaderUIElements` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityColumnHeaderUIElements] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
-fn ax_row_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityRowHeaderUIElements] }
+fn ax_row_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilityRowHeaderUIElements` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityRowHeaderUIElements] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
 fn ax_header(node: &PlatformNode) -> Option<Retained<PlatformNode>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityHeader] }
+    // SAFETY: macOS test invoking `accessibilityHeader` returning `+0` `PlatformNode *` or nil.
+    let raw: *mut PlatformNode = unsafe { msg_send![node, accessibilityHeader] };
+    // SAFETY: `raw` is null or a valid `+0` `PlatformNode *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
 fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
@@ -124,13 +131,15 @@ fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
     tree.locate_node(node.ivars().node_id).unwrap().0
 }
 
-fn row_ids(rows: &NSArray<PlatformNode>, ctx: &Rc<Context>) -> Vec<NodeId> {
+fn row_ids(rows: &NSArray, ctx: &Rc<Context>) -> Vec<NodeId> {
     let tree = ctx.read_tree();
 
-    (0..rows.len())
+    (0..rows.count())
         .map(|i| {
-            let r = rows.objectAtIndex(i);
-            tree.locate_node(r.ivars().node_id).unwrap().0
+            let r = rows.object_at_index(i).expect("row index in bounds");
+            // SAFETY: Every element returned by `PlatformNode` row selectors is a `PlatformNode`.
+            let node = unsafe { &*r.as_ptr().cast::<PlatformNode>() };
+            tree.locate_node(node.ivars().node_id).unwrap().0
         })
         .collect()
 }

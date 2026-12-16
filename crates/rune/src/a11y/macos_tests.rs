@@ -7,6 +7,7 @@ use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el, row, text};
 
 const MACOS_ROLES_RS: &str = include_str!("../../../rune-a11y/src/macos/roles.rs");
 const MACOS_NODE_RS: &str = include_str!("../../../rune-a11y/src/macos/node.rs");
+const MACOS_NODE_CLASS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/class.rs");
 const MACOS_NODE_ACTIONS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/actions.rs");
 const MACOS_TABLE_RS: &str = include_str!("../../../rune-a11y/src/macos/table.rs");
 const RUNE_WINDOW_MACOS_A11Y_RS: &str = include_str!("../../../rune-window/src/macos/a11y.rs");
@@ -247,16 +248,16 @@ fn outline_treegrid_and_disclosure_emit_accesskit_state_for_macos_ax_attributes(
 #[test]
 fn rune_a11y_macos_exposes_outline_row_ax_attributes() {
     for snippet in [
-        "#[unsafe(method(accessibilityIndex))]",
-        "#[unsafe(method(accessibilityDisclosureLevel))]",
-        "#[unsafe(method(isAccessibilityDisclosed))]",
-        "#[unsafe(method(setAccessibilityDisclosed:))]",
-        "#[unsafe(method(isAccessibilityExpanded))]",
-        "#[unsafe(method_id(accessibilityVisibleRows))]",
+        "sel!(accessibilityIndex)",
+        "sel!(accessibilityDisclosureLevel)",
+        "sel!(isAccessibilityDisclosed)",
+        "sel!(setAccessibilityDisclosed:)",
+        "sel!(isAccessibilityExpanded)",
+        "sel!(accessibilityVisibleRows)",
     ] {
         assert!(
-            MACOS_NODE_RS.contains(snippet),
-            "crates/rune-a11y/src/macos/node.rs must include {snippet}"
+            MACOS_NODE_CLASS_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node/class.rs must include {snippet}"
         );
     }
     for snippet in [
@@ -588,13 +589,13 @@ fn table_and_grid_headers_emit_accesskit_roles_indices_and_spans_for_macos() {
 #[test]
 fn rune_a11y_macos_exposes_table_header_ax_attributes() {
     for snippet in [
-        "#[unsafe(method_id(accessibilityColumnHeaderUIElements))]",
-        "#[unsafe(method_id(accessibilityRowHeaderUIElements))]",
-        "#[unsafe(method_id(accessibilityHeader))]",
+        "sel!(accessibilityColumnHeaderUIElements)",
+        "sel!(accessibilityRowHeaderUIElements)",
+        "sel!(accessibilityHeader)",
     ] {
         assert!(
-            MACOS_NODE_RS.contains(snippet),
-            "crates/rune-a11y/src/macos/node.rs must include {snippet}"
+            MACOS_NODE_CLASS_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node/class.rs must include {snippet}"
         );
     }
     for snippet in [
