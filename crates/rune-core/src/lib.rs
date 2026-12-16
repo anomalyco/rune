@@ -33,6 +33,8 @@ pub mod headless;
 #[doc(hidden)]
 pub mod hosted_surface;
 pub mod hour_cycle;
+#[doc(hidden)]
+pub mod input_scope;
 pub mod key_code;
 pub mod keys;
 #[doc(hidden)]
@@ -71,6 +73,8 @@ pub mod machine;
 pub mod main_queue;
 pub mod marks;
 pub mod network;
+#[doc(hidden)]
+pub mod offscreen_latch;
 pub mod prefs;
 #[doc(hidden)]
 pub mod render_used;
