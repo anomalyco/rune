@@ -1,8 +1,8 @@
 use super::*;
 use crate::runtime::selection::touch_ui::HandleDrag;
 use crate::{
-    Cx, El, Env, GesturePhase, MagnifyEvent, PointerButton, Runtime, ScrollSpec, TextEdit,
-    TextStyle, TouchPhase, TouchSelectionHandle, WheelEvent, col, el, text_input,
+    Cx, El, Env, GesturePhase, MagnifyEvent, PointerButton, RotateEvent, Runtime, ScrollSpec,
+    TextEdit, TextStyle, TouchPhase, TouchSelectionHandle, Tx, WheelEvent, col, el, text_input,
 };
 
 fn scroll_y<S>(rt: &Runtime<S>, key: &str) -> f64 {
@@ -235,4 +235,300 @@ fn modal_open_cancels_autoscroll_tint_and_background_touch_pan() {
     assert!(!rt.touching(), "lifting final draining finger returns TouchState to Idle");
     assert!(!rt.core().any_button_down());
     assert!(rt.state.modal_open, "lifting pre-modal draining finger must not dismiss modal");
+}
+
+#[test]
+fn modal_open_delivers_cancelled_gesture_end_behind_modal_while_blocking_other_phases() {
+    #[derive(Default)]
+    struct S {
+        modal_open: bool,
+        wheels: Vec<(GesturePhase, bool)>,
+        magnifies: Vec<(GesturePhase, bool)>,
+        rotates: Vec<(GesturePhase, bool)>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let chart = el()
+            .key("chart")
+            .size(400.0, 400.0)
+            .on_wheel(|s: &mut S, ev: WheelEvent, _| {
+                s.wheels.push((ev.phase, ev.cancelled));
+                true
+            })
+            .on_magnify(|s: &mut S, ev: MagnifyEvent, _| {
+                s.magnifies.push((ev.phase, ev.cancelled));
+                true
+            })
+            .on_rotate(|s: &mut S, ev: RotateEvent, _| {
+                s.rotates.push((ev.phase, ev.cancelled));
+                true
+            });
+        let modal = s.modal_open.then(|| {
+            el().key("dlg")
+                .absolute(100.0, 100.0)
+                .size(200.0, 120.0)
+                .modal(true, |s: &mut S| s.modal_open = false)
+        });
+        el().w_full().h_full().child(chart).children(modal)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Activate pan, pinch, and rotate together (matching gesture_cancel_tests geometry).
+    rt.touch(1, TouchPhase::Started, 120.0, 200.0, 0.0);
+    rt.touch(2, TouchPhase::Started, 200.0, 200.0, 0.01);
+    rt.touch(1, TouchPhase::Moved, 150.0, 230.0, 0.02);
+    rt.touch(2, TouchPhase::Moved, 260.0, 140.0, 0.03);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.pointer.gesture_owners.touch_wheel, capture::GestureOwner::Owned(_)));
+    assert!(matches!(rt.pointer.gesture_owners.magnify, capture::GestureOwner::Owned(_)));
+    assert!(matches!(rt.pointer.gesture_owners.rotate, capture::GestureOwner::Owned(_)));
+
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.pointer.gesture_owners.touch_wheel, capture::GestureOwner::Idle);
+    assert_eq!(rt.pointer.gesture_owners.magnify, capture::GestureOwner::Idle);
+    assert_eq!(rt.pointer.gesture_owners.rotate, capture::GestureOwner::Idle);
+    assert!(rt.touching(), "pre-modal two-finger contacts must drain until lifted");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.wheels.last(), Some(&(GesturePhase::Ended, true)));
+    assert_eq!(rt.state.magnifies.last(), Some(&(GesturePhase::Ended, true)));
+    assert_eq!(rt.state.rotates.last(), Some(&(GesturePhase::Ended, true)));
+    assert_eq!(rt.state.wheels.iter().filter(|e| e.0 == GesturePhase::Ended).count(), 1);
+    assert_eq!(rt.state.magnifies.iter().filter(|e| e.0 == GesturePhase::Ended).count(), 1);
+    assert_eq!(rt.state.rotates.iter().filter(|e| e.0 == GesturePhase::Ended).count(), 1);
+
+    // Draining fingers and new/unpaired gestures behind the modal stay blocked.
+    let counts = (rt.state.wheels.len(), rt.state.magnifies.len(), rt.state.rotates.len());
+    rt.touch(1, TouchPhase::Moved, 180.0, 260.0, 0.04);
+    rt.touch(1, TouchPhase::Ended, 180.0, 260.0, 0.05);
+    rt.touch(2, TouchPhase::Ended, 260.0, 140.0, 0.06);
+    rt.magnify_event(MagnifyEvent::new(0.0).at(50.0, 50.0).phase(GesturePhase::Began));
+    rt.magnify_event(MagnifyEvent::new(0.2).at(50.0, 50.0).phase(GesturePhase::Moved));
+    rt.magnify_event(MagnifyEvent::new(0.0).at(50.0, 50.0).phase(GesturePhase::Ended));
+    rt.rotate_event(RotateEvent::new(15.0).at(50.0, 50.0).phase(GesturePhase::Ended));
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.wheels.len(), rt.state.magnifies.len(), rt.state.rotates.len()), counts);
+    assert!(!rt.touching());
+
+    // An owned phased gesture behind a newly opened modal still blocks non-cancelled Ended.
+    rt.update(|s, _| s.modal_open = false);
+    rt.frame(1.0 / 60.0);
+    rt.magnify_event(MagnifyEvent::new(0.0).at(50.0, 50.0).phase(GesturePhase::Began));
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.pointer.gesture_owners.magnify, capture::GestureOwner::Owned(_)));
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    let m_before = rt.state.magnifies.len();
+    rt.magnify_event(MagnifyEvent::new(0.0).at(50.0, 50.0).phase(GesturePhase::Ended));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.magnifies.len(), m_before, "non-cancelled Ended must remain blocked behind modal");
+    assert_eq!(rt.pointer.gesture_owners.magnify, capture::GestureOwner::Idle);
+}
+
+#[test]
+fn reentrant_cancel_pointer_in_on_wheel_began_drops_pending_magnify_and_rotate() {
+    #[derive(Default)]
+    struct S {
+        cancel_wheel_began: bool,
+        cancel_magnify_began: bool,
+        wheels: Vec<(GesturePhase, bool)>,
+        magnifies: Vec<(GesturePhase, bool)>,
+        rotates: Vec<(GesturePhase, bool)>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("chart")
+            .size(400.0, 400.0)
+            .on_wheel(|s: &mut S, ev: WheelEvent, tx: &mut Tx| {
+                s.wheels.push((ev.phase, ev.cancelled));
+                if ev.phase == GesturePhase::Began && s.cancel_wheel_began {
+                    s.cancel_wheel_began = false;
+                    tx.cancel_pointer();
+                }
+                true
+            })
+            .on_magnify(|s: &mut S, ev: MagnifyEvent, tx: &mut Tx| {
+                s.magnifies.push((ev.phase, ev.cancelled));
+                if ev.phase == GesturePhase::Began && s.cancel_magnify_began {
+                    s.cancel_magnify_began = false;
+                    tx.cancel_pointer();
+                }
+                true
+            })
+            .on_rotate(|s: &mut S, ev: RotateEvent, _| {
+                s.rotates.push((ev.phase, ev.cancelled));
+                true
+            })
+    }
+
+    // 1. tx.cancel_pointer() inside on_wheel(Began) delivers cancelled TouchWheel(Ended) and drops
+    //    un-dispatched Magnify/Rotate Began+Moved already moved into pending_actions.
+    let mut rt = Runtime::new(
+        S { cancel_wheel_began: true, ..S::default() },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.touch(1, TouchPhase::Started, 120.0, 200.0, 0.0);
+    rt.touch(2, TouchPhase::Started, 200.0, 200.0, 0.01);
+    rt.touch(1, TouchPhase::Moved, 150.0, 230.0, 0.02);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.wheels, vec![(GesturePhase::Began, false), (GesturePhase::Ended, true)]);
+    assert!(rt.state.magnifies.is_empty(), "pending Magnify must not get orphan Ended or late Began: {:?}", rt.state.magnifies);
+    assert!(rt.state.rotates.is_empty(), "pending Rotate must not get orphan Ended or late Began: {:?}", rt.state.rotates);
+    assert_eq!(rt.pointer.gesture_owners.touch_wheel, capture::GestureOwner::Idle);
+    assert_eq!(rt.pointer.gesture_owners.magnify, capture::GestureOwner::Idle);
+    assert_eq!(rt.pointer.gesture_owners.rotate, capture::GestureOwner::Idle);
+    assert!(!rt.touching());
+
+    // 2. tx.cancel_pointer() inside on_magnify(Began) after TouchWheel(Began+Moved) closes both
+    //    already-owned channels with cancelled Ended while dropping pending Rotate(Began+Moved).
+    rt.update(|s, _| {
+        s.wheels.clear();
+        s.magnifies.clear();
+        s.rotates.clear();
+        s.cancel_magnify_began = true;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.touch(3, TouchPhase::Started, 120.0, 200.0, 0.10);
+    rt.touch(4, TouchPhase::Started, 200.0, 200.0, 0.11);
+    rt.touch(3, TouchPhase::Moved, 150.0, 230.0, 0.12);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.wheels.first(), Some(&(GesturePhase::Began, false)));
+    assert_eq!(rt.state.wheels.last(), Some(&(GesturePhase::Ended, true)));
+    assert_eq!(rt.state.magnifies, vec![(GesturePhase::Began, false), (GesturePhase::Ended, true)]);
+    assert!(rt.state.rotates.is_empty(), "pending Rotate must not fire after cancel: {:?}", rt.state.rotates);
+    assert_eq!(rt.pointer.gesture_owners.touch_wheel, capture::GestureOwner::Idle);
+    assert_eq!(rt.pointer.gesture_owners.magnify, capture::GestureOwner::Idle);
+    assert_eq!(rt.pointer.gesture_owners.rotate, capture::GestureOwner::Idle);
+}
+
+#[test]
+fn modal_open_during_touch_preserves_mouse_buttons_and_pointer_pos() {
+    #[derive(Default)]
+    struct S {
+        modal_open: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let modal = s.modal_open.then(|| {
+            el().key("dlg")
+                .absolute(100.0, 80.0)
+                .size(200.0, 120.0)
+                .modal(true, |s: &mut S| s.modal_open = false)
+        });
+        el().w_full()
+            .h_full()
+            .child(el().key("bg").size(400.0, 300.0).on_press(|_: &mut S| {}))
+            .children(modal)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Pressed single-finger touch (TouchEffect::CancelPointer) preserves held mouse secondary
+    //    button and pointer.pos when a modal opens.
+    rt.secondary_down(40.0, 25.0);
+    rt.touch(1, TouchPhase::Started, 200.0, 200.0, 0.0);
+    rt.pointer_move(40.0, 25.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.touching(), "pressed finger drains behind modal");
+    assert!(rt.core().any_button_down(), "held secondary mouse button must survive modal touch cancel");
+    assert_eq!(rt.pointer(), Some((40.0, 25.0)), "pointer.pos must survive modal touch cancel");
+    rt.touch(1, TouchPhase::Ended, 200.0, 200.0, 0.02);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.touching());
+    assert!(rt.core().any_button_down(), "secondary mouse button stays held until mouse release");
+    rt.secondary_up(40.0, 25.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().any_button_down());
+
+    // 2. Non-pressed MultiPending touch (TouchEffect::PointerLeave) preserves middle button and pos.
+    rt.update(|s, _| s.modal_open = false);
+    rt.frame(1.0 / 60.0);
+    rt.touch(2, TouchPhase::Started, 200.0, 200.0, 1.0);
+    rt.touch(3, TouchPhase::Started, 220.0, 200.0, 1.01);
+    rt.button_down(60.0, 35.0, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().any_button_down(), "held middle mouse button must survive modal PointerLeave");
+    assert_eq!(rt.pointer(), Some((60.0, 35.0)), "pointer.pos must survive modal PointerLeave");
+    rt.touch(2, TouchPhase::Ended, 200.0, 200.0, 1.02);
+    rt.touch(3, TouchPhase::Ended, 220.0, 200.0, 1.03);
+    rt.button_up(60.0, 35.0, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.touching() && !rt.core().any_button_down());
+
+    // 3. Independently held mouse primary press also survives modal cancel of a concurrent touch.
+    rt.update(|s, _| s.modal_open = false);
+    rt.frame(1.0 / 60.0);
+    rt.touch(4, TouchPhase::Started, 200.0, 200.0, 2.0);
+    rt.pointer_down(40.0, 25.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().any_button_down(), "held mouse primary press must survive modal touch cancel");
+    assert_eq!(rt.pointer(), Some((40.0, 25.0)));
+    rt.touch(4, TouchPhase::Ended, 200.0, 200.0, 2.02);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.touching());
+    assert!(rt.core().any_button_down());
+    rt.pointer_up(40.0, 25.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().any_button_down());
+}
+
+#[test]
+fn modal_open_with_full_and_overflow_extra_contacts_drains_until_primary_lifts() {
+    #[derive(Default)]
+    struct S {
+        modal_open: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let modal = s.modal_open.then(|| {
+            el().key("dlg")
+                .size(200.0, 120.0)
+                .modal(true, |s: &mut S| s.modal_open = false)
+        });
+        el().w_full().h_full().children(modal)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Primary + 12 extras (full ExtraContacts): stray unknown lift and lifting all 12 extras
+    //    must keep TouchState::Draining active until the primary finger lifts.
+    rt.touch(1, TouchPhase::Started, 10.0, 10.0, 0.0);
+    for id in 2u64..=13 {
+        rt.touch(id, TouchPhase::Started, 10.0 + id as f32 * 5.0, 10.0, id as f64 * 0.001);
+    }
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.touching());
+    rt.touch(999, TouchPhase::Ended, 0.0, 0.0, 0.05);
+    for id in 2u64..=13 {
+        rt.touch(id, TouchPhase::Ended, 10.0, 10.0, 0.1 + id as f64 * 0.001);
+    }
+    assert!(rt.touching(), "primary finger must stay tracked after lifting all 12 extras and a stray id");
+    assert!(rt.core().touch_suppresses_activation());
+    rt.touch(1, TouchPhase::Ended, 10.0, 10.0, 0.2);
+    assert!(!rt.touching(), "lifting final primary finger returns TouchState to Idle");
+
+    // 2. Primary + 14 extras (overflow beyond inline capacity): stays draining until every finger lifts.
+    rt.update(|s, _| s.modal_open = false);
+    rt.frame(1.0 / 60.0);
+    rt.touch(100, TouchPhase::Started, 10.0, 10.0, 1.0);
+    for id in 101u64..=114 {
+        rt.touch(id, TouchPhase::Started, 20.0, 10.0, 1.0 + (id - 100) as f64 * 0.001);
+    }
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    for id in 101u64..=114 {
+        rt.touch(id, TouchPhase::Ended, 20.0, 10.0, 1.1 + (id - 100) as f64 * 0.001);
+    }
+    assert!(rt.touching(), "primary finger must stay tracked after lifting 14 extras");
+    rt.touch(100, TouchPhase::Ended, 10.0, 10.0, 1.2);
+    assert!(!rt.touching(), "lifting final primary finger after overflow returns TouchState to Idle");
 }

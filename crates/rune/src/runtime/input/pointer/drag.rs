@@ -13,8 +13,19 @@ impl RuntimeCore {
     /// Cancels single-pointer / gesture capture without disturbing unrelated per-finger
     /// [`El::on_touch`](crate::El::on_touch) contacts (used by `TouchEffect::CancelPointer`).
     pub(in crate::runtime) fn cancel_pointer_keep_raw_touches(&mut self) {
-        // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.release_pointer_lock();
+        self.cancel_pointer_gestures();
+        self.pointer.clear_buttons_down();
+        self.pointer.gesture_owners.clear();
+        self.pointer_leave();
+        self.drag_files_leave();
+    }
+
+    /// Cancels active press, drag, hold, titlebar, autoscroll, selection-handle, secondary, and
+    /// tint capture without clearing `buttons_down`, `gesture_owners`, `pointer.pos`, pointer
+    /// lock, or file-drag hover (used when cancelling touch contacts for a modal opening).
+    pub(in crate::runtime) fn cancel_pointer_gestures(&mut self) {
+        // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.cancel_touch_hold();
         self.cancel_long_press();
         self.host.titlebar.clear();
@@ -27,10 +38,6 @@ impl RuntimeCore {
         self.drop_press();
         self.pointer.clear_secondary();
         self.pointer.clear_tint();
-        self.pointer.clear_buttons_down();
-        self.pointer.gesture_owners.clear();
-        self.pointer_leave();
-        self.drag_files_leave();
     }
 
     /// Releases any active selection-handle drag (host-driven or runtime field/selectable).

@@ -5,6 +5,7 @@
 //! into [`TouchState::Draining`] after cleanup effects are collected so pre-modal fingers neither
 //! pan/click behind the modal nor leak compatibility mouse events until lifted.
 
+use super::super::gesture::{PhasedChannel, QueuedPhased};
 use super::super::touch_machine::ExtraContacts;
 use super::*;
 
@@ -13,7 +14,7 @@ fn snapshot_contacts(state: TouchState) -> ExtraContacts {
         TouchState::Idle => ExtraContacts::default(),
         TouchState::Single(f) => {
             let mut extra = f.extra;
-            extra.insert(f.id);
+            extra.insert_draining(f.id);
             extra
         }
         TouchState::TwoFinger(tf) => {
@@ -34,13 +35,16 @@ fn snapshot_contacts(state: TouchState) -> ExtraContacts {
 impl RuntimeCore {
     /// Cancels active [`TouchState`] gestures and any non-coasting [`scroll_touch::TouchScroll`].
     ///
-    /// When `drain_contacts` is `false`, `TouchState` resets to [`TouchState::Idle`]. When `true`,
-    /// any fingers currently down move into [`TouchState::Draining`] until lifted.
+    /// When `drain_contacts` is `false`, `TouchState` resets to [`TouchState::Idle`]. When `true`
+    /// (modal cancellation), any fingers currently down move into [`TouchState::Draining`] until
+    /// lifted and independently held mouse buttons plus `pointer.pos` stay intact.
     ///
     /// Owned two-finger phased gestures (`touch_wheel`, `magnify`, `rotate`) take their
     /// [`capture::GestureOwner::Owned`] path and queue `Action::Gesture(vec![owner], ...)`
     /// directly so `gesture_owners` returns to `Idle` synchronously while guaranteeing delivery
-    /// of the cancelled `GesturePhase::Ended` on the next `frame()`.
+    /// of the cancelled `GesturePhase::Ended` on the next `frame()`. When no owner is set and no
+    /// matching `Began` remains in `self.frame.queue` (for example because it already moved into
+    /// `pending_actions` ahead of a reentrant `Tx::cancel_pointer()`), no orphan `Ended` is queued.
     pub(in crate::runtime) fn cancel_touch_contacts(&mut self, drain_contacts: bool) {
         if self.pointer.touch.state.is_active() {
             let drain = drain_contacts.then(|| snapshot_contacts(self.pointer.touch.state));
@@ -59,7 +63,7 @@ impl RuntimeCore {
             if single_id.is_some() {
                 self.pointer.touch.event_id = single_id;
             }
-            self.apply_cancel_touch_effects(effects);
+            self.apply_cancel_touch_effects(effects, drain_contacts);
             (self.pointer.touch.in_touch, self.pointer.touch.event_id) = prev;
             self.pointer.touch.down_telemetry = None;
             self.pointer.touch.hold_selected_text = false;
@@ -71,7 +75,36 @@ impl RuntimeCore {
         }
     }
 
-    fn apply_cancel_touch_effects(&mut self, effects: Effects<TouchEffect>) {
+    fn mouse_holds_primary(&self) -> bool {
+        self.pointer
+            .press_held()
+            .is_some_and(|h| !h.touch && h.button == crate::PointerButton::Primary)
+    }
+
+    fn cancel_phased_touch_gesture(
+        &mut self,
+        channel: PhasedChannel,
+        gesture: gesture_dispatch::Gesture,
+    ) {
+        match std::mem::take(self.gesture_owner_mut(channel)) {
+            capture::GestureOwner::Owned(owner) => {
+                self.frame.queue.push(Action::Gesture(vec![owner], gesture));
+            }
+            prev => {
+                *self.gesture_owner_mut(channel) = prev;
+                let (queued_state, has_queued_phased) = self.queued_phased_state(channel);
+                if queued_state == QueuedPhased::Active
+                    || (queued_state == QueuedPhased::Declined && has_queued_phased)
+                {
+                    self.frame.queue.push(Action::Gesture(Vec::new(), gesture));
+                } else {
+                    *self.gesture_owner_mut(channel) = capture::GestureOwner::Idle;
+                }
+            }
+        }
+    }
+
+    fn apply_cancel_touch_effects(&mut self, effects: Effects<TouchEffect>, preserve_pointer: bool) {
         for effect in effects {
             match effect {
                 TouchEffect::CancelHold => self.cancel_touch_hold(),
@@ -80,14 +113,29 @@ impl RuntimeCore {
                     self.finish_touch_keyboard_dismiss(true);
                     self.touch_scroll_end(scroll, velocity);
                 }
-                TouchEffect::PointerLeave => self.pointer_leave(),
+                TouchEffect::PointerLeave => {
+                    if !preserve_pointer {
+                        self.pointer_leave();
+                    }
+                }
                 TouchEffect::ReleaseWithoutClick => {
-                    self.pointer.note_button_up(crate::PointerButton::Primary);
+                    if !preserve_pointer || !self.mouse_holds_primary() {
+                        self.pointer.note_button_up(crate::PointerButton::Primary);
+                    }
                     self.drop_press();
-                    self.pointer_leave();
+                    if !preserve_pointer {
+                        self.pointer_leave();
+                    }
                 }
                 TouchEffect::CancelDrag => {
                     let _ = self.cancel_drag();
+                }
+                TouchEffect::CancelPointer if preserve_pointer => {
+                    let mouse_primary = self.mouse_holds_primary();
+                    self.cancel_pointer_gestures();
+                    if !mouse_primary {
+                        self.pointer.note_button_up(crate::PointerButton::Primary);
+                    }
                 }
                 TouchEffect::CancelPointer => self.cancel_pointer_keep_raw_touches(),
                 TouchEffect::EdgeDrag { phase: crate::Phase::Up, cancelled: true, .. } => {
@@ -101,56 +149,32 @@ impl RuntimeCore {
                     self.select_step(selectable::phase::Event::Release);
                     self.edit.bump_touch_selection_rev();
                 }
-                TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase, cancelled } => {
+                TouchEffect::EmitTouchWheel { dx, dy, mid, hit: _, phase, cancelled } => {
                     let ev = crate::WheelEvent::new(dx, dy)
                         .at(mid.0, mid.1)
                         .phase(phase)
                         .cancelled(cancelled)
                         .precise(true)
                         .touch(true);
-                    match std::mem::take(&mut self.pointer.gesture_owners.touch_wheel) {
-                        capture::GestureOwner::Owned(owner) => {
-                            let ev = crate::WheelEvent { time: Some(self.event_time_for(true)), ..ev };
-                            self.frame.queue.push(Action::Gesture(
-                                vec![owner],
-                                gesture_dispatch::Gesture::TouchWheel(ev),
-                            ));
-                        }
-                        prev => {
-                            self.pointer.gesture_owners.touch_wheel = prev;
-                            self.touch_wheel_event_at(ev, hit);
-                        }
-                    }
+                    let ev = crate::WheelEvent { time: Some(self.event_time_for(true)), ..ev };
+                    self.cancel_phased_touch_gesture(
+                        PhasedChannel::TouchWheel,
+                        gesture_dispatch::Gesture::TouchWheel(ev),
+                    );
                 }
-                TouchEffect::EmitMagnify { delta, mid, hit, phase, cancelled } => {
+                TouchEffect::EmitMagnify { delta, mid, hit: _, phase, cancelled } => {
                     let ev = crate::MagnifyEvent::new(delta).at(mid.0, mid.1).phase(phase).cancelled(cancelled);
-                    match std::mem::take(&mut self.pointer.gesture_owners.magnify) {
-                        capture::GestureOwner::Owned(owner) => {
-                            self.frame.queue.push(Action::Gesture(
-                                vec![owner],
-                                gesture_dispatch::Gesture::Magnify(ev),
-                            ));
-                        }
-                        prev => {
-                            self.pointer.gesture_owners.magnify = prev;
-                            self.magnify_event_at(ev, hit);
-                        }
-                    }
+                    self.cancel_phased_touch_gesture(
+                        PhasedChannel::Magnify,
+                        gesture_dispatch::Gesture::Magnify(ev),
+                    );
                 }
-                TouchEffect::EmitRotate { degrees, mid, hit, phase, cancelled } => {
+                TouchEffect::EmitRotate { degrees, mid, hit: _, phase, cancelled } => {
                     let ev = crate::RotateEvent::new(degrees).at(mid.0, mid.1).phase(phase).cancelled(cancelled);
-                    match std::mem::take(&mut self.pointer.gesture_owners.rotate) {
-                        capture::GestureOwner::Owned(owner) => {
-                            self.frame.queue.push(Action::Gesture(
-                                vec![owner],
-                                gesture_dispatch::Gesture::Rotate(ev),
-                            ));
-                        }
-                        prev => {
-                            self.pointer.gesture_owners.rotate = prev;
-                            self.rotate_event_at(ev, hit);
-                        }
-                    }
+                    self.cancel_phased_touch_gesture(
+                        PhasedChannel::Rotate,
+                        gesture_dispatch::Gesture::Rotate(ev),
+                    );
                 }
                 TouchEffect::StartWindowDrag
                 | TouchEffect::BeginPan { .. }

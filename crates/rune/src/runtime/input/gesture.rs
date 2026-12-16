@@ -23,6 +23,16 @@ pub(in crate::runtime) enum Gesture {
     Button { button: PointerButton, x: f32, y: f32, released: Option<(f32, f32)> },
 }
 
+impl Gesture {
+    /// Whether this action belongs to a phased gesture stream (`TouchWheel`, non-wheel `Magnify`,
+    /// or `Rotate`) tracked in `PointerState::gesture_owners`.
+    #[inline]
+    pub(in crate::runtime) const fn is_phased(&self) -> bool {
+        matches!(self, Self::TouchWheel(_) | Self::Rotate(_))
+            || matches!(self, Self::Magnify(ev) if !ev.wheel)
+    }
+}
+
 /// Where a wheel delta's chain starts (`Runtime::chain_start`), when it was already found on the
 /// way to scrolling, so one delta looks it up once.
 #[derive(Clone, Copy, Debug)]
@@ -33,7 +43,7 @@ pub(crate) enum WheelStart {
 
 /// Which phased canvas gesture channel owns a `GestureOwner` slot on `PointerState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PhasedChannel {
+pub(super) enum PhasedChannel {
     Magnify,
     Rotate,
     TouchWheel,
@@ -42,7 +52,7 @@ enum PhasedChannel {
 /// Effective phased-gesture state at queue time, taking already-queued actions on the same
 /// channel into account ahead of `PointerState::gesture_owners`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QueuedPhased {
+pub(super) enum QueuedPhased {
     Idle,
     Active,
     Declined,
@@ -278,7 +288,7 @@ impl RuntimeCore {
         }
     }
 
-    fn gesture_owner_mut(&mut self, channel: PhasedChannel) -> &mut capture::GestureOwner {
+    pub(super) fn gesture_owner_mut(&mut self, channel: PhasedChannel) -> &mut capture::GestureOwner {
         match channel {
             PhasedChannel::Magnify => &mut self.pointer.gesture_owners.magnify,
             PhasedChannel::Rotate => &mut self.pointer.gesture_owners.rotate,
@@ -324,7 +334,7 @@ impl RuntimeCore {
         }
     }
 
-    fn queued_phased_state(&self, channel: PhasedChannel) -> (QueuedPhased, bool) {
+    pub(super) fn queued_phased_state(&self, channel: PhasedChannel) -> (QueuedPhased, bool) {
         let mut has_queued_phased = false;
         let mut latest = None;
         for action in self.frame.queue.iter() {
@@ -392,7 +402,8 @@ impl RuntimeCore {
     }
 
     fn call_magnify(&mut self, app: &mut dyn AppDriver, path: &str, ev: MagnifyEvent, tx: &mut Tx) -> Option<bool> {
-        let (i, f) = self.gesture_handler(path, |g| g.magnify.clone())?;
+        let cancelled_end = !ev.wheel && ev.phase == GesturePhase::Ended && ev.cancelled;
+        let (i, f) = self.gesture_handler_at(path, cancelled_end, |g| g.magnify.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let prev = begin_gesture_motion(tx);
         let took = Tx::took(f(app.states(), MagnifyEvent { x, y, ..ev }, tx), tx);
@@ -402,7 +413,8 @@ impl RuntimeCore {
     }
 
     fn call_rotate(&mut self, app: &mut dyn AppDriver, path: &str, ev: RotateEvent, tx: &mut Tx) -> Option<bool> {
-        let (i, f) = self.gesture_handler(path, |g| g.rotate.clone())?;
+        let cancelled_end = ev.phase == GesturePhase::Ended && ev.cancelled;
+        let (i, f) = self.gesture_handler_at(path, cancelled_end, |g| g.rotate.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let prev = begin_gesture_motion(tx);
         let took = Tx::took(f(app.states(), RotateEvent { x, y, ..ev }, tx), tx);
@@ -591,9 +603,18 @@ impl RuntimeCore {
         })
     }
 
-    /// Element `path` (not exiting or inert) and the handler `pick` takes from its canvas input.
+    /// Element `path` (not exiting, unmounted, inert, or disabled) and the handler `pick` takes.
     fn gesture_handler<F>(&self, path: &str, pick: impl Fn(&CanvasInput) -> Option<F>) -> Option<(usize, F)> {
-        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i) && !self.node_disabled(i))?;
+        self.gesture_handler_at(path, false, pick)
+    }
+
+    /// Like [`Self::gesture_handler`], bypassing `allowed` (modal/inert) and `node_disabled` when
+    /// `allow_blocked` is `true` so cancelled `GesturePhase::Ended` events reach an existing owner.
+    fn gesture_handler_at<F>(&self, path: &str, allow_blocked: bool, pick: impl Fn(&CanvasInput) -> Option<F>) -> Option<(usize, F)> {
+        let i = self.tree.find_path(path, |i| {
+            !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+                && (allow_blocked || (self.allowed(i) && !self.node_disabled(i)))
+        })?;
         Some((i, pick(self.tree.nodes[i].handlers.gestures.as_deref()?)?))
     }
 

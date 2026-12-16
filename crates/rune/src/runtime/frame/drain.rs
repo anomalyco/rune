@@ -164,6 +164,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
         let mut pending_actions = queue.into_deque();
+        let mut cancel_seq = self.pointer.cancel_pointer_seq;
         let _input_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Input);
         while let Some(queued) = pending_actions.pop_front() {
@@ -492,6 +493,10 @@ impl RuntimeCore {
             );
             if self.commit.panic.caught_in_frame() {
                 break;
+            }
+            if self.pointer.cancel_pointer_seq != cancel_seq {
+                cancel_seq = self.pointer.cancel_pointer_seq;
+                pending_actions.retain(|q| !matches!(&q.action, Action::Gesture(_, g) if g.is_phased()));
             }
         }
     }

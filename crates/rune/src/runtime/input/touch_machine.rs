@@ -77,21 +77,32 @@ pub(super) struct Contact {
 const MAX_EXTRA_CONTACTS: usize = 12;
 
 /// Inline set of additional active touch finger IDs beyond the tracked primary finger so
-/// multi-touch suppression and `touching()` stay active until every finger lifts.
+/// multi-touch suppression and `touching()` stay active until every finger lifts. One reserved
+/// slot (`MAX_EXTRA_CONTACTS + 1`) keeps a snapshotted primary distinct alongside 12 extras, and
+/// `overflow` counts any further contacts so [`TouchState::Draining`] never exits early.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ExtraContacts {
-    ids: [u64; MAX_EXTRA_CONTACTS],
+    ids: [u64; MAX_EXTRA_CONTACTS + 1],
     len: u8,
+    overflow: u8,
 }
 
 impl ExtraContacts {
     #[inline]
-    pub(super) fn is_empty(&self) -> bool { self.len == 0 }
+    pub(super) fn is_empty(&self) -> bool { self.len == 0 && self.overflow == 0 }
 
     #[inline]
-    pub(super) fn insert(&mut self, id: u64) {
+    pub(super) fn insert(&mut self, id: u64) { self.insert_within(id, MAX_EXTRA_CONTACTS); }
+
+    /// Inserts into full inline capacity (including the slot reserved for a snapshotted primary).
+    #[inline]
+    pub(super) fn insert_draining(&mut self, id: u64) { self.insert_within(id, MAX_EXTRA_CONTACTS + 1); }
+
+    #[inline]
+    fn insert_within(&mut self, id: u64, cap: usize) {
         let len = usize::from(self.len);
-        if self.ids[..len].contains(&id) || len >= MAX_EXTRA_CONTACTS { return; }
+        if self.ids[..len].contains(&id) { return; }
+        if len >= cap { self.overflow = self.overflow.saturating_add(1); return; }
         self.ids[len] = id;
         self.len += 1;
     }
@@ -99,7 +110,10 @@ impl ExtraContacts {
     #[inline]
     pub(super) fn remove(&mut self, id: u64) -> bool {
         let len = usize::from(self.len);
-        let Some(pos) = self.ids[..len].iter().position(|&x| x == id) else { return false };
+        let Some(pos) = self.ids[..len].iter().position(|&x| x == id) else {
+            if self.overflow > 0 { self.overflow -= 1; return true; }
+            return false;
+        };
         let last = len - 1;
         self.ids[pos] = self.ids[last];
         self.ids[last] = 0;
@@ -481,7 +495,7 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
             Effects::none()
         }
         (TouchState::Draining(mut extra), TouchInput::SecondDown { id, .. }) => {
-            extra.insert(id);
+            extra.insert_draining(id);
             *state = TouchState::Draining(extra);
             Effects::none()
         }

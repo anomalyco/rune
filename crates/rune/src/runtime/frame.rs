@@ -690,6 +690,7 @@ impl RuntimeCore {
         let start = self.frame.queue.len();
         self.cancel_pointer();
         self.pointer.mark_gesture_arena_cancelled_through();
+        self.pointer.cancel_pointer_seq = self.pointer.cancel_pointer_seq.wrapping_add(1);
         let queued = self.frame.queue.split_off(start);
         for q in queued {
             let _input = crate::input::time::scope(q.at);

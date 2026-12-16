@@ -513,7 +513,13 @@ impl RuntimeCore {
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
         let replay = std::mem::take(&mut self.pointer.touch.raw.replay);
+        let cancel_seq = self.pointer.cancel_pointer_seq;
         for q in replay {
+            if self.pointer.cancel_pointer_seq != cancel_seq
+                && matches!(&q.action, Action::Gesture(_, g) if g.is_phased())
+            {
+                continue;
+            }
             if *drag_cancelled {
                 match &q.action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,

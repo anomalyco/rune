@@ -189,6 +189,8 @@ pub(in crate::runtime) struct PointerState {
     pub(super) gesture_owners: GestureOwners,
     /// Active composable `GestureArena` hit-chain session (`runtime/input/arena/dispatch.rs`).
     pub(super) gesture_arena: super::arena::GestureArenaState,
+    /// Monotonic counter incremented whenever `flush_cancel_pointer` executes `cancel_pointer()`.
+    pub(in crate::runtime) cancel_pointer_seq: u64,
     /// Path of the topmost live hover hit (`top_hover_hit`), held across `HoverHold`.
     pub(in crate::runtime) hover_hit: Option<String>,
     /// Marked when pointer/capture/hover state mutates before `update_interaction` runs.
@@ -256,6 +258,7 @@ impl PointerState {
             pointer_lock: super::pointer_lock::PointerLock::new(),
             gesture_owners: GestureOwners::default(),
             gesture_arena: super::arena::GestureArenaState::default(),
+            cancel_pointer_seq: 0,
             hover_hit: None,
             hover_dirty: true,
             last_interaction: None,

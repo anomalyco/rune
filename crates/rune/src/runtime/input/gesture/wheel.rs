@@ -593,7 +593,8 @@ impl RuntimeCore {
         ev: WheelEvent,
         tx: &mut Tx,
     ) -> Option<bool> {
-        let (i, f) = self.gesture_handler(path, |g| g.wheel.clone())?;
+        let cancelled_end = ev.phase == crate::GesturePhase::Ended && ev.cancelled;
+        let (i, f) = self.gesture_handler_at(path, cancelled_end, |g| g.wheel.clone())?;
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
         let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
