@@ -23,11 +23,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 
 use super::OverlayHost;
 use crate::overlay::OverlaySpec;
@@ -136,8 +136,8 @@ impl Drop for WireShutdownGuard {
 
 struct MockCompositor {
     host: Connection,
-    host_queue: wayland_client::EventQueue<HostState>,
-    host_globals: Option<wayland_client::globals::GlobalList>,
+    host_queue: rune_core::linux_wayland::EventQueue<HostState>,
+    host_globals: Option<rune_core::linux_wayland::globals::GlobalList>,
     compositor: Option<WlCompositor>,
     surface: Option<WlSurface>,
     surface_id: u32,

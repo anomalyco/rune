@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use rune_core::fx::FxHashMap;
-use wayland_client::globals::{GlobalList, registry_queue_init};
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, EventQueue, QueueHandle};
+use rune_core::linux_wayland::globals::{GlobalList, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::{Connection, EventQueue, QueueHandle};
 
 use super::{EmitFn, LinuxRevisionGuard, SelectionTracker};
 use crate::clipboard::lock;

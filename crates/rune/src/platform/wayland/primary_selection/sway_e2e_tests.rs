@@ -16,31 +16,31 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_pointer::{self, WlPointer};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
+use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_buffer::{self, WlBuffer};
+use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_core::linux_wayland::protocol::wl_pointer::{self, WlPointer};
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat::{self, Capability, WlSeat};
+use rune_core::linux_wayland::protocol::wl_shm::{self, WlShm};
+use rune_core::linux_wayland::protocol::wl_shm_pool::{self, WlShmPool};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
     self, ZwpPrimarySelectionDeviceV1,
 };
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
 };
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
+use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
     self, ZwpPrimarySelectionSourceV1,
 };
-use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
-use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
-use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
+use rune_core::linux_wayland::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
+use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use rune_core::linux_wayland::wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
+use rune_core::linux_wayland::wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
 use super::machine::{MAX_PRIMARY_BYTES, OFFERED_MIMES, PRIMARY_READ_TIMEOUT, select_best_mime};
 use crate::platform::wayland::pipe::ReadOutcome;
@@ -246,7 +246,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for ClientState {
             _ => {}
         }
     }
-    wayland_client::event_created_child!(ClientState, ZwpPrimarySelectionDeviceV1, [
+    rune_core::linux_wayland::event_created_child!(ClientState, ZwpPrimarySelectionDeviceV1, [
         zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
     ]);
 }

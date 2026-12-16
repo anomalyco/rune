@@ -12,10 +12,10 @@ mod wire {
     use std::sync::Arc;
 
     #[cfg(test)]
-    use wayland_backend::client::ObjectId;
-    use wayland_client::Proxy;
-    use wayland_client::protocol::wl_surface::WlSurface;
-    use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
+    use rune_core::linux_wayland::backend::ObjectId;
+    use rune_core::linux_wayland::Proxy;
+    use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+    use rune_core::linux_wayland::plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
     #[cfg(test)]
     use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 

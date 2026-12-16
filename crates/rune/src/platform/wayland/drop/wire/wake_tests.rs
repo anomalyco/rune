@@ -1,7 +1,7 @@
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, mpsc};
 
-use wayland_client::Connection;
+use rune_core::linux_wayland::Connection;
 
 use super::super::app_drag::{AppDragStep, Event as AdEvent};
 use super::{

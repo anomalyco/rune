@@ -2,10 +2,10 @@
 
 use std::sync::atomic::Ordering;
 
-use wayland_client::protocol::wl_data_device_manager::DndAction;
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::protocol::wl_data_device_manager::DndAction;
+use rune_core::linux_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::{DndState, Done, DragIconSurfaceTag, LAYER_SEAT_ID, LiveSource};
 use crate::drag_out::{DragImage, DragOutStart, DragOutcome};

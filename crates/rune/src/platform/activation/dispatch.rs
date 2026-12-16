@@ -1,13 +1,13 @@
 //! `wayland_client::Dispatch` impls for the activation queue's `QueueState`.
 
-use wayland_client::protocol::wl_fixes::WlFixes;
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
+use rune_core::linux_wayland::protocol::wl_fixes::WlFixes;
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_token_v1::{
     self, XdgActivationTokenV1,
 };
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
 use super::{QueueState, TokenOwner, release_seat};
 

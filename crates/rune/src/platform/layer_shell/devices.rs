@@ -83,7 +83,7 @@ impl Dispatch<WlPointer, ()> for State {
                     state.step_catcher_gesture_on(output_id, outside_machine::GestureEvent::PointerLeave);
                 }
             }
-            wl_pointer::Event::Button { serial, button, state: wayland_client::WEnum::Value(button_state), .. } if state.over.inside_overlay() => {
+            wl_pointer::Event::Button { serial, button, state: rune_core::linux_wayland::WEnum::Value(button_state), .. } if state.over.inside_overlay() => {
                 let pressed = button_state == wl_pointer::ButtonState::Pressed;
                 if pressed {
                     state.reset_compose();
@@ -106,7 +106,7 @@ impl Dispatch<WlPointer, ()> for State {
                     other => state.input.push(Input::ExtraButton(other, pressed)),
                 }
             }
-            wl_pointer::Event::Button { button, state: wayland_client::WEnum::Value(button_state), .. } if state.over.catcher_output().is_some() => {
+            wl_pointer::Event::Button { button, state: rune_core::linux_wayland::WEnum::Value(button_state), .. } if state.over.catcher_output().is_some() => {
                 if let Some(output_id) = state.over.catcher_output() {
                     let pressed = button_state == wl_pointer::ButtonState::Pressed;
                     state.step_catcher_gesture_on(output_id, outside_machine::GestureEvent::PointerButton {
@@ -115,22 +115,22 @@ impl Dispatch<WlPointer, ()> for State {
                     });
                 }
             }
-            wl_pointer::Event::Axis { axis: wayland_client::WEnum::Value(axis), value, .. } if state.over.inside_overlay() => {
+            wl_pointer::Event::Axis { axis: rune_core::linux_wayland::WEnum::Value(axis), value, .. } if state.over.inside_overlay() => {
                 if let Some(axis) = pointer_axis(axis) {
                     state.step_pointer(pointer::Event::Axis { axis, value });
                     if wl_pointer.version() < 5 { state.flush_pointer_frame(false); }
                 }
             }
-            wl_pointer::Event::AxisSource { axis_source: wayland_client::WEnum::Value(source) } if state.over.inside_overlay() => {
+            wl_pointer::Event::AxisSource { axis_source: rune_core::linux_wayland::WEnum::Value(source) } if state.over.inside_overlay() => {
                 if let Some(source) = pointer_axis_source(source) { state.step_pointer(pointer::Event::AxisSource(source)); }
             }
-            wl_pointer::Event::AxisDiscrete { axis: wayland_client::WEnum::Value(axis), discrete } if state.over.inside_overlay() => {
+            wl_pointer::Event::AxisDiscrete { axis: rune_core::linux_wayland::WEnum::Value(axis), discrete } if state.over.inside_overlay() => {
                 if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisDiscrete { axis, discrete }); }
             }
-            wl_pointer::Event::AxisValue120 { axis: wayland_client::WEnum::Value(axis), value120 } if state.over.inside_overlay() => {
+            wl_pointer::Event::AxisValue120 { axis: rune_core::linux_wayland::WEnum::Value(axis), value120 } if state.over.inside_overlay() => {
                 if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisValue120 { axis, value120 }); }
             }
-            wl_pointer::Event::AxisStop { axis: wayland_client::WEnum::Value(axis), .. } if state.over.inside_overlay() => {
+            wl_pointer::Event::AxisStop { axis: rune_core::linux_wayland::WEnum::Value(axis), .. } if state.over.inside_overlay() => {
                 if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisStop { axis }); }
             }
             wl_pointer::Event::Frame if state.over.inside_overlay() => state.flush_pointer_frame(true),
@@ -232,7 +232,7 @@ impl Dispatch<WlKeyboard, ()> for State {
                 state.reset_compose();
                 state.step_keyboard_focus(keyboard::FocusEvent::LeaveOurs);
             }
-            wl_keyboard::Event::Keymap { format: wayland_client::WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
+            wl_keyboard::Event::Keymap { format: rune_core::linux_wayland::WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
                 if let Some(map) = read_keymap_fd(fd, size) {
                     state.xkb = keymap::compile_keymap(map).and_then(|compiled| {
                         let mut xkb_state = xkb::State::new(&compiled.keymap)?;
@@ -267,7 +267,7 @@ impl Dispatch<WlKeyboard, ()> for State {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.step_repeat(repeat::Event::RepeatInfo { rate, delay_ms: delay });
             }
-            wl_keyboard::Event::Key { serial, key, state: wayland_client::WEnum::Value(key_state), .. } if state.keyboard_focus.focused() => {
+            wl_keyboard::Event::Key { serial, key, state: rune_core::linux_wayland::WEnum::Value(key_state), .. } if state.keyboard_focus.focused() => {
                 match key_state {
                     wl_keyboard::KeyState::Pressed => {
                         state.input_serial.step(activation_machine::InputEvent::Key { serial, focused: true, pressed: true });

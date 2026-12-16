@@ -280,7 +280,7 @@ fn surface_input_held_press_blur_ignores_orphaned_release_and_allows_stationary_
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    use wayland_client::{Connection, Proxy};
+    use rune_core::linux_wayland::{Connection, Proxy};
     use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 
     use super::super::{AppSpec, Overlay, OverlayOptions, OverlaySpec, Placement, Presence, ScreenEdge};

@@ -7,14 +7,14 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use rune_core::fx::FxHashMap;
-use wayland_backend::client::{Backend, ObjectId};
-use wayland_client::globals::{GlobalList, registry_queue_init};
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::{Connection, EventQueue, Proxy};
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
-use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
-use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
-use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use rune_core::linux_wayland::backend::{Backend, ObjectId};
+use rune_core::linux_wayland::globals::{GlobalList, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+use rune_core::linux_wayland::{Connection, EventQueue, Proxy};
+use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_core::linux_wayland::xdg::shell::client::xdg_surface::XdgSurface;
+use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
 use super::super::positioner::{ParentGeometry, XdgPositionerParams};
 use super::super::surface::PopupSurface;

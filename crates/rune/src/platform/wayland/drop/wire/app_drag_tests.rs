@@ -28,16 +28,16 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_data_device;
-use wayland_client::protocol::wl_data_device_manager;
-use wayland_client::protocol::wl_data_offer;
-use wayland_client::protocol::wl_data_source;
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat;
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_core::linux_wayland::protocol::wl_data_device;
+use rune_core::linux_wayland::protocol::wl_data_device_manager;
+use rune_core::linux_wayland::protocol::wl_data_offer;
+use rune_core::linux_wayland::protocol::wl_data_source;
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat;
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use super::super::super::app_drag::{
     APP_DRAG_ACTIONS, APP_DRAG_MIME_PREFIX, APP_DRAG_PREFERRED_ACTION, AppDragStep,

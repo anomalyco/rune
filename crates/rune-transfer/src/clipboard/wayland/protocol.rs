@@ -7,17 +7,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use wayland_client::globals::GlobalList;
-use wayland_client::protocol::wl_callback::WlCallback;
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::ext::data_control::v1::client::{
+use rune_core::linux_wayland::globals::GlobalList;
+use rune_core::linux_wayland::protocol::wl_callback::WlCallback;
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_core::linux_wayland::ext::data_control::v1::client::{
     ext_data_control_device_v1::ExtDataControlDeviceV1,
     ext_data_control_manager_v1::ExtDataControlManagerV1,
     ext_data_control_offer_v1::ExtDataControlOfferV1,
     ext_data_control_source_v1::ExtDataControlSourceV1,
 };
-use wayland_protocols_wlr::data_control::v1::client::{
+use rune_core::linux_wayland::wlr::data_control::v1::client::{
     zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
     zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
     zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
@@ -270,7 +270,7 @@ where
             if let Err(err) = guard.read() {
                 let would_block = matches!(
                     &err,
-                    wayland_client::backend::WaylandError::Io(io_err)
+                    rune_core::linux_wayland::backend::WaylandError::Io(io_err)
                         if io_err.kind() == std::io::ErrorKind::WouldBlock
                 );
                 if !would_block {
@@ -321,7 +321,7 @@ pub(in crate::clipboard) fn poll_queue<D>(queue: &mut EventQueue<D>, wake: &Stop
         if let Err(err) = guard.read() {
             let would_block = matches!(
                 &err,
-                wayland_client::backend::WaylandError::Io(io_err)
+                rune_core::linux_wayland::backend::WaylandError::Io(io_err)
                     if io_err.kind() == std::io::ErrorKind::WouldBlock
             );
             if !would_block {
@@ -336,22 +336,22 @@ pub(in crate::clipboard) fn poll_queue<D>(queue: &mut EventQueue<D>, wake: &Stop
 
 macro_rules! impl_data_control_dispatch {
     ($state:ty) => {
-        impl ::wayland_client::Dispatch<
-            ::wayland_client::protocol::wl_registry::WlRegistry,
-            ::wayland_client::globals::GlobalListContents,
+        impl ::rune_core::linux_wayland::Dispatch<
+            ::rune_core::linux_wayland::protocol::wl_registry::WlRegistry,
+            ::rune_core::linux_wayland::globals::GlobalListContents,
         > for $state
         {
             fn event(
                 state: &mut Self,
-                registry: &::wayland_client::protocol::wl_registry::WlRegistry,
-                event: ::wayland_client::protocol::wl_registry::Event,
-                _: &::wayland_client::globals::GlobalListContents,
-                _: &::wayland_client::Connection,
-                qh: &::wayland_client::QueueHandle<Self>,
+                registry: &::rune_core::linux_wayland::protocol::wl_registry::WlRegistry,
+                event: ::rune_core::linux_wayland::protocol::wl_registry::Event,
+                _: &::rune_core::linux_wayland::globals::GlobalListContents,
+                _: &::rune_core::linux_wayland::Connection,
+                qh: &::rune_core::linux_wayland::QueueHandle<Self>,
             ) {
-                use ::wayland_client::Proxy;
-                use ::wayland_client::protocol::wl_registry;
-                use ::wayland_client::protocol::wl_seat::WlSeat;
+                use ::rune_core::linux_wayland::Proxy;
+                use ::rune_core::linux_wayland::protocol::wl_registry;
+                use ::rune_core::linux_wayland::protocol::wl_seat::WlSeat;
                 use $crate::clipboard::wayland::protocol::DataControlHandler;
                 match event {
                     wl_registry::Event::Global { name, interface, version }
@@ -370,38 +370,38 @@ macro_rules! impl_data_control_dispatch {
             }
         }
 
-        impl ::wayland_client::Dispatch<
-            ::wayland_client::protocol::wl_callback::WlCallback,
+        impl ::rune_core::linux_wayland::Dispatch<
+            ::rune_core::linux_wayland::protocol::wl_callback::WlCallback,
             ::std::sync::Arc<::std::sync::atomic::AtomicBool>,
         > for $state
         {
             fn event(
                 _: &mut Self,
-                _: &::wayland_client::protocol::wl_callback::WlCallback,
-                event: ::wayland_client::protocol::wl_callback::Event,
+                _: &::rune_core::linux_wayland::protocol::wl_callback::WlCallback,
+                event: ::rune_core::linux_wayland::protocol::wl_callback::Event,
                 done: &::std::sync::Arc<::std::sync::atomic::AtomicBool>,
-                _: &::wayland_client::Connection,
-                _: &::wayland_client::QueueHandle<Self>,
+                _: &::rune_core::linux_wayland::Connection,
+                _: &::rune_core::linux_wayland::QueueHandle<Self>,
             ) {
                 if matches!(
                     event,
-                    ::wayland_client::protocol::wl_callback::Event::Done { .. }
+                    ::rune_core::linux_wayland::protocol::wl_callback::Event::Done { .. }
                 ) {
                     done.store(true, ::std::sync::atomic::Ordering::Release);
                 }
             }
         }
 
-        impl ::wayland_client::Dispatch<::wayland_client::protocol::wl_seat::WlSeat, u32>
+        impl ::rune_core::linux_wayland::Dispatch<::rune_core::linux_wayland::protocol::wl_seat::WlSeat, u32>
             for $state
         {
             fn event(
                 _: &mut Self,
-                _: &::wayland_client::protocol::wl_seat::WlSeat,
-                _: ::wayland_client::protocol::wl_seat::Event,
+                _: &::rune_core::linux_wayland::protocol::wl_seat::WlSeat,
+                _: ::rune_core::linux_wayland::protocol::wl_seat::Event,
                 _: &u32,
-                _: &::wayland_client::Connection,
-                _: &::wayland_client::QueueHandle<Self>,
+                _: &::rune_core::linux_wayland::Connection,
+                _: &::rune_core::linux_wayland::QueueHandle<Self>,
             ) {
             }
         }
@@ -410,20 +410,20 @@ macro_rules! impl_data_control_dispatch {
             @variant
             $state,
             Ext,
-            manager = [wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1],
-            device = [wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1 => ExtDataControlDeviceV1],
-            offer = [wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1 => ExtDataControlOfferV1],
-            source = [wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1 => ExtDataControlSourceV1],
+            manager = [rune_core::linux_wayland::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1],
+            device = [rune_core::linux_wayland::ext::data_control::v1::client::ext_data_control_device_v1 => ExtDataControlDeviceV1],
+            offer = [rune_core::linux_wayland::ext::data_control::v1::client::ext_data_control_offer_v1 => ExtDataControlOfferV1],
+            source = [rune_core::linux_wayland::ext::data_control::v1::client::ext_data_control_source_v1 => ExtDataControlSourceV1],
         );
 
         $crate::clipboard::wayland::protocol::impl_data_control_dispatch!(
             @variant
             $state,
             Zwlr,
-            manager = [wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1],
-            device = [wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1 => ZwlrDataControlDeviceV1],
-            offer = [wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1 => ZwlrDataControlOfferV1],
-            source = [wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1 => ZwlrDataControlSourceV1],
+            manager = [rune_core::linux_wayland::wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1],
+            device = [rune_core::linux_wayland::wlr::data_control::v1::client::zwlr_data_control_device_v1 => ZwlrDataControlDeviceV1],
+            offer = [rune_core::linux_wayland::wlr::data_control::v1::client::zwlr_data_control_offer_v1 => ZwlrDataControlOfferV1],
+            source = [rune_core::linux_wayland::wlr::data_control::v1::client::zwlr_data_control_source_v1 => ZwlrDataControlSourceV1],
         );
     };
     (
@@ -435,26 +435,26 @@ macro_rules! impl_data_control_dispatch {
         offer = [$($offer_mod:ident)::+ => $offer:ident],
         source = [$($src_mod:ident)::+ => $src:ident],
     ) => {
-        impl ::wayland_client::Dispatch<::$($mgr)::+, ()> for $state {
+        impl ::rune_core::linux_wayland::Dispatch<::$($mgr)::+, ()> for $state {
             fn event(
                 _: &mut Self,
                 _: &::$($mgr)::+,
-                _: <::$($mgr)::+ as ::wayland_client::Proxy>::Event,
+                _: <::$($mgr)::+ as ::rune_core::linux_wayland::Proxy>::Event,
                 _: &(),
-                _: &::wayland_client::Connection,
-                _: &::wayland_client::QueueHandle<Self>,
+                _: &::rune_core::linux_wayland::Connection,
+                _: &::rune_core::linux_wayland::QueueHandle<Self>,
             ) {
             }
         }
 
-        impl ::wayland_client::Dispatch<::$($dev_mod)::+::$dev, u32> for $state {
+        impl ::rune_core::linux_wayland::Dispatch<::$($dev_mod)::+::$dev, u32> for $state {
             fn event(
                 state: &mut Self,
                 _: &::$($dev_mod)::+::$dev,
                 event: ::$($dev_mod)::+::Event,
                 seat_id: &u32,
-                _: &::wayland_client::Connection,
-                _: &::wayland_client::QueueHandle<Self>,
+                _: &::rune_core::linux_wayland::Connection,
+                _: &::rune_core::linux_wayland::QueueHandle<Self>,
             ) {
                 use $crate::clipboard::offer::SelectionKind;
                 use $crate::clipboard::wayland::protocol::{DataControlHandler, DataControlOffer};
@@ -485,38 +485,38 @@ macro_rules! impl_data_control_dispatch {
                 }
             }
 
-            ::wayland_client::event_created_child!($state, ::$($dev_mod)::+::$dev, [
+            ::rune_core::linux_wayland::event_created_child!($state, ::$($dev_mod)::+::$dev, [
                 ::$($dev_mod)::+::EVT_DATA_OFFER_OPCODE => (::$($offer_mod)::+::$offer, ()),
             ]);
         }
 
-        impl ::wayland_client::Dispatch<::$($offer_mod)::+::$offer, ()> for $state {
+        impl ::rune_core::linux_wayland::Dispatch<::$($offer_mod)::+::$offer, ()> for $state {
             fn event(
                 state: &mut Self,
                 offer: &::$($offer_mod)::+::$offer,
                 event: ::$($offer_mod)::+::Event,
                 _: &(),
-                _: &::wayland_client::Connection,
-                _: &::wayland_client::QueueHandle<Self>,
+                _: &::rune_core::linux_wayland::Connection,
+                _: &::rune_core::linux_wayland::QueueHandle<Self>,
             ) {
                 if let ::$($offer_mod)::+::Event::Offer { mime_type } = event {
                     $crate::clipboard::wayland::protocol::DataControlHandler::on_offer_mime(
                         state,
-                        ::wayland_client::Proxy::id(offer).protocol_id(),
+                        ::rune_core::linux_wayland::Proxy::id(offer).protocol_id(),
                         mime_type,
                     );
                 }
             }
         }
 
-        impl ::wayland_client::Dispatch<::$($src_mod)::+::$src, u64> for $state {
+        impl ::rune_core::linux_wayland::Dispatch<::$($src_mod)::+::$src, u64> for $state {
             fn event(
                 state: &mut Self,
                 _: &::$($src_mod)::+::$src,
                 event: ::$($src_mod)::+::Event,
                 source_id: &u64,
-                _: &::wayland_client::Connection,
-                _: &::wayland_client::QueueHandle<Self>,
+                _: &::rune_core::linux_wayland::Connection,
+                _: &::rune_core::linux_wayland::QueueHandle<Self>,
             ) {
                 use $crate::clipboard::wayland::protocol::DataControlHandler;
                 match event {

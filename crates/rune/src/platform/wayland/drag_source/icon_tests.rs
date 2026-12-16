@@ -210,16 +210,16 @@ mod wire_mock {
     use std::io::Read;
     use std::os::unix::net::UnixStream;
 
-    use wayland_client::globals::{GlobalListContents, registry_queue_init};
-    use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-    use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-    use wayland_client::protocol::wl_registry::{self, WlRegistry};
-    use wayland_client::protocol::wl_shm::{self, WlShm};
-    use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
-    use wayland_client::protocol::wl_surface::{self, WlSurface};
-    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-    use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-    use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+    use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
+    use rune_core::linux_wayland::protocol::wl_buffer::{self, WlBuffer};
+    use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+    use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+    use rune_core::linux_wayland::protocol::wl_shm::{self, WlShm};
+    use rune_core::linux_wayland::protocol::wl_shm_pool::{self, WlShmPool};
+    use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+    use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+    use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+    use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 
     use super::super::icon::{PreparedIcon, prepare_icon_with_viewport};
     use super::super::wire::DragSourceWire;

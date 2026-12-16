@@ -63,9 +63,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+rune-core = { workspace = true, features = ["wayland"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

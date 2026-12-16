@@ -2,20 +2,20 @@
 //! `xdg_positioner` enum translation helpers.
 
 use rune_core::fx::{FxHashMap, FxHashSet};
-use wayland_backend::client::Backend;
-use wayland_client::globals::GlobalList;
-use wayland_client::protocol::wl_callback::WlCallback;
-use wayland_client::protocol::wl_keyboard::WlKeyboard;
-use wayland_client::protocol::wl_pointer::WlPointer;
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Proxy, QueueHandle};
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
-use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-use wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
-use wayland_protocols::xdg::shell::client::xdg_positioner::{self, XdgPositioner};
-use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
-use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use rune_core::linux_wayland::backend::Backend;
+use rune_core::linux_wayland::globals::GlobalList;
+use rune_core::linux_wayland::protocol::wl_callback::WlCallback;
+use rune_core::linux_wayland::protocol::wl_keyboard::WlKeyboard;
+use rune_core::linux_wayland::protocol::wl_pointer::WlPointer;
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Proxy, QueueHandle};
+use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_core::linux_wayland::xdg::shell::client::xdg_popup::XdgPopup;
+use rune_core::linux_wayland::xdg::shell::client::xdg_positioner::{self, XdgPositioner};
+use rune_core::linux_wayland::xdg::shell::client::xdg_surface::XdgSurface;
+use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
 use super::super::positioner::{
     ParentGeometry, PopupBufferLayout, XDG_SHELL_V3, XdgPositionerParams,

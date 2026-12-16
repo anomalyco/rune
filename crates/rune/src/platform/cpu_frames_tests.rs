@@ -241,7 +241,7 @@ fn wayland_stale_rects_stay_inline_up_to_cap_and_fall_back_to_all_past_cap() {
 
 #[test]
 fn wayland_shm_format_selects_argb8888_for_alpha_and_xrgb8888_for_opaque() {
-    use wayland_client::protocol::wl_shm::Format;
+    use rune_core::linux_wayland::protocol::wl_shm::Format;
     assert_eq!(super::super::wayland::shm_format(true), Format::Argb8888);
     assert_eq!(super::super::wayland::shm_format(false), Format::Xrgb8888);
 }
@@ -273,8 +273,8 @@ fn wayland_pool_layout_rejects_sizes_exceeding_i32_max_before_mmap() {
 #[test]
 fn wayland_present_returns_false_on_fatal_flush_or_backend_error() {
     use std::io::{Error, ErrorKind};
-    use wayland_backend::client::WaylandError;
-    use wayland_backend::protocol::ProtocolError;
+    use rune_core::linux_wayland::backend::WaylandError;
+    use rune_core::linux_wayland::backend::ProtocolError;
     use super::super::wayland::finish_present;
 
     let broken_pipe = WaylandError::Io(Error::new(ErrorKind::BrokenPipe, "compositor gone"));

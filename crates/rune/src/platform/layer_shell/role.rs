@@ -1,7 +1,7 @@
 //! Wayland surface role abstraction for [`LayerSurface`]: `zwlr_layer_surface_v1` vs
 //! `ext_session_lock_surface_v1`.
 
-use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
+use rune_core::linux_wayland::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
     self, ExtSessionLockSurfaceV1,
 };
 

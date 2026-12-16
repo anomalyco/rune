@@ -14,19 +14,19 @@ use std::sync::{Arc, mpsc};
 #[cfg(test)]
 use raw_window_handle::RawDisplayHandle;
 use rune_core::fx::FxHashMap;
-use wayland_backend::client::Backend;
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
+use rune_core::linux_wayland::backend::Backend;
+use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat::{self, WlSeat};
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
     self, ZwpPrimarySelectionDeviceV1,
 };
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
 };
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
+use rune_core::linux_wayland::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
     self, ZwpPrimarySelectionSourceV1,
 };
 
@@ -384,7 +384,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, u32> for QueueState {
         }
     }
 
-    wayland_client::event_created_child!(QueueState, ZwpPrimarySelectionDeviceV1, [
+    rune_core::linux_wayland::event_created_child!(QueueState, ZwpPrimarySelectionDeviceV1, [
         zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
     ]);
 }
