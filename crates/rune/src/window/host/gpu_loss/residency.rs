@@ -90,7 +90,7 @@ impl Host {
         let prewarm = self.app.rt().take_prewarm_shaders();
         if !prewarm.is_empty() {
             let gpu_and_renderer = self.gpu.as_mut().map(|(gpu, renderer)| (&**gpu, renderer));
-            crate::runtime::hooks::apply_prewarm_shaders(
+            crate::render::runtime_hooks::apply_prewarm_shaders(
                 &mut self.prewarm_shaders,
                 &prewarm,
                 gpu_and_renderer,

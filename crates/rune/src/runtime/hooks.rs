@@ -74,20 +74,17 @@ pub(in crate::runtime) use icon::{icon_slots_ready, predict_icon_slots, sample_i
 pub(crate) use overlay::overlay;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use overlay::{
-    connect_overlay_batch, has_pending_overlays, overlay_registered, register_overlay,
-    take_pending_overlays,
+    connect_overlay_batch, has_pending_overlays, overlay_registered, take_pending_overlays,
 };
+// Kept until `runtime/hooks/overlay.rs` is removed alongside the remaining overlay shim callers.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[allow(unused_imports)]
+pub(crate) use overlay::register_overlay;
 #[cfg(test)]
 pub(crate) use paint::native_view::native_view_paint_hook_registered;
 pub(crate) use paint::native_view::register_native_view_paint;
 pub(crate) use selection::{register_selection, selection_registered};
-pub(crate) use shader::{
-    flush_element_shader_statuses, register_shader, set_sync_element_shaders, watch_element_shaders,
-};
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use shader::{apply_prewarm_shaders, set_prewarm_shaders};
-#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
-pub(crate) use shader::set_element_shaders;
+pub(crate) use shader::register_shader;
 pub(in crate::runtime) use shader::emit_element_shader_layer;
 #[cfg(test)]
 pub(in crate::runtime) use shader::shader;
@@ -607,11 +604,6 @@ pub(in crate::runtime) fn inspect_videos(
     };
     (h.inspect_videos)(nodes)
 }
-
-/// Compatibility re-exports for the renderer-typed GPU surface hooks hosted in
-/// [`crate::render::runtime_hooks`].
-#[cfg(feature = "media")]
-pub(crate) use crate::render::runtime_hooks::{build_gpu_surfaces, prepare_gpu_surfaces};
 
 #[cfg(test)]
 #[path = "hooks_tests.rs"]

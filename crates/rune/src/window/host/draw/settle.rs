@@ -757,13 +757,12 @@ pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
         return;
     };
     let handle = host.native_handle.clone();
-    let resolved_now = host.app.rt_mut().submit_gpu_subtree_captures(
+    let resolved_now = crate::render::runtime_hooks::submit_gpu_subtree_captures(
+        host.app.rt_mut(),
         &mut host.subtree_readbacks,
         gpu,
         renderer,
-        move || {
-            handle.send(crate::window::WakeEvent::App);
-        },
+        move || handle.send(crate::window::WakeEvent::App),
     );
     if resolved_now && let Some(w) = host.win.as_ref() {
         w.request_redraw();
