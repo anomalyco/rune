@@ -755,3 +755,146 @@ fn budgeted_end_frame_keeps_mid_frame_resized_slot_urgent_under_zero_budget() {
         "unshown background tile must defer under zero remaining budget"
     );
 }
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[test]
+fn try_refresh_shown_in_place_bails_when_shown_budgeted_head_is_evicted_or_purged() {
+    use std::sync::Arc;
+    use crate::{GpuBudget, HeadState, ImageCache, ImageLimits};
+
+    struct ResetGuard {
+        _scope: crate::gpu_upload::test_scope::ScopeGuard,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            crate::reset_residency_for_test();
+        }
+    }
+
+    let _guard = ResetGuard { _scope: crate::gpu_upload::test_scope::enter() };
+    const DEV_KEY: u64 = 0x7000_b091;
+    const HEAD_BYTES: u64 = 192 * 192 * 4;
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load_192 = |rgba: [u8; 4]| {
+        let png = crate::test_fixtures::encode_png_solid(192, 192, rgba);
+        let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true).with_mips(false));
+        assert_eq!(img.wait(), Ok([192, 192]));
+        img
+    };
+
+    // 1. Shared-device LRU eviction by another atlas invalidates `win_b`'s shown head.
+    {
+        crate::reset_residency_for_test();
+        ImageCache::set_gpu_budget(Some(GpuBudget { resident: HEAD_BYTES, volatile: 0 }));
+        let img_a = load_192([10, 20, 30, 255]);
+        let img_b = load_192([40, 50, 60, 255]);
+        let px = make_px(16, 16, [1, 2, 3, 255]);
+        let (mut win_a, mut win_b) = (ImageAtlas::default(), ImageAtlas::default());
+        for a in [&mut win_a, &mut win_b] {
+            a.set_backing(Backing::Gpu);
+            a.set_gpu_device_key(Some(DEV_KEY));
+        }
+        assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+        assert!(win_b.place(&px, [16.0, 16.0]).is_some());
+        let pb = win_b.place(img_a.pixels(), [192.0, 192.0]).expect("win_b places img_a");
+        assert!(win_b.pages[pb.page].is_standalone_image());
+        win_a.end_frame();
+        win_b.end_frame();
+        crate::unpin_atlas_after_submit(win_a.atlas_id());
+        crate::unpin_atlas_after_submit(win_b.atlas_id());
+        assert!(win_b.all_shown_current());
+
+        // Positive check: while `img_a` stays resident, `px` refreshes in place.
+        px.set(16, 16, [9, 8, 7, 255].repeat(16 * 16));
+        let updated = win_b.try_refresh_shown_in_place().expect("resident head allows refresh");
+        let px_gen = win_b.slots.get(&(px.id, 0)).unwrap().generation;
+        assert_eq!(updated, vec![(px.id, px_gen)]);
+
+        assert!(win_a.place(img_b.pixels(), [192.0, 192.0]).is_some());
+        win_a.end_frame();
+        crate::unpin_atlas_after_submit(win_a.atlas_id());
+        assert_eq!(crate::head_state_for_test(img_a.pixels().id), None);
+        assert!(!win_b.all_shown_current());
+        px.set(16, 16, [11, 22, 33, 255].repeat(16 * 16));
+        assert_eq!(win_b.try_refresh_shown_in_place(), None);
+        assert_eq!(win_b.slots.get(&(px.id, 0)).unwrap().generation, px_gen);
+    }
+
+    // 2. Demotion to `Volatile` followed by OS purge also forces `None` without mutating `px`.
+    {
+        crate::reset_residency_for_test();
+        crate::set_mock_purgeable_for_test(true);
+        ImageCache::set_gpu_budget(Some(GpuBudget { resident: HEAD_BYTES, volatile: HEAD_BYTES }));
+        let img_v = load_192([70, 80, 90, 255]);
+        let img_w = load_192([100, 110, 120, 255]);
+        let px = make_px(16, 16, [4, 5, 6, 255]);
+        let (mut win_v, mut win_w) = (ImageAtlas::default(), ImageAtlas::default());
+        for a in [&mut win_v, &mut win_w] {
+            a.set_backing(Backing::Gpu);
+            a.set_gpu_device_key(Some(DEV_KEY));
+        }
+        assert!(win_v.place(&px, [16.0, 16.0]).is_some());
+        assert!(win_v.place(img_v.pixels(), [192.0, 192.0]).is_some());
+        win_v.end_frame();
+        crate::unpin_atlas_after_submit(win_v.atlas_id());
+        let px_gen = win_v.slots.get(&(px.id, 0)).unwrap().generation;
+
+        assert!(win_w.place(img_w.pixels(), [192.0, 192.0]).is_some());
+        win_w.end_frame();
+        crate::unpin_atlas_after_submit(win_w.atlas_id());
+        assert_eq!(crate::head_state_for_test(img_v.pixels().id), Some(HeadState::Volatile));
+        assert_eq!(crate::purge_all_volatile_for_test(), 1);
+        assert!(!win_v.all_shown_current());
+        px.set(16, 16, [44, 55, 66, 255].repeat(16 * 16));
+        assert_eq!(win_v.try_refresh_shown_in_place(), None);
+        assert_eq!(win_v.slots.get(&(px.id, 0)).unwrap().generation, px_gen);
+    }
+}
+
+#[test]
+fn try_refresh_shown_in_place_bails_when_shared_tail_page_is_no_longer_live() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::gpu_upload::PublishedTail;
+    use crate::shelf::TailPageMeta;
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let px = make_px(16, 16, [1, 2, 3, 255]);
+    let tail_px = make_px(64, 64, [20, 30, 40, 255]);
+    assert!(atlas.place(&px, [16.0, 16.0]).is_some());
+    let alive = Arc::new(AtomicBool::new(true));
+    let tail = PublishedTail {
+        device_key: 0x7000_b092,
+        generation: tail_px.inner.generation.load(Ordering::Acquire),
+        level: 1,
+        page_id: 7,
+        page_size: [256, 256],
+        rect: [0, 0, 64, 64],
+        meta: TailPageMeta::Rgba8,
+        gamut: crate::ColorGamut::Srgb,
+        page_texture: Arc::new(0xBEEFu64),
+        lease: Arc::new(()),
+        alive: Arc::downgrade(&alive),
+    };
+    let (placed, _, _) = atlas
+        .place_published_tail(&tail_px, tail, IMAGE_ATLAS_SIZE, true, true)
+        .expect("place shared tail");
+    assert!(atlas.pages[placed.page].shared_tail_ref().is_some_and(|r| r.is_live()));
+    atlas.end_frame();
+    assert!(atlas.shown_slots.contains(&(px.id, 0)));
+    assert!(atlas.shown_slots.contains(&(tail_px.id, 1)));
+    // Visit `px` before `tail_px` deterministically so bail-out proves pass 1 leaves `px` unmutated.
+    atlas.shown_slots = vec![(px.id, 0), (tail_px.id, 1)];
+
+    px.set(16, 16, [7, 8, 9, 255].repeat(16 * 16));
+    let updated = atlas.try_refresh_shown_in_place().expect("live shared tail allows refresh");
+    let px_gen = atlas.slots.get(&(px.id, 0)).unwrap().generation;
+    assert_eq!(updated, vec![(px.id, px_gen)]);
+
+    alive.store(false, Ordering::Release);
+    assert!(!atlas.pages[placed.page].shared_tail_ref().unwrap().is_live());
+    px.set(16, 16, [70, 80, 90, 255].repeat(16 * 16));
+    assert_eq!(atlas.try_refresh_shown_in_place(), None);
+    assert_eq!(atlas.slots.get(&(px.id, 0)).unwrap().generation, px_gen);
+}

@@ -124,7 +124,10 @@ impl ImageAtlas {
                 || slot.w > limit
                 || slot.h > limit
                 || self.starts.contains_key(&id)
-                || !self.pages.get(slot.page).is_some_and(ImagePage::is_active)
+                || !self.pages.get(slot.page).is_some_and(|p: &ImagePage| {
+                    p.is_active() && p.shared_tail_ref().is_none_or(|r| r.is_live())
+                })
+                || !self.is_held_budget_valid(id, slot.page, slot.generation, slot.gpu_alloc_id)
             {
                 return None;
             }
