@@ -113,7 +113,8 @@ impl DragImage {
             Placement::Pointer => [press.0 - w / 2.0, press.1 - h / 2.0, w, h],
             Placement::Element => {
                 let (w, h) = self.size.unwrap_or((bounds[2], bounds[3]));
-                [bounds[0], bounds[1], w.max(1.0), h.max(1.0)]
+                let clamp_finite = |v: f32| if v.is_finite() { v.max(1.0) } else { v };
+                [bounds[0], bounds[1], clamp_finite(w), clamp_finite(h)]
             }
             Placement::Hotspot(hx, hy) => [press.0 - hx, press.1 - hy, w, h],
             #[cfg(not(target_arch = "wasm32"))]

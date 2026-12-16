@@ -203,9 +203,12 @@ impl LayerSurface {
                         && let Some(prep) = prepared_icon.take()
                         && let Some(shm) = self.globals.shm()
                     {
-                        let vp = prep.viewport_size.and_then(|_| self.globals.viewporter());
+                        let comp = self.globals.compositor();
+                        let vp = prep
+                            .viewport_destination(comp.version())
+                            .and_then(|_| self.globals.viewporter());
                         build_icon_surface_with_viewport(
-                            self.globals.compositor(),
+                            comp,
                             &shm,
                             vp.as_ref(),
                             &qh,
