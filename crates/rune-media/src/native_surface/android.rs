@@ -87,15 +87,15 @@ pub(super) struct HardwareBufferState {
 
 impl HardwareBufferState {
     pub(super) fn borrow_ahb(&self) -> Option<Arc<ndk::OwnedAhb>> {
-        crate::lock::lock(&self.ahb).clone()
+        crate::native_surface::lock::lock(&self.ahb).clone()
     }
 
     pub(super) fn take_ahb(&self) -> Option<Arc<ndk::OwnedAhb>> {
-        crate::lock::lock(&self.ahb).take()
+        crate::native_surface::lock::lock(&self.ahb).take()
     }
 
     pub(super) fn take_release(&self) -> Option<Arc<release::ReleaseGuard>> {
-        crate::lock::lock(&self.release).take()
+        crate::native_surface::lock::lock(&self.release).take()
     }
 }
 
@@ -119,7 +119,7 @@ impl std::fmt::Debug for HardwareBuffer {
             .field("usage", &self.desc.usage)
             .field("color", &self.color)
             .field("has_acquire_fence", &self.acquire.is_some())
-            .field("has_on_release", &crate::lock::lock(&self.state.release).is_some())
+            .field("has_on_release", &crate::native_surface::lock::lock(&self.state.release).is_some())
             .finish()
     }
 }
@@ -229,7 +229,7 @@ impl HardwareBuffer {
     }
 
     pub(crate) fn set_release_guard(&self, guard: Arc<release::ReleaseGuard>) {
-        let prev = crate::lock::lock(&self.state.release).replace(guard);
+        let prev = crate::native_surface::lock::lock(&self.state.release).replace(guard);
         if let Some(prev) = prev {
             release::disarm_if_unique(prev);
         }
@@ -309,7 +309,7 @@ static CAPS: Mutex<Option<ImportCapabilities>> = Mutex::new(None);
 /// Vulkan `AHardwareBuffer` import capabilities of the last presented Rune window device, or
 /// `None` before a window device is noted.
 pub fn import_capabilities() -> Option<ImportCapabilities> {
-    *crate::lock::lock(&CAPS)
+    *crate::native_surface::lock::lock(&CAPS)
 }
 
 /// Queries Vulkan `AHardwareBuffer` import capabilities on `device`.
@@ -325,7 +325,7 @@ pub fn is_supported() -> bool {
 
 /// Remembers `device`'s Android AHB import capabilities for [`import_capabilities`].
 pub(crate) fn note_device(device: &rune_gpu::Device) {
-    *crate::lock::lock(&CAPS) = Some(import_capabilities_for_device(device));
+    *crate::native_surface::lock::lock(&CAPS) = Some(import_capabilities_for_device(device));
 }
 
 /// Imports `frame` onto `device` through the per-device `Importer` in `slot`.
@@ -347,7 +347,7 @@ pub(crate) fn import(
         }
         .and_then(|importer| importer.import(queue, surface, frame, batch))
     };
-    if result.is_err() && crate::lock::lock(&frame.state.direct).is_none() {
+    if result.is_err() && crate::native_surface::lock::lock(&frame.state.direct).is_none() {
         // Release NDK AHB refcount before firing `on_release` on failure, unless another device
         // already holds a live direct-sampled import of this frame.
         drop(frame.state.take_ahb());
@@ -376,7 +376,7 @@ pub(crate) fn prepare_direct_submit<'a>(
     let mut barrier_params: Option<(abi::ExternalQueueFamily, u32)> = None;
 
     for hb in buffers {
-        let mut guard = crate::lock::lock(&hb.state.direct);
+        let mut guard = crate::native_surface::lock::lock(&hb.state.direct);
         let Some(ds) = guard.as_mut() else {
             continue;
         };

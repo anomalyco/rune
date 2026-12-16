@@ -172,7 +172,7 @@ impl Player {
         if kind == Kind::Audio && !playback_enabled() {
             HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
         }
-        Self { surface: NativeSurface::with_video(shared.clone()), shared }
+        Self { surface: NativeSurface::with_video_source(shared.clone()), shared }
     }
 
     pub fn source(&self) -> &MediaSource {

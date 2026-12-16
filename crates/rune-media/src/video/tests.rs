@@ -133,7 +133,7 @@ fn bare_audio() -> Arc<Shared> {
 
 fn quiet_audio() -> Player {
     let shared = bare_audio();
-    Player { surface: NativeSurface::with_video(shared.clone()), shared }
+    Player { surface: NativeSurface::with_video_source(shared.clone()), shared }
 }
 
 /// A video clip no backend has seen, so platform constructors (such as the unsupported backend's
@@ -155,7 +155,7 @@ fn bare_video() -> Arc<Shared> {
 
 fn quiet_video() -> Player {
     let shared = bare_video();
-    Player { surface: NativeSurface::with_video(shared.clone()), shared }
+    Player { surface: NativeSurface::with_video_source(shared.clone()), shared }
 }
 
 #[test]

@@ -42,6 +42,7 @@ static DEVICE: Mutex<Option<Arc<Device>>> = Mutex::new(None);
 /// The decoders' D3D11 device, made on first use and kept; None when Rune draws without D3D12
 /// or the adapter can't make one (decoding then runs on the CPU).
 pub(super) fn device() -> Result<Arc<Device>, String> {
+    crate::native_surface::register_removed_device_hook(release_removed_device);
     // The generation first: a device made after this read makes the result stale at once.
     let generation = device_generation();
     let d3d12 = presenting_device().ok_or("no D3D12 device draws a window")?;
@@ -72,7 +73,7 @@ pub(super) fn device() -> Result<Arc<Device>, String> {
 
 /// Drops the kept decoder device once Rune's device under it is removed: it holds that device.
 /// Decoders still holding their own reference let go as they see the loss (`lost_since`).
-pub(crate) fn release_removed_device() {
+fn release_removed_device() {
     let removed = {
         let mut slot = lock(&DEVICE);
         // SAFETY: a plain query on a device this slot holds.

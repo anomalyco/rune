@@ -33,13 +33,13 @@ static DEVICE: Mutex<Option<ID3D12Device>> = Mutex::new(None);
 
 #[cfg(feature = "windows-media")]
 pub(crate) fn presenting_device() -> Option<ID3D12Device> {
-    crate::lock::lock(&DEVICE).clone()
+    crate::native_surface::lock::lock(&DEVICE).clone()
 }
 
 /// Forgets the last window's device once it is removed. Decoders opening a clip then wait for
 /// the next one (`presenting_device` is None until a window notes it).
 pub(crate) fn release_removed_device() {
-    let mut device = crate::lock::lock(&DEVICE);
+    let mut device = crate::native_surface::lock::lock(&DEVICE);
     // SAFETY: a plain query on a device this slot holds.
     if device.as_ref().is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_err()) {
         *device = None;
@@ -74,7 +74,7 @@ pub(crate) fn note_adapter(device: &rune_gpu::Device) {
         (u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart),
         Ordering::Relaxed,
     );
-    *crate::lock::lock(&DEVICE) = Some(raw_dev.clone());
+    *crate::native_surface::lock::lock(&DEVICE) = Some(raw_dev.clone());
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 

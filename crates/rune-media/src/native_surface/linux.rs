@@ -185,14 +185,14 @@ struct DmabufState {
 
 impl DmabufState {
     fn tell(&self) -> Option<OnRead> {
-        match std::mem::replace(&mut *crate::lock::lock(&self.release), Release::Told) {
+        match std::mem::replace(&mut *crate::native_surface::lock::lock(&self.release), Release::Told) {
             Release::Waiting(f) => Some(f),
             Release::Unasked | Release::Told => None,
         }
     }
 
     fn told(&self) -> bool {
-        matches!(*crate::lock::lock(&self.release), Release::Told)
+        matches!(*crate::native_surface::lock::lock(&self.release), Release::Told)
     }
 }
 
@@ -305,7 +305,7 @@ impl Dmabuf {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result))).ok();
         });
         let old = std::mem::replace(
-            &mut *crate::lock::lock(&self.state.release),
+            &mut *crate::native_surface::lock::lock(&self.state.release),
             Release::Waiting(wrapped),
         );
         drop(old);
@@ -359,21 +359,21 @@ static FORMATS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
 /// The Vulkan render GPU recorded by the last window Rune created, when available.
 pub(crate) fn render_gpu_info() -> Option<RenderGpuInfo> {
-    crate::lock::lock(&RENDER_GPU).clone()
+    crate::native_surface::lock::lock(&RENDER_GPU).clone()
 }
 
 /// The GPU the last window Rune made draws on, once one has been made with a Vulkan device that
 /// imports dmabufs (`VK_EXT_external_memory_dma_buf` and `VK_EXT_image_drm_format_modifier`);
 /// `None` before, or when it can't.
 pub fn import_target() -> Option<ImportTarget> {
-    crate::lock::lock(&TARGET).clone()
+    crate::native_surface::lock::lock(&TARGET).clone()
 }
 
 /// Explicit `(fourcc, modifier)` pairs the last window's Vulkan device can import via
 /// `VK_EXT_image_drm_format_modifier`. Empty before a window device is noted or when dmabuf import
 /// is unavailable; never contains [`DRM_FORMAT_MOD_INVALID`].
 pub fn import_formats() -> Vec<(u32, u64)> {
-    crate::lock::lock(&FORMATS).clone()
+    crate::native_surface::lock::lock(&FORMATS).clone()
 }
 
 /// Queries explicit `(fourcc, modifier)` pairs `device` can import via
@@ -391,9 +391,9 @@ pub(crate) fn note_device(device: &rune_gpu::Device) {
         render_node: gpu.as_ref().and_then(|info| info.render_node.clone()),
     });
     let formats = if supported { import_formats_for_device(device) } else { Vec::new() };
-    let old_gpu = std::mem::replace(&mut *crate::lock::lock(&RENDER_GPU), gpu);
-    let old_target = std::mem::replace(&mut *crate::lock::lock(&TARGET), target);
-    let old_formats = std::mem::replace(&mut *crate::lock::lock(&FORMATS), formats);
+    let old_gpu = std::mem::replace(&mut *crate::native_surface::lock::lock(&RENDER_GPU), gpu);
+    let old_target = std::mem::replace(&mut *crate::native_surface::lock::lock(&TARGET), target);
+    let old_formats = std::mem::replace(&mut *crate::native_surface::lock::lock(&FORMATS), formats);
     drop((old_gpu, old_target, old_formats));
 }
 
@@ -419,7 +419,7 @@ pub(crate) fn import(
         .and_then(|importer| importer.import(queue, surface, frame, batch))
     };
     if let Err(e) = &result {
-        let no_direct = crate::lock::lock(&frame.state.direct).is_none();
+        let no_direct = crate::native_surface::lock::lock(&frame.state.direct).is_none();
         if no_direct && let Some(f) = frame.tell() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(Err(e.clone())))).ok();
         }
@@ -447,7 +447,7 @@ pub(crate) fn prepare_direct_submit<'a>(
     let mut barrier_params: Option<(ExternalQueueFamily, u32)> = None;
 
     for dmabuf in dmabufs {
-        let mut guard = crate::lock::lock(&dmabuf.state.direct);
+        let mut guard = crate::native_surface::lock::lock(&dmabuf.state.direct);
         let Some(ds) = guard.as_mut() else {
             continue;
         };

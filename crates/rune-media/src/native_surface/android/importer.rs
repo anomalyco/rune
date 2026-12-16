@@ -163,7 +163,7 @@ impl Importer {
         frame: &HardwareBuffer,
         batch: bool,
     ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
-        if let Some(ds) = crate::lock::lock(&frame.state.direct).as_ref() {
+        if let Some(ds) = crate::native_surface::lock::lock(&frame.state.direct).as_ref() {
             if ds.device == self.device {
                 return Ok(fence::ImportStep::Ready((ds.textures.clone(), ds.lease.clone())));
             }
@@ -172,7 +172,7 @@ impl Importer {
                     .into(),
             );
         }
-        if let Some((_, copy, lease)) = crate::lock::lock(&frame.state.copies)
+        if let Some((_, copy, lease)) = crate::native_surface::lock::lock(&frame.state.copies)
             .iter()
             .find(|(d, _, _)| *d == self.device)
         {
@@ -223,7 +223,7 @@ impl Importer {
             self.lookup_direct_cache(surface, frame.validated.size, frame.ahb_format(), cache_key);
         if let CacheLookup::Hit { value: entry, lease } = direct_lookup {
             let textures = [entry.texture.clone(), entry.texture];
-            *crate::lock::lock(&frame.state.direct) = Some(DirectSampleState {
+            *crate::native_surface::lock::lock(&frame.state.direct) = Some(DirectSampleState {
                 device: self.device.clone(),
                 textures: textures.clone(),
                 raw_image: entry.raw_image,
@@ -292,7 +292,7 @@ impl Importer {
                     )
                 };
                 let textures = [texture.clone(), texture];
-                *crate::lock::lock(&frame.state.direct) = Some(DirectSampleState {
+                *crate::native_surface::lock::lock(&frame.state.direct) = Some(DirectSampleState {
                     device: self.device.clone(),
                     textures: textures.clone(),
                     raw_image,

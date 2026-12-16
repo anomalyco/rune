@@ -131,8 +131,6 @@ mod windows {
         pub refused: bool,
     }
 
-    pub(crate) fn release_removed_device() {}
-
     pub(crate) fn layer(_: &Arc<Shared>, _: Option<(u32, u32)>) -> LayerStatus {
         LayerStatus { refused: true, ..LayerStatus::default() }
     }
@@ -175,12 +173,7 @@ pub use self::android::bridge as android_bridge;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use self::windows::{LayerStatus, LayerSurface};
-#[cfg(target_os = "windows")]
-pub(crate) use self::windows::release_removed_device;
-#[cfg(all(test, any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))))]
-pub(crate) use macos::test_frames;
-
-use crate::native_surface::{ByteFrame, NativeSurface};
+use crate::native_surface::{ByteFrame, NativeSurface, SurfaceVideoSource};
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -387,9 +380,51 @@ pub fn playback_enabled() -> bool {
 #[doc(hidden)]
 pub const IOS_MEDIA_ENABLED: bool = cfg!(feature = "ios-media");
 
-#[cfg(target_os = "linux")]
-pub(crate) fn note_surface_submitted(shared: &Shared, frame_id: u64) {
-    linux::note_surface_submitted(shared, frame_id);
+impl SurfaceVideoSource for Shared {
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn note_surface_submitted(&self, frame_id: u64) {
+        linux::note_surface_submitted(self, frame_id);
+    }
+}
+
+pub(crate) fn surface_shared(surface: &NativeSurface) -> Option<Arc<Shared>> {
+    let source = surface.video_source()?;
+    let any: Arc<dyn std::any::Any + Send + Sync> = source;
+    any.downcast::<Shared>().ok()
+}
+
+pub(crate) fn pull_surface(
+    surface: &NativeSurface,
+    clock: Clock,
+    wake: &Arc<rune_core::live::Wake>,
+    drawn_px: Option<(u32, u32)>,
+) -> Option<Pulled> {
+    let video = surface_shared(surface)?;
+    Some(video.pull(surface, clock, wake, drawn_px))
+}
+
+impl NativeSurface {
+    #[doc(hidden)]
+    pub fn video(&self) -> Option<Arc<Shared>> {
+        surface_shared(self)
+    }
+
+    /// Pull this frame's picture from the surface's video, if it has one.
+    /// `drawn_px` is the surface's drawn pixel size `(width, height)` when known, allowing
+    /// virtual-clock decodes to scale down to the drawn size instead of full natural resolution.
+    #[doc(hidden)]
+    pub fn pull_video(
+        &self,
+        clock: Clock,
+        wake: &Arc<rune_core::live::Wake>,
+        drawn_px: Option<(u32, u32)>,
+    ) -> Option<Pulled> {
+        pull_surface(self, clock, wake, drawn_px)
+    }
 }
 
 /// Headless: the clock of the runtime stepping on this thread, and the audio clips made here.
