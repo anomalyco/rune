@@ -226,6 +226,11 @@ fn push_buffer_descriptor(
 }
 
 impl Dx12BindGroup {
+    #[inline]
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self._inner).addr()
+    }
+
     pub(crate) fn new(
         device: &ID3D12Device,
         heaps: &Arc<DescriptorHeaps>,
