@@ -641,7 +641,16 @@ impl RuntimeCore {
                             CaretMove::Left | CaretMove::Right | CaretMove::WordLeft | CaretMove::WordRight => {
                                 let right = matches!(mov, CaretMove::Right | CaretMove::WordRight);
                                 let word = matches!(mov, CaretMove::WordLeft | CaretMove::WordRight);
-                                self.step_horizontal(host, &texts, focus_pos, cur_byte, aff, right, word, target.shift)
+                                if !target.shift
+                                    && !word
+                                    && let Some(anchor) = self.selection_holder_end()
+                                    && let Some(sel) = self.edit.selectable.phase.selection()
+                                    && (anchor != EndRef::Mounted(chosen) || sel.anchor != sel.focus)
+                                {
+                                    self.collapse_caret_selection(host, anchor, chosen, cur_byte, right)
+                                } else {
+                                    self.step_horizontal(host, &texts, focus_pos, cur_byte, aff, right, word, target.shift)
+                                }
                             }
                             CaretMove::Up | CaretMove::Down => {
                                 let gx = target

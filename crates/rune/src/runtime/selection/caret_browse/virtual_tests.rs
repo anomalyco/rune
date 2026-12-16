@@ -617,3 +617,143 @@ fn pill_ranges_and_paragraph_helpers_clamp_out_of_bounds_and_mid_utf8_chips() {
     assert_eq!(rt.core().step_line_edge(idx, 999, crate::text::Affinity::Downstream, false).0, 0);
     assert_eq!(rt.core().step_line_edge(idx, 999, crate::text::Affinity::Downstream, true).0, 3);
 }
+
+#[test]
+fn offscreen_same_node_shift_selection_collapses_visually() {
+    let mut rt = Runtime::new(
+        BigDoc { rows: 80, overscan: Some(0.0), divider_every: 0, header_footer: false },
+        build_big_doc,
+        (440.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.key(plain(Key::Tab));
+    rt.frame(0.0);
+    for _ in 0..20 {
+        rt.key(plain(Key::Down));
+    }
+    rt.key(line_key(false, false));
+    rt.frame(0.0);
+    for _ in 0..10 {
+        rt.key(plain(Key::Right));
+    }
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("t20".into(), 10));
+
+    let scroll_row20_off = |rt: &mut Runtime<BigDoc>| {
+        rt.wheel(180.0, 60.0, -600.0);
+        rt.frame(0.0);
+        assert!(!vrange(rt, "list").contains(&20), "row 20 must be unmounted");
+    };
+
+    // Offscreen Shift+Right from byte 10 selects 10..11 ("a"); Left collapses to 10 (not 11).
+    scroll_row20_off(&mut rt);
+    rt.key(shift(Key::Right));
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("t20".into(), 11));
+    assert_eq!(rt.selected_text().as_deref(), Some("a"));
+    assert_eq!(rt.text_selection().map(|(_, r)| r), Some(10..11));
+
+    scroll_row20_off(&mut rt);
+    rt.key(plain(Key::Left));
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("t20".into(), 10));
+    assert_eq!(rt.selected_text(), None);
+    assert_eq!(rt.text_selection().map(|(_, r)| r), Some(10..10));
+    assert!(!rt.core().edit.selectable.pending_move.is_seeking());
+
+    // Forward 10..11 again: offscreen Right collapses to 11 (not 10).
+    scroll_row20_off(&mut rt);
+    rt.key(shift(Key::Right));
+    rt.frame(0.0);
+    assert_eq!(rt.text_selection().map(|(_, r)| r), Some(10..11));
+
+    scroll_row20_off(&mut rt);
+    rt.key(plain(Key::Right));
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("t20".into(), 11));
+    assert_eq!(rt.selected_text(), None);
+    assert_eq!(rt.text_selection().map(|(_, r)| r), Some(11..11));
+
+    // Backward offscreen Shift+Left from byte 11 selects 10..11 (anchor 11, focus 10);
+    // offscreen Left collapses to 10 and offscreen Right collapses to 11.
+    for (collapse_key, expected_byte) in [(Key::Left, 10), (Key::Right, 11)] {
+        scroll_row20_off(&mut rt);
+        rt.key(shift(Key::Left));
+        rt.frame(0.0);
+        assert_eq!(focus_of(&rt), ("t20".into(), 10));
+        assert_eq!(rt.text_selection().map(|(_, r)| r), Some(10..11));
+
+        scroll_row20_off(&mut rt);
+        rt.key(plain(collapse_key));
+        rt.frame(0.0);
+        assert_eq!(focus_of(&rt), ("t20".into(), expected_byte));
+        assert_eq!(rt.selected_text(), None);
+        assert_eq!(rt.text_selection().map(|(_, r)| r), Some(expected_byte..expected_byte));
+        if expected_byte == 10 {
+            rt.key(plain(Key::Right));
+            rt.frame(0.0);
+            assert_eq!(focus_of(&rt), ("t20".into(), 11));
+        }
+    }
+
+    // RTL text inside an LTR virtual host collapses visually via `collapse_caret_selection`
+    // (Left -> higher logical byte, Right -> byte 0).
+    for collapse_left in [true, false] {
+        let mut rtl = Runtime::new(
+            (),
+            |_: &(), _: &mut Cx<()>| {
+                let list = col()
+                    .key("list")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        40,
+                        20.0,
+                        |_: &(), i| format!("r{i}").into(),
+                        |_: &(), i| {
+                            row().w_full().h(20.0).child(
+                                text("مرحبا بالعالم")
+                                    .key(format!("t{i}"))
+                                    .dir(crate::Direction::Rtl)
+                                    .w(200.0)
+                                    .font(style())
+                                    .selectable(true),
+                            )
+                        },
+                    )
+                    .virtual_overscan(0.0, 0.0);
+                let group = col().key("doc").w_full().selection_group(true).caret_browsing(true).child(list);
+                col().w_full().h_full().child(
+                    col().key("viewport").w(420.0).h(120.0).scroll(ScrollSpec { stick_bottom: false }).child(group),
+                )
+            },
+            (440.0, 140.0),
+            Env::new(true, 1.0),
+        );
+        rtl.frame(0.0);
+        rtl.key(plain(Key::Tab));
+        rtl.frame(0.0);
+        assert_eq!(focus_of(&rtl), ("t0".into(), 0));
+
+        rtl.wheel(180.0, 60.0, -600.0);
+        rtl.frame(0.0);
+        assert!(!vrange(&rtl, "list").contains(&0));
+        rtl.key(shift(Key::Left));
+        rtl.frame(0.0);
+        let (_, range) = rtl.text_selection().expect("RTL selection after offscreen Shift+Left");
+        assert_eq!(range.start, 0);
+        let end = range.end;
+        assert!(end > 0, "visual Left in RTL advances logically: {range:?}");
+
+        rtl.wheel(180.0, 60.0, -600.0);
+        rtl.frame(0.0);
+        assert!(!vrange(&rtl, "list").contains(&0));
+        rtl.key(plain(if collapse_left { Key::Left } else { Key::Right }));
+        rtl.frame(0.0);
+        let expected = if collapse_left { end } else { 0 };
+        assert_eq!(focus_of(&rtl), ("t0".into(), expected), "collapse_left={collapse_left}");
+        assert_eq!(rtl.selected_text(), None);
+        assert!(!rtl.core().edit.selectable.pending_move.is_seeking());
+    }
+}

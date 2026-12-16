@@ -496,8 +496,9 @@ impl RuntimeCore {
         {
             let focus_byte = sel.focus;
             let anchor_byte = sel.anchor;
-            let has_sel = h != EndRef::Offscreen(vi, ti) || anchor_byte != focus_byte;
-            if !shift && has_sel && matches!(mov, CaretMove::Left | CaretMove::Right) {
+            // Same-node collapse falls through to `StepFromOffset` so the row remounts and
+            // reuses `collapse_caret_selection` (preserving bidi/RTL visual edges and elision).
+            if !shift && h != EndRef::Offscreen(vi, ti) && matches!(mov, CaretMove::Left | CaretMove::Right) {
                 let right = mov == CaretMove::Right;
                 let anchor_first = self.tree_order(h) < self.tree_order(EndRef::Offscreen(vi, ti));
                 let forward = right == (self.tree.nodes[host].flow() == crate::el::Flow::Ltr);
