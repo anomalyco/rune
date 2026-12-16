@@ -1,10 +1,11 @@
 //! Lazy `OnceLock` hook table decoupling `crate::window` from desktop-shell lifecycle modules.
 //!
-//! Desktop window modules (`event_loop`, `handler/lifecycle`, `app_events/exit`, `displays/watch`,
-//! `handle`, `startup`, `cpu_first/frame_host/setup`, `host/create`, and `host/lifecycle/close`)
-//! call through [`WindowShellHooks`] instead of calling `tray`, `handoff`, `desktop_pointer`,
-//! `power::PowerWatch`, `open_url::instance`, `taskbar`, or
-//! `system_material::windows::set_policy_waker` directly. While `window` and those shell modules
+//! Desktop window modules (`event_loop`, `handler`, `handler/lifecycle`, `app_events`,
+//! `app_events/exit`, `displays/watch`, `handle`, `startup`, `cpu_first/frame_host/setup`,
+//! `host/create`, `host/draw/reacquire`, `host/lifecycle/close`, and `host/lifecycle/show`) call
+//! through [`WindowShellHooks`] instead of calling `tray`, `handoff`, `desktop_pointer`,
+//! `power::PowerWatch`, `open_url::instance`, `taskbar`, `system_material`, or `native_view`
+//! helpers directly. While `window` and those shell modules
 //! live in the same crate, the first call lazily invokes
 //! `crate::open_url::instance::ensure_window_shell_hooks()`; once `rune-shell` splits out above
 //! `rune-host`, the shell crate calls [`register`] directly (or leaves the table unregistered for
@@ -18,6 +19,10 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(target_os = "macos")]
+use crate::MaterialDraw;
+use crate::NativeViewDraw;
+use crate::runtime::RuntimeCore;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use crate::window::taskbar_types::Taskbar;
 use crate::window::{AnyHost, WakeEvent};
@@ -105,10 +110,7 @@ pub(crate) struct WindowShellHooks {
     #[cfg(feature = "desktop-shell")]
     pub(crate) desktop_pointer_enter_running: fn(bool, Arc<dyn Fn() -> bool + Send + Sync>),
 
-    // Reserved for `window/handler.rs` (outside this prep PR's file fence) so the full
-    // `desktop_pointer` lifecycle hook surface is registered together.
     #[cfg(feature = "desktop-shell")]
-    #[allow(dead_code)]
     pub(crate) desktop_pointer_drain: fn(),
 
     #[cfg(feature = "desktop-shell")]
@@ -134,6 +136,17 @@ pub(crate) struct WindowShellHooks {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(crate) instance_exited: fn(),
 
+    #[cfg(target_os = "linux")]
+    pub(crate) instance_reopen_done: fn(),
+
+    #[cfg(target_os = "linux")]
+    pub(crate) instance_token_waiting: fn() -> bool,
+
+    #[cfg(target_os = "windows")]
+    pub(crate) instance_raise_front: fn(),
+
+    pub(crate) instance_handed_token: fn(Option<String>) -> Option<String>,
+
     #[cfg(all(
         feature = "desktop-shell",
         any(target_os = "windows", target_os = "macos", target_os = "linux")
@@ -151,6 +164,15 @@ pub(crate) struct WindowShellHooks {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) system_material_set_policy_waker: fn(crate::Waker),
+
+    #[cfg(target_os = "macos")]
+    pub(crate) system_material_present_draws: fn(&RuntimeCore) -> (&[MaterialDraw], f32),
+
+    // Called on macOS from `window/host/draw/reacquire.rs`; kept registered across desktop targets
+    // for follow-up routing of out-of-fence callers (`window/host/render/submit.rs`,
+    // `window/linux/cpu_frame.rs`, and `window/win32/cpu_frame/backend.rs`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) native_view_present_draws: fn(&RuntimeCore) -> (&[NativeViewDraw], f32),
 }
 
 static HOOKS: OnceLock<WindowShellHooks> = OnceLock::new();
@@ -205,7 +227,6 @@ pub(crate) fn desktop_pointer_enter_running(
     DesktopPointerRunningGuard
 }
 
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn desktop_pointer_drain() {
     #[cfg(feature = "desktop-shell")]
@@ -269,6 +290,36 @@ pub(crate) fn instance_exited() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn instance_reopen_done() {
+    if let Some(hooks) = get() {
+        (hooks.instance_reopen_done)();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn instance_token_waiting() -> bool {
+    get().is_some_and(|hooks| (hooks.instance_token_waiting)())
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+pub(crate) fn instance_raise_front() {
+    if let Some(hooks) = get() {
+        (hooks.instance_raise_front)();
+    }
+}
+
+#[inline]
+pub(crate) fn instance_handed_token(own: Option<String>) -> Option<String> {
+    if let Some(hooks) = get() {
+        return (hooks.instance_handed_token)(own);
+    }
+    own
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[inline]
 pub(crate) fn taskbar_apply_to_window(window: &winit::window::Window, state: Taskbar) {
@@ -308,4 +359,22 @@ pub(crate) fn system_material_set_policy_waker(waker: crate::Waker) {
     if let Some(hooks) = get() {
         (hooks.system_material_set_policy_waker)(waker);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn system_material_present_draws(rt: &RuntimeCore) -> (&[MaterialDraw], f32) {
+    if let Some(hooks) = get() {
+        return (hooks.system_material_present_draws)(rt);
+    }
+    (&[], rt.window_scale())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[inline]
+pub(crate) fn native_view_present_draws(rt: &RuntimeCore) -> (&[NativeViewDraw], f32) {
+    if let Some(hooks) = get() {
+        return (hooks.native_view_present_draws)(rt);
+    }
+    (&[], rt.window_scale())
 }
