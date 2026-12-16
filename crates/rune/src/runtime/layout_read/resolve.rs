@@ -151,6 +151,12 @@ impl RuntimeCore {
         });
         // The first commit's layout, checking rects the last launch read (`layout_seed`).
         let seed = self.seed_unchecked();
+        let field_moved = field_boxes.as_ref().is_some_and(|now_fs| {
+            self.commit.layout_seen.field_selection_changed_for_keys(
+                now_fs,
+                reads.iter().filter_map(|r| field_selection_read_key(&r.key)),
+            )
+        });
         let rects = &mut self.commit.layout_seen.rects;
         let moved = reads.iter().enumerate().position(|(idx, r)| {
             if field_selection_read_key(&r.key).is_some() {
@@ -162,11 +168,6 @@ impl RuntimeCore {
                 let rect = now[idx];
                 rects.get(&r.key).is_none_or(|old| r.moved(*old, rect))
             }
-        });
-        let field_moved = field_boxes.as_ref().is_some_and(|now_fs| {
-            reads.iter().filter_map(|r| field_selection_read_key(&r.key)).any(|k| {
-                boxes_moved(field_selection_of(&rects.field_selection, k), field_selection_of(now_fs, k))
-            })
         });
         let touch_moved = touch_selection.as_ref().is_some_and(|now_ts| {
             touch_selection_moved(rects.touch_selection.as_deref(), now_ts.as_deref())
@@ -185,9 +186,13 @@ impl RuntimeCore {
         // The once-a-frame check names the read for the scroll warning.
         #[cfg(debug_assertions)]
         if !nodes_given && let Some(k) = moved { self.commit.watch.meter.read(&reads[k].key, reads[k].at); }
+        let mut field_selection_updated = false;
         if changed || force {
             if let Some(b) = boxes { rects.selection = b.into(); }
-            if let Some(fs) = field_boxes { rects.field_selection = fs; }
+            if let Some(fs) = field_boxes {
+                rects.field_selection = fs;
+                field_selection_updated = true;
+            }
             if let Some(ts) = touch_selection { rects.touch_selection = ts; }
             for (idx, (r, rect)) in reads.iter().zip(now).enumerate() {
                 if field_selection_read_key(&r.key).is_some() { continue; }
@@ -207,6 +212,9 @@ impl RuntimeCore {
                     }
                 }
             }
+        }
+        if field_selection_updated {
+            self.commit.layout_seen.note_field_selection_seen_updated();
         }
         self.commit.layout_seen.reads = reads;
         if seed { self.seed_checked(!changed); }
@@ -284,8 +292,9 @@ impl RuntimeCore {
             }
         }
         if has_field_sel {
-            self.commit.layout_seen.rects.field_selection =
-                self.field_selection_boxes_in(&self.tree.nodes);
+            let fs = self.field_selection_boxes_in(&self.tree.nodes);
+            self.commit.layout_seen.rects.field_selection = fs;
+            self.commit.layout_seen.note_field_selection_seen_updated();
         }
     }
 
@@ -419,6 +428,9 @@ impl LayoutSeen {
         }
         if !has_field_selection {
             self.rects.field_selection = None;
+            *self.field_selection_cache.get_mut() = None;
+        } else if env_changed {
+            self.drop_unshared_field_selection_cache();
         }
         if !has_touch_selection {
             if self.rects.contains_key(TOUCH_SELECTION) {
@@ -480,6 +492,7 @@ impl LayoutSeen {
     pub(in crate::runtime) fn flush_cold(&mut self) {
         flush_cold_entries(&mut self.rects.rects, &mut self.rect_retention);
         flush_cold_entries(&mut self.rects.placements, &mut self.placement_retention);
+        self.drop_unshared_field_selection_cache();
     }
 
     /// Shrinks slack capacity across rect, placement, read, and retention tables without copying
@@ -500,6 +513,7 @@ impl LayoutSeen {
         if self.reads.capacity() > reads_cap {
             self.reads.shrink_to(reads_cap);
         }
+        self.drop_unshared_field_selection_cache();
     }
 
     /// Estimates heap bytes retained by `LayoutSeen` rects, placements, reads, and retention state.
@@ -534,11 +548,38 @@ impl LayoutSeen {
                 .saturating_mul(std::mem::size_of::<LayoutRead>()),
             |acc, r| acc.saturating_add(r.key.capacity()),
         );
+        let field_sel = self.rects.field_selection.as_ref().map_or(0, |(_, sb)| {
+            sb.len().saturating_mul(std::mem::size_of::<[f32; 4]>())
+        });
+        let field_sel_cache = self
+            .field_selection_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |c| {
+                let ranges = c
+                    .displayed_ranges
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>());
+                let shared = self
+                    .rects
+                    .field_selection
+                    .as_ref()
+                    .is_some_and(|(_, sb)| Rc::ptr_eq(sb, &c.boxes));
+                if shared {
+                    ranges
+                } else {
+                    ranges.saturating_add(
+                        c.boxes.len().saturating_mul(std::mem::size_of::<[f32; 4]>()),
+                    )
+                }
+            });
         rects
             .saturating_add(placements)
             .saturating_add(rect_ret)
             .saturating_add(placement_ret)
             .saturating_add(reads)
+            .saturating_add(field_sel)
+            .saturating_add(field_sel_cache)
     }
 
     #[cfg(test)]
