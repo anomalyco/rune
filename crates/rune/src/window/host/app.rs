@@ -12,6 +12,7 @@ use crate::el::Tx;
 use crate::runtime::{HostRuntime, Runtime};
 use crate::runtime::{AppDriver, RuntimeCore};
 use crate::window::DriverBridge;
+use crate::window::shell_hooks::ShortcutsGuard;
 
 mod typed;
 #[cfg(test)]
@@ -41,7 +42,7 @@ pub(super) fn keep_layout_core(
 /// dispatched item. Monomorphized once per queue payload type instead of per app state `S`.
 #[inline(never)]
 pub(super) fn drain_startup_queue<T>(
-    shortcuts: &crate::shortcuts::Guard,
+    shortcuts: &ShortcutsGuard,
     menus: &mut crate::native_menu::MenuGuard,
     items: Vec<T>,
     dispatch: &mut dyn FnMut(T) -> bool,
@@ -217,8 +218,8 @@ pub(crate) trait WindowApp {
     fn watches_edr(&self) -> bool;
     /// Runs `App::on_edr_headroom` synchronously right before a frame's commit.
     fn run_on_edr(&mut self, headroom: crate::EdrHeadroom);
-    fn drain_startup(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard);
-    fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool);
+    fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut crate::native_menu::MenuGuard);
+    fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool);
     fn has_updates(&self) -> bool;
     /// Syncs this window's dirty flag against any shared-state mutation from a peer window.
     fn sync_shared_state(&mut self) -> bool;

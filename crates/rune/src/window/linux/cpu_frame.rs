@@ -177,7 +177,7 @@ impl Host {
             true,
         );
         let native_views = {
-            let mut nv = crate::native_view::linux::NativeViews::default();
+            let mut nv = crate::window::shell_hooks::LinuxNativeViews::default();
             nv.set_owned_display(event_loop.owned_display_handle());
             let handle = self.native_handle.clone();
             nv.set_wake(std::rc::Rc::new(move || handle.send(crate::window::WakeEvent::App)));

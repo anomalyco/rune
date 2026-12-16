@@ -595,7 +595,7 @@ impl Host {
                 .aspect_ratio
                 .and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
             let native_views = {
-                let nv = crate::native_view::windows::NativeViews::default();
+                let nv = crate::window::shell_hooks::WindowsNativeViews::default();
                 let handle = self.native_handle.clone();
                 nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
                 nv

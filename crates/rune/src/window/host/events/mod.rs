@@ -17,6 +17,7 @@ use crate::window::chrome::{self, sync_chrome_core, sync_platform_core};
 use crate::window::chrome::mac;
 use crate::window::file_drop::{FileDrop, FileStep};
 use crate::window::keys::map_mods;
+use crate::window::shell_hooks::ShortcutsGuard;
 use crate::window::state::{Cover, RestEvent, ResumeAction, resume_action};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::RedrawEvent;
@@ -179,7 +180,7 @@ impl Host {
 
 /// Runs the updates queued before launch with `run`, as the host `shortcuts` guards, as every
 /// later drain does, so an activation queued before launch runs in its place among them.
-pub(in crate::window) fn startup_updates<S: 'static>(shared: &Shared<S>, shortcuts: &crate::shortcuts::Guard, run: impl FnMut(crate::app::Update<S>)) {
+pub(in crate::window) fn startup_updates<S: 'static>(shared: &Shared<S>, shortcuts: &ShortcutsGuard, run: impl FnMut(crate::app::Update<S>)) {
     let _receiving = shortcuts.receiving();
     shared.take_updates().into_iter().for_each(run);
 }
