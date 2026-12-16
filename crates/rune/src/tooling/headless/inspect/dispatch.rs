@@ -50,23 +50,35 @@ impl PendingKind {
         match self {
             Self::ActionAck { .. } => {
                 let settled = is_runtime_settled(pool.windows[idx].app.rt());
-                if !settled && pool.windows[idx].visible() {
-                    pool.windows[idx].inspect.redraw = true;
+                if !settled {
+                    if pool.windows[idx].visible() {
+                        pool.windows[idx].inspect.redraw = true;
+                    } else {
+                        pool.windows[idx].inspect.woken = true;
+                    }
                 }
                 settled
             }
             Self::InputAck { touched_keys, .. } => {
                 let mut settled = is_runtime_settled(pool.windows[idx].app.rt());
-                if !settled && pool.windows[idx].visible() {
-                    pool.windows[idx].inspect.redraw = true;
+                if !settled {
+                    if pool.windows[idx].visible() {
+                        pool.windows[idx].inspect.redraw = true;
+                    } else {
+                        pool.windows[idx].inspect.woken = true;
+                    }
                 }
                 for key in touched_keys {
                     let Some(t_idx) = find_window_index(pool, key) else { continue };
-                    if t_idx == idx || !pool.windows[t_idx].visible() {
+                    if t_idx == idx {
                         continue;
                     }
                     if !is_runtime_settled(pool.windows[t_idx].app.rt()) {
-                        pool.windows[t_idx].inspect.redraw = true;
+                        if pool.windows[t_idx].visible() {
+                            pool.windows[t_idx].inspect.redraw = true;
+                        } else {
+                            pool.windows[t_idx].inspect.woken = true;
+                        }
                         settled = false;
                     }
                 }

@@ -397,12 +397,29 @@ pub(super) fn pending_item_settled(
                 continue;
             }
             let Some(h) = find_host_by_key_mut(hosts, key) else { continue };
-            if !(h.shown_win().is_some() || h.can_offscreen_render()) {
+            if is_runtime_settled(h.app.rt()) {
                 continue;
             }
-            if !is_runtime_settled(h.app.rt()) {
+            if h.shown_win().is_some() || h.can_offscreen_render() {
                 request_inspect_host_redraw(h);
                 settled = false;
+            } else {
+                h.app.with_driver(&mut |rt, app| {
+                    if rt.has_pending_clipboard() || rt.stale() {
+                        rt.hidden_timer_frame(app);
+                        let wake_clock = rt.polled_at();
+                        rt.drain_hidden_input(app, wake_clock);
+                    } else {
+                        rt.hidden_wake(app);
+                    }
+                    if rt.has_pending_input() {
+                        rt.hidden_timer_frame(app);
+                    }
+                });
+                h.clipboard.flush_core(h.app.rt_mut());
+                if !is_runtime_settled(h.app.rt()) {
+                    settled = false;
+                }
             }
         }
     }

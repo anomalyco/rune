@@ -851,3 +851,117 @@ fn headless_inspect_multi_window_batch_waits_for_earlier_touched_window_clipboar
     assert_eq!(log.lock().unwrap().pasted, vec![Some("cross-batch".to_owned())]);
     assert!(pool.windows[0].app.rt().live_named(None, "pasted:cross-batch").is_some());
 }
+
+#[test]
+fn headless_inspect_hidden_touched_window_clipboard_completes_before_input_ack() {
+    #[derive(Default)]
+    struct HiddenLog {
+        pasted: Vec<Option<String>>,
+    }
+
+    struct HiddenWin {
+        log: Arc<Mutex<HiddenLog>>,
+    }
+
+    thread_local! {
+        static HIDDEN_LOG: RefCell<Option<Arc<Mutex<HiddenLog>>>> = const { RefCell::new(None) };
+    }
+
+    fn init_win() -> HiddenWin {
+        HiddenWin {
+            log: HIDDEN_LOG.with(|slot| slot.borrow().clone().expect("hidden log initialized")),
+        }
+    }
+
+    fn on_key(_: &mut HiddenWin, ev: &crate::KeyEvent, tx: &mut crate::Tx) -> bool {
+        if ev.key == crate::Key::Command('v') {
+            tx.read_clipboard_format("application/x-hidden", |s: &mut HiddenWin, data, _| {
+                let val = data.map(|b| String::from_utf8_lossy(&b).into_owned());
+                s.log.lock().unwrap().pasted.push(val);
+            });
+            return true;
+        }
+        false
+    }
+
+    fn view(_: &HiddenWin, _: &mut Cx<HiddenWin>) -> El {
+        el().key("root").size(160.0, 80.0)
+    }
+
+    let _opened = OpenedGuard::new();
+    let args = Args::parse_from(["--scale", "1"].map(String::from).into());
+    let desktop = try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+    let log = Arc::new(Mutex::new(HiddenLog::default()));
+
+    let make_win = |key: &'static str, windowless: bool| {
+        HIDDEN_LOG.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&log)));
+        let mut spec = AppSpec::new(key, (160.0, 80.0), init_win, view);
+        spec.on_key = Some(on_key);
+        let app = if windowless { App::new(spec).windowless() } else { App::new(spec) };
+        let mut w = HostedWindow::from_app(
+            key.into(),
+            app,
+            WindowOptions::default(),
+            None,
+            windowless,
+            &args,
+            !windowless,
+            !windowless,
+            1.0,
+            true,
+            wake.clone(),
+        )
+        .expect("build hidden/visible window");
+        HIDDEN_LOG.with(|slot| *slot.borrow_mut() = None);
+        if !windowless {
+            step_cpu_frame(&mut w, 0.0);
+        }
+        w
+    };
+
+    let mut pool = WindowPool::new(
+        vec![make_win("main", false), make_win("hidden", true)],
+        &args,
+        &desktop,
+        1.0,
+        true,
+        wake,
+    )
+    .unwrap();
+    assert!(pool.windows[0].visible() && !pool.windows[1].visible());
+    let now = crate::time::now();
+    let mut clocks = vec![FrameClock::new(now), FrameClock::new(now)];
+    let mut bridge = HeadlessInspectBridge::for_test(None);
+
+    // One batch seeds clipboard + sends ⌘V to the hidden window, then switches to visible "main".
+    let rx = send_rpc(
+        &mut bridge,
+        &mut pool,
+        &mut clocks,
+        r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"window":"hidden","awaitFrame":true,"events":[{"clipboard":{"text":"t","formats":{"application/x-hidden":"from-hidden"}}},{"type":"key","name":"v","cmd":true},{"window":"main","type":"move","x":10,"y":10}]}}"#,
+        now,
+    );
+    assert!(pool.windows[1].inspect.woken);
+
+    // Even once visible "main" presents and rests, InputAck must NOT skip the hidden touched window.
+    step_cpu_frame(&mut pool.windows[0], 1.0 / 60.0);
+    assert!(pool.windows[0].is_inspect_idle());
+    pool.windows[1].inspect.woken = false;
+    bridge.poll_waits(&mut pool, now);
+    assert!(
+        rx.try_recv().is_err(),
+        "InputAck must wait for hidden touched window clipboard callback to complete",
+    );
+    assert!(pool.windows[1].inspect.woken, "poll_waits must wake unsettled hidden touched window");
+    assert!(super::super::pacing::window_needs_immediate_work(&pool.windows[1]));
+
+    // Servicing the hidden window runs on_key and its queued clipboard callback; then InputAck settles.
+    pool.windows[1].inspect.woken = false;
+    super::super::pacing::poll_hidden_window(&mut pool.windows[1], &mut clocks[1], now);
+    bridge.poll_waits(&mut pool, now);
+    let resp = rx.try_recv().expect("InputAck settles after hidden window clipboard callback runs");
+    assert_eq!(resp["result"]["window"], "main");
+    assert_eq!(resp["result"]["presented"], true);
+    assert_eq!(log.lock().unwrap().pasted, vec![Some("from-hidden".to_owned())]);
+}

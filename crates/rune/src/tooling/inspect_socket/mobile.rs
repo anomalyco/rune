@@ -215,15 +215,37 @@ impl MobileInspectBridge {
                 && let PendingKind::InputAck { touched_keys, .. } = &item.kind
             {
                 let mut ok = true;
+                let mut need_redraw = false;
                 for key in touched_keys {
-                    if key == &item.window || !host.is_shown(key) {
+                    if key == &item.window {
                         continue;
                     }
                     if host.with_rt(key, is_mobile_runtime_settled) == Some(false) {
-                        ok = false;
+                        if host.is_shown(key) {
+                            need_redraw = true;
+                            ok = false;
+                        } else {
+                            let settled_after = host.with_rt_driver(key, |rt, app| {
+                                if rt.has_pending_clipboard() || rt.stale() {
+                                    rt.hidden_timer_frame(app);
+                                    let wake_clock = rt.polled_at();
+                                    rt.drain_hidden_input(app, wake_clock);
+                                } else {
+                                    rt.hidden_wake(app);
+                                }
+                                if rt.has_pending_input() {
+                                    rt.hidden_timer_frame(app);
+                                }
+                                is_mobile_runtime_settled(rt)
+                            });
+                            if settled_after == Some(false) {
+                                need_redraw = true;
+                                ok = false;
+                            }
+                        }
                     }
                 }
-                if !ok {
+                if need_redraw {
                     host.request_redraw();
                 }
                 ok
