@@ -230,7 +230,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.node_press_disabled(i),
         view.has_image_menu(i), n.a11y.live, n.a11y.explicit_group).hash(&mut h);
     if let Some(m) = n.a11y.more.as_deref() {
-        (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.read_only, m.sorted, m.busy,
+        (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.sorted,
             m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
         (m.row_span, m.column_span).hash(&mut h);
         (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
@@ -525,11 +525,11 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     if let Some(rd) = role_description(view, i) { node.set_role_description(rd); }
     if let Some(m) = more {
         if m.invalid() { node.set_invalid(rune_a11y::Invalid::True); }
-        if m.read_only { node.set_read_only(); }
+        if m.read_only() { node.set_read_only(); }
         if let Some(asc) = m.sorted {
             node.set_sort_direction(if asc { rune_a11y::SortDirection::Ascending } else { rune_a11y::SortDirection::Descending });
         }
-        if m.busy { node.set_busy(); }
+        if m.busy() { node.set_busy(); }
         if m.multiselectable() { node.set_multiselectable(); }
         if m.required() { node.set_required(); }
         set_ak_enum!(node, m.has_popup, set_has_popup, HasPopup => AkPopup { Menu, Listbox, Tree, Grid, Dialog });

@@ -262,7 +262,7 @@ fn fold_urgent_a11y_prop(
                     m.range.is_some(),
                     m.active.is_some(),
                     m.current.is_some(),
-                    m.busy,
+                    m.busy(),
                     m.invalid(),
                     m.required(),
                     m.multiselectable(),

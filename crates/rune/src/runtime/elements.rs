@@ -546,7 +546,7 @@ impl RuntimeCore {
                     level: n.a11y.level,
                     expanded: n.a11y.expanded,
                     item_selected: n.focus.selected,
-                    busy: n.a11y.more.as_deref().is_some_and(|m| m.busy),
+                    busy: n.a11y.more.as_deref().is_some_and(|m| m.busy()),
                     stuck: sticky::scalar_stuck(self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2])),
                     stuck_xy: self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]),
                     material_fallback: self.paint.material_fallback(n.id),

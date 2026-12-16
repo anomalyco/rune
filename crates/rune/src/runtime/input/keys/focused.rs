@@ -93,7 +93,7 @@ impl RuntimeCore {
                 .a11y
                 .more
                 .as_ref()
-                .is_some_and(|m| m.read_only)
+                .is_some_and(|m| m.read_only())
         })
     }
 

@@ -127,7 +127,7 @@ fn cross_field_drag_forward_and_reverse_preserves_order_roles_and_empty_placehol
         assert!(n.text().is_some_and(|t| t.selectable), "{key} should be selectable");
         assert_eq!(n.role(), "text", "{key} default textbox role must reset to text");
         assert!(
-            n.a11y.more.as_ref().is_none_or(|m| !m.read_only),
+            n.a11y.more.as_ref().is_none_or(|m| !m.read_only()),
             "{key} should clear a11y read_only when textbox role resets"
         );
     }
@@ -135,7 +135,7 @@ fn cross_field_drag_forward_and_reverse_preserves_order_roles_and_empty_placehol
     let noted = node_of(&rt, "noted");
     assert!(noted.input.is_none(), "noted should still demote");
     assert_eq!(noted.role(), "note", "explicit non-textbox author role must be preserved");
-    assert!(noted.a11y.more.as_ref().is_some_and(|m| m.read_only));
+    assert!(noted.a11y.more.as_ref().is_some_and(|m| m.read_only()));
 
     // Forward pointer drag from heading across f1, empty, f2 into noted.
     let head = elem(&rt, "heading").rect;

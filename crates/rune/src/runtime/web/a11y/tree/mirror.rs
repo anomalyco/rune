@@ -122,7 +122,7 @@ impl RuntimeCore {
         if let Some(m) = n.a11y.more.as_deref() {
             aria.set_multiselectable(m.multiselectable());
             aria.set_required(m.required());
-            aria.set_read_only(m.read_only);
+            aria.set_read_only(m.read_only());
             aria.set_invalid(m.invalid());
             aria.sorted = m.sorted;
             aria.role_description = self.a11y_role_description(i).map(str::to_owned);

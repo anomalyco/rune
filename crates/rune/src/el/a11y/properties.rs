@@ -53,7 +53,7 @@ impl El {
         [a11y_more(described_by)] described_by(key: impl Into<String>) => Some(Cow::Owned(key.into()));
         /// The element is still changing and a reader should wait for it to settle (ARIA
         /// `aria-busy`): a turn while the reply streams, a tool call while it runs.
-        [a11y_more_bool(busy)] busy(busy: bool);
+        [el(e)] busy(busy: bool) => if busy || e.cold.a11y.more.is_some() { e.cold_mut().a11y.more().set_busy(busy); };
         /// Whether the value entered here fails validation (ARIA `aria-invalid`).
         [el(e)] invalid(invalid: bool) => e.cold_mut().a11y.more().set_invalid(invalid);
         /// How a column header sorts its table: `Some(true)` ascending, `Some(false)` descending
@@ -363,7 +363,7 @@ impl El {
     /// ```
     pub fn read_only(mut self, read_only: bool) -> Self {
         if read_only || self.cold.a11y.more.is_some() {
-            self.cold_mut().a11y.more().read_only = read_only;
+            self.cold_mut().a11y.more().set_read_only(read_only);
         }
         if let Some(input) = self
             .cold

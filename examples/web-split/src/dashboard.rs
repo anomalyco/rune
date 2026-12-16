@@ -161,7 +161,7 @@ fn render_dashboard(s: &State, cx: &mut Cx<State>) -> El {
         .child(shared_kv_table("dashboard-audit-kv", &kv_rows, dark));
 
     shared_section_card(
-        "dashboard-panel",
+        "dashboard-card",
         "Delivery Dashboard",
         "Loaded lazily from the dashboard chunk; reuses shared.<hash12>.wasm primitives without bloating app_bg.wasm.",
         shared_badge_pill("chunk: dashboard", c.ok),

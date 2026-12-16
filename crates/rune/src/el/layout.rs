@@ -142,7 +142,7 @@ macro_rules! el_cold_setters {
                 }
                 return self;
             }
-            self.cold_mut().a11y.more().$field = Some(s);
+            self.cold_mut().a11y.more().$field = Some(s.into_boxed_str());
             self
         }
     };
