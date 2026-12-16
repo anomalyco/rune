@@ -2,9 +2,10 @@
 //!
 //! Desktop window modules (`event_loop`, `handler`, `handler/lifecycle`, `app_events`,
 //! `app_events/exit`, `displays/watch`, `handle`, `startup`, `cpu_first/frame_host/setup`,
-//! `host`, `host/any_host/turn`, `host/create`, `host/draw/reacquire`, `host/init`,
-//! `host/lifecycle/close`, `host/lifecycle/show`, `host/render/submit`, `session_lock`, `macos`,
-//! `linux/cpu_frame`, and `win32/cpu_frame/backend`) call through [`WindowShellHooks`] instead of
+//! `host`, `host/any_host/turn`, `host/app`, `host/create`, `host/draw/reacquire`,
+//! `host/events`, `host/init`, `host/lifecycle/close`, `host/lifecycle/show`,
+//! `host/render/submit`, `session_lock`, `surface/native`, `macos`, `linux/cpu_frame`,
+//! `win32/cpu_frame`, and `win32/cpu_frame/backend`) call through [`WindowShellHooks`] instead of
 //! calling `tray`, `handoff`, `desktop_pointer`, `power::PowerWatch`, `open_url::instance`,
 //! `open_url::incoming`, `session_lock`, `shortcuts`, `taskbar`, `system_material`, or
 //! `native_view` helpers directly. While
@@ -27,9 +28,20 @@ use std::sync::{Arc, OnceLock};
 ))]
 use crate::MaterialDraw;
 use crate::NativeViewDraw;
-// Temporary bridge re-exports while these `pub(crate)` handles remain in `open_url::incoming`
-// and `shortcuts`; replace with type-erased handles once `rune-shell` splits out and remaining
-// window callers switch over.
+// Temporary type-preserving bridge re-exports while these `pub(crate)` handles remain in
+// `native_view`, `open_url::incoming`, `shortcuts`, and `system_material`; replace with
+// type-erased handles once `rune-shell` splits out and remaining window callers switch over.
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+pub(crate) use crate::native_view::linux::NativeViews as LinuxNativeViews;
+#[cfg(target_os = "macos")]
+pub(crate) use crate::native_view::macos::NativeViews as MacosNativeViews;
+#[cfg(target_os = "windows")]
+pub(crate) use crate::native_view::windows::NativeViews as WindowsNativeViews;
 pub(crate) use crate::open_url::incoming::Listeners as IncomingListeners;
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
 use crate::platform::win32::dcomp_handover::Handover;
@@ -38,8 +50,12 @@ use crate::runtime::RuntimeCore;
 // move them here when `session_lock.rs` is lowered.
 pub(crate) use crate::session_lock::{HandleState, HubCommand, OnSessionLockEvent};
 pub(crate) use crate::shortcuts::Guard as ShortcutsGuard;
+#[cfg(target_os = "macos")]
+pub(crate) use crate::system_material::macos::Materials as MacosMaterials;
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-use crate::system_material::windows::{EffectsPolicy, Materials};
+use crate::system_material::windows::EffectsPolicy;
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+pub(crate) use crate::system_material::windows::Materials as WindowsMaterials;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use crate::window::taskbar_types::Taskbar;
 use crate::window::{AnyHost, WakeEvent};
@@ -218,7 +234,7 @@ pub(crate) struct WindowShellHooks {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) system_material_windows_update: fn(
-        &mut Materials,
+        &mut WindowsMaterials,
         Option<isize>,
         WindowsMaterialFrame,
         bool,
@@ -490,7 +506,7 @@ pub(crate) fn system_material_present_draws(rt: &RuntimeCore) -> (&[MaterialDraw
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
 #[inline]
 pub(crate) fn system_material_windows_update(
-    materials: &mut Materials,
+    materials: &mut WindowsMaterials,
     hwnd: Option<isize>,
     frame: WindowsMaterialFrame,
     found: bool,

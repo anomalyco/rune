@@ -529,10 +529,10 @@ impl Host {
         #[cfg(target_os = "macos")]
         let prime = if visible && panel.is_none() { native::Prime::launching() } else { native::Prime::Steady };
         #[cfg(target_os = "macos")]
-        let materials = crate::system_material::macos::Materials::new();
+        let materials = crate::window::shell_hooks::MacosMaterials::new();
         #[cfg(target_os = "macos")]
         let native_views = {
-            let nv = crate::native_view::macos::NativeViews::new(materials.present_flag());
+            let nv = crate::window::shell_hooks::MacosNativeViews::new(materials.present_flag());
             let handle = self.native_handle.clone();
             nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
             nv
@@ -602,7 +602,7 @@ impl Host {
                 config.alpha_mode,
             ));
             let native_views = {
-                let nv = crate::native_view::windows::NativeViews::default();
+                let nv = crate::window::shell_hooks::WindowsNativeViews::default();
                 let handle = self.native_handle.clone();
                 nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
                 nv
@@ -642,7 +642,7 @@ impl Host {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let native = {
             let native_views = {
-                let mut nv = crate::native_view::linux::NativeViews::default();
+                let mut nv = crate::window::shell_hooks::LinuxNativeViews::default();
                 nv.set_owned_display(event_loop.owned_display_handle());
                 let handle = self.native_handle.clone();
                 nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));

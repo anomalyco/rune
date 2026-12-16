@@ -179,9 +179,9 @@ mod live {
             }).flatten();
             let full_screen = mac::FullScreenWatch::new(&window);
             let prime = if visible && panel.is_none() { native::Prime::launching() } else { native::Prime::Steady };
-            let materials = crate::system_material::macos::Materials::new();
+            let materials = crate::window::shell_hooks::MacosMaterials::new();
             let native_views = {
-                let nv = crate::native_view::macos::NativeViews::new(materials.present_flag());
+                let nv = crate::window::shell_hooks::MacosNativeViews::new(materials.present_flag());
                 let handle = self.native_handle.clone();
                 nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
                 nv

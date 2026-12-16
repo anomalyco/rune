@@ -27,9 +27,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) background_color: crate::platform::macos::background::WindowBackgroundSync,
     pub(in crate::window) panel: Option<crate::platform::macos::Panel>,
     /// `El::system_material` views behind the Metal layer.
-    pub(in crate::window) materials: crate::system_material::macos::Materials,
+    pub(in crate::window) materials: crate::window::shell_hooks::MacosMaterials,
     /// Hosted `El::native_view` containers above the Metal layer.
-    pub(in crate::window) native_views: crate::native_view::macos::NativeViews,
+    pub(in crate::window) native_views: crate::window::shell_hooks::MacosNativeViews,
     /// Core Animation `El::dot_cycle` layers above the Metal layer and below `native_views`.
     pub(in crate::window) dot_cycles: crate::platform::macos::dot_cycle::DotCycleLayers,
     pub(in crate::window) help: crate::platform::macos::help::NativeHelp,
@@ -133,7 +133,7 @@ pub(in crate::window) struct Native {
     pub(in crate::window) x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
     /// Hosted `El::native_view` containers (X11 child windows or Wayland subsurfaces), dropped
     /// strictly before `window` and its `wl_surface`.
-    pub(in crate::window) native_views: crate::native_view::linux::NativeViews,
+    pub(in crate::window) native_views: crate::window::shell_hooks::LinuxNativeViews,
     /// Per-surface Wayland behind-window blur controller, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
@@ -208,10 +208,10 @@ pub(in crate::window) struct Native {
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain. Declared before
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]
-    pub(in crate::window) materials: crate::system_material::windows::Materials,
+    pub(in crate::window) materials: crate::window::shell_hooks::WindowsMaterials,
     /// Hosted `El::native_view` child `HWND` containers and DirectComposition under-visuals.
     /// Declared before `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
-    pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
+    pub(in crate::window) native_views: crate::window::shell_hooks::WindowsNativeViews,
     /// `Handover::generation()` that still owes a deferred DirectComposition `native_view_under`
     /// commit when an earlier GPU submission wait suppressed `handover.commit()`.
     pub(in crate::window) under_dcomp_pending_commit: Option<u64>,
