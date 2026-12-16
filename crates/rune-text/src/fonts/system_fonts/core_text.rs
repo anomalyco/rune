@@ -9,19 +9,22 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::ptr::NonNull;
 use std::sync::Mutex;
 
-use objc2_core_foundation::{
-    CFArray, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString, CFType, CFURL,
-    CFURLPathStyle,
+use rune_objc::cf::{
+    CFArrayGetTypeID, CFDictionaryGetTypeID, CFGetTypeID, CFNumberGetTypeID, CFStringGetTypeID,
+    CFStringRef,
 };
-use objc2_core_text::{
-    CTFont, CTFontCollection, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromURL,
-    CTFontSymbolicTraits, CTFontUIFontType, kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute,
+use rune_objc::core_text::{
+    CTFont, CTFontCollection, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType,
+    create_font_descriptors_from_url, kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute,
     kCTFontSymbolicTrait, kCTFontTraitsAttribute, kCTFontURLAttribute,
     kCTFontVariationAxesAttribute, kCTFontVariationAxisIdentifierKey,
     kCTFontVariationAxisMaximumValueKey, kCTFontVariationAxisMinimumValueKey, kCTFontWeightTrait,
+};
+use rune_objc::{
+    CFArray, CFDictionary, CFIndex, CFNumber, CFRange, CFString, CFType, CFTypeID, CFURL,
+    CFURLPathStyle, CfRef,
 };
 
 use super::apple_names::{
@@ -30,48 +33,85 @@ use super::apple_names::{
 };
 use super::chinese::ChineseFallbacks;
 
-#[link(name = "objc", kind = "dylib")]
-unsafe extern "C-unwind" {
-    fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
-    fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
-}
-
 /// Runs `f` inside an Objective-C autorelease pool so CoreText/Foundation temporaries created on
 /// plain background threads (such as `"rune-font-fallback"`, which have no `CFRunLoop`) are
 /// drained immediately on return or unwind instead of accumulating until thread exit.
 #[inline]
 fn with_autorelease_pool<R>(f: impl FnOnce() -> R) -> R {
-    struct Pool(*mut std::ffi::c_void);
-    impl Drop for Pool {
-        #[inline]
-        fn drop(&mut self) {
-            // SAFETY: `self.0` was returned by `objc_autoreleasePoolPush` on this same thread,
-            // and `Pool` is `!Send` so `drop` pops it on the pushing thread in LIFO order.
-            unsafe { objc_autoreleasePoolPop(self.0) };
-        }
+    rune_objc::autoreleasepool(f)
+}
+
+/// Casts `value` to `CfRef<T>` when its runtime CoreFoundation type ID matches `type_id`.
+///
+/// # Safety
+///
+/// `type_id` must be the exact CoreFoundation `CFTypeID` for `T`.
+unsafe fn cf_downcast<T>(value: CfRef<CFType>, type_id: CFTypeID) -> Option<CfRef<T>> {
+    if value.type_id() != type_id {
+        return None;
     }
-    // SAFETY: `objc_autoreleasePoolPush` is part of Apple's public `libobjc` ABI, always linked
-    // alongside CoreFoundation and CoreText on Apple targets.
-    let _pool = Pool(unsafe { objc_autoreleasePoolPush() });
-    f()
+    // SAFETY: `value.type_id()` matched `type_id`, which caller guarantees is `T`'s type ID.
+    Some(unsafe { value.cast::<T>() })
+}
+
+/// Retained element `index` of `array` if its runtime CoreFoundation type ID matches `type_id`.
+///
+/// # Safety
+///
+/// `type_id` must be the exact CoreFoundation `CFTypeID` for `T`, and `array` must store
+/// valid CoreFoundation objects.
+unsafe fn array_get_cf<T>(array: &CFArray, index: usize, type_id: CFTypeID) -> Option<CfRef<T>> {
+    let raw = array.get_raw(index)?;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `array` stores valid CoreFoundation objects and `raw` is non-null.
+    if unsafe { CFGetTypeID(raw) } != type_id {
+        return None;
+    }
+    // SAFETY: `raw` matched `type_id` and `CFArrayGetValueAtIndex` follows the Get Rule.
+    unsafe { CfRef::from_get_rule(raw.cast::<T>()) }
+}
+
+/// Looks up a retained `CFNumber` for `key` in a `CFDictionary` storing CoreFoundation objects.
+///
+/// # Safety
+///
+/// `key` must be a valid `CFStringRef` compatible with `dict`, and `dict` must store valid
+/// CoreFoundation objects.
+unsafe fn dict_get_number(dict: &CFDictionary, key: CFStringRef) -> Option<CfRef<CFNumber>> {
+    // SAFETY: Caller guarantees `key` is compatible with `dict`.
+    let raw = unsafe { dict.get_raw(key.cast()) }?;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `dict` stores valid CoreFoundation objects and `raw` is non-null.
+    let is_num = unsafe { CFGetTypeID(raw) == CFNumberGetTypeID() };
+    if !is_num {
+        return None;
+    }
+    // SAFETY: `raw` matched `CFNumberGetTypeID()` and `CFDictionaryGetValue` follows the Get Rule.
+    unsafe { CfRef::from_get_rule(raw.cast::<CFNumber>()) }
 }
 
 /// The file behind a CoreText attribute holder's `kCTFontURLAttribute`.
-fn path_of(url: Option<CFRetained<CFType>>) -> Option<PathBuf> {
-    let url = url?.downcast::<CFURL>().ok()?;
-    Some(PathBuf::from(url.file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle)?.to_string()))
+fn path_of(url: Option<CfRef<CFType>>) -> Option<PathBuf> {
+    // SAFETY: `CFURL::cf_type_id()` is the exact `CFTypeID` for `CFURL`.
+    let url = unsafe { cf_downcast::<CFURL>(url?, CFURL::cf_type_id()) }?;
+    Some(PathBuf::from(
+        url.copy_file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle)?.to_string_utf8(),
+    ))
 }
 
 /// The family name of `font` via CoreText's nullable `kCTFontFamilyNameAttribute`, or `None` when
-/// the font's `name` table lacks a family name or is empty. Calling `CTFont::family_name()` panics
-/// in `objc2-core-text` when `CTFontCopyFamilyName` returns `NULL`.
+/// the font's `name` table lacks a family name or is empty.
 unsafe fn font_family_name(font: &CTFont) -> Option<String> {
     // SAFETY: `font` is a live `CTFont` and `kCTFontFamilyNameAttribute` is CoreText's
     // read-only family-name attribute key.
-    unsafe { font.attribute(kCTFontFamilyNameAttribute) }?
-        .downcast::<CFString>()
-        .ok()
-        .map(|s| s.to_string())
+    let raw = unsafe { font.copy_attribute(kCTFontFamilyNameAttribute) }?;
+    // SAFETY: `CFStringGetTypeID()` is the exact `CFTypeID` for `CFString`.
+    unsafe { cf_downcast::<CFString>(raw, CFStringGetTypeID()) }
+        .map(|s| s.to_string_utf8())
         .filter(|s| !s.is_empty())
 }
 
@@ -81,25 +121,27 @@ pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
     with_autorelease_pool(|| {
         const WGHT_TAG: i64 = u32::from_be_bytes(*b"wght") as i64;
         let mut out = Vec::new();
-        // SAFETY: CoreText's available-font collection and descriptor array are read-only and
-        // retain-counted.
-        let descriptors: CFRetained<CFArray<CTFontDescriptor>> = unsafe {
-            let collection = CTFontCollection::from_available_fonts(None);
-            let Some(descriptors) = collection.matching_font_descriptors() else {
-                return out;
-            };
-            CFRetained::cast_unchecked(descriptors)
+        // SAFETY: Passing `None` uses CoreText's default available-font collection options.
+        let collection = unsafe { CTFontCollection::from_available_fonts(None) };
+        let Some(collection) = collection else {
+            return out;
         };
+        let Some(descriptors) = collection.matching_font_descriptors() else {
+            return out;
+        };
+        let desc_ty = CTFontDescriptor::cf_type_id();
         for i in 0..descriptors.len() {
             with_autorelease_pool(|| {
-                // SAFETY: `descriptors` is a retained `CFArray<CTFontDescriptor>` and all queried
-                // CoreText descriptor attributes are read-only and retain-counted.
+                // SAFETY: `descriptors` is a retained `CFArray` of `CTFontDescriptor` elements and
+                // all queried CoreText descriptor attributes and type IDs are read-only.
                 unsafe {
-                    let Some(descriptor) = descriptors.get(i) else { return };
+                    let Some(descriptor) = array_get_cf::<CTFontDescriptor>(&descriptors, i, desc_ty) else {
+                        return;
+                    };
                     let Some(name) = descriptor
-                        .attribute(kCTFontFamilyNameAttribute)
-                        .and_then(|v| v.downcast::<CFString>().ok())
-                        .map(|s| s.to_string())
+                        .copy_attribute(kCTFontFamilyNameAttribute)
+                        .and_then(|v| cf_downcast::<CFString>(v, CFStringGetTypeID()))
+                        .map(|s| s.to_string_utf8())
                     else {
                         return;
                     };
@@ -108,50 +150,37 @@ pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
                     }
                     let mut monospace = false;
                     let mut weights = Vec::new();
-                    if let Some(traits_raw) = descriptor.attribute(kCTFontTraitsAttribute)
-                        && let Ok(traits) = traits_raw.downcast::<CFDictionary>()
+                    if let Some(traits_raw) = descriptor.copy_attribute(kCTFontTraitsAttribute)
+                        && let Some(traits) = cf_downcast::<CFDictionary>(traits_raw, CFDictionaryGetTypeID())
                     {
-                        let traits: CFRetained<CFDictionary<CFString, CFType>> =
-                            CFRetained::cast_unchecked(traits);
-                        if let Some(sym) = traits
-                            .get(kCTFontSymbolicTrait)
-                            .and_then(|v| v.downcast::<CFNumber>().ok())
-                            .and_then(|n| n.as_i64().or_else(|| n.as_i32().map(i64::from)))
+                        if let Some(sym) = dict_get_number(&traits, kCTFontSymbolicTrait)
+                            .and_then(|n| n.to_i64().or_else(|| n.to_i32().map(i64::from)))
                         {
                             monospace = ((sym as u32) & CTFontSymbolicTraits::TraitMonoSpace.0) != 0;
                         }
-                        if let Some(weight) = traits
-                            .get(kCTFontWeightTrait)
-                            .and_then(|v| v.downcast::<CFNumber>().ok())
-                            .and_then(|n| n.as_f64())
+                        if let Some(weight) = dict_get_number(&traits, kCTFontWeightTrait)
+                            .and_then(|n| n.to_f64())
                         {
                             weights.push(super::installed::apple_weight_trait_to_css(weight));
                         }
                     }
-                    if let Some(axes_raw) = descriptor.attribute(kCTFontVariationAxesAttribute)
-                        && let Ok(axes) = axes_raw.downcast::<CFArray>()
+                    if let Some(axes_raw) = descriptor.copy_attribute(kCTFontVariationAxesAttribute)
+                        && let Some(axes) = cf_downcast::<CFArray>(axes_raw, CFArrayGetTypeID())
                     {
-                        let axes: CFRetained<CFArray<CFDictionary>> =
-                            CFRetained::cast_unchecked(axes);
+                        let dict_ty = CFDictionaryGetTypeID();
                         for j in 0..axes.len() {
-                            let Some(axis_raw) = axes.get(j) else { continue };
-                            let axis: CFRetained<CFDictionary<CFString, CFType>> =
-                                CFRetained::cast_unchecked(axis_raw);
-                            let tag = axis
-                                .get(kCTFontVariationAxisIdentifierKey)
-                                .and_then(|v| v.downcast::<CFNumber>().ok())
-                                .and_then(|n| n.as_i64().or_else(|| n.as_i32().map(i64::from)));
+                            let Some(axis) = array_get_cf::<CFDictionary>(&axes, j, dict_ty) else {
+                                continue;
+                            };
+                            let tag = dict_get_number(&axis, kCTFontVariationAxisIdentifierKey)
+                                .and_then(|n| n.to_i64().or_else(|| n.to_i32().map(i64::from)));
                             if tag != Some(WGHT_TAG) {
                                 continue;
                             }
-                            let min = axis
-                                .get(kCTFontVariationAxisMinimumValueKey)
-                                .and_then(|v| v.downcast::<CFNumber>().ok())
-                                .and_then(|n| n.as_f64());
-                            let max = axis
-                                .get(kCTFontVariationAxisMaximumValueKey)
-                                .and_then(|v| v.downcast::<CFNumber>().ok())
-                                .and_then(|n| n.as_f64());
+                            let min = dict_get_number(&axis, kCTFontVariationAxisMinimumValueKey)
+                                .and_then(|n| n.to_f64());
+                            let max = dict_get_number(&axis, kCTFontVariationAxisMaximumValueKey)
+                                .and_then(|n| n.to_f64());
                             if let (Some(min), Some(max)) = (min, max) {
                                 super::installed::push_weight_range(
                                     &mut weights,
@@ -188,11 +217,9 @@ pub(super) fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
     with_autorelease_pool(|| {
         for &name in names {
             if let Some(face) = system_family(name) {
-                // SAFETY: queries the system UI font's URL only; no font file is opened.
-                let ui_file = unsafe {
-                    let ui = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)?;
-                    path_of(ui.attribute(kCTFontURLAttribute))?
-                };
+                let ui = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)?;
+                // SAFETY: `ui` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
+                let ui_file = path_of(unsafe { ui.copy_attribute(kCTFontURLAttribute) })?;
                 let Some(suffix) = face.suffix() else {
                     return Some(ui_file);
                 };
@@ -207,8 +234,8 @@ pub(super) fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
                 continue;
             }
             for descriptor in matching(name) {
-                // SAFETY: reads CoreText descriptor URL attribute only.
-                if let Some(path) = path_of(unsafe { descriptor.attribute(kCTFontURLAttribute) }) {
+                // SAFETY: `descriptor` is live and `kCTFontURLAttribute` is a read-only key.
+                if let Some(path) = path_of(unsafe { descriptor.copy_attribute(kCTFontURLAttribute) }) {
                     return Some(path);
                 }
             }
@@ -237,24 +264,24 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
 /// UI font's, named after it (`SFNS.ttf` and `SFNSMono.ttf` on macOS, `SFUI.ttf` and
 /// `SFUIMono.ttf` on iOS). A family with no such file has none.
 fn system_face_paths(face: SystemFace<'_>) -> Vec<PathBuf> {
-    // SAFETY: the system UI font and its italic, read for their files only.
-    let (file, italic) = unsafe {
-        let Some(ui) = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) else {
-            return Vec::new();
-        };
-        let Some(file) = path_of(ui.attribute(kCTFontURLAttribute)) else {
-            return Vec::new();
-        };
-        let italic = ui
-            .copy_with_symbolic_traits(
-                0.0,
-                std::ptr::null(),
-                CTFontSymbolicTraits::TraitItalic,
-                CTFontSymbolicTraits::TraitItalic,
-            )
-            .and_then(|f| path_of(f.attribute(kCTFontURLAttribute)));
-        (file, italic)
+    let Some(ui) = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) else {
+        return Vec::new();
     };
+    // SAFETY: `ui` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
+    let Some(file) = path_of(unsafe { ui.copy_attribute(kCTFontURLAttribute) }) else {
+        return Vec::new();
+    };
+    let italic = ui
+        .copy_with_symbolic_traits(
+            0.0,
+            None,
+            CTFontSymbolicTraits::TraitItalic,
+            CTFontSymbolicTraits::TraitItalic,
+        )
+        .and_then(|f| {
+            // SAFETY: `f` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
+            path_of(unsafe { f.copy_attribute(kCTFontURLAttribute) })
+        });
     let Some(suffix) = face.suffix() else {
         return std::iter::once(file.clone()).chain(italic.filter(|p| *p != file)).collect();
     };
@@ -283,8 +310,8 @@ fn family_paths(name: &str) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     for descriptor in matching(name) {
-        // SAFETY: a CoreText descriptor, read for its file only.
-        if let Some(path) = path_of(unsafe { descriptor.attribute(kCTFontURLAttribute) })
+        // SAFETY: `descriptor` is live and `kCTFontURLAttribute` is a read-only key.
+        if let Some(path) = path_of(unsafe { descriptor.copy_attribute(kCTFontURLAttribute) })
             && !out.contains(&path)
         {
             out.push(path);
@@ -294,19 +321,24 @@ fn family_paths(name: &str) -> Vec<PathBuf> {
 }
 
 /// CoreText's descriptors for the faces of family `name`.
-fn matching(name: &str) -> Vec<CFRetained<CTFontDescriptor>> {
-    // SAFETY: CoreText descriptors built from and read for their attributes only.
+fn matching(name: &str) -> Vec<CfRef<CTFontDescriptor>> {
+    let value = CFString::from_str(name);
+    // SAFETY: `kCTFontFamilyNameAttribute` is a static `CFStringRef`, `value` is a live
+    // `CFString`, and CoreText documents `matching_font_descriptors` as returning an array of
+    // `CTFontDescriptor` elements.
     unsafe {
-        let key: &CFString = kCTFontFamilyNameAttribute;
-        let value = CFString::from_str(name);
-        let attrs = CFDictionary::<CFString, CFType>::from_slices(&[key], &[value.as_ref()]);
-        let descriptor = CTFontDescriptor::with_attributes(attrs.as_opaque());
+        let attrs =
+            CFDictionary::from_pairs(&[kCTFontFamilyNameAttribute.cast()], &[value.as_type_ref()]);
+        let Some(descriptor) = CTFontDescriptor::with_attributes(&attrs) else {
+            return Vec::new();
+        };
         let Some(matches) = descriptor.matching_font_descriptors(None) else {
             return Vec::new();
         };
-        // An array of font descriptors, as CoreText documents it.
-        let matches: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(matches);
-        (0..matches.len()).filter_map(|i| matches.get(i)).collect()
+        let desc_ty = CTFontDescriptor::cf_type_id();
+        (0..matches.len())
+            .filter_map(|i| array_get_cf::<CTFontDescriptor>(&matches, i, desc_ty))
+            .collect()
     }
 }
 
@@ -316,11 +348,12 @@ fn matching(name: &str) -> Vec<CFRetained<CTFontDescriptor>> {
 fn chinese_family_paths(name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for descriptor in matching(name) {
-        // SAFETY: a font made from CoreText's descriptor, read for its name and file only.
-        let (family, path) = unsafe {
-            let font = CTFont::with_font_descriptor(&descriptor, 0.0, std::ptr::null());
-            (font_family_name(&font), path_of(font.attribute(kCTFontURLAttribute)))
+        let Some(font) = CTFont::with_font_descriptor(&descriptor, 0.0, None) else {
+            continue;
         };
+        // SAFETY: `font` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
+        let (family, path) =
+            unsafe { (font_family_name(&font), path_of(font.copy_attribute(kCTFontURLAttribute))) };
         if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
             return Vec::new();
         }
@@ -338,14 +371,7 @@ fn covers(font: &CTFont, ch: char) -> bool {
     let mut units = [0u16; 2];
     let units = ch.encode_utf16(&mut units);
     let mut glyphs = [0u16; 2];
-    let Some(chars_ptr) = NonNull::new(units.as_mut_ptr()) else {
-        return false;
-    };
-    let Some(glyphs_ptr) = NonNull::new(glyphs.as_mut_ptr()) else {
-        return false;
-    };
-    // SAFETY: both buffers hold at least `units.len()` `u16` elements (`UniChar` and `CGGlyph`).
-    unsafe { font.glyphs_for_characters(chars_ptr, glyphs_ptr, units.len() as CFIndex) }
+    font.glyphs_for_characters(units, &mut glyphs)
 }
 
 /// A font of CoreText's cascade list. An entry is a font with a file, or only a role
@@ -354,8 +380,8 @@ fn covers(font: &CTFont, ch: char) -> bool {
 /// CoreText's fallback resolves to the font standing behind the role for a character.
 #[derive(Clone)]
 pub(super) struct CascadeFont {
-    font: CFRetained<CTFont>,
-    via: Option<CFRetained<CTFont>>,
+    font: CfRef<CTFont>,
+    via: Option<CfRef<CTFont>>,
 }
 
 // SAFETY: a `CTFont` is immutable once made, and CoreText documents its font objects as safe
@@ -424,33 +450,35 @@ impl ChineseStore<'_> {
 
 /// The fonts of `base`'s cascade list for `language`, PingFang's own entries left out.
 fn cascade_fonts(base: &CTFont, language: Option<&CFString>) -> Vec<CascadeFont> {
-    // SAFETY: CoreText's cascade list, an array of font descriptors as CoreText documents it,
-    // fonts made from them, and copies of `base` with one of them as their cascade list.
+    let desc_ty = CTFontDescriptor::cf_type_id();
+    // SAFETY: `language` (when present) is a live `CFString`, CoreText documents the cascade
+    // list as an array of `CTFontDescriptor` elements, and `kCTFontCascadeListAttribute` expects
+    // a `CFArray` of `CTFontDescriptor` elements.
     unsafe {
-        let languages = language.map(|l| CFArray::from_objects(&[l]));
-        let Some(list) = base.default_cascade_list_for_languages(languages.as_ref().map(|l| l.as_opaque())) else {
+        let languages = language.map(|l| CFArray::from_ptrs(&[std::ptr::from_ref(l).cast()]));
+        let Some(list) = base.copy_default_cascade_list_for_languages(languages.as_deref()) else {
             return Vec::new();
         };
-        let list: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(list);
         (0..list.len())
-            .filter_map(|i| list.get(i))
+            .filter_map(|i| array_get_cf::<CTFontDescriptor>(&list, i, desc_ty))
             .filter_map(|descriptor| {
-                let font = CTFont::with_font_descriptor(&descriptor, 0.0, std::ptr::null());
+                let font = CTFont::with_font_descriptor(&descriptor, 0.0, None)?;
                 let family = font_family_name(&font);
-                let path = path_of(font.attribute(kCTFontURLAttribute));
+                let path = path_of(font.copy_attribute(kCTFontURLAttribute));
                 if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
                     return None;
                 }
-                let via = path.is_none().then(|| {
-                    let key: &CFString = kCTFontCascadeListAttribute;
-                    let only = CFArray::from_objects(&[&*descriptor]);
-                    let attrs = CFDictionary::<CFString, CFType>::from_slices(&[key], &[only.as_ref()]);
-                    base.copy_with_attributes(
-                        0.0,
-                        std::ptr::null(),
-                        Some(&CTFontDescriptor::with_attributes(attrs.as_opaque())),
-                    )
-                });
+                let via = if path.is_none() {
+                    let only = CFArray::from_ptrs(&[descriptor.as_type_ref()]);
+                    let attrs = CFDictionary::from_pairs(
+                        &[kCTFontCascadeListAttribute.cast()],
+                        &[only.as_type_ref()],
+                    );
+                    let desc = CTFontDescriptor::with_attributes(&attrs)?;
+                    Some(base.copy_with_attributes(0.0, None, Some(&desc))?)
+                } else {
+                    None
+                };
                 Some(CascadeFont { font, via })
             })
             .collect()
@@ -459,22 +487,21 @@ fn cascade_fonts(base: &CTFont, language: Option<&CFString>) -> Vec<CascadeFont>
 
 /// The first of `fonts` that has `ch` and, once a role is resolved to the font behind it, is
 /// in a file and is neither PingFang nor the last-resort font.
-fn stand_in(fonts: &[CascadeFont], ch: char, text: &CFString) -> Option<CFRetained<CTFont>> {
+fn stand_in(fonts: &[CascadeFont], ch: char, text: &CFString) -> Option<CfRef<CTFont>> {
     fonts.iter().find_map(|entry| {
         if !covers(&entry.font, ch) {
             return None;
         }
-        // SAFETY: CoreText's fallback for one character, read for its name and file only.
-        unsafe {
-            let font = match &entry.via {
-                Some(via) => CTFont::for_string(via, text, CFRange { location: 0, length: text.length() }),
-                None => entry.font.clone(),
-            };
-            let family = font_family_name(&font);
-            let fam = family.as_deref().unwrap_or("");
-            let path = path_of(font.attribute(kCTFontURLAttribute))?;
-            (!is_pingfang(fam, Some(&path)) && !is_last_resort(fam)).then_some(font)
-        }
+        let font = match &entry.via {
+            Some(via) => via.for_string(text, CFRange::new(0, text.utf16_len() as CFIndex))?,
+            None => entry.font.clone(),
+        };
+        // SAFETY: `font` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
+        let (family, path) =
+            unsafe { (font_family_name(&font), path_of(font.copy_attribute(kCTFontURLAttribute))) };
+        let fam = family.as_deref().unwrap_or("");
+        let path = path?;
+        (!is_pingfang(fam, Some(&path)) && !is_last_resort(fam)).then_some(font)
     })
 }
 
@@ -493,9 +520,7 @@ fn fallback_family_files_with(
     resolve_public: impl FnMut(&CTFont) -> Option<String>,
 ) -> Vec<PathBuf> {
     with_autorelease_pool(|| {
-        // SAFETY: queries the system UI font as CoreText's fallback base only.
-        let Some(base) =
-            (unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) })
+        let Some(base) = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)
         else {
             return Vec::new();
         };
@@ -520,7 +545,7 @@ fn fallback_family_files_for_base(
         // SAFETY: CoreText fonts made for the lookup and read for their names and files only.
         unsafe {
             let base_name = font_family_name(base);
-            let base_path = path_of(base.attribute(kCTFontURLAttribute));
+            let base_path = path_of(base.copy_attribute(kCTFontURLAttribute));
             let skip = |family: &Option<String>, path: &Option<PathBuf>, seen: &[String]| {
                 match family.as_deref() {
                     Some(fam) => {
@@ -534,11 +559,14 @@ fn fallback_family_files_for_base(
             let language = locale.map(CFString::from_str);
             for ch in chars {
                 let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
-                let range = CFRange { location: 0, length: text.length() };
-                let mut font =
-                    CTFont::for_string_with_language(base, &text, range, language.as_deref());
+                let range = CFRange::new(0, text.utf16_len() as CFIndex);
+                let Some(mut font) =
+                    base.for_string_with_language(&text, range, language.as_deref())
+                else {
+                    continue;
+                };
                 let mut family = font_family_name(&font);
-                let mut path = path_of(font.attribute(kCTFontURLAttribute));
+                let mut path = path_of(font.copy_attribute(kCTFontURLAttribute));
                 // The system font itself (`.AppleSystemUIFont`, which is hidden too) already
                 // covered the character, and `.LastResort` means no installed font covers it
                 // (loading it as a fallback face would box every later fallback symbol). Check
@@ -578,7 +606,7 @@ fn fallback_family_files_for_base(
                         continue;
                     };
                     family = font_family_name(&other);
-                    path = path_of(other.attribute(kCTFontURLAttribute));
+                    path = path_of(other.copy_attribute(kCTFontURLAttribute));
                     font = other;
                     if skip(&family, &path, &seen) {
                         continue;
@@ -669,9 +697,15 @@ impl PublicFamilyCache {
 /// The family of the first face in `font`'s file whose family isn't hidden (`.`-prefixed).
 fn public_family(font: &CTFont) -> Option<String> {
     static CACHE: Mutex<PublicFamilyCache> = Mutex::new(PublicFamilyCache::new());
-    // SAFETY: `font` is a live `CTFont` and `kCTFontURLAttribute` is CoreText's constant URL attribute key.
-    let url = unsafe { font.attribute(kCTFontURLAttribute) }?.downcast::<CFURL>().ok()?;
-    let Some(key) = url.file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle).map(|p| p.to_string()) else {
+    // SAFETY: `font` is a live `CTFont`, `kCTFontURLAttribute` is CoreText's constant URL
+    // attribute key, and `CFURL::cf_type_id()` is the exact `CFTypeID` for `CFURL`.
+    let url = unsafe {
+        let raw = font.copy_attribute(kCTFontURLAttribute)?;
+        cf_downcast::<CFURL>(raw, CFURL::cf_type_id())?
+    };
+    let Some(key) =
+        url.copy_file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle).map(|p| p.to_string_utf8())
+    else {
         return scan_public_family(&url);
     };
     let hit = {
@@ -689,13 +723,17 @@ fn public_family(font: &CTFont) -> Option<String> {
 
 /// Reads the descriptors in `url` and returns the first non-hidden family name.
 fn scan_public_family(url: &CFURL) -> Option<String> {
-    // SAFETY: CoreText's descriptors for the file, read for their family names only.
+    let faces = create_font_descriptors_from_url(url)?;
+    let desc_ty = CTFontDescriptor::cf_type_id();
+    // SAFETY: CoreText documents `CTFontManagerCreateFontDescriptorsFromURL` as returning an
+    // array of `CTFontDescriptor` elements; `kCTFontFamilyNameAttribute` is a read-only key.
     unsafe {
-        let faces = CTFontManagerCreateFontDescriptorsFromURL(url)?;
-        // An array of font descriptors, as CoreText documents it.
-        let faces: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(faces);
-        (0..faces.len()).filter_map(|i| faces.get(i)).find_map(|d| {
-            let name = d.attribute(kCTFontFamilyNameAttribute)?.downcast::<CFString>().ok()?.to_string();
+        let str_ty = CFStringGetTypeID();
+        (0..faces.len()).filter_map(|i| array_get_cf::<CTFontDescriptor>(&faces, i, desc_ty)).find_map(|d| {
+            let name = d
+                .copy_attribute(kCTFontFamilyNameAttribute)
+                .and_then(|v| cf_downcast::<CFString>(v, str_ty))?
+                .to_string_utf8();
             (!name.is_empty() && !is_hidden(&name)).then_some(name)
         })
     }
