@@ -326,7 +326,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     return;
                 }
                 WakeEvent::DesktopPointer => {
-                    crate::desktop_pointer::drain();
+                    crate::window::shell_hooks::desktop_pointer_drain();
                     this.cleanup(event_loop);
                     return;
                 }

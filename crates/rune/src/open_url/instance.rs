@@ -600,6 +600,13 @@ pub(crate) fn ensure_window_shell_hooks() {
         instance_served: served,
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         instance_exited: exited,
+        #[cfg(target_os = "linux")]
+        instance_reopen_done: reopen_done,
+        #[cfg(target_os = "linux")]
+        instance_token_waiting: token_waiting,
+        #[cfg(target_os = "windows")]
+        instance_raise_front: raise_front,
+        instance_handed_token: handed_token,
         #[cfg(all(
             feature = "desktop-shell",
             any(target_os = "windows", target_os = "macos", target_os = "linux")
@@ -614,6 +621,9 @@ pub(crate) fn ensure_window_shell_hooks() {
         taskbar_register_window_app_id: crate::taskbar::linux::register_window_app_id,
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         system_material_set_policy_waker: crate::system_material::windows::set_policy_waker,
+        #[cfg(target_os = "macos")]
+        system_material_present_draws: crate::system_material::present_draws,
+        native_view_present_draws: crate::native_view::present_draws,
     });
 }
 

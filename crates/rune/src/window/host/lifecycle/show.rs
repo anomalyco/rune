@@ -65,7 +65,7 @@ impl Host {
         // Always read and clear the process's initial startup token env on the first window so
         // child processes and later windows never inherit it, while letting an explicit token win.
         let env_token = self.startup_token(event_loop);
-        let token = resolve_open_token(token, env_token, || crate::open_url::instance::handed_token(None));
+        let token = resolve_open_token(token, env_token, || crate::window::shell_hooks::instance_handed_token(None));
         self.reveal(event_loop, Reveal::Open, token);
     }
 
