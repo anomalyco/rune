@@ -149,8 +149,27 @@ impl Queue {
 
 /// Shared surface state coordinating swapchain generation invalidation and deterministic teardown
 /// before any owned window target drops (P0-1).
+pub(crate) struct RawSurfaceSlot {
+    pub(crate) surface: Option<Arc<VulkanSurface>>,
+    pub(crate) configuring: usize,
+}
+
+struct ConfigureGuard<'a> {
+    raw: &'a Mutex<RawSurfaceSlot>,
+    active: bool,
+}
+
+impl Drop for ConfigureGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut slot = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+            slot.configuring = slot.configuring.saturating_sub(1);
+        }
+    }
+}
+
 pub(crate) struct SurfaceInner {
-    pub(crate) raw: Mutex<Option<Arc<VulkanSurface>>>,
+    pub(crate) raw: Mutex<RawSurfaceSlot>,
     pub(crate) swapchain_gen: AtomicU64,
     pub(crate) live_frame: Mutex<Option<SharedFrameSlot>>,
     pub(crate) bound_device: Mutex<Option<(VulkanDevice, TextureUsages, Arc<[TextureFormat]>)>>,
@@ -158,7 +177,7 @@ pub(crate) struct SurfaceInner {
 
 impl SurfaceInner {
     fn clone_raw(&self) -> Option<Arc<VulkanSurface>> {
-        self.raw.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.raw.lock().unwrap_or_else(|e| e.into_inner()).surface.clone()
     }
 
     fn invalidate_live_frame(&self) {
@@ -378,7 +397,7 @@ impl Drop for Surface<'_> {
                 }
             }
         }
-        let raw = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let raw = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).surface.take();
         drop(raw);
     }
 }
@@ -393,7 +412,7 @@ impl<'window> Surface<'window> {
     pub(crate) fn new(raw: VulkanSurface, target: Option<SurfaceTarget<'window>>) -> Self {
         Self {
             inner: Arc::new(SurfaceInner {
-                raw: Mutex::new(Some(Arc::new(raw))),
+                raw: Mutex::new(RawSurfaceSlot { surface: Some(Arc::new(raw)), configuring: 0 }),
                 swapchain_gen: AtomicU64::new(0),
                 live_frame: Mutex::new(None),
                 bound_device: Mutex::new(None),
@@ -447,15 +466,30 @@ impl<'window> Surface<'window> {
             return;
         }
         self.inner.invalidate_live_frame();
-        let res = self.inner.clone_raw().map(|s| s.configure(&device.0, config));
-        match res {
-            Some(Ok(())) => {
+        // Lock order: `live_frame` -> `inner.raw` -> `bound_device`. Mark `configuring` under
+        // `inner.raw` so `get_current_texture` cannot observe a newly created swapchain before
+        // `bound_device` and `swapchain_gen` are committed atomically (guard clears on Err/panic).
+        let (surf, mut guard) = {
+            let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(surf) = slot.surface.clone() else {
+                return;
+            };
+            slot.configuring += 1;
+            (surf, ConfigureGuard { raw: &self.inner.raw, active: true })
+        };
+        match surf.configure(&device.0, config) {
+            Ok(()) => {
+                let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
                 let mut bound = self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner());
                 *bound = Some((device.0.clone(), config.usage, Arc::from(config.view_formats.as_slice())));
                 self.inner.swapchain_gen.fetch_add(1, Ordering::AcqRel);
+                slot.configuring = slot.configuring.saturating_sub(1);
+                guard.active = false;
             }
-            Some(Err(err)) => resources::report_vk_error(&device.0.shared.error_hub, &err),
-            None => {}
+            Err(err) => {
+                drop(guard);
+                resources::report_vk_error(&device.0.shared.error_hub, &err);
+            }
         }
     }
 
@@ -464,6 +498,7 @@ impl<'window> Surface<'window> {
         if let Some(s) = self.inner.clone_raw() {
             s.unconfigure();
         }
+        let _slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
         let mut bound = self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner());
         *bound = None;
         self.inner.swapchain_gen.fetch_add(1, Ordering::AcqRel);
@@ -485,18 +520,25 @@ impl<'window> Surface<'window> {
 
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
-        let generation = self.inner.swapchain_gen.load(Ordering::Acquire);
-        let bound = self
-            .inner
-            .bound_device
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some((device, usage, view_formats)) = bound else {
-            return CurrentSurfaceTexture::Validation;
-        };
-        let Some(surf) = self.inner.clone_raw() else {
-            return CurrentSurfaceTexture::Lost;
+        let (generation, device, usage, view_formats, surf) = {
+            let slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.configuring > 0 {
+                return CurrentSurfaceTexture::Outdated;
+            }
+            let Some(surf) = slot.surface.clone() else {
+                return CurrentSurfaceTexture::Lost;
+            };
+            let bound = self
+                .inner
+                .bound_device
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let Some((device, usage, view_formats)) = bound else {
+                return CurrentSurfaceTexture::Validation;
+            };
+            let generation = self.inner.swapchain_gen.load(Ordering::Acquire);
+            (generation, device, usage, view_formats, surf)
         };
         // Release `inner.raw` and `bound_device` before acquiring so completion callbacks invoked
         // while polling semaphore fences can re-enter `Surface` (e.g. `unconfigure`) freely.
@@ -528,22 +570,28 @@ impl<'window> Surface<'window> {
         let format = st.format();
         let extent = st.extent();
         let mut live_guard = self.inner.live_frame.lock().unwrap_or_else(|e| e.into_inner());
-        let still_live = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        let bound_matches = self
-            .inner
-            .bound_device
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|(cur_dev, cur_usage, cur_vf)| {
-                Arc::ptr_eq(&cur_dev.shared, &device.shared)
-                    && *cur_usage == usage
-                    && *cur_vf == view_formats
-            });
-        if !still_live
-            || !bound_matches
-            || self.inner.swapchain_gen.load(Ordering::Acquire) != generation
-        {
+        let (still_live, valid) = {
+            let slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
+            let still_live = slot.surface.is_some();
+            let bound_matches = self
+                .inner
+                .bound_device
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|(cur_dev, cur_usage, cur_vf)| {
+                    Arc::ptr_eq(&cur_dev.shared, &device.shared)
+                        && Arc::ptr_eq(&cur_dev.shared, &st.generation.device)
+                        && *cur_usage == usage
+                        && *cur_vf == view_formats
+                });
+            let valid = still_live
+                && slot.configuring == 0
+                && bound_matches
+                && self.inner.swapchain_gen.load(Ordering::Acquire) == generation;
+            (still_live, valid)
+        };
+        if !valid {
             drop(live_guard);
             // Drains pending semaphores and marks the stale generation for recreation.
             drop(st);

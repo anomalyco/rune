@@ -734,11 +734,17 @@ impl VulkanSwapchain {
                     self.generation.has_presented.store(true, Ordering::Release);
                     texture.presented = true;
                 }
-                Err(vk::Result::ERROR_DEVICE_LOST) => {
-                    self.generation.device.mark_hardware_lost_locked();
-                    lost = true;
+                Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {}
+                Err(err) => {
+                    // Wait-semaphore consumption is implementation-defined; set `has_presented`
+                    // under `op_lock` (keeping `texture.presented = false`) so retirement runs
+                    // `wait_graphics_queue_idle` and only defers if that wait fails.
+                    self.generation.has_presented.store(true, Ordering::Release);
+                    if err == vk::Result::ERROR_DEVICE_LOST {
+                        self.generation.device.mark_hardware_lost_locked();
+                        lost = true;
+                    }
                 }
-                Err(_) => {}
             }
             (res, lost)
         };
@@ -752,23 +758,21 @@ impl VulkanSwapchain {
             Err(err) => {
                 self.generation.needs_recreate.store(true, Ordering::Release);
                 // Per Vulkan `vkQueuePresentKHR` return-code semantics:
-                // - `OUT_OF_HOST_MEMORY` / `OUT_OF_DEVICE_MEMORY`: the present was not enqueued and
-                //   the wait semaphore was NOT consumed, so keep `present_signaled = true` and
-                //   drain via `consume_pending_semaphores` (which poisons the slot if drain fails;
-                //   `VK_EXT_full_screen_exclusive` is not enabled in this backend).
+                // - `OUT_OF_HOST_MEMORY` / `OUT_OF_DEVICE_MEMORY`: present was not enqueued and the
+                //   wait semaphore was NOT consumed, so drain via `consume_pending_semaphores`
+                //   (poisons if drain fails; `VK_EXT_full_screen_exclusive` is not enabled).
                 // - `OUT_OF_DATE_KHR` / `SURFACE_LOST_KHR` / `DEVICE_LOST` (and any other error):
-                //   wait-semaphore consumption is implementation-defined, so poison the slot, clear
-                //   `present_signaled` to avoid double-wait or reuse, and defer retirement unless
-                //   the device is hardware-lost.
+                //   wait-semaphore consumption is implementation-defined, so poison the slot and
+                //   clear `present_signaled` without pre-setting `defer_retire`; `has_presented`
+                //   ensures `retire_displaced_swapchain` waits for queue idle and frees immediately
+                //   once idle (or on hardware loss), deferring only on non-loss wait failure.
                 match err {
                     vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
                         texture.consume_pending_semaphores();
                         Err(VulkanError::from_vk("vkQueuePresentKHR", err))
                     }
                     other => {
-                        let is_lost = other == vk::Result::ERROR_DEVICE_LOST
-                            || self.generation.device.is_hardware_lost();
-                        texture.poison_pending_semaphores(false, true, !is_lost);
+                        texture.poison_pending_semaphores(false, true, false);
                         texture.present_signaled = false;
                         texture.consume_pending_semaphores();
                         match other {
