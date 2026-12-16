@@ -721,3 +721,189 @@ fn gutter_numbers_tile_builder_and_decimal_cursor_match_oracle_everywhere() {
     .join()
     .unwrap();
 }
+
+fn make_large_tex_fixture(lines: usize) -> String {
+    let mut out = String::with_capacity(lines * 68);
+    for i in 0..lines {
+        match i % 5 {
+            0 => out.push_str(&format!("\\section{{Chapter {i:05}: Streaming Wrap Analysis}} % note {i}\n")),
+            1 => out.push_str(&format!("\\textbf{{Paragraph {i:05}}} with $x_{{{i}}} = \\alpha + \\beta$ and extra prose\n")),
+            2 => out.push_str(&format!("\t\\item entry_{i:05} referencing \\ref{{eq:{i}}} across wrapped column boundaries\n")),
+            3 => out.push('\n'),
+            _ => out.push_str(&format!("% explanatory comment line {i:05} staying pure printable ascii\n")),
+        }
+    }
+    out
+}
+
+fn make_large_typ_fixture(lines: usize) -> String {
+    let mut out = String::with_capacity(lines * 68);
+    for i in 0..lines {
+        match i % 5 {
+            0 => out.push_str(&format!("= Section {i:05}: Typst Layout Streaming Check\n")),
+            1 => out.push_str(&format!("#let metric_{i:05} = (alpha: {i}, label: \"wrapped prose segment for row {i}\")\n")),
+            2 => out.push_str(&format!("\t- bullet item {i:05} with enough content to soft-wrap inside a narrow editor pane\n")),
+            3 => out.push('\n'),
+            _ => out.push_str(&format!("// comment line {i:05} in large typst document\n")),
+        }
+    }
+    out
+}
+
+fn assert_snapshot_matches_oracle(
+    snap: &crate::code_editor::CodeLayoutSnapshot,
+    src: &str,
+    style: rune::TextStyle,
+    wrap_width: f32,
+    inter: &'static [u8],
+    plex: &'static [u8],
+    ctx: &str,
+) {
+    let opts = rune::text::RichLayoutOptions::new().direction(rune::Direction::Ltr);
+    let mut ts_ref = rune::text::TextSystem::new(&[inter, plex], ("Inter", "IBM Plex Mono"));
+    let oracle = rune::text::lend(&mut ts_ref, || {
+        rune::text::measure_line_metrics_with(src, style, Some(wrap_width), opts)
+    });
+    let rows = snap.visual_rows();
+    assert_eq!(rows.len(), oracle.len(), "{ctx}: visual row count mismatch");
+    let line_height = {
+        let h = style.line_px();
+        if h.is_finite() && h > 0.0 { h } else { 1.0 }
+    };
+    let mut prev_y = 0.0_f32;
+    for (i, (vr, om)) in rows.iter().zip(oracle.iter()).enumerate() {
+        let raw_y = if om.block_min.is_finite() { om.block_min.max(0.0) } else { prev_y };
+        let want_y = raw_y.max(prev_y);
+        let raw_h = if om.block_max.is_finite() { om.block_max - raw_y } else { f32::NAN };
+        let want_h = if raw_h.is_finite() && raw_h > 0.0 { raw_h } else { line_height };
+        assert_eq!(vr.byte_start, om.range.start, "{ctx}: byte_start mismatch at row {i}");
+        assert_eq!(vr.byte_end, om.range.end, "{ctx}: byte_end mismatch at row {i}");
+        assert_eq!(vr.y.to_bits(), want_y.to_bits(), "{ctx}: y mismatch at row {i}");
+        assert_eq!(vr.height.to_bits(), want_h.to_bits(), "{ctx}: height mismatch at row {i}");
+        prev_y = want_y;
+    }
+}
+
+#[test]
+fn large_tex_and_typ_cold_open_wrap_settle_and_tab_switch_stay_within_shape_budget() {
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+    struct EditorApp {
+        active: usize,
+        docs: [rune::TextEdit; 2],
+        langs: [&'static str; 2],
+        layout: crate::code_editor::CodeLayoutHandle,
+    }
+
+    fn view(s: &EditorApp, _: &mut Cx<EditorApp>) -> El {
+        let k = Kit::neutral(true);
+        let active = s.active;
+        rune::col().w(420.0).child(
+            crate::CodeEditor::new(&s.docs[active])
+                .language(s.langs[active])
+                .wrap(true)
+                .height(160.0)
+                .layout_handle(&s.layout)
+                .on_edit(move |st: &mut EditorApp| &mut st.docs[active])
+                .build(&k),
+        )
+    }
+
+    let tex_src = Rc::new(make_large_tex_fixture(8_000));
+    let typ_src = Rc::new(make_large_typ_fixture(25_000));
+    let tex_clone = tex_src.as_ref().clone();
+    let typ_clone = typ_src.as_ref().clone();
+
+    // 1. Cold-open 8k .tex with wrap + syntax, then tab-switch to 25k .typ.
+    std::thread::spawn(move || {
+        let _fonts = rune::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+        let style = Kit::neutral(true).ty.mono;
+        let handle = crate::code_editor::CodeLayoutHandle::new();
+        let mut rt = Runtime::with_text(
+            EditorApp {
+                active: 0,
+                docs: [rune::TextEdit::new(&tex_clone), rune::TextEdit::new(&typ_clone)],
+                langs: ["tex", "typ"],
+                layout: handle.clone(),
+            },
+            view,
+            (480.0, 220.0),
+            Env::new(true, 1.0),
+            rune::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+        );
+        let mut t = 0.0;
+        for _ in 0..4 {
+            rt.frame(t);
+            t += 1.0 / 60.0;
+            if handle.is_wrap_settled() {
+                break;
+            }
+        }
+        assert!(handle.is_wrap_settled(), "8k .tex cold open must settle wrap");
+        assert!(rt.text.shaped <= 96, "8k .tex cold open shaped {} > 96", rt.text.shaped);
+        let tex_snap = handle.snapshot().expect("8k .tex snapshot");
+        assert_eq!(tex_snap.source_len(), tex_clone.len());
+        let tex_w = tex_snap.wrap_width().expect("8k .tex wrap_width");
+        assert_snapshot_matches_oracle(&tex_snap, &tex_clone, style, tex_w, INTER, PLEX, "8k_tex");
+
+        // Tab switch 8k .tex -> 25k .typ at unchanged viewport width.
+        let before_switch = rt.text.shaped;
+        rt.update(|s, tx| {
+            s.active = 1;
+            tx.instant();
+        });
+        for _ in 0..4 {
+            rt.frame(t);
+            t += 1.0 / 60.0;
+            if handle.is_wrap_settled()
+                && handle.snapshot().is_some_and(|sn| sn.source_len() == typ_clone.len())
+            {
+                break;
+            }
+        }
+        assert!(handle.is_wrap_settled(), "25k .typ tab switch must settle wrap");
+        let switch_shaped = rt.text.shaped - before_switch;
+        assert!(switch_shaped <= 96, "25k .typ tab switch shaped {switch_shaped} > 96");
+        let typ_snap = handle.snapshot().expect("25k .typ snapshot after switch");
+        assert_eq!(typ_snap.source_len(), typ_clone.len());
+    })
+    .join()
+    .unwrap();
+
+    // 2. Fresh-thread cold-open 25k .typ (cold TextSystem + cold GutterCaches) + 0-ULP parity.
+    let typ_cold = typ_src.as_ref().clone();
+    std::thread::spawn(move || {
+        let _fonts = rune::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+        let style = Kit::neutral(true).ty.mono;
+        let handle = crate::code_editor::CodeLayoutHandle::new();
+        let mut rt = Runtime::with_text(
+            EditorApp {
+                active: 0,
+                docs: [rune::TextEdit::new(&typ_cold), rune::TextEdit::new("")],
+                langs: ["typ", "tex"],
+                layout: handle.clone(),
+            },
+            view,
+            (480.0, 220.0),
+            Env::new(true, 1.0),
+            rune::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+        );
+        let mut t = 0.0;
+        for _ in 0..4 {
+            rt.frame(t);
+            t += 1.0 / 60.0;
+            if handle.is_wrap_settled() {
+                break;
+            }
+        }
+        assert!(handle.is_wrap_settled(), "25k .typ cold open must settle wrap");
+        assert!(rt.text.shaped <= 96, "25k .typ cold open shaped {} > 96", rt.text.shaped);
+        let snap = handle.snapshot().expect("25k .typ cold snapshot");
+        assert_eq!(snap.source_len(), typ_cold.len());
+        let w = snap.wrap_width().expect("25k .typ wrap_width");
+        assert_snapshot_matches_oracle(&snap, &typ_cold, style, w, INTER, PLEX, "25k_typ");
+    })
+    .join()
+    .unwrap();
+}

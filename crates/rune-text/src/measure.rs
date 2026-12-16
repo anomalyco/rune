@@ -23,16 +23,17 @@ use super::{RichLayoutOptions, Span};
 pub(crate) mod cache;
 pub(crate) mod ink;
 mod middle;
+mod stream;
 mod widths;
 pub use ink::{TextInk, ink};
 pub use middle::{MiddleFit, MiddleTruncate, fit_middle};
+pub use stream::{measure_line_heights_with, stream_line_metrics_with};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use widths::line_starts;
 pub use widths::{
     MeasuredLineMetrics, advance, content_widths, content_widths_styled, content_widths_with, measure,
     measure_byte_x_with, measure_byte_x_with_measurer, measure_inline, measure_inline_with,
-    measure_line_heights_with, measure_line_metrics, measure_line_metrics_styled,
-    measure_line_metrics_with, measure_lines,
+    measure_line_metrics, measure_line_metrics_styled, measure_line_metrics_with, measure_lines,
     measure_lines_styled, measure_lines_with, measure_styled, measure_with,
 };
 use rune_core::tok::TextStyle;

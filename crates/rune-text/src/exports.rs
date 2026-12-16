@@ -361,6 +361,8 @@ pub use crate::measure::measure_lines_with;
 pub use crate::measure::measure_styled;
 pub use crate::measure::measure_with;
 pub use crate::measure::primary_extents;
+#[doc(hidden)]
+pub use crate::measure::stream_line_metrics_with;
 pub use crate::measure::with_families;
 pub use crate::measure::with_fonts;
 pub use crate::measurer::CaretSide;
