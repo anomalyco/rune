@@ -11,7 +11,10 @@
 //! setter record state without emitting D3D12 calls, then lazily validates and flushes dirty state
 //! immediately before each draw or dispatch.
 
+use std::sync::Arc;
+
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D12::D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 use windows::core::Interface;
 
 use crate::dx12::Dx12Error;
@@ -22,6 +25,13 @@ use crate::dx12::pipeline::{
 
 /// Maximum input-assembler vertex buffer slots (`D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT`).
 pub(crate) const MAX_VERTEX_BUFFERS: usize = 32;
+
+/// Required byte alignment for D3D12 root constant buffer views (256 bytes).
+pub(crate) const DYNAMIC_CBV_ALIGNMENT: u64 =
+    D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64;
+
+/// Required byte alignment for D3D12 raw byte-address dynamic storage buffer offsets.
+const DYNAMIC_STORAGE_ALIGNMENT: u64 = 4;
 
 /// Inline dynamic-offset capacity before spilling to a heap `Vec<u32>`.
 const INLINE_DYNAMIC_OFFSETS: usize = 8;
@@ -78,17 +88,6 @@ pub(crate) struct PendingVertexBuffer {
     pub(crate) applied_stride: Option<u32>,
 }
 
-/// How the 3-DWORD `_NagaConstants` root parameter should be updated during flush.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpecialConstantsOp {
-    /// Emit `values` whenever invalidated by a root-signature change or different from cached.
-    Set([u32; 3]),
-    /// Emit `[0, 0, 0]` only when invalidated (for indirect draws that do not write specials).
-    ZeroIfDirty,
-    /// Do not emit from the CPU (indirect dispatches populate specials via `ExecuteIndirect`).
-    Skip,
-}
-
 /// Bind-group handle abstraction enabling deterministic state-machine tests without a D3D12 device.
 pub(crate) trait Dx12GroupRef: Clone {
     fn identity(&self) -> usize;
@@ -96,11 +95,13 @@ pub(crate) trait Dx12GroupRef: Clone {
     fn dynamic_buffers(&self) -> &[DynamicBufferEntry];
 }
 
-/// Pipeline handle abstraction for root-signature, PSO, and layout-slot queries.
+/// Pipeline handle abstraction for root-signature, PSO, and layout-compatibility queries.
 pub(crate) trait Dx12PipelineRef: Clone {
+    type Group: Dx12GroupRef;
     fn signature_ptr(&self) -> usize;
     fn pso_ptr(&self) -> usize;
     fn bind_group_info(&self, slot: usize) -> Option<BindGroupRootInfo>;
+    fn is_group_compatible(&self, slot: usize, group: &Self::Group) -> bool;
     fn immediates_root(&self) -> Option<(u32, u32)>;
     fn sampler_heap_root(&self) -> Option<u32>;
     fn special_constants_root(&self) -> u32;
@@ -142,10 +143,21 @@ impl Dx12GroupRef for Dx12BindGroup {
 macro_rules! impl_dx12_pipeline_ref {
     ($ty:ty) => {
         impl Dx12PipelineRef for $ty {
+            type Group = Dx12BindGroup;
             #[inline] fn signature_ptr(&self) -> usize { self.layout.raw.as_raw().addr() }
             #[inline] fn pso_ptr(&self) -> usize { self.raw.as_raw().addr() }
             #[inline] fn bind_group_info(&self, slot: usize) -> Option<BindGroupRootInfo> {
                 self.layout.bind_groups.get(slot).copied().flatten()
+            }
+            #[inline] fn is_group_compatible(&self, slot: usize, group: &Dx12BindGroup) -> bool {
+                self.layout
+                    .group_layouts
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|expected| {
+                        Arc::ptr_eq(expected, &group.layout_sig)
+                            || expected.as_ref() == group.layout_sig.as_ref()
+                    })
             }
             #[inline] fn immediates_root(&self) -> Option<(u32, u32)> { self.layout.immediates_root }
             #[inline] fn sampler_heap_root(&self) -> Option<u32> { self.layout.sampler_heap_root }
@@ -170,37 +182,93 @@ fn bind_group_slot(index: u32) -> Result<usize, Dx12Error> {
         .ok_or_else(|| Dx12Error::InvalidArgument(format!("bind group index {index} out of range")))
 }
 
-fn validate_group_against_info<G: Dx12GroupRef>(
+/// Validates count, D3D12 256-byte CBV / 4-byte storage alignment, and buffer bounds for every
+/// dynamic offset before staging or emitting root arguments.
+pub(crate) fn validate_dynamic_offsets(
+    entries: &[DynamicBufferEntry],
+    dynamic_offsets: &[u32],
+) -> Result<(), Dx12Error> {
+    if dynamic_offsets.len() != entries.len() {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "dynamic_offsets len {} != bind group dynamic buffer count {}",
+            dynamic_offsets.len(),
+            entries.len()
+        )));
+    }
+    for (entry, &dyn_off) in entries.iter().zip(dynamic_offsets.iter()) {
+        let off = u64::from(dyn_off);
+        match *entry {
+            DynamicBufferEntry::Uniform { base_va, base_offset, bound_size, buffer_size } => {
+                if off % DYNAMIC_CBV_ALIGNMENT != 0
+                    || base_offset % DYNAMIC_CBV_ALIGNMENT != 0
+                    || base_va % DYNAMIC_CBV_ALIGNMENT != 0
+                {
+                    return Err(Dx12Error::InvalidArgument(
+                        "dynamic uniform buffer offset must be 256-byte aligned".into(),
+                    ));
+                }
+                if base_va.checked_add(off).is_none() {
+                    return Err(Dx12Error::InvalidArgument(
+                        "dynamic uniform buffer GPU address overflow".into(),
+                    ));
+                }
+                let Some(effective) = base_offset.checked_add(off) else {
+                    return Err(Dx12Error::InvalidArgument(
+                        "dynamic uniform buffer offset overflow".into(),
+                    ));
+                };
+                if effective.checked_add(bound_size.max(1)).is_none_or(|end| end > buffer_size) {
+                    return Err(Dx12Error::InvalidArgument(
+                        "dynamic uniform buffer offset plus bound size exceeds buffer size".into(),
+                    ));
+                }
+            }
+            DynamicBufferEntry::Storage { base_offset, bound_size, buffer_size } => {
+                if off % DYNAMIC_STORAGE_ALIGNMENT != 0 || base_offset % DYNAMIC_STORAGE_ALIGNMENT != 0 {
+                    return Err(Dx12Error::InvalidArgument(
+                        "dynamic storage buffer offset must be 4-byte aligned".into(),
+                    ));
+                }
+                let Some(effective) = base_offset.checked_add(off) else {
+                    return Err(Dx12Error::InvalidArgument(
+                        "dynamic storage buffer offset overflow".into(),
+                    ));
+                };
+                if effective.checked_add(bound_size.max(1)).is_none_or(|end| end > buffer_size) {
+                    return Err(Dx12Error::InvalidArgument(
+                        "dynamic storage buffer offset plus bound size exceeds buffer size".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_group_against_info<P: Dx12PipelineRef>(
+    pipeline: &P,
     slot: usize,
-    group: &G,
+    group: &P::Group,
     dynamic_offsets: &[u32],
     info: BindGroupRootInfo,
 ) -> Result<(), Dx12Error> {
+    if !pipeline.is_group_compatible(slot, group) {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "bind group at slot {slot} is incompatible with active pipeline layout"
+        )));
+    }
     if info.view_table_root_index.is_some() && group.view_table_gpu().is_none() {
         return Err(Dx12Error::InvalidArgument(format!(
             "bind group at slot {slot} is missing required descriptor table"
         )));
     }
     let dyn_bufs = group.dynamic_buffers();
-    if dynamic_offsets.len() != dyn_bufs.len() {
-        return Err(Dx12Error::InvalidArgument(format!(
-            "dynamic_offsets len {} != bind group dynamic buffer count {}",
-            dynamic_offsets.len(),
-            dyn_bufs.len()
-        )));
-    }
+    validate_dynamic_offsets(dyn_bufs, dynamic_offsets)?;
     let (mut ubo_count, mut storage_count) = (0u32, 0u32);
-    for (entry, &off) in dyn_bufs.iter().zip(dynamic_offsets.iter()) {
+    for entry in dyn_bufs {
         match *entry {
-            DynamicBufferEntry::Uniform(base_va) => {
-                if base_va.checked_add(u64::from(off)).is_none() {
-                    return Err(Dx12Error::InvalidArgument(
-                        "dynamic uniform buffer GPU address overflow".into(),
-                    ));
-                }
-                ubo_count += 1;
-            }
-            DynamicBufferEntry::Storage => storage_count += 1,
+            DynamicBufferEntry::Uniform { .. } => ubo_count += 1,
+            DynamicBufferEntry::Storage { .. } => storage_count += 1,
         }
     }
     if ubo_count != info.dynamic_uniform_count {
@@ -218,9 +286,9 @@ fn validate_group_against_info<G: Dx12GroupRef>(
     Ok(())
 }
 
-fn validate_state<P: Dx12PipelineRef, G: Dx12GroupRef>(
+fn validate_state<P: Dx12PipelineRef>(
     pipeline: &P,
-    groups: &[GroupSlot<G>; MAX_BIND_GROUPS],
+    groups: &[GroupSlot<P::Group>; MAX_BIND_GROUPS],
 ) -> Result<(), Dx12Error> {
     for (slot, entry) in groups.iter().enumerate() {
         let Some(info) = pipeline.bind_group_info(slot) else { continue };
@@ -234,7 +302,13 @@ fn validate_state<P: Dx12PipelineRef, G: Dx12GroupRef>(
                 )));
             }
             GroupSlot::Bound(b) => {
-                validate_group_against_info(slot, &b.group, b.dynamic_offsets.as_slice(), info)?;
+                validate_group_against_info(
+                    pipeline,
+                    slot,
+                    &b.group,
+                    b.dynamic_offsets.as_slice(),
+                    info,
+                )?;
             }
         }
     }
@@ -255,15 +329,17 @@ where
     let mut heap_storage: Vec<u32> = Vec::new();
     for (entry, &off) in group.dynamic_buffers().iter().zip(dynamic_offsets.iter()) {
         match *entry {
-            DynamicBufferEntry::Uniform(base_va) => {
+            DynamicBufferEntry::Uniform { base_va, .. } => {
                 sink.set_root_cbv(info.dynamic_uniform_base_root + dyn_ubo_slot, base_va + u64::from(off));
                 dyn_ubo_slot += 1;
             }
-            DynamicBufferEntry::Storage if storage_len < INLINE_DYNAMIC_OFFSETS && heap_storage.is_empty() => {
+            DynamicBufferEntry::Storage { .. }
+                if storage_len < INLINE_DYNAMIC_OFFSETS && heap_storage.is_empty() =>
+            {
                 inline_storage[storage_len] = off;
                 storage_len += 1;
             }
-            DynamicBufferEntry::Storage => {
+            DynamicBufferEntry::Storage { .. } => {
                 if heap_storage.is_empty() {
                     heap_storage.extend_from_slice(&inline_storage[..storage_len]);
                 }
@@ -343,6 +419,8 @@ impl<P, G> PassBindState<P, G> {
     }
 
     pub(crate) fn clear_pipeline(&mut self) { self.pipeline = None; }
+
+    #[cfg(test)]
     pub(crate) fn active_pipeline(&self) -> Option<&P> { self.pipeline.as_ref() }
 
     pub(crate) fn set_bind_group(&mut self, index: u32, group: &G, dynamic_offsets: &[u32]) -> Result<(), Dx12Error>
@@ -350,13 +428,7 @@ impl<P, G> PassBindState<P, G> {
         G: Dx12GroupRef,
     {
         let slot = bind_group_slot(index)?;
-        if dynamic_offsets.len() != group.dynamic_buffers().len() {
-            return Err(Dx12Error::InvalidArgument(format!(
-                "dynamic_offsets len {} != bind group dynamic buffer count {}",
-                dynamic_offsets.len(),
-                group.dynamic_buffers().len()
-            )));
-        }
+        validate_dynamic_offsets(group.dynamic_buffers(), dynamic_offsets)?;
         let unchanged = matches!(
             &self.groups[slot],
             GroupSlot::Bound(existing)
@@ -413,7 +485,7 @@ impl<P, G> PassBindState<P, G> {
 
     pub(crate) fn validate_ready(&self) -> Result<(), Dx12Error>
     where
-        P: Dx12PipelineRef,
+        P: Dx12PipelineRef<Group = G>,
         G: Dx12GroupRef,
     {
         let Some(pipeline) = self.pipeline.as_ref() else {
@@ -422,18 +494,13 @@ impl<P, G> PassBindState<P, G> {
         validate_state(pipeline, &self.groups)
     }
 
-    pub(crate) fn invalidate_special_constants(&mut self) {
-        self.special_constants = None;
-        self.special_dirty = true;
-    }
-
     pub(crate) fn flush_before_dispatch<S>(
         &mut self,
-        special: SpecialConstantsOp,
+        special: [u32; 3],
         sink: &mut S,
     ) -> Result<(), Dx12Error>
     where
-        P: Dx12PipelineRef,
+        P: Dx12PipelineRef<Group = G>,
         G: Dx12GroupRef,
         S: RootCommandSink<P, G>,
     {
@@ -500,21 +567,10 @@ impl<P, G> PassBindState<P, G> {
             self.immediates_dirty = false;
         }
 
-        match special {
-            SpecialConstantsOp::Set(values) => {
-                if self.special_dirty || self.special_constants != Some(values) {
-                    sink.set_root_constants(pipeline.special_constants_root(), 0, &values);
-                    self.special_constants = Some(values);
-                    self.special_dirty = false;
-                }
-            }
-            SpecialConstantsOp::ZeroIfDirty if self.special_dirty => {
-                let zeros = [0u32; 3];
-                sink.set_root_constants(pipeline.special_constants_root(), 0, &zeros);
-                self.special_constants = Some(zeros);
-                self.special_dirty = false;
-            }
-            SpecialConstantsOp::ZeroIfDirty | SpecialConstantsOp::Skip => {}
+        if self.special_dirty || self.special_constants != Some(special) {
+            sink.set_root_constants(pipeline.special_constants_root(), 0, &special);
+            self.special_constants = Some(special);
+            self.special_dirty = false;
         }
 
         Ok(())
@@ -579,14 +635,14 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
     }
 }
 
-impl<P: Dx12GraphicsPipelineRef, G: Dx12GroupRef> GraphicsPassState<P, G> {
+impl<P: Dx12GraphicsPipelineRef<Group = G>, G: Dx12GroupRef> GraphicsPassState<P, G> {
     pub(crate) fn set_bind_group(&mut self, index: u32, group: &G, dynamic_offsets: &[u32]) -> Result<(), Dx12Error> {
         self.root.set_bind_group(index, group, dynamic_offsets)
     }
 
     pub(crate) fn flush_before_draw<S>(
         &mut self,
-        special: SpecialConstantsOp,
+        special: [u32; 3],
         sink: &mut S,
     ) -> Result<(), Dx12Error>
     where

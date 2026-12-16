@@ -13,13 +13,31 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
 
 use super::Dx12CommandEncoder;
-use super::pass_state::{GraphicsCommandSink, RootCommandSink, SpecialConstantsOp};
+use super::pass_state::{GraphicsCommandSink, RootCommandSink};
+use crate::dx12::device::CommandSignatures;
 use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
 pub(crate) type ResolveEntry = (Dx12Texture, u32, Dx12Texture, u32, DXGI_FORMAT);
+
+fn validate_indirect_range(buffer: &Dx12Buffer, offset: u64, stride: u32) -> Result<(), Dx12Error> {
+    if offset % 4 != 0 {
+        return Err(Dx12Error::InvalidArgument(
+            "indirect buffer offset must be 4-byte aligned".into(),
+        ));
+    }
+    if offset
+        .checked_add(u64::from(stride))
+        .is_none_or(|end| end > buffer.size())
+    {
+        return Err(Dx12Error::InvalidArgument(
+            "indirect arguments exceed buffer size".into(),
+        ));
+    }
+    Ok(())
+}
 
 struct Dx12GraphicsSink<'a> {
     encoder: &'a mut Dx12CommandEncoder,
@@ -75,7 +93,7 @@ impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_>
     }
 
     fn set_root_cbv(&mut self, root_index: u32, gpu_va: u64) {
-        // SAFETY: `gpu_va` is a validated, retained dynamic uniform buffer virtual address.
+        // SAFETY: `gpu_va` is a validated, 256-byte-aligned, in-bounds dynamic uniform buffer VA.
         unsafe { self.list().SetGraphicsRootConstantBufferView(root_index, gpu_va) };
         self.encoder.stats.commands += 1;
     }
@@ -178,7 +196,7 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
     }
 
     fn set_root_cbv(&mut self, root_index: u32, gpu_va: u64) {
-        // SAFETY: `gpu_va` is a validated, retained dynamic uniform buffer virtual address.
+        // SAFETY: `gpu_va` is a validated, 256-byte-aligned, in-bounds dynamic uniform buffer VA.
         unsafe { self.list().SetComputeRootConstantBufferView(root_index, gpu_va) };
         self.encoder.stats.commands += 1;
     }
@@ -215,7 +233,7 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder.list.as_ref().expect("render pass has open list")
     }
 
-    fn flush_before_draw(&mut self, special: SpecialConstantsOp) -> Result<(), Dx12Error> {
+    fn flush_before_draw(&mut self, special: [u32; 3]) -> Result<(), Dx12Error> {
         let mut state = core::mem::take(&mut self.encoder.graphics_state);
         let mut sink = Dx12GraphicsSink { encoder: self.encoder };
         let res = state.flush_before_draw(special, &mut sink);
@@ -333,8 +351,7 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
-        let special = SpecialConstantsOp::Set([vertices.start, instances.start, 0]);
-        if let Err(err) = self.flush_before_draw(special) {
+        if let Err(err) = self.flush_before_draw([vertices.start, instances.start, 0]) {
             self.encoder.device.error_hub.report_validation(err.to_string());
             return;
         }
@@ -351,8 +368,7 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
-        let special = SpecialConstantsOp::Set([base_vertex as u32, instances.start, 0]);
-        if let Err(err) = self.flush_before_draw(special) {
+        if let Err(err) = self.flush_before_draw([base_vertex as u32, instances.start, 0]) {
             self.encoder.device.error_hub.report_validation(err.to_string());
             return;
         }
@@ -370,13 +386,14 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn draw_indirect(&mut self, buffer: &Dx12Buffer, offset: u64) -> Result<(), Dx12Error> {
-        self.flush_before_draw(SpecialConstantsOp::ZeroIfDirty)?;
+        validate_indirect_range(buffer, offset, CommandSignatures::DRAW_STRIDE)?;
+        self.flush_before_draw([0, 0, 0])?;
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.encoder.flush_pending_barriers();
         self.encoder.retained.buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.draw.clone();
-        // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW` command signature.
+        // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW` command signature (16 B).
         unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
         self.encoder.stats.commands += 1;
         Ok(())
@@ -387,13 +404,14 @@ impl<'a> Dx12RenderPass<'a> {
         buffer: &Dx12Buffer,
         offset: u64,
     ) -> Result<(), Dx12Error> {
-        self.flush_before_draw(SpecialConstantsOp::ZeroIfDirty)?;
+        validate_indirect_range(buffer, offset, CommandSignatures::DRAW_INDEXED_STRIDE)?;
+        self.flush_before_draw([0, 0, 0])?;
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.encoder.flush_pending_barriers();
         self.encoder.retained.buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.draw_indexed.clone();
-        // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED` command signature.
+        // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED` signature (20 B).
         unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
         self.encoder.stats.commands += 1;
         Ok(())
@@ -441,7 +459,7 @@ impl<'a> Dx12ComputePass<'a> {
         self.encoder.list.as_ref().expect("compute pass has open list")
     }
 
-    fn flush_before_dispatch(&mut self, special: SpecialConstantsOp) -> Result<(), Dx12Error> {
+    fn flush_before_dispatch(&mut self, special: [u32; 3]) -> Result<(), Dx12Error> {
         let mut state = core::mem::take(&mut self.encoder.compute_state);
         let mut sink = Dx12ComputeSink {
             encoder: self.encoder,
@@ -513,7 +531,7 @@ impl<'a> Dx12ComputePass<'a> {
             return;
         }
         self.emit_inter_dispatch_uav_barriers();
-        if let Err(err) = self.flush_before_dispatch(SpecialConstantsOp::Set([x, y, z])) {
+        if let Err(err) = self.flush_before_dispatch([x, y, z]) {
             self.encoder.device.error_hub.report_validation(err.to_string());
             return;
         }
@@ -528,25 +546,17 @@ impl<'a> Dx12ComputePass<'a> {
         buffer: &Dx12Buffer,
         offset: u64,
     ) -> Result<(), Dx12Error> {
+        validate_indirect_range(buffer, offset, CommandSignatures::DISPATCH_STRIDE)?;
         self.encoder.compute_state.validate_ready()?;
         self.emit_inter_dispatch_uav_barriers();
-        self.flush_before_dispatch(SpecialConstantsOp::Skip)?;
+        self.flush_before_dispatch([0, 0, 0])?;
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.encoder.flush_pending_barriers();
         self.encoder.retained.buffers.push(buffer.clone());
-        let sig = if let Some(pipeline) = self.encoder.compute_state.active_pipeline() {
-            pipeline
-                .layout
-                .indirect_command_signatures_with_specials(&self.encoder.device.raw)?
-                .dispatch
-                .clone()
-        } else {
-            self.encoder.device.command_signatures()?.dispatch.clone()
-        };
-        // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH` command signature.
+        let sig = self.encoder.device.command_signatures()?.dispatch.clone();
+        // SAFETY: `sig` is a live 12-byte `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH` signature.
         unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
-        self.encoder.compute_state.invalidate_special_constants();
         self.had_dispatch = true;
         self.encoder.stats.commands += 1;
         Ok(())

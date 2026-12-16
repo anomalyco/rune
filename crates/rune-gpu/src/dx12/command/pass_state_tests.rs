@@ -1,33 +1,28 @@
-//! Deterministic state-machine tests and live WARP GPU pixel readback test for deferred DX12 pass
-//! binding, root-signature switching, and vertex-buffer stride rebinding.
+//! Deterministic state-machine tests and live WARP GPU readback tests for deferred DX12 pass
+//! binding, root-signature switching, vertex-buffer stride rebinding, indirect special-constant
+//! clearing, layout compatibility, and dynamic CBV validation.
 
 use std::sync::Arc;
 
 use super::pass_state::{
-    ComputePassState, Dx12GraphicsPipelineRef, Dx12GroupRef, Dx12PipelineRef, GraphicsCommandSink,
-    GraphicsPassState, MAX_VERTEX_BUFFERS, RootCommandSink, SpecialConstantsOp,
+    ComputePassState, DYNAMIC_CBV_ALIGNMENT, Dx12GraphicsPipelineRef, Dx12GroupRef,
+    Dx12PipelineRef, GraphicsCommandSink, GraphicsPassState, MAX_VERTEX_BUFFERS, RootCommandSink,
 };
+use crate::dx12::device::CommandSignatures;
 use crate::dx12::pipeline::{BindGroupRootInfo, DynamicBufferEntry, MAX_BIND_GROUPS};
 
 #[derive(Clone, Debug)]
 struct MockGroup {
     id: usize,
+    layout_tag: u32,
     view_table: Option<u64>,
     dynamic_buffers: Vec<DynamicBufferEntry>,
 }
 
 impl Dx12GroupRef for MockGroup {
-    fn identity(&self) -> usize {
-        self.id
-    }
-
-    fn view_table_gpu(&self) -> Option<u64> {
-        self.view_table
-    }
-
-    fn dynamic_buffers(&self) -> &[DynamicBufferEntry] {
-        &self.dynamic_buffers
-    }
+    fn identity(&self) -> usize { self.id }
+    fn view_table_gpu(&self) -> Option<u64> { self.view_table }
+    fn dynamic_buffers(&self) -> &[DynamicBufferEntry] { &self.dynamic_buffers }
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +30,7 @@ struct MockPipeline {
     sig: usize,
     pso: usize,
     bind_groups: [Option<BindGroupRootInfo>; MAX_BIND_GROUPS],
+    layout_tags: [Option<u32>; MAX_BIND_GROUPS],
     immediates_root: Option<(u32, u32)>,
     sampler_heap_root: Option<u32>,
     special_constants_root: u32,
@@ -43,41 +39,24 @@ struct MockPipeline {
 }
 
 impl Dx12PipelineRef for MockPipeline {
-    fn signature_ptr(&self) -> usize {
-        self.sig
-    }
-
-    fn pso_ptr(&self) -> usize {
-        self.pso
-    }
-
+    type Group = MockGroup;
+    fn signature_ptr(&self) -> usize { self.sig }
+    fn pso_ptr(&self) -> usize { self.pso }
     fn bind_group_info(&self, slot: usize) -> Option<BindGroupRootInfo> {
         self.bind_groups.get(slot).copied().flatten()
     }
-
-    fn immediates_root(&self) -> Option<(u32, u32)> {
-        self.immediates_root
+    fn is_group_compatible(&self, slot: usize, group: &MockGroup) -> bool {
+        self.layout_tags.get(slot).copied().flatten() == Some(group.layout_tag)
     }
-
-    fn sampler_heap_root(&self) -> Option<u32> {
-        self.sampler_heap_root
-    }
-
-    fn special_constants_root(&self) -> u32 {
-        self.special_constants_root
-    }
+    fn immediates_root(&self) -> Option<(u32, u32)> { self.immediates_root }
+    fn sampler_heap_root(&self) -> Option<u32> { self.sampler_heap_root }
+    fn special_constants_root(&self) -> u32 { self.special_constants_root }
 }
 
 impl Dx12GraphicsPipelineRef for MockPipeline {
     type Topology = u32;
-
-    fn topology(&self) -> u32 {
-        self.topology
-    }
-
-    fn vertex_strides(&self) -> &[u32] {
-        &self.vertex_strides
-    }
+    fn topology(&self) -> u32 { self.topology }
+    fn vertex_strides(&self) -> &[u32] { &self.vertex_strides }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,50 +79,24 @@ struct RecordingSink {
 }
 
 impl RecordingSink {
-    fn take(&mut self) -> Vec<Cmd> {
-        core::mem::take(&mut self.cmds)
-    }
+    fn take(&mut self) -> Vec<Cmd> { core::mem::take(&mut self.cmds) }
 }
 
 impl RootCommandSink<MockPipeline, MockGroup> for RecordingSink {
-    fn set_root_signature(&mut self, pipeline: &MockPipeline) {
-        self.cmds.push(Cmd::RootSig(pipeline.sig));
-    }
-
-    fn set_pipeline_state(&mut self, pipeline: &MockPipeline) {
-        self.cmds.push(Cmd::Pso(pipeline.pso));
-    }
-
-    fn set_sampler_heap(&mut self, root_index: u32) {
-        self.cmds.push(Cmd::SamplerHeap(root_index));
-    }
-
-    fn prepare_bind_group(&mut self, group: &MockGroup) {
-        self.cmds.push(Cmd::Prepare(group.id));
-    }
-
-    fn flush_barriers(&mut self) {
-        self.cmds.push(Cmd::FlushBarriers);
-    }
-
-    fn set_descriptor_table(&mut self, root_index: u32, gpu_ptr: u64) {
-        self.cmds.push(Cmd::Table(root_index, gpu_ptr));
-    }
-
-    fn set_root_cbv(&mut self, root_index: u32, gpu_va: u64) {
-        self.cmds.push(Cmd::Cbv(root_index, gpu_va));
-    }
-
+    fn set_root_signature(&mut self, pipeline: &MockPipeline) { self.cmds.push(Cmd::RootSig(pipeline.sig)); }
+    fn set_pipeline_state(&mut self, pipeline: &MockPipeline) { self.cmds.push(Cmd::Pso(pipeline.pso)); }
+    fn set_sampler_heap(&mut self, root_index: u32) { self.cmds.push(Cmd::SamplerHeap(root_index)); }
+    fn prepare_bind_group(&mut self, group: &MockGroup) { self.cmds.push(Cmd::Prepare(group.id)); }
+    fn flush_barriers(&mut self) { self.cmds.push(Cmd::FlushBarriers); }
+    fn set_descriptor_table(&mut self, root_index: u32, gpu_ptr: u64) { self.cmds.push(Cmd::Table(root_index, gpu_ptr)); }
+    fn set_root_cbv(&mut self, root_index: u32, gpu_va: u64) { self.cmds.push(Cmd::Cbv(root_index, gpu_va)); }
     fn set_root_constants(&mut self, root_index: u32, dest_offset_dwords: u32, values: &[u32]) {
         self.cmds.push(Cmd::Constants(root_index, dest_offset_dwords, values.to_vec()));
     }
 }
 
 impl GraphicsCommandSink<MockPipeline, MockGroup> for RecordingSink {
-    fn set_primitive_topology(&mut self, topology: u32) {
-        self.cmds.push(Cmd::Topology(topology));
-    }
-
+    fn set_primitive_topology(&mut self, topology: u32) { self.cmds.push(Cmd::Topology(topology)); }
     fn set_vertex_buffer(&mut self, slot: u32, gpu_va: u64, size: u32, stride: u32) {
         self.cmds.push(Cmd::Vbo(slot, gpu_va, size, stride));
     }
@@ -167,11 +120,20 @@ fn info_dyn_ubo(root_idx: u32) -> BindGroupRootInfo {
     }
 }
 
+fn dyn_ubo(base_va: u64, base_offset: u64, bound_size: u64, buffer_size: u64) -> DynamicBufferEntry {
+    DynamicBufferEntry::Uniform { base_va, base_offset, bound_size, buffer_size }
+}
+
+fn dyn_storage(base_offset: u64, bound_size: u64, buffer_size: u64) -> DynamicBufferEntry {
+    DynamicBufferEntry::Storage { base_offset, bound_size, buffer_size }
+}
+
 fn uber_1group(pso: usize) -> MockPipeline {
     MockPipeline {
         sig: 0x1000,
         pso,
         bind_groups: [Some(info_table(0)), None, None, None],
+        layout_tags: [Some(1), None, None, None],
         immediates_root: None,
         sampler_heap_root: Some(1),
         special_constants_root: 2,
@@ -185,6 +147,7 @@ fn compact_2group() -> MockPipeline {
         sig: 0x2000,
         pso: 3,
         bind_groups: [Some(info_table(0)), Some(info_dyn_ubo(1)), None, None],
+        layout_tags: [Some(1), Some(2), None, None],
         immediates_root: None,
         sampler_heap_root: Some(2),
         special_constants_root: 3,
@@ -198,11 +161,12 @@ fn draw_rs_interleaved_wide_compact_sequence_and_restoration() {
     let mut state = GraphicsPassState::new();
     let mut sink = RecordingSink::default();
 
-    let g0 = MockGroup { id: 10, view_table: Some(0xA000), dynamic_buffers: Vec::new() };
+    let g0 = MockGroup { id: 10, layout_tag: 1, view_table: Some(0xA000), dynamic_buffers: Vec::new() };
     let style = MockGroup {
         id: 20,
+        layout_tag: 2,
         view_table: None,
-        dynamic_buffers: vec![DynamicBufferEntry::Uniform(0xB000)],
+        dynamic_buffers: vec![dyn_ubo(0xB000, 0, 256, 1024)],
     };
     let uber = uber_1group(1);
     let pinned = uber_1group(2);
@@ -215,10 +179,9 @@ fn draw_rs_interleaved_wide_compact_sequence_and_restoration() {
     state.set_bind_group(0, &g0, &[]).expect("set_bind_group(0) before set_pipeline succeeds");
     state.set_vertex_buffer(0, wide_va, 256).expect("set_vertex_buffer(0, wide)");
     state.set_pipeline(&uber);
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).expect("draw 1");
-    let d1 = sink.take();
+    state.flush_before_draw([0, 0, 0], &mut sink).expect("draw 1");
     assert_eq!(
-        d1,
+        sink.take(),
         vec![
             Cmd::RootSig(0x1000),
             Cmd::SamplerHeap(1),
@@ -232,20 +195,18 @@ fn draw_rs_interleaved_wide_compact_sequence_and_restoration() {
         ]
     );
 
-    // 2. Same-root-signature fast path: uber -> pinned must NOT emit RootSig, SamplerHeap, or g0!
+    // 2. Same-root-signature fast path: uber -> pinned must NOT emit RootSig, SamplerHeap, or g0.
     state.set_pipeline(&pinned);
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).expect("draw uber->pinned");
-    let d_fast = sink.take();
-    assert_eq!(d_fast, vec![Cmd::Pso(2), Cmd::FlushBarriers]);
+    state.flush_before_draw([0, 0, 0], &mut sink).expect("draw uber->pinned");
+    assert_eq!(sink.take(), vec![Cmd::Pso(2), Cmd::FlushBarriers]);
 
-    // 3. Switch back to uber, then to compact_2group (1-group -> 2-group).
+    // 3. Switch 1-group -> 2-group (compact_2group).
     state.set_pipeline(&compact);
     state.set_vertex_buffer(0, compact_va, 48).expect("set_vertex_buffer(0, compact)");
     state.set_bind_group(1, &style, &[0]).expect("set_bind_group(1, style, &[0])");
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).expect("draw 2");
-    let d2 = sink.take();
+    state.flush_before_draw([0, 0, 0], &mut sink).expect("draw 2");
     assert_eq!(
-        d2,
+        sink.take(),
         vec![
             Cmd::RootSig(0x2000),
             Cmd::SamplerHeap(2),
@@ -260,13 +221,12 @@ fn draw_rs_interleaved_wide_compact_sequence_and_restoration() {
         ]
     );
 
-    // 4. set_vertex_buffer(0, wide) BEFORE set_pipeline(pinned_1group) -> stride must be 128, not 24.
+    // 4. set_vertex_buffer(0, wide) BEFORE set_pipeline(pinned_1group) -> stride must be 128.
     state.set_vertex_buffer(0, wide_va, 256).expect("set_vertex_buffer(0, wide)");
     state.set_pipeline(&pinned);
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 1, 0]), &mut sink).expect("draw 3");
-    let d3 = sink.take();
+    state.flush_before_draw([0, 1, 0], &mut sink).expect("draw 3");
     assert_eq!(
-        d3,
+        sink.take(),
         vec![
             Cmd::RootSig(0x1000),
             Cmd::SamplerHeap(1),
@@ -279,14 +239,12 @@ fn draw_rs_interleaved_wide_compact_sequence_and_restoration() {
         ]
     );
 
-    // 5. pinned_1group -> compact_2group with NO second set_bind_group(0) or set_bind_group(1)!
-    //    Must restore Group 0, Group 1 (offset 0), SamplerHeap, _NagaConstants, and stride 24.
+    // 5. pinned_1group -> compact_2group with NO second set_bind_group(0) or set_bind_group(1).
     state.set_pipeline(&compact);
     state.set_vertex_buffer(0, compact_va, 48).expect("set_vertex_buffer(0, compact)");
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 1, 0]), &mut sink).expect("draw 4");
-    let d4 = sink.take();
+    state.flush_before_draw([0, 1, 0], &mut sink).expect("draw 4");
     assert_eq!(
-        d4,
+        sink.take(),
         vec![
             Cmd::RootSig(0x2000),
             Cmd::SamplerHeap(2),
@@ -306,46 +264,48 @@ fn draw_rs_interleaved_wide_compact_sequence_and_restoration() {
 fn same_vertex_buffer_rebinds_stride_on_pipeline_switch_without_reset_call() {
     let mut state = GraphicsPassState::new();
     let mut sink = RecordingSink::default();
-    let g0 = MockGroup { id: 1, view_table: Some(0x10), dynamic_buffers: Vec::new() };
+    let g0 = MockGroup { id: 1, layout_tag: 1, view_table: Some(0x10), dynamic_buffers: Vec::new() };
     let style = MockGroup {
         id: 2,
+        layout_tag: 2,
         view_table: None,
-        dynamic_buffers: vec![DynamicBufferEntry::Uniform(0x20)],
+        dynamic_buffers: vec![dyn_ubo(0x2000, 0, 256, 512)],
     };
     state.set_bind_group(0, &g0, &[]).unwrap();
     state.set_bind_group(1, &style, &[256]).unwrap();
     state.set_vertex_buffer(0, 0x9000, 512).unwrap();
 
     state.set_pipeline(&uber_1group(1));
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
     assert!(sink.take().contains(&Cmd::Vbo(0, 0x9000, 512, 128)));
 
     // Same stride, same buffer -> no redundant IASetVertexBuffers.
     state.set_pipeline(&uber_1group(2));
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
     assert!(!sink.take().iter().any(|c| matches!(c, Cmd::Vbo(..))));
 
     // Stride changes 128 -> 24 without calling set_vertex_buffer -> must re-emit with 24.
     state.set_pipeline(&compact_2group());
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
     let cmds = sink.take();
     assert!(cmds.contains(&Cmd::Vbo(0, 0x9000, 512, 24)));
-    assert!(cmds.contains(&Cmd::Cbv(1, 0x20 + 256)));
+    assert!(cmds.contains(&Cmd::Cbv(1, 0x2000 + 256)));
 }
 
 #[test]
-fn immediates_and_validation_and_indirect_special_constants() {
+fn indirect_draw_resets_nonzero_direct_special_constants_and_immediates_restore() {
     let mut state = GraphicsPassState::new();
     let mut sink = RecordingSink::default();
 
     // Draw before pipeline fails cleanly without emitting commands.
-    assert!(state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).is_err());
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err());
     assert!(sink.take().is_empty());
 
     let mut with_imm = uber_1group(1);
     with_imm.sig = 0x3000;
     with_imm.immediates_root = Some((0, 4));
     with_imm.bind_groups = [None, None, None, None];
+    with_imm.layout_tags = [None, None, None, None];
     with_imm.sampler_heap_root = None;
     with_imm.special_constants_root = 1;
     with_imm.vertex_strides.clear();
@@ -356,24 +316,28 @@ fn immediates_and_validation_and_indirect_special_constants() {
     no_imm.immediates_root = None;
     no_imm.special_constants_root = 0;
 
-    // Immediates staged before set_pipeline flush on draw.
+    // Direct draw with nonzero first_vertex=7, first_instance=3 + staged immediates.
     state.set_immediates(0, bytemuck::cast_slice(&[11u32, 22u32]));
     state.set_pipeline(&with_imm);
-    state.flush_before_draw(SpecialConstantsOp::ZeroIfDirty, &mut sink).unwrap();
+    state.flush_before_draw([7, 3, 0], &mut sink).unwrap();
     let cmds = sink.take();
     assert!(cmds.contains(&Cmd::Constants(0, 0, vec![11, 22])));
-    assert!(cmds.contains(&Cmd::Constants(1, 0, vec![0, 0, 0])));
+    assert!(cmds.contains(&Cmd::Constants(1, 0, vec![7, 3, 0])));
 
-    // Second indirect draw with unchanged root signature skips redundant ZeroIfDirty constants.
-    state.flush_before_draw(SpecialConstantsOp::ZeroIfDirty, &mut sink).unwrap();
+    // Preceding direct draw's [7, 3, 0] MUST be reset to [0, 0, 0] before draw_indirect!
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
+    assert!(sink.take().contains(&Cmd::Constants(1, 0, vec![0, 0, 0])));
+
+    // Second consecutive indirect draw with unchanged root signature skips redundant [0, 0, 0].
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
     assert!(!sink.take().iter().any(|c| matches!(c, Cmd::Constants(..))));
 
     // Root-signature round-trip restores staged immediates.
     state.set_pipeline(&no_imm);
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
     sink.take();
     state.set_pipeline(&with_imm);
-    state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
     assert!(sink.take().contains(&Cmd::Constants(0, 0, vec![11, 22])));
 
     // Out-of-range vertex buffer / bind group slots, non-empty unbind offsets, and poisoned slot.
@@ -381,15 +345,107 @@ fn immediates_and_validation_and_indirect_special_constants() {
     assert!(state.clear_bind_group(MAX_BIND_GROUPS as u32, &[]).is_err());
     assert!(state.clear_bind_group(0, &[0]).is_err());
     state.set_pipeline(&uber_1group(9));
-    assert!(state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).is_err());
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err());
     assert!(sink.take().is_empty());
     state.poison_bind_group(0).unwrap();
-    assert!(state.flush_before_draw(SpecialConstantsOp::Set([0, 0, 0]), &mut sink).is_err());
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err());
     assert!(sink.take().is_empty());
 }
 
 #[test]
-fn compute_pass_state_defers_binds_interleaves_dynamic_offsets_and_resets() {
+fn incompatible_bind_group_rejected_after_pipeline_switch() {
+    let mut state = GraphicsPassState::new();
+    let mut sink = RecordingSink::default();
+
+    let group_tex = MockGroup { id: 1, layout_tag: 100, view_table: Some(0xA000), dynamic_buffers: Vec::new() };
+    let group_ubo = MockGroup { id: 2, layout_tag: 200, view_table: Some(0xB000), dynamic_buffers: Vec::new() };
+
+    let mut pipe_tex = uber_1group(1);
+    pipe_tex.sig = 0x6000;
+    pipe_tex.layout_tags = [Some(100), None, None, None];
+    pipe_tex.vertex_strides.clear();
+
+    // Same root shape (1 static descriptor table, 0 dynamic buffers), DIFFERENT bind-group layout!
+    let mut pipe_ubo = uber_1group(2);
+    pipe_ubo.sig = 0x7000;
+    pipe_ubo.layout_tags = [Some(200), None, None, None];
+    pipe_ubo.vertex_strides.clear();
+
+    state.set_bind_group(0, &group_tex, &[]).unwrap();
+    state.set_pipeline(&pipe_tex);
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
+    assert!(sink.take().contains(&Cmd::Table(0, 0xA000)));
+
+    // Reusing `group_tex` with `pipe_ubo` must fail cleanly without emitting any commands.
+    state.set_pipeline(&pipe_ubo);
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err());
+    assert!(sink.take().is_empty());
+
+    // Binding the compatible group recovers cleanly.
+    state.set_bind_group(0, &group_ubo, &[]).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
+    let cmds = sink.take();
+    assert!(cmds.contains(&Cmd::RootSig(0x7000)));
+    assert!(cmds.contains(&Cmd::Table(0, 0xB000)));
+}
+
+#[test]
+fn dynamic_cbv_and_storage_offsets_enforce_alignment_and_buffer_bounds() {
+    assert_eq!(DYNAMIC_CBV_ALIGNMENT, 256);
+    let mut state = GraphicsPassState::new();
+    let mut sink = RecordingSink::default();
+
+    let g0 = MockGroup { id: 1, layout_tag: 1, view_table: Some(0xA000), dynamic_buffers: Vec::new() };
+    // 512-byte buffer, base_offset = 0, bound_size = 256 -> valid offsets are 0 and 256 only.
+    let style = MockGroup {
+        id: 2,
+        layout_tag: 2,
+        view_table: None,
+        dynamic_buffers: vec![dyn_ubo(0xB000, 0, 256, 512)],
+    };
+    state.set_bind_group(0, &g0, &[]).unwrap();
+    state.set_pipeline(&compact_2group());
+
+    // Unaligned dynamic CBV offsets rejected immediately.
+    for bad_align in [1u32, 4, 64, 128, 255, 260] {
+        assert!(state.set_bind_group(1, &style, &[bad_align]).is_err(), "expected unaligned {bad_align} to fail");
+    }
+    // Out-of-bounds dynamic CBV offsets rejected immediately.
+    assert!(state.set_bind_group(1, &style, &[512]).is_err(), "512 + 256 > 512 must fail");
+    assert!(state.set_bind_group(1, &style, &[u32::MAX & !255]).is_err(), "huge offset must fail");
+
+    // Non-zero base_offset + bound_size exceeding buffer_size rejected.
+    let tail_style = MockGroup {
+        id: 3,
+        layout_tag: 2,
+        view_table: None,
+        dynamic_buffers: vec![dyn_ubo(0xB100, 256, 64, 512)],
+    };
+    assert!(state.set_bind_group(1, &tail_style, &[256]).is_err(), "256 + 256 + 64 > 512 must fail");
+    assert!(state.set_bind_group(1, &tail_style, &[0]).is_ok(), "256 + 0 + 64 <= 512 succeeds");
+
+    // Valid aligned in-bounds offset (256) binds cleanly.
+    state.set_bind_group(1, &style, &[256]).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
+    assert!(sink.take().contains(&Cmd::Cbv(1, 0xB000 + 256)));
+
+    // Dynamic storage alignment (4B) and buffer bounds checks.
+    let storage_group = MockGroup {
+        id: 4,
+        layout_tag: 1,
+        view_table: Some(0xC000),
+        dynamic_buffers: vec![dyn_storage(0, 64, 128)],
+    };
+    let mut cstate = ComputePassState::new();
+    assert!(cstate.set_bind_group(0, &storage_group, &[2]).is_err(), "unaligned storage offset");
+    assert!(cstate.set_bind_group(0, &storage_group, &[68]).is_err(), "68 + 64 > 128 out of bounds");
+    assert!(cstate.set_bind_group(0, &storage_group, &[64]).is_ok(), "64 + 64 == 128 in bounds");
+}
+
+#[test]
+fn compute_pass_state_defers_binds_interleaves_offsets_and_clears_indirect_specials() {
+    assert_eq!(CommandSignatures::DISPATCH_STRIDE, 12);
+    assert_eq!(size_of::<crate::types::DispatchIndirectArgs>(), 12);
     let mut state = ComputePassState::new();
     let mut sink = RecordingSink::default();
 
@@ -403,6 +459,7 @@ fn compute_pass_state_defers_binds_interleaves_dynamic_offsets_and_resets() {
         sig: 0x5000,
         pso: 10,
         bind_groups: [Some(interleaved_info), None, None, None],
+        layout_tags: [Some(5), None, None, None],
         immediates_root: None,
         sampler_heap_root: Some(3),
         special_constants_root: 4,
@@ -411,17 +468,16 @@ fn compute_pass_state_defers_binds_interleaves_dynamic_offsets_and_resets() {
     };
     let group = MockGroup {
         id: 7,
+        layout_tag: 5,
         view_table: Some(0xC000),
-        dynamic_buffers: vec![DynamicBufferEntry::Storage, DynamicBufferEntry::Uniform(0xD000)],
+        dynamic_buffers: vec![dyn_storage(0, 64, 256), dyn_ubo(0xD000, 0, 256, 512)],
     };
 
-    // Wrong offset count fails immediately.
     assert!(state.set_bind_group(0, &group, &[64]).is_err());
-    // Deferred bind before set_pipeline succeeds.
     state.set_bind_group(0, &group, &[64, 256]).unwrap();
     state.set_pipeline(&cp);
     state.validate_ready().unwrap();
-    state.flush_before_dispatch(SpecialConstantsOp::Set([4, 2, 1]), &mut sink).unwrap();
+    state.flush_before_dispatch([4, 2, 1], &mut sink).unwrap();
     assert_eq!(
         sink.take(),
         vec![
@@ -437,17 +493,132 @@ fn compute_pass_state_defers_binds_interleaves_dynamic_offsets_and_resets() {
         ]
     );
 
-    // Indirect dispatch skips CPU special constants and invalidates cached [x, y, z].
-    state.flush_before_dispatch(SpecialConstantsOp::Skip, &mut sink).unwrap();
-    assert_eq!(sink.take(), vec![Cmd::FlushBarriers]);
-    state.invalidate_special_constants();
-    state.flush_before_dispatch(SpecialConstantsOp::Set([4, 2, 1]), &mut sink).unwrap();
+    // Indirect dispatch after direct dispatch(4, 2, 1) MUST clear stale specials to [0, 0, 0].
+    state.flush_before_dispatch([0, 0, 0], &mut sink).unwrap();
+    assert_eq!(sink.take(), vec![Cmd::FlushBarriers, Cmd::Constants(4, 0, vec![0, 0, 0])]);
+
+    // Subsequent direct dispatch(4, 2, 1) re-emits [4, 2, 1].
+    state.flush_before_dispatch([4, 2, 1], &mut sink).unwrap();
     assert_eq!(sink.take(), vec![Cmd::FlushBarriers, Cmd::Constants(4, 0, vec![4, 2, 1])]);
 
-    // Reset clears staged pipeline and groups across pass boundaries.
     state.reset();
     assert!(state.active_pipeline().is_none());
     assert!(state.validate_ready().is_err());
+}
+
+#[test]
+fn dx12_warp_indirect_dispatch_12_byte_args_clears_special_constants() {
+    use crate::dx12::exports::{self, util::DeviceExt as _};
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages,
+        CommandEncoderDescriptor, DeviceDescriptor, DispatchIndirectArgs, ErrorFilter,
+        InstanceDescriptor, MapMode, PipelineCompilationOptions, PollType, RequestAdapterOptions,
+        ShaderStages,
+    };
+
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    })) else {
+        return;
+    };
+    let (device, queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open dx12 WARP device");
+
+    let cs_hlsl = "
+RWByteAddressBuffer out_buf : register(u0, space0);
+cbuffer NagaConstants : register(b0, space0) { uint3 num_workgroups; };
+[numthreads(1, 1, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x == 0 && tid.y == 0 && tid.z == 0) {
+        out_buf.Store3(0, num_workgroups);
+        out_buf.Store(12, 0xCAFEBABEu);
+    }
+}
+";
+    let cs = exports::ShaderModule {
+        raw: Some(Arc::new(
+            device.0.create_shader_hlsl(Some("cs"), cs_hlsl, "cs_main", "cs_5_1").expect("HLSL CS"),
+        )),
+    };
+    let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: Some("cs_bgl"),
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: Some("cs_pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pso = device.create_compute_pipeline(&exports::ComputePipelineDescriptor {
+        label: Some("cs_pso"),
+        layout: Some(&pl),
+        module: &cs,
+        entry_point: Some("cs_main"),
+        compilation_options: PipelineCompilationOptions::default(),
+        cache: None,
+    });
+
+    let out_buf = device.create_buffer(&BufferDescriptor {
+        label: Some("cs_out"),
+        size: 16,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let indirect_bytes = bytemuck::cast_slice(&[1u32, 1u32, 1u32]);
+    assert_eq!(indirect_bytes.len(), size_of::<DispatchIndirectArgs>());
+    let indirect_buf = device.create_buffer_init(&exports::util::BufferInitDescriptor {
+        label: Some("dispatch_indirect_12b"),
+        contents: indirect_bytes,
+        usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+    });
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("cs_rb"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let bg = device.create_bind_group(&exports::BindGroupDescriptor {
+        label: Some("cs_bg"),
+        layout: &bgl,
+        entries: &[exports::BindGroupEntry { binding: 0, resource: out_buf.as_entire_binding() }],
+    });
+
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut cp = enc.begin_compute_pass(&exports::ComputePassDescriptor::default());
+        cp.set_bind_group(0, &bg, &[]);
+        cp.set_pipeline(&pso);
+        cp.dispatch_workgroups(4, 2, 1);
+        cp.dispatch_workgroups_indirect(&indirect_buf, 0);
+    }
+    assert!(
+        rune_core::task::block_on(scope.pop()).is_none(),
+        "12-byte indirect dispatch must produce zero validation errors"
+    );
+    enc.copy_buffer_to_buffer(&out_buf, 0, &readback, 0, 16);
+    enc.map_buffer_on_submit(&readback, MapMode::Read, .., |r| assert!(r.is_ok()));
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll submit");
+    device.poll(PollType::Poll).expect("poll map");
+    {
+        let bytes = readback.slice(..).get_mapped_range().expect("mapped cs_out");
+        let words: &[u32] = bytemuck::cast_slice(&bytes);
+        assert_eq!(words, &[0, 0, 0, 0xCAFE_BABE], "indirect dispatch must clear [4,2,1] to [0,0,0]");
+    }
+    readback.unmap();
 }
 
 #[test]
@@ -507,12 +678,10 @@ VsOut vs_main(VsIn i, uint vid : SV_VertexID) {
 }
 float4 ps_main(VsOut i) : SV_Target { return (i.color + style_color) * g0_mask * i.ok; }
 ";
-    let compile = |label: &str, src: &str, entry: &str, profile: &str| {
-        exports::ShaderModule {
-            raw: Some(Arc::new(
-                device.0.create_shader_hlsl(Some(label), src, entry, profile).expect("compile HLSL"),
-            )),
-        }
+    let compile = |label: &str, src: &str, entry: &str, profile: &str| exports::ShaderModule {
+        raw: Some(Arc::new(
+            device.0.create_shader_hlsl(Some(label), src, entry, profile).expect("compile HLSL"),
+        )),
     };
     let wide_vs = compile("wide_vs", wide_hlsl, "vs_main", "vs_5_1");
     let wide_ps = compile("wide_ps", wide_hlsl, "ps_main", "ps_5_1");
@@ -656,10 +825,7 @@ float4 ps_main(VsOut i) : SV_Target { return (i.color + style_color) * g0_mask *
         contents: bytemuck::cast_slice(&wide_data),
         usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
     });
-    let compact_data: [f32; 12] = [
-        -0.5, 0.0, 1.0, 0.0, 0.0, 0.0,
-        0.5, 1.0, 0.0, 1.0, 0.0, 0.0,
-    ];
+    let compact_data: [f32; 12] = [-0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0, 1.0, 0.0, 0.0];
     let compact_buf = device.create_buffer_init(&exports::util::BufferInitDescriptor {
         label: Some("compact_buf"),
         contents: bytemuck::cast_slice(&compact_data),
@@ -669,10 +835,7 @@ float4 ps_main(VsOut i) : SV_Target { return (i.color + style_color) * g0_mask *
     let g0_bg = device.create_bind_group(&exports::BindGroupDescriptor {
         label: Some("g0_bg"),
         layout: &bgl0,
-        entries: &[exports::BindGroupEntry {
-            binding: 0,
-            resource: g0_buf.as_entire_binding(),
-        }],
+        entries: &[exports::BindGroupEntry { binding: 0, resource: g0_buf.as_entire_binding() }],
     });
     let style_bg = device.create_bind_group(&exports::BindGroupDescriptor {
         label: Some("style_bg"),
@@ -715,10 +878,7 @@ float4 ps_main(VsOut i) : SV_Target { return (i.color + style_color) * g0_mask *
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
+                    ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
                 })],
                 ..Default::default()
             })
@@ -750,11 +910,7 @@ float4 ps_main(VsOut i) : SV_Target { return (i.color + style_color) * g0_mask *
         target.as_image_copy(),
         TexelCopyBufferInfo {
             buffer: &readback,
-            layout: TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: Some(4),
-            },
+            layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) },
         },
         Extent3d { width: 64, height: 4, depth_or_array_layers: 1 },
     );
