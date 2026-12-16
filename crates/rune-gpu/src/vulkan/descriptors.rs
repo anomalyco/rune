@@ -117,6 +117,22 @@ impl VulkanBindGroupLayout {
 
     #[must_use] pub const fn raw(&self) -> vk::DescriptorSetLayout { self.raw }
     #[must_use] pub const fn dynamic_offset_count(&self) -> u32 { self.dynamic_offset_count }
+
+    #[must_use]
+    pub(crate) fn is_compatible_with(&self, other: &Self) -> bool {
+        if !Arc::ptr_eq(&self.shared, &other.shared) {
+            return false;
+        }
+        if self.raw == other.raw {
+            return true;
+        }
+        self.dynamic_offset_count == other.dynamic_offset_count
+            && self.entries.len() == other.entries.len()
+            && self.external_params_bindings == other.external_params_bindings
+            && (self.entries == other.entries
+                || (self.entries.iter().all(|e| other.entries.contains(e))
+                    && other.entries.iter().all(|e| self.entries.contains(e))))
+    }
 }
 
 impl Drop for VulkanBindGroupLayout {
@@ -285,7 +301,7 @@ pub(crate) struct VulkanBindGroupInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::DescriptorSet,
     pool_id: u64,
-    _layout: Arc<VulkanBindGroupLayout>,
+    pub(crate) layout: Arc<VulkanBindGroupLayout>,
     pub(crate) bound_buffers: Vec<VulkanBuffer>,
     pub(crate) bound_views: Vec<VulkanTextureView>,
     pub(crate) bound_view_layouts: Vec<(VulkanTextureView, vk::ImageLayout)>,
@@ -510,7 +526,7 @@ impl VulkanBindGroup {
                 shared: Arc::clone(shared),
                 raw,
                 pool_id,
-                _layout: Arc::clone(layout),
+                layout: Arc::clone(layout),
                 bound_buffers,
                 bound_views,
                 bound_view_layouts,
@@ -530,7 +546,8 @@ pub struct VulkanPipelineLayout {
     pub(crate) raw: vk::PipelineLayout,
     push_constant_stages: vk::ShaderStageFlags,
     push_constant_size: u32,
-    _layouts: Vec<Arc<VulkanBindGroupLayout>>,
+    pub(crate) set_layouts: Vec<Arc<VulkanBindGroupLayout>>,
+    pub(crate) push_ranges: Vec<vk::PushConstantRange>,
 }
 
 impl VulkanPipelineLayout {
@@ -579,13 +596,44 @@ impl VulkanPipelineLayout {
             raw,
             push_constant_stages,
             push_constant_size,
-            _layouts: bind_group_layouts.iter().map(|l| Arc::clone(l)).collect(),
+            set_layouts: bind_group_layouts.iter().map(|l| Arc::clone(l)).collect(),
+            push_ranges: push_constant_ranges.to_vec(),
         })
     }
 
     #[must_use] pub const fn raw(&self) -> vk::PipelineLayout { self.raw }
     #[must_use] pub const fn push_constant_stages(&self) -> vk::ShaderStageFlags { self.push_constant_stages }
     #[must_use] pub const fn push_constant_size(&self) -> u32 { self.push_constant_size }
+
+    #[must_use]
+    pub(crate) fn compatible_for_push_constants(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+            && (self.raw == other.raw || push_ranges_equal(&self.push_ranges, &other.push_ranges))
+    }
+
+    #[must_use]
+    pub(crate) fn compatible_through(&self, other: &Self, set_index: usize) -> bool {
+        if !Arc::ptr_eq(&self.shared, &other.shared) {
+            return false;
+        }
+        if self.raw == other.raw {
+            return set_index < self.set_layouts.len();
+        }
+        if set_index >= self.set_layouts.len() || set_index >= other.set_layouts.len() {
+            return false;
+        }
+        if !push_ranges_equal(&self.push_ranges, &other.push_ranges) {
+            return false;
+        }
+        (0..=set_index).all(|i| self.set_layouts[i].is_compatible_with(&other.set_layouts[i]))
+    }
+}
+
+fn push_ranges_equal(a: &[vk::PushConstantRange], b: &[vk::PushConstantRange]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.stage_flags == y.stage_flags && x.offset == y.offset && x.size == y.size
+        })
 }
 
 impl Drop for VulkanPipelineLayout {
