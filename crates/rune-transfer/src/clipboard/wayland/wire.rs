@@ -524,22 +524,6 @@ pub(super) fn connect_data_control_on(
     Some((conn, globals, queue, state))
 }
 
-#[cfg(x11)]
-pub(super) fn read_format_once(
-    kind: SelectionKind,
-    mime: &str,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    std::env::var_os("WAYLAND_DISPLAY")?;
-    let ownership = Arc::new(SelectionOwnership::default());
-    let wake = Arc::new(StopSignal::new()?);
-    let (conn, _globals, mut queue, mut state) = connect_data_control(ownership, wake)?;
-    let bytes = read_offer_bytes(&conn, &mut queue, &mut state, kind, mime, max_bytes);
-    state.teardown();
-    queue.flush().ok();
-    bytes
-}
-
 fn read_offer_bytes(
     conn: &Connection,
     queue: &mut EventQueue<WlState>,

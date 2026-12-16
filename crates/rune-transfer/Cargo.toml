@@ -8,14 +8,14 @@ description = "Cross-platform clipboard, drag-and-drop payload codecs, and bound
 [features]
 default = ["png", "x11"]
 # Rust PNG decoding/encoding codecs directly via `png` and `rune-image/png` (zero `image` crate
-# or arboard image/macOS `tiff` codec dependency). Off, `ClipboardImage::from_rgba` and
+# or macOS `tiff` codec dependency). Off, `ClipboardImage::from_rgba` and
 # `DragImage::from_rgba` encode with the dependency-free stored-block PNG writer while PNG decode
 # paths and `ClipboardImage::to_rgba` are omitted.
 png = ["rune-image/png", "dep:png"]
-# Linux and the BSDs: X11 clipboard (`x11rb` and `arboard`). Off, the clipboard and primary
-# selection fallback go through Wayland (`ext_data_control_v1` / `zwlr_data_control_v1`)
-# without linking any X library. No effect on other platforms.
-x11 = ["dep:x11rb", "dep:arboard"]
+# Linux and the BSDs: native X11 clipboard and primary selection (`x11rb`). Off, the clipboard
+# and primary selection fallback go through Wayland (`ext_data_control_v1` /
+# `zwlr_data_control_v1`) without linking any X library. No effect on other platforms.
+x11 = ["dep:x11rb"]
 
 [dependencies]
 png = { workspace = true, optional = true }
@@ -51,7 +51,6 @@ windows-core = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-arboard = { version = "3.6", default-features = false, optional = true }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

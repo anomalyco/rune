@@ -550,8 +550,9 @@ pub(crate) fn unpack_dib(raw: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, rgba))
 }
 
-/// Returns `true` only for dimension-valid DIBs whose format (1/4/8 bpp, RLE, or 12-byte
-/// `BITMAPCOREHEADER`) [`unpack_dib`] leaves to `arboard`, blocking oversized bombs from fallback.
+/// Returns `true` only for dimension-valid legacy DIBs (1/4/8 bpp, RLE, or 12-byte
+/// `BITMAPCOREHEADER`) outside [`unpack_dib`]'s uncompressed 16/24/32 bpp fast path, blocking
+/// oversized bombs before legacy decoding.
 pub(crate) fn dib_allows_fallback(raw: &[u8]) -> bool {
     if raw.len() < 12 { return false; }
     let header_size = read_u32_le(raw, 0);

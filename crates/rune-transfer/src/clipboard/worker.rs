@@ -284,8 +284,6 @@ fn run_worker<B: Backend>(
                 None => recv.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
             if let Some(cb) = &mut clipboard {
-                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-                cb.refresh_ownership();
                 core.tick(cb);
             }
             match received {
@@ -311,10 +309,6 @@ fn run_worker<B: Backend>(
                 idle_since = Some(rune_core::time::now());
             }
             continue;
-        }
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-        if let Some(cb) = &mut clipboard {
-            cb.refresh_ownership();
         }
         if clipboard.as_ref().is_some_and(|cb| !cb.is_alive()) { clipboard = None; }
         if clipboard.is_none() {

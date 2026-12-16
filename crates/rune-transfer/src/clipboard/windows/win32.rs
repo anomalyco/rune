@@ -634,8 +634,8 @@ pub(in crate::clipboard) enum ImageRead { Image(ClipboardImage), None }
 const MAX_DIB_BYTES: usize = 8 * MAX_IMAGE_BYTES + 4 * 1024 * 1024;
 
 /// Reads registered `"PNG"` verbatim first, then `CF_DIBV5`, then `CF_DIB`, releasing the
-/// clipboard lock before decoding pixels or encoding PNG. Works around `arboard` 3.7 + `image`
-/// 0.25.10 skipping 12 extra mask bytes on packed V4/V5 `BI_BITFIELDS` headers.
+/// clipboard lock before decoding pixels or encoding PNG, handling packed V4/V5 `BI_BITFIELDS`
+/// headers with or without duplicate 12-byte post-header masks.
 pub(in crate::clipboard) fn read_image() -> ImageRead {
     let png_fmt = register_format(WIN_FORMAT_PNG);
     // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.
