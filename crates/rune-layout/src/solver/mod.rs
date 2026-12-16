@@ -1,16 +1,20 @@
 //! Concrete non-generic iterative layout solver (`O(1)` OS stack depth, zero `unsafe`).
 
 pub(crate) mod aspect;
+#[cfg(any(feature = "block-layout", test))]
 pub(crate) mod block;
 pub(crate) mod leaf;
 pub(crate) mod oof;
 pub(crate) mod root;
 
+#[cfg(any(feature = "css-grid", feature = "block-layout", test))]
 use std::sync::OnceLock;
+#[cfg(any(feature = "css-grid", feature = "block-layout", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::flex::{self, FlexResumeState};
 use crate::geom::{AvailableSpace, Size};
+#[cfg(any(feature = "css-grid", test))]
 use crate::grid::GridResumeState;
 use crate::length::ExpandedDimension;
 use crate::store::{LayoutStore, SlotId};
@@ -21,6 +25,7 @@ use crate::types::{
 };
 
 use aspect::ContainerCtx;
+#[cfg(any(feature = "block-layout", test))]
 use block::BlockResumeState;
 use oof::OofResumeState;
 
@@ -28,43 +33,59 @@ use oof::OofResumeState;
 pub type MeasureFn<'m> =
     &'m mut (dyn FnMut(LayoutInput, Option<usize>, &LayoutStyle) -> LayoutOutput + 'm);
 
+#[cfg(any(feature = "css-grid", test))]
 pub(crate) type GridEnterFn = fn(
     &mut LayoutSolver<'_, '_>,
     SlotId,
     LayoutInput,
     ContainerCtx,
 ) -> (Option<GridResumeState>, StepOutcome);
+#[cfg(any(feature = "css-grid", test))]
 pub(crate) type GridResumeFn =
     fn(&mut LayoutSolver<'_, '_>, &mut GridResumeState, Option<LayoutOutput>) -> StepOutcome;
 
+#[cfg(any(feature = "block-layout", test))]
 pub(crate) type BlockEnterFn = fn(
     &mut LayoutSolver<'_, '_>,
     SlotId,
     LayoutInput,
     ContainerCtx,
 ) -> (Option<BlockResumeState>, StepOutcome);
+#[cfg(any(feature = "block-layout", test))]
 pub(crate) type BlockResumeFn =
     fn(&mut LayoutSolver<'_, '_>, &mut BlockResumeState, Option<LayoutOutput>) -> StepOutcome;
 
-/// Monotonic latches set only by explicit CSS Grid / Block / FlowRoot style builders so the solver
-/// lazily installs [`CSS_GRID_HOOK`] / [`BLOCK_LAYOUT_HOOK`] on demand and LTO folds unused latches
-/// to `false` (dead-stripping the Grid and Block solvers) in Flex-only builds.
+/// Monotonic latch set only by explicit CSS Grid style builders so the solver lazily installs
+/// [`CSS_GRID_HOOK`] on demand and LTO folds unused latches to `false` (dead-stripping the Grid
+/// solver) in Flex-only builds.
+#[cfg(any(feature = "css-grid", test))]
 static USED_CSS_GRID: AtomicBool = AtomicBool::new(false);
+/// Monotonic latch set only by explicit CSS Block / FlowRoot style builders so the solver lazily
+/// installs [`BLOCK_LAYOUT_HOOK`] on demand and LTO folds unused latches to `false` in Flex-only
+/// builds.
+#[cfg(any(feature = "block-layout", test))]
 static USED_BLOCK_LAYOUT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(feature = "css-grid", test))]
 static CSS_GRID_HOOK: OnceLock<(GridEnterFn, GridResumeFn)> = OnceLock::new();
+#[cfg(any(feature = "block-layout", test))]
 static BLOCK_LAYOUT_HOOK: OnceLock<(BlockEnterFn, BlockResumeFn)> = OnceLock::new();
 
-/// Marks the CSS Grid solver used so [`LayoutSolver`] lazily installs [`CSS_GRID_HOOK`].
+/// Marks the CSS Grid solver used so [`LayoutSolver`] lazily installs the Grid hook.
+///
+/// No-op when the `css-grid` feature is disabled.
 #[inline(always)]
 pub(crate) fn mark_css_grid() {
+    #[cfg(any(feature = "css-grid", test))]
     USED_CSS_GRID.store(true, Ordering::Relaxed);
 }
 
-/// Marks the CSS Block / FlowRoot solver used so [`LayoutSolver`] lazily installs
-/// [`BLOCK_LAYOUT_HOOK`].
+/// Marks the CSS Block / FlowRoot solver used so [`LayoutSolver`] lazily installs the Block hook.
+///
+/// No-op when the `block-layout` feature is disabled.
 #[inline(always)]
 pub(crate) fn mark_block_layout() {
+    #[cfg(any(feature = "block-layout", test))]
     USED_BLOCK_LAYOUT.store(true, Ordering::Relaxed);
 }
 
@@ -78,6 +99,7 @@ pub(crate) fn mark_display(display: Display) {
     }
 }
 
+#[cfg(any(feature = "css-grid", test))]
 #[inline(always)]
 fn css_grid_hook() -> Option<&'static (GridEnterFn, GridResumeFn)> {
     if let Some(hook) = CSS_GRID_HOOK.get() {
@@ -90,6 +112,7 @@ fn css_grid_hook() -> Option<&'static (GridEnterFn, GridResumeFn)> {
     None
 }
 
+#[cfg(any(feature = "block-layout", test))]
 #[inline(always)]
 fn block_layout_hook() -> Option<&'static (BlockEnterFn, BlockResumeFn)> {
     if let Some(hook) = BLOCK_LAYOUT_HOOK.get() {
@@ -103,14 +126,20 @@ fn block_layout_hook() -> Option<&'static (BlockEnterFn, BlockResumeFn)> {
 }
 
 /// Eagerly registers the CSS Grid solver hook (Grid style builders otherwise latch lazily).
+///
+/// No-op when the `css-grid` feature is disabled.
 #[inline]
 pub fn register_css_grid_layout() {
-    if CSS_GRID_HOOK.get().is_some() {
-        return;
+    #[cfg(any(feature = "css-grid", test))]
+    {
+        if CSS_GRID_HOOK.get().is_some() {
+            return;
+        }
+        register_css_grid_layout_cold();
     }
-    register_css_grid_layout_cold();
 }
 
+#[cfg(any(feature = "css-grid", test))]
 #[cold]
 #[inline(never)]
 fn register_css_grid_layout_cold() {
@@ -120,14 +149,20 @@ fn register_css_grid_layout_cold() {
 }
 
 /// Eagerly registers the CSS Block / FlowRoot solver hook (Block style builders otherwise latch lazily).
+///
+/// No-op when the `block-layout` feature is disabled.
 #[inline]
 pub fn register_block_layout() {
-    if BLOCK_LAYOUT_HOOK.get().is_some() {
-        return;
+    #[cfg(any(feature = "block-layout", test))]
+    {
+        if BLOCK_LAYOUT_HOOK.get().is_some() {
+            return;
+        }
+        register_block_layout_cold();
     }
-    register_block_layout_cold();
 }
 
+#[cfg(any(feature = "block-layout", test))]
 #[cold]
 #[inline(never)]
 fn register_block_layout_cold() {
@@ -147,7 +182,9 @@ pub(crate) enum FramePhase {
     Flex(FlexResumeState),
     FlexFitMin { first_out: LayoutOutput, avail_w: f32 },
     FlexFitClamp,
+    #[cfg(any(feature = "css-grid", test))]
     Grid(GridResumeState),
+    #[cfg(any(feature = "block-layout", test))]
     Block(BlockResumeState),
     Oof(OofResumeState),
 }
@@ -350,6 +387,7 @@ impl LayoutSolver<'_, '_> {
                     let (st, oc) = flex::enter_flex(self, cur_slot, cur_input, ctx);
                     (st.map(FramePhase::Flex), oc)
                 }
+                #[cfg(any(feature = "css-grid", test))]
                 Display::Grid => {
                     if let Some(&(enter_fn, _)) = css_grid_hook() {
                         let (st, oc) = enter_fn(self, cur_slot, cur_input, ctx);
@@ -359,6 +397,12 @@ impl LayoutSolver<'_, '_> {
                         (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size::ZERO)))
                     }
                 }
+                #[cfg(not(any(feature = "css-grid", test)))]
+                Display::Grid => {
+                    debug_assert!(false, "Display::Grid laid out with `css-grid` feature disabled");
+                    (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size::ZERO)))
+                }
+                #[cfg(any(feature = "block-layout", test))]
                 Display::Block | Display::FlowRoot => {
                     if let Some(&(enter_fn, _)) = block_layout_hook() {
                         let (st, oc) = enter_fn(self, cur_slot, cur_input, ctx);
@@ -367,6 +411,14 @@ impl LayoutSolver<'_, '_> {
                         debug_assert!(false, "Display::Block laid out without register_block_layout()");
                         (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size::ZERO)))
                     }
+                }
+                #[cfg(not(any(feature = "block-layout", test)))]
+                Display::Block | Display::FlowRoot => {
+                    debug_assert!(
+                        false,
+                        "Display::Block laid out with `block-layout` feature disabled",
+                    );
+                    (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size::ZERO)))
                 }
             };
             match outcome {
@@ -466,10 +518,12 @@ pub(crate) fn solve_root(
         let child_out = pending.take();
         let outcome = match &mut frame.phase {
             FramePhase::Flex(st) => flex::step_flex(&mut solver, st, child_out),
+            #[cfg(any(feature = "css-grid", test))]
             FramePhase::Grid(st) => {
                 let &(_, resume_fn) = CSS_GRID_HOOK.get().expect("grid hook registered");
                 resume_fn(&mut solver, st, child_out)
             }
+            #[cfg(any(feature = "block-layout", test))]
             FramePhase::Block(st) => {
                 let &(_, resume_fn) = BLOCK_LAYOUT_HOOK.get().expect("block hook registered");
                 resume_fn(&mut solver, st, child_out)

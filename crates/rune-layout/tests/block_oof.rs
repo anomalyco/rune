@@ -11,6 +11,7 @@ fn def_leaf(inp: LayoutInput, _ctx: Option<usize>, st: &LayoutStyle) -> LayoutOu
     compute_leaf_layout(inp, st, |_, _| Size::ZERO)
 }
 
+#[cfg(feature = "block-layout")]
 #[test]
 fn block_vertical_margin_collapsing_and_centering() {
     let mut st = LayoutStore::new();
@@ -46,6 +47,7 @@ fn block_vertical_margin_collapsing_and_centering() {
     approx(st.box_layout(root).h, 75.0);
 }
 
+#[cfg(feature = "block-layout")]
 #[test]
 fn block_negative_margin_collapse_and_empty_through() {
     let mut st = LayoutStore::new();

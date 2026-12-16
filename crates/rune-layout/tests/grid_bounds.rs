@@ -1,5 +1,7 @@
 //! CSS Grid bounds, `UniformGrid` validation, and non-finite constraint regression tests.
 
+#![cfg(feature = "css-grid")]
+
 use rune_layout::compute_leaf_layout;
 use rune_layout::prelude::*;
 
@@ -260,6 +262,7 @@ fn uniform_grid_compute_size_bails_out_on_spanning_and_hidden_children() {
     approx(st_warm.box_layout(sib).y, 40.0);
 }
 
+#[cfg(feature = "block-layout")]
 #[test]
 fn grid_fr_tracks_handle_non_finite_constraints_and_min_gt_max() {
     // min_width (300) wins over max_width (180).

@@ -7,11 +7,18 @@ use core::fmt;
 use core::mem::size_of;
 use std::sync::OnceLock;
 
-use crate::geom::{AbstractAxis, Line, Point, Rect, Size};
-use crate::length::{CompactLength, Dimension, GridPlacement, LengthPercentage, LengthPercentageAuto};
+#[cfg(any(feature = "css-grid", test))]
+use crate::geom::{AbstractAxis, Line};
+use crate::geom::{Point, Rect, Size};
+use crate::length::Dimension;
+#[cfg(any(feature = "css-grid", test))]
+use crate::length::{CompactLength, GridPlacement, LengthPercentage, LengthPercentageAuto};
 use crate::solver::SolveFrame;
+#[cfg(any(feature = "css-grid", test))]
+use crate::types::{BoxSizing, Position};
 use crate::types::{
-    AlignItemsKeyword, AlignSelf, BoxSizing, Contain, FlexDirection, NodeId, OofCandidate, OofCandidates, Overflow, Position,
+    AlignItemsKeyword, AlignSelf, Contain, FlexDirection, NodeId, OofCandidate, OofCandidates,
+    Overflow,
 };
 
 /// Callback receiving total retained heap bytes across a [`crate::LayoutStore`]'s scratch arenas.
@@ -87,6 +94,7 @@ pub(crate) struct FlexLineRange {
 }
 
 /// Resolved grid track entry (gutter at even indices, content track at odd indices).
+#[cfg(any(feature = "css-grid", test))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GridTrackState {
     pub(crate) min: CompactLength,
@@ -101,6 +109,7 @@ pub(crate) struct GridTrackState {
     pub(crate) offset: f32,
 }
 
+#[cfg(any(feature = "css-grid", test))]
 impl GridTrackState {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn gutter(size: LengthPercentage) -> Self {
@@ -173,6 +182,7 @@ impl GridTrackState {
 }
 
 /// Placed CSS Grid item inside [`SolverScratch::grid_items`] (supports arbitrary multi-spans).
+#[cfg(any(feature = "css-grid", test))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GridItemState {
     pub(crate) node: NodeId,
@@ -209,6 +219,7 @@ pub(crate) struct GridItemState {
     pub(crate) y_position: f32,
 }
 
+#[cfg(any(feature = "css-grid", test))]
 impl GridItemState {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn col_span(&self) -> u16 {
@@ -254,21 +265,32 @@ pub(crate) struct SolverScratch {
     pub(crate) flex_items: Vec<FlexItem>,
     pub(crate) flex_lines: Vec<FlexLineRange>,
     pub(crate) flex_unfrozen: Vec<u32>,
+    #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_cols: Vec<GridTrackState>,
+    #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_rows: Vec<GridTrackState>,
+    #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_items: Vec<GridItemState>,
+    #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_occ: Vec<u64>,
+    #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_baselines: Vec<f32>,
+    #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_frozen: Vec<u8>,
     pub(crate) oof_list: Vec<OofCandidate>,
+    #[cfg(any(feature = "css-grid", test))]
     pub(crate) uniform_contribs: Vec<(u32, Rect<f32>)>,
     peak_work: usize,
     peak_flex_items: usize,
     peak_flex_lines: usize,
     pub(crate) peak_flex_unfrozen: usize,
+    #[cfg(any(feature = "css-grid", test))]
     peak_grid_cols: usize,
+    #[cfg(any(feature = "css-grid", test))]
     peak_grid_rows: usize,
+    #[cfg(any(feature = "css-grid", test))]
     peak_grid_items: usize,
+    #[cfg(any(feature = "css-grid", test))]
     peak_grid_occ: usize,
     peak_oof: usize,
 }
@@ -289,14 +311,15 @@ impl Clone for SolverScratch {
 
 impl fmt::Debug for SolverScratch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SolverScratch")
-            .field("work_stack_cap", &self.work_stack.capacity())
+        let mut dbg = f.debug_struct("SolverScratch");
+        dbg.field("work_stack_cap", &self.work_stack.capacity())
             .field("flex_items_cap", &self.flex_items.capacity())
-            .field("flex_lines_cap", &self.flex_lines.capacity())
-            .field("grid_cols_cap", &self.grid_cols.capacity())
+            .field("flex_lines_cap", &self.flex_lines.capacity());
+        #[cfg(any(feature = "css-grid", test))]
+        dbg.field("grid_cols_cap", &self.grid_cols.capacity())
             .field("grid_rows_cap", &self.grid_rows.capacity())
-            .field("grid_items_cap", &self.grid_items.capacity())
-            .field("oof_list_cap", &self.oof_list.capacity())
+            .field("grid_items_cap", &self.grid_items.capacity());
+        dbg.field("oof_list_cap", &self.oof_list.capacity())
             .field("heap_bytes", &self.heap_bytes())
             .finish()
     }
@@ -325,21 +348,32 @@ impl SolverScratch {
             flex_items: Vec::new(),
             flex_lines: Vec::new(),
             flex_unfrozen: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
             grid_cols: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
             grid_rows: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
             grid_items: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
             grid_occ: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
             grid_baselines: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
             grid_frozen: Vec::new(),
             oof_list: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
             uniform_contribs: Vec::new(),
             peak_work: 0,
             peak_flex_items: 0,
             peak_flex_lines: 0,
             peak_flex_unfrozen: 0,
+            #[cfg(any(feature = "css-grid", test))]
             peak_grid_cols: 0,
+            #[cfg(any(feature = "css-grid", test))]
             peak_grid_rows: 0,
+            #[cfg(any(feature = "css-grid", test))]
             peak_grid_items: 0,
+            #[cfg(any(feature = "css-grid", test))]
             peak_grid_occ: 0,
             peak_oof: 0,
         }
@@ -352,14 +386,17 @@ impl SolverScratch {
         self.flex_items.clear();
         self.flex_lines.clear();
         self.flex_unfrozen.clear();
-        self.grid_cols.clear();
-        self.grid_rows.clear();
-        self.grid_items.clear();
-        self.grid_occ.clear();
-        self.grid_baselines.clear();
-        self.grid_frozen.clear();
+        #[cfg(any(feature = "css-grid", test))]
+        {
+            self.grid_cols.clear();
+            self.grid_rows.clear();
+            self.grid_items.clear();
+            self.grid_occ.clear();
+            self.grid_baselines.clear();
+            self.grid_frozen.clear();
+            self.uniform_contribs.clear();
+        }
         self.oof_list.clear();
-        self.uniform_contribs.clear();
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -374,6 +411,7 @@ impl SolverScratch {
         self.peak_flex_unfrozen = self.peak_flex_unfrozen.max(self.flex_unfrozen.len());
     }
 
+    #[cfg(any(feature = "css-grid", test))]
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn note_grid_peaks(&mut self) {
         self.peak_grid_cols = self.peak_grid_cols.max(self.grid_cols.len());
@@ -389,18 +427,23 @@ impl SolverScratch {
 
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
+        #[cfg(any(feature = "css-grid", test))]
+        let grid_bytes = (self.grid_cols.capacity() + self.grid_rows.capacity())
+            * size_of::<GridTrackState>()
+            + self.grid_items.capacity() * size_of::<GridItemState>()
+            + self.grid_occ.capacity() * size_of::<u64>()
+            + self.grid_baselines.capacity() * size_of::<f32>()
+            + self.grid_frozen.capacity() * size_of::<u8>()
+            + self.uniform_contribs.capacity() * size_of::<(u32, Rect<f32>)>();
+        #[cfg(not(any(feature = "css-grid", test)))]
+        let grid_bytes = 0;
         self.work_stack.capacity() * size_of::<SolveFrame>()
             + self.hidden_stack.capacity() * size_of::<u32>()
             + self.flex_items.capacity() * size_of::<FlexItem>()
             + self.flex_lines.capacity() * size_of::<FlexLineRange>()
             + self.flex_unfrozen.capacity() * size_of::<u32>()
-            + (self.grid_cols.capacity() + self.grid_rows.capacity()) * size_of::<GridTrackState>()
-            + self.grid_items.capacity() * size_of::<GridItemState>()
-            + self.grid_occ.capacity() * size_of::<u64>()
-            + self.grid_baselines.capacity() * size_of::<f32>()
-            + self.grid_frozen.capacity() * size_of::<u8>()
+            + grid_bytes
             + self.oof_list.capacity() * size_of::<OofCandidate>()
-            + self.uniform_contribs.capacity() * size_of::<(u32, Rect<f32>)>()
     }
 
     #[inline]
@@ -422,21 +465,26 @@ impl SolverScratch {
             shrink_scratch_vec(&mut self.flex_items, &mut self.peak_flex_items, 64);
             shrink_scratch_vec(&mut self.flex_lines, &mut self.peak_flex_lines, 16);
             shrink_scratch_vec(&mut self.flex_unfrozen, &mut self.peak_flex_unfrozen, 32);
-            shrink_scratch_vec(&mut self.grid_cols, &mut self.peak_grid_cols, 32);
-            shrink_scratch_vec(&mut self.grid_rows, &mut self.peak_grid_rows, 32);
-            shrink_scratch_vec(&mut self.grid_items, &mut self.peak_grid_items, 64);
-            shrink_scratch_vec(&mut self.grid_occ, &mut self.peak_grid_occ, 16);
-            self.grid_baselines.clear();
-            if self.grid_baselines.capacity() > 32 {
-                self.grid_baselines.shrink_to(32);
-            }
-            self.grid_frozen.clear();
-            if self.grid_frozen.capacity() > 32 {
-                self.grid_frozen.shrink_to(32);
+            #[cfg(any(feature = "css-grid", test))]
+            {
+                shrink_scratch_vec(&mut self.grid_cols, &mut self.peak_grid_cols, 32);
+                shrink_scratch_vec(&mut self.grid_rows, &mut self.peak_grid_rows, 32);
+                shrink_scratch_vec(&mut self.grid_items, &mut self.peak_grid_items, 64);
+                shrink_scratch_vec(&mut self.grid_occ, &mut self.peak_grid_occ, 16);
+                self.grid_baselines.clear();
+                if self.grid_baselines.capacity() > 32 {
+                    self.grid_baselines.shrink_to(32);
+                }
+                self.grid_frozen.clear();
+                if self.grid_frozen.capacity() > 32 {
+                    self.grid_frozen.shrink_to(32);
+                }
+                self.uniform_contribs.clear();
+                if self.uniform_contribs.capacity() > 64 {
+                    self.uniform_contribs.shrink_to(64);
+                }
             }
             shrink_scratch_vec(&mut self.oof_list, &mut self.peak_oof, 16);
-            self.uniform_contribs.clear();
-            if self.uniform_contribs.capacity() > 64 { self.uniform_contribs.shrink_to(64); }
         }
         self.sync_gauge();
     }

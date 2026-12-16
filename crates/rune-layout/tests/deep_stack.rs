@@ -57,6 +57,7 @@ fn ten_thousand_deep_flex_tree_on_512k_stack() {
     });
 }
 
+#[cfg(all(feature = "css-grid", feature = "block-layout"))]
 #[test]
 fn deep_nested_grid_and_block_and_absolute_and_hidden_on_512k_stack() {
     run_on_small_stack("mixed-deep", || {

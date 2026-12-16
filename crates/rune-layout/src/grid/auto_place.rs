@@ -313,7 +313,16 @@ pub(super) fn collect_and_place(
     }
     let item_end = solver.store.scratch.grid_items.len();
     if any_order {
-        solver.store.scratch.grid_items[item_base..item_end].sort_by_key(|it| it.css_order);
+        let items = &mut solver.store.scratch.grid_items[item_base..item_end];
+        if !items.is_sorted_by_key(|it| it.css_order) {
+            assert!(items.len() < u32::MAX as usize);
+            let mut keys: Vec<(u64, u32)> = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| (u64::from((it.css_order as u32) ^ (1u32 << 31)), i as u32))
+                .collect();
+            sort_grid_items_by_keys(items, &mut keys);
+        }
     }
 
     let exp_cols = &exp_cols[..exp_cols.len().min(MAX_GRID_TRACKS)];
@@ -585,5 +594,30 @@ fn push_track_vec(
         dst.push(GridTrackState::track(def.min_raw(), def.max_raw()));
         let g = if i + 1 < total { gap } else { LengthPercentage::ZERO };
         dst.push(GridTrackState::gutter(g));
+    }
+}
+
+/// Reorders `items` in place according to `(key, original_index)` pairs using the shared,
+/// non-generic `ipnsort` instantiation in `crate::flex::sort_u64_u32_pairs` (keeps `rune-layout`
+/// zero-dependency and avoids monomorphizing `driftsort` over the full `GridItemState` struct).
+#[inline(never)]
+fn sort_grid_items_by_keys(items: &mut [GridItemState], keys: &mut [(u64, u32)]) {
+    debug_assert_eq!(items.len(), keys.len());
+    assert!(items.len() < u32::MAX as usize);
+    crate::flex::sort_u64_u32_pairs(keys);
+    for start in 0..keys.len() {
+        if keys[start].1 == u32::MAX {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            let src = keys[cur].1 as usize;
+            keys[cur].1 = u32::MAX;
+            if src == start {
+                break;
+            }
+            items.swap(cur, src);
+            cur = src;
+        }
     }
 }

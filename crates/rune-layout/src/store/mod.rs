@@ -17,6 +17,7 @@ mod slot;
 mod splice;
 mod tables;
 mod trim;
+#[cfg_attr(not(any(feature = "css-grid", test)), allow(dead_code))]
 pub(crate) mod uniform;
 
 pub use slot::{BoxLayout, SlotChildIter, SlotId};

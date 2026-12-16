@@ -13,6 +13,7 @@
 mod cache;
 mod flex;
 pub mod geom;
+#[cfg(any(feature = "css-grid", test))]
 mod grid;
 #[cfg(test)]
 mod layout_tests;

@@ -49,6 +49,7 @@ pub(crate) struct FlexAspectOverride {
 }
 
 /// Overridden grid-item fields for a grid child with `aspect_ratio`.
+#[cfg(any(feature = "css-grid", test))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GridAspectOverride {
     pub(crate) size: Size<Dimension>,
@@ -69,6 +70,7 @@ pub(crate) struct FlexChildSizing {
 }
 
 /// Resolved effective sizing fields for a grid child.
+#[cfg(any(feature = "css-grid", test))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GridChildSizing {
     pub(crate) size: Size<Dimension>,
@@ -451,6 +453,7 @@ pub(crate) fn flex_child_aspect_override(
     }
 }
 
+#[cfg(any(feature = "css-grid", test))]
 pub(crate) fn resolve_grid_child_sizing(child_style: &LayoutStyle) -> GridChildSizing {
     if let Some(ov) = grid_child_aspect_override(child_style) {
         GridChildSizing {
@@ -469,6 +472,7 @@ pub(crate) fn resolve_grid_child_sizing(child_style: &LayoutStyle) -> GridChildS
     }
 }
 
+#[cfg(any(feature = "css-grid", test))]
 pub(crate) fn grid_child_aspect_override(child_style: &LayoutStyle) -> Option<GridAspectOverride> {
     let ratio = child_style.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0)?;
     if child_style.position().is_out_of_flow()
@@ -544,6 +548,7 @@ pub(crate) fn grid_child_aspect_override(child_style: &LayoutStyle) -> Option<Gr
     })
 }
 
+#[cfg(any(feature = "css-grid", test))]
 #[inline]
 fn tighten_lpa(target: &mut LengthPercentageAuto, transferred: f32, is_max: bool) -> bool {
     if !transferred.is_finite() {
