@@ -59,6 +59,120 @@ pub(super) fn collect_space_structs(
     out
 }
 
+pub(super) fn resolve_ptr_type(
+    ctx: &CheckCtx,
+    args: &[TemplateArg],
+    span: Span,
+) -> Result<Type, WgslError> {
+    if !matches!(args.len(), 2 | 3) {
+        return Err(WgslError::at(span, "ptr expects 2 or 3 template arguments"));
+    }
+    let space = match args.first() {
+        Some(TemplateArg::Type(TypeExpr::Named(s))) => match s.as_str() {
+            "function" => AddressSpace::Function,
+            "private" => AddressSpace::Private,
+            "workgroup" => AddressSpace::Workgroup,
+            "uniform" => AddressSpace::Uniform,
+            "storage" => AddressSpace::Storage,
+            other => return Err(WgslError::at(span, format!("invalid ptr address space '{other}'"))),
+        },
+        _ => return Err(WgslError::at(span, "ptr requires an address space")),
+    };
+    let explicit = match args.get(2) {
+        Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read" => Some(AccessMode::Read),
+        Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read_write" => {
+            Some(AccessMode::ReadWrite)
+        }
+        Some(_) => return Err(WgslError::at(span, "invalid ptr access mode")),
+        None => None,
+    };
+    let access = match (space, explicit) {
+        (
+            AddressSpace::Function | AddressSpace::Private | AddressSpace::Workgroup,
+            None | Some(AccessMode::ReadWrite),
+        )
+        | (AddressSpace::Storage, Some(AccessMode::ReadWrite)) => AccessMode::ReadWrite,
+        (AddressSpace::Uniform | AddressSpace::Storage, None | Some(AccessMode::Read)) => {
+            AccessMode::Read
+        }
+        _ => return Err(WgslError::at(span, "invalid ptr access mode for address space")),
+    };
+    let Some(TemplateArg::Type(t)) = args.get(1) else {
+        return Err(WgslError::at(span, "ptr requires a pointee type"));
+    };
+    let inner = ctx.resolve_type_with_uniform(t, span, space == AddressSpace::Uniform)?;
+    if matches!(inner, Type::Ptr { .. }) {
+        return Err(WgslError::at(span, "pointer-to-pointer types are not allowed"));
+    }
+    Ok(Type::Ptr { space, inner: Box::new(inner), access })
+}
+
+pub(super) fn check_member_ty(
+    ctx: &CheckCtx,
+    base_ty: &Type,
+    field: &str,
+    span: Span,
+) -> Result<Type, WgslError> {
+    let mut cur = base_ty;
+    while let Type::Ptr { inner, .. } = cur {
+        cur = inner;
+    }
+    match cur {
+        Type::Struct(sn) => {
+            let sl = ctx.structs.get(sn).ok_or_else(|| {
+                WgslError::at(span, format!("unknown struct '{sn}'"))
+            })?;
+            sl.fields
+                .iter()
+                .find(|f| f.name == field)
+                .map(|f| f.ty.clone())
+                .ok_or_else(|| {
+                    WgslError::at(span, format!("unknown field '{field}' on struct '{sn}'"))
+                })
+        }
+        Type::Vec(vec_len, s) => {
+            let n = field.len();
+            let valid_xyzw = field.bytes().all(|c| matches!(c, b'x' | b'y' | b'z' | b'w'));
+            let valid_rgba = field.bytes().all(|c| matches!(c, b'r' | b'g' | b'b' | b'a'));
+            if n == 0 || n > 4 || (!valid_xyzw && !valid_rgba) {
+                return Err(WgslError::at(span, format!("invalid vector swizzle '.{field}'")));
+            }
+            for c in field.bytes() {
+                let idx = match c {
+                    b'x' | b'r' => 0u8,
+                    b'y' | b'g' => 1,
+                    b'z' | b'b' => 2,
+                    _ => 3,
+                };
+                if idx >= *vec_len {
+                    return Err(WgslError::at(
+                        span,
+                        format!("swizzle '.{field}' component out of range for vec{vec_len}"),
+                    ));
+                }
+            }
+            Ok(if n == 1 { Type::Scalar(*s) } else { Type::Vec(n as u8, *s) })
+        }
+        other => Err(WgslError::at(
+            span,
+            format!("cannot access member '.{field}' on {other:?}"),
+        )),
+    }
+}
+
+pub(super) fn index_result_ty(bt: Type) -> Type {
+    let inner = match bt {
+        Type::Ptr { inner, .. } => *inner,
+        other => other,
+    };
+    match inner {
+        Type::Array { elem, .. } => *elem,
+        Type::Vec(_, s) => Type::Scalar(s),
+        Type::Mat(_, r, s) => Type::Vec(r, s),
+        _ => Type::Scalar(Scalar::F32),
+    }
+}
+
 pub(super) fn apply_uniform_array_stride(ty: Type) -> Result<Type, WgslError> {
     match ty {
         Type::Array { elem, len, stride } => Ok(Type::Array {

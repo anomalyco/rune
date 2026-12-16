@@ -497,3 +497,70 @@ fn incr_decr_validates_vector_swizzle_bounds() {
     let ok = "@compute @workgroup_size(1) fn f() { var v = vec2i(1, 2); var u = 0u; var i = 0i; v.x++; v.y--; u++; i--; }";
     parse_and_validate(ok).expect("writable scalar integer incr/decr must validate");
 }
+
+#[test]
+fn ptr_addr_of_and_incr_decr_enforce_writability() {
+    let bad_bodies = [
+        "let c = 1i; let p = &c; (*p)++;",
+        "let c = 1i; let _p = &c;",
+        "const K = 1i; let _p = &K;",
+        "let _p = &1i;",
+        "var v = vec2i(1, 2); let _p = &v.x;",
+    ];
+    for body in bad_bodies {
+        let src = format!("@compute @workgroup_size(1) fn f() {{ {body} }}");
+        assert!(parse_and_validate(&src).is_err(), "expected error for `{body}`");
+    }
+    let bad_modules = [
+        ("param addr-of", "fn f(a: i32) { let _p = &a; }"),
+        (
+            "uniform ptr incr",
+            "struct U { field: i32 } @group(0) @binding(0) var<uniform> u: U; @compute @workgroup_size(1) fn f() { let p = &u.field; (*p)++; }",
+        ),
+        (
+            "storage read ptr incr",
+            "@group(0) @binding(0) var<storage, read> s: i32; @compute @workgroup_size(1) fn f() { let p = &s; (*p)++; }",
+        ),
+        (
+            "storage default ptr assign",
+            "@group(0) @binding(0) var<storage> s: i32; @compute @workgroup_size(1) fn f() { let p = &s; (*p) = 2i; }",
+        ),
+        ("ptr<storage, i32, read> param", "fn f(p: ptr<storage, i32, read>) { (*p)++; }"),
+        ("ptr<storage, i32> param", "fn f(p: ptr<storage, i32>) { (*p)++; }"),
+        ("ptr<uniform, i32> param", "fn f(p: ptr<uniform, i32>) { (*p)++; }"),
+        (
+            "read-to-rw ptr upgrade",
+            "@group(0) @binding(0) var<storage, read> s: i32; @compute @workgroup_size(1) fn f() { let p: ptr<storage, i32, read_write> = &s; (*p)++; }",
+        ),
+    ];
+    for (label, src) in bad_modules {
+        assert!(parse_and_validate(src).is_err(), "expected error for `{label}`");
+    }
+    let ok_src = r#"
+struct U { field: i32 }
+var<private> g: i32;
+var<workgroup> w: i32;
+@group(0) @binding(0) var<storage, read_write> rw: i32;
+@group(0) @binding(1) var<uniform> u: U;
+@group(0) @binding(2) var<storage, read> ro: i32;
+@compute @workgroup_size(1)
+fn f() {
+    var x = 1i;
+    let p = &x;
+    (*p)++;
+    let p_ann: ptr<function, i32> = &x;
+    (*p_ann)--;
+    let pg = &g;
+    (*pg)++;
+    let pw = &w;
+    (*pw)++;
+    let prw = &rw;
+    (*prw)++;
+    let pu = &u.field;
+    let _r = *pu;
+    let pro = &ro;
+    let _s = *pro;
+}
+"#;
+    parse_and_validate(ok_src).expect("writable ptr incr/decr and read-only ptr reads must validate");
+}

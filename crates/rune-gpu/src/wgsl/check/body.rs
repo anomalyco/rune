@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use super::matrix::{
-    assign_to_bin, check_binary_type, resolve_const_types, validate_call_graph,
-    validate_mat_ctor_args,
+    assign_to_bin, check_binary_type, check_member_ty, index_result_ty, resolve_const_types,
+    validate_call_graph, validate_mat_ctor_args,
 };
 use super::{CheckCtx, Scalar, Type, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::ast::*;
@@ -17,7 +17,7 @@ use crate::wgsl::{WgslError, WgslStage};
 #[derive(Clone, Debug)]
 pub(super) struct Binding {
     ty: Type,
-    mutable: bool,
+    view: Option<(AddressSpace, AccessMode)>,
 }
 
 #[derive(Clone)]
@@ -46,9 +46,15 @@ pub(super) fn validate_all_bodies(
 
     let mut global_bindings: HashMap<&str, Binding> = HashMap::new();
     for g in globals {
-        let mutable = matches!(g.space, AddressSpace::Private | AddressSpace::Workgroup)
-            || (g.space == AddressSpace::Storage && g.access == Some(AccessMode::ReadWrite));
-        global_bindings.insert(&g.name, Binding { ty: g.ty.clone(), mutable });
+        let view = match g.space {
+            AddressSpace::Private | AddressSpace::Workgroup => {
+                Some((g.space, AccessMode::ReadWrite))
+            }
+            AddressSpace::Storage => Some((g.space, g.access.unwrap_or(AccessMode::Read))),
+            AddressSpace::Uniform => Some((g.space, AccessMode::Read)),
+            AddressSpace::Function | AddressSpace::Immediate | AddressSpace::Handle => None,
+        };
+        global_bindings.insert(&g.name, Binding { ty: g.ty.clone(), view });
     }
     let const_types = resolve_const_types(ast, ctx, &fn_sigs, &global_bindings)?;
     validate_call_graph(&ast.functions)?;
@@ -64,7 +70,7 @@ pub(super) fn validate_all_bodies(
         let mut scope = HashMap::new();
         for p in &f.params {
             let pt = ctx.resolve_type(&p.ty, p.span)?;
-            scope.insert(p.name.clone(), Binding { ty: pt, mutable: false });
+            scope.insert(p.name.clone(), Binding { ty: pt, view: None });
         }
         let mut bc = BodyChecker {
             ctx,
@@ -123,7 +129,7 @@ impl<'a> BodyChecker<'a> {
             return Some(g.clone());
         }
         if let Some(ty) = self.const_types.get(name) {
-            return Some(Binding { ty: ty.clone(), mutable: false });
+            return Some(Binding { ty: ty.clone(), view: None });
         }
         None
     }
@@ -161,7 +167,7 @@ impl<'a> BodyChecker<'a> {
                     }
                     None => init_ty,
                 };
-                self.insert_local(name.clone(), Binding { ty: final_ty, mutable: false });
+                self.insert_local(name.clone(), Binding { ty: final_ty, view: None });
                 Ok(())
             }
             Stmt::Var { name, ty, init, span } => {
@@ -189,12 +195,17 @@ impl<'a> BodyChecker<'a> {
                         ));
                     }
                 };
-                self.insert_local(name.clone(), Binding { ty: final_ty, mutable: true });
+                self.insert_local(
+                    name.clone(),
+                    Binding {
+                        ty: final_ty,
+                        view: Some((AddressSpace::Function, AccessMode::ReadWrite)),
+                    },
+                );
                 Ok(())
             }
             Stmt::Assign { lhs, op, rhs, span } => {
-                self.check_lvalue_mutable(lhs, *span)?;
-                let lhs_ty = self.check_expr(lhs, *span)?;
+                let lhs_ty = self.check_lvalue_mutable(lhs, *span)?;
                 let rhs_ty = self.check_expr(rhs, *span)?;
                 if *op == AssignOp::Assign {
                     if !types_compatible_with_expr(&lhs_ty, &rhs_ty, rhs) {
@@ -219,11 +230,8 @@ impl<'a> BodyChecker<'a> {
                 Ok(())
             }
             Stmt::IncrDecr { lhs, span, .. } => {
-                self.check_lvalue_mutable(lhs, *span)?;
-                let lhs_ty = self.check_expr(lhs, *span)?;
-                if !matches!(lhs_ty, Type::Scalar(Scalar::I32 | Scalar::U32))
-                    || !self.is_scalar_ref_place(lhs, *span)?
-                {
+                let lhs_ty = self.check_lvalue_mutable(lhs, *span)?;
+                if !matches!(lhs_ty, Type::Scalar(Scalar::I32 | Scalar::U32)) {
                     return Err(WgslError::at(
                         *span,
                         format!("increment/decrement target must be writable i32 or u32, got {lhs_ty:?}"),
@@ -351,57 +359,59 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    fn check_lvalue_mutable(&self, expr: &Expr, span: Span) -> Result<(), WgslError> {
-        match expr {
-            Expr::Ident(name) => {
-                let Some(b) = self.lookup(name) else {
-                    return Err(WgslError::at(span, format!("undefined identifier '{name}'")));
-                };
-                if !b.mutable {
-                    return Err(WgslError::at(
-                        span,
-                        format!("cannot assign to immutable binding '{name}'"),
-                    ));
-                }
-                Ok(())
-            }
-            Expr::Member { base, .. } => self.check_lvalue_mutable(base, span),
-            Expr::Index { base, index } => {
-                self.check_lvalue_mutable(base, span)?;
-                let _ = self.check_expr(index, span)?;
-                Ok(())
-            }
-            Expr::Unary { op: UnOp::Deref, expr } => {
-                let _ = self.check_expr(expr, span)?;
-                Ok(())
-            }
-            _ => Err(WgslError::at(span, "invalid assignment target")),
+    fn check_lvalue_mutable(&self, expr: &Expr, span: Span) -> Result<Type, WgslError> {
+        let (ty, view) = self.eval_place(expr, span, true)?;
+        match view {
+            Some((_, AccessMode::ReadWrite)) => Ok(ty),
+            Some(_) => Err(WgslError::at(span, "cannot assign to read-only reference")),
+            None => Err(WgslError::at(span, "cannot assign to immutable or non-reference target")),
         }
     }
 
-    fn is_scalar_ref_place(&self, expr: &Expr, span: Span) -> Result<bool, WgslError> {
+    fn eval_place(
+        &self,
+        expr: &Expr,
+        span: Span,
+        allow_vec_elem: bool,
+    ) -> Result<(Type, Option<(AddressSpace, AccessMode)>), WgslError> {
         match expr {
-            Expr::Ident(_) => Ok(true),
-            Expr::Index { base, .. } => self.is_scalar_ref_place(base, span),
-            Expr::Member { base, field } => {
-                if !self.is_scalar_ref_place(base, span)? {
-                    return Ok(false);
-                }
-                let bt = self.check_expr(base, span)?;
-                let mut cur = &bt;
-                while let Type::Ptr(inner) = cur {
-                    cur = inner;
-                }
-                Ok(!matches!(cur, Type::Vec(_, _)) || field.len() == 1)
-            }
-            Expr::Unary { op: UnOp::Deref, expr } => match expr.as_ref() {
-                Expr::Unary { op: UnOp::AddrOf, expr: inner } => {
-                    self.check_lvalue_mutable(inner, span)?;
-                    self.is_scalar_ref_place(inner, span)
-                }
-                other => Ok(matches!(self.check_expr(other, span)?, Type::Ptr(_))),
+            Expr::Ident(name) => self
+                .lookup(name)
+                .map(|b| (b.ty, b.view))
+                .ok_or_else(|| WgslError::at(span, format!("undefined identifier '{name}'"))),
+            Expr::Unary { op: UnOp::Deref, expr } => match self.check_expr(expr, span)? {
+                Type::Ptr { space, inner, access } => Ok((*inner, Some((space, access)))),
+                other => Ok((other, None)),
             },
-            _ => Ok(false),
+            Expr::Member { base, field } => {
+                let (bt, bv) = self.eval_place(base, span, allow_vec_elem)?;
+                let (deref, view) = match bt {
+                    Type::Ptr { space, inner, access } => (*inner, Some((space, access))),
+                    other => (other, bv),
+                };
+                let ty = check_member_ty(self.ctx, &deref, field, span)?;
+                let out = match deref {
+                    Type::Struct(_) => view,
+                    Type::Vec(_, _) if allow_vec_elem && field.len() == 1 => view,
+                    _ => None,
+                };
+                Ok((ty, out))
+            }
+            Expr::Index { base, index } => {
+                let (bt, bv) = self.eval_place(base, span, allow_vec_elem)?;
+                let _ = self.check_expr(index, span)?;
+                let (deref, view) = match bt {
+                    Type::Ptr { space, inner, access } => (*inner, Some((space, access))),
+                    other => (other, bv),
+                };
+                let out = match &deref {
+                    Type::Array { .. } | Type::Mat(..) => view,
+                    Type::Vec(_, _) if allow_vec_elem => view,
+                    _ => None,
+                };
+                Ok((index_result_ty(deref), out))
+            }
+            _ => Ok((self.check_expr(expr, span)?, None)),
         }
     }
 
@@ -418,17 +428,21 @@ impl<'a> BodyChecker<'a> {
                 }
                 Err(WgslError::at(span, format!("undefined identifier '{name}'")))
             }
-            Expr::Unary { op, expr } => {
-                let t = self.check_expr(expr, span)?;
-                match op {
-                    UnOp::AddrOf => Ok(Type::Ptr(Box::new(t))),
-                    UnOp::Deref => match t {
-                        Type::Ptr(inner) => Ok(*inner),
-                        other => Ok(other),
-                    },
-                    _ => Ok(t),
+            Expr::Unary { op: UnOp::AddrOf, expr } => {
+                let (t, view) = self.eval_place(expr, span, false)?;
+                let Some((space, access)) = view else {
+                    return Err(WgslError::at(span, "cannot take address of non-reference expression"));
+                };
+                if matches!(t, Type::Ptr { .. }) {
+                    return Err(WgslError::at(span, "cannot take address of pointer"));
                 }
+                Ok(Type::Ptr { space, inner: Box::new(t), access })
             }
+            Expr::Unary { op: UnOp::Deref, expr } => match self.check_expr(expr, span)? {
+                Type::Ptr { inner, .. } => Ok(*inner),
+                other => Ok(other),
+            },
+            Expr::Unary { expr, .. } => self.check_expr(expr, span),
             Expr::Binary { op, left, right } => {
                 let lt = self.check_expr(left, span)?;
                 let rt = self.check_expr(right, span)?;
@@ -436,61 +450,12 @@ impl<'a> BodyChecker<'a> {
             }
             Expr::Member { base, field } => {
                 let bt = self.check_expr(base, span)?;
-                let mut cur = &bt;
-                while let Type::Ptr(inner) = cur {
-                    cur = inner;
-                }
-                match cur {
-                    Type::Struct(sn) => {
-                        let sl = self.ctx.structs.get(sn).ok_or_else(|| {
-                            WgslError::at(span, format!("unknown struct '{sn}'"))
-                        })?;
-                        sl.fields
-                            .iter()
-                            .find(|f| f.name == *field)
-                            .map(|f| f.ty.clone())
-                            .ok_or_else(|| {
-                                WgslError::at(span, format!("unknown field '{field}' on struct '{sn}'"))
-                            })
-                    }
-                    Type::Vec(vec_len, s) => {
-                        let n = field.len();
-                        let valid_xyzw = field.bytes().all(|c| matches!(c, b'x' | b'y' | b'z' | b'w'));
-                        let valid_rgba = field.bytes().all(|c| matches!(c, b'r' | b'g' | b'b' | b'a'));
-                        if n == 0 || n > 4 || (!valid_xyzw && !valid_rgba) {
-                            return Err(WgslError::at(span, format!("invalid vector swizzle '.{field}'")));
-                        }
-                        for c in field.bytes() {
-                            let idx = match c {
-                                b'x' | b'r' => 0u8,
-                                b'y' | b'g' => 1,
-                                b'z' | b'b' => 2,
-                                _ => 3,
-                            };
-                            if idx >= *vec_len {
-                                return Err(WgslError::at(
-                                    span,
-                                    format!("swizzle '.{field}' component out of range for vec{vec_len}"),
-                                ));
-                            }
-                        }
-                        Ok(if n == 1 { Type::Scalar(*s) } else { Type::Vec(n as u8, *s) })
-                    }
-                    other => Err(WgslError::at(
-                        span,
-                        format!("cannot access member '.{field}' on {other:?}"),
-                    )),
-                }
+                check_member_ty(self.ctx, &bt, field, span)
             }
             Expr::Index { base, index } => {
                 let bt = self.check_expr(base, span)?;
                 let _ = self.check_expr(index, span)?;
-                Ok(match bt {
-                    Type::Array { elem, .. } => *elem,
-                    Type::Vec(_, s) => Type::Scalar(s),
-                    Type::Mat(_, r, s) => Type::Vec(r, s),
-                    _ => Type::Scalar(Scalar::F32),
-                })
+                Ok(index_result_ty(bt))
             }
             Expr::Call { callee, template_args, args } => {
                 let mut arg_tys = Vec::with_capacity(args.len());
@@ -790,7 +755,6 @@ pub(super) fn types_compatible_with_expr(expected: &Type, got: &Type, expr: &Exp
         }
         (Type::Array { elem: e1, len: l1, .. }, Type::Array { elem: e2, len: l2, stride: 0 })
             if e1 == e2 && l1 == l2 => true,
-        (Type::Ptr(a), Type::Ptr(b)) => a == b,
         _ => false,
     }
 }

@@ -56,7 +56,11 @@ pub enum Type {
     TextureExternal,
     Sampler,
     SamplerComparison,
-    Ptr(Box<Type>),
+    Ptr {
+        space: AddressSpace,
+        inner: Box<Type>,
+        access: AccessMode,
+    },
 }
 
 /// Evaluated compile-time constant scalar value.
@@ -607,7 +611,12 @@ impl CheckCtx {
         self.resolve_type_with_uniform(expr, span, false)
     }
 
-    fn resolve_type_with_uniform(&self, expr: &TypeExpr, span: Span, in_uniform: bool) -> Result<Type, WgslError> {
+    pub(super) fn resolve_type_with_uniform(
+        &self,
+        expr: &TypeExpr,
+        span: Span,
+        in_uniform: bool,
+    ) -> Result<Type, WgslError> {
         match expr {
             TypeExpr::Named(name) => {
                 if let Some(aliased) = self.aliases.get(name) {
@@ -725,13 +734,7 @@ impl CheckCtx {
                     };
                     Ok(Type::TextureStorage2d { format, access })
                 }
-                "ptr" => {
-                    let inner = match args.get(1) {
-                        Some(TemplateArg::Type(t)) => self.resolve_type(t, span)?,
-                        _ => Type::Scalar(Scalar::F32),
-                    };
-                    Ok(Type::Ptr(Box::new(inner)))
-                }
+                "ptr" => matrix::resolve_ptr_type(self, args, span),
                 _ => Err(WgslError::at(span, format!("unknown template type '{name}'"))),
             },
         }
