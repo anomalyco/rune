@@ -156,19 +156,27 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     let png_feature = feature_list(&rune_manifest, "png").expect("rune manifest must declare a png feature");
-    for forwarded in ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"] {
+    for forwarded in ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs"] {
         assert!(
             png_feature.contains(&forwarded),
             "rune png feature must forward {forwarded}, got {png_feature:?}"
         );
     }
     assert!(
+        !png_feature.contains(&"dep:png"),
+        "rune png feature must not pull in dep:png, got {png_feature:?}"
+    );
+    assert!(
         !png_feature.contains(&"dep:image"),
         "rune png feature must not pull in dep:image, got {png_feature:?}"
     );
     assert!(
-        rune_manifest.contains(r#"png = { workspace = true, optional = true }"#),
-        "rune wasm32 png dependency must be optional"
+        rune_manifest.contains(r#"rune-codecs = { workspace = true, default-features = false, optional = true }"#),
+        "rune rune-codecs dependency must be optional and no_std"
+    );
+    assert!(
+        !rune_manifest.lines().any(|l| l.trim_start().starts_with("png = {")),
+        "rune must not depend on the external png crate"
     );
 
     let image_jxl = feature_list(&image_manifest, "jxl").expect("rune-image manifest must declare a jxl feature");

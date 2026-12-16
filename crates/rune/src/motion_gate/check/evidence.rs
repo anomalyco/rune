@@ -218,15 +218,13 @@ impl SheetImage {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let mut enc = png::Encoder::new(file, self.width, self.height);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        let mut writer = enc.write_header().map_err(std::io::Error::other)?;
-        writer.write_image_data(&self.data).map_err(std::io::Error::other)?;
-        writer.finish().map_err(std::io::Error::other)?;
-        Ok(())
+        let opts = rune_codecs::png::EncodeOptions {
+            srgb: Some(rune_codecs::png::SrgbIntent::Perceptual),
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_rgb8_with_options(self.width, self.height, &self.data, &opts)
+            .map_err(std::io::Error::other)?;
+        std::fs::write(path, bytes)
     }
 }
 

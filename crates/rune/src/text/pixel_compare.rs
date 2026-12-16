@@ -360,18 +360,14 @@ impl Image {
     }
 
     pub fn read_png(path: &Path) -> Result<Image, String> {
-        let file = std::fs::File::open(path).map_err(|e| path_error(path, &e))?;
-        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-        let mut buf = vec![0; reader.output_buffer_size().ok_or("png too large")?];
-        let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
-        let channels = info.color_type.samples();
-        let rgb = buf[..info.buffer_size()]
-            .chunks_exact(channels)
-            .flat_map(|p| if channels >= 3 { [p[0], p[1], p[2]] } else { [p[0]; 3] })
-            .collect();
-        Ok(Image { width: info.width, height: info.height, rgb })
+        let bytes = std::fs::read(path).map_err(|e| path_error(path, &e))?;
+        let decoded = rune_codecs::png::decode_rgba8(&bytes, rune_codecs::DecodeLimits::default())
+            .map_err(|e| e.to_string())?;
+        let mut rgb = Vec::with_capacity((decoded.pixels.len() / 4) * 3);
+        for &[r, g, b, _] in decoded.pixels.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+        Ok(Image { width: decoded.info.width, height: decoded.info.height, rgb })
     }
 
     pub fn write_png(&self, path: &Path) -> std::io::Result<()> {
@@ -381,14 +377,15 @@ impl Image {
 
     /// The green channel as a greyscale PNG, compressed hard: how the reference sheets are kept.
     pub fn write_green_png(&self, path: &Path) -> Result<(), String> {
-        let file = std::fs::File::create(path).map_err(|e| path_error(path, &e))?;
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), self.width, self.height);
-        enc.set_color(png::ColorType::Grayscale);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::High);
-        enc.set_filter(png::Filter::Adaptive);
         let green: Vec<u8> = self.rgb.as_chunks::<3>().0.iter().map(|p| p[1]).collect();
-        enc.write_header().and_then(|mut w| w.write_image_data(&green)).map_err(|e| e.to_string())
+        let opts = rune_codecs::png::EncodeOptions {
+            compression: 9,
+            filter: rune_codecs::png::FilterStrategy::Adaptive,
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_gray8_with_options(self.width, self.height, &green, &opts)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(path, bytes).map_err(|e| path_error(path, &e))
     }
 }
 

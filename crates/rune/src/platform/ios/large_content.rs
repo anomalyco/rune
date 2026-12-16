@@ -100,15 +100,11 @@ pub(crate) fn encode_icon_png(icon: &IconSource, scale: f32) -> Option<(Vec<u8>,
     }
     #[cfg(feature = "png")]
     let out = {
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, px, px);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fastest);
-        let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(&rgba).ok()?;
-        writer.finish().ok()?;
-        out
+        let opts = rune_codecs::png::EncodeOptions {
+            compression: 1,
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        rune_codecs::png::encode_rgba8_with_options(px, px, &rgba, &opts).ok()?
     };
     #[cfg(not(feature = "png"))]
     let out = rune_transfer::drag_out::encode_png_stored(px, px, &rgba)?;

@@ -443,7 +443,7 @@ fn backdrop_error(path: &Path, detail: &dyn std::fmt::Display) -> String {
 /// The backdrop scaled to cover `size` pixels, centred and cropped, as opaque sRGB RGBA.
 #[cfg(feature = "png")]
 pub(super) fn fit_backdrop(path: &Path, (w, h): (u32, u32)) -> Result<Vec<u8>, String> {
-    use std::io::{BufReader, Read as _, Seek as _};
+    use std::io::Read as _;
     const HEADER_PROBE_BYTES: u64 = 256 * 1024;
     if w == 0 || h == 0 {
         return Err(backdrop_error(path, &"empty backdrop output size"));
@@ -459,13 +459,22 @@ pub(super) fn fit_backdrop(path: &Path, (w, h): (u32, u32)) -> Result<Vec<u8>, S
         .with_max_source_pixels(u64::MAX)
         .with_max_source_alloc(u64::MAX);
     let info = crate::image::probe_raster(&header, probe_limits).map_err(|e| backdrop_error(path, &e))?;
-    drop(header);
     let [iw, ih] = info.encoded_size;
     if iw.max(ih) > MAX_BACKDROP {
         return Err(backdrop_error(path, &format_args!("{iw}x{ih} pixels; a backdrop is at most {MAX_BACKDROP} pixels a side")));
     }
-    file.rewind().map_err(|e| backdrop_error(path, &e))?;
-    let (iw, ih, rgba) = decode_backdrop_png(BufReader::new(file), iw, ih).map_err(|e| backdrop_error(path, &e))?;
+    let max_bytes = u64::from(iw)
+        .saturating_mul(u64::from(ih))
+        .saturating_mul(8)
+        .saturating_add(1024 * 1024);
+    let remaining = max_bytes.saturating_sub(header.len() as u64);
+    file.take(remaining.saturating_add(1))
+        .read_to_end(&mut header)
+        .map_err(|e| backdrop_error(path, &e))?;
+    if (header.len() as u64) > max_bytes {
+        return Err(backdrop_error(path, &"PNG exceeds available memory"));
+    }
+    let (iw, ih, rgba) = decode_backdrop_png(&header, max_bytes).map_err(|e| backdrop_error(path, &e))?;
     // The centred part of the source with the output's aspect, then scaled to the output.
     let (cw, ch) = if u64::from(iw) * u64::from(h) > u64::from(ih) * u64::from(w) {
         (((f64::from(ih) * f64::from(w) / f64::from(h)).round() as u32).clamp(1, iw), ih)
@@ -508,104 +517,24 @@ pub(super) fn fit_backdrop(path: &Path, (w, h): (u32, u32)) -> Result<Vec<u8>, S
 }
 
 /// Decodes a PNG backdrop up to [`MAX_BACKDROP`] pixels on a side into straight-alpha RGBA8
-/// directly through `png::Decoder`, without capping valid `<= MAX_BACKDROP × MAX_BACKDROP`
-/// bitmaps at `rune_image`'s 256 MiB texture-atlas limit.
+/// directly through `rune_codecs::png::decode_rgba8`, without capping valid
+/// `<= MAX_BACKDROP × MAX_BACKDROP` bitmaps at `rune_image`'s 256 MiB texture-atlas limit.
 #[cfg(feature = "png")]
-fn decode_backdrop_png(
-    stream: impl std::io::BufRead + std::io::Seek,
-    probed_w: u32,
-    probed_h: u32,
-) -> Result<(u32, u32, Vec<u8>), String> {
-    let max_bytes = u64::from(probed_w)
-        .saturating_mul(u64::from(probed_h))
-        .saturating_mul(8)
-        .saturating_add(1024 * 1024);
-    let png_limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-    let mut decoder = png::Decoder::new_with_limits(stream, png::Limits { bytes: png_limit });
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_transformations(png::Transformations::EXPAND);
-    let info = decoder.read_header_info().map_err(|e| e.to_string())?;
-    let (w, h) = (info.width, info.height);
+fn decode_backdrop_png(bytes: &[u8], max_bytes: u64) -> Result<(u32, u32, Vec<u8>), String> {
+    let header = rune_codecs::png::read_header(bytes).map_err(|e| e.to_string())?;
+    let (w, h) = (header.width, header.height);
     if w == 0 || h == 0 || w.max(h) > MAX_BACKDROP {
         return Err(format!("{w}x{h} pixels; a backdrop is at most {MAX_BACKDROP} pixels a side"));
     }
-    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let (color_type, bit_depth) = reader.output_color_type();
-    let raw_size = reader.output_buffer_size().ok_or_else(|| "PNG buffer size overflow".to_owned())?;
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(raw_size).map_err(|_| "PNG exceeds available memory".to_owned())?;
-    raw.resize(raw_size, 0);
-    let frame = reader.next_frame(&mut raw).map_err(|e| e.to_string())?;
-    raw.truncate(frame.buffer_size());
-
-    let round16 = |hi: u8, lo: u8| ((u32::from(u16::from_be_bytes([hi, lo])) + 128) / 257) as u8;
-    let out_len = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| "PNG RGBA size overflow".to_owned())?;
-    let rgba = match (color_type, bit_depth) {
-        (png::ColorType::Rgba, png::BitDepth::Eight) => raw,
-        (png::ColorType::Rgb, png::BitDepth::Eight) => {
-            let mut out = Vec::new();
-            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
-            for &[r, g, b] in raw.as_chunks::<3>().0 {
-                out.extend_from_slice(&[r, g, b, 255]);
-            }
-            out
-        }
-        (png::ColorType::Grayscale, png::BitDepth::Eight) => {
-            let mut out = Vec::new();
-            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
-            for &g in &raw {
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-            out
-        }
-        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
-            let mut out = Vec::new();
-            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
-            for &[g, a] in raw.as_chunks::<2>().0 {
-                out.extend_from_slice(&[g, g, g, a]);
-            }
-            out
-        }
-        (png::ColorType::Rgba, png::BitDepth::Sixteen) => {
-            let mut out = Vec::new();
-            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
-            for &[rh, rl, gh, gl, bh, bl, ah, al] in raw.as_chunks::<8>().0 {
-                out.extend_from_slice(&[round16(rh, rl), round16(gh, gl), round16(bh, bl), round16(ah, al)]);
-            }
-            out
-        }
-        (png::ColorType::Rgb, png::BitDepth::Sixteen) => {
-            let mut out = Vec::new();
-            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
-            for &[rh, rl, gh, gl, bh, bl] in raw.as_chunks::<6>().0 {
-                out.extend_from_slice(&[round16(rh, rl), round16(gh, gl), round16(bh, bl), 255]);
-            }
-            out
-        }
-        (png::ColorType::Grayscale, png::BitDepth::Sixteen) => {
-            let mut out = Vec::new();
-            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
-            for &[gh, gl] in raw.as_chunks::<2>().0 {
-                let g = round16(gh, gl);
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-            out
-        }
-        (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => {
-            let mut out = Vec::new();
-            out.try_reserve_exact(out_len).map_err(|_| "PNG exceeds available memory".to_owned())?;
-            for &[gh, gl, ah, al] in raw.as_chunks::<4>().0 {
-                let g = round16(gh, gl);
-                out.extend_from_slice(&[g, g, g, round16(ah, al)]);
-            }
-            out
-        }
-        _ => return Err(format!("unsupported PNG color format ({color_type:?}, {bit_depth:?})")),
-    };
-    Ok((w, h, rgba))
+    let png_limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let limits = rune_codecs::DecodeLimits::new(
+        MAX_BACKDROP,
+        MAX_BACKDROP,
+        u64::from(MAX_BACKDROP) * u64::from(MAX_BACKDROP),
+        png_limit,
+    );
+    let decoded = rune_codecs::png::decode_rgba8(bytes, limits).map_err(|e| e.to_string())?;
+    Ok((w, h, decoded.pixels))
 }
 
 /// Keys cubic Catmull–Rom kernel (`B = 0, C = 0.5`, support radius `2.0`).

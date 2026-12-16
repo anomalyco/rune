@@ -382,20 +382,22 @@ pub(crate) fn write_png_rgba16le(
             be.push(ch[1]);
             be.push(ch[0]);
         }
-        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let mut enc = png::Encoder::new(file, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Sixteen);
-        let cicp = hdr_png_cicp(color);
-        if cicp.is_none() {
-            enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        }
-        let mut w = enc.write_header().map_err(std::io::Error::other)?;
-        if let Some(cicp) = cicp {
-            w.write_chunk(png::chunk::cICP, &cicp).map_err(std::io::Error::other)?;
-        }
-        w.write_image_data(&be).map_err(std::io::Error::other)?;
-        Ok(())
+        let cicp = hdr_png_cicp(color).map(|[color_primaries, transfer_characteristics, matrix_coefficients, full_range]| {
+            rune_codecs::png::Cicp {
+                color_primaries,
+                transfer_characteristics,
+                matrix_coefficients,
+                video_full_range: full_range != 0,
+            }
+        });
+        let opts = rune_codecs::png::EncodeOptions {
+            srgb: cicp.is_none().then_some(rune_codecs::png::SrgbIntent::Perceptual),
+            cicp,
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_rgba16_with_options(width, height, &be, &opts)
+            .map_err(std::io::Error::other)?;
+        std::fs::write(path, bytes)
     }
     #[cfg(not(feature = "png"))]
     {
