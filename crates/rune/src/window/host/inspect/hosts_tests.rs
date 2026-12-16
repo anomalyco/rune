@@ -402,3 +402,103 @@ fn live_inspect_offscreen_fallback_advances_or_disarms_without_busy_loop() {
     // disarms completely to `None` so the event loop sleeps until the wait's own deadline.
     assert_eq!(next_offscreen_fallback_at(false, t2), None);
 }
+
+#[test]
+fn live_inspect_resize_applies_immediate_wayland_surface_and_clamped_viewport() {
+    use super::plan_live_inspect_resize;
+    use crate::window::host::stepping::apply_immediate_resize;
+    use crate::window::surface::CPU_MAX_SURFACE_DIM;
+
+    // Pure anchor and clamping behavior of `plan_live_inspect_resize`.
+    let mut resize_from = None;
+    assert_eq!(plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (0.0, 0.0), 1.0, CPU_MAX_SURFACE_DIM), (800.0, 600.0));
+    assert_eq!(resize_from, Some((800.0, 600.0)));
+    assert_eq!(plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (200.0, 100.0), 1.0, CPU_MAX_SURFACE_DIM), (1000.0, 700.0));
+    assert_eq!(plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (f32::NAN, -1000.0), 1.0, CPU_MAX_SURFACE_DIM), (800.0, 1.0));
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (MAX_RESIZE_DIMENSION + 500.0, 0.0), 1.0, CPU_MAX_SURFACE_DIM),
+        (MAX_RESIZE_DIMENSION, 600.0)
+    );
+    resize_from = None;
+    assert_eq!(plan_live_inspect_resize((1000.0, 700.0), &mut resize_from, (50.0, -25.0), 1.0, CPU_MAX_SURFACE_DIM), (1050.0, 675.0));
+    assert_eq!(resize_from, Some((1000.0, 700.0)));
+
+    // Synchronous Wayland commit (`Some(phys)`) at 1.25x updates drawable and viewport together.
+    let mut rt = new_runtime((1000.0, 700.0), 1.25);
+    let mut surface = (1250u32, 875u32);
+    let mut frame_move = None;
+    let mut anchor = Some((1000.0, 700.0));
+    let target = plan_live_inspect_resize(rt.core().window_viewport(), &mut anchor, (-100.0, -99.0), 1.25, CPU_MAX_SURFACE_DIM);
+    assert_eq!(target, (900.0, 601.0));
+    let changed = apply_immediate_resize(rt.core_mut(), &mut frame_move, (1125, 751), 1.25, |next| {
+        let resized = surface != next;
+        surface = next;
+        (resized, surface)
+    });
+    assert!(changed);
+    assert_eq!(surface, (1125, 751));
+    assert_eq!(rt.core().window_viewport(), (900.0, 600.8));
+
+    // When Wayland rejects/clamps a resize (e.g. tiled/maximized returning unchanged `phys`),
+    // both surface and viewport stay at the committed size rather than drifting to `target`.
+    let clamped_target = plan_live_inspect_resize(rt.core().window_viewport(), &mut anchor, (-300.0, -200.0), 1.25, CPU_MAX_SURFACE_DIM);
+    assert_eq!(clamped_target, (700.0, 500.0));
+    let changed = apply_immediate_resize(rt.core_mut(), &mut frame_move, (1125, 751), 1.25, |next| {
+        let resized = surface != next;
+        surface = next;
+        (resized, surface)
+    });
+    assert!(!changed);
+    assert_eq!(surface, (1125, 751));
+    assert_eq!(rt.core().window_viewport(), (900.0, 600.8));
+
+    // Asynchronous platforms (`None`) still fall back to updating `rt` directly without touching `surface`.
+    let mut requested = None;
+    apply_live_inspect_resize(rt.core_mut(), &mut anchor, (-300.0, -200.0), |t| requested = Some(t));
+    assert_eq!(requested, Some((700.0, 500.0)));
+    assert_eq!(surface, (1125, 751));
+    assert_eq!(rt.core().window_viewport(), (700.0, 500.0));
+}
+
+#[test]
+fn plan_live_inspect_resize_clamps_to_physical_surface_limit_across_scales() {
+    use super::plan_live_inspect_resize;
+
+    let mut anchor = None;
+    // 2.0x HiDPI: floor(16_384 / 2.0) = 8_192 (8_192 * 2.0 = 16_384 <= 16_384).
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 20_000.0), 2.0, 16_384),
+        (8_192.0, 8_192.0)
+    );
+    // 1.5x fractional: floor(16_384 / 1.5) = 10_922 (round(10_922 * 1.5) = 16_383 <= 16_384).
+    let scaled_15 =
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 20_000.0), 1.5, 16_384);
+    assert_eq!(scaled_15, (10_922.0, 10_922.0));
+    assert!((f64::from(scaled_15.0) * 1.5).round() <= 16_384.0);
+    // Smaller GPU texture limit (8_192) clamps proportionally.
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 20_000.0), 1.5, 8_192),
+        (5_461.0, 5_461.0)
+    );
+    // Sub-1.0 scale and larger GPU limit still stay capped at MAX_RESIZE_DIMENSION.
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (40_000.0, 40_000.0), 0.5, 16_384),
+        (MAX_RESIZE_DIMENSION, MAX_RESIZE_DIMENSION)
+    );
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (40_000.0, 40_000.0), 1.0, 32_768),
+        (MAX_RESIZE_DIMENSION, MAX_RESIZE_DIMENSION)
+    );
+    // Non-positive and non-finite scales fall back to 1.0 without panicking.
+    for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 0.0), bad_scale, 8_192),
+            (8_192.0, 600.0)
+        );
+    }
+    // Huge scale where floor(max_physical / scale) < 1 clamps safely to 1.0.
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 20_000.0), 32_768.0, 16_384),
+        (1.0, 1.0)
+    );
+}

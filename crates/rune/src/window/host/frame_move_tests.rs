@@ -2,6 +2,7 @@
 //! spent by the one `Resized` it causes, never read as motion, and never left for a later move.
 //! The reference keeps the two fields this replaced apart exactly as dev had them.
 
+use super::frame_apply::wayland_landed_size;
 use super::stepping::{FrameMove, apply_immediate_resize, take_clamped_frame_request};
 use crate::window::frame::FrameAnim;
 use crate::{Env, Runtime, col, el};
@@ -464,4 +465,68 @@ fn take_clamped_frame_request_applies_same_turn_aspect_ratio_before_clamping() {
     assert_eq!(aspect_ratio, None);
     let rect = crate::window::frame::target([100.0, 100.0, 360.0, 780.0], req.size, min, req.center, visible, crate::ResizeAnchor::TopLeft, None);
     assert_eq!((rect[2], rect[3]), (900.0, 1084.0));
+}
+
+#[test]
+fn wayland_landed_size_reports_actual_applied_viewport_when_immediate_resize_clamps_or_rejects() {
+    let mut rt = Runtime::new((), |_, _| el(), (400.0, 200.0), Env::default());
+    rt.frame(0.0);
+    let mut surface = (400u32, 200u32);
+
+    // Rejected by tiled/maximized Wayland state: backend returns unchanged (400, 200).
+    let mut frame_move = Some(FrameMove::jumped((900.0, 600.0)));
+    apply_immediate_resize(rt.core_mut(), &mut frame_move, (400, 200), 1.0, |next| {
+        let resized = surface != next;
+        surface = next;
+        (resized, surface)
+    });
+    assert_eq!(
+        wayland_landed_size(true, rt.core().window_viewport(), Some((900.0, 600.0)), (400.0, 200.0)),
+        (400.0, 200.0)
+    );
+
+    // Clamped by compositor to (400, 280): reports actual viewport instead of requested (900, 600).
+    let mut frame_move = Some(FrameMove::jumped((900.0, 600.0)));
+    apply_immediate_resize(rt.core_mut(), &mut frame_move, (400, 280), 1.0, |next| {
+        let resized = surface != next;
+        surface = next;
+        (resized, surface)
+    });
+    assert_eq!(
+        wayland_landed_size(true, rt.core().window_viewport(), Some((900.0, 600.0)), (400.0, 200.0)),
+        (400.0, 280.0)
+    );
+
+    // Oversized dimension rejected by `resize_surface` keeps prior viewport (400, 280).
+    let mut frame_move = Some(FrameMove::jumped((20_000.0, 20_000.0)));
+    apply_immediate_resize(rt.core_mut(), &mut frame_move, (20_000, 20_000), 1.0, |_| (false, surface));
+    assert_eq!(
+        wayland_landed_size(true, rt.core().window_viewport(), Some((20_000.0, 20_000.0)), (400.0, 280.0)),
+        (400.0, 280.0)
+    );
+
+    // Fractional-scale immediate resize reports rounded logical viewport (900.0, 600.8).
+    let mut rt_scaled = Runtime::new((), |_, _| el(), (1200.0, 720.0), Env { scale: 1.25, ..Env::default() });
+    rt_scaled.frame(0.0);
+    let mut scaled_surface = (1500u32, 900u32);
+    let mut frame_move = Some(FrameMove::jumped((900.0, 601.0)));
+    apply_immediate_resize(rt_scaled.core_mut(), &mut frame_move, (1125, 751), 1.25, |next| {
+        let resized = scaled_surface != next;
+        scaled_surface = next;
+        (resized, scaled_surface)
+    });
+    assert_eq!(
+        wayland_landed_size(true, rt_scaled.core().window_viewport(), Some((900.0, 601.0)), (1200.0, 720.0)),
+        (900.0, 600.8)
+    );
+
+    // Asynchronous / pre-configure (`applied == false`) uses `clamped_size` or `fallback`.
+    assert_eq!(
+        wayland_landed_size(false, (400.0, 280.0), Some((900.0, 600.0)), (400.0, 200.0)),
+        (900.0, 600.0)
+    );
+    assert_eq!(
+        wayland_landed_size(false, (400.0, 280.0), None, (400.0, 200.0)),
+        (400.0, 200.0)
+    );
 }

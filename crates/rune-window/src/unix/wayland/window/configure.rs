@@ -307,9 +307,8 @@ impl ConfirmedConfigure {
             && !self.states.is_tiled()
     }
 
-    /// Returns whether the compositor owns the window geometry ceiling/exact size (`maximized` or
-    /// `fullscreen`), so client-initiated `request_inner_size` must not emit a conflicting
-    /// `xdg_surface.set_window_geometry`.
+    /// Returns whether `maximized` or `fullscreen` is active on this confirmed configure.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_maximized_or_fullscreen(self) -> bool {
         self.states.is_maximized_or_fullscreen()
@@ -332,6 +331,10 @@ impl ConfirmedConfigure {
 pub(crate) struct ConfigureOutcome {
     pub(crate) resized: bool,
     pub(crate) occluded: Option<bool>,
+    /// Whether `xdg_toplevel` size constraints must be resynchronized (for example when a
+    /// fixed-size `!resizable` window restores a latched floating target after unmaximizing or
+    /// untiling, or changes size while floating).
+    pub(crate) resync_size_constraints: bool,
 }
 
 /// Computes any `WindowEvent::Occluded` transition implied by `xdg_toplevel` v6+ `SUSPENDED`.
@@ -353,11 +356,13 @@ pub(crate) fn suspended_occlusion_transition(
     (is_suspended != was_suspended).then_some(is_suspended)
 }
 
-/// Evaluates whether a configure transition requires a resize event and/or occlusion event.
+/// Evaluates whether a configure transition requires a resize event, occlusion event, and/or
+/// fixed-size constraint resynchronization.
 pub(crate) fn evaluate_configure(
     xdg_toplevel_version: u32,
     previous: Option<ConfirmedConfigure>,
     next: ConfirmedConfigure,
+    resizable: bool,
     current_size: LogicalSize<u32>,
     target_size: LogicalSize<u32>,
 ) -> ConfigureOutcome {
@@ -376,7 +381,10 @@ pub(crate) fn evaluate_configure(
         .unwrap_or(true);
     let occluded = suspended_occlusion_transition(xdg_toplevel_version, old_states, next.states);
     let resized = state_change_requires_resize || target_size != current_size;
-    ConfigureOutcome { resized, occluded }
+    let resync_size_constraints = !resizable
+        && next.is_floating()
+        && (target_size != current_size || previous.is_some_and(|p| !p.is_floating()));
+    ConfigureOutcome { resized, occluded, resync_size_constraints }
 }
 
 /// Tracks the compositor-configured `RESIZING` upper bounds `(max_width, max_height)`.
@@ -399,26 +407,53 @@ pub(crate) fn resolve_resize_bounds(
     )
 }
 
-/// Resolves a client-requested logical window size against `xdg-shell` state constraints.
+/// Resolves a client-requested logical window size against `xdg-shell` state and size constraints.
 ///
-/// Returns `None` once the initial configure has completed and the window is `maximized` or
-/// `fullscreen`, because the compositor owns that geometry and a client resize would risk
-/// `xdg_wm_base.invalid_surface_state`. Otherwise returns `Some(size)` clamped into
-/// `1..=i32::MAX` and, while `RESIZING` is active, to any non-zero compositor-configured maximum
-/// axis.
+/// Clamps `requested` into `1..=i32::MAX` and, when `resizable` is `true`, against the normalized
+/// `(min_inner_size, max_inner_size)` bounds to produce `floating_target`. Fixed-size
+/// (`!resizable`) windows may still resize themselves programmatically without clamping to
+/// `min_inner_size` / `max_inner_size`.
+///
+/// Once `initial_configure_done` is `true`, returns `(floating_target, None)` whenever the window
+/// is not floating (`maximized`, `fullscreen`, or tiled), because the compositor owns that
+/// geometry and a conflicting client resize risks `xdg_wm_base.invalid_surface_state`. Callers may
+/// latch `floating_target` so returning to floating with a `(0, 0)` configure restores it.
+/// Otherwise returns `(floating_target, Some(accepted))`, additionally clamping `accepted` to any
+/// non-zero compositor-configured `RESIZING` ceiling once configured. Before the initial
+/// configure, returns `(floating_target, Some(floating_target))`.
 #[inline]
 pub(crate) fn accept_requested_inner_size(
     requested: LogicalSize<u32>,
     initial_configure_done: bool,
     last_configure: Option<ConfirmedConfigure>,
     configured_resize_size: (Option<u32>, Option<u32>),
-) -> Option<LogicalSize<u32>> {
-    if initial_configure_done
-        && last_configure.is_some_and(ConfirmedConfigure::is_maximized_or_fullscreen)
-    {
-        return None;
+    resizable: bool,
+    min_inner_size: Option<LogicalSize<u32>>,
+    max_inner_size: Option<LogicalSize<u32>>,
+) -> (LogicalSize<u32>, Option<LogicalSize<u32>>) {
+    let mut floating_target = clamp_xdg_size(requested);
+    if resizable {
+        let constraints =
+            resolve_xdg_size_constraints(true, floating_target, min_inner_size, max_inner_size);
+        floating_target.width = floating_target.width.max(constraints.min.0 as u32);
+        floating_target.height = floating_target.height.max(constraints.min.1 as u32);
+        if constraints.max.0 > 0 {
+            floating_target.width = floating_target.width.min(constraints.max.0 as u32);
+        }
+        if constraints.max.1 > 0 {
+            floating_target.height = floating_target.height.min(constraints.max.1 as u32);
+        }
     }
-    Some(clamp_requested_inner_size(requested, last_configure, configured_resize_size))
+    if !initial_configure_done {
+        return (floating_target, Some(floating_target));
+    }
+    if last_configure.is_some_and(|c| !c.is_floating()) {
+        return (floating_target, None);
+    }
+    (
+        floating_target,
+        Some(clamp_requested_inner_size(floating_target, last_configure, configured_resize_size)),
+    )
 }
 
 /// Clamps a client-requested logical window size into `1..=i32::MAX` and, while `RESIZING` is
@@ -448,12 +483,15 @@ pub(crate) fn clamp_requested_inner_size(
 /// `resizing` configures and trigger `invalid_surface_state`. While the toplevel stays in one of
 /// those compositor-sized states, omitted (`None` or `0`) axes (for example on a decoration-only
 /// or capability-only configure) preserve `current_size` without re-applying `suggested_bounds` or
-/// client `min`/`max`. Otherwise, omitted axes are client-chosen and clamp to `suggested_bounds`
-/// and the normalized size constraints.
+/// client `min`/`max`. Otherwise, omitted axes are client-chosen: they start from `floating_size`
+/// (so unmaximizing, exiting fullscreen, or untiling with `(0, 0)` restores the last or latched
+/// floating size instead of the compositor-mandated `current_size`) and clamp to
+/// `suggested_bounds` and the normalized size constraints.
 pub(crate) fn resolve_configure_size(
     pending: PendingConfigure,
     resizable: bool,
     current_size: LogicalSize<u32>,
+    floating_size: LogicalSize<u32>,
     min_inner_size: Option<LogicalSize<u32>>,
     max_inner_size: Option<LogicalSize<u32>>,
 ) -> LogicalSize<u32> {
@@ -464,19 +502,19 @@ pub(crate) fn resolve_configure_size(
         );
     }
     let constraints =
-        resolve_xdg_size_constraints(resizable, current_size, min_inner_size, max_inner_size);
+        resolve_xdg_size_constraints(resizable, floating_size, min_inner_size, max_inner_size);
     let (bounds_w, bounds_h) = pending.suggested_bounds.unwrap_or((0, 0));
     LogicalSize::new(
         resolve_configure_axis(
             pending.new_size.0,
-            current_size.width,
+            floating_size.width,
             bounds_w,
             constraints.min.0 as u32,
             constraints.max.0 as u32,
         ),
         resolve_configure_axis(
             pending.new_size.1,
-            current_size.height,
+            floating_size.height,
             bounds_h,
             constraints.min.1 as u32,
             constraints.max.1 as u32,
@@ -516,6 +554,7 @@ pub(crate) fn commit_pending_configure(
     previous: Option<ConfirmedConfigure>,
     resizable: bool,
     current_size: LogicalSize<u32>,
+    floating_size: LogicalSize<u32>,
     min_inner_size: Option<LogicalSize<u32>>,
     max_inner_size: Option<LogicalSize<u32>>,
 ) -> (ConfirmedConfigure, LogicalSize<u32>, ConfigureOutcome) {
@@ -526,10 +565,22 @@ pub(crate) fn commit_pending_configure(
         capabilities: snapshot.capabilities,
         has_capabilities: snapshot.has_capabilities,
     };
-    let target_size =
-        resolve_configure_size(snapshot, resizable, current_size, min_inner_size, max_inner_size);
-    let outcome =
-        evaluate_configure(xdg_toplevel_version, previous, next, current_size, target_size);
+    let target_size = resolve_configure_size(
+        snapshot,
+        resizable,
+        current_size,
+        floating_size,
+        min_inner_size,
+        max_inner_size,
+    );
+    let outcome = evaluate_configure(
+        xdg_toplevel_version,
+        previous,
+        next,
+        resizable,
+        current_size,
+        target_size,
+    );
     (next, target_size, outcome)
 }
 

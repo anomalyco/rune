@@ -5,6 +5,20 @@ use super::Host;
 use super::stepping::FrameMove;
 use crate::window::frame::FrameRequest;
 
+/// Selects the logical content size reported in `FrameLanded` when no platform origin plan was
+/// computed. When an immediate Wayland resize applied (`applied == true`), reports the live
+/// `runtime_viewport` updated by `Host::apply_immediate_resize` (reflecting any compositor clamp,
+/// rejection, or fractional-scale rounding); otherwise uses `clamped_size` or `fallback`.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+pub(super) fn wayland_landed_size(
+    applied: bool,
+    runtime_viewport: (f32, f32),
+    clamped_size: Option<(f32, f32)>,
+    fallback: (f32, f32),
+) -> (f32, f32) {
+    if applied { runtime_viewport } else { clamped_size.unwrap_or(fallback) }
+}
+
 impl Host {
     /// Queues an `on_frame_landed` event on the runtime when a hook is registered, requesting a
     /// redraw if requested and the window is currently shown.
@@ -339,8 +353,14 @@ impl Host {
                     ((oh - border_h) / scale).max(min.1),
                 ]
             } else {
-                let (ox, oy) = self.app.rt().host.window_origin();
-                let (cw, ch) = clamped_size.unwrap_or((inner.width as f32 / scale, inner.height as f32 / scale));
+                let rt = self.app.rt();
+                let (ox, oy) = rt.host.window_origin();
+                let (cw, ch) = wayland_landed_size(
+                    self.wayland && applied.is_some(),
+                    rt.window_viewport(),
+                    clamped_size,
+                    (inner.width as f32 / scale, inner.height as f32 / scale),
+                );
                 [ox, oy, cw, ch]
             };
             if request.notifies() {

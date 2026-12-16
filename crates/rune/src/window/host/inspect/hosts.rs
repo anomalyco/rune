@@ -19,7 +19,7 @@ use crate::tooling::{
 };
 use crate::window::AnyHost;
 use crate::window::host::Host;
-use crate::window::surface::Win;
+use crate::window::surface::{Win, max_surface_dim};
 
 pub(super) fn check_batch_input_denied(
     hosts: &[Option<Box<dyn AnyHost>>],
@@ -555,17 +555,15 @@ impl Host {
         active_drag_out: &mut Option<SyntheticDragOut>,
     ) -> Result<(), String> {
         if let Kind::Resize(dw, dh) = ev.kind {
-            let win = self.win.as_ref();
-            apply_live_inspect_resize(
-                self.app.rt_mut(),
+            let (scale, max_physical) = self.live_inspect_resize_limits();
+            let target = plan_live_inspect_resize(
+                self.app.rt().window_viewport(),
                 &mut self.inspect.resize_from,
                 (dw, dh),
-                |target| {
-                    if let Some(w) = win {
-                        let _ = crate::window::chrome::request_inner_size(&w.window, target);
-                    }
-                },
+                scale,
+                max_physical,
             );
+            self.request_live_inspect_resize(target, true);
             return Ok(());
         }
         let key = self.native_handle.key();
@@ -670,34 +668,94 @@ impl Host {
         request_inspect_host_redraw(self);
         true
     }
+
+    fn live_inspect_resize_limits(&self) -> (f64, u32) {
+        let scale = self
+            .win
+            .as_ref()
+            .map_or_else(|| f64::from(self.app.rt().window_scale()), |w| w.window.scale_factor());
+        let max_physical = max_surface_dim(self.gpu.as_ref().map(|(gpu, _)| &**gpu));
+        (scale, max_physical)
+    }
+
+    /// Requests a live inspector resize to `target` logical points, clamped so the resulting
+    /// physical extent stays within the active drawable limit before committing a viewport.
+    ///
+    /// When the platform commits the resize synchronously (Wayland, returning `Some(phys)`), routes
+    /// `phys` through `Self::apply_immediate_resize` so the drawable surface and runtime viewport
+    /// stay aligned. Falls back to `rt.set_viewport(target, scale)` only when `request_inner_size`
+    /// returns `None` (async platforms or no live window).
+    pub(super) fn request_live_inspect_resize(&mut self, target: (f32, f32), redraw: bool) {
+        let (window_scale, max_physical) = self.live_inspect_resize_limits();
+        let max_dim = max_live_inspect_logical_dim(max_physical, window_scale);
+        let target = (target.0.clamp(1.0, max_dim), target.1.clamp(1.0, max_dim));
+        let applied = self
+            .win
+            .as_ref()
+            .and_then(|w| crate::window::chrome::request_inner_size(&w.window, target));
+        #[cfg(not(target_os = "macos"))]
+        if let Some(phys) = applied {
+            self.apply_immediate_resize(phys, redraw);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let _ = (applied, redraw);
+        let scale = self.app.rt().window_scale();
+        self.app.rt_mut().set_viewport(target, scale);
+    }
 }
 
-/// Applies one scripted `Kind::Resize(dw, dh)` step onto a live inspect-socket window runtime.
+/// Returns the largest logical extent that fits within both `MAX_RESIZE_DIMENSION` and
+/// `floor(max_physical / scale)`, treating non-positive or non-finite `scale` as `1.0`.
+fn max_live_inspect_logical_dim(max_physical: u32, scale: f64) -> f32 {
+    let safe_scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+    ((f64::from(max_physical.max(1)) / safe_scale).floor() as f32).clamp(1.0, MAX_RESIZE_DIMENSION)
+}
+
+/// Computes the clamped logical target size `[1.0, min(MAX_RESIZE_DIMENSION, floor(max_physical / scale))]`
+/// for one scripted `Kind::Resize(dw, dh)` step.
 ///
 /// `eased_input::resize` emits `(0, 0)` on the opening step followed by cumulative offsets from
-/// that starting size. Captures the current logical viewport into `resize_from` on `(0, 0)` (or
-/// lazily when a non-zero offset arrives without a preceding anchor), clamps the target size to
-/// `[1.0, MAX_RESIZE_DIMENSION]`, forwards the target to `request_size`, and updates `rt`'s
-/// viewport immediately.
+/// that starting size. Captures `current_viewport` into `resize_from` on `(0, 0)` (or lazily when
+/// a non-zero offset arrives without a preceding anchor).
+pub(super) fn plan_live_inspect_resize(
+    current_viewport: (f32, f32),
+    resize_from: &mut Option<(f32, f32)>,
+    (dw, dh): (f32, f32),
+    scale: f64,
+    max_physical: u32,
+) -> (f32, f32) {
+    let from = if (dw, dh) == (0.0, 0.0) {
+        *resize_from = Some(current_viewport);
+        current_viewport
+    } else {
+        *resize_from.get_or_insert(current_viewport)
+    };
+    let max_dim = max_live_inspect_logical_dim(max_physical, scale);
+    let clamp_axis = |base: f32, delta: f32| {
+        let sum = if delta.is_nan() { base } else { base + delta };
+        sum.clamp(1.0, max_dim)
+    };
+    (clamp_axis(from.0, dw), clamp_axis(from.1, dh))
+}
+
+/// Applies one scripted `Kind::Resize(dw, dh)` step onto a live inspect-socket window runtime when
+/// the platform commits resizes asynchronously (no immediate physical size returned).
+#[cfg(test)]
 pub(super) fn apply_live_inspect_resize(
     rt: &mut crate::runtime::RuntimeCore,
     resize_from: &mut Option<(f32, f32)>,
-    (dw, dh): (f32, f32),
+    delta: (f32, f32),
     request_size: impl FnOnce((f32, f32)),
 ) {
-    let from = if (dw, dh) == (0.0, 0.0) {
-        let current = rt.window_viewport();
-        *resize_from = Some(current);
-        current
-    } else {
-        *resize_from.get_or_insert_with(|| rt.window_viewport())
-    };
-    let clamp_axis = |base: f32, delta: f32| {
-        let sum = if delta.is_nan() { base } else { base + delta };
-        sum.clamp(1.0, MAX_RESIZE_DIMENSION)
-    };
-    let target = (clamp_axis(from.0, dw), clamp_axis(from.1, dh));
     let scale = rt.window_scale();
+    let target = plan_live_inspect_resize(
+        rt.window_viewport(),
+        resize_from,
+        delta,
+        f64::from(scale),
+        crate::window::surface::CPU_MAX_SURFACE_DIM,
+    );
     request_size(target);
     rt.set_viewport(target, scale);
 }

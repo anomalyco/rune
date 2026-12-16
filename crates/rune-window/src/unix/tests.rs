@@ -186,7 +186,7 @@ mod wayland_tests {
             ..prev
         };
         let sz = LogicalSize::new(800, 600);
-        let outcome = evaluate_configure(6, Some(prev), next, sz, sz);
+        let outcome = evaluate_configure(6, Some(prev), next, true, sz, sz);
         assert!(!outcome.resized);
         assert_eq!(outcome.occluded, Some(true));
 

@@ -64,8 +64,11 @@ pub(crate) struct WaylandWindowState {
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
 
     pub(crate) size: LogicalSize<u32>,
+    pub(crate) floating_size: LogicalSize<u32>,
     pub(crate) min_inner_size: Option<LogicalSize<u32>>,
     pub(crate) max_inner_size: Option<LogicalSize<u32>>,
+    /// Last normalized `(min, max)` pair marshalled to `xdg_toplevel`.
+    pub(crate) sent_size_constraints: Option<XdgSizeConstraints>,
     pub(crate) scale_factor: f64,
     pub(crate) preferred_buffer_scale: Option<i32>,
     pub(crate) has_fractional_scale: bool,
@@ -204,8 +207,15 @@ impl WaylandWindowState {
         )
     }
 
-    pub(crate) fn apply_size_constraints(&self) {
-        self.apply_size_constraints_from(None);
+    pub(crate) fn apply_size_constraints(&mut self) {
+        self.sent_size_constraints = None;
+        self.sync_size_constraints();
+    }
+
+    pub(crate) fn sync_size_constraints(&mut self) -> bool {
+        let (next, changed) = self.apply_size_constraints_from(self.sent_size_constraints);
+        self.sent_size_constraints = Some(next);
+        changed
     }
 
     pub(crate) fn apply_size_constraints_from(
@@ -250,6 +260,7 @@ impl WaylandWindowState {
             self.last_configure,
             self.resizable,
             self.size,
+            self.floating_size,
             self.min_inner_size,
             self.max_inner_size,
         );
@@ -257,6 +268,12 @@ impl WaylandWindowState {
             resolve_resize_bounds(next.states, incoming_size, self.configured_resize_size);
         self.last_configure = Some(next);
         self.size = target_size;
+        if next.is_floating() {
+            self.floating_size = target_size;
+        }
+        if outcome.resync_size_constraints {
+            self.sync_size_constraints();
+        }
         self.apply_window_geometry();
         self.apply_viewport();
         self.reload_opaque_region();
