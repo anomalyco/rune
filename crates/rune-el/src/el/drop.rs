@@ -370,21 +370,21 @@ impl DropSpec {
 impl El {
     #[inline(never)]
     fn set_on_drop_files_inner(mut self, f: DropFilesFn) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.drop.get_or_insert_default().on_drop = Some(f);
         self
     }
 
     #[inline(never)]
     fn set_on_drop_file_handles_inner(mut self, f: DropFileHandlesFn) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.drop.get_or_insert_default().on_drop_handles = Some(f);
         self
     }
 
     #[inline(never)]
     fn set_on_drop_text_inner(mut self, f: DropTextFn) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.drop.get_or_insert_default().on_drop_text = Some(f);
         self
     }
