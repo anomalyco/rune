@@ -102,6 +102,51 @@ fn date_range_normalizes_order_and_classifies_roles() {
 }
 
 #[test]
+fn set_selected_clears_hovered_preview() {
+    let mut range = CalendarRangeState::default();
+    range.start_anchor(d(2026, 4, 10));
+    range.set_hovered(Some(d(2026, 4, 15)));
+    assert_eq!(range.hovered(), Some(d(2026, 4, 15)));
+    assert_eq!(range.preview_range(), Some(DateRange::new(d(2026, 4, 10), d(2026, 4, 15))));
+
+    let replaced = DateRange::new(d(2026, 4, 18), d(2026, 4, 22));
+    range.set_selected(Some(replaced));
+    assert_eq!(range.selected(), Some(replaced));
+    assert_eq!(range.anchor(), None);
+    assert_eq!(range.preview_focus(), None);
+    assert_eq!(range.hovered(), None);
+    assert_eq!(range.preview_range(), None);
+
+    // Clearing selection also drops a stray hover target when no anchor is active.
+    range.set_hovered(Some(d(2026, 4, 19)));
+    range.set_selected(None);
+    assert_eq!(range.selected(), None);
+    assert_eq!(range.anchor(), None);
+    assert_eq!(range.preview_focus(), None);
+    assert_eq!(range.hovered(), None);
+    assert_eq!(range.preview_range(), None);
+
+    let mut st = DatePickerState::for_month_range(2026, 4);
+    let anchor: Vec<_> = st
+        .step(DatePickerEvent::Select(d(2026, 4, 10)), Weekday::Sunday, None, None)
+        .into_iter()
+        .collect();
+    assert_eq!(anchor, vec![DatePickerEffect::RangeAnchor(d(2026, 4, 10))]);
+    assert!(
+        st.step(DatePickerEvent::CellHovered(d(2026, 4, 15)), Weekday::Sunday, None, None)
+            .is_empty()
+    );
+    assert_eq!(st.range_state().hovered(), Some(d(2026, 4, 15)));
+
+    st.set_selected_range(Some(replaced));
+    assert_eq!(st.selected_range(), Some(replaced));
+    assert_eq!(st.range_anchor(), None);
+    assert_eq!(st.range_state().hovered(), None);
+    assert_eq!(st.range_state().preview_focus(), None);
+    assert_eq!(st.preview_range(), None);
+}
+
+#[test]
 fn state_machine_forward_reverse_single_day_and_escape() {
     let mut st = DatePickerState::for_month_range(2026, 4);
     assert!(st.is_range_mode());

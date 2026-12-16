@@ -232,11 +232,12 @@ impl CalendarRangeState {
         }
     }
 
-    /// Programmatically replaces the committed range and clears any pending anchor.
+    /// Programmatically replaces the committed range and clears any pending anchor or preview.
     pub fn set_selected(&mut self, range: Option<DateRange>) {
         self.committed = range.map(DateRange::normalized);
         self.anchor = None;
         self.preview_focus = None;
+        self.hovered = None;
     }
 
     /// Begins a new range selection anchored at `date`.
