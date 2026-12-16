@@ -25,6 +25,18 @@ fn map_offset(old: &str, new: &str, pre: usize, old_mid: usize, new_mid: usize, 
 
 const MAX_DRAG_AMEND_STEPS: usize = 16;
 
+#[cfg(test)]
+std::thread_local! {
+    static MATCHES_LIVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_matches_live<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    MATCHES_LIVE_CALLS.with(|calls| calls.set(0));
+    let out = f();
+    (out, MATCHES_LIVE_CALLS.with(std::cell::Cell::get))
+}
+
 /// How an `AmendStep` maps a byte offset strictly inside `(pre, pre + old_mid)` to match
 /// `map_offset` without retaining plaintext.
 #[derive(Clone)]
@@ -131,6 +143,8 @@ impl DragAnchor {
 
     #[inline]
     fn matches_live(&self, text: &str, secure: bool, rev: u64) -> bool {
+        #[cfg(test)]
+        MATCHES_LIVE_CALLS.with(|calls| calls.set(calls.get() + 1));
         self.rev == rev
             && self.text_len == text.len()
             && if secure {
@@ -523,23 +537,23 @@ impl TextEdit {
         valid
     }
 
-    /// Extends the selection from the active drag anchor matching `id` to unit range `at`,
-    /// restoring any additive caret baseline without cloning it.
-    #[doc(hidden)]
-    pub fn extend_drag_anchor(
+    fn take_live_drag_anchor(&mut self, id: u64) -> Option<Box<DragAnchor>> {
+        let g = self.drag_anchor.0.take()?;
+        if id != 0 && g.id == id && g.matches_live(&self.text, self.secure, self.content_rev.get())
+        {
+            Some(g)
+        } else {
+            None
+        }
+    }
+
+    fn apply_drag_anchor(
         &mut self,
-        id: u64,
+        g: &DragAnchor,
         at: (usize, usize),
         affinity: Affinity,
         node_is_secure: bool,
     ) {
-        let Some(g) = self.drag_anchor.0.take() else {
-            return;
-        };
-        if id == 0 || g.id != id || !g.matches_live(&self.text, self.secure, self.content_rev.get())
-        {
-            return;
-        }
         let (anchor, focus) = if at.0 < g.origin.0 {
             (g.origin.1, at.0)
         } else {
@@ -553,7 +567,51 @@ impl TextEdit {
         } else {
             self.set_selection(anchor, focus);
         }
+    }
+
+    /// Extends the selection from the active drag anchor matching `id` to unit range `at`,
+    /// restoring any additive caret baseline without cloning it.
+    #[doc(hidden)]
+    pub fn extend_drag_anchor(
+        &mut self,
+        id: u64,
+        at: (usize, usize),
+        affinity: Affinity,
+        node_is_secure: bool,
+    ) {
+        let Some(g) = self.take_live_drag_anchor(id) else {
+            return;
+        };
+        self.apply_drag_anchor(&g, at, affinity, node_is_secure);
         self.drag_anchor.0 = Some(g);
+    }
+
+    /// Validates the active drag anchor matching `id` once, drops caught-up amend steps when
+    /// `drawn_rev` matches, resolves the target unit range and affinity against an immutable
+    /// borrow of `self`, and extends the selection when `resolve` returns `Some`.
+    ///
+    /// Keeps the anchor and returns `true` for a valid gesture (including when `resolve` returns
+    /// `None`); clears any stale anchor and returns `false` otherwise.
+    #[doc(hidden)]
+    pub fn step_drag_anchor(
+        &mut self,
+        id: u64,
+        drawn_rev: u64,
+        node_is_secure: bool,
+        resolve: impl FnOnce(&Self) -> Option<((usize, usize), Affinity)>,
+    ) -> bool {
+        let Some(mut g) = self.take_live_drag_anchor(id) else {
+            return false;
+        };
+        if g.rev == drawn_rev {
+            g.steps.clear();
+            g.steps_overflow = false;
+        }
+        if let Some((at, affinity)) = resolve(self) {
+            self.apply_drag_anchor(&g, at, affinity, node_is_secure);
+        }
+        self.drag_anchor.0 = Some(g);
+        true
     }
 
     /// Drops recorded amend steps once the committed view snapshot catches up to `drawn_rev`.
