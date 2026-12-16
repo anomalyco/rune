@@ -2,7 +2,8 @@
 //! and `1.25×` quarter-octave large-allocation (`>= 128 KiB`) bucket helpers, retained byte
 //! accounting, and hidden-window release.
 
-use super::super::PaintKeep;
+#[cfg(any(feature = "retained-paint", test))]
+use crate::runtime::paint::keep::PaintKeep;
 use crate::runtime::paint::state::PaintState;
 
 /// Byte threshold (`128 KiB`) where system allocators (notably Darwin `libmalloc`'s
@@ -99,6 +100,7 @@ pub(in crate::runtime::paint) fn shrink_tight_clear<T>(v: &mut Vec<T>, floor: us
 
 /// Clears `v` and shrinks its capacity to `headroom_for::<T>(live_len, floor)` on active trim
 /// (matching `reserve_twin_headroom`) or `floor` on idle rest.
+#[cfg(any(feature = "retained-paint", test))]
 #[inline]
 fn shrink_twin_clear<T>(v: &mut Vec<T>, live_len: usize, floor: usize, idle_rest: bool) {
     let target = if idle_rest { floor } else { headroom_for::<T>(live_len, floor) };
@@ -106,6 +108,7 @@ fn shrink_twin_clear<T>(v: &mut Vec<T>, live_len: usize, floor: usize, idle_rest
 }
 
 /// Shrinks `m` to `headroom_1_125(m.len(), floor)` when oversized.
+#[cfg(any(feature = "retained-paint", test))]
 #[inline]
 fn shrink_tight_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     m: &mut std::collections::HashMap<K, V, S>,
@@ -117,6 +120,7 @@ fn shrink_tight_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     }
 }
 
+#[cfg(any(feature = "retained-paint", test))]
 impl PaintKeep {
     /// Releases excess capacity in `PaintKeep`'s live record arrays and trims cleared
     /// previous-frame twins symmetrically: on periodic active `trim_unused` (`idle_rest = false`),

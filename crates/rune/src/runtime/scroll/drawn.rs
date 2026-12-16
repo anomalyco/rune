@@ -212,7 +212,9 @@ pub(in crate::runtime) enum SnapEvent {
 }
 
 mod reflow;
-pub(in crate::runtime) use reflow::{pair_phase_px, pair_phase_quad, wrap_phase_px};
+pub(in crate::runtime) use reflow::{pair_phase_px, pair_phase_quad};
+#[cfg(any(feature = "retained-paint", test))]
+pub(in crate::runtime) use reflow::wrap_phase_px;
 use reflow::{ReflowContext, add_phase_px, apply_reflow, match_pinned_reflow, scaled_ulp_tol_px};
 #[cfg(test)]
 pub(in crate::runtime) use reflow::{combine_phase_px, combine_phase_triple, pair_phase_triple};
