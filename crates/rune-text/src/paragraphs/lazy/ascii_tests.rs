@@ -429,11 +429,22 @@ fn work_counters_and_bypass_controls() {
     assert!(pl_small.waiting());
     assert_eq!(take_pair_table_builds(), 0, "< 32 KiB doc must bypass");
 
-    // Bypass: Some(0.0) min-content probe.
-    let mut ts_min = local_text_system();
-    let _ = take_pair_table_builds();
-    let _ = ts_min.layout_text(&editor_input(&doc, style), true, 1.0, Some(0.0), Alignment::Start, None);
-    assert_eq!(take_pair_table_builds(), 0, "Some(0.0) min-content probe must bypass");
+    // Bypass: Some(0.0) min-content probe (both wrap_anywhere = false and true, cold and prewarmed).
+    for wrap_anywhere in [false, true] {
+        let mut ts_min = local_text_system();
+        let spec_min = TextInput { wrap_anywhere, ..editor_input(&doc, style) };
+        let _ = take_pair_table_builds();
+        let _ = ts_min.layout_text(&spec_min, true, 1.0, Some(0.0), Alignment::Start, None);
+        assert_eq!(take_pair_table_builds(), 0, "Some(0.0) min-content probe (wrap_anywhere={wrap_anywhere}) must bypass");
+
+        let ascii_wa = ts_min.ascii_line_with(style, 1.0, wrap_anywhere, &[]).expect("inter ascii");
+        let prewarmed = warm_pair_cache(PAIR_TABLE_MIN_BYTES);
+        let (mut scan, mut found) = (None, Vec::new());
+        let runs = Runs { ascii: &ascii_wa, max_width: Some(0.0), edit: true, eager: (EAGER_START, EAGER_END), fixed_wrap: None, pairs: Some(&prewarmed) };
+        let _ = take_pair_table_builds();
+        key_paragraphs(&spec_min, &[], 0x55aa, true, 0, doc.len(), Flow::Ltr, None, Some(runs), &mut scan, &mut found);
+        assert_eq!(take_pair_table_builds(), 0, "prewarmed Some(0.0) probe (wrap_anywhere={wrap_anywhere}) must bypass");
+    }
 
     // Bypass: IBM Plex Mono (unkerned).
     let mono_style = TextStyle::new(13.0, 400.0).mono();
