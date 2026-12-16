@@ -12,6 +12,7 @@ members = [
     "crates/rune-embed",
     "crates/rune-exr",
     "crates/rune-font",
+    "crates/rune-fs-watch",
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-jpeg",
@@ -162,6 +163,7 @@ rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
 rune-exr = { path = "crates/rune-exr" }
 rune-font = { path = "crates/rune-font" }
+rune-fs-watch = { path = "crates/rune-fs-watch" }
 rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
