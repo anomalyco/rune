@@ -74,7 +74,7 @@ pub fn exp2_f32(x: f32) -> f32 {
     if !x.is_finite() {
         return if x > 0.0 { f32::MAX } else { 0.0 };
     }
-    if x <= -126.0 {
+    if x < -126.0 {
         return 0.0;
     }
     if x >= 127.0 {
@@ -146,6 +146,9 @@ pub(super) const fn frac_mul16(a: i32, b: i32) -> i32 {
 /// Bit-exact cosine approximation (`bitexact_cos`) for split angle `x` in `0..=16_384` (Q14).
 #[inline]
 pub const fn bitexact_cos(x: i32) -> i32 {
+    if x >= 16_384 {
+        return 0;
+    }
     let xi = x as i16 as i32;
     let x2 = (4_096 + xi * xi) >> 13;
     let r = (32_767 - x2) + frac_mul16(x2, -7_651 + frac_mul16(x2, 8_277 + frac_mul16(-626, x2)));

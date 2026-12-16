@@ -215,12 +215,11 @@ impl CeltDecoder {
         if out_48k.len() < frame_size * self.channels {
             return Err(CeltError::OutputTooSmall);
         }
-        self.last_start_band = start_band;
-        self.last_end_band = end_band;
-
         if len <= 1 {
             return self.decode_plc(frame_size, out_48k);
         }
+        self.last_start_band = start_band;
+        self.last_end_band = end_band;
 
         let c_coded = if stereo { 2 } else { 1 };
         let c_out = self.channels;
@@ -246,6 +245,13 @@ impl CeltDecoder {
         let mut is_transient = false;
 
         if silence {
+            // Advance tell() to total_bits without modifying rng (matching libopus celt_decoder.c).
+            let mut skip = total_bits - rd.tell();
+            while skip > 0 {
+                let chunk = skip.min(25) as u32;
+                let _discard = rd.dec_bits(chunk);
+                skip -= chunk as i32;
+            }
             shift_decode_mem(&mut self.decode_mem, c_out, frame_size);
             self.old_band_e[..c_coded * NB_EBANDS].fill(-28.0);
             celt_synthesis(

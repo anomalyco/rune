@@ -145,17 +145,6 @@ impl RangeEncoder {
         self.normalize();
     }
 
-    fn encode_bin(&mut self, fl: u32, fh: u32, bits: u32) {
-        let r = self.rng >> bits;
-        if fl > 0 {
-            self.val = self.val.wrapping_add(self.rng - r * ((1u32 << bits) - fl));
-            self.rng = r * (fh - fl);
-        } else {
-            self.rng -= r * ((1u32 << bits) - fh);
-        }
-        self.normalize();
-    }
-
     fn enc_bit_logp(&mut self, val: u32, logp: u32) {
         let mut r = self.rng;
         let s = r >> logp;
@@ -213,7 +202,7 @@ impl RangeEncoder {
         if u64::from(end | msk) >= u64::from(self.val) + u64::from(self.rng) {
             l += 1;
             msk >>= 1;
-            end = (self.val + msk) & !msk;
+            end = self.val.wrapping_add(msk) & !msk;
         }
         while l > 0 {
             self.carry_out((end >> EC_CODE_SHIFT) as i32);
@@ -333,7 +322,7 @@ fn encode_zero_energy_celt_header(
         if enc.tell() + 16 <= total_bits {
             if with_postfilter {
                 enc.enc_bit_logp(1, 1);
-                enc.enc_uint_small(2, 6); // octave = 2 -> base 64
+                enc.encode(2, 3, 6); // octave = 2 -> base 64
                 enc.enc_bits(17, 6); // pitch = 80
                 enc.enc_bits(3, 3); // qg = 3
                 if enc.tell() + 2 <= total_bits {
@@ -425,17 +414,17 @@ fn public_constants_and_tables_invariants() {
 
 #[test]
 fn core_math_helpers_accuracy() {
-    assert_eq!(ilog(0), 0);
-    assert_eq!(ilog(1), 1);
-    assert_eq!(ilog(255), 8);
-    assert_eq!(ilog(u32::MAX), 32);
-
-    assert_eq!(isqrt32(0), 0);
-    assert_eq!(isqrt32(1), 1);
-    assert_eq!(isqrt32(15), 3);
-    assert_eq!(isqrt32(16), 4);
-    assert_eq!(isqrt32(16_641), 129);
-    assert_eq!(isqrt32(u32::MAX), 65_535);
+    assert_eq!([ilog(0), ilog(1), ilog(255), ilog(u32::MAX)], [0, 1, 8, 32]);
+    for &(v, want) in &[
+        (0, 0),
+        (1, 1),
+        (15, 3),
+        (16, 4),
+        (16_641, 129),
+        (u32::MAX, 65_535),
+    ] {
+        assert_eq!(isqrt32(v), want);
+    }
 
     assert_eq!(sqrt_f32(-1.0), 0.0);
     assert_eq!(sqrt_f32(f32::NAN), 0.0);
@@ -444,6 +433,7 @@ fn core_math_helpers_accuracy() {
     assert!((sqrt_f32(176.0) - 13.266_5).abs() < 1e-4);
 
     assert_eq!(exp2_f32(-200.0), 0.0);
+    assert_eq!(exp2_f32(-126.0), f32::MIN_POSITIVE);
     assert!((exp2_f32(0.0) - 1.0).abs() < 1e-6);
     assert!((exp2_f32(3.0) - 8.0).abs() < 1e-6);
     assert!((exp2_f32(-2.0) - 0.25).abs() < 1e-6);
@@ -456,6 +446,7 @@ fn core_math_helpers_accuracy() {
 
     let mid = bitexact_cos(8_192);
     assert!((mid - 23_170).abs() <= 2);
+    assert_eq!(bitexact_cos(16_384), 0);
     assert_eq!(bitexact_log2tan(mid, mid), 0);
 }
 
@@ -498,11 +489,9 @@ fn cwrs_vq_exhaustive_small_and_rotation_orthogonality() {
 
 #[test]
 fn rate_allocation_and_pulse_cache_invariants() {
-    assert_eq!(get_pulses(0), 0);
-    assert_eq!(get_pulses(7), 7);
-    assert_eq!(get_pulses(8), 8);
-    assert_eq!(get_pulses(16), 16);
-    assert_eq!(get_pulses(40), 128);
+    for &(i, want) in &[(0, 0), (7, 7), (8, 8), (16, 16), (40, 128)] {
+        assert_eq!(get_pulses(i), want);
+    }
 
     for band in 0..NB_EBANDS {
         let q = bits2pulses(band, 3, 64);
@@ -613,23 +602,20 @@ fn error_variants_and_argument_validation() {
     }
     let big = vec![0u8; 1_276];
     let mut rd = RangeDecoder::new(&big);
-    assert_eq!(
-        dec.decode_frame(&mut rd, 0, 21, 480, true, &mut out),
-        Err(CeltError::FrameTooLarge)
-    );
+    let r_big = dec.decode_frame(&mut rd, 0, 21, 480, true, &mut out);
+    assert_eq!(r_big, Err(CeltError::FrameTooLarge));
     let mut short_out = [0.0f32; 479 * 2];
     let mut rd = RangeDecoder::new(&buf);
+    let r_short = dec.decode_frame(&mut rd, 0, 21, 480, true, &mut short_out);
+    assert_eq!(r_short, Err(CeltError::OutputTooSmall));
+    let r_plc_sz = dec.decode_plc(300, &mut out);
+    let r_plc_out = dec.decode_plc(480, &mut short_out);
     assert_eq!(
-        dec.decode_frame(&mut rd, 0, 21, 480, true, &mut short_out),
-        Err(CeltError::OutputTooSmall)
-    );
-    assert_eq!(
-        dec.decode_plc(300, &mut out),
-        Err(CeltError::InvalidFrameSize)
-    );
-    assert_eq!(
-        dec.decode_plc(480, &mut short_out),
-        Err(CeltError::OutputTooSmall)
+        (r_plc_sz, r_plc_out),
+        (
+            Err(CeltError::InvalidFrameSize),
+            Err(CeltError::OutputTooSmall)
+        )
     );
 }
 
@@ -691,25 +677,55 @@ fn decode_silence_hybrid_stereo_and_plc_lifecycle() {
         assert_eq!(out, first_out);
     }
 
-    // Fresh decoder PLC outputs silence; post-frame PLC and 0/1-byte payloads remain finite.
-    let mut plc_dec = CeltDecoder::new(1).expect("mono decoder");
-    let mut out = vec![0.0f32; 960];
+    // 4-byte silence frame advances rd.tell() to full 32-bit budget while keeping output silent.
+    let sil4 = [0xFFu8, 0xFF, 0x00, 0x00];
+    let mut rd_sil4 = RangeDecoder::new(&sil4);
+    let mut sil_dec = CeltDecoder::new(1).expect("mono");
+    let mut out = vec![1.0f32; 960];
+    let r_sil = sil_dec.decode_frame(&mut rd_sil4, 0, 21, 480, false, &mut out);
+    assert_eq!(r_sil, Ok(480));
+    assert_eq!(rd_sil4.tell(), 32);
+    assert_eq!(sil_dec.last_range(), rd_sil4.range());
+    assert!(out[..480].iter().all(|&s| s.is_finite() && s.abs() < 1e-6));
+
+    // Fresh decoder empty/1-byte frames stay pure silence, matching direct decode_plc().
+    let mut plc_dec = CeltDecoder::new(1).expect("mono");
+    let short_payloads: [&[u8]; 2] = [&[], &[0x01]];
+    for &p in &short_payloads {
+        let mut rd_p = RangeDecoder::new(p);
+        let r_p = plc_dec.decode_frame(&mut rd_p, 0, 21, 960, false, &mut out);
+        assert_eq!(r_p, Ok(960));
+        assert!(out.iter().all(|&s| s.is_finite() && s.abs() < 1e-6));
+    }
     assert_eq!(plc_dec.decode_plc(960, &mut out), Ok(960));
     assert!(out.iter().all(|&s| s.is_finite() && s.abs() < 1e-6));
 
-    let empty = [0u8; 0];
-    let mut rd_empty = RangeDecoder::new(&empty);
-    assert_eq!(
-        plc_dec.decode_frame(&mut rd_empty, 0, 21, 960, false, &mut out),
-        Ok(960)
-    );
-    let one = [0x01u8];
-    let mut rd_one = RangeDecoder::new(&one);
-    assert_eq!(
-        plc_dec.decode_frame(&mut rd_one, 0, 21, 960, false, &mut out),
-        Ok(960)
-    );
-    assert!(out.iter().all(|s| s.is_finite()));
+    // Real libopus-encoded 10 ms FB mono 1 kHz sine frames (TOC 0xF0, 24 kbps CBR, -14 dBFS).
+    plc_dec.reset();
+    let f0: [u8; 29] = [
+        0x9f, 0xda, 0x9e, 0xb9, 0x18, 0x7a, 0xe7, 0x1c, 0x22, 0xfb, 0x77, 0x37, 0x7e, 0xbd, 0x6e,
+        0xd3, 0x9e, 0xb5, 0x43, 0x21, 0x03, 0x14, 0x54, 0xc0, 0x9b, 0x18, 0x34, 0x96, 0xb1,
+    ];
+    let f1: [u8; 29] = [
+        0x9d, 0x44, 0xc0, 0x90, 0x63, 0xd9, 0x47, 0xe0, 0xa5, 0xec, 0xe3, 0x83, 0x07, 0x51, 0xde,
+        0x9c, 0x40, 0xc9, 0x68, 0x99, 0xd6, 0x49, 0xc4, 0xdb, 0xd3, 0x90, 0x00, 0x00, 0xf1,
+    ];
+    for frame in [&f0, &f1] {
+        let mut rd_f = RangeDecoder::new(frame);
+        let r_f = plc_dec.decode_frame(&mut rd_f, 0, 21, 480, false, &mut out);
+        assert_eq!(r_f, Ok(480));
+        assert!(!plc_dec.had_range_error() && rd_f.tell() <= 232 && plc_dec.last_range() != 0);
+    }
+    let rms = sqrt_f32(out[..480].iter().map(|&s| s * s).sum::<f32>() / 480.0);
+    assert!(rms > 0.04 && rms < 0.18, "unexpected 1 kHz CELT RMS {rms}");
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for (i, &s) in out[..480].iter().enumerate() {
+        let (sn, cs) = sin_cos_f64(TAU * (i as f64) * 10.0 / 480.0);
+        re += f64::from(s) * cs;
+        im += f64::from(s) * sn;
+    }
+    let mag1k = 2.0 * sqrt_f32((re * re + im * im) as f32) / 480.0;
+    assert!(mag1k > 0.06, "unexpected 1 kHz tone amplitude {mag1k}");
 }
 
 #[test]
@@ -744,15 +760,8 @@ fn random_payload_sweep_never_panics_or_emits_non_finite() {
         if hybrid && len >= 2 {
             let _prefix = rd.dec_bits(5);
         }
-        match dec.decode_frame(&mut rd, start, end, fs, stereo, &mut out[..fs * ch]) {
-            Ok(n) => {
-                assert_eq!(n, fs);
-                assert!(out[..fs * ch].iter().all(|s| s.is_finite()));
-            }
-            Err(CeltError::BitReaderOverrun) => {
-                assert!(out[..fs * ch].iter().all(|s| s.is_finite()));
-            }
-            Err(other) => panic!("unexpected error {other} on iter {iter}"),
-        }
+        let res = dec.decode_frame(&mut rd, start, end, fs, stereo, &mut out[..fs * ch]);
+        assert!(res == Ok(fs) || res == Err(CeltError::BitReaderOverrun));
+        assert!(out[..fs * ch].iter().all(|s| s.is_finite()));
     }
 }
