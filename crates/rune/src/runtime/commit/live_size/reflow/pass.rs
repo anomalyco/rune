@@ -1,9 +1,37 @@
 use super::super::{LiveSizeResult, indices};
 use super::{
     AvailableSpace, LayoutEngine, LiveTextReflow, MRect, Node, PresencePhase, RuntimeCore, Size,
-    TextLayout, TextSystem, find_reflow_subroot, inline, mark_dirty_up_to, place_subtree,
-    reflow_frame_anim, relayout, scroll_bottom, snap_reflow_chain, text_layout, types,
+    TextLayout, TextSystem, find_reflow_subroot, inline, invalidate_aborted_subtree,
+    mark_dirty_up_to, place_subtree, reflow_frame_anim, relayout, scroll_bottom,
+    snap_reflow_chain, text_layout, types,
 };
+
+#[cfg(test)]
+pub(in super::super) const SUBTREE_BUMP_AFTER_COMPUTE: u8 = 1;
+#[cfg(test)]
+pub(in super::super) const SUBTREE_BUMP_BEFORE_RELAYOUT: u8 = 2;
+
+#[cfg(test)]
+thread_local! {
+    static SUBTREE_EPOCH_BUMP_STAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in super::super) fn arm_subtree_epoch_bump(stage: u8) -> u8 {
+    SUBTREE_EPOCH_BUMP_STAGE.with(|c| c.replace(stage))
+}
+
+#[cfg(test)]
+fn take_subtree_epoch_bump(expected: u8) -> bool {
+    SUBTREE_EPOCH_BUMP_STAGE.with(|c| {
+        if c.get() == expected {
+            c.set(0);
+            true
+        } else {
+            false
+        }
+    })
+}
 
 /// Re-lays out a single text node during an in-place live-size or `live_text_reflow` pass when
 /// its layout was deferred, its font epoch changed, sequential-column height changed, or its
@@ -119,6 +147,12 @@ impl RuntimeCore {
         present_len: usize,
         reflows: &[LiveTextReflow],
     ) -> Option<LiveSizeResult> {
+        // Never advance `commit.text_epoch` from a subtree-only pass when the committed tree's
+        // font epoch is already behind (for example after a synchronous fallback in `latch_live`),
+        // or exterior text nodes would remain stranded on the previous epoch.
+        if self.text.text_epoch() != self.commit.text_epoch {
+            return None;
+        }
         if present_len == self.tree.nodes.len()
             && self.tree.fresh_input_indices().is_some_and(|ix| {
                 !ix.above_overlays.is_empty()
@@ -151,13 +185,52 @@ impl RuntimeCore {
         reflows: &[LiveTextReflow],
     ) -> Option<LiveSizeResult> {
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
-        scratch.snapshot_subtree(&self.tree.nodes[subroot..sub_end], &self.tree.tables, subroot, self.commit.commit_gen());
+        let use_indices = {
+            let slice = &self.tree.nodes[subroot..sub_end];
+            scratch.snapshot_subtree(slice, &self.tree.tables, subroot, self.commit.commit_gen());
+            scratch.can_use_subtree_indices(slice, subroot, self.commit.commit_gen())
+        };
+        let has_auto_widgets = if use_indices {
+            scratch.has_auto_line_widgets
+        } else {
+            self.tree.nodes[subroot..sub_end]
+                .iter()
+                .any(|n| n.text_spec().is_some_and(inline::has_auto_line_widgets))
+        };
+        // Check before dirtying `subroot` so we never leave an empty `CompactCache` under cached
+        // ancestors (which would make `mark_dirty_and_ancestors` stop early on fallback).
+        if has_auto_widgets {
+            scratch.clear();
+            self.frame.live_size_scratch = scratch;
+            return None;
+        }
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
         let mut all_nodes = std::mem::take(&mut self.tree.nodes);
         let scale = self.env.scale;
         let viewport = self.viewport;
         let text_epoch = self.text.text_epoch();
         let exiting_any = !self.scene.exiting().is_empty();
+        let abort = |nodes_slot: &mut Vec<Node>,
+                     tables: &mut types::NodeTables,
+                     layout: &mut LayoutEngine,
+                     frame_scratch: &mut super::super::LiveSizeScratch,
+                     mut taffy: LayoutEngine,
+                     mut all_nodes: Vec<Node>,
+                     mut scratch: super::super::LiveSizeScratch,
+                     cur_epoch: u64,
+                     restore_geom: bool| {
+            if restore_geom {
+                for i in subroot..sub_end {
+                    all_nodes[i].local = scratch.prev[i - subroot].0;
+                    tables.set_node_inset(&mut all_nodes[i], scratch.prev[i - subroot].1);
+                }
+            }
+            invalidate_aborted_subtree(&mut taffy, &mut all_nodes[..present_len], subroot, sub_end, cur_epoch);
+            *nodes_slot = all_nodes;
+            *layout = taffy;
+            scratch.clear();
+            *frame_scratch = scratch;
+        };
 
         for r in reflows {
             if r.snap_only {
@@ -175,19 +248,17 @@ impl RuntimeCore {
             }
             mark_dirty_up_to(&mut taffy, &all_nodes[..present_len], idx, subroot);
         }
-        let use_indices =
-            scratch.can_use_subtree_indices(&all_nodes[subroot..sub_end], subroot, self.commit.commit_gen());
         if use_indices {
             for &i in &scratch.text_nodes {
                 let n = &all_nodes[i];
-                if n.text().is_some_and(|t| t.redacted || (n.text_layout().is_some() && n.text_epoch() != text_epoch)) {
+                if n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch) {
                     mark_dirty_up_to(&mut taffy, &all_nodes[..present_len], i, subroot);
                 }
             }
         } else {
             for i in subroot..sub_end {
                 let n = &all_nodes[i];
-                if n.text().is_some_and(|t| t.redacted || (n.text_layout().is_some() && n.text_epoch() != text_epoch)) {
+                if n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch) {
                     mark_dirty_up_to(&mut taffy, &all_nodes[..present_len], i, subroot);
                 }
             }
@@ -198,20 +269,6 @@ impl RuntimeCore {
             width: AvailableSpace::Definite(sub_bl.w),
             height: AvailableSpace::Definite(sub_bl.h),
         };
-        let has_auto_widgets = if use_indices {
-            scratch.has_auto_line_widgets
-        } else {
-            all_nodes[subroot..sub_end]
-                .iter()
-                .any(|n| n.text_spec().is_some_and(inline::has_auto_line_widgets))
-        };
-        if has_auto_widgets {
-            self.tree.nodes = all_nodes;
-            self.commit.layout = taffy;
-            scratch.clear();
-            self.frame.live_size_scratch = scratch;
-            return None;
-        }
         let has_trailing = if use_indices {
             scratch.has_trailing
         } else {
@@ -224,6 +281,20 @@ impl RuntimeCore {
         } else {
             Vec::new()
         };
+        if self.text.text_epoch() != text_epoch {
+            abort(
+                &mut self.tree.nodes,
+                &mut self.tree.tables,
+                &mut self.commit.layout,
+                &mut self.frame.live_size_scratch,
+                taffy,
+                all_nodes,
+                scratch,
+                self.text.text_epoch(),
+                false,
+            );
+            return None;
+        }
         let reuse_text = scratch.reuse_text_layouts();
         {
             let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
@@ -241,21 +312,45 @@ impl RuntimeCore {
                 reuse_text,
             );
         }
+        #[cfg(test)]
+        if take_subtree_epoch_bump(SUBTREE_BUMP_AFTER_COMPUTE) {
+            self.text.invalidate_measurements();
+        }
         let new_bl = taffy.box_layout(sub_id);
-        let size_shifted = (new_bl.w - sub_bl.w).abs() > 1e-3 || (new_bl.h - sub_bl.h).abs() > 1e-3;
-        if self.text.text_epoch() != text_epoch || size_shifted {
-            // Restore and fall back to full-root relayout on font fallback or unexpected size shift.
-            self.tree.nodes = all_nodes;
-            self.commit.layout = taffy;
-            scratch.clear();
-            self.frame.live_size_scratch = scratch;
+        let box_shifted = !new_bl.w.is_finite()
+            || !new_bl.h.is_finite()
+            || (new_bl.w - sub_bl.w).abs() > 1e-3
+            || (new_bl.h - sub_bl.h).abs() > 1e-3
+            || (0..4).any(|k| {
+                !new_bl.inset[k].is_finite() || (new_bl.inset[k] - sub_bl.inset[k]).abs() > 1e-3
+            });
+        if self.text.text_epoch() != text_epoch || box_shifted {
+            // Invalidate subtree and ancestor caches on font fallback or unexpected box shift.
+            abort(
+                &mut self.tree.nodes,
+                &mut self.tree.tables,
+                &mut self.commit.layout,
+                &mut self.frame.live_size_scratch,
+                taffy,
+                all_nodes,
+                scratch,
+                self.text.text_epoch(),
+                false,
+            );
             return None;
         }
         self.stats.layout_nodes = taffy.last_computed_nodes();
         place_subtree(&taffy, &mut all_nodes[..present_len], &mut self.tree.tables, subroot, sub_end);
         let mut released_opt = reuse_text.then_some(&mut scratch.released_text);
+        #[cfg(test)]
+        let mut bump_before_relayout = take_subtree_epoch_bump(SUBTREE_BUMP_BEFORE_RELAYOUT);
         if use_indices {
             for &i in &scratch.text_nodes {
+                #[cfg(test)]
+                if bump_before_relayout && all_nodes[i].has_text() {
+                    bump_before_relayout = false;
+                    self.text.invalidate_measurements();
+                }
                 let (old_local, old_inset) = scratch.prev[i - subroot];
                 relayout_text_node(
                     &mut taffy,
@@ -269,9 +364,17 @@ impl RuntimeCore {
                     text_epoch,
                     scale,
                 );
+                if self.text.text_epoch() != text_epoch {
+                    break;
+                }
             }
         } else {
             for i in subroot..sub_end {
+                #[cfg(test)]
+                if bump_before_relayout && all_nodes[i].has_text() {
+                    bump_before_relayout = false;
+                    self.text.invalidate_measurements();
+                }
                 let (old_local, old_inset) = scratch.prev[i - subroot];
                 relayout_text_node(
                     &mut taffy,
@@ -285,17 +388,23 @@ impl RuntimeCore {
                     text_epoch,
                     scale,
                 );
+                if self.text.text_epoch() != text_epoch {
+                    break;
+                }
             }
         }
         if self.text.text_epoch() != text_epoch {
-            for i in subroot..sub_end {
-                all_nodes[i].local = scratch.prev[i - subroot].0;
-                self.tree.tables.set_node_inset(&mut all_nodes[i], scratch.prev[i - subroot].1);
-            }
-            self.tree.nodes = all_nodes;
-            self.commit.layout = taffy;
-            scratch.clear();
-            self.frame.live_size_scratch = scratch;
+            abort(
+                &mut self.tree.nodes,
+                &mut self.tree.tables,
+                &mut self.commit.layout,
+                &mut self.frame.live_size_scratch,
+                taffy,
+                all_nodes,
+                scratch,
+                self.text.text_epoch(),
+                true,
+            );
             return None;
         }
         let animate_reflow =
