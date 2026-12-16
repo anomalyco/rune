@@ -517,3 +517,48 @@ fn mounted_wired_to_unwired_under_same_key_drops_pending_paste() {
     deliver_paste(&mut rt, "2026-07-22");
     assert_eq!(rt.state.date.value(), DateValue::new(2026, 7, 22));
 }
+
+#[test]
+fn same_key_wired_dry_render_preserves_in_flight_paste() {
+    struct App {
+        date: DateFieldState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let df = DateField::new(&s.date)
+            .key("df")
+            .max(DateValue::new(2026, 8, 15).unwrap())
+            .render_segment(seg_box)
+            .on_edit(|s: &mut App| &mut s.date)
+            .build(&mut layer);
+        root(col().padding(8.0).child(df), layer)
+    }
+
+    let mut rt = Runtime::new(
+        App { date: DateFieldState::empty() },
+        view,
+        (360.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Dropping a same-key wired dry render (as in a non-committing measurement pass) must not
+    // expire the mounted entry or overwrite its constraints.
+    let dry_render = |date: &DateFieldState| {
+        let mut scratch = Vec::new();
+        let _ = DateField::new(date)
+            .key("df")
+            .max(DateValue::new(2026, 1, 2).unwrap())
+            .on_edit(|s: &mut App| &mut s.date)
+            .build(&mut scratch);
+    };
+    dry_render(&rt.state.date);
+    click_key(&mut rt, "df-year");
+    send_key(&mut rt, Key::Command('v'));
+    dry_render(&rt.state.date);
+    deliver_paste(&mut rt, "2026-08-20");
+
+    // Commits using the still-mounted field's max (2026-08-15), not the dropped dry render's.
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 8, 15));
+    assert_eq!(rt.state.date.paste.entry_count(), 1);
+}

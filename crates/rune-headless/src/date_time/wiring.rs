@@ -14,8 +14,18 @@ use rune::{
 struct PasteEntry {
     prefix: Rc<str>,
     mount_gen: u64,
-    live: Weak<()>,
-    wiring: Rc<dyn Any>,
+    live: Vec<(Weak<()>, Rc<dyn Any>)>,
+}
+
+impl PasteEntry {
+    fn has_live(&self) -> bool {
+        self.live.iter().any(|(token, _)| token.strong_count() > 0)
+    }
+
+    fn prune_dead(&mut self) -> bool {
+        self.live.retain(|(token, _)| token.strong_count() > 0);
+        !self.live.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -26,13 +36,14 @@ struct LivePasteSlot {
 
 /// Per-field-instance live paste anchor owned by each segmented field state.
 ///
-/// Tracks the latest wired, writable `WiringInner<B>` per key prefix without any global map.
-/// Each entry holds a `Weak<()>` whose `Rc<()>` token lives inside the mounted `seg_row`'s
-/// `on_unmount_any` closure: unwired builds leave the slot untouched, dropping or replacing a
-/// wired element (including transitioning to unwired under the same key, which disarms its
-/// `on_unmount` handler on commit) immediately invalidates `live` so stale entries are pruned
-/// instead of evicting active mounts, and `on_unmount_any` removes an entry only when both
-/// `prefix` and `mount_gen` match.
+/// Tracks still-alive wired, writable `WiringInner<B>` registrations per key prefix without any
+/// global map. Each registration moves an `Rc<()>` token into its `seg_row`'s `on_unmount_any`
+/// closure and appends `(Weak<()>, wiring)` to the prefix's `live` stack, keeping the newest
+/// still-alive registration active. Dropping a same-key wired dry render (such as a
+/// non-committing measurement pass) leaves the mounted field's token intact; dropping or
+/// disarming the mounted element's `on_unmount` handler (such as transitioning to unwired under
+/// the same key) expires its token; unwired builds leave the slot untouched; and `on_unmount_any`
+/// removes an entry only when both `prefix` and `mount_gen` match.
 #[derive(Clone, Default)]
 pub(crate) struct PasteSlot(Rc<RefCell<LivePasteSlot>>);
 
@@ -45,19 +56,22 @@ impl core::fmt::Debug for PasteSlot {
 impl PasteSlot {
     fn register_live(&self, prefix: &Rc<str>, wiring: Rc<dyn Any>, live: Weak<()>) -> u64 {
         let mut guard = self.0.borrow_mut();
-        guard.entries.retain(|e| e.live.strong_count() > 0);
+        guard.entries.retain_mut(PasteEntry::prune_dead);
         if let Some(entry) = guard
             .entries
             .iter_mut()
             .find(|e| e.prefix.as_ref() == prefix.as_ref())
         {
-            entry.live = live;
-            entry.wiring = wiring;
+            entry.live.push((live, wiring));
             return entry.mount_gen;
         }
         guard.next_gen = guard.next_gen.wrapping_add(1);
         let mount_gen = guard.next_gen;
-        guard.entries.push(PasteEntry { prefix: Rc::clone(prefix), mount_gen, live, wiring });
+        guard.entries.push(PasteEntry {
+            prefix: Rc::clone(prefix),
+            mount_gen,
+            live: vec![(live, wiring)],
+        });
         mount_gen
     }
 
@@ -65,7 +79,7 @@ impl PasteSlot {
         self.0
             .borrow_mut()
             .entries
-            .retain(|e| e.live.strong_count() > 0 && e.prefix.as_ref() != prefix);
+            .retain_mut(|e| e.prefix.as_ref() != prefix && e.prune_dead());
     }
 
     fn downgrade(&self) -> Weak<RefCell<LivePasteSlot>> {
@@ -80,8 +94,8 @@ impl PasteSlot {
 
 fn unmount_paste_slot(slot: &Weak<RefCell<LivePasteSlot>>, prefix: &str, mount_gen: u64) {
     if let Some(rc) = slot.upgrade() {
-        rc.borrow_mut().entries.retain(|e| {
-            e.live.strong_count() > 0 && (e.prefix.as_ref() != prefix || e.mount_gen != mount_gen)
+        rc.borrow_mut().entries.retain_mut(|e| {
+            (e.prefix.as_ref() != prefix || e.mount_gen != mount_gen) && e.prune_dead()
         });
     }
 }
@@ -94,12 +108,12 @@ fn latest_live_wiring<B: FieldBackend>(
     let rc = slot.upgrade()?;
     let any = {
         let guard = rc.borrow();
-        let entry = guard.entries.iter().find(|e| {
-            e.prefix.as_ref() == prefix
-                && e.mount_gen == captured_gen
-                && e.live.strong_count() > 0
-        })?;
-        Rc::clone(&entry.wiring)
+        let entry = guard
+            .entries
+            .iter()
+            .find(|e| e.prefix.as_ref() == prefix && e.mount_gen == captured_gen)?;
+        let (_, wiring) = entry.live.iter().rev().find(|(token, _)| token.strong_count() > 0)?;
+        Rc::clone(wiring)
     };
     Rc::downcast::<WiringInner<B>>(any).ok()
 }
@@ -568,9 +582,7 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
                         rc.borrow()
                             .entries
                             .iter()
-                            .find(|e| {
-                                e.prefix.as_ref() == prefix.as_ref() && e.live.strong_count() > 0
-                            })
+                            .find(|e| e.prefix.as_ref() == prefix.as_ref() && e.has_live())
                             .map(|e| e.mount_gen)
                     });
                     let orig_id = B::state_id((w.lens)(s.reborrow()));
