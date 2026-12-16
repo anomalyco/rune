@@ -831,6 +831,7 @@ fn cyclic_duplicate_and_dangling_children_terminate_in_iterators_and_hit_test() 
     assert_eq!(both.next_back().map(|n| n.id()), Some(NodeId(4)));
     assert_eq!(both.next().map(|n| n.id()), Some(NodeId(2)));
     assert_eq!((both.next_back().map(|n| n.id()), both.next().map(|n| n.id())), (None, None));
+    drop(both);
 
     let (n3, n2) = (tree.node_by_id(NodeId(3)).unwrap(), tree.node_by_id(NodeId(2)).unwrap());
     assert_eq!(n3.following_filtered_siblings(common_filter).map(|n| n.id()).collect::<Vec<_>>(), vec![NodeId(2), NodeId(4)]);
