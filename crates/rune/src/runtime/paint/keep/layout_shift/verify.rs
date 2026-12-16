@@ -2,22 +2,34 @@
 
 use super::*;
 
-/// Translates a hover owner's `group_rect` by `(ddx, ddy)` points, matching `paint/build.rs`'s
-/// trailing-edge landing (`origin + grid(size, s)`) on non-power-of-two scales so shifted
-/// trailing edges keep the exact `f32` bits of a fresh paint.
+/// Recomputes a hover owner's `group_rect` from its fresh presented rect, inherited `(dx, dy)`
+/// offset, optional growth `row_h`, and laid-out `(local.w, local.h)` size, matching
+/// `paint/build.rs`'s `rect_pt` and trailing-edge `grid(local, s)` landing bit-for-bit (and
+/// intersecting with `hidden_parent` when `group_hidden`).
 #[inline]
-pub(super) fn shift_group_rect(g: [f32; 4], ddx: f32, ddy: f32, s: f32, pow2: bool) -> [f32; 4] {
-    let shift_axis = |a: f32, b: f32, delta: f32| {
-        if delta == 0.0 { return (a, b); }
-        let (a1, b_shifted) = (shift_pt_coord(a, delta, s, pow2), shift_pt_coord(b, delta, s, pow2));
-        if !pow2 {
-            let b_grid = a1 + grid(b - a, s);
-            if (b_shifted - b_grid).abs() * s < 1.0 / 32.0 { return (a1, b_grid); }
+pub(super) fn shift_group_rect(
+    rect: rune_motion::Rect,
+    offset: [f32; 2],
+    size: [f32; 2],
+    row_h: f32,
+    s: f32,
+    hidden_parent: Option<[f32; 4]>,
+) -> [f32; 4] {
+    let mut rect_pt = rect.edges();
+    rect_pt[0] += offset[0];
+    rect_pt[2] += offset[0];
+    rect_pt[1] += offset[1];
+    rect_pt[3] += offset[1];
+    if row_h >= 0.0 {
+        rect_pt[3] = rect_pt[1] + row_h;
+    }
+    for (axis, target) in size.into_iter().enumerate() {
+        let target = grid(target, s);
+        if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
+            rect_pt[axis + 2] = rect_pt[axis] + target;
         }
-        (a1, b_shifted)
-    };
-    let ((x0, x1), (y0, y1)) = (shift_axis(g[0], g[2], ddx), shift_axis(g[1], g[3], ddy));
-    [x0, y0, x1, y1]
+    }
+    hidden_parent.map_or(rect_pt, |parent| intersect(rect_pt, parent))
 }
 
 #[cfg(debug_assertions)]
@@ -79,7 +91,7 @@ pub(in crate::runtime::paint::keep) fn check_layout_shifted(rt: &mut RuntimeCore
         let mut exp_cold = old_h.cold.checked_sub(1).map_or(InhCold::DEFAULT, |c| k.inh_cold[c as usize]);
         if has_hover || sp.group_rect_moved {
             exp_cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                shift_group_rect(exp_cold.group_rect, sp.ddx, sp.ddy, s, pow2)
+                shift_group_rect(rt.scene.presented(n.id).unwrap().rect, [old_h.dx, old_h.dy], [n.local.w, n.local.h], rt.paint.row_h_at(idx), s, exp_cold.group_hidden.then_some(ent_gr))
             } else { ent_gr };
         }
         if sp.fade_origin_changed { (exp_cold.fade_origin, exp_cold.paint_fade_origin) = (sp.outer_fade_origin, sp.outer_paint_fade_origin); }
@@ -121,32 +133,60 @@ pub(in crate::runtime::paint::keep) fn check_layout_shifted(rt: &mut RuntimeCore
 
 #[cfg(test)]
 mod tests {
-    use rune_motion::snap::grid;
+    use rune_motion::Rect;
+    use rune_motion::snap::{grid, snap_rect};
     use super::shift_group_rect;
-    use super::super::shift_pt_coord;
 
     #[test]
     fn shift_group_rect_matches_trailing_edge_grid_at_3x() {
         let (s, ddx, ddy) = (3.0_f32, 16.0_f32, 48.0_f32);
         let (w, h) = (grid(25.0 / 3.0, s), grid(97.0 / 3.0, s));
-        let g = [0.0, 0.0, w, h];
-        let (x0, y0) = (shift_pt_coord(g[0], ddx, s, false), shift_pt_coord(g[1], ddy, s, false));
-        let expected = [x0, y0, x0 + w, y0 + h];
-        let (naive_x, naive_y) = (shift_pt_coord(g[2], ddx, s, false), shift_pt_coord(g[3], ddy, s, false));
+        let g = snap_rect(Rect::new(0.0, 0.0, w, h), s);
+        let moved = snap_rect(Rect::new(ddx, ddy, w, h), s);
+        let expected = [ddx, ddy, ddx + w, ddy + h];
+        let (naive_x, naive_y) = (grid(g.edges()[2] + ddx, s), grid(g.edges()[3] + ddy, s));
         assert_ne!(naive_x.to_bits(), expected[2].to_bits());
         assert_ne!(naive_y.to_bits(), expected[3].to_bits());
-        assert_eq!(shift_group_rect(g, ddx, ddy, s, false).map(f32::to_bits), expected.map(f32::to_bits));
+        assert_eq!(
+            shift_group_rect(moved, [0.0, 0.0], [25.0 / 3.0, 97.0 / 3.0], -1.0, s, None).map(f32::to_bits),
+            expected.map(f32::to_bits),
+        );
 
         let (fx0, fy0, fw) = (grid(10.0 / 3.0, s), grid(20.0 / 3.0, s), grid(10.0 / 3.0, s));
-        let fg = [fx0, fy0, fx0 + fw, fy0 + h];
-        let (nx0, ny0) = (shift_pt_coord(fx0, ddx, s, false), shift_pt_coord(fy0, ddy, s, false));
-        assert_ne!(shift_pt_coord(fg[2], ddx, s, false).to_bits(), (nx0 + fw).to_bits());
-        assert_eq!(shift_group_rect(fg, ddx, ddy, s, false).map(f32::to_bits), [nx0, ny0, nx0 + fw, ny0 + h].map(f32::to_bits));
-
-        let unlanded = [16.0, 48.0, naive_x, naive_y];
-        assert_eq!(shift_group_rect(unlanded, 0.0, 0.0, s, false).map(f32::to_bits), unlanded.map(f32::to_bits));
+        let fg_old = snap_rect(Rect::new(fx0, fy0, fw, h), s);
+        let fg_moved = snap_rect(Rect::new(fx0 + ddx, fy0 + ddy, fw, h), s);
+        let (nx0, ny0) = (fg_moved.x, fg_moved.y);
+        assert_ne!(grid(fg_old.edges()[2] + ddx, s).to_bits(), (nx0 + fw).to_bits());
         assert_eq!(
-            shift_group_rect([1.25_f32, 2.5, 10.75, 20.125], ddx, ddy, 2.0, true).map(f32::to_bits),
+            shift_group_rect(fg_moved, [0.0, 0.0], [fw, h], -1.0, s, None).map(f32::to_bits),
+            [nx0, ny0, nx0 + fw, ny0 + h].map(f32::to_bits),
+        );
+
+        // Fresh presented origin + inherited `dx` can diverge by 1 ULP from shifting cached edges:
+        // at 3x with `x = 31/3`, `dx = -2/3`, `w = 25`, `tx = 16`, fresh paint lands on
+        // `0x424a_aaab` while cached-edge reuse and unlanded `new_rect.edges()[2] + dx` produce
+        // `0x424a_aaaa`.
+        let (x, dx, rw, tx) = (31.0_f32 / 3.0, -2.0_f32 / 3.0, 25.0_f32, 16.0_f32);
+        let old_rect = snap_rect(Rect::new(x, 0.0, rw, 10.0), s);
+        let new_rect = snap_rect(Rect::new(x + tx, 0.0, rw, 10.0), s);
+        let old_group = shift_group_rect(old_rect, [dx, 0.0], [rw, 10.0], -1.0, s, None);
+        let cached_x0 = grid(old_group[0] + tx, s);
+        let cached_x1 = cached_x0 + grid(old_group[2] - old_group[0], s);
+        assert_eq!(cached_x1.to_bits(), 0x424a_aaaa);
+        assert_eq!((new_rect.edges()[2] + dx).to_bits(), 0x424a_aaaa);
+        let shifted = shift_group_rect(new_rect, [dx, 0.0], [rw, 10.0], -1.0, s, None);
+        assert_eq!(shifted.map(f32::to_bits), [0x41cd_5556, 0.0_f32.to_bits(), 0x424a_aaab, 10.0_f32.to_bits()]);
+
+        assert_eq!(
+            shift_group_rect(Rect::new(16.0, 48.0, 25.5, 10.5), [0.0, 0.0], [25.0, 10.0], -1.0, s, None).map(f32::to_bits),
+            [16.0_f32, 48.0, 41.5, 58.5].map(f32::to_bits),
+        );
+        assert_eq!(
+            shift_group_rect(Rect::new(10.0, 20.0, 40.0, 30.0), [0.0, 0.0], [40.0, 30.0], 12.0, s, Some([15.0, 18.0, 45.0, 35.0])).map(f32::to_bits),
+            [15.0_f32, 20.0, 45.0, 32.0].map(f32::to_bits),
+        );
+        assert_eq!(
+            shift_group_rect(Rect::new(1.25 + ddx, 2.5 + ddy, 9.5, 17.625), [0.0, 0.0], [9.5, 17.625], -1.0, 2.0, None).map(f32::to_bits),
             [17.25_f32, 50.5, 26.75, 68.125].map(f32::to_bits),
         );
     }
