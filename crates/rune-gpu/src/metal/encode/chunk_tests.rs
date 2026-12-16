@@ -11,9 +11,13 @@ use rune_objc::metal::MTLCommandBuffer;
 use super::super::compute::open_pass_encoder;
 use super::super::device::{self, Shared, fault};
 use super::super::queue::MetalQueue;
+use super::super::resource::MetalTexture;
 use super::super::submit::Keep;
 use super::{MAX_PASSES_PER_CB, MAX_PRIOR_CBS, MetalEncoder, Obj};
-use crate::types::{DeviceDescriptor, Features, PollType};
+use crate::lazy_init::Subresource;
+use crate::types::{
+    DeviceDescriptor, Extent3d, Features, PollType, TextureDimension, TextureFormat, TextureUsages,
+};
 
 fn test_device() -> Option<(Arc<Shared>, MetalQueue)> {
     let raw = super::super::devices().into_iter().next()?;
@@ -292,4 +296,118 @@ fn failed_pass_encoder_creation_does_not_increment_passes_in_cb() {
         assert!(rec.prior_cbs.is_empty());
     });
     assert_eq!(shared.recording.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn clear_subresources_accumulates_passes_across_calls_and_flushes_held_on_rotate() {
+    let Some((shared, queue)) = test_device() else {
+        return;
+    };
+    let make_private_target = |label: &str| {
+        MetalTexture::new(
+            &shared,
+            Features::empty(),
+            &crate::TextureDescriptor {
+                label: Some(label),
+                size: Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            },
+        )
+    };
+    let tex_a = make_private_target("chunk-clear-a");
+    let tex_b = make_private_target("chunk-clear-b");
+    if !tex_a.raw.is_valid() || !tex_b.raw.is_valid() {
+        return;
+    }
+    assert!(!tex_a.raw.is_shared() && !tex_b.raw.is_shared());
+    let repeat_sub = |count: u32| (0..count).map(|_| Subresource { mip: 0, layer: 0 });
+
+    // Submit a drawable-flagged encoder so a held buffer owns `held_val` before clears accumulate.
+    let mut held_enc = MetalEncoder::new(Arc::clone(&shared), Some("chunk-clear-held"));
+    let _ = open_pass_encoder(
+        held_enc.rec(),
+        &shared,
+        Keep::default(),
+        None,
+        "render",
+        true,
+        |cb| Some(cb_addr(cb)),
+    )
+    .expect("held pass encoder should open");
+    let held_cmd = held_enc.finish_direct();
+    drop(held_enc);
+    let held_val = queue.submit_direct_no_drain(held_cmd).index;
+    assert!(shared.lock().held.as_ref().is_some_and(|h| h.value == held_val));
+
+    // Two smaller calls filling `MAX_PASSES_PER_CB` exactly share one clears buffer without flushing.
+    let first_batch = 150u32;
+    let second_batch = MAX_PASSES_PER_CB - first_batch;
+    shared.clear_subresources(&tex_a.raw, repeat_sub(first_batch));
+    let cb1 = {
+        let st = shared.lock();
+        assert_eq!(st.last, held_val);
+        assert!(st.held.is_some());
+        let (cb, passes) = st.clears_state().expect("first clears buffer");
+        assert_eq!(passes, first_batch);
+        cb
+    };
+    shared.clear_subresources(&tex_a.raw, repeat_sub(second_batch));
+    {
+        let st = shared.lock();
+        assert_eq!(st.last, held_val);
+        assert!(st.held.is_some());
+        assert_eq!(st.clears_state(), Some((cb1, MAX_PASSES_PER_CB)));
+    }
+
+    // Crossing `MAX_PASSES_PER_CB` on the next call must flush `st.held` before committing `cb1`.
+    shared.clear_subresources(&tex_b.raw, repeat_sub(5));
+    let cb2 = {
+        let st = shared.lock();
+        assert!(st.held.is_none(), "rotation must flush held buffer first");
+        assert_eq!(st.last, held_val + 1);
+        assert_eq!(st.retire_values(), vec![held_val, held_val + 1]);
+        let (cb, passes) = st.clears_state().expect("rotated clears buffer");
+        assert_ne!(cb, cb1);
+        assert_eq!(passes, 5);
+        cb
+    };
+    assert_eq!(
+        Arc::strong_count(&tex_b.raw),
+        2,
+        "tex_b must only be retained by the new clears buffer (not the already-full cb1)",
+    );
+
+    // Mid-call rotation starting from a non-zero `Clears::passes` also splits at `MAX_PASSES_PER_CB`.
+    shared.clear_subresources(&tex_b.raw, repeat_sub(MAX_PASSES_PER_CB - 2));
+    {
+        let st = shared.lock();
+        assert_eq!(st.last, held_val + 2);
+        assert_eq!(st.retire_values(), vec![held_val, held_val + 1, held_val + 2]);
+        let (cb3, passes3) = st.clears_state().expect("third clears buffer");
+        assert_ne!(cb3, cb2);
+        assert_eq!(passes3, 3);
+    }
+
+    {
+        let mut st = shared.lock();
+        shared.flush_held(&mut st);
+        shared.commit_clears(&mut st);
+        assert!(st.clears_state().is_none());
+        assert_eq!(st.last, held_val + 3);
+    }
+    shared
+        .poll(PollType::wait_indefinitely())
+        .expect("chunked clear buffers should retire");
+    assert!(!shared.is_lost());
+    assert_eq!(Arc::strong_count(&tex_a.raw), 1);
+    assert_eq!(Arc::strong_count(&tex_b.raw), 1);
 }

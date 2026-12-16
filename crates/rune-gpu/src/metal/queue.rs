@@ -212,10 +212,11 @@ impl MetalQueue {
             recorded.commit_pending_discards();
             for (prior_cb, prior_wait) in recorded.prior_cbs.drain(..) {
                 st.last += 1;
+                let value = st.last;
                 self.0.commit_pending(
                     &mut st,
                     Pending {
-                        value: st.last,
+                        value,
                         cb: prior_cb,
                         keep: Keep::default(),
                         drawable: None,

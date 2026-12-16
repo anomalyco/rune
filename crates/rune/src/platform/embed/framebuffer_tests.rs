@@ -15,10 +15,25 @@ use crate::testing::MainThreadMarker;
 use crate::app::AppSpec;
 use crate::{Color, Cx, El, col};
 
-/// Polls Metal work to completion before and after presenting so tight test loops retire frames cleanly.
+/// Polls Metal work to completion before and after presenting inside an autorelease pool, and
+/// switches detached test layers to `PresentMode::AutoNoVsync` (`displaySyncEnabled = NO`) so tight
+/// off-screen loops retire drawables without stalling on an unattached display's vblank.
 fn draw_frame<S: 'static>(host: &mut LayerHost<S>) -> super::EmbedFrame {
     rune_objc::autoreleasepool(|| {
         let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
+        if !host.core.gpu.is_lost() {
+            if let Some(attached) = &mut host.core.surface {
+                if attached.config.width > 0
+                    && attached.config.height > 0
+                    && attached.config.present_mode != rune_gpu::PresentMode::AutoNoVsync
+                {
+                    attached.config.present_mode = rune_gpu::PresentMode::AutoNoVsync;
+                    // Configure directly so `window::surface_generation` (and partial-redraw
+                    // priming state across GPU-loss recovery) stays intact.
+                    attached.surface.configure(&host.core.gpu.device, &attached.config);
+                }
+            }
+        }
         let frame = host.frame();
         let _ = host.core.gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
         frame
