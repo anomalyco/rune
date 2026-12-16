@@ -24,10 +24,7 @@ procwatch = { workspace = true }
 rune-core = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = { workspace = true }
-objc2 = { workspace = true }
-objc2-app-kit = { workspace = true, features = ["std", "block2", "NSSpellChecker"] }
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSObject", "NSOrthography", "NSRange", "NSString", "NSTextCheckingResult", "NSUserDefaults", "NSValue"] }
+rune-objc = { workspace = true, features = ["app-kit", "foundation"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune-win32 = { workspace = true }
