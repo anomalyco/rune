@@ -412,6 +412,7 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
     let mut out_dir: Option<PathBuf> = None;
     let mut pre_opt = false;
     let mut manifest: Option<PathBuf> = None;
+    let mut chunk_tag: Option<String> = None;
     let mut finalize_dir: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -430,6 +431,12 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
             }
             "--manifest" => {
                 manifest = Some(PathBuf::from(value_or_next(args, &mut i, "--manifest", inline)?));
+            }
+            "--chunk-tag" => {
+                let raw = value_or_next(args, &mut i, "--chunk-tag", inline)?;
+                crate::split::manifest::validate_chunk_tag(&raw)
+                    .map_err(|err| CliError::usage(err.message))?;
+                chunk_tag = Some(raw);
             }
             "--finalize-manifest" => {
                 finalize_dir = Some(PathBuf::from(value_or_next(
@@ -459,10 +466,11 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
                 "--finalize-manifest cannot be combined with <input.wasm>, --out-dir, or --pre-opt",
             ));
         }
-        return Ok(Command::Split(SplitArgs {
-            mode: SplitMode::FinalizeManifest { dir },
-            manifest,
-        }));
+        let mode = match chunk_tag {
+            Some(chunk_tag) => SplitMode::FinalizeManifestTagged { dir, chunk_tag },
+            None => SplitMode::FinalizeManifest { dir },
+        };
+        return Ok(Command::Split(SplitArgs { mode, manifest }));
     }
 
     let input = input.ok_or_else(|| {
@@ -471,8 +479,9 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
     let out_dir = out_dir.ok_or_else(|| {
         CliError::usage("`rune split` requires --out-dir <dir>")
     })?;
-    Ok(Command::Split(SplitArgs {
-        mode: SplitMode::Split { input, out_dir, pre_opt },
-        manifest,
-    }))
+    let mode = match chunk_tag {
+        Some(chunk_tag) => SplitMode::SplitTagged { input, out_dir, pre_opt, chunk_tag },
+        None => SplitMode::Split { input, out_dir, pre_opt },
+    };
+    Ok(Command::Split(SplitArgs { mode, manifest }))
 }

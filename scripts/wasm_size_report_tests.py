@@ -273,5 +273,47 @@ class WasmSizeReportPyTests(unittest.TestCase):
             self.assertIn("Unsafe filename", err.getvalue())
 
 
+    def test_webgl_wasm_and_manifest_top_level_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            gpu_main = mod.strip_name_section(build_synthetic_wasm())
+            gl_main = build_synthetic_wasm()
+            chunk = mod.strip_name_section(build_synthetic_wasm())
+            gpu_path = tdir / "app_bg.wasm"
+            gl_path = tdir / "app-webgl_bg.wasm"
+            gpu_path.write_bytes(gpu_main)
+            gl_path.write_bytes(gl_main)
+            (tdir / "settings.111111111111.wasm").write_bytes(chunk)
+            (tdir / "settings.webgl.222222222222.wasm").write_bytes(chunk)
+            gpu_man = tdir / "split-manifest.json"
+            gl_man = tdir / "split-manifest-webgl.json"
+            gpu_man.write_text(json.dumps({
+                "build_id": "1111222233334444",
+                "main": {"file": "app_bg.wasm", "raw_bytes": len(gpu_main)},
+                "shared": None,
+                "chunks": [{"name": "settings", "file": "settings.111111111111.wasm", "raw_bytes": len(chunk)}],
+            }), encoding="utf-8")
+            gl_man.write_text(json.dumps({
+                "build_id": "5555666677778888",
+                "chunk_tag": "webgl",
+                "main": {"file": "app-webgl_bg.wasm", "raw_bytes": len(gl_main)},
+                "shared": None,
+                "chunks": [{"name": "settings", "file": "settings.webgl.222222222222.wasm", "raw_bytes": len(chunk)}],
+            }), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.main([
+                    "--wasm", str(gpu_path), "--manifest", str(gpu_man),
+                    "--webgl-wasm", str(gl_path), "--webgl-manifest", str(gl_man),
+                    "--json", "--no-twiggy",
+                ])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["sizes"]["raw"], len(gpu_main))
+            self.assertEqual(data["split"]["build_id"], "1111222233334444")
+            self.assertEqual(data["webgl"]["sizes"]["raw"], len(gl_main))
+            self.assertEqual(data["webgl"]["split"]["build_id"], "5555666677778888")
+            self.assertEqual(data["webgl"]["split"]["chunks"][0]["file"], "settings.webgl.222222222222.wasm")
+
 if __name__ == "__main__":
     unittest.main()
