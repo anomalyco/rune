@@ -171,7 +171,7 @@ impl Renderer {
         })
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(test, target_os = "windows"))]
     #[inline]
     pub(crate) fn clear_dx12_shader_cache(device: &rune_gpu::Device) -> usize {
         rune_render::RendererCore::clear_dx12_shader_cache(device)
@@ -206,7 +206,7 @@ impl Renderer {
         })
     }
 
-    #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
+    #[cfg(all(test, any(target_os = "windows", all(target_os = "macos", feature = "wgpu-metal-fallback"))))]
     pub(crate) fn pipeline(
         device: &rune_gpu::Device,
         layout: &rune_gpu::PipelineLayout,

@@ -25,7 +25,9 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::cold::{Cold, Empty, SharedBox};
+#[cfg(target_pointer_width = "64")]
+use crate::cold::Cold;
+use crate::cold::{Empty, SharedBox};
 use crate::el::{El, Handlers, TextSpec, TextStr};
 
 mod recycle;

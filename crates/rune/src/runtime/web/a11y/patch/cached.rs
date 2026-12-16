@@ -132,7 +132,7 @@ impl PatchState {
     /// - Tier 2: `O(K)` same-order-topology probe of only the `K` non-reused items.
     /// - Tier 3: span-skipping general diff when keys are unique and `prev` matches `sent`.
     /// - Full fallback when `!can_delta` or duplicate keys exist.
-    pub(crate) fn diff_cached(
+    pub(in crate::runtime::web::a11y) fn diff_cached(
         &mut self,
         cache: &MirrorTreeCache,
         root_dir: &'static str,

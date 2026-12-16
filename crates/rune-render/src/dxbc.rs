@@ -141,6 +141,7 @@ pub(crate) fn create_render_pipeline_pair(
 }
 
 /// Builds a render pipeline using `shader` for both vertex and fragment stages.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn create_render_pipeline_with_shader(
     device: &rune_gpu::Device,
     shader: &rune_gpu::ShaderModule,

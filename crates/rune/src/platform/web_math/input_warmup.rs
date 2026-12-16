@@ -13,9 +13,11 @@ use crate::machine::{Attempt, Effects, Seq};
 use crate::runtime::WarmupStage;
 
 /// Timeout passed to `requestIdleCallback(due, { timeout })` (ms).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) const IDLE_TIMEOUT_MS: u32 = 200;
 
 /// Fallback `setTimeout(due, delay)` delay when `requestIdleCallback` is unavailable (Safari, ms).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) const FALLBACK_DELAY_MS: u32 = 50;
 
 /// Stable identity for one presented web input bridge registered with [`InputWarmup`].

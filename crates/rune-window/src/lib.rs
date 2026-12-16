@@ -57,6 +57,7 @@ pub mod window;
 pub use raw_window_handle;
 
 /// Returns whether diagnostic logging is enabled via `RUNE_WINDOW_LOG`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn diag_log_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

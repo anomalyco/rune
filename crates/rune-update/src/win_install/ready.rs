@@ -146,6 +146,7 @@ pub(crate) fn lock_stage_receipt(root: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+#[cfg_attr(not(all(test, feature = "in-app")), allow(dead_code))]
 pub(crate) fn write_stage_receipt_unlocked(root: &Path, dir_name: &str, version: &str) {
     write_stage_receipt_with_channel_unlocked(root, dir_name, version, None);
 }

@@ -497,6 +497,7 @@ impl VirtualList {
     }
 
     /// The furthest the rows can scroll: their extent less the viewport.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn max_offset(&self) -> f64 {
         (self.extent() - f64::from(self.viewport)).max(0.0)
     }

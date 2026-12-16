@@ -164,8 +164,9 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
 
     Ok(template(
         r#"
+        #[allow(unexpected_cfgs)]
         #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
-        #[allow(unexpected_cfgs, unsafe_code)]
+        #[allow(unsafe_code)]
         const _: () = {
             const _RUNE_SPLIT_MODULE: &str = ::core::module_path!();
             #[used]
@@ -176,11 +177,11 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
             static __RUNE_SPLIT_UNIQUE_GUARD: u8 = 0;
         };
 
+        #[allow(unexpected_cfgs)]
         #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
         #[doc(hidden)]
         #[allow(
             missing_docs,
-            unexpected_cfgs,
             unsafe_code,
             clippy::missing_safety_doc,
             clippy::undocumented_unsafe_blocks
@@ -203,6 +204,7 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
         $vis async fn $fn_ident(
             $wrapper_params
         ) -> ::core::result::Result<$ret_ty, ::rune::split::SplitError> {
+            #[allow(unexpected_cfgs)]
             #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
             {
                 ::rune::split::hook::dispatch($logical_name, move || async move {
@@ -211,6 +213,7 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
                 })
                 .await
             }
+            #[allow(unexpected_cfgs)]
             #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
             {
                 #[allow(unsafe_code, clippy::undocumented_unsafe_blocks)]

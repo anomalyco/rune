@@ -534,7 +534,7 @@ fn same_commit_up_down_caret_column_preservation_across_wrapped_blocks() {
                                 s.b.set_caret(off.expect("edge offset on b"));
                                 s.transfers += 1;
                             });
-                            tx.text_offset_on_edge_line_erased("b", true, cx, |mut access, off, _| {
+                            tx.text_offset_on_edge_line_erased("b", true, cx, |access, off, _| {
                                 if let Some(s) = access.cast::<Blocks>() {
                                     s.erased_off = off;
                                 }

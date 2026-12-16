@@ -1,6 +1,5 @@
 //! Strict parity and fail-closed tests for stationary slack-width text leaf reuse on resize.
 
-use super::*;
 use crate::Direction;
 use crate::render::Instance;
 use crate::text::outline::Support;

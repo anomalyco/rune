@@ -19,10 +19,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use rune_update::apply::{WindowsApplyArgs, build_windows_apply_argv};
-use rune_update::model::BuildChannel;
-use rune_update::store::{MemoryUpdateStore, StoreData, UpdateStore};
 use rune_update::windows::bundle::BundleId;
-use rune_update::windows::receipt::{self, APPLY_ERROR_FILE, LEGACY_APPLY_FAILED_FILE, Release};
+use rune_update::windows::receipt::{self, APPLY_ERROR_FILE, LEGACY_APPLY_FAILED_FILE};
+#[cfg(feature = "test-hooks")]
+use rune_update::{model::BuildChannel, store::{MemoryUpdateStore, StoreData, UpdateStore}, windows::receipt::Release};
 
 /// Verbatim strict `v1` Windows `apply.rs` CLI parser: rejects ANY unknown flag before `--`.
 #[derive(Default, Debug, PartialEq, Eq)]

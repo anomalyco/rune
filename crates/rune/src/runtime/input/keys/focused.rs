@@ -656,7 +656,7 @@ impl RuntimeCore {
             }
         }
         let prev = self.edit.key_cause_override.replace(cause);
-        let mut guard = Guard { rt: self, prev };
+        let guard = Guard { rt: self, prev };
         guard.rt.route_key(app, ev, repeat, one)
     }
 }

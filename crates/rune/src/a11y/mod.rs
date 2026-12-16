@@ -16,6 +16,7 @@ pub(crate) use semantic::{SemanticActionFence, SemanticActionRejection, Semantic
 
 pub(crate) mod actions;
 mod adapter;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use adapter::Adapter;
 #[cfg(test)]
 mod actions_tests;
@@ -496,7 +497,7 @@ impl AccessibilityLink {
         )),
         allow(dead_code)
     )]
-    pub(super) fn sync_in_place(
+    fn sync_in_place(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         target: &mut dyn tree::TreeCommitTarget,
@@ -647,7 +648,7 @@ impl AccessibilityLink {
         )),
         allow(dead_code)
     )]
-    pub(super) fn sync_paced_in_place(
+    fn sync_paced_in_place(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         throttle: &mut throttle::State,
@@ -672,7 +673,7 @@ impl AccessibilityLink {
         }
     }
 
-    #[cfg_attr(not(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn update_paced_with_interval(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
@@ -687,7 +688,7 @@ impl AccessibilityLink {
     /// Runs paced tree building and `dispatch`, recording the full combined
     /// `update_paced_with_interval + dispatch` duration into `last_sync_dur` so
     /// [`throttle::adaptive_interval`] reflects total accessibility work.
-    #[cfg_attr(not(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn sync_paced_with(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,

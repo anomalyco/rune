@@ -163,7 +163,6 @@ impl InputSpec {
             if is_large {
                 if let Some((_, old)) = pool.large_slot.replace((model_id, spec)) {
                     out[n] = Some(old);
-                    n += 1;
                 }
             } else {
                 if let Some(slot) = pool.small_slots.iter_mut().find(|s| s.is_none()) {

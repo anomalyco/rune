@@ -61,6 +61,7 @@ fn remap_non_ascii_command(ev: &mut KeyEvent, physical: PhysicalKey) {
 /// follow the key's Latin virtual key and macOS's switch to a Latin layout under ⌘: Ctrl+V
 /// pastes on every layout.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn map_key_event(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<KeyEvent> {
     map_key_event_with_mods(event, m, map_mods(m))
 }
@@ -283,6 +284,7 @@ pub(crate) fn key_base_from(
 /// The character `event`'s key types under the current layout with no modifiers, for
 /// `Tx::key_base`.
 #[cfg(test)]
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn key_base(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<char> {
     key_base_from(event, key_without_modifiers_ref(event), map_mods(m))
 }

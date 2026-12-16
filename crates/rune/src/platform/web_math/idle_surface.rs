@@ -282,6 +282,7 @@ pub(crate) enum IdleSurfaceEffect {
 
 impl IdleSurfaceState {
     /// Whether this canvas currently has a reclaim queued for the next `rAF`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline]
     pub(crate) const fn is_pending_reclaim(self) -> bool {
         matches!(self, Self::PendingReclaim { .. })

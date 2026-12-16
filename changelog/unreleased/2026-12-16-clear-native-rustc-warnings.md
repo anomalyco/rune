@@ -1,0 +1,1 @@
+- Clear native desktop `rustc` and `unexpected_cfgs` warnings across 55 files (including placing `#[allow(unexpected_cfgs)]` ahead of `#[cfg(...)]` in `#[rune::split]`, resolving `private_interfaces` mismatches, narrowing target/feature/test `cfg` gates, and removing dead helpers, unused imports, and redundant bindings) with no behavior changes.

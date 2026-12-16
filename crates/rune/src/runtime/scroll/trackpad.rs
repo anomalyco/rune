@@ -281,8 +281,8 @@ impl State {
     #[inline] pub(in crate::runtime) fn host_momentum(&self) -> bool { self.host_momentum }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline] pub(super) fn set_host_momentum(&mut self, yes: bool) { self.host_momentum = yes; }
-    #[inline] pub(super) fn host(&self) -> &host::HostOverscroll { &self.host }
-    #[inline] pub(super) fn host_mut(&mut self) -> &mut host::HostOverscroll { &mut self.host }
+    #[inline] fn host(&self) -> &host::HostOverscroll { &self.host }
+    #[inline] fn host_mut(&mut self) -> &mut host::HostOverscroll { &mut self.host }
     #[inline]
     pub(in crate::runtime) fn holds_viewport(&self, id: NodeId, horizontal: bool, touch: Option<scroll_touch::TouchScroll>) -> bool {
         let synth = match self.pan {

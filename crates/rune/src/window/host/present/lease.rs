@@ -142,6 +142,7 @@ pub(in crate::window) struct LeaseDrainBatch {
 pub(in crate::window) enum LeaseAcquireResult<T> {
     Ready(T),
     Timeout,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Revoke,
 }
 
@@ -542,7 +543,7 @@ pub(in crate::window) fn apply_lease_drain_records(
             }
         }
     }
-    if let Some(b) = bridge.as_deref_mut() {
+    if let Some(b) = bridge {
         if let Some((frame_id, translation)) = batch.last_drawn.take() {
             b.note_lease_frame_presented(frame_id, translation);
         }

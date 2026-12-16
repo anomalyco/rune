@@ -28,7 +28,7 @@ fn same_frame_cross_block_drag_zero_lag_skips_gutters_and_resolves_gaps() {
                 tx.text_at_in("doc", wx, wy, true, |s: &mut Editor, hit, _| {
                     s.hits.push(hit);
                 });
-                tx.text_at_in_erased("doc", wx, wy, true, |mut access, hit, _| {
+                tx.text_at_in_erased("doc", wx, wy, true, |access, hit, _| {
                     if let Some(s) = access.cast::<Editor>() {
                         s.erased_hits.push(hit);
                     }
