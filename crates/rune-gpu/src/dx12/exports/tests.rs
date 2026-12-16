@@ -12,12 +12,11 @@ use super::{self as exports, util::DeviceExt as _};
 #[test]
 fn dx12_exports_facade_clear_timestamp_period_and_deferred_destroy() {
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
+    let adapter = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
         force_fallback_adapter: true,
         ..Default::default()
-    })) else {
-        return;
-    };
+    }))
+    .expect("WARP adapter on Windows DX12");
     assert_eq!(adapter.get_info().backend, crate::types::Backend::Dx12);
 
     let (device, queue) =
@@ -97,12 +96,11 @@ fn dx12_exports_offscreen_render_readback_forget_lifetime_and_abandoned_callback
     };
 
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
+    let adapter = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
         force_fallback_adapter: true,
         ..Default::default()
-    })) else {
-        return;
-    };
+    }))
+    .expect("WARP adapter on Windows DX12");
     let (device, queue) =
         rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
             .expect("open dx12 device");
@@ -192,12 +190,11 @@ fn dx12_exports_real_pipeline_draw_green_over_red_clear_and_active_pass_guard() 
     };
 
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
+    let adapter = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
         force_fallback_adapter: true,
         ..Default::default()
-    })) else {
-        return;
-    };
+    }))
+    .expect("WARP adapter on Windows DX12");
     let (device, queue) =
         rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
             .expect("open dx12 device");
@@ -489,4 +486,25 @@ fn dx12_wait_for_frame_latency_never_blocks_under_dont_wait_and_consumes_under_w
             ));
         }
     }
+}
+
+#[test]
+fn dx12_exports_instance_with_advanced_debugging_opens_warp_device() {
+    use crate::types::InstanceFlags;
+
+    let mut desc = InstanceDescriptor::new_without_display_handle();
+    desc.flags = InstanceFlags::advanced_debugging();
+    let instance = exports::Instance::new(desc);
+    assert!(
+        instance.raw_factory().is_some(),
+        "DX12 instance must create a DXGI factory even when Graphics Tools is unavailable",
+    );
+    let adapter = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    }))
+    .expect("WARP adapter on Windows DX12 with advanced_debugging()");
+    let (_device, _queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open DX12 device with advanced_debugging()");
 }
