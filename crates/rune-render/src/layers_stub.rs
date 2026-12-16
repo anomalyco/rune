@@ -40,6 +40,7 @@ pub(crate) fn canon_bits(v: f32) -> u32 {
 }
 
 pub mod rest {
+    pub const SPARE_TRIM_GRACE_FRAMES: u64 = 120;
     pub static LAYERS_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.layers_cpu");
     pub static STAGING_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.staging_cpu");
 }
