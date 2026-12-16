@@ -2,10 +2,10 @@
 //! 64 KiB `pread`/`pwrite` fallback helpers for delta staging and `--install-linux`.
 //!
 //! - On reflink-capable filesystems (Btrfs, XFS with `reflink=1`, bcachefs, NFSv4.2),
-//!   `rustix::fs::ioctl_ficlone` clones unchanged extents in O(1) with zero extra disk blocks.
+//!   `ioctl(FICLONE)` clones unchanged extents in O(1) with zero extra disk blocks.
 //! - On non-reflink filesystems (ext4, F2FS, tmpfs) or cross-volume copies, `FICLONE` returns
 //!   `EOPNOTSUPP` / `EXDEV` / `EINVAL`; a per-session `AtomicBool` latches reflink off cleanly so
-//!   subsequent files skip straight to `rustix::fs::copy_file_range` with a 64 KiB `pread`/`pwrite`
+//!   subsequent files skip straight to `copy_file_range(2)` with a 64 KiB `pread`/`pwrite`
 //!   fallback if `copy_file_range` is unavailable.
 //! - Every destination file is opened strictly with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
 //!   O_CLOEXEC` and normalized to `(src_mode & 0o755) | 0o600`.
@@ -14,12 +14,12 @@
 
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use rustix::fs::{FileType, Mode, OFlags};
-use rustix::io::{Errno, retry_on_intr};
+use crate::tx::sys;
 
 /// Custom [`crate::fault::FaultSite::Custom`] key for deterministically exercising `LinuxCloner`
 /// fallback latches (`Fail("ficlone_unsupported")` or `Fail("cfr_unsupported")` or
@@ -131,8 +131,8 @@ impl LinuxCloner {
         if self.ficlone_unsupported.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let src_st = rustix::fs::fstat(src).map_err(io::Error::from)?;
-        if FileType::from_raw_mode(src_st.st_mode) != FileType::RegularFile {
+        let src_st = sys::fstat(src.as_fd())?;
+        if !sys::is_regular(src_st.st_mode) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "source is not a regular file",
@@ -148,25 +148,25 @@ impl LinuxCloner {
                 .as_deref()
                 .is_some_and(|m| m.contains("ficlone") || m.contains("both"))
             {
-                Err(Errno::OPNOTSUPP)
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             } else {
-                retry_on_intr(|| rustix::fs::ioctl_ficlone(&dst_file, src))
+                sys::ioctl_ficlone(dst_file.as_fd(), src.as_fd())
             };
             if let Err(err) = ficlone_res {
                 drop(dst_file);
                 fs::remove_file(dst).ok();
-                if is_ficlone_unsupported(err) {
+                if is_ficlone_unsupported(&err) {
                     self.ficlone_unsupported.store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
-                return Err(io::Error::from(err));
+                return Err(err);
             }
         }
 
-        if let Err(err) = rustix::fs::fchmod(&dst_file, Mode::from_raw_mode(mode)) {
+        if let Err(err) = sys::fchmod(dst_file.as_fd(), mode) {
             drop(dst_file);
             fs::remove_file(dst).ok();
-            return Err(io::Error::from(err));
+            return Err(err);
         }
         self.cow_reused_bytes.fetch_add(size, Ordering::Relaxed);
         Ok(Some(dst_file))
@@ -181,8 +181,8 @@ impl LinuxCloner {
         dst: &Path,
         mode_override: Option<u32>,
     ) -> io::Result<CopyOutcome> {
-        let src_st = rustix::fs::fstat(src).map_err(io::Error::from)?;
-        if FileType::from_raw_mode(src_st.st_mode) != FileType::RegularFile {
+        let src_st = sys::fstat(src.as_fd())?;
+        if !sys::is_regular(src_st.st_mode) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "source is not a regular file",
@@ -208,9 +208,8 @@ impl LinuxCloner {
         dst_path: &Path,
         mode_override: Option<u32>,
     ) -> io::Result<CopyOutcome> {
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = retry_on_intr(|| rustix::fs::open(src_path, flags, Mode::empty()))
-            .map_err(io::Error::from)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = sys::open(src_path, flags, 0)?;
         let src = File::from(fd);
         self.copy_or_reflink(&src, dst_path, mode_override)
     }
@@ -223,8 +222,7 @@ impl LinuxCloner {
         target_mode: u32,
     ) -> io::Result<CopyOutcome> {
         if size == 0 {
-            rustix::fs::fchmod(dst_file, Mode::from_raw_mode(target_mode))
-                .map_err(io::Error::from)?;
+            sys::fchmod(dst_file.as_fd(), target_mode)?;
             return Ok(CopyOutcome {
                 bytes: 0,
                 method: CopyMethod::Ficlone,
@@ -240,14 +238,13 @@ impl LinuxCloner {
                 .as_deref()
                 .is_some_and(|m| m.contains("ficlone") || m.contains("both"))
             {
-                Err(Errno::OPNOTSUPP)
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             } else {
-                retry_on_intr(|| rustix::fs::ioctl_ficlone(dst_file, src))
+                sys::ioctl_ficlone(dst_file.as_fd(), src.as_fd())
             };
             match res {
                 Ok(()) => {
-                    rustix::fs::fchmod(dst_file, Mode::from_raw_mode(target_mode))
-                        .map_err(io::Error::from)?;
+                    sys::fchmod(dst_file.as_fd(), target_mode)?;
                     self.cow_reused_bytes.fetch_add(size, Ordering::Relaxed);
                     return Ok(CopyOutcome {
                         bytes: size,
@@ -255,10 +252,10 @@ impl LinuxCloner {
                         cow_reused_bytes: size,
                     });
                 }
-                Err(err) if is_ficlone_unsupported(err) => {
+                Err(err) if is_ficlone_unsupported(&err) => {
                     self.ficlone_unsupported.store(true, Ordering::Relaxed);
                 }
-                Err(err) => return Err(io::Error::from(err)),
+                Err(err) => return Err(err),
             }
         }
 
@@ -275,17 +272,15 @@ impl LinuxCloner {
                     .as_deref()
                     .is_some_and(|m| m.contains("cfr") || m.contains("both"))
                 {
-                    Err(Errno::NOSYS)
+                    Err(io::Error::from_raw_os_error(libc::ENOSYS))
                 } else {
-                    retry_on_intr(|| {
-                        rustix::fs::copy_file_range(
-                            src,
-                            Some(&mut in_off),
-                            dst_file,
-                            Some(&mut out_off),
-                            remaining,
-                        )
-                    })
+                    sys::copy_file_range(
+                        src.as_fd(),
+                        &mut in_off,
+                        dst_file.as_fd(),
+                        &mut out_off,
+                        remaining,
+                    )
                 };
                 match res {
                     Ok(0) => break,
@@ -293,11 +288,11 @@ impl LinuxCloner {
                         used_cfr = true;
                         self.cfr_copied_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     }
-                    Err(err) if is_cfr_unsupported(err) => {
+                    Err(err) if is_cfr_unsupported(&err) => {
                         self.cfr_unsupported.store(true, Ordering::Relaxed);
                         break;
                     }
-                    Err(err) => return Err(io::Error::from(err)),
+                    Err(err) => return Err(err),
                 }
             }
         }
@@ -328,7 +323,7 @@ impl LinuxCloner {
             ));
         }
 
-        rustix::fs::fchmod(dst_file, Mode::from_raw_mode(target_mode)).map_err(io::Error::from)?;
+        sys::fchmod(dst_file.as_fd(), target_mode)?;
         let method = if used_cfr && !used_rw {
             CopyMethod::CopyFileRange
         } else {
@@ -343,35 +338,38 @@ impl LinuxCloner {
 }
 
 fn open_dst_exclusive(dst: &Path) -> io::Result<File> {
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = retry_on_intr(|| rustix::fs::open(dst, flags, Mode::from_raw_mode(0o600)))
-        .map_err(io::Error::from)?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = sys::open(dst, flags, 0o600)?;
     Ok(File::from(fd))
 }
 
-fn is_ficlone_unsupported(err: Errno) -> bool {
+fn is_ficlone_unsupported(err: &io::Error) -> bool {
     matches!(
-        err,
-        Errno::OPNOTSUPP
-            | Errno::XDEV
-            | Errno::INVAL
-            | Errno::NOSYS
-            | Errno::PERM
-            | Errno::ACCESS
-            | Errno::ROFS
-            | Errno::TXTBSY
+        err.raw_os_error(),
+        Some(
+            libc::EOPNOTSUPP
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::ENOSYS
+                | libc::EPERM
+                | libc::EACCES
+                | libc::EROFS
+                | libc::ETXTBSY
+        )
     )
 }
 
-fn is_cfr_unsupported(err: Errno) -> bool {
+fn is_cfr_unsupported(err: &io::Error) -> bool {
     matches!(
-        err,
-        Errno::NOSYS
-            | Errno::XDEV
-            | Errno::INVAL
-            | Errno::OPNOTSUPP
-            | Errno::PERM
-            | Errno::ACCESS
-            | Errno::ROFS
+        err.raw_os_error(),
+        Some(
+            libc::ENOSYS
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::EOPNOTSUPP
+                | libc::EPERM
+                | libc::EACCES
+                | libc::EROFS
+        )
     )
 }

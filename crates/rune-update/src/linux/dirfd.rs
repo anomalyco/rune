@@ -11,24 +11,24 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use rustix::fs::{Advice, AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, StatVfsMountFlags};
-use rustix::io::{Errno, retry_on_intr};
+use crate::tx::sys;
 
 const MAX_SYMLINK_HOPS: usize = 16;
 
 /// Returns this process's effective user ID (`geteuid(2)`).
 pub fn effective_uid() -> u32 {
-    rustix::process::geteuid().as_raw()
+    sys::geteuid()
 }
 
 /// Returns this process's effective group ID (`getegid(2)`).
 pub fn effective_gid() -> u32 {
-    rustix::process::getegid().as_raw()
+    sys::getegid()
 }
 
 /// Cached check confirming whether `(euid, egid)` is a true User Private Group (UPG):
@@ -151,22 +151,23 @@ pub struct EntryStat {
 }
 
 #[allow(clippy::unnecessary_cast)]
-fn stat_ctime_nsec(st: &Stat) -> i64 {
+fn stat_ctime_nsec(st: &sys::Stat) -> i64 {
     (st.st_ctime as i64)
         .saturating_mul(1_000_000_000)
         .saturating_add(st.st_ctime_nsec as i64)
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn verify_dir_stat(
-    st: &Stat,
+    st: &sys::Stat,
     path: &Path,
     expected_parent_id: (u64, u64),
     expected_uid: u32,
 ) -> Result<(), String> {
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+    if !sys::is_dir(st.st_mode) {
         return Err(format!("{} is not a real directory", path.display()));
     }
-    if (st.st_dev, st.st_ino) != expected_parent_id {
+    if (st.st_dev as u64, st.st_ino as u64) != expected_parent_id {
         return Err(format!("{} changed during verification", path.display()));
     }
     if st.st_uid != expected_uid {
@@ -345,20 +346,12 @@ pub fn check_parent_dir(parent: &Path, expected_uid: u32) -> Result<(u64, u64), 
 
 /// Returns `true` if `path` resides on a filesystem mounted with `ST_NOEXEC`.
 pub fn path_is_noexec(path: &Path) -> bool {
-    rustix::fs::statvfs(path)
-        .map(|st| st.f_flag.contains(StatVfsMountFlags::NOEXEC))
-        .unwrap_or(false)
+    sys::statvfs_is_noexec(path)
 }
 
 /// Best-effort `POSIX_FADV_WILLNEED` page-cache hint on an open file descriptor.
 pub fn fadvise_willneed(file: &File, offset: u64, len: u64) {
-    rustix::fs::fadvise(
-        file,
-        offset,
-        std::num::NonZeroU64::new(len),
-        Advice::WillNeed,
-    )
-    .ok();
+    sys::fadvise_willneed(file.as_fd(), offset, len);
 }
 
 /// An open directory descriptor pinned to a verified `(st_dev, st_ino)` directory inode.
@@ -387,9 +380,9 @@ impl VerifiedDir {
                 path.display()
             ));
         }
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty()))
-            .map_err(|e| format!("cannot open {}: {}", path.display(), io::Error::from(e)))?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = sys::open(path, flags, 0)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         let dir = Self { fd: File::from(fd) };
         dir.verify_pinned(path, expected_parent_id, expected_uid)?;
         Ok(dir)
@@ -398,12 +391,12 @@ impl VerifiedDir {
     /// Opens a private `0700` directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
     /// and confirms via `fstat(2)` that it is owned by `expected_uid` with strict `0700` mode.
     pub fn open_private_0700(path: &Path, expected_uid: u32) -> Result<Self, String> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty()))
-            .map_err(|e| format!("cannot open {}: {}", path.display(), io::Error::from(e)))?;
-        let st = rustix::fs::fstat(&fd)
-            .map_err(|e| format!("cannot inspect {}: {}", path.display(), io::Error::from(e)))?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = sys::open(path, flags, 0)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let st = sys::fstat(fd.as_fd())
+            .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+        if !sys::is_dir(st.st_mode) {
             return Err(format!("{} is not a real directory", path.display()));
         }
         if st.st_uid != expected_uid {
@@ -421,30 +414,27 @@ impl VerifiedDir {
     /// Creates (if missing) and opens a strict `0700` user-owned subdirectory strictly relative
     /// to this pinned `VerifiedDir` (`mkdirat` + `openat(O_NOFOLLOW | O_DIRECTORY)` + `fchmod`).
     pub fn ensure_private_subdir(&self, name: &CStr, expected_uid: u32) -> Result<Self, String> {
-        match rustix::fs::mkdirat(&self.fd, name, Mode::from_raw_mode(0o700)) {
-            Ok(()) | Err(Errno::EXIST) => {}
+        match sys::mkdirat(self.fd.as_fd(), name, 0o700) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
             Err(e) => {
-                return Err(format!(
-                    "cannot create private subdir: {}",
-                    io::Error::from(e)
-                ));
+                return Err(format!("cannot create private subdir: {e}"));
             }
         }
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = retry_on_intr(|| rustix::fs::openat(&self.fd, name, flags, Mode::empty()))
-            .map_err(|e| format!("cannot open private subdir: {}", io::Error::from(e)))?;
-        let st = rustix::fs::fstat(&fd)
-            .map_err(|e| format!("cannot stat private subdir: {}", io::Error::from(e)))?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = sys::openat(self.fd.as_fd(), name, flags, 0)
+            .map_err(|e| format!("cannot open private subdir: {e}"))?;
+        let st = sys::fstat(fd.as_fd())
+            .map_err(|e| format!("cannot stat private subdir: {e}"))?;
+        if !sys::is_dir(st.st_mode) {
             return Err("private subdir is not a real directory".into());
         }
         if st.st_uid != expected_uid {
             return Err("private subdir is owned by another user".into());
         }
         if (st.st_mode & 0o777) != 0o700 {
-            rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|e| {
-                format!("cannot set 0700 on private subdir: {}", io::Error::from(e))
-            })?;
+            sys::fchmod(fd.as_fd(), 0o700)
+                .map_err(|e| format!("cannot set 0700 on private subdir: {e}"))?;
         }
         Ok(Self { fd: File::from(fd) })
     }
@@ -452,23 +442,20 @@ impl VerifiedDir {
     /// Opens a direct non-symlink child directory via `openat(O_DIRECTORY | O_NOFOLLOW)` and
     /// confirms ownership by `expected_uid` and safe write bits (0700 / 0755 / 0775 UPG).
     pub fn open_subdir(&self, name: &CStr, expected_uid: u32) -> Result<Self, String> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = retry_on_intr(|| rustix::fs::openat(&self.fd, name, flags, Mode::empty()))
-            .map_err(|e| {
-                format!(
-                    "cannot open subdirectory {}: {}",
-                    name.to_string_lossy(),
-                    io::Error::from(e)
-                )
-            })?;
-        let st = rustix::fs::fstat(&fd).map_err(|e| {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = sys::openat(self.fd.as_fd(), name, flags, 0).map_err(|e| {
             format!(
-                "cannot stat subdirectory {}: {}",
-                name.to_string_lossy(),
-                io::Error::from(e)
+                "cannot open subdirectory {}: {e}",
+                name.to_string_lossy()
             )
         })?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        let st = sys::fstat(fd.as_fd()).map_err(|e| {
+            format!(
+                "cannot stat subdirectory {}: {e}",
+                name.to_string_lossy()
+            )
+        })?;
+        if !sys::is_dir(st.st_mode) {
             return Err(format!(
                 "{} is not a real directory",
                 name.to_string_lossy()
@@ -496,42 +483,32 @@ impl VerifiedDir {
         expected_parent_id: (u64, u64),
         expected_uid: u32,
     ) -> Result<(), String> {
-        let st = rustix::fs::fstat(&self.fd).map_err(|e| {
-            format!(
-                "cannot inspect open {}: {}",
-                path.display(),
-                io::Error::from(e)
-            )
-        })?;
+        let st = sys::fstat(self.fd.as_fd())
+            .map_err(|e| format!("cannot inspect open {}: {e}", path.display()))?;
         verify_dir_stat(&st, path, expected_parent_id, expected_uid)
     }
 
     /// Returns `true` if this directory's filesystem is mounted with `ST_NOEXEC`.
     pub fn is_noexec(&self) -> bool {
-        rustix::fs::fstatvfs(&self.fd)
-            .map(|st| st.f_flag.contains(StatVfsMountFlags::NOEXEC))
-            .unwrap_or(false)
+        sys::fstatvfs_is_noexec(self.fd.as_fd())
     }
 
     /// Atomically creates a brand-new non-symlink file inside this directory via
     /// `openat(self.fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)`.
     pub fn create_new_file(&self, name: &CStr, mode: u32) -> io::Result<File> {
         let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd =
-            retry_on_intr(|| rustix::fs::openat(&self.fd, name, flags, Mode::from_raw_mode(mode)))
-                .map_err(io::Error::from)?;
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = sys::openat(self.fd.as_fd(), name, flags, mode)?;
         Ok(File::from(fd))
     }
 
     /// Opens an existing regular (non-symlink) file strictly inside this directory read-only
     /// (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, then confirms `S_IFREG` via `fstat`).
     pub fn open_regular_ro(&self, name: &CStr) -> io::Result<File> {
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let fd = retry_on_intr(|| rustix::fs::openat(&self.fd, name, flags, Mode::empty()))
-            .map_err(io::Error::from)?;
-        let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let fd = sys::openat(self.fd.as_fd(), name, flags, 0)?;
+        let st = sys::fstat(fd.as_fd())?;
+        if !sys::is_regular(st.st_mode) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "entry is not a regular file",
@@ -541,19 +518,18 @@ impl VerifiedDir {
     }
 
     /// Inspects a direct child entry via `fstatat(self.fd, name, AT_SYMLINK_NOFOLLOW)`.
+    #[allow(clippy::unnecessary_cast)]
     pub fn stat_entry(&self, name: &CStr) -> io::Result<EntryStat> {
-        let st = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)?;
-        let ft = FileType::from_raw_mode(st.st_mode);
+        let st = sys::fstatat_nofollow(self.fd.as_fd(), name)?;
         Ok(EntryStat {
-            dev: st.st_dev,
-            ino: st.st_ino,
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
             size: st.st_size.max(0) as u64,
             ctime_nsec: stat_ctime_nsec(&st),
             mode: st.st_mode,
             uid: st.st_uid,
-            is_regular: ft == FileType::RegularFile,
-            is_dir: ft == FileType::Directory,
+            is_regular: sys::is_regular(st.st_mode),
+            is_dir: sys::is_dir(st.st_mode),
         })
     }
 
@@ -564,14 +540,7 @@ impl VerifiedDir {
         other: &VerifiedDir,
         other_name: &CStr,
     ) -> io::Result<()> {
-        rustix::fs::renameat_with(
-            &self.fd,
-            self_name,
-            &other.fd,
-            other_name,
-            RenameFlags::EXCHANGE,
-        )
-        .map_err(io::Error::from)
+        sys::renameat_exchange(self.fd.as_fd(), self_name, other.fd.as_fd(), other_name)
     }
 
     /// Atomically renames `self/self_name` to `other/other_name` via `renameat(2)`.
@@ -581,7 +550,7 @@ impl VerifiedDir {
         other: &VerifiedDir,
         other_name: &CStr,
     ) -> io::Result<()> {
-        rustix::fs::renameat(&self.fd, self_name, &other.fd, other_name).map_err(io::Error::from)
+        sys::renameat(self.fd.as_fd(), self_name, other.fd.as_fd(), other_name)
     }
 
     /// Creates a hard link from `self/self_name` to `other/other_name` via `linkat(2)`.
@@ -591,25 +560,32 @@ impl VerifiedDir {
         other: &VerifiedDir,
         other_name: &CStr,
     ) -> io::Result<()> {
-        rustix::fs::linkat(&self.fd, self_name, &other.fd, other_name, AtFlags::empty())
-            .map_err(io::Error::from)
+        sys::linkat(self.fd.as_fd(), self_name, other.fd.as_fd(), other_name)
     }
 
     /// Atomically renames `from` to `to` strictly within this held directory via `renameat(2)`.
     pub fn rename_entry(&self, from: &CStr, to: &CStr) -> io::Result<()> {
-        rustix::fs::renameat(&self.fd, from, &self.fd, to).map_err(io::Error::from)
+        sys::renameat(self.fd.as_fd(), from, self.fd.as_fd(), to)
     }
 
     /// Removes `name` strictly within this held directory via `unlinkat(self.fd, name, 0)`.
     pub fn unlink_entry(&self, name: &CStr) -> io::Result<()> {
-        rustix::fs::unlinkat(&self.fd, name, AtFlags::empty()).map_err(io::Error::from)
+        sys::unlinkat(self.fd.as_fd(), name)
     }
 
     /// Flushes directory metadata to disk via `fsync(self.fd)`.
     pub fn sync(&self) -> io::Result<()> {
-        match retry_on_intr(|| rustix::fs::fsync(&self.fd)) {
-            Ok(()) | Err(Errno::INVAL | Errno::ROFS | Errno::BADF) => Ok(()),
-            Err(err) => Err(io::Error::from(err)),
+        match sys::fsync(self.fd.as_fd()) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL | libc::EROFS | libc::EBADF)
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
         }
     }
 }
