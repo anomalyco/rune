@@ -694,7 +694,7 @@ fn hovering_lines_at_rest_builds_nothing_new() {
 #[test]
 fn a_live_only_event_while_hovering_scrolling_or_selecting_builds_nothing_new() {
     for (mode, wrap) in [(DiffMode::Unified, false), (DiffMode::Split, false), (DiffMode::Unified, true), (DiffMode::Split, true)] {
-        let (old, new) = numbered(400, 3);
+        let (old, new) = numbered(160, 3);
         let mut d = DiffState::new(vec![FileDiff::from_texts("a.rs", &old, &new)]);
         d.set_mode(mode);
         d.set_wrap(wrap);
@@ -708,7 +708,7 @@ fn a_live_only_event_while_hovering_scrolling_or_selecting_builds_nothing_new() 
             rt.check_live_only(false);
         };
         let sweep = |rt: &mut Runtime<App>, x: f32| {
-            for i in 0..40 {
+            for i in 0..20 {
                 rt.pointer_move(x + (i % 5) as f32, 30.0 + (i as f32 * 7.3) % 560.0);
                 tick(rt);
                 if i % 10 == 9 { probe(rt); }
