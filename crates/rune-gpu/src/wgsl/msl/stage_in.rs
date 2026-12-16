@@ -1,0 +1,610 @@
+//! Synthesized MSL `[[stage_in]]` packing, param-only builtin hoisting, and expression typing.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use super::MslWriter;
+use super::helpers::{
+    builtin_attr_name, entry_stage, msl_builtin_attr, msl_field_attr, msl_ident,
+    msl_type_from_resolved,
+};
+use crate::wgsl::WgslStage;
+use crate::wgsl::ast::*;
+use crate::wgsl::check::{
+    FieldBinding, InterpolationType, Scalar, Type, ValidatedModule, parse_mat_alias,
+    parse_mat_dims,
+};
+
+/// Returns `true` for WGSL `@builtin` names that MSL requires on entry-point parameters rather
+/// than inside `[[stage_in]]` structs.
+pub(super) fn is_param_only_builtin(b: &str) -> bool {
+    matches!(
+        b,
+        "vertex_index"
+            | "instance_index"
+            | "front_facing"
+            | "sample_index"
+            | "sample_mask"
+            | "global_invocation_id"
+            | "local_invocation_id"
+            | "workgroup_id"
+            | "local_invocation_index"
+            | "num_workgroups"
+    )
+}
+
+pub(super) fn resolve_struct_name(module: &ValidatedModule, ty: &TypeExpr) -> Option<String> {
+    let TypeExpr::Named(n) = ty else { return None };
+    if module.structs().contains_key(n) {
+        return Some(n.clone());
+    }
+    match module.aliases.get(n) {
+        Some(Type::Struct(sn)) if module.structs().contains_key(sn) => Some(sn.clone()),
+        _ => None,
+    }
+}
+
+pub(super) fn struct_has_param_only_builtin(module: &ValidatedModule, name: &str) -> bool {
+    module.struct_layout(name).is_some_and(|sl| {
+        sl.fields.iter().any(|f| {
+            matches!(&f.binding, Some(FieldBinding::Builtin(b)) if is_param_only_builtin(b))
+        })
+    })
+}
+
+pub(super) fn expr_contains_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } => true,
+        Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => expr_contains_call(expr),
+        Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+            expr_contains_call(left) || expr_contains_call(right)
+        }
+        Expr::Lit(_) | Expr::Ident(_) => false,
+    }
+}
+
+fn has_location_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| a.name == "location")
+}
+
+fn parse_location_attr(attrs: &[Attribute]) -> Option<u32> {
+    attrs.iter().find_map(|a| {
+        if a.name == "location"
+            && let Some(AttrArg::Expr(Expr::Lit(Literal::Int(loc, _)))) = a.args.first()
+        {
+            u32::try_from(*loc).ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_flat_attr(attrs: &[Attribute]) -> Option<InterpolationType> {
+    attrs.iter().find_map(|a| {
+        if a.name == "interpolate"
+            && let Some(AttrArg::Ident(s) | AttrArg::Expr(Expr::Ident(s))) = a.args.first()
+            && s == "flat"
+        {
+            Some(InterpolationType::Flat)
+        } else {
+            None
+        }
+    })
+}
+
+/// Entry-point I/O struct classifications and reachable helper function names for one module.
+pub(super) struct IoStructRoles {
+    pub(super) io_structs: HashMap<String, WgslStage>,
+    pub(super) frag_out_structs: HashSet<String>,
+    /// Structs used in two or more incompatible attribute roles (`vs_in` `[[attribute]]`,
+    /// `vs_out`/`fs_in` `[[user(locnN)]]`, and `fs_out` `[[color(N)]]`).
+    pub(super) conflicting_io_structs: HashSet<String>,
+    pub(super) helper_names: HashSet<String>,
+}
+
+pub(super) fn collect_io_struct_roles(
+    module: &ValidatedModule,
+    reachable_fns: Option<&HashSet<String>>,
+) -> IoStructRoles {
+    const VS_IN: u8 = 1 << 0;
+    const VARYING: u8 = 1 << 1;
+    const FS_OUT: u8 = 1 << 2;
+    let mut helper_names = HashSet::new();
+    let mut io_structs = HashMap::new();
+    let mut frag_out_structs = HashSet::new();
+    let mut roles: HashMap<String, u8> = HashMap::new();
+    for f in &module.ast.functions {
+        if let Some(st) = entry_stage(&f.attrs) {
+            let in_bit = match st {
+                WgslStage::Vertex => VS_IN,
+                WgslStage::Fragment => VARYING,
+                WgslStage::Compute => 0,
+            };
+            for p in &f.params {
+                if let Some(sn) = resolve_struct_name(module, &p.ty) {
+                    if in_bit != 0 {
+                        *roles.entry(sn.clone()).or_insert(0) |= in_bit;
+                    }
+                    io_structs.insert(sn, st);
+                }
+            }
+            if let Some(rt) = &f.return_ty
+                && let Some(sn) = resolve_struct_name(module, rt)
+            {
+                match st {
+                    WgslStage::Vertex => {
+                        *roles.entry(sn).or_insert(0) |= VARYING;
+                    }
+                    WgslStage::Fragment => {
+                        *roles.entry(sn.clone()).or_insert(0) |= FS_OUT;
+                        frag_out_structs.insert(sn);
+                    }
+                    WgslStage::Compute => {}
+                }
+            }
+        } else if reachable_fns.is_none_or(|rf| rf.contains(&f.name)) {
+            helper_names.insert(f.name.clone());
+        }
+    }
+    let conflicting_io_structs =
+        roles.into_iter().filter(|(_, bits)| bits.count_ones() > 1).map(|(k, _)| k).collect();
+    IoStructRoles { io_structs, frag_out_structs, conflicting_io_structs, helper_names }
+}
+
+/// Synthesized wrapper struct for an entry-point return value.
+pub(super) enum RetWrap {
+    /// Bare `@builtin(position)` or `@builtin(frag_depth)` wrapped in a single-field struct.
+    Bare(String),
+    /// Conflicting I/O struct packed field-by-field into a stage-specific output wrapper.
+    Struct { wrap_name: String, src_name: String, fields: Vec<String> },
+}
+
+impl RetWrap {
+    pub(super) fn msl_type(&self) -> &str {
+        match self {
+            Self::Bare(name) | Self::Struct { wrap_name: name, .. } => name,
+        }
+    }
+}
+
+fn needs_stage_in_synthesis(
+    module: &ValidatedModule,
+    conflicting: &HashSet<String>,
+    f: &FnDecl,
+) -> bool {
+    let mut struct_count = 0usize;
+    for p in &f.params {
+        if has_location_attr(&p.attrs) {
+            return true;
+        }
+        if let Some(sn) = resolve_struct_name(module, &p.ty) {
+            if struct_has_param_only_builtin(module, &sn) || conflicting.contains(&sn) {
+                return true;
+            }
+            struct_count += 1;
+            if struct_count > 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Synthesized `[[stage_in]]` plan for an entry point with bare `@location` params, multiple
+/// struct params, or a struct param containing a parameter-only `@builtin`.
+pub(super) struct StageInPlan {
+    pub(super) struct_name: String,
+    pub(super) param_name: String,
+    pub(super) fields: Vec<(String, String, String)>,
+    pub(super) extra_params: Vec<String>,
+    pub(super) unpacks: Vec<String>,
+}
+
+fn resolve_named_value_type(n: &str) -> Option<Type> {
+    Some(match n {
+        "f32" => Type::Scalar(Scalar::F32),
+        "f16" => Type::Scalar(Scalar::F16),
+        "u32" => Type::Scalar(Scalar::U32),
+        "i32" => Type::Scalar(Scalar::I32),
+        "bool" => Type::Scalar(Scalar::Bool),
+        "vec2f" => Type::Vec(2, Scalar::F32),
+        "vec3f" => Type::Vec(3, Scalar::F32),
+        "vec4f" => Type::Vec(4, Scalar::F32),
+        "vec2u" => Type::Vec(2, Scalar::U32),
+        "vec3u" => Type::Vec(3, Scalar::U32),
+        "vec4u" => Type::Vec(4, Scalar::U32),
+        "vec2i" => Type::Vec(2, Scalar::I32),
+        "vec3i" => Type::Vec(3, Scalar::I32),
+        "vec4i" => Type::Vec(4, Scalar::I32),
+        "vec2h" => Type::Vec(2, Scalar::F16),
+        "vec3h" => Type::Vec(3, Scalar::F16),
+        "vec4h" => Type::Vec(4, Scalar::F16),
+        other => {
+            let (c, r, s) = parse_mat_alias(other)?;
+            Type::Mat(c, r, s)
+        }
+    })
+}
+
+fn extract_scalar(ty: &Type) -> Option<Scalar> {
+    match ty {
+        Type::Scalar(s) | Type::Vec(_, s) | Type::Mat(_, _, s) => Some(*s),
+        _ => None,
+    }
+}
+
+impl<'a> MslWriter<'a> {
+    pub(super) fn alloc_unique(&mut self, base: &str) -> String {
+        if !self.param_names.contains(base) && self.used_names.insert(base.to_owned()) {
+            return base.to_owned();
+        }
+        self.alloc_numbered(base)
+    }
+
+    pub(super) fn alloc_numbered(&mut self, prefix: &str) -> String {
+        let mut id = 0usize;
+        loop {
+            let candidate = format!("{prefix}_{id}");
+            id += 1;
+            if !self.param_names.contains(&candidate) && self.used_names.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
+    pub(super) fn plan_ret_wrap(
+        &mut self,
+        f: &FnDecl,
+        stage: Option<WgslStage>,
+        ret_ty: &str,
+    ) -> Option<RetWrap> {
+        // Bare vertex @builtin(position) and fragment @builtin(frag_depth) need wrapper structs.
+        match (stage, builtin_attr_name(&f.return_attrs)) {
+            (Some(WgslStage::Vertex), Some("position")) => {
+                let wrap = format!("_RuneVsOut_{}", f.name);
+                writeln!(self.out, "struct {wrap} {{ {ret_ty} _pos [[position]]; }};").ok();
+                return Some(RetWrap::Bare(wrap));
+            }
+            (Some(WgslStage::Fragment), Some("frag_depth")) => {
+                let wrap = format!("_RuneFsOut_{}", f.name);
+                writeln!(self.out, "struct {wrap} {{ {ret_ty} _depth [[depth(any)]]; }};").ok();
+                return Some(RetWrap::Bare(wrap));
+            }
+            _ => {}
+        }
+        let st @ (WgslStage::Vertex | WgslStage::Fragment) = stage? else { return None };
+        let module = self.module;
+        let sn = resolve_struct_name(module, f.return_ty.as_ref()?)?;
+        if !self.conflicting_io_structs.contains(&sn) {
+            return None;
+        }
+        let is_frag_out = st == WgslStage::Fragment;
+        let prefix = if is_frag_out { "_RuneFsOut" } else { "_RuneVsOut" };
+        let wrap_name = format!("{prefix}_{}", f.name);
+        let decl = module.ast.structs.iter().find(|s| s.name == sn);
+        let sl = module.struct_layout(&sn)?;
+        let mut field_defs = Vec::with_capacity(sl.fields.len());
+        let mut fields = Vec::with_capacity(sl.fields.len());
+        for (fidx, fl) in sl.fields.iter().enumerate() {
+            let f_msl_ty = decl
+                .and_then(|d| d.fields.get(fidx))
+                .map(|df| self.msl_type_expr(&df.ty))
+                .unwrap_or_else(|| msl_type_from_resolved(&fl.ty));
+            let fname = msl_ident(&fl.name);
+            let attr = fl
+                .binding
+                .as_ref()
+                .map(|b| msl_field_attr(b, false, is_frag_out, fl.interpolation, &fl.ty))
+                .unwrap_or_default();
+            field_defs.push(format!("    {f_msl_ty} {fname}{attr};"));
+            fields.push(fname);
+        }
+        writeln!(self.out, "struct {wrap_name} {{").ok();
+        for line in &field_defs {
+            writeln!(self.out, "{line}").ok();
+        }
+        writeln!(self.out, "}};").ok();
+        Some(RetWrap::Struct { wrap_name, src_name: sn, fields })
+    }
+
+    pub(super) fn plan_stage_in(&mut self, f: &FnDecl, stage: WgslStage) -> Option<StageInPlan> {
+        let module = self.module;
+        if !needs_stage_in_synthesis(module, &self.conflicting_io_structs, f) {
+            return None;
+        }
+        let is_vs_in = stage == WgslStage::Vertex;
+        let ep_info = module.entry_point(&f.name);
+        let struct_name = format!("_RuneStageIn_{}", f.name);
+        let mut param_name = String::new();
+        let mut fields = Vec::new();
+        let mut extra_params = Vec::new();
+        let mut unpacks = Vec::new();
+
+        for (idx, p) in f.params.iter().enumerate() {
+            let pname = msl_ident(&p.name);
+            self.locals.insert(p.name.clone(), None);
+            self.param_names.insert(pname.clone());
+            self.local_ast_tys.insert(p.name.clone(), p.ty.clone());
+            if let Some(pt) = self.resolve_type_expr(&p.ty) {
+                self.local_tys.insert(p.name.clone(), pt);
+            }
+
+            if has_location_attr(&p.attrs) {
+                let io = ep_info.and_then(|ep| ep.inputs.get(idx));
+                let binding = io.and_then(|i| i.binding.clone()).or_else(|| {
+                    parse_location_attr(&p.attrs)
+                        .map(|location| FieldBinding::Location { location, blend_src: None })
+                });
+                let interp = io.and_then(|i| i.interpolation).or_else(|| parse_flat_attr(&p.attrs));
+                let resolved_ty = io
+                    .map(|i| i.ty.clone())
+                    .or_else(|| self.resolve_type_expr(&p.ty))
+                    .unwrap_or(Type::Void);
+                let msl_ty = self.msl_type_expr(&p.ty);
+                let attr = binding
+                    .as_ref()
+                    .map(|b| msl_field_attr(b, is_vs_in, false, interp, &resolved_ty))
+                    .unwrap_or_default();
+                if param_name.is_empty() {
+                    param_name = self.alloc_unique("_rune_in");
+                    self.param_names.insert(param_name.clone());
+                }
+                let fname = format!("_f{}", fields.len());
+                fields.push((msl_ty.clone(), fname.clone(), attr));
+                unpacks.push(format!("const {msl_ty} {pname} = {param_name}.{fname};"));
+            } else if let Some(sn) = resolve_struct_name(module, &p.ty) {
+                let decl = module.ast.structs.iter().find(|s| s.name == sn);
+                let mut inits = Vec::new();
+                if let Some(sl) = module.struct_layout(&sn) {
+                    for (fidx, fl) in sl.fields.iter().enumerate() {
+                        let f_msl_ty = decl
+                            .and_then(|d| d.fields.get(fidx))
+                            .map(|df| self.msl_type_expr(&df.ty))
+                            .unwrap_or_else(|| msl_type_from_resolved(&fl.ty));
+                        match &fl.binding {
+                            Some(b @ FieldBinding::Location { .. }) => {
+                                let attr =
+                                    msl_field_attr(b, is_vs_in, false, fl.interpolation, &fl.ty);
+                                if param_name.is_empty() {
+                                    param_name = self.alloc_unique("_rune_in");
+                                    self.param_names.insert(param_name.clone());
+                                }
+                                let fname = format!("_f{}", fields.len());
+                                fields.push((f_msl_ty, fname.clone(), attr));
+                                inits.push(format!("{param_name}.{fname}"));
+                            }
+                            Some(FieldBinding::Builtin(b)) => {
+                                let bi_name = self.alloc_numbered(&format!("_rune_bi_{}", fl.name));
+                                self.param_names.insert(bi_name.clone());
+                                let attr = msl_builtin_attr(b);
+                                extra_params.push(format!("{f_msl_ty} {bi_name}{attr}"));
+                                inits.push(bi_name);
+                            }
+                            None => inits.push("{}".to_owned()),
+                        }
+                    }
+                }
+                unpacks.push(format!("const {sn} {pname} = {sn}{{ {} }};", inits.join(", ")));
+            } else {
+                let msl_ty = self.msl_type_expr(&p.ty);
+                let attr = builtin_attr_name(&p.attrs).map(msl_builtin_attr).unwrap_or("");
+                extra_params.push(format!("{msl_ty} {pname}{attr}"));
+            }
+        }
+
+        Some(StageInPlan { struct_name, param_name, fields, extra_params, unpacks })
+    }
+
+    fn template_scalar_arg(&self, arg: Option<&TemplateArg>) -> Option<Scalar> {
+        let TemplateArg::Type(te) = arg? else { return None };
+        match self.resolve_type_expr(te)? {
+            Type::Scalar(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resolve_type_expr(&self, ty: &TypeExpr) -> Option<Type> {
+        match ty {
+            TypeExpr::Named(n) => {
+                if let Some(aliased) = self.module.aliases.get(n) {
+                    return Some(aliased.clone());
+                }
+                if self.struct_names.contains(n) {
+                    return Some(Type::Struct(n.clone()));
+                }
+                resolve_named_value_type(n)
+            }
+            TypeExpr::Template { name, args } => match name.as_str() {
+                "vec2" | "vec3" | "vec4" => {
+                    let n = name.as_bytes()[3] - b'0';
+                    let s = self.template_scalar_arg(args.first()).unwrap_or(Scalar::F32);
+                    Some(Type::Vec(n, s))
+                }
+                _ if parse_mat_dims(name).is_some() => {
+                    let (c, r) = parse_mat_dims(name)?;
+                    let s = self.template_scalar_arg(args.first()).unwrap_or(Scalar::F32);
+                    Some(Type::Mat(c, r, s))
+                }
+                "array" => {
+                    let TemplateArg::Type(elem_te) = args.first()? else { return None };
+                    let elem = self.resolve_type_expr(elem_te)?;
+                    Some(Type::Array { elem: Box::new(elem), len: None, stride: 0 })
+                }
+                "ptr" => {
+                    let TemplateArg::Type(inner_te) = args.get(1)? else { return None };
+                    let inner = self.resolve_type_expr(inner_te)?;
+                    Some(Type::Ptr {
+                        space: AddressSpace::Function,
+                        inner: Box::new(inner),
+                        access: AccessMode::ReadWrite,
+                    })
+                }
+                _ => None,
+            },
+        }
+    }
+
+    pub(super) fn resolve_expr_type(&self, expr: &Expr) -> Option<Type> {
+        match expr {
+            Expr::Lit(Literal::Bool(_)) => Some(Type::Scalar(Scalar::Bool)),
+            Expr::Lit(Literal::Int(_, Some('u'))) => Some(Type::Scalar(Scalar::U32)),
+            Expr::Lit(Literal::Int(_, _)) => Some(Type::Scalar(Scalar::I32)),
+            Expr::Lit(Literal::Float(_, Some('h'))) => Some(Type::Scalar(Scalar::F16)),
+            Expr::Lit(Literal::Float(_, _)) => Some(Type::Scalar(Scalar::F32)),
+            Expr::Ident(name) => {
+                if let Some(ty) = self.local_tys.get(name) {
+                    return Some(ty.clone());
+                }
+                if self.locals.contains_key(name) {
+                    return None;
+                }
+                if let Some(g) = self.module.globals().iter().find(|g| g.name == *name) {
+                    return Some(g.ty.clone());
+                }
+                if let Some((ty, _)) = self.module.overrides.get(name) {
+                    return Some(ty.clone());
+                }
+                self.module.ast.consts.iter().find(|c| c.name == *name).and_then(|c| {
+                    c.ty.as_ref()
+                        .and_then(|t| self.resolve_type_expr(t))
+                        .or_else(|| self.resolve_expr_type(&c.init))
+                })
+            }
+            Expr::Unary { op, expr } => match op {
+                UnOp::Deref => match self.resolve_expr_type(expr)? {
+                    Type::Ptr { inner, .. } => Some(*inner),
+                    other => Some(other),
+                },
+                UnOp::Neg | UnOp::BitNot | UnOp::Not | UnOp::AddrOf => self.resolve_expr_type(expr),
+            },
+            Expr::Member { base, field } => {
+                let base_ty = match self.resolve_expr_type(base)? {
+                    Type::Ptr { inner, .. } => *inner,
+                    other => other,
+                };
+                match base_ty {
+                    Type::Struct(sn) => self
+                        .module
+                        .struct_layout(&sn)?
+                        .fields
+                        .iter()
+                        .find(|f| f.name == *field)
+                        .map(|f| f.ty.clone()),
+                    Type::Vec(_, s) => match field.len() {
+                        1 => Some(Type::Scalar(s)),
+                        2..=4 => Some(Type::Vec(field.len() as u8, s)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            Expr::Index { base, .. } => {
+                let base_ty = match self.resolve_expr_type(base)? {
+                    Type::Ptr { inner, .. } => *inner,
+                    other => other,
+                };
+                match base_ty {
+                    Type::Array { elem, .. } => Some(*elem),
+                    Type::Mat(_, r, s) => Some(Type::Vec(r, s)),
+                    Type::Vec(_, s) => Some(Type::Scalar(s)),
+                    _ => None,
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let lt = self.resolve_expr_type(left);
+                let rt = self.resolve_expr_type(right);
+                match op {
+                    BinOp::LogAnd | BinOp::LogOr => Some(Type::Scalar(Scalar::Bool)),
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        match (lt, rt) {
+                            (Some(Type::Vec(n, _)), _) | (_, Some(Type::Vec(n, _))) => {
+                                Some(Type::Vec(n, Scalar::Bool))
+                            }
+                            _ => Some(Type::Scalar(Scalar::Bool)),
+                        }
+                    }
+                    BinOp::Mul => match (lt, rt) {
+                        (Some(Type::Mat(_, r, s)), Some(Type::Vec(..))) => Some(Type::Vec(r, s)),
+                        (Some(Type::Vec(..)), Some(Type::Mat(c, _, s))) => Some(Type::Vec(c, s)),
+                        (Some(Type::Mat(_, r, s)), Some(Type::Mat(c, _, _))) => {
+                            Some(Type::Mat(c, r, s))
+                        }
+                        (Some(m @ Type::Mat(..)), _) | (_, Some(m @ Type::Mat(..))) => Some(m),
+                        (Some(v @ Type::Vec(..)), _) | (_, Some(v @ Type::Vec(..))) => Some(v),
+                        (l, r) => l.or(r),
+                    },
+                    _ => match (lt, rt) {
+                        (Some(m @ Type::Mat(..)), _) | (_, Some(m @ Type::Mat(..))) => Some(m),
+                        (Some(v @ Type::Vec(..)), _) | (_, Some(v @ Type::Vec(..))) => Some(v),
+                        (l, r) => l.or(r),
+                    },
+                }
+            }
+            Expr::Call { callee, template_args, args } => match callee.as_str() {
+                "transpose" => match args.first().and_then(|a| self.resolve_expr_type(a)) {
+                    Some(Type::Mat(c, r, s)) => Some(Type::Mat(r, c, s)),
+                    _ => None,
+                },
+                "determinant" => match args.first().and_then(|a| self.resolve_expr_type(a)) {
+                    Some(Type::Mat(_, _, s)) => Some(Type::Scalar(s)),
+                    _ => None,
+                },
+                "select" => args.first().and_then(|a| self.resolve_expr_type(a)),
+                "bitcast" => match template_args.first() {
+                    Some(TemplateArg::Type(t)) => self.resolve_type_expr(t),
+                    _ => None,
+                },
+                "array" => {
+                    let elem = match template_args.first() {
+                        Some(TemplateArg::Type(t)) => self.resolve_type_expr(t),
+                        _ => args.first().and_then(|a| self.resolve_expr_type(a)),
+                    }?;
+                    Some(Type::Array { elem: Box::new(elem), len: None, stride: 0 })
+                }
+                "vec2" | "vec3" | "vec4" => {
+                    let n = callee.as_bytes()[3] - b'0';
+                    let s = self
+                        .template_scalar_arg(template_args.first())
+                        .or_else(|| {
+                            args.first()
+                                .and_then(|a| self.resolve_expr_type(a))
+                                .and_then(|t| extract_scalar(&t))
+                        })
+                        .unwrap_or(Scalar::F32);
+                    Some(Type::Vec(n, s))
+                }
+                other => {
+                    if let Some((c, r, s)) = parse_mat_alias(other) {
+                        Some(Type::Mat(c, r, s))
+                    } else if let Some((c, r)) = parse_mat_dims(other) {
+                        let s = self
+                            .template_scalar_arg(template_args.first())
+                            .or_else(|| {
+                                args.first()
+                                    .and_then(|a| self.resolve_expr_type(a))
+                                    .and_then(|t| extract_scalar(&t))
+                            })
+                            .unwrap_or(Scalar::F32);
+                        Some(Type::Mat(c, r, s))
+                    } else if let Some(t) = resolve_named_value_type(other) {
+                        Some(t)
+                    } else if self.struct_names.contains(other) {
+                        Some(Type::Struct(other.to_owned()))
+                    } else if let Some(t) = self.module.aliases.get(other) {
+                        Some(t.clone())
+                    } else {
+                        self.module
+                            .ast
+                            .functions
+                            .iter()
+                            .find(|f| f.name == other)
+                            .and_then(|f| f.return_ty.as_ref())
+                            .and_then(|rt| self.resolve_type_expr(rt))
+                    }
+                }
+            },
+        }
+    }
+}

@@ -5,10 +5,15 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
+use super::stage_in::{resolve_struct_name, struct_has_param_only_builtin};
+use super::texture::{msl_storage_tex_elem, msl_texture_type_from_ast};
 use super::{GlobalSlot, MslWriter};
 use crate::wgsl::WgslStage;
 use crate::wgsl::ast::*;
-use crate::wgsl::check::{FieldBinding, Scalar, Type, ValidatedModule};
+use crate::wgsl::check::{
+    FieldBinding, InterpolationType, Scalar, Type, ValidatedModule, is_integer_io_type,
+    parse_mat_alias, parse_mat_dims,
+};
 
 /// Overloaded `sign` helpers for MSL: `metal::sign` only accepts floating-point types, so
 /// signed integers (`int`, `int2..4`) use branchless `metal::select` matching WGSL semantics.
@@ -25,6 +30,34 @@ inline int _rune_sign(int x) { return metal::select(metal::select(-1, 1, x > 0),
 inline int2 _rune_sign(int2 x) { return metal::select(metal::select(int2(-1), int2(1), x > int2(0)), int2(0), x == int2(0)); }\n\
 inline int3 _rune_sign(int3 x) { return metal::select(metal::select(int3(-1), int3(1), x > int3(0)), int3(0), x == int3(0)); }\n\
 inline int4 _rune_sign(int4 x) { return metal::select(metal::select(int4(-1), int4(1), x > int4(0)), int4(0), x == int4(0)); }\n\n";
+
+/// Address-space-overloaded compound matrix multiply-assign helpers so side-effecting LHS
+/// expressions evaluate exactly once in both statements and `for`-loop updates.
+pub(super) fn write_msl_mat_mul_assign_helpers(out: &mut String, name: &str) {
+    for space in ["device", "thread", "threadgroup"] {
+        writeln!(
+            out,
+            "template<typename L, typename R> inline void {name}({space} L& a, R b) {{ a = (a * b); }}"
+        )
+        .ok();
+    }
+    out.push('\n');
+}
+
+/// Texture dimension helpers so non-trivial mip-level arguments evaluate exactly once.
+pub(super) fn write_msl_tex_dims_helpers(out: &mut String, dims2: &str, dims3: &str) {
+    writeln!(
+        out,
+        "template<typename T> inline uint2 {dims2}(T t, uint l) {{ return uint2(t.get_width(l), t.get_height(l)); }}"
+    )
+    .ok();
+    writeln!(
+        out,
+        "template<typename T> inline uint3 {dims3}(T t, uint l) {{ return uint3(t.get_width(l), t.get_height(l), t.get_depth(l)); }}"
+    )
+    .ok();
+    out.push('\n');
+}
 
 pub(super) fn collect_buffer_structs_for(
     ty: &Type,
@@ -192,13 +225,14 @@ pub(super) fn msl_type_from_resolved(ty: &Type) -> String {
         Type::Texture2dArray(s) => format!("texture2d_array<{}>", msl_scalar(*s)),
         Type::TextureCube(s) => format!("texturecube<{}>", msl_scalar(*s)),
         Type::TextureDepth2d => "depth2d<float>".to_owned(),
-        Type::TextureStorage2d { access, .. } => {
+        Type::TextureStorage2d { format, access } => {
+            let elem = msl_storage_tex_elem(format);
             let acc = match access {
                 AccessMode::Read => "access::read",
                 AccessMode::Write => "access::write",
                 AccessMode::ReadWrite => "access::read_write",
             };
-            format!("texture2d<float, {acc}>")
+            format!("texture2d<{elem}, {acc}>")
         }
         Type::Sampler | Type::SamplerComparison => "sampler".to_owned(),
         _ => "float4".to_owned(),
@@ -219,6 +253,7 @@ pub(super) fn msl_global_param(
     g: &GlobalSlot,
     with_attr: bool,
     shared: &HashSet<String>,
+    module: &ValidatedModule,
 ) -> String {
     let attr = if !with_attr {
         String::new()
@@ -237,9 +272,18 @@ pub(super) fn msl_global_param(
         | Type::Texture2dArray(_)
         | Type::TextureCube(_)
         | Type::TextureDepth2d
-        | Type::TextureStorage2d { .. }
-        | Type::Sampler
-        | Type::SamplerComparison => {
+        | Type::TextureStorage2d { .. } => {
+            let ty = module
+                .ast
+                .globals
+                .iter()
+                .find(|ag| ag.name == g.name)
+                .and_then(|ag| ag.ty.as_ref())
+                .and_then(|te| msl_texture_type_from_ast(module, te))
+                .unwrap_or_else(|| msl_type_from_resolved(&g.ty));
+            format!("{ty} {}{attr}", g.name)
+        }
+        Type::Sampler | Type::SamplerComparison => {
             format!("{} {}{attr}", msl_type_from_resolved(&g.ty), g.name)
         }
         Type::Array { elem, .. } if g.space == AddressSpace::Storage => {
@@ -268,47 +312,83 @@ pub(super) fn msl_global_param(
     }
 }
 
-pub(super) fn msl_field_attr(binding: &FieldBinding, is_vs_in: bool) -> String {
+pub(super) fn builtin_attr_name(attrs: &[Attribute]) -> Option<&str> {
+    attrs.iter().find_map(|a| {
+        if a.name == "builtin" {
+            match a.args.first() {
+                Some(AttrArg::Ident(b) | AttrArg::Expr(Expr::Ident(b))) => Some(b.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+pub(super) fn msl_builtin_attr(b: &str) -> &'static str {
+    match b {
+        "position" => " [[position]]",
+        "vertex_index" => " [[vertex_id]]",
+        "instance_index" => " [[instance_id]]",
+        "front_facing" => " [[front_facing]]",
+        "frag_depth" => " [[depth(any)]]",
+        "sample_index" => " [[sample_id]]",
+        "sample_mask" => " [[sample_mask]]",
+        "global_invocation_id" => " [[thread_position_in_grid]]",
+        "local_invocation_id" => " [[thread_position_in_threadgroup]]",
+        "workgroup_id" => " [[threadgroup_position_in_grid]]",
+        "local_invocation_index" => " [[thread_index_in_threadgroup]]",
+        "num_workgroups" => " [[threadgroups_per_grid]]",
+        _ => "",
+    }
+}
+
+pub(super) fn msl_field_attr(
+    binding: &FieldBinding,
+    is_vs_in: bool,
+    is_frag_out: bool,
+    interpolation: Option<InterpolationType>,
+    ty: &Type,
+) -> String {
     match binding {
-        FieldBinding::Builtin(b) => match b.as_str() {
-            "position" => " [[position]]".to_owned(),
-            "vertex_index" => " [[vertex_id]]".to_owned(),
-            "instance_index" => " [[instance_id]]".to_owned(),
-            "front_facing" => " [[front_facing]]".to_owned(),
-            "global_invocation_id" => " [[thread_position_in_grid]]".to_owned(),
-            "local_invocation_id" => " [[thread_position_in_threadgroup]]".to_owned(),
-            "workgroup_id" => " [[threadgroup_position_in_grid]]".to_owned(),
-            "local_invocation_index" => " [[thread_index_in_threadgroup]]".to_owned(),
-            _ => String::new(),
-        },
+        FieldBinding::Builtin(b) => msl_builtin_attr(b).to_owned(),
         FieldBinding::Location { location, blend_src } => {
             if let Some(src) = blend_src {
                 format!(" [[color({location}), index({src})]]")
             } else if is_vs_in {
                 format!(" [[attribute({location})]]")
+            } else if is_frag_out {
+                format!(" [[color({location})]]")
             } else {
-                format!(" [[user(locn{location})]]")
+                let flat = if interpolation == Some(InterpolationType::Flat)
+                    || is_integer_io_type(ty)
+                {
+                    " [[flat]]"
+                } else {
+                    ""
+                };
+                format!(" [[user(locn{location})]]{flat}")
             }
         }
     }
 }
 
-pub(super) fn msl_param_attr(attrs: &[Attribute], ty: &TypeExpr, structs: &HashSet<String>) -> String {
+pub(super) fn msl_param_attr(
+    attrs: &[Attribute],
+    ty: &TypeExpr,
+    module: &ValidatedModule,
+) -> String {
+    if let Some(b) = builtin_attr_name(attrs) {
+        return msl_builtin_attr(b).to_owned();
+    }
     for a in attrs {
-        if a.name == "builtin"
-            && let Some(AttrArg::Ident(b)) = a.args.first()
-        {
-            return msl_field_attr(&FieldBinding::Builtin(b.clone()), false);
-        }
         if a.name == "location"
             && let Some(AttrArg::Expr(Expr::Lit(Literal::Int(loc, _)))) = a.args.first()
         {
             return format!(" [[attribute({loc})]]");
         }
     }
-    if let TypeExpr::Named(n) = ty
-        && structs.contains(n)
-    {
+    if resolve_struct_name(module, ty).is_some() {
         return " [[stage_in]]".to_owned();
     }
     String::new()
@@ -425,6 +505,9 @@ impl<'a> MslWriter<'a> {
     ) {
         let layout = self.module.struct_layout_for(&s.name, in_uniform);
         let is_vs_in = self.io_structs.get(&s.name) == Some(&WgslStage::Vertex);
+        let is_frag_out = self.frag_out_structs.contains(&s.name);
+        let plain_aggregate = self.conflicting_io_structs.contains(&s.name)
+            || (!is_frag_out && struct_has_param_only_builtin(self.module, &s.name));
         writeln!(self.out, "struct {out_name} {{").ok();
         let mut cursor = 0u32;
         let mut pad_idx = 0u32;
@@ -448,10 +531,16 @@ impl<'a> MslWriter<'a> {
                 cursor = fl.offset + emitted_size;
             } else {
                 let ty = self.msl_type_expr(&f.ty);
-                let attr = fl
-                    .and_then(|fl| fl.binding.as_ref())
-                    .map(|b| msl_field_attr(b, is_vs_in))
-                    .unwrap_or_default();
+                let attr = if plain_aggregate {
+                    String::new()
+                } else {
+                    fl.and_then(|fl| {
+                        fl.binding.as_ref().map(|b| {
+                            msl_field_attr(b, is_vs_in, is_frag_out, fl.interpolation, &fl.ty)
+                        })
+                    })
+                    .unwrap_or_default()
+                };
                 writeln!(self.out, "    {ty} {}{attr};", msl_ident(&f.name)).ok();
             }
         }
@@ -518,5 +607,124 @@ impl<'a> MslWriter<'a> {
             self.resolve_msl_uniform_type(base),
             Some(Type::Array { elem, .. }) if msl_uniform_array_wrap(&elem).is_some()
         )
+    }
+
+    pub(super) fn msl_ctor_name(
+        &self,
+        callee: &str,
+        template_args: &[TemplateArg],
+    ) -> Option<String> {
+        match callee {
+            "f32" => Some("float".to_owned()),
+            "f16" => Some("half".to_owned()),
+            "u32" => Some("uint".to_owned()),
+            "i32" => Some("int".to_owned()),
+            "bool" => Some("bool".to_owned()),
+            "vec2f" => Some("float2".to_owned()),
+            "vec3f" => Some("float3".to_owned()),
+            "vec4f" => Some("float4".to_owned()),
+            "vec2u" => Some("uint2".to_owned()),
+            "vec3u" => Some("uint3".to_owned()),
+            "vec4u" => Some("uint4".to_owned()),
+            "vec2i" => Some("int2".to_owned()),
+            "vec3i" => Some("int3".to_owned()),
+            "vec4i" => Some("int4".to_owned()),
+            "vec2h" => Some("half2".to_owned()),
+            "vec3h" => Some("half3".to_owned()),
+            "vec4h" => Some("half4".to_owned()),
+            "vec2" | "vec3" | "vec4" => {
+                let n = &callee[3..4];
+                let scalar = match template_args.first() {
+                    Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                    _ => "float".to_owned(),
+                };
+                Some(format!("{scalar}{n}"))
+            }
+            other => {
+                if let Some((c, r, s)) = parse_mat_alias(other) {
+                    Some(format!("{}{c}x{r}", msl_scalar(s)))
+                } else if let Some((c, r)) = parse_mat_dims(other) {
+                    let scalar = match template_args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    Some(format!("{scalar}{c}x{r}"))
+                } else {
+                    self.module.aliases.get(other).map(msl_type_from_resolved)
+                }
+            }
+        }
+    }
+
+    pub(super) fn msl_type_expr(&self, ty: &TypeExpr) -> String {
+        if let Some(tex) = msl_texture_type_from_ast(self.module, ty) {
+            return tex;
+        }
+        match ty {
+            TypeExpr::Named(n) => {
+                if let Some(aliased) = self.module.aliases.get(n) {
+                    return msl_type_from_resolved(aliased);
+                }
+                match n.as_str() {
+                    "f32" => "float".to_owned(),
+                    "f16" => "half".to_owned(),
+                    "u32" => "uint".to_owned(),
+                    "i32" => "int".to_owned(),
+                    "bool" => "bool".to_owned(),
+                    "vec2f" => "float2".to_owned(),
+                    "vec3f" => "float3".to_owned(),
+                    "vec4f" => "float4".to_owned(),
+                    "vec2u" => "uint2".to_owned(),
+                    "vec3u" => "uint3".to_owned(),
+                    "vec4u" => "uint4".to_owned(),
+                    "vec2i" => "int2".to_owned(),
+                    "vec3i" => "int3".to_owned(),
+                    "vec4i" => "int4".to_owned(),
+                    "vec2h" => "half2".to_owned(),
+                    "vec3h" => "half3".to_owned(),
+                    "vec4h" => "half4".to_owned(),
+                    "sampler" | "sampler_comparison" => "sampler".to_owned(),
+                    other => parse_mat_alias(other).map_or_else(
+                        || other.to_owned(),
+                        |(c, r, s)| format!("{}{c}x{r}", msl_scalar(s)),
+                    ),
+                }
+            }
+            TypeExpr::Template { name, args } => match name.as_str() {
+                "vec2" | "vec3" | "vec4" => {
+                    let s = match args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    format!("{s}{}", &name[3..4])
+                }
+                _ if parse_mat_dims(name).is_some() => {
+                    let s = match args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    format!("{s}{}", &name[3..])
+                }
+                "array" => {
+                    let elem = match args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    match args.get(1) {
+                        Some(TemplateArg::Expr(e)) => {
+                            format!("metal::array<{elem}, {}>", self.emit_expr(e))
+                        }
+                        _ => format!("{elem}*"),
+                    }
+                }
+                "atomic" => match args.first() {
+                    Some(TemplateArg::Type(TypeExpr::Named(n))) if n == "i32" => {
+                        "atomic_int".to_owned()
+                    }
+                    _ => "atomic_uint".to_owned(),
+                },
+                _ => name.clone(),
+            },
+        }
     }
 }

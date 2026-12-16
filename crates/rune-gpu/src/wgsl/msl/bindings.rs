@@ -10,10 +10,19 @@ use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::{Type, ValidatedModule};
 
+/// Reachable module-scope `var<private>` global and its optional AST initializer.
+#[derive(Clone)]
+pub(super) struct PrivateGlobal {
+    pub(super) name: String,
+    pub(super) ty: Type,
+    pub(super) init: Option<Expr>,
+}
+
 /// Reachable module globals (with assigned Metal slots) and reachable function names.
 pub(super) struct ResolvedGlobals {
     pub(super) globals: Vec<GlobalSlot>,
     pub(super) workgroup_globals: Vec<(String, Type)>,
+    pub(super) private_globals: Vec<PrivateGlobal>,
     /// `Some` when `opts.entry_point` is set (transitively reachable functions from that entry
     /// point); `None` when emitting the full module.
     pub(super) reachable_fns: Option<HashSet<String>>,
@@ -93,6 +102,7 @@ pub(super) fn resolve_globals(
 
     let mut globals = Vec::new();
     let mut workgroup_globals = Vec::new();
+    let mut private_globals = Vec::new();
 
     for g in module.globals() {
         if !is_reachable(&g.name) {
@@ -103,6 +113,13 @@ pub(super) fn resolve_globals(
             continue;
         }
         if g.space == AddressSpace::Private {
+            let init = module
+                .ast
+                .globals
+                .iter()
+                .find(|ag| ag.name == g.name)
+                .and_then(|ag| ag.init.clone());
+            private_globals.push(PrivateGlobal { name: g.name.clone(), ty: g.ty.clone(), init });
             continue;
         }
         let slot = if g.space == AddressSpace::Immediate {
@@ -146,7 +163,7 @@ pub(super) fn resolve_globals(
         });
     }
 
-    Ok(ResolvedGlobals { globals, workgroup_globals, reachable_fns })
+    Ok(ResolvedGlobals { globals, workgroup_globals, private_globals, reachable_fns })
 }
 
 pub(super) fn alloc_slot(
@@ -326,12 +343,9 @@ fn is_shadowed(scopes: &[HashSet<&str>], name: &str) -> bool {
     scopes.iter().rev().any(|s| s.contains(name))
 }
 
-/// Collects every identifier declared or referenced in `f` plus module-level globals, constants,
-/// overrides, structs, and functions so synthesized `_rune_loc_*` renames never collide with them.
-pub(super) fn collect_used_names(module: &ValidatedModule, f: &FnDecl) -> HashSet<String> {
-    let mut names = HashSet::new();
-    for g in module.globals() {
-        names.insert(g.name.clone());
+fn collect_top_level_names(module: &ValidatedModule, names: &mut HashSet<String>) {
+    for g in &module.ast.globals {
+        insert_name(&g.name, names);
     }
     for c in &module.ast.consts {
         names.insert(c.name.clone());
@@ -339,19 +353,61 @@ pub(super) fn collect_used_names(module: &ValidatedModule, f: &FnDecl) -> HashSe
     for o in &module.ast.overrides {
         names.insert(o.name.clone());
     }
+    for a in &module.ast.aliases {
+        names.insert(a.name.clone());
+    }
     for s in &module.ast.structs {
         names.insert(s.name.clone());
     }
     for func in &module.ast.functions {
         names.insert(func.name.clone());
     }
+}
+
+fn collect_fn_names(f: &FnDecl, names: &mut HashSet<String>) {
     for p in &f.params {
-        insert_name(&p.name, &mut names);
+        insert_name(&p.name, names);
     }
     for stmt in &f.body {
-        collect_stmt_names(stmt, &mut names);
+        collect_stmt_names(stmt, names);
+    }
+}
+
+/// Collects every identifier declared or referenced in `f` plus module-level globals, constants,
+/// overrides, aliases, structs, and functions so synthesized `_rune_loc_*` renames never collide
+/// with them.
+pub(super) fn collect_used_names(module: &ValidatedModule, f: &FnDecl) -> HashSet<String> {
+    let mut names = HashSet::new();
+    collect_top_level_names(module, &mut names);
+    collect_fn_names(f, &mut names);
+    names
+}
+
+/// Collects every module-level and function-scoped identifier across `module` so synthesized
+/// file-scope helper templates cannot collide with or be shadowed by user identifiers.
+pub(super) fn collect_module_names(module: &ValidatedModule) -> HashSet<String> {
+    let mut names = HashSet::new();
+    collect_top_level_names(module, &mut names);
+    for func in &module.ast.functions {
+        collect_fn_names(func, &mut names);
     }
     names
+}
+
+/// Returns `base` when absent from `used`, otherwise the first `base_1`, `base_2`, ... not in
+/// `used`, recording the chosen identifier so later allocations stay distinct.
+pub(super) fn alloc_helper_name(used: &mut HashSet<String>, base: &str) -> String {
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        n += 1;
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
 }
 
 fn insert_name(name: &str, names: &mut HashSet<String>) {
