@@ -410,16 +410,19 @@ fn extract_image_rgba<'a>(
 /// to a Mac no one is logged in to), where `+generalPasteboard` returns nil.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(super) fn general_pasteboard() -> Option<objc2::rc::Retained<objc2_app_kit::NSPasteboard>> {
-    use objc2::ClassType;
-    // SAFETY: a class method with no arguments that returns the shared pasteboard or nil.
-    unsafe { objc2::msg_send![objc2_app_kit::NSPasteboard::class(), generalPasteboard] }
+pub(super) fn general_pasteboard() -> Option<rune_objc::Retained<rune_objc::app_kit::NSPasteboard>> {
+    use rune_objc::app_kit::NSPasteboard;
+    use rune_objc::{Retained, class, msg_send};
+    // SAFETY: a class method with no arguments that returns the shared pasteboard (+0) or nil.
+    let raw: *mut NSPasteboard = unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
+    // SAFETY: `raw` is null or a valid `NSPasteboard` instance; retain for owned return.
+    unsafe { Retained::retain_raw(raw) }
 }
 
 #[allow(unsafe_code)]
 pub(super) fn revision() -> Option<u64> {
     #[cfg(target_os = "macos")]
-    { return general_pasteboard().map(|pb| pb.changeCount() as u64); }
+    { return general_pasteboard().map(|pb| pb.change_count() as u64); }
     #[cfg(target_os = "ios")]
     { return ios::revision(); }
     #[cfg(target_os = "windows")]

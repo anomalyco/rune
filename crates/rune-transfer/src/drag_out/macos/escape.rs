@@ -1,6 +1,7 @@
 use super::session::{AsIvars, LIVE, SessionPhase};
-use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType};
+use rune_objc::app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType};
+use rune_objc::foundation::NSThread;
+use rune_objc::{AnyObject, RcBlock, Retained};
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
@@ -20,9 +21,9 @@ pub(super) struct EscapeMonitor {
 impl Drop for EscapeMonitor {
     fn drop(&mut self) {
         if let Some(token) = self.token.take() {
-            // SAFETY: `token` came from `NSEvent::addLocalMonitorForEventsMatchingMask_handler`
-            // on the main thread and is removed at most once here on the main thread.
-            unsafe { NSEvent::removeMonitor(&token) };
+            // SAFETY: `token` came from `NSEvent::add_local_monitor` on the main thread and is
+            // removed at most once here on the main thread.
+            unsafe { NSEvent::remove_monitor(&token) };
         }
     }
 }
@@ -82,11 +83,11 @@ pub(super) fn step_escape_filter(
 }
 
 fn is_escape_key_down(ev: &NSEvent) -> bool {
-    ev.r#type() == NSEventType::KeyDown && ev.keyCode() == ESCAPE_KEYCODE
+    ev.event_type() == NSEventType::KeyDown && ev.key_code() == ESCAPE_KEYCODE
 }
 
 pub(super) fn primary_mouse_button_down() -> bool {
-    NSEvent::pressedMouseButtons() & 1 != 0
+    NSEvent::pressed_mouse_buttons() & 1 != 0
 }
 
 fn event_time_bits(ts: f64) -> Option<u64> {
@@ -94,12 +95,12 @@ fn event_time_bits(ts: f64) -> Option<u64> {
 }
 
 fn current_event_time_bits() -> Option<u64> {
-    let mtm = MainThreadMarker::new()?;
-    event_time_bits(
-        NSApplication::sharedApplication(mtm)
-            .currentEvent()?
-            .timestamp(),
-    )
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    // SAFETY: verified above that we are on the macOS main thread.
+    let app = unsafe { NSApplication::shared_application() };
+    event_time_bits(app.current_event()?.timestamp())
 }
 
 /// Retires a stale live session whose mouse button is already up. Leaves `Source` alive in
@@ -160,14 +161,14 @@ fn on_escape_detected(event_time: Option<u64>) {
 }
 
 pub(super) fn install_escape_monitor() -> EscapeMonitor {
-    let local = block2::RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+    let local = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         let raw = event.as_ptr();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: AppKit passes a live `NSEvent` pointer to the local monitor on main.
             let ev = unsafe { event.as_ref() };
             if is_escape_key_down(ev) {
                 on_escape_detected(
-                    (!ev.isARepeat())
+                    (!ev.is_a_repeat())
                         .then(|| ev.timestamp())
                         .and_then(event_time_bits),
                 );
@@ -181,9 +182,7 @@ pub(super) fn install_escape_monitor() -> EscapeMonitor {
     });
     // SAFETY: main thread; `local` returns the live incoming `event` unchanged so AppKit's drag
     // loop still sees Escape; AppKit copies the block and `EscapeMonitor::drop` removes the token.
-    let token = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &local)
-    };
+    let token = unsafe { NSEvent::add_local_monitor(NSEventMask::KeyDown, &local) };
     EscapeMonitor { token }
 }
 
