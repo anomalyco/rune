@@ -1958,11 +1958,9 @@ dependencies = [
 name = "rune-a11y"
 version = "0.0.1"
 dependencies = [
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
  "rune-core",
  "rune-dbus",
+ "rune-objc",
  "rune-win32",
 ]
 

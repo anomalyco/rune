@@ -31,15 +31,14 @@ pub(crate) fn screen_reader_active() -> bool {
 #[allow(unsafe_code)]
 mod native {
     use std::cell::RefCell;
+    use std::ptr::{self, NonNull};
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use objc2::MainThreadMarker;
-    use objc2::rc::{Retained, Weak};
-    use objc2::runtime::AnyObject;
-    use objc2_app_kit::NSView;
-    use objc2_foundation::{NSArray, NSObject, NSPoint};
+    use rune_objc::app_kit::{NSView, NSWorkspace};
+    use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSPoint};
+    use rune_objc::{AnyObject, NSString, RcBlock, Retained, Weak, autoreleasepool, lookup_class};
     use winit::platform::macos::{MacosA11yQuery, MacosA11yViewHandler, WindowExtMacOS};
 
     use super::super::{Actions, Activation, Shared};
@@ -76,38 +75,77 @@ mod native {
         }
     }
 
+    // TODO(rune-objc): drop bridge once rune-window switches
+    /// Transfers a `+1` retain count from `rune_objc::Retained` to `objc2::rc::Retained`
+    /// without retaining or releasing the underlying Objective-C object.
+    ///
+    /// # Safety
+    ///
+    /// `retained` must point to a valid Objective-C instance compatible with `U`.
+    #[inline]
+    unsafe fn into_objc2_retained<T, U: objc2::Message>(
+        retained: Retained<T>,
+    ) -> objc2::rc::Retained<U> {
+        let raw = retained.into_raw().cast::<U>();
+        // SAFETY: `retained` transfers an owned `+1` retain count for a valid, non-null object
+        // compatible with `U`.
+        unsafe { objc2::rc::Retained::from_raw(raw) }.expect("Retained::into_raw is non-null")
+    }
+
+    // TODO(rune-objc): drop bridge once rune-window switches
     impl MacosA11yViewHandler for RuneViewA11yHandler {
         fn accessibility_children(
             &self,
-            _view: &NSView,
-        ) -> MacosA11yQuery<Retained<NSArray<NSObject>>> {
+            _view: &objc2_app_kit::NSView,
+        ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSArray<objc2_foundation::NSObject>>>
+        {
             let Some(query) = self.begin_query() else {
                 return MacosA11yQuery::FallbackToSuper;
             };
-            MacosA11yQuery::Handled(Some(query.view_children()))
+            let children = query.view_children();
+            // SAFETY: `children` is a `+1` retained `NSArray` of `NSObject` subclasses; ownership
+            // transfers directly to `objc2::rc::Retained` with no retain-count change.
+            let bridged = unsafe { into_objc2_retained(children) };
+            MacosA11yQuery::Handled(Some(bridged))
         }
 
         fn accessibility_focused_ui_element(
             &self,
-            _view: &NSView,
-        ) -> MacosA11yQuery<Retained<NSObject>> {
+            _view: &objc2_app_kit::NSView,
+        ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSObject>> {
             let Some(query) = self.begin_query() else {
                 return MacosA11yQuery::FallbackToSuper;
             };
-            MacosA11yQuery::Handled(query.focus())
+            let focused = query.focus().map(|obj| {
+                // SAFETY: `obj` is a `+1` retained `NSObject` (`PlatformNode`); ownership
+                // transfers directly to `objc2::rc::Retained` with no retain-count change.
+                unsafe { into_objc2_retained(obj) }
+            });
+            MacosA11yQuery::Handled(focused)
         }
 
         fn accessibility_hit_test(
             &self,
-            view: &NSView,
-            point: NSPoint,
-        ) -> MacosA11yQuery<Retained<NSObject>> {
+            view: &objc2_app_kit::NSView,
+            point: objc2_foundation::NSPoint,
+        ) -> MacosA11yQuery<objc2::rc::Retained<objc2_foundation::NSObject>> {
             let Some(query) = self.begin_query() else {
                 return MacosA11yQuery::FallbackToSuper;
             };
+            // SAFETY: `view` is a live `NSView` borrowed for this call; `rune_objc::app_kit::NSView`
+            // is an align-1 zero-sized opaque `RefType` wrapper for the same Objective-C object.
+            let rune_view = unsafe {
+                NonNull::new_unchecked(ptr::from_ref(view).cast_mut().cast::<NSView>()).as_ref()
+            };
+            let rune_point = NSPoint::new(point.x, point.y);
             // Both `self.state` RefCell borrow and `SharedA11yTree` lock are released before
             // `query.hit_test` runs AppKit coordinate conversion on `view`.
-            MacosA11yQuery::Handled(query.hit_test(view, point))
+            let hit = query.hit_test(rune_view, rune_point).map(|obj| {
+                // SAFETY: `obj` is a `+1` retained `NSObject` (`PlatformNode`); ownership
+                // transfers directly to `objc2::rc::Retained` with no retain-count change.
+                unsafe { into_objc2_retained(obj) }
+            });
+            MacosA11yQuery::Handled(hit)
         }
     }
 
@@ -129,10 +167,13 @@ mod native {
             activation: Activation,
             actions: Actions,
         ) -> Option<Self> {
-            let mtm = MainThreadMarker::new()?;
+            // TODO(rune-objc): drop bridge once rune-window switches
+            let mtm = objc2::MainThreadMarker::new()?;
             let ns_view = window.ns_view(mtm)?;
-            let view_ptr = Retained::as_ptr(&ns_view).cast_mut().cast();
-            let view = Weak::from_retained(&ns_view);
+            let view_ptr = objc2::rc::Retained::as_ptr(&ns_view).cast_mut();
+            // SAFETY: `ns_view` keeps the live `NSView` alive across `Weak::from_raw`, and
+            // `NSView` supports Objective-C zeroing weak references.
+            let view = unsafe { Weak::from_raw(view_ptr.cast::<NSView>()) };
             app::install();
             let shared = activation.0.clone();
             let (registration, direct_view_active) = app::register_window(&shared);
@@ -147,7 +188,8 @@ mod native {
             };
             // SAFETY: `view_ptr` is a valid `NSView` that outlives the adapter (the window owns it,
             // and hosts drop the adapter before the window).
-            let core_adapter = unsafe { rune_a11y::macos::Adapter::new(view_ptr, false, actions) };
+            let core_adapter =
+                unsafe { rune_a11y::macos::Adapter::new(view_ptr.cast(), false, actions) };
             let state = Rc::new(RefCell::new(AdapterState {
                 adapter: core_adapter,
                 activation: mac_activation,
@@ -172,7 +214,13 @@ mod native {
     impl Drop for Adapter {
         fn drop(&mut self) {
             if let Some(view) = self.view.load() {
-                winit::platform::macos::clear_a11y_view_handler(&view, self.handler_token);
+                // TODO(rune-objc): drop bridge once rune-window switches
+                // SAFETY: `view` is a live retained `NSView`; `objc2_app_kit::NSView` is an
+                // align-1 zero-sized opaque wrapper for the same Objective-C object.
+                let objc2_view = unsafe {
+                    NonNull::new_unchecked(view.as_ptr().cast::<objc2_app_kit::NSView>()).as_ref()
+                };
+                winit::platform::macos::clear_a11y_view_handler(objc2_view, self.handler_token);
             }
             let dropped = self
                 .state
@@ -307,49 +355,41 @@ mod native {
     /// does (`windows.rs`), rather than at the window's next activation. Also re-evaluates any
     /// deferred `NSApplication` accessibility deactivation once VoiceOver / Switch Control turns off.
     struct DisplayOptions {
-        center: Option<objc2::rc::Retained<AnyObject>>,
-        token: Option<objc2::rc::Retained<AnyObject>>,
+        center: Option<Retained<NSNotificationCenter>>,
+        token: Option<Retained<AnyObject>>,
     }
 
     impl DisplayOptions {
         fn watch(shared: Arc<Shared>, workspace_options_dirty: Arc<AtomicBool>) -> Self {
-            use objc2::{class, msg_send};
-            let block = block2::RcBlock::new(move |_: *mut AnyObject| {
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
                 app::on_workspace_display_options_changed();
                 workspace_options_dirty.store(true, Ordering::Release);
                 shared.push(|i| i.settings = true);
             });
-            // SAFETY: main thread (the adapter is made there); NSWorkspace's notification center
-            // lives for the process; the token is removed in Drop.
-            unsafe {
-                let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-                let center: Option<objc2::rc::Retained<AnyObject>> =
-                    msg_send![workspace, notificationCenter];
-                let Some(center) = center else {
+            autoreleasepool(|| {
+                let Some(center) = lookup_class(c"NSWorkspace")
+                    .map(|_| NSWorkspace::shared_workspace().notification_center())
+                else {
                     return DisplayOptions { center: None, token: None };
                 };
-                let name = objc2_foundation::NSString::from_str(
+                let name = NSString::from_str(
                     "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
                 );
-                let token: Option<objc2::rc::Retained<AnyObject>> = msg_send![
-                    &*center,
-                    addObserverForName: &*name,
-                    object: std::ptr::null::<AnyObject>(),
-                    queue: std::ptr::null::<AnyObject>(),
-                    usingBlock: &*block
-                ];
-                DisplayOptions { center: Some(center), token }
-            }
+                // SAFETY: `center` is NSWorkspace's process-lifetime notification center; `block`
+                // captures only `'static + Send + Sync` state (`Arc<AtomicBool>`, `Arc<Shared>`).
+                // `add_observer_for_name` copies `block` and retains the returned `+0` opaque
+                // observer token before the pool drains, and `Drop` removes it via
+                // `remove_observer`.
+                let token = unsafe { center.add_observer_for_name(Some(&name), None, None, &block) };
+                DisplayOptions { center: Some(center), token: Some(token) }
+            })
         }
     }
 
     impl Drop for DisplayOptions {
         fn drop(&mut self) {
             if let (Some(center), Some(token)) = (&self.center, &self.token) {
-                // SAFETY: the token came from this center's addObserverForName.
-                unsafe {
-                    let _: () = objc2::msg_send![&**center, removeObserver: &**token];
-                }
+                center.remove_observer(token);
             }
         }
     }

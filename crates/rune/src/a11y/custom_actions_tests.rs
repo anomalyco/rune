@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::{Cx, El, Env, Runtime, col, el, text};
 
-const MACOS_NODE_RS: &str = include_str!("../../../rune-a11y/src/macos/node.rs");
+const MACOS_NODE_CLASS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/class.rs");
 const MACOS_NODE_ACTIONS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/actions.rs");
 const MACOS_CARGO: &str = include_str!("../../../rune-a11y/Cargo.toml");
 const LINUX_WRAPPER_RS: &str = include_str!("../../../rune-a11y/src/linux/wrapper.rs");
@@ -390,9 +390,9 @@ fn web_mirror_exposes_custom_actions_patches_incrementally_and_dispatches() {
 
 #[test]
 fn vendored_macos_and_atspi_adapters_expose_custom_actions_and_patches_preserve_them() {
-    assert!(MACOS_CARGO.contains("\"NSAccessibilityCustomAction\""));
-    assert!(MACOS_NODE_RS.contains("#[unsafe(method_id(accessibilityCustomActions))]"));
-    assert!(MACOS_NODE_ACTIONS_RS.contains("NSAccessibilityCustomAction::initWithName_target_selector"));
+    assert!(MACOS_CARGO.contains("rune-objc") && MACOS_CARGO.contains("\"app-kit\""));
+    assert!(MACOS_NODE_CLASS_RS.contains("sel!(accessibilityCustomActions)"));
+    assert!(MACOS_NODE_ACTIONS_RS.contains("NSAccessibilityCustomAction::with_name_target_selector"));
     assert!(MACOS_NODE_ACTIONS_RS.contains("selector == sel!(accessibilityCustomActions)"));
     assert!(MACOS_NODE_ACTIONS_RS.contains("Action::CustomAction"));
 

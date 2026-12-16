@@ -17,31 +17,46 @@
 
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-use objc2::{MainThreadMarker, class, msg_send, sel};
-use objc2_app_kit::NSApplication;
-use objc2_foundation::{NSArray, NSNumber, ns_string};
+use rune_objc::app_kit::NSApplication;
+use rune_objc::foundation::{NSArray, NSNumber, NSThread};
+use rune_objc::runtime::{class_addMethod, class_getName, class_getSuperclass, object_getClass};
+use rune_objc::{
+    AnyObject, BOOL, Class, Imp, NO, NSString, RcBlock, Sel, YES, autoreleasepool, class,
+    from_objc_bool, lookup_class, msg_send, msg_send_super, sel,
+};
+
+struct StaticNSString(NSString);
+
+// SAFETY: `NSString::from_str` creates an immutable `CFString` held for the process lifetime in a
+// `OnceLock`; immutable `NSString` instances are safe to share across threads.
+unsafe impl Send for StaticNSString {}
+// SAFETY: See `Send` impl above.
+unsafe impl Sync for StaticNSString {}
+
+macro_rules! ns_string {
+    ($s:expr) => {{
+        static CELL: std::sync::OnceLock<StaticNSString> = std::sync::OnceLock::new();
+        CELL.get_or_init(|| StaticNSString(NSString::from_str($s)))
+            .0
+            .as_objc_ptr()
+    }};
+}
 
 use super::super::Shared;
 use super::state::{AppAxAttr, AppAxRegistry, WindowRegistration};
 
+#[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
-    fn class_getInstanceMethod(class: *const AnyClass, selector: Sel) -> *const c_void;
+    fn class_getInstanceMethod(class: *const Class, selector: Sel) -> *const c_void;
     fn method_getImplementation(method: *const c_void) -> *const c_void;
     fn method_getTypeEncoding(method: *const c_void) -> *const c_char;
     fn method_setImplementation(method: *const c_void, imp: *const c_void) -> *const c_void;
-    fn class_addMethod(
-        class: *const AnyClass,
-        selector: Sel,
-        imp: *const c_void,
-        types: *const c_char,
-    ) -> Bool;
     fn imp_implementationWithBlock(block: *const c_void) -> *const c_void;
-    fn imp_removeBlock(imp: *const c_void) -> Bool;
+    fn imp_removeBlock(imp: *const c_void) -> BOOL;
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -62,10 +77,19 @@ fn global_registry() -> &'static Arc<AppAxRegistry> {
 /// Installs the `AXManualAccessibility` / `AXEnhancedUserInterface` hooks on
 /// `NSApplication.sharedApplication`'s own class once per process on the main thread.
 pub(crate) fn install() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let app = NSApplication::sharedApplication(mtm);
+    if !NSThread::is_main_thread() {
+        return;
+    }
+    // SAFETY: `NSThread::is_main_thread()` returned `true` above.
+    let app = unsafe { NSApplication::shared_application() };
     // SAFETY: `app` is the live `NSApplication` singleton on the main thread.
-    unsafe { install_on_object(&app, Arc::clone(global_registry()), workspace_at_active) };
+    unsafe {
+        install_on_object(
+            app.as_any_object(),
+            Arc::clone(global_registry()),
+            workspace_at_active,
+        );
+    }
 }
 
 /// Registers a mounted macOS window or overlay adapter with the app-level registry.
@@ -99,6 +123,9 @@ pub(super) fn enhanced_ui_active() -> bool {
 /// Probes `NSWorkspace.sharedWorkspace` for an active system assistive client
 /// (VoiceOver or Switch Control, macOS 10.13+).
 pub(super) fn workspace_at_active() -> bool {
+    if lookup_class(c"NSWorkspace").is_none() {
+        return false;
+    }
     // SAFETY: `NSWorkspace.sharedWorkspace` is a process-lifetime AppKit singleton;
     // both BOOL getters are guarded with `respondsToSelector:`.
     unsafe {
@@ -106,17 +133,17 @@ pub(super) fn workspace_at_active() -> bool {
         if workspace.is_null() {
             return false;
         }
-        let vo_ok: Bool = msg_send![workspace, respondsToSelector: sel!(isVoiceOverEnabled)];
-        if vo_ok.as_bool() {
-            let vo: Bool = msg_send![workspace, isVoiceOverEnabled];
-            if vo.as_bool() {
+        let vo_ok: BOOL = msg_send![workspace, respondsToSelector: sel!(isVoiceOverEnabled)];
+        if from_objc_bool(vo_ok) {
+            let vo: BOOL = msg_send![workspace, isVoiceOverEnabled];
+            if from_objc_bool(vo) {
                 return true;
             }
         }
-        let sc_ok: Bool = msg_send![workspace, respondsToSelector: sel!(isSwitchControlEnabled)];
-        if sc_ok.as_bool() {
-            let sc: Bool = msg_send![workspace, isSwitchControlEnabled];
-            if sc.as_bool() {
+        let sc_ok: BOOL = msg_send![workspace, respondsToSelector: sel!(isSwitchControlEnabled)];
+        if from_objc_bool(sc_ok) {
+            let sc: BOOL = msg_send![workspace, isSwitchControlEnabled];
+            if from_objc_bool(sc) {
                 return true;
             }
         }
@@ -124,10 +151,28 @@ pub(super) fn workspace_at_active() -> bool {
     }
 }
 
+fn class_name(cls: &'static Class) -> &'static CStr {
+    // SAFETY: `cls` is a registered Objective-C class; `class_getName` returns a process-lifetime
+    // NUL-terminated C string.
+    unsafe { CStr::from_ptr(class_getName(ptr::from_ref(cls))) }
+}
+
+fn superclass(cls: &'static Class) -> Option<&'static Class> {
+    // SAFETY: `cls` is a registered Objective-C class; `class_getSuperclass` returns null (for
+    // root classes) or a process-lifetime superclass pointer.
+    unsafe { class_getSuperclass(ptr::from_ref(cls)).as_ref() }
+}
+
+fn object_class(object: &AnyObject) -> Option<&'static Class> {
+    // SAFETY: `object` is a live Objective-C instance; `object_getClass` returns a
+    // process-lifetime class pointer (or null).
+    unsafe { object_getClass(ptr::from_ref(object)).as_ref() }
+}
+
 /// The object's own class, below any KVO subclass (`NSKVONotifying_`).
-fn own_class(object: &AnyObject) -> Option<&'static AnyClass> {
-    std::iter::successors(Some(object.class()), |c| c.superclass())
-        .find(|c| !c.name().to_bytes().starts_with(b"NSKVONotifying_"))
+fn own_class(object: &AnyObject) -> Option<&'static Class> {
+    std::iter::successors(object_class(object), |&c| superclass(c))
+        .find(|&c| !class_name(c).to_bytes().starts_with(b"NSKVONotifying_"))
 }
 
 /// Classifies an Objective-C `NSAccessibilityAttributeName` without sending `isEqualToString:`
@@ -137,20 +182,21 @@ unsafe fn classify_attr(attribute: *mut AnyObject) -> Option<AppAxAttr> {
         return None;
     }
     // SAFETY: `attribute` is checked non-null and guaranteed by the caller to be a valid ObjC object.
-    let responds: Bool = unsafe { msg_send![attribute, respondsToSelector: sel!(isEqualToString:)] };
-    if !responds.as_bool() {
+    let responds: BOOL =
+        unsafe { msg_send![attribute, respondsToSelector: sel!(isEqualToString:)] };
+    if !from_objc_bool(responds) {
         return None;
     }
     // SAFETY: `attribute` responds to `isEqualToString:`; `ns_string!` produces static `NSString`s.
     unsafe {
-        let is_manual: Bool =
+        let is_manual: BOOL =
             msg_send![attribute, isEqualToString: ns_string!("AXManualAccessibility")];
-        if is_manual.as_bool() {
+        if from_objc_bool(is_manual) {
             return Some(AppAxAttr::ManualAccessibility);
         }
-        let is_enhanced: Bool =
+        let is_enhanced: BOOL =
             msg_send![attribute, isEqualToString: ns_string!("AXEnhancedUserInterface")];
-        if is_enhanced.as_bool() {
+        if from_objc_bool(is_enhanced) {
             return Some(AppAxAttr::EnhancedUserInterface);
         }
     }
@@ -165,21 +211,21 @@ unsafe fn parse_ax_bool(value: *mut AnyObject) -> Option<bool> {
         return Some(false);
     }
     // SAFETY: `value` is checked non-null and guaranteed by the caller to be a valid ObjC object.
-    let responds: Bool = unsafe { msg_send![value, respondsToSelector: sel!(boolValue)] };
-    if !responds.as_bool() {
+    let responds: BOOL = unsafe { msg_send![value, respondsToSelector: sel!(boolValue)] };
+    if !from_objc_bool(responds) {
         return None;
     }
     // SAFETY: `value` responds to `boolValue` returning an ObjC `BOOL`.
-    let flag: Bool = unsafe { msg_send![value, boolValue] };
-    Some(flag.as_bool())
+    let flag: BOOL = unsafe { msg_send![value, boolValue] };
+    Some(from_objc_bool(flag))
 }
 
 #[derive(Clone)]
 enum OrigSlot {
     /// `class` itself defined the selector; `Arc<AtomicUsize>` holds its replaced IMP.
     Replaced(Arc<AtomicUsize>),
-    /// `class` inherited the selector from `parent`; forward via `msg_send![super(...), ...]`.
-    Inherited(&'static AnyClass),
+    /// `class` inherited the selector from `parent`; forward via `msg_send_super!`.
+    Inherited(&'static Class),
     /// Neither `class` nor its superclasses implemented the selector.
     None,
 }
@@ -196,16 +242,16 @@ unsafe fn call_orig_attr_names(this: *mut AnyObject, slot: &OrigSlot) -> *mut An
             }
             // SAFETY: `addr` is the original IMP for `-(NSArray *)accessibilityAttributeNames`.
             let imp = unsafe {
-                std::mem::transmute::<usize, unsafe extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject>(addr)
+                std::mem::transmute::<usize, unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject>(addr)
             };
             // SAFETY: `this` is a valid ObjC object and `imp` matches the selector ABI.
             unsafe { imp(this, sel!(accessibilityAttributeNames)) }
         }
         OrigSlot::Inherited(parent) => {
             // SAFETY: `this` is a live instance of a subclass of `parent`, which implements the selector.
-            unsafe { msg_send![super(&*this, *parent), accessibilityAttributeNames] }
+            unsafe { msg_send_super![this, *parent, accessibilityAttributeNames] }
         }
-        OrigSlot::None => std::ptr::null_mut(),
+        OrigSlot::None => ptr::null_mut(),
     }
 }
 
@@ -213,21 +259,21 @@ unsafe fn call_orig_is_settable(
     this: *mut AnyObject,
     attribute: *mut AnyObject,
     slot: &OrigSlot,
-) -> Bool {
+) -> BOOL {
     if this.is_null() {
-        return Bool::NO;
+        return NO;
     }
     match slot {
         OrigSlot::Replaced(orig) => {
             let addr = orig.load(Ordering::Acquire);
             if addr == 0 {
-                return Bool::NO;
+                return NO;
             }
             // SAFETY: `addr` is the original IMP for `-(BOOL)accessibilityIsAttributeSettable:`.
             let imp = unsafe {
                 std::mem::transmute::<
                     usize,
-                    unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> BOOL,
                 >(addr)
             };
             // SAFETY: `this` and `attribute` are passed verbatim from AppKit with matching ABI.
@@ -235,9 +281,9 @@ unsafe fn call_orig_is_settable(
         }
         OrigSlot::Inherited(parent) => {
             // SAFETY: `this` is a live instance of a subclass of `parent`, which implements the selector.
-            unsafe { msg_send![super(&*this, *parent), accessibilityIsAttributeSettable: attribute] }
+            unsafe { msg_send_super![this, *parent, accessibilityIsAttributeSettable: attribute] }
         }
-        OrigSlot::None => Bool::NO,
+        OrigSlot::None => NO,
     }
 }
 
@@ -259,7 +305,7 @@ unsafe fn call_orig_attr_value(
             let imp = unsafe {
                 std::mem::transmute::<
                     usize,
-                    unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject,
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject,
                 >(addr)
             };
             // SAFETY: `this` and `attribute` are passed verbatim from AppKit with matching ABI.
@@ -267,7 +313,7 @@ unsafe fn call_orig_attr_value(
         }
         OrigSlot::Inherited(parent) => {
             // SAFETY: `this` is a live instance of a subclass of `parent`, which implements the selector.
-            unsafe { msg_send![super(&*this, *parent), accessibilityAttributeValue: attribute] }
+            unsafe { msg_send_super![this, *parent, accessibilityAttributeValue: attribute] }
         }
         OrigSlot::None => std::ptr::null_mut(),
     }
@@ -292,7 +338,7 @@ unsafe fn call_orig_set_value(
             let imp = unsafe {
                 std::mem::transmute::<
                     usize,
-                    unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
                 >(addr)
             };
             // SAFETY: `this`, `value`, and `attribute` match the selector ABI.
@@ -301,8 +347,9 @@ unsafe fn call_orig_set_value(
         OrigSlot::Inherited(parent) => {
             // SAFETY: `this` is a live instance of a subclass of `parent`, which implements the selector.
             unsafe {
-                let _: () = msg_send![
-                    super(&*this, *parent),
+                let (): () = msg_send_super![
+                    this,
+                    *parent,
                     accessibilitySetValue: value,
                     forAttribute: attribute
                 ];
@@ -315,28 +362,35 @@ unsafe fn call_orig_set_value(
 /// Hooks `selector` on `class` without modifying any superclass. If `class` defines
 /// `selector` directly, its IMP is swapped; if inherited, a new method is added to `class`.
 unsafe fn install_selector(
-    class: &'static AnyClass,
+    class: &'static Class,
     selector: Sel,
     fallback_types: &'static CStr,
     build_imp: impl FnOnce(OrigSlot) -> *const c_void,
 ) -> Option<OrigSlot> {
     // SAFETY: `class` is a registered ObjC class and installation is serialized by `HOOKED`.
     unsafe {
-        let method = class_getInstanceMethod(class, selector);
+        let method = class_getInstanceMethod(ptr::from_ref(class), selector);
         if method.is_null() {
             let slot = OrigSlot::None;
             let imp = build_imp(slot.clone());
             if imp.is_null() {
                 return None;
             }
-            if class_addMethod(class, selector, imp, fallback_types.as_ptr()).as_bool() {
+            let imp_fn = std::mem::transmute::<*const c_void, Imp>(imp);
+            if from_objc_bool(class_addMethod(
+                ptr::from_ref(class).cast_mut(),
+                selector,
+                imp_fn,
+                fallback_types.as_ptr(),
+            )) {
                 return Some(slot);
             }
             let _removed = imp_removeBlock(imp);
             return None;
         }
-        let parent = class.superclass();
-        let parent_method = parent.map_or(std::ptr::null(), |p| class_getInstanceMethod(p, selector));
+        let parent = superclass(class);
+        let parent_method =
+            parent.map_or(ptr::null(), |p| class_getInstanceMethod(ptr::from_ref(p), selector));
         if method != parent_method {
             let original = Arc::new(AtomicUsize::new(method_getImplementation(method) as usize));
             let slot = OrigSlot::Replaced(Arc::clone(&original));
@@ -355,7 +409,13 @@ unsafe fn install_selector(
             if imp.is_null() {
                 return None;
             }
-            if class_addMethod(class, selector, imp, types).as_bool() {
+            let imp_fn = std::mem::transmute::<*const c_void, Imp>(imp);
+            if from_objc_bool(class_addMethod(
+                ptr::from_ref(class).cast_mut(),
+                selector,
+                imp_fn,
+                types,
+            )) {
                 Some(slot)
             } else {
                 let _removed = imp_removeBlock(imp);
@@ -377,8 +437,8 @@ unsafe fn seed_existing_attributes(
     attr_names_orig: &OrigSlot,
     attr_value_orig: &OrigSlot,
 ) {
-    autoreleasepool(|_| {
-        let this = (object as *const AnyObject).cast_mut();
+    autoreleasepool(|| {
+        let this = ptr::from_ref(object).cast_mut();
         // SAFETY: `this` is a valid ObjC object; `attr_names_orig` is its original implementation.
         let names = unsafe { call_orig_attr_names(this, attr_names_orig) };
         if names.is_null() {
@@ -389,13 +449,11 @@ unsafe fn seed_existing_attributes(
             (AppAxAttr::ManualAccessibility, ns_string!("AXManualAccessibility")),
         ] {
             // SAFETY: `names` is an `NSArray` returned by `accessibilityAttributeNames`; `ns_name` is static.
-            let present: Bool = unsafe { msg_send![names, containsObject: ns_name] };
-            if !present.as_bool() {
+            let present: BOOL = unsafe { msg_send![names, containsObject: ns_name] };
+            if !from_objc_bool(present) {
                 continue;
             }
-            let attr_ptr = (ns_name as *const objc2_foundation::NSString)
-                .cast::<AnyObject>()
-                .cast_mut();
+            let attr_ptr = ns_name.cast_mut();
             // SAFETY: `ns_name` was confirmed present in `names`, so `accessibilityAttributeValue:` will not throw.
             let value = unsafe { call_orig_attr_value(this, attr_ptr, attr_value_orig) };
             // SAFETY: `value` is either null or a live autoreleased ObjC object returned above.
@@ -415,7 +473,7 @@ pub(super) unsafe fn install_on_object(
     workspace_at_probe: fn() -> bool,
 ) {
     let Some(class) = own_class(object) else { return };
-    let key = class as *const AnyClass as usize;
+    let key = ptr::from_ref(class) as usize;
     let seeded_slots = {
         let mut guard = HOOKED.lock().unwrap_or_else(|e| e.into_inner());
         let hooked = guard.get_or_insert_with(HashSet::new);
@@ -431,21 +489,21 @@ pub(super) unsafe fn install_on_object(
                 sel!(accessibilityIsAttributeSettable:),
                 IS_SETTABLE_TYPES,
                 |orig| {
-                    let block = block2::RcBlock::new(
-                        move |this: *mut AnyObject, attribute: *mut AnyObject| -> Bool {
+                    let block = RcBlock::new(
+                        move |this: *mut AnyObject, attribute: *mut AnyObject| -> BOOL {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 // SAFETY: `attribute` is passed by AppKit as an ObjC object or nil.
                                 if classify_attr(attribute).is_some() {
-                                    return Bool::YES;
+                                    return YES;
                                 }
                                 // SAFETY: `this` and `attribute` match the original selector ABI.
                                 call_orig_is_settable(this, attribute, &orig)
                             }))
-                            .unwrap_or(Bool::NO)
+                            .unwrap_or(NO)
                         },
                     );
                     // SAFETY: `block` is a valid ObjC block whose signature matches this selector's IMP ABI.
-                    imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast())
+                    imp_implementationWithBlock(block.as_ptr().cast())
                 },
             )
         };
@@ -454,24 +512,24 @@ pub(super) unsafe fn install_on_object(
         // SAFETY: `class` is registered and `block` matches `id (^)(id)` for this selector.
         let attr_names_orig = unsafe {
             install_selector(class, sel!(accessibilityAttributeNames), c"@@:", |orig| {
-                let block = block2::RcBlock::new(move |this: *mut AnyObject| -> *mut AnyObject {
+                let block = RcBlock::new(move |this: *mut AnyObject| -> *mut AnyObject {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // SAFETY: `this` is passed by AppKit for `accessibilityAttributeNames`.
                         let base = call_orig_attr_names(this, &orig);
                         let manual = ns_string!("AXManualAccessibility");
                         let enhanced = ns_string!("AXEnhancedUserInterface");
                         if base.is_null() {
-                            let arr = NSArray::from_slice(&[manual, enhanced]);
-                            return Retained::autorelease_return(arr).cast::<AnyObject>();
+                            let arr = NSArray::from_ptrs(&[manual, enhanced]);
+                            return arr.autorelease().cast::<AnyObject>();
                         }
                         // SAFETY: `base` is a non-null `NSArray`; `arrayByAddingObject:` returns an autoreleased array.
                         let mut out = base;
-                        let has_manual: Bool = msg_send![out, containsObject: manual];
-                        if !has_manual.as_bool() {
+                        let has_manual: BOOL = msg_send![out, containsObject: manual];
+                        if !from_objc_bool(has_manual) {
                             out = msg_send![out, arrayByAddingObject: manual];
                         }
-                        let has_enhanced: Bool = msg_send![out, containsObject: enhanced];
-                        if !has_enhanced.as_bool() {
+                        let has_enhanced: BOOL = msg_send![out, containsObject: enhanced];
+                        if !from_objc_bool(has_enhanced) {
                             out = msg_send![out, arrayByAddingObject: enhanced];
                         }
                         out
@@ -482,7 +540,7 @@ pub(super) unsafe fn install_on_object(
                     })
                 });
                 // SAFETY: `block` is a valid ObjC block whose signature matches this selector's IMP ABI.
-                imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast())
+                imp_implementationWithBlock(block.as_ptr().cast())
             })
         };
 
@@ -491,22 +549,22 @@ pub(super) unsafe fn install_on_object(
         // SAFETY: `class` is registered and `block` matches `id (^)(id, id)` for this selector.
         let attr_value_orig = unsafe {
             install_selector(class, sel!(accessibilityAttributeValue:), c"@@:@", |orig| {
-                let block = block2::RcBlock::new(
+                let block = RcBlock::new(
                     move |this: *mut AnyObject, attribute: *mut AnyObject| -> *mut AnyObject {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             // SAFETY: `attribute` is passed by AppKit as an ObjC object or nil.
                             if let Some(attr) = classify_attr(attribute) {
                                 let num = NSNumber::new_bool(val_registry.attr_value(attr));
-                                return Retained::autorelease_return(num).cast::<AnyObject>();
+                                return num.autorelease().cast::<AnyObject>();
                             }
                             // SAFETY: `this` and `attribute` match the original selector ABI.
                             call_orig_attr_value(this, attribute, &orig)
                         }))
-                        .unwrap_or(std::ptr::null_mut())
+                        .unwrap_or(ptr::null_mut())
                     },
                 );
                 // SAFETY: `block` is a valid ObjC block whose signature matches this selector's IMP ABI.
-                imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast())
+                imp_implementationWithBlock(block.as_ptr().cast())
             })
         };
 
@@ -520,7 +578,7 @@ pub(super) unsafe fn install_on_object(
                 sel!(accessibilitySetValue:forAttribute:),
                 c"v@:@@",
                 |orig| {
-                    let block = block2::RcBlock::new(
+                    let block = RcBlock::new(
                         move |this: *mut AnyObject, value: *mut AnyObject, attribute: *mut AnyObject| {
                             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 // SAFETY: `attribute` is passed by AppKit as an ObjC object or nil.
@@ -535,7 +593,7 @@ pub(super) unsafe fn install_on_object(
                                     // SAFETY: `this` and `attribute` match the original selector ABI.
                                     let orig_settable =
                                         call_orig_is_settable(this, attribute, &orig_settable_for_set);
-                                    if orig_settable.as_bool() {
+                                    if from_objc_bool(orig_settable) {
                                         // SAFETY: `this`, `value`, and `attribute` match the original ABI.
                                         call_orig_set_value(this, value, attribute, &orig);
                                     }
@@ -551,7 +609,7 @@ pub(super) unsafe fn install_on_object(
                         },
                     );
                     // SAFETY: `block` is a valid ObjC block whose signature matches this selector's IMP ABI.
-                    imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast())
+                    imp_implementationWithBlock(block.as_ptr().cast())
                 },
             )
         };

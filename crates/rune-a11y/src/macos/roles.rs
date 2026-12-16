@@ -2,8 +2,10 @@
 
 #![allow(unsafe_code)]
 
-use objc2_app_kit::*;
-use objc2_foundation::{NSString, ns_string};
+use rune_objc::AnyObject;
+use rune_objc::app_kit::*;
+
+use super::ns_string;
 
 use crate::{
     Action, AriaCurrent, FilterResult, NodeRef, Role, TextSelection, Toggled,
@@ -16,7 +18,7 @@ pub(crate) const SCROLL_DOWN_BY_PAGE_ACTION: &str = "AXScrollDownByPage";
 pub(crate) const SCROLL_LEFT_BY_PAGE_ACTION: &str = "AXScrollLeftByPage";
 pub(crate) const SCROLL_RIGHT_BY_PAGE_ACTION: &str = "AXScrollRightByPage";
 
-pub(crate) fn scroll_page_actions() -> [(&'static NSString, Action); 4] {
+pub(crate) fn scroll_page_actions() -> [(*const AnyObject, Action); 4] {
     [
         (ns_string!(SCROLL_UP_BY_PAGE_ACTION), Action::ScrollUp),
         (ns_string!(SCROLL_DOWN_BY_PAGE_ACTION), Action::ScrollDown),
@@ -68,7 +70,7 @@ pub(crate) fn default_role_description(role: Role) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn ns_role(node: &NodeRef<'_>) -> &'static NSAccessibilityRole {
+pub(crate) fn ns_role(node: &NodeRef<'_>) -> *const AnyObject {
     let role = node.role();
     // SAFETY: `NSAccessibility*Role` extern statics are immutable AppKit string constants.
     unsafe {
@@ -190,7 +192,7 @@ pub(crate) fn label_is_exposed_in_value(role: Role) -> bool {
     )
 }
 
-pub(crate) fn ns_sub_role(node: &NodeRef<'_>) -> Option<&'static NSAccessibilitySubrole> {
+pub(crate) fn ns_sub_role(node: &NodeRef<'_>) -> Option<*const AnyObject> {
     let role = node.role();
     // SAFETY: `NSAccessibility*Subrole` extern statics are immutable AppKit string constants.
     unsafe {

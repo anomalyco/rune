@@ -2,14 +2,13 @@
 
 #![allow(unsafe_code)]
 
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::DefinedClass;
-use objc2_app_kit::*;
-use objc2_foundation::{
-    NSAttributedString, NSAttributedStringKey, NSInteger, NSMutableAttributedString,
-    NSMutableDictionary, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString,
+use rune_objc::app_kit::{
+    NSAccessibilityMarkedMisspelledTextAttribute, NSAccessibilityMisspelledTextAttribute, NSView,
 };
+use rune_objc::foundation::{
+    NSAttributedString, NSMutableAttributedString, NSMutableDictionary, NSNumber,
+};
+use rune_objc::{NSInteger, NSPoint, NSRange, NSRect, NSSize, NSString, Retained, msg_send};
 
 use crate::long_text::{
     Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text, spelling_run_at,
@@ -34,7 +33,7 @@ pub(crate) fn from_ns_range<'a>(node: &'a NodeRef<'a>, ns_range: NSRange) -> Opt
 pub(crate) fn to_ns_range(range: &TextRange<'_>) -> NSRange {
     let start = range.start().to_global_utf16_index();
     let end = range.end().to_global_utf16_index();
-    NSRange::from(start..end)
+    NSRange::new(start, end.saturating_sub(start))
 }
 
 pub(crate) fn to_ns_range_for_character(pos: &ResolvedPosition<'_>) -> NSRange {
@@ -53,12 +52,12 @@ pub(crate) fn view_point_from_ns_point(view: &NSView, point: NSPoint) -> Point {
     let Some(window) = view.window() else {
         return Point::ZERO;
     };
-    let point = window.convertPointFromScreen(point);
-    let point = view.convertPoint_fromView(point, None);
-    let factor = window.backingScaleFactor();
+    let point = window.convert_point_from_screen(point);
+    let point = view.convert_point_from_view(point, None);
+    let factor = window.backing_scale_factor();
     Point::new(
         point.x * factor,
-        if view.isFlipped() {
+        if view.is_flipped() {
             point.y * factor
         } else {
             let view_bounds = view.bounds();
@@ -69,13 +68,13 @@ pub(crate) fn view_point_from_ns_point(view: &NSView, point: NSPoint) -> Point {
 
 pub(crate) fn to_ns_rect(view: &NSView, rect: Rect) -> NSRect {
     let Some(window) = view.window() else {
-        return NSRect::ZERO;
+        return NSRect::default();
     };
-    let factor = window.backingScaleFactor();
+    let factor = window.backing_scale_factor();
     let rect = NSRect {
         origin: NSPoint {
             x: rect.x0 / factor,
-            y: if view.isFlipped() {
+            y: if view.is_flipped() {
                 rect.y0 / factor
             } else {
                 let view_bounds = view.bounds();
@@ -87,8 +86,8 @@ pub(crate) fn to_ns_rect(view: &NSView, rect: Rect) -> NSRect {
             height: rect.height() / factor,
         },
     };
-    let rect = view.convertRect_toView(rect, None);
-    window.convertRectToScreen(rect)
+    let rect = view.convert_rect_to_view(rect, None);
+    window.convert_rect_to_screen(rect)
 }
 
 fn attributed_text_part(
@@ -97,20 +96,20 @@ fn attributed_text_part(
     is_spelling_error: bool,
 ) -> Retained<NSAttributedString> {
     let ns_text = NSString::from_str(text);
-    let attrs = NSMutableDictionary::<NSAttributedStringKey, AnyObject>::new();
-    // SAFETY: all `NSAccessibility*Attribute` extern statics are immutable AppKit strings.
+    if !is_spelling_error {
+        return NSAttributedString::from_nsstring(&ns_text);
+    }
+    let attrs = NSMutableDictionary::with_capacity(2);
+    let yes = NSNumber::new_bool(true);
+    // SAFETY: `NSAccessibility*Attribute` extern statics are immutable AppKit `NSString *` keys
+    // conforming to `NSCopying`, and `yes` is a live `NSNumber` boolean.
     unsafe {
-        if is_spelling_error {
-            attrs.insert(
-                NSAccessibilityMarkedMisspelledTextAttribute,
-                &*NSNumber::new_bool(true),
-            );
-            attrs.insert(
-                NSAccessibilityMisspelledTextAttribute,
-                &*NSNumber::new_bool(true),
-            );
-        }
-        NSAttributedString::new_with_attributes(&ns_text, &attrs)
+        attrs.set_object_for_key(
+            yes.as_any_object(),
+            NSAccessibilityMarkedMisspelledTextAttribute,
+        );
+        attrs.set_object_for_key(yes.as_any_object(), NSAccessibilityMisspelledTextAttribute);
+        NSAttributedString::with_string_attributes(&ns_text, Some(&attrs))
     }
 }
 
@@ -147,7 +146,7 @@ impl PlatformNode {
         .unwrap_or(0)
     }
 
-    pub(super) fn text_selected_text(&self) -> Option<Retained<NSString>> {
+    pub(super) fn text_selected_text(&self) -> Option<NSString> {
         self.resolve(|node| {
             if let Some((text, s)) = long_text(node) {
                 return Some(NSString::from_str(
@@ -231,7 +230,7 @@ impl PlatformNode {
         }
         // Convert the screen-space `NSPoint` via AppKit BEFORE acquiring the tree read lock.
         let Ok(Some(view_point)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let context = self.ivars().context.upgrade()?;
+            let context = self.try_ivars()?.context.upgrade()?;
             let view = context.view.load()?;
             Some(view_point_from_ns_point(&view, point))
         })) else {
@@ -254,7 +253,7 @@ impl PlatformNode {
         .unwrap_or_else(|| NSRange::new(0, 0))
     }
 
-    pub(super) fn text_string_for_range(&self, range: NSRange) -> Option<Retained<NSString>> {
+    pub(super) fn text_string_for_range(&self, range: NSRange) -> Option<NSString> {
         self.resolve(|node| {
             if let Some((text, _)) = long_text(node) {
                 let state = drawn_state(node, text);
@@ -281,7 +280,10 @@ impl PlatformNode {
                 let state = drawn_state(node, text);
                 let (a, b) = long_bytes(text, range, state.content_key);
                 let result = NSMutableAttributedString::new();
-                result.beginEditing();
+                // SAFETY: `result` is a valid `NSMutableAttributedString`.
+                unsafe {
+                    let (): () = msg_send![&result, beginEditing];
+                }
                 let mut cursor = a;
                 for (ea, eb) in spelling_spans(&state.lines) {
                     let ov_start = cursor.max(a.max(ea));
@@ -291,35 +293,59 @@ impl PlatformNode {
                     }
                     if cursor < ov_start {
                         let part = attributed_text_part(node, text.slice(cursor, ov_start), false);
-                        result.appendAttributedString(&part);
+                        // SAFETY: `result` and `part` are valid attributed strings.
+                        unsafe {
+                            let (): () =
+                                msg_send![&result, appendAttributedString: part.as_ptr()];
+                        }
                     }
                     let part = attributed_text_part(node, text.slice(ov_start, ov_end), true);
-                    result.appendAttributedString(&part);
+                    // SAFETY: `result` and `part` are valid attributed strings.
+                    unsafe {
+                        let (): () = msg_send![&result, appendAttributedString: part.as_ptr()];
+                    }
                     cursor = ov_end;
                 }
                 if cursor < b {
                     let part = attributed_text_part(node, text.slice(cursor, b), false);
-                    result.appendAttributedString(&part);
+                    // SAFETY: `result` and `part` are valid attributed strings.
+                    unsafe {
+                        let (): () = msg_send![&result, appendAttributedString: part.as_ptr()];
+                    }
                 }
-                result.endEditing();
-                return Some(Retained::into_super(result));
+                // SAFETY: Balances `beginEditing` on `result`.
+                unsafe {
+                    let (): () = msg_send![&result, endEditing];
+                }
+                // SAFETY: `NSMutableAttributedString` subclasses `NSAttributedString`.
+                return Some(unsafe { result.cast::<NSAttributedString>() });
             }
             if node.supports_text_ranges()
                 && let Some(range) = from_ns_range(node, range)
             {
                 let result = NSMutableAttributedString::new();
-                result.beginEditing();
+                // SAFETY: `result` is a valid `NSMutableAttributedString`.
+                unsafe {
+                    let (): () = msg_send![&result, beginEditing];
+                }
                 range.traverse_text::<_, ()>(|run_node, slice| {
                     let part = attributed_text_part(
                         run_node,
                         slice,
                         run_node.data().is_spelling_error(),
                     );
-                    result.appendAttributedString(&part);
+                    // SAFETY: `result` and `part` are valid attributed strings.
+                    unsafe {
+                        let (): () = msg_send![&result, appendAttributedString: part.as_ptr()];
+                    }
                     None
                 });
-                result.endEditing();
-                return Some(Retained::into_super(result));
+                // SAFETY: Balances `beginEditing` on `result`.
+                unsafe {
+                    let (): () = msg_send![&result, endEditing];
+                }
+                // SAFETY: `NSMutableAttributedString` subclasses `NSAttributedString`.
+                return Some(unsafe { result.cast::<NSAttributedString>() });
             }
             None
         })
@@ -350,7 +376,7 @@ impl PlatformNode {
             })
             .flatten()
         else {
-            return NSRect::ZERO;
+            return NSRect::default();
         };
         to_ns_rect(&view, rect)
     }

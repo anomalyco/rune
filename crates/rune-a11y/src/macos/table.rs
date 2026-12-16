@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use objc2_foundation::{NSInteger, NSRange};
+use rune_objc::{NSInteger, NSRange};
 
 use crate::{Action, NodeRef, Rect, Role, common_filter as filter};
 

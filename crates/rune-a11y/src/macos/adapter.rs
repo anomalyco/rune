@@ -13,10 +13,9 @@ use std::time::Duration;
 
 use rune_core::time::{Instant, now};
 
-use objc2::MainThreadMarker;
-use objc2::rc::{Retained, Weak};
-use objc2_app_kit::NSView;
-use objc2_foundation::{NSArray, NSObject, NSPoint};
+use rune_objc::app_kit::NSView;
+use rune_objc::foundation::{NSArray, NSObject, NSPoint, NSThread};
+use rune_objc::{Retained, Weak};
 
 use crate::{
     A11yTree, ActionHandler, ActionRequest, ActivationHandler, BridgeChangeHandler, FilterResult,
@@ -25,6 +24,7 @@ use crate::{
 };
 
 use super::context::{ActionHandlerNoMut, ActionHandlerWrapper, Context};
+use super::retained_array;
 use super::event::{EventGenerator, QueuedEvents, focus_event};
 use super::node::view_point_from_ns_point;
 use super::roles::can_be_focused;
@@ -112,38 +112,32 @@ impl Drop for DeactivatedContext {
 pub struct QueryContext(Rc<Context>);
 
 impl QueryContext {
-    /// Resolves `-[NSView accessibilityChildren]` as a typed retained `NSArray<NSObject>`.
-    pub fn view_children(&self) -> Retained<NSArray<NSObject>> {
+    /// Resolves `-[NSView accessibilityChildren]` as a retained `NSArray` of accessibility nodes.
+    pub fn view_children(&self) -> Retained<NSArray> {
         let tree = self.0.read_tree();
         let node = tree.root();
         let platform_nodes = if filter(&node) == FilterResult::Include {
-            vec![Retained::into_super(Retained::into_super(
-                self.0.get_or_create_platform_node(node.id()),
-            ))]
+            vec![self.0.get_or_create_platform_node(node.id())]
         } else {
             node.filtered_children(filter)
-                .map(|child| {
-                    Retained::into_super(Retained::into_super(
-                        self.0.get_or_create_platform_node(child.id()),
-                    ))
-                })
-                .collect::<Vec<Retained<NSObject>>>()
+                .map(|child| self.0.get_or_create_platform_node(child.id()))
+                .collect()
         };
-        NSArray::from_retained_slice(&platform_nodes)
+        retained_array(&platform_nodes)
     }
 
-    /// Resolves `-[NSView accessibilityFocusedUIElement]` as a typed retained `NSObject`.
+    /// Resolves `-[NSView accessibilityFocusedUIElement]` as a retained `NSObject`.
     pub fn focus(&self) -> Option<Retained<NSObject>> {
         let tree = self.0.read_tree();
         let node = tree.focus()?;
         can_be_focused(&node).then(|| {
-            Retained::into_super(Retained::into_super(
-                self.0.get_or_create_platform_node(node.id()),
-            ))
+            let platform_node = self.0.get_or_create_platform_node(node.id());
+            // SAFETY: `PlatformNode` (`RuneA11yNode`) subclasses `NSAccessibilityElement` / `NSObject`.
+            unsafe { platform_node.cast::<NSObject>() }
         })
     }
 
-    /// Resolves `-[NSView accessibilityHitTest:]` as a typed retained `NSObject`.
+    /// Resolves `-[NSView accessibilityHitTest:]` as a retained `NSObject`.
     ///
     /// Converts `point` through AppKit on `view` BEFORE acquiring the `SharedA11yTree` read lock.
     pub fn hit_test(&self, view: &NSView, point: NSPoint) -> Option<Retained<NSObject>> {
@@ -153,7 +147,8 @@ impl QueryContext {
         let root_point = root.transform().inverse() * view_point;
         let node = root.node_at_point(root_point, &filter).unwrap_or(root);
         let platform_node = self.0.get_or_create_platform_node(node.id());
-        Some(Retained::into_super(Retained::into_super(platform_node)))
+        // SAFETY: `PlatformNode` (`RuneA11yNode`) subclasses `NSAccessibilityElement` / `NSObject`.
+        Some(unsafe { platform_node.cast::<NSObject>() })
     }
 }
 
@@ -162,7 +157,6 @@ enum State {
         view: Weak<NSView>,
         is_view_focused: bool,
         action_handler: Rc<dyn ActionHandlerNoMut>,
-        mtm: MainThreadMarker,
     },
     Placeholder {
         placeholder_context: Rc<Context>,
@@ -179,12 +173,10 @@ impl Debug for State {
                 view,
                 is_view_focused,
                 action_handler: _,
-                mtm,
             } => f
                 .debug_struct("Inactive")
                 .field("view", view)
                 .field("is_view_focused", is_view_focused)
-                .field("mtm", mtm)
                 .finish(),
             State::Placeholder {
                 placeholder_context,
@@ -225,15 +217,17 @@ impl Adapter {
         is_view_focused: bool,
         action_handler: impl 'static + ActionHandler,
     ) -> Self {
+        assert!(
+            NSThread::is_main_thread(),
+            "rune_a11y::macos::Adapter::new must be called on the main thread",
+        );
         // SAFETY: caller guarantees `view` is a valid, live `NSView` pointer.
-        let view = unsafe { Retained::retain(view as *mut NSView) }.unwrap();
+        let view = unsafe { Retained::retain_raw(view.cast::<NSView>()) }.unwrap();
         let view = Weak::from_retained(&view);
-        let mtm = MainThreadMarker::new().unwrap();
         let state = State::Inactive {
             view,
             is_view_focused,
             action_handler: Rc::new(ActionHandlerWrapper::new(action_handler)),
-            mtm,
         };
         Self {
             state,
@@ -279,7 +273,6 @@ impl Adapter {
                     placeholder_context.view.clone(),
                     tree,
                     Rc::clone(action_handler),
-                    placeholder_context.mtm,
                     Arc::clone(&self.last_ax_query_ms),
                 );
                 let events = context
@@ -332,7 +325,6 @@ impl Adapter {
                     placeholder_context.view.clone(),
                     shared.clone(),
                     Rc::clone(action_handler),
-                    placeholder_context.mtm,
                     Arc::clone(&self.last_ax_query_ms),
                 );
                 let events = context
@@ -408,7 +400,6 @@ impl Adapter {
 
     fn make_placeholder_context(
         view: Weak<NSView>,
-        mtm: MainThreadMarker,
         last_ax_query_ms: Arc<AtomicU64>,
     ) -> Rc<Context> {
         let placeholder_update = TreeUpdate {
@@ -423,7 +414,6 @@ impl Adapter {
             view,
             placeholder_tree,
             Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler)),
-            mtm,
             last_ax_query_ms,
         )
     }
@@ -437,11 +427,9 @@ impl Adapter {
                 view,
                 is_view_focused,
                 action_handler,
-                mtm,
             } => (
                 Self::make_placeholder_context(
                     view.clone(),
-                    *mtm,
                     Arc::clone(&self.last_ax_query_ms),
                 ),
                 *is_view_focused,
@@ -460,7 +448,7 @@ impl Adapter {
     /// Resets `Placeholder`/`Active -> Inactive` and returns the previous [`Context`] so callers
     /// can drop it outside any `RefCell` borrow.
     pub(crate) fn take_active_state(&mut self) -> Option<Rc<Context>> {
-        let (view, action_handler, mtm) = match &self.state {
+        let (view, action_handler) = match &self.state {
             State::Inactive { .. } => return None,
             State::Placeholder {
                 placeholder_context,
@@ -469,12 +457,10 @@ impl Adapter {
             } => (
                 placeholder_context.view.clone(),
                 Rc::clone(action_handler),
-                placeholder_context.mtm,
             ),
             State::Active(context) => (
                 context.view.clone(),
                 Rc::clone(&context.action_handler),
-                context.mtm,
             ),
         };
         let prev = std::mem::replace(
@@ -483,7 +469,6 @@ impl Adapter {
                 view,
                 is_view_focused: self.is_view_focused,
                 action_handler,
-                mtm,
             },
         );
         match prev {
@@ -513,7 +498,6 @@ impl Adapter {
                 view,
                 is_view_focused,
                 action_handler,
-                mtm,
             } => match activation_handler.request_initial_tree() {
                 Some(initial_state) => {
                     let tree = A11yTree::new(initial_state, *is_view_focused);
@@ -521,7 +505,6 @@ impl Adapter {
                         view.clone(),
                         tree,
                         Rc::clone(action_handler),
-                        *mtm,
                         Arc::clone(&self.last_ax_query_ms),
                     );
                     let result = Rc::clone(&context);
@@ -531,7 +514,6 @@ impl Adapter {
                 None => {
                     let placeholder_context = Self::make_placeholder_context(
                         view.clone(),
-                        *mtm,
                         Arc::clone(&self.last_ax_query_ms),
                     );
                     let result = Rc::clone(&placeholder_context);
@@ -565,9 +547,9 @@ impl Adapter {
     pub fn view_children<H: ActivationHandler + ?Sized>(
         &mut self,
         activation_handler: &mut H,
-    ) -> *mut NSArray<NSObject> {
+    ) -> *mut NSArray {
         let query = QueryContext(self.get_or_init_context(activation_handler));
-        Retained::autorelease_return(query.view_children())
+        query.view_children().autorelease()
     }
 
     pub fn focus<H: ActivationHandler + ?Sized>(
@@ -575,9 +557,7 @@ impl Adapter {
         activation_handler: &mut H,
     ) -> *mut NSObject {
         let query = QueryContext(self.get_or_init_context(activation_handler));
-        query
-            .focus()
-            .map_or_else(null_mut, Retained::autorelease_return)
+        query.focus().map_or_else(null_mut, Retained::autorelease)
     }
 
     fn weak_view(&self) -> &Weak<NSView> {
@@ -599,7 +579,7 @@ impl Adapter {
         let query = QueryContext(self.get_or_init_context(activation_handler));
         query
             .hit_test(&view, point)
-            .map_or_else(null_mut, Retained::autorelease_return)
+            .map_or_else(null_mut, Retained::autorelease)
     }
 }
 
@@ -641,12 +621,9 @@ mod tests {
 
     #[test]
     fn placeholder_promotion_defers_placeholder_context_teardown() {
-        // SAFETY: Test-only MainThreadMarker for constructing placeholder/active Context without AppKit calls.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let last_ax_query_ms = Arc::new(AtomicU64::new(0));
         let placeholder_ctx = Adapter::make_placeholder_context(
             Weak::default(),
-            mtm,
             Arc::clone(&last_ax_query_ms),
         );
         let placeholder_weak = Rc::downgrade(&placeholder_ctx);
