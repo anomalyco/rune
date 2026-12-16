@@ -10,6 +10,8 @@
 //! Sparse `grid_infos` and `uniform_grids` side tables allocate zero bytes on Flex-only trees.
 
 mod commit;
+#[cfg(test)]
+mod commit_tests;
 mod query;
 mod slot;
 mod splice;

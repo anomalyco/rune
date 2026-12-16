@@ -452,7 +452,7 @@ impl LayoutStore {
             child_start,
             len_and_flags: child_len
                 | if measure.is_some() { HAS_CTX_BIT } else { 0 }
-                | MUTATED_BIT
+                | if dirty { MUTATED_BIT } else { 0 }
                 | if track_grids { COMMIT_DIRTY_BIT } else { 0 },
         };
         let hash = measure.unwrap_or(0);
@@ -489,7 +489,9 @@ impl LayoutStore {
         }
         reserve_quarter_octave(&mut self.curr_live_slots, 1);
         self.curr_live_slots.push(s);
-        self.mutated_slots.push(s);
+        if dirty {
+            self.mutated_slots.push(s);
+        }
         if track_grids {
             self.commit_dirty_slots.push(s);
         }

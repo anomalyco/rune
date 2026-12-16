@@ -1,0 +1,1 @@
+- **Clean warm layout splices no longer mark slots mutated (`rune-layout`):** `LayoutStore::insert_new_slot` now sets `MUTATED_BIT` and pushes into `mutated_slots` only when `dirty` is true, leaving newly inserted slots backed by a clean parked `CompactCache` reusable without a `drain_mutated_slots` pass while cold and dirty inserts remain marked (Part of #6275).
