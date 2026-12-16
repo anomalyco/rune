@@ -195,13 +195,7 @@ impl PresentBridge {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn next_wake_deadline_cold(&self) -> Option<Instant> {
         match &self.executor {
-            Executor::Inline(p) => {
-                let due_s = p.next_wake_time()?;
-                if !due_s.is_finite() || due_s < 0.0 {
-                    return Some(self.epoch);
-                }
-                self.epoch.checked_add(Duration::from_secs_f64(due_s))
-            }
+            Executor::Inline(p) => wake_deadline_from_epoch(self.epoch, p.next_wake_time()?),
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(_) => None,
         }
@@ -425,5 +419,30 @@ impl PresentBridge {
         self.last_target_stamped_frame_id = None;
         self.has_confirmed_frame = false;
         self.pending_present.clear();
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn wake_deadline_from_epoch(epoch: Instant, due_s: f64) -> Option<Instant> {
+    if !due_s.is_finite() || due_s < 0.0 {
+        return Some(epoch);
+    }
+    Duration::try_from_secs_f64(due_s)
+        .ok()
+        .and_then(|d| epoch.checked_add(d))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_deadline_handles_out_of_range_and_non_finite_seconds() {
+        let epoch = rune_core::time::now();
+        assert_eq!(wake_deadline_from_epoch(epoch, 1e20), None);
+        assert_eq!(wake_deadline_from_epoch(epoch, f64::MAX), None);
+        assert_eq!(wake_deadline_from_epoch(epoch, -1.0), Some(epoch));
+        assert_eq!(wake_deadline_from_epoch(epoch, f64::NAN), Some(epoch));
+        assert_eq!(wake_deadline_from_epoch(epoch, f64::INFINITY), Some(epoch));
     }
 }

@@ -410,3 +410,239 @@ fn threaded_presenter_released_fences_are_lossless_past_4096() {
     assert!(!presenter.has_fence_backpressure());
     presenter.shutdown();
 }
+
+#[test]
+fn bridge_wake_deadline_and_advance_to_handle_large_timestamps() {
+    use std::sync::Arc;
+
+    use rune_motion::{Decay, NodeId};
+
+    use super::bridge::{CapturedLayer, PresentBridge};
+    use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
+    use super::pose::PaintedCoverage;
+
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let pop = PopulatedRange::vertical(0.0, 5_000.0);
+
+    let make_inline = |start_s: f64| {
+        let mut p = InlinePresenter::new(
+            PresenterConfig::default()
+                .with_refresh_hz(120.0)
+                .with_max_catchup_ticks(16),
+            vp,
+            1.0,
+        );
+        let layer = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
+            .with_scroll(ScrollConfig::vertical(pop, 1_000.0));
+        let snap = SceneSnapshot::new(
+            SceneGeneration(1),
+            SurfaceGeneration(1),
+            DeviceGeneration(1),
+            1,
+            vp,
+            1.0,
+            vec![layer],
+        );
+        let _ = p.apply_snapshot(snap, start_s);
+        let fling = ScenePatch::new(
+            1,
+            SceneGeneration(2),
+            SurfaceGeneration(1),
+            DeviceGeneration(1),
+        )
+        .with_property(PropertyUpdate::ScrollImpulse {
+            id: RetainedLayerId(1),
+            velocity: Vec2::new(0.0, 1_200.0),
+            decay: Some(Decay::IOS_NORMAL),
+        });
+        let _ = p.apply_patch(fling, start_s).unwrap();
+        p
+    };
+
+    // At 1e15 s the 120 Hz step is below 1 ULP while decay still exceeds 1 ULP, so due_s repeats.
+    let mut stalled = make_inline(1e15);
+    assert_eq!(stalled.next_wake_time(), Some(1e15));
+    assert_eq!(stalled.advance_to(1e15).len(), 1);
+    assert_eq!(stalled.advance_to(1e15 + 1e4).len(), 2);
+    assert!(stalled.is_idle());
+
+    let mut to_max = make_inline(1e15);
+    assert_eq!(to_max.advance_to(f64::MAX).len(), 2);
+    assert!(to_max.is_idle());
+
+    for t in [1e20, f64::MAX] {
+        let mut p = make_inline(t);
+        assert!(p.advance_to(t).len() <= 1);
+        assert!(p.advance_to(f64::NAN).is_empty());
+
+        let mut bridge = PresentBridge::new(vp, 1.0, true, false, rune_core::time::now());
+        let content = RetainedLayerContent {
+            key: LayerContentKey(1),
+            layer_id: RetainedLayerId(7),
+            root_node: NodeId(7),
+            base_bounds: vp,
+            base_clip: vp,
+            base_scroll_offset: Vec2::ZERO,
+            dpi_scale: 1.0,
+            instances: Arc::new(Vec::new()),
+            marks: None,
+            z_slot: 0,
+            surface_slot: 0,
+            hit_slot: 0,
+            wheel_slot: 0,
+            help_slot: 0,
+            drop_slot: 0,
+            overlay_slot: 0,
+            overlay_occluders: Vec::new(),
+            occluders_overflowed: false,
+            targets: Vec::new(),
+            wheel_targets: Vec::new(),
+            help_targets: Vec::new(),
+            overlay_local_rects: Vec::new(),
+            glyph_pages_mask: 0,
+            painted_coverage: PaintedCoverage::default(),
+            virtual_window: None,
+            scroll_chrome: None,
+            content_hash: 1,
+        };
+        let spec = RetainedLayerSpec::new(RetainedLayerId(7))
+            .with_scroll(ScrollConfig::vertical(pop, 1_000.0))
+            .with_scroll_impulse(1, Vec2::new(0.0, 1_200.0));
+        bridge.frame_captures.push(CapturedLayer::Eligible {
+            spec: Box::new(spec),
+            content: Box::new(content),
+        });
+        let _ = bridge.commit_captures(vp, 1.0, t);
+        assert_eq!(bridge.next_wake_deadline(), None);
+    }
+}
+
+#[test]
+fn armed_scroll_chrome_rejects_non_finite_and_negative_inputs() {
+    use bytemuck::Zeroable as _;
+    use rune_motion::NodeId;
+    use rune_paint::{Instance, KIND_RECT, NO_CLIP};
+
+    use super::pose::{ArmedScrollChrome, VerticalNativeChromeSpec};
+
+    let template = Instance {
+        rect: [214.0, 6.0, 4.0, 44.0],
+        fill: [0.2, 0.5, 0.9, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let base = ArmedScrollChrome {
+        spec: VerticalNativeChromeSpec {
+            viewport_size: [220.0, 160.0],
+            max_scroll: [0.0, 320.0],
+            strip_width: 8.0,
+            thumb_width: 4.0,
+            widest_width: 4.0,
+            edge_gap: 2.0,
+            top_offset: 0.0,
+            end_offset: 0.0,
+            inset: 4.0,
+            min_thumb: 32.0,
+            clear_border: 2.0,
+            device_pixels: 1.0,
+            gutter: false,
+            centered: false,
+            thumb_only: false,
+            rtl: false,
+        },
+        outer_origin: [0.0, 0.0],
+        pinh_dxy: [0.0, 0.0],
+        pinh_rigid: [0.0, 0.0],
+        hit_clip_pt: NO_CLIP,
+        dpi_scale: 1.0,
+        arm_logical_scroll_y: 0.0,
+        arm_base_scroll_y: 0.0,
+        overlay: true,
+        track_node: NodeId(100),
+        slot_node: NodeId(101),
+        thumb_node: NodeId(102),
+        press_node: NodeId(103),
+        base_thumb_slot: Some(2),
+        thumb_template: Some(template),
+    };
+    assert!(base.evaluate(0.0).is_some());
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for field in 0..23 {
+            let mut c = base;
+            match field {
+                0 => c.spec.viewport_size[0] = bad,
+                1 => c.spec.viewport_size[1] = bad,
+                2 => c.spec.max_scroll[0] = bad,
+                3 => c.spec.max_scroll[1] = bad,
+                4 => c.spec.strip_width = bad,
+                5 => c.spec.thumb_width = bad,
+                6 => c.spec.widest_width = bad,
+                7 => c.spec.edge_gap = bad,
+                8 => c.spec.top_offset = bad,
+                9 => c.spec.end_offset = bad,
+                10 => c.spec.inset = bad,
+                11 => c.spec.min_thumb = bad,
+                12 => c.spec.clear_border = bad,
+                13 => c.spec.device_pixels = bad,
+                14 => c.pinh_dxy[0] = bad,
+                15 => c.pinh_dxy[1] = bad,
+                16 => c.pinh_rigid[0] = bad,
+                17 => c.pinh_rigid[1] = bad,
+                18 => c.hit_clip_pt[0] = bad,
+                19 => c.hit_clip_pt[1] = bad,
+                20 => c.hit_clip_pt[2] = bad,
+                21 => c.hit_clip_pt[3] = bad,
+                _ => c.dpi_scale = bad,
+            }
+            assert!(c.evaluate(0.0).is_none(), "field {field} bad={bad}");
+        }
+        let mut ox = base;
+        ox.outer_origin[0] = f64::from(bad);
+        assert!(ox.evaluate(0.0).is_none());
+        let mut oy = base;
+        oy.outer_origin[1] = f64::from(bad);
+        assert!(oy.evaluate(0.0).is_none());
+    }
+
+    for field in 0..3 {
+        let mut c = base;
+        match field {
+            0 => c.spec.viewport_size[0] = -1.0,
+            1 => c.spec.viewport_size[1] = -1.0,
+            _ => c.spec.device_pixels = -1.0,
+        }
+        assert!(c.evaluate(0.0).is_none());
+    }
+
+    let mut overflow_origin = base;
+    overflow_origin.outer_origin = [1e300, 0.0];
+    assert!(overflow_origin.evaluate(0.0).is_none());
+
+    let mut non_finite_arm = base;
+    non_finite_arm.arm_base_scroll_y = 10.0;
+    non_finite_arm.arm_logical_scroll_y = f32::NAN;
+    assert_eq!(non_finite_arm.logical_scroll_y_for_sample(10.0), 10.0);
+    non_finite_arm.arm_logical_scroll_y = f32::INFINITY;
+    assert_eq!(non_finite_arm.logical_scroll_y_for_sample(10.0), 10.0);
+    non_finite_arm.arm_base_scroll_y = f32::NAN;
+    non_finite_arm.arm_logical_scroll_y = 5.0;
+    assert_eq!(non_finite_arm.logical_scroll_y_for_sample(10.0), 10.0);
+    non_finite_arm.arm_base_scroll_y = 10.0;
+    non_finite_arm.arm_logical_scroll_y = 10.000_05;
+    assert_eq!(non_finite_arm.logical_scroll_y_for_sample(10.0), 10.000_05);
+}
+
+#[test]
+fn surface_counts_failed_saturates_at_u64_max() {
+    use super::timing::surface_stats::SurfaceCounts;
+
+    let counts = SurfaceCounts {
+        occluded: u64::MAX,
+        timeouts: 10,
+        outdated: u64::MAX,
+        ..SurfaceCounts::default()
+    };
+    assert_eq!(counts.failed(), u64::MAX);
+}

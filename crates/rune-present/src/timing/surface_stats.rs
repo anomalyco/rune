@@ -50,29 +50,41 @@ pub struct SurfaceCounts {
 impl SurfaceCounts {
     /// Every `get_current_texture` call that gave no drawable.
     pub fn failed(&self) -> u64 {
-        self.occluded + self.timeouts + self.outdated
+        self.occluded
+            .saturating_add(self.timeouts)
+            .saturating_add(self.outdated)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn since(&self, earlier: &SurfaceCounts) -> SurfaceCounts {
         SurfaceCounts {
-            redraws: self.redraws - earlier.redraws,
-            unpaced: self.unpaced - earlier.unpaced,
-            presents: self.presents - earlier.presents,
-            skipped: self.skipped - earlier.skipped,
-            occluded: self.occluded - earlier.occluded,
-            timeouts: self.timeouts - earlier.timeouts,
-            outdated: self.outdated - earlier.outdated,
-            turns: self.turns - earlier.turns,
-            wakes: self.wakes - earlier.wakes,
-            configures: self.configures - earlier.configures,
+            redraws: self.redraws.saturating_sub(earlier.redraws),
+            unpaced: self.unpaced.saturating_sub(earlier.unpaced),
+            presents: self.presents.saturating_sub(earlier.presents),
+            skipped: self.skipped.saturating_sub(earlier.skipped),
+            occluded: self.occluded.saturating_sub(earlier.occluded),
+            timeouts: self.timeouts.saturating_sub(earlier.timeouts),
+            outdated: self.outdated.saturating_sub(earlier.outdated),
+            turns: self.turns.saturating_sub(earlier.turns),
+            wakes: self.wakes.saturating_sub(earlier.wakes),
+            configures: self.configures.saturating_sub(earlier.configures),
         }
     }
 
     /// Per second over `secs`, rounded.
     #[cfg(not(target_arch = "wasm32"))]
     fn per(&self, secs: f64) -> SurfaceCounts {
-        let r = |n: u64| (n as f64 / secs).round() as u64;
+        if !secs.is_finite() || secs <= 0.0 {
+            return SurfaceCounts::default();
+        }
+        let r = |n: u64| {
+            let ratio = n as f64 / secs;
+            if !ratio.is_finite() {
+                u64::MAX
+            } else {
+                ratio.clamp(0.0, u64::MAX as f64).round() as u64
+            }
+        };
         SurfaceCounts {
             redraws: r(self.redraws),
             unpaced: r(self.unpaced),

@@ -799,3 +799,40 @@ fn arm_attempt_state_machine_deferred_allows_same_rev_while_failed_suppresses_un
     assert_eq!(bridge.arm_attempt_state(), ArmAttemptState::Armed { rev: rev2 });
     assert!(bridge.already_attempted_arm_for_current_rev());
 }
+
+#[test]
+fn invalid_offset_bounds_fail_closed_without_clamping() {
+    let vp = Vec2::new(200.0, 150.0);
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        for field in 0..3 {
+            let mut cert = sample_cert();
+            cert.has_visible_rows_observer = true;
+            match field {
+                0 => cert.max_list_offset_pt = bad,
+                1 => cert.scroll_max_y_pt = bad,
+                _ => cert.list_viewport_pt = bad,
+            }
+            assert!(!cert.preserves_visible_range_at(3_000.0));
+            assert_eq!(cert.visible_range_at(3_000.0), None);
+            assert!(!cert.can_slide_visible_range_at(3_000.0));
+            assert!(!cert.slide_observed_visible(100, 105));
+            assert!(!cert.slide_observed_visible_at(100, 105, 3_000.0, 3_000.0));
+            assert!(!cert.admits_visual_scroll_offset_with_slide(0.0, 3_000.0, vp, true));
+            assert!(!cert.admits_scroll_offset_with_slide(0.0, 3_000.0, vp, true));
+        }
+    }
+
+    let mut zero_vp = sample_cert();
+    zero_vp.has_visible_rows_observer = true;
+    zero_vp.list_viewport_pt = 0.0;
+    assert!(!zero_vp.preserves_visible_range_at(3_000.0));
+    assert_eq!(zero_vp.visible_range_at(3_000.0), None);
+    assert!(!zero_vp.can_slide_visible_range_at(3_000.0));
+    assert!(!zero_vp.slide_observed_visible(100, 105));
+    assert!(!zero_vp.admits_visual_scroll_offset_with_slide(0.0, 3_000.0, vp, true));
+
+    let mut valid = sample_cert();
+    valid.has_visible_rows_observer = true;
+    assert!(!valid.preserves_visible_range_at(f64::NAN));
+    assert!(!valid.preserves_visible_range_at(f64::INFINITY));
+}

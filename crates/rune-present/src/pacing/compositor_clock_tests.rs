@@ -264,3 +264,12 @@ fn period_from_hz_validates_bounds_and_falls_back_to_60hz() {
     let p240 = period_from_hz(Some(240.0));
     assert!(p240.abs_diff(Duration::from_nanos(4_166_667)) < Duration::from_micros(10));
 }
+
+#[test]
+fn tick_after_falls_back_to_now_when_period_exceeds_instant_range() {
+    let t0 = clock_now();
+    let mut pacer = CompositorPacer::new(Some(60.0));
+    assert_eq!(pacer.tick_after(t0), t0 + pacer.period());
+    pacer.period = Duration::MAX;
+    assert_eq!(pacer.tick_after(t0), t0);
+}

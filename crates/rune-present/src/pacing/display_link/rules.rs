@@ -110,7 +110,7 @@ pub fn tick_is_fresh(
     }
     let min_lead = min_tick_lead(hw_period);
     let max_age = if was_coasting {
-        hw_period * 3 / 4
+        hw_period - hw_period / 4
     } else {
         hw_period.saturating_sub(Duration::from_micros(500).min(min_lead))
     };
@@ -151,7 +151,7 @@ pub(super) fn permits_paced_with_reason(
     const MAX_MIN_PRESENT_GAP: Duration = Duration::from_millis(2);
     let min_present_gap = (period / 4).min(MAX_MIN_PRESENT_GAP);
     let min_gap = if period == hw_period {
-        period * 3 / 4
+        period - period / 4
     } else {
         period.saturating_sub(hw_period.min(period) / 4)
     };
@@ -165,11 +165,15 @@ pub(super) fn permits_paced_with_reason(
     let spacing_target = last_tick
         .map(|(_, orig_target)| orig_target)
         .or(last_target);
-    if !spacing_target.is_none_or(|prev| target >= prev + min_gap) {
+    if !spacing_target
+        .is_none_or(|prev| target >= prev && target.saturating_duration_since(prev) >= min_gap)
+    {
         return Err(PacingSkip::TargetGap);
     }
     let tick_advancing = last_tick.is_some_and(|(claimed_at, orig_target)| {
-        target >= orig_target + min_gap && now.saturating_duration_since(claimed_at) >= min_gap
+        target >= orig_target
+            && target.saturating_duration_since(orig_target) >= min_gap
+            && now.saturating_duration_since(claimed_at) >= min_gap
     });
     if !last.is_none_or(|last| {
         now.saturating_duration_since(last) > min_present_gap || (tick_advancing && now > last)
@@ -200,7 +204,9 @@ pub fn rested(
     period: Duration,
 ) -> bool {
     last_target.is_none_or(|target| target <= now)
-        && last.is_none_or(|last| now.saturating_duration_since(last) >= period * 3 / 2)
+        && last.is_none_or(|last| {
+            now.saturating_duration_since(last) >= period.saturating_add(period / 2)
+        })
 }
 
 /// A link that is not actively driving frames (`Stopped` or `Coasting`) can decide whether a

@@ -184,6 +184,7 @@ impl PresenterEngine {
         }
         let target_s = self.monotonic_time(now_s);
         let mut out = Vec::new();
+        let mut prev_due_s: Option<f64> = None;
         let max_ticks = self.config.max_catchup_ticks.max(1);
         for _ in 0..max_ticks {
             let Some((attempt, due_s)) = self.state.next_wake() else {
@@ -192,15 +193,23 @@ impl PresenterEngine {
             if due_s > target_s + 1e-9 {
                 return out;
             }
+            if prev_due_s.is_some_and(|prev| due_s <= prev) {
+                break;
+            }
+            prev_due_s = Some(due_s);
             if let Some(frame) = self.tick(attempt, due_s) {
                 out.push(frame);
             }
         }
-        if let Some((attempt, due_s)) = self.state.next_wake()
-            && due_s <= target_s + 1e-9
-            && let Some(frame) = self.tick(attempt, target_s)
-        {
-            out.push(frame);
+        if let Some((attempt, due_s)) = self.state.next_wake() {
+            let final_due = if prev_due_s.is_some_and(|prev| due_s <= prev) {
+                target_s > due_s
+            } else {
+                due_s <= target_s + 1e-9
+            };
+            if final_due && let Some(frame) = self.tick(attempt, target_s) {
+                out.push(frame);
+            }
         }
         out
     }

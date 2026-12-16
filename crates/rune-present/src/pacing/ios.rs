@@ -630,7 +630,10 @@ impl TargetPacer {
                 } else {
                     0.0
                 };
-                let candidate = now + Duration::from_secs_f64(lead);
+                let candidate = Duration::try_from_secs_f64(lead)
+                    .ok()
+                    .and_then(|d| now.checked_add(d))
+                    .unwrap_or(now);
                 (candidate, true, Some(ts))
             }
             _ => (now, false, None),
