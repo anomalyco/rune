@@ -86,16 +86,19 @@ fn shutdown_gpu_drains_cleanly_when_idle() {
 #[allow(unsafe_code)]
 mod macos {
     use super::super::{Gpu, Renderer};
-    use objc2::{rc::Retained, runtime::{AnyClass, AnyObject}, msg_send};
+    use rune_objc::Retained;
+    use rune_objc::quartz_core::CAMetalLayer;
 
-    fn layer() -> Retained<AnyObject> {
-        // SAFETY: `+[CAMetalLayer new]` allocates and returns a retained `CAMetalLayer`.
-        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
+    fn layer() -> Retained<CAMetalLayer> {
+        CAMetalLayer::new()
     }
 
-    fn surface<'w>(instance: &rune_gpu::Instance, layer: &Retained<AnyObject>) -> Result<rune_gpu::Surface<'w>, String> {
+    fn surface<'w>(
+        instance: &rune_gpu::Instance,
+        layer: &Retained<CAMetalLayer>,
+    ) -> Result<rune_gpu::Surface<'w>, String> {
         // SAFETY: the layer outlives the surface in each test.
-        unsafe { crate::gpu::create_metal_surface_from_layer(instance, Retained::as_ptr(layer).cast_mut().cast()) }
+        unsafe { crate::gpu::create_metal_surface_from_layer(instance, layer.as_ptr().cast()) }
     }
 
     /// The window gets the thread's device and its compiled pipeline, once, in the Mac window format.

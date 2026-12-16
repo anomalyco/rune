@@ -88,7 +88,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         guard.host.revoke_metal_pose_lease();
         #[cfg(target_os = "macos")]
-        objc2::rc::autoreleasepool(|_| guard.host.draw_inner(resizing, from_display_tick));
+        rune_objc::autoreleasepool(|| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
         guard.host.draw_inner(resizing, from_display_tick);
     }

@@ -8,6 +8,8 @@
 //! main thread before libtest starts) runs the body and exits with its result. The parent test
 //! passes only when that run succeeds, so a body that panics fails the test.
 
+// TODO(rune-objc): drop `objc2::MainThreadMarker` once all `register_main_thread_tests!` callers
+// outside this module migrate off `objc2`.
 use objc2::MainThreadMarker;
 
 /// A main-thread test's body, and the name libtest gives the test: its module path without the
@@ -40,7 +42,7 @@ fn body_for(name: &str) -> Option<fn(MainThreadMarker)> {
 /// Runs the registered body for `name` on the main thread.
 fn run(name: &str, mtm: MainThreadMarker) {
     let body = body_for(name).unwrap_or_else(|| panic!("{name}: no main-thread body is registered for this test"));
-    objc2::rc::autoreleasepool(|_| body(mtm));
+    rune_objc::autoreleasepool(|| body(mtm));
 }
 
 /// Whether a registered key names the test libtest calls `name`: libtest drops the crate name
@@ -58,7 +60,7 @@ fn run_child() {
     // Each file's initializer registers its own bodies then calls this: a file that isn't this
     // test's returns above, and the initializer that registers the body runs it here.
     let Some(body) = body_for(&name) else { return };
-    let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| objc2::rc::autoreleasepool(|_| body(mtm)))).is_ok();
+    let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rune_objc::autoreleasepool(|| body(mtm)))).is_ok();
     std::process::exit(if passed { 0 } else { 1 });
 }
 
@@ -86,6 +88,7 @@ pub(crate) fn on_main() {
 /// Registers this file's main-thread test bodies at image load, so a child re-run for one of them
 /// can run it on the real main thread before libtest spawns anything. Each entry pairs the
 /// `#[test]` fn calling [`on_main`] with the body it runs (taking an `objc2::MainThreadMarker`).
+// TODO(rune-objc): switch registered test fn signature to `fn()` once all callers migrate off `objc2`.
 macro_rules! register_main_thread_tests {
     ($($test:ident => $body:ident),+ $(,)?) => {
         const MAIN_THREAD_TESTS: &[$crate::testing::MainThreadTest] =

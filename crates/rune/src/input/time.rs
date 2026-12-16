@@ -128,13 +128,21 @@ fn person_input(event: &winit::event::WindowEvent) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn native(kind: Kind) -> Option<Instant> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSEventType as T};
-    use objc2_foundation::NSProcessInfo;
-    let mtm = MainThreadMarker::new()?;
-    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
-    let (ty, timestamp) = (event.r#type(), event.timestamp());
+    use rune_objc::app_kit::{NSApplication, NSEventType as T};
+    use rune_objc::autoreleasepool;
+    use rune_objc::foundation::{NSProcessInfo, NSThread};
+
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    let (ty, timestamp) = autoreleasepool(|| {
+        // SAFETY: `NSThread::is_main_thread()` verified we are on the AppKit main thread.
+        let app = unsafe { NSApplication::shared_application() };
+        let event = app.current_event()?;
+        Some((event.event_type(), event.timestamp()))
+    })?;
     let matches = match kind {
         Kind::Key => matches!(ty, T::KeyDown | T::KeyUp | T::FlagsChanged),
         Kind::Mouse => matches!(ty, T::LeftMouseDown | T::LeftMouseUp | T::RightMouseDown | T::RightMouseUp
@@ -147,7 +155,7 @@ fn native(kind: Kind) -> Option<Instant> {
         Kind::Touch | Kind::Files => false,
     };
     // The uptime is read after the event, so never before its timestamp.
-    matches.then(|| since_boot(crate::time::now(), NSProcessInfo::processInfo().systemUptime(), timestamp))
+    matches.then(|| since_boot(crate::time::now(), NSProcessInfo::process_info().system_uptime(), timestamp))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]

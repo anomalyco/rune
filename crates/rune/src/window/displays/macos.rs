@@ -4,13 +4,12 @@
 
 #![allow(unsafe_code)]
 
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, class, msg_send};
-use objc2_foundation::NSString;
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread};
+use rune_objc::{AnyObject, NSString, RcBlock, Retained, autoreleasepool};
 
 use crate::runtime::Waker;
 
@@ -22,28 +21,25 @@ pub(super) struct MacDisplayWatch {
 
 impl MacDisplayWatch {
     pub(super) fn new(wake: Waker) -> Option<Self> {
-        let _mtm = MainThreadMarker::new()?;
+        if !NSThread::is_main_thread() {
+            return None;
+        }
         let queued = Arc::new(AtomicBool::new(false));
         let queued_cb = queued.clone();
-        let block = block2::RcBlock::new(move |_: *mut AnyObject| {
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
             if !queued_cb.swap(true, Ordering::AcqRel) {
                 wake();
             }
         });
-        // SAFETY: called on the main thread; `NSNotificationCenter.defaultCenter` and
-        // `addObserverForName:object:queue:usingBlock:` return a retained opaque observer token.
-        let token: Option<Retained<AnyObject>> = unsafe {
-            let center: Retained<AnyObject> = msg_send![class!(NSNotificationCenter), defaultCenter];
-            let name = NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
-            msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: std::ptr::null::<AnyObject>(),
-                queue: std::ptr::null::<AnyObject>(),
-                usingBlock: &*block
-            ]
-        };
-        Some(Self { token: token?, queued })
+        let name = NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
+        let token = autoreleasepool(|| {
+            let center = NSNotificationCenter::default_center();
+            // SAFETY: called on the main thread; `block` captures only `'static + Send + Sync`
+            // state (`Arc<AtomicBool>` and `Waker`), and `add_observer_for_name` copies `block`
+            // and retains the returned opaque observer token removed in `Drop`.
+            unsafe { center.add_observer_for_name(Some(&name), None, None, &block) }
+        });
+        Some(Self { token, queued })
     }
 
     pub(super) fn clear_queued(&self) {
@@ -53,10 +49,8 @@ impl MacDisplayWatch {
 
 impl Drop for MacDisplayWatch {
     fn drop(&mut self) {
-        // SAFETY: `self.token` is a live observer token returned by `NSNotificationCenter`.
-        unsafe {
-            let center: Retained<AnyObject> = msg_send![class!(NSNotificationCenter), defaultCenter];
-            let _: () = msg_send![&*center, removeObserver: &*self.token];
-        }
+        autoreleasepool(|| {
+            NSNotificationCenter::default_center().remove_observer(&self.token);
+        });
     }
 }

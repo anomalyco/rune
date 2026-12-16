@@ -51,6 +51,8 @@ pub(crate) mod hooks {
     #[inline(always)]
     pub(crate) fn list_window(_window: &winit::window::Window) {}
 
+    // TODO(rune-objc): switch to `rune_objc::app_kit::NSApplication` once `platform::macos` and
+    // `native_menu::hooks` migrate off `objc2`.
     #[cfg(target_os = "macos")]
     #[inline(always)]
     pub(crate) fn promote_default_menu(_app: &objc2_app_kit::NSApplication) {}
@@ -202,6 +204,8 @@ pub(crate) mod ios {
     #[inline(always)]
     pub(crate) fn request_rebuild() {}
 
+    // TODO(rune-objc): switch these five iOS stub signatures to `rune_objc::{AnyObject, ClassBuilder}`
+    // once `native_menu::ios::uikit` and `platform::ios` callers migrate off `objc2`.
     #[cfg(target_os = "ios")]
     #[allow(unsafe_code)]
     #[inline(always)]

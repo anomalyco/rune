@@ -85,7 +85,7 @@ impl Slot {
                     }
                 }
                 let _guard = ActiveGuard(is_global);
-                objc2::rc::autoreleasepool(|_| {
+                rune_objc::autoreleasepool(|| {
                     super::gpu_events::starting();
                     let failed = || {
                         if is_global {
