@@ -87,11 +87,34 @@ impl RuntimeCore {
         let sticky_key = Some((self.tree.nodes_gen(), holds_sig));
         if self.scroll.sticky_frame.prepare_reusing_ancestors_keyed(n_nodes, sticky_key) {
             for idx in (0..n_nodes).rev() {
-                if (self.tree.nodes[idx].sticky.is_some()
-                    || self.scroll.sticky_frame.is_ancestor(idx))
-                    && let Some(pr) = self.tree.nodes[idx].parent()
+                let n = &self.tree.nodes[idx];
+                let has_sticky = n.sticky.is_some();
+                if (has_sticky || self.scroll.sticky_frame.is_ancestor(idx))
+                    && let Some(pr) = n.parent()
                 {
                     self.scroll.sticky_frame.mark_ancestor(pr);
+                }
+                if has_sticky
+                    && !n.hidden()
+                    && n.above.is_none()
+                    && let Some((edge, _)) = self.scroll.sticky_x_of(&self.tree.nodes, idx)
+                {
+                    let is_x_vp = |a: usize| {
+                        let pn = &self.tree.nodes[a];
+                        pn.scroll.is_some() && pn.scroll_axes.x()
+                    };
+                    if std::iter::successors(n.parent(), |&a| self.tree.nodes[a].parent()).any(is_x_vp) {
+                        let side = usize::from(edge == crate::el::StickyEdge::Right);
+                        let mut cur = n.parent();
+                        while let Some(pr) = cur {
+                            if is_x_vp(pr)
+                                || self.scroll.sticky_frame.mark_sticky_x_ancestor(pr, side, n_nodes)
+                            {
+                                break;
+                            }
+                            cur = self.tree.nodes[pr].parent();
+                        }
+                    }
                 }
             }
             if holds_sig != 0 {

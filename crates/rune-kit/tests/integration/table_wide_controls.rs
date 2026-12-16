@@ -395,11 +395,10 @@ fn table_column_label_sets_accessible_name_in_tree_and_accesskit() {
 }
 
 fn rect_close(a: [f32; 4], b: [f32; 4]) -> bool {
-    // Edge pixel snapping shifts x/y by at most 0.5 px and w/h by at most 1.0 px.
-    (a[0] - b[0]).abs() <= 0.55
-        && (a[1] - b[1]).abs() <= 0.55
-        && (a[2] - b[2]).abs() <= 1.05
-        && (a[3] - b[3]).abs() <= 1.05
+    // Compare left, top, right, and bottom edges individually at 1x (at most 1 snapped pixel per
+    // edge for per-edge / parent-centered snapping) so origin and size rounding cannot stack.
+    let edges = |r: [f32; 4]| [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+    edges(a).into_iter().zip(edges(b)).all(|(ae, be)| (ae - be).abs() <= 1.0)
 }
 
 fn effective_clip_fade(instances: &[Instance], target_idx: usize) -> ([f32; 4], [f32; 4]) {

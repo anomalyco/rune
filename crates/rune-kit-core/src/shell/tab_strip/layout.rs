@@ -781,8 +781,8 @@ impl<'a> TabStripCore<'a> {
             let list = match kbd_ctx { Some(ctx) => bind.bind_list_key(list, ctx), None => list };
             let basis = vertical_content_height(&pitches, &room, gap, st.drag.gap().map_or(0.0, |(_, p)| p), fade);
             let scroll = col().key(st.scroll_key.clone()).w_full().grow(1.0).flex_basis(basis).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(fade).child(list);
-            let scroll = wrap_vertical_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base, bar_style, basis);
-            col().key(self.key).w_full().grow(1.0).flex_basis(basis).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel)
+            let scroll = wrap_vertical_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base, bar_style);
+            col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel)
         } else {
             let list = rune_headless::tab_strip::aria_tab_list(row().key(st.list_key.clone()), self.label, None).gap(gap).center_y().children(tabs);
             let list = match kbd_ctx { Some(ctx) => bind.bind_list_key(list, ctx), None => list };

@@ -465,11 +465,9 @@ impl RuntimeCore {
         fade_origin: [f32; 4],
     ) -> (bool, bool) {
         let n = &self.tree.nodes[i];
-        // Keep horizontal soft fades on ancestors of stuck columns so `fade_beside_sticky` can
-        // inset the side clip/fade to frozen-column edges and exempt frozen cells.
-        let defers_to_sticky_x = (fade[0] != 0.0 || fade[2] != 0.0)
-            && self.scroll.sticky_frame.has_below_sticky_x()
-            && self.scroll.sticky_frame.is_ancestor(i);
+        // Keep horizontal soft fades on ancestors of stuck columns inside their own `below_sticky`
+        // horizontal viewport so `fade_beside_sticky` can inset the band clip/fade and exempt them.
+        let defers_to_sticky_x = self.defers_soft_fade_to_sticky_x(i, fade);
         let soft_fade_isolate = !defers_to_sticky_x
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], clip, fade, fade_origin)
             && {

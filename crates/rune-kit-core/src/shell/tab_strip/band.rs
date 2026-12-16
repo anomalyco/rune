@@ -124,9 +124,12 @@ pub(super) fn landing_slot(
     rune_headless::tab_strip::landing_slot_along(pitches, room, pinned, along)
 }
 
-/// Total vertical extent of a strip's list used as `flex-basis` on the vertical `.grow(1.0)`
-/// wrappers so an unbounded parent (such as an outer scroll container) keeps full content height
-/// instead of collapsing the inner viewport to 0 pt, while a bounded parent still shrinks to fit.
+/// Total vertical extent of a strip's list used as `flex-basis` on the internal vertical
+/// `.scroll(..)` viewport alone (always inside a column wrapper, never on the strip root or scrim
+/// wrapper). Unbounded `MaxContent` ancestors (such as an outer scroll container's content column)
+/// receive the full height instead of collapsing the scroll viewport to 0 pt, while the root keeps
+/// `flex-basis: 0` from `.grow(1.0)` so horizontal parents never interpret content height as width
+/// and bounded columns share space without starving growing siblings.
 pub(super) fn vertical_content_height(
     pitches: &[f32],
     room: &[f32],
@@ -144,7 +147,7 @@ pub(super) fn vertical_content_height(
 /// (`base.a >= 1.0`), uses stationary top and bottom `linear_gradient` scrims driven by
 /// `on_scroll_offset` `Live<f32>` `live_h_frac` so the strip avoids allocating an offscreen
 /// `Kind::Layer` pass; translucent surfaces fall back to `ScrollFade::feather`.
-pub(super) fn wrap_vertical_scrims(scroll: El, scroll_key: &str, fade: f32, base: Color, content_h: f32) -> El {
+pub(super) fn wrap_vertical_scrims(scroll: El, scroll_key: &str, fade: f32, base: Color) -> El {
     if fade <= 0.0 {
         return scroll;
     }
@@ -182,7 +185,6 @@ pub(super) fn wrap_vertical_scrims(scroll: El, scroll_key: &str, fade: f32, base
         .key([scroll_key, "-scrims"].concat())
         .w_full()
         .grow(1.0)
-        .flex_basis(content_h)
         .min_h(0.0)
         .child(scroll)
         .child(top_scrim)
@@ -196,18 +198,17 @@ pub(super) fn wrap_vertical_scroll(
     fade: f32,
     base: Color,
     bar: Option<crate::ScrollBarStyle>,
-    content_h: f32,
 ) -> El {
     let uses_scrim_wrapper = fade > 0.0 && base.a >= 1.0;
     match (uses_scrim_wrapper, bar) {
         (true, Some(style)) => crate::scroll_bar::attach_in_wrapper(style, scroll_key, scroll, |vp| {
-            wrap_vertical_scrims(vp, scroll_key, fade, base, content_h)
+            wrap_vertical_scrims(vp, scroll_key, fade, base)
         }),
-        (true, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base, content_h),
+        (true, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base),
         (false, Some(style)) => {
-            crate::ScrollBar::scroll_bar_styled(wrap_vertical_scrims(scroll, scroll_key, fade, base, content_h), style)
+            crate::ScrollBar::scroll_bar_styled(wrap_vertical_scrims(scroll, scroll_key, fade, base), style)
         }
-        (false, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base, content_h),
+        (false, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base),
     }
 }
 
