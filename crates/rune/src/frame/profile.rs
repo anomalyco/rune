@@ -459,6 +459,11 @@ pub(crate) fn enter_phase(phase: Phase) -> u8 {
     {
         return 0;
     }
+    HOST_SCOPES.with_borrow_mut(|scopes| {
+        if scopes.len() == scopes.capacity() {
+            scopes.reserve(8);
+        }
+    });
     let scope = Scope::new(phase);
     HOST_SCOPES.with_borrow_mut(|scopes| scopes.push(scope));
     1

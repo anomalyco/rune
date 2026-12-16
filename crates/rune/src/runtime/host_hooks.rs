@@ -3,18 +3,16 @@
 //! `crate::input::host_events`, and desktop-shell registration/dispatch entrypoints.
 //!
 //! While `runtime` still lives inside the `rune` crate, first access lazily registers the
-//! default callbacks through [`bootstrap`] via `OnceLock::get_or_init`. When `rune-runtime`
-//! extracts into its own crate, only `bootstrap.rs` moves into `crates/rune/src/lib.rs` (or
-//! into the host crate) to call [`register_platform`], [`register_window`],
-//! [`register_edit_host`], and [`register_share_host`] directly.
+//! default callbacks through `runtime::host_hooks_bootstrap` via `OnceLock::get_or_init`. When
+//! `rune-runtime` extracts into its own crate, only `host_hooks_bootstrap.rs` moves into
+//! `crates/rune/src/lib.rs` (or into the host crate) to call [`register_platform`],
+//! [`register_window`], [`register_edit_host`], and [`register_share_host`] directly.
 //!
 //! [`EditHostHooks`] and [`ShareHostHooks`] stay in their own `OnceLock` slots initialized only
 //! from `hooks/edit.rs` and `hooks/shell.rs` on first edit/share use so apps without text
 //! fields or share sheets keep dead-stripping intact under Thin LTO.
 
-// Keep `deny` (rather than `forbid`) so `bootstrap`'s two Windows `SystemParametersInfoW` probes
-// can opt in locally until `bootstrap.rs` moves out into `crates/rune/src/lib.rs`.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 #[cfg(not(any(
     target_os = "ios",
@@ -33,11 +31,10 @@ use crate::frame::profile::Phase;
 use crate::runtime::Waker;
 use crate::runtime::{HostState, RuntimeCore};
 
-mod bootstrap;
-
 /// Platform preferences, OS probes, and service triggers supplied by the host crate.
 pub(crate) struct PlatformRuntimeHooks {
     // System preferences & locale.
+    #[cfg(any(feature = "a11y-tree", test, target_os = "windows"))]
     pub(crate) current_hour_cycle: fn() -> crate::HourCycle,
     pub(crate) cached_hour_cycle: fn() -> crate::HourCycle,
     pub(crate) hour_cycle_is_cached: fn() -> bool,
@@ -53,16 +50,26 @@ pub(crate) struct PlatformRuntimeHooks {
     pub(crate) system_languages: fn() -> Vec<String>,
     pub(crate) scroll_bars_scope_enter: fn(SystemScrollBars, u64),
     pub(crate) scroll_bars_scope_exit: fn(),
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) reduced_motion: fn() -> bool,
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) caret_blink_current: fn() -> Option<crate::platform::caret_blink::CaretBlinkTiming>,
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) contrast: fn() -> Option<crate::SystemContrast>,
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) increased_contrast_with: fn(bool) -> bool,
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) text_scale_current: fn() -> f32,
     pub(crate) text_scale_sanitize: fn(f32) -> f32,
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) reduced_transparency: fn() -> bool,
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) bold_text: fn() -> bool,
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) button_shapes: fn() -> bool,
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) differentiate_without_color: fn() -> bool,
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) invert_colors: fn() -> bool,
     pub(crate) has_rtl_keyboard_layout: fn() -> bool,
 
@@ -203,7 +210,7 @@ fn platform() -> &'static PlatformRuntimeHooks {
     if let Some(hooks) = PLATFORM.get() {
         return hooks;
     }
-    bootstrap::ensure_platform()
+    super::host_hooks_bootstrap::ensure_platform()
 }
 
 #[inline(always)]
@@ -211,7 +218,7 @@ fn window() -> &'static WindowRuntimeHooks {
     if let Some(hooks) = WINDOW.get() {
         return hooks;
     }
-    bootstrap::ensure_window()
+    super::host_hooks_bootstrap::ensure_window()
 }
 
 /// Returns the lazy IME host callbacks, populating them on first text-edit registration.
@@ -224,7 +231,7 @@ pub(crate) fn edit_host() -> &'static EditHostHooks {
     if let Some(hooks) = EDIT_HOST.get() {
         return hooks;
     }
-    bootstrap::ensure_edit_host()
+    super::host_hooks_bootstrap::ensure_edit_host()
 }
 
 /// Returns the lazy share-sheet host callbacks, populating them on first share registration.
@@ -234,7 +241,7 @@ pub(crate) fn share_host() -> &'static ShareHostHooks {
     if let Some(hooks) = SHARE_HOST.get() {
         return hooks;
     }
-    bootstrap::ensure_share_host()
+    super::host_hooks_bootstrap::ensure_share_host()
 }
 
 /// Thread-local guard restoring the active view scroll-bar preference scope on drop.
@@ -270,6 +277,7 @@ impl Drop for ProfileScope {
     }
 }
 
+#[cfg(any(feature = "a11y-tree", test, target_os = "windows"))]
 #[inline]
 pub(crate) fn current_hour_cycle() -> crate::HourCycle {
     (platform().current_hour_cycle)()
@@ -323,26 +331,31 @@ pub(crate) fn scroll_bars_scope(bars: SystemScrollBars, runtime_id: u64) -> Scro
     }
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn reduced_motion() -> bool {
     (platform().reduced_motion)()
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn caret_blink_current() -> Option<crate::platform::caret_blink::CaretBlinkTiming> {
     (platform().caret_blink_current)()
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn contrast() -> Option<crate::SystemContrast> {
     (platform().contrast)()
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn increased_contrast_with(has_contrast: bool) -> bool {
     (platform().increased_contrast_with)(has_contrast)
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn text_scale_current() -> f32 {
     (platform().text_scale_current)()
@@ -353,26 +366,31 @@ pub(crate) fn sanitize_text_scale(scale: f32) -> f32 {
     (platform().text_scale_sanitize)(scale)
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn reduced_transparency() -> bool {
     (platform().reduced_transparency)()
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn bold_text() -> bool {
     (platform().bold_text)()
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn button_shapes() -> bool {
     (platform().button_shapes)()
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn differentiate_without_color() -> bool {
     (platform().differentiate_without_color)()
 }
 
+#[cfg(any(feature = "a11y-tree", test))]
 #[inline]
 pub(crate) fn invert_colors() -> bool {
     (platform().invert_colors)()

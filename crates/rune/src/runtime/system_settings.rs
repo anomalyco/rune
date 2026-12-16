@@ -176,7 +176,7 @@ impl window_requests::HostState {
 
     pub(super) fn set_languages(&mut self, languages: Vec<String>) -> bool {
         self.system_languages_override = true;
-        let normalized = rune_core::languages::normalize(languages);
+        let normalized = crate::platform::languages::normalize(languages);
         if self.system_languages.as_deref() == Some(normalized.as_slice()) { return false; }
         self.system_languages = Some(Rc::from(normalized));
         self.languages_gen = self.languages_gen.wrapping_add(1);
@@ -188,7 +188,7 @@ impl window_requests::HostState {
     #[cfg(any(test, target_os = "windows", target_os = "android"))]
     pub(super) fn set_os_languages(&mut self, languages: Vec<String>) -> bool {
         if self.system_languages_override { return false; }
-        let normalized = rune_core::languages::normalize(languages);
+        let normalized = crate::platform::languages::normalize(languages);
         let same = match &self.system_languages {
             Some(prev) => prev.as_ref() == normalized.as_slice(),
             None => crate::runtime::host_hooks::cached_languages() == normalized.as_slice(),

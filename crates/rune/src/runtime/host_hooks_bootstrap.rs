@@ -1,4 +1,4 @@
-//! Default host registration for [`super`] while `runtime` still lives inside `crates/rune`.
+//! Default host registration for [`super::host_hooks`] while `runtime` still lives inside `crates/rune`.
 //!
 //! Isolated in this single file so extracting `crates/rune-runtime` only needs to move this
 //! module into `crates/rune/src/lib.rs` (calling `register_platform`, `register_window`,
@@ -18,10 +18,10 @@ use rune_core::system_prefs::SystemScrollBars;
     feature = "text-edit",
     not(any(target_os = "ios", target_os = "android"))
 ))]
-use super::EditHostHooks;
+use super::host_hooks::EditHostHooks;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use super::ShareHostHooks;
-use super::{PlatformRuntimeHooks, WindowRuntimeHooks};
+use super::host_hooks::ShareHostHooks;
+use super::host_hooks::{PlatformRuntimeHooks, WindowRuntimeHooks};
 
 thread_local! {
     static SCROLL_BAR_SCOPES: RefCell<Vec<crate::platform::scroll_bars::Scope>> =
@@ -185,7 +185,8 @@ fn share_show_in_window(
 #[cold]
 #[inline(never)]
 pub(super) fn ensure_platform() -> &'static PlatformRuntimeHooks {
-    super::register_platform(PlatformRuntimeHooks {
+    super::host_hooks::register_platform(PlatformRuntimeHooks {
+        #[cfg(any(feature = "a11y-tree", test, target_os = "windows"))]
         current_hour_cycle: crate::platform::hour_cycle::current,
         cached_hour_cycle: crate::platform::hour_cycle::cached,
         hour_cycle_is_cached: crate::platform::hour_cycle::is_cached,
@@ -201,16 +202,26 @@ pub(super) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         system_languages: crate::platform::languages::system_languages,
         scroll_bars_scope_enter,
         scroll_bars_scope_exit,
+        #[cfg(any(feature = "a11y-tree", test))]
         reduced_motion: crate::platform::preferences::reduced_motion,
+        #[cfg(any(feature = "a11y-tree", test))]
         caret_blink_current: crate::platform::caret_blink::current,
+        #[cfg(any(feature = "a11y-tree", test))]
         contrast: crate::platform::preferences::contrast,
+        #[cfg(any(feature = "a11y-tree", test))]
         increased_contrast_with: crate::platform::preferences::increased_contrast_with,
+        #[cfg(any(feature = "a11y-tree", test))]
         text_scale_current: crate::platform::text_scale::current,
         text_scale_sanitize: sanitize_text_scale,
+        #[cfg(any(feature = "a11y-tree", test))]
         reduced_transparency: crate::platform::preferences::reduced_transparency,
+        #[cfg(any(feature = "a11y-tree", test))]
         bold_text: crate::platform::preferences::bold_text,
+        #[cfg(any(feature = "a11y-tree", test))]
         button_shapes: crate::platform::preferences::button_shapes,
+        #[cfg(any(feature = "a11y-tree", test))]
         differentiate_without_color: crate::platform::preferences::differentiate_without_color,
+        #[cfg(any(feature = "a11y-tree", test))]
         invert_colors: crate::platform::preferences::invert_colors,
         has_rtl_keyboard_layout: crate::platform::ime::has_rtl_keyboard_layout,
 
@@ -264,7 +275,7 @@ pub(super) fn ensure_platform() -> &'static PlatformRuntimeHooks {
 #[cold]
 #[inline(never)]
 pub(super) fn ensure_window() -> &'static WindowRuntimeHooks {
-    super::register_window(WindowRuntimeHooks {
+    super::host_hooks::register_window(WindowRuntimeHooks {
         app_color_scheme: crate::window::app_color_scheme,
         read_surface_stats: crate::frame::surface_stats::read,
         frame_profile_enter: crate::frame::profile::enter_phase,
@@ -282,7 +293,7 @@ pub(super) fn ensure_window() -> &'static WindowRuntimeHooks {
 #[cold]
 #[inline(never)]
 pub(super) fn ensure_edit_host() -> &'static EditHostHooks {
-    super::register_edit_host(EditHostHooks {
+    super::host_hooks::register_edit_host(EditHostHooks {
         host_ime,
         sync_ime,
         #[cfg(target_os = "windows")]
@@ -301,7 +312,7 @@ pub(super) fn ensure_edit_host() -> &'static EditHostHooks {
 #[cold]
 #[inline(never)]
 pub(super) fn ensure_share_host() -> &'static ShareHostHooks {
-    super::register_share_host(ShareHostHooks {
+    super::host_hooks::register_share_host(ShareHostHooks {
         show_in_window: share_show_in_window,
         #[cfg(target_os = "macos")]
         forget_native: crate::share::macos::forget,

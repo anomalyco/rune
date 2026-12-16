@@ -105,6 +105,7 @@ impl<'a> SemanticHost<'a> {
 
     /// Re-samples OS accessibility preferences into runtime state. Returns `true` when this call
     /// transitioned `commit.dirty` from `false` to `true`.
+    #[cfg(any(feature = "a11y-tree", test))]
     pub(crate) fn refresh_system_preferences(&mut self) -> bool {
         let was_dirty = self.core.commit.dirty;
         self.core

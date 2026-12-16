@@ -202,7 +202,7 @@ impl RuntimeCore {
     /// change marks the view dirty and invalidates memos and virtual rows.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn set_system_double_click_interval(&mut self, secs: f64) -> bool {
-        let clean = rune_core::system_prefs::sanitize_double_click_interval(secs);
+        let clean = crate::platform::preferences::sanitize_double_click_interval(secs);
         if clean.to_bits() == self.double_click_interval.to_bits() {
             return false;
         }

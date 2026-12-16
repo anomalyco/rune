@@ -646,3 +646,4 @@ pub(crate) use cx::edr_headroom::from_display_hdr_info as cx_edr_from_display_hd
 pub(crate) mod selection_rects_host;
 
 pub(crate) mod host_hooks;
+mod host_hooks_bootstrap;
