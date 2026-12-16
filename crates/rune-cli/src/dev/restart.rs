@@ -104,7 +104,7 @@ where
         })?;
 
         let cargo_args = build_cargo_run_args(&cfg);
-        let mut cmd = Command::new("cargo");
+        let mut cmd = Command::new(crate::cargo_program());
         cmd.args(&cargo_args).current_dir(&cfg.meta.crate_dir);
         if let Some(target_dir) = &cfg.target_dir {
             cmd.env("CARGO_TARGET_DIR", target_dir);

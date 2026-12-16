@@ -42,14 +42,33 @@ pub fn matches_any(path: &str, patterns: &[String]) -> bool {
 }
 
 fn match_segments(path: &[&str], pat: &[&str]) -> bool {
-    if pat.is_empty() {
-        return path.is_empty();
+    let (mut ti, mut pi) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < path.len() {
+        if pi < pat.len() && pat[pi] == "**" {
+            while pi < pat.len() && pat[pi] == "**" {
+                pi += 1;
+            }
+            if pi == pat.len() {
+                return true;
+            }
+            star_p = Some(pi);
+            star_t = ti;
+        } else if pi < pat.len() && match_segment(path[ti], pat[pi]) {
+            ti += 1;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            star_t += 1;
+            ti = star_t;
+            pi = sp;
+        } else {
+            return false;
+        }
     }
-    if pat[0] == "**" {
-        return pat.len() == 1
-            || (0..=path.len()).any(|skip| match_segments(&path[skip..], &pat[1..]));
+    while pi < pat.len() && pat[pi] == "**" {
+        pi += 1;
     }
-    !path.is_empty() && match_segment(path[0], pat[0]) && match_segments(&path[1..], &pat[1..])
+    pi == pat.len()
 }
 
 fn match_segment(text: &str, pattern: &str) -> bool {
@@ -61,37 +80,62 @@ fn match_segment(text: &str, pattern: &str) -> bool {
     match_units(&t, &p)
 }
 
-/// Matches one segment's units (ASCII bytes, or `char`s otherwise) against a pattern's.
+/// Matches one segment's units (ASCII bytes, or `char`s otherwise) against a pattern's using an
+/// iterative two-pointer scan (`O(N * M)` worst-case time, `O(1)` stack space).
 fn match_units<T: Copy + Ord + From<u8>>(t: &[T], p: &[T]) -> bool {
-    let Some(&first) = p.first() else {
-        return t.is_empty();
-    };
-    if first == T::from(b'*') {
-        let next_p = p.iter().take_while(|&&c| c == first).count();
-        return (0..=t.len()).any(|i| match_units(&t[i..], &p[next_p..]));
+    let star = T::from(b'*');
+    let (mut ti, mut pi) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == star {
+            while pi < p.len() && p[pi] == star {
+                pi += 1;
+            }
+            if pi == p.len() {
+                return true;
+            }
+            star_p = Some(pi);
+            star_t = ti;
+        } else if pi < p.len()
+            && let Some(step) = match_single_unit(t[ti], &p[pi..])
+        {
+            ti += 1;
+            pi += step;
+        } else if let Some(sp) = star_p {
+            star_t += 1;
+            ti = star_t;
+            pi = sp;
+        } else {
+            return false;
+        }
     }
-    if first == T::from(b'?') {
-        return !t.is_empty() && match_units(&t[1..], &p[1..]);
+    while pi < p.len() && p[pi] == star {
+        pi += 1;
     }
-    if first == T::from(b'[')
-        && let Some((matched, rest_p)) = match_class(t.first().copied(), p)
-    {
-        return matched && match_units(&t[1..], rest_p);
-    }
-    // A literal unit; an unclosed '[' is treated as a literal character.
-    t.first() == Some(&first) && match_units(&t[1..], &p[1..])
+    pi == p.len()
 }
 
-fn match_class<T: Copy + Ord + From<u8>>(ch: Option<T>, p: &[T]) -> Option<(bool, &[T])> {
+fn match_single_unit<T: Copy + Ord + From<u8>>(ch: T, p: &[T]) -> Option<usize> {
+    let first = p[0];
+    if first == T::from(b'?') {
+        return Some(1);
+    }
+    if first == T::from(b'[')
+        && let Some((matched, rest_p)) = match_class(ch, p)
+    {
+        return matched.then_some(p.len() - rest_p.len());
+    }
+    // A literal unit; an unclosed '[' is treated as a literal character.
+    (ch == first).then_some(1)
+}
+
+fn match_class<T: Copy + Ord + From<u8>>(c: T, p: &[T]) -> Option<(bool, &[T])> {
     if p.len() < 3 || p[0] != T::from(b'[') {
         return None;
     }
     let negated = p[1] == T::from(b'!') || p[1] == T::from(b'^');
     let start = 1 + usize::from(negated);
-    let close = start + 1 + p[start + 1..].iter().position(|&c| c == T::from(b']'))?;
-    let Some(c) = ch else {
-        return Some((false, &p[close + 1..]));
-    };
+    let close = start + 1 + p[start + 1..].iter().position(|&b| b == T::from(b']'))?;
     let body = &p[start..close];
     let mut hit = false;
     let mut i = 0;

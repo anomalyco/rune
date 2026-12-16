@@ -8,8 +8,8 @@ use super::expr::{
     scrub_constructor_expr, step_angle_depth,
 };
 use super::lex::{
-    Delim, Token, collect_idents, is_exact_punct_pair, is_standalone_punct, lex, render_tokens,
-    write_tokens,
+    Delim, Token, canonical_ident, collect_idents, is_exact_punct_pair, is_standalone_punct, lex,
+    render_tokens, write_tokens,
 };
 use super::parse::{
     Attr, ConstItem, FnItem, ImplItem, Item, collect_non_doc_attr_idents, inert, match_fn_prefix,
@@ -63,7 +63,7 @@ fn collect_use_rename_idents(tokens: &[Token], out: &mut HashSet<String>) {
     for (idx, tok) in tokens.iter().enumerate() {
         match tok {
             Token::Ident(name) if tokens.get(idx + 1).is_some_and(|t| t.is_ident("as")) => {
-                out.insert(name.clone());
+                out.insert(canonical_ident(name).to_owned());
             }
             Token::Group(Delim::Brace, inner) => collect_use_rename_idents(inner, out),
             _ => {}
@@ -321,6 +321,18 @@ fn safe_macro_args_valid(name: &str, inner: &[Token]) -> bool {
         .all(looks_like_expr)
 }
 
+fn starts_ctrl_flow(tokens: &[Token], i: usize) -> bool {
+    match &tokens[i] {
+        Token::Ident(kw) => matches!(
+            kw.as_str(),
+            "if" | "match" | "loop" | "while" | "for" | "unsafe" | "async" | "const"
+        ),
+        Token::Group(Delim::Brace, _) => true,
+        Token::Lifetime(_) => is_standalone_punct(tokens, i + 1, ':'),
+        _ => false,
+    }
+}
+
 fn scan_body_tokens<'a>(
     tokens: &'a [Token],
     in_brace: bool,
@@ -328,6 +340,10 @@ fn scan_body_tokens<'a>(
 ) -> Result<(), GuardError> {
     let mut i = 0;
     let mut at_stmt_start = in_brace;
+    // Distinguishes true statement boundaries (where a leading `=` is a syntax error) from brace
+    // tails that may continue a destructuring or dereferenced assignment LHS.
+    let mut hard_stmt_start = in_brace;
+    let mut stmt_is_ctrl_flow = false;
     while i < tokens.len() {
         // Preserve statement-start tracking across inner attributes (`#![...]`).
         if in_brace
@@ -355,6 +371,8 @@ fn scan_body_tokens<'a>(
             }
             i = next;
             at_stmt_start = true;
+            hard_stmt_start = true;
+            stmt_is_ctrl_flow = false;
             continue;
         }
 
@@ -372,9 +390,11 @@ fn scan_body_tokens<'a>(
         if in_brace && at_stmt_start {
             if tokens[i].is_ident("let") {
                 validate_let_stmt(tokens, i)?;
-            } else if is_standalone_punct(tokens, i, '=') {
+            } else if hard_stmt_start && is_standalone_punct(tokens, i, '=') {
                 return Err(GuardError::new("unexpected `=` at start of statement"));
             }
+            stmt_is_ctrl_flow =
+                starts_ctrl_flow(tokens, i) || (tokens[i].is_ident("else") && hard_stmt_start);
         }
 
         // Macro invocation `path! group`.
@@ -409,7 +429,11 @@ fn scan_body_tokens<'a>(
                     entries.push(BodyEntry::Opaque(&tokens[mac_start..=scan + 1]));
                 }
                 i = scan + 2;
-                at_stmt_start = *delim == Delim::Brace;
+                at_stmt_start = in_brace && *delim == Delim::Brace;
+                hard_stmt_start = at_stmt_start && stmt_is_ctrl_flow;
+                if at_stmt_start {
+                    stmt_is_ctrl_flow = false;
+                }
                 continue;
             }
         }
@@ -418,16 +442,22 @@ fn scan_body_tokens<'a>(
             Token::Group(Delim::Brace, inner) => {
                 scan_body_tokens(inner, true, entries)?;
                 at_stmt_start = in_brace;
+                hard_stmt_start = in_brace && stmt_is_ctrl_flow;
+                stmt_is_ctrl_flow = false;
             }
             Token::Group(Delim::Paren | Delim::Bracket, inner) => {
                 scan_body_tokens(inner, false, entries)?;
                 at_stmt_start = false;
+                hard_stmt_start = false;
             }
             Token::Punct(';', _) => {
                 at_stmt_start = in_brace;
+                hard_stmt_start = in_brace;
+                stmt_is_ctrl_flow = false;
             }
             _ => {
                 at_stmt_start = false;
+                hard_stmt_start = false;
             }
         }
         i += 1;
@@ -471,7 +501,11 @@ fn analyze_body(body: &[Token]) -> Result<(HashSet<String>, Vec<BodyEntry<'_>>),
                 let mut init_idents = HashSet::new();
                 collect_idents(c.expr, &mut init_idents);
                 let mode = const_scrub_mode(c, false, true);
-                local_consts.push((c.ident.to_owned(), mode != ConstScrubMode::None, init_idents));
+                local_consts.push((
+                    canonical_ident(c.ident).to_owned(),
+                    mode != ConstScrubMode::None,
+                    init_idents,
+                ));
             }
             BodyEntry::Opaque(raw) => collect_idents(raw, &mut pinned),
         }
@@ -508,8 +542,11 @@ fn analyze_const(
     let mut init_idents = HashSet::new();
     collect_idents(c.expr, &mut init_idents);
     let mode = const_scrub_mode(c, has_external_mod, has_crate_context);
-    out.consts
-        .push((c.ident.to_owned(), mode != ConstScrubMode::None, init_idents));
+    out.consts.push((
+        canonical_ident(c.ident).to_owned(),
+        mode != ConstScrubMode::None,
+        init_idents,
+    ));
 }
 
 fn analyze_items(
@@ -531,7 +568,7 @@ fn analyze_items(
                 collect_non_doc_attr_idents(attrs, &mut out.pinned);
                 collect_use_rename_idents(tree, &mut out.pinned);
             }
-            Item::Fn(f) => analyze_fn(f, f.ident == "main", &mut out.pinned)?,
+            Item::Fn(f) => analyze_fn(f, canonical_ident(f.ident) == "main", &mut out.pinned)?,
             Item::Impl(imp) => {
                 collect_non_doc_attr_idents(&imp.attrs, &mut out.pinned);
                 collect_idents(imp.header_generics_and_ty, &mut out.pinned);
@@ -616,7 +653,7 @@ struct ScrubCtx {
 
 impl ScrubCtx {
     fn emit_const(&self, c: &ConstItem<'_>, out: &mut String) {
-        if self.pinned.contains(c.ident) {
+        if self.pinned.contains(canonical_ident(c.ident)) {
             write_spaced(c.raw, out);
             return;
         }
@@ -653,7 +690,9 @@ impl ScrubCtx {
             match entry {
                 BodyEntry::Const(c) => {
                     let mode = const_scrub_mode(&c, false, true);
-                    if mode == ConstScrubMode::None || block_pinned.contains(c.ident) {
+                    if mode == ConstScrubMode::None
+                        || block_pinned.contains(canonical_ident(c.ident))
+                    {
                         self.contracts.push(render_tokens(c.raw));
                     }
                 }
@@ -687,7 +726,9 @@ impl ScrubCtx {
                     self.emit_items(sub, false, out)?;
                     out.push_str(" }");
                 }
-                Item::Fn(f) => self.emit_fn(f, !in_impl && f.ident == "main", out)?,
+                Item::Fn(f) => {
+                    self.emit_fn(f, !in_impl && canonical_ident(f.ident) == "main", out)?;
+                }
                 Item::Const(c) => self.emit_const(c, out),
                 Item::Impl(imp) if !imp.has_trait && inert(&imp.attrs) => {
                     write_spaced(imp.header, out);

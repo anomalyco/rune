@@ -1,4 +1,4 @@
-use crate::guard::{GuardOutcome, check_edit, contract};
+use crate::guard::{GuardOutcome, check_edit, check_edit_in_crate, contract};
 
 #[test]
 fn braced_const_generic_return_and_impl_headers_are_preserved() {
@@ -143,4 +143,120 @@ fn safe_macro_args_fall_back_to_opaque_when_not_parseable_as_expressions() {
         ),
         GuardOutcome::Compatible
     );
+}
+
+#[test]
+fn raw_ident_const_pinning_and_keyword_fn_names() {
+    for (before, after) in [
+        ("const r#N: usize = 4; struct S([u8; N]);", "const r#N: usize = 8; struct S([u8; N]);"),
+        ("const N: usize = 4; struct S([u8; r#N]);", "const N: usize = 8; struct S([u8; r#N]);"),
+        ("const r#type: usize = 4; struct S([u8; r#type]);", "const r#type: usize = 8; struct S([u8; r#type]);"),
+        ("const r#TITLE: &str = \"a\"; fn main() { let _ = TITLE; }", "const r#TITLE: &str = \"b\"; fn main() { let _ = TITLE; }"),
+        ("const TITLE: &str = \"a\"; fn r#main() { let _ = TITLE; }", "const TITLE: &str = \"b\"; fn r#main() { let _ = TITLE; }"),
+        ("fn r#main() { let _ = 1; }", "fn r#main() { let _ = 2; }"),
+        ("fn view() { const r#N: usize = 4; struct L([u8; N]); }", "fn view() { const r#N: usize = 8; struct L([u8; N]); }"),
+        ("fn view() { const N: usize = 4; struct L([u8; r#N]); }", "fn view() { const N: usize = 8; struct L([u8; r#N]); }"),
+        ("const fn r#match() -> u32 { 1 }", "const fn r#match() -> u32 { 2 }"),
+    ] {
+        assert_eq!(check_edit(before, after), GuardOutcome::RestartNeeded, "{before}");
+    }
+    assert_eq!(
+        check_edit(
+            "const r#TITLE: &str = \"a\"; fn view() -> &'static str { TITLE }",
+            "const r#TITLE: &str = \"b\"; fn view() -> &'static str { TITLE }",
+        ),
+        GuardOutcome::Compatible
+    );
+    assert_eq!(
+        check_edit("fn r#match() -> u32 { 1 }", "fn r#match() -> u32 { 2 }"),
+        GuardOutcome::Compatible
+    );
+    assert_eq!(
+        check_edit_in_crate(
+            "pub const r#HEX: u32 = 1;",
+            "pub const r#HEX: u32 = 2;",
+            ["use crate::HEX as C; enum E { A = C as isize }"],
+        ),
+        GuardOutcome::RestartNeeded
+    );
+    assert_eq!(
+        check_edit_in_crate(
+            "pub const HEX: u32 = 1;",
+            "pub const HEX: u32 = 2;",
+            ["use crate::r#HEX as C; enum E { A = C as isize }"],
+        ),
+        GuardOutcome::RestartNeeded
+    );
+}
+
+#[test]
+fn format_string_placeholders_pin_consts_only_in_pinned_contexts() {
+    for (before, after) in [
+        ("const TITLE: &str = \"a\"; fn main() { println!(\"{TITLE}\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{TITLE}\"); }"),
+        ("const TITLE: &str = \"a\"; fn main() { println!(\"{r#TITLE}\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{r#TITLE}\"); }"),
+        ("const TITLE: &str = \"a\"; fn main() { println!(\"{TITLE }\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{TITLE }\"); }"),
+        ("const TITLE: &str = \"a\"; fn main() { println!(\"{ r#TITLE }\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{ r#TITLE }\"); }"),
+        ("const TITLE: &str = \"a\"; fn main() { println!(r#\"{TITLE}\"#); }", "const TITLE: &str = \"b\"; fn main() { println!(r#\"{TITLE}\"#); }"),
+        ("const TITLE: &str = \"a\"; fn main() { println!(\"{{{TITLE}}}\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{{{TITLE}}}\"); }"),
+        ("const WIDTH: usize = 4; fn main() { println!(\"{:WIDTH$}\", 1); }", "const WIDTH: usize = 8; fn main() { println!(\"{:WIDTH$}\", 1); }"),
+        ("const WIDTH: usize = 4; fn main() { println!(\"{:0WIDTH$}\", 1); }", "const WIDTH: usize = 8; fn main() { println!(\"{:0WIDTH$}\", 1); }"),
+        ("const PREC: usize = 2; fn main() { println!(\"{:>4.PREC$}\", 1.5); }", "const PREC: usize = 3; fn main() { println!(\"{:>4.PREC$}\", 1.5); }"),
+        ("const WIDTH: usize = 6; const PREC: usize = 2; fn main() { println!(\"{:WIDTH$.PREC$}\", 1.5); }", "const WIDTH: usize = 6; const PREC: usize = 3; fn main() { println!(\"{:WIDTH$.PREC$}\", 1.5); }"),
+        ("const TITLE: &str = \"a\"; fn view() { log_macro!(\"{TITLE}\"); }", "const TITLE: &str = \"b\"; fn view() { log_macro!(\"{TITLE}\"); }"),
+    ] {
+        assert_eq!(check_edit(before, after), GuardOutcome::RestartNeeded, "{before}");
+    }
+    for (before, after) in [
+        ("const TITLE: &str = \"a\"; fn view() -> String { format!(\"{TITLE}\") }", "const TITLE: &str = \"b\"; fn view() -> String { format!(\"{TITLE}\") }"),
+        ("const TITLE: &str = \"a\"; fn main() { println!(\"{{TITLE}}\"); }", "const TITLE: &str = \"b\"; fn main() { println!(\"{{TITLE}}\"); }"),
+        ("const A: &str = \"x\"; fn main() { println!(\"\\u{A}\"); }", "const A: &str = \"y\"; fn main() { println!(\"\\u{A}\"); }"),
+        ("const X: &str = \"a\"; fn main() { println!(\"{0:1$}\", 1, 2); }", "const X: &str = \"b\"; fn main() { println!(\"{0:1$}\", 1, 2); }"),
+    ] {
+        assert_eq!(check_edit(before, after), GuardOutcome::Compatible, "{before}");
+    }
+}
+
+#[test]
+fn destructuring_and_deref_control_flow_assignments_allow_eq_while_bare_eq_rejects() {
+    for (before, after) in [
+        (
+            "fn f(next: Point, other: Point) { let (mut x, mut y); Point { x, y } = next; }",
+            "fn f(next: Point, other: Point) { let (mut x, mut y); Point { x, y } = other; }",
+        ),
+        (
+            "fn f(cond: bool, a: &mut i32, b: &mut i32) { *if cond { a } else { b } = 1; }",
+            "fn f(cond: bool, a: &mut i32, b: &mut i32) { *if cond { a } else { b } = 2; }",
+        ),
+        (
+            "fn f(c1: bool, c2: bool, a: &mut i32, b: &mut i32, c: &mut i32) { *if c1 { a } else if c2 { b } else { c } = 1; }",
+            "fn f(c1: bool, c2: bool, a: &mut i32, b: &mut i32, c: &mut i32) { *if c1 { a } else if c2 { b } else { c } = 2; }",
+        ),
+        (
+            "fn f(x: u32, a: &mut i32, b: &mut i32) { *match x { 0 => a, _ => b } = 1; }",
+            "fn f(x: u32, a: &mut i32, b: &mut i32) { *match x { 0 => a, _ => b } = 2; }",
+        ),
+    ] {
+        assert_eq!(check_edit(before, after), GuardOutcome::Compatible, "{before}");
+    }
+    for bad in [
+        "fn f() { = 1; }",
+        "fn f() { foo(); = 1; }",
+        "fn f() { if c {} = 1; }",
+        "fn f() { if c {} else {} = 1; }",
+        "fn f() { if c {} else if d {} = 1; }",
+        "fn f() { match x {} = 1; }",
+        "fn f() { loop {} = 1; }",
+        "fn f() { while c {} = 1; }",
+        "fn f() { for x in xs {} = 1; }",
+        "fn f() { 'a: loop {} = 1; }",
+        "fn f() { { let _ = 1; } = 1; }",
+        "fn f() { unsafe { let _ = 1; } = 1; }",
+        "fn f() { async { let _ = 1; } = 1; }",
+        "fn f() { const { 1 } = 1; }",
+    ] {
+        assert!(
+            matches!(check_edit("fn ok() {}", bad), GuardOutcome::SyntaxError(_)),
+            "expected SyntaxError for: {bad}"
+        );
+    }
 }

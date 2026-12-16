@@ -5,7 +5,7 @@
 //! child process after an edit, [`DevStateHandoff::request_save`] asks any connected app to flush
 //! its snapshot and waits briefly for `OK\n` before the process group is stopped.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(test)]
 use std::path::Path;
@@ -20,6 +20,60 @@ pub const STATE_FILE_ENV: &str = "RUNE_DEV_STATE_FILE";
 pub const STATE_CONTROL_ENV: &str = "RUNE_DEV_STATE_CONTROL";
 
 const DEFAULT_SAVE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound passed to `SO_RCVTIMEO` (`i32::MAX` ms, ~24.8 days) so `Duration::MAX`
+/// stays within platform socket-option limits.
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(i32::MAX as u64 / 1000);
+
+/// Maximum line length (including trailing newline) accepted on loopback `rune dev` control sockets.
+pub(crate) const MAX_CONTROL_LINE_BYTES: usize = 4096;
+
+/// Reads a single line of at most `limit` bytes (including a trailing `'\n'`) using bounded
+/// `BufRead::fill_buf` chunks so an oversized unterminated peer does not grow the buffer further.
+/// Returns `Ok(None)` on EOF before any byte is read.
+pub(crate) fn read_control_line<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> io::Result<Option<String>> {
+    read_control_line_inner(reader, limit, |_| Ok(()))
+}
+
+fn read_control_line_inner<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+    mut before_fill: impl FnMut(&R) -> io::Result<()>,
+) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        before_fill(reader)?;
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(chunk.len(), |n| n + 1);
+        if buf.len().saturating_add(take) > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control line exceeds maximum length",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 control line"))
+}
 
 /// Host-only monotonic clock helper (`rune-cli` does not depend on `rune-core`).
 #[allow(clippy::disallowed_methods)]
@@ -135,23 +189,40 @@ impl DevStateHandoff {
         if clients.is_empty() {
             return false;
         }
-        let deadline = monotonic_now() + timeout;
+        let start = monotonic_now();
         let mut saved = false;
         for mut stream in clients {
-            let Some(remaining) = deadline.checked_duration_since(monotonic_now()) else {
+            let Some(remaining) = timeout
+                .checked_sub(start.elapsed())
+                .filter(|rem| !rem.is_zero())
+            else {
                 break;
             };
-            if remaining.is_zero() {
-                break;
-            }
             stream.set_write_timeout(Some(remaining)).ok();
-            stream.set_read_timeout(Some(remaining)).ok();
             if stream.write_all(b"SAVE\n").is_err() || stream.flush().is_err() {
                 continue;
             }
-            let mut reader = BufReader::new(stream);
-            let mut reply = String::new();
-            if reader.read_line(&mut reply).is_ok() && reply.starts_with("OK") {
+            let mut reader = BufReader::with_capacity(MAX_CONTROL_LINE_BYTES + 1, stream);
+            let reply = read_control_line_inner(
+                &mut reader,
+                MAX_CONTROL_LINE_BYTES,
+                |r: &BufReader<TcpStream>| {
+                    let Some(rem) = timeout
+                        .checked_sub(start.elapsed())
+                        .filter(|rem| !rem.is_zero())
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "control line read timed out",
+                        ));
+                    };
+                    r.get_ref()
+                        .set_read_timeout(Some(rem.min(MAX_SOCKET_TIMEOUT)))
+                },
+            );
+            if let Ok(Some(reply)) = reply
+                && reply.starts_with("OK")
+            {
                 saved = true;
             }
         }
@@ -252,5 +323,64 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!handoff.request_save_with_timeout(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn handoff_handles_max_timeout_and_rejects_oversized_unterminated_reply() {
+        let handoff = DevStateHandoff::new_with_path(None).unwrap();
+        let addr = handoff.control_addr();
+
+        // `Duration::MAX` must not overflow the monotonic clock computation.
+        let ok_app = thread::spawn(move || {
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "SAVE\n");
+            stream.write_all(b"OK\n").unwrap();
+            stream.flush().unwrap();
+        });
+        let start = monotonic_now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if !handoff.inner.clients.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(handoff.request_save_with_timeout(Duration::MAX));
+        ok_app.join().unwrap();
+
+        // An oversized unterminated reply is rejected and disconnected promptly.
+        let oversized_app = thread::spawn(move || {
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "SAVE\n");
+            let mut payload = Vec::with_capacity(MAX_CONTROL_LINE_BYTES + 66);
+            payload.extend_from_slice(b"OK");
+            payload.resize(MAX_CONTROL_LINE_BYTES + 66, b' ');
+            stream.write_all(&payload).ok();
+            stream.flush().ok();
+            match reader.fill_buf() {
+                Ok(&[]) => {}
+                Err(err)
+                    if !matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                other => panic!("expected disconnect after oversized reply, got {other:?}"),
+            }
+        });
+        let start = monotonic_now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if !handoff.inner.clients.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!handoff.request_save_with_timeout(Duration::from_secs(2)));
+        oversized_app.join().unwrap();
     }
 }
