@@ -259,3 +259,32 @@ fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts()
     drop((i10, i10_khr, d10, d11, d12));
     assert_eq!(Arc::strong_count(&lib), 1);
 }
+
+#[test]
+fn surface_transform_flags_match_vulkan_spec() {
+    assert_eq!(size_of::<SurfaceTransformFlagsKHR>(), 4);
+    let expected = [
+        (SurfaceTransformFlagsKHR::IDENTITY, 0x0000_0001),
+        (SurfaceTransformFlagsKHR::ROTATE_90, 0x0000_0002),
+        (SurfaceTransformFlagsKHR::ROTATE_180, 0x0000_0004),
+        (SurfaceTransformFlagsKHR::ROTATE_270, 0x0000_0008),
+        (SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR, 0x0000_0010),
+        (SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_90, 0x0000_0020),
+        (SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_180, 0x0000_0040),
+        (SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_270, 0x0000_0080),
+        (SurfaceTransformFlagsKHR::INHERIT, 0x0000_0100),
+    ];
+    let mut all = SurfaceTransformFlagsKHR::empty();
+    assert!(all.is_empty());
+    for (flag, raw) in expected {
+        assert_eq!(flag.as_raw(), raw);
+        assert_eq!(SurfaceTransformFlagsKHR::from_raw(raw), flag);
+        assert!(!all.intersects(flag));
+        all |= flag;
+        assert!(all.contains(flag));
+    }
+    assert_eq!(all.as_raw(), 0x0000_01ff);
+    let rot = SurfaceTransformFlagsKHR::IDENTITY | SurfaceTransformFlagsKHR::ROTATE_90;
+    assert_eq!(rot & SurfaceTransformFlagsKHR::ROTATE_90, SurfaceTransformFlagsKHR::ROTATE_90);
+    assert_eq!(rot & !SurfaceTransformFlagsKHR::ROTATE_90, SurfaceTransformFlagsKHR::IDENTITY);
+}

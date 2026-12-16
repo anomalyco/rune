@@ -426,7 +426,15 @@ define_bitflags!(StencilFaceFlags {
 });
 
 define_bitflags!(SurfaceTransformFlagsKHR {
-
+    IDENTITY = 0x0000_0001,
+    ROTATE_90 = 0x0000_0002,
+    ROTATE_180 = 0x0000_0004,
+    ROTATE_270 = 0x0000_0008,
+    HORIZONTAL_MIRROR = 0x0000_0010,
+    HORIZONTAL_MIRROR_ROTATE_90 = 0x0000_0020,
+    HORIZONTAL_MIRROR_ROTATE_180 = 0x0000_0040,
+    HORIZONTAL_MIRROR_ROTATE_270 = 0x0000_0080,
+    INHERIT = 0x0000_0100,
 });
 
 pub type CommandPoolTrimFlagsKHR = CommandPoolTrimFlags;
