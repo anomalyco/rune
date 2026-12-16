@@ -372,9 +372,15 @@ fn releasing_data_object_before_stgmedium_still_cleans_up_staging_dir() {
 
         let stream = ComPtr::<IStream>::from_raw_add_ref(stg.u.pstm).expect("IStream");
         assert_eq!(read_stream(&stream), b"late payload");
+        // `TYMED_ISTREAM` requires independent refs for `STGMEDIUM.u.pstm` and `pUnkForRelease`,
+        // plus `stream` above -> refcount 3 before dropping `stream`.
+        assert_eq!((stream.vtbl().base.base.AddRef)(stream.as_raw()), 4);
+        assert_eq!((stream.vtbl().base.base.Release)(stream.as_raw()), 3);
         drop(stream);
 
         ReleaseStgMedium(&mut stg);
+        assert_eq!(stg.tymed, 0);
+        assert!(stg.pUnkForRelease.is_null());
         assert!(!dir.exists(), "ReleaseStgMedium must close the stream and remove the staging dir");
     }
 }
@@ -441,4 +447,41 @@ fn end_operation_with_open_stream_preserves_sibling_files_until_all_streams_clos
         drop(async_cap);
         drop(data);
     }
+}
+
+#[test]
+fn failed_cleanup_retires_old_staging_dir_without_clobbering_new_dir() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let staging = PromiseStaging::new();
+    let lease0 = staging.begin_stream();
+    let old_dir = staging.ensure_dir(create_staging_dir).expect("old staging dir");
+    let lock_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(old_dir.join("locked.txt"))
+        .expect("lock file");
+    drop(lease0);
+
+    // Fails with a sharing violation because `lock_file` disallows delete sharing; `old_dir`
+    // must move to `retired_dirs` rather than blocking or being lost behind a new active dir.
+    staging.request_cleanup();
+    assert!(old_dir.exists());
+
+    let lease1 = staging.begin_stream();
+    let new_dir = staging.ensure_dir(create_staging_dir).expect("new staging dir");
+    assert_ne!(new_dir, old_dir);
+    assert!(new_dir.exists());
+
+    // Once `lock_file` closes and the active stream drops to zero, `old_dir` is retried and
+    // removed while `new_dir` remains intact until cleanup is requested for it.
+    drop(lock_file);
+    drop(lease1);
+    assert!(!old_dir.exists(), "retired staging dir must be removed once unlocked and idle");
+    assert!(new_dir.exists(), "retiring an old dir must not drop or remove the active staging dir");
+
+    staging.request_cleanup();
+    assert!(!new_dir.exists());
 }

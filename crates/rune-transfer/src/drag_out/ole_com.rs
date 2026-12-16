@@ -174,16 +174,18 @@ pub(super) unsafe fn create_shell_data_object(
 
 struct StagingState {
     dir: Option<PathBuf>,
+    retired_dirs: Vec<PathBuf>,
     open_streams: usize,
     cleanup_pending: bool,
 }
 
 /// Shared lifecycle state for a promised-file staging directory and its live `IStream` handles.
 ///
-/// Tracks the staging path, active stream count, and deferred-cleanup flag behind a single mutex
-/// so `EndOperation` and `PromiseDataObject::drop` never race with stream creation, never delete
-/// sibling staged files while another stream is open, and never leak the directory when the data
-/// object is released before its `STGMEDIUM`.
+/// Tracks the active staging path, previously retired paths waiting on deletion retry, active
+/// stream count, and deferred-cleanup flag behind a single mutex so `EndOperation` and
+/// `PromiseDataObject::drop` never race with stream creation, never delete sibling staged files
+/// while another stream is open, never overwrite or lose a retired directory when a newer one is
+/// installed, and never leak the directory when the data object is released before its `STGMEDIUM`.
 pub(super) struct PromiseStaging {
     state: Mutex<StagingState>,
 }
@@ -205,6 +207,7 @@ impl PromiseStaging {
         Arc::new(Self {
             state: Mutex::new(StagingState {
                 dir: None,
+                retired_dirs: Vec::new(),
                 open_streams: 0,
                 cleanup_pending: false,
             }),
@@ -222,7 +225,7 @@ impl PromiseStaging {
     }
 
     /// Returns the existing staging directory, or calls `create` outside the lock and stores the
-    /// winning directory (removing any losing concurrent directory immediately).
+    /// winning directory (removing or retiring any losing concurrent directory).
     pub(super) fn ensure_dir(
         &self,
         create: impl FnOnce() -> std::io::Result<PathBuf>,
@@ -236,56 +239,69 @@ impl PromiseStaging {
         if let Some(existing) = state.dir.as_ref() {
             let winner = existing.clone();
             drop(state);
-            std::fs::remove_dir_all(&fresh).ok();
+            self.remove_dirs_or_retire(vec![fresh]);
             return Ok(winner);
         }
         state.dir = Some(fresh.clone());
         Ok(fresh)
     }
 
-    /// Removes the staging directory outside the lock when no streams are open; otherwise marks
-    /// cleanup pending so the final [`StreamLease`] removes it once all streams close.
+    /// Removes the active staging directory and any retired directories outside the lock when no
+    /// streams are open; otherwise marks cleanup pending so the final [`StreamLease`] removes them
+    /// once all streams close.
     pub(super) fn request_cleanup(&self) {
-        let dir = {
+        let dirs = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.open_streams > 0 {
                 state.cleanup_pending = true;
-                None
+                Vec::new()
             } else {
                 state.cleanup_pending = false;
-                state.dir.take()
+                let mut dirs = std::mem::take(&mut state.retired_dirs);
+                if let Some(dir) = state.dir.take() {
+                    dirs.push(dir);
+                }
+                dirs
             }
         };
-        if let Some(dir) = dir {
-            self.remove_dir_or_restore(dir);
-        }
+        self.remove_dirs_or_retire(dirs);
     }
 
     fn release_stream(&self) {
-        let dir = {
+        let dirs = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.open_streams = state.open_streams.saturating_sub(1);
-            if state.open_streams == 0 && state.cleanup_pending {
-                state.cleanup_pending = false;
-                state.dir.take()
+            if state.open_streams == 0 {
+                let mut dirs = std::mem::take(&mut state.retired_dirs);
+                if state.cleanup_pending {
+                    state.cleanup_pending = false;
+                    if let Some(dir) = state.dir.take() {
+                        dirs.push(dir);
+                    }
+                }
+                dirs
             } else {
-                None
+                Vec::new()
             }
         };
-        if let Some(dir) = dir {
-            self.remove_dir_or_restore(dir);
-        }
+        self.remove_dirs_or_retire(dirs);
     }
 
-    fn remove_dir_or_restore(&self, dir: PathBuf) {
-        if let Err(err) = std::fs::remove_dir_all(&dir)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.dir.is_none() {
-                state.dir = Some(dir);
-                state.cleanup_pending = true;
+    fn remove_dirs_or_retire(&self, dirs: Vec<PathBuf>) {
+        if dirs.is_empty() {
+            return;
+        }
+        let mut failed = Vec::new();
+        for dir in dirs {
+            if let Err(err) = std::fs::remove_dir_all(&dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                failed.push(dir);
             }
+        }
+        if !failed.is_empty() {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.retired_dirs.extend(failed);
         }
     }
 }
@@ -293,21 +309,26 @@ impl PromiseStaging {
 impl Drop for PromiseStaging {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        if state.open_streams == 0
-            && let Some(dir) = state.dir.take()
-        {
-            std::fs::remove_dir_all(&dir).ok();
+        if state.open_streams == 0 {
+            for dir in state.retired_dirs.drain(..) {
+                std::fs::remove_dir_all(&dir).ok();
+            }
+            if let Some(dir) = state.dir.take() {
+                std::fs::remove_dir_all(&dir).ok();
+            }
         }
     }
 }
 
-/// `IUnknown` `STGMEDIUM::pUnkForRelease` server owning an `IStream` reference alongside its
-/// [`StreamLease`].
+/// `IUnknown` `STGMEDIUM::pUnkForRelease` server owning an independent `IStream` reference
+/// alongside its [`StreamLease`].
 ///
-/// When `STGMEDIUM::pUnkForRelease` is non-null, `ReleaseStgMedium` releases `pUnkForRelease`
-/// without calling `pstm->Release()`. Fields are dropped in declaration order so `_stream` closes
-/// the OS file handle strictly before `_lease` decrements `open_streams` and potentially deletes
-/// the staging directory.
+/// For `TYMED_ISTREAM`, `ReleaseStgMedium` calls `pstm->Release()` and then
+/// `pUnkForRelease->Release()`, so callers must pass a distinct `AddRef`'d `ComPtr<IStream>` here
+/// while leaving the original reference in `STGMEDIUM::u.pstm`. `ReleaseStgMedium` releases `pstm`
+/// (`2 -> 1`) and then this object, whose fields drop in declaration order so `_stream` closes the
+/// OS file handle (`1 -> 0`) strictly before `_lease` decrements `open_streams` and runs any
+/// deferred staging-directory removal.
 #[repr(C)]
 pub(super) struct StreamMediumReleaseCom {
     vtbl: *const IUnknownVtbl,

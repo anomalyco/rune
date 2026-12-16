@@ -245,16 +245,16 @@ impl PromiseDataObject {
             let Some(stream) = stream else {
                 return HResult::E_FAIL;
             };
-            let stream_ptr = stream.as_raw();
-            let releaser = StreamMediumReleaseCom::create(stream, lease);
+            let releaser = StreamMediumReleaseCom::create(stream.clone(), lease);
             // SAFETY: caller thunk verified `pmedium` is a valid writable `STGMEDIUM` out-pointer.
-            // Per `ReleaseStgMedium`, setting a non-null `pUnkForRelease` makes OLE call
-            // `pUnkForRelease->Release()` instead of `pstm->Release()`, so `releaser` owns the
-            // `IStream` reference and drops it before releasing the staging-directory lease.
+            // For `TYMED_ISTREAM`, `ReleaseStgMedium` calls `pstm->Release()` and then
+            // `pUnkForRelease->Release()`, so `releaser` owns an independent `AddRef`'d clone
+            // while `STGMEDIUM.u.pstm` keeps the original reference (`2 -> 1` on `pstm`, then
+            // `1 -> 0` in `StreamMediumReleaseCom::drop` strictly before dropping `lease`).
             unsafe {
                 *pmedium = STGMEDIUM {
                     tymed: TYMED_ISTREAM as u32,
-                    u: STGMEDIUM_0 { pstm: stream_ptr },
+                    u: STGMEDIUM_0 { pstm: stream.into_raw() },
                     pUnkForRelease: releaser.into_raw(),
                 };
             }
