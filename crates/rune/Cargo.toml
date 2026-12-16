@@ -154,7 +154,7 @@ web-video = ["media", "rune-media?/web-video"]
 # naming `png` on any target, `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
 # `write_png` keep working via the dependency-free stored-block PNG writer, browser `wasm32`
 # decodes PNG/ICNS through `createImageBitmap`, and native PNG decode paths return unsupported.
-png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]
+png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs"]
 # Native JPEG decoding (`zune-jpeg`). Off on native targets, JPEG bytes resolve
 # to `Image::error` naming `jpeg`. No effect on web, where the browser decodes JPEG.
 jpeg = ["rune-image/jpeg"]
@@ -306,7 +306,7 @@ bytemuck = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 zeroize = { workspace = true }
-png = { workspace = true, optional = true }
+rune-codecs = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The thread CPU clock for frame profiles and debug builds' stall warnings.

@@ -204,14 +204,13 @@ pub fn write_png(
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let mut enc = png::Encoder::new(file, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        let mut w = enc.write_header().map_err(std::io::Error::other)?;
-        w.write_image_data(rgba).map_err(std::io::Error::other)?;
-        Ok(())
+        let opts = rune_codecs::png::EncodeOptions {
+            srgb: Some(rune_codecs::png::SrgbIntent::Perceptual),
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_rgba8_with_options(width, height, rgba, &opts)
+            .map_err(std::io::Error::other)?;
+        std::fs::write(path, bytes)
     }
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "png")))]
     {

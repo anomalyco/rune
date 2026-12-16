@@ -38,9 +38,13 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
 
     assert!(
         rune_manifest.contains(
-            r#"png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]"#
+            r#"png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs"]"#
         ),
-        "rune `png` feature must forward to rune-image, rune-text, rune-transfer, and optional dep:png"
+        "rune `png` feature must forward to rune-image, rune-text, rune-transfer, and optional dep:rune-codecs"
+    );
+    assert!(
+        !rune_manifest.contains("dep:png"),
+        "rune manifest must not reintroduce optional dep:png"
     );
     assert!(
         !rune_manifest.contains("dep:image"),
@@ -66,8 +70,8 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
     );
 
     assert!(
-        transfer_manifest.contains(r#"png = ["rune-image/png", "dep:png"]"#),
-        "rune-transfer `png` feature must wire directly to rune-image/png and dep:png without dep:image or arboard/image-data"
+        transfer_manifest.contains(r#"png = ["rune-image/png", "dep:rune-codecs"]"#),
+        "rune-transfer `png` feature must wire directly to rune-image/png and dep:rune-codecs without dep:png, dep:image, or arboard/image-data"
     );
     assert!(
         !transfer_manifest.contains("image-data"),

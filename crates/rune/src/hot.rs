@@ -313,12 +313,13 @@ fn publish_snapshot(png: &Path, pixels: &[u8], tree: &Value, (w, h): (u32, u32))
     if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| path_error(parent, &e))?; }
     #[cfg(feature = "png")]
     {
-        let file = std::fs::File::create(&temp).map_err(|e| path_error(&temp, &e))?;
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fastest);
-        encoder.write_header().map_err(|e| path_error(&temp, &e))?.write_image_data(pixels).map_err(|e| path_error(&temp, &e))?;
+        let opts = rune_codecs::png::EncodeOptions {
+            compression: 1,
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_rgba8_with_options(w, h, pixels, &opts)
+            .map_err(|e| path_error(&temp, &e))?;
+        std::fs::write(&temp, bytes).map_err(|e| path_error(&temp, &e))?;
     }
     #[cfg(not(feature = "png"))]
     {
