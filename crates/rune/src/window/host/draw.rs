@@ -242,15 +242,16 @@ struct WindowFrame<'a> {
 
 impl WindowFrame<'_> {
     /// Checks minimized / zero-size state and reconfigures a stale swap chain (including
-    /// coalesced X11 resizes staged in `Host::on_resized`) right before acquiring the drawable.
-    /// On X11, reconciles the runtime viewport with the live swap-chain extent whenever geometry
-    /// advanced past or reverted from a staged resize so presented content remains 1:1 unscaled.
+    /// coalesced X11 and Windows resizes staged in `Host::on_resized`) right before acquiring the
+    /// drawable. On X11 and Windows, reconciles the runtime viewport with the live swap-chain
+    /// extent whenever geometry advanced past or reverted from a staged resize so presented
+    /// content remains 1:1 unscaled.
     fn prepare_surface_for_acquire(&mut self) -> Result<(), Missed> {
         let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
             return Err(Missed::Unconfigured);
         };
         let inner = l.window.inner_size();
-        #[cfg(x11)]
+        #[cfg(any(x11, target_os = "windows"))]
         let mut sync_viewport = false;
         match prepare_window_acquire(
             l.minimized(),
@@ -277,19 +278,22 @@ impl WindowFrame<'_> {
                         ));
                     return Err(Missed::Unconfigured);
                 }
-                #[cfg(x11)]
+                #[cfg(any(x11, target_os = "windows"))]
                 {
-                    sync_viewport = !self.host.wayland;
+                    sync_viewport = cfg!(target_os = "windows") || !self.host.wayland;
                 }
             }
             AcquirePrep::Ready => {
-                #[cfg(x11)]
-                if !self.host.wayland && l.surface_ok && l.take_pending_surface_resize().is_some() {
+                #[cfg(any(x11, target_os = "windows"))]
+                if (cfg!(target_os = "windows") || !self.host.wayland)
+                    && l.surface_ok
+                    && l.take_pending_surface_resize().is_some()
+                {
                     sync_viewport = true;
                 }
             }
         }
-        #[cfg(x11)]
+        #[cfg(any(x11, target_os = "windows"))]
         if sync_viewport {
             let scale = l.window.scale_factor() as f32;
             let viewport = (

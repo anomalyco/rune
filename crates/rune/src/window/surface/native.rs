@@ -164,7 +164,7 @@ pub(in crate::window) struct Native {
     /// X11: latest validated resize extent waiting to configure the swap chain inside
     /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
     #[cfg(x11)]
-    pub(in crate::window) x11_pending_resize: crate::platform::x11::resize_sync::PendingSurfaceResize,
+    pub(in crate::window) x11_pending_resize: super::configure::PendingSurfaceResize,
 }
 
 /// Deferred X11 map state applied once a recreated window's first frame presents.
@@ -242,6 +242,9 @@ pub(in crate::window) struct Native {
     /// Last observed maximized state, so maximize/unmaximize transitions re-apply an active DWM
     /// backdrop without touching plain drag-resizes.
     pub(in crate::window) last_maximized: bool,
+    /// Windows: latest validated resize extent waiting to configure the swap chain inside
+    /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
+    pub(in crate::window) win32_pending_resize: super::configure::PendingSurfaceResize,
 }
 
 /// When a window's accessibility adapter is made: with the window (Windows / macOS when an

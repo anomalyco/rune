@@ -209,6 +209,9 @@ pub use surface::{WideColorBlend, WideColorDepth};
 pub use system_chrome::{Orientations, ScreenEdges, StatusBarStyle, SystemChrome};
 #[cfg(all(test, target_os = "linux", feature = "test-gpu-noop"))]
 use surface::acquire;
+#[cfg(any(x11, test))]
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use surface::{PendingSurfaceResize, should_defer_surface_configure};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use surface::configure_then;
 #[cfg_attr(

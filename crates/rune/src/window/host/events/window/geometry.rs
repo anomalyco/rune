@@ -260,7 +260,7 @@ impl Host {
             l.damage.reset();
             let size = l.window.inner_size();
             if size.width > 0 && size.height > 0 {
-                let (did_resize, (target_w, target_h)) = l.resize_or_stage_surface(gpu, size, !self.wayland, &mut self.meter);
+                let (did_resize, (target_w, target_h)) = l.resize_or_stage_surface(gpu, size, cfg!(not(target_os = "windows")) && !self.wayland, &mut self.meter);
                 #[cfg(target_os = "macos")]
                 { resized = did_resize; }
                 #[cfg(not(target_os = "macos"))]
@@ -364,7 +364,7 @@ impl Host {
         }
         if size.width == 0 || size.height == 0 {
             self.secure_input.set(false);
-            #[cfg(x11)]
+            #[cfg(any(x11, target_os = "windows"))]
             l.clear_pending_surface_resize();
             l.stop_pacing();
             l.presented = None;
@@ -416,13 +416,20 @@ impl Host {
         if self.try_handle_drag_resize(size, scale, event_loop) {
             return;
         }
+        #[cfg(target_os = "windows")]
+        let resize_sync_enabled = self.resize_sync_enabled();
         let Some(l) = self.win.as_mut() else { return };
+        #[cfg(target_os = "windows")]
+        let defer_configure = !l.native.mode.cpu_draws()
+            && (!resize_sync_enabled || !l.native.resize_sync.is_dragging());
+        #[cfg(not(target_os = "windows"))]
+        let defer_configure = !self.wayland;
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let app = &mut *self.app;
-        // A frame Rune moved itself has its drawable and viewport already. On X11, defer
-        // `Surface::configure` until `WindowFrame::acquire` so queued `ConfigureNotify` events
-        // coalesce to one swapchain recreation per presented frame.
-        let (resized, (target_w, target_h)) = l.resize_or_stage_surface(gpu, size, !self.wayland, &mut self.meter);
+        // A frame Rune moved itself has its drawable and viewport already. On X11 and Windows,
+        // defer `Surface::configure` until `WindowFrame::acquire` so resize bursts coalesce to one
+        // swap-chain reconfigure per admitted frame.
+        let (resized, (target_w, target_h)) = l.resize_or_stage_surface(gpu, size, defer_configure, &mut self.meter);
         #[cfg(target_os = "macos")]
         if (scale - app.rt().window_scale()).abs() > f32::EPSILON {
             if let Some(surface) = &l.surface {
@@ -459,9 +466,9 @@ impl Host {
         ) {
             return;
         }
-        // Windows sizes the window in its own loop and shows the new size at once: the
-        // swap chain just took it, so a frame drawn later would leave the old pixels
-        // stretched over it until then.
+        // Windows sizes the window in its own loop: draw on the first `WM_SIZE` in each
+        // compositor/vblank tick and coalesce subsequent events in the same tick onto the next
+        // `DisplayTick` (or `Slot` / `modal_tick` fallback when unpaced).
         #[cfg(target_os = "windows")]
         if crate::platform::win32::in_size_move(&l.window) {
             self.draw(true);
@@ -518,7 +525,7 @@ impl Host {
             winit::dpi::PhysicalSize::new(width, height)
         };
         if size.width > 0 && size.height > 0 {
-            let (resized, (target_w, target_h)) = l.resize_or_stage_surface(gpu, size, !self.wayland, &mut self.meter);
+            let (resized, (target_w, target_h)) = l.resize_or_stage_surface(gpu, size, cfg!(not(target_os = "windows")) && !self.wayland, &mut self.meter);
             #[cfg(target_os = "macos")]
             { surface_resized = resized; }
             #[cfg(target_os = "macos")]

@@ -430,9 +430,9 @@ impl Win {
             (size.width, size.height),
             max_dim,
         );
-        #[cfg(x11)]
+        #[cfg(any(x11, target_os = "windows"))]
         if size.width > 0 && size.height > 0 && size.width <= max_dim && size.height <= max_dim {
-            self.native.x11_pending_resize.clear();
+            self.clear_pending_surface_resize();
         }
         if (self.config.width, self.config.height) == (width, height) {
             return false;

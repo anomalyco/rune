@@ -50,6 +50,7 @@ pub(crate) use dpi_drag::in_size_move;
 pub(crate) use dpi_drag::register_resize_sync;
 pub(crate) use dpi_drag::run_in_paint;
 pub(crate) use dpi_drag::set_modal_tick_demand;
+pub(crate) use dpi_drag::set_pending_surface_resize;
 pub(crate) use dpi_drag::set_resize_sync_active;
 pub(crate) use dpi_drag::take_resize_sync_signal;
 #[cfg(test)]

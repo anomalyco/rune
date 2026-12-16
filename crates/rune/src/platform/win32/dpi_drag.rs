@@ -281,6 +281,7 @@ pub(crate) use crate::window::Win32ResizeSyncSignal as ResizeSyncSignal;
 struct ModalEntry {
     hwnd: usize,
     state: ModalTickState,
+    pending_resize: bool,
 }
 
 struct SyncEntry {
@@ -316,7 +317,7 @@ fn step_hwnd_modal(hwnd: HWND, event: ModalTickEvent) -> Effects<ModalTickEffect
             let mut state = ModalTickState::default();
             let effects = step_modal_tick(&mut state, event);
             if !matches!(event, ModalTickEvent::Destroy) {
-                list.push(ModalEntry { hwnd: key, state });
+                list.push(ModalEntry { hwnd: key, state, pending_resize: false });
             }
             effects
         }
@@ -353,7 +354,11 @@ pub(crate) fn follow_suggested_rect(window: &winit::window::Window) {
     MODAL.with(|list| {
         let mut list = list.borrow_mut();
         if !list.iter().any(|e| e.hwnd == key) {
-            list.push(ModalEntry { hwnd: key, state: ModalTickState::default() });
+            list.push(ModalEntry {
+                hwnd: key,
+                state: ModalTickState::default(),
+                pending_resize: false,
+            });
         }
     });
     if window.set_win32_resize_modal_hook(Some(Rc::new(ResizeModalHook))) {
@@ -370,6 +375,35 @@ pub(crate) fn follow_suggested_rect(window: &winit::window::Window) {
 pub(crate) fn set_modal_tick_demand(hwnd: HWND, demand: ModalDemand) {
     let effects = step_hwnd_modal(hwnd, ModalTickEvent::SetDemand { demand, now: crate::time::now() });
     apply_modal_effects(hwnd, effects);
+}
+
+/// Records whether `hwnd` currently holds a staged surface resize waiting to flush, so
+/// `WM_EXITSIZEMOVE` can issue one internal paint wake if a drag ends before the next compositor
+/// tick flushes it (zero Win32 calls during drags or pure moves).
+pub(crate) fn set_pending_surface_resize(hwnd: HWND, pending: bool) {
+    let key = hwnd.addr();
+    MODAL.with(|list| {
+        let mut list = list.borrow_mut();
+        if let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) {
+            entry.pending_resize = pending;
+        } else if pending {
+            list.push(ModalEntry {
+                hwnd: key,
+                state: ModalTickState::default(),
+                pending_resize: true,
+            });
+        }
+    });
+}
+
+fn take_pending_surface_resize(hwnd: HWND) -> bool {
+    let key = hwnd.addr();
+    MODAL.with(|list| {
+        let mut list = list.borrow_mut();
+        list.iter_mut()
+            .find(|e| e.hwnd == key)
+            .is_some_and(|entry| std::mem::replace(&mut entry.pending_resize, false))
+    })
 }
 
 /// Registers `wake` to fire when `WM_ENTERSIZEMOVE` (inside `WM_SYSCOMMAND(SC_SIZE)`) or
@@ -517,6 +551,7 @@ impl Win32ResizeModalHook for ResizeModalHook {
             }
             WM_EXITSIZEMOVE => {
                 let effects = step_hwnd_modal(hwnd, ModalTickEvent::ExitSizeMove);
+                let flush_pending_resize = take_pending_surface_resize(hwnd);
                 let wake = SYNC.with(|list| {
                     list.borrow_mut().iter_mut().find(|e| e.hwnd == key).map(|entry| {
                         entry.flags.on_exit_size_move();
@@ -524,6 +559,10 @@ impl Win32ResizeModalHook for ResizeModalHook {
                     })
                 });
                 apply_modal_effects(hwnd, effects);
+                // SAFETY: `IsWindow` is a read-only liveness query on a thread-owned HWND.
+                if flush_pending_resize && unsafe { IsWindow(hwnd) } != 0 {
+                    super::paint_wake::request_internal_paint(hwnd);
+                }
                 if let Some(wake) = wake
                     && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
                 {

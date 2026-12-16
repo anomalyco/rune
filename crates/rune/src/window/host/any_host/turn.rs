@@ -115,6 +115,20 @@ impl Host {
             all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
         ))]
         self.sync_poll_pace(now);
+        // Guard: if a staged Windows resize outlived `WM_EXITSIZEMOVE` (for example a dropped
+        // compositor tick), ensure a redraw is queued so `gate_compositor_pace` flushes it.
+        #[cfg(target_os = "windows")]
+        if let Some(w) = self.shown_win()
+            && w.has_pending_surface_resize()
+            && !crate::platform::win32::in_size_move(&w.window)
+            && self.life.uncovered()
+            && !w.minimized()
+            && !w.backing_off(now)
+            && !w.waits_for_slot()
+            && matches!(w.redraw.get(), Redraw::Idle | Redraw::Satisfied)
+        {
+            w.request_redraw();
+        }
         #[cfg(target_os = "windows")]
         self.sync_modal_tick();
     }
