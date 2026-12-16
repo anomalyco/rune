@@ -48,7 +48,12 @@ impl RuntimeCore {
             });
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let has_fx = spec.has_glyph_effects();
-        let text_grad = spec.cold.get().and_then(|c| c.text_gradient.as_deref()).filter(|g| !g.is_empty());
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        let text_grad = if cfg!(feature = "hot") || crate::el::used::text_gradient_used() {
+            spec.cold.get().and_then(|c| c.text_gradient.as_deref()).filter(|g| !g.is_empty())
+        } else {
+            None
+        };
         let has_grad = text_grad.is_some();
         let grad_screen_box = text_grad.map(|_| {
             let w = (leaf.x1 - leaf.x0).max(flow.full_width() * tk).max(1.0);
@@ -604,9 +609,11 @@ impl RuntimeCore {
                 };
                 if clearance <= 0.0 { continue; }
                 let reveal_a = reveal_a * clearance;
+                // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
                 if q.color == 0
                     && override_color.is_none()
                     && let Some(sampler) = &grad_sampler
+                    && (cfg!(feature = "hot") || crate::el::used::text_gradient_used())
                 {
                     if let Some(inst) = gradient::emit_gradient_glyph(
                         q,

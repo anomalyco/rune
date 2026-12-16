@@ -722,7 +722,10 @@ impl Host {
 
 /// Polls any in-flight non-blocking GPU subtree captures and requests a redraw once any complete.
 pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
-    if host.subtree_readbacks.is_empty() {
+    // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+    if (!cfg!(feature = "hot") && !crate::el::used::subtree_capture_used())
+        || host.subtree_readbacks.is_empty()
+    {
         return false;
     }
     let device = host.gpu.as_ref().map(|(g, _)| &g.device);
@@ -738,6 +741,10 @@ pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
 /// Submits any pending `Tx::capture_subtree` requests against the live GPU device/renderer without
 /// blocking the UI thread, waking the host via `WakeEvent::App` when readback completes.
 pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
+    // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+    if !cfg!(feature = "hot") && !crate::el::used::subtree_capture_used() {
+        return;
+    }
     let _ = poll_subtree_captures(host);
     if !host.app.rt().has_pending_subtree_captures() {
         return;
