@@ -30,11 +30,14 @@
 use std::sync::Arc;
 
 use crate::el::Tx;
-use crate::tooling::{AppSpec, Args};
 
 mod active_trim;
 #[cfg(test)]
 mod active_trim_tests;
+mod app_args;
+#[cfg(test)]
+mod app_id_tests;
+mod chrome_spec;
 pub(crate) mod config;
 pub(crate) mod dev_state;
 mod frame_sink;
@@ -51,22 +54,61 @@ pub(crate) mod remote_notification;
 mod remote_notification_tests;
 mod requests;
 mod run;
+mod runtime_init;
 pub(crate) mod saved_state;
 pub(crate) mod service;
 #[cfg(test)]
 mod service_tests;
 mod settle;
+mod spec;
+mod start;
+pub(crate) mod tooling_hooks;
 mod web;
 mod web_island;
 
+pub use app_args::{
+    RELAUNCH_DROPS, extra_args, is_headless, set_app_id, set_extra_args, without_relaunch_drops,
+};
+pub use chrome_spec::Chrome;
+pub use frame_sink::{
+    CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest,
+    GpuFrameSink, capture_color_info, frame_sink_fn,
+};
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
 pub use quit_request::QuitResponse;
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};
 pub use service::ServiceInput;
+pub use spec::{AppSpec, initial_state};
+pub use start::{
+    run, run_windows, run_windows_with, run_windows_with_args, run_windows_with_cpu_first,
+    run_with, try_run_windows_with, try_run_windows_with_args, try_run_windows_with_args_report,
+    try_run_windows_with_cpu_first, try_run_windows_with_report,
+};
 pub use web::{FocusExit, GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
+pub(crate) use app_args::{ExtraArgsGuard, app_id, set_process_extra_args};
+#[cfg(test)]
+use app_args::{app_id_in, set_app_id_in};
+#[cfg(test)]
+pub(crate) use app_args::{extra_args_in, set_extra_args_in};
+#[cfg(test)]
+pub(crate) use runtime_init::runtime_for;
+pub(crate) use runtime_init::runtime_for_configured;
+pub(crate) use spec::{apply_scene, resolve_scene, try_apply_scene, with_scene};
+pub(crate) use start::{RunScope, StartError, die, finish_start, finish_try_start_report, started};
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+pub(crate) use start::exit_process;
+#[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)))]
+pub(crate) use start::WITHOUT_TOOLING;
+#[cfg(all(
+    any(not(target_arch = "wasm32"), feature = "tooling"),
+    any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),
+))]
+pub(crate) use start::WindowFactory;
+#[cfg(test)]
+pub(crate) use start::{finish_try_start, with_process_exit_allowed};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_island::IslandControl;
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -273,9 +315,9 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) settle_ready: Option<settle::SettleReady<S>>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
-    pub(crate) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
+    pub(crate) frame_sink: Option<Box<dyn FrameSink>>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
-    pub(crate) gpu_frame_sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
+    pub(crate) gpu_frame_sink: Option<Box<dyn GpuFrameSink>>,
     #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
     pub(crate) inspect_socket: Option<String>,
     #[cfg(debug_assertions)]
@@ -506,7 +548,7 @@ impl<S: 'static> App<S> {
         }
     }
 
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code))]
     pub(crate) fn has_pending_headless_overlays(&self) -> bool {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { !self.overlays.is_empty() || self.shared.core.has_overlays() }

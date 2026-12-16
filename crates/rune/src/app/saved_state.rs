@@ -753,7 +753,7 @@ impl<S: 'static> crate::App<S> {
         {
             hooks.set_initial(bytes);
         }
-        let runtime = crate::tooling::runtime_for_configured(
+        let runtime = super::runtime_for_configured(
             &spec,
             state,
             viewport,

@@ -339,7 +339,10 @@ impl HeadlessWake {
 /// Enters headless mode for `scope`, engaging process-level lazy handoff entry
 /// (`enter_if_not_yet()` + `ready_signal::run_starts`) strictly before any app factory or
 /// headless session runs so user code never touches storage before Linux `'G'`.
-#[cfg(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))]
+#[cfg(all(
+    any(not(target_arch = "wasm32"), feature = "tooling"),
+    any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),
+))]
 pub(crate) fn enter_headless_scope(scope: RunScope) -> Option<HeadlessScopeGuard> {
     match scope {
         RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
@@ -390,6 +393,57 @@ fn wait_for_profiler() -> Instant {
         std::thread::sleep(wait);
     }
     crate::time::now()
+}
+
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")),
+    any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),
+))]
+pub(super) fn run_headless_app(
+    main: crate::AnyWindowSpec,
+    windows: Vec<crate::AnyWindowSpec>,
+    accessory: bool,
+    multi: bool,
+    args: Args,
+    scope: RunScope,
+) -> Result<Option<&'static HeadlessRun>, StartError> {
+    struct DiscardPrewarmOnExit(bool);
+    impl Drop for DiscardPrewarmOnExit {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::render::discard_prewarm();
+            }
+        }
+    }
+    let headless = enter_headless_scope(scope);
+    if !args.first_pixels {
+        crate::render::discard_prewarm();
+    }
+    let result = (|| -> Result<(), StartError> {
+        let _discard_unclaimed_prewarm = DiscardPrewarmOnExit(args.first_pixels);
+        let _opened = OpenedGuard::new();
+        if multi {
+            return try_headless_multi(main, windows, args, accessory);
+        }
+        let scale = args.scale.unwrap_or(2.0);
+        let script = try_read_script(&args).map_err(StartError::Headless)?;
+        let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
+        crate::window::displays::reset();
+        crate::window::displays::remember(&displays);
+        if args.list_windows {
+            if args.scene.is_some() {
+                list_windows_with_scene(vec![main], &args, scale)?;
+            } else {
+                println!("{}", main.key());
+            }
+            signal_process_headless_ready();
+            return Ok(());
+        }
+        main.headless(args, scale)
+    })();
+    result?;
+    signal_process_headless_ready();
+    Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]

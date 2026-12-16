@@ -162,21 +162,3 @@ impl Args {
             || (self.inspect_socket.is_some() && self.realtime && !self.native)
     }
 }
-
-/// Whether this process runs headless: its arguments ask for an offscreen render, a scripted
-/// run, a trace or a listing rather than a window, as `Args::headless` decides. Parsed from the
-/// process's arguments once, so it answers before `run` (to skip a tray, global shortcuts or
-/// network work in a scripted run, say), with `--help` and a malformed flag handled as `run`
-/// handles them. In a release build without Rune's `tooling` feature, process arguments are not
-/// parsed and this returns `false`. An app that passes `App::args` asks
-/// `Args::parse_from(..).headless()` instead.
-pub fn is_headless() -> bool {
-    static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let headless = *HEADLESS.get_or_init(|| Args::parse_process().headless());
-    if headless {
-        rune_core::headless::set_headless(true);
-        #[cfg(feature = "media")]
-        crate::audio::set_headless_audio(true);
-    }
-    headless
-}
