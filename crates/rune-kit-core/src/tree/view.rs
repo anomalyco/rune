@@ -139,7 +139,7 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             };
             let editing_editor = if r.is_editing() { m.editor() } else { None };
             let mut e = if let (Some(edit_snapshot), Some(kit)) = (editing_editor, edit_kit.as_deref()) {
-                let editor_el = build_inline_editor(edit_snapshot, item.label_str(), &style, kit, edit_hooks.clone());
+                let editor_el = build_inline_editor(&id, edit_snapshot, item.label_str(), &style, kit, edit_hooks.clone());
                 item.build_editing_with_tokens(row_tokens, &r, &style, editor_el).key(r.id)
             } else {
                 item.build_with_tokens(row_tokens, &r, &style).key(r.id)

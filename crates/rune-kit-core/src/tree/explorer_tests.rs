@@ -754,3 +754,100 @@ fn filtered_out_begin_edit_returns_false_and_keeps_keyboard_navigation_responsiv
     rt.frame(0.11);
     assert_eq!(rt.state.files.cursor(), Some("README.md"));
 }
+
+#[test]
+fn switching_begin_edit_to_another_row_ignores_stale_blur_from_previous_editor() {
+    let mut rt = make_rename_rt(false);
+    rt.update(|s, _| assert!(s.files.begin_edit_stem("src/main.rs", "main.rs")));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.files.editing(), Some("src/main.rs"));
+    assert!(rt.state.files.editor().unwrap().focused);
+
+    rt.key(key(Key::Text("draft".into())));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.files.editor().unwrap().text, "draft.rs");
+
+    // Switching directly to another row unmounts the previous focused editor; its blur callback
+    // must not steal, commit, or cancel the newly opened edit.
+    rt.update(|s, _| assert!(s.files.begin_edit_stem("src/lib.rs", "lib.rs")));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.files.editing(), Some("src/lib.rs"));
+    assert!(rt.state.renames.is_empty(), "stale blur from previous editor must not commit rename");
+    assert!(rt.state.cancels.is_empty());
+    assert_eq!(rt.state.files.editor().unwrap().text, "lib.rs");
+    assert!(rt.state.files.editor().unwrap().focused, "new row editor gains focus");
+
+    rt.key(key(Key::Text("mod".into())));
+    rt.key(key(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.files.editing(), None);
+    assert_eq!(rt.state.renames, [("src/lib.rs".into(), "mod.rs".into())]);
+}
+
+#[test]
+fn on_rename_chaining_begin_edit_to_offscreen_virtual_row_reveals_and_focuses_it() {
+    struct ChainApp {
+        files: TreeModel<String>,
+        renames: Vec<(String, String)>,
+    }
+    fn chain_view(s: &ChainApp, _: &mut Cx<ChainApp>) -> El {
+        let k = Kit::neutral(true);
+        col().size(260.0, 200.0).child(
+            Tree::new(|s: &ChainApp| &s.files, |s: &mut ChainApp| &mut s.files, owned_label)
+                .name("Files")
+                .on_rename(|s: &mut ChainApp, id, next, _| {
+                    s.renames.push((id.to_owned(), next.to_owned()));
+                    if id == "r0" {
+                        assert!(s.files.begin_edit("r100", "Row 100"));
+                    }
+                })
+                .build(s, &k)
+                .h(200.0),
+        )
+    }
+    let mut files = TreeModel::new().key("files");
+    for i in 0..120 {
+        files.insert(None, format!("r{i}"), format!("Row {i}"));
+    }
+    let mut rt = Runtime::new(
+        ChainApp { files, renames: Vec::new() },
+        chain_view,
+        (260.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(find_key(&rt, "r100").is_none(), "target row starts virtualized offscreen");
+
+    rt.update(|s, _| assert!(s.files.begin_edit("r0", "Row 0")));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.files.editor().unwrap().focused);
+
+    rt.key(key(Key::Text("First".into())));
+    rt.key(key(Key::Enter));
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.renames, [("r0".into(), "First".into())]);
+    assert_eq!(rt.state.files.editing(), Some("r100"));
+    let target = row_rect(&rt, "r100");
+    assert!(target[1] >= -1.0 && target[1] + target[3] <= 201.0, "chained row {target:?} revealed in viewport");
+    let editor = find_key(&rt, "files-edit").expect("chained inline editor mounted");
+    assert!((editor.rect[1] - target[1]).abs() <= 4.0, "editor aligns with revealed chained row");
+    assert!(rt.state.files.editor().unwrap().focused, "chained inline editor gains focus");
+
+    rt.key(key(Key::Text("Hundred".into())));
+    rt.key(key(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.files.editing(), None);
+    assert_eq!(
+        rt.state.renames,
+        [("r0".into(), "First".into()), ("r100".into(), "Hundred".into())],
+    );
+    assert_eq!(focused_key(&rt).as_deref(), Some("files"));
+}
