@@ -43,6 +43,138 @@ fn report_pass_error(hub: &crate::error_hub::ErrorHub, err: &Dx12Error) {
     }
 }
 
+/// Clamps a scissor rectangle into D3D12's non-negative `i32` range without `u32` addition
+/// overflow or signed wrap-around.
+pub(crate) fn clamp_scissor_rect(x: u32, y: u32, w: u32, h: u32) -> RECT {
+    let max = i32::MAX as u32;
+    RECT {
+        left: x.min(max) as i32,
+        top: y.min(max) as i32,
+        right: x.saturating_add(w).min(max) as i32,
+        bottom: y.saturating_add(h).min(max) as i32,
+    }
+}
+
+fn validate_buffer_slice(
+    kind: &'static str,
+    gpu_va: u64,
+    buffer_size: u64,
+    offset: u64,
+    size: u64,
+) -> Result<(u64, u32), Dx12Error> {
+    if offset.checked_add(size).is_none_or(|end| end > buffer_size) {
+        return Err(Dx12Error::InvalidArgument(format!("{kind} buffer slice exceeds buffer size")));
+    }
+    let addr = gpu_va
+        .checked_add(offset)
+        .ok_or_else(|| Dx12Error::InvalidArgument(format!("{kind} buffer offset overflow")))?;
+    let size_u32 = u32::try_from(size)
+        .map_err(|_| Dx12Error::InvalidArgument(format!("{kind} buffer slice exceeds u32::MAX")))?;
+    Ok((addr, size_u32))
+}
+
+/// Validates a vertex buffer slice bounds, GPU VA addition, and `u32` view byte size.
+pub(crate) fn validate_vertex_slice(
+    gpu_va: u64,
+    buffer_size: u64,
+    offset: u64,
+    size: u64,
+) -> Result<(u64, u32), Dx12Error> {
+    validate_buffer_slice("vertex", gpu_va, buffer_size, offset, size)
+}
+
+/// Validates an index buffer slice alignment (`2` or `4` bytes), bounds, GPU VA addition, and
+/// `u32` view byte size.
+pub(crate) fn validate_index_slice(
+    gpu_va: u64,
+    buffer_size: u64,
+    format: types::IndexFormat,
+    offset: u64,
+    size: u64,
+) -> Result<(u64, u32), Dx12Error> {
+    let align = u64::from(format.byte_size());
+    if offset % align != 0 {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "index buffer offset must be {align}-byte aligned"
+        )));
+    }
+    validate_buffer_slice("index", gpu_va, buffer_size, offset, size)
+}
+
+/// Validates that a query set's count lies in `1..=QUERY_SET_MAX_QUERIES`.
+pub(crate) fn validate_query_set_count(count: u32) -> Result<(), Dx12Error> {
+    if count == 0 || count > types::QUERY_SET_MAX_QUERIES {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "query set count {count} must be in 1..={}",
+            types::QUERY_SET_MAX_QUERIES
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a timestamp write targets a `Timestamp` query set with `query_index < count`.
+pub(crate) fn validate_timestamp_write(
+    ty: types::QueryType,
+    count: u32,
+    query_index: u32,
+) -> Result<(), Dx12Error> {
+    if !matches!(ty, types::QueryType::Timestamp) {
+        return Err(Dx12Error::InvalidArgument(
+            "write_timestamp requires a Timestamp query set".into(),
+        ));
+    }
+    if query_index >= count {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "timestamp query index {query_index} out of range (count {count})"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates `resolve_query_set` range, destination usage/heap/alignment, and checked byte bounds,
+/// returning the number of queries to resolve (`range.end - range.start`).
+pub(crate) fn validate_query_resolve(
+    query_set_count: u32,
+    range: &Range<u32>,
+    dst_usage: types::BufferUsages,
+    dst_heap_type: D3D12_HEAP_TYPE,
+    dst_size: u64,
+    dst_offset: u64,
+) -> Result<u32, Dx12Error> {
+    if range.start > range.end || range.end > query_set_count {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "query resolve range {}..{} out of range (count {query_set_count})",
+            range.start, range.end
+        )));
+    }
+    if !dst_usage.contains(types::BufferUsages::QUERY_RESOLVE) {
+        return Err(Dx12Error::InvalidArgument(
+            "resolve_query_set destination buffer lacks QUERY_RESOLVE usage".into(),
+        ));
+    }
+    if dst_heap_type == D3D12_HEAP_TYPE_UPLOAD {
+        return Err(Dx12Error::InvalidArgument(
+            "resolve_query_set destination buffer cannot reside on an UPLOAD heap".into(),
+        ));
+    }
+    if dst_offset % types::QUERY_RESOLVE_BUFFER_ALIGNMENT != 0 {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "resolve_query_set destination offset {dst_offset} must be {}-byte aligned",
+            types::QUERY_RESOLVE_BUFFER_ALIGNMENT
+        )));
+    }
+    let count = range.end - range.start;
+    let bytes = u64::from(count)
+        .checked_mul(u64::from(types::QUERY_SIZE))
+        .ok_or_else(|| Dx12Error::InvalidArgument("query resolve byte length overflow".into()))?;
+    if dst_offset.checked_add(bytes).is_none_or(|end| end > dst_size) {
+        return Err(Dx12Error::InvalidArgument(
+            "resolve_query_set destination range exceeds buffer size".into(),
+        ));
+    }
+    Ok(count)
+}
+
 fn validate_indirect_range(buffer: &Dx12Buffer, offset: u64, stride: u32) -> Result<(), Dx12Error> {
     if offset % 4 != 0 {
         return Err(Dx12Error::InvalidArgument(
@@ -306,11 +438,14 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Dx12Buffer, offset: u64, size: u64) {
-        let Some(gpu_va) = buffer.gpu_va.checked_add(offset) else {
-            self.encoder.device.error_hub.report_validation("vertex buffer offset overflow");
-            return;
-        };
-        let size_u32 = size.min(u64::from(u32::MAX)) as u32;
+        let (gpu_va, size_u32) =
+            match validate_vertex_slice(buffer.gpu_va, buffer.size(), offset, size) {
+                Ok(v) => v,
+                Err(err) => {
+                    report_pass_error(&self.encoder.device.error_hub, &err);
+                    return;
+                }
+            };
         if let Err(err) = self.encoder.graphics_state.set_vertex_buffer(slot, gpu_va, size_u32) {
             self.encoder.device.error_hub.report_validation(err.to_string());
             return;
@@ -327,13 +462,21 @@ impl<'a> Dx12RenderPass<'a> {
         offset: u64,
         size: u64,
     ) {
+        let (gpu_va, size_u32) =
+            match validate_index_slice(buffer.gpu_va, buffer.size(), format, offset, size) {
+                Ok(v) => v,
+                Err(err) => {
+                    report_pass_error(&self.encoder.device.error_hub, &err);
+                    return;
+                }
+            };
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
         self.encoder.flush_pending_barriers();
         self.encoder.retained.buffers.push(buffer.clone());
         let view = D3D12_INDEX_BUFFER_VIEW {
-            BufferLocation: buffer.gpu_va + offset,
-            SizeInBytes: size as u32,
+            BufferLocation: gpu_va,
+            SizeInBytes: size_u32,
             Format: match format {
                 types::IndexFormat::Uint16 => DXGI_FORMAT_R16_UINT,
                 types::IndexFormat::Uint32 => DXGI_FORMAT_R32_UINT,
@@ -358,12 +501,7 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        let r = RECT {
-            left: x as i32,
-            top: y as i32,
-            right: (x + w) as i32,
-            bottom: (y + h) as i32,
-        };
+        let r = clamp_scissor_rect(x, y, w, h);
         // SAFETY: setting scissor rect on open command list.
         unsafe { self.list().RSSetScissorRects(&[r]) };
     }

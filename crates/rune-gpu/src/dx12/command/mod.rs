@@ -15,6 +15,7 @@ mod pass_state_tests;
 mod state;
 #[cfg(test)]
 mod tests;
+pub(crate) mod validate;
 
 #[cfg(test)]
 pub(crate) use clear::build_cube_array_srv;
@@ -36,6 +37,7 @@ use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr;
+use std::sync::Arc;
 
 use rune_win32::Win32::Foundation::RECT;
 use crate::win_com::{SendCom, d3d12::*};
@@ -77,9 +79,18 @@ pub(crate) struct RetainedResources {
     pub render_pipelines: Vec<Dx12RenderPipeline>,
     pub compute_pipelines: Vec<Dx12ComputePipeline>,
     pub query_sets: Vec<Dx12QuerySet>,
+    pub query_writes: Vec<validate::RecordedQueryWrites>,
     pub raw_resources: Vec<ID3D12Resource>,
     pub upload_slices: Vec<UploadSlice>,
     pub upload_slab_pins: Vec<UploadSlabPin>,
+}
+
+impl RetainedResources {
+    pub(crate) fn commit_query_writes(&self) {
+        for writes in &self.query_writes {
+            writes.commit();
+        }
+    }
 }
 
 pub(crate) struct EncoderPendingMap {
@@ -132,6 +143,7 @@ pub struct Dx12QuerySet {
     pub raw: ID3D12QueryHeap,
     pub ty: types::QueryType,
     pub count: u32,
+    pub(crate) written: Arc<validate::QueryWriteBits>,
 }
 
 impl Dx12QuerySet {
@@ -139,6 +151,7 @@ impl Dx12QuerySet {
         device: &ID3D12Device,
         desc: &types::QuerySetDescriptor<types::Label<'_>>,
     ) -> Result<Self, Dx12Error> {
+        pass::validate_query_set_count(desc.count)?;
         let heap_ty = match desc.ty {
             types::QueryType::Occlusion => D3D12_QUERY_HEAP_TYPE_OCCLUSION,
             types::QueryType::Timestamp => D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
@@ -150,7 +163,12 @@ impl Dx12QuerySet {
             .map_err(|e| Dx12Error::from_win("CreateQueryHeap", &e))?;
         let raw = raw.ok_or_else(|| Dx12Error::OutOfMemory("CreateQueryHeap returned null".into()))?;
         set_debug_name(&raw, desc.label);
-        Ok(Self { raw, ty: desc.ty, count: desc.count })
+        Ok(Self {
+            raw,
+            ty: desc.ty,
+            count: desc.count,
+            written: Arc::new(validate::QueryWriteBits::new(desc.count)),
+        })
     }
 }
 
@@ -192,6 +210,7 @@ pub struct Dx12CommandEncoder {
     local_tex_states: HashMap<usize, RecordedTextureStates>,
     local_buf_states: HashMap<usize, RecordedBufferState>,
     pub(super) local_lazy_init: HashMap<usize, RecordedLazyInit>,
+    local_queries: validate::LocalQueryWrites,
     pub(crate) graphics_state: pass_state::Dx12GraphicsPassState,
     pub(crate) compute_state: pass_state::Dx12ComputePassState,
     pending_maps: Vec<EncoderPendingMap>,
@@ -222,6 +241,7 @@ impl Dx12CommandEncoder {
             local_tex_states: HashMap::new(),
             local_buf_states: HashMap::new(),
             local_lazy_init: HashMap::new(),
+            local_queries: validate::LocalQueryWrites::default(),
             retained: RetainedResources::default(),
             graphics_state: pass_state::Dx12GraphicsPassState::new(),
             compute_state: pass_state::Dx12ComputePassState::new(),
@@ -242,6 +262,12 @@ impl Dx12CommandEncoder {
         self.trim_state
     }
 
+    fn accept_resource_state(&self, target: D3D12_RESOURCE_STATES) -> bool {
+        let Err(err) = validate::validate_resource_state(target) else { return true };
+        self.device.error_hub.report_validation(err.to_string());
+        false
+    }
+
     /// Records a local per-subresource transition without mutating shared `Dx12Texture` state.
     pub fn queue_texture_subresource(
         &mut self,
@@ -249,6 +275,7 @@ impl Dx12CommandEncoder {
         subresource: u32,
         target: D3D12_RESOURCE_STATES,
     ) {
+        if !self.accept_resource_state(target) { return; }
         let idx = subresource as usize;
         let sub_count = texture.subresource_count();
         if idx >= sub_count {
@@ -299,6 +326,7 @@ impl Dx12CommandEncoder {
         view: &Dx12TextureView,
         target: D3D12_RESOURCE_STATES,
     ) {
+        if !self.accept_resource_state(target) { return; }
         let tex = &view.texture;
         let (planes, len) = clear::view_transition_planes(
             tex.format, view.format, view.aspect, tex.plane_slice, tex.plane_count(), target,
@@ -315,6 +343,7 @@ impl Dx12CommandEncoder {
 
     /// Records transitions across all subresources of `texture`.
     pub fn queue_texture_transition(&mut self, texture: &Dx12Texture, target: D3D12_RESOURCE_STATES) {
+        if !self.accept_resource_state(target) { return; }
         for sub in 0..(texture.subresource_count() as u32) {
             self.queue_texture_subresource(texture, sub, target);
         }
@@ -322,6 +351,7 @@ impl Dx12CommandEncoder {
 
     /// Records a local buffer transition without mutating shared `Dx12Buffer` state.
     pub fn queue_buffer_transition(&mut self, buffer: &Dx12Buffer, target: D3D12_RESOURCE_STATES) {
+        if !self.accept_resource_state(target) { return; }
         if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
             return;
         }
@@ -443,10 +473,12 @@ impl Dx12CommandEncoder {
     }
 
     pub fn write_timestamp(&mut self, query_set: &Dx12QuerySet, query_index: u32) -> Result<(), Dx12Error> {
-        self.retained.query_sets.push(query_set.clone());
+        pass::validate_timestamp_write(query_set.ty, query_set.count, query_index)?;
         let list = self.ensure_list()?;
         // SAFETY: `query_set.raw` is a live timestamp query heap kept in `self.retained.query_sets`.
         unsafe { list.EndQuery(&query_set.raw, D3D12_QUERY_TYPE_TIMESTAMP, query_index) };
+        self.retained.query_sets.push(query_set.clone());
+        self.local_queries.record_write(&query_set.written, query_index);
         self.stats.commands += 1;
         Ok(())
     }
@@ -458,6 +490,14 @@ impl Dx12CommandEncoder {
         destination: &Dx12Buffer,
         destination_offset: u64,
     ) -> Result<(), Dx12Error> {
+        let count = pass::validate_query_resolve(
+            query_set.count, &range, destination.usage(), destination.heap_type,
+            destination.size(), destination_offset,
+        )?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.local_queries.validate_written(&query_set.written, &range)?;
         self.queue_buffer_transition(destination, D3D12_RESOURCE_STATE_COPY_DEST);
         self.retained.query_sets.push(query_set.clone());
         self.retained.buffers.push(destination.clone());
@@ -472,7 +512,7 @@ impl Dx12CommandEncoder {
                 &query_set.raw,
                 qtype,
                 range.start,
-                range.end.saturating_sub(range.start),
+                count,
                 &destination.resource,
                 destination_offset,
             );
@@ -513,34 +553,31 @@ impl Dx12CommandEncoder {
         &'a mut self,
         desc: &Dx12RenderPassDescriptor<'_>,
     ) -> Result<Dx12RenderPass<'a>, Dx12Error> {
-        let mut validated_colors = Vec::with_capacity(desc.color_attachments.len());
+        self.begin_render_pass_with_timestamp(desc, None)
+    }
+
+    pub(crate) fn begin_render_pass_with_timestamp<'a>(
+        &'a mut self,
+        desc: &Dx12RenderPassDescriptor<'_>,
+        begin_ts: Option<(&Dx12QuerySet, u32)>,
+    ) -> Result<Dx12RenderPass<'a>, Dx12Error> {
+        let active_len = validate::validate_render_pass_views(desc)?;
+        if let Some((qs, idx)) = begin_ts {
+            pass::validate_timestamp_write(qs.ty, qs.count, idx)?;
+        }
+        let mut validated_colors = Vec::with_capacity(active_len);
         let mut resolves = Vec::new();
         let mut pending_lazy = Vec::new();
         let (mut vp_w, mut vp_h) = (0u32, 0u32);
 
-        for opt_ca in desc.color_attachments {
-            let Some(ca) = opt_ca else { continue };
-            let rtv = ca
-                .view
-                .rtv()
-                .ok_or_else(|| Dx12Error::InvalidArgument("color attachment lacks RTV".into()))?;
+        for ca in desc.color_attachments[..active_len].iter().flatten() {
+            let rtv = ca.view.rtv().expect("validated color attachment RTV");
             init::push_color_attachment_lazy_init(&mut pending_lazy, ca.view, ca.ops);
             if vp_w == 0 {
-                vp_w = (ca.view.texture.size.width >> ca.view.base_mip).max(1);
-                vp_h = (ca.view.texture.size.height >> ca.view.base_mip).max(1);
+                let ext = ca.view.texture.size.mip_level_size(ca.view.base_mip, ca.view.texture.dimension);
+                (vp_w, vp_h) = (ext.width, ext.height);
             }
             if let Some(res_target) = ca.resolve_target {
-                if res_target.rtv().is_none() {
-                    return Err(Dx12Error::InvalidArgument("resolve target lacks RTV".into()));
-                }
-                if ca.view.texture.sample_count <= 1 || res_target.texture.sample_count != 1 {
-                    return Err(Dx12Error::InvalidArgument(
-                        "resolve requires multisampled color view and single-sampled target".into(),
-                    ));
-                }
-                if res_target.format != ca.view.format {
-                    return Err(Dx12Error::InvalidArgument("resolve target format mismatch".into()));
-                }
                 let src_layers = clear::view_layer_range(ca.view);
                 let dst_layers = clear::view_layer_range(res_target);
                 for layer in dst_layers.clone() {
@@ -558,8 +595,7 @@ impl Dx12CommandEncoder {
                     dst: res_target.texture.clone(),
                     dst_mip: res_target.base_mip,
                     dst_base_layer: dst_layers.start,
-                    layer_count: (src_layers.end - src_layers.start)
-                        .min(dst_layers.end - dst_layers.start),
+                    layer_count: src_layers.end - src_layers.start,
                     format: map_texture_format(res_target.format),
                 });
             }
@@ -591,8 +627,15 @@ impl Dx12CommandEncoder {
             None
         };
 
-        let inline_clears = self.prepare_inline_clears(&pending_lazy)?;
-        let _ = self.ensure_list()?;
+        let inline_clears = validate::stage_pass_begin(
+            self,
+            |enc| {
+                let clears = enc.prepare_inline_clears(&pending_lazy)?;
+                let _ = enc.ensure_list()?;
+                Ok(clears)
+            },
+            |enc| begin_ts.map_or(Ok(()), |(qs, idx)| enc.write_timestamp(qs, idx)),
+        )?;
         self.commit_prepared_lazy_init(inline_clears, &pending_lazy);
 
         let mut raw_rtvs = Vec::with_capacity(validated_colors.len());
@@ -704,6 +747,7 @@ impl Dx12CommandEncoder {
             core::mem::take(&mut self.local_buf_states).into_values().collect();
         let lazy_init_ops: Vec<RecordedLazyInit> =
             core::mem::take(&mut self.local_lazy_init).into_values().collect();
+        self.local_queries.drain_into(&mut self.retained.query_writes);
 
         if self.list.is_none() {
             // Return unused allocator to the pool immediately!
