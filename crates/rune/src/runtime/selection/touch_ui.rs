@@ -12,6 +12,7 @@ mod drag;
 
 use super::*;
 use super::selectable::virtual_selection::EndRef;
+use crate::runtime::turn::Turn;
 pub(crate) use cx_tx::{TOUCH_SELECTION, TouchHandleOp, touch_selection_moved};
 pub(in crate::runtime) use drag::HandleDrag;
 
@@ -105,6 +106,34 @@ fn scale_rect(r: [f32; 4], k: f32) -> [f32; 4] {
     [r[0] * k, r[1] * k, r[2] * k, r[3] * k]
 }
 
+/// Maps an unturned view-point caret segment `(x, top, h)` through `turn` into `[x, top, bottom]`,
+/// preserving the exact transformed midpoint so `input_geometry_point` inverts it losslessly
+/// (mirroring `field_lines::transform_caret_rect`).
+fn turn_caret_segment(x: f32, top: f32, h: f32, turn: Option<Turn>, s: f32) -> Option<[f32; 3]> {
+    let Some(t) = turn else { return Some([x, top, top + h]) };
+    if t.is_singular() || !(s.is_finite() && s > 0.0) {
+        return None;
+    }
+    let [h00, h01, h02, h10, h11, h12, h20, h21, h22] = t.hom;
+    let map = |ux: f32, uy: f32| -> Option<[f32; 2]> {
+        let (px, py) = (ux * s, uy * s);
+        let w = h20 * px + h21 * py + h22;
+        if !(w.is_finite() && w > 1e-6) {
+            return None;
+        }
+        let (wx, wy) = (
+            (h00 * px + h01 * py + h02) / (w * s),
+            (h10 * px + h11 * py + h12) / (w * s),
+        );
+        (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+    };
+    let [wx, wy] = map(x, top + h * 0.5)?;
+    let [_, wy0] = map(x, top)?;
+    let [_, wy1] = map(x, top + h)?;
+    let out_h = (wy1 - wy0).abs().max(1.0);
+    Some([wx, wy - out_h * 0.5, wy + out_h * 0.5])
+}
+
 impl RuntimeCore {
     /// Clipped handle anchors and toolbar content rect for the active field or selectable text,
     /// in window points (after zoom). Returns `None` when nothing has a touch-selectable caret or
@@ -138,7 +167,17 @@ impl RuntimeCore {
         let clip = self.node_visible_clip(i, Some(rect));
         let zoom = self.host.zoom.k;
         if let Some(g) = inp.geometry.as_deref() {
-            return self.geometry_field_touch_snapshot(g, inp, spec, (a, b), rect, z, clip, zoom, read_only, secure);
+            let (base_rect, turn) = if valid
+                && let Some(t) = self.turn_of(i)
+                && let Some(&(ub, _)) = self.paint.unturned_drawn.get(i)
+            {
+                (ub, Some(t))
+            } else {
+                (rect, None)
+            };
+            return self.geometry_field_touch_snapshot(
+                g, inp, spec, (a, b), base_rect, z, turn, clip, zoom, read_only, secure,
+            );
         }
         let laid = n.text_layout()?;
         let s = self.env.scale;
@@ -216,6 +255,7 @@ impl RuntimeCore {
         (a, b): (usize, usize),
         rect: [f32; 4],
         z: f32,
+        turn: Option<Turn>,
         clip: [f32; 4],
         zoom: f32,
         read_only: bool,
@@ -224,13 +264,20 @@ impl RuntimeCore {
         use crate::el::TextGeometryLine;
         use crate::text::Affinity;
 
+        let s = self.env.scale;
+        if turn.is_some_and(|t| t.is_singular() || !(s.is_finite() && s > 0.0)) {
+            return None;
+        }
         let content = spec.display_str(Some(inp));
         let len = content.len();
         let line_h = spec.style.line_px();
         let to_anchor = |[gx, gy, gh]: [f32; 3]| -> HandleAnchor {
-            let x = rect[0] + gx * z;
-            let top = rect[1] + gy * z;
-            let bottom = top + if gh > 0.0 { gh } else { line_h } * z;
+            let h = if gh > 0.0 { gh } else { line_h } * z;
+            let Some([x, top, bottom]) =
+                turn_caret_segment(rect[0] + gx * z, rect[1] + gy * z, h, turn, s)
+            else {
+                return HandleAnchor::hidden();
+            };
             let visible = Self::anchor_visible(x, top, bottom, clip);
             HandleAnchor { x: x * zoom, top: top * zoom, bottom: bottom * zoom, visible }
         };
@@ -290,7 +337,16 @@ impl RuntimeCore {
                 let x1 = rect[0] + a_c[0].max(b_c[0]) * z;
                 let top = rect[1] + a_c[1] * z;
                 let bot = top + if a_c[2] > 0.0 { a_c[2] } else { line_h } * z;
-                content_box = union_rect(content_box, intersect([x0, top, x1, bot], clip));
+                if x1 <= x0 || bot <= top {
+                    continue;
+                }
+                let r = match turn {
+                    Some(t) => t.bbox([x0, top, x1, bot].map(|v| v * s)).map(|v| v / s),
+                    None => [x0, top, x1, bot],
+                };
+                if r.iter().all(|v| v.is_finite()) {
+                    content_box = union_rect(content_box, intersect(r, clip));
+                }
             }
         }
         let content_rect = content_box

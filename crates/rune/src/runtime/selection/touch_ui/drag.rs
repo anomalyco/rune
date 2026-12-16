@@ -326,6 +326,7 @@ impl RuntimeCore {
             };
             let at = input_click::unit_at(&e, h, Unit::Char).0;
             let before = (e.anchor, e.focus);
+            let prev_affinity = e.affinity;
             match handle {
                 Handle::Caret => {
                     e.set_caret(at);
@@ -344,7 +345,7 @@ impl RuntimeCore {
                     e.set_selection(fixed, end);
                 }
             }
-            if (e.anchor, e.focus) == before {
+            if (e.anchor, e.focus) == before && e.affinity == prev_affinity {
                 (false, false)
             } else {
                 e.break_history_group();

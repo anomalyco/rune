@@ -233,3 +233,188 @@ fn secure_ancestor_blocks_snapshot_copy_and_mid_drag_disable_releases_handle() {
     assert!(!rt.core().edit.handle_drag.is_active(), "mid-drag disable must release handle");
     assert_eq!(rt.state.edit.range(), (0, 6));
 }
+
+fn soft_wrap_lines() -> Vec<TextGeometryLine> {
+    vec![
+        TextGeometryLine {
+            range: 0..6,
+            rect: [0.0, 0.0, 120.0, 20.0],
+            carets: (0..=6).map(|k| k as f32 * 20.0).collect(),
+        },
+        TextGeometryLine {
+            range: 6..10,
+            rect: [0.0, 24.0, 80.0, 20.0],
+            carets: (0..=4).map(|k| k as f32 * 20.0).collect(),
+        },
+    ]
+}
+
+#[test]
+fn caret_handle_drag_reports_change_on_soft_wrap_affinity_flip() {
+    use crate::runtime::selection::blink::{BlinkEvent, BlinkMode, CaretFingerprint};
+    use crate::text::Affinity;
+
+    fn view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        col().size(240.0, 120.0).child(el().size(240.0, 10.0)).child(
+            text_input(edit, TextStyle::new(14.0, 400.0))
+                .key("geom")
+                .text_geometry(soft_wrap_lines())
+                .on_edit(|e: &mut TextEdit| e)
+                .size(200.0, 80.0),
+        )
+    }
+    let mut edit = TextEdit::new("alpha beta");
+    edit.focused = true;
+    edit.set_caret(6);
+    let mut rt = Runtime::new(edit, view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let i = rt.core().focused_index().unwrap();
+    let node_id = rt.core().tree.nodes[i].id;
+    let rect = rt.core().drawn_box(i);
+    rt.core_mut().tree.nodes[i].set_text_layout(None);
+    assert!(rt.core_mut().touch_handle_grab(Handle::Caret, rect[0], rect[1] + 34.0));
+
+    let arm_blink = |rt: &mut Runtime<TextEdit>| {
+        rt.core_mut().commit.dirty = false;
+        let target = CaretFingerprint::for_input(node_id, &rt.state);
+        let _ = rt.core_mut().edit.caret_blink.step(BlinkEvent::Observe {
+            target,
+            mode: BlinkMode::Pulse { period: 1.0 },
+            now: 0.0,
+        });
+        assert!(rt.core().edit.caret_blink.is_target_node(node_id));
+    };
+
+    arm_blink(&mut rt);
+    assert!(!rt.with_scoped_driver(|core, app| core.touch_handle_drag(app, rect[0], rect[1] + 34.0)));
+    assert_eq!((rt.state.range(), rt.state.affinity), ((6, 6), Affinity::Downstream));
+    assert!(!rt.core().commit.dirty);
+    assert!(rt.core().edit.caret_blink.is_target_node(node_id));
+
+    assert!(rt.with_scoped_driver(|core, app| core.touch_handle_drag(app, rect[0] + 120.0, rect[1] + 10.0)));
+    assert_eq!((rt.state.range(), rt.state.affinity), ((6, 6), Affinity::Upstream));
+    assert!(rt.core().commit.dirty, "affinity flip must mark commit dirty for redraw");
+    assert!(!rt.core().edit.caret_blink.is_target_node(node_id), "affinity flip must call caret_blink.activity()");
+
+    arm_blink(&mut rt);
+    assert!(rt.with_scoped_driver(|core, app| core.touch_handle_drag(app, rect[0], rect[1] + 34.0)));
+    assert_eq!((rt.state.range(), rt.state.affinity), ((6, 6), Affinity::Downstream));
+    assert!(rt.core().commit.dirty);
+    assert!(!rt.core().edit.caret_blink.is_target_node(node_id));
+    rt.core_mut().touch_handle_release();
+}
+
+#[test]
+fn rotated_text_geometry_snapshot_matches_forward_transform() {
+    fn view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        col().size(400.0, 300.0).child(
+            text_input(edit, TextStyle::new(14.0, 400.0))
+                .key("rot")
+                .absolute(100.0, 110.0)
+                .size(200.0, 80.0)
+                .rotate(0.5)
+                .text_geometry(soft_wrap_lines())
+                .on_edit(|e: &mut TextEdit| e),
+        )
+    }
+    let mut edit = TextEdit::new("alpha beta");
+    edit.focused = true;
+    edit.set_caret(2);
+    let mut rt = Runtime::new(edit, view, (400.0, 300.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    let i = rt.core().focused_index().unwrap();
+    let s = rt.core().env.scale;
+    let turn = rt.core().turn_of(i).expect("rotated field must have a Turn");
+    let base = rt.core().paint.unturned_drawn.get(i).copied().expect("unturned box").0;
+    let drawn = rt.core().drawn_box(i);
+    assert!((base[0] - drawn[0]).abs() > 1.0, "rotation must shift drawn AABB from unturned box");
+    rt.core_mut().tree.nodes[i].set_text_layout(None);
+
+    let fwd_pt = |t: crate::runtime::turn::Turn, b0: [f32; 4], gx: f32, gy: f32| {
+        let b = t.bbox([(b0[0] + gx) * s, (b0[1] + gy) * s, (b0[0] + gx) * s, (b0[1] + gy) * s]);
+        [b[0] / s, b[1] / s]
+    };
+    let csnap = rt.core().touch_selection_snapshot().expect("rotated caret snapshot");
+    assert_eq!(csnap.kind, TouchSelectionKind::FieldCaret);
+    assert!(csnap.start.visible);
+    let [ex, ey] = fwd_pt(turn, base, 40.0, 10.0);
+    let seg = turn.bbox([(base[0] + 40.0) * s, base[1] * s, (base[0] + 40.0) * s, (base[1] + 20.0) * s]).map(|v| v / s);
+    assert!((csnap.start.x - ex).abs() < 0.05);
+    assert!(((csnap.start.top + csnap.start.bottom) * 0.5 - ey).abs() < 0.05);
+    assert!((csnap.start.top - seg[1]).abs() < 0.05);
+    assert!((csnap.start.bottom - seg[3]).abs() < 0.05);
+    let inv = rt.core().input_geometry_point(i, csnap.start.x, (csnap.start.top + csnap.start.bottom) * 0.5).unwrap();
+    assert!((inv[0] - 40.0).abs() < 0.1 && (inv[1] - 10.0).abs() < 0.1);
+
+    rt.update(|e, _| e.set_selection(2, 8));
+    rt.frame(0.0);
+    let i = rt.core().focused_index().unwrap();
+    let turn = rt.core().turn_of(i).expect("rotated field turn");
+    let base = rt.core().paint.unturned_drawn.get(i).copied().expect("unturned box").0;
+    rt.core_mut().tree.nodes[i].set_text_layout(None);
+    rt.core_mut().host.zoom.k = 1.5;
+    let rsnap = rt.core().touch_selection_snapshot().expect("zoomed rotated range snapshot");
+    rt.core_mut().host.zoom.k = 1.0;
+    let end = rsnap.end.expect("rotated end anchor");
+    let [end_x, end_y] = fwd_pt(turn, base, 40.0, 34.0);
+    assert!((end.x - end_x * 1.5).abs() < 0.05);
+    assert!(((end.top + end.bottom) * 0.5 - end_y * 1.5).abs() < 0.05);
+    let b0 = turn.bbox([(base[0] + 40.0) * s, base[1] * s, (base[0] + 120.0) * s, (base[1] + 20.0) * s]).map(|v| v / s);
+    let b1 = turn.bbox([base[0] * s, (base[1] + 24.0) * s, (base[0] + 40.0) * s, (base[1] + 44.0) * s]).map(|v| v / s);
+    let exp = [b0[0].min(b1[0]), b0[1].min(b1[1]), b0[2].max(b1[2]), b0[3].max(b1[3])].map(|v| v * 1.5);
+    for k in 0..4 {
+        assert!((rsnap.content_rect[k] - exp[k]).abs() < 0.05, "edge {k}: got {}, exp {}", rsnap.content_rect[k], exp[k]);
+    }
+
+    let [tx, ty] = fwd_pt(turn, base, 60.0, 34.0);
+    assert!(rt.core_mut().touch_handle_grab(Handle::End, end_x, end_y));
+    assert!(rt.with_scoped_driver(|core, app| core.touch_handle_drag(app, tx, ty)));
+    assert_eq!(rt.state.range(), (2, 9));
+    rt.core_mut().touch_handle_release();
+}
+
+#[test]
+fn cx_touch_selection_snapshot_blocks_copy_under_secure_ancestor() {
+    use std::cell::RefCell;
+
+    struct S {
+        edit: TextEdit,
+        secure: bool,
+        seen: RefCell<Option<TouchSelectionSnapshot>>,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        *s.seen.borrow_mut() = cx.touch_selection_snapshot();
+        let inp = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .key("ed")
+            .single_line()
+            .on_edit(|s: &mut S| &mut s.edit)
+            .size(260.0, 32.0);
+        let mut wrap = col().size(280.0, 60.0).child(inp);
+        if s.secure {
+            wrap = wrap.secure();
+        }
+        col().size(300.0, 120.0).child(wrap)
+    }
+    let mut edit = TextEdit::new("secret token");
+    edit.focused = true;
+    edit.set_selection(0, 6);
+    let mut rt = Runtime::new(S { edit, secure: true, seen: RefCell::new(None) }, view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let staged = rt.state.seen.borrow().expect("Cx snapshot under secure ancestor");
+    assert_eq!(staged.kind, TouchSelectionKind::FieldRange);
+    assert!(staged.editable && !staged.can_copy, "Cx snapshot must block can_copy under .secure() ancestor");
+    let live = rt.core().touch_selection_snapshot_in(&rt.core().tree.nodes, None).expect("live snapshot");
+    assert!(!live.can_copy, "live snapshot_in must block can_copy under .secure() ancestor");
+
+    rt.update(|s, _| s.secure = false);
+    rt.frame(0.0);
+    assert!(rt.state.seen.borrow().expect("plain Cx snapshot").can_copy);
+    assert!(rt.core().touch_selection_snapshot_in(&rt.core().tree.nodes, None).unwrap().can_copy);
+
+    rt.update(|s, _| s.secure = true);
+    rt.frame(0.0);
+    assert!(!rt.state.seen.borrow().expect("re-secured Cx snapshot").can_copy);
+}
