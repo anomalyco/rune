@@ -317,6 +317,11 @@ impl RuntimeCore {
     /// without them a pause of 0.1 s ends a gesture. An [`El::on_wheel`] handler under the
     /// pointer hears it first; [`Self::wheel_event`] also passes modifiers and phases.
     pub fn wheel_xy(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
         if dx == 0.0 && dy == 0.0 {
             return;
         }
@@ -349,12 +354,20 @@ impl RuntimeCore {
     pub(in crate::runtime) fn wheel_scroll_for(
         &mut self,
         gesture: Attempt,
-        ev: crate::WheelEvent,
+        mut ev: crate::WheelEvent,
         phased: bool,
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) {
         let (x, y) = (ev.x, ev.y);
+        if !ev.dx.is_finite() { ev.dx = 0.0; }
+        if !ev.dy.is_finite() { ev.dy = 0.0; }
         let (dx, dy) = shift_scroll_delta(ev);
+        let apply_delta = x.is_finite() && y.is_finite() && (dx != 0.0 || dy != 0.0);
+        let deferred_end = (ev.phase != crate::GesturePhase::Ended
+            && gesture == self.scroll.wheel_lock.gesture
+            && !self.wheel_queued(Some(gesture)))
+        .then(|| self.scroll.wheel_lock.ended_state())
+        .flatten();
         let synth_trackpad = self.scroll.trackpad_momentum()
             && !self.scroll.host_trackpad_momentum()
             && phased
@@ -365,7 +378,7 @@ impl RuntimeCore {
             if ev.phase == crate::GesturePhase::Began && self.scroll.trackpad_state().is_pan_idle() {
                 self.trackpad_began(self.now_clock());
             }
-            if dx != 0.0 || dy != 0.0 {
+            if apply_delta {
                 if self.reduced_motion || self.settled {
                     self.cancel_trackpad_pan_clamped();
                     self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
@@ -379,19 +392,21 @@ impl RuntimeCore {
                 }
             }
             if ev.phase == crate::GesturePhase::Ended {
-                if ev.cancelled {
-                    self.trackpad_lost();
-                } else {
-                    self.trackpad_ended(self.now_clock());
-                }
+                if ev.cancelled { self.trackpad_lost(); } else { self.trackpad_ended(self.now_clock()); }
+            } else if let Some((ended_at, cancelled)) = deferred_end {
+                if cancelled { self.trackpad_lost(); } else { self.trackpad_ended(ended_at); }
             }
             return;
         }
-        if dx != 0.0 || dy != 0.0 {
+        if apply_delta {
             self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
         }
-        if phased && self.uses_host_trackpad() && ev.phase == crate::GesturePhase::Ended {
-            self.host_trackpad_ended(self.input_clock(), ev.cancelled, ev.momentum);
+        if phased && self.uses_host_trackpad() {
+            if ev.phase == crate::GesturePhase::Ended {
+                self.host_trackpad_ended(self.input_clock(), ev.cancelled, ev.momentum);
+            } else if let Some((_, cancelled)) = deferred_end {
+                self.host_trackpad_ended(self.input_clock(), cancelled, ev.momentum);
+            }
         }
     }
 
@@ -599,6 +614,7 @@ impl RuntimeCore {
             return;
         };
         let before = st.x.offset;
+        let max = if st.x.max.is_finite() && st.x.max > 0.0 { st.x.max } else { 0.0 };
         if glides {
             let easing = matches!(st.x.motion, XMotion::Wheel(_));
             let mut curve = match st.x.motion {
@@ -606,8 +622,8 @@ impl RuntimeCore {
                 _ => scroll_wheel::WheelEase::still(st.x.offset, curve_cfg),
             };
             curve.follow(st.x.offset);
-            let (base, delta, max) = (curve.target(), st.x.toward(f64::from(dx)), st.x.max);
-            let raw_to = (base + delta).clamp(0.0, max);
+            let (base, delta) = (curve.target(), st.x.toward(f64::from(dx)));
+            let raw_to = if (base + delta).is_finite() { (base + delta).clamp(0.0, max) } else { base.clamp(0.0, max) };
             let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
                 self.snap_step_target(vi, true, base, raw_to, max, delta.signum(), delta != 0.0)
             });
@@ -636,7 +652,8 @@ impl RuntimeCore {
             return;
         }
         let delta = st.x.toward(f64::from(dx));
-        st.x.offset = (st.x.offset + delta).clamp(0.0, st.x.max);
+        let next = st.x.offset + delta;
+        st.x.offset = if next.is_finite() { next.clamp(0.0, max) } else if before.is_finite() { before.clamp(0.0, max) } else { 0.0 };
         let moved = st.x.offset != before;
         let interrupted_motion = !matches!(st.x.motion, XMotion::Rest);
         if moved || interrupted_motion {
@@ -687,6 +704,11 @@ impl RuntimeCore {
     /// right and down), which the runtime decays, on the axis [`Self::wheel_xy`] would pick
     /// for it. [`Self::fling`] is the vertical one.
     pub fn fling_xy(&mut self, x: f32, y: f32, vx: f32, vy: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let vx = scroll_fling::sanitize_fling_velocity(vx);
+        let vy = scroll_fling::sanitize_fling_velocity(vy);
         if vx.abs() <= vy.abs() || self.scroll_at_axis(x, y, true).is_none() {
             self.fling(x, y, vy);
             return;

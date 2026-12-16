@@ -597,3 +597,304 @@ fn clamp_bounds_rebased_bezier_is_strictly_monotonic_without_overshoot() {
     assert!(ease.done(), "rebased ease must settle");
     assert_eq!(ease.value(), 380.0);
 }
+
+#[test]
+fn wheel_ease_and_grid_helpers_resist_nan_inf_and_negative_bounds_without_looping() {
+    assert_eq!(device_pixel(10.3, 2.0), 10.5);
+    assert_eq!(device_pixel(f64::NAN, 2.0), 0.0);
+    assert_eq!(device_pixel(f64::INFINITY, 2.0), 0.0);
+    assert_eq!(device_pixel(10.3, 0.0), 10.3);
+    assert_eq!(device_pixel(10.3, -2.0), 10.3);
+    assert_eq!(device_pixel(10.3, f64::NAN), 10.3);
+    assert_eq!(device_pixel(10.3, f64::INFINITY), 10.3);
+    assert_eq!(device_pixel(1e308, 2.0), 1e308);
+
+    // Non-positive or non-finite scales must not snap an interior offset to `max`.
+    assert_eq!(on_grid_or_end(10.0, 100.0, 0.0), 10.0);
+    assert_eq!(on_grid_or_end(10.0, 100.0, -2.0), 10.0);
+    assert_eq!(on_grid_or_end(10.0, 100.0, f64::NAN), 10.0);
+    assert_eq!(on_grid_or_end(10.0, 100.0, f64::INFINITY), 10.0);
+    assert_eq!(on_grid_or_end(10.0, -50.0, 1.0), 0.0);
+    assert_eq!(on_grid_or_end(10.0, f64::NAN, 1.0), 0.0);
+    assert_eq!(on_grid_or_end(f64::NAN, 100.0, 1.0), 0.0);
+    assert_eq!(on_grid_or_end(99.8, 100.0, 2.0), 100.0);
+
+    assert_eq!(duration(f64::NAN, 1.0), 0.0);
+    assert_eq!(duration(f64::INFINITY, 1.0), 0.0);
+    assert_eq!(duration(f64::NEG_INFINITY, 1.0), 0.0);
+    assert!(duration(120.0, f64::NAN).is_finite() && duration(120.0, 0.0) > 0.0);
+    assert!(duration(120.0, f64::INFINITY).is_finite() && duration(120.0, -1.0) > 0.0);
+
+    for curve in [WheelCurve::Chromium, WheelCurve::FastStart] {
+        for bad_at in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let rest = WheelEase::still(bad_at, curve);
+            assert!(rest.done() && rest.value() == 0.0 && rest.target() == 0.0);
+        }
+        let bad_to = WheelEase::new(100.0, f64::NAN, 1.0, curve);
+        assert!(bad_to.done() && bad_to.value() == 100.0 && bad_to.target() == 100.0);
+
+        let overflow = WheelEase::new(-1e308, 1e308, 1.0, curve);
+        assert!(overflow.done() && overflow.value().is_finite());
+
+        let mut bad_from = WheelEase::new(f64::NAN, 120.0, 0.0, curve);
+        for _ in 0..240 {
+            bad_from.advance(DT_60, false);
+            assert!(bad_from.value().is_finite());
+            if bad_from.done() {
+                break;
+            }
+        }
+        assert!(bad_from.done() && bad_from.value() == 120.0);
+
+        // Only +INFINITY fast-lands; NaN, zero, negative, and -INFINITY dt are ignored.
+        let mut ease = WheelEase::new(0.0, 200.0, 1.0, curve);
+        ease.advance(DT_60, false);
+        ease.advance(DT_60, false);
+        let before = ease.value();
+        assert!(!ease.done() && before.is_finite());
+        for bad_dt in [f64::NAN, 0.0, -DT_60, f64::NEG_INFINITY] {
+            ease.advance(bad_dt, false);
+            assert!(!ease.done(), "{curve:?}: dt={bad_dt} must not fast-land");
+            assert_eq!(ease.value(), before, "{curve:?}: dt={bad_dt} must not poison state");
+        }
+        ease.follow(f64::NAN);
+        ease.applied(f64::INFINITY);
+        assert_eq!(ease.value(), before);
+        assert!(ease.retarget(f64::NAN, 1.0));
+        assert_eq!(ease.target(), 200.0);
+
+        ease.advance(f64::INFINITY, false);
+        assert!(ease.done() && ease.value() == 200.0);
+
+        let mut bounded = WheelEase::new(50.0, 250.0, 1.0, curve);
+        bounded.advance(DT_60, false);
+        bounded.clamp_bounds(0.0, -20.0, f64::NAN);
+        assert!(bounded.done() && bounded.value() == 0.0 && bounded.target() == 0.0);
+        bounded.clamp_bounds(f64::NAN, f64::INFINITY, -1.0);
+        assert!(bounded.done() && bounded.value().is_finite());
+    }
+
+    let mut tp = super::super::trackpad::State::Idle;
+    for (delta, now) in [(f32::NAN, 0.0), (f32::INFINITY, 0.0), (12.0, f64::NAN)] {
+        let fx = super::super::trackpad::step(
+            &mut tp,
+            super::super::trackpad::Event::Delta {
+                id: rune_motion::NodeId(1),
+                horizontal: false,
+                delta,
+                now,
+            },
+        );
+        assert!(fx.into_iter().next().is_none());
+    }
+    assert!(tp.is_pan_idle());
+}
+
+#[test]
+fn fling_xy_and_wheel_xy_sanitize_non_finite_inputs_and_delegate_valid_axis() {
+    use crate::GesturePhase;
+
+    fn board(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col().key("vp").size(200.0, 200.0).scroll_xy().child(el().size(2000.0, 2000.0)),
+        )
+    }
+
+    let mut rt = Runtime::new((), board, (200.0, 200.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_wheel_glide(false);
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+    let vp_id = rt.tree.nodes.iter().find(|n| n.named("vp")).expect("missing vp").id;
+
+    // Non-finite coordinates and wholly non-finite deltas are ignored.
+    rt.wheel_xy(f32::NAN, 100.0, -40.0, -40.0);
+    rt.wheel_xy(100.0, f32::INFINITY, -40.0, -40.0);
+    rt.wheel_xy(100.0, 100.0, f32::NAN, f32::NEG_INFINITY);
+    assert_eq!(scroll_offset(&rt, "vp"), (0.0, 0.0));
+
+    // A non-finite axis zeroes out while the valid axis still scrolls.
+    rt.wheel_xy(100.0, 100.0, f32::NAN, -40.0);
+    assert_eq!(scroll_offset(&rt, "vp"), (40.0, 0.0));
+    rt.frame(0.2);
+    rt.wheel_xy(100.0, 100.0, -30.0, f32::INFINITY);
+    assert_eq!(scroll_offset(&rt, "vp"), (40.0, 30.0));
+
+    // Non-finite host trackpad deltas leave offsets finite and untouched.
+    rt.set_trackpad_momentum(true);
+    rt.core_mut().set_host_trackpad_momentum(true);
+    rt.wheel_event(
+        WheelEvent::new(f32::NAN, f32::INFINITY)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Moved)
+            .precise(true),
+    );
+    assert_eq!(scroll_offset(&rt, "vp"), (40.0, 30.0));
+    rt.set_trackpad_momentum(false);
+
+    // Non-finite fling coordinates are ignored.
+    rt.frame(0.2);
+    rt.fling_xy(f32::NAN, 100.0, -800.0, -800.0);
+    rt.fling_xy(100.0, f32::NEG_INFINITY, -800.0, -800.0);
+    assert_eq!(scroll_offset(&rt, "vp"), (40.0, 30.0));
+
+    // NaN vx sanitizes to 0.0 and delegates valid vy to vertical fling instead of poisoning x.
+    rt.fling_xy(100.0, 100.0, f32::NAN, -600.0);
+    for _ in 0..30 {
+        rt.frame(DT_60);
+    }
+    let (y_after, x_after) = scroll_offset(&rt, "vp");
+    assert!(y_after > 40.0 && y_after.is_finite(), "expected vertical fling from vy, got {y_after}");
+    assert_eq!(x_after, 30.0, "NaN vx must not move horizontal axis");
+
+    // Infinite velocities sanitize to 0.0 without looping; huge finite vx clamps to MAX_FLING_VEL.
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 30.0, 40.0));
+    rt.frame(0.0);
+    rt.fling_xy(100.0, 100.0, f32::INFINITY, f32::NEG_INFINITY);
+    assert_eq!(rt.scroll.scrolls[&vp_id].x.motion, crate::runtime::XMotion::Rest);
+    rt.frame(DT_60);
+    assert_eq!(scroll_offset(&rt, "vp"), (40.0, 30.0));
+
+    rt.fling_xy(100.0, 100.0, -1e30, 0.0);
+    match rt.scroll.scrolls[&vp_id].x.motion {
+        crate::runtime::XMotion::Momentum(v) => {
+            assert!(v.is_finite() && v != 0.0 && v.abs() <= 8000.0, "expected capped speed, got {v}");
+        }
+        other => panic!("expected XMotion::Momentum after huge finite vx, got {other:?}"),
+    }
+    for _ in 0..600 {
+        if !rt.frame(DT_60) {
+            break;
+        }
+    }
+    let (yf, xf) = scroll_offset(&rt, "vp");
+    assert!(yf.is_finite() && xf.is_finite() && xf > 30.0);
+    assert_eq!(rt.scroll.scrolls[&vp_id].x.motion, crate::runtime::XMotion::Rest);
+}
+
+#[test]
+fn queued_on_wheel_followed_by_standalone_wheel_ended_settles_trackpad_and_keeps_cancel_sticky() {
+    use crate::GesturePhase;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("list")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .on_wheel(|_: &mut (), _, _| false)
+                .child(el().w_full().h(2000.0)),
+        )
+    }
+
+    let make_rt = |host: bool| {
+        let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_trackpad_momentum(true);
+        if host {
+            rt.core_mut().set_host_trackpad_momentum(true);
+        }
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 100.0);
+        rt
+    };
+
+    // 1. Synthesized trackpad: queued Began delta + standalone wheel_ended() settles pan and coasts.
+    let mut rt = make_rt(false);
+    rt.frame(DT_60);
+    rt.wheel_event(
+        WheelEvent::new(0.0, -80.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    assert!(rt.has_pending_input(), "on_wheel must queue Began delta");
+    rt.wheel_ended();
+    assert!(matches!(rt.scroll.wheel_lock.ended_state(), Some((_, false))));
+    // Non-finite `now` in wheel_delta is ignored and does not disturb ended_state.
+    assert!(!rt.core_mut().scroll.wheel_delta(
+        f64::NAN,
+        f32::NAN,
+        f32::INFINITY,
+        crate::Mods::default(),
+        None,
+    ));
+    rt.frame(DT_60);
+    assert!(
+        rt.scroll.trackpad_state().is_pan_idle(),
+        "synthesized trackpad must not remain Panning after deferred standalone wheel_ended"
+    );
+    for _ in 0..300 {
+        if !rt.frame(DT_60) {
+            break;
+        }
+    }
+    assert!(scroll_offset(&rt, "list").0 > 80.0, "normal deferred end should coast past 80 pt");
+
+    // 2. Cancelled end stays sticky without refreshing `at`, and stops synthesized pan with no coast.
+    let mut rt = make_rt(false);
+    rt.frame(DT_60);
+    rt.wheel_event(
+        WheelEvent::new(0.0, -80.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    rt.core_mut().wheel_cancelled();
+    let (cancel_at, cancelled) =
+        rt.scroll.wheel_lock.ended_state().expect("cancelled ended_state");
+    assert!(cancelled);
+    rt.core_mut().clock += 0.25;
+    rt.wheel_ended();
+    assert_eq!(rt.scroll.wheel_lock.ended_state(), Some((cancel_at, true)));
+    rt.frame(DT_60);
+    assert!(rt.scroll.trackpad_state().is_pan_idle());
+    assert!(!rt.core().has_active_trackpad_scroll());
+    rt.frame(DT_60);
+    assert_eq!(scroll_offset(&rt, "list").0, 80.0, "cancelled deferred end must not coast");
+
+    // 3. Normal end upgraded to cancelled also preserves the original end timestamp.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -40.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    rt.wheel_ended();
+    let (end_at, was_cancelled) = rt.scroll.wheel_lock.ended_state().expect("ended_state");
+    assert!(!was_cancelled);
+    rt.core_mut().clock += 0.1;
+    rt.core_mut().wheel_cancelled();
+    assert_eq!(rt.scroll.wheel_lock.ended_state(), Some((end_at, true)));
+
+    // 4. Host trackpad: deferred standalone wheel_ended rebounds overscroll and cancel returns Idle.
+    let mut host_rt = make_rt(true);
+    host_rt.frame(DT_60);
+    host_rt.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    host_rt.wheel_ended();
+    host_rt.frame(DT_60);
+    for _ in 0..240 {
+        if !host_rt.frame(DT_60) {
+            break;
+        }
+    }
+    assert_eq!(scroll_offset(&host_rt, "list").0, 0.0, "host trackpad stretch must rebound to 0");
+
+    let mut host_cancel = make_rt(true);
+    host_cancel.frame(DT_60);
+    host_cancel.wheel_event(
+        WheelEvent::new(0.0, -40.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    host_cancel.core_mut().wheel_cancelled();
+    host_cancel.frame(DT_60);
+    assert!(!host_cancel.scroll.trackpad_state().is_active());
+    assert_eq!(scroll_offset(&host_cancel, "list").0, 40.0);
+}

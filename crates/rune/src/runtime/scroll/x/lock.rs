@@ -494,6 +494,11 @@ impl WheelLock {
         pending: Option<Attempt>,
         allow_flip: bool,
     ) -> bool {
+        if !now.is_finite() {
+            return false;
+        }
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
         let phased = self.phase.phased();
         let idle = if phased { PHASED_IDLE } else { WHEEL_IDLE };
         let flipped = allow_flip
@@ -621,17 +626,29 @@ impl WheelLock {
 
     /// The platform ended (or cancelled) the gesture at `now`, keeping the phase it had.
     pub(super) fn ended_at(&mut self, now: f64, cancelled: bool) {
+        if let WheelPhase::Ended { cancelled: prev, .. } = &mut self.phase {
+            *prev |= cancelled;
+            return;
+        }
         let from = match self.phase {
             WheelPhase::Unphased { .. } => GestureKind::Unphased,
             WheelPhase::Phased { .. } => GestureKind::Phased,
             WheelPhase::Momentum { .. } => GestureKind::Momentum,
-            WheelPhase::Ended { from, .. } => from,
+            WheelPhase::Ended { .. } => unreachable!(),
         };
         self.phase = WheelPhase::Ended {
             at: now,
             from,
             cancelled,
         };
+    }
+
+    /// Timestamp and cancellation flag when the gesture is currently ended.
+    pub(in crate::runtime::scroll) fn ended_state(&self) -> Option<(f64, bool)> {
+        match self.phase {
+            WheelPhase::Ended { at, cancelled, .. } => Some((at, cancelled)),
+            _ => None,
+        }
     }
 
     /// Restarts an unphased gesture at `now` with `mods` (e.g. a discrete perpendicular notch
