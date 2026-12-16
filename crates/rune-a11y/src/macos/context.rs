@@ -133,6 +133,38 @@ impl Context {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DESTROY_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_destroy_hook<R>(hook: impl FnMut() + 'static, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Box<dyn FnMut()>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DESTROY_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = DESTROY_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+fn invoke_destroy_hook() {
+    let hook = DESTROY_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook();
+        DESTROY_HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         let platform_nodes = self.platform_nodes.borrow();
@@ -145,6 +177,8 @@ impl Drop for Context {
                     NSAccessibilityUIElementDestroyedNotification,
                 );
             }
+            #[cfg(test)]
+            invoke_destroy_hook();
         }
     }
 }

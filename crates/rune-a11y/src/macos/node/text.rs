@@ -23,8 +23,8 @@ pub(crate) fn from_ns_range<'a>(node: &'a NodeRef<'a>, ns_range: NSRange) -> Opt
     let pos = node.text_position_from_global_utf16_index(ns_range.location)?;
     let mut range = pos.to_degenerate_range();
     if ns_range.length > 0 {
-        let end =
-            node.text_position_from_global_utf16_index(ns_range.location + ns_range.length)?;
+        let end_index = ns_range.location.checked_add(ns_range.length)?;
+        let end = node.text_position_from_global_utf16_index(end_index)?;
         range.set_end(end);
     }
     Some(range)

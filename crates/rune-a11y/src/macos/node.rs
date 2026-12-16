@@ -302,32 +302,26 @@ impl PlatformNode {
         let Some(value) = value else {
             return;
         };
-        if is_kind_of(value, rune_objc::class!(NSString)) {
-            // SAFETY: Verified above via `isKindOfClass:` that `value` is an `NSString`.
-            let s = unsafe { NSString::read_ptr(ptr::from_ref(value)) };
-            let _ = self.resolve_action(|node, tree| {
-                let (target_node, target_tree) = tree.locate_node(node.id())?;
-                Some(ActionRequest {
-                    action: Action::SetValue,
-                    target_tree,
-                    target_node,
-                    data: Some(ActionData::Value(s.into())),
-                })
-            });
-        } else if is_kind_of(value, rune_objc::class!(NSNumber)) {
-            // SAFETY: Verified above via `isKindOfClass:` that `value` is an `NSNumber`.
-            let number = unsafe { &*ptr::from_ref(value).cast::<NSNumber>() };
-            let n = number.double_value();
-            let _ = self.resolve_action(|node, tree| {
-                let (target_node, target_tree) = tree.locate_node(node.id())?;
-                Some(ActionRequest {
-                    action: Action::SetValue,
-                    target_tree,
-                    target_node,
-                    data: Some(ActionData::NumericValue(n)),
-                })
-            });
-        }
+        let _ = self.resolve_action(|node, tree| {
+            let data = if is_kind_of(value, rune_objc::class!(NSString)) {
+                // SAFETY: Verified above via `isKindOfClass:` that `value` is an `NSString`.
+                let s = unsafe { NSString::read_ptr(ptr::from_ref(value)) };
+                ActionData::Value(s.into())
+            } else if is_kind_of(value, rune_objc::class!(NSNumber)) {
+                // SAFETY: Verified above via `isKindOfClass:` that `value` is an `NSNumber`.
+                let number = unsafe { &*ptr::from_ref(value).cast::<NSNumber>() };
+                ActionData::NumericValue(number.double_value())
+            } else {
+                return None;
+            };
+            let (target_node, target_tree) = tree.locate_node(node.id())?;
+            Some(ActionRequest {
+                action: Action::SetValue,
+                target_tree,
+                target_node,
+                data: Some(data),
+            })
+        });
     }
 
     pub(super) fn min_value(&self) -> Option<Retained<NSNumber>> {
@@ -714,8 +708,8 @@ impl PlatformNode {
     }
 
     /// Resolves an [`ActionRequest`] under the tree read lock, drops the guard, and dispatches
-    /// the action callback lock-free so re-entrant handlers reading [`crate::SharedA11yTree`]
-    /// cannot deadlock.
+    /// the action callback lock-free inside `catch_unwind` so re-entrant handlers mutating
+    /// [`crate::SharedA11yTree`] cannot deadlock and panics cannot unwind across Objective-C FFI.
     pub(super) fn resolve_action<F>(&self, f: F) -> bool
     where
         F: FnOnce(&NodeRef<'_>, &A11yTree) -> Option<ActionRequest>,
@@ -728,8 +722,10 @@ impl PlatformNode {
         else {
             return false;
         };
-        context.do_action(request);
-        true
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            context.do_action(request);
+        }))
+        .is_ok()
     }
 
     fn children_internal(&self) -> Option<Retained<NSArray>> {
