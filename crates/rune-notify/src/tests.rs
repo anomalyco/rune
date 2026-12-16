@@ -180,38 +180,39 @@ fn non_windows_set_click_retention_is_noop() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_notification_setting_maps_to_permission() {
-    use ::windows::UI::Notifications::NotificationSetting;
-    assert_eq!(windows::permission_from_setting(NotificationSetting::Enabled), Permission::Allowed);
-    assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledForApplication), Permission::Denied);
-    assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledForUser), Permission::Denied);
-    assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledByGroupPolicy), Permission::Denied);
-    assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledByManifest), Permission::Denied);
+    use windows::NotificationSetting;
+    assert_eq!(windows::permission_from_setting(NotificationSetting::ENABLED), Permission::Allowed);
+    assert_eq!(windows::permission_from_setting(NotificationSetting::DISABLED_FOR_APPLICATION), Permission::Denied);
+    assert_eq!(windows::permission_from_setting(NotificationSetting::DISABLED_FOR_USER), Permission::Denied);
+    assert_eq!(windows::permission_from_setting(NotificationSetting::DISABLED_BY_GROUP_POLICY), Permission::Denied);
+    assert_eq!(windows::permission_from_setting(NotificationSetting::DISABLED_BY_MANIFEST), Permission::Denied);
     assert_eq!(windows::permission_from_setting(NotificationSetting(99)), Permission::Unavailable);
 }
 
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_setting_error_maps_error_not_found_to_allowed() {
-    use ::windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND};
-    use ::windows::core::HRESULT;
+    use rune_core::com::HResult;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND};
 
     assert_eq!(
-        windows::permission_from_setting_error(HRESULT::from_win32(ERROR_NOT_FOUND.0)),
+        windows::permission_from_setting_error(HResult::from_win32(ERROR_NOT_FOUND)),
         Permission::Allowed
     );
     assert_eq!(
-        windows::permission_from_setting_error(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)),
+        windows::permission_from_setting_error(HResult::from_win32(ERROR_FILE_NOT_FOUND)),
         Permission::Unavailable
     );
-    assert_eq!(windows::permission_from_setting_error(E_ACCESSDENIED), Permission::Unavailable);
-    assert_eq!(windows::permission_from_setting_error(E_FAIL), Permission::Unavailable);
+    assert_eq!(windows::permission_from_setting_error(HResult::E_ACCESSDENIED), Permission::Unavailable);
+    assert_eq!(windows::permission_from_setting_error(HResult::E_FAIL), Permission::Unavailable);
 }
 
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
-    use ::windows::Win32::Foundation::{S_FALSE, S_OK};
-    use ::windows::Win32::System::Com::{
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
     };
 
@@ -224,7 +225,7 @@ fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
         // immediately below.
         unsafe {
             assert_eq!(
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED),
+                CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32),
                 S_OK,
                 "dropping guard on a fresh thread must balance RoUninitialize"
             );
@@ -238,7 +239,7 @@ fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
     std::thread::spawn(|| {
         // SAFETY: dedicated thread with no prior COM init; every successful call is balanced below.
         unsafe {
-            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_OK);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32), S_OK);
         }
         {
             let guard = windows::enter_winrt_apartment().expect("MTA thread increments refcount");
@@ -246,10 +247,10 @@ fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
         }
         // SAFETY: verifies the outer MTA reference remains alive (S_FALSE) and no extra ref leaked.
         unsafe {
-            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_FALSE);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32), S_FALSE);
             CoUninitialize();
             CoUninitialize();
-            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32), S_OK);
             CoUninitialize();
         }
     })
@@ -260,7 +261,7 @@ fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
     std::thread::spawn(|| {
         // SAFETY: dedicated thread with no prior COM init; every successful call is balanced below.
         unsafe {
-            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32), S_OK);
         }
         {
             let guard = windows::enter_winrt_apartment().expect("STA thread reuses existing apartment");
@@ -268,10 +269,10 @@ fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
         }
         // SAFETY: verifies STA was neither uninitialized nor leaked on RPC_E_CHANGED_MODE.
         unsafe {
-            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32), S_FALSE);
             CoUninitialize();
             CoUninitialize();
-            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_OK);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32), S_OK);
             CoUninitialize();
         }
     })
@@ -282,14 +283,13 @@ fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_mta_worker_isolates_caller_sta_and_uninitialized_threads() {
-    use ::windows::Win32::Foundation::{S_FALSE, S_OK};
-    use ::windows::Win32::System::Com::{
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
     };
 
     // 1. Fresh uninitialized thread (like startup before WebView2/wry OLE/STA init):
-    // dispatching WinRT work to the dedicated MTA worker must NOT initialize MTA on the calling
-    // thread, leaving it free to enter STA cleanly.
     let worker_tid_1 = std::thread::spawn(|| {
         let caller_tid = std::thread::current().id();
         let worker_tid = windows::run_in_winrt_mta(move || {
@@ -299,7 +299,7 @@ fn windows_mta_worker_isolates_caller_sta_and_uninitialized_threads() {
             // and immediately balances the temporary reference.
             unsafe {
                 assert_eq!(
-                    CoInitializeEx(None, COINIT_MULTITHREADED),
+                    CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32),
                     S_FALSE,
                     "dedicated WinRT worker thread must hold a live MTA apartment"
                 );
@@ -313,7 +313,7 @@ fn windows_mta_worker_isolates_caller_sta_and_uninitialized_threads() {
         // STA/OLE consumers can initialize STA cleanly (`S_OK`).
         unsafe {
             assert_eq!(
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED),
+                CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32),
                 S_OK,
                 "caller thread must not have been forced into MTA"
             );
@@ -330,7 +330,7 @@ fn windows_mta_worker_isolates_caller_sta_and_uninitialized_threads() {
         let caller_tid = std::thread::current().id();
         // SAFETY: dedicated thread with no prior COM init; balanced below.
         unsafe {
-            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32), S_OK);
         }
         let worker_tid = windows::run_in_winrt_mta(move || {
             let tid = std::thread::current().id();
@@ -342,10 +342,10 @@ fn windows_mta_worker_isolates_caller_sta_and_uninitialized_threads() {
         // SAFETY: verifies the caller's STA apartment is still active (`S_FALSE`) and has no
         // leaked reference after balancing both STA refs.
         unsafe {
-            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32), S_FALSE);
             CoUninitialize();
             CoUninitialize();
-            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_OK);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32), S_OK);
             CoUninitialize();
         }
         worker_tid
@@ -362,30 +362,25 @@ fn windows_mta_worker_isolates_caller_sta_and_uninitialized_threads() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_mta_worker_keeps_retained_winrt_toast_objects_valid_across_calls() {
-    use ::windows::Data::Xml::Dom::XmlDocument;
-    use ::windows::Foundation::TypedEventHandler;
-    use ::windows::UI::Notifications::ToastNotification;
-    use ::windows::Win32::Foundation::{S_FALSE, S_OK};
-    use ::windows::Win32::System::Com::{
+    use rune_core::com::{ComPtr, ComResult};
+    use std::ptr;
+    use windows::IToastNotification;
+    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
     };
-    use ::windows::core::{HSTRING, IInspectable, Ref};
 
-    // Create and retain a real WinRT `ToastNotification` (plus `Activated` token) from an
-    // ephemeral uninitialized thread, mimicking `POSTED` retaining a toast after `post()`
-    // returns.
     let (toast, token) = std::thread::spawn(|| {
-        windows::run_in_winrt_mta(|| -> ::windows::core::Result<(ToastNotification, i64)> {
-            let doc = XmlDocument::new()?;
-            doc.LoadXml(&HSTRING::from(
+        windows::run_in_winrt_mta(|| -> ComResult<(ComPtr<IToastNotification>, i64)> {
+            let doc = windows::new_xml_document()?;
+            windows::load_xml(
+                &doc,
                 "<toast><visual><binding template=\"ToastGeneric\"><text>Hello</text></binding></visual></toast>",
-            ))?;
-            let toast = ToastNotification::CreateToastNotification(&doc)?;
-            toast.SetTag(&HSTRING::from("retained-tag"))?;
-            toast.SetGroup(&HSTRING::from("rune"))?;
-            let token = toast.Activated(&TypedEventHandler::new(
-                move |_sender: Ref<ToastNotification>, _args: Ref<IInspectable>| Ok(()),
-            ))?;
+            )?;
+            let toast = windows::create_toast_notification(&doc)?;
+            windows::set_toast_tag(&toast, "retained-tag")?;
+            windows::set_toast_group(&toast, "rune")?;
+            let token = windows::on_toast_activated(&toast, move |_args| Ok(()))?;
             Ok((toast, token))
         })
         .expect("WinRT MTA worker must execute")
@@ -394,23 +389,18 @@ fn windows_mta_worker_keeps_retained_winrt_toast_objects_valid_across_calls() {
     .join()
     .expect("producer thread panicked");
 
-    // After the producer thread exits, a separate STA thread inspects, detaches, and drops the
-    // retained `ToastNotification` through the same live MTA without tearing down COM or
-    // perturbing its STA apartment.
     std::thread::spawn(move || {
         // SAFETY: dedicated thread entering STA; balanced below.
         unsafe {
-            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32), S_OK);
         }
-        let (tag, group) = windows::run_in_winrt_mta(
-            move || -> ::windows::core::Result<(String, String)> {
-                let tag = toast.Tag()?.to_string_lossy();
-                let group = toast.Group()?.to_string_lossy();
-                toast.RemoveActivated(token)?;
-                drop(toast);
-                Ok((tag, group))
-            },
-        )
+        let (tag, group) = windows::run_in_winrt_mta(move || -> ComResult<(String, String)> {
+            let tag = windows::toast_tag(&toast)?;
+            let group = windows::toast_group(&toast)?;
+            windows::remove_toast_activated(&toast, token)?;
+            drop(toast);
+            Ok((tag, group))
+        })
         .expect("WinRT MTA worker must execute")
         .expect("retained ToastNotification must remain valid across calls");
         assert_eq!(tag, "retained-tag");
@@ -418,7 +408,7 @@ fn windows_mta_worker_keeps_retained_winrt_toast_objects_valid_across_calls() {
 
         // SAFETY: verifies STA remains active (`S_FALSE`) and balances both refs cleanly.
         unsafe {
-            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            assert_eq!(CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32), S_FALSE);
             CoUninitialize();
             CoUninitialize();
         }

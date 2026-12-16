@@ -116,26 +116,26 @@ mod live {
     }
 
     fn read_reg_snapshot(
-        key: &windows_registry::Key,
+        key: &rune_core::win_reg::RegKey,
         name: &str,
     ) -> Result<Option<RegValueSnapshot>, UrlSchemeError> {
         match key.get_value(name) {
             Ok(value) => Ok(Some(RegValueSnapshot {
-                ty: u32::from(value.ty()),
-                bytes: value.to_vec(),
+                ty: value.ty(),
+                bytes: value.bytes,
             })),
-            Err(e) if is_reg_not_found(e.code().0) => Ok(None),
+            Err(e) if is_reg_not_found(e.code()) => Ok(None),
             Err(e) => Err(failed(name, e)),
         }
     }
 
     fn read_subkey_default_snapshot(
-        parent: &windows_registry::Key,
+        parent: &rune_core::win_reg::RegKey,
         subkey: &str,
     ) -> Result<Option<RegValueSnapshot>, UrlSchemeError> {
         let sub = match parent.open(subkey) {
             Ok(sub) => sub,
-            Err(e) if is_reg_not_found(e.code().0) => return Ok(None),
+            Err(e) if is_reg_not_found(e.code()) => return Ok(None),
             Err(e) => return Err(failed(subkey, e)),
         };
         read_reg_snapshot(&sub, "")
@@ -143,9 +143,9 @@ mod live {
 
     fn snapshot_hkcu(scheme: &str) -> Result<WindowsHkcuSnapshot, UrlSchemeError> {
         let path = format!("Software\\Classes\\{scheme}");
-        let key = match windows_registry::CURRENT_USER.open(&path) {
+        let key = match rune_core::win_reg::CURRENT_USER.open(&path) {
             Ok(key) => key,
-            Err(e) if is_reg_not_found(e.code().0) => return Ok(WindowsHkcuSnapshot::Absent),
+            Err(e) if is_reg_not_found(e.code()) => return Ok(WindowsHkcuSnapshot::Absent),
             Err(e) => return Err(failed(&path, e)),
         };
         Ok(WindowsHkcuSnapshot::Present {
@@ -157,7 +157,7 @@ mod live {
     }
 
     fn read_handler_from_key(
-        root: &windows_registry::Key,
+        root: &rune_core::win_reg::RegKey,
         subkey_path: &str,
         id_label: String,
         scheme: &str,
@@ -165,23 +165,23 @@ mod live {
     ) -> Result<Option<UrlSchemeHandler>, UrlSchemeError> {
         let key = match root.open(subkey_path) {
             Ok(k) => k,
-            Err(e) if is_reg_not_found(e.code().0) => return Ok(None),
+            Err(e) if is_reg_not_found(e.code()) => return Ok(None),
             Err(e) => return Err(failed(subkey_path, e)),
         };
         // Windows requires a `URL Protocol` value on a URI scheme class key.
         match key.get_value("URL Protocol") {
             Ok(_) => {}
-            Err(e) if is_reg_not_found(e.code().0) => return Ok(None),
+            Err(e) if is_reg_not_found(e.code()) => return Ok(None),
             Err(e) => return Err(failed("URL Protocol", e)),
         }
         let cmd_key = match key.open("shell\\open\\command") {
             Ok(k) => k,
-            Err(e) if is_reg_not_found(e.code().0) => return Ok(None),
+            Err(e) if is_reg_not_found(e.code()) => return Ok(None),
             Err(e) => return Err(failed("shell\\open\\command", e)),
         };
         let cmd = match cmd_key.get_string("") {
             Ok(s) => s,
-            Err(e) if is_reg_not_found(e.code().0) => return Ok(None),
+            Err(e) if is_reg_not_found(e.code()) => return Ok(None),
             Err(e) => return Err(failed("shell\\open\\command", e)),
         };
         let Some(exe) = parse_windows_command_exe(&cmd) else { return Ok(None) };
@@ -196,7 +196,7 @@ mod live {
         let can_claim = current_exe.is_some();
         let hkcu_sub = format!("Software\\Classes\\{scheme}");
         let handler = match read_handler_from_key(
-            windows_registry::CURRENT_USER,
+            &rune_core::win_reg::CURRENT_USER,
             &hkcu_sub,
             format!("HKCU\\{hkcu_sub}"),
             scheme,
@@ -204,7 +204,7 @@ mod live {
         )? {
             Some(h) => Some(h),
             None => read_handler_from_key(
-                windows_registry::CLASSES_ROOT,
+                &rune_core::win_reg::CLASSES_ROOT,
                 scheme,
                 format!("HKCR\\{scheme}"),
                 scheme,
@@ -223,15 +223,15 @@ mod live {
                 "executable path cannot be represented in the Windows registry".into(),
             ));
         }
-        let classes = windows_registry::CURRENT_USER
-            .create(format!("Software\\Classes\\{scheme}"))
+        let classes = rune_core::win_reg::CURRENT_USER
+            .create(&format!("Software\\Classes\\{scheme}"))
             .map_err(|e| failed(scheme, e))?;
-        classes.set_string("", format!("URL:{scheme}")).map_err(|e| failed(scheme, e))?;
+        classes.set_string("", &format!("URL:{scheme}")).map_err(|e| failed(scheme, e))?;
         classes.set_string("URL Protocol", "").map_err(|e| failed("URL Protocol", e))?;
         let set = |path: &str, value: String| {
             classes
                 .create(path)
-                .and_then(|k| k.set_string("", value))
+                .and_then(|k| k.set_string("", &value))
                 .map_err(|e| failed(path, e))
         };
         set("DefaultIcon", format!("\"{exe}\",0"))?;
@@ -239,24 +239,19 @@ mod live {
         Ok(())
     }
 
-    fn key_is_empty(key: &windows_registry::Key) -> Result<bool, UrlSchemeError> {
-        let has_keys = key.keys().map_err(|e| failed("enumerate keys", e))?.next().is_some();
-        if has_keys {
-            return Ok(false);
-        }
-        let has_vals = key.values().map_err(|e| failed("enumerate values", e))?.next().is_some();
-        Ok(!has_vals)
+    fn key_is_empty(key: &rune_core::win_reg::RegKey) -> Result<bool, UrlSchemeError> {
+        key.is_empty().map_err(|e| failed("query key", e))
     }
 
     /// Deletes a subkey only if it has neither child keys nor values, so unrelated keys/values
     /// written by other tools or users are never wiped.
     fn remove_key_if_empty(
-        parent: &windows_registry::Key,
+        parent: &rune_core::win_reg::RegKey,
         subkey: &str,
     ) -> Result<(), UrlSchemeError> {
         let sub = match parent.open(subkey) {
             Ok(k) => k,
-            Err(e) if is_reg_not_found(e.code().0) => return Ok(()),
+            Err(e) if is_reg_not_found(e.code()) => return Ok(()),
             Err(e) => return Err(failed(subkey, e)),
         };
         let empty = key_is_empty(&sub)?;
@@ -264,7 +259,7 @@ mod live {
         if empty {
             match parent.remove_tree(subkey) {
                 Ok(()) => {}
-                Err(e) if is_reg_not_found(e.code().0) => {}
+                Err(e) if is_reg_not_found(e.code()) => {}
                 Err(e) => return Err(failed(subkey, e)),
             }
         }
@@ -272,17 +267,17 @@ mod live {
     }
 
     fn restore_value(
-        key: &windows_registry::Key,
+        key: &rune_core::win_reg::RegKey,
         name: &str,
         snap: Option<&RegValueSnapshot>,
     ) -> Result<(), UrlSchemeError> {
         match snap {
             Some(v) => key
-                .set_bytes(name, windows_registry::Type::from(v.ty), &v.bytes)
+                .set_bytes(name, v.ty, &v.bytes)
                 .map_err(|e| failed(name, e)),
             None => match key.remove_value(name) {
                 Ok(()) => Ok(()),
-                Err(e) if is_reg_not_found(e.code().0) => Ok(()),
+                Err(e) if is_reg_not_found(e.code()) => Ok(()),
                 Err(e) => Err(failed(name, e)),
             },
         }
@@ -291,7 +286,7 @@ mod live {
     /// Restores a subkey's default value (`""`), or deletes ONLY the default value and prunes
     /// empty ancestor subkeys bottom-up without wiping unrelated values or sibling keys.
     fn restore_subkey_default(
-        parent: &windows_registry::Key,
+        parent: &rune_core::win_reg::RegKey,
         subkey_chain: &[&str],
         snap: Option<&RegValueSnapshot>,
     ) -> Result<(), UrlSchemeError> {
@@ -299,17 +294,17 @@ mod live {
         match snap {
             Some(v) => {
                 let sub = parent.create(&full).map_err(|e| failed(&full, e))?;
-                sub.set_bytes("", windows_registry::Type::from(v.ty), &v.bytes)
+                sub.set_bytes("", v.ty, &v.bytes)
                     .map_err(|e| failed(&full, e))
             }
             None => {
-                match parent.options().read().write().open(&full) {
+                match parent.open_rw(&full) {
                     Ok(sub) => match sub.remove_value("") {
                         Ok(()) => {}
-                        Err(e) if is_reg_not_found(e.code().0) => {}
+                        Err(e) if is_reg_not_found(e.code()) => {}
                         Err(e) => return Err(failed(&full, e)),
                     },
-                    Err(e) if is_reg_not_found(e.code().0) => return Ok(()),
+                    Err(e) if is_reg_not_found(e.code()) => return Ok(()),
                     Err(e) => return Err(failed(&full, e)),
                 }
                 for depth in (1..=subkey_chain.len()).rev() {
@@ -345,23 +340,23 @@ mod live {
         let hkcu_sub = format!("Software\\Classes\\{scheme}");
         match snapshot {
             WindowsHkcuSnapshot::Absent => {
-                match windows_registry::CURRENT_USER.options().read().write().open(&hkcu_sub) {
+                match rune_core::win_reg::CURRENT_USER.open_rw(&hkcu_sub) {
                     Ok(classes) => {
                         restore_value(&classes, "", None)?;
                         restore_value(&classes, "URL Protocol", None)?;
                         restore_subkey_default(&classes, &["DefaultIcon"], None)?;
                         restore_subkey_default(&classes, &["shell", "open", "command"], None)?;
                     }
-                    Err(e) if is_reg_not_found(e.code().0) => {
+                    Err(e) if is_reg_not_found(e.code()) => {
                         return Ok(UrlSchemeRestore::Restored);
                     }
                     Err(e) => return Err(failed(&hkcu_sub, e)),
                 }
-                remove_key_if_empty(windows_registry::CURRENT_USER, &hkcu_sub)?;
+                remove_key_if_empty(&rune_core::win_reg::CURRENT_USER, &hkcu_sub)?;
                 Ok(UrlSchemeRestore::Restored)
             }
             WindowsHkcuSnapshot::Present { def, proto, icon, cmd } => {
-                let classes = windows_registry::CURRENT_USER
+                let classes = rune_core::win_reg::CURRENT_USER
                     .create(&hkcu_sub)
                     .map_err(|e| failed(&hkcu_sub, e))?;
                 restore_value(&classes, "", def.as_ref())?;
@@ -380,6 +375,7 @@ mod live {
             rune_core::task::spawn("rune url scheme", move || answer.send(write_registry(&scheme)));
         if let Err(e) = spawned {
             reply.send(Err(UrlSchemeError::Failed(format!("thread: {e}"))));
+
         }
     }
 

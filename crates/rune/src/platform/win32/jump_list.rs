@@ -5,21 +5,28 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashSet;
+use std::os::windows::ffi::OsStrExt;
+use std::ptr;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::PROPERTYKEY;
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
-use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-use windows::Win32::UI::Shell::{DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, ShellLink};
-use windows::core::{HSTRING, Interface};
+use rune_core::com::{ComInterface, ComPtr, ComResult, Guid, PropVariant, co_create};
+use rune_core::text::encode_wide_nul;
+use windows_sys::Win32::Foundation::PROPERTYKEY;
+use windows_sys::Win32::System::Com::CLSCTX_INPROC_SERVER;
 
+use super::win_com::shell::{
+    CLSID_DESTINATION_LIST, CLSID_ENUMERABLE_OBJECT_COLLECTION, CLSID_SHELL_LINK,
+    ICustomDestinationList, IObjectArray, IObjectCollection, IPropertyStore, IShellLinkW,
+};
+use super::win_com::{ComGuard, take_out_ptr};
 use crate::jump_list::{JumpItem, JumpList};
 
 /// `PKEY_Title`: an entry's title (a shell link's own name is its target's).
-const TITLE: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9), pid: 2 };
+const TITLE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: Guid::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9).to_sys(),
+    pid: 2,
+};
 
 struct Worker {
     to: Sender<JumpList>,
@@ -42,10 +49,10 @@ pub(crate) fn set(list: JumpList) {
 }
 
 fn run(from: Receiver<JumpList>) {
-    // SAFETY: this thread's own single-threaded apartment, for the shell's objects.
-    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() { return; }
-    let Some(exe) = std::env::current_exe().ok() else { return };
-    let exe = HSTRING::from(exe.as_os_str());
+    // Declare apartment guard first so `CoUninitialize` runs after every COM call finishes.
+    let Ok(_com) = ComGuard::enter_sta() else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     while let Ok(mut list) = from.recv() {
         // Only the newest of lists sent meanwhile.
         while let Ok(newer) = from.try_recv() { list = newer; }
@@ -58,67 +65,98 @@ fn run(from: Receiver<JumpList>) {
     }
 }
 
-unsafe fn commit(list: &JumpList, exe: &HSTRING) -> windows::core::Result<usize> {
+unsafe fn commit(list: &JumpList, exe: &[u16]) -> ComResult<usize> {
     // SAFETY: shell COM calls in this thread's apartment, on objects made here.
     unsafe {
-        let dest: ICustomDestinationList = CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
+        let dest: ComPtr<ICustomDestinationList> =
+            co_create(&CLSID_DESTINATION_LIST, CLSCTX_INPROC_SERVER)?;
         let mut slots = 0u32;
-        let removed: IObjectArray = dest.BeginList(&mut slots)?;
+        let mut removed_raw = ptr::null_mut();
+        let removed: ComPtr<IObjectArray> = take_out_ptr(
+            (dest.vtbl().BeginList)(dest.as_raw(), &mut slots, &IObjectArray::IID, &mut removed_raw),
+            removed_raw,
+        )?;
         let removed = removed_arguments(&removed);
         let mut n = 0;
         if !list.tasks.is_empty() {
             let tasks = collection(&list.tasks, list.lead.as_deref(), exe, &HashSet::new())?;
-            dest.AddUserTasks(&tasks)?;
+            (dest.vtbl().AddUserTasks)(dest.as_raw(), tasks.as_raw()).ok()?;
             n += list.tasks.len();
         }
         for (name, items) in &list.categories {
             let kept_count = items.iter().filter(|i| !removed.contains(&i.argument)).count();
             if kept_count == 0 { continue; }
             let entries = collection(items, list.lead.as_deref(), exe, &removed)?;
+            let name_w = encode_wide_nul(name);
             // A category the person removed entries from, or that policy hides, is skipped.
-            if dest.AppendCategory(&HSTRING::from(name.as_str()), &entries).is_ok() { n += kept_count; }
+            if (dest.vtbl().AppendCategory)(dest.as_raw(), name_w.as_ptr(), entries.as_raw()).is_ok() {
+                n += kept_count;
+            }
         }
-        dest.CommitList()?;
+        (dest.vtbl().CommitList)(dest.as_raw()).ok()?;
         Ok(n)
     }
 }
 
 /// The arguments of the entries the person removed: Windows refuses a list that adds them back.
-unsafe fn removed_arguments(removed: &IObjectArray) -> HashSet<String> {
+unsafe fn removed_arguments(removed: &ComPtr<IObjectArray>) -> HashSet<String> {
     // SAFETY: reads the shell's array of links.
     unsafe {
-        let count = removed.GetCount().unwrap_or(0);
-        (0..count).filter_map(|i| {
-            let link: IShellLinkW = removed.GetAt(i).ok()?;
-            let mut buf = [0u16; 2048];
-            link.GetArguments(&mut buf).ok()?;
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(last_argument(&String::from_utf16_lossy(&buf[..len])))
-        }).collect()
+        let mut count = 0u32;
+        if (removed.vtbl().GetCount)(removed.as_raw(), &mut count).is_err() {
+            return HashSet::new();
+        }
+        (0..count)
+            .filter_map(|i| {
+                let mut raw = ptr::null_mut();
+                let link: ComPtr<IShellLinkW> = take_out_ptr(
+                    (removed.vtbl().GetAt)(removed.as_raw(), i, &IShellLinkW::IID, &mut raw),
+                    raw,
+                )
+                .ok()?;
+                let mut buf = [0u16; 2048];
+                (link.vtbl().GetArguments)(link.as_raw(), buf.as_mut_ptr(), buf.len() as i32)
+                    .ok()
+                    .ok()?;
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                Some(last_argument(&String::from_utf16_lossy(&buf[..len])))
+            })
+            .collect()
     }
 }
 
-unsafe fn collection(items: &[JumpItem], lead: Option<&str>, exe: &HSTRING, removed: &HashSet<String>) -> windows::core::Result<IObjectArray> {
+unsafe fn collection(
+    items: &[JumpItem],
+    lead: Option<&str>,
+    exe: &[u16],
+    removed: &HashSet<String>,
+) -> ComResult<ComPtr<IObjectArray>> {
     use std::fmt::Write as _;
     // SAFETY: shell COM calls on objects made here.
     unsafe {
-        let all: IObjectCollection = CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
+        let all: ComPtr<IObjectCollection> =
+            co_create(&CLSID_ENUMERABLE_OBJECT_COLLECTION, CLSCTX_INPROC_SERVER)?;
         let mut arguments = String::new();
         for item in items.iter().filter(|i| !removed.contains(&i.argument)) {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(exe)?;
+            let link: ComPtr<IShellLinkW> = co_create(&CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER)?;
+            (link.vtbl().SetPath)(link.as_raw(), exe.as_ptr()).ok()?;
             arguments.clear();
             match lead {
                 Some(lead) => { write!(arguments, "\"{lead}\" \"{}\"", item.argument).ok(); }
                 None => { write!(arguments, "\"{}\"", item.argument).ok(); }
             }
-            link.SetArguments(&HSTRING::from(arguments.as_str()))?;
-            link.SetIconLocation(exe, 0)?;
-            if !item.description.is_empty() { link.SetDescription(&HSTRING::from(item.description.as_str()))?; }
-            let props: IPropertyStore = link.cast()?;
-            props.SetValue(&TITLE, &PROPVARIANT::from(item.title.as_str()))?;
-            props.Commit()?;
-            all.AddObject(&link)?;
+            let args_w = encode_wide_nul(&arguments);
+            (link.vtbl().SetArguments)(link.as_raw(), args_w.as_ptr()).ok()?;
+            (link.vtbl().SetIconLocation)(link.as_raw(), exe.as_ptr(), 0).ok()?;
+            if !item.description.is_empty() {
+                let desc_w = encode_wide_nul(&item.description);
+                (link.vtbl().SetDescription)(link.as_raw(), desc_w.as_ptr()).ok()?;
+            }
+            let props: ComPtr<IPropertyStore> = link.cast()?;
+            let title = PropVariant::from_wide(&item.title)?;
+            (props.vtbl().SetValue)(props.as_raw(), &TITLE, title.as_raw_ptr()).ok()?;
+            (props.vtbl().Commit)(props.as_raw()).ok()?;
+            (all.vtbl().AddObject)(all.as_raw(), link.as_raw()).ok()?;
         }
         all.cast()
     }

@@ -8,13 +8,14 @@
 #[cfg(test)]
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{HWND as ComHwnd, RPC_E_CHANGED_MODE};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, CoUninitialize,
+use rune_core::com::{ComPtr, co_create};
+use windows_sys::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+use windows_sys::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+    CoUninitialize,
 };
-use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
-use windows_sys::Win32::Foundation::HWND;
+
+use super::win_com::shell::{CLSID_TASKBAR_LIST, ITaskbarList};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
@@ -103,8 +104,8 @@ pub(crate) enum ComInitOutcome {
 }
 
 /// Classifies a `CoInitializeEx` `HRESULT` according to COM's `CoUninitialize` balancing contract.
-pub(crate) fn classify_com_init(hr: windows::core::HRESULT) -> ComInitOutcome {
-    if hr.is_ok() {
+pub(crate) fn classify_com_init(hr: i32) -> ComInitOutcome {
+    if hr >= 0 {
         ComInitOutcome::InitializedNeedsUninit
     } else if hr == RPC_E_CHANGED_MODE {
         ComInitOutcome::AlreadyInitializedOtherMode
@@ -129,35 +130,37 @@ pub(crate) trait TaskbarListSeam {
 struct RealTaskbarListSeam;
 
 impl TaskbarListSeam for RealTaskbarListSeam {
-    type List = ITaskbarList;
+    type List = ComPtr<ITaskbarList>;
 
     fn com_init(&mut self) -> ComInitOutcome {
         // SAFETY: initializes COM STA on this thread (or detects an existing apartment) with
         // `COINIT_DISABLE_OLE1DDE` so no legacy DDE window is created.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let hr = unsafe {
+            CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32)
+        };
         classify_com_init(hr)
     }
 
     fn create_list(&mut self) -> Option<Self::List> {
         // SAFETY: COM was initialized (or already active) on this thread; `TaskbarList` is an
         // in-process shell COM class implementing `ITaskbarList`.
-        unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok() }
+        unsafe { co_create(&CLSID_TASKBAR_LIST, CLSCTX_INPROC_SERVER).ok() }
     }
 
     fn hr_init(&mut self, list: &Self::List) -> bool {
         // SAFETY: `list` is a live `ITaskbarList` COM pointer on this thread; `HrInit` is
         // required by the `ITaskbarList` contract before `DeleteTab` or `AddTab`.
-        unsafe { list.HrInit().is_ok() }
+        unsafe { (list.vtbl().HrInit)(list.as_raw()).is_ok() }
     }
 
     fn delete_tab(&mut self, list: &Self::List, hwnd: HWND) -> bool {
         // SAFETY: `list` was initialized with `HrInit` and `hwnd` is a non-null top-level window.
-        unsafe { list.DeleteTab(ComHwnd(hwnd)).is_ok() }
+        unsafe { (list.vtbl().DeleteTab)(list.as_raw(), hwnd).is_ok() }
     }
 
     fn add_tab(&mut self, list: &Self::List, hwnd: HWND) -> bool {
         // SAFETY: `list` was initialized with `HrInit` and `hwnd` is a non-null top-level window.
-        unsafe { list.AddTab(ComHwnd(hwnd)).is_ok() }
+        unsafe { (list.vtbl().AddTab)(list.as_raw(), hwnd).is_ok() }
     }
 
     fn drop_list(&mut self, list: Self::List) {

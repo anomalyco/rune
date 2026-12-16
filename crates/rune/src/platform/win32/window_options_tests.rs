@@ -1,5 +1,5 @@
-use windows::Win32::Foundation::{E_FAIL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::Foundation::{E_FAIL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GWL_EXSTYLE, GetWindowDisplayAffinity, GetWindowLongPtrW, IsWindowVisible,
@@ -321,8 +321,8 @@ fn set_hwnd_skip_taskbar_tolerates_already_initialized_mta_thread() {
         // SAFETY: dedicated thread with no prior COM initialization; balanced by `CoUninitialize`
         // below after `HiddenHwnd` drops.
         #[allow(unsafe_code)]
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        assert!(hr.is_ok(), "MTA CoInitializeEx should succeed on a fresh thread: {hr:?}");
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+        assert!(hr >= 0, "MTA CoInitializeEx should succeed on a fresh thread: 0x{:08X}", hr as u32);
         {
             let win = HiddenHwnd::new(WS_EX_APPWINDOW);
             let before = win.ex_style();
@@ -336,7 +336,7 @@ fn set_hwnd_skip_taskbar_tolerates_already_initialized_mta_thread() {
         // SAFETY: pairs with the initial MTA `CoInitializeEx` above.
         #[allow(unsafe_code)]
         unsafe {
-            let still_mta = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let still_mta = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
             assert_eq!(
                 still_mta, S_FALSE,
                 "set_hwnd_skip_taskbar must not call CoUninitialize on RPC_E_CHANGED_MODE"

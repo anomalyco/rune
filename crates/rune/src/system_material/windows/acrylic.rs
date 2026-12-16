@@ -378,36 +378,27 @@ fn set_lum(c: [f32; 3], target_l: f32) -> [f32; 3] {
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
 #[allow(unsafe_code)]
 pub(crate) mod winrt_graph {
-    use std::cell::RefCell;
+    use std::ptr;
 
-    use windows::Foundation::{IPropertyValue, PropertyValue};
-    use windows::Graphics::Effects::{
-        IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
+    use rune_core::com::{ComPtr, HResult};
+
+    use super::{AcrylicRecipe, D2D1_BLEND_MODE_COLOR_VALUE, D2D1_BLEND_MODE_LUMINOSITY_VALUE};
+    use crate::platform::win32::win_com::composition::{
+        ICompositionBackdropBrush, ICompositionEffectBrush, ICompositionEffectFactory, ICompositor,
+        LOAD_STATUS_PENDING, LOAD_STATUS_SUCCESS, close_closable, create_effect_source_param,
+        set_effect_source_param,
     };
-    use windows::UI::Composition::{
-        CompositionBackdropBrush, CompositionEffectBrush, CompositionEffectFactoryLoadStatus,
-        CompositionEffectSourceParameter, Compositor,
-    };
-    use windows::Win32::Foundation::E_INVALIDARG;
-    use windows::Win32::Graphics::Direct2D::Common::{
-        D2D1_BLEND_MODE_COLOR, D2D1_BLEND_MODE_LUMINOSITY,
-        D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED,
-    };
-    use windows::Win32::Graphics::Direct2D::{
-        CLSID_D2D1Blend, CLSID_D2D1ColorMatrix, CLSID_D2D1Flood, D2D1_BLEND_PROP_MODE,
-        D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
-        D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_FLOOD_PROP_COLOR,
-    };
-    use windows::Win32::System::WinRT::Graphics::Direct2D::{
-        GRAPHICS_EFFECT_PROPERTY_MAPPING,
-        GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
+    use crate::platform::win32::win_com::d2d_effect::{
+        CLSID_D2D1_BLEND, CLSID_D2D1_COLOR_MATRIX, CLSID_D2D1_FLOOD, D2D1_BLEND_PROP_MODE,
+        D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
+        D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
+        D2D1_FLOOD_PROP_COLOR, D2dEffectCom, EffectProp,
         GRAPHICS_EFFECT_PROPERTY_MAPPING_COLOR_TO_VECTOR4,
-        GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT, IGraphicsEffectD2D1Interop,
-        IGraphicsEffectD2D1Interop_Impl,
+        GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
+        GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT, IGraphicsEffectSource, prop_value_bool,
+        prop_value_f32_array, prop_value_u32,
     };
-    use windows::core::{Error, GUID, HSTRING, Interface, PCWSTR, Result as WinResult, implement};
-
-    use super::AcrylicRecipe;
+    use crate::platform::win32::win_com::take_out_ptr;
 
     const BACKDROP_PARAM: &str = "Backdrop";
     const LUMINOSITY_NODE: &str = "LuminosityColor";
@@ -416,265 +407,158 @@ pub(crate) mod winrt_graph {
     /// `what` failed with `e`, as one message; outlined off the brush-building path.
     #[cold]
     #[inline(never)]
-    fn com_err(what: &str, e: Error) -> String {
+    fn com_err(what: &str, e: HResult) -> String {
         format!("{what}: {e}")
-    }
-
-    struct EffectProp {
-        name: &'static str,
-        d2d_index: u32,
-        mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING,
-        value: IPropertyValue,
-    }
-
-    /// Minimal COM implementation of documented `IGraphicsEffect`, `IGraphicsEffectSource`, and
-    /// `IGraphicsEffectD2D1Interop` (`windows.graphics.effects.interop.h`) for describing D2D1
-    /// effect graphs directly to `Windows.UI.Composition::Compositor::CreateEffectFactory` with
-    /// zero Win2D dependency.
-    #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
-    struct D2dEffect {
-        name: RefCell<HSTRING>,
-        effect_id: GUID,
-        properties: Vec<EffectProp>,
-        sources: Vec<IGraphicsEffectSource>,
-    }
-
-    impl D2dEffect {
-        fn into_effect(self) -> IGraphicsEffect {
-            self.into()
-        }
-
-        fn into_source(self) -> IGraphicsEffectSource {
-            self.into()
-        }
-    }
-
-    impl IGraphicsEffectSource_Impl for D2dEffect_Impl {}
-
-    impl IGraphicsEffect_Impl for D2dEffect_Impl {
-        fn Name(&self) -> WinResult<HSTRING> {
-            Ok(self.name.borrow().clone())
-        }
-
-        fn SetName(&self, name: &HSTRING) -> WinResult<()> {
-            *self.name.borrow_mut() = name.clone();
-            Ok(())
-        }
-    }
-
-    impl IGraphicsEffectD2D1Interop_Impl for D2dEffect_Impl {
-        fn GetEffectId(&self) -> WinResult<GUID> {
-            Ok(self.effect_id)
-        }
-
-        fn GetNamedPropertyMapping(
-            &self,
-            name: &PCWSTR,
-            index: *mut u32,
-            mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
-        ) -> WinResult<()> {
-            if name.is_null() || index.is_null() || mapping.is_null() {
-                return Err(Error::from(E_INVALIDARG));
-            }
-            // SAFETY: `name` is a non-null NUL-terminated UTF-16 string supplied by DWM/WinRT.
-            let key = unsafe { name.to_string() }.map_err(|_| Error::from(E_INVALIDARG))?;
-            for prop in &self.properties {
-                if prop.name == key {
-                    // SAFETY: `index` and `mapping` are non-null out pointers from COM caller.
-                    unsafe {
-                        *index = prop.d2d_index;
-                        *mapping = prop.mapping;
-                    }
-                    return Ok(());
-                }
-            }
-            Err(Error::from(E_INVALIDARG))
-        }
-
-        fn GetPropertyCount(&self) -> WinResult<u32> {
-            Ok(self.properties.len() as u32)
-        }
-
-        fn GetProperty(&self, index: u32) -> WinResult<IPropertyValue> {
-            self
-                .properties
-                .iter()
-                .find(|p| p.d2d_index == index)
-                .map(|p| p.value.clone())
-                .ok_or_else(|| Error::from(E_INVALIDARG))
-        }
-
-        fn GetSource(&self, index: u32) -> WinResult<IGraphicsEffectSource> {
-            self
-                .sources
-                .get(index as usize)
-                .cloned()
-                .ok_or_else(|| Error::from(E_INVALIDARG))
-        }
-
-        fn GetSourceCount(&self) -> WinResult<u32> {
-            Ok(self.sources.len() as u32)
-        }
-    }
-
-    fn prop_f32_array(values: &[f32]) -> Result<IPropertyValue, String> {
-        PropertyValue::CreateSingleArray(values)
-            .map_err(|e| com_err("PropertyValue::CreateSingleArray", e))?
-            .cast()
-            .map_err(|e| com_err("cast IPropertyValue(SingleArray)", e))
-    }
-
-    fn prop_u32(v: u32) -> Result<IPropertyValue, String> {
-        PropertyValue::CreateUInt32(v)
-            .map_err(|e| com_err("PropertyValue::CreateUInt32", e))?
-            .cast()
-            .map_err(|e| com_err("cast IPropertyValue(UInt32)", e))
-    }
-
-    fn prop_bool(v: bool) -> Result<IPropertyValue, String> {
-        PropertyValue::CreateBoolean(v)
-            .map_err(|e| com_err("PropertyValue::CreateBoolean", e))?
-            .cast()
-            .map_err(|e| com_err("cast IPropertyValue(Boolean)", e))
     }
 
     /// Compiles the Windows 11 Acrylic Luminosity + Color (+ optional `CLSID_D2D1ColorMatrix`
     /// saturation) `CompositionEffectBrush` for `recipe` bound to `backdrop`, checking
     /// `ExtendedError()` and `LoadStatus()`.
     pub(crate) fn create_acrylic_brush(
-        compositor: &Compositor,
-        backdrop: &CompositionBackdropBrush,
+        compositor: &ComPtr<ICompositor>,
+        backdrop: &ComPtr<ICompositionBackdropBrush>,
         recipe: AcrylicRecipe,
-    ) -> Result<CompositionEffectBrush, String> {
+    ) -> Result<ComPtr<ICompositionEffectBrush>, String> {
         let graph = recipe.graph_desc();
-        let backdrop_source: IGraphicsEffectSource =
-            CompositionEffectSourceParameter::Create(&HSTRING::from(BACKDROP_PARAM))
+        let backdrop_source: ComPtr<IGraphicsEffectSource> =
+            create_effect_source_param(BACKDROP_PARAM)
                 .map_err(|e| com_err("CompositionEffectSourceParameter::Create", e))?
                 .cast()
                 .map_err(|e| com_err("cast Backdrop IGraphicsEffectSource", e))?;
 
         let base_source = if let Some(matrix) = graph.saturation_matrix {
-            D2dEffect {
-                name: RefCell::new(HSTRING::from("Saturation")),
-                effect_id: CLSID_D2D1ColorMatrix,
-                properties: vec![
+            D2dEffectCom::new_source(
+                "Saturation",
+                CLSID_D2D1_COLOR_MATRIX,
+                vec![
                     EffectProp {
                         name: "ColorMatrix",
-                        d2d_index: D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                        d2d_index: D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
                         mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-                        value: prop_f32_array(&matrix)?,
+                        value: prop_value_f32_array(&matrix)
+                            .map_err(|e| com_err("PropertyValue::CreateSingleArray", e))?,
                     },
                     EffectProp {
                         name: "AlphaMode",
-                        d2d_index: D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32,
+                        d2d_index: D2D1_COLORMATRIX_PROP_ALPHA_MODE,
                         mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
-                        value: prop_u32(D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED.0 as u32)?,
+                        value: prop_value_u32(D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED)
+                            .map_err(|e| com_err("PropertyValue::CreateUInt32", e))?,
                     },
                     EffectProp {
                         name: "ClampOutput",
-                        d2d_index: D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32,
+                        d2d_index: D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
                         mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-                        value: prop_bool(true)?,
+                        value: prop_value_bool(true)
+                            .map_err(|e| com_err("PropertyValue::CreateBoolean", e))?,
                     },
                 ],
-                sources: vec![backdrop_source],
-            }
-            .into_source()
+                vec![backdrop_source],
+            )
         } else {
             backdrop_source
         };
 
-        let lum_flood = D2dEffect {
-            name: RefCell::new(HSTRING::from(LUMINOSITY_NODE)),
-            effect_id: CLSID_D2D1Flood,
-            properties: vec![EffectProp {
+        let lum_flood = D2dEffectCom::new_source(
+            LUMINOSITY_NODE,
+            CLSID_D2D1_FLOOD,
+            vec![EffectProp {
                 name: "Color",
-                d2d_index: D2D1_FLOOD_PROP_COLOR.0 as u32,
+                d2d_index: D2D1_FLOOD_PROP_COLOR,
                 mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING_COLOR_TO_VECTOR4,
-                value: prop_f32_array(&graph.luminosity_color)?,
+                value: prop_value_f32_array(&graph.luminosity_color)
+                    .map_err(|e| com_err("PropertyValue::CreateSingleArray", e))?,
             }],
-            sources: Vec::new(),
-        }
-        .into_source();
+            Vec::new(),
+        );
 
-        // WinUI `AcrylicBrush.cpp`: with source[0] = backdrop and source[1] = flood,
-        // D2D1_BLEND_MODE_COLOR (22) performs the Luminosity blend step.
-        let lum_blend = D2dEffect {
-            name: RefCell::new(HSTRING::from("LuminosityBlend")),
-            effect_id: CLSID_D2D1Blend,
-            properties: vec![EffectProp {
+        let lum_blend = D2dEffectCom::new_source(
+            "LuminosityBlend",
+            CLSID_D2D1_BLEND,
+            vec![EffectProp {
                 name: "Mode",
-                d2d_index: D2D1_BLEND_PROP_MODE.0 as u32,
+                d2d_index: D2D1_BLEND_PROP_MODE,
                 mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-                value: prop_u32(D2D1_BLEND_MODE_COLOR.0 as u32)?,
+                value: prop_value_u32(D2D1_BLEND_MODE_COLOR_VALUE)
+                    .map_err(|e| com_err("PropertyValue::CreateUInt32", e))?,
             }],
-            sources: vec![base_source, lum_flood],
-        }
-        .into_source();
+            vec![base_source, lum_flood],
+        );
 
-        let tint_flood = D2dEffect {
-            name: RefCell::new(HSTRING::from(TINT_NODE)),
-            effect_id: CLSID_D2D1Flood,
-            properties: vec![EffectProp {
+        let tint_flood = D2dEffectCom::new_source(
+            TINT_NODE,
+            CLSID_D2D1_FLOOD,
+            vec![EffectProp {
                 name: "Color",
-                d2d_index: D2D1_FLOOD_PROP_COLOR.0 as u32,
+                d2d_index: D2D1_FLOOD_PROP_COLOR,
                 mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING_COLOR_TO_VECTOR4,
-                value: prop_f32_array(&graph.tint_color)?,
+                value: prop_value_f32_array(&graph.tint_color)
+                    .map_err(|e| com_err("PropertyValue::CreateSingleArray", e))?,
             }],
-            sources: Vec::new(),
-        }
-        .into_source();
+            Vec::new(),
+        );
 
-        // WinUI `AcrylicBrush.cpp`: with source[0] = lum_blend and source[1] = tint_flood,
-        // D2D1_BLEND_MODE_LUMINOSITY (23) performs the Color/Tint blend step.
-        let color_blend = D2dEffect {
-            name: RefCell::new(HSTRING::from("ColorBlend")),
-            effect_id: CLSID_D2D1Blend,
-            properties: vec![EffectProp {
+        let color_blend = D2dEffectCom::new_effect(
+            "ColorBlend",
+            CLSID_D2D1_BLEND,
+            vec![EffectProp {
                 name: "Mode",
-                d2d_index: D2D1_BLEND_PROP_MODE.0 as u32,
+                d2d_index: D2D1_BLEND_PROP_MODE,
                 mapping: GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-                value: prop_u32(D2D1_BLEND_MODE_LUMINOSITY.0 as u32)?,
+                value: prop_value_u32(D2D1_BLEND_MODE_LUMINOSITY_VALUE)
+                    .map_err(|e| com_err("PropertyValue::CreateUInt32", e))?,
             }],
-            sources: vec![lum_blend, tint_flood],
-        }
-        .into_effect();
+            vec![lum_blend, tint_flood],
+        );
 
-        let factory = compositor
-            .CreateEffectFactory(&color_blend)
-            .map_err(|e| com_err("Compositor::CreateEffectFactory", e))?;
+        let mut factory_raw = ptr::null_mut();
+        // SAFETY: `compositor` and `color_blend` are live on this UI thread.
+        let factory: ComPtr<ICompositionEffectFactory> = unsafe {
+            take_out_ptr(
+                (compositor.vtbl().CreateEffectFactory)(
+                    compositor.as_raw(),
+                    color_blend.as_raw(),
+                    &mut factory_raw,
+                ),
+                factory_raw,
+            )
+            .map_err(|e| com_err("Compositor::CreateEffectFactory", e))?
+        };
         let brush_res = (|| {
-            let ext = factory
-                .ExtendedError()
+            let mut ext = HResult::S_OK;
+            // SAFETY: `factory` is live and `ext` is writable.
+            unsafe { (factory.vtbl().ExtendedError)(factory.as_raw(), &mut ext) }
+                .ok()
                 .map_err(|e| com_err("CompositionEffectFactory::ExtendedError", e))?;
             if ext.is_err() {
                 return Err(format!(
                     "CompositionEffectFactory ExtendedError: 0x{:08x}",
-                    ext.0 as u32
+                    ext.code() as u32
                 ));
             }
-            let status = factory
-                .LoadStatus()
+            let mut status = 0i32;
+            // SAFETY: `factory` is live and `status` is writable.
+            unsafe { (factory.vtbl().LoadStatus)(factory.as_raw(), &mut status) }
+                .ok()
                 .map_err(|e| com_err("CompositionEffectFactory::LoadStatus", e))?;
-            // DWM may compile the effect asynchronously (`Pending` with `ExtendedError == S_OK`);
-            // `CreateBrush()` is valid for both `Success` and `Pending`, whereas `EffectTooComplex`
-            // or `Other` (or a failing `ExtendedError`) signals real compilation failure.
-            if !matches!(
-                status,
-                CompositionEffectFactoryLoadStatus::Success
-                    | CompositionEffectFactoryLoadStatus::Pending
-            ) {
-                return Err(format!("CompositionEffectFactory LoadStatus: {}", status.0));
+            if !matches!(status, LOAD_STATUS_SUCCESS | LOAD_STATUS_PENDING) {
+                return Err(format!("CompositionEffectFactory LoadStatus: {status}"));
             }
-            factory
-                .CreateBrush()
+            let mut brush_raw = ptr::null_mut();
+            // SAFETY: `factory` is live and `brush_raw` receives an owned `ICompositionEffectBrush`.
+            unsafe {
+                take_out_ptr::<ICompositionEffectBrush>(
+                    (factory.vtbl().CreateBrush)(factory.as_raw(), &mut brush_raw),
+                    brush_raw,
+                )
                 .map_err(|e| com_err("CompositionEffectFactory::CreateBrush", e))
+            }
         })();
         // Always close the factory handle on both success and error paths.
-        factory.Close().ok();
+        close_closable(&factory).ok();
         let brush = brush_res?;
-        if let Err(e) = brush.SetSourceParameter(&HSTRING::from(BACKDROP_PARAM), backdrop) {
-            brush.Close().ok();
+        if let Err(e) = set_effect_source_param(&brush, BACKDROP_PARAM, backdrop) {
+            close_closable(&brush).ok();
             return Err(com_err("SetSourceParameter(Backdrop)", e));
         }
         Ok(brush)

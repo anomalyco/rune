@@ -37,6 +37,7 @@ pub(crate) mod session_lock;
 pub(crate) mod taskbar;
 pub(crate) mod touch_input;
 pub(crate) mod vblank_clock;
+pub(crate) mod win_com;
 mod window_options;
 pub(crate) mod winrt;
 pub(crate) mod wm_paste;

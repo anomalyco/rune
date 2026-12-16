@@ -16,8 +16,8 @@ fn store(scale: f32) -> bool {
 }
 
 fn read_registry() -> Option<f32> {
-    let key = windows_registry::CURRENT_USER.open("Software\\Microsoft\\Accessibility").ok()?;
-    let percent = key.get_u32("TextScaleFactor").ok()?;
+    let key = rune_core::win_reg::CURRENT_USER.open("Software\\Microsoft\\Accessibility").ok()?;
+    let percent = crate::platform::win32::win_com::read_u32_lossless(&key, "TextScaleFactor")?;
     from_windows_percent(percent)
 }
 
@@ -47,7 +47,7 @@ fn redraw_windows() {
 #[cfg(test)]
 pub(super) fn read_ui_settings() -> Option<f32> {
     let settings = crate::platform::win32::winrt::shared_ui_settings()?;
-    settings.TextScaleFactor().ok().and_then(from_f64)
+    settings.text_scale_factor().ok().and_then(from_f64)
 }
 
 pub(super) fn follow(window: &Arc<Window>) {
@@ -61,26 +61,22 @@ pub(super) fn follow(window: &Arc<Window>) {
     crate::platform::win32::winrt::ensure_ui_settings_watch();
 }
 
-pub(super) fn attach_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
-    use windows::Foundation::TypedEventHandler;
-    use windows::UI::ViewManagement::UISettings;
-    use windows::core::IInspectable;
-
-    if let Ok(factor) = settings.TextScaleFactor()
+pub(super) fn attach_ui_settings(settings: &crate::platform::win32::win_com::ui_settings::UISettings) {
+    if let Ok(factor) = settings.text_scale_factor()
         && let Some(scale) = from_f64(factor)
         && store(scale)
     {
         redraw_windows();
     }
-    let handler = TypedEventHandler::<UISettings, IInspectable>::new(|sender, _| {
-        if let Some(s) = sender.as_ref()
-            && let Ok(factor) = s.TextScaleFactor()
-            && let Some(scale) = from_f64(factor)
-            && store(scale)
-        {
-            redraw_windows();
-        }
-        Ok(())
-    });
-    settings.TextScaleFactorChanged(&handler).ok();
+    settings
+        .text_scale_factor_changed(|sender| {
+            if let Some(s) = sender
+                && let Ok(factor) = s.text_scale_factor()
+                && let Some(scale) = from_f64(factor)
+                && store(scale)
+            {
+                redraw_windows();
+            }
+        })
+        .ok();
 }

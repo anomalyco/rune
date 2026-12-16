@@ -220,7 +220,7 @@ impl ClipKind {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) fn from_env() -> Self {
-        static VALUE: std::sync::OnceLock<Self> = std::sync::OnceLock::new();
+        static VALUE: std::sync::OnceLock<ClipKind> = std::sync::OnceLock::new();
         *VALUE.get_or_init(|| Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_CLIP").as_deref()))
     }
 }
@@ -250,7 +250,7 @@ impl TintMode {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) fn from_env() -> Self {
-        static VALUE: std::sync::OnceLock<Self> = std::sync::OnceLock::new();
+        static VALUE: std::sync::OnceLock<TintMode> = std::sync::OnceLock::new();
         *VALUE.get_or_init(|| Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_TINT").as_deref()))
     }
 }
