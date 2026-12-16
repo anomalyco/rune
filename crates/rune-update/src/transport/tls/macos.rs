@@ -265,16 +265,12 @@ struct Connection {
 struct OwnedConnection(NonNull<Connection>);
 
 impl OwnedConnection {
-    #[allow(unsafe_code)]
     fn new(sock: Box<dyn IoStream>) -> Self {
-        let boxed = Box::new(Connection {
+        Self(Box::into_non_null(Box::new(Connection {
             sock,
             err: None,
             panic: None,
-        });
-        // SAFETY: `Box::into_raw` returns a non-null, properly aligned pointer.
-        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(boxed)) };
-        Self(ptr)
+        })))
     }
 
     fn as_connection_ref(&self) -> ffi::SSLConnectionRef {
@@ -286,7 +282,7 @@ impl OwnedConnection {
     /// returned reference is live.
     #[allow(unsafe_code)]
     unsafe fn as_mut(&mut self) -> &mut Connection {
-        // SAFETY: `self.0` came from `Box::into_raw` and is uniquely owned by `self`; caller
+        // SAFETY: `self.0` came from `Box::into_non_null` and is uniquely owned by `self`; caller
         // guarantees no re-entrant Secure Transport callback is executing.
         unsafe { self.0.as_mut() }
     }
@@ -295,7 +291,7 @@ impl OwnedConnection {
 #[allow(unsafe_code)]
 impl Drop for OwnedConnection {
     fn drop(&mut self) {
-        // SAFETY: `self.0` came from `Box::into_raw`; `NativeStream` drops `ctx` before `conn`,
+        // SAFETY: `self.0` came from `Box::into_non_null`; `NativeStream` drops `ctx` before `conn`,
         // so `Security.framework` no longer references this allocation.
         unsafe { drop(Box::from_raw(self.0.as_ptr())) };
     }
@@ -410,7 +406,7 @@ fn write_all_cb(conn: &mut Connection, mut buf: &[u8], total: &mut usize) -> ffi
 /// `SSLReadFunc` matching `security-framework`'s `read_func`: Secure Transport requests exact TLS
 /// header/record lengths, so short reads loop until filled, `Interrupted` retries without recording
 /// an error, `Ok(0)` returns `errSSLClosedNoNotify`, and any other error (including `WouldBlock`)
-/// saves `conn.err`, updates `*data_length`, and returns the mapped `OSStatus`.
+/// saves `conn.err`, updates `*len`, and returns the mapped `OSStatus`.
 #[allow(unsafe_code)]
 unsafe extern "C" fn read_func(
     c: ffi::SSLConnectionRef,
@@ -418,10 +414,13 @@ unsafe extern "C" fn read_func(
     len: *mut usize,
 ) -> ffi::OSStatus {
     // SAFETY: Forwarded directly from Secure Transport with matching pointer lifetimes.
+    // `run_ssl_io` rejects null pointers and `n == 0` before invoking the closure; `ptr::write_bytes`
+    // zero-initializes all `n` writable bytes so `slice::from_raw_parts_mut` never sees uninit data.
     unsafe {
-        run_ssl_io(c, data, data.is_null(), len, |conn, ptr, n, total| {
-            // SAFETY: Secure Transport supplies `ptr` writable for `n` non-zero bytes.
-            let buf = unsafe { slice::from_raw_parts_mut(ptr.cast::<u8>(), n) };
+        run_ssl_io(c, data, data.is_null(), len, |conn, raw, n, total| {
+            let dst = raw.cast::<u8>();
+            ptr::write_bytes(dst, 0, n);
+            let buf = slice::from_raw_parts_mut(dst, n);
             read_all_cb(conn, buf, total)
         })
     }
@@ -435,10 +434,11 @@ unsafe extern "C" fn write_func(
     len: *mut usize,
 ) -> ffi::OSStatus {
     // SAFETY: Forwarded directly from Secure Transport with matching pointer lifetimes.
+    // `run_ssl_io` rejects null pointers and `n == 0` before invoking the closure, and Secure
+    // Transport guarantees `raw` points to `n` initialized readable bytes.
     unsafe {
-        run_ssl_io(c, data, data.is_null(), len, |conn, ptr, n, total| {
-            // SAFETY: Secure Transport supplies `ptr` readable for `n` non-zero bytes.
-            let buf = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), n) };
+        run_ssl_io(c, data, data.is_null(), len, |conn, raw, n, total| {
+            let buf = slice::from_raw_parts(raw.cast::<u8>(), n);
             write_all_cb(conn, buf, total)
         })
     }
