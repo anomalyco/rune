@@ -45,7 +45,7 @@ impl ProbeTarget {
         srgb_blend: bool,
         transparent: bool,
     ) -> Self {
-        let fallback_scale = window.scale_factor() as f32;
+        let fallback_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
         let inner = window.inner_size();
         Self {
             known_size,
@@ -64,18 +64,9 @@ impl ProbeTarget {
     /// once `max_dim` is known so any resize or DPR change during async device init probes the
     /// current target size.
     pub(super) fn resolve_size(self, canvas: &web_sys::HtmlCanvasElement, max_dim: u32) -> (u32, u32) {
-        let win = web_sys::window();
-        let base_scale = win
-            .as_ref()
-            .map(|w| w.device_pixel_ratio() as f32)
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .unwrap_or(self.fallback_scale)
-            .max(1e-3);
-        let live_inner_css = win.as_ref().and_then(|w| {
-            let iw = w.inner_width().ok()?.as_f64()? as f32;
-            let ih = w.inner_height().ok()?.as_f64()? as f32;
-            (iw.is_finite() && ih.is_finite() && iw > 0.0 && ih > 0.0).then_some((iw, ih))
-        });
+        let fallback_scale = web_math::viewport_keyboard::sanitize_device_scale(self.fallback_scale);
+        let base_scale = live_device_pixel_ratio().unwrap_or(fallback_scale);
+        let live_inner_css = live_window_inner_css();
         let css = (canvas.client_width().max(0) as f32, canvas.client_height().max(0) as f32);
         let scale = if web_math::viewport_keyboard::pinch_scale_eligible(
             self.embedded,
@@ -87,8 +78,8 @@ impl ProbeTarget {
                 css
             } else {
                 live_inner_css.unwrap_or((
-                    self.fallback_inner_size.0 as f32 / base_scale,
-                    self.fallback_inner_size.1 as f32 / base_scale,
+                    self.fallback_inner_size.0 as f32 / fallback_scale,
+                    self.fallback_inner_size.1 as f32 / fallback_scale,
                 ))
             };
             web_math::viewport_keyboard::pinched_surface_scale(
@@ -100,36 +91,50 @@ impl ProbeTarget {
         } else {
             base_scale
         };
+        let rescaled_fallback = web_math::viewport_keyboard::rescale_physical_size(
+            self.fallback_inner_size,
+            fallback_scale,
+            scale,
+        );
         let inner_w = match live_inner_css {
-            Some((iw, _)) => (iw * scale).round().max(1.0) as u32,
-            None => (self.fallback_inner_size.0 as f32 * (scale / base_scale)).round().max(1.0) as u32,
+            Some((iw, _)) => (iw as f64 * scale as f64).round().clamp(1.0, u32::MAX as f64) as u32,
+            None => rescaled_fallback.0,
         };
         let inner_h = if self.fit_height {
             if css.1 > 0.0 {
-                (css.1 * scale).round().max(1.0) as u32
+                (css.1 as f64 * scale as f64).round().clamp(1.0, u32::MAX as f64) as u32
             } else {
                 0
             }
         } else {
             match live_inner_css {
-                Some((_, ih)) => (ih * scale).round().max(1.0) as u32,
-                None => (self.fallback_inner_size.1 as f32 * (scale / base_scale)).round().max(1.0) as u32,
+                Some((_, ih)) => (ih as f64 * scale as f64).round().clamp(1.0, u32::MAX as f64) as u32,
+                None => rescaled_fallback.1,
             }
         };
         let inner = (inner_w, inner_h);
-        let document_view_css = self.document.then(|| {
-            let reported = large_viewport();
-            if reported > 0.0 {
-                reported
-            } else if let Some((_, ih)) = live_inner_css {
-                ih
-            } else {
-                inner.1 as f32 / scale
-            }
+        let (document_view_css, document_skirt) = if self.document {
+            let (_, band) = web_math::viewport_keyboard::resolve_document_band_css(
+                large_viewport(),
+                live_inner_css.map(|(_, ih)| ih),
+                None,
+                self.fallback_inner_size.1,
+                fallback_scale,
+                self.known_size.is_some(),
+                scale,
+                SKIRT,
+                max_dim,
+            );
+            (Some(band), 0.0)
+        } else {
+            (None, SKIRT)
+        };
+        let known_physical = self.known_size.map(|ks| {
+            web_math::viewport_keyboard::rescale_physical_size(ks, fallback_scale, scale)
         });
         let hidden_or_detached = super::health::canvas_hidden_or_detached(canvas);
         web_math::startup::resolve_webgpu_probe_size(web_math::startup::WebGpuProbeSizeInput {
-            known_physical: self.known_size,
+            known_physical,
             hidden_or_detached,
             css,
             inner,
@@ -137,7 +142,7 @@ impl ProbeTarget {
             scale,
             fit_height: self.fit_height,
             document_view_css,
-            document_skirt: SKIRT,
+            document_skirt,
             max_dim,
         })
     }
@@ -205,13 +210,9 @@ impl Running {
 
     pub(super) fn current_device_scale(&self, window: &Window) -> f32 {
         let win_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
-        let live = web_sys::window()
-            .map(|w| w.device_pixel_ratio() as f32)
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .map(web_math::viewport_keyboard::sanitize_device_scale);
-        live.unwrap_or_else(|| {
+        live_device_pixel_ratio().unwrap_or_else(|| {
             if self.input.device_scale.is_finite() && self.input.device_scale > 0.0 {
-                self.input.device_scale
+                web_math::viewport_keyboard::sanitize_device_scale(self.input.device_scale)
             } else {
                 win_scale
             }
@@ -223,21 +224,67 @@ impl Running {
     }
 
     pub(super) fn resize_surface_changed(&mut self, window: &Window, size: rune_window::dpi::PhysicalSize<u32>, scale: f32) -> bool {
-        let base_scale = web_math::viewport_keyboard::sanitize_device_scale(scale);
+        let prev_device_scale =
+            web_math::viewport_keyboard::sanitize_device_scale(self.input.device_scale);
+        let base_scale = if scale.is_finite() && scale > 0.0 {
+            web_math::viewport_keyboard::sanitize_device_scale(scale)
+        } else {
+            self.current_device_scale(window)
+        };
         self.input.device_scale = base_scale;
         let max_dim = self.max_dim();
-        if self.document {
-            // The canvas covers a band of the page: size it before the box is measured.
-            let (view, band) = band_css(window, base_scale, max_dim);
-            set_band_height(window, band);
-            self.app.rt_mut().set_band(band, view);
-        }
-        let css_rect = window.html_canvas().map(|c| {
+        let doc_band = self.document.then(|| {
+            let rt = self.app.rt();
+            let pw = rt.page_window().1;
+            let last_view = (pw.is_finite()
+                && pw > 0.0
+                && pw < rt.window_viewport().1 - 0.5
+                && (pw - rt.viewport.1).abs() > 0.5)
+                .then_some(pw);
+            let view_fallback_scale = if window.inner_size().height == self.size.1 {
+                prev_device_scale
+            } else {
+                base_scale
+            };
+            band_css_for_scale(window, base_scale, view_fallback_scale, last_view, true, max_dim)
+        });
+        let raw_css_rect = window.html_canvas().map(|c| {
             let r = c.get_bounding_client_rect();
             (r.width() as f32, r.height() as f32)
         });
+        let (reported_size, css_rect) = match doc_band {
+            Some((_, band)) => match raw_css_rect {
+                Some((w, _)) if w.is_finite() && w > 0.0 => {
+                    if band.is_finite() && band > 0.0 {
+                        let band_px = (band as f64 * base_scale as f64)
+                            .round()
+                            .clamp(1.0, u32::MAX as f64) as u32;
+                        ((size.width, band_px), Some((w, band)))
+                    } else {
+                        ((size.width, 0), Some((w, 0.0)))
+                    }
+                }
+                _ => ((size.width, size.height), raw_css_rect),
+            },
+            None => {
+                let css = raw_css_rect.or_else(|| {
+                    (!self.embedded && !self.input.fit_height)
+                        .then(live_window_inner_css)
+                        .flatten()
+                });
+                ((size.width, size.height), css)
+            }
+        };
+        let normalized_reported =
+            web_math::viewport_keyboard::normalize_reported_physical_for_dpr(
+                reported_size,
+                css_rect,
+                self.size,
+                prev_device_scale,
+                base_scale,
+            );
         let Some(geom) = web_math::viewport_keyboard::resolve_web_surface_geometry(
-            (size.width, size.height),
+            normalized_reported,
             css_rect,
             base_scale,
             self.input.pinch_scale,
@@ -266,13 +313,26 @@ impl Running {
         let document = self.document;
         let hidden = !self.shared.is_visible();
         let occluded = self.raf_wake.is_occluded();
+        let hover_none = super::hover_none();
+        let scale_changed = (geom.scale - prev_scale).abs() > 1e-6;
         let mut reconfigured = false;
         if let Some(side) = self.draw.gpu_mut() {
+            let current = (side.config.width, side.config.height);
+            let preserve_doc_height = document
+                && web_math::viewport_keyboard::should_preserve_document_surface_height(
+                    current,
+                    next,
+                    prev_scale,
+                    geom.scale,
+                    hover_none,
+                    hidden || occluded || was_suspended,
+                    max_dim,
+                );
             match web_math::plan_web_surface_resize(
                 side.backend,
-                (side.config.width, side.config.height),
+                current,
                 next,
-                document,
+                preserve_doc_height,
                 hidden,
                 occluded,
                 gpu::surface_health(side),
@@ -296,22 +356,43 @@ impl Running {
                     self.last_presented = None;
                     reconfigured = true;
                 }
-                web_math::WebResizeSurfaceAction::Keep => {}
+                web_math::WebResizeSurfaceAction::Keep => {
+                    if scale_changed || current != prev_size {
+                        side.damage.reset();
+                        side.renderer.disarm_pose();
+                        self.last_presented = None;
+                    }
+                }
             }
             self.size = (side.config.width, side.config.height);
             if reconfigured { self.reset_idle_surface(); }
         } else {
-            if self.size != next { self.last_presented = None; }
+            if self.size != next || scale_changed { self.last_presented = None; }
             if let Some(cpu) = self.draw.cpu_mut() { cpu.on_host_resized(); }
             self.size = next;
         }
-        self.set_surface_viewport(geom.viewport, geom.scale);
+        let (actual_viewport, doc_sync) = match doc_band {
+            Some((view, target_band)) => {
+                let sync = web_math::viewport_keyboard::reconcile_document_surface_viewport(
+                    geom,
+                    self.size,
+                    target_band,
+                );
+                set_band_height(window, sync.band_css);
+                (sync.viewport, Some((sync.band_css, view)))
+            }
+            None => (geom.viewport, None),
+        };
+        // Update viewport/scale before `set_band` so `snap_band` snaps `page.top` to the new DPR.
+        self.set_surface_viewport(actual_viewport, geom.scale);
+        let band_moved = doc_sync.is_some_and(|(band, view)| self.app.rt_mut().set_band(band, view));
         was_suspended
             || reconfigured
+            || band_moved
             || self.size != prev_size
             || (geom.scale - prev_scale).abs() > 1e-4
-            || (geom.viewport.0 - prev_vp.0).abs() > 1e-3
-            || (geom.viewport.1 - prev_vp.1).abs() > 1e-3
+            || (actual_viewport.0 - prev_vp.0).abs() > 1e-3
+            || (actual_viewport.1 - prev_vp.1).abs() > 1e-3
     }
 
     /// Re-evaluates backing-store physical size and viewport scale after a GPU/CPU mode
@@ -630,10 +711,19 @@ impl Running {
     }
 }
 
-fn document_view_css(window: &Window, scale: f32) -> f32 {
-    let scale = scale.max(1e-3);
-    let reported = large_viewport();
-    if reported > 0.0 { reported } else { window.inner_size().height as f32 / scale }
+fn live_device_pixel_ratio() -> Option<f32> {
+    web_sys::window()
+        .map(|w| w.device_pixel_ratio() as f32)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(web_math::viewport_keyboard::sanitize_device_scale)
+}
+
+fn live_window_inner_css() -> Option<(f32, f32)> {
+    web_sys::window().and_then(|w| {
+        let iw = w.inner_width().ok()?.as_f64()? as f32;
+        let ih = w.inner_height().ok()?.as_f64()? as f32;
+        (iw.is_finite() && ih.is_finite() && iw > 0.0 && ih > 0.0).then_some((iw, ih))
+    })
 }
 
 /// A page's band in CSS points: `view`, how much of the document the window shows at once, and
@@ -641,12 +731,35 @@ fn document_view_css(window: &Window, scale: f32) -> f32 {
 /// phone's toolbar coming and going never changes the band. The skirt is clamped so the texture
 /// stays inside the device's limit; a viewport already at the limit has no skirt.
 pub(super) fn band_css(window: &Window, scale: f32, max_dim: u32) -> (f32, f32) {
-    let view = document_view_css(window, scale);
-    web_math::startup::band_css_for_view(view, scale, SKIRT, max_dim)
+    band_css_for_scale(window, scale, scale, None, false, max_dim)
+}
+
+fn band_css_for_scale(
+    window: &Window,
+    scale: f32,
+    fallback_scale: f32,
+    last_view_css: Option<f32>,
+    canvas_is_band: bool,
+    max_dim: u32,
+) -> (f32, f32) {
+    web_math::viewport_keyboard::resolve_document_band_css(
+        large_viewport(),
+        live_window_inner_css().map(|(_, ih)| ih),
+        last_view_css,
+        window.inner_size().height,
+        fallback_scale,
+        canvas_is_band,
+        scale,
+        SKIRT,
+        max_dim,
+    )
 }
 
 /// The canvas's CSS height is its band, in points.
 pub(super) fn set_band_height(window: &Window, band: f32) {
+    if !band.is_finite() || band <= 0.0 {
+        return;
+    }
     if let Some(canvas) = window.html_canvas() {
         let height = super::page::fmt_px(band);
         if canvas.style().get_property_value("height").unwrap_or_default() != height.as_str() {
