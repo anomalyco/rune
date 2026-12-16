@@ -643,18 +643,41 @@ mod crate_local_assets {
             let packed_on_disk = fs::read(local_assets.join(format!("{rel}.deflate")))
                 .expect("read local pre-packed Inter deflate stream");
             let packed = super::super::PACKED_NATIVE_INTER[i];
+            let expected_len = super::super::UNPACKED_NATIVE_INTER_LENS[i];
+            assert_eq!(
+                expected_len,
+                on_disk.len(),
+                "UNPACKED_NATIVE_INTER_LENS[{i}] must match raw assets/{rel} byte length",
+            );
             assert_eq!(
                 packed,
                 packed_on_disk.as_slice(),
                 "PACKED_NATIVE_INTER[{i}] must match assets/{rel}.deflate byte-for-byte",
             );
-            let mut direct = Vec::new();
+            let mut direct = Vec::with_capacity(expected_len);
+            let initial_cap = direct.capacity();
+            let initial_ptr = direct.as_ptr();
             let consumed = rune_deflate::inflate_raw_stream(packed, 0, &mut direct, 1_048_576)
                 .expect("pre-packed Inter deflate stream must inflate cleanly");
             assert_eq!(
                 consumed,
                 packed.len(),
                 "pre-packed Inter deflate stream for {rel} must have no trailing bytes",
+            );
+            assert_eq!(
+                direct.len(),
+                expected_len,
+                "directly inflated {rel}.deflate length must match UNPACKED_NATIVE_INTER_LENS[{i}]",
+            );
+            assert_eq!(
+                direct.capacity(),
+                initial_cap,
+                "inflating {rel}.deflate must not grow past UNPACKED_NATIVE_INTER_LENS[{i}]",
+            );
+            assert_eq!(
+                direct.as_ptr(),
+                initial_ptr,
+                "inflating {rel}.deflate must not reallocate its output buffer",
             );
             assert_eq!(
                 direct,
