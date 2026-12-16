@@ -635,7 +635,10 @@ impl Dx12Queue {
         &self,
         command_buffers: impl IntoIterator<Item = Dx12CommandBuffer>,
     ) -> Result<types::SubmissionIndex, Dx12Error> {
-        let user_buffers: Vec<Dx12CommandBuffer> = command_buffers.into_iter().collect();
+        // Declared before `_submit_guard` so command buffers and captured user callbacks drop
+        // strictly outside `submit_lock` on early `Err` (lock order: `submit_lock` -> `surface.inner`).
+        let mut user_buffers: VecDeque<Dx12CommandBuffer> = command_buffers.into_iter().collect();
+        let mut submitted_buffers = Vec::with_capacity(user_buffers.len() * 2 + 2);
         let mut dropped_list_refs: Vec<Option<SendCom<ID3D12CommandList>>> = Vec::new();
         let mut immediate_callbacks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         let result = {
@@ -657,7 +660,6 @@ impl Dx12Queue {
             for buf in self.sync.upload_ring.staged_buffer_destinations() {
                 ensure_buffer_submittable(&buf, upcoming_serial)?;
             }
-            let mut submitted_buffers = Vec::with_capacity(user_buffers.len() * 2 + 2);
             let mut lazy_shadow = LazyInitShadow::default();
             let mut staged_uploads = None;
             if let Some((up, guard)) = self.sync.upload_ring.flush_staged_copies(
@@ -668,7 +670,7 @@ impl Dx12Queue {
                 submitted_buffers.push(up);
                 staged_uploads = Some(guard);
             }
-            for cb in user_buffers {
+            while let Some(cb) = user_buffers.front() {
                 if cb.list.is_some()
                     && let Some(init_cb) = build_lazy_init_preamble(
                         &self.sync.device,
@@ -679,11 +681,11 @@ impl Dx12Queue {
                 {
                     submitted_buffers.push(init_cb);
                 }
-                lazy_shadow.save_cb_states(&cb);
-                if let Some(preamble) = self.sync.build_state_preamble(&cb)? {
+                lazy_shadow.save_cb_states(cb);
+                if let Some(preamble) = self.sync.build_state_preamble(cb)? {
                     submitted_buffers.push(preamble);
                 }
-                submitted_buffers.push(cb);
+                if let Some(cb) = user_buffers.pop_front() { submitted_buffers.push(cb); }
             }
 
             let mut all_markers = Vec::new();
@@ -755,7 +757,7 @@ impl Dx12Queue {
                         .in_flight
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push_back(InFlightSubmission { serial: u64::MAX, buffers: submitted_buffers });
+                        .push_back(InFlightSubmission { serial: u64::MAX, buffers: std::mem::take(&mut submitted_buffers) });
                 }
                 Err(e)
             } else {
@@ -777,7 +779,7 @@ impl Dx12Queue {
                         .in_flight
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push_back(InFlightSubmission { serial, buffers: submitted_buffers });
+                        .push_back(InFlightSubmission { serial, buffers: std::mem::take(&mut submitted_buffers) });
                 }
                 for m in staged_maps {
                     if let Some(cb) = m.buffer.schedule_map_deferred(m.mode, m.range, serial, m.callback) {

@@ -617,6 +617,7 @@ impl Dx12Surface {
         Ok(Dx12SurfaceTexture {
             texture,
             inner: Arc::clone(&self.inner),
+            sync: Arc::clone(&sc.sync),
             generation: sc.generation,
             presented: false,
         })
@@ -710,6 +711,7 @@ impl Drop for Dx12Surface {
 pub struct Dx12SurfaceTexture {
     pub texture: Dx12Texture,
     inner: Arc<Mutex<SurfaceInner>>,
+    sync: Arc<Dx12SyncState>,
     generation: u64,
     presented: bool,
 }
@@ -732,7 +734,9 @@ impl Dx12SurfaceTexture {
     /// Presents this frame via `IDXGISwapChain1::Present1`, clamping staged dirty rects to the
     /// current swapchain extent and passing `DXGI_PRESENT_ALLOW_TEARING` when `Immediate` + tearing.
     pub fn present(mut self) -> Result<(), SurfaceError> {
-        let sync;
+        // Lock order: `submit_lock` -> `surface.inner` -> `subresource_states`.
+        // Never hold `submit_lock` across `WaitForSingleObject` or callback/command-buffer drops.
+        let submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
         let sc = match &mut inner.state {
@@ -742,34 +746,30 @@ impl Dx12SurfaceTexture {
             }
             SwapchainState::Lost => return Err(SurfaceError::Lost),
         };
-        sync = Arc::clone(&sc.sync);
-        let hr = {
-            // Lock order: `Dx12Surface::inner` -> `Dx12SyncState::submit_lock` -> `subresource_states`.
-            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let state = self.texture.committed_subresource_state(0);
-            if state != D3D12_RESOURCE_STATE_PRESENT {
-                return Err(SurfaceError::Other(format!(
-                    "cannot present DX12 backbuffer in state {state:?}; expected D3D12_RESOURCE_STATE_PRESENT"
-                )));
-            }
-            let raw_dirty = std::mem::take(&mut inner.dirty_rects);
-            let mut dirty = clamp_dirty_rects(&raw_dirty, sc.width, sc.height);
-            let (sync_interval, flags) = present_sync_and_flags(sc.present_mode, sc.allow_tearing);
-            let params = DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: dirty.len() as u32,
-                pDirtyRects: if dirty.is_empty() { std::ptr::null_mut() } else { dirty.as_mut_ptr() },
-                pScrollRect: std::ptr::null_mut(),
-                pScrollOffset: std::ptr::null_mut(),
-            };
-            self.presented = true;
-            sc.permit.on_present_called();
-            // SAFETY: `sc.raw` is a live `IDXGISwapChain3`; `params` and `dirty` outlive `Present1`.
-            unsafe { sc.raw.Present1(sync_interval, flags, &params) }
+        let state = self.texture.committed_subresource_state(0);
+        if state != D3D12_RESOURCE_STATE_PRESENT {
+            return Err(SurfaceError::Other(format!(
+                "cannot present DX12 backbuffer in state {state:?}; expected D3D12_RESOURCE_STATE_PRESENT"
+            )));
+        }
+        let raw_dirty = std::mem::take(&mut inner.dirty_rects);
+        let mut dirty = clamp_dirty_rects(&raw_dirty, sc.width, sc.height);
+        let (sync_interval, flags) = present_sync_and_flags(sc.present_mode, sc.allow_tearing);
+        let params = DXGI_PRESENT_PARAMETERS {
+            DirtyRectsCount: dirty.len() as u32,
+            pDirtyRects: if dirty.is_empty() { std::ptr::null_mut() } else { dirty.as_mut_ptr() },
+            pScrollRect: std::ptr::null_mut(),
+            pScrollOffset: std::ptr::null_mut(),
         };
+        self.presented = true;
+        sc.permit.on_present_called();
+        // SAFETY: `sc.raw` is a live `IDXGISwapChain3`; `params` and `dirty` outlive `Present1`.
+        let hr = unsafe { sc.raw.Present1(sync_interval, flags, &params) };
+        drop(submit_guard);
         if hr.is_err() {
             let code = hr.0 as u32;
             if super::is_dxgi_device_lost_hresult(code) {
-                sync.removed.store(true, Ordering::Release);
+                self.sync.removed.store(true, Ordering::Release);
                 let _ = inner.state.step(SwapchainEvent::SurfaceLost);
                 return Err(SurfaceError::Lost);
             }
