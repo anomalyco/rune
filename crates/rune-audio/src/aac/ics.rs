@@ -672,23 +672,19 @@ pub(super) fn apply_joint_stereo(
             let end = base + usize::from(bands[sfb + 1]);
             let cb0 = ics0.sfb_cb[g][sfb];
             let cb1 = ics1.sfb_cb[g][sfb];
+            let ms_active = ms_mask_present == 2 || (ms_mask_present == 1 && ms_used[g][sfb]);
             if cb1 == INTENSITY_HCB || cb1 == INTENSITY_HCB2 {
-                let invert = ms_mask_present == 1 && ms_used[g][sfb];
                 let dir = if cb1 == INTENSITY_HCB {
                     1.0f32
                 } else {
                     -1.0f32
                 };
-                let sign = if invert { -dir } else { dir };
+                let sign = if ms_active { -dir } else { dir };
                 let scale = sign * ics1.scales[g][sfb];
                 for (l, r) in coeffs0[start..end].iter().zip(&mut coeffs1[start..end]) {
                     *r = scale * *l;
                 }
-            } else if cb0 == NOISE_HCB
-                && cb1 == NOISE_HCB
-                && ms_mask_present == 1
-                && ms_used[g][sfb]
-            {
+            } else if cb0 == NOISE_HCB && cb1 == NOISE_HCB && ms_active {
                 let s0 = f64::from(ics0.scales[g][sfb]);
                 if s0 > 0.0 {
                     let ratio = f64::from(ics1.scales[g][sfb]) / s0;
@@ -698,7 +694,7 @@ pub(super) fn apply_joint_stereo(
                 }
             } else if cb0 == NOISE_HCB || cb1 == NOISE_HCB {
                 // Uncorrelated PNS bands do not undergo M/S rotation.
-            } else if ms_used[g][sfb] {
+            } else if ms_active {
                 for (m, s) in coeffs0[start..end].iter_mut().zip(&mut coeffs1[start..end]) {
                     let diff = *m - *s;
                     *m += *s;

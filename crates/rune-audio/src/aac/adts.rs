@@ -79,6 +79,9 @@ impl AdtsHeader {
         if usize::from(frame_len) < usize::from(header_len) + trailing_crcs {
             return Err(AacError::InvalidHeader);
         }
+        if data.len() < usize::from(header_len) {
+            return Err(AacError::UnexpectedEof);
+        }
 
         Ok(Self {
             mpeg2,

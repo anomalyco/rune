@@ -251,18 +251,19 @@ impl AudioSpecificConfig {
             return Err(AacError::UnsupportedFormat);
         }
 
-        // ISO/IEC 14496-3 Table 1.15: when extensionAudioObjectType != 5 and at least 16 bits
-        // remain, inspect a trailing 0x2b7 sync extension so explicit SBR-absent signaling (such
-        // as `13 88 56 e5 00`) is accepted while HE-AAC (`sbrPresentFlag == 1`) is rejected.
-        if br.bits_left() >= 16 && br.read_bits(11)? == SYNC_EXT_SBR {
-            let ext_aot = read_object_type(&mut br)?;
-            if ext_aot != AOT_SBR {
-                return Err(AacError::UnsupportedFormat);
-            }
-            if br.read_bit()? != 0 {
-                return Err(AacError::UnsupportedFormat);
-            }
-            if br.bits_left() >= 12 && br.read_bits(11)? == SYNC_EXT_PS && br.read_bit()? != 0 {
+        // ISO/IEC 14496-3 Table 1.15: inspect trailing 0x2b7 SBR and 0x548 PS sync extensions so
+        // explicit SBR-absent signaling (`13 88 56 e5 00`) is accepted while SBR/PS are rejected.
+        if br.bits_left() >= 12 {
+            let sync_ext = br.read_bits(11)?;
+            if sync_ext == SYNC_EXT_SBR && br.bits_left() >= 5 {
+                let ext_aot = read_object_type(&mut br)?;
+                if ext_aot != AOT_SBR || br.read_bit()? != 0 {
+                    return Err(AacError::UnsupportedFormat);
+                }
+                if br.bits_left() >= 12 && br.read_bits(11)? == SYNC_EXT_PS && br.read_bit()? != 0 {
+                    return Err(AacError::UnsupportedFormat);
+                }
+            } else if sync_ext == SYNC_EXT_PS && br.read_bit()? != 0 {
                 return Err(AacError::UnsupportedFormat);
             }
         }
@@ -325,13 +326,25 @@ fn clone_overlaps(src: &[ChannelOverlap]) -> Result<Vec<ChannelOverlap>, AacErro
     Ok(dst)
 }
 
+const MAX_ELEMENTS: usize = 4;
+
+/// Default ISO/IEC 14496-3 Table 1.19 syntactic element sequence for channel configs `1..=6`.
+const fn expected_elements(channels: u8) -> &'static [u32] {
+    match channels {
+        1 => &[ID_SCE],
+        2 => &[ID_CPE],
+        3 => &[ID_SCE, ID_CPE],
+        4 => &[ID_SCE, ID_CPE, ID_SCE],
+        5 => &[ID_SCE, ID_CPE, ID_CPE],
+        6 => &[ID_SCE, ID_CPE, ID_CPE, ID_LFE],
+        _ => &[],
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ElementLayout {
     Unset,
-    Fixed {
-        count: usize,
-        is_pair: [bool; MAX_CHANNELS as usize],
-    },
+    Fixed([(u8, u8); MAX_ELEMENTS]),
 }
 
 #[derive(Clone, Debug)]
@@ -454,16 +467,18 @@ impl DecoderCore {
         layout: &mut ElementLayout,
     ) -> Result<(), AacError> {
         let channels = usize::from(self.config.channels);
+        let expected = expected_elements(self.config.channels);
         let mut cur_ch = 0usize;
         let mut cur_el = 0usize;
-        let mut seen_pair = [false; MAX_CHANNELS as usize];
+        let mut seen = [(0u8, 0u8); MAX_ELEMENTS];
         let mut terminated = false;
 
         while br.bits_left() >= 3 {
-            match br.read_bits(3)? {
+            let id = br.read_bits(3)?;
+            match id {
                 ID_SCE | ID_LFE => {
-                    br.skip_bits(4)?;
-                    if cur_ch + 1 > channels || cur_el >= seen_pair.len() {
+                    let tag = br.read_bits(4)?;
+                    if cur_ch + 1 > channels || expected.get(cur_el).copied() != Some(id) {
                         return Err(AacError::InvalidData);
                     }
                     let coeffs = &mut self.scratch_coeffs
@@ -476,13 +491,13 @@ impl DecoderCore {
                         false,
                         coeffs,
                     )?;
-                    seen_pair[cur_el] = false;
+                    seen[cur_el] = (id as u8, tag as u8);
                     cur_el += 1;
                     cur_ch += 1;
                 }
                 ID_CPE => {
-                    br.skip_bits(4)?;
-                    if cur_ch + 2 > channels || cur_el >= seen_pair.len() {
+                    let tag = br.read_bits(4)?;
+                    if cur_ch + 2 > channels || expected.get(cur_el).copied() != Some(id) {
                         return Err(AacError::InvalidData);
                     }
                     let (left_ics, right_ics) = self.scratch_ics.split_at_mut(cur_ch + 1);
@@ -532,7 +547,7 @@ impl DecoderCore {
                             coeffs1,
                         );
                     }
-                    seen_pair[cur_el] = true;
+                    seen[cur_el] = (id as u8, tag as u8);
                     cur_el += 1;
                     cur_ch += 2;
                 }
@@ -567,18 +582,13 @@ impl DecoderCore {
         if !terminated {
             return Err(AacError::UnexpectedEof);
         }
-        if cur_ch != channels {
+        if cur_ch != channels || cur_el != expected.len() {
             return Err(AacError::InvalidData);
         }
         match *layout {
-            ElementLayout::Unset => {
-                *layout = ElementLayout::Fixed {
-                    count: cur_el,
-                    is_pair: seen_pair,
-                };
-            }
-            ElementLayout::Fixed { count, is_pair } => {
-                if count != cur_el || is_pair[..count] != seen_pair[..count] {
+            ElementLayout::Unset => *layout = ElementLayout::Fixed(seen),
+            ElementLayout::Fixed(prev) => {
+                if prev != seen {
                     return Err(AacError::InvalidData);
                 }
             }

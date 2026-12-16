@@ -26,7 +26,9 @@ const SILENCE_M4A: &[u8] = include_bytes!("../../rune/tests/fixtures/silence.m4a
 const PULSE_RAW: [u8; 14] = [
     0x81, 0x02, 0xaa, 0xbb, 0x01, 0x90, 0x01, 0x04, 0x20, 0x14, 0x00, 0x06, 0x43, 0x80,
 ];
-const TNS_RAW: [u8; 10] = [0x01, 0x90, 0x02, 0x04, 0x20, 0x32, 0xf1, 0x16, 0xba, 0x1c];
+// Reverse-direction TNS with nonzero coefficient at index 3 so disabling TNS fails parity.
+const TNS_RAW: [u8; 10] = [0x01, 0x90, 0x02, 0x04, 0x20, 0x32, 0xf1, 0x16, 0xba, 0x9c];
+const IS_MASK2_RAW: [u8; 9] = [0x21, 0x00, 0x56, 0x40, 0x84, 0x21, 0x91, 0xe1, 0x0e];
 const CPE_RAW: [u8; 12] = [
     0x21, 0x10, 0x8f, 0x90, 0x22, 0x04, 0x21, 0x90, 0x21, 0xf0, 0x82, 0x3c,
 ];
@@ -218,11 +220,18 @@ fn asc_rejects_sbr_ps_960_pce_and_malformed() {
     let ch8 = [0x12u8, 0x40];
     let fl960 = [0x12u8, 0x0c];
     let ef3 = [0x12u8, 0x09, 0x80];
-    let cases: [(&[u8], AacError); 12] = [
+    let ps_only = [0x13u8, 0x88, 0xa9, 0x10];
+    let ps_off = [0x13u8, 0x88, 0xa9, 0x00];
+    assert_eq!(
+        must_ok(AudioSpecificConfig::parse(&ps_off), "ps off").sample_rate,
+        22_050
+    );
+    let cases: [(&[u8], AacError); 13] = [
         (&empty, AacError::UnexpectedEof),
         (&one, AacError::UnexpectedEof),
         (&trunc_sbr, AacError::UnexpectedEof),
         (&sbr_on, AacError::UnsupportedFormat),
+        (&ps_only, AacError::UnsupportedFormat),
         (&aot0, AacError::InvalidHeader),
         (&aot1, AacError::UnsupportedFormat),
         (&aot5, AacError::UnsupportedFormat),
@@ -328,8 +337,12 @@ fn adts_parsing_resync_and_error_cases() {
     let bad_layer = [0xffu8, 0xf3, 0x50, 0x40, 0x01, 0x00, 0xfc];
     let bad_sr = [0xffu8, 0xf1, 0x7c, 0x40, 0x01, 0x00, 0xfc];
     let bad_len = [0xffu8, 0xf1, 0x50, 0x40, 0x00, 0xc0, 0xfc];
-    let bad_cases: [(&[u8], AacError); 5] = [
+    let trunc_crc = [0xffu8, 0xf0, 0x50, 0x40, 0x01, 0xbf, 0xfc];
+    let trunc_crc2 = [0xffu8, 0xf0, 0x50, 0x40, 0x03, 0xff, 0xfd, 0x00, 0x00];
+    let bad_cases: [(&[u8], AacError); 7] = [
         (&short, AacError::UnexpectedEof),
+        (&trunc_crc, AacError::UnexpectedEof),
+        (&trunc_crc2, AacError::UnexpectedEof),
         (&bad_sync, AacError::InvalidSync),
         (&bad_layer, AacError::InvalidHeader),
         (&bad_sr, AacError::InvalidHeader),
@@ -339,6 +352,7 @@ fn adts_parsing_resync_and_error_cases() {
         assert_eq!(AdtsHeader::parse(bytes), Err(want));
     }
     assert_eq!(find_adts_sync(&bad_sync), None);
+    assert_eq!(find_adts_sync(&trunc_crc), None);
 
     let pce_adts = wrap_adts(&payload, 4, 0, false, false);
     let ch8_adts = wrap_adts(&payload, 4, 7, false, false);
@@ -423,9 +437,21 @@ fn matches_ffmpeg_parity_on_pulse_tns_cpe_esc_and_windows() {
     let mut dec_t = must_ok(AacDecoder::from_asc(&ASC_44K_MONO), "tns");
     let mut out_t = Vec::new();
     assert_eq!(must_ok(dec_t.decode_frame(&TNS_RAW, &mut out_t), "t"), 1024);
-    assert_close_f32(out_t[0], 0.000_541_93, 1e-5, "tns[0]");
-    assert_close_f32(out_t[1], 0.001_623_28, 1e-5, "tns[1]");
-    assert_close_f32(out_t[512], -0.000_542_76, 1e-5, "tns[512]");
+    assert_close_f32(out_t[0], 0.000_478_86, 1e-5, "tns[0]");
+    assert_close_f32(out_t[1], 0.001_447_90, 1e-5, "tns[1]");
+    assert_close_f32(out_t[512], 0.005_265_03, 1e-5, "tns[512]");
+
+    let mut dec_is = must_ok(AacDecoder::from_asc(&ASC_44K_STEREO), "is2");
+    let mut out_is = Vec::new();
+    assert_eq!(
+        must_ok(dec_is.decode_frame(&IS_MASK2_RAW, &mut out_is), "is"),
+        1024
+    );
+    assert_close_f32(out_is[0], 0.000_541_93, 1e-5, "is[0]");
+    assert_close_f32(out_is[512], 0.146_446_03, 1e-5, "is[512]");
+    for pair in out_is.chunks_exact(2) {
+        assert_close_f32(pair[0] + pair[1], 0.0, 1e-6, "is opp");
+    }
 
     let mut dec_c = must_ok(AacDecoder::from_asc(&ASC_44K_STEREO), "cpe");
     let mut out_c = Vec::new();
@@ -578,6 +604,9 @@ fn decodes_pns_deterministically_and_six_channel_layout() {
     let mut o2 = Vec::new();
     assert_eq!(must_ok(d1.decode_frame(&pns, &mut o1), "pns a"), 1024);
     assert!(o1.iter().all(|s| s.is_finite()) && o1.iter().any(|&s| s != 0.0));
+    for pair in o1.chunks_exact(2) {
+        assert_close_f32(pair[0], pair[1], 1e-7, "pns corr");
+    }
     d1.reset();
     assert_eq!(must_ok(d1.decode_frame(&pns, &mut o2), "pns b"), 1024);
     assert_eq!(o1, o2);
@@ -606,6 +635,52 @@ fn decodes_pns_deterministically_and_six_channel_layout() {
         1024
     );
     assert_eq!(out_51.len(), 6 * SAMPLES_PER_FRAME);
+
+    // Reject swapped center/LFE, altered instance tag, and swapped CPE tags on subsequent frames.
+    let build_elems = |elems: &[(u32, u32)]| -> Vec<u8> {
+        let mut bw = MsbWriter::default();
+        for &(id, tag) in elems {
+            let hdr = [(id, 3), (tag, 4)];
+            bw.write_all(&hdr);
+            if id == 1 {
+                bw.write(0, 1);
+                write_zero_ics(&mut bw);
+            }
+            write_zero_ics(&mut bw);
+        }
+        bw.write(7, 3);
+        bw.finish()
+    };
+    let swap_lfe = [(3, 0), (1, 0), (1, 1), (0, 0)];
+    let bad_tag = [(0, 1), (1, 0), (1, 1), (3, 0)];
+    let swap_cpe = [(0, 0), (1, 1), (1, 0), (3, 0)];
+    let swap_lfe_b = build_elems(&swap_lfe);
+    let bad_tag_b = build_elems(&bad_tag);
+    let swap_cpe_b = build_elems(&swap_cpe);
+    let bad_51: [&[u8]; 3] = [&swap_lfe_b, &bad_tag_b, &swap_cpe_b];
+    for pkt in bad_51 {
+        assert_eq!(
+            d51.decode_frame(pkt, &mut out_51),
+            Err(AacError::InvalidData)
+        );
+    }
+    assert_eq!(out_51.len(), 6 * SAMPLES_PER_FRAME);
+
+    // Reject two SCEs for stereo and LFE for mono.
+    let mut d_st = must_ok(AacDecoder::from_asc(&ASC_44K_STEREO), "st");
+    let two_sce = [(0, 0), (0, 1)];
+    let two_sce_b = build_elems(&two_sce);
+    assert_eq!(
+        d_st.decode_frame(&two_sce_b, &mut out_51),
+        Err(AacError::InvalidData)
+    );
+    let mut d_mo = must_ok(AacDecoder::from_asc(&ASC_44K_MONO), "mo");
+    let one_lfe = [(3, 0)];
+    let one_lfe_b = build_elems(&one_lfe);
+    assert_eq!(
+        d_mo.decode_frame(&one_lfe_b, &mut out_51),
+        Err(AacError::InvalidData)
+    );
 }
 
 #[test]
@@ -643,6 +718,23 @@ fn roundtrips_all_12_huffman_codebooks_and_verifies_dsp_math() {
     assert_eq!(sqrt_f64(-1.0), 0.0);
     assert!(sqrt_f64(f64::from_bits(1)) > 0.0);
     assert!(cbrt_f64(f64::from_bits(1)) > 0.0);
+    assert_close_f64(
+        cbrt_f64(f64::MAX) / 1e102,
+        5.643_803_094_122_362,
+        1e-13,
+        "cbrt max",
+    );
+    assert_close_f64(
+        cbrt_f64(-f64::MAX) / 1e102,
+        -5.643_803_094_122_362,
+        1e-13,
+        "cbrt -max",
+    );
+    assert_eq!(exp2_quarter_f32(-600), 0.0);
+    for k in -599..=-596 {
+        assert_eq!(exp2_quarter_f32(k).to_bits(), 1);
+    }
+    assert!(exp2_quarter_f32(512).is_infinite());
 
     let mut imdct = must_ok(Imdct::build(256), "imdct 256");
     let mut spec = [0.0f32; 128];

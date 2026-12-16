@@ -121,11 +121,17 @@ pub fn cbrt_f64(x: f64) -> f64 {
     let neg = x < 0.0;
     let mut a = if neg { -x } else { x };
     let mut bits = a.to_bits();
+    let exp_bits = (bits >> 52) & 0x7ff;
     let mut bias = 0i32;
-    if ((bits >> 52) & 0x7ff) == 0 {
-        // Normalize subnormals by multiplying by 2^54 (exact multiple of 3).
-        a *= f64::from_bits(0x4350_0000_0000_0000);
-        bias = -18;
+    if exp_bits < 512 {
+        // Scale tiny and subnormal inputs up by 2^510 (exact multiple of 3).
+        a *= f64::from_bits(0x5fd0_0000_0000_0000);
+        bias = -170;
+        bits = a.to_bits();
+    } else if exp_bits > 1535 {
+        // Scale huge inputs down by 2^-510 so Halley's `y^3` and `2*a` cannot overflow `f64::MAX`.
+        a *= f64::from_bits(0x2010_0000_0000_0000);
+        bias = 170;
         bits = a.to_bits();
     }
     let exp = (((bits >> 52) & 0x7ff) as i32) - 1023;
@@ -161,7 +167,7 @@ pub fn pow43_f32(v: u32) -> f32 {
 pub fn exp2_quarter_f32(k: i32) -> f32 {
     const QUARTER_POW2: [f64; 4] = [1.0, 1.189_207_115_002_721, SQRT_2, 1.681_792_830_507_429];
     let q = k.div_euclid(4);
-    if q < -149 {
+    if q < -150 {
         return 0.0;
     }
     if q > 127 {
