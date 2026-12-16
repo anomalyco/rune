@@ -341,21 +341,23 @@ impl Vm<'_> {
     pub(crate) fn op_fliprg(&mut self, on: bool) -> Result<(), HintError> {
         let raw_high = self.pop()?;
         let raw_low = self.pop()?;
-        let high = raw_high as usize;
-        let low = raw_low as usize;
-        let end = high
-            .checked_add(1)
-            .ok_or(HintError::InvalidPointIndex(high))?;
         if self.graphics.backward_compatibility
             && self.graphics.did_iup_x
             && self.graphics.did_iup_y
         {
             return Ok(());
         }
-        if raw_low < 0 || raw_high < 0 || low > end || end > self.glyph.tags.len() {
+        if raw_low < 0 || raw_high < 0 || raw_low > raw_high {
+            return Err(HintError::InvalidPointIndex(raw_low as usize));
+        }
+        let low = raw_low as usize;
+        let end = (raw_high as usize)
+            .checked_add(1)
+            .ok_or(HintError::InvalidPointIndex(raw_high as usize))?;
+        if end > self.glyph.tags.len() {
             return Err(HintError::InvalidPointIndex(low));
         }
-        self.charge_items(end.saturating_sub(low))?;
+        self.charge_items(end - low)?;
         self.glyph.set_on_curve(low, end, on)
     }
 }

@@ -97,14 +97,15 @@ impl DefTable<'_> {
             Self::Ref(s) => *s,
             Self::Mut(s) => &**s,
         };
+        let mut steps = 0usize;
         if key >= 0 {
             if let Some(&def) = defs.get(key as usize) {
+                steps = 1;
                 if def.active && def.key == key {
                     return (Ok(def), 1);
                 }
             }
         }
-        let mut steps = 0usize;
         for &def in defs.iter().rev() {
             steps += 1;
             if def.active && def.key == key {

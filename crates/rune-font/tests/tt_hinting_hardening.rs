@@ -193,6 +193,13 @@ fn sloop_shz_iup_and_linear_fdef_scan_charge_elementary_work() {
         program: ProgramKind::Font,
         active: true,
     };
+    fdefs[511] = FuncDef {
+        start: 0,
+        end: 1,
+        key: 4,
+        program: ProgramKind::Font,
+        active: true,
+    };
     let idefs = vec![FuncDef::default(); 256];
     let fpgm = [0x2Du8]; // ENDF
 
@@ -251,10 +258,34 @@ fn sloop_shz_iup_and_linear_fdef_scan_charge_elementary_work() {
         );
     }
 
-    // Inverted and negative FLIPRGON ranges return InvalidPointIndex without burning budget.
+    // Inverted (including low == high + 1) and negative FLIPRGON ranges are rejected.
+    assert_eq!(
+        vm.run(ProgramKind::Glyph, &fpgm, &[], &[0xB1, 6, 5, 0x81], false),
+        Err(HintError::InvalidPointIndex(6))
+    );
     assert_eq!(
         vm.run(ProgramKind::Glyph, &fpgm, &[], &[0xB1, 10, 5, 0x81], false),
         Err(HintError::InvalidPointIndex(10))
+    );
+    assert_eq!(
+        vm.run(
+            ProgramKind::Glyph,
+            &fpgm,
+            &[],
+            &[0xB8, 0xFF, 0xFE, 0xB0, 5, 0x81],
+            false
+        ),
+        Err(HintError::InvalidPointIndex((-2i32) as usize))
+    );
+    assert_eq!(
+        vm.run(
+            ProgramKind::Glyph,
+            &fpgm,
+            &[],
+            &[0xB0, 0, 0xB8, 0xFF, 0xFF, 0x81],
+            false
+        ),
+        Err(HintError::InvalidPointIndex(0))
     );
     assert_eq!(
         vm.run(
@@ -265,6 +296,10 @@ fn sloop_shz_iup_and_linear_fdef_scan_charge_elementary_work() {
             false
         ),
         Err(HintError::InvalidPointIndex(0))
+    );
+    assert_eq!(
+        vm.run(ProgramKind::Glyph, &fpgm, &[], &[0xB1, 5, 5, 0x81], false),
+        Ok(())
     );
 
     // DELTAP1 and DELTAC1 charge per delta pair.
@@ -295,10 +330,19 @@ fn sloop_shz_iup_and_linear_fdef_scan_charge_elementary_work() {
         Err(HintError::InstructionBudgetExceeded)
     );
 
-    // Direct-index FDEF hit costs 1 step and succeeds under a tight budget.
-    vm.max_instructions = 10;
+    // Direct-index FDEF hit costs 1 step (3 total); in-bounds miss + first reverse hit costs 2 (4 total).
+    vm.max_instructions = 3;
     assert_eq!(
         vm.run(ProgramKind::Glyph, &fpgm, &[], &[0xB0, 3, 0x2B], false),
+        Ok(())
+    );
+    assert_eq!(
+        vm.run(ProgramKind::Glyph, &fpgm, &[], &[0xB0, 4, 0x2B], false),
+        Err(HintError::InstructionBudgetExceeded)
+    );
+    vm.max_instructions = 4;
+    assert_eq!(
+        vm.run(ProgramKind::Glyph, &fpgm, &[], &[0xB0, 4, 0x2B], false),
         Ok(())
     );
 }
