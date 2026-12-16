@@ -16,7 +16,10 @@ mod bindings;
 mod helpers;
 mod stage_in;
 mod texture;
-use bindings::{PrivateGlobal, ResolvedGlobals, collect_used_names, resolve_globals};
+use bindings::{
+    PrivateGlobal, ResolvedGlobals, alloc_helper_name, collect_module_names, collect_used_names,
+    resolve_globals,
+};
 use helpers::*;
 use stage_in::{IoStructRoles, RetWrap, collect_io_struct_roles, expr_contains_call};
 use super::{WgslError, WgslStage};
@@ -102,6 +105,9 @@ pub(super) struct MslWriter<'a> {
     continuing_stack: Vec<LoopFrame>,
     need_mat_mul_assign: bool,
     pub(super) need_tex_dims_helper: Cell<bool>,
+    mat_mul_assign_fn: String,
+    pub(super) tex_dims2_fn: String,
+    pub(super) tex_dims3_fn: String,
 }
 
 impl<'a> MslWriter<'a> {
@@ -140,6 +146,10 @@ impl<'a> MslWriter<'a> {
                 }
             }
         }
+        let mut mod_names = collect_module_names(module);
+        let mat_mul_assign_fn = alloc_helper_name(&mut mod_names, "_rune_mat_mul_assign");
+        let tex_dims2_fn = alloc_helper_name(&mut mod_names, "_rune_tex_dims2");
+        let tex_dims3_fn = alloc_helper_name(&mut mod_names, "_rune_tex_dims3");
         Ok(Self {
             module,
             opts,
@@ -166,6 +176,9 @@ impl<'a> MslWriter<'a> {
             continuing_stack: Vec::new(),
             need_mat_mul_assign: false,
             need_tex_dims_helper: Cell::new(false),
+            mat_mul_assign_fn,
+            tex_dims2_fn,
+            tex_dims3_fn,
         })
     }
 
@@ -236,10 +249,10 @@ impl<'a> MslWriter<'a> {
         }
         let mut preamble = String::new();
         if self.need_mat_mul_assign {
-            preamble.push_str(MSL_MAT_MUL_ASSIGN_HELPERS);
+            write_msl_mat_mul_assign_helpers(&mut preamble, &self.mat_mul_assign_fn);
         }
         if self.need_tex_dims_helper.get() {
-            preamble.push_str(MSL_TEX_DIMS_HELPERS);
+            write_msl_tex_dims_helpers(&mut preamble, &self.tex_dims2_fn, &self.tex_dims3_fn);
         }
         if !preamble.is_empty() {
             self.out.insert_str(helper_insert, &preamble);
@@ -614,7 +627,7 @@ impl<'a> MslWriter<'a> {
         if op == AssignOp::Mul && matches!(self.resolve_expr_type(rhs), Some(Type::Mat(..))) {
             if expr_contains_call(lhs) {
                 self.need_mat_mul_assign = true;
-                format!("_rune_mat_mul_assign({l}, {r})")
+                format!("{}({l}, {r})", self.mat_mul_assign_fn)
             } else {
                 format!("{l} = ({l} * {r})")
             }

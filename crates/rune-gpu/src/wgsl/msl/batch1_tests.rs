@@ -673,3 +673,68 @@ fn cs_mat() {
     assert!(out.source.contains("const auto after = (-x);"), "MSL:\n{}", out.source);
     verify_msl_with_xcrun("matrix_neg_and_mul_assign", &out.source);
 }
+
+#[test]
+fn msl_single_eval_helpers_avoid_user_name_collisions() {
+    let src = r#"
+alias _rune_tex_dims3_1 = u32;
+struct U {
+    m44: mat4x4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read_write> mats: array<mat4x4<f32>>;
+@group(0) @binding(2) var tex: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+var<private> cursor: u32 = 0u;
+
+fn next_idx() -> u32 {
+    let cur = cursor;
+    cursor = cursor + 1u;
+    return cur;
+}
+
+fn next_level() -> u32 {
+    let lvl = cursor;
+    cursor = cursor + 1u;
+    return lvl;
+}
+
+fn _rune_tex_dims3() -> u32 {
+    return 1u;
+}
+
+@compute @workgroup_size(1)
+fn cs_collide() {
+    let _rune_mat_mul_assign = 1.0;
+    let _rune_tex_dims2 = 2u;
+    mats[next_idx()] *= u.m44;
+    let dims = textureDimensions(tex, next_level());
+    out[0u] = _rune_mat_mul_assign + f32(_rune_tex_dims2 + dims.x + _rune_tex_dims3()) + mats[0u][0u][0u];
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile helper collision MSL");
+    for space in ["device", "thread", "threadgroup"] {
+        let decl = format!(
+            "template<typename L, typename R> inline void _rune_mat_mul_assign_1({space} L& a, R b) {{ a = (a * b); }}"
+        );
+        assert_eq!(out.source.matches(&decl).count(), 1, "MSL:\n{}", out.source);
+    }
+    assert_eq!(
+        out.source.matches("inline uint2 _rune_tex_dims2_1(T t, uint l)").count(),
+        1,
+        "MSL:\n{}",
+        out.source
+    );
+    assert_eq!(
+        out.source.matches("inline uint3 _rune_tex_dims3_2(T t, uint l)").count(),
+        1,
+        "MSL:\n{}",
+        out.source
+    );
+    assert!(!out.source.contains("void _rune_mat_mul_assign("), "MSL:\n{}", out.source);
+    assert!(!out.source.contains("uint2 _rune_tex_dims2("), "MSL:\n{}", out.source);
+    assert!(!out.source.contains("uint3 _rune_tex_dims3("), "MSL:\n{}", out.source);
+    assert!(out.source.contains("_rune_mat_mul_assign_1(mats[next_idx("), "MSL:\n{}", out.source);
+    assert!(out.source.contains("_rune_tex_dims2_1(tex, uint(next_level("), "MSL:\n{}", out.source);
+    verify_msl_with_xcrun("msl_helper_name_collisions", &out.source);
+}

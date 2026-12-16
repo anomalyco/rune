@@ -358,7 +358,7 @@ impl<'a> MslWriter<'a> {
                 let is_3d = self.msl_texture_kind(args.first()).is_some_and(MslTexKind::is_3d);
                 if !matches!(args[1], Expr::Lit(_) | Expr::Ident(_)) {
                     self.need_tex_dims_helper.set(true);
-                    let helper = if is_3d { "_rune_tex_dims3" } else { "_rune_tex_dims2" };
+                    let helper = if is_3d { &self.tex_dims3_fn } else { &self.tex_dims2_fn };
                     Some(format!("{helper}({}, uint({}))", a[0], a[1]))
                 } else if is_3d {
                     Some(format!(

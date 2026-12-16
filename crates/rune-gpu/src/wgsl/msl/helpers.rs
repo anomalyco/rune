@@ -33,15 +33,31 @@ inline int4 _rune_sign(int4 x) { return metal::select(metal::select(int4(-1), in
 
 /// Address-space-overloaded compound matrix multiply-assign helpers so side-effecting LHS
 /// expressions evaluate exactly once in both statements and `for`-loop updates.
-pub(super) const MSL_MAT_MUL_ASSIGN_HELPERS: &str = "\
-template<typename L, typename R> inline void _rune_mat_mul_assign(device L& a, R b) { a = (a * b); }\n\
-template<typename L, typename R> inline void _rune_mat_mul_assign(thread L& a, R b) { a = (a * b); }\n\
-template<typename L, typename R> inline void _rune_mat_mul_assign(threadgroup L& a, R b) { a = (a * b); }\n\n";
+pub(super) fn write_msl_mat_mul_assign_helpers(out: &mut String, name: &str) {
+    for space in ["device", "thread", "threadgroup"] {
+        writeln!(
+            out,
+            "template<typename L, typename R> inline void {name}({space} L& a, R b) {{ a = (a * b); }}"
+        )
+        .ok();
+    }
+    out.push('\n');
+}
 
 /// Texture dimension helpers so non-trivial mip-level arguments evaluate exactly once.
-pub(super) const MSL_TEX_DIMS_HELPERS: &str = "\
-template<typename T> inline uint2 _rune_tex_dims2(T t, uint l) { return uint2(t.get_width(l), t.get_height(l)); }\n\
-template<typename T> inline uint3 _rune_tex_dims3(T t, uint l) { return uint3(t.get_width(l), t.get_height(l), t.get_depth(l)); }\n\n";
+pub(super) fn write_msl_tex_dims_helpers(out: &mut String, dims2: &str, dims3: &str) {
+    writeln!(
+        out,
+        "template<typename T> inline uint2 {dims2}(T t, uint l) {{ return uint2(t.get_width(l), t.get_height(l)); }}"
+    )
+    .ok();
+    writeln!(
+        out,
+        "template<typename T> inline uint3 {dims3}(T t, uint l) {{ return uint3(t.get_width(l), t.get_height(l), t.get_depth(l)); }}"
+    )
+    .ok();
+    out.push('\n');
+}
 
 pub(super) fn collect_buffer_structs_for(
     ty: &Type,
