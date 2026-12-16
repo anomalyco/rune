@@ -1,7 +1,9 @@
 //! Single-resolution (`ONE_LEVEL`) tiled OpenEXR v2 descriptor parsing and tile-chunk decoding.
 
 use crate::compress::{DecodeScratch, decompress_chunk};
-use crate::decode::{ColorMapping, build_channel_mapping, slice_offset_table};
+use crate::decode::{
+    ColorMapping, build_channel_mapping, read_chunk_header, slice_offset_table, validate_packed_len,
+};
 use crate::error::{ExrError, ExrLimits, try_alloc_filled};
 use crate::header::ParsedHeader;
 use crate::types::{Compression, ExrInfo};
@@ -73,8 +75,71 @@ pub(crate) struct TiledPlan<'a> {
     offset_table: &'a [u8],
 }
 
-/// Validates compression support, maximum tile chunk byte budget, and offset-table bounds for a
-/// tiled part before allocating pixel output storage.
+struct TileChunk<'a> {
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    tile_row_bytes: usize,
+    chunk_raw_bytes: usize,
+    packed: &'a [u8],
+}
+
+fn read_tile_chunk<'a>(
+    bytes: &'a [u8],
+    compression: Compression,
+    data_w: usize,
+    data_h: usize,
+    plan: &TiledPlan<'_>,
+    chunk_idx: usize,
+    seen: Option<&mut [u8]>,
+) -> Result<TileChunk<'a>, ExrError> {
+    let (chdr, hdr_end) = read_chunk_header(
+        bytes,
+        plan.offset_table,
+        plan.data_start,
+        plan.part_index,
+        chunk_idx,
+        20,
+    )?;
+    let tile_x = i32::from_le_bytes([chdr[0], chdr[1], chdr[2], chdr[3]]);
+    let tile_y = i32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]);
+    let level_x = i32::from_le_bytes([chdr[8], chdr[9], chdr[10], chdr[11]]);
+    let level_y = i32::from_le_bytes([chdr[12], chdr[13], chdr[14], chdr[15]]);
+    let packed_i32 = i32::from_le_bytes([chdr[16], chdr[17], chdr[18], chdr[19]]);
+    if level_x != 0 || level_y != 0 {
+        return Err(ExrError::InvalidData);
+    }
+    let tx = usize::try_from(tile_x).map_err(|_| ExrError::InvalidData)?;
+    let ty = usize::try_from(tile_y).map_err(|_| ExrError::InvalidData)?;
+    if tx >= plan.num_tiles_x || ty >= plan.num_tiles_y {
+        return Err(ExrError::InvalidData);
+    }
+    let packed_len = usize::try_from(packed_i32).map_err(|_| ExrError::InvalidData)?;
+
+    if let Some(seen) = seen {
+        let slot = ty * plan.num_tiles_x + tx;
+        let bit = 1u8 << (slot & 7);
+        if (seen[slot >> 3] & bit) != 0 {
+            return Err(ExrError::InvalidData);
+        }
+        seen[slot >> 3] |= bit;
+    }
+
+    let x0 = tx * plan.tile_w;
+    let y0 = ty * plan.tile_h;
+    let tw = plan.tile_w.min(data_w - x0);
+    let th = plan.tile_h.min(data_h - y0);
+    let tile_row_bytes = tw * plan.bytes_per_pixel;
+    let chunk_raw_bytes = tile_row_bytes * th;
+    validate_packed_len(compression, packed_len, chunk_raw_bytes)?;
+    let payload_end = hdr_end.checked_add(packed_len).ok_or(ExrError::UnexpectedEof)?;
+    let packed = bytes.get(hdr_end..payload_end).ok_or(ExrError::UnexpectedEof)?;
+    Ok(TileChunk { x0, y0, tw, th, tile_row_bytes, chunk_raw_bytes, packed })
+}
+
+/// Validates compression support, maximum tile chunk byte budget, offset-table bounds, and every
+/// tile chunk's header, uniqueness, and payload bounds before allocating pixel output storage.
 pub(crate) fn prepare_tiles<'a>(
     bytes: &'a [u8],
     parsed: &ParsedHeader,
@@ -116,7 +181,7 @@ pub(crate) fn prepare_tiles<'a>(
     let _ = limits.check_bytes(max_chunk_bytes)?;
 
     let (offset_table, data_start) = slice_offset_table(bytes, parsed)?;
-    Ok(TiledPlan {
+    let plan = TiledPlan {
         tile_w,
         tile_h,
         num_tiles_x,
@@ -126,7 +191,20 @@ pub(crate) fn prepare_tiles<'a>(
         bytes_per_pixel,
         data_start,
         offset_table,
-    })
+    };
+    let mut seen = try_alloc_filled(plan.num_chunks.div_ceil(8), 0u8, limits.max_bytes)?;
+    for chunk_idx in 0..plan.num_chunks {
+        let _ = read_tile_chunk(
+            bytes,
+            compression,
+            data_w,
+            data_h,
+            &plan,
+            chunk_idx,
+            Some(seen.as_mut_slice()),
+        )?;
+    }
+    Ok(plan)
 }
 
 /// Decodes every level-0 `(tile_x, tile_y, 0, 0)` chunk in `plan`, invoking
@@ -150,92 +228,35 @@ pub(crate) fn decode_tiles(
         None
     };
 
-    let mut seen = try_alloc_filled(plan.num_chunks.div_ceil(8), 0u8, max_bytes)?;
-    let hdr_size = if plan.part_index.is_some() { 24usize } else { 20usize };
-
     for chunk_idx in 0..plan.num_chunks {
-        let entry = &plan.offset_table[chunk_idx * 8..chunk_idx * 8 + 8];
-        let off_u64 = u64::from_le_bytes([
-            entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
-        ]);
-        let off = usize::try_from(off_u64).map_err(|_| ExrError::InvalidData)?;
-        if off < plan.data_start {
-            return Err(ExrError::InvalidData);
-        }
-        let hdr_end = off.checked_add(hdr_size).ok_or(ExrError::UnexpectedEof)?;
-        let chdr = bytes.get(off..hdr_end).ok_or(ExrError::UnexpectedEof)?;
-        let base = if let Some(expected_part) = plan.part_index {
-            let part_num = i32::from_le_bytes([chdr[0], chdr[1], chdr[2], chdr[3]]);
-            if part_num != expected_part {
-                return Err(ExrError::InvalidData);
-            }
-            4usize
-        } else {
-            0usize
-        };
-
-        let tile_x = i32::from_le_bytes([chdr[base], chdr[base + 1], chdr[base + 2], chdr[base + 3]]);
-        let tile_y =
-            i32::from_le_bytes([chdr[base + 4], chdr[base + 5], chdr[base + 6], chdr[base + 7]]);
-        let level_x =
-            i32::from_le_bytes([chdr[base + 8], chdr[base + 9], chdr[base + 10], chdr[base + 11]]);
-        let level_y = i32::from_le_bytes([
-            chdr[base + 12],
-            chdr[base + 13],
-            chdr[base + 14],
-            chdr[base + 15],
-        ]);
-        let packed_i32 = i32::from_le_bytes([
-            chdr[base + 16],
-            chdr[base + 17],
-            chdr[base + 18],
-            chdr[base + 19],
-        ]);
-        if level_x != 0 || level_y != 0 {
-            return Err(ExrError::InvalidData);
-        }
-        let tx = usize::try_from(tile_x).map_err(|_| ExrError::InvalidData)?;
-        let ty = usize::try_from(tile_y).map_err(|_| ExrError::InvalidData)?;
-        if tx >= plan.num_tiles_x || ty >= plan.num_tiles_y {
-            return Err(ExrError::InvalidData);
-        }
-        let packed_len = usize::try_from(packed_i32).map_err(|_| ExrError::InvalidData)?;
-
-        let slot = ty * plan.num_tiles_x + tx;
-        let bit = 1u8 << (slot & 7);
-        if (seen[slot >> 3] & bit) != 0 {
-            return Err(ExrError::InvalidData);
-        }
-        seen[slot >> 3] |= bit;
-
-        let x0 = tx * plan.tile_w;
-        let y0 = ty * plan.tile_h;
-        let tw = plan.tile_w.min(data_w - x0);
-        let th = plan.tile_h.min(data_h - y0);
-        let tile_row_bytes = tw * plan.bytes_per_pixel;
-        let chunk_raw_bytes = tile_row_bytes * th;
-        let payload_end = hdr_end.checked_add(packed_len).ok_or(ExrError::UnexpectedEof)?;
-        let packed = bytes.get(hdr_end..payload_end).ok_or(ExrError::UnexpectedEof)?;
+        let chunk =
+            read_tile_chunk(bytes, info.compression, data_w, data_h, plan, chunk_idx, None)?;
 
         decompress_chunk(
             info.compression,
-            packed,
-            chunk_raw_bytes,
-            tw,
-            th,
+            chunk.packed,
+            chunk.chunk_raw_bytes,
+            chunk.tw,
+            chunk.th,
             &info.channels,
             max_bytes,
             scratch,
         )?;
 
-        let mapping = if tw == max_tw {
+        let mapping = if chunk.tw == max_tw {
             full_mapping
         } else {
             edge_mapping.ok_or(ExrError::InvalidData)?
         };
-        for rel_y in 0..th {
-            let start = rel_y * tile_row_bytes;
-            on_span(x0, y0 + rel_y, tw, mapping, &scratch.raw[start..start + tile_row_bytes]);
+        for rel_y in 0..chunk.th {
+            let start = rel_y * chunk.tile_row_bytes;
+            on_span(
+                chunk.x0,
+                chunk.y0 + rel_y,
+                chunk.tw,
+                mapping,
+                &scratch.raw[start..start + chunk.tile_row_bytes],
+            );
         }
     }
     Ok(())

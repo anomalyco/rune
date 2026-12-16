@@ -489,16 +489,15 @@ pub(crate) fn decompress_piz(
         return Err(ExrError::InvalidData);
     }
 
-    let (tables, long_syms, samples) = scratch.get_or_init_parts(max_bytes)?;
-    tables.bitmap.fill(0);
-    if min_nz <= max_nz {
+    let bitmap_slice = if min_nz <= max_nz {
         let len = max_nz - min_nz + 1;
         let end = pos.checked_add(len).ok_or(ExrError::UnexpectedEof)?;
         let slice = packed.get(pos..end).ok_or(ExrError::UnexpectedEof)?;
-        tables.bitmap[min_nz..=max_nz].copy_from_slice(slice);
         pos = end;
-    }
-    let max_val = reverse_lut_from_bitmap(&tables.bitmap, &mut tables.lut);
+        Some(slice)
+    } else {
+        None
+    };
 
     let huf_len = usize::try_from(read_le_u32(packed, &mut pos)? as i32)
         .map_err(|_| ExrError::InvalidData)?;
@@ -507,12 +506,6 @@ pub(crate) fn decompress_piz(
     if huf_end != packed.len() {
         return Err(ExrError::TrailingData);
     }
-
-    samples.clear();
-    if total_u16 > samples.capacity() {
-        samples.try_reserve_exact(total_u16).map_err(|_| oom())?;
-    }
-    samples.resize(total_u16, 0u16);
 
     let mut hpos = 0usize;
     let im = read_le_u32(huf, &mut hpos)? as usize;
@@ -525,6 +518,27 @@ pub(crate) fn decompress_piz(
     }
     let table_end = hpos.checked_add(table_len).ok_or(ExrError::UnexpectedEof)?;
     let table_bytes = huf.get(hpos..table_end).ok_or(ExrError::UnexpectedEof)?;
+    let huf_data = &huf[table_end..];
+    let n_bytes = n_bits.div_ceil(8);
+    if n_bytes > huf_data.len() {
+        return Err(ExrError::UnexpectedEof);
+    }
+    if n_bytes != huf_data.len() {
+        return Err(ExrError::TrailingData);
+    }
+
+    let (tables, long_syms, samples) = scratch.get_or_init_parts(max_bytes)?;
+    tables.bitmap.fill(0);
+    if let Some(slice) = bitmap_slice {
+        tables.bitmap[min_nz..=max_nz].copy_from_slice(slice);
+    }
+    let max_val = reverse_lut_from_bitmap(&tables.bitmap, &mut tables.lut);
+
+    samples.clear();
+    if total_u16 > samples.capacity() {
+        samples.try_reserve_exact(total_u16).map_err(|_| oom())?;
+    }
+    samples.resize(total_u16, 0u16);
 
     huf_unpack_enc_table(table_bytes, im, i_m, &mut tables.hcode)?;
     huf_canonical_code_table(&mut tables.hcode, im, i_m)?;
@@ -538,7 +552,7 @@ pub(crate) fn decompress_piz(
         base_bytes,
         max_bytes,
     )?;
-    huf_decode(&huf[table_end..], n_bits, i_m as u32, &tables.hdec, long_syms, samples)?;
+    huf_decode(huf_data, n_bits, i_m as u32, &tables.hdec, long_syms, samples)?;
 
     let mut ch_base = 0usize;
     for ch in channels {
