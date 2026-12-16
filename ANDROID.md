@@ -25,6 +25,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `RuneSelectionOverlay`: native theme selection-handle `PopupWindow`s (48dp touch targets), floating `ActionMode` toolbar, and `Magnifier` (API 28+).
   - `RuneClipboard` / `RuneClipboardProvider`: wraps Android's `ClipboardManager` for plain text, HTML, sensitive secrets (`ClipDescription.EXTRA_IS_SENSITIVE`), change revisions (`OnPrimaryClipChangedListener`), image paste via `ContentResolver`, and image copy via an unexported `ContentProvider`.
   - `RuneCredentials`: backs `rune::credentials::Credentials::system()` with a non-exportable `AndroidKeyStore` AES-256-GCM key (fresh random 96-bit IV per write, canonical `(service, account)` GCM AAD) and `MODE_PRIVATE` `SharedPreferences` (`dev.rune.credentials.v1`). Apps enabling Android Auto Backup should exclude `dev.rune.credentials.v1.xml` because Keystore keys do not transfer across devices; unrecoverable or tampered blobs surface cleanly as `CredentialError::Failed`.
+  - `RuneAppWidget`: process-wide AndroidX-free bridge for `rune::android::{request_widget_update, notify_widget_view_data_changed}`, broadcasting explicit `AppWidgetManager.ACTION_APPWIDGET_UPDATE` intents and notifying collection views from any Rust thread.
   - `RuneMediaPlayer` / `RuneHlsEngine`: AndroidX-free hardware video and audio playback via `MediaExtractor` + `MediaCodec` + `ImageReader` + `AudioTrack` for progressive files/streams, with automatic routing to Android's framework `MediaPlayer` (`NuPlayer`) + `ImageReader` on an owned `HandlerThread` for HLS playlists (`.m3u8` fast path plus bounded HTTP manifest sniffing on `MediaExtractor` `IOException`, supporting live streams, ABR resolution changes, metadata probing, and still-frame decoding without Gradle or Media3/AndroidX AARs).
 - **Document picker (`Tx::pick_file`, `Tx::pick_files`, `Tx::pick_save_file`)**:
   - Handle-based dialogs launch `ACTION_OPEN_DOCUMENT` (single or multi-select with filter extensions mapped to MIME types) or `ACTION_CREATE_DOCUMENT` (with the suggested file name).
@@ -224,6 +225,95 @@ Register `App::on_share` in Rust and add `ACTION_SEND` and/or `ACTION_SEND_MULTI
 - **Cold launch, rotation, Recents, and warm launch**: follows the exact same rules as `App::on_open_url` (`savedInstanceState == null` in `onCreate`, skipping `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`, delivering live shares via `onNewIntent`).
 - **Embedded hosts**: activities hosting `RuneView` directly can call `runeView.handleShareIntent(intent)` in `onCreate` (when `savedInstanceState == null`) and in `onNewIntent`.
 - **Testing**: `adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT hi <pkg>/dev.rune.RuneActivity`.
+
+### Home screen widgets (`AppWidgetProvider`)
+
+Android home screen widgets render inside the launcher process as `RemoteViews` rather than an in-process GPU `SurfaceView`, and launcher broadcasts can wake your process while no `Activity` or Rune `Runtime` is running. Keep widget rendering in a small, app-owned Kotlin `AppWidgetProvider` bundled with your app via `[android]` `sources = ["android/src"]` and `res = "android/res"` in `rune.toml` (or `[package.metadata.rune.android]` in `Cargo.toml`) so widget updates never load your Rust `.so` on a cold broadcast, and trigger refreshes from Rust through `rune::android::request_widget_update` (and `rune::android::notify_widget_view_data_changed` for collection widgets).
+
+1. **Write an atomic snapshot off the UI thread and trigger a refresh from Rust**: write JSON (or another compact snapshot) to a temporary file inside `rune::android::files_dir()` inside `rune::task::spawn`, atomically replace the live snapshot with `std::fs::rename`, and call `rune::android::request_widget_update`:
+
+```rust,ignore
+#[cfg(target_os = "android")]
+fn publish_inbox_widget(unread: u32, headline: String) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+
+    let _ = rune::task::spawn("widget-snapshot", move || {
+        let Some(dir) = rune::android::files_dir() else { return };
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("widget_snapshot.{}.{}.tmp", std::process::id(), seq));
+        let dst = dir.join("widget_snapshot.json");
+        let payload = serde_json::json!({ "unread": unread, "headline": headline }).to_string();
+        if std::fs::write(&tmp, payload).is_ok() && std::fs::rename(&tmp, &dst).is_ok() {
+            let _ = rune::android::request_widget_update(".InboxWidgetProvider");
+            // For ListView / GridView / StackView widgets, pass the generated R.id.* value:
+            // let _ = rune::android::notify_widget_view_data_changed(".InboxWidgetProvider", list_view_id);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    });
+}
+```
+
+2. **Read the snapshot in Kotlin without `System.loadLibrary` and deep-link taps into `RuneActivity`**: place your provider under `android/src/.../InboxWidgetProvider.kt` and your layout/provider XML under `android/res/layout/widget_inbox.xml` and `android/res/xml/inbox_widget_info.xml`:
+
+```kotlin
+package com.example.myapp
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.RemoteViews
+import dev.rune.RuneActivity
+import java.io.File
+import org.json.JSONObject
+
+class InboxWidgetProvider : AppWidgetProvider() {
+    override fun onUpdate(context: Context, manager: AppWidgetManager, appWidgetIds: IntArray) {
+        val snapshot = File(context.filesDir, "widget_snapshot.json")
+        val json = runCatching { JSONObject(snapshot.readText()) }.getOrNull()
+        val unread = json?.optInt("unread", 0) ?: 0
+        val headline = json?.optString("headline", "No new messages") ?: "No new messages"
+
+        val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("myapp://inbox/42"), context, RuneActivity::class.java)
+        val pending = PendingIntent.getActivity(
+            context,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        for (id in appWidgetIds) {
+            val views = RemoteViews(context.packageName, R.layout.widget_inbox)
+            views.setTextViewText(R.id.widget_unread, unread.toString())
+            views.setTextViewText(R.id.widget_headline, headline)
+            views.setOnClickPendingIntent(R.id.widget_root, pending)
+            manager.updateAppWidget(id, views)
+        }
+    }
+}
+```
+
+3. **Register the `<receiver>` in `AndroidManifest.xml` and handle the tap in `App::on_open_url`**: declare the provider inside `<application>` and add the matching `<intent-filter>` (such as `<data android:scheme="myapp" />`) on `dev.rune.RuneActivity` as shown in [Incoming links](#incoming-links-appon_open_url-and-intent-filter):
+
+```xml
+<receiver
+    android:name=".InboxWidgetProvider"
+    android:exported="false">
+    <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+    </intent-filter>
+    <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/inbox_widget_info" />
+</receiver>
+```
+
+- **Thread safety & no-op behavior**: `request_widget_update` and `notify_widget_view_data_changed` use a process-wide cached `RuneAppWidget` bridge initialized on the UI thread inside `RuneView`, so background `rune::task::spawn` calls never run `FindClass` on a worker thread. Both return `false` cleanly if no widget instances are pinned, the provider class name is invalid, or `RuneView` has not initialized yet.
+- **No AndroidX required**: the pattern uses only framework `android.appwidget.*` APIs and works directly with `rune android build` (`sources = ["android/src"]`, `res = "android/res"`).
 
 ### Clipboard image copy (`RuneClipboardProvider`)
 

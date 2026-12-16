@@ -134,6 +134,7 @@ impl ViewBridge {
             let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
             let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
             let get_credentials = get_method(c"getCredentials", c"()Ldev/rune/RuneCredentials;");
+            let get_app_widget = get_method(c"getAppWidget", c"()Ldev/rune/RuneAppWidget;");
             let request_spell_check =
                 get_method(c"requestSpellCheck", c"(JLjava/lang/String;I)Z");
             let update_selection_ui =
@@ -151,6 +152,7 @@ impl ViewBridge {
             if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
             if !get_credentials.is_null() { super::credentials_jni::init_credentials(env, view, get_credentials); }
+            if !get_app_widget.is_null() { super::widget::init_app_widget(env, view, get_app_widget); }
             if !request_spell_check.is_null() {
                 super::spell_jni::set_spell_target(env, view, request_spell_check);
             }

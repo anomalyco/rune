@@ -99,11 +99,17 @@ pub(crate) mod surface;
 pub(crate) mod touch;
 #[cfg(test)]
 mod touch_tests;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod widget;
+#[cfg(test)]
+mod widget_tests;
 
 #[cfg(target_os = "android")]
 pub(crate) use bridge::open_url;
 #[cfg(target_os = "android")]
 pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
+#[cfg(target_os = "android")]
+pub use widget::{notify_widget_view_data_changed, request_widget_update};
 #[cfg(target_os = "android")]
 #[doc(hidden)]
 pub use host::jni_on_load;
