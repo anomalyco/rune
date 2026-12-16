@@ -469,17 +469,17 @@ fn multi_mip_standalone_sync_then_worker_adoption_preserves_ref_count_and_single
     assert!(!dropped_dup);
     assert_eq!(renderer.image_texture_count(), 1);
 
-    assert!(renderer.unbind_image_page(p0.page));
+    assert!(renderer.unbind_image_page(p0.page, &images));
     assert_eq!(
         renderer.uploads.block_images.standalone_textures.get(&source_id).map(|e| e.ref_count),
         Some(2)
     );
-    assert!(renderer.unbind_image_page(p1.page));
+    assert!(renderer.unbind_image_page(p1.page, &images));
     assert_eq!(
         renderer.uploads.block_images.standalone_textures.get(&source_id).map(|e| e.ref_count),
         Some(1)
     );
-    assert!(renderer.unbind_image_page(p2.page));
+    assert!(renderer.unbind_image_page(p2.page, &images));
     assert!(!renderer.uploads.block_images.standalone_textures.contains_key(&source_id));
     assert_eq!(renderer.image_texture_count(), 0);
     assert_eq!(renderer.image_texture_bytes(), 0);
@@ -874,10 +874,12 @@ fn budgeted_non_grid_matching_astc_multi_mip_pages_keep_all_sibling_textures_ali
     let err = rune_core::task::block_on(validation.pop());
     assert!(err.is_none(), "unexpected GPU validation error drawing sibling ASTC mips: {err:?}");
 
-    assert!(renderer.unbind_image_page(p0.page));
+    assert!(renderer.unbind_image_page(p0.page, &images));
     assert_eq!(group.mip_count_for_test(), 1);
+    assert_eq!(group.total_bytes_for_test(), b1);
+    assert_eq!(images.resident_bytes(), b1);
     assert_eq!(renderer.uploads.block_images.owned_head_groups.len(), 1);
-    assert!(renderer.unbind_image_page(p1.page));
+    assert!(renderer.unbind_image_page(p1.page, &images));
     assert!(renderer.uploads.block_images.owned_head_groups.is_empty());
     assert_eq!(renderer.image_texture_count(), 0);
 }

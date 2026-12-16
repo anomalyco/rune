@@ -233,7 +233,7 @@ fn image_slot_ownership_distinguishes_shelf_owned_from_shared_multimip_siblings(
         );
 
         // Unbinding the first sibling keeps the shared `OwnedTexture` alive (`ref_count == 1`).
-        assert!(renderer.unbind_image_page(mip_hi.page));
+        assert!(renderer.unbind_image_page(mip_hi.page, &images));
         assert_eq!(
             renderer
                 .uploads
@@ -245,7 +245,7 @@ fn image_slot_ownership_distinguishes_shelf_owned_from_shared_multimip_siblings(
         );
 
         // Unbinding the final sibling drops the `BlockGpuTexture` and its sole `OwnedTexture`.
-        assert!(renderer.unbind_image_page(mip_lo.page));
+        assert!(renderer.unbind_image_page(mip_lo.page, &images));
         assert!(
             !renderer
                 .uploads
@@ -255,7 +255,7 @@ fn image_slot_ownership_distinguishes_shelf_owned_from_shared_multimip_siblings(
         );
     }
 
-    assert!(renderer.unbind_image_page(shelf_placed.page));
+    assert!(renderer.unbind_image_page(shelf_placed.page, &images));
     assert!(renderer.images[shelf_placed.page].is_none());
 }
 

@@ -146,7 +146,7 @@ impl Renderer {
             // Unbind stale siblings (and `current_page` itself) against the old entry first so
             // `unbind_image_page` never decrements the replacement entry.
             for j in to_unbind {
-                if self.unbind_image_page(j) {
+                if self.unbind_image_page(j, images) {
                     *dropped_or_replaced = true;
                     if j == current_page {
                         current_replaced = true;
@@ -233,7 +233,7 @@ impl Renderer {
         if let Some(entry) = shared_map_mut(&mut self.uploads.block_images, kind).get_mut(&key.0) {
             entry.ref_count = entry.ref_count.saturating_add(1);
         }
-        let replaced = prior_replaced | self.unbind_image_page(index);
+        let replaced = prior_replaced | self.unbind_image_page(index, images);
         *dropped_or_replaced |= replaced;
         let bind = Self::image_bind_group_mip(
             device,

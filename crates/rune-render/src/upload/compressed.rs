@@ -251,7 +251,7 @@ impl Renderer {
 
     /// Releases the binding at `self.images[index]` and decrements its shared texture refcount
     /// in O(1), immediately dropping unused shared block/standalone textures with zero scans.
-    pub(crate) fn unbind_image_page(&mut self, index: usize) -> bool {
+    pub(crate) fn unbind_image_page(&mut self, index: usize, images: &ImageAtlas) -> bool {
         let had = self.images.get_mut(index).and_then(Option::take).is_some();
         if let Some(ring) = self.uploads.block_images.page_rings.get_mut(index) {
             *ring = None;
@@ -295,14 +295,45 @@ impl Renderer {
             },
             (None, Some((source_id, mip_level, generation, _))) => {
                 let group_key = (source_id, generation);
-                if self
+                let update = self
                     .uploads
                     .block_images
                     .owned_head_groups
-                    .get(&group_key)
-                    .is_some_and(|(group, _)| group.remove_mip(mip_level))
-                {
-                    self.uploads.block_images.owned_head_groups.remove(&group_key);
+                    .get_mut(&group_key)
+                    .map(|(group, lease)| {
+                        let (removed, remaining) = group.remove_mip(mip_level);
+                        match remaining {
+                            Some(remaining_bytes) if removed && remaining_bytes > 0 => {
+                                let new_lease = OwnedMipGroupLease::new(Arc::clone(group));
+                                let old_lease = std::mem::replace(lease, Arc::clone(&new_lease));
+                                (
+                                    false,
+                                    Some((old_lease, new_lease, remaining_bytes, group.supports_purgeable())),
+                                )
+                            }
+                            None => (true, None),
+                            Some(_) => (false, None),
+                        }
+                    });
+                if let Some((empty, reattach)) = update {
+                    if empty {
+                        if let Some((_, old_lease)) =
+                            self.uploads.block_images.owned_head_groups.remove(&group_key)
+                        {
+                            old_lease.disarm_for_replace();
+                        }
+                    } else if let Some((old_lease, new_lease, remaining_bytes, supports_purgeable)) =
+                        reattach
+                    {
+                        old_lease.disarm_for_replace();
+                        images.attach_budget_head_control(
+                            source_id,
+                            generation,
+                            remaining_bytes,
+                            new_lease,
+                            supports_purgeable,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -608,7 +639,7 @@ impl Renderer {
                 images.clear_page_uploads(index);
                 return false;
             };
-            let replaced = self.unbind_image_page(index);
+            let replaced = self.unbind_image_page(index, images);
             *dropped_or_replaced |= replaced;
             let texture = Self::block_image_texture(device, target_format, pw, ph, 1);
             #[cfg(any(test, feature = "test-hooks"))]
@@ -683,7 +714,7 @@ impl Renderer {
             images.clear_page_uploads(index);
             return false;
         };
-        let replaced = self.unbind_image_page(index);
+        let replaced = self.unbind_image_page(index, images);
         *dropped_or_replaced |= replaced;
         let texture = if meta.srgb {
             Self::image_texture(device, w, h)

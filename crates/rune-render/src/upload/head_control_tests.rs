@@ -478,7 +478,7 @@ fn checked_copy_layouts_reject_invalid_astc_zero_dims_u32_max_overflow_and_short
     assert_eq!(checked_block_phys_dims(BlockFormat::Bc7, u32::MAX, 4, u32::MAX), None);
     assert_eq!(checked_block_phys_dims(BlockFormat::Bc7, 4, u32::MAX, u32::MAX), None);
     assert_eq!(
-        checked_block_phys_dims(BlockFormat::Astc { w: 12, h: 12 }, u32::MAX - 5, 12, u32::MAX),
+        checked_block_phys_dims(BlockFormat::Astc { w: 12, h: 12 }, u32::MAX, 12, u32::MAX),
         None
     );
     assert_eq!(checked_block_phys_dims(BlockFormat::Astc { w: 12, h: 12 }, 13, 12, 16), None);
@@ -578,7 +578,8 @@ fn owned_mip_group_lease_disarms_on_sibling_mip_growth_and_releases_all_on_budge
     assert_eq!((s0b.destroyed.load(Ordering::Acquire), s1.destroyed.load(Ordering::Acquire)), (0, 0));
 
     // Removing mip 1 drops its handle without destroying mip 1 or sibling mip 0.
-    assert!(!group.remove_mip(1));
+    assert_eq!(group.remove_mip(1), (true, Some(120)));
+    assert_eq!(group.remove_mip(9), (false, Some(120)));
     assert_eq!((s1.destroyed.load(Ordering::Acquire), s1.dropped.load(Ordering::Acquire)), (0, 1));
     assert_eq!(s0b.destroyed.load(Ordering::Acquire), 0);
 
@@ -590,7 +591,7 @@ fn owned_mip_group_lease_disarms_on_sibling_mip_growth_and_releases_all_on_budge
     assert_eq!((s0b.destroyed.load(Ordering::Acquire), s0b.dropped.load(Ordering::Acquire)), (1, 1));
     assert_eq!((s2.destroyed.load(Ordering::Acquire), s2.dropped.load(Ordering::Acquire)), (1, 1));
     assert_eq!(group.mip_count_for_test(), 0);
-    assert!(group.remove_mip(0));
+    assert_eq!(group.remove_mip(0), (false, None));
 
     // Non-purgeable group returns false from set_volatile, true from make_non_volatile while live.
     let group2 = OwnedMipGroupControl::new(false);
@@ -599,7 +600,7 @@ fn owned_mip_group_lease_disarms_on_sibling_mip_growth_and_releases_all_on_budge
     let lease2 = OwnedMipGroupLease::new(Arc::clone(&group2));
     assert!(!lease2.set_volatile());
     assert!(lease2.make_non_volatile());
-    assert!(group2.remove_mip(0));
+    assert_eq!(group2.remove_mip(0), (true, None));
     assert_eq!((s3.destroyed.load(Ordering::Acquire), s3.dropped.load(Ordering::Acquire)), (0, 1));
     assert!(!lease2.make_non_volatile());
 }

@@ -259,19 +259,28 @@ impl OwnedMipGroupControl {
         total
     }
 
+    #[inline]
+    pub(crate) fn supports_purgeable(&self) -> bool {
+        self.supports_purgeable
+    }
+
     /// Removes `mip_level`, dropping its handle without destroying sibling mips, and returns
-    /// `true` when the group is now empty.
-    pub(crate) fn remove_mip(&self, mip_level: u32) -> bool {
-        let (removed, empty) = {
+    /// `(removed, remaining_bytes)` where `remaining_bytes` is `None` once the group is empty.
+    pub(crate) fn remove_mip(&self, mip_level: u32) -> (bool, Option<u64>) {
+        let (removed, remaining) = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let removed = entries
                 .iter()
                 .position(|(lv, _, _)| *lv == mip_level)
                 .map(|pos| entries.swap_remove(pos));
-            (removed, entries.is_empty())
+            let remaining = (!entries.is_empty()).then(|| {
+                entries.iter().fold(0u64, |acc, (_, _, bytes)| acc.saturating_add(*bytes))
+            });
+            (removed, remaining)
         };
+        let did_remove = removed.is_some();
         drop(removed);
-        empty
+        (did_remove, remaining)
     }
 
     #[cfg(test)]
