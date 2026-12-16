@@ -10,6 +10,7 @@ members = [
     "crates/rune-deflate",
     "crates/rune-edit",
     "crates/rune-embed",
+    "crates/rune-font",
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-json",
@@ -156,6 +157,7 @@ rune-dbus = { path = "crates/rune-dbus" }
 rune-deflate = { path = "crates/rune-deflate" }
 rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
+rune-font = { path = "crates/rune-font" }
 rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
