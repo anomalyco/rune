@@ -184,7 +184,9 @@ fn split_paced_input_buckets(params: &[(String, Value)]) -> Option<Vec<Vec<Value
         return None;
     }
 
-    tagged.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rune_core::sort::small_sort_unstable_by(&mut tagged, |a, b| {
+        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).is_lt()
+    });
 
     let buckets: Vec<Vec<Value>> = tagged
         .chunk_by(|a, b| a.0.to_bits() == b.0.to_bits())

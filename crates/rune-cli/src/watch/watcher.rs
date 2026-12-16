@@ -82,7 +82,7 @@ pub fn dedup_watch_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
             unique.push(root.clone());
         }
     }
-    unique.sort_by_key(|p| p.components().count());
+    rune_core::sort::sort_by_u64_key_stable(&mut unique, |p| p.components().count() as u64);
     let mut kept: Vec<PathBuf> = Vec::with_capacity(unique.len());
     for root in unique {
         if !kept.iter().any(|ancestor| root.starts_with(ancestor)) {
@@ -107,7 +107,7 @@ pub(crate) fn collect_watchable_child_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
             children.push(entry.path());
         }
     }
-    children.sort();
+    rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
     for child in children {
         if !out.contains(&child) {
             out.push(child);

@@ -445,9 +445,9 @@ pub fn collect_source_files(
         walk_jvm_sources(src, &mut kt_files, &mut java_files)?;
     }
 
-    kt_files.sort();
+    rune_core::sort::small_sort_unstable_by(&mut kt_files, |a, b| a < b);
     kt_files.dedup();
-    java_files.sort();
+    rune_core::sort::small_sort_unstable_by(&mut java_files, |a, b| a < b);
     java_files.dedup();
     Ok((kt_files, java_files))
 }
@@ -472,7 +472,7 @@ pub(crate) fn walk_jvm_sources(
         .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", path.display())))?
         .filter_map(|e| e.ok().map(|ent| ent.path()))
         .collect();
-    entries.sort();
+    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a < b);
     for entry in entries {
         walk_jvm_sources(&entry, kt_files, java_files)?;
     }

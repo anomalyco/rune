@@ -389,7 +389,7 @@ pub fn collect_win_dir_sign_targets(
     }
     let mut dlls = Vec::new();
     collect_dlls_recursive(win_dir, &mut dlls)?;
-    dlls.sort();
+    rune_core::sort::small_sort_unstable_by(&mut dlls, |a, b| a < b);
     targets.extend(dlls);
     Ok(targets)
 }
@@ -403,7 +403,7 @@ fn collect_dlls_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliE
             .map_err(|err| error_fmt(format_args!("failed to enumerate {}: {err}", dir.display())))?;
         entries.push(entry.path());
     }
-    entries.sort();
+    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a < b);
     for path in entries {
         let meta = fs::metadata(&path)
             .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;

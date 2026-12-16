@@ -1,0 +1,1 @@
+- Route 36 non-test `core::slice` sort and selection call sites in `rune-cli` (30 `driftsort`, 2 `u32` `ipnsort`, 3 closure `ipnsort`, and 1 `select_nth_unstable_by`) through `rune_core::sort` helpers (`sort_by_u64_key_stable`, `sort_u32`, `small_sort_unstable_by`) to reduce duplicated sort monomorphizations without changing ordering semantics or crate dependencies.

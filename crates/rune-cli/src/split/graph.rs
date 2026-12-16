@@ -144,7 +144,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
                 target: PlannedExportTarget::Func(f),
             })
             .collect();
-        exports.sort_by(|a, b| a.name.cmp(&b.name));
+        rune_core::sort::small_sort_unstable_by(&mut exports, |a, b| a.name < b.name);
         let split_syms: Vec<String> = exports.iter().map(|e| e.name.clone()).collect();
         let funcs = chunk_funcs.get(logical).map(Vec::as_slice).unwrap_or(&[]);
         let segs = chunk_data.get(logical).map(Vec::as_slice).unwrap_or(&[]);
@@ -299,10 +299,8 @@ fn assign_dispatch_slots(
         .max(1);
 
     let mut ordered: Vec<(u32, &SplitPoint)> = split_entries.iter().map(|(&f, p)| (f, p)).collect();
-    ordered.sort_by(|a, b| {
-        a.1.logical_name
-            .cmp(&b.1.logical_name)
-            .then_with(|| a.1.symbol.cmp(&b.1.symbol))
+    rune_core::sort::small_sort_unstable_by(&mut ordered, |a, b| {
+        (&a.1.logical_name, &a.1.symbol, a.0) < (&b.1.logical_name, &b.1.symbol, b.0)
     });
 
     let mut dispatch_slots = BTreeMap::new();
@@ -456,21 +454,21 @@ fn enqueue_reloc(
 }
 
 fn sort_funcs_canonical(module: &ParsedModule, funcs: &mut [u32]) {
-    funcs.sort_by(|a, b| {
+    rune_core::sort::small_sort_unstable_by(funcs, |a, b| {
         let na = module.func_names.get(a).map(String::as_str).unwrap_or("");
         let nb = module.func_names.get(b).map(String::as_str).unwrap_or("");
-        na.cmp(nb).then_with(|| a.cmp(b))
+        (na, *a) < (nb, *b)
     });
 }
 
 fn sort_data_canonical(module: &ParsedModule, segs: &mut [u32]) {
-    segs.sort_by(|a, b| {
+    rune_core::sort::small_sort_unstable_by(segs, |a, b| {
         let key = |d: u32| match module.data_segments[d as usize].kind {
             ParsedDataKind::Active { memory_index, offset_const, .. } => {
                 (0u8, memory_index, offset_const.unwrap_or(u32::MAX))
             }
             ParsedDataKind::Passive => (1u8, 0, 0),
         };
-        key(*a).cmp(&key(*b)).then_with(|| a.cmp(b))
+        (key(*a), *a) < (key(*b), *b)
     });
 }

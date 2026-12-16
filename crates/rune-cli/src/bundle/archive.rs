@@ -243,7 +243,7 @@ fn prepare_sorted_entries(
         }
         normalized.push((name, entry.data.as_slice(), entry.executable));
     }
-    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    rune_core::sort::small_sort_unstable_by(&mut normalized, |a, b| a.0 < b.0);
     Ok(normalized)
 }
 
@@ -579,7 +579,7 @@ fn collect_dir_recursive(
         })?;
         children.push(entry.path());
     }
-    children.sort();
+    rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
 
     for path in children {
         let meta = fs::metadata(&path).map_err(|err| {
@@ -653,7 +653,7 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<(), CliError> {
             })?;
             children.push(entry.path());
         }
-        children.sort();
+        rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
         for child in children {
             if let Some(name) = child.file_name() {
                 copy_path_recursive(&child, &dst.join(name))?;
