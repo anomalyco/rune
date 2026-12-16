@@ -9,6 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::rc::{Rc, Weak};
 
 use rune::{Color, El, Shape, TextStyle, canvas, col, el, row, text};
@@ -59,7 +60,7 @@ fn nice_f64(raw: f64) -> f64 {
 /// A round step near `raw`: 1, 2 or 5 times a power of ten.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn nice(raw: f32) -> f32 {
-    nice_f64(f64::from(raw)) as f32
+    nice_f64(f64::from(raw)).min(f64::from(f32::MAX)) as f32
 }
 
 /// A value axis: its ends, rounded out to whole steps and taking in zero, and the ticks between.
@@ -164,23 +165,29 @@ const PLOT_WIDTH_EPS: f32 = 0.5;
 const MAX_STRIDE_PROBES: usize = 64;
 
 #[derive(Default)]
-pub(crate) struct PlotWidths(HashMap<Box<str>, Rc<Cell<Option<f32>>>>, u64, HashMap<Box<str>, Vec<Weak<()>>>);
+pub(crate) struct PlotWidths(
+    HashMap<Box<str>, Rc<Cell<Option<f32>>>>,
+    u64,
+    HashMap<Box<str>, Vec<Weak<()>>>,
+    HashMap<(Box<str>, usize), Rc<Cell<Option<f32>>>>,
+);
 
-fn alloc_ordinal(pins: &mut Vec<Weak<()>>, weak: Weak<()>) -> Option<usize> {
-    let ordinal = if let Some(pos) = pins.iter().position(|w| w.strong_count() == 0) {
-        pins[pos] = weak;
-        pos
-    } else if pins.len() >= MAX_PLOT_WIDTHS {
-        return None;
-    } else {
-        let pos = pins.len();
-        pins.push(weak);
-        pos
-    };
+fn trim_trailing_dead(pins: &mut Vec<Weak<()>>) {
     while pins.last().is_some_and(|w| w.strong_count() == 0) {
         pins.pop();
     }
-    Some(ordinal)
+}
+
+fn prune_width_map<K: Eq + Hash>(map: &mut HashMap<K, Rc<Cell<Option<f32>>>>) {
+    map.retain(|_, cell| Rc::strong_count(cell) > 1);
+    if map.is_empty() {
+        *map = HashMap::new();
+    } else {
+        let cap = map.len().saturating_mul(2).max(8);
+        if map.capacity() > cap.saturating_mul(2) {
+            map.shrink_to(cap);
+        }
+    }
 }
 
 fn update_plot_width(cell: &Cell<Option<f32>>, width: f32) -> bool {
@@ -193,17 +200,42 @@ fn update_plot_width(cell: &Cell<Option<f32>>, width: f32) -> bool {
 
 impl PlotWidths {
     fn rest(&mut self, _commit_gen: u64) {
-        self.0.retain(|_, cell| Rc::strong_count(cell) > 1);
-        if self.0.is_empty() {
-            self.0 = HashMap::new();
-        } else {
-            let cap = self.0.len().saturating_mul(2).max(8);
-            if self.0.capacity() > cap.saturating_mul(2) {
-                self.0.shrink_to(cap);
-            }
-        }
+        prune_width_map(&mut self.0);
+        prune_width_map(&mut self.3);
         self.1 = 0;
         self.2 = HashMap::new();
+    }
+
+    fn reserve_width_slot(&mut self) -> bool {
+        if self.0.len() + self.3.len() >= MAX_PLOT_WIDTHS {
+            self.0.retain(|_, cell| Rc::strong_count(cell) > 1);
+            self.3.retain(|_, cell| Rc::strong_count(cell) > 1);
+        }
+        self.0.len() + self.3.len() < MAX_PLOT_WIDTHS
+    }
+
+    fn prune_claims(&mut self) -> usize {
+        self.2.retain(|_, pins| {
+            trim_trailing_dead(pins);
+            !pins.is_empty()
+        });
+        self.2.values().map(Vec::len).sum()
+    }
+
+    fn cell_for_ordinal(&mut self, key: &str, ordinal: usize) -> Rc<Cell<Option<f32>>> {
+        if ordinal == 0 {
+            return self.cell(key);
+        }
+        let slot = (Box::<str>::from(key), ordinal);
+        if let Some(cell) = self.3.get(&slot) {
+            return Rc::clone(cell);
+        }
+        if !self.reserve_width_slot() {
+            return Rc::new(Cell::new(None));
+        }
+        let cell = Rc::new(Cell::new(None));
+        self.3.insert(slot, Rc::clone(&cell));
+        cell
     }
 
     /// Claims a plot-width cell for `key` within the current runtime commit, disambiguating live
@@ -217,34 +249,40 @@ impl PlotWidths {
             self.1 = commit_gen;
             self.2.clear();
         }
+        let reused = self.2.get_mut(key).and_then(|pins| {
+            let pos = pins.iter().position(|w| w.strong_count() == 0)?;
+            pins[pos] = Rc::downgrade(pass);
+            trim_trailing_dead(pins);
+            Some(pos)
+        });
+        if let Some(ordinal) = reused {
+            return self.cell_for_ordinal(key, ordinal);
+        }
+        let total_claims: usize = self.2.values().map(Vec::len).sum();
+        if total_claims >= MAX_PLOT_WIDTHS && self.prune_claims() >= MAX_PLOT_WIDTHS {
+            return Rc::new(Cell::new(None));
+        }
         let weak = Rc::downgrade(pass);
         let ordinal = if let Some(pins) = self.2.get_mut(key) {
-            let Some(ordinal) = alloc_ordinal(pins, weak) else {
+            if pins.len() >= MAX_PLOT_WIDTHS {
                 return Rc::new(Cell::new(None));
-            };
-            ordinal
-        } else {
-            if self.2.len() >= MAX_PLOT_WIDTHS {
-                self.2.retain(|_, pins| pins.iter().any(|w| w.strong_count() > 0));
-                if self.2.len() >= MAX_PLOT_WIDTHS {
-                    return Rc::new(Cell::new(None));
-                }
             }
+            let pos = pins.len();
+            pins.push(weak);
+            pos
+        } else {
             self.2.insert(key.into(), vec![weak]);
             0
         };
-        if ordinal == 0 { self.cell(key) } else { self.cell(&format!("{key}#{ordinal}")) }
+        self.cell_for_ordinal(key, ordinal)
     }
 
     pub(crate) fn cell(&mut self, key: &str) -> Rc<Cell<Option<f32>>> {
         if let Some(cell) = self.0.get(key) {
             return Rc::clone(cell);
         }
-        if self.0.len() >= MAX_PLOT_WIDTHS {
-            self.0.retain(|_, cell| Rc::strong_count(cell) > 1);
-            if self.0.len() >= MAX_PLOT_WIDTHS {
-                return Rc::new(Cell::new(None));
-            }
+        if !self.reserve_width_slot() {
+            return Rc::new(Cell::new(None));
         }
         let cell = Rc::new(Cell::new(None));
         self.0.insert(key.into(), Rc::clone(&cell));
@@ -257,6 +295,11 @@ impl PlotWidths {
     }
 
     #[cfg(test)]
+    fn get_ordinal(&self, key: &str, ordinal: usize) -> Option<f32> {
+        self.3.get(&(Box::<str>::from(key), ordinal)).and_then(|cell| cell.get())
+    }
+
+    #[cfg(test)]
     pub(crate) fn update(&mut self, key: &str, width: f32) -> bool {
         if !width.is_finite() || width <= 0.0 {
             return false;
@@ -264,11 +307,8 @@ impl PlotWidths {
         if let Some(cell) = self.0.get(key) {
             return update_plot_width(cell, width);
         }
-        if self.0.len() >= MAX_PLOT_WIDTHS {
-            self.0.retain(|_, cell| Rc::strong_count(cell) > 1);
-            if self.0.len() >= MAX_PLOT_WIDTHS {
-                return false;
-            }
+        if !self.reserve_width_slot() {
+            return false;
         }
         self.0.insert(key.into(), Rc::new(Cell::new(Some(width))));
         true

@@ -738,8 +738,10 @@ fn scale_handles_extreme_f32_spans_sub_nano_ranges_and_dedups_ulp_ticks() {
 
     let max_only = Scale::new([f32::MAX], None);
     assert_eq!((max_only.lo, max_only.hi), (0.0, f32::MAX));
-    assert!(max_only.ticks.iter().all(|t| t.is_finite()));
+    assert!(!max_only.ticks.is_empty() && max_only.ticks.iter().all(|t| t.is_finite()));
     assert!(max_only.ticks.windows(2).all(|w| w[0] < w[1]));
+    assert!(nice(f32::MAX).is_finite());
+    assert_eq!(nice(f32::MAX), f32::MAX);
 
     let sub_nano = Scale::new([1e-12, 4e-12], None);
     assert_eq!(sub_nano.lo, 0.0);
@@ -849,12 +851,14 @@ fn sibling_line_charts_with_duplicate_keys_settle_without_160hz_rebuild_storm_an
         let labels: Vec<String> = (0..60).map(|i| format!("12:{i:02}")).collect();
         let values: Vec<f32> = (0..60).map(|i| (i % 10) as f32 * 10.0).collect();
         let narrow = LineChart::new("cpu").label("CPU narrow").labels(labels.clone()).series("CPU", values.clone());
-        let wide = LineChart::new("cpu").label("CPU wide").labels(labels).series("CPU", values);
+        let wide = LineChart::new("cpu").label("CPU wide").labels(labels.clone()).series("CPU", values.clone());
+        let literal = LineChart::new("cpu#1").label("CPU #1").labels(labels).series("CPU", values);
         col()
             .w_full()
             .items_start()
             .child(col().key("left").w(200.0).child(narrow.build(&k)))
             .child(col().key("right").w(600.0).child(wide.build(&k)))
+            .child(col().key("literal").w(400.0).child(literal.build(&k)))
     }
 
     let builds = Rc::new(Cell::new(0));
@@ -862,7 +866,7 @@ fn sibling_line_charts_with_duplicate_keys_settle_without_160hz_rebuild_storm_an
     let mut rt = Runtime::new(
         DupState { mounted: true, builds: Rc::clone(&builds), slot: Rc::clone(&slot_cap) },
         dup_view,
-        (700.0, 500.0),
+        (700.0, 800.0),
         Env::new(true, 1.0),
     );
     settle_fit(&mut rt);
@@ -874,9 +878,11 @@ fn sibling_line_charts_with_duplicate_keys_settle_without_160hz_rebuild_storm_an
         let slot = weak_slot.upgrade().expect("runtime PlotWidths slot live");
         let guard = slot.borrow();
         let w0 = guard.get("cpu").expect("first sibling caches width under base key");
-        let w1 = guard.get("cpu#1").expect("second sibling caches width under disambiguated key");
+        let w1 = guard.get_ordinal("cpu", 1).expect("second sibling caches width under overflow ordinal");
+        let w_lit = guard.get("cpu#1").expect("literal cpu#1 chart keeps its own base key");
         assert!(w0 > 0.0 && w0 <= 200.0, "expected narrow width <= 200, got {w0}");
-        assert!(w1 > w0 + 100.0 && w1 <= 600.0, "expected wide width >> narrow ({w0}), got {w1}");
+        assert!(w_lit > w0 + 100.0 && w_lit <= 400.0, "expected cpu#1 width in ({}, 400], got {w_lit}", w0 + 100.0);
+        assert!(w1 > w_lit + 100.0 && w1 <= 600.0, "expected wide width in ({}, 600], got {w1}", w_lit + 100.0);
     }
 
     let commits_settled = rt.stats.commits;
@@ -891,7 +897,7 @@ fn sibling_line_charts_with_duplicate_keys_settle_without_160hz_rebuild_storm_an
     {
         let slot = weak_slot.upgrade().expect("runtime PlotWidths slot live");
         let guard = slot.borrow();
-        assert!(guard.get("cpu").is_some() && guard.get("cpu#1").is_some());
+        assert!(guard.get("cpu").is_some() && guard.get("cpu#1").is_some() && guard.get_ordinal("cpu", 1).is_some());
         assert_eq!(guard.1, 0);
         assert!(guard.2.is_empty() && guard.2.capacity() == 0);
     }
@@ -903,17 +909,17 @@ fn sibling_line_charts_with_duplicate_keys_settle_without_160hz_rebuild_storm_an
         let slot = weak_slot.upgrade().expect("runtime PlotWidths slot live");
         let guard = slot.borrow();
         assert!(guard.0.is_empty() && guard.0.capacity() == 0);
+        assert!(guard.3.is_empty() && guard.3.capacity() == 0);
         assert_eq!(guard.1, 0);
         assert!(guard.2.is_empty() && guard.2.capacity() == 0);
     }
 
     // Same-commit discarded passes reuse the lowest dead ordinal and pop trailing dead entries.
     let mut cache = PlotWidths::default();
-    let (p0, p1, p2) = (Rc::new(()), Rc::new(()), Rc::new(()));
-    let c0 = cache.claim_cell("cpu", &p0);
-    let c1 = cache.claim_cell("cpu", &p1);
-    let c2 = cache.claim_cell("cpu", &p2);
-    assert!(!Rc::ptr_eq(&c0, &c1) && !Rc::ptr_eq(&c1, &c2));
+    let (p0, p1, p2, p_lit) = (Rc::new(()), Rc::new(()), Rc::new(()), Rc::new(()));
+    let (c0, c1, c2) = (cache.claim_cell("cpu", &p0), cache.claim_cell("cpu", &p1), cache.claim_cell("cpu", &p2));
+    let c_lit = cache.claim_cell("cpu#1", &p_lit);
+    assert!(!Rc::ptr_eq(&c0, &c1) && !Rc::ptr_eq(&c1, &c2) && !Rc::ptr_eq(&c1, &c_lit));
     assert_eq!(cache.2.get("cpu").map(Vec::len), Some(3));
     drop(p1);
     drop(p2);
@@ -922,18 +928,42 @@ fn sibling_line_charts_with_duplicate_keys_settle_without_160hz_rebuild_storm_an
     assert!(Rc::ptr_eq(&c1, &c1_reused), "dead slot 1 must be reused");
     assert_eq!(cache.2.get("cpu").map(Vec::len), Some(2), "trailing dead slot 2 must be popped");
 
-    // Live ordinal claims on one key remain bounded by MAX_PLOT_WIDTHS.
+    // Shared claim and width budgets stay bounded by MAX_PLOT_WIDTHS across 1,000 duplicate claims.
     let mut capped = PlotWidths::default();
-    let mut live_passes = Vec::with_capacity(MAX_PLOT_WIDTHS);
-    let mut live_cells = Vec::with_capacity(MAX_PLOT_WIDTHS);
-    for _ in 0..MAX_PLOT_WIDTHS {
+    let (mut live_passes, mut live_cells) = (Vec::with_capacity(1_000), Vec::with_capacity(1_000));
+    for i in 0..1_000 {
         let p = Rc::new(());
-        live_cells.push(capped.claim_cell("dup", &p));
+        live_cells.push(capped.claim_cell(&format!("dup-{}", i % 8), &p));
         live_passes.push(p);
     }
-    let extra_pass = Rc::new(());
-    let extra_cell = capped.claim_cell("dup", &extra_pass);
-    assert_eq!(capped.0.len(), MAX_PLOT_WIDTHS);
-    assert_eq!(capped.2.get("dup").map(Vec::len), Some(MAX_PLOT_WIDTHS));
-    assert_eq!(extra_cell.get(), None);
+    let retained: usize = capped.2.values().map(Vec::len).sum();
+    assert!(retained <= MAX_PLOT_WIDTHS);
+    assert_eq!(retained, MAX_PLOT_WIDTHS);
+    assert_eq!((capped.0.len(), capped.3.len()), (8, MAX_PLOT_WIDTHS - 8));
+    assert_eq!(live_cells[MAX_PLOT_WIDTHS].get(), None);
+    assert!(!capped.update("extra-after-cap", 200.0));
+
+    // Dropping the last live entry of one key lets a sibling key reclaim both claim and width slots.
+    live_passes.truncate(MAX_PLOT_WIDTHS - 1);
+    live_cells.truncate(MAX_PLOT_WIDTHS - 1);
+    let reclaim_pass = Rc::new(());
+    let reclaimed = capped.claim_cell("dup-0", &reclaim_pass);
+    assert!(update_plot_width(&reclaimed, 123.0));
+    assert_eq!(capped.get_ordinal("dup-0", 64), Some(123.0));
+    assert_eq!(capped.get_ordinal("dup-7", 63), None);
+    assert_eq!(capped.2.values().map(Vec::len).sum::<usize>(), MAX_PLOT_WIDTHS);
+    assert_eq!(capped.0.len() + capped.3.len(), MAX_PLOT_WIDTHS);
+
+    // Single-key duplicate claims also cap total retained weak tokens at MAX_PLOT_WIDTHS.
+    let mut single = PlotWidths::default();
+    let (mut s_passes, mut s_cells) = (Vec::with_capacity(1_000), Vec::with_capacity(1_000));
+    for _ in 0..1_000 {
+        let p = Rc::new(());
+        s_cells.push(single.claim_cell("dup", &p));
+        s_passes.push(p);
+    }
+    assert_eq!(single.2.get("dup").map(Vec::len), Some(MAX_PLOT_WIDTHS));
+    assert_eq!(single.2.values().map(Vec::len).sum::<usize>(), MAX_PLOT_WIDTHS);
+    assert_eq!((single.0.len(), single.3.len()), (1, MAX_PLOT_WIDTHS - 1));
+    assert_eq!(s_cells[MAX_PLOT_WIDTHS].get(), None);
 }
