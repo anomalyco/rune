@@ -192,7 +192,7 @@ impl DiagramStyle {
     /// the card shows the middle and fades out at its sides. `0.0` always fits the whole
     /// diagram in.
     pub fn min_scale(mut self, k: f32) -> Self {
-        self.min_scale = k.clamp(0.0, 1.0);
+        self.min_scale = if k.is_finite() { k.clamp(0.0, 1.0) } else { 0.75 };
         self
     }
 
