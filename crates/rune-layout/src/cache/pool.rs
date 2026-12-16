@@ -70,7 +70,7 @@ impl ParkedColdFinal {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CacheOverflow {
     pub(super) measures: [CompactMeasureEntry; OVERFLOW_MEASURES],
-    pub(super) kd_defs: u16,
+    pub(super) kd_defs: u32,
     pub(super) cold_final: Option<ColdFinalOutput>,
 }
 
@@ -212,29 +212,31 @@ impl CacheOverflowPool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::CompactCache;
     use super::super::key::compute_cache_slot;
+    use super::super::{CACHE_SIZE, CompactCache};
     use super::*;
     use crate::geom::{AvailableSpace, Line, Rect};
     use crate::types::{
-        AxisStaticPosition, Baselines, LayoutInput, LayoutOutput, NodeId, OofCandidate, Position,
-        RequestedAxis, RunMode, SizingMode,
+        AlignItems, AxisStaticPosition, Baselines, FlexDirection, LayoutInput, LayoutOutput,
+        NodeId, OofCandidate, Position, RequestedAxis, RunMode, SizingMode,
     };
 
-    fn bucket_input(bucket: usize) -> LayoutInput {
+    fn axis_sample(code: usize, val: f32) -> (Option<f32>, AvailableSpace) {
         use AvailableSpace::{Definite, MaxContent, MinContent};
-        let (kd, avs) = match bucket {
-            0 => (Size::new(Some(100.0), Some(50.0)), Size::new(Definite(100.0), Definite(50.0))),
-            1 => (Size::new(Some(100.0), None), Size::new(Definite(100.0), MaxContent)),
-            2 => (Size::new(Some(100.0), None), Size::new(Definite(100.0), MinContent)),
-            3 => (Size::new(None, Some(50.0)), Size::new(Definite(100.0), Definite(50.0))),
-            4 => (Size::new(None, Some(50.0)), Size::new(MinContent, Definite(50.0))),
-            5 => (Size::NONE, Size::new(MaxContent, MaxContent)),
-            6 => (Size::NONE, Size::new(Definite(100.0), MaxContent)),
-            7 => (Size::NONE, Size::new(MinContent, MaxContent)),
-            8 => (Size::NONE, Size::new(Definite(100.0), MinContent)),
-            _ => unreachable!("bucket out of range"),
-        };
+        match code {
+            0 => (Some(val), Definite(val)),
+            1 => (None, Definite(val)),
+            2 => (None, MaxContent),
+            3 => (None, MinContent),
+            _ => unreachable!("axis code out of range"),
+        }
+    }
+
+    fn bucket_input(bucket: usize) -> LayoutInput {
+        assert!(bucket < CACHE_SIZE, "bucket out of range");
+        let (kw, aw) = axis_sample(bucket >> 2, 100.0);
+        let (kh, ah) = axis_sample(bucket & 0b11, 50.0);
+        let (kd, avs) = (Size::new(kw, kh), Size::new(aw, ah));
         LayoutInput {
             run_mode: RunMode::ComputeSize,
             sizing_mode: SizingMode::ContentSize,
@@ -274,7 +276,7 @@ mod tests {
         use AvailableSpace::{Definite, MaxContent, MinContent};
         let kds = [None, Some(10.0)];
         let avs = [Definite(10.0), MinContent, MaxContent];
-        let mut counts = [0usize; 9];
+        let mut counts = [0usize; CACHE_SIZE];
         for kw in kds {
             for kh in kds {
                 for aw in avs {
@@ -285,16 +287,16 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts, [9, 6, 3, 6, 3, 2, 2, 3, 2]);
-        for b in 0..9 {
+        assert_eq!(counts, [9, 3, 3, 3, 3, 1, 1, 1, 3, 1, 1, 1, 3, 1, 1, 1]);
+        for b in 0..CACHE_SIZE {
             let inp = bucket_input(b);
             assert_eq!(compute_cache_slot(inp.known_dimensions, inp.available_space), b);
         }
     }
 
     #[test]
-    fn all_nine_buckets_coexist_and_strip_preserves_nonzero_m0() {
-        for first in 0..9 {
+    fn all_sixteen_buckets_coexist_and_strip_preserves_nonzero_m0() {
+        for first in 0..CACHE_SIZE {
             let mut pool = CacheOverflowPool::new();
             let mut cache = CompactCache::new();
             let mut ov = NO_OVERFLOW;
@@ -305,7 +307,7 @@ mod tests {
             assert_eq!(ov, NO_OVERFLOW);
             assert_eq!(cache.m0_bucket(), first);
 
-            for b in 0..9 {
+            for b in 0..CACHE_SIZE {
                 if b == first {
                     continue;
                 }
@@ -320,14 +322,16 @@ mod tests {
             assert_ne!(ov, NO_OVERFLOW);
             assert_eq!(pool.live_count(), 1);
 
-            for b in 0..9 {
+            for b in 0..CACHE_SIZE {
                 let mut inp = bucket_input(b);
                 let hit = cache.get(ov, &pool, &inp).expect("bucket hit");
                 assert_eq!(hit.size, Size::new(b as f32 + 1.0, 10.0));
                 if inp.known_dimensions.width.is_some() {
-                    inp.known_dimensions_are_definite.width = !inp.known_dimensions_are_definite.width;
+                    inp.known_dimensions_are_definite.width =
+                        !inp.known_dimensions_are_definite.width;
                     assert!(cache.get(ov, &pool, &inp).is_none());
-                    inp.known_dimensions_are_definite.width = !inp.known_dimensions_are_definite.width;
+                    inp.known_dimensions_are_definite.width =
+                        !inp.known_dimensions_are_definite.width;
                 }
                 if inp.known_dimensions.height.is_some() {
                     inp.known_dimensions_are_definite.height =
@@ -341,7 +345,7 @@ mod tests {
             assert_eq!(pool.live_count(), 0);
             assert_eq!(cache.m0_bucket(), first);
             assert_eq!(cache.get(ov, &pool, &first_in).expect("m0 retained").size, first_sz);
-            for b in 0..9 {
+            for b in 0..CACHE_SIZE {
                 if b != first {
                     assert!(cache.get(ov, &pool, &bucket_input(b)).is_none());
                 }
@@ -459,5 +463,73 @@ mod tests {
             + core::mem::size_of::<Vec<OofCandidate>>()
             + 3 * core::mem::size_of::<OofCandidate>();
         assert_ne!(pool.heap_bytes(), naive_with_header);
+    }
+
+    fn count_alternating_flex_computes(
+        depth: usize,
+        avail: Size<AvailableSpace>,
+        align: AlignItems,
+    ) -> usize {
+        let mut st = crate::store::LayoutStore::with_capacity(depth + 2);
+        st.begin_commit();
+        let m = st.begin_children();
+        let mut leaf_s = crate::style::LayoutStyle::rune_base(FlexDirection::Row);
+        leaf_s.set_size(Size::new(
+            crate::length::Dimension::length(10.0),
+            crate::length::Dimension::length(5.0),
+        ));
+        let (mut cur, _) = st.sync_node(0, 0, leaf_s, Some(1), false, m, false);
+        for d in 1..=depth {
+            let m = st.begin_children();
+            st.push_child(cur);
+            let dir = if d % 2 == 0 {
+                FlexDirection::Row
+            } else {
+                FlexDirection::Column
+            };
+            let mut s = crate::style::LayoutStyle::rune_base(dir);
+            s.set_align_items(align);
+            if d == depth {
+                s.set_padding_all(2.0);
+            }
+            cur = st.sync_node(d as u64, d as u32, s, None, false, m, false).0;
+        }
+        st.finish_flatten();
+        let mut measure = |inp, _ctx, s: &crate::style::LayoutStyle| {
+            crate::compute_leaf_layout(inp, s, |_, _| Size::new(10.0, 5.0))
+        };
+        let computed = crate::solver::solve_root(&mut st, cur, avail, &mut measure, false);
+        let rl = st.box_layout(cur);
+        assert_eq!((rl.w, rl.h), (14.0, 9.0));
+        computed
+    }
+
+    #[test]
+    fn deep_alternating_flex_chain_computes_linearly() {
+        use AvailableSpace::{Definite, MaxContent, MinContent};
+        let cases = [
+            (Size::MAX_CONTENT, AlignItems::NORMAL),
+            (Size::MAX_CONTENT, AlignItems::FLEX_START),
+            (
+                Size::new(Definite(800.0), MinContent),
+                AlignItems::FLEX_START,
+            ),
+            (
+                Size::new(MinContent, Definite(600.0)),
+                AlignItems::FLEX_START,
+            ),
+            (
+                Size::new(MaxContent, Definite(600.0)),
+                AlignItems::FLEX_START,
+            ),
+        ];
+        for (avail, align) in cases {
+            let small = count_alternating_flex_computes(20, avail, align);
+            let large = count_alternating_flex_computes(200, avail, align);
+            assert!(
+                large <= small * 12,
+                "expected linear compute growth for avail={avail:?}, align={align:?}: d=20 -> {small}, d=200 -> {large}",
+            );
+        }
     }
 }

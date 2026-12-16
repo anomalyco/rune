@@ -396,3 +396,62 @@ fn negative_zero_matches_positive_zero_in_compact_cache() {
     assert!(cache.get(ov, &pool, &final_avail_pos).is_none());
     assert!(cache.get(ov, &pool, &final_avail_neg).is_none());
 }
+
+#[test]
+fn unconstrained_intrinsic_and_definite_probes_do_not_evict_each_other() {
+    use AvailableSpace::{Definite, MaxContent, MinContent};
+    let mut pool = CacheOverflowPool::new();
+    let mut cache = CompactCache::new();
+    let mut ov = NO_OVERFLOW;
+
+    let probe = |w: AvailableSpace, h: AvailableSpace| LayoutInput {
+        run_mode: RunMode::ComputeSize,
+        sizing_mode: SizingMode::ContentSize,
+        axis: RequestedAxis::Horizontal,
+        known_dimensions: Size::NONE,
+        known_dimensions_are_definite: Size::new(true, true),
+        parent_size: Size::NONE,
+        available_space: Size::new(w, h),
+        vertical_margins_are_collapsible: Line::FALSE,
+    };
+
+    let intrinsics = [
+        (MaxContent, MaxContent, Size::new(100.0, 10.0)),
+        (MaxContent, MinContent, Size::new(100.0, 20.0)),
+        (MinContent, MaxContent, Size::new(30.0, 40.0)),
+        (MinContent, MinContent, Size::new(30.0, 50.0)),
+    ];
+    for &(w, h, sz) in &intrinsics {
+        cache.store(
+            &mut ov,
+            &mut pool,
+            &probe(w, h),
+            LayoutOutput::from_outer_size(sz),
+        );
+    }
+
+    for step in 0..8u32 {
+        let d = Definite(40.0 + step as f32 * 10.0);
+        for (w, h) in [
+            (d, MaxContent),
+            (d, MinContent),
+            (MaxContent, d),
+            (MinContent, d),
+            (d, d),
+        ] {
+            cache.store(
+                &mut ov,
+                &mut pool,
+                &probe(w, h),
+                LayoutOutput::from_outer_size(Size::new(50.0, 50.0)),
+            );
+        }
+    }
+
+    for &(w, h, expected) in &intrinsics {
+        let got = cache
+            .get(ov, &pool, &probe(w, h))
+            .unwrap_or_else(|| panic!("intrinsic probe ({w:?}, {h:?}) was evicted"));
+        assert_eq!(got.size, expected);
+    }
+}

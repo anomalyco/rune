@@ -48,40 +48,31 @@ fn mixed_cache_key(kd: Option<f32>, avs: AvailableSpace) -> u32 {
     }
 }
 
-/// Maps a `RunMode::ComputeSize` probe's `(known_dimensions, available_space)` into one of 9
-/// exhaustive, mutually disjoint direct-mapped buckets (`0..9`):
-/// - `0`: `(Some(_), Some(_))`
-/// - `1`: `(Some(_), None)` with non-`MinContent` height
-/// - `2`: `(Some(_), None)` with `MinContent` height
-/// - `3`: `(None, Some(_))` with non-`MinContent` width
-/// - `4`: `(None, Some(_))` with `MinContent` width
-/// - `5`: `(None, None)` with `MaxContent` width and non-`MinContent` height
-/// - `6`: `(None, None)` with `Definite(_)` width and non-`MinContent` height
-/// - `7`: `(None, None)` with `MinContent` width
-/// - `8`: `(None, None)` with non-`MinContent` width and `MinContent` height
 #[inline(always)]
-pub(super) const fn compute_cache_slot(
-    kd: Size<Option<f32>>,
-    avs: Size<AvailableSpace>,
-) -> usize {
-    use AvailableSpace::{Definite, MaxContent, MinContent};
-    match (kd.width.is_some(), kd.height.is_some()) {
-        (true, true) => 0,
-        (true, false) => match avs.height {
-            MinContent => 2,
-            Definite(_) | MaxContent => 1,
-        },
-        (false, true) => match avs.width {
-            MinContent => 4,
-            Definite(_) | MaxContent => 3,
-        },
-        (false, false) => match (avs.width, avs.height) {
-            (MinContent, _) => 7,
-            (Definite(_) | MaxContent, MinContent) => 8,
-            (MaxContent, Definite(_) | MaxContent) => 5,
-            (Definite(_), Definite(_) | MaxContent) => 6,
-        },
+const fn axis_cache_slot(kd: Option<f32>, avs: AvailableSpace) -> usize {
+    if kd.is_some() {
+        0
+    } else {
+        match avs {
+            AvailableSpace::Definite(_) => 1,
+            AvailableSpace::MaxContent => 2,
+            AvailableSpace::MinContent => 3,
+        }
     }
+}
+
+/// Maps a `RunMode::ComputeSize` probe's `(known_dimensions, available_space)` into one of 16
+/// exhaustive, mutually disjoint direct-mapped buckets (`0..16`), mirroring `mixed_cache_key`'s
+/// 4 per-axis probe classes (`Some(_)`, `Definite(_)`, `MaxContent`, `MinContent`) across
+/// `(width << 2) | height`.
+///
+/// Keeping all 4×4 classes disjoint ensures repeated single-bucket resize probes overwrite in
+/// place without evicting intrinsic probes, and prevents `(MinContent, MaxContent)` vs
+/// `(MinContent, MinContent)` (and `Definite` vs `MaxContent`/`MinContent`) from aliasing and
+/// thrashing to `O(N²)` on deeply nested alternating `Row`/`Column` flex trees.
+#[inline(always)]
+pub(super) const fn compute_cache_slot(kd: Size<Option<f32>>, avs: Size<AvailableSpace>) -> usize {
+    (axis_cache_slot(kd.width, avs.width) << 2) | axis_cache_slot(kd.height, avs.height)
 }
 
 #[inline(always)]

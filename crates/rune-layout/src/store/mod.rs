@@ -3,7 +3,7 @@
 //! Splits hot per-node storage into parallel arrays indexed by [`SlotId`]:
 //! - `meta` (`8 B`/slot): child span + dirty/context flags (8 nodes per 64 B cache line).
 //! - `styles` (`48 B`/slot): inline [`LayoutStyle`] with shared `Rc` cold tier.
-//! - `caches` (`56 B`/slot): 9-slot second-chance clock [`CompactCache`].
+//! - `caches` (`56 B`/slot): 16-bucket direct-mapped [`CompactCache`].
 //! - `boxes` (`32 B`/slot): resolved unrounded [`BoxLayout`] (`x, y, w, h, inset`; 2 per cache line).
 //!
 //! Reverse `slot_keys` + `zero_key_slot` enable `O(unmounted)` teardown in [`LayoutStore::finish_flatten`].
