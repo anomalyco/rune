@@ -294,18 +294,25 @@ impl Cache<Rc<BrokenParagraph>> {
                     (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &evicted.shaped)).then_some(k)
                 })
             });
-        if let Some(tk) = target_key
-            && let Some(sib) = self.map.get_mut(&tk)
-        {
+        if let Some(tk) = target_key {
+            self.credit_stage1_sibling(tk, s_cost);
+        }
+    }
+
+    #[inline]
+    fn credit_stage1_sibling(&mut self, tk: u64, s_cost: u32) {
+        if let Some(sib) = self.map.get_mut(&tk) {
             let sib_l = stage2_heap_bytes(&sib.value).min(u32::MAX as usize) as u32;
             if sib.cost < sib_l.saturating_add(s_cost) {
-                sib.cost = sib.cost.saturating_add(s_cost);
-                self.bytes = self.bytes.saturating_add(u64::from(s_cost));
+                let next = sib.cost.max(sib_l).saturating_add(s_cost);
+                let delta = u64::from(next - sib.cost);
+                sib.cost = next;
+                self.bytes = self.bytes.saturating_add(delta);
                 if sib.used == self.used_gen {
-                    self.used_gen_bytes = self.used_gen_bytes.saturating_add(u64::from(s_cost));
+                    self.used_gen_bytes = self.used_gen_bytes.saturating_add(delta);
                 }
                 if !sib.is_promoted() {
-                    self.prob_bytes = self.prob_bytes.saturating_add(u64::from(s_cost));
+                    self.prob_bytes = self.prob_bytes.saturating_add(delta);
                 }
             }
         }
@@ -347,16 +354,8 @@ impl Cache<Rc<BrokenParagraph>> {
             let target_key = self.map.iter().find_map(|(&k, e)| {
                 (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)
             });
-            if let Some(tk) = target_key
-                && let Some(sib) = self.map.get_mut(&tk)
-            {
-                let sib_l = stage2_heap_bytes(&sib.value).min(u32::MAX as usize) as u32;
-                if sib.cost < sib_l.saturating_add(s_cost) {
-                    sib.cost = sib.cost.saturating_add(s_cost);
-                    self.bytes = self.bytes.saturating_add(u64::from(s_cost));
-                    if sib.used == self.used_gen { self.used_gen_bytes = self.used_gen_bytes.saturating_add(u64::from(s_cost)); }
-                    if !sib.is_promoted() { self.prob_bytes = self.prob_bytes.saturating_add(u64::from(s_cost)); }
-                }
+            if let Some(tk) = target_key {
+                self.credit_stage1_sibling(tk, s_cost);
             }
         }
         if let Some(l1) = self.l1.as_deref_mut() { l1.invalidate_all(); }
@@ -482,14 +481,8 @@ impl Cache<Rc<BrokenParagraph>> {
             let target_key = hint
                 .filter(|k| self.map.get(k).is_some_and(|e| Arc::ptr_eq(&e.value.shaped, &shaped)))
                 .or_else(|| self.map.iter().find_map(|(&k, e)| (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)));
-            if let Some(tk) = target_key && let Some(sib) = self.map.get_mut(&tk) {
-                let sib_l = stage2_heap_bytes(&sib.value).min(u32::MAX as usize) as u32;
-                if sib.cost < sib_l.saturating_add(s_cost) {
-                    sib.cost = sib.cost.saturating_add(s_cost);
-                    self.bytes = self.bytes.saturating_add(u64::from(s_cost));
-                    if sib.used == self.used_gen { self.used_gen_bytes = self.used_gen_bytes.saturating_add(u64::from(s_cost)); }
-                    if !sib.is_promoted() { self.prob_bytes = self.prob_bytes.saturating_add(u64::from(s_cost)); }
-                }
+            if let Some(tk) = target_key {
+                self.credit_stage1_sibling(tk, s_cost);
             }
         }
         if evicted {

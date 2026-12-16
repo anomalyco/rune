@@ -652,6 +652,8 @@ impl TextSystem {
                 fit.then_some(-justify::BASE_EM * spec.style.size * scale),
                 align,
             );
+        } else {
+            drop(shaped);
         }
         let new_id = crate::layout::id::stamp(&l);
         if let Some((slot_idx, top2)) = same_commit_rebreak {

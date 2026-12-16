@@ -79,7 +79,6 @@ impl TrackedEngineScratch {
         self.trim = ScratchTrim::Oversized { touched_this_commit: true, quiet_commits: 0 };
     }
 
-    #[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
     #[inline]
     pub(crate) fn is_oversized(&self) -> bool {
         !matches!(self.trim, ScratchTrim::Normal)

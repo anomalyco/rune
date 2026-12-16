@@ -357,6 +357,8 @@ fn plain_ascii_plan_cache_reuses_matches_cold_invalidates_and_tracks_heap_bytes(
     assert_eq!(ts.family_stacks.heap_bytes(), 0);
     assert_eq!(ts.family_stacks.gauge_bytes(), 0);
 
+    // Desktop `ActiveSoft` keeps `incremental_edit` warm; clear it so the next layout repopulates `plain_ascii_plan`.
+    ts.incremental_edit.clear();
     drop(ts.layout_rich("before rest", &[], sans, 1.0, None));
     assert!(ts.family_stacks.plain_ascii_plan_bytes() > 0);
     ts.rest();
