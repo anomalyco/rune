@@ -197,7 +197,7 @@ pub(in super::super) fn validate_drop_onto(
 
 /// Partitions `pinned_count..count` into top-level draggable units (groups and ungrouped tabs),
 /// returning `(unit_ranges, unit_is_group, group_unit)`.
-pub(super) fn unpinned_units(
+pub(in super::super) fn unpinned_units(
     count: usize,
     pinned_count: usize,
     group_ranges: &[Range<usize>],
@@ -231,7 +231,7 @@ pub(super) fn unpinned_units(
 
 /// Returns the half-open unit partition `(lo_unit, hi_unit)` containing `u_idx`, bounded by live
 /// `TabBreak` barriers (`broken[b]` marks a break before tab `b`), matching `PreparedGroups::layout`.
-pub(super) fn unit_partition_from_breaks(unit_ranges: &[Range<usize>], u_idx: usize, broken: &[bool]) -> (usize, usize) {
+pub(in super::super) fn unit_partition_from_breaks(unit_ranges: &[Range<usize>], u_idx: usize, broken: &[bool]) -> (usize, usize) {
     let is_barrier = |u: usize| {
         let b = unit_ranges[u].start;
         unit_ranges[u - 1].start < b && broken.get(b).copied().unwrap_or(false)
