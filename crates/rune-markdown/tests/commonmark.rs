@@ -581,3 +581,153 @@ fn comment_bare_url_depth_paren_math_and_html5_entities() {
         "&<>\"\u{00A9}\u{00AE}\u{2122}\u{010E}\u{2267}\u{0338}\u{2233}",
     );
 }
+
+#[test]
+fn adversarial_unclosed_refdef_title_before_delimiter_lines_stays_linear() {
+    // Unclosed title followed by thousands of delimiter rows must stay linear and reject tables.
+    let mut unclosed = String::from("[a]: https://example.com \"unclosed\n");
+    for _ in 0..4_000 {
+        unclosed.push_str("| - | - |\n");
+    }
+    let parser = Parser::new_ext(&unclosed, Options::ENABLE_TABLES);
+    assert!(parser.reference_definitions().is_empty());
+    let evs: Vec<_> = parser.collect();
+    assert!(!evs.iter().any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+
+    // Escaped quotes do not close the title prematurely; a later unescaped quote closes it and
+    // allows a trailing single-line header + delimiter row to upgrade into a table.
+    let mut with_close = String::from("[a]: https://example.com \"line1\n");
+    for _ in 0..200 {
+        with_close.push_str("\\\"\n| - | - |\n");
+    }
+    with_close.push_str("\"\nH1 | H2\n| - | - |\n");
+    let parser = Parser::new_ext(&with_close, Options::ENABLE_TABLES);
+    let def = parser.reference_definitions().get("a").expect("closed multi-line refdef");
+    assert_eq!(def.dest.as_ref(), "https://example.com");
+    assert!(def.title.as_deref().is_some_and(|t| t.starts_with("line1\n\"\n")));
+    let evs: Vec<_> = parser.collect();
+    assert!(evs.iter().any(|e| matches!(e, Event::Start(Tag::Table(a)) if a.len() == 2)));
+
+    // Draining earlier definitions keeps `scanned_lines` relative to the remaining slice so a
+    // closing quote on the following line is still discovered.
+    let drained = "[ok1]: /1\n[ok2]: /2\n[b]: /3 \"open\n| - | - |\n\"\n";
+    let drained_parser = Parser::new_ext(drained, Options::ENABLE_TABLES);
+    let b_def = drained_parser.reference_definitions().get("b").expect("drained follow-up refdef");
+    assert_eq!(b_def.dest.as_ref(), "/3");
+    assert_eq!(b_def.title.as_deref(), Some("open\n| - | - |"));
+
+    // A destination placed on the line after `[a]:` survives an intermediate 2-column delimiter.
+    let next_line_dest = "[a]:\n|---|---|\n";
+    let dest_parser = Parser::new_ext(next_line_dest, Options::ENABLE_TABLES);
+    assert_eq!(
+        dest_parser.reference_definitions().get("a").map(|d| d.dest.as_ref()),
+        Some("|---|---|"),
+    );
+}
+
+#[test]
+fn lazy_continuation_rejects_non_one_ordered_and_empty_list_markers() {
+    for (src, expected_text) in [("> foo\n2. bar\n", "foo 2. bar"), ("> foo\n-\n", "foo -")] {
+        let evs = events_only(src, Options::empty());
+        assert!(!evs.iter().any(|e| matches!(e, Event::Start(Tag::List(_)))), "{src:?}");
+        assert_eq!(
+            evs.iter().filter(|e| matches!(e, Event::Start(Tag::BlockQuote(None)))).count(),
+            1,
+        );
+        assert_eq!(plain_text(&evs), expected_text);
+    }
+
+    let nested_lazy = events_only("> - a\n2. b\n", Options::empty());
+    assert_eq!(nested_lazy.iter().filter(|e| matches!(e, Event::Start(Tag::List(None)))).count(), 1);
+    assert!(!nested_lazy.iter().any(|e| matches!(e, Event::Start(Tag::List(Some(_))))));
+    assert_eq!(plain_text(&nested_lazy), "a 2. b");
+
+    // Start-at-1 ordered and non-empty unordered markers still interrupt lazily, and switching
+    // list kind at an enclosing list boundary still starts a new list at `2`.
+    assert!(events_only("> foo\n1. bar\n", Options::empty())
+        .iter()
+        .any(|e| matches!(e, Event::Start(Tag::List(Some(1))))));
+    assert!(events_only("> foo\n- bar\n", Options::empty())
+        .iter()
+        .any(|e| matches!(e, Event::Start(Tag::List(None)))));
+    let boundary = events_only("- a\n2) b\n", Options::empty());
+    let starts: Vec<_> = boundary
+        .iter()
+        .filter_map(|e| match e {
+            Event::Start(Tag::List(s)) => Some(*s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, vec![None, Some(2)]);
+}
+
+#[test]
+fn list_tightness_handles_indented_blank_lines_and_removed_refdefs() {
+    let has_para = |src| {
+        events_only(src, Options::empty())
+            .iter()
+            .any(|e| matches!(e, Event::Start(Tag::Paragraph)))
+    };
+    let code_text = |src| {
+        let mut in_code = false;
+        let mut out = String::new();
+        for ev in events_only(src, Options::empty()) {
+            match ev {
+                Event::Start(Tag::CodeBlock(_)) => in_code = true,
+                Event::End(TagEnd::CodeBlock) => in_code = false,
+                Event::Text(t) if in_code => out.push_str(&t),
+                _ => {}
+            }
+        }
+        out
+    };
+
+    assert!(!has_para("- [ref]: /u\n\n  para\n"));
+    assert!(has_para("- para1\n\n  [ref]: /u\n  para2\n"));
+    assert!(has_para("- para1\n\n  [ref]: /u\n- item2\n"));
+    assert!(has_para("- # h\n  [ref]: /u\n\n  para2\n"));
+    assert!(!has_para("- # h\n  [ref]: /u\n  para2\n"));
+
+    assert!(has_para("-     code\n        \n- item2\n"));
+    assert_eq!(code_text("-     code\n        \n- item2\n"), "code\n");
+    assert_eq!(code_text(">     code\n>   \t\n"), "code\n");
+    assert_eq!(code_text("    code\n      \n    more\n"), "code\n  \nmore\n");
+}
+
+#[test]
+fn table_delimiter_validates_columns_past_1024_and_type7_accepts_closing_pre() {
+    let mut hdr_1024 = "|a".repeat(1024);
+    hdr_1024.push_str("|\n");
+    let mut hdr_1025 = "|a".repeat(1025);
+    hdr_1025.push_str("|\n");
+    let mut delim_1025 = "|-".repeat(1025);
+    delim_1025.push_str("|\n");
+    let mut delim_bad = "|-".repeat(1024);
+    delim_bad.push_str("|bad|\n");
+    let mut delim_esc = "|-".repeat(1024);
+    delim_esc.push_str("|-\\|-|\n");
+
+    for src in [
+        format!("{hdr_1025}{delim_bad}"),
+        format!("{hdr_1024}{delim_1025}"),
+        format!("{hdr_1025}{delim_esc}"),
+    ] {
+        let evs = events_only(&src, Options::ENABLE_TABLES);
+        assert!(!evs.iter().any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+    }
+
+    let ok_evs = events_only(&format!("{hdr_1025}{delim_1025}"), Options::ENABLE_TABLES);
+    assert!(ok_evs.iter().any(|e| matches!(e, Event::Start(Tag::Table(a)) if a.len() == 1024)));
+
+    assert_eq!(
+        events_only("</pre>\n", Options::empty()),
+        vec![
+            Event::Start(Tag::HtmlBlock),
+            Event::Html(Cow::Borrowed("</pre>\n")),
+            Event::End(TagEnd::HtmlBlock),
+        ],
+    );
+    assert!(!events_only("para\n</pre>\n", Options::empty())
+        .iter()
+        .any(|e| matches!(e, Event::Start(Tag::HtmlBlock))));
+}

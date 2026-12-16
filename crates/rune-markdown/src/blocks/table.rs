@@ -23,57 +23,19 @@ pub(crate) struct TableCellSlice {
     pub(crate) has_escaped_pipe: bool,
 }
 
-/// Parses a GFM table delimiter row (e.g. `| :--- | :---: | ---: |`).
-/// Returns `None` if the line lacks a `|` or any cell is not `:?-{1,}:?`.
-pub(crate) fn parse_delimiter_row(line: &str) -> Option<Vec<Alignment>> {
+/// Parses a GFM table delimiter row (e.g. `| :--- | :---: | ---: |`), returning up to
+/// [`MAX_TABLE_COLUMNS`] parsed alignments alongside the total column count.
+///
+/// Validates every unescaped-pipe cell even past [`MAX_TABLE_COLUMNS`], returning `None`
+/// if the line lacks a `|` or any cell is not `:?-{1,}:?`.
+pub(crate) fn parse_delimiter_row(line: &str) -> Option<(Vec<Alignment>, usize)> {
     let bytes = line.as_bytes();
     if !bytes.contains(&b'|') {
         return None;
     }
-    let cells = split_table_row(line, 0, bytes.len());
-    if cells.is_empty() {
-        return None;
-    }
-    let mut aligns = Vec::with_capacity(cells.len());
-    for cell in cells {
-        if cell.has_escaped_pipe || cell.start >= cell.end {
-            return None;
-        }
-        let slice = &bytes[cell.start..cell.end];
-        let left = slice[0] == b':';
-        let right = slice.len() > 1 && slice[slice.len() - 1] == b':';
-        let mid_start = usize::from(left);
-        let mid_end = slice.len() - usize::from(right);
-        if mid_start >= mid_end || !slice[mid_start..mid_end].iter().all(|&b| b == b'-') {
-            return None;
-        }
-        let align = match (left, right) {
-            (true, true) => Alignment::Center,
-            (true, false) => Alignment::Left,
-            (false, true) => Alignment::Right,
-            (false, false) => Alignment::None,
-        };
-        aligns.push(align);
-    }
-    Some(aligns)
-}
-
-/// Splits a non-blank GFM table row `src[start..end]` on unescaped `|` delimiters,
-/// stripping optional single outer pipes and trimming ASCII spaces/tabs per cell.
-///
-/// Matches `pulldown-cmark` 0.13: any `|` immediately preceded by `\` stays inside
-/// the cell regardless of backslash parity (including `\\|`).
-pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableCellSlice> {
-    let bytes = src.as_bytes();
-    let (mut s, mut e) = trim_span(bytes, start, end);
-    if s < e && bytes[s] == b'|' {
-        s += 1;
-    }
-    let has_trailing_pipe = e > s && bytes[e - 1] == b'|' && !(e - 1 > s && bytes[e - 2] == b'\\');
-    if has_trailing_pipe {
-        e -= 1;
-    }
-    let mut cells = Vec::new();
+    let (s, e, _) = strip_outer_pipes(bytes, 0, bytes.len());
+    let mut aligns = Vec::new();
+    let mut total_cols = 0usize;
     let mut cell_start = s;
     let mut has_escaped = false;
     let mut i = s;
@@ -82,30 +44,121 @@ pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableC
             if i > s && bytes[i - 1] == b'\\' {
                 has_escaped = true;
             } else {
-                let (cs, ce) = trim_span(bytes, cell_start, i);
-                cells.push(TableCellSlice {
-                    raw_start: cell_start,
-                    raw_end: i,
-                    start: cs,
-                    end: ce,
-                    has_escaped_pipe: has_escaped,
-                });
-                if cells.len() >= MAX_TABLE_COLUMNS {
-                    return cells;
+                let align = parse_delimiter_cell(bytes, cell_start, i, has_escaped)?;
+                if aligns.len() < MAX_TABLE_COLUMNS {
+                    aligns.push(align);
                 }
+                total_cols += 1;
                 cell_start = i + 1;
                 has_escaped = false;
             }
         }
         i += 1;
     }
-    let (cs, ce) = trim_span(bytes, cell_start, e);
-    cells.push(TableCellSlice {
-        raw_start: cell_start,
-        raw_end: if has_trailing_pipe { e } else { end },
-        start: cs,
-        end: ce,
-        has_escaped_pipe: has_escaped,
-    });
-    cells
+    let align = parse_delimiter_cell(bytes, cell_start, e, has_escaped)?;
+    if aligns.len() < MAX_TABLE_COLUMNS {
+        aligns.push(align);
+    }
+    total_cols += 1;
+    Some((aligns, total_cols))
+}
+
+fn parse_delimiter_cell(
+    bytes: &[u8],
+    cell_start: usize,
+    cell_end: usize,
+    has_escaped: bool,
+) -> Option<Alignment> {
+    if has_escaped {
+        return None;
+    }
+    let (cs, ce) = trim_span(bytes, cell_start, cell_end);
+    if cs >= ce {
+        return None;
+    }
+    let slice = &bytes[cs..ce];
+    let left = slice[0] == b':';
+    let right = slice.len() > 1 && slice[slice.len() - 1] == b':';
+    let mid_start = usize::from(left);
+    let mid_end = slice.len() - usize::from(right);
+    if mid_start >= mid_end || !slice[mid_start..mid_end].iter().all(|&b| b == b'-') {
+        return None;
+    }
+    Some(match (left, right) {
+        (true, true) => Alignment::Center,
+        (true, false) => Alignment::Left,
+        (false, true) => Alignment::Right,
+        (false, false) => Alignment::None,
+    })
+}
+
+fn strip_outer_pipes(bytes: &[u8], start: usize, end: usize) -> (usize, usize, bool) {
+    let (mut s, mut e) = trim_span(bytes, start, end);
+    if s < e && bytes[s] == b'|' {
+        s += 1;
+    }
+    let has_trailing_pipe = e > s && bytes[e - 1] == b'|' && !(e - 1 > s && bytes[e - 2] == b'\\');
+    if has_trailing_pipe {
+        e -= 1;
+    }
+    (s, e, has_trailing_pipe)
+}
+
+/// Splits a non-blank GFM table row `src[start..end]` on unescaped `|` delimiters,
+/// stripping optional single outer pipes and trimming ASCII spaces/tabs per cell.
+///
+/// Matches `pulldown-cmark` 0.13: any `|` immediately preceded by `\` stays inside
+/// the cell regardless of backslash parity (including `\\|`).
+pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableCellSlice> {
+    split_table_row_counted(src, start, end).0
+}
+
+/// Like [`split_table_row`], capping the returned slices at [`MAX_TABLE_COLUMNS`] while
+/// also returning the exact total number of unescaped-pipe columns in the row.
+pub(crate) fn split_table_row_counted(
+    src: &str,
+    start: usize,
+    end: usize,
+) -> (Vec<TableCellSlice>, usize) {
+    let bytes = src.as_bytes();
+    let (s, e, has_trailing_pipe) = strip_outer_pipes(bytes, start, end);
+    let mut cells = Vec::new();
+    let mut total_cols = 0usize;
+    let mut cell_start = s;
+    let mut has_escaped = false;
+    let mut i = s;
+    while i < e {
+        if bytes[i] == b'|' {
+            if i > s && bytes[i - 1] == b'\\' {
+                has_escaped = true;
+            } else {
+                if cells.len() < MAX_TABLE_COLUMNS {
+                    let (cs, ce) = trim_span(bytes, cell_start, i);
+                    cells.push(TableCellSlice {
+                        raw_start: cell_start,
+                        raw_end: i,
+                        start: cs,
+                        end: ce,
+                        has_escaped_pipe: has_escaped,
+                    });
+                }
+                total_cols += 1;
+                cell_start = i + 1;
+                has_escaped = false;
+            }
+        }
+        i += 1;
+    }
+    if cells.len() < MAX_TABLE_COLUMNS {
+        let (cs, ce) = trim_span(bytes, cell_start, e);
+        cells.push(TableCellSlice {
+            raw_start: cell_start,
+            raw_end: if has_trailing_pipe { e } else { end },
+            start: cs,
+            end: ce,
+            has_escaped_pipe: has_escaped,
+        });
+    }
+    total_cols += 1;
+    (cells, total_cols)
 }

@@ -31,7 +31,7 @@ pub(crate) fn match_start(line: &str, allow_type7: bool) -> Option<u8> {
     if is_type6_tag(name) && is_type6_boundary(bytes, name_end) {
         return Some(6);
     }
-    if allow_type7 && !is_type1_tag(name) {
+    if allow_type7 && (closing || !is_type1_tag(name)) {
         let len = if closing {
             scan_close_tag(bytes)
         } else {
