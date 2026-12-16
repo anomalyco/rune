@@ -3,7 +3,7 @@
 //! [`LocaleLoader`] ensures every missing locale in the target's BCP 47 fallback chain is fetched
 //! and validated into the [`Catalog`] before flipping [`I18n::set_locale`], so the UI never
 //! flashes a half-switched language. On browser `wasm32-unknown-unknown`, blobs are fetched via
-//! `globalThis.fetch` and `Closure::once_into_js` callbacks (zero extra crates); native
+//! `globalThis.fetch` and `js_sys::Promise::then2` callbacks (zero extra crates); native
 //! apps and tests can plug in a custom [`LocaleFetcher`].
 
 #![forbid(unsafe_code)]
@@ -516,9 +516,25 @@ mod web_fetch {
             .map_err(|_| format!("Response.{method_name}({url}) did not return a Promise"))
     }
 
-    /// Attaches one-shot resolve/reject callbacks to `promise` via `Closure::once_into_js` and
-    /// `Promise.prototype.then`, avoiding self-referential `Rc` cycles so JS GC frees both
-    /// callbacks naturally once settled.
+    type ClosurePair = (Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>);
+
+    thread_local! {
+        static NEXT_PROMISE_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+        static PENDING_PROMISES: RefCell<Vec<(u64, ClosurePair)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn take_pending_promise(id: u64) -> Option<ClosurePair> {
+        PENDING_PROMISES.with_borrow_mut(|list| {
+            list.iter()
+                .position(|(entry_id, _)| *entry_id == id)
+                .map(|idx| list.swap_remove(idx).1)
+        })
+    }
+
+    /// Attaches one-shot resolve/reject callbacks to `promise` via `Promise::then2` backed by a
+    /// thread-local ID-indexed table: zero `Rc` cycles, zero `inline_js`/`new Function`, and
+    /// whichever callback settles first immediately removes and drops both closures (safe in
+    /// `wasm-bindgen`, which refcounts active invocations until the JS trampoline returns).
     fn settle_promise(
         promise: &Promise,
         on_ok: impl FnOnce(JsValue) + 'static,
@@ -526,21 +542,29 @@ mod web_fetch {
     ) {
         use std::panic::AssertUnwindSafe;
 
-        let ok = AssertUnwindSafe(on_ok);
-        let ok_cb = Closure::<dyn FnMut(JsValue)>::once_into_js(move |val: JsValue| {
-            let AssertUnwindSafe(f) = ok;
-            f(val);
+        let id = NEXT_PROMISE_ID.with(|c| {
+            let cur = c.get();
+            c.set(cur.wrapping_add(1));
+            cur
         });
-        let err = AssertUnwindSafe(on_err);
-        let err_cb = Closure::<dyn FnMut(JsValue)>::once_into_js(move |val: JsValue| {
-            let AssertUnwindSafe(f) = err;
-            f(val);
+        let mut on_ok = AssertUnwindSafe(Some(on_ok));
+        let resolve = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            let held = take_pending_promise(id);
+            if let Some(f) = on_ok.0.take() {
+                f(val);
+            }
+            drop(held);
         });
-        if let Ok(then_val) = Reflect::get(promise.as_ref(), &JsValue::from_str("then"))
-            && let Ok(then_fn) = then_val.dyn_into::<Function>()
-        {
-            drop(then_fn.call2(promise.as_ref(), &ok_cb, &err_cb));
-        }
+        let mut on_err = AssertUnwindSafe(Some(on_err));
+        let reject = Closure::<dyn FnMut(JsValue)>::new(move |err: JsValue| {
+            let held = take_pending_promise(id);
+            if let Some(f) = on_err.0.take() {
+                f(err);
+            }
+            drop(held);
+        });
+        drop(promise.then2(&resolve, &reject));
+        PENDING_PROMISES.with_borrow_mut(|list| list.push((id, (resolve, reject))));
     }
 }
 
