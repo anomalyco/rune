@@ -69,7 +69,9 @@ impl Queue {
         size: Extent3d,
     ) {
         let Some(tex) = &texture.texture.raw else { return };
-        if let Err(err) = self.0.write_texture(tex, texture.mip_level, texture.origin, data, layout, size) {
+        if let Err(err) = self.0.write_texture_aspect(
+            tex, texture.mip_level, texture.origin, texture.aspect, data, layout, size,
+        ) {
             resources::report_dx12_error(&texture.texture.hub, &err);
         }
     }

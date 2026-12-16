@@ -592,25 +592,19 @@ impl Dx12Queue {
     }
 
     pub fn write_texture(
-        &self,
-        dst: &Dx12Texture,
-        mip_level: u32,
-        origin: types::Origin3d,
-        data: &[u8],
-        layout: types::TexelCopyBufferLayout,
+        &self, dst: &Dx12Texture, mip_level: u32, origin: types::Origin3d,
+        data: &[u8], layout: types::TexelCopyBufferLayout, size: types::Extent3d,
+    ) -> Result<(), Dx12Error> {
+        self.write_texture_aspect(dst, mip_level, origin, types::TextureAspect::All, data, layout, size)
+    }
+
+    pub fn write_texture_aspect(
+        &self, dst: &Dx12Texture, mip_level: u32, origin: types::Origin3d,
+        aspect: types::TextureAspect, data: &[u8], layout: types::TexelCopyBufferLayout,
         size: types::Extent3d,
     ) -> Result<(), Dx12Error> {
-        if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
-            return Ok(());
-        }
         self.sync.upload_ring.stage_texture_write(
-            &self.sync.device,
-            dst,
-            mip_level,
-            origin,
-            data,
-            layout,
-            size,
+            &self.sync.device, dst, mip_level, origin, aspect, data, layout, size,
         )
     }
 
