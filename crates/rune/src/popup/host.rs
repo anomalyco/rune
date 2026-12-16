@@ -114,7 +114,6 @@ struct PopupEntry {
     subtree_focus: SubtreeFocus,
     scale_authority: ScaleAuthority,
     frame_wait: PendingFrameWait,
-    effective_shadow_insets: f32,
     content: Option<Box<PopupContent>>,
 }
 
@@ -126,27 +125,29 @@ impl PopupEntry {
         }
     }
 
-    pub(super) fn surface_rect(&self, logical_rect: PopupAnchorRect) -> PopupAnchorRect {
-        let bleed = self.effective_shadow_insets;
-        if bleed <= 0.0 {
-            return logical_rect;
-        }
-        PopupAnchorRect::new(
-            logical_rect.x() - bleed,
-            logical_rect.y() - bleed,
-            logical_rect.width() + bleed * 2.0,
-            logical_rect.height() + bleed * 2.0,
-        )
-    }
-
-    pub(super) fn surface_size(&self) -> (f32, f32) {
+    pub(super) fn surface_size(&self, effective_bleed: f32) -> (f32, f32) {
         let (w, h) = self
             .state
             .rect()
             .map_or(self.initial_size, |r| (r.width(), r.height()));
-        let pad = self.effective_shadow_insets * 2.0;
+        let pad = effective_bleed * 2.0;
         (w + pad, h + pad)
     }
+}
+
+pub(super) fn expand_surface_rect(
+    logical_rect: PopupAnchorRect,
+    effective_bleed: f32,
+) -> PopupAnchorRect {
+    if effective_bleed <= 0.0 {
+        return logical_rect;
+    }
+    PopupAnchorRect::new(
+        logical_rect.x() - effective_bleed,
+        logical_rect.y() - effective_bleed,
+        logical_rect.width() + effective_bleed * 2.0,
+        logical_rect.height() + effective_bleed * 2.0,
+    )
 }
 
 fn is_notification_evictable_first(n: &PopupNotification) -> bool {
@@ -486,7 +487,6 @@ impl PopupHost {
             },
         );
 
-        let effective_shadow_insets = self.backend.as_ref().effective_shadow_insets(id);
         self.entries.insert(
             id,
             PopupEntry {
@@ -501,7 +501,6 @@ impl PopupHost {
                 subtree_focus: SubtreeFocus::None,
                 scale_authority: ScaleAuthority::Parent,
                 frame_wait: PendingFrameWait::None,
-                effective_shadow_insets,
                 content: None,
             },
         );

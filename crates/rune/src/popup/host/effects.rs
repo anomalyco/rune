@@ -9,7 +9,9 @@ use super::super::types::{
     PopupNotification, PopupParent,
 };
 use super::content::PopupContent;
-use super::{PendingFrameWait, PopupEntry, PopupHost, PresentOutcome, SubtreeFocus};
+use super::{
+    PendingFrameWait, PopupEntry, PopupHost, PresentOutcome, SubtreeFocus, expand_surface_rect,
+};
 
 /// Queues `id` once on `list` for a deferred present retry.
 fn defer(list: Option<&mut Vec<PopupId>>, id: PopupId) {
@@ -188,10 +190,11 @@ impl PopupHost {
             .get(&id)
             .is_some_and(|e| e.content.is_none() && need_runtime);
         let sender = should_alloc.then(|| self.ensure_action_queue().sender(id));
+        let bleed = self.effective_shadow_insets(id);
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
-        let surface_rect = entry.surface_rect(rect);
+        let surface_rect = expand_surface_rect(rect, bleed);
         if entry.content.is_none()
             && let Some(sender) = sender
         {

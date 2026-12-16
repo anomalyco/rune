@@ -84,6 +84,7 @@ fn staged_mapped(
         grab_seat,
         requested_width: 160,
         requested_height: 120,
+        shadow_insets: 0,
         phase: WirePopupPhase::Mapped {
             width: 160,
             height: 120,

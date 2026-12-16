@@ -38,6 +38,7 @@ pub(super) struct X11PopupEntry {
     pub(super) xwindow: u32,
     pub(super) parent_popup: Option<PopupId>,
     pub(super) translucent: bool,
+    pub(super) requested_shadow_insets: f32,
     pub(super) effective_shadow_insets: f32,
     pub(super) dismiss_on_escape: bool,
 }
@@ -526,6 +527,7 @@ impl PopupBackend for X11PopupBackend {
                 xwindow,
                 parent_popup: req.parent_popup,
                 translucent,
+                requested_shadow_insets: req.shadow_insets,
                 effective_shadow_insets,
                 dismiss_on_escape: req.dismiss_on_escape,
             },
@@ -589,7 +591,7 @@ impl PopupBackend for X11PopupBackend {
             .map(|(xid, _)| xid)
             .or(self.parent_xid)
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
-        let (parent_popup, max_dim, bleed, translucent) = {
+        let (parent_popup, max_dim, req_bleed, translucent) = {
             let entry = self
                 .popups
                 .get(&id)
@@ -598,7 +600,7 @@ impl PopupBackend for X11PopupBackend {
             (
                 entry.parent_popup,
                 entry.max_dim(),
-                entry.effective_shadow_insets,
+                entry.requested_shadow_insets,
                 entry.translucent,
             )
         };
@@ -611,13 +613,13 @@ impl PopupBackend for X11PopupBackend {
             .as_ref()
             .ok_or(PopupFallbackReason::BackendError)?
             .work_area_for_probe(probe);
-        let (resolved, _) = resolve_x11_popup_geometry_with_shadow(
+        let (resolved, effective_bleed) = resolve_x11_popup_geometry_with_shadow(
             placement,
             parent_origin,
             work_area,
             scale,
             max_dim,
-            bleed,
+            req_bleed,
             translucent,
         )
         .ok_or(PopupFallbackReason::InvalidPlacement)?;
@@ -628,6 +630,7 @@ impl PopupBackend for X11PopupBackend {
                 .popups
                 .get_mut(&id)
                 .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+            entry.effective_shadow_insets = effective_bleed;
             let eff = step_lifecycle(
                 &mut entry.state,
                 X11PopupEvent::Reposition {
@@ -667,33 +670,44 @@ impl PopupBackend for X11PopupBackend {
         scale_factor: f32,
     ) -> Result<(), PopupFallbackReason> {
         let scale = sanitize_scale_factor(scale_factor);
-        let Some((xwindow, is_open, current_phys, logical_rect, old_scale, max_dim, bleed)) =
-            self.popups.get(&id).and_then(|e| {
-                Some((
-                    e.xwindow,
-                    e.state.is_open(),
-                    e.state.physical_rect()?,
-                    e.state.logical_rect()?,
-                    e.state.scale_factor()?,
-                    e.max_dim(),
-                    e.effective_shadow_insets,
-                ))
-            })
+        let Some((
+            xwindow,
+            is_open,
+            current_phys,
+            logical_rect,
+            old_scale,
+            max_dim,
+            old_bleed,
+            req_bleed,
+        )) = self.popups.get(&id).and_then(|e| {
+            Some((
+                e.xwindow,
+                e.state.is_open(),
+                e.state.physical_rect()?,
+                e.state.logical_rect()?,
+                e.state.scale_factor()?,
+                e.max_dim(),
+                e.effective_shadow_insets,
+                if e.translucent { e.requested_shadow_insets } else { 0.0 },
+            ))
+        })
         else {
             return Ok(());
         };
-        let new_phys = rescale_x11_popup_rect_with_shadow(
+        let (new_phys, next_bleed) = rescale_x11_popup_rect_with_shadow(
             current_phys,
             (logical_rect.width(), logical_rect.height()),
             old_scale,
             scale,
             max_dim,
-            bleed,
+            old_bleed,
+            req_bleed,
         );
         let effects = {
             let Some(entry) = self.popups.get_mut(&id) else {
                 return Ok(());
             };
+            entry.effective_shadow_insets = next_bleed;
             step_lifecycle(
                 &mut entry.state,
                 X11PopupEvent::ScaleChanged {

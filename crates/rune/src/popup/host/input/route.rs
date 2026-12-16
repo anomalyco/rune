@@ -1,4 +1,5 @@
 use super::super::runtime::PopupKeyDispatch;
+use super::super::expand_surface_rect;
 use super::{HostPointerEffect, HostPointerEvent, PopupHost, step_host_pointer};
 use crate::input::host_events::WheelInput;
 use crate::machine::Effects;
@@ -16,7 +17,7 @@ impl PopupHost {
         if !entry.state.is_mapped() {
             return None;
         }
-        let rect = entry.surface_rect(entry.state.rect()?);
+        let rect = expand_surface_rect(entry.state.rect()?, self.effective_shadow_insets(id));
         Some((rect, entry.effective_scale(self.scale_factor)))
     }
 
