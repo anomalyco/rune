@@ -16,7 +16,7 @@ mod image;
 mod layout;
 mod matrix;
 mod texture;
-use image::{storage_format_info, struct_has_runtime_array};
+use image::{reject_runtime_array, storage_format_info, validate_storage_runtime_array};
 pub(crate) use image::{emit_io_var, field_binding_is_flat, resolve_ast_type, spv_builtin_id};
 pub(crate) use texture::{is_ast_ms_2d, spv_sampled_scalar};
 #[cfg(test)]
@@ -585,6 +585,7 @@ impl<'a> SpvBuilder<'a> {
             let mut init_id = None;
             let (sc, block_ty, wrapped) = match g.space {
                 AddressSpace::Uniform => {
+                    reject_runtime_array(module, &g.ty)?;
                     let is_struct = matches!(g.ty, Type::Struct(_));
                     if is_struct {
                         (SC_UNIFORM, self.spv_type_with_mode(&g.ty, StructLayoutMode::TopUniform)?, false)
@@ -598,6 +599,7 @@ impl<'a> SpvBuilder<'a> {
                     }
                 }
                 AddressSpace::Immediate => {
+                    reject_runtime_array(module, &g.ty)?;
                     let is_struct = matches!(g.ty, Type::Struct(_));
                     if is_struct {
                         (SC_PUSH_CONSTANT, self.spv_type_top_block(&g.ty)?, false)
@@ -612,9 +614,7 @@ impl<'a> SpvBuilder<'a> {
                 }
                 AddressSpace::Storage => {
                     let nw = g.access == Some(AccessMode::Read);
-                    if let Type::Struct(sn) = &g.ty
-                        && struct_has_runtime_array(module, sn)
-                    {
+                    if validate_storage_runtime_array(module, &g.ty)? {
                         decorate_non_writable = nw;
                         (SC_STORAGE_BUFFER, self.spv_type_top_block(&g.ty)?, false)
                     } else {
@@ -645,6 +645,7 @@ impl<'a> SpvBuilder<'a> {
                     (SC_UNIFORM_CONSTANT, inner, false)
                 }
                 AddressSpace::Private => {
+                    reject_runtime_array(module, &g.ty)?;
                     let inner = self.spv_type_for(&g.ty, false)?;
                     if let Some(expr) = module
                         .ast

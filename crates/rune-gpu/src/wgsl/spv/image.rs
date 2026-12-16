@@ -12,7 +12,7 @@ use super::{
     BI_FRAG_COORD, BI_FRONT_FACING, BI_GLOBAL_INVOCATION_ID, BI_INSTANCE_INDEX, BI_LOCAL_INVOCATION_ID,
     BI_LOCAL_INVOCATION_INDEX, BI_POSITION, BI_VERTEX_INDEX, BI_WORKGROUP_ID, DEC_BUILTIN,
     DEC_FLAT, DEC_INDEX, DEC_LOCATION, OP_CONSTANT_COMPOSITE, OP_DECORATE, OP_TYPE_IMAGE,
-    OP_VARIABLE, SC_INPUT, SpvBuilder, SpvType, push_inst,
+    OP_VARIABLE, SC_INPUT, SC_OUTPUT, SpvBuilder, SpvType, push_inst,
 };
 use crate::wgsl::ast::{AccessMode, BinOp, Expr, Literal, TemplateArg, TypeExpr, UnOp};
 use crate::wgsl::check::{
@@ -86,40 +86,82 @@ const fn is_extended_storage_format(fmt: u32) -> bool {
     matches!(fmt, 6..=20 | 25..=29 | 34..=39)
 }
 
-/// Returns `true` if struct `name` transitively contains a runtime-sized array (`array<T>`).
-pub(crate) fn struct_has_runtime_array(module: &ValidatedModule, name: &str) -> bool {
-    let Some((key, _)) = module.structs().get_key_value(name) else {
-        return false;
-    };
+/// Validates runtime-sized array placement in `var<storage>`; returns `Ok(true)` only for a
+/// top-level struct whose trailing field is a direct runtime-sized array of a fixed-size type.
+pub(crate) fn validate_storage_runtime_array(
+    module: &ValidatedModule,
+    ty: &Type,
+) -> Result<bool, WgslError> {
     let mut visited = HashSet::new();
-    struct_has_runtime_array_inner(module, key.as_str(), &mut visited)
+    let rt_err = |msg| Err(WgslError::msg(format!("SPIR-V: {msg}")));
+    match ty {
+        Type::Struct(sn) => {
+            let Some((key, sl)) = module.structs().get_key_value(sn.as_str()) else { return Ok(false) };
+            let last = sl.fields.len().saturating_sub(1);
+            let mut has_trailing = false;
+            for (idx, f) in sl.fields.iter().enumerate() {
+                let name = &f.name;
+                if let Type::Array { elem, len: None, .. } = &f.ty {
+                    if idx != last {
+                        return rt_err(format!("runtime-sized array field '{key}.{name}' must be last"));
+                    }
+                    if type_has_runtime_array(module, elem, &mut visited, 0)? {
+                        return rt_err(format!("runtime-sized array field '{key}.{name}' has runtime-sized element"));
+                    }
+                    has_trailing = true;
+                } else if type_has_runtime_array(module, &f.ty, &mut visited, 0)? {
+                    return rt_err(format!("field '{key}.{name}' cannot nest a runtime-sized array"));
+                }
+            }
+            Ok(has_trailing)
+        }
+        Type::Array { elem, len: None, .. } => {
+            if type_has_runtime_array(module, elem, &mut visited, 0)? {
+                return rt_err("runtime-sized array cannot have a runtime-sized element type".into());
+            }
+            Ok(false)
+        }
+        other => reject_runtime_array(module, other).map(|()| false),
+    }
 }
 
-fn struct_has_runtime_array_inner<'a>(
-    module: &'a ValidatedModule,
-    name: &'a str,
-    visited: &mut HashSet<&'a str>,
-) -> bool {
-    if !visited.insert(name) {
-        return false;
+/// Rejects runtime-sized arrays anywhere in `ty`.
+pub(crate) fn reject_runtime_array(module: &ValidatedModule, ty: &Type) -> Result<(), WgslError> {
+    if type_has_runtime_array(module, ty, &mut HashSet::new(), 0)? {
+        return Err(WgslError::msg(
+            "SPIR-V: runtime-sized arrays are only valid as top-level or last storage-struct fields",
+        ));
     }
-    let Some(sl) = module.struct_layout_for(name, false) else {
-        return false;
-    };
-    sl.fields.iter().any(|f| type_has_runtime_array(module, &f.ty, visited))
+    Ok(())
 }
 
 fn type_has_runtime_array<'a>(
     module: &'a ValidatedModule,
-    ty: &'a Type,
+    ty: &Type,
     visited: &mut HashSet<&'a str>,
-) -> bool {
-    match ty {
-        Type::Array { len: None, .. } => true,
-        Type::Array { elem, len: Some(_), .. } => type_has_runtime_array(module, elem, visited),
-        Type::Struct(sn) => struct_has_runtime_array_inner(module, sn, visited),
-        _ => false,
+    depth: usize,
+) -> Result<bool, WgslError> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err(WgslError::msg("SPIR-V: type nesting exceeded maximum depth"));
     }
+    match ty {
+        Type::Array { len: None, .. } => Ok(true),
+        Type::Array { elem, .. } => type_has_runtime_array(module, elem, visited, depth + 1),
+        Type::Struct(sn) => {
+            let Some((key, sl)) = module.structs().get_key_value(sn.as_str()) else { return Ok(false) };
+            if !visited.insert(key.as_str()) { return Ok(false); }
+            for f in &sl.fields {
+                if type_has_runtime_array(module, &f.ty, visited, depth + 1)? { return Ok(true); }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Returns a module-scope `const` value, excluding `override` defaults stored in `module.consts`.
+pub(super) fn module_const_only(module: &ValidatedModule, name: &str) -> Option<ConstValue> {
+    (!module.overrides.contains_key(name)).then(|| module.const_value(name)).flatten()
 }
 
 pub(crate) fn spv_builtin_id(name: &str, stage: WgslStage) -> Option<u32> {
@@ -282,6 +324,12 @@ pub(crate) fn emit_io_var(
         FieldBinding::Location { location, blend_src } => {
             push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_LOCATION, *location]);
             if let Some(idx) = blend_src {
+                if stage != WgslStage::Fragment || sc != SC_OUTPUT {
+                    return Err(WgslError::msg("SPIR-V: @blend_src is only valid on fragment outputs"));
+                }
+                if *idx > 1 {
+                    return Err(WgslError::msg(format!("SPIR-V: @blend_src index {idx} must be 0 or 1")));
+                }
                 push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_INDEX, *idx]);
             }
             if sc == SC_INPUT && stage == WgslStage::Fragment && field_binding_is_flat(ty) {
@@ -316,6 +364,13 @@ fn resolve_mat_ctor_dims(module: &ValidatedModule, callee: &str) -> Option<(u8, 
         })
 }
 
+fn check_not_override(module: &ValidatedModule, name: &str) -> Result<(), WgslError> {
+    if module.overrides.contains_key(name) {
+        return Err(WgslError::msg(format!("SPIR-V: override '{name}' cannot be used in private initializer")));
+    }
+    Ok(())
+}
+
 fn eval_scalar_const(
     module: &ValidatedModule,
     expr: &Expr,
@@ -337,11 +392,14 @@ fn eval_scalar_const(
         Expr::Lit(Literal::Int(v, _)) => Ok(ConstValue::AbstractInt(*v)),
         Expr::Lit(Literal::Float(v, Some('f' | 'h'))) => Ok(ConstValue::F32(*v as f32)),
         Expr::Lit(Literal::Float(v, _)) => Ok(ConstValue::AbstractFloat(*v)),
-        Expr::Ident(name) => module.const_value(name).ok_or_else(|| {
-            WgslError::msg(format!(
-                "SPIR-V: non-constant identifier '{name}' in private variable initializer"
-            ))
-        }),
+        Expr::Ident(name) => {
+            check_not_override(module, name)?;
+            module.const_value(name).ok_or_else(|| {
+                WgslError::msg(format!(
+                    "SPIR-V: non-constant identifier '{name}' in private variable initializer"
+                ))
+            })
+        }
         Expr::Unary { op, expr } => {
             let v = eval_scalar_const(module, expr, depth + 1)?;
             match (op, v) {
@@ -407,23 +465,31 @@ fn eval_bin_const(op: BinOp, l: ConstValue, r: ConstValue) -> Result<ConstValue,
         };
         return Ok(ConstValue::Bool(if op == BinOp::LogAnd { a && b } else { a || b }));
     }
-    if matches!(l, ConstValue::F32(_) | ConstValue::AbstractFloat(_))
-        || matches!(r, ConstValue::F32(_) | ConstValue::AbstractFloat(_))
-    {
-        let a = f64::from(l.as_f32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?);
-        let b = f64::from(r.as_f32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?);
-        let out = match op {
+    if matches!(l, ConstValue::F32(_)) || matches!(r, ConstValue::F32(_)) {
+        let a = l.as_f32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?;
+        let b = r.as_f32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?;
+        return Ok(ConstValue::F32(match op {
             BinOp::Add => a + b,
             BinOp::Sub => a - b,
             BinOp::Mul => a * b,
             BinOp::Div => a / b,
             _ => return Err(WgslError::msg(PRIV_INIT_ERR)),
+        }));
+    }
+    if matches!(l, ConstValue::AbstractFloat(_)) || matches!(r, ConstValue::AbstractFloat(_)) {
+        let to_f64 = |cv| match cv {
+            ConstValue::AbstractFloat(v) => Ok(v),
+            ConstValue::AbstractInt(v) => Ok(v as f64),
+            _ => Err(WgslError::msg(PRIV_INIT_ERR)),
         };
-        return Ok(if matches!(l, ConstValue::F32(_)) || matches!(r, ConstValue::F32(_)) {
-            ConstValue::F32(out as f32)
-        } else {
-            ConstValue::AbstractFloat(out)
-        });
+        let (a, b) = (to_f64(l)?, to_f64(r)?);
+        return Ok(ConstValue::AbstractFloat(match op {
+            BinOp::Add => a + b,
+            BinOp::Sub => a - b,
+            BinOp::Mul => a * b,
+            BinOp::Div => a / b,
+            _ => return Err(WgslError::msg(PRIV_INIT_ERR)),
+        }));
     }
     let to_i64 = |cv| match cv {
         ConstValue::U32(x) => Ok(i64::from(x)),
@@ -552,6 +618,7 @@ impl<'a> SpvBuilder<'a> {
         for arg in args {
             match arg {
                 Expr::Ident(name) => {
+                    check_not_override(module, name)?;
                     if let Some(cv) = module.const_value(name) {
                         out.push(self.intern_const_scalar(s, cv)?);
                     } else if let Some(decl) = module.ast.consts.iter().find(|c| c.name == *name) {
@@ -611,6 +678,7 @@ impl<'a> SpvBuilder<'a> {
         }
         let module = self.module;
         if let Expr::Ident(name) = expr {
+            check_not_override(module, name)?;
             let Some(decl) = module.ast.consts.iter().find(|c| c.name == *name) else {
                 return Err(WgslError::msg(format!(
                     "SPIR-V: non-constant identifier '{name}' in private variable initializer"

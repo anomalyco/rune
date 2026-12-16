@@ -671,3 +671,247 @@ fn cs_main() {
         assert!(err.to_string().contains("16-bit storage"), "{label}: unexpected error: {err}");
     }
 }
+
+#[test]
+fn runtime_array_override_precision_and_blend_src_guards() {
+    let default_opts = SpvOptions::default();
+    for (label, bad_rt) in [
+        (
+            "non_trailing",
+            "struct S { items: array<f32>, count: u32 }\n\
+             @group(0) @binding(0) var<storage, read> s: S;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "two_runtime_arrays",
+            "struct S { a: array<f32>, b: array<f32> }\n\
+             @group(0) @binding(0) var<storage, read> s: S;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "rt_of_rt_in_struct",
+            "struct S { count: u32, items: array<array<f32>> }\n\
+             @group(0) @binding(0) var<storage, read> s: S;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "rt_of_rt_bare",
+            "@group(0) @binding(0) var<storage, read> s: array<array<f32>>;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "rt_of_rt_struct_in_struct",
+            "struct Inner { x: array<f32> }\n\
+             struct Outer { count: u32, items: array<Inner> }\n\
+             @group(0) @binding(0) var<storage, read> s: Outer;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "rt_of_rt_struct_bare",
+            "struct Inner { x: array<f32> }\n\
+             @group(0) @binding(0) var<storage, read> s: array<Inner>;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "fixed_arr_of_rt_struct_in_struct",
+            "struct Inner { x: array<f32> }\n\
+             struct Outer { items: array<Inner, 2> }\n\
+             @group(0) @binding(0) var<storage, read> s: Outer;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "fixed_arr_of_rt_bare",
+            "@group(0) @binding(0) var<storage, read> s: array<array<f32>, 2>;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "fixed_arr_of_rt_struct_bare",
+            "struct Inner { x: array<f32> }\n\
+             @group(0) @binding(0) var<storage, read> s: array<Inner, 2>;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "nested_struct_trailing",
+            "struct Inner { x: array<f32> }\n\
+             struct Outer { count: u32, inner: Inner }\n\
+             @group(0) @binding(0) var<storage, read> s: Outer;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "nested_struct_non_trailing",
+            "struct Inner { x: array<f32> }\n\
+             struct Outer { inner: Inner, count: u32 }\n\
+             @group(0) @binding(0) var<storage, read> s: Outer;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "uniform_rt_struct",
+            "struct S { x: array<f32> }\n\
+             @group(0) @binding(0) var<uniform> u: S;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+    ] {
+        let Err(err) = compile_to_spv(bad_rt, &default_opts) else {
+            panic!("{label} must be rejected");
+        };
+        assert!(err.to_string().contains("runtime-sized"), "{label}: unexpected error: {err}");
+    }
+
+    let mut ovr_opts = SpvOptions::default();
+    ovr_opts.overrides.insert("CH".to_owned(), 2.0);
+    ovr_opts.overrides.insert("X".to_owned(), 9.0);
+    for (label, bad_ovr) in [
+        (
+            "gather_override_typed",
+            "override CH: i32 = 1;\n\
+             @group(0) @binding(0) var t: texture_2d<f32>;\n\
+             @group(0) @binding(1) var s: sampler;\n\
+             @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+                 return textureGather(CH, t, s, uv);\n\
+             }",
+        ),
+        (
+            "gather_override_untyped",
+            "override CH = 1;\n\
+             @group(0) @binding(0) var t: texture_2d<f32>;\n\
+             @group(0) @binding(1) var s: sampler;\n\
+             @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+                 return textureGather(CH, t, s, uv);\n\
+             }",
+        ),
+        (
+            "gather_override_expr",
+            "override CH: i32 = 1;\n\
+             @group(0) @binding(0) var t: texture_2d<f32>;\n\
+             @group(0) @binding(1) var s: sampler;\n\
+             @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+                 return textureGather(CH + 1, t, s, uv);\n\
+             }",
+        ),
+        (
+            "gather_override_offset",
+            "override CH: i32 = 1;\n\
+             @group(0) @binding(0) var t: texture_2d<f32>;\n\
+             @group(0) @binding(1) var s: sampler;\n\
+             @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+                 return textureGather(0, t, s, uv, vec2<i32>(CH, 0));\n\
+             }",
+        ),
+        (
+            "gather_override_local_const",
+            "override CH: i32 = 1;\n\
+             @group(0) @binding(0) var t: texture_2d<f32>;\n\
+             @group(0) @binding(1) var s: sampler;\n\
+             @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+                 const L = CH;\n\
+                 return textureGather(L, t, s, uv);\n\
+             }",
+        ),
+        (
+            "priv_override_scalar",
+            "override X: f32 = 1.0;\n\
+             var<private> p: f32 = X;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "priv_override_expr",
+            "override X = 1.0;\n\
+             var<private> p: f32 = X + 2.0;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "priv_override_vec",
+            "override X: f32 = 1.0;\n\
+             var<private> p: vec2<f32> = vec2<f32>(X, 2.0);\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "priv_override_vec_splat",
+            "override X: f32 = 1.0;\n\
+             var<private> p: vec2<f32> = vec2<f32>(X);\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+        (
+            "priv_override_const_vec",
+            "override X: f32 = 1.0;\n\
+             const V = vec2<f32>(X, 2.0);\n\
+             var<private> p: vec2<f32> = V;\n\
+             @compute @workgroup_size(1) fn cs() {}",
+        ),
+    ] {
+        for opts in [&default_opts, &ovr_opts] {
+            let Err(err) = compile_to_spv(bad_ovr, opts) else {
+                panic!("{label} must be rejected");
+            };
+            if label != "gather_override_local_const" {
+                assert!(err.to_string().contains("override"), "{label}: unexpected error: {err}");
+            }
+        }
+    }
+
+    let prec_src = r#"
+const BIG_A = 16777217.0;
+const BIG_B = 16777216.0;
+var<private> p_abs: f32 = 16777217.0 - 16777216.0;
+var<private> p_const: f32 = BIG_A - BIG_B;
+var<private> p_int_mix: f32 = 16777217 - 16777216.0;
+var<private> p_f32_lit: f32 = 16777217.0f - 16777216.0f;
+var<private> p_f32_mix: f32 = 16777216.0f - 16777217.0;
+@group(0) @binding(0) var<storage, read_write> out: vec4<f32>;
+@compute @workgroup_size(1)
+fn cs_main() {
+    out = vec4<f32>(p_abs + p_const, p_int_mix, p_f32_lit, p_f32_mix);
+}
+"#;
+    let prec_spv = compile_to_spv(prec_src, &default_opts).expect("precision private init compiles");
+    let mut const_raw: HashMap<u32, u32> = HashMap::new();
+    let mut priv_inits: Vec<u32> = Vec::new();
+    for_each_spv_inst(&prec_spv, |op, inst| match op {
+        OP_CONSTANT if inst.len() >= 4 => {
+            const_raw.insert(inst[2], inst[3]);
+        }
+        OP_VARIABLE if inst.len() >= 5 && inst[3] == SC_PRIVATE => {
+            priv_inits.push(inst[4]);
+        }
+        _ => {}
+    });
+    assert_eq!(priv_inits.len(), 5);
+    assert_eq!(const_raw.get(&priv_inits[0]), Some(&1.0f32.to_bits()));
+    assert_eq!(const_raw.get(&priv_inits[1]), Some(&1.0f32.to_bits()));
+    assert_eq!(const_raw.get(&priv_inits[2]), Some(&1.0f32.to_bits()));
+    assert_eq!(const_raw.get(&priv_inits[3]), Some(&0.0f32.to_bits()));
+    assert_eq!(const_raw.get(&priv_inits[4]), Some(&0.0f32.to_bits()));
+    verify_spirv_with_spirv_val("private_init_abstract_float_precision", &prec_spv);
+
+    for (label, bad_blend) in [
+        (
+            "blend_src_idx_2",
+            "enable dual_source_blending;\n\
+             struct Out { @location(0) @blend_src(2) c: vec4<f32> }\n\
+             @fragment fn fs() -> Out { return Out(vec4<f32>(0.0)); }",
+        ),
+        (
+            "blend_src_frag_input",
+            "enable dual_source_blending;\n\
+             struct In { @location(0) @blend_src(0) c: vec4<f32> }\n\
+             @fragment fn fs(inp: In) -> @location(0) vec4<f32> { return inp.c; }",
+        ),
+        (
+            "blend_src_vert_output",
+            "enable dual_source_blending;\n\
+             struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) @blend_src(0) c: vec4<f32> }\n\
+             @vertex fn vs() -> VsOut { return VsOut(vec4<f32>(0.0), vec4<f32>(0.0)); }",
+        ),
+        (
+            "blend_src_vert_input",
+            "enable dual_source_blending;\n\
+             struct VsIn { @location(0) @blend_src(0) c: vec4<f32> }\n\
+             @vertex fn vs(inp: VsIn) -> @builtin(position) vec4<f32> { return inp.c; }",
+        ),
+    ] {
+        let Err(err) = compile_to_spv(bad_blend, &default_opts) else {
+            panic!("{label} must be rejected");
+        };
+        assert!(err.to_string().contains("SPIR-V: @blend_src"), "{label}: unexpected error: {err}");
+    }
+}

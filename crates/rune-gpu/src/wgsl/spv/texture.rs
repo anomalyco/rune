@@ -7,7 +7,7 @@
 
 use super::calls::parse_vec_ctor;
 use super::fn_emit::{FnCtx, LocalSlot};
-use super::image::storage_format_info;
+use super::image::{module_const_only, storage_format_info};
 use super::{
     OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT_COMPOSITE, OP_IMAGE_FETCH,
     OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_READ, OP_IMAGE_SAMPLE_EXPLICIT_LOD,
@@ -33,6 +33,7 @@ pub(super) enum LocalConst {
 #[derive(Clone, Copy)]
 enum ConstEvalErr {
     NonConst,
+    Override,
     Depth,
 }
 
@@ -40,6 +41,9 @@ impl ConstEvalErr {
     fn into_wgsl(self) -> WgslError {
         match self {
             Self::NonConst => WgslError::msg("SPIR-V: texture offset must be a constant vec2<i32>"),
+            Self::Override => WgslError::msg(
+                "SPIR-V: texture offset must be a constant vec2<i32>, not an override",
+            ),
             Self::Depth => {
                 WgslError::msg("SPIR-V: constant texture offset exceeded maximum resolution depth")
             }
@@ -190,12 +194,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         match self.resolve_const_vec2_i32(expr) {
             Ok(v) => return Ok(Some(LocalConst::Vec2I32(v))),
             Err(ConstEvalErr::Depth) => return Err(ConstEvalErr::Depth.into_wgsl()),
-            Err(ConstEvalErr::NonConst) => {}
+            Err(ConstEvalErr::NonConst | ConstEvalErr::Override) => {}
         }
         match self.resolve_const_i32(expr, false, 0) {
             Ok(v) => Ok(Some(LocalConst::I32(v))),
             Err(ConstEvalErr::Depth) => Err(ConstEvalErr::Depth.into_wgsl()),
-            Err(ConstEvalErr::NonConst) => Ok(None),
+            Err(ConstEvalErr::NonConst | ConstEvalErr::Override) => Ok(None),
         }
     }
 
@@ -209,6 +213,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             LocalSlot::Const { cval: Some(LocalConst::Vec2I32(v)), .. } => Ok(*v),
                             _ => Err(non_const_offset_err()),
                         };
+                    }
+                    if self.b.module.overrides.contains_key(name.as_str()) {
+                        return Err(ConstEvalErr::Override);
                     }
                     if self.b.module.const_value(name).is_some() {
                         return Err(non_const_offset_err());
@@ -286,17 +293,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                 vals.push(i64::from(*v));
                                 continue;
                             }
-                            let v = self
-                                .b
-                                .module
-                                .const_i32(name)
-                                .map(i64::from)
-                                .or_else(|| self.b.module.const_u32(name).map(i64::from))
-                                .or_else(|| match self.b.module.const_value(name)? {
-                                    ConstValue::AbstractInt(v) => Some(v),
-                                    _ => None,
-                                })
-                                .ok_or_else(non_const_offset_err)?;
+                            if self.b.module.overrides.contains_key(name.as_str()) {
+                                return Err(ConstEvalErr::Override);
+                            }
+                            let v = match module_const_only(self.b.module, name)
+                                .ok_or_else(non_const_offset_err)?
+                            {
+                                ConstValue::I32(v) => i64::from(v),
+                                ConstValue::U32(v) => i64::from(v),
+                                ConstValue::AbstractInt(v) => v,
+                                _ => return Err(non_const_offset_err()),
+                            };
                             vals.push(v);
                         }
                         Expr::Unary { op: UnOp::Neg, expr: inner } => {
@@ -305,7 +312,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                     inner.as_ref(),
                                     Expr::Ident(n)
                                         if matches!(
-                                            self.b.module.const_value(n),
+                                            module_const_only(self.b.module, n),
                                             Some(ConstValue::U32(_))
                                         ) && (in_mod || !self.locals.contains_key(n))
                                 )
@@ -518,6 +525,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     Err(ConstEvalErr::Depth) => {
                         return Err(WgslError::msg(
                             "SPIR-V: textureGather component exceeded maximum resolution depth",
+                        ));
+                    }
+                    Err(ConstEvalErr::Override) => {
+                        return Err(WgslError::msg(
+                            "SPIR-V: textureGather component must be a constant integer in 0..=3, not an override",
                         ));
                     }
                     Err(ConstEvalErr::NonConst) => {
