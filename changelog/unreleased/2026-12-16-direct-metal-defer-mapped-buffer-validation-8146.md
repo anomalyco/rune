@@ -1,0 +1,1 @@
+- Fix `rune-gpu` direct Metal rejecting mapped buffers during command recording by deferring mapped/pending-map validation to `Queue::submit` with atomic batch rejection, post-batch `map_buffer_on_submit` scheduling, 8-entry tail deduplication of tracked buffers, and a mapped-buffer guard in `write_in_place` (#8146).

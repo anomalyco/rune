@@ -9,8 +9,9 @@ use std::sync::Arc;
 use objc2::runtime::AnyObject;
 
 use crate::types::{
-    BufferAddress, BufferSize, DisplayHdrInfo, Extent3d, SubmissionIndex, SurfaceCapabilities,
-    SurfaceConfiguration, SurfaceTarget, TexelCopyBufferLayout, TexelCopyTextureInfo,
+    BufferAddress, BufferAsyncError, BufferSize, DisplayHdrInfo, ErrorFilter, Extent3d,
+    SubmissionIndex, SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget,
+    TexelCopyBufferLayout, TexelCopyTextureInfo,
 };
 
 use super::super::queue::MetalQueue;
@@ -74,24 +75,73 @@ impl Queue {
     }
 
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        let mut last = 0u64;
-        for cb in command_buffers {
-            if cb.used_buffers.iter().any(Buffer::is_mapped_or_pending) {
-                self.0.0.report(
-                    crate::types::ErrorFilter::Validation,
-                    "Queue::submit: command buffer references a mapped or pending-map buffer".into(),
-                );
-                continue;
+        const MAPPED_ERR: &str =
+            "Queue::submit: command buffer references a mapped or pending-map buffer";
+
+        let mut iter = command_buffers.into_iter();
+        let Some(first) = iter.next() else {
+            return SubmissionIndex::new(0);
+        };
+        let Some(second) = iter.next() else {
+            if first.used_buffers.iter().any(Buffer::is_mapped_or_pending) {
+                // Drop `work_done` (rejected batch never executed) and fail deferred maps BEFORE
+                // `report()`, because an uncaptured validation error panics.
+                drop(first.work_done);
+                for (_, _, _, map_cb) in first.deferred_maps {
+                    map_cb(Err(BufferAsyncError));
+                }
+                self.0.0.report(ErrorFilter::Validation, MAPPED_ERR.into());
+                return SubmissionIndex::new(0);
             }
-            last = self.0.submit_direct(cb.raw);
-            for (buf, mode, range, map_cb) in cb.deferred_maps {
+            let last = self.0.submit_direct_no_drain(first.raw);
+            for (buf, mode, range, map_cb) in first.deferred_maps {
                 buf.slice(range).map_async(mode, map_cb);
             }
-            for done in cb.work_done {
+            for done in first.work_done {
                 self.0.0.after(Callback::Done(done));
             }
+            self.0.drain_callbacks();
+            return last;
+        };
+
+        let mut batch = Vec::with_capacity(iter.size_hint().0.saturating_add(2));
+        batch.push(first);
+        batch.push(second);
+        batch.extend(iter);
+        if batch
+            .iter()
+            .any(|cb| cb.used_buffers.iter().any(Buffer::is_mapped_or_pending))
+        {
+            // Drop `work_done` (rejected batch never executed) and fail all deferred maps BEFORE
+            // `report()`, because an uncaptured validation error panics.
+            for cb in batch {
+                drop(cb.work_done);
+                for (_, _, _, map_cb) in cb.deferred_maps {
+                    map_cb(Err(BufferAsyncError));
+                }
+            }
+            self.0.0.report(ErrorFilter::Validation, MAPPED_ERR.into());
+            return SubmissionIndex::new(0);
         }
-        SubmissionIndex::new(last)
+
+        let mut last = SubmissionIndex::new(0);
+        let mut deferred_maps = Vec::new();
+        let mut work_done = Vec::new();
+        for cb in batch {
+            last = self.0.submit_direct_no_drain(cb.raw);
+            deferred_maps.extend(cb.deferred_maps);
+            work_done.extend(cb.work_done);
+        }
+        // Schedule deferred maps strictly before `work_done` after every CB commits, then drain
+        // once so no callback can re-enter mid-batch and map callbacks finish ahead of `work_done`.
+        for (buf, mode, range, map_cb) in deferred_maps {
+            buf.slice(range).map_async(mode, map_cb);
+        }
+        for done in work_done {
+            self.0.0.after(Callback::Done(done));
+        }
+        self.0.drain_callbacks();
+        last
     }
 
     pub fn present(&self, texture: SurfaceTexture) {
@@ -349,3 +399,7 @@ pub mod util {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "mapped_submit_tests.rs"]
+mod mapped_submit_tests;

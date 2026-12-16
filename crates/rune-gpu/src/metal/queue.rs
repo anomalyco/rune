@@ -192,35 +192,47 @@ impl MetalQueue {
         }
     }
 
-    pub(super) fn submit_direct(&self, cb: MetalCommandBuffer) -> u64 {
-        let last = {
-            let mut st = self.0.lock();
+    /// Commits `cb` and any queued clears/uploads without retiring or dispatching pending
+    /// callbacks, so a multi-command-buffer batch commits completely before any callback runs.
+    pub(crate) fn submit_direct_no_drain(
+        &self,
+        cb: MetalCommandBuffer,
+    ) -> crate::types::SubmissionIndex {
+        let mut st = self.0.lock();
+        self.0.flush_held(&mut st);
+        self.0.commit_clears(&mut st);
+        self.0.commit_uploads(&mut st);
+        if let Some(mut recorded) = cb.take() {
             self.0.flush_held(&mut st);
-            self.0.commit_clears(&mut st);
-            self.0.commit_uploads(&mut st);
-            if let Some(mut recorded) = cb.take() {
-                self.0.flush_held(&mut st);
-                let drawable = recorded.drawable;
-                let has_external_wait = recorded.has_external_wait;
-                if recorded.has_pending_cpu_zeroes() {
-                    self.0.prepare_pending_cpu_zeroes(&mut st, recorded.drain_pending_cpu_zeroes());
-                }
-                recorded.commit_pending_inits();
-                recorded.commit_pending_discards();
-                let (raw_cb, mut keep) = recorded.close();
-                st.last += 1;
-                let value = st.last;
-                keep.stamp_submit_with_pool(value, Some(&self.0.pool));
-                if drawable {
-                    st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
-                } else {
-                    self.0.commit_pending(&mut st, Pending { value, cb: raw_cb, keep, drawable: None, has_external_wait });
-                }
+            let drawable = recorded.drawable;
+            let has_external_wait = recorded.has_external_wait;
+            if recorded.has_pending_cpu_zeroes() {
+                self.0.prepare_pending_cpu_zeroes(&mut st, recorded.drain_pending_cpu_zeroes());
             }
-            st.last
-        };
+            recorded.commit_pending_inits();
+            recorded.commit_pending_discards();
+            let (raw_cb, mut keep) = recorded.close();
+            st.last += 1;
+            let value = st.last;
+            keep.stamp_submit_with_pool(value, Some(&self.0.pool));
+            if drawable {
+                st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
+            } else {
+                self.0.commit_pending(&mut st, Pending { value, cb: raw_cb, keep, drawable: None, has_external_wait });
+            }
+        }
+        crate::types::SubmissionIndex::new(st.last)
+    }
+
+    /// Retires completed command buffers, dispatches pending callbacks, and trims idle spares.
+    pub(crate) fn drain_callbacks(&self) {
         self.0.retire();
         self.0.trim_spares(false);
-        last
+    }
+
+    pub(super) fn submit_direct(&self, cb: MetalCommandBuffer) -> u64 {
+        let last = self.submit_direct_no_drain(cb);
+        self.drain_callbacks();
+        last.index
     }
 }

@@ -80,6 +80,68 @@ macro_rules! facade_parity_suite {
                 assert!(ok2.load(Ordering::SeqCst));
                 buf.unmap();
             }
+
+            #[test]
+            fn facade_contract_record_while_mapped_unmap_then_submit_roundtrip() {
+                let instance: api::Instance = $make_instance;
+                let Ok(adapter) = rune_core::task::block_on(
+                    instance.request_adapter(&RequestAdapterOptions::default()),
+                ) else {
+                    return;
+                };
+                let Ok((device, queue)) =
+                    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+                else {
+                    return;
+                };
+
+                let payload: [u8; 16] = [
+                    0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                    0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+                ];
+                let src = device.create_buffer(&BufferDescriptor {
+                    label: Some("parity_mapped_src"),
+                    size: payload.len() as u64,
+                    usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+                    mapped_at_creation: true,
+                });
+                let dst = device.create_buffer(&BufferDescriptor {
+                    label: Some("parity_readback_dst"),
+                    size: payload.len() as u64,
+                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+
+                let scope = device.push_error_scope(ErrorFilter::Validation);
+                let mut view = src
+                    .slice(..)
+                    .get_mapped_range_mut()
+                    .expect("mapped_at_creation src must be writable");
+                let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+                enc.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(payload.len() as u64));
+                view.copy_from_slice(&payload);
+                drop(view);
+                src.unmap();
+
+                let _ = queue.submit([enc.finish()]);
+                let mapped = Arc::new(AtomicBool::new(false));
+                let mapped_c = Arc::clone(&mapped);
+                dst.slice(..).map_async(MapMode::Read, move |res| {
+                    mapped_c.store(res.is_ok(), Ordering::SeqCst);
+                });
+                device.poll(PollType::wait_indefinitely()).ok();
+                device.poll(PollType::Poll).ok();
+                assert!(mapped.load(Ordering::SeqCst), "readback map_async must succeed");
+                {
+                    let out = dst.slice(..).get_mapped_range().expect("mapped readback");
+                    assert_eq!(&*out, &payload);
+                }
+                dst.unmap();
+                assert!(
+                    rune_core::task::block_on(scope.pop()).is_none(),
+                    "record-while-mapped -> unmap -> submit must not emit a validation error"
+                );
+            }
         }
     };
 }
