@@ -8,6 +8,7 @@
 #![allow(unsafe_code)]
 
 mod imageio;
+mod uti;
 #[cfg(test)]
 mod tests;
 
@@ -33,7 +34,7 @@ use zeroize::Zeroizing;
 
 use self::imageio::{png_to_tiff, read_image};
 use super::html::{MAX_RICH_BYTES, declare_utf8};
-use super::mime::{UTI_URL_NAME, apple_uti_to_mime, charset, media_type};
+use super::mime::{UTI_URL_NAME, charset, media_type};
 use super::offer::{
     ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN,
     MIME_TEXT_UTF8, MIME_URI_LIST, normalize_offered_types, parse_uri_list_paths,
@@ -90,6 +91,13 @@ fn set_pb_data(
         return Err(format!("the pasteboard refused {form}"));
     }
     Ok(())
+}
+
+fn write_custom_format(item: &NSPasteboardItem, mime: &str, bytes: &[u8]) -> bool {
+    let Some(pb_type) = uti::custom_format_to_uti(mime) else {
+        return false;
+    };
+    item.setData_forType(&NSData::with_bytes(bytes), &pb_type)
 }
 
 fn commit_items(
@@ -183,6 +191,7 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
             .map(|_| NSPasteboardItem::new())
             .collect();
         let first = &items[0];
+        let mut wrote_any = false;
         let text = content.text();
         let plain_fallback = if !text.is_empty() {
             Some(text)
@@ -191,14 +200,18 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
         };
         if let Some(plain) = plain_fallback {
             set_pb_str(first, plain, NSPasteboardTypeString, "the text")?;
+            wrote_any = true;
         } else if !content.is_rich() {
             set_pb_str(first, "", NSPasteboardTypeString, "the text")?;
+            wrote_any = true;
         }
         if let Some(html) = content.html() {
             set_pb_str(first, &declare_utf8(html), NSPasteboardTypeHTML, "the HTML")?;
+            wrote_any = true;
         }
         if let Some(rtf) = content.rtf() {
             set_pb_data(first, rtf.as_bytes(), NSPasteboardTypeRTF, "the RTF")?;
+            wrote_any = true;
         }
         if let Some(image) = content.image() {
             let tiff = png_to_tiff(image.png())
@@ -208,6 +221,7 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
             {
                 return Err("the pasteboard refused the image".into());
             }
+            wrote_any = true;
         }
         for (item, path) in items.iter().zip(content.files()) {
             if !file_url_string(path)
@@ -215,6 +229,7 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
             {
                 return Err("the pasteboard refused the file".into());
             }
+            wrote_any = true;
         }
         if content.files().is_empty()
             && let Some(url) = content.url()
@@ -227,12 +242,21 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
                 let url_name = NSString::from_str(UTI_URL_NAME);
                 set_pb_str(first, title, &url_name, "the URL title")?;
             }
+            wrote_any = true;
         }
+        let mut refused_custom: Option<&str> = None;
         for (mime, bytes) in content.custom_types() {
-            let pb_type = NSString::from_str(mime);
-            if !first.setData_forType(&NSData::with_bytes(bytes), &pb_type) {
-                return Err(format!("the pasteboard refused the {mime}"));
+            if write_custom_format(first, mime, bytes) {
+                wrote_any = true;
+            } else if refused_custom.is_none() {
+                refused_custom = Some(mime);
             }
+        }
+        if !wrote_any {
+            return Err(match refused_custom {
+                Some(mime) => format!("the pasteboard refused {mime}"),
+                None => "clipboard content contained no writable formats".into(),
+            });
         }
         commit_items(pb, items, "the content")
     })
@@ -244,9 +268,11 @@ pub(super) fn write_offer(pb: &NSPasteboard, offer: &ClipboardOffer) -> Result<(
 }
 
 /// Replaces the pasteboard's contents with every MIME form in `offer` in one `clearContents`
-/// transaction. Standard MIME types map onto AppKit's UTI pasteboard types; custom MIME names
-/// are stored verbatim as custom `NSPasteboardType` identifiers. Attaches concealed
-/// pasteboard-manager markers and fails closed when `secret` is true.
+/// transaction. Standard MIME types map onto AppKit's UTI pasteboard types; reverse-DNS Apple
+/// UTIs pass through verbatim and custom MIME types map to registered or dynamic (`dyn.*`) UTIs.
+/// Unmappable or refused custom formats are skipped while other formats succeed, failing only
+/// when zero writable formats succeed. Attaches concealed pasteboard-manager markers and fails
+/// closed when `secret` is true.
 pub(super) fn write_offer_secret(
     pb: &NSPasteboard,
     offer: &ClipboardOffer,
@@ -265,6 +291,7 @@ pub(super) fn write_offer_secret(
         let first = &items[0];
         let mut wrote_text = false;
         let mut wrote_any = false;
+        let mut refused_custom: Option<&str> = None;
         let mut fallback_url: Option<String> = None;
         for mime in offer.formats() {
             let Some(bytes) = offer.resolve(mime) else {
@@ -315,17 +342,20 @@ pub(super) fn write_offer_secret(
                     }
                     fallback_url = Some(url);
                 }
-            } else {
-                let pb_type = NSString::from_str(mime);
-                set_pb_data(first, &bytes, &pb_type, mime)?;
+            } else if write_custom_format(first, mime, &bytes) {
                 wrote_any = true;
+            } else if refused_custom.is_none() {
+                refused_custom = Some(mime);
             }
         }
         if !wrote_text && let Some(url) = &fallback_url {
             set_pb_str(first, url, NSPasteboardTypeString, "text")?;
         }
         if !wrote_any {
-            return Err("clipboard offer contained no writable formats".into());
+            return Err(match refused_custom {
+                Some(mime) => format!("the pasteboard refused {mime}"),
+                None => "clipboard offer contained no writable formats".into(),
+            });
         }
         if secret && let Err(err) = attach_concealed_markers(first) {
             pb.clearContents();
@@ -335,19 +365,21 @@ pub(super) fn write_offer_secret(
     })
 }
 
-/// Lists all pasteboard types currently offered on `pb`, mapping standard AppKit UTIs to
-/// canonical MIME names and passing custom type identifiers through unchanged.
+/// Lists all pasteboard types currently offered on `pb`, mapping standard AppKit UTIs and
+/// MIME-tagged UTIs (including `dyn.*`) to canonical MIME names while passing reverse-DNS UTIs
+/// without a MIME tag through unchanged.
 pub(super) fn available_formats(pb: &NSPasteboard) -> Vec<String> {
     autoreleasepool(|_| {
         let Some(types) = pb.types() else {
             return Vec::new();
         };
-        normalize_offered_types(types.iter().map(|ty| apple_uti_to_mime(&ty.to_string())))
+        normalize_offered_types(types.iter().map(|ty| uti::uti_to_mime(&ty.to_string())))
     })
 }
 
-/// Reads raw bytes for `mime` from `pb`, supporting both standard mapped UTIs and custom
-/// pasteboard type identifiers.
+/// Reads raw bytes for `mime` from `pb`, supporting direct UTI lookup, standard mapped UTIs,
+/// custom MIME-to-UTI lookup, and scanning `pb.types()` for external `dyn.*` UTIs with a
+/// different supertype.
 pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
     // SAFETY: `pb` is a live `NSPasteboard`, type constants are immutable AppKit statics, and
     // `autoreleasepool` bounds autoreleased temporaries.
@@ -385,6 +417,30 @@ pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
             }
             if let (Some(url), _) = read_url(pb) {
                 return uri_list::encode_url(&url);
+            }
+            return None;
+        }
+        if let Some(uti_type) = uti::custom_format_to_uti(mime)
+            && let Some(data) = pb
+                .dataForType(&uti_type)
+                .filter(|d| d.len() <= MAX_FORMAT_BYTES)
+        {
+            return Some(data.to_vec());
+        }
+        if mime.contains('/')
+            && let Some(types) = pb.types()
+        {
+            let target = media_type(mime);
+            if !target.is_empty() {
+                for ty in types.iter() {
+                    if uti::uti_to_mime(&ty.to_string()).eq_ignore_ascii_case(target)
+                        && let Some(data) = pb
+                            .dataForType(&ty)
+                            .filter(|d| d.len() <= MAX_FORMAT_BYTES)
+                    {
+                        return Some(data.to_vec());
+                    }
+                }
             }
         }
         None

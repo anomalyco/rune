@@ -115,6 +115,13 @@ struct OfferEntry {
 /// text, HTML, images, or file URIs, or when large payloads should be generated lazily on paste
 /// and dropped once another application takes the clipboard.
 ///
+/// On macOS, standard MIME types map to native AppKit pasteboard UTIs, custom RFC 6838 MIME types
+/// (`type/subtype`, with optional `;param` attributes stripped) map to registered or deterministic
+/// dynamic (`dyn.*`) UTIs and map back to lowercase MIME names on read, and reverse-DNS Apple UTIs
+/// without `/` (such as `com.example.my-app` or `org.nspasteboard.*`) pass through verbatim.
+/// Unmappable or AppKit-refused custom formats are skipped so the remaining formats still copy;
+/// writing fails only when no format in the offer can be written.
+///
 /// Debug output never includes payload bytes.
 ///
 /// ```
@@ -153,7 +160,10 @@ impl ClipboardOffer {
     /// Adds or replaces an eager MIME form in insertion order.
     ///
     /// Invalid MIME names (empty, >255 bytes, containing whitespace or control characters) are
-    /// ignored.
+    /// ignored. On macOS, pass either an RFC 6838 `type/subtype` MIME name (mapped to a registered
+    /// or `dyn.*` Apple UTI) or a reverse-DNS Apple UTI without `/` (passed through verbatim);
+    /// unmappable or refused custom formats are skipped while other formats in the offer still
+    /// copy, and the write errors only if zero formats succeed.
     pub fn mime(mut self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         let bytes = bytes.into();
         if bytes.len() <= MAX_FORMAT_BYTES {
