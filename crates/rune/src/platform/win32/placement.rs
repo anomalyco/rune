@@ -197,6 +197,7 @@ pub(super) unsafe fn resize_hwnd_no_activate(
 pub(super) unsafe fn apply_hwnd_frame(
     hwnd: HWND,
     scale: f64,
+    has_decorations: bool,
     origin: Option<(f32, f32)>,
     size: Option<(f32, f32)>,
     min_size: (f32, f32),
@@ -216,7 +217,7 @@ pub(super) unsafe fn apply_hwnd_frame(
             0 => (scale * 96.0).round().max(96.0) as u32,
             d => d,
         };
-        let borders = super::frame::restored_borders(hwnd, dpi);
+        let borders = super::frame::restored_borders(hwnd, dpi, has_decorations);
         let outer = size.map(|size| outer_size_for_content(size, scale, borders));
         let min_outer = outer_size_for_content(min_size, scale, borders);
         let outer_origin = if center {
@@ -280,7 +281,7 @@ pub(crate) fn apply_window_frame(
     // SAFETY: Win32 queries and `SetWindowPos` on a live window owned by this thread.
     unsafe {
         let (plan, was_zoomed) = apply_hwnd_frame(
-            hwnd, scale, origin, size, min_size, center, anchor, aspect_ratio,
+            hwnd, scale, window.is_decorated(), origin, size, min_size, center, anchor, aspect_ratio,
         )?;
         if was_zoomed && window.is_maximized() {
             notify_restored_size(hwnd);
@@ -289,11 +290,13 @@ pub(crate) fn apply_window_frame(
     }
 }
 
-/// The frame restoring `window` returns to: its top-left in desktop pixels and its content
-/// size, the space `WindowOptions::position` and `physical_size` take.
-pub(crate) fn restore_frame(window: &winit::window::Window) -> Option<((i32, i32), (u32, u32))> {
-    let hwnd = super::hwnd(window)?;
-    // SAFETY: plain queries on a live window this thread owns; each struct carries its size.
+/// `HWND`-level core of [`restore_frame`].
+pub(super) unsafe fn restore_hwnd_frame(
+    hwnd: HWND,
+    has_decorations: bool,
+) -> Option<((i32, i32), (u32, u32))> {
+    // SAFETY: caller guarantees `hwnd` is a live top-level window owned by this thread; each
+    // struct carries its size.
     unsafe {
         let mut p: WINDOWPLACEMENT = std::mem::zeroed();
         p.length = size_of::<WINDOWPLACEMENT>() as u32;
@@ -310,11 +313,19 @@ pub(crate) fn restore_frame(window: &winit::window::Window) -> Option<((i32, i32
                 (r.left, r.top, r.right, r.bottom) = (r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
             }
         }
-        let b = super::frame::restored_borders(hwnd, GetDpiForWindow(hwnd));
+        let b = super::frame::restored_borders(hwnd, GetDpiForWindow(hwnd), has_decorations);
         let width = (r.right - r.left - b.left - b.right).max(1) as u32;
         let height = (r.bottom - r.top - b.top - b.bottom).max(1) as u32;
         Some(((r.left, r.top), (width, height)))
     }
+}
+
+/// The frame restoring `window` returns to: its top-left in desktop pixels and its content
+/// size, the space `WindowOptions::position` and `physical_size` take.
+pub(crate) fn restore_frame(window: &winit::window::Window) -> Option<((i32, i32), (u32, u32))> {
+    let hwnd = super::hwnd(window)?;
+    // SAFETY: plain queries on a live window this thread owns; each struct carries its size.
+    unsafe { restore_hwnd_frame(hwnd, window.is_decorated()) }
 }
 
 /// Outer top-left, client top-left in screen coordinates, and client pixel size for `hwnd`,
