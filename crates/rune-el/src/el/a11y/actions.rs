@@ -43,7 +43,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &str, a11y::Action, &mut crate::el::Tx) -> bool + 'static,
     ) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.on_a11y_action = Some(std::rc::Rc::new(move |s, key, action, tx| {
+        rune_core::render_used::mark_layer_isolation(); self.handlers.on_a11y_action = Some(std::rc::Rc::new(move |s, key, action, tx| {
             f(crate::states::downcast::<S>(s), key, action, tx)
         }));
         self
@@ -112,7 +112,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &mut crate::el::Tx) -> bool + 'static,
     ) -> Self {
-        rune_core::render_used::mark_layer_effects(); self.handlers.on_magic_tap = Some(std::rc::Rc::new(move |s, tx| {
+        rune_core::render_used::mark_layer_isolation(); self.handlers.on_magic_tap = Some(std::rc::Rc::new(move |s, tx| {
             f(crate::states::downcast::<S>(s), tx)
         }));
         self

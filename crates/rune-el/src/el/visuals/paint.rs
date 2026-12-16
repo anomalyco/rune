@@ -22,10 +22,10 @@ impl El {
                 rare.border_sides = None;
             }
         };
-        [fn(e)] opacity / set_opacity(o: f32) => { if o < 1.0 { rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); } e.vis.opacity = o; };
+        [fn(e)] opacity / set_opacity(o: f32) => { if o < 1.0 { rune_core::render_used::mark_layer_isolation(); rune_core::render_used::mark_effect_warm(); } e.vis.opacity = o; };
         /// Clip children to this box with soft gradient edges (never a hard crop).
         [fn(e)] clip_soft / set_clip_soft(fade: f32) => {
-            rune_core::render_used::mark_layer_effects(); e.set_clip_with_axes([fade; 4], crate::el::ClipAxes::Both);
+            rune_core::render_used::mark_layer_isolation(); e.set_clip_with_axes([fade; 4], crate::el::ClipAxes::Both);
         };
         /// Multiplies this element and its entire subtree's premultiplied alpha by a linear gradient
         /// evaluated over the element's laid-out box.
@@ -278,16 +278,16 @@ impl El {
         /// Put a shared background outside this scope; its own paint also participates in addition.
         /// At rest (all direct children at 0 or 1), draw normally without a dissolve layer. Overlapping
         /// opaque states therefore use source-over at rest; this API is for replacing states.
-        [el(e)] dissolve() => { rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); e.vis_flags.set(VisualFlags::PLUS_LIGHTER, true); };
+        [el(e)] dissolve() => { rune_core::render_used::mark_layer_isolation(); rune_core::render_used::mark_effect_warm(); e.vis_flags.set(VisualFlags::PLUS_LIGHTER, true); };
         /// Rasterize this subtree once into an offscreen texture when settled and composite that
         /// texture until the subtree's draw output changes, including while an ancestor's
         /// [`live_offset`](Self::live_offset) or [`live_scale`](Self::live_scale) moves it. While a
         /// spring, transition, or effect slot inside the subtree is active, it draws live and
         /// re-caches once settled.
-        [el(e)] cache() => { rune_core::render_used::mark_layer_effects(); e.vis_flags.set(VisualFlags::CACHE, true); };
+        [el(e)] cache() => { rune_core::render_used::mark_layer_isolation(); e.vis_flags.set(VisualFlags::CACHE, true); };
         /// Cache this subtree like [`Self::cache`], also mixing `key` into its invalidation signature.
         [el(e)] cache_key(key: u64) => {
-            rune_core::render_used::mark_layer_effects(); e.vis_flags.set(VisualFlags::CACHE, true);
+            rune_core::render_used::mark_layer_isolation(); e.vis_flags.set(VisualFlags::CACHE, true);
             e.vis.cold_mut().cache_key = Some(key);
         };
         /// Tags this element's instances (and its descendants', until one sets its own) for a
@@ -304,14 +304,14 @@ impl El {
         /// Clip children strictly horizontally with independent eased soft fade widths (`left`,
         /// `right`, in points; mirrors in right-to-left containers) while inheriting vertical bounds
         /// from the enclosing clip. Non-positive and `NaN` widths produce a crisp anti-aliased edge.
-        [el(e)] clip_fade_x_edges(left: f32, right: f32) => { rune_core::render_used::mark_layer_effects(); e.set_clip_with_axes(
+        [el(e)] clip_fade_x_edges(left: f32, right: f32) => { rune_core::render_used::mark_layer_isolation(); e.set_clip_with_axes(
             [Self::clamp_clip_fade(left), 0.0, Self::clamp_clip_fade(right), 0.0],
             crate::el::ClipAxes::X,
         ); };
         /// [`Self::clip_fade_x_edges`] with linear ramps (matching [`Self::clip_fade_linear`]): alpha
         /// falls linearly from opaque `width` points inside each horizontal edge to transparent at the
         /// edge, while inheriting vertical bounds from the enclosing clip.
-        [el(e)] clip_fade_x_linear(left: f32, right: f32) => { rune_core::render_used::mark_layer_effects(); e.set_clip_with_axes(
+        [el(e)] clip_fade_x_linear(left: f32, right: f32) => { rune_core::render_used::mark_layer_isolation(); e.set_clip_with_axes(
             [Self::neg_clip_fade(left), 0.0, Self::neg_clip_fade(right), 0.0],
             crate::el::ClipAxes::X,
         ); };
@@ -326,12 +326,12 @@ impl El {
         [vis_cold(clip_in_scroll)] clip_in_scroll() => true;
         /// Soft clip with a fade width per side (left, top, right, bottom).
         [el(e)] clip_fade(left: f32, top: f32, right: f32, bottom: f32) =>
-            { rune_core::render_used::mark_layer_effects(); e.set_clip_with_axes([left, top, right, bottom].map(Self::clamp_clip_fade), crate::el::ClipAxes::Both); };
+            { rune_core::render_used::mark_layer_isolation(); e.set_clip_with_axes([left, top, right, bottom].map(Self::clamp_clip_fade), crate::el::ClipAxes::Both); };
         /// [`Self::clip_fade`] with linear ramps: alpha falls in proportion to distance, from whole
         /// `width` in from each side to nothing at it, rather than easing at both ends. A mask that
         /// runs straight into an edge, such as a transcript fading into the top of a composer.
         [el(e)] clip_fade_linear(left: f32, top: f32, right: f32, bottom: f32) =>
-            { rune_core::render_used::mark_layer_effects(); e.set_clip_with_axes([left, top, right, bottom].map(Self::neg_clip_fade), crate::el::ClipAxes::Both); };
+            { rune_core::render_used::mark_layer_isolation(); e.set_clip_with_axes([left, top, right, bottom].map(Self::neg_clip_fade), crate::el::ClipAxes::Both); };
         /// Removes any linear alpha mask set by [`Self::mask_linear`], [`Self::mask_fade_x`], or
         /// [`Self::mask_fade_y`]. No-op without cold allocation when no mask is set.
         [el(e)] clear_mask() => if let Some(rare) = e.vis.cold.rare_get_mut_if_some() { rare.mask = None; };
@@ -455,7 +455,7 @@ impl El {
             return self;
         }
         let alpha = alpha.clamp(0.0, 1.0);
-        rune_core::render_used::mark_layer_effects(); self.vis.cold_mut().layer_opacity *= alpha;
+        rune_core::render_used::mark_layer_isolation(); self.vis.cold_mut().layer_opacity *= alpha;
         self
     }
 
@@ -507,7 +507,7 @@ impl El {
         if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
             rare.clip_corners = None;
         }
-        rune_core::render_used::mark_layer_effects(); self.vis.cold_mut().clip_radius = Some(radius.max(0.0));
+        rune_core::render_used::mark_layer_isolation(); self.vis.cold_mut().clip_radius = Some(radius.max(0.0));
         self
     }
 
@@ -516,7 +516,7 @@ impl El {
     /// edge and following [`El::continuous_corners`]. Descendants clip inside any visible border
     /// (its padding box), keeping it visible; ignores paint radii. Hit testing uses rect bounds.
     pub fn clip_corners(mut self, radii: [f32; 4]) -> Self {
-        rune_core::render_used::mark_layer_effects(); let clamped = radii.map(|r| r.max(0.0));
+        rune_core::render_used::mark_layer_isolation(); let clamped = radii.map(|r| r.max(0.0));
         let cold = self.vis.cold_mut();
         cold.clip_corners = Some(clamped);
         cold.clip_radius = Some(clamped.into_iter().fold(0.0, f32::max));

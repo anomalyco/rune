@@ -18,7 +18,7 @@ impl El {
     pub fn scale(mut self, k: f32) -> Self {
         self.scale = if k.is_finite() && k >= 0.0 { k } else { 1.0 };
         if self.scale != 1.0 {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
         }
         self
     }
@@ -50,7 +50,7 @@ impl El {
         }
         let cold = self.vis.cold_mut();
         let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
-        rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); tr.scale_xy = next;
+        if next[0] <= 0.0 || next[0] != next[1] { rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); } else if next != [1.0, 1.0] { rune_core::render_used::mark_layer_isolation(); } tr.scale_xy = next;
         if tr.is_identity() {
             cold.affine = None;
         }
@@ -139,7 +139,7 @@ impl El {
     pub fn rotate(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
         if r != 0.0 {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_isolation();
             rune_core::render_used::mark_effect_warm(); crate::el::used::mark_vector();
         }
         if r != 0.0 || self.vis.cold.rotate != 0.0 {
