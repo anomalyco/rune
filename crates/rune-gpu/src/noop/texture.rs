@@ -17,14 +17,14 @@ use crate::types::{
 use super::NoopDeviceInner;
 use super::resources::{LiveCounter, NoopBuffer};
 
-enum CopyError {
+pub(super) enum CopyError {
     Empty,
     Skip,
     Validation(&'static str),
     Oom(String),
 }
 
-fn report_copy_error(device: &NoopDeviceInner, op: &str, err: CopyError) {
+pub(super) fn report_copy_error(device: &NoopDeviceInner, op: &str, err: CopyError) {
     match err {
         CopyError::Empty | CopyError::Skip => {}
         CopyError::Validation(msg) => device.hub.report_validation(format!("NoopTexture::{op}: {msg}")),
@@ -353,7 +353,7 @@ impl NoopTexture {
         }
     }
 
-    fn copy_from_buffer_inner(
+    pub(super) fn copy_from_buffer(
         &self,
         src: &NoopBuffer,
         layout: TexelCopyBufferLayout,
@@ -378,20 +378,7 @@ impl NoopTexture {
         Ok(())
     }
 
-    pub(crate) fn copy_from_buffer(
-        &self,
-        src: &NoopBuffer,
-        layout: TexelCopyBufferLayout,
-        mip: u32,
-        origin: Origin3d,
-        size: Extent3d,
-    ) {
-        if let Err(err) = self.copy_from_buffer_inner(src, layout, mip, origin, size) {
-            report_copy_error(&self.inner.device, "copy_buffer_to_texture", err);
-        }
-    }
-
-    fn copy_to_buffer_inner(
+    pub(super) fn copy_to_buffer(
         &self,
         mip: u32,
         origin: Origin3d,
@@ -437,20 +424,7 @@ impl NoopTexture {
         Ok(())
     }
 
-    pub(crate) fn copy_to_buffer(
-        &self,
-        mip: u32,
-        origin: Origin3d,
-        dst: &NoopBuffer,
-        layout: TexelCopyBufferLayout,
-        size: Extent3d,
-    ) {
-        if let Err(err) = self.copy_to_buffer_inner(mip, origin, dst, layout, size) {
-            report_copy_error(&self.inner.device, "copy_texture_to_buffer", err);
-        }
-    }
-
-    fn copy_to_texture_inner(
+    pub(super) fn copy_to_texture(
         &self,
         src_mip: u32,
         src_origin: Origin3d,
@@ -491,20 +465,6 @@ impl NoopTexture {
             None => {}
         }
         Ok(())
-    }
-
-    pub(crate) fn copy_to_texture(
-        &self,
-        src_mip: u32,
-        src_origin: Origin3d,
-        dst: &Self,
-        dst_mip: u32,
-        dst_origin: Origin3d,
-        size: Extent3d,
-    ) {
-        if let Err(err) = self.copy_to_texture_inner(src_mip, src_origin, dst, dst_mip, dst_origin, size) {
-            report_copy_error(&dst.inner.device, "copy_texture_to_texture", err);
-        }
     }
 
     pub(crate) fn clear_subresources(&self, range: &ImageSubresourceRange) {

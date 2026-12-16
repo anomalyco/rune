@@ -516,10 +516,11 @@ impl NoopQueue {
         if batch.is_empty() {
             return SubmissionIndex::new(self.inner.last_submission.load(Ordering::Acquire));
         }
-        let _submit = self.inner.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let submit_guard = self.inner.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let idx = self.inner.next_submission.fetch_add(1, Ordering::AcqRel) + 1;
         let mut deferred_maps = Vec::new();
         let mut work_done = Vec::new();
+        let mut deferred_errors = Vec::new();
         for cb in batch {
             for op in cb.ops {
                 match op {
@@ -537,13 +538,19 @@ impl NoopQueue {
                         }
                     }
                     RecordedOp::CopyBufferToTexture { src, layout, dst, mip_level, origin, size } => {
-                        dst.copy_from_buffer(&src, layout, mip_level, origin, size);
+                        if let Err(err) = dst.copy_from_buffer(&src, layout, mip_level, origin, size) {
+                            deferred_errors.push(("copy_buffer_to_texture", err));
+                        }
                     }
                     RecordedOp::CopyTextureToBuffer { src, mip_level, origin, dst, layout, size } => {
-                        src.copy_to_buffer(mip_level, origin, &dst, layout, size);
+                        if let Err(err) = src.copy_to_buffer(mip_level, origin, &dst, layout, size) {
+                            deferred_errors.push(("copy_texture_to_buffer", err));
+                        }
                     }
                     RecordedOp::CopyTextureToTexture { src, src_mip, src_origin, dst, dst_mip, dst_origin, size } => {
-                        src.copy_to_texture(src_mip, src_origin, &dst, dst_mip, dst_origin, size);
+                        if let Err(err) = src.copy_to_texture(src_mip, src_origin, &dst, dst_mip, dst_origin, size) {
+                            deferred_errors.push(("copy_texture_to_texture", err));
+                        }
                     }
                     RecordedOp::ClearBuffer { buffer, offset, size } => buffer.clear_bytes(offset, size),
                     RecordedOp::ClearTexture { texture, range } => texture.clear_subresources(&range),
@@ -561,6 +568,10 @@ impl NoopQueue {
             self.inner.enqueue_callback_at(idx, PendingCallback::WorkDone(cb));
         }
         self.inner.last_submission.store(idx, Ordering::Release);
+        drop(submit_guard);
+        for (op, err) in deferred_errors {
+            texture::report_copy_error(&self.inner, op, err);
+        }
         SubmissionIndex::new(idx)
     }
 

@@ -618,3 +618,41 @@ fn concurrent_submits_order_callbacks_and_publish_monotonically() {
         assert!(map_pos < done_pos, "submission {id}: map must precede work_done");
     }
 }
+
+#[test]
+fn uncaptured_submit_error_handler_can_reenter_submit_without_deadlocking() {
+    let (_adapter, device, queue) = open_device(&enabled_instance());
+    let ran = Arc::new(AtomicBool::new(false));
+    let (ran_cb, dev_cb, queue_cb) = (Arc::clone(&ran), device.clone(), queue.clone());
+    device.on_uncaptured_error(Arc::new(move |_| {
+        let nested = dev_cb.create_command_encoder(&CommandEncoderDescriptor::default());
+        let nested_idx = queue_cb.submit([nested.finish()]);
+        assert!(nested_idx.index >= 2);
+        ran_cb.store(true, Ordering::Release);
+    }));
+    let bc1 = device.create_texture(&exports::TextureDescriptor {
+        label: Some("bc1_reenter"),
+        size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Bc1RgbaUnorm,
+        usage: TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let src = device.create_buffer(&BufferDescriptor {
+        label: Some("bc1_src"),
+        size: 16,
+        usage: BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_texture(
+        TexelCopyBufferInfo { buffer: &src, layout: TexelCopyBufferLayout::default() },
+        TexelCopyTextureInfo { texture: &bc1, mip_level: 0, origin: Origin3d { x: 2, y: 0, z: 0 }, aspect: TextureAspect::All },
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+    let idx = queue.submit([enc.finish()]);
+    assert_eq!(idx.index, 1);
+    assert!(ran.load(Ordering::Acquire));
+}
