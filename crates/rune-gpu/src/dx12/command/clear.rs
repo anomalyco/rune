@@ -10,7 +10,55 @@ use crate::types;
 use crate::win_com::d3d12::*;
 
 use super::Dx12CommandEncoder;
-use super::init::dsv_clear_flags_for_aspect;
+/// Number of D3D12 subresource planes for `format` (`2` for `Stencil8`, combined
+/// depth-stencil, `NV12`, and `P010`; `1` otherwise).
+#[inline]
+pub(crate) const fn d3d12_plane_count(format: types::TextureFormat) -> u32 {
+    use types::TextureFormat as Tf;
+    match format {
+        Tf::Stencil8 | Tf::Depth24PlusStencil8 | Tf::Depth32FloatStencil8 | Tf::NV12 | Tf::P010 => 2,
+        _ => 1,
+    }
+}
+
+/// Distinct D3D12 plane indices (`0` = depth, `1` = stencil on 2-plane formats) targeted by `flags`.
+#[inline]
+pub(super) const fn dsv_clear_planes(
+    format: types::TextureFormat,
+    flags: D3D12_CLEAR_FLAGS,
+) -> ([u32; 2], usize) {
+    let mut planes = [0u32; 2];
+    let mut len = 0usize;
+    if flags.contains(D3D12_CLEAR_FLAG_DEPTH) {
+        planes[len] = 0;
+        len += 1;
+    }
+    if flags.contains(D3D12_CLEAR_FLAG_STENCIL) {
+        let p = if d3d12_plane_count(format) > 1 { 1 } else { 0 };
+        if len == 0 || planes[0] != p {
+            planes[len] = p;
+            len += 1;
+        }
+    }
+    (planes, len)
+}
+
+#[inline]
+pub(super) fn dsv_clear_flags_for_aspect(
+    format: types::TextureFormat,
+    aspect: types::TextureAspect,
+) -> D3D12_CLEAR_FLAGS {
+    let mut flags = D3D12_CLEAR_FLAGS(0);
+    let want_depth = matches!(aspect, types::TextureAspect::All | types::TextureAspect::DepthOnly);
+    let want_stencil = matches!(aspect, types::TextureAspect::All | types::TextureAspect::StencilOnly);
+    if want_depth && format.has_depth_aspect() {
+        flags |= D3D12_CLEAR_FLAG_DEPTH;
+    }
+    if want_stencil && format.has_stencil_aspect() {
+        flags |= D3D12_CLEAR_FLAG_STENCIL;
+    }
+    flags
+}
 
 #[inline]
 pub(super) fn view_mip_range(view: &Dx12TextureView) -> Range<u32> {
@@ -197,11 +245,15 @@ impl Dx12CommandEncoder {
                 } else if let Some(dsv) = view.dsv() {
                     let flags = dsv_clear_flags_for_aspect(texture.format, range.aspect);
                     if flags.0 != 0 {
-                        self.queue_texture_view(&view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                        let (planes, len) = dsv_clear_planes(texture.format, flags);
+                        for &plane in &planes[..len] {
+                            let sub = texture.calc_subresource_plane(mip, layer, plane);
+                            self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                        }
                         self.retained.views.push(view);
                         self.retained.textures.push(texture.clone());
                         let list = self.ensure_list()?;
-                        // SAFETY: valid DSV handle in `DEPTH_WRITE` state.
+                        // SAFETY: valid DSV handle with cleared plane(s) in `DEPTH_WRITE` state.
                         unsafe { list.ClearDepthStencilView(dsv, flags, 0.0, 0, None) };
                         self.stats.commands += 1;
                         self.record_dsv_clear_planes(texture, mip, layer, flags)?;

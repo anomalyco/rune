@@ -9,7 +9,10 @@ use crate::dx12::{
     Dx12RenderPassDepthStencilAttachment, Dx12RenderPassDescriptor, Dx12Texture,
 };
 use crate::lazy_init::SubresourceRange;
-use crate::win_com::d3d12::{D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL};
+use crate::win_com::d3d12::{
+    D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+};
 use crate::types::{
     BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, DeviceDescriptor, Extent3d,
     ImageSubresourceRange, InstanceFlags, LoadOp, MapMode, Operations, Origin3d, PollType,
@@ -805,4 +808,164 @@ fn mixed_layer_array_and_3d_origin_z_copy() {
         .expect("clear depth only");
     queue.submit([denc2.finish().expect("finish ds2")]).expect("submit ds2");
     assert!(!ds_lazy.has_uninit(), "depth-only clear completes initialization");
+}
+
+#[test]
+fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
+    use TextureFormat as Tf;
+    for fmt in [Tf::Stencil8, Tf::Depth24PlusStencil8, Tf::Depth32FloatStencil8, Tf::NV12, Tf::P010] {
+        assert_eq!(super::d3d12_plane_count(fmt), 2, "{fmt:?} must track 2 D3D12 planes");
+    }
+    for fmt in [Tf::Rgba8Unorm, Tf::R8Unorm, Tf::Depth16Unorm, Tf::Depth24Plus, Tf::Depth32Float] {
+        assert_eq!(super::d3d12_plane_count(fmt), 1, "{fmt:?} must track 1 D3D12 plane");
+    }
+    assert_eq!(super::dsv_clear_planes(Tf::Depth24PlusStencil8, D3D12_CLEAR_FLAG_STENCIL), ([1, 0], 1));
+    assert_eq!(super::dsv_clear_planes(Tf::Depth24PlusStencil8, D3D12_CLEAR_FLAG_DEPTH), ([0, 0], 1));
+    assert_eq!(super::dsv_clear_planes(Tf::Depth24PlusStencil8, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL), ([0, 1], 2));
+    assert_eq!(super::dsv_clear_planes(Tf::Depth32FloatStencil8, D3D12_CLEAR_FLAG_STENCIL), ([1, 0], 1));
+    assert_eq!(super::dsv_clear_planes(Tf::Stencil8, D3D12_CLEAR_FLAG_STENCIL), ([1, 0], 1));
+    assert_eq!(super::dsv_clear_planes(Tf::Depth32Float, D3D12_CLEAR_FLAG_DEPTH), ([0, 0], 1));
+
+    let (_instance, device, queue) = open_warp();
+    let mk_tex = |w, h, layers, mips, samples, format, usage| {
+        device.create_texture(&TextureDescriptor {
+            label: None, size: Extent3d { width: w, height: h, depth_or_array_layers: layers },
+            mip_level_count: mips, sample_count: samples, dimension: TextureDimension::D2,
+            format, usage, view_formats: &[] as &[TextureFormat],
+        }).expect("create_texture")
+    };
+    let mk_buf = |size, usage| {
+        device.create_buffer(&BufferDescriptor { label: None, size, usage, mapped_at_creation: false })
+            .expect("create_buffer")
+    };
+
+    // 1. Stencil-only barrier targets exact plane 1 (index 7); DEPTH_WRITE updates both planes.
+    let ds = mk_tex(16, 16, 2, 2, 1, Tf::Depth24PlusStencil8, TextureUsages::RENDER_ATTACHMENT);
+    let s8 = mk_tex(8, 8, 1, 1, 1, Tf::Stencil8, TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!((ds.subresource_count(), ds.subresource_states.lock().unwrap().len()), (8, 8));
+    assert_eq!((s8.subresource_count(), s8.subresource_states.lock().unwrap().len()), (2, 2));
+    let (d_sub, s_sub) = (ds.calc_subresource_plane(1, 1, 0), ds.calc_subresource_plane(1, 1, 1));
+    assert_eq!((d_sub, s_sub), (3, 7));
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    enc.clear_texture(&ds, &ImageSubresourceRange {
+        aspect: TextureAspect::StencilOnly,
+        base_mip_level: 1, mip_level_count: Some(1), base_array_layer: 1, array_layer_count: Some(1),
+    }).expect("clear stencil only");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    assert_eq!(ds.committed_subresource_state(s_sub), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    assert_eq!(ds.committed_subresource_state(d_sub), D3D12_RESOURCE_STATE_COMMON);
+
+    let slice_v = ds.create_view(&TextureViewDescriptor {
+        base_mip_level: 1, mip_level_count: Some(1), base_array_layer: 1, array_layer_count: Some(1),
+        ..Default::default()
+    }).expect("slice view");
+    let s8_v = s8.create_view(&TextureViewDescriptor::default()).expect("s8 view");
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    drop(enc.begin_render_pass(&Dx12RenderPassDescriptor {
+        label: None, color_attachments: &[],
+        depth_stencil_attachment: Some(Dx12RenderPassDepthStencilAttachment {
+            view: &slice_v,
+            depth_ops: Some(Operations { load: LoadOp::Clear(1.0), store: StoreOp::Store }),
+            stencil_ops: Some(Operations { load: LoadOp::Load, store: StoreOp::Store }),
+        }),
+    }).expect("ds pass"));
+    drop(enc.begin_render_pass(&Dx12RenderPassDescriptor {
+        label: None, color_attachments: &[],
+        depth_stencil_attachment: Some(Dx12RenderPassDepthStencilAttachment {
+            view: &s8_v, depth_ops: None,
+            stencil_ops: Some(Operations { load: LoadOp::Load, store: StoreOp::Store }),
+        }),
+    }).expect("s8 pass"));
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    assert_eq!(ds.committed_subresource_state(d_sub), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    assert_eq!(ds.committed_subresource_state(s_sub), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    assert_eq!(ds.committed_subresource_state(0), D3D12_RESOURCE_STATE_COMMON);
+    assert_eq!(s8.committed_subresource_state(0), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    assert_eq!(s8.committed_subresource_state(1), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+    // 2. Failed begin_render_pass never marks earlier unexecuted attachments initialized.
+    const W: u32 = 256;
+    const H: u32 = 2;
+    const LEN: usize = (W * H) as usize;
+    let rt = create_atlas(&device, "fail_rt", W, H);
+    let rt_v = rt.create_view(&TextureViewDescriptor::default()).expect("rt view");
+    let no_rtv = mk_tex(W, H, 1, 1, 1, Tf::R8Unorm, TextureUsages::COPY_SRC);
+    let no_rtv_v = no_rtv.create_view(&TextureViewDescriptor::default()).expect("no_rtv view");
+    let msaa = mk_tex(16, 16, 1, 1, 4, Tf::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT);
+    let msaa_v = msaa.create_view(&TextureViewDescriptor::default()).expect("msaa view");
+    let bad_fmt = mk_tex(16, 16, 1, 1, 1, Tf::Bgra8Unorm, TextureUsages::RENDER_ATTACHMENT);
+    let bad_fmt_v = bad_fmt.create_view(&TextureViewDescriptor::default()).expect("bad_fmt view");
+    let white = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    let clear_s = Operations { load: LoadOp::Clear(white), store: StoreOp::Store };
+    let clear_d = Operations { load: LoadOp::Clear(white), store: StoreOp::Discard };
+    let load_s = Operations { load: LoadOp::Load, store: StoreOp::Store };
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    fn ca<'a>(view: &'a crate::dx12::Dx12TextureView, resolve_target: Option<&'a crate::dx12::Dx12TextureView>, ops: Operations<Color>) -> Option<Dx12RenderPassColorAttachment<'a>> { Some(Dx12RenderPassColorAttachment { view, resolve_target, ops }) }
+    assert!(enc.begin_render_pass(&Dx12RenderPassDescriptor {
+        label: None, color_attachments: &[ca(&rt_v, None, clear_s), ca(&no_rtv_v, None, clear_s)],
+        depth_stencil_attachment: None,
+    }).is_err());
+    assert!(enc.begin_render_pass(&Dx12RenderPassDescriptor {
+        label: None, color_attachments: &[ca(&rt_v, None, clear_s)],
+        depth_stencil_attachment: Some(Dx12RenderPassDepthStencilAttachment { view: &rt_v, depth_ops: None, stencil_ops: None }),
+    }).is_err());
+    for (v, res) in [(&msaa_v, &bad_fmt_v), (&msaa_v, &no_rtv_v), (&rt_v, &rt_v)] {
+        assert!(enc.begin_render_pass(&Dx12RenderPassDescriptor {
+            label: None, color_attachments: &[ca(v, Some(res), clear_s)], depth_stencil_attachment: None,
+        }).is_err());
+    }
+    let cmd = enc.finish().expect("finish");
+    assert!(cmd.list.is_none() && cmd.lazy_init_ops.is_empty());
+    queue.submit([cmd]).expect("submit");
+    assert!(rt.lazy_init.as_ref().expect("rt lazy").has_uninit());
+    assert!(msaa.lazy_init.as_ref().expect("msaa lazy").has_uninit());
+
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc2");
+    drop(enc2.begin_render_pass(&Dx12RenderPassDescriptor {
+        label: None, color_attachments: &[ca(&rt_v, None, clear_d)], depth_stencil_attachment: None,
+    }).expect("discard"));
+    assert!(enc2.begin_render_pass(&Dx12RenderPassDescriptor {
+        label: None, color_attachments: &[ca(&rt_v, None, load_s), ca(&no_rtv_v, None, clear_s)],
+        depth_stencil_attachment: None,
+    }).is_err());
+    let before = enc2.stats.commands;
+    drop(enc2.begin_render_pass(&Dx12RenderPassDescriptor {
+        label: None, color_attachments: &[ca(&rt_v, None, load_s)], depth_stencil_attachment: None,
+    }).expect("load"));
+    assert_eq!(enc2.stats.commands, before + 2);
+    let tex_rb = mk_buf(LEN as u64, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+    let layout = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W), rows_per_image: Some(H) };
+    let ext = Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+    enc2.copy_texture_to_buffer(&rt, 0, Origin3d::ZERO, &tex_rb, layout, ext).expect("copy rt");
+    queue.submit([enc2.finish().expect("finish2")]).expect("submit2");
+    assert!(readback_buffer(&device, &tex_rb, LEN).iter().all(|&b| b == 0));
+
+    // 3. Uncommitted upload guard restores drained staged uploads to the front (FIFO).
+    let dst = mk_buf(16, BufferUsages::COPY_DST | BufferUsages::COPY_SRC);
+    let rb = mk_buf(16, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+    let tex = create_atlas(&device, "req_tex", W, H);
+    queue.write_buffer(&dst, 0, &[0xAAu8; 8]).expect("a1");
+    queue.write_buffer(&dst, 8, &[0x11u8; 8]).expect("a2");
+    queue.write_texture(&tex, 0, Origin3d::ZERO, &[0x5Au8; LEN], layout, ext).expect("wt");
+    {
+        let mut shadow = super::LazyInitShadow::default();
+        let (_up, _guard) = queue.sync.upload_ring
+            .flush_staged_copies(&device.raw, &queue.sync.drain, &mut shadow)
+            .expect("flush").expect("batch");
+        queue.write_buffer(&dst, 8, &[0xBBu8; 8]).expect("b");
+    }
+    assert_eq!(queue.sync.upload_ring.staged_buffer_destinations().len(), 3);
+    assert!(tex.lazy_init.as_ref().expect("tex lazy").has_uninit());
+    assert_eq!(tex.committed_subresource_state(0), D3D12_RESOURCE_STATE_COMMON);
+    queue.sync.upload_ring.retire_up_to(u64::MAX);
+    queue.write_buffer(&dst, 12, &[0xCCu8; 4]).expect("c");
+    let mut enc3 = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc3");
+    enc3.copy_buffer_to_buffer(&dst, 0, &rb, 0, 16).expect("copy dst");
+    enc3.copy_texture_to_buffer(&tex, 0, Origin3d::ZERO, &tex_rb, layout, ext).expect("copy tex");
+    queue.submit([enc3.finish().expect("finish3")]).expect("submit3");
+    let out = readback_buffer(&device, &rb, 16);
+    assert_eq!((&out[0..8], &out[8..12], &out[12..16]), (&[0xAAu8; 8][..], &[0xBBu8; 4][..], &[0xCCu8; 4][..]));
+    assert!(readback_buffer(&device, &tex_rb, LEN).iter().all(|&b| b == 0x5A));
+    assert!(!tex.lazy_init.as_ref().expect("tex lazy").has_uninit());
+    assert!(queue.sync.upload_ring.staged_buffer_destinations().is_empty());
 }

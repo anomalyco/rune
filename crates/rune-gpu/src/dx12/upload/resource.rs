@@ -12,7 +12,7 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
-use crate::dx12::command::{build_dsv_desc, build_rtv_desc, lazy_init_plane_count};
+use crate::dx12::command::{build_dsv_desc, build_rtv_desc, d3d12_plane_count, lazy_init_plane_count};
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, SamplerDescKey};
 use crate::dx12::readback::{ActiveMapLeases, BufferMapState};
 use crate::dx12::sync::Dx12SyncState;
@@ -343,7 +343,7 @@ impl Dx12Texture {
             None,
         )?;
         set_debug_name(&resource, desc.label);
-        let sub_count = (mips as usize) * (array_layers as usize);
+        let sub_count = (mips as usize) * (array_layers as usize) * (d3d12_plane_count(desc.format) as usize);
         let lazy_init = (class == HeapClass::RtDsTextures).then(|| {
             Arc::new(LazyInit::new(mips, array_layers.saturating_mul(lazy_init_plane_count(desc.format))))
         });
@@ -391,7 +391,7 @@ impl Dx12Texture {
         } else {
             desc.size.depth_or_array_layers.max(1)
         };
-        let planes = (plane_slice as usize).saturating_add(1);
+        let planes = (plane_slice as usize).saturating_add(1).max(d3d12_plane_count(desc.format) as usize);
         let sub_count = (mips as usize) * (array_layers as usize) * planes;
         Self {
             resource,
@@ -439,10 +439,8 @@ impl Dx12Texture {
         Arc::as_ptr(&self.inner).addr()
     }
 
-    #[inline]
-    pub(crate) fn subresource_count(&self) -> usize {
-        (self.mip_level_count as usize) * (self.array_layer_count as usize)
-    }
+    #[inline] pub(crate) fn plane_count(&self) -> u32 { self.plane_slice.saturating_add(1).max(d3d12_plane_count(self.format)) }
+    #[inline] pub(crate) fn subresource_count(&self) -> usize { (self.mip_level_count as usize) * (self.array_layer_count as usize) * (self.plane_count() as usize) }
 
     pub fn set_next_copy_subrects(&self, rects: &[[u32; 4]]) {
         let mut guard = self.copy_subrects.lock().unwrap_or_else(|e| e.into_inner());
@@ -455,11 +453,10 @@ impl Dx12Texture {
         std::mem::take(&mut *guard)
     }
 
+    #[inline] pub fn calc_subresource(&self, mip_level: u32, array_layer: u32) -> u32 { self.calc_subresource_plane(mip_level, array_layer, self.plane_slice) }
     #[inline]
-    pub fn calc_subresource(&self, mip_level: u32, array_layer: u32) -> u32 {
-        mip_level
-            + array_layer * self.mip_level_count
-            + self.plane_slice * self.mip_level_count * self.array_layer_count
+    pub(crate) fn calc_subresource_plane(&self, mip_level: u32, array_layer: u32, plane: u32) -> u32 {
+        mip_level + array_layer * self.mip_level_count + plane * self.mip_level_count * self.array_layer_count
     }
 
     /// Returns the currently committed D3D12 resource state of `subresource` (updated on `submit`).

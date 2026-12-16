@@ -16,7 +16,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use clear::{build_dsv_desc, build_rtv_desc};
+pub(crate) use clear::{build_dsv_desc, build_rtv_desc, d3d12_plane_count};
 pub(crate) use init::{
     LazyInitShadow, RecordedLazyInit, build_lazy_init_preamble,
     ensure_subresource_initialized_direct, lazy_init_plane_count,
@@ -301,17 +301,28 @@ impl Dx12CommandEncoder {
         }
     }
 
-    /// Records transitions for a texture view's `(mip, layer)` subresource range.
+    /// Records transitions for a texture view's `(mip, layer)` subresource range (both depth and
+    /// stencil planes when transitioning a 2-plane depth-stencil texture to `DEPTH_WRITE`/`READ`).
     pub fn queue_texture_view(
         &mut self,
         view: &Dx12TextureView,
         target: D3D12_RESOURCE_STATES,
     ) {
+        let tex = &view.texture;
+        let all_ds_planes = tex.plane_count() > 1
+            && (tex.format.has_depth_aspect() || tex.format.has_stencil_aspect())
+            && (target.contains(D3D12_RESOURCE_STATE_DEPTH_WRITE)
+                || target.contains(D3D12_RESOURCE_STATE_DEPTH_READ));
         let mips = clear::view_mip_range(view);
         for layer in clear::view_layer_range(view) {
             for mip in mips.clone() {
-                let sub = view.texture.calc_subresource(mip, layer);
-                self.queue_texture_subresource(&view.texture, sub, target);
+                if all_ds_planes {
+                    for plane in 0..tex.plane_count() {
+                        self.queue_texture_subresource(tex, tex.calc_subresource_plane(mip, layer, plane), target);
+                    }
+                } else {
+                    self.queue_texture_subresource(tex, tex.calc_subresource(mip, layer), target);
+                }
             }
         }
     }
@@ -531,10 +542,10 @@ impl Dx12CommandEncoder {
         &'a mut self,
         desc: &Dx12RenderPassDescriptor<'_>,
     ) -> Result<Dx12RenderPass<'a>, Dx12Error> {
-        let mut rtv_handles = Vec::with_capacity(desc.color_attachments.len());
+        let mut validated_colors = Vec::with_capacity(desc.color_attachments.len());
         let mut resolves = Vec::new();
-        let mut vp_w = 0u32;
-        let mut vp_h = 0u32;
+        let mut pending_lazy = Vec::new();
+        let (mut vp_w, mut vp_h) = (0u32, 0u32);
 
         for opt_ca in desc.color_attachments {
             let Some(ca) = opt_ca else { continue };
@@ -542,23 +553,33 @@ impl Dx12CommandEncoder {
                 .view
                 .rtv()
                 .ok_or_else(|| Dx12Error::InvalidArgument("color attachment lacks RTV".into()))?;
-            self.record_color_attachment_use(ca.view, ca.ops)?;
-            self.queue_texture_view(ca.view, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            self.retained.views.push(ca.view.clone());
-            self.retained.textures.push(ca.view.texture.clone());
-            rtv_handles.push((rtv, ca.ops.load));
+            init::push_color_attachment_lazy_init(&mut pending_lazy, ca.view, ca.ops);
             if vp_w == 0 {
                 vp_w = (ca.view.texture.size.width >> ca.view.base_mip).max(1);
                 vp_h = (ca.view.texture.size.height >> ca.view.base_mip).max(1);
             }
             if let Some(res_target) = ca.resolve_target {
+                if res_target.rtv().is_none() {
+                    return Err(Dx12Error::InvalidArgument("resolve target lacks RTV".into()));
+                }
+                if ca.view.texture.sample_count <= 1 || res_target.texture.sample_count != 1 {
+                    return Err(Dx12Error::InvalidArgument(
+                        "resolve requires multisampled color view and single-sampled target".into(),
+                    ));
+                }
+                if res_target.format != ca.view.format {
+                    return Err(Dx12Error::InvalidArgument("resolve target format mismatch".into()));
+                }
                 let src_layers = clear::view_layer_range(ca.view);
                 let dst_layers = clear::view_layer_range(res_target);
                 for layer in dst_layers.clone() {
-                    self.record_subresource_use(&res_target.texture, res_target.base_mip, layer)?;
+                    init::push_subresource_lazy_init(
+                        &mut pending_lazy,
+                        &res_target.texture,
+                        res_target.base_mip,
+                        layer,
+                    );
                 }
-                self.retained.views.push(res_target.clone());
-                self.retained.textures.push(res_target.texture.clone());
                 resolves.push(pass::ResolveEntry {
                     src: ca.view.texture.clone(),
                     src_mip: ca.view.base_mip,
@@ -571,28 +592,48 @@ impl Dx12CommandEncoder {
                     format: map_texture_format(res_target.format),
                 });
             }
+            validated_colors.push((ca, rtv));
         }
 
-        let dsv_info = if let Some(ref ds) = desc.depth_stencil_attachment {
+        let validated_ds = if let Some(ref ds) = desc.depth_stencil_attachment {
             let dsv = ds
                 .view
                 .dsv()
                 .ok_or_else(|| Dx12Error::InvalidArgument("depth attachment lacks DSV".into()))?;
-            self.record_depth_stencil_use(ds.view, ds.depth_ops, ds.stencil_ops)?;
-            self.queue_texture_view(ds.view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-            self.retained.views.push(ds.view.clone());
-            self.retained.textures.push(ds.view.texture.clone());
+            init::push_depth_stencil_lazy_init(&mut pending_lazy, ds.view, ds.depth_ops, ds.stencil_ops);
             if vp_w == 0 {
                 vp_w = (ds.view.texture.size.width >> ds.view.base_mip).max(1);
                 vp_h = (ds.view.texture.size.height >> ds.view.base_mip).max(1);
             }
-            Some((dsv, ds.view.format, ds.depth_ops, ds.stencil_ops))
+            Some((ds, dsv))
         } else {
             None
         };
 
-        let list = self.ensure_list()?;
-        let raw_rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = rtv_handles.iter().map(|(h, _)| *h).collect();
+        let inline_clears = self.prepare_inline_clears(&pending_lazy)?;
+        let _ = self.ensure_list()?;
+        self.commit_prepared_lazy_init(inline_clears, &pending_lazy);
+
+        let mut raw_rtvs = Vec::with_capacity(validated_colors.len());
+        for &(ca, rtv) in &validated_colors {
+            self.queue_texture_view(ca.view, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            self.retained.views.push(ca.view.clone());
+            self.retained.textures.push(ca.view.texture.clone());
+            if let Some(res_target) = ca.resolve_target {
+                self.retained.views.push(res_target.clone());
+                self.retained.textures.push(res_target.texture.clone());
+            }
+            raw_rtvs.push(rtv);
+        }
+        let dsv_info = validated_ds.map(|(ds, dsv)| {
+            self.queue_texture_view(ds.view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            self.retained.views.push(ds.view.clone());
+            self.retained.textures.push(ds.view.texture.clone());
+            (dsv, ds.view.format, ds.depth_ops, ds.stencil_ops)
+        });
+
+        self.flush_pending_barriers();
+        let list = self.list.as_deref().expect("list opened above");
         let dsv_raw = dsv_info.map(|(h, _, _, _)| h);
         // SAFETY: all RTV/DSV handles belong to live views retained until fence completion.
         unsafe {
@@ -603,8 +644,8 @@ impl Dx12CommandEncoder {
                 dsv_raw.as_ref().map(ptr::from_ref),
             );
         }
-        for (rtv, load) in rtv_handles {
-            if let types::LoadOp::Clear(c) = load {
+        for (ca, rtv) in validated_colors {
+            if let types::LoadOp::Clear(c) = ca.ops.load {
                 let rgba = [c.r as f32, c.g as f32, c.b as f32, c.a as f32];
                 // SAFETY: `rtv` is bound in `RENDER_TARGET` state.
                 unsafe { list.ClearRenderTargetView(rtv, &rgba, None) };

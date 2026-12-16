@@ -371,6 +371,7 @@ impl Dx12SyncState {
                 .subresource_states
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            debug_assert_eq!(shared.len(), rec.subs.len());
             let mut any_needed = false;
             for (sub_idx, opt_pair) in rec.subs.iter().enumerate() {
                 let Some((first_needed, final_state)) = *opt_pair else { continue };
@@ -639,12 +640,14 @@ impl Dx12Queue {
             }
             let mut submitted_buffers = Vec::with_capacity(user_buffers.len() * 2 + 2);
             let mut lazy_shadow = LazyInitShadow::default();
-            if let Some(up) = self.sync.upload_ring.flush_staged_copies(
+            let mut staged_uploads = None;
+            if let Some((up, guard)) = self.sync.upload_ring.flush_staged_copies(
                 &self.sync.device,
                 &self.sync.drain,
                 &mut lazy_shadow,
             )? {
                 submitted_buffers.push(up);
+                staged_uploads = Some(guard);
             }
             for cb in user_buffers {
                 if cb.list.is_some()
@@ -703,6 +706,9 @@ impl Dx12Queue {
             }
 
             lazy_shadow.commit();
+            if let (Some(guard), Some(up)) = (staged_uploads.take(), submitted_buffers.first_mut()) {
+                guard.commit(&mut up.retained);
+            }
 
             let serial = self.sync.fence.next_serial();
             for cb in &submitted_buffers {
