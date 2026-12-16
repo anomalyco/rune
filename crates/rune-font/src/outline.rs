@@ -169,3 +169,130 @@ impl<S: OutlineSink + ?Sized> OutlineSink for ScaledSink<'_, S> {
         self.inner.close();
     }
 }
+
+/// Wrapper sink that tracks the control-polygon bounding box while forwarding all commands.
+pub(crate) struct BboxSink<'a, S: OutlineSink + ?Sized> {
+    pub inner: &'a mut S,
+    pub bbox: Option<Rect>,
+}
+
+impl<'a, S: OutlineSink + ?Sized> BboxSink<'a, S> {
+    #[inline]
+    pub fn new(inner: &'a mut S) -> Self {
+        Self { inner, bbox: None }
+    }
+
+    #[inline]
+    fn include(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        match &mut self.bbox {
+            Some(r) => {
+                if x < r.x_min {
+                    r.x_min = x;
+                }
+                if y < r.y_min {
+                    r.y_min = y;
+                }
+                if x > r.x_max {
+                    r.x_max = x;
+                }
+                if y > r.y_max {
+                    r.y_max = y;
+                }
+            }
+            None => {
+                self.bbox = Some(Rect {
+                    x_min: x,
+                    y_min: y,
+                    x_max: x,
+                    y_max: y,
+                });
+            }
+        }
+    }
+}
+
+impl<S: OutlineSink + ?Sized> OutlineSink for BboxSink<'_, S> {
+    #[inline]
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.include(x, y);
+        self.inner.move_to(x, y);
+    }
+
+    #[inline]
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.include(x, y);
+        self.inner.line_to(x, y);
+    }
+
+    #[inline]
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.include(cx, cy);
+        self.include(x, y);
+        self.inner.quad_to(cx, cy, x, y);
+    }
+
+    #[inline]
+    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        self.include(c1x, c1y);
+        self.include(c2x, c2y);
+        self.include(x, y);
+        self.inner.curve_to(c1x, c1y, c2x, c2y, x, y);
+    }
+
+    #[inline]
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
+/// Emits the outline of `gid` in unscaled font units (y-up) at `coords`.
+///
+/// Dispatches automatically to `CFF2` or `CFF ` when present (or for `OTTO` fonts), and
+/// otherwise decodes TrueType `loca`/`glyf` outlines (with optional `gvar` deltas).
+pub fn outline_glyph<S: OutlineSink + ?Sized>(
+    font: &crate::sfnt::FontRef<'_>,
+    gid: crate::be::GlyphId,
+    coords: &[crate::be::F2Dot14],
+    scratch: &mut crate::glyf::GlyphScratch,
+    sink: &mut S,
+) -> Result<GlyphMetrics, crate::error::FontError> {
+    if font.table_record(crate::be::tags::CFF2).is_some() {
+        return crate::cff::outline_cff2_from_font(font, gid, coords, &mut scratch.cff, sink);
+    }
+    if font.table_record(crate::be::tags::CFF).is_some() {
+        return crate::cff::outline_cff_from_font(font, gid, coords, &mut scratch.cff, sink);
+    }
+    if font.sfnt_version() == crate::sfnt::SFNT_OPENTYPE {
+        return Err(crate::error::FontError::MissingTable(crate::be::tags::CFF));
+    }
+    crate::glyf::outline_glyf_glyph(font, gid, coords, scratch, sink)
+}
+
+/// Emits the outline of `gid` scaled by `scale` (typically `px_size / units_per_em`).
+pub fn outline_glyph_scaled<S: OutlineSink + ?Sized>(
+    font: &crate::sfnt::FontRef<'_>,
+    gid: crate::be::GlyphId,
+    coords: &[crate::be::F2Dot14],
+    scale: f32,
+    scratch: &mut crate::glyf::GlyphScratch,
+    sink: &mut S,
+) -> Result<GlyphMetrics, crate::error::FontError> {
+    let mut scaled = ScaledSink { inner: sink, scale };
+    let mut metrics = outline_glyph(font, gid, coords, scratch, &mut scaled)?;
+    metrics.advance_width *= scale;
+    metrics.lsb *= scale;
+    if let Some(rect) = &mut metrics.bbox {
+        let x0 = rect.x_min * scale;
+        let x1 = rect.x_max * scale;
+        let y0 = rect.y_min * scale;
+        let y1 = rect.y_max * scale;
+        rect.x_min = x0.min(x1);
+        rect.x_max = x0.max(x1);
+        rect.y_min = y0.min(y1);
+        rect.y_max = y0.max(y1);
+    }
+    Ok(metrics)
+}

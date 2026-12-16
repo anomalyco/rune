@@ -2654,6 +2654,7 @@ name = "rune-font"
 version = "0.1.0"
 dependencies = [
  "rune-deflate",
+ "rune-unicode",
 ]
 
 [[package]]

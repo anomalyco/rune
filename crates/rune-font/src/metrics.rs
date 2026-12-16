@@ -379,3 +379,137 @@ impl<'a> Hmtx<'a> {
         Some((self.advance(gid)?, self.lsb(gid)?))
     }
 }
+
+/// Parsed `vhea` (vertical header) table (versions 1.0 and 1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vhea {
+    pub version: u32,
+    pub ascender: i16,
+    pub descender: i16,
+    pub line_gap: i16,
+    pub advance_height_max: i16,
+    pub min_top_side_bearing: i16,
+    pub min_bottom_side_bearing: i16,
+    pub y_max_extent: i16,
+    pub caret_slope_rise: i16,
+    pub caret_slope_run: i16,
+    pub caret_offset: i16,
+    pub number_of_long_ver_metrics: u16,
+}
+
+impl Vhea {
+    /// Parses a `vhea` table from its raw bytes.
+    pub fn parse(data: &[u8]) -> Result<Self, FontError> {
+        let err = FontError::InvalidTable(tags::VHEA);
+        if data.len() < 36 {
+            return Err(err);
+        }
+        Ok(Self {
+            version: u32_at(data, 0).ok_or(err)?,
+            ascender: i16_at(data, 4).ok_or(err)?,
+            descender: i16_at(data, 6).ok_or(err)?,
+            line_gap: i16_at(data, 8).ok_or(err)?,
+            advance_height_max: i16_at(data, 10).ok_or(err)?,
+            min_top_side_bearing: i16_at(data, 12).ok_or(err)?,
+            min_bottom_side_bearing: i16_at(data, 14).ok_or(err)?,
+            y_max_extent: i16_at(data, 16).ok_or(err)?,
+            caret_slope_rise: i16_at(data, 18).ok_or(err)?,
+            caret_slope_run: i16_at(data, 20).ok_or(err)?,
+            caret_offset: i16_at(data, 22).ok_or(err)?,
+            number_of_long_ver_metrics: u16_at(data, 34).ok_or(err)?,
+        })
+    }
+
+    /// Returns `(caret_slope_rise, caret_slope_run)`.
+    #[inline]
+    pub const fn caret_slope(&self) -> (i16, i16) {
+        (self.caret_slope_rise, self.caret_slope_run)
+    }
+}
+
+/// Zero-copy `vmtx` (vertical metrics) table reader.
+#[derive(Clone, Copy, Debug)]
+pub struct Vmtx<'a> {
+    data: &'a [u8],
+    number_of_long_ver_metrics: u16,
+    num_glyphs: u16,
+}
+
+impl<'a> Vmtx<'a> {
+    /// Validates and wraps a `vmtx` table using `vhea.number_of_long_ver_metrics` and `maxp.num_glyphs`.
+    pub fn parse(
+        data: &'a [u8],
+        number_of_long_ver_metrics: u16,
+        num_glyphs: u16,
+    ) -> Result<Self, FontError> {
+        let err = FontError::InvalidTable(tags::VMTX);
+        if num_glyphs == 0 {
+            return Ok(Self {
+                data,
+                number_of_long_ver_metrics: 0,
+                num_glyphs: 0,
+            });
+        }
+        if number_of_long_ver_metrics == 0 || number_of_long_ver_metrics > num_glyphs {
+            return Err(err);
+        }
+        let long_bytes = (number_of_long_ver_metrics as usize)
+            .checked_mul(4)
+            .ok_or(FontError::Overflow)?;
+        let trailing_bytes = ((num_glyphs - number_of_long_ver_metrics) as usize)
+            .checked_mul(2)
+            .ok_or(FontError::Overflow)?;
+        let required = long_bytes
+            .checked_add(trailing_bytes)
+            .ok_or(FontError::Overflow)?;
+        if required > data.len() {
+            return Err(err);
+        }
+        Ok(Self {
+            data,
+            number_of_long_ver_metrics,
+            num_glyphs,
+        })
+    }
+
+    /// Returns the total glyph count validated against this table.
+    #[inline]
+    pub const fn num_glyphs(&self) -> u16 {
+        self.num_glyphs
+    }
+
+    /// Returns the unscaled advance height in font units for `gid`.
+    #[inline]
+    pub fn advance(&self, gid: GlyphId) -> Option<u16> {
+        if gid.0 >= self.num_glyphs {
+            return None;
+        }
+        let idx = if gid.0 < self.number_of_long_ver_metrics {
+            gid.0 as usize
+        } else {
+            (self.number_of_long_ver_metrics - 1) as usize
+        };
+        u16_at(self.data, idx * 4)
+    }
+
+    /// Returns the unscaled top side bearing in font units for `gid`.
+    #[inline]
+    pub fn tsb(&self, gid: GlyphId) -> Option<i16> {
+        if gid.0 >= self.num_glyphs {
+            return None;
+        }
+        if gid.0 < self.number_of_long_ver_metrics {
+            i16_at(self.data, gid.0 as usize * 4 + 2)
+        } else {
+            let base = self.number_of_long_ver_metrics as usize * 4;
+            let extra = (gid.0 - self.number_of_long_ver_metrics) as usize * 2;
+            i16_at(self.data, base + extra)
+        }
+    }
+
+    /// Returns `(advance_height, tsb)` in font units for `gid`.
+    #[inline]
+    pub fn v_metrics(&self, gid: GlyphId) -> Option<(u16, i16)> {
+        Some((self.advance(gid)?, self.tsb(gid)?))
+    }
+}

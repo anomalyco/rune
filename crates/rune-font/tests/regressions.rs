@@ -2,7 +2,7 @@ use core::f32::consts::FRAC_1_SQRT_2;
 
 use rune_font::{
     Avar, Cmap, F2Dot14, FontError, FontRef, GlyphId, GlyphScratch, GposKern, Name, OutlineSink,
-    SFNT_TRUETYPE, Tag, name_id, tags,
+    Direction, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, name_id, tags,
 };
 
 #[derive(Debug, PartialEq)]
@@ -472,6 +472,14 @@ fn p1_ascii_cache_gvar_without_hvar_and_zero_contour_header() {
     assert_eq!(font.build_ascii_cache().unwrap().advance[b'A' as usize], 300);
     let half = [F2Dot14::from_f32(0.5)];
     assert_eq!(font.build_ascii_cache_at(&half).unwrap().advance[b'A' as usize], 330);
+
+    // ShapeBuffer also applies gvar phantom-point advances when HVAR is absent.
+    let plan = ShapePlan::new(&font, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    let mut sbuf = ShapeBuffer::new();
+    plan.shape(&font, "A", &[], &mut sbuf).unwrap();
+    assert!(approx(sbuf.glyphs()[0].x_advance, 300.0));
+    plan.shape(&font, "A", &half, &mut sbuf).unwrap();
+    assert!(approx(sbuf.glyphs()[0].x_advance, 330.0));
 
     let mut scratch = GlyphScratch::new();
     let mut sink = Sink::default();

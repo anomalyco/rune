@@ -3,11 +3,12 @@ use core::cmp::Ordering;
 
 use crate::be::{GlyphId, Tag, i16_at, slice_at, tags, tail_at, try_reserve, u16_at, u32_at};
 use crate::error::FontError;
+use crate::ot::value::{value_record_size, value_x_advance};
+use crate::ot::layout::{class_def, coverage_index};
 use crate::sfnt::FontRef;
 
 const LOOKUP_PAIR_POS: u16 = 2;
 const LOOKUP_EXTENSION_POS: u16 = 9;
-const VALUE_X_ADVANCE: u16 = 0x0004;
 
 /// Zero-copy legacy `kern` table reader (OpenType version 0 and Apple AAT version 1, format 0).
 #[derive(Clone, Copy, Debug)]
@@ -303,20 +304,6 @@ fn collect_feature_if_kern(
     Ok(())
 }
 
-#[inline]
-fn value_record_size(value_format: u16) -> usize {
-    (value_format & 0x00FF).count_ones() as usize * 2
-}
-
-#[inline]
-fn value_x_advance(data: &[u8], offset: usize, value_format: u16) -> i16 {
-    if (value_format & VALUE_X_ADVANCE) == 0 {
-        return 0;
-    }
-    let field_off = (value_format & 0x0003).count_ones() as usize * 2;
-    i16_at(data, offset + field_off).unwrap_or(0)
-}
-
 fn eval_pair_pos(sub: &[u8], left: GlyphId, right: GlyphId) -> Option<i16> {
     let format = u16_at(sub, 0)?;
     let cov_off = u16_at(sub, 2)? as usize;
@@ -370,106 +357,6 @@ fn eval_pair_pos(sub: &[u8], left: GlyphId, right: GlyphId) -> Option<i16> {
             Some(value_x_advance(sub, off, vf1))
         }
         _ => None,
-    }
-}
-
-fn coverage_index(cov: &[u8], gid: GlyphId) -> Option<usize> {
-    let format = u16_at(cov, 0)?;
-    match format {
-        1 => {
-            let count = u16_at(cov, 2)? as usize;
-            let glyphs = slice_at(cov, 4, count.checked_mul(2)?)?;
-            let mut lo = 0usize;
-            let mut hi = count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                match u16_at(glyphs, mid * 2)?.cmp(&gid.0) {
-                    Ordering::Less => lo = mid + 1,
-                    Ordering::Greater => hi = mid,
-                    Ordering::Equal => return Some(mid),
-                }
-            }
-            None
-        }
-        2 => {
-            let count = u16_at(cov, 2)? as usize;
-            let ranges = slice_at(cov, 4, count.checked_mul(6)?)?;
-            let mut lo = 0usize;
-            let mut hi = count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let end = u16_at(ranges, mid * 6 + 2)?;
-                if end < gid.0 {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            if lo >= count {
-                return None;
-            }
-            let base = lo * 6;
-            let start = u16_at(ranges, base)?;
-            if gid.0 < start {
-                return None;
-            }
-            let start_idx = u16_at(ranges, base + 4)? as usize;
-            Some(start_idx + (gid.0 - start) as usize)
-        }
-        _ => None,
-    }
-}
-
-fn class_def(cd: &[u8], gid: GlyphId) -> u16 {
-    let Some(format) = u16_at(cd, 0) else {
-        return 0;
-    };
-    match format {
-        1 => {
-            let (Some(start), Some(count)) = (u16_at(cd, 2), u16_at(cd, 4)) else {
-                return 0;
-            };
-            let Some(delta) = gid.0.checked_sub(start) else {
-                return 0;
-            };
-            if delta >= count {
-                return 0;
-            }
-            u16_at(cd, 6 + delta as usize * 2).unwrap_or(0)
-        }
-        2 => {
-            let Some(count) = u16_at(cd, 2).map(|c| c as usize) else {
-                return 0;
-            };
-            let Some(ranges) = count.checked_mul(6).and_then(|n| slice_at(cd, 4, n)) else {
-                return 0;
-            };
-            let mut lo = 0usize;
-            let mut hi = count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let Some(end) = u16_at(ranges, mid * 6 + 2) else {
-                    return 0;
-                };
-                if end < gid.0 {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            if lo >= count {
-                return 0;
-            }
-            let base = lo * 6;
-            let Some(start) = u16_at(ranges, base) else {
-                return 0;
-            };
-            if gid.0 < start {
-                return 0;
-            }
-            u16_at(ranges, base + 4).unwrap_or(0)
-        }
-        _ => 0,
     }
 }
 
