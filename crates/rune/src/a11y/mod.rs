@@ -674,7 +674,9 @@ impl AccessibilityLink {
             after_sync(rt);
             let finished_at = now_fn();
             *last_sync_dur = finished_at.saturating_duration_since(sync_start);
-            throttle.record_sync_finished(finished_at);
+            if bounds != tree::BoundsMode::DeferInMotion {
+                throttle.record_sync_finished(finished_at);
+            }
             true
         } else {
             false
@@ -707,11 +709,16 @@ impl AccessibilityLink {
     ) -> bool {
         let interval = throttle::adaptive_interval(*last_sync_dur);
         let sync_start = now_fn();
-        if let Some(update) = self.update_paced_with_interval(rt, throttle, sync_start, interval) {
+        let Some(bounds) = self.should_sync_paced(rt, throttle, sync_start, interval) else {
+            return false;
+        };
+        if let Some(update) = self.update_with_bounds(rt, bounds) {
             dispatch(rt, update);
             let finished_at = now_fn();
             *last_sync_dur = finished_at.saturating_duration_since(sync_start);
-            throttle.record_sync_finished(finished_at);
+            if bounds != tree::BoundsMode::DeferInMotion {
+                throttle.record_sync_finished(finished_at);
+            }
             true
         } else {
             false

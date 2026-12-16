@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{Effect, Event, MOTION_MAX_DEFER, SYNC_INTERVAL, State, step};
+use super::{Effect, Event, MOTION_MAX_DEFER, SYNC_INTERVAL, State, is_defer_deadline, step};
 use crate::a11y::AccessibilityLink;
 use crate::a11y::tests_support::ak_node;
 use crate::{Cx, El, Env, LiveRegion, Runtime, Tx, col, el, text};
@@ -856,7 +856,7 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
         link.update_paced(rt.core_mut(), &mut throttle, t_input).is_some(),
         "CommitWhy::INPUT button press must flush at 0 ms during active spring animation"
     );
-    assert_eq!(throttle, State::Defer { cap_due: t_input + MOTION_MAX_DEFER });
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_motion_active());
     assert!(!crate::a11y::tree::dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
@@ -972,4 +972,21 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
     assert!(rt.core().a11y_motion_active());
     rt.core_mut().host.window_motion_moving = false;
     assert!(!rt.core().a11y_motion_active());
+}
+
+#[test]
+fn urgent_motion_turn_preserves_defer_cap_until_deadline() {
+    let t0 = crate::time::now();
+    let cap = t0 + MOTION_MAX_DEFER;
+    let mut state = State::Defer { cap_due: cap };
+    let before = Event::Turn { now: t0 + Duration::from_millis(400), motion: true, streaming: false, urgent: true };
+    assert!(!is_defer_deadline(state, before));
+    assert_eq!(step(&mut state, before).into_iter().collect::<Vec<_>>(), [Effect::SyncNow]);
+    assert_eq!(state, State::Defer { cap_due: cap });
+    let at_cap = Event::Turn { now: cap, motion: true, streaming: false, urgent: true };
+    assert!(is_defer_deadline(state, at_cap));
+    assert_eq!(step(&mut state, at_cap).into_iter().collect::<Vec<_>>(), [Effect::SyncNow]);
+    assert_eq!(state, State::Defer { cap_due: cap + MOTION_MAX_DEFER });
+    let past_cap = Event::Turn { now: cap + MOTION_MAX_DEFER + Duration::from_millis(5), motion: true, streaming: false, urgent: true };
+    assert!(is_defer_deadline(state, past_cap));
 }
