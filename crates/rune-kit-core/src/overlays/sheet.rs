@@ -610,7 +610,7 @@ impl<'a> Sheet<'a> {
         if let Some(desc) = self.description { sheet_el = sheet_el.description(desc); }
         if let Some(ret) = self.focus_return { sheet_el = sheet_el.focus_return(ret); }
         sheet_el = if reduced {
-            sheet_el.transition(Transition::none())
+            sheet_el.transition(Transition::none()).instant_changes()
         } else {
             sheet_el.transition(Transition::offset(0.0, layout.height.max(1.0))).transition_motion(anim, anim)
         };
@@ -715,7 +715,7 @@ impl<'a> Sheet<'a> {
         );
         let mut scrim_el = el().fill(k.c.scrim);
         if reduced {
-            styled = styled.transition(Transition::none());
+            styled = styled.transition(Transition::none()).instant_changes();
             scrim_el = scrim_el.transition(Transition::none());
         } else {
             styled = styled.token_motion(k.motion.overlay);
