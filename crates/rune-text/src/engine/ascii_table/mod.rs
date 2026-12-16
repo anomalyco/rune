@@ -15,6 +15,16 @@ use skrifa::{GlyphId, GlyphId16, MetadataProvider as _, Tag};
 
 pub use segment::SegmentPlan;
 
+#[cfg(test)]
+thread_local! {
+    static PAIR_DELTA_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_pair_delta_lookups() -> usize {
+    PAIR_DELTA_LOOKUPS.with(|c| c.replace(0))
+}
+
 pub(crate) const ASCII_START: u8 = 0x20;
 pub(crate) const ASCII_END: u8 = 0x7E;
 pub(crate) const ASCII_COUNT: usize = 95;
@@ -132,6 +142,8 @@ impl AsciiShapeTable {
 
     #[inline]
     pub fn pair_delta(&self, b1: u8, b2: u8) -> i32 {
+        #[cfg(test)]
+        PAIR_DELTA_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
         if b1 < ASCII_START || b2 < ASCII_START || !has_byte(self.kern_first_mask, b1) {
             return 0;
         }
@@ -142,6 +154,17 @@ impl AsciiShapeTable {
             Ok(idx) => self.kern_delta[lo + idx],
             Err(_) => 0,
         }
+    }
+
+    /// Returns the sorted `(right_bytes, deltas)` CSR row for printable ASCII slot `s1` (`0..95`).
+    #[inline]
+    pub(crate) fn kern_row(&self, s1: usize) -> (&[u8], &[i32]) {
+        if s1 >= ASCII_COUNT || !has_byte(self.kern_first_mask, ASCII_START + s1 as u8) {
+            return (&[], &[]);
+        }
+        let lo = usize::from(self.kern_offsets[s1]);
+        let hi = usize::from(self.kern_offsets[s1 + 1]);
+        (&self.kern_right[lo..hi], &self.kern_delta[lo..hi])
     }
 
     #[inline]

@@ -390,7 +390,8 @@ impl TextSystem {
         let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
         let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0) && scale.is_finite() && scale > 0.0;
         let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
-        let runs = ascii.as_ref().and_then(|a| a.as_deref()).map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw_cfg(m) });
+        let pair_cache = lazy::AsciiPairCache::default();
+        let runs = ascii.as_ref().and_then(|a| a.as_deref()).map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw_cfg(m), pairs: Some(&pair_cache) });
         let mut mid: Vec<Found> = Vec::new();
         let tail_len: usize = match tail_first_start {
             Some(t) => {
@@ -409,7 +410,7 @@ impl TextSystem {
                                     .filter(|a| !spec.by_line || a.fixed_pitch)
                             })
                             .as_deref()
-                            .map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e), fixed_wrap: fw_cfg(m) })
+                            .map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e), fixed_wrap: fw_cfg(m), pairs: Some(&pair_cache) })
                     } else {
                         None
                     };
@@ -693,7 +694,7 @@ impl TextSystem {
                     };
                     again.clear();
                     note_rebreak_run_rescan();
-                    key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, f.0, f.1, from, forced, m.map(|m| Runs { ascii: m, max_width, edit: false, eager: (eager_s, eager_e), fixed_wrap: fw_cfg(m) }), &mut ts.line_scan, &mut again);
+                    key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, f.0, f.1, from, forced, m.map(|m| Runs { ascii: m, max_width, edit: false, eager: (eager_s, eager_e), fixed_wrap: fw_cfg(m), pairs: Some(&pair_cache) }), &mut ts.line_scan, &mut again);
                     for rf in again.drain(..) {
                         let flow = rf.2;
                         place_one(ts, ascii, source, rf, None);

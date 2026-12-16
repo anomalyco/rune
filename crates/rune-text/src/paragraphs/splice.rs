@@ -171,7 +171,7 @@ impl TextSystem {
             None
         };
         let probe_runs = probe_ascii.as_deref().map(|m| Runs {
-            ascii: m, max_width, edit: true, eager: (EAGER_START, EAGER_END),
+            ascii: m, max_width, edit: true, eager: (EAGER_START, EAGER_END), pairs: None,
             fixed_wrap: (allow_fw && layout_spans.is_empty()).then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten(),
         });
         let mut dirty_found = take_dirty_found();

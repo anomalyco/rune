@@ -1,6 +1,75 @@
 //! Measured printable-ASCII line metrics and GPOS pair-kerning lookup for deferred waiting runs.
 
+#![forbid(unsafe_code)]
+
+use std::cell::{Cell, OnceCell};
+
 use super::super::*;
+
+/// Minimum cumulative scanned byte length across `key_paragraphs` calls sharing an
+/// [`AsciiPairCache`] before materializing the dense `95 x 95` ASCII pair-advance table.
+pub(in crate::paragraphs) const PAIR_TABLE_MIN_BYTES: usize = 32 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static PAIR_TABLE_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::paragraphs) fn take_pair_table_builds() -> usize {
+    PAIR_TABLE_BUILDS.with(|c| c.replace(0))
+}
+
+/// Dense `95 x 95` table of `char_advance(0x20 + s1, Some(0x20 + s2))` values in device pixels,
+/// allocated directly on the heap to avoid a 36 KiB stack temporary on Windows.
+struct AsciiPairTable {
+    entries: Box<[[f32; 95]; 95]>,
+}
+
+impl AsciiPairTable {
+    fn new(ascii: &AsciiLine) -> Option<Self> {
+        let k = ascii.kern.as_ref()?;
+        let mut entries: Box<[[f32; 95]; 95]> =
+            vec![[0.0_f32; 95]; 95].into_boxed_slice().try_into().ok()?;
+        let zero_kern = 0.0_f32 * k.px_scale;
+        for (s1, row) in entries.iter_mut().enumerate() {
+            let base = ascii.advance[s1];
+            row.fill(base + zero_kern);
+            let (rights, deltas) = k.table.kern_row(s1);
+            for (&r, &d) in rights.iter().zip(deltas) {
+                let s2 = r.wrapping_sub(0x20) as usize;
+                if s2 < 95 {
+                    row[s2] = base + (d as f32) * k.px_scale;
+                }
+            }
+        }
+        #[cfg(test)]
+        PAIR_TABLE_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
+        Some(Self { entries })
+    }
+}
+
+/// Pass-scoped lazy cache for an [`AsciiPairTable`], materialized once cumulative non-min-content
+/// scanned bytes reach [`PAIR_TABLE_MIN_BYTES`] and dropped when the layout pass returns.
+#[derive(Default)]
+pub(in crate::paragraphs) struct AsciiPairCache {
+    scanned_bytes: Cell<usize>,
+    cell: OnceCell<Option<AsciiPairTable>>,
+}
+
+impl AsciiPairCache {
+    /// Adds `len` scanned bytes to this pass's byte budget.
+    #[inline]
+    pub(in crate::paragraphs) fn add_scan_bytes(&self, len: usize) {
+        self.scanned_bytes.set(self.scanned_bytes.get().saturating_add(len));
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_pair(&self, b1: u8, b2: u8) -> Option<f32> {
+        let table = self.cell.get()?.as_ref()?;
+        Some(table.entries[(b1 - 0x20) as usize][(b2 - 0x20) as usize])
+    }
+}
 
 /// Exact GPOS/kern lookup table and device-pixel scale (`font_size / upem`) for an [`AsciiLine`].
 pub(crate) struct AsciiKern {
@@ -116,20 +185,83 @@ impl AsciiLine {
         floor: f32,
         printable_known: bool,
     ) -> Option<(f32, f32)> {
+        self.one_line_with_pairs(words, max_width, floor, printable_known, None)
+    }
+
+    /// Like [`Self::one_line`], reusing a pass-scoped `95 x 95` ASCII pair-advance table from
+    /// `pairs` once cumulative scanned bytes reach [`PAIR_TABLE_MIN_BYTES`].
+    pub(in crate::paragraphs) fn one_line_with_pairs(
+        &self,
+        words: &str,
+        max_width: Option<f32>,
+        floor: f32,
+        printable_known: bool,
+        pairs: Option<&AsciiPairCache>,
+    ) -> Option<(f32, f32)> {
+        let bytes = words.as_bytes();
         let bound = words.len() as f32 * self.widest;
         if bound <= floor
             && Self::fits_one_line(bound, max_width)
-            && (printable_known || printable(words.as_bytes()))
+            && (printable_known || printable(bytes))
         {
             return Some((self.height, floor));
         }
-        let bytes = words.as_bytes();
+        let Some((&first, rest)) = bytes.split_first() else {
+            return Self::fits_one_line(0.0, max_width).then_some((self.height, 0.0));
+        };
+        let mut left = first.wrapping_sub(0x20) as usize;
+        if left >= 95 {
+            return None;
+        }
         let mut w = 0.0f32;
-        for (i, &b) in bytes.iter().enumerate() {
-            if !(0x20..0x7f).contains(&b) {
-                return None;
+        if !rest.is_empty()
+            && let Some(k) = self.kern.as_ref()
+        {
+            let table = if let Some(cache) = pairs
+                && cache.scanned_bytes.get() >= PAIR_TABLE_MIN_BYTES
+            {
+                if let Some(entry) = cache.cell.get() {
+                    entry.as_ref()
+                } else {
+                    if !printable_known && !printable(bytes) {
+                        return None;
+                    }
+                    cache.cell.get_or_init(|| AsciiPairTable::new(self)).as_ref()
+                }
+            } else {
+                None
+            };
+            if let Some(t) = table {
+                for &b in rest {
+                    let right = b.wrapping_sub(0x20) as usize;
+                    if right >= 95 {
+                        return None;
+                    }
+                    w += t.entries[left][right];
+                    left = right;
+                }
+            } else {
+                let mut prev = first;
+                for &b in rest {
+                    let right = b.wrapping_sub(0x20) as usize;
+                    if right >= 95 {
+                        return None;
+                    }
+                    w += self.advance[left] + (k.table.pair_delta(prev, b) as f32) * k.px_scale;
+                    left = right;
+                    prev = b;
+                }
             }
-            w += self.char_advance(b, bytes.get(i + 1).copied());
+            w += self.advance[left];
+        } else {
+            w += self.advance[left];
+            for &b in rest {
+                let s = b.wrapping_sub(0x20) as usize;
+                if s >= 95 {
+                    return None;
+                }
+                w += self.advance[s];
+            }
         }
         Self::fits_one_line(w, max_width).then_some((self.height, w))
     }
