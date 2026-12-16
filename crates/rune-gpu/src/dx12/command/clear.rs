@@ -1,0 +1,214 @@
+//! Explicit DX12 buffer/texture clear commands and exact-slice RTV/DSV descriptor builders.
+
+#![allow(unsafe_code)]
+
+use std::ops::Range;
+
+use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
+use crate::dx12::{Dx12Error, map_texture_format};
+use crate::types;
+use crate::win_com::d3d12::*;
+
+use super::Dx12CommandEncoder;
+use super::init::dsv_clear_flags_for_aspect;
+
+#[inline]
+pub(super) fn view_mip_range(view: &Dx12TextureView) -> Range<u32> {
+    let end = view.base_mip.saturating_add(view.mip_count).min(view.texture.mip_level_count);
+    view.base_mip.min(end)..end
+}
+
+#[inline]
+pub(super) fn view_layer_range(view: &Dx12TextureView) -> Range<u32> {
+    if view.texture.dimension == types::TextureDimension::D3 {
+        0..1
+    } else {
+        let end = view
+            .base_layer
+            .saturating_add(view.layer_count)
+            .min(view.texture.array_layer_count);
+        view.base_layer.min(end)..end
+    }
+}
+
+#[inline]
+fn is_array_view(texture: &Dx12Texture, view_dim: types::TextureViewDimension, base_layer: u32) -> bool {
+    texture.array_layer_count > 1
+        || base_layer > 0
+        || matches!(
+            view_dim,
+            types::TextureViewDimension::D2Array
+                | types::TextureViewDimension::Cube
+                | types::TextureViewDimension::CubeArray
+        )
+}
+
+/// Builds a `D3D12_RENDER_TARGET_VIEW_DESC` targeting the exact mip and array/depth slice.
+pub(crate) fn build_rtv_desc(
+    texture: &Dx12Texture,
+    format: types::TextureFormat,
+    view_dim: types::TextureViewDimension,
+    base_mip: u32,
+    base_layer: u32,
+    layer_count: u32,
+) -> D3D12_RENDER_TARGET_VIEW_DESC {
+    let mut desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: map_texture_format(format),
+        ..Default::default()
+    };
+    let is_array = is_array_view(texture, view_dim, base_layer);
+    if texture.dimension == types::TextureDimension::D3 {
+        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+        desc.Anonymous.Texture3D = D3D12_TEX3D_RTV {
+            MipSlice: base_mip,
+            FirstWSlice: 0,
+            WSize: (texture.size.depth_or_array_layers >> base_mip).max(1),
+        };
+    } else if texture.sample_count > 1 {
+        if is_array {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+            desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_RTV {
+                FirstArraySlice: base_layer,
+                ArraySize: layer_count,
+            };
+        } else {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+        }
+    } else if is_array {
+        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+        desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV {
+            MipSlice: base_mip,
+            FirstArraySlice: base_layer,
+            ArraySize: layer_count,
+            PlaneSlice: 0,
+        };
+    } else {
+        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: base_mip, PlaneSlice: 0 };
+    }
+    desc
+}
+
+/// Builds a `D3D12_DEPTH_STENCIL_VIEW_DESC` targeting the exact mip and array slice.
+pub(crate) fn build_dsv_desc(
+    texture: &Dx12Texture,
+    format: types::TextureFormat,
+    view_dim: types::TextureViewDimension,
+    base_mip: u32,
+    base_layer: u32,
+    layer_count: u32,
+) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
+    let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: map_texture_format(format),
+        Flags: D3D12_DSV_FLAG_NONE,
+        ..Default::default()
+    };
+    let is_array = is_array_view(texture, view_dim, base_layer);
+    if texture.sample_count > 1 {
+        if is_array {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+            desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_DSV {
+                FirstArraySlice: base_layer,
+                ArraySize: layer_count,
+            };
+        } else {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+        }
+    } else if is_array {
+        desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+        desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV {
+            MipSlice: base_mip,
+            FirstArraySlice: base_layer,
+            ArraySize: layer_count,
+        };
+    } else {
+        desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        desc.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: base_mip };
+    }
+    desc
+}
+
+impl Dx12CommandEncoder {
+    /// Zero-fills a subrange of `buffer` via the device upload ring.
+    pub fn clear_buffer(
+        &mut self,
+        buffer: &Dx12Buffer,
+        offset: u64,
+        size: Option<u64>,
+    ) -> Result<(), Dx12Error> {
+        let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Dx12Error::InvalidArgument("clear_buffer range overflow".into()))?;
+        if end > buffer.size() {
+            return Err(Dx12Error::InvalidArgument("clear_buffer range out of bounds".into()));
+        }
+        let mut slice = self
+            .device
+            .sync
+            .upload_ring
+            .alloc_upload_slice(&self.device.raw, len, 4)?;
+        slice.as_mut_slice().fill(0);
+        let src_res = slice.upload_ref.resource.clone();
+        let src_offset = slice.upload_ref.offset;
+        // Retain `slice` (keeping its upload slab lease pinned) until GPU fence completion.
+        self.retained.upload_slices.push(slice);
+        self.queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.retained.buffers.push(buffer.clone());
+        let list = self.ensure_list()?;
+        // SAFETY: validated zero-filled upload slice retained through submit completion.
+        unsafe {
+            list.CopyBufferRegion(&buffer.resource, offset, &src_res, src_offset, len);
+        }
+        self.stats.commands += 1;
+        Ok(())
+    }
+
+    /// Zero-clears subresources of `texture` (RTV/DSV clear when supported), targeting each
+    /// exact `(mip, layer)` slice and propagating descriptor-allocation failures.
+    pub fn clear_texture(
+        &mut self,
+        texture: &Dx12Texture,
+        range: &types::ImageSubresourceRange,
+    ) -> Result<(), Dx12Error> {
+        let raw_mips = range.mip_range(texture.mip_level_count);
+        let raw_layers = range.layer_range(texture.array_layer_count);
+        let max_mips = texture.mip_level_count;
+        let max_layers = texture.array_layer_count;
+        let mips = raw_mips.start.min(max_mips)..raw_mips.end.min(max_mips);
+        let layers = raw_layers.start.min(max_layers)..raw_layers.end.min(max_layers);
+        for layer in layers {
+            for mip in mips.clone() {
+                let Some(view) = texture.create_clear_view(mip, layer)? else {
+                    continue;
+                };
+                if let Some(rtv) = view.rtv() {
+                    self.queue_texture_view(&view, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    self.retained.views.push(view);
+                    self.retained.textures.push(texture.clone());
+                    let list = self.ensure_list()?;
+                    // SAFETY: valid RTV handle in `RENDER_TARGET` state.
+                    unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+                    self.stats.commands += 1;
+                    self.record_full_color_clear(texture, mip, layer)?;
+                } else if let Some(dsv) = view.dsv() {
+                    let flags = dsv_clear_flags_for_aspect(texture.format, range.aspect);
+                    if flags.0 != 0 {
+                        self.queue_texture_view(&view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                        self.retained.views.push(view);
+                        self.retained.textures.push(texture.clone());
+                        let list = self.ensure_list()?;
+                        // SAFETY: valid DSV handle in `DEPTH_WRITE` state.
+                        unsafe { list.ClearDepthStencilView(dsv, flags, 0.0, 0, None) };
+                        self.stats.commands += 1;
+                        self.record_dsv_clear_planes(texture, mip, layer, flags)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

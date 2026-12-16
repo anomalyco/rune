@@ -1,192 +1,308 @@
-//! DX12 per-subresource lazy zero-initialization and explicit buffer/texture clear commands.
+//! DX12 per-subresource submit-time lazy zero-initialization.
 //!
-//! Owned `RENDER_ATTACHMENT` textures start with every `(mip, layer)` marked uninitialized in
-//! [`LazyInit`]. Before any copy destination write (including full-extent copies, so D3D12
-//! render-target DCC metadata on GPUs such as AMD Vega is initialized prior to
-//! `RENDER_TARGET -> COPY_DEST` decompression), copy source read, or SRV/UAV bind, uninitialized
-//! subresources are transitioned through the encoder's state tracker and cleared via
-//! `ClearRenderTargetView` / `ClearDepthStencilView`. Per-encoder outcomes stay local until
-//! `Dx12Queue::submit` so abandoned encoders never mark unsubmitted clears initialized.
+//! Owned `RENDER_ATTACHMENT` textures start with every `(mip, layer, plane)` marked uninitialized
+//! in [`LazyInit`] (combined depth-stencil formats track plane `0` = depth and plane `1` = stencil
+//! independently). During command encoding (`Dx12CommandEncoder`), first-use requirements and
+//! final init/discard states are recorded locally without consulting shared `LazyInit`, emitting
+//! lazy clears, or promoting `LoadOp`s — so concurrently recorded encoders never wipe an earlier
+//! encoder's pending writes.
+//!
+//! At `Dx12Queue::submit` time (under `submit_lock`, in strict submission order after staged
+//! uploads), [`build_lazy_init_preamble`] evaluates each command buffer's recorded summary against
+//! the live tracker plus a per-submission [`LazyInitShadow`] overlay. Any still-uninitialized
+//! subresource/plane needed by the command buffer (including full-extent copy destinations and
+//! MSAA resolve targets, so D3D12 DCC metadata on GPUs such as AMD Vega initializes before
+//! `RENDER_TARGET -> COPY_DEST` / `RESOLVE_DEST` decompression) is cleared in a preamble command
+//! list immediately preceding that command buffer's state preamble and body. Shared `LazyInit` is
+//! committed only after `ExecuteCommandLists` succeeds; if `submit` fails earlier, recorded
+//! `LazyInit` updates are discarded and saved `subresource_states` / buffer states roll back.
 
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use crate::dx12::Dx12Error;
+use crate::dx12::sync::DrainTracker;
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
-use crate::dx12::{Dx12Error, map_texture_format};
-use crate::lazy_init::{
-    Effect, Event, LazyInit, LoadKind, Shape, State, StoreKind, Subresource, SubresourceRange,
-};
+use crate::lazy_init::{Event, LazyInit, Subresource, SubresourceRange};
 use crate::types;
-use crate::win_com::d3d12::*;
+use crate::win_com::{SendCom, d3d12::*};
 
-use super::{Dx12CommandEncoder, RetainedResources};
+use super::clear::{view_layer_range, view_mip_range};
+use super::{Dx12CommandBuffer, Dx12CommandEncoder, RetainedResources, SubmissionStats};
 
-/// Deferred per-subresource lazy-init updates recorded on a single encoder or upload batch.
-///
-/// Retains a strong [`Arc<LazyInit>`] so the pointer-derived map key cannot be recycled before
-/// commit, and applies updates to the shared [`LazyInit`] only inside `Dx12Queue::submit`.
-pub(crate) struct PendingLazyInit {
-    lazy: Arc<LazyInit>,
-    mips: u32,
-    /// Indexed by `layer * mips + mip`: `Some(true)` = initialized, `Some(false)` = discarded.
-    ops: Vec<Option<bool>>,
+/// Summary of one encoder's operations on a single `(mip, layer, plane)` slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordedSlot {
+    /// `true` when the encoder's first use depends on the slot already being initialized
+    /// (requiring a submit-time preamble zero-clear if still uninitialized).
+    first_use_needs_clear: bool,
+    /// `true` when the slot leaves this encoder initialized, `false` after `StoreOp::Discard`.
+    final_init: bool,
 }
 
-impl PendingLazyInit {
-    fn new(lazy: Arc<LazyInit>, mips: u32, layers: u32) -> Self {
-        let mips = mips.max(1);
-        let count = (mips as usize).saturating_mul(layers.max(1) as usize);
-        Self { lazy, mips, ops: vec![None; count] }
+/// Per-texture lazy-init summary recorded on one encoder for submit-time preamble resolution.
+///
+/// Retains strong clones of both [`Dx12Texture`] and its [`Arc<LazyInit>`] so neither the GPU
+/// resource nor the pointer-derived map key can be recycled before commit.
+pub(crate) struct RecordedLazyInit {
+    texture: Dx12Texture,
+    lazy: Arc<LazyInit>,
+    mips: u32,
+    layers: u32,
+    planes: u32,
+    /// Indexed by `(plane * layers + layer) * mips + mip`.
+    slots: Vec<Option<RecordedSlot>>,
+}
+
+impl RecordedLazyInit {
+    fn new(texture: &Dx12Texture, lazy: &Arc<LazyInit>, planes: u32) -> Self {
+        let mips = texture.mip_level_count.max(1);
+        let layers = texture.array_layer_count.max(1);
+        let planes = planes.max(1);
+        let count = (mips as usize)
+            .saturating_mul(layers as usize)
+            .saturating_mul(planes as usize);
+        Self {
+            texture: texture.clone(),
+            lazy: Arc::clone(lazy),
+            mips,
+            layers,
+            planes,
+            slots: vec![None; count],
+        }
     }
 
     #[inline]
-    fn index(&self, mip: u32, layer: u32) -> Option<usize> {
-        (layer as usize)
-            .checked_mul(self.mips as usize)
+    fn index(&self, mip: u32, layer: u32, plane: u32) -> Option<usize> {
+        if mip >= self.mips || layer >= self.layers || plane >= self.planes {
+            return None;
+        }
+        (plane as usize)
+            .checked_mul(self.layers as usize)
+            .and_then(|v| v.checked_add(layer as usize))
+            .and_then(|v| v.checked_mul(self.mips as usize))
             .and_then(|v| v.checked_add(mip as usize))
-            .filter(|&i| i < self.ops.len())
+            .filter(|&i| i < self.slots.len())
     }
 
-    /// Commits every recorded per-subresource init or discard outcome to the shared tracker.
-    pub(crate) fn commit(self) {
-        let mips = self.mips as usize;
-        for (idx, state) in self.ops.into_iter().enumerate() {
-            let Some(initialized) = state else { continue };
-            let sub = Subresource { mip: (idx % mips) as u32, layer: (idx / mips) as u32 };
-            if initialized {
-                let effects = self.lazy.step(Event::WriteFull(SubresourceRange::single(sub.mip, sub.layer)));
-                debug_assert!(effects.is_empty());
-            } else {
-                self.lazy.mark_discarded(sub);
+    #[inline]
+    fn slot(&self, mip: u32, layer: u32, plane: u32) -> Option<RecordedSlot> {
+        self.index(mip, layer, plane).and_then(|i| self.slots[i])
+    }
+
+    #[inline]
+    fn record(&mut self, mip: u32, layer: u32, plane: u32, needs_clear: bool, next_init: bool) {
+        let Some(idx) = self.index(mip, layer, plane) else {
+            return;
+        };
+        match &mut self.slots[idx] {
+            Some(slot) => slot.final_init = next_init,
+            dst @ None => {
+                *dst = Some(RecordedSlot {
+                    first_use_needs_clear: needs_clear,
+                    final_init: next_init,
+                });
             }
         }
     }
 }
 
-fn record_local_state(
-    map: &mut HashMap<usize, PendingLazyInit>,
-    lazy: &Arc<LazyInit>,
+struct ShadowEntry {
+    lazy: Arc<LazyInit>,
     mips: u32,
-    layers: u32,
-    mip: u32,
-    layer: u32,
-    initialized: bool,
-) {
-    let id = Arc::as_ptr(lazy).addr();
-    let entry = map.entry(id).or_insert_with(|| PendingLazyInit::new(Arc::clone(lazy), mips, layers));
-    if let Some(idx) = entry.index(mip, layer) {
-        entry.ops[idx] = Some(initialized);
+    /// Indexed by `lazy_layer * mips + mip` where `lazy_layer = plane * layers + layer`.
+    ops: Vec<Option<bool>>,
+}
+
+impl ShadowEntry {
+    fn new(lazy: Arc<LazyInit>, mips: u32, layers: u32, planes: u32) -> Self {
+        let mips = mips.max(1);
+        let total_layers = layers.max(1).saturating_mul(planes.max(1));
+        let count = (mips as usize).saturating_mul(total_layers as usize);
+        Self { lazy, mips, ops: vec![None; count] }
+    }
+
+    #[inline]
+    fn index(&self, mip: u32, lazy_layer: u32) -> Option<usize> {
+        if mip >= self.mips {
+            return None;
+        }
+        (lazy_layer as usize)
+            .checked_mul(self.mips as usize)
+            .and_then(|v| v.checked_add(mip as usize))
+            .filter(|&i| i < self.ops.len())
+    }
+}
+
+type SavedTexStates = (Arc<Mutex<Vec<D3D12_RESOURCE_STATES>>>, Vec<D3D12_RESOURCE_STATES>);
+type SavedBufState = (Arc<Mutex<D3D12_RESOURCE_STATES>>, D3D12_RESOURCE_STATES);
+
+/// Per-submission overlay of `LazyInit` transitions and saved resource states.
+///
+/// No shared `LazyInit` is mutated until [`Self::commit`] runs after `ExecuteCommandLists`
+/// succeeds. If dropped uncommitted on a pre-execute error, all saved texture subresource states
+/// and buffer states are restored so future barrier preambles match actual GPU state.
+#[derive(Default)]
+pub(crate) struct LazyInitShadow {
+    entries: HashMap<usize, ShadowEntry>,
+    saved_tex_states: HashMap<usize, SavedTexStates>,
+    saved_buf_states: HashMap<usize, SavedBufState>,
+    committed: bool,
+}
+
+impl LazyInitShadow {
+    #[inline]
+    fn has_entry(&self, lazy_id: usize) -> bool {
+        self.entries.contains_key(&lazy_id)
+    }
+
+    fn is_uninit(
+        &self,
+        lazy: &Arc<LazyInit>,
+        layers: u32,
+        mip: u32,
+        layer: u32,
+        plane: u32,
+    ) -> bool {
+        let Some(lazy_layer) = plane.checked_mul(layers).and_then(|v| v.checked_add(layer)) else {
+            return false;
+        };
+        let id = Arc::as_ptr(lazy).addr();
+        if let Some(entry) = self.entries.get(&id)
+            && let Some(idx) = entry.index(mip, lazy_layer)
+            && let Some(initialized) = entry.ops[idx]
+        {
+            return !initialized;
+        }
+        lazy.has_uninit() && !lazy.uninit_in(SubresourceRange::single(mip, lazy_layer)).is_empty()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set(
+        &mut self,
+        lazy: &Arc<LazyInit>,
+        mips: u32,
+        layers: u32,
+        planes: u32,
+        mip: u32,
+        layer: u32,
+        plane: u32,
+        initialized: bool,
+    ) {
+        let Some(lazy_layer) = plane.checked_mul(layers).and_then(|v| v.checked_add(layer)) else {
+            return;
+        };
+        let id = Arc::as_ptr(lazy).addr();
+        let entry = self
+            .entries
+            .entry(id)
+            .or_insert_with(|| ShadowEntry::new(Arc::clone(lazy), mips, layers, planes));
+        if let Some(idx) = entry.index(mip, lazy_layer) {
+            entry.ops[idx] = Some(initialized);
+        }
+    }
+
+    /// Snapshots `texture.subresource_states` on its first mutation within this submission.
+    pub(crate) fn save_tex_state(&mut self, texture: &Dx12Texture) {
+        let id = Arc::as_ptr(&texture.subresource_states).addr();
+        self.saved_tex_states.entry(id).or_insert_with(|| {
+            let cur = texture.subresource_states.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            (Arc::clone(&texture.subresource_states), cur)
+        });
+    }
+
+    /// Snapshots `buffer.state` on its first mutation within this submission.
+    pub(crate) fn save_buf_state(&mut self, buffer: &Dx12Buffer) {
+        if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
+            return;
+        }
+        let id = Arc::as_ptr(&buffer.state).addr();
+        self.saved_buf_states.entry(id).or_insert_with(|| {
+            let cur = *buffer.state.lock().unwrap_or_else(|e| e.into_inner());
+            (Arc::clone(&buffer.state), cur)
+        });
+    }
+
+    /// Snapshots every texture and buffer state that `build_state_preamble(cb)` will advance.
+    pub(crate) fn save_cb_states(&mut self, cb: &Dx12CommandBuffer) {
+        for rec in &cb.initial_tex_states {
+            self.save_tex_state(&rec.texture);
+        }
+        for rec in &cb.initial_buf_states {
+            self.save_buf_state(&rec.buffer);
+        }
+    }
+
+    /// Commits every overlaid init/discard outcome to the shared [`LazyInit`] trackers after
+    /// `ExecuteCommandLists` has succeeded, disarming state rollback.
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        self.saved_tex_states.clear();
+        self.saved_buf_states.clear();
+        for (_, entry) in self.entries.drain() {
+            let mips = entry.mips as usize;
+            for (idx, state) in entry.ops.into_iter().enumerate() {
+                let Some(initialized) = state else { continue };
+                let sub = Subresource { mip: (idx % mips) as u32, layer: (idx / mips) as u32 };
+                if initialized {
+                    let effects = entry
+                        .lazy
+                        .step(Event::WriteFull(SubresourceRange::single(sub.mip, sub.layer)));
+                    debug_assert!(effects.is_empty());
+                } else {
+                    entry.lazy.mark_discarded(sub);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for LazyInitShadow {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (_, (states, orig)) in self.saved_tex_states.drain() {
+            *states.lock().unwrap_or_else(|e| e.into_inner()) = orig;
+        }
+        for (_, (state, orig)) in self.saved_buf_states.drain() {
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = orig;
+        }
+    }
+}
+
+/// Number of independently tracked initialization planes for `format`:
+/// `2` for combined depth-stencil (`0` = depth, `1` = stencil), `1` otherwise.
+#[inline]
+pub(crate) fn lazy_init_plane_count(format: types::TextureFormat) -> u32 {
+    if format.has_depth_aspect() && format.has_stencil_aspect() { 2 } else { 1 }
+}
+
+#[inline]
+fn is_depth_stencil_format(format: types::TextureFormat) -> bool {
+    format.has_depth_aspect() || format.has_stencil_aspect()
+}
+
+#[inline]
+fn plane_dsv_clear_flag(format: types::TextureFormat, plane: u32) -> D3D12_CLEAR_FLAGS {
+    match (format.has_depth_aspect(), format.has_stencil_aspect(), plane) {
+        (true, _, 0) => D3D12_CLEAR_FLAG_DEPTH,
+        (true, true, 1) | (false, true, 0) => D3D12_CLEAR_FLAG_STENCIL,
+        _ => D3D12_CLEAR_FLAGS(0),
     }
 }
 
 #[inline]
-fn is_array_view(texture: &Dx12Texture, view_dim: types::TextureViewDimension, base_layer: u32) -> bool {
-    texture.array_layer_count > 1
-        || base_layer > 0
-        || matches!(
-            view_dim,
-            types::TextureViewDimension::D2Array
-                | types::TextureViewDimension::Cube
-                | types::TextureViewDimension::CubeArray
-        )
-}
-
-/// Builds a `D3D12_RENDER_TARGET_VIEW_DESC` targeting the exact mip and array/depth slice.
-pub(crate) fn build_rtv_desc(
-    texture: &Dx12Texture,
-    format: types::TextureFormat,
-    view_dim: types::TextureViewDimension,
-    base_mip: u32,
-    base_layer: u32,
-    layer_count: u32,
-) -> D3D12_RENDER_TARGET_VIEW_DESC {
-    let mut desc = D3D12_RENDER_TARGET_VIEW_DESC {
-        Format: map_texture_format(format),
-        ..Default::default()
-    };
-    let is_array = is_array_view(texture, view_dim, base_layer);
-    if texture.dimension == types::TextureDimension::D3 {
-        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-        desc.Anonymous.Texture3D = D3D12_TEX3D_RTV {
-            MipSlice: base_mip,
-            FirstWSlice: 0,
-            WSize: (texture.size.depth_or_array_layers >> base_mip).max(1),
-        };
-    } else if texture.sample_count > 1 {
-        if is_array {
-            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
-            desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_RTV {
-                FirstArraySlice: base_layer,
-                ArraySize: layer_count,
-            };
-        } else {
-            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
-        }
-    } else if is_array {
-        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-        desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV {
-            MipSlice: base_mip,
-            FirstArraySlice: base_layer,
-            ArraySize: layer_count,
-            PlaneSlice: 0,
-        };
-    } else {
-        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: base_mip, PlaneSlice: 0 };
-    }
-    desc
-}
-
-/// Builds a `D3D12_DEPTH_STENCIL_VIEW_DESC` targeting the exact mip and array slice.
-pub(crate) fn build_dsv_desc(
-    texture: &Dx12Texture,
-    format: types::TextureFormat,
-    view_dim: types::TextureViewDimension,
-    base_mip: u32,
-    base_layer: u32,
-    layer_count: u32,
-) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
-    let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
-        Format: map_texture_format(format),
-        Flags: D3D12_DSV_FLAG_NONE,
-        ..Default::default()
-    };
-    let is_array = is_array_view(texture, view_dim, base_layer);
-    if texture.sample_count > 1 {
-        if is_array {
-            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-            desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_DSV {
-                FirstArraySlice: base_layer,
-                ArraySize: layer_count,
-            };
-        } else {
-            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
-        }
-    } else if is_array {
-        desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-        desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV {
-            MipSlice: base_mip,
-            FirstArraySlice: base_layer,
-            ArraySize: layer_count,
-        };
-    } else {
-        desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-        desc.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: base_mip };
-    }
-    desc
-}
-
-#[inline]
-fn dsv_clear_flags_for_aspect(
+pub(super) fn dsv_clear_flags_for_aspect(
     format: types::TextureFormat,
     aspect: types::TextureAspect,
 ) -> D3D12_CLEAR_FLAGS {
     let mut flags = D3D12_CLEAR_FLAGS(0);
     let want_depth = matches!(aspect, types::TextureAspect::All | types::TextureAspect::DepthOnly);
     let want_stencil = matches!(aspect, types::TextureAspect::All | types::TextureAspect::StencilOnly);
-    if want_depth && (format.has_depth_aspect() || format == types::TextureFormat::Stencil8) {
+    if want_depth && format.has_depth_aspect() {
         flags |= D3D12_CLEAR_FLAG_DEPTH;
     }
     if want_stencil && format.has_stencil_aspect() {
@@ -195,337 +311,390 @@ fn dsv_clear_flags_for_aspect(
     flags
 }
 
+#[cfg(all(test, not(feature = "test-gpu-noop")))]
 #[inline]
 fn dsv_clear_flags(format: types::TextureFormat) -> D3D12_CLEAR_FLAGS {
     dsv_clear_flags_for_aspect(format, types::TextureAspect::All)
 }
 
-#[inline]
-fn to_load_kind<V>(op: types::LoadOp<V>) -> LoadKind {
-    match op {
-        types::LoadOp::Clear(_) => LoadKind::Clear,
-        types::LoadOp::Load => LoadKind::Load,
-        types::LoadOp::DontCare(_) => LoadKind::DontCare,
+fn emit_clear_direct(
+    list: &ID3D12GraphicsCommandList,
+    texture: &Dx12Texture,
+    view: &Dx12TextureView,
+    mip: u32,
+    layer: u32,
+    dsv_flags: D3D12_CLEAR_FLAGS,
+    shadow: &mut LazyInitShadow,
+) {
+    shadow.save_tex_state(texture);
+    let sub = texture.calc_subresource(mip, layer);
+    if let Some(rtv) = view.rtv() {
+        texture.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        // SAFETY: `rtv` is a live CPU descriptor on `texture` in `RENDER_TARGET` state, kept in
+        // `retained.views` by the caller until this submission's fence completes.
+        unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+    } else if let Some(dsv) = view.dsv() && dsv_flags.0 != 0 {
+        texture.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        // SAFETY: `dsv` is a live CPU descriptor on `texture` in `DEPTH_WRITE` state, kept in
+        // `retained.views` by the caller until this submission's fence completes.
+        unsafe { list.ClearDepthStencilView(dsv, dsv_flags, 0.0, 0, None) };
     }
 }
 
-#[inline]
-fn should_promote_attach(uninit: bool, load: LoadKind, store: StoreKind) -> bool {
-    let mut state = if uninit { State::new(Shape::new(1, 1)) } else { State::Initialized };
-    crate::lazy_init::step(&mut state, Event::Attach { sub: Subresource { mip: 0, layer: 0 }, load, store })
-        .into_iter()
-        .any(|e| matches!(e, Effect::PromoteLoadToClear))
+struct ClearTask<'a> {
+    texture: &'a Dx12Texture,
+    mip: u32,
+    layer: u32,
+    dsv_flags: D3D12_CLEAR_FLAGS,
+    view: Dx12TextureView,
 }
 
-/// Clears `(mip, layer)` directly on `list` when uninitialized, before a staged upload copy.
+/// Evaluates `recorded` lazy-init summaries against `shadow` + shared [`LazyInit`] at submit
+/// time, returning an optional preamble command buffer that transitions and zero-clears every
+/// still-uninitialized subresource/plane needed by the command buffer.
 ///
-/// Records the pending init entry in `local` for commit when `Dx12Queue::submit` executes `list`.
+/// Updates `shadow` with the command buffer's final init/discard states once preamble recording
+/// succeeds (including when zero clears are required). Allocates every clear view and the
+/// preamble command list before mutating any texture's `subresource_states`.
+pub(crate) fn build_lazy_init_preamble(
+    device: &ID3D12Device,
+    drain: &DrainTracker,
+    recorded: &[RecordedLazyInit],
+    shadow: &mut LazyInitShadow,
+) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
+    if recorded.is_empty() {
+        return Ok(None);
+    }
+    let mut tasks: Vec<ClearTask<'_>> = Vec::new();
+    let mut updates: Vec<(usize, u32, u32, u32, bool)> = Vec::new();
+
+    for (rec_idx, rec) in recorded.iter().enumerate() {
+        let is_ds = is_depth_stencil_format(rec.texture.format);
+        for layer in 0..rec.layers {
+            for mip in 0..rec.mips {
+                let mut need_color = false;
+                let mut dsv_flags = D3D12_CLEAR_FLAGS(0);
+                for plane in 0..rec.planes {
+                    let Some(slot) = rec.slot(mip, layer, plane) else { continue };
+                    if slot.first_use_needs_clear
+                        && shadow.is_uninit(&rec.lazy, rec.layers, mip, layer, plane)
+                    {
+                        if is_ds {
+                            dsv_flags |= plane_dsv_clear_flag(rec.texture.format, plane);
+                        } else {
+                            need_color = true;
+                        }
+                    }
+                    updates.push((rec_idx, mip, layer, plane, slot.final_init));
+                }
+                if need_color || dsv_flags.0 != 0 {
+                    let Some(view) = rec.texture.create_clear_view(mip, layer)? else {
+                        continue;
+                    };
+                    tasks.push(ClearTask { texture: &rec.texture, mip, layer, dsv_flags, view });
+                }
+            }
+        }
+    }
+
+    let preamble = if tasks.is_empty() {
+        None
+    } else {
+        // SAFETY: create direct allocator + list for submit-time lazy-init clears.
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(
+                |e| Dx12Error::from_win("CreateCommandAllocator(lazy_init_preamble)", &e),
+            )?;
+        // SAFETY: create open direct list on `allocator`.
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+                .map_err(|e| Dx12Error::from_win("CreateCommandList(lazy_init_preamble)", &e))?;
+        let mut retained = RetainedResources::default();
+        for task in tasks {
+            emit_clear_direct(&list, task.texture, &task.view, task.mip, task.layer, task.dsv_flags, shadow);
+            retained.views.push(task.view);
+            retained.textures.push(task.texture.clone());
+        }
+        let drain_marker = drain.record(&list);
+        // SAFETY: close lazy-init preamble command list prior to execution.
+        unsafe { list.Close() }
+            .map_err(|e| Dx12Error::from_win("Close(lazy_init_preamble)", &e))?;
+        Some(Dx12CommandBuffer {
+            // SAFETY: preamble allocator is exclusively owned by this command buffer.
+            allocator: Some(unsafe { SendCom::from_wrapper(allocator) }),
+            trim_state: None,
+            stats: SubmissionStats::default(),
+            // SAFETY: closed preamble command list is exclusively owned by this command buffer.
+            list: Some(unsafe { SendCom::from_wrapper(list) }),
+            drain_marker,
+            initial_tex_states: Vec::new(),
+            initial_buf_states: Vec::new(),
+            lazy_init_ops: Vec::new(),
+            retained,
+            pending_maps: Vec::new(),
+            pending_work_done: Vec::new(),
+        })
+    };
+
+    for (rec_idx, mip, layer, plane, final_init) in updates {
+        let rec = &recorded[rec_idx];
+        shadow.set(&rec.lazy, rec.mips, rec.layers, rec.planes, mip, layer, plane, final_init);
+    }
+    Ok(preamble)
+}
+
+/// Clears any uninitialized planes of `(mip, layer)` directly on `list` before a staged upload
+/// copy (called at `Dx12Queue::submit` time under `submit_lock`).
+///
+/// Updates `shadow` so later command buffers in the same submission observe the initialized state,
+/// while deferring mutation of the shared [`LazyInit`] until `ExecuteCommandLists` succeeds.
 pub(crate) fn ensure_subresource_initialized_direct(
     list: &ID3D12GraphicsCommandList,
     texture: &Dx12Texture,
     mip: u32,
     layer: u32,
-    local: &mut HashMap<usize, PendingLazyInit>,
+    shadow: &mut LazyInitShadow,
     retained: &mut RetainedResources,
 ) -> Result<(), Dx12Error> {
     let Some(lazy) = &texture.lazy_init else { return Ok(()) };
-    if local.is_empty() && !lazy.has_uninit() {
+    let layer = if texture.dimension == types::TextureDimension::D3 { 0 } else { layer };
+    if mip >= texture.mip_level_count || layer >= texture.array_layer_count {
         return Ok(());
     }
     let id = Arc::as_ptr(lazy).addr();
-    let local_val = local.get(&id).and_then(|e| e.index(mip, layer).and_then(|i| e.ops[i]));
-    let uninit = match local_val {
-        Some(initialized) => !initialized,
-        None => lazy.has_uninit() && !lazy.uninit_in(SubresourceRange::single(mip, layer)).is_empty(),
-    };
-    if !uninit {
+    if !lazy.has_uninit() && !shadow.has_entry(id) {
+        return Ok(());
+    }
+    let planes = lazy_init_plane_count(texture.format);
+    let is_ds = is_depth_stencil_format(texture.format);
+    let mut need_color = false;
+    let mut dsv_flags = D3D12_CLEAR_FLAGS(0);
+    for plane in 0..planes {
+        if shadow.is_uninit(lazy, texture.array_layer_count, mip, layer, plane) {
+            if is_ds {
+                dsv_flags |= plane_dsv_clear_flag(texture.format, plane);
+            } else {
+                need_color = true;
+            }
+        }
+    }
+    if !need_color && dsv_flags.0 == 0 {
         return Ok(());
     }
     if let Some(view) = texture.create_clear_view(mip, layer)? {
-        let sub = texture.calc_subresource(mip, layer);
-        if let Some(rtv) = view.rtv() {
-            texture.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            // SAFETY: `rtv` is a live CPU descriptor on `texture` in `RENDER_TARGET` state, kept
-            // in `retained.views` until this submission's fence completes.
-            unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
-        } else if let Some(dsv) = view.dsv() {
-            let flags = dsv_clear_flags(texture.format);
-            if flags.0 != 0 {
-                texture.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                // SAFETY: `dsv` is a live CPU descriptor on `texture` in `DEPTH_WRITE` state, kept
-                // in `retained.views` until this submission's fence completes.
-                unsafe { list.ClearDepthStencilView(dsv, flags, 0.0, 0, None) };
-            }
-        }
+        emit_clear_direct(list, texture, &view, mip, layer, dsv_flags, shadow);
         retained.views.push(view);
         retained.textures.push(texture.clone());
     }
-    record_local_state(local, lazy, texture.mip_level_count, texture.array_layer_count, mip, layer, true);
+    for plane in 0..planes {
+        shadow.set(
+            lazy,
+            texture.mip_level_count,
+            texture.array_layer_count,
+            planes,
+            mip,
+            layer,
+            plane,
+            true,
+        );
+    }
     Ok(())
 }
 
 impl Dx12CommandEncoder {
-    fn is_subresource_uninit(&self, texture: &Dx12Texture, mip: u32, layer: u32) -> bool {
-        let Some(lazy) = &texture.lazy_init else { return false };
-        let id = Arc::as_ptr(lazy).addr();
-        if let Some(entry) = self.local_lazy_init.get(&id)
-            && let Some(idx) = entry.index(mip, layer)
-            && let Some(initialized) = entry.ops[idx]
-        {
-            return !initialized;
+    fn emit_inline_clear(
+        &mut self,
+        texture: &Dx12Texture,
+        mip: u32,
+        layer: u32,
+        dsv_flags: D3D12_CLEAR_FLAGS,
+    ) -> Result<(), Dx12Error> {
+        let Some(view) = texture.create_clear_view(mip, layer)? else {
+            return Ok(());
+        };
+        let sub = texture.calc_subresource(mip, layer);
+        if let Some(rtv) = view.rtv() {
+            self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            self.retained.views.push(view);
+            self.retained.textures.push(texture.clone());
+            let list = self.ensure_list()?;
+            // SAFETY: `rtv` is retained through fence completion and transitioned to `RENDER_TARGET`.
+            unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+            self.stats.commands += 1;
+        } else if let Some(dsv) = view.dsv() && dsv_flags.0 != 0 {
+            self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            self.retained.views.push(view);
+            self.retained.textures.push(texture.clone());
+            let list = self.ensure_list()?;
+            // SAFETY: `dsv` is retained through fence completion and transitioned to `DEPTH_WRITE`.
+            unsafe { list.ClearDepthStencilView(dsv, dsv_flags, 0.0, 0, None) };
+            self.stats.commands += 1;
         }
-        if !lazy.has_uninit() {
-            return false;
-        }
-        if self.device.sync.upload_ring.is_subresource_staged_for_init(id, mip, layer) {
-            return false;
-        }
-        !lazy.uninit_in(SubresourceRange::single(mip, layer)).is_empty()
+        Ok(())
     }
 
-    pub(super) fn ensure_subresource_initialized(
+    /// Records `(plane, needs_clear, next_init)` outcomes on `(mip, layer)`.
+    ///
+    /// Never reads shared [`LazyInit`]; cross-encoder and initial uninitialized state is resolved
+    /// at submit time via [`build_lazy_init_preamble`]. Only when a plane was already discarded
+    /// earlier inside this same encoder (`final_init == false`) does a subsequent `needs_clear`
+    /// use emit an inline zero-clear before proceeding, because a submit-time preamble cannot run
+    /// between two commands inside one command list.
+    fn record_subresource_planes(
+        &mut self,
+        texture: &Dx12Texture,
+        mip: u32,
+        layer: u32,
+        plane_ops: &[(u32, bool, bool)],
+    ) -> Result<(), Dx12Error> {
+        let Some(lazy) = &texture.lazy_init else { return Ok(()) };
+        if mip >= texture.mip_level_count
+            || layer >= texture.array_layer_count
+            || plane_ops.is_empty()
+        {
+            return Ok(());
+        }
+        let id = Arc::as_ptr(lazy).addr();
+        let is_ds = is_depth_stencil_format(texture.format);
+        let mut need_color = false;
+        let mut dsv_flags = D3D12_CLEAR_FLAGS(0);
+        if let Some(entry) = self.local_lazy_init.get(&id) {
+            for &(plane, needs_clear, _) in plane_ops {
+                if needs_clear && entry.slot(mip, layer, plane).is_some_and(|s| !s.final_init) {
+                    if is_ds {
+                        dsv_flags |= plane_dsv_clear_flag(texture.format, plane);
+                    } else {
+                        need_color = true;
+                    }
+                }
+            }
+        }
+        if need_color || dsv_flags.0 != 0 {
+            self.emit_inline_clear(texture, mip, layer, dsv_flags)?;
+        }
+        let planes = lazy_init_plane_count(texture.format);
+        let entry = self
+            .local_lazy_init
+            .entry(id)
+            .or_insert_with(|| RecordedLazyInit::new(texture, lazy, planes));
+        for &(plane, needs_clear, next_init) in plane_ops {
+            entry.record(mip, layer, plane, needs_clear, next_init);
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_full_color_clear(
         &mut self,
         texture: &Dx12Texture,
         mip: u32,
         layer: u32,
     ) -> Result<(), Dx12Error> {
-        let Some(lazy) = &texture.lazy_init else { return Ok(()) };
-        if !self.is_subresource_uninit(texture, mip, layer) {
+        self.record_subresource_planes(texture, mip, layer, &[(0, false, true)])
+    }
+
+    pub(super) fn record_dsv_clear_planes(
+        &mut self,
+        texture: &Dx12Texture,
+        mip: u32,
+        layer: u32,
+        flags: D3D12_CLEAR_FLAGS,
+    ) -> Result<(), Dx12Error> {
+        let has_d = texture.format.has_depth_aspect() && (flags.0 & D3D12_CLEAR_FLAG_DEPTH.0) != 0;
+        let has_s =
+            texture.format.has_stencil_aspect() && (flags.0 & D3D12_CLEAR_FLAG_STENCIL.0) != 0;
+        let combined = texture.format.has_depth_aspect() && texture.format.has_stencil_aspect();
+        let mut buf = [(0u32, false, true); 2];
+        let mut len = 0usize;
+        if has_d {
+            buf[len] = (0, false, true);
+            len += 1;
+        }
+        if has_s {
+            buf[len] = (u32::from(combined), false, true);
+            len += 1;
+        }
+        self.record_subresource_planes(texture, mip, layer, &buf[..len])
+    }
+
+    pub(super) fn record_subresource_use(
+        &mut self,
+        texture: &Dx12Texture,
+        mip: u32,
+        layer: u32,
+    ) -> Result<(), Dx12Error> {
+        if texture.lazy_init.is_none() {
             return Ok(());
         }
-        if let Some(view) = texture.create_clear_view(mip, layer)? {
-            let sub = texture.calc_subresource(mip, layer);
-            if let Some(rtv) = view.rtv() {
-                self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                self.retained.views.push(view);
-                self.retained.textures.push(texture.clone());
-                let list = self.ensure_list()?;
-                // SAFETY: `rtv` is retained through fence completion and transitioned to `RENDER_TARGET`.
-                unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
-                self.stats.commands += 1;
-            } else if let Some(dsv) = view.dsv() {
-                let flags = dsv_clear_flags(texture.format);
-                if flags.0 != 0 {
-                    self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                    self.retained.views.push(view);
-                    self.retained.textures.push(texture.clone());
-                    let list = self.ensure_list()?;
-                    // SAFETY: `dsv` is retained through fence completion and transitioned to `DEPTH_WRITE`.
-                    unsafe { list.ClearDepthStencilView(dsv, flags, 0.0, 0, None) };
-                    self.stats.commands += 1;
-                }
+        let layer = if texture.dimension == types::TextureDimension::D3 { 0 } else { layer };
+        if lazy_init_plane_count(texture.format) == 2 {
+            self.record_subresource_planes(texture, mip, layer, &[(0, true, true), (1, true, true)])
+        } else {
+            self.record_subresource_planes(texture, mip, layer, &[(0, true, true)])
+        }
+    }
+
+    pub(super) fn record_view_use(&mut self, view: &Dx12TextureView) -> Result<(), Dx12Error> {
+        if view.texture.lazy_init.is_none() {
+            return Ok(());
+        }
+        let mips = view_mip_range(view);
+        for layer in view_layer_range(view) {
+            for mip in mips.clone() {
+                self.record_subresource_use(&view.texture, mip, layer)?;
             }
         }
-        record_local_state(
-            &mut self.local_lazy_init,
-            lazy,
-            texture.mip_level_count,
-            texture.array_layer_count,
-            mip,
-            layer,
-            true,
-        );
         Ok(())
     }
 
-    pub(super) fn ensure_view_initialized(&mut self, view: &Dx12TextureView) -> Result<(), Dx12Error> {
-        let Some(lazy) = &view.texture.lazy_init else { return Ok(()) };
-        if self.local_lazy_init.is_empty() && !lazy.has_uninit() {
-            return Ok(());
-        }
-        for layer in view.base_layer..view.base_layer.saturating_add(view.layer_count) {
-            for mip in view.base_mip..view.base_mip.saturating_add(view.mip_count) {
-                self.ensure_subresource_initialized(&view.texture, mip, layer)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn resolve_color_attachment_lazy_init(
+    pub(super) fn record_color_attachment_use(
         &mut self,
         view: &Dx12TextureView,
         ops: types::Operations<types::Color>,
-    ) -> types::LoadOp<types::Color> {
-        let Some(lazy) = &view.texture.lazy_init else { return ops.load };
-        let next_init = ops.store == types::StoreOp::Store;
-        if next_init && self.local_lazy_init.is_empty() && !lazy.has_uninit() {
-            return ops.load;
+    ) -> Result<(), Dx12Error> {
+        if view.texture.lazy_init.is_none() {
+            return Ok(());
         }
-        let load_kind = to_load_kind(ops.load);
-        let store_kind = if next_init { StoreKind::Store } else { StoreKind::Discard };
-        let mut promote = false;
-        for layer in view.base_layer..view.base_layer.saturating_add(view.layer_count) {
-            let uninit = self.is_subresource_uninit(&view.texture, view.base_mip, layer);
-            promote |= should_promote_attach(uninit, load_kind, store_kind);
-            record_local_state(
-                &mut self.local_lazy_init,
-                lazy,
-                view.texture.mip_level_count,
-                view.texture.array_layer_count,
+        let needs_clear = !matches!(ops.load, types::LoadOp::Clear(_));
+        let next_init = ops.store == types::StoreOp::Store;
+        for layer in view_layer_range(view) {
+            self.record_subresource_planes(
+                &view.texture,
                 view.base_mip,
                 layer,
-                next_init,
-            );
+                &[(0, needs_clear, next_init)],
+            )?;
         }
-        if promote { types::LoadOp::Clear(types::Color::TRANSPARENT) } else { ops.load }
+        Ok(())
     }
 
-    pub(super) fn resolve_depth_stencil_lazy_init(
+    pub(super) fn record_depth_stencil_use(
         &mut self,
         view: &Dx12TextureView,
         depth_ops: Option<types::Operations<f32>>,
         stencil_ops: Option<types::Operations<u32>>,
-    ) -> (Option<types::Operations<f32>>, Option<types::Operations<u32>>) {
-        let Some(lazy) = &view.texture.lazy_init else { return (depth_ops, stencil_ops) };
-        let has_depth = view.texture.format.has_depth_aspect()
-            || view.texture.format == types::TextureFormat::Stencil8;
-        let has_stencil = view.texture.format.has_stencil_aspect();
-        let next_init = (!has_depth || depth_ops.is_none_or(|o| o.store == types::StoreOp::Store))
-            && (!has_stencil || stencil_ops.is_none_or(|o| o.store == types::StoreOp::Store));
-        if next_init && self.local_lazy_init.is_empty() && !lazy.has_uninit() {
-            return (depth_ops, stencil_ops);
-        }
-        let store_kind = if next_init { StoreKind::Store } else { StoreKind::Discard };
-        let mut promote_depth = false;
-        let mut promote_stencil = false;
-        for layer in view.base_layer..view.base_layer.saturating_add(view.layer_count) {
-            let uninit = self.is_subresource_uninit(&view.texture, view.base_mip, layer);
-            if has_depth {
-                let load = depth_ops.map_or(LoadKind::Load, |o| to_load_kind(o.load));
-                promote_depth |= should_promote_attach(uninit, load, store_kind);
-            }
-            if has_stencil {
-                let load = stencil_ops.map_or(LoadKind::Load, |o| to_load_kind(o.load));
-                promote_stencil |= should_promote_attach(uninit, load, store_kind);
-            }
-            record_local_state(
-                &mut self.local_lazy_init,
-                lazy,
-                view.texture.mip_level_count,
-                view.texture.array_layer_count,
-                view.base_mip,
-                layer,
-                next_init,
-            );
-        }
-        let out_depth = if promote_depth {
-            Some(types::Operations {
-                load: types::LoadOp::Clear(0.0),
-                store: depth_ops.map_or(types::StoreOp::Store, |o| o.store),
-            })
-        } else {
-            depth_ops
-        };
-        let out_stencil = if promote_stencil {
-            Some(types::Operations {
-                load: types::LoadOp::Clear(0),
-                store: stencil_ops.map_or(types::StoreOp::Store, |o| o.store),
-            })
-        } else {
-            stencil_ops
-        };
-        (out_depth, out_stencil)
-    }
-
-    /// Zero-fills a subrange of `buffer` via the device upload ring.
-    pub fn clear_buffer(
-        &mut self,
-        buffer: &Dx12Buffer,
-        offset: u64,
-        size: Option<u64>,
     ) -> Result<(), Dx12Error> {
-        let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
-        if len == 0 {
+        if view.texture.lazy_init.is_none() {
             return Ok(());
         }
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| Dx12Error::InvalidArgument("clear_buffer range overflow".into()))?;
-        if end > buffer.size() {
-            return Err(Dx12Error::InvalidArgument("clear_buffer range out of bounds".into()));
+        let has_d = view.texture.format.has_depth_aspect();
+        let has_s = view.texture.format.has_stencil_aspect();
+        let mut buf = [(0u32, false, false); 2];
+        let mut len = 0usize;
+        if has_d {
+            let needs_clear = depth_ops.is_none_or(|o| !matches!(o.load, types::LoadOp::Clear(_)));
+            let next_init = depth_ops.is_none_or(|o| o.store == types::StoreOp::Store);
+            buf[len] = (0, needs_clear, next_init);
+            len += 1;
         }
-        let mut slice = self
-            .device
-            .sync
-            .upload_ring
-            .alloc_upload_slice(&self.device.raw, len, 4)?;
-        slice.as_mut_slice().fill(0);
-        let src_res = slice.upload_ref.resource.clone();
-        let src_offset = slice.upload_ref.offset;
-        // Retain `slice` (keeping its upload slab lease pinned) until GPU fence completion.
-        self.retained.upload_slices.push(slice);
-        self.queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.retained.buffers.push(buffer.clone());
-        let list = self.ensure_list()?;
-        // SAFETY: validated zero-filled upload slice retained through submit completion.
-        unsafe {
-            list.CopyBufferRegion(&buffer.resource, offset, &src_res, src_offset, len);
+        if has_s {
+            let needs_clear =
+                stencil_ops.is_none_or(|o| !matches!(o.load, types::LoadOp::Clear(_)));
+            let next_init = stencil_ops.is_none_or(|o| o.store == types::StoreOp::Store);
+            buf[len] = (u32::from(has_d), needs_clear, next_init);
+            len += 1;
         }
-        self.stats.commands += 1;
-        Ok(())
-    }
-
-    /// Zero-clears subresources of `texture` (RTV/DSV clear when supported), targeting each
-    /// exact `(mip, layer)` slice.
-    pub fn clear_texture(
-        &mut self,
-        texture: &Dx12Texture,
-        range: &types::ImageSubresourceRange,
-    ) -> Result<(), Dx12Error> {
-        let raw_mips = range.mip_range(texture.mip_level_count);
-        let raw_layers = range.layer_range(texture.array_layer_count);
-        let mips = raw_mips.start..raw_mips.end.min(texture.mip_level_count);
-        let layers = raw_layers.start..raw_layers.end.min(texture.array_layer_count);
-        for layer in layers {
-            for mip in mips.clone() {
-                if let Ok(Some(view)) = texture.create_clear_view(mip, layer) {
-                    if let Some(rtv) = view.rtv() {
-                        self.queue_texture_view(&view, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                        self.retained.views.push(view);
-                        self.retained.textures.push(texture.clone());
-                        let list = self.ensure_list()?;
-                        // SAFETY: valid RTV handle in `RENDER_TARGET` state.
-                        unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
-                        self.stats.commands += 1;
-                        if let Some(lazy) = &texture.lazy_init {
-                            record_local_state(
-                                &mut self.local_lazy_init,
-                                lazy,
-                                texture.mip_level_count,
-                                texture.array_layer_count,
-                                mip,
-                                layer,
-                                true,
-                            );
-                        }
-                    } else if let Some(dsv) = view.dsv() {
-                        let flags = dsv_clear_flags_for_aspect(texture.format, range.aspect);
-                        if flags.0 != 0 {
-                            self.queue_texture_view(&view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                            self.retained.views.push(view);
-                            self.retained.textures.push(texture.clone());
-                            let list = self.ensure_list()?;
-                            // SAFETY: valid DSV handle in `DEPTH_WRITE` state.
-                            unsafe { list.ClearDepthStencilView(dsv, flags, 0.0, 0, None) };
-                            self.stats.commands += 1;
-                            let all_flags = dsv_clear_flags(texture.format);
-                            if (flags.0 & all_flags.0) == all_flags.0
-                                && let Some(lazy) = &texture.lazy_init
-                            {
-                                record_local_state(
-                                    &mut self.local_lazy_init,
-                                    lazy,
-                                    texture.mip_level_count,
-                                    texture.array_layer_count,
-                                    mip,
-                                    layer,
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+        for layer in view_layer_range(view) {
+            self.record_subresource_planes(&view.texture, view.base_mip, layer, &buf[..len])?;
         }
         Ok(())
     }

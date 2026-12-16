@@ -12,7 +12,7 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
-use crate::dx12::command::{build_dsv_desc, build_rtv_desc};
+use crate::dx12::command::{build_dsv_desc, build_rtv_desc, lazy_init_plane_count};
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, SamplerDescKey};
 use crate::dx12::readback::{ActiveMapLeases, BufferMapState};
 use crate::dx12::sync::Dx12SyncState;
@@ -344,8 +344,9 @@ impl Dx12Texture {
         )?;
         set_debug_name(&resource, desc.label);
         let sub_count = (mips as usize) * (array_layers as usize);
-        let lazy_init = (class == HeapClass::RtDsTextures)
-            .then(|| Arc::new(LazyInit::new(mips, array_layers)));
+        let lazy_init = (class == HeapClass::RtDsTextures).then(|| {
+            Arc::new(LazyInit::new(mips, array_layers.saturating_mul(lazy_init_plane_count(desc.format))))
+        });
         Ok(Self {
             resource,
             size: desc.size,

@@ -19,7 +19,29 @@ use crate::dx12::upload::{Dx12Buffer, Dx12Texture};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
-pub(crate) type ResolveEntry = (Dx12Texture, u32, Dx12Texture, u32, DXGI_FORMAT);
+pub(crate) struct ResolveEntry {
+    pub(crate) src: Dx12Texture,
+    pub(crate) src_mip: u32,
+    pub(crate) src_base_layer: u32,
+    pub(crate) dst: Dx12Texture,
+    pub(crate) dst_mip: u32,
+    pub(crate) dst_base_layer: u32,
+    pub(crate) layer_count: u32,
+    pub(crate) format: DXGI_FORMAT,
+}
+
+fn report_pass_error(hub: &crate::error_hub::ErrorHub, err: &Dx12Error) {
+    match err {
+        Dx12Error::OutOfMemory(msg) => hub.report_oom(msg.clone()),
+        Dx12Error::InvalidArgument(msg) => hub.report_validation(msg.clone()),
+        Dx12Error::DeviceLost(msg) => {
+            hub.mark_lost_now(types::DeviceLostReason::Unknown, msg.clone());
+        }
+        Dx12Error::MissingLibrary(_) | Dx12Error::HResult { .. } => {
+            hub.report_internal(err.to_string());
+        }
+    }
+}
 
 fn validate_indirect_range(buffer: &Dx12Buffer, offset: u64, stride: u32) -> Result<(), Dx12Error> {
     if offset % 4 != 0 {
@@ -70,17 +92,18 @@ impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_>
         self.encoder.stats.commands += 1;
     }
 
-    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) {
+    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) -> Result<(), Dx12Error> {
+        for (tv, _) in group.views_to_bind.iter() {
+            self.encoder.record_view_use(tv)?;
+        }
         self.encoder.retained.bind_groups.push(group.clone());
         for (buf, state) in group.buffers_to_bind.iter() {
             self.encoder.queue_buffer_transition(buf, *state);
         }
         for (tv, state) in group.views_to_bind.iter() {
-            if let Err(err) = self.encoder.ensure_view_initialized(tv) {
-                self.encoder.device.error_hub.report_validation(err.to_string());
-            }
             self.encoder.queue_texture_view(tv, *state);
         }
+        Ok(())
     }
 
     fn flush_barriers(&mut self) {
@@ -166,7 +189,10 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
         self.encoder.stats.commands += 1;
     }
 
-    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) {
+    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) -> Result<(), Dx12Error> {
+        for (tv, _) in group.views_to_bind.iter() {
+            self.encoder.record_view_use(tv)?;
+        }
         self.encoder.retained.bind_groups.push(group.clone());
         for (buf, state) in group.buffers_to_bind.iter() {
             self.encoder.queue_buffer_transition(buf, *state);
@@ -177,9 +203,6 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
             }
         }
         for (tv, state) in group.views_to_bind.iter() {
-            if let Err(err) = self.encoder.ensure_view_initialized(tv) {
-                self.encoder.device.error_hub.report_validation(err.to_string());
-            }
             self.encoder.queue_texture_view(tv, *state);
             if *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                 && !self.uav_resources.contains(&tv.texture.resource)
@@ -187,6 +210,7 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
                 self.uav_resources.push(tv.texture.resource.clone());
             }
         }
+        Ok(())
     }
 
     fn flush_barriers(&mut self) {
@@ -357,7 +381,7 @@ impl<'a> Dx12RenderPass<'a> {
 
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         if let Err(err) = self.flush_before_draw([vertices.start, instances.start, 0]) {
-            self.encoder.device.error_hub.report_validation(err.to_string());
+            report_pass_error(&self.encoder.device.error_hub, &err);
             return;
         }
         // SAFETY: draw call on open command list after validated deferred state flush.
@@ -374,7 +398,7 @@ impl<'a> Dx12RenderPass<'a> {
 
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
         if let Err(err) = self.flush_before_draw([base_vertex as u32, instances.start, 0]) {
-            self.encoder.device.error_hub.report_validation(err.to_string());
+            report_pass_error(&self.encoder.device.error_hub, &err);
             return;
         }
         // SAFETY: indexed draw call on open command list after validated deferred state flush.
@@ -430,18 +454,33 @@ impl Drop for Dx12RenderPass<'_> {
             return;
         }
         let resolves = std::mem::take(&mut self.resolves);
-        for (src, src_mip, dst, dst_mip, fmt) in resolves {
-            let src_sub = src.calc_subresource(src_mip, 0);
-            let dst_sub = dst.calc_subresource(dst_mip, 0);
-            self.encoder
-                .queue_texture_subresource(&src, src_sub, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
-            self.encoder
-                .queue_texture_subresource(&dst, dst_sub, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        for entry in resolves {
+            let src_max = entry.src.array_layer_count.saturating_sub(entry.src_base_layer);
+            let dst_max = entry.dst.array_layer_count.saturating_sub(entry.dst_base_layer);
+            let count = entry.layer_count.min(src_max).min(dst_max);
+            for i in 0..count {
+                let src_sub = entry.src.calc_subresource(entry.src_mip, entry.src_base_layer + i);
+                let dst_sub = entry.dst.calc_subresource(entry.dst_mip, entry.dst_base_layer + i);
+                self.encoder
+                    .queue_texture_subresource(&entry.src, src_sub, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+                self.encoder
+                    .queue_texture_subresource(&entry.dst, dst_sub, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+            }
             self.encoder.flush_pending_barriers();
             if let Some(list) = self.encoder.list.as_ref() {
-                // SAFETY: resolving MSAA `src` into single-sample `dst` in resolve states.
-                unsafe {
-                    list.ResolveSubresource(&dst.resource, dst_sub, &src.resource, src_sub, fmt);
+                for i in 0..count {
+                    let src_sub = entry.src.calc_subresource(entry.src_mip, entry.src_base_layer + i);
+                    let dst_sub = entry.dst.calc_subresource(entry.dst_mip, entry.dst_base_layer + i);
+                    // SAFETY: resolving MSAA `src` slice into single-sample `dst` slice in resolve states.
+                    unsafe {
+                        list.ResolveSubresource(
+                            &entry.dst.resource,
+                            dst_sub,
+                            &entry.src.resource,
+                            src_sub,
+                            entry.format,
+                        );
+                    }
                 }
             }
         }
@@ -537,7 +576,7 @@ impl<'a> Dx12ComputePass<'a> {
         }
         self.emit_inter_dispatch_uav_barriers();
         if let Err(err) = self.flush_before_dispatch([x, y, z]) {
-            self.encoder.device.error_hub.report_validation(err.to_string());
+            report_pass_error(&self.encoder.device.error_hub, &err);
             return;
         }
         // SAFETY: compute dispatch on open command list after validated deferred state flush.

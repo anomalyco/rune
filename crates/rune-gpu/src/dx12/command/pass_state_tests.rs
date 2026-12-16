@@ -86,7 +86,10 @@ impl RootCommandSink<MockPipeline, MockGroup> for RecordingSink {
     fn set_root_signature(&mut self, pipeline: &MockPipeline) { self.cmds.push(Cmd::RootSig(pipeline.sig)); }
     fn set_pipeline_state(&mut self, pipeline: &MockPipeline) { self.cmds.push(Cmd::Pso(pipeline.pso)); }
     fn set_sampler_heap(&mut self, root_index: u32) { self.cmds.push(Cmd::SamplerHeap(root_index)); }
-    fn prepare_bind_group(&mut self, group: &MockGroup) { self.cmds.push(Cmd::Prepare(group.id)); }
+    fn prepare_bind_group(&mut self, group: &MockGroup) -> Result<(), crate::dx12::Dx12Error> {
+        self.cmds.push(Cmd::Prepare(group.id));
+        Ok(())
+    }
     fn flush_barriers(&mut self) { self.cmds.push(Cmd::FlushBarriers); }
     fn set_descriptor_table(&mut self, root_index: u32, gpu_ptr: u64) { self.cmds.push(Cmd::Table(root_index, gpu_ptr)); }
     fn set_root_cbv(&mut self, root_index: u32, gpu_va: u64) { self.cmds.push(Cmd::Cbv(root_index, gpu_va)); }

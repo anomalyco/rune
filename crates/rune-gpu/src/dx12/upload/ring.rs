@@ -4,16 +4,16 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, SendCom};
 
 use super::resource::{Dx12Buffer, Dx12Texture};
-use crate::dx12::command::{PendingLazyInit, RetainedResources, ensure_subresource_initialized_direct};
+use crate::dx12::command::{LazyInitShadow, RetainedResources, ensure_subresource_initialized_direct};
 use crate::dx12::readback::BufferMapState;
 use crate::dx12::sync::{DrainTracker, ensure_buffer_submittable};
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily, map_texture_format};
@@ -234,7 +234,6 @@ struct UploadRingInner {
     in_flight: VecDeque<UploadSlab>,
     recycled: Vec<UploadSlab>,
     staged: Vec<StagedCopy>,
-    staged_tex_inits: HashSet<(usize, u32, u32)>,
     total_map_calls: u64,
     total_uploads: u64,
 }
@@ -242,7 +241,6 @@ struct UploadRingInner {
 /// Persistently mapped `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64` serial.
 pub struct UploadRing {
     inner: Mutex<UploadRingInner>,
-    has_staged_tex_inits: AtomicBool,
 }
 
 impl UploadRing {
@@ -253,26 +251,10 @@ impl UploadRing {
                 in_flight: VecDeque::new(),
                 recycled: Vec::new(),
                 staged: Vec::new(),
-                staged_tex_inits: HashSet::new(),
                 total_map_calls: 0,
                 total_uploads: 0,
             }),
-            has_staged_tex_inits: AtomicBool::new(false),
         })
-    }
-
-    /// Returns `true` when a queued `write_texture` will lazy-clear and populate `(mip, layer)`
-    /// ahead of the next submission's user command buffers.
-    #[inline]
-    pub(crate) fn is_subresource_staged_for_init(&self, lazy_id: usize, mip: u32, layer: u32) -> bool {
-        if !self.has_staged_tex_inits.load(Ordering::Acquire) {
-            return false;
-        }
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .staged_tex_inits
-            .contains(&(lazy_id, mip, layer))
     }
 
     pub(crate) fn alloc_upload_slice(
@@ -511,19 +493,11 @@ impl UploadRing {
                 slice[d_off..d_off + copy_len].copy_from_slice(&data[s_off..s_end]);
             }
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lazy) = &dst.lazy_init && lazy.has_uninit() {
-            let id = Arc::as_ptr(lazy).addr();
-            if dst.dimension == types::TextureDimension::D3 {
-                guard.staged_tex_inits.insert((id, mip_level, 0));
-            } else {
-                for layer_idx in 0..size.depth_or_array_layers {
-                    guard.staged_tex_inits.insert((id, mip_level, origin.z + layer_idx));
-                }
-            }
-            self.has_staged_tex_inits.store(true, Ordering::Release);
-        }
-        guard.staged.push(StagedCopy::Texture {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .staged
+            .push(StagedCopy::Texture {
             slice,
             dst: dst.clone(),
             mip_level,
@@ -541,14 +515,13 @@ impl UploadRing {
         &self,
         device: &ID3D12Device,
         drain: &DrainTracker,
+        lazy_shadow: &mut LazyInitShadow,
     ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
         let copies: Vec<StagedCopy> = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.staged.is_empty() {
                 return Ok(None);
             }
-            guard.staged_tex_inits.clear();
-            self.has_staged_tex_inits.store(false, Ordering::Release);
             std::mem::take(&mut guard.staged)
         };
         // SAFETY: create a direct allocator + command list for this upload batch.
@@ -561,7 +534,7 @@ impl UploadRing {
                 .map_err(|e| Dx12Error::from_win("CreateCommandList(upload)", &e))?;
 
         let mut retained = RetainedResources::default();
-        let mut local_lazy_init: HashMap<usize, PendingLazyInit> = HashMap::new();
+        let record_res = (|| -> Result<(), Dx12Error> {
         for copy in copies {
             match copy {
                 StagedCopy::Buffer {
@@ -570,6 +543,7 @@ impl UploadRing {
                     dst_offset,
                     size,
                 } => {
+                    lazy_shadow.save_buf_state(&dst);
                     dst.transition_on(&list, D3D12_RESOURCE_STATE_COPY_DEST);
                     let src = &slice.upload_ref.resource;
                     let src_offset = slice.upload_ref.offset;
@@ -596,9 +570,10 @@ impl UploadRing {
                             &dst,
                             mip_level,
                             0,
-                            &mut local_lazy_init,
+                            lazy_shadow,
                             &mut retained,
                         )?;
+                        lazy_shadow.save_tex_state(&dst);
                         let sub = dst.calc_subresource(mip_level, 0);
                         dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                         let src_loc = D3D12_TEXTURE_COPY_LOCATION {
@@ -630,16 +605,22 @@ impl UploadRing {
                         }
                     } else {
                         let slice_bytes = u64::from(row_pitch) * u64::from(rows_per_slice);
-                        for layer_idx in 0..size.depth_or_array_layers {
+                        let end_layer = origin
+                            .z
+                            .saturating_add(size.depth_or_array_layers)
+                            .min(dst.array_layer_count);
+                        for layer in origin.z..end_layer {
+                            let layer_idx = layer - origin.z;
                             ensure_subresource_initialized_direct(
                                 &list,
                                 &dst,
                                 mip_level,
-                                origin.z + layer_idx,
-                                &mut local_lazy_init,
+                                layer,
+                                lazy_shadow,
                                 &mut retained,
                             )?;
-                            let sub = dst.calc_subresource(mip_level, origin.z + layer_idx);
+                            lazy_shadow.save_tex_state(&dst);
+                            let sub = dst.calc_subresource(mip_level, layer);
                             dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                             let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                                 // SAFETY: `src` is pinned by `slice` in `retained.upload_slices`.
@@ -675,6 +656,13 @@ impl UploadRing {
                 }
             }
         }
+        Ok(())
+        })();
+        if let Err(err) = record_res {
+            // SAFETY: close the open upload command list before dropping list then allocator.
+            unsafe { list.Close() }.ok();
+            return Err(err);
+        }
         let drain_marker = drain.record(&list);
         // SAFETY: closing open upload command list prior to submission.
         unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("Close(upload)", &e))?;
@@ -688,7 +676,7 @@ impl UploadRing {
             drain_marker,
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
-            pending_lazy_init: local_lazy_init.into_values().collect(),
+            lazy_init_ops: Vec::new(),
             retained,
             pending_maps: Vec::new(),
             pending_work_done: Vec::new(),

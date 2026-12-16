@@ -17,7 +17,7 @@ use crate::win_com::{DxWrapper, SendCom};
 
 use crate::dx12::command::{
     AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, Dx12CommandBuffer,
-    RetainedResources, SubmissionStats,
+    LazyInitShadow, RetainedResources, SubmissionStats, build_lazy_init_preamble,
 };
 use crate::dx12::device::Dx12Device;
 use crate::dx12::readback::BufferMapState;
@@ -447,7 +447,7 @@ impl Dx12SyncState {
             drain_marker,
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
-            pending_lazy_init: Vec::new(),
+            lazy_init_ops: Vec::new(),
             retained,
             pending_maps: Vec::new(),
             pending_work_done: Vec::new(),
@@ -637,15 +637,27 @@ impl Dx12Queue {
             for buf in self.sync.upload_ring.staged_buffer_destinations() {
                 ensure_buffer_submittable(&buf, upcoming_serial)?;
             }
-            let mut submitted_buffers = Vec::with_capacity(user_buffers.len() + 2);
-            if let Some(up) = self
-                .sync
-                .upload_ring
-                .flush_staged_copies(&self.sync.device, &self.sync.drain)?
-            {
+            let mut submitted_buffers = Vec::with_capacity(user_buffers.len() * 2 + 2);
+            let mut lazy_shadow = LazyInitShadow::default();
+            if let Some(up) = self.sync.upload_ring.flush_staged_copies(
+                &self.sync.device,
+                &self.sync.drain,
+                &mut lazy_shadow,
+            )? {
                 submitted_buffers.push(up);
             }
             for cb in user_buffers {
+                if cb.list.is_some()
+                    && let Some(init_cb) = build_lazy_init_preamble(
+                        &self.sync.device,
+                        &self.sync.drain,
+                        &cb.lazy_init_ops,
+                        &mut lazy_shadow,
+                    )?
+                {
+                    submitted_buffers.push(init_cb);
+                }
+                lazy_shadow.save_cb_states(&cb);
                 if let Some(preamble) = self.sync.build_state_preamble(&cb)? {
                     submitted_buffers.push(preamble);
                 }
@@ -690,13 +702,7 @@ impl Dx12Queue {
                 }
             }
 
-            for cb in &mut submitted_buffers {
-                if cb.list.is_some() {
-                    for pending in cb.pending_lazy_init.drain(..) {
-                        pending.commit();
-                    }
-                }
-            }
+            lazy_shadow.commit();
 
             let serial = self.sync.fence.next_serial();
             for cb in &submitted_buffers {
