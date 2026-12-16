@@ -131,9 +131,9 @@ pub fn partition_bounds(
         return base_lo..base_lo;
     }
     let i = index.clamp(base_lo, base_hi.saturating_sub(1));
-    let has_barrier = |j: usize| barriers.get(j).copied().unwrap_or(false);
-    let lo = (base_lo..=i).rfind(|&j| has_barrier(j)).unwrap_or(base_lo);
-    let hi = ((i + 1)..base_hi).find(|&j| has_barrier(j)).unwrap_or(base_hi);
+    let next = i + 1;
+    let lo = (base_lo..next.min(barriers.len())).rfind(|&j| barriers[j]).unwrap_or(base_lo);
+    let hi = (next..base_hi.min(barriers.len())).find(|&j| barriers[j]).unwrap_or(base_hi);
     lo..hi
 }
 

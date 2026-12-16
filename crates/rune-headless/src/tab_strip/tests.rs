@@ -341,6 +341,17 @@ fn tab_strip_reorder_and_width_guards_handle_empty_and_extreme_inputs() {
     assert_eq!(partition_bounds(2, 3, 3, false, &[]), 3..3);
     assert_eq!(partition_bounds(10, 3, 5, false, &[]), 3..3);
 
+    // Empty or short `barriers` slices bound both scans to `barriers.len()` instead of `count`.
+    assert_eq!(partition_bounds(0, usize::MAX, 0, false, &[]), 0..usize::MAX);
+    assert_eq!(partition_bounds(usize::MAX - 1, usize::MAX, 0, false, &[]), 0..usize::MAX);
+    let barriers = [false, true, false];
+    assert_eq!(partition_bounds(0, usize::MAX, 0, false, &barriers), 0..1);
+    assert_eq!(partition_bounds(usize::MAX - 1, usize::MAX, 0, false, &barriers), 1..usize::MAX);
+    assert_eq!(partition_bounds(10, usize::MAX, 10, false, &barriers), 10..usize::MAX);
+    let trailing = [false, false, true];
+    assert_eq!(partition_bounds(0, usize::MAX, 0, false, &trailing), 0..2);
+    assert_eq!(partition_bounds(usize::MAX - 1, usize::MAX, 0, false, &trailing), 2..usize::MAX);
+
     // Negative and non-finite pitches are treated as 0.0; NaN travel stays at `(index, 0.0)`.
     let pitches = [-40.0, f32::NAN, 80.0, f32::INFINITY, 100.0, f32::NEG_INFINITY];
     assert_eq!(lane_delta_bounds(&pitches, 2, 0, pitches.len()), (0.0, 100.0));
