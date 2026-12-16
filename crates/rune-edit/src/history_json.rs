@@ -1,6 +1,6 @@
-//! JSON serialization and validation for [`TextEdit`] undo/redo history (`history_json` /
-//! `restore_history_json`). Version 2 stores each step's text diff and metadata; version 1
-//! stored full document snapshots and is still accepted on restore.
+//! JSON serialization and validation for [`TextEdit`] undo/redo history (`history_json`,
+//! `restore_history_json`, `restore_history_json_str`). Version 2 stores each step's text diff
+//! and metadata; version 1 stored full document snapshots and is still accepted on restore.
 
 use serde_json::{Value, json};
 
@@ -127,6 +127,15 @@ impl TextEdit {
         h.trim();
         self.history = Arc::new(h);
         true
+    }
+
+    /// Parses `json` and restores it with [`TextEdit::restore_history_json`]. Returns `false`
+    /// without altering the field's history when `json` is not valid JSON or is rejected by
+    /// [`TextEdit::restore_history_json`].
+    pub fn restore_history_json_str(&mut self, json: &str) -> bool {
+        serde_json::from_str::<Value>(json)
+            .ok()
+            .is_some_and(|v| self.restore_history_json(&v))
     }
 }
 
@@ -325,4 +334,37 @@ fn snapshot_from(v: &Value) -> Option<Snapshot> {
     let text = v["t"].as_str()?.to_owned();
     let (m, k_len) = meta_from(v)?;
     meta_holds(&m, k_len, &text).then(|| Snapshot::from_text_and_meta(Arc::new(Wiped(text)), m))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::TextEdit;
+
+    #[test]
+    fn restore_history_json_str_round_trips_and_rejects_invalid_json() {
+        let mut source = TextEdit::new("hello");
+        source.set_caret(source.text.len());
+        source.insert(" world");
+        let json = source
+            .history_json(8, 1 << 20)
+            .expect("history json")
+            .to_string();
+
+        let mut restored = TextEdit::new("hello world");
+        assert!(!restored.restore_history_json_str(""));
+        assert!(!restored.restore_history_json_str("{not json"));
+        assert!(!restored.restore_history_json_str("{}"));
+        assert_eq!(restored.history_len(), (0, 0));
+
+        assert!(restored.restore_history_json_str(&json));
+        assert_eq!(restored.history_len(), (1, 0));
+
+        assert!(!restored.restore_history_json_str("{bad"));
+        assert_eq!(restored.history_len(), (1, 0));
+
+        restored.undo();
+        assert_eq!(restored.text, "hello");
+        restored.redo();
+        assert_eq!(restored.text, "hello world");
+    }
 }
