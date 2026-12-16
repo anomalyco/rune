@@ -129,6 +129,10 @@ impl TextFlow<'_> {
         let mut line_tops: Vec<f64> = Vec::new();
         if a >= b { return out; }
         for p in pl.paragraph_window(a, b) {
+            if !p.shaped && !p.is_blank() {
+                super::waiting::push_range_boxes(pl, &p, a, b, &mut out, &mut line_tops);
+                continue;
+            }
             let (y, base_line) = (p.y as f64, pl.paragraph_line_offset(p.index));
             let mut boxes = p.clip(a, b).map_or_else(Vec::new, |(sa, sb)| range_boxes(p.layout, sa, sb, pill_boxes));
             self.push_newline_box(pl, &p, a, b, &mut boxes);
@@ -221,7 +225,9 @@ impl TextFlow<'_> {
             }
             TextFlow::Paragraphs(pl) => {
                 for p in pl.paragraph_window(a, b) {
-                    if let Some((sa, sb)) = p.clip(a, b) {
+                    if !p.shaped && !p.is_blank() {
+                        super::waiting::push_inline_boxes(pl, &p, a, b, &mut out);
+                    } else if let Some((sa, sb)) = p.clip(a, b) {
                         piece_boxes(p.layout, sa, sb, p.x as f64, p.y as f64, &mut out);
                     }
                 }
@@ -301,14 +307,17 @@ impl TextFlow<'_> {
                 if lo >= hi {
                     return None;
                 }
-                let para_span = |k: usize| -> (f32, f32) {
+                let para_span = |k: usize| -> Option<(f32, f32)> {
                     let q = pl.paragraph(k).expect("k < len");
-                    if !q.is_shaped() || q.is_blank() {
-                        return (q.y, q.y + q.height);
+                    if q.is_blank() {
+                        return Some((q.y, q.y + q.height));
                     }
                     let piece = pl.piece_of(k);
+                    if !q.is_shaped() {
+                        return super::waiting::line_span(pl, &piece, start, end);
+                    }
                     let Some((sa, sb)) = piece.clip(start, end) else {
-                        return (q.y, q.y + q.height);
+                        return Some((q.y, q.y + q.height));
                     };
                     let mut span: Option<(f32, f32)> = None;
                     for line in piece.layout.lines() {
@@ -321,13 +330,17 @@ impl TextFlow<'_> {
                             });
                         }
                     }
-                    match span {
+                    Some(match span {
                         Some((t, b)) => (q.y + t, q.y + b),
                         None => (q.y, q.y + q.height),
-                    }
+                    })
                 };
-                let (top, bot0) = para_span(lo);
-                let bot = if hi - 1 == lo { bot0 } else { para_span(hi - 1).1 };
+                let (top, bot0) = para_span(lo)?;
+                let bot = if hi - 1 == lo {
+                    bot0
+                } else {
+                    para_span(hi - 1).map_or(bot0, |(_, b)| b)
+                };
                 Some((top, bot.max(top)))
             }
         }

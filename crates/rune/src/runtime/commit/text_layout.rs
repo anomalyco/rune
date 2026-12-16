@@ -760,6 +760,26 @@ fn clamped_style_height(l: &BrokenParagraph, style: crate::TextStyle, spec: &Tex
 pub(in crate::runtime) fn clamped_height(l: &BrokenParagraph, spec: &TextSpec, scale: f32) -> f32 {
     clamped_style_height(l, spec.style, spec, scale)
 }
+
+pub(super) fn elide_custom_layout(
+    text: &TextSystem,
+    spec: &TextSpec,
+    content: &str,
+    w: f32,
+    scale: f32,
+    mut custom: Rc<crate::text::CustomTextLayout>,
+) -> (Rc<crate::text::CustomTextLayout>, Option<Elision>) {
+    let mut elided = None;
+    let max_w = w * custom.scale;
+    if spec.truncate && custom_first_line_width(&custom) > max_w + 0.5 {
+        if let Some((cut, e)) = truncated_custom(text, spec, content, scale, max_w) {
+            (custom, elided) = (cut, Some(e));
+        }
+    } else if let Some((cut, e)) = clamped_custom(text, spec, content, w, scale, &custom) {
+        (custom, elided) = (cut, Some(e));
+    }
+    (custom, elided)
+}
 #[cfg(test)]
 #[path = "text_layout_tests.rs"]
 mod tests;

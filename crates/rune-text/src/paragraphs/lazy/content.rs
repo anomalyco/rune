@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::super::keying::{common_end, common_start, count_newlines};
+use super::super::keying::{common_end, common_start};
+#[cfg(test)]
+use super::super::keying::count_newlines;
 
 /// Maximum inserted slice size eligible for piece-backed splicing before compacting to a single
 /// contiguous `Rc<str>`.
@@ -107,6 +109,7 @@ impl LazyContent {
     }
 
     /// Counts `b'\n'` bytes within document byte range `range` without allocating.
+    #[cfg(test)]
     pub(in crate::paragraphs) fn count_newlines_in(&self, range: Range<usize>) -> usize {
         if range.start >= range.end || self.pieces.is_empty() {
             return 0;

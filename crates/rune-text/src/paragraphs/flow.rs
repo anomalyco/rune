@@ -3,6 +3,7 @@
 use super::*;
 
 mod geometry;
+pub(super) mod waiting;
 
 impl<'a> TextFlow<'a> {
     /// Whether this flow lays text out across multiple side-by-side columns.
@@ -208,6 +209,11 @@ impl<'a> TextFlow<'a> {
             let x = self.blank_start(&p, size) as f64;
             return BoundingBox::new(x as f32, p.y, x as f32 + size, p.y + p.height);
         }
+        if let TextFlow::Paragraphs(pl) = self && !p.shaped
+            && let Some(bb) = waiting::caret(pl, &p, at, size)
+        {
+            return bb;
+        }
         let c = Cursor::from_byte_index(p.layout, p.shaped(at), side);
         let mut bb = cursor_geometry(&c, p.layout, size);
         (bb.x0, bb.x1, bb.y0, bb.y1) = (bb.x0 + p.x, bb.x1 + p.x, bb.y0 + p.y, bb.y1 + p.y);
@@ -233,6 +239,11 @@ impl<'a> TextFlow<'a> {
         let p = self.piece_at(at);
         if p.is_blank() {
             return (p.y, p.y + p.height);
+        }
+        if let TextFlow::Paragraphs(pl) = self && !p.shaped
+            && let Some(wl) = waiting::line_at(pl, &p, at)
+        {
+            return (wl.box_top, wl.box_bottom);
         }
         let c = Cursor::from_byte_index(p.layout, p.shaped(at), side);
         match cursor::line_block_bounds(&c, p.layout) {
@@ -264,6 +275,11 @@ impl<'a> TextFlow<'a> {
         if p.is_blank() {
             return Hit { index: p.start, side: crate::Affinity::Downstream, before: None };
         }
+        if let TextFlow::Paragraphs(pl) = self && !p.shaped
+            && let Some(hit) = waiting::hit_point(pl, &p, x, y)
+        {
+            return hit;
+        }
         let cur = cursor_from_point(p.layout, x - p.x, y - p.y);
         let before = cursor::cluster_start_at_point(p.layout, x - p.x, y - p.y)
             .map(|b| p.content(b))
@@ -282,6 +298,11 @@ impl<'a> TextFlow<'a> {
         if let TextFlow::Custom(c) = self { return c.line_edge(at, end); }
         let p = self.piece_at(at);
         if p.is_blank() { return p.start; }
+        if let TextFlow::Paragraphs(pl) = self && !p.shaped
+            && let Some(wl) = waiting::line_at(pl, &p, at)
+        {
+            return if end { wl.end } else { wl.start };
+        }
         p.content(line_edge(p.layout, p.shaped(at), end))
     }
 
@@ -291,6 +312,11 @@ impl<'a> TextFlow<'a> {
         if let TextFlow::Custom(c) = self { return c.line_edge_with_affinity(at, side, end); }
         let p = self.piece_at(at);
         if p.is_blank() { return (p.start, crate::Affinity::Downstream); }
+        if let TextFlow::Paragraphs(pl) = self && !p.shaped
+            && let Some(wl) = waiting::line_at(pl, &p, at)
+        {
+            return (if end { wl.end } else { wl.start }, crate::Affinity::Downstream);
+        }
         let (byte, aff) = cursor::line_edge_with_affinity(p.layout, p.shaped(at), side, end);
         (p.content(byte), aff)
     }
@@ -358,7 +384,11 @@ impl<'a> TextFlow<'a> {
 
     fn move_line_impl(self, pl: &ParagraphLayout, at: usize, side: crate::Affinity, down: bool, goal: Option<f32>, strict: bool) -> Option<(usize, crate::Affinity, f32)> {
         let p = self.piece_at(at);
-        let (x, line) = if p.is_blank() || p.layout.is_empty() {
+        let (x, line) = if p.is_blank() {
+            (self.blank_start(&p, 0.0), 0)
+        } else if !p.shaped {
+            waiting::line_and_x(pl, &p, at).map_or((self.blank_start(&p, 0.0), 0), |(li, x)| (x, li))
+        } else if p.layout.is_empty() {
             (self.blank_start(&p, 0.0), 0)
         } else {
             let c = Cursor::from_byte_index(p.layout, p.shaped(at), side);
@@ -368,18 +398,24 @@ impl<'a> TextFlow<'a> {
             (bb.x0 + p.x, li)
         };
         let x = goal.unwrap_or(x);
-        let lines = p.layout.len().max(1);
+        let lines = para_visual_lines(&pl.paragraphs[p.index]).max(1);
         let (k, line) = match down {
             true if line + 1 < lines => (p.index, line + 1),
             true if p.index + 1 < pl.paragraphs.len() => (p.index + 1, 0),
             true => return None,
             false if line > 0 => (p.index, line - 1),
-            false if p.index > 0 => (p.index - 1, pl.paragraphs[p.index - 1].layout.len().max(1) - 1),
+            false if p.index > 0 => (p.index - 1, para_visual_lines(&pl.paragraphs[p.index - 1]).max(1) - 1),
             false => return (!strict).then_some((0, crate::Affinity::Downstream, x)),
         };
         let t = pl.piece_of(k);
-        let hit = if t.is_blank() { None } else { cursor::hit_line_middle(t.layout, line, x - t.x) };
-        let Some(hit) = hit else {
+        if t.is_blank() {
+            return Some((t.start, crate::Affinity::Downstream, x));
+        }
+        if !t.shaped {
+            let (idx, aff) = waiting::hit_line(pl, &t, line, x).unwrap_or((t.start, crate::Affinity::Downstream));
+            return Some((idx, aff, x));
+        }
+        let Some(hit) = cursor::hit_line_middle(t.layout, line, x - t.x) else {
             return Some((t.start, crate::Affinity::Downstream, x));
         };
         Some((t.content(hit.index()), hit.affinity(), x))
@@ -422,7 +458,14 @@ impl<'a> TextFlow<'a> {
                 if pl.paragraphs.is_empty() { return (0, crate::Affinity::Downstream); }
                 let k = if first { 0 } else { pl.paragraphs.len() - 1 };
                 let t = pl.piece_of(k);
-                if t.is_blank() || t.layout.is_empty() {
+                if t.is_blank() {
+                    return (t.start, crate::Affinity::Downstream);
+                }
+                if !t.shaped {
+                    let li = if first { 0 } else { para_visual_lines(&pl.paragraphs[k]).saturating_sub(1) };
+                    return waiting::hit_line(pl, &t, li, x).unwrap_or((t.start, crate::Affinity::Downstream));
+                }
+                if t.layout.is_empty() {
                     return (t.start, crate::Affinity::Downstream);
                 }
                 let li = if first { 0 } else { t.layout.len() - 1 };
@@ -487,18 +530,8 @@ fn para_local_line(
     if p.is_blank() {
         return 0;
     }
-    let q = &pl.paragraphs[p.index];
-    if !q.is_shaped() {
-        if q.lines <= 1 {
-            return 0;
-        }
-        let Some(lazy) = pl.lazy.as_deref() else { return 0 };
-        let end = at.clamp(p.start, p.end).min(lazy.content.len());
-        let start = p.start.min(end);
-        return lazy
-            .content
-            .count_newlines_in(start..end)
-            .min((q.lines as usize).saturating_sub(1));
+    if !p.shaped {
+        return waiting::line_at(pl, p, at).map_or(0, |wl| wl.line);
     }
     if p.layout.is_empty() {
         return 0;
