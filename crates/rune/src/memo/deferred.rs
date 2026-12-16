@@ -10,7 +10,7 @@ use super::reads::{Reads, Replayed, Seen};
 use super::SCOPES;
 
 #[derive(Clone, Default)]
-pub(crate) struct Deferred(Rc<RefCell<crate::runtime::HashMap<usize, Reads>>>);
+pub(crate) struct Deferred(Rc<RefCell<rune_core::HashMap<usize, Reads>>>);
 
 impl Deferred {
     pub(crate) fn capture() -> Option<Self> {
@@ -89,7 +89,7 @@ impl Deferred {
             reads.shrink_to_fit();
         }
         let capacity = rows.len().saturating_add(rows.len() / 4).max(8);
-        if rows.capacity() > crate::runtime::hash_usable_cap(capacity) {
+        if rows.capacity() > rune_core::hash_usable_cap(capacity) {
             rows.shrink_to(capacity);
         }
     }

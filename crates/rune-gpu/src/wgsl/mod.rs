@@ -180,10 +180,24 @@ pub fn register_runtime_hooks() -> bool {
         .is_ok()
 }
 
-/// Returns the registered runtime WGSL translator hooks, if installed.
+/// Returns the registered runtime WGSL translator hooks, if installed, lazily registering them
+/// when `rune_core::render_used::wgsl_compiler_used` is latched.
 #[inline]
 pub fn runtime_hooks() -> Option<WgslRuntimeHooks> {
-    RUNTIME_HOOKS.get().copied()
+    if let Some(hooks) = RUNTIME_HOOKS.get().copied() {
+        return Some(hooks);
+    }
+    if rune_core::render_used::wgsl_compiler_used() {
+        register_runtime_hooks_cold();
+        return RUNTIME_HOOKS.get().copied();
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn register_runtime_hooks_cold() {
+    let _ = register_runtime_hooks();
 }
 
 /// Translates custom WGSL to SPIR-V 1.3 through the lazy `OnceLock` runtime hook, if registered.

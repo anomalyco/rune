@@ -141,11 +141,20 @@ pub(super) fn register_wgsl_compiler_hooks(hooks: WgslCompilerHooks) {
     WGSL_COMPILER_HOOK.set(hooks).ok();
 }
 
-/// Returns the registered WGSL compiler hook table, or `None` when unregistered (or when the
-/// `metal-wgsl-compiler` feature is disabled).
+/// Returns the registered WGSL compiler hook table, lazily registering the built-in compiler when
+/// `rune_core::render_used::wgsl_compiler_used` is latched, or `None` when unregistered (or when
+/// the `metal-wgsl-compiler` feature is disabled).
 #[inline(always)]
 pub(super) fn wgsl_compiler_hooks() -> Option<&'static WgslCompilerHooks> {
-    WGSL_COMPILER_HOOK.get()
+    if let Some(hooks) = WGSL_COMPILER_HOOK.get() {
+        return Some(hooks);
+    }
+    #[cfg(feature = "metal-wgsl-compiler")]
+    if rune_core::render_used::wgsl_compiler_used() {
+        register_builtin_wgsl_compiler_cold();
+        return WGSL_COMPILER_HOOK.get();
+    }
+    None
 }
 
 /// Formats an actionable error when a non-builtin WGSL shader requires runtime compilation without
@@ -570,15 +579,22 @@ pub(super) fn translate_with_hooks(
 pub(super) fn register_builtin_wgsl_compiler() {
     #[cfg(feature = "metal-wgsl-compiler")]
     {
-        if wgsl_compiler_hooks().is_some() {
+        if WGSL_COMPILER_HOOK.get().is_some() {
             return;
         }
-        register_wgsl_compiler_hooks(WgslCompilerHooks {
-            parse: parse_wgsl_builtin,
-            compile_stage: compile_stage_builtin,
-            translate_raw: translate_raw_builtin,
-        });
+        register_builtin_wgsl_compiler_cold();
     }
+}
+
+#[cfg(feature = "metal-wgsl-compiler")]
+#[cold]
+#[inline(never)]
+fn register_builtin_wgsl_compiler_cold() {
+    register_wgsl_compiler_hooks(WgslCompilerHooks {
+        parse: parse_wgsl_builtin,
+        compile_stage: compile_stage_builtin,
+        translate_raw: translate_raw_builtin,
+    });
 }
 
 #[cfg(feature = "metal-wgsl-compiler")]

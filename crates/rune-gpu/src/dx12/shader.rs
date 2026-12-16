@@ -97,10 +97,27 @@ pub fn register_wgsl_compiler(hooks: Dx12WgslCompilerHooks) -> bool {
     WGSL_HOOKS.set(hooks).is_ok()
 }
 
-/// Returns the currently registered WGSL compiler hook, if any.
+/// Returns the currently registered WGSL compiler hook, if any, lazily installing the built-in
+/// `rune_gpu::wgsl` hook when `rune_core::render_used::wgsl_compiler_used` is latched and
+/// `wgsl-compiler` is enabled.
 #[inline]
 pub fn wgsl_compiler() -> Option<Dx12WgslCompilerHooks> {
-    WGSL_HOOKS.get().copied()
+    if let Some(hooks) = WGSL_HOOKS.get().copied() {
+        return Some(hooks);
+    }
+    #[cfg(feature = "wgsl-compiler")]
+    if rune_core::render_used::wgsl_compiler_used() {
+        register_builtin_wgsl_compiler_cold();
+        return WGSL_HOOKS.get().copied();
+    }
+    None
+}
+
+#[cfg(feature = "wgsl-compiler")]
+#[cold]
+#[inline(never)]
+fn register_builtin_wgsl_compiler_cold() {
+    let _ = crate::wgsl::install_dx12_hook();
 }
 
 /// Backing shader payload inside a [`Dx12ShaderModule`].

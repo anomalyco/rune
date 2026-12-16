@@ -54,7 +54,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::El;
-use crate::runtime::HashMap;
+use rune_core::HashMap;
 use crate::runtime::layout_read::LayoutRects;
 
 mod built;
@@ -172,8 +172,8 @@ pub(crate) struct MemoCache {
     id_scratch: String,
     pure_counts: HashMap<(u64, u64, u64, u64), u32>,
     nested_scratch: Vec<(EntryKey, u64)>,
-    dead_built_ids: crate::runtime::HashSet<u64>,
-    dropped_virtual_rows: crate::runtime::HashSet<u64>,
+    dead_built_ids: rune_core::HashSet<u64>,
+    dropped_virtual_rows: rune_core::HashSet<u64>,
     cold_evict_scratch: Vec<ColdEvictItem>,
     ghost: retention::GhostRing,
     pub(crate) present_len: usize,
@@ -202,8 +202,8 @@ impl MemoCache {
         self.pure_counts = HashMap::default();
         self.id_scratch = String::new();
         self.nested_scratch = Vec::new();
-        self.dead_built_ids = crate::runtime::HashSet::default();
-        self.dropped_virtual_rows = crate::runtime::HashSet::default();
+        self.dead_built_ids = rune_core::HashSet::default();
+        self.dropped_virtual_rows = rune_core::HashSet::default();
         self.cold_evict_scratch = Vec::new();
         self.ghost.clear();
         self.present_len = 0;
@@ -227,7 +227,7 @@ impl MemoCache {
 
     /// `Built::id`s superseded by `insert_entry` whose runtime reuse spans still need eviction.
     #[inline]
-    pub(crate) fn dead_built_ids(&self) -> &crate::runtime::HashSet<u64> {
+    pub(crate) fn dead_built_ids(&self) -> &rune_core::HashSet<u64> {
         &self.dead_built_ids
     }
 
@@ -519,7 +519,7 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enter_partial(
     mut cache: MemoCache,
-    kept_rows: &crate::runtime::HashSet<u64>,
+    kept_rows: &rune_core::HashSet<u64>,
     env: crate::Env,
     accent: crate::SystemAccent,
     reduced_motion: bool,
@@ -544,7 +544,7 @@ pub(crate) fn enter_partial(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enter_retained(
     mut cache: MemoCache,
-    dirty_regions: &crate::runtime::HashSet<u64>,
+    dirty_regions: &rune_core::HashSet<u64>,
     env: crate::Env,
     accent: crate::SystemAccent,
     reduced_motion: bool,
@@ -749,7 +749,7 @@ pub(crate) fn is_dead_built_id(id: u64) -> bool {
 pub(crate) fn keep_rows(tags: impl Iterator<Item = u64>) {
     SCOPES.with_borrow_mut(|scopes| {
         let Some(s) = scopes.last_mut() else { return };
-        let tags: crate::runtime::HashSet<u64> = tags.collect();
+        let tags: rune_core::HashSet<u64> = tags.collect();
         let pass = s.cache.pass;
         revive_matching(&mut s.cache, pass, |e| tags.contains(&e.virtual_row));
     });

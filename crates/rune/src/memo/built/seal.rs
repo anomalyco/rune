@@ -231,7 +231,7 @@ pub(super) fn seal_memo_el(
     scale: f32,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
-    closure_seen: &mut crate::runtime::HashSet<usize>,
+    closure_seen: &mut rune_core::HashSet<usize>,
 ) -> SubtreeSeal {
     // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
     if el.cold.input.is_none()

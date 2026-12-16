@@ -421,7 +421,7 @@ impl Built {
         let key = el.key.take_rc();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
         let mut hashes = Vec::new();
-        let mut closure_seen = crate::runtime::HashSet::default();
+        let mut closure_seen = rune_core::HashSet::default();
         let (shared, shared_bytes, shared_closure_extra, child_max_sub, wrapped_built) = if el.children.is_empty() && let Some(built) = el.cold.take_memo() {
             // Shares an inner memo's `Rc<Shared>` (and any unmodified root allocations); keep
             // `shared_bytes = 0` to avoid double-counting while propagating `max_subtree_bytes`

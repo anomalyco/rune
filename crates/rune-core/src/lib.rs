@@ -12,6 +12,8 @@ pub mod back_gesture;
 pub mod blake3;
 pub mod blend_mode;
 #[doc(hidden)]
+pub mod clock_conv;
+#[doc(hidden)]
 pub mod cold;
 pub mod color;
 #[cfg(target_os = "windows")]
@@ -23,10 +25,13 @@ pub mod dirs;
 pub mod env;
 pub mod fs;
 pub mod fx;
+pub mod gpu_resources;
 pub mod gradient;
 pub mod growth;
 pub mod handoff;
 pub mod headless;
+#[doc(hidden)]
+pub mod hosted_surface;
 pub mod hour_cycle;
 pub mod keys;
 #[doc(hidden)]
@@ -66,9 +71,15 @@ pub mod main_queue;
 pub mod marks;
 pub mod network;
 pub mod prefs;
+#[doc(hidden)]
+pub mod render_used;
+pub mod renderer_kind;
+#[doc(hidden)]
+pub mod rest_hooks;
 pub mod selector;
 pub mod shape;
 pub mod sync;
+pub mod system_prefs;
 pub mod task;
 pub mod text;
 pub mod theme;
@@ -98,6 +109,7 @@ pub use color_matrix::ColorMatrix;
 pub use vector::lottie::deflate;
 pub use diagnostic::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, clear_diagnostic_hook, on_diagnostic, tap_diagnostics};
 pub use fx::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+pub use gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
 pub use gradient::Gradient;
 pub use gradient::MAX_GRADIENT_STOPS;
 pub use growth::GROWTH;
@@ -121,6 +133,9 @@ pub use locale::DecimalSymbols;
 pub use locale::NameWidth;
 pub use locale::Weekday;
 pub use network::{NetworkKind, NetworkStatus};
+pub use renderer_kind::{RenderTier, RendererKind};
+#[doc(hidden)]
+pub use rest_hooks::hash_usable_cap;
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
 pub use shape::Area;
@@ -139,6 +154,7 @@ pub use shape::PathCommand;
 pub use shape::PathFallbackReason;
 pub use shape::RadialRadius;
 pub use shape::Shape;
+pub use system_prefs::{ScrollBars, ShortcutsInhibitStatus, SystemAccent, SystemContrast};
 pub use text::Affinity;
 pub use theme::Theme;
 pub use time::LocalTime;
