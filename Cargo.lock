@@ -2592,6 +2592,10 @@ name = "rune-layout"
 version = "0.0.1"
 
 [[package]]
+name = "rune-libm"
+version = "0.1.0"
+
+[[package]]
 name = "rune-light"
 version = "0.0.1"
 dependencies = [

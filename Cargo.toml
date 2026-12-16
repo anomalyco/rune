@@ -22,6 +22,7 @@ members = [
     "crates/rune-image",
     "crates/rune-jpeg",
     "crates/rune-json",
+    "crates/rune-libm",
     "crates/rune-log",
     "crates/rune-markdown",
     "crates/rune-media",
@@ -197,6 +198,7 @@ rune-kit-core = { path = "crates/rune-kit-core", default-features = false }
 rune-kit = { path = "crates/rune-kit", default-features = false }
 rune-knobs = { path = "crates/rune-knobs" }
 rune-layout = { path = "crates/rune-layout" }
+rune-libm = { path = "crates/rune-libm" }
 rune-light = { path = "crates/rune-light" }
 rune-log = { path = "crates/rune-log" }
 rune-markdown = { path = "crates/rune-markdown" }
