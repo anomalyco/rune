@@ -21,13 +21,14 @@ fn assert_roundtrip(w: u32, h: u32, rgba: &[u8]) {
     assert_eq!(info.encoded_size, [w, h]);
     assert_eq!(info.upright_size, Some([w, h]));
 
-    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(encoded.as_slice()))
-        .expect("WebPDecoder::new");
-    assert_eq!(decoder.dimensions(), (w, h));
-    assert!(decoder.has_alpha());
-    let mut decoded = vec![0u8; rgba.len()];
-    decoder.read_image(&mut decoded).expect("WebPDecoder::read_image");
-    assert_eq!(decoded, rgba, "WebPDecoder must round-trip straight-alpha RGBA bit-exactly ({w}x{h})");
+    let decoded = rune_webp::decode_rgba8(&encoded, rune_webp::DecodeLimits::default())
+        .expect("rune_webp::decode_rgba8");
+    assert_eq!(decoded.info.dimensions(), (w, h));
+    assert!(decoded.info.has_alpha);
+    assert_eq!(
+        decoded.pixels, rgba,
+        "rune_webp must round-trip straight-alpha RGBA bit-exactly ({w}x{h})"
+    );
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {

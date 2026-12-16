@@ -560,10 +560,7 @@ pub(crate) fn encode_gif_solid_frames(
 
 #[cfg(feature = "webp")]
 pub(crate) fn encode_webp_rgba(w: u32, h: u32, rgba: &[u8], icc: Option<&[u8]>) -> Vec<u8> {
-    let mut still = Vec::new();
-    image_webp::WebPEncoder::new(&mut still)
-        .encode(rgba, w, h, image_webp::ColorType::Rgba8)
-        .unwrap();
+    let still = crate::encode_webp_lossless(w, h, rgba).unwrap();
     let Some(profile) = icc else {
         return still;
     };
@@ -595,11 +592,11 @@ pub(crate) fn encode_webp_rgba(w: u32, h: u32, rgba: &[u8], icc: Option<&[u8]>) 
 
 #[cfg(feature = "webp")]
 pub(crate) fn encode_webp_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    image_webp::WebPEncoder::new(&mut out)
-        .encode(rgb, w, h, image_webp::ColorType::Rgb8)
-        .unwrap();
-    out
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in rgb.chunks_exact(3) {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    crate::webp::encode_webp_lossless_with_alpha_flag(w, h, &rgba, false).unwrap()
 }
 
 /// Encodes a 32-bit BGRA uncompressed BMP (`BITMAPINFOHEADER`).

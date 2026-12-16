@@ -1,5 +1,5 @@
-//! Still raster image decoding directly through format codecs (`png`, `zune-jpeg`, `image-webp`,
-//! `gif`, pure-Rust `bmp`/`ico`, plus opt-in direct `exr`), disabled-codec error reporting, and
+//! Still raster image decoding directly through first-party format codecs (`rune-codecs`,
+//! `rune-jpeg`, `rune-webp`, pure-Rust `bmp`/`ico`, plus opt-in `rune-exr`), disabled-codec error
 //! single-format PNG decode helpers.
 
 #[cfg(all(

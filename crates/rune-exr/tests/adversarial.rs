@@ -106,10 +106,10 @@ fn version_flags_and_part_type_rejections() {
     assert_eq!(decode_info(&minimal_header(2 | 0x2000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedFlags(2 | 0x2000)));
     assert_eq!(decode_info(&minimal_header(2 | 0x0200 | 0x0800, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
     assert_eq!(decode_info(&minimal_header(2 | 0x0200 | 0x1000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
-    assert_eq!(decode_info(&minimal_header(2 | 0x0200, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedTiled));
+    assert_eq!(decode_info(&minimal_header(2 | 0x0200, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
     assert_eq!(decode_info(&minimal_header(2 | 0x0800, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedDeep));
-    assert_eq!(decode_info(&minimal_header(2 | 0x1000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::UnsupportedMultipart));
-    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[("type", "string", b"tiledimage")]), lim), Err(ExrError::UnsupportedTiled));
+    assert_eq!(decode_info(&minimal_header(2 | 0x1000, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[]), lim), Err(ExrError::InvalidHeader));
+    assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[("type", "string", b"tiledimage")]), lim), Err(ExrError::InvalidHeader));
     assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[("type", "string", b"deepscanline")]), lim), Err(ExrError::UnsupportedDeep));
     assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 0, &ch, &[("type", "string", b"unknown")]), lim), Err(ExrError::InvalidHeader));
     assert_eq!(decode_info(&minimal_header(2, (0, 0, 0, 0), (0, 0, 0, 0), 0, 2, &ch, &[]), lim), Err(ExrError::InvalidHeader));
@@ -470,4 +470,140 @@ fn piz_strict_bitmap_lut_and_huffman_trailing_validation() {
         decode_rgba_f16(&with_single_chunk(hdr, 0, &oob_chunk), lim),
         Err(ExrError::InvalidData)
     );
+}
+
+#[test]
+fn tiled_one_level_and_multipart_flat_exr_roundtrip_and_rejections() {
+    let lim = ExrLimits::default();
+    let tiledesc = |tw: u32, th: u32, mode: u8| -> [u8; 9] {
+        let mut out = [0u8; 9];
+        out[0..4].copy_from_slice(&tw.to_le_bytes());
+        out[4..8].copy_from_slice(&th.to_le_bytes());
+        out[8] = mode;
+        out
+    };
+    fn push_part_attrs(
+        out: &mut Vec<u8>,
+        data: (i32, i32, i32, i32),
+        disp: (i32, i32, i32, i32),
+        line_order: u8,
+        chlist: &[u8],
+        extra: &[(&str, &str, &[u8])],
+    ) {
+        push_attr(out, "channels", "chlist", chlist);
+        push_attr(out, "compression", "compression", &[0]); // NONE
+        push_attr(out, "dataWindow", "box2i", &box2i_bytes(data.0, data.1, data.2, data.3));
+        push_attr(out, "displayWindow", "box2i", &box2i_bytes(disp.0, disp.1, disp.2, disp.3));
+        push_attr(out, "lineOrder", "lineOrder", &[line_order]);
+        push_attr(out, "pixelAspectRatio", "float", &1.0f32.to_le_bytes());
+        push_attr(out, "screenWindowCenter", "v2f", &[0u8; 8]);
+        push_attr(out, "screenWindowWidth", "float", &1.0f32.to_le_bytes());
+        for &(n, k, v) in extra {
+            push_attr(out, n, k, v);
+        }
+        out.push(0);
+    }
+
+    // Multi-res (mipmap/ripmap) tiled headers return UnsupportedTiled; zero tile size / missing
+    // `tiles` return InvalidHeader.
+    let rgb_ch = chlist_bytes(&[("B", 2, 1, 1), ("G", 2, 1, 1), ("R", 2, 1, 1)]);
+    for mode in [1u8, 2u8] {
+        let td = tiledesc(2, 2, mode);
+        let hdr = minimal_header(2 | 0x0200, (0, 0, 3, 3), (0, 0, 3, 3), 0, 0, &rgb_ch, &[("tiles", "tiledesc", &td)]);
+        assert_eq!(decode_info(&hdr, lim), Err(ExrError::UnsupportedTiled));
+    }
+    let zero_td = tiledesc(0, 2, 0);
+    assert_eq!(
+        decode_info(
+            &minimal_header(2 | 0x0200, (0, 0, 1, 1), (0, 0, 1, 1), 0, 0, &rgb_ch, &[("tiles", "tiledesc", &zero_td)]),
+            lim
+        ),
+        Err(ExrError::InvalidHeader)
+    );
+    let bad_td = tiledesc(2, 2, 0x20); // invalid rounding mode
+    assert_eq!(
+        decode_info(
+            &minimal_header(2 | 0x0200, (0, 0, 1, 1), (0, 0, 1, 1), 0, 0, &rgb_ch, &[("tiles", "tiledesc", &bad_td)]),
+            lim
+        ),
+        Err(ExrError::InvalidHeader)
+    );
+    // Single-part tiled 3x3 with 2x2 tiles (4 tiles, including partial right/bottom edge tiles)
+    // and RANDOM_Y line order with reversed offset-table order.
+    let td2 = tiledesc(2, 2, 0);
+    let mut tiled = minimal_header(2 | 0x0200, (0, 0, 2, 2), (0, 0, 2, 2), 0, 2, &rgb_ch, &[("tiles", "tiledesc", &td2)]);
+    let px_val = |x: usize, y: usize| [x as f32 + 0.1, y as f32 + 0.2, (x + y) as f32 + 0.3];
+    let tiles_coords = [(1usize, 1usize), (0, 1), (1, 0), (0, 0)];
+    let mut chunks = Vec::new();
+    for (tx, ty) in tiles_coords {
+        let (x0, y0) = (tx * 2, ty * 2);
+        let (tw, th) = (2usize.min(3 - x0), 2usize.min(3 - y0));
+        let mut raw = Vec::new();
+        for ry in 0..th {
+            for ch in [2usize, 1, 0] {
+                for rx in 0..tw {
+                    raw.extend_from_slice(&px_val(x0 + rx, y0 + ry)[ch].to_le_bytes());
+                }
+            }
+        }
+        chunks.push((tx as i32, ty as i32, raw));
+    }
+    let mut cur_off = tiled.len() + chunks.len() * 8;
+    for (_, _, raw) in &chunks {
+        tiled.extend_from_slice(&(cur_off as u64).to_le_bytes());
+        cur_off += 20 + raw.len();
+    }
+    for (tx, ty, raw) in &chunks {
+        tiled.extend_from_slice(&tx.to_le_bytes());
+        tiled.extend_from_slice(&ty.to_le_bytes());
+        tiled.extend_from_slice(&0i32.to_le_bytes());
+        tiled.extend_from_slice(&0i32.to_le_bytes());
+        tiled.extend_from_slice(&(raw.len() as i32).to_le_bytes());
+        tiled.extend_from_slice(raw);
+    }
+    let dec = decode_display_f32(&tiled, lim).expect("decode 3x3 tiled EXR");
+    assert_eq!((dec.width, dec.height, dec.has_alpha), (3, 3, false));
+    for y in 0..3 {
+        for x in 0..3 {
+            let i = (y * 3 + x) * 3;
+            assert_eq!(&dec.pixels[i..i + 3], &px_val(x, y));
+        }
+    }
+
+    // Multipart empty header list fails cleanly.
+    let mut empty_mp = EXR_MAGIC.to_vec();
+    empty_mp.extend_from_slice(&(2u32 | 0x1000).to_le_bytes());
+    empty_mp.push(0);
+    assert_eq!(decode_info(&empty_mp, lim), Err(ExrError::InvalidHeader));
+
+    // Multipart: part 0 = depth Z (2x2 scanline), part 1 = RGB scanline (2x1). Must skip part 0's
+    // 2-entry offset table and decode part 1.
+    let z_ch = chlist_bytes(&[("Z", 2, 1, 1)]);
+    let mut mp = EXR_MAGIC.to_vec();
+    mp.extend_from_slice(&(2u32 | 0x1000).to_le_bytes());
+    push_part_attrs(&mut mp, (0, 0, 1, 1), (0, 0, 1, 1), 0, &z_ch, &[("type", "string", b"scanlineimage"), ("chunkCount", "int", &2i32.to_le_bytes())]);
+    push_part_attrs(&mut mp, (0, 0, 1, 0), (0, 0, 1, 0), 0, &rgb_ch, &[("type", "string", b"scanlineimage"), ("chunkCount", "int", &1i32.to_le_bytes())]);
+    mp.push(0); // end of multipart header list
+    let p1_row: Vec<u8> = [0.25f32, 0.75, 0.5, 0.125, 1.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let data_start = mp.len() + 3 * 8;
+    // Part 0 has 2 dummy offset entries (never dereferenced).
+    mp.extend_from_slice(&0u64.to_le_bytes());
+    mp.extend_from_slice(&0u64.to_le_bytes());
+    // Part 1 chunk 0 at data_start.
+    mp.extend_from_slice(&(data_start as u64).to_le_bytes());
+    mp.extend_from_slice(&1i32.to_le_bytes()); // part_number = 1
+    mp.extend_from_slice(&0i32.to_le_bytes()); // y = 0
+    mp.extend_from_slice(&(p1_row.len() as i32).to_le_bytes());
+    mp.extend_from_slice(&p1_row);
+    let mp_dec = decode_display_f32(&mp, lim).expect("decode multipart RGB part 1");
+    assert_eq!((mp_dec.width, mp_dec.height, mp_dec.has_alpha), (2, 1, false));
+    assert_eq!(mp_dec.pixels, vec![1.0, 0.5, 0.25, 0.0, 0.125, 0.75]);
+
+    // Wrong part_number in chunk header is rejected.
+    let mut bad_mp = mp.clone();
+    bad_mp[data_start..data_start + 4].copy_from_slice(&0i32.to_le_bytes());
+    assert_eq!(decode_display_f32(&bad_mp, lim), Err(ExrError::InvalidData));
 }

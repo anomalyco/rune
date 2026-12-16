@@ -1,5 +1,5 @@
 //! Rust decoding of animated GIF, WebP and PNG (APNG) into eager frames, or frame 0 plus a
-//! streamed `StreamMotion` on native, using direct format crates (`gif`, `image-webp`, `png`)
+//! streamed `StreamMotion` on native, using first-party format crates (`rune-codecs`, `rune-webp`)
 //! without `dep:image`.
 
 use std::sync::Arc;

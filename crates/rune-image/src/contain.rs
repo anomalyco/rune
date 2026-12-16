@@ -82,7 +82,7 @@ fn convert_rgba_gamut_to_srgb_in_place(gamut: ColorGamut, rgba: &mut [u8]) {
 /// - Normalizes embedded RGB ICC profiles and preserved wide gamuts (`DisplayP3`, `Bt2020`) to
 ///   clamped sRGB, including before row-streamed PNG linear-light downsampling so streamed and
 ///   unstreamed PNG thumbnails match.
-/// - Uses direct RGB8->RGBA8 downsampling via `zune-jpeg` (skipping a full-size RGBA8 buffer)
+/// - Uses direct RGB8->RGBA8 downsampling via `rune-jpeg` (skipping a full-size RGBA8 buffer)
 ///   and row-streamed PNG downsampling to stay within tight source and output budgets.
 /// - Preserves straight-alpha precision: 1:1 non-downscaled images return without premultiplied
 ///   round-trips, while downscaled images resample in linear-premultiplied light (zeroing RGB

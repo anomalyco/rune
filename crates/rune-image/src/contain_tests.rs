@@ -745,7 +745,7 @@ fn large_jpeg_streamed_png_panorama_and_multi_entry_icns_contain_decodes() {
         }
     }
     let big_jpg = inject_jpeg_exif_orientation(&encode_rgb_jpeg(1024, 512, &jpg_rgb), 6);
-    // Direct RGB8->RGBA8 downsampling via zune-jpeg succeeds at exact 1.5 MiB RGB8 source alloc
+    // Direct RGB8->RGBA8 downsampling via rune-jpeg succeeds at exact 1.5 MiB RGB8 source alloc
     // (strictly below the 2 MiB full-size RGBA8 buffer) under 64 KiB output max_alloc, and
     // rejects source budgets below the 1.5 MiB RGB8 decode buffer.
     let jpg_limits = ImageLimits::new()

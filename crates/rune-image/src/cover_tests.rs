@@ -676,7 +676,7 @@ fn large_jpeg_dct_and_large_png_streamed_pre_scaled_cover_decodes() {
         }
     }
     let big_jpg = inject_jpeg_exif_orientation(&encode_rgb_jpeg(1024, 512, &jpg_rgb), 6);
-    // Tight output max_alloc (512 KiB) with raised max_source_alloc (2 MiB) decodes via zune-jpeg!
+    // Tight output max_alloc (512 KiB) with raised max_source_alloc (2 MiB) decodes via rune-jpeg!
     let jpg_limits = ImageLimits::new()
         .with_max_side(64)
         .with_max_source_side(1024)

@@ -51,7 +51,7 @@ fn direct_codecs_roundtrip_png_jpeg_webp_gif_bmp_ico_and_probe() {
     assert_eq!((dec.mips[0].width, dec.mips[0].height), (2, 2));
     assert_eq!(crate::png_rgba8(&png_bytes).unwrap().into_raw(), rgba);
 
-    // 2. WebP (direct image-webp encode + decode)
+    // 2. WebP (pure-Rust VP8L encode + direct rune-webp decode)
     let webp_bytes = crate::encode_webp_lossless(2, 2, &rgba).unwrap();
     let (info, fmt) = probe_raster_with_format(&webp_bytes, ImageLimits::new()).unwrap();
     assert_eq!((fmt, info.encoded_size), (RasterFormat::Webp, [2, 2]));
@@ -79,7 +79,7 @@ fn direct_codecs_roundtrip_png_jpeg_webp_gif_bmp_ico_and_probe() {
 
     let (info, fmt) = probe_raster_with_format(&jpg_exif, ImageLimits::new()).unwrap();
     assert_eq!((fmt, info.encoded_size, info.upright_size), (RasterFormat::Jpeg, [16, 8], Some([8, 16])));
-    let dec = decode(&jpg_exif).expect("direct zune-jpeg decode with EXIF");
+    let dec = decode(&jpg_exif).expect("direct rune-jpeg decode with EXIF");
     assert_eq!((dec.mips[0].width, dec.mips[0].height), (8, 16));
 
     #[cfg(feature = "icc")]
@@ -90,7 +90,7 @@ fn direct_codecs_roundtrip_png_jpeg_webp_gif_bmp_ico_and_probe() {
         app2.push(1);
         app2.extend_from_slice(&p3);
         let jpg_p3 = inject_jpeg_segment(&jpg, 0xe2, &app2);
-        let dec_p3 = decode(&jpg_p3).expect("direct zune-jpeg decode with APP2 ICC");
+        let dec_p3 = decode(&jpg_p3).expect("direct rune-jpeg decode with APP2 ICC");
         assert_eq!(dec_p3.gamut, crate::ColorGamut::DisplayP3);
     }
 }
