@@ -1,5 +1,5 @@
-use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
-use wayland_client::{Proxy, WEnum};
+use rune_core::linux_wayland::protocol::wl_keyboard::{self, WlKeyboard};
+use rune_core::linux_wayland::{Proxy, WEnum};
 
 use super::super::dispatch::QueueState;
 use super::super::types::{WireKeyEvent, WirePopupEvent};

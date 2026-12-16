@@ -12,14 +12,14 @@
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
-use wayland_backend::client::{Backend, ObjectId, WaylandError};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_core::linux_wayland::backend::{Backend, ObjectId, WaylandError};
+use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_buffer::{self, WlBuffer};
+use rune_core::linux_wayland::protocol::wl_registry::WlRegistry;
+use rune_core::linux_wayland::protocol::wl_shm::{self, WlShm};
+use rune_core::linux_wayland::protocol::wl_shm_pool::WlShmPool;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use super::{Canvas, Put};
 

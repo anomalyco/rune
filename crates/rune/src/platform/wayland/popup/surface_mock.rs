@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_core::linux_wayland::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use super::super::positioner::PopupBufferLayout;
 use super::super::surface::{PopupSurfaceFactory, PopupSurfaceOps};

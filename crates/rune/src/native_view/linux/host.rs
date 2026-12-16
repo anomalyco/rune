@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use wayland_client::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{
     HasDisplayHandle, RawDisplayHandle, WaylandDisplayHandle, WaylandWindowHandle,

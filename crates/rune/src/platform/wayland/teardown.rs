@@ -128,9 +128,9 @@ mod wire {
     use std::time::Duration;
 
     use winit::raw_window_handle::RawDisplayHandle;
-    use wayland_backend::client::{Backend, WaylandError};
-    use wayland_client::protocol::wl_callback::{self, WlCallback};
-    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+    use rune_core::linux_wayland::backend::{Backend, WaylandError};
+    use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
+    use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
     use super::SyncOutcome;
 

@@ -113,17 +113,17 @@ pub trait WindowExtWayland {
 
     /// Returns a cloned handle to the window's primary Wayland [`wayland_client::Connection`].
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_connection(&self) -> Option<wayland_client::Connection>;
+    fn wayland_connection(&self) -> Option<rune_core::linux_wayland::Connection>;
 
     /// Returns a cloned [`wayland_client::protocol::wl_surface::WlSurface`] proxy on Wayland.
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_surface(&self) -> Option<wayland_client::protocol::wl_surface::WlSurface>;
+    fn wayland_surface(&self) -> Option<rune_core::linux_wayland::protocol::wl_surface::WlSurface>;
 
     /// Returns a cloned [`wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel`] proxy.
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
     fn wayland_toplevel(
         &self,
-    ) -> Option<wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel>;
+    ) -> Option<rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel>;
 
     /// Sets or clears this toplevel's parent (`xdg_toplevel.set_parent`) directly on the primary
     /// Wayland connection. Returns `false` off Wayland, when `parent` is not Wayland, or when
@@ -189,19 +189,19 @@ impl WindowExtWayland for Window {
     }
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_connection(&self) -> Option<wayland_client::Connection> {
+    fn wayland_connection(&self) -> Option<rune_core::linux_wayland::Connection> {
         as_wayland_window(self).map(WaylandWindow::wayland_connection)
     }
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_surface(&self) -> Option<wayland_client::protocol::wl_surface::WlSurface> {
+    fn wayland_surface(&self) -> Option<rune_core::linux_wayland::protocol::wl_surface::WlSurface> {
         as_wayland_window(self).map(WaylandWindow::wayland_surface)
     }
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
     fn wayland_toplevel(
         &self,
-    ) -> Option<wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel> {
+    ) -> Option<rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel> {
         as_wayland_window(self).map(WaylandWindow::wayland_toplevel)
     }
 
@@ -266,7 +266,7 @@ pub trait ActiveEventLoopExtWayland {
 
     /// Returns a cloned handle to the primary Wayland [`wayland_client::Connection`].
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_connection(&self) -> Option<wayland_client::Connection>;
+    fn wayland_connection(&self) -> Option<rune_core::linux_wayland::Connection>;
 
     /// Controls whether successful Wayland display reads wake `ControlFlow::Wait` for foreign queues.
     fn set_wake_on_wayland_read(&self, wake: bool);
@@ -289,7 +289,7 @@ impl ActiveEventLoopExtWayland for ActiveEventLoop {
     }
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_connection(&self) -> Option<wayland_client::Connection> {
+    fn wayland_connection(&self) -> Option<rune_core::linux_wayland::Connection> {
         as_wayland_active_loop(self).map(WaylandActiveLoop::wayland_connection)
     }
 

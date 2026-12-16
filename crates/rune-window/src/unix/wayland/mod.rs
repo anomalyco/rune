@@ -18,8 +18,8 @@ pub use self::window::WaylandWindow;
 use std::ptr::NonNull;
 
 use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, WaylandDisplayHandle};
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Proxy};
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Proxy};
 
 use crate::backend::DisplayBackend;
 use crate::dpi::{LogicalSize, PhysicalSize};

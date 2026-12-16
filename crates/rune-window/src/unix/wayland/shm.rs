@@ -8,9 +8,9 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wayland_client::QueueHandle;
-use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_shm::{Format, WlShm};
+use rune_core::linux_wayland::QueueHandle;
+use rune_core::linux_wayland::protocol::wl_buffer::WlBuffer;
+use rune_core::linux_wayland::protocol::wl_shm::{Format, WlShm};
 
 use super::state::WaylandState;
 

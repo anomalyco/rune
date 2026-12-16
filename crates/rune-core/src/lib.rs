@@ -39,6 +39,18 @@ pub mod lazy;
         target_os = "android",
         target_os = "redox"
     )),
+    feature = "wayland"
+))]
+#[doc(hidden)]
+pub mod linux_wayland;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "redox"
+    )),
     feature = "x11"
 ))]
 #[doc(hidden)]

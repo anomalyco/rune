@@ -7,9 +7,9 @@
 
 use std::sync::Arc;
 
-use wayland_client::Proxy;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use rune_core::linux_wayland::Proxy;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use winit::platform::wayland::WindowExtWayland;
 use winit::raw_window_handle::WaylandDisplayHandle;
 

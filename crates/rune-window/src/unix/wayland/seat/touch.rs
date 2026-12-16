@@ -1,8 +1,8 @@
 //! Wayland `wl_touch` handling with active-touch serial tracking for interactive xdg-shell ops.
 
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_touch::{self, WlTouch};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::protocol::wl_touch::{self, WlTouch};
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 
 use crate::dpi::LogicalPosition;
 use crate::event::{Touch, TouchPhase, WindowEvent};

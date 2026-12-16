@@ -18,7 +18,7 @@ mod wire_tests {
     use std::time::Duration;
 
     use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle, XlibDisplayHandle};
-    use wayland_client::Connection;
+    use rune_core::linux_wayland::Connection;
 
     use super::super::{SyncOutcome, sync_connection, sync_display};
 
@@ -100,11 +100,11 @@ mod wire_tests {
     fn mark_display_dead_and_shutdown_globals_cover_transient_and_foreign() -> std::io::Result<()> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use wayland_client::globals::{GlobalListContents, registry_queue_init};
-        use wayland_client::protocol::wl_compositor::WlCompositor;
-        use wayland_client::protocol::wl_registry::{self, WlRegistry};
-        use wayland_client::protocol::wl_surface::WlSurface;
-        use wayland_client::{Dispatch, Proxy, QueueHandle};
+        use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
+        use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+        use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+        use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+        use rune_core::linux_wayland::{Dispatch, Proxy, QueueHandle};
         use winit::raw_window_handle::{RawWindowHandle, WaylandWindowHandle};
 
         use super::super::{mark_display_dead, shutdown_globals};
@@ -388,12 +388,12 @@ mod wire_tests {
     #[allow(unsafe_code)]
     fn run_all_foreign_holders_teardown(disconnect_host_first: bool) -> std::io::Result<()> {
         use std::sync::atomic::Ordering;
-        use wayland_backend::client::{Backend, ObjectId};
-        use wayland_client::globals::{GlobalListContents, registry_queue_init};
-        use wayland_client::protocol::wl_compositor::WlCompositor;
-        use wayland_client::protocol::wl_registry::{self, WlRegistry};
-        use wayland_client::protocol::wl_surface::WlSurface;
-        use wayland_client::{Dispatch, Proxy, QueueHandle};
+        use rune_core::linux_wayland::backend::{Backend, ObjectId};
+        use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
+        use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+        use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+        use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+        use rune_core::linux_wayland::{Dispatch, Proxy, QueueHandle};
         use winit::raw_window_handle::{RawWindowHandle, WaylandWindowHandle};
 
         use super::super::{mark_display_dead, mark_display_live, shutdown_globals};

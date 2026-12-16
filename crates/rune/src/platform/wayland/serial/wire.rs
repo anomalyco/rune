@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 
 use rune_core::fx::FxHashMap;
-use wayland_backend::client::ObjectId;
-use wayland_client::Proxy;
+use rune_core::linux_wayland::backend::ObjectId;
+use rune_core::linux_wayland::Proxy;
 use winit::platform::wayland::{
     self as rw_wayland, WaylandCapturedSerial, WaylandSerialKind, WindowExtWayland,
 };

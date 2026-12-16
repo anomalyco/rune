@@ -4,12 +4,12 @@
 use std::time::Duration;
 
 use winit::platform::wayland::WindowExtWayland;
-use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_fixes::WlFixes;
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
+use rune_core::linux_wayland::protocol::wl_fixes::WlFixes;
+use rune_core::linux_wayland::protocol::wl_registry::WlRegistry;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use winit::window::Window;
 
 use crate::machine::Seq;

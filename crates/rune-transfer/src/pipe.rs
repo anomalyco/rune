@@ -505,11 +505,11 @@ pub mod unix {
 /// Dispatches all already-queued events on `queue` without reading the display socket, ignoring
 /// unknown-opcode `BadMessage`s and returning `false` on a backend error.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub fn drain_queue<S>(queue: &mut wayland_client::EventQueue<S>, state: &mut S) -> bool {
+pub fn drain_queue<S>(queue: &mut rune_core::linux_wayland::EventQueue<S>, state: &mut S) -> bool {
     loop {
         match queue.dispatch_pending(state) {
             Ok(0) => return true,
-            Ok(_) | Err(wayland_client::DispatchError::BadMessage { .. }) => {}
+            Ok(_) | Err(rune_core::linux_wayland::DispatchError::BadMessage { .. }) => {}
             Err(_) => return false,
         }
     }

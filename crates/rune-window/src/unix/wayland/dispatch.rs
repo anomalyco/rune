@@ -2,37 +2,37 @@
 
 use std::sync::atomic::Ordering;
 
-use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_region::{self, WlRegion};
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::{
+use rune_core::linux_wayland::protocol::wl_buffer::{self, WlBuffer};
+use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
+use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_core::linux_wayland::protocol::wl_region::{self, WlRegion};
+use rune_core::linux_wayland::protocol::wl_shm::{self, WlShm};
+use rune_core::linux_wayland::protocol::wl_shm_pool::{self, WlShmPool};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, QueueHandle, WEnum};
+use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::{
     self, WpFractionalScaleManagerV1,
 };
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
-use wayland_protocols::wp::viewporter::client::wp_viewport::{self, WpViewport};
-use wayland_protocols::wp::viewporter::client::wp_viewporter::{self, WpViewporter};
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::{self, WpViewport};
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::{self, WpViewporter};
+use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_token_v1::{
     self, XdgActivationTokenV1,
 };
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::{
+use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::{
     self, XdgActivationV1,
 };
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::{
+use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::{
     self, ZxdgDecorationManagerV1,
 };
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
+use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
     self, Mode as ZxdgDecoMode, ZxdgToplevelDecorationV1,
 };
-use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use rune_core::linux_wayland::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
+use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use crate::event::WindowEvent;
 use crate::window::ActivationToken;

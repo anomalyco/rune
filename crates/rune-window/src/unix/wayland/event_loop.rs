@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use raw_window_handle::{DisplayHandle, HandleError};
-use wayland_client::{Connection, EventQueue, QueueHandle};
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
+use rune_core::linux_wayland::{Connection, EventQueue, QueueHandle};
+use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
 
 use crate::backend::{
     ActiveLoopBackend, DisplayBackend, EventLoopBackend, ProxyBackend,
@@ -381,7 +381,7 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
                 let read_res = guard.read();
                 let read_ok = match read_res {
                     Ok(_) => true,
-                    Err(wayland_client::backend::WaylandError::Io(ref e))
+                    Err(rune_core::linux_wayland::backend::WaylandError::Io(ref e))
                         if e.kind() == std::io::ErrorKind::WouldBlock =>
                     {
                         false

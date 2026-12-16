@@ -61,7 +61,7 @@ mod linux {
     use std::time::Duration;
 
     use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
-    use wayland_client::Connection;
+    use rune_core::linux_wayland::Connection;
 
     use super::*;
     use crate::platform::wayland::pipe::ReadOutcome;

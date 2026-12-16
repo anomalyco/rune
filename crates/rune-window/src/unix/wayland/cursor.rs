@@ -1,17 +1,17 @@
 //! Wayland pointer cursors: `wp_cursor_shape_device_v1`, minimal XCursor theme fallback, and
 //! custom RGBA `wl_buffer` cursors.
 
-use wayland_client::protocol::wl_pointer::WlPointer;
-use wayland_client::protocol::wl_shm::WlShm;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+use rune_core::linux_wayland::protocol::wl_pointer::WlPointer;
+use rune_core::linux_wayland::protocol::wl_shm::WlShm;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_core::linux_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     self, Shape, WpCursorShapeDeviceV1,
 };
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::{
+use rune_core::linux_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::{
     self, WpCursorShapeManagerV1,
 };
-use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
 
 use crate::cursor::{Cursor, CursorIcon};
 use crate::platform::wayland::{

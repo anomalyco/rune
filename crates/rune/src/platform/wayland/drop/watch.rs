@@ -3,11 +3,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use wayland_backend::client::ObjectId;
-use wayland_client::globals::GlobalList;
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Proxy};
-use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_core::linux_wayland::backend::ObjectId;
+use rune_core::linux_wayland::globals::GlobalList;
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::{Connection, Proxy};
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 use winit::platform::wayland::WindowExtWayland;
 
 use super::machine::{SurfaceId, WindowToken};
