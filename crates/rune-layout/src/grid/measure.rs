@@ -64,10 +64,10 @@ pub(super) fn span_other_size(tracks: &[GridTrackState], s: usize, e: usize, use
 #[inline]
 fn item_known_dims(item: &GridItemState, area: Size<Option<f32>>) -> Size<Option<f32>> {
     let area = area.map(finite);
-    let margins = item.margin.resolve_or_zero(area.width).sum_axes().map(finite_or_zero);
-    let pad = item.padding.resolve_or_zero(area.width);
-    let border = item.border.resolve_or_zero(area.width);
-    let pb = (pad + border).sum_axes().map(finite_or_zero);
+    let margins = item.margin.resolve_or_zero(area.width).map(finite_or_zero).sum_axes().map(finite_or_zero);
+    let pad = item.padding.resolve_or_zero(area.width).map(finite_or_zero);
+    let border = item.border.resolve_or_zero(area.width).map(finite_or_zero);
+    let pb = (pad + border).map(finite_or_zero).sum_axes().map(finite_or_zero);
     let adj = if item.box_sizing == BoxSizing::ContentBox { pb } else { Size::ZERO };
     let inherent = item.size.maybe_resolve(area).maybe_add(adj).map(finite);
     let min_sz = item.min_size.maybe_resolve(area).maybe_add(adj).map(finite).or(pb.map(Some)).maybe_max(pb);
@@ -110,10 +110,11 @@ pub(super) fn ensure_measured(
         return Ok(v);
     }
     let area = area.map(finite);
-    let margins = finite_or_zero(item.margin.resolve_or_zero(area.width).grid_axis_sum(axis));
-    let pad = item.padding.resolve_or_zero(area.width);
-    let border = item.border.resolve_or_zero(area.width);
-    let pb = (pad + border).sum_axes().map(finite_or_zero);
+    let margin = item.margin.resolve_or_zero(area.width).map(finite_or_zero);
+    let margins = finite_or_zero(margin.grid_axis_sum(axis));
+    let pad = item.padding.resolve_or_zero(area.width).map(finite_or_zero);
+    let border = item.border.resolve_or_zero(area.width).map(finite_or_zero);
+    let pb = (pad + border).map(finite_or_zero).sum_axes().map(finite_or_zero);
     let pb_axis = pb.get(axis);
     let adj = if item.box_sizing == BoxSizing::ContentBox { pb_axis } else { 0.0 };
     let min_style = finite(item.min_size.get(axis).maybe_resolve(area.get(axis)).map(|v| v + adj));
@@ -159,7 +160,7 @@ pub(super) fn ensure_measured(
         MeasureKind::MaxContent => AvailableSpace::MaxContent,
     };
     let other_avail = finite(other_size).map_or(AvailableSpace::MaxContent, |s| {
-        let om = finite_or_zero(item.margin.resolve_or_zero(area.width).grid_axis_sum(axis.other()));
+        let om = finite_or_zero(margin.grid_axis_sum(axis.other()));
         AvailableSpace::Definite(finite_add(s, -om).max(0.0))
     });
     let avail = Size::from_axes(axis, probe_avail, other_avail);

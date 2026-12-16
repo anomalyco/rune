@@ -35,8 +35,9 @@ pub(super) fn expand_axis(
             ExpandedAxis { tracks: tracks[..len].to_vec(), is_auto_fit: false }
         }
         Some(TrackDef::AutoRepeat { mode, min_px, share }) => {
-            let min_px = if min_px.is_finite() && *min_px > 0.0 { *min_px } else { 1.0 };
-            let stride = (min_px + gap.max(0.0)).max(1.0);
+            let track_min = if min_px.is_finite() && *min_px > 0.0 { *min_px } else { 0.0 };
+            let count_min = track_min.max(1.0);
+            let stride = (count_min + gap.max(0.0)).max(1.0);
             let count = if let Some(avail) = inner_size.or(max_inner) {
                 if avail.is_finite() {
                     ((avail + gap.max(0.0)) / stride).floor().max(1.0) as usize
@@ -52,7 +53,7 @@ pub(super) fn expand_axis(
             } else {
                 1
             };
-            let track = GridTrack::from_min_share(min_px, *share);
+            let track = GridTrack::from_min_share(track_min, *share);
             ExpandedAxis {
                 tracks: vec![track; count.min(MAX_GRID_TRACKS)],
                 is_auto_fit: *mode == AutoRepeatMode::AutoFit,

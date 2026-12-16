@@ -62,7 +62,7 @@ fn set_grid_cell_clamps_i16_boundary_and_usize_max_without_overflow_or_negative_
         placed.set_grid_place(col, 1, 0, 1);
 
         let expected = (col.min(i16::MAX as usize - 1) + 1) as i16;
-        assert!(expected >= 1 && expected <= i16::MAX);
+        assert!(expected >= 1);
         assert_eq!(
             cell.grid_column(),
             Line::new(GridPlacement::Line(GridLine(expected)), GridPlacement::Span(1)),
@@ -568,4 +568,230 @@ fn grid_negative_baseline_and_non_finite_box_edges_stay_exact_and_finite() {
     approx(bu1.w, 20.0);
     approx(bu1.h, 10.0);
     assert_eq!(bu1.inset, [0.0; 4]);
+}
+
+#[test]
+fn from_style_ref_caps_oversized_templates_and_auto_tracks_preserving_prefix() {
+    let over = MAX_GRID_TRACKS + 512;
+    let mut raw = Style::DEFAULT;
+    raw.display = Display::Grid;
+    raw.grid_template_columns = (0..over)
+        .map(|i| GridTemplateComponent::Single(GridTrack::fixed(i as f32 + 1.0)))
+        .collect();
+    raw.grid_template_rows = vec![repeat(
+        RepetitionCount::Count(u16::MAX),
+        vec![GridTrack::fixed(2.0), GridTrack::fixed(3.0)],
+    )];
+    raw.grid_auto_columns = (0..over).map(|i| GridTrack::fixed(i as f32 + 10.0)).collect();
+    raw.grid_auto_rows = (0..over).map(|i| GridTrack::fixed(i as f32 + 20.0)).collect();
+
+    let from_ref = LayoutStyle::from_style_ref(&raw);
+    let from_trait = LayoutStyle::from(&raw);
+    assert_eq!(raw.grid_template_columns.len(), over);
+    assert_eq!(raw.grid_auto_columns.len(), over);
+    assert_eq!(raw.grid_auto_rows.len(), over);
+    assert_eq!(from_ref, from_trait);
+    assert_eq!(from_ref.display(), Display::Grid);
+
+    let gs = from_ref.grid_style().expect("grid style");
+    match gs.cols.as_ref() {
+        Some(TrackDef::Explicit(cols)) => {
+            assert_eq!(cols.len(), MAX_GRID_TRACKS);
+            assert_eq!(cols[0], GridTrack::fixed(1.0));
+            assert_eq!(cols[MAX_GRID_TRACKS - 1], GridTrack::fixed(MAX_GRID_TRACKS as f32));
+        }
+        other => panic!("expected explicit cols, got {other:?}"),
+    }
+    assert_eq!(explicit_len(gs.rows.as_ref()), MAX_GRID_TRACKS);
+    assert_eq!(gs.auto_cols().len(), MAX_GRID_TRACKS);
+    assert_eq!(gs.auto_cols()[0], GridTrack::fixed(10.0));
+    assert_eq!(
+        gs.auto_cols()[MAX_GRID_TRACKS - 1],
+        GridTrack::fixed(MAX_GRID_TRACKS as f32 + 9.0),
+    );
+    assert_eq!(gs.auto_rows().len(), MAX_GRID_TRACKS);
+    assert_eq!(gs.auto_rows()[0], GridTrack::fixed(20.0));
+    assert_eq!(
+        gs.auto_rows()[MAX_GRID_TRACKS - 1],
+        GridTrack::fixed(MAX_GRID_TRACKS as f32 + 19.0),
+    );
+    assert_eq!(from_ref, LayoutStyle::from_style(raw));
+}
+
+#[test]
+fn grid_measure_sanitizes_each_edge_before_summing() {
+    // Definite-size items in auto tracks: `NaN` left margin must not discard the `10 px` right
+    // margin (matching placement), and non-finite padding/border edges must not discard valid
+    // opposite edges.
+    let mut st = LayoutStore::new();
+    st.set_retain_grid_info(true);
+    st.begin_commit();
+    let mc0 = st.begin_children();
+    let mut s0 = LayoutStyle::rune_base(FlexDirection::Row);
+    s0.set_size(Size::new(length(20.0), length(12.0)));
+    s0.set_margin(Rect {
+        left: length(f32::NAN),
+        right: length(10.0),
+        top: length(f32::INFINITY),
+        bottom: length(5.0),
+    });
+    let (c0, _) = st.sync_node(2, 1, s0, None, false, mc0, false);
+
+    let mc1 = st.begin_children();
+    let mut s1 = LayoutStyle::rune_base(FlexDirection::Row);
+    s1.set_box_sizing(BoxSizing::ContentBox);
+    s1.set_size(Size::new(length(20.0), length(12.0)));
+    s1.set_pad_left(f32::NAN);
+    s1.set_pad_right(4.0);
+    s1.set_pad_top(f32::NAN);
+    s1.set_pad_bottom(2.0);
+    s1.set_border([1.0, f32::INFINITY, f32::NAN, 3.0]);
+    s1.set_margin(Rect {
+        left: length(f32::NAN),
+        right: length(10.0),
+        top: length(f32::INFINITY),
+        bottom: length(5.0),
+    });
+    let (c1, _) = st.sync_node(3, 2, s1, None, false, mc1, false);
+
+    let rm = st.begin_children();
+    st.push_child(c0);
+    st.push_child(c1);
+    let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+    gs.set_grid_column_tracks(&[GridTrack::AUTO, GridTrack::AUTO]);
+    gs.set_grid_auto_rows(&[GridTrack::AUTO]);
+    let (root, _) = st.sync_node(1, 0, gs, None, false, rm, false);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, |inp, _, _| {
+        LayoutOutput::from_outer_size(inp.known_dimensions.unwrap_or(Size::ZERO))
+    });
+
+    let info = st.detailed_grid_info(root).expect("grid info");
+    approx(info.columns.positions[0].end - info.columns.positions[0].start, 30.0);
+    approx(info.columns.positions[1].end - info.columns.positions[1].start, 37.0);
+    approx(info.rows.positions[0].end - info.rows.positions[0].start, 20.0);
+    approx(st.box_layout(root).w, 67.0);
+    approx(st.box_layout(root).h, 20.0);
+    approx(st.box_layout(c0).x, 0.0);
+    approx(st.box_layout(c0).w, 20.0);
+    approx(st.box_layout(c0).h, 12.0);
+    approx(st.box_layout(c1).x, 30.0);
+    approx(st.box_layout(c1).w, 27.0);
+    approx(st.box_layout(c1).h, 15.0);
+
+    // Auto-sized leaf in a definite `100 px` column and `auto` row: both `known_dimensions.width`
+    // and cross-axis `available_space.width` must subtract the valid `10 px` right margin.
+    let mut st2 = LayoutStore::new();
+    st2.begin_commit();
+    let mc2 = st2.begin_children();
+    let mut s2 = LayoutStyle::rune_base(FlexDirection::Row);
+    s2.set_margin(Rect {
+        left: length(f32::NAN),
+        right: length(10.0),
+        top: length(0.0),
+        bottom: length(0.0),
+    });
+    let (c2, _) = st2.sync_node(2, 1, s2, Some(1), false, mc2, false);
+    let rm2 = st2.begin_children();
+    st2.push_child(c2);
+    let mut gs2 = LayoutStyle::rune_base(FlexDirection::Row);
+    gs2.set_width(length(100.0));
+    gs2.set_grid_column_tracks(&[GridTrack::fixed(100.0)]);
+    gs2.set_grid_auto_rows(&[GridTrack::AUTO]);
+    let (root2, _) = st2.sync_node(1, 0, gs2, None, false, rm2, false);
+    st2.finish_flatten();
+
+    let mut seen = None;
+    st2.compute_layout(root2, Size::MAX_CONTENT, |inp, ctx, style| {
+        if ctx == Some(1) && inp.run_mode == RunMode::ComputeSize {
+            seen = Some((inp.known_dimensions.width, inp.available_space.width));
+        }
+        compute_leaf_layout(inp, style, |known, _| Size::new(known.width.unwrap_or(0.0), 15.0))
+    });
+    let (kw, aw) = seen.expect("measured auto-sized grid child");
+    approx(kw.expect("known stretched width"), 90.0);
+    match aw {
+        AvailableSpace::Definite(w) => approx(w, 90.0),
+        other => panic!("expected definite cross-axis available width, got {other:?}"),
+    }
+    approx(st2.box_layout(c2).w, 90.0);
+    approx(st2.box_layout(c2).h, 15.0);
+    approx(st2.box_layout(root2).w, 100.0);
+    approx(st2.box_layout(root2).h, 15.0);
+}
+
+#[test]
+fn zero_min_auto_repeat_retains_zero_min_and_bounds_repetitions() {
+    // Fixed `0 px` auto-fill: repetition count uses the `1 px` floor and caps at `MAX_GRID_TRACKS`,
+    // while every uncollapsed track retains `0 px` width instead of being inflated to `1 px`.
+    let mut raw_fixed = Style::DEFAULT;
+    raw_fixed.display = Display::Grid;
+    raw_fixed.size.width = length(100_000.0);
+    raw_fixed.grid_template_columns =
+        vec![repeat(RepetitionCount::AutoFill, vec![GridTrack::fixed(0.0)])];
+    raw_fixed.grid_template_rows = vec![GridTemplateComponent::Single(GridTrack::fixed(10.0))];
+
+    let mut st_fixed = LayoutStore::new();
+    st_fixed.set_retain_grid_info(true);
+    st_fixed.begin_commit();
+    let mc_fixed = st_fixed.begin_children();
+    let (child_fixed, _) = st_fixed.sync_node(
+        2,
+        1,
+        LayoutStyle::rune_base(FlexDirection::Row),
+        None,
+        false,
+        mc_fixed,
+        false,
+    );
+    let rm = st_fixed.begin_children();
+    st_fixed.push_child(child_fixed);
+    let (root_fixed, _) =
+        st_fixed.sync_node(1, 0, LayoutStyle::from_style(raw_fixed), None, false, rm, false);
+    st_fixed.finish_flatten();
+    st_fixed.compute_layout(root_fixed, Size::MAX_CONTENT, def_leaf);
+
+    let info_fixed = st_fixed.detailed_grid_info(root_fixed).expect("fixed auto-fill grid info");
+    assert_eq!(info_fixed.columns.positions.len(), MAX_GRID_TRACKS);
+    assert!(info_fixed.columns.collapsed_tracks.is_empty());
+    assert!(info_fixed.columns.positions.iter().all(|p| (p.end - p.start).abs() <= 1e-4));
+    approx(st_fixed.box_layout(child_fixed).w, 0.0);
+
+    // `minmax(0 px, 1fr)` auto-fill under `max-width: 8 px` and indefinite width: repetition count
+    // is `floor(8 / 1) = 8`, yet all uncollapsed tracks stay `0 px` wide (not `1 px`).
+    let mut raw_fr = Style::DEFAULT;
+    raw_fr.display = Display::Grid;
+    raw_fr.max_size.width = length(8.0);
+    raw_fr.grid_template_columns = vec![repeat(
+        RepetitionCount::AutoFill,
+        vec![minmax(GridTrack::fixed(0.0), GridTrack::fr(1.0))],
+    )];
+    raw_fr.grid_template_rows = vec![GridTemplateComponent::Single(GridTrack::fixed(10.0))];
+
+    let mut st_fr = LayoutStore::new();
+    st_fr.set_retain_grid_info(true);
+    st_fr.begin_commit();
+    let mc = st_fr.begin_children();
+    let (child, _) = st_fr.sync_node(
+        2,
+        1,
+        LayoutStyle::rune_base(FlexDirection::Row),
+        None,
+        false,
+        mc,
+        false,
+    );
+    let rm_fr = st_fr.begin_children();
+    st_fr.push_child(child);
+    let (root_fr, _) =
+        st_fr.sync_node(1, 0, LayoutStyle::from_style(raw_fr), None, false, rm_fr, false);
+    st_fr.finish_flatten();
+    st_fr.compute_layout(root_fr, Size::MAX_CONTENT, def_leaf);
+
+    let info_fr = st_fr.detailed_grid_info(root_fr).expect("minmax auto-fill grid info");
+    assert_eq!(info_fr.columns.positions.len(), 8);
+    assert!(info_fr.columns.collapsed_tracks.is_empty());
+    assert!(info_fr.columns.positions.iter().all(|p| (p.end - p.start).abs() <= 1e-4));
+    approx(st_fr.box_layout(root_fr).w, 0.0);
+    approx(st_fr.box_layout(child).w, 0.0);
 }
