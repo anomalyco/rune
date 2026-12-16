@@ -1,0 +1,1 @@
+- When you return to the bottom of a list, a new row or a wrapping reply no longer pushes the footer back down as the scroll slows.

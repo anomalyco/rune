@@ -86,7 +86,7 @@ impl RuntimeCore {
                     })
             })
         });
-        let (reader, viewport_pinned) = self.commit.virtuals.get(nodes[c].path.as_str())
+        let (reader, viewport_pinned, returning) = self.commit.virtuals.get(nodes[c].path.as_str())
             .filter(|v| !self.scroll.requests.keeps().any(|k| k.viewport == v.scroll_path))
             .and_then(|v| {
                 let scroll_idx = std::iter::successors(Some(c), |&p| nodes[p].parent())
@@ -103,15 +103,18 @@ impl RuntimeCore {
                     pinned,
                     virtual_list::enclosing_growth::TreeGrowthMode::Applied,
                 );
-                let tail_pinned = pinned
-                    && !v.passed()
+                let tail_mounted = !v.passed()
                     && (v.viewport <= 0.0 || v.tail < f64::from(v.viewport))
                     && v.mounted_row_range().end >= v.row_count();
-                let reader = !(list_pinned || tail_pinned);
-                Some((reader, pinned))
+                let reader = !(list_pinned || (pinned && tail_mounted));
+                // Once a programmatic return reaches the last window, the
+                // stream is visible again, even before the spring pins.
+                let returning = !v.horizontal && nodes[scroll_idx].scroll.is_some_and(|sp| sp.stick_bottom)
+                    && tail_mounted && s.mode.returning_to_end(s.max);
+                Some((reader, pinned, returning))
             })
             .unwrap_or_default();
-        let reading = reader && !revealed_now;
+        let reading = reader && !revealed_now && !returning;
         let list = self.commit.virtuals.get(nodes[c].path.as_str());
         let is_virtual = list.is_some();
         let mut out_of_flow_single: Option<NodeId> = None;
