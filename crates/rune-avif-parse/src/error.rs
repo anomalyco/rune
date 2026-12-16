@@ -51,6 +51,9 @@ pub struct ParseLimits {
     pub max_metadata_bytes: usize,
     /// Maximum tile count (`rows * columns`) accepted for a `grid` derived image.
     pub max_grid_tiles: usize,
+    /// Ignore non-essential `rICC`/`prof` ICC profiles exceeding [`Self::max_metadata_bytes`]
+    /// instead of returning [`AvifError::LimitExceeded`].
+    pub ignore_oversized_icc: bool,
 }
 
 impl ParseLimits {
@@ -69,6 +72,7 @@ impl ParseLimits {
             max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
             max_metadata_bytes: DEFAULT_MAX_METADATA_BYTES,
             max_grid_tiles: DEFAULT_MAX_GRID_TILES,
+            ignore_oversized_icc: false,
         }
     }
 
@@ -149,6 +153,14 @@ impl ParseLimits {
     #[must_use]
     pub const fn with_max_grid_tiles(mut self, value: usize) -> Self {
         self.max_grid_tiles = value;
+        self
+    }
+
+    /// Sets [`Self::ignore_oversized_icc`].
+    #[inline]
+    #[must_use]
+    pub const fn with_ignore_oversized_icc(mut self, value: bool) -> Self {
+        self.ignore_oversized_icc = value;
         self
     }
 }

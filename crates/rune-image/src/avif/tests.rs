@@ -439,8 +439,7 @@ fn rav1d_enforces_frame_size_limit_and_conversion_budget_directly() {
 
     // Extract the raw AV1 primary bitstream and invoke rav1d directly (bypassing ISO-BMFF/AV1
     // preflight) to prove `Dav1dSettings::frame_size_limit` rejects oversized frames inside rav1d.
-    let mut reader = bytes.as_slice();
-    let parsed = avif_parse::read_avif(&mut reader).unwrap();
+    let parsed = rune_avif_parse::read_avif(&bytes).unwrap();
     let av1 = &parsed.primary_item;
 
     // Exact pixel budget succeeds through rav1d.
@@ -698,8 +697,7 @@ fn avif_rgba_decodes_real_alpha_plane_and_enforces_budget_on_alpha_too() {
     let (w, h, base_pixels) = super::rgba(&orig).unwrap();
 
     // Reuse hello-320.avif's real AV1 bitstream as both primary and auxiliary alpha items.
-    let mut reader = orig.as_slice();
-    let parsed = avif_parse::read_avif(&mut reader).unwrap();
+    let parsed = rune_avif_parse::read_avif(&orig).unwrap();
     let av1 = &parsed.primary_item;
     let with_alpha = build_avif(Some((w, h)), av1, Some((Some((w, h)), av1)));
 

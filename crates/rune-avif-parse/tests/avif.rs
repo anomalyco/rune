@@ -906,3 +906,82 @@ fn ipma_essential_unknown_property_handling() {
     );
     assert!(matches!(read_avif(&bad_tile), Err(AvifError::Unsupported(_))));
 }
+
+#[test]
+fn oversized_icc_profile_limit_and_primary_item_type() {
+    let f = ftyp(b"avif", 0, &[b"avif"]);
+    let icc = [0xABu8; 32];
+    let build = |kind: &[u8; 4], essential: bool, include_iinf: bool| {
+        let ipco = bmff(b"ipco", &concat(&[&colr_icc(kind, &icc), &auxc(ALPHA_AUX_URN)]));
+        let iprp = bmff(
+            b"iprp",
+            &concat(&[&ipco, &ipma_v0(&[(1, &[(essential, 1)]), (2, &[(true, 2)])])]),
+        );
+        let iinf = if include_iinf {
+            iinf_v0(&[infe_v2(1, b"av01", ""), infe_v2(2, b"av01", "")])
+        } else {
+            Vec::new()
+        };
+        let iref = iref_v0(&[(b"auxl", 2, &[1])]);
+        let prefix = concat(&[&pitm_v0(1), &iinf, &iprp, &iref]);
+        assemble_with_mdat(
+            &f,
+            &prefix,
+            |base| iloc_v0(&[(1, &[(base, 2)]), (2, &[(base + 2, 2)])]),
+            b"PAAB",
+            8,
+            |b| bmff(b"mdat", b),
+        )
+    };
+
+    let strict = ParseLimits::new().with_max_metadata_bytes(16);
+    let ignore = strict.with_ignore_oversized_icc(true);
+
+    for kind in [b"prof", b"rICC"] {
+        let non_essential = build(kind, false, true);
+        assert!(matches!(
+            read_avif_with_limits(&non_essential, strict),
+            Err(AvifError::LimitExceeded(_))
+        ));
+        let parsed = read_avif_with_limits(&non_essential, ignore).unwrap();
+        assert_eq!(parsed.primary_item, b"PA");
+        assert_eq!(parsed.primary_item_type, Some(FourCc::AV01));
+        assert_eq!(parsed.icc_profile(), None);
+
+        let essential = build(kind, true, true);
+        assert!(matches!(
+            read_avif_with_limits(&essential, ignore),
+            Err(AvifError::LimitExceeded(_))
+        ));
+    }
+
+    // Essential oversized ICC on alpha item is also rejected when `ignore_oversized_icc` is set.
+    let alpha_ipco = bmff(b"ipco", &concat(&[&colr_icc(b"prof", &icc), &auxc(ALPHA_AUX_URN)]));
+    let alpha_iprp = bmff(
+        b"iprp",
+        &concat(&[&alpha_ipco, &ipma_v0(&[(2, &[(true, 2), (true, 1)])])]),
+    );
+    let alpha_prefix = concat(&[
+        &pitm_v0(1),
+        &iinf_v0(&[infe_v2(1, b"av01", ""), infe_v2(2, b"av01", "")]),
+        &alpha_iprp,
+        &iref_v0(&[(b"auxl", 2, &[1])]),
+    ]);
+    let bad_alpha = assemble_with_mdat(
+        &f,
+        &alpha_prefix,
+        |base| iloc_v0(&[(1, &[(base, 2)]), (2, &[(base + 2, 2)])]),
+        b"PAAB",
+        8,
+        |b| bmff(b"mdat", b),
+    );
+    assert!(matches!(
+        read_avif_with_limits(&bad_alpha, ignore),
+        Err(AvifError::LimitExceeded(_))
+    ));
+
+    // Missing `iinf` leaves `primary_item_type` as `None`.
+    let no_iinf = build(b"prof", false, false);
+    let parsed_no_iinf = read_avif_with_limits(&no_iinf, ignore).unwrap();
+    assert_eq!(parsed_no_iinf.primary_item_type, None);
+}
