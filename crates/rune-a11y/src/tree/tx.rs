@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use rune_core::fx::{FxHashMap, FxHashSet};
+use rune_core::fx::FxHashMap;
 
 use crate::model::{Node, NodeId, UpdateKind};
 use crate::roles::Role;
@@ -47,7 +47,7 @@ pub(super) struct TxScratch {
     old_children_to_prune: Vec<(NodeId, usize, usize)>,
     child_ids: Vec<NodeId>,
     detach_queue: VecDeque<NodeId>,
-    cur_children_set: FxHashSet<NodeId>,
+    cur_child_pos: FxHashMap<NodeId, usize>,
     link_stack: Vec<NodeId>,
 }
 
@@ -63,7 +63,7 @@ impl TxScratch {
         self.old_children_to_prune.clear();
         self.child_ids.clear();
         self.detach_queue.clear();
-        self.cur_children_set.clear();
+        self.cur_child_pos.clear();
         self.link_stack.clear();
     }
 
@@ -79,7 +79,7 @@ impl TxScratch {
             + self.old_children_to_prune.capacity() * core::mem::size_of::<(NodeId, usize, usize)>()
             + self.child_ids.capacity() * core::mem::size_of::<NodeId>()
             + self.detach_queue.capacity() * core::mem::size_of::<NodeId>()
-            + self.cur_children_set.capacity() * core::mem::size_of::<NodeId>()
+            + self.cur_child_pos.capacity() * core::mem::size_of::<(NodeId, usize)>()
             + self.link_stack.capacity() * core::mem::size_of::<NodeId>()
     }
 
@@ -95,8 +95,8 @@ impl TxScratch {
         if self.updated_idx.capacity() > MAP_CAP {
             self.updated_idx.shrink_to(MAP_CAP);
         }
-        if self.cur_children_set.capacity() > MAP_CAP {
-            self.cur_children_set.shrink_to(MAP_CAP);
+        if self.cur_child_pos.capacity() > MAP_CAP {
+            self.cur_child_pos.shrink_to(MAP_CAP);
         }
         if self.added.capacity() > VEC_CAP {
             self.added.shrink_to(VEC_CAP);
@@ -527,13 +527,26 @@ fn orig_parent_id(
 fn unlink_stale_children(nodes: &mut FxHashMap<NodeId, NodeEntry>, tx: &mut TxScratch, count: usize) {
     for &parent_id in &tx.relink_parents[..count] {
         let Some(Some(prev)) = tx.old_overrides.get(&parent_id) else { continue };
+        let new_len = nodes.get(&parent_id).map_or(0, |e| e.node.children().len());
+        if new_len > 8 && let Some(cur) = nodes.get(&parent_id) {
+            tx.cur_child_pos.clear();
+            for (idx, &c) in cur.node.children().iter().enumerate() {
+                tx.cur_child_pos.entry(c).or_insert(idx);
+            }
+        }
         for &child_id in prev.node.children() {
-            let Some(entry) = nodes.get_mut(&child_id) else { continue };
-            if let Some(old_parent) = entry.parent().filter(|&(p, _)| p == parent_id) {
+            let Some(old_parent) = nodes.get(&child_id).and_then(NodeEntry::parent).filter(|&(p, _)| p == parent_id) else { continue };
+            let new_idx = if new_len > 8 {
+                tx.cur_child_pos.get(&child_id).copied()
+            } else {
+                nodes.get(&parent_id).and_then(|e| e.node.children().iter().position(|&c| c == child_id))
+            };
+            let new_parent = new_idx.map(|idx| (parent_id, idx));
+            if Some(old_parent) != new_parent && let Some(entry) = nodes.get_mut(&child_id) {
                 if !tx.old_overrides.contains_key(&child_id) {
                     tx.old_parent_overrides.entry(child_id).or_insert(Some(old_parent));
                 }
-                entry.set_parent(None);
+                entry.set_parent(new_parent);
             }
         }
     }
@@ -586,16 +599,8 @@ fn prune_detached(
     tx: &mut TxScratch,
 ) {
     for &(parent_id, start, len) in &tx.old_children_to_prune {
-        let cur_children = nodes.get(&parent_id).map_or(&[][..], |e| e.node.children());
-        let use_set = cur_children.len() > 8;
-        if use_set {
-            tx.cur_children_set.clear();
-            tx.cur_children_set.extend(cur_children.iter().copied());
-        }
         for &old_child in &tx.child_ids[start..start + len] {
-            let still_present = if use_set { tx.cur_children_set.contains(&old_child) } else { cur_children.contains(&old_child) };
-            if !still_present
-                && old_child != root_id
+            if old_child != root_id
                 && orig_parent_id(&tx.old_overrides, &tx.old_parent_overrides, old_child, None) == Some(parent_id)
                 && nodes.get(&old_child).is_some_and(|e| e.parent().is_none())
             {
