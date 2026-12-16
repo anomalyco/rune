@@ -643,6 +643,7 @@ impl EngineScratch {
         self.analysis.levels.shrink_to(0);
         self.analysis.para_levels.shrink_to(0);
         self.analysis.para_byte_levels.shrink_to(0);
+        self.span_scratch.clear_and_shrink();
         self.breaker_scratch.clear_and_shrink();
     }
 }

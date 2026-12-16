@@ -560,16 +560,56 @@ impl ShapedParagraphBuilder {
 
     /// Finalizes the builder, interleaving `inline_boxes` into `logical_items` in byte order.
     pub fn finish(self, inline_boxes: &[InlineBox]) -> Arc<ShapedParagraph> {
-        let sorted_storage: Vec<InlineBox>;
-        let ordered_boxes: &[InlineBox] =
-            if inline_boxes.windows(2).all(|w| w[0].index <= w[1].index) {
-                inline_boxes
+        let text_len = self.text_len as usize;
+        let clusters = &self.clusters;
+        let large_lens = &self.large_cluster_byte_lens;
+        let snap_box_index = |raw: usize| -> usize {
+            let clamped = raw.min(text_len);
+            if clamped == 0 || clamped == text_len || clusters.is_empty() {
+                return clamped;
+            }
+            let pos = clusters.partition_point(|c| (c.byte_start as usize) <= clamped);
+            if pos == 0 {
+                return 0;
+            }
+            let mut idx = pos - 1;
+            let c = clusters[idx];
+            let c_start = c.byte_start as usize;
+            let c_len = if c.byte_len < u16::MAX {
+                usize::from(c.byte_len)
             } else {
-                let mut v = inline_boxes.to_vec();
-                v.sort_by_key(|b| b.index);
-                sorted_storage = v;
-                &sorted_storage
+                large_lens
+                    .binary_search_by_key(&(idx as u32), |&(ci, _)| ci)
+                    .map_or(usize::from(c.byte_len), |p| large_lens[p].1 as usize)
             };
+            let c_end = c_start.saturating_add(c_len);
+            if clamped >= c_end {
+                return c_end;
+            }
+            while idx > 0 && !clusters[idx].is_grapheme_start() {
+                idx -= 1;
+            }
+            clusters[idx].byte_start as usize
+        };
+        let sorted_storage: Vec<InlineBox>;
+        let ordered_boxes: &[InlineBox] = if inline_boxes.is_empty()
+            || (inline_boxes.iter().all(|b| snap_box_index(b.index) == b.index)
+                && inline_boxes.windows(2).all(|w| w[0].index <= w[1].index))
+        {
+            inline_boxes
+        } else {
+            let mut v: Vec<InlineBox> = inline_boxes
+                .iter()
+                .copied()
+                .map(|mut b| {
+                    b.index = snap_box_index(b.index);
+                    b
+                })
+                .collect();
+            v.sort_by_key(|b| b.index);
+            sorted_storage = v;
+            &sorted_storage
+        };
         let mut shaped_boxes = Vec::with_capacity(ordered_boxes.len());
         let mut logical_items = Vec::with_capacity(self.runs.len() + ordered_boxes.len());
 
