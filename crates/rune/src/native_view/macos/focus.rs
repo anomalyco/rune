@@ -4,13 +4,12 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::ffi::CStr;
 use std::ptr;
 
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{ClassType, msg_send, sel};
-use objc2_app_kit::{NSResponder, NSView, NSWindow};
-use objc2_foundation::NSObjectProtocol;
+use rune_objc::app_kit::{NSResponder, NSView, NSWindow};
+use rune_objc::runtime::{class_getName, object_getClass};
+use rune_objc::{AnyObject, BOOL, Retained, class, from_objc_bool, msg_send, sel};
 
 use super::super::focus::FocusDir;
 use super::views::TAB_STOP_CLASS_NAME;
@@ -54,13 +53,70 @@ pub(super) fn is_guard_active() -> bool {
 /// Whether `obj` is one of Rune's zero-size `RuneNativeViewTabStop` sentinel views.
 #[inline]
 pub(super) fn is_tab_stop(obj: &AnyObject) -> bool {
-    obj.class().name() == TAB_STOP_CLASS_NAME
+    // SAFETY: `obj` is a live Objective-C instance; `object_getClass` returns its class pointer.
+    let cls = unsafe { object_getClass(ptr::from_ref(obj)) };
+    if cls.is_null() {
+        return false;
+    }
+    // SAFETY: `cls` is a non-null registered class whose name is a static NUL-terminated C string.
+    unsafe { CStr::from_ptr(class_getName(cls)) == TAB_STOP_CLASS_NAME }
+}
+
+/// Checked runtime downcast from any live Objective-C object to [`NSView`].
+#[inline]
+pub(super) fn downcast_view(obj: &AnyObject) -> Option<&NSView> {
+    // SAFETY: `obj` is a live `NSObject` instance; `isKindOfClass:` checks `NSView` membership.
+    let ok: BOOL = unsafe { msg_send![obj, isKindOfClass: ptr::from_ref(class!(NSView))] };
+    if from_objc_bool(ok) {
+        // SAFETY: verified `obj` is an `NSView`; both types are align-1 ZST opaque wrappers.
+        Some(unsafe { &*ptr::from_ref(obj).cast::<NSView>() })
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn can_become_key_view(view: &NSView) -> bool {
+    // SAFETY: `view` is a live `NSView` on the AppKit main thread.
+    let ok: BOOL = unsafe { msg_send![view, canBecomeKeyView] };
+    from_objc_bool(ok)
+}
+
+#[inline]
+fn is_descendant_of(view: &NSView, ancestor: &NSView) -> bool {
+    // SAFETY: `view` and `ancestor` are live `NSView`s on the AppKit main thread.
+    let ok: BOOL = unsafe { msg_send![view, isDescendantOf: ptr::from_ref(ancestor)] };
+    from_objc_bool(ok)
+}
+
+#[inline]
+unsafe fn next_key_view(view: &NSView) -> Option<Retained<NSView>> {
+    // SAFETY: caller guarantees `view` is a live `NSView` on the main thread.
+    let raw: *mut NSView = unsafe { msg_send![view, nextKeyView] };
+    // SAFETY: retains borrowed `+0` `NSView *` if non-null.
+    unsafe { Retained::retain_raw(raw) }
+}
+
+#[inline]
+unsafe fn set_next_key_view(view: &NSView, next: Option<&NSView>) {
+    let next_ptr = next.map_or(ptr::null(), ptr::from_ref);
+    // SAFETY: caller guarantees `view` and optional `next` are live `NSView`s on the main thread.
+    unsafe {
+        let (): () = msg_send![view, setNextKeyView: next_ptr];
+    }
 }
 
 /// Returns a retained snapshot of `view`'s direct subviews.
 fn direct_subviews(view: &NSView) -> Vec<Retained<NSView>> {
     let subs = view.subviews();
-    (0..subs.count()).map(|i| subs.objectAtIndex(i)).collect()
+    (0..subs.count())
+        .filter_map(|i| {
+            subs.object_at_index(i).map(|obj| {
+                // SAFETY: `-[NSView subviews]` contains `NSView` instances.
+                unsafe { obj.cast::<NSView>() }
+            })
+        })
+        .collect()
 }
 
 /// Depth-first traversal of visible descendants of `root`, stopping recursion at matching views
@@ -74,7 +130,7 @@ fn collect_descendants(
         if out.len() >= MAX_KEY_VIEW_CHAIN {
             return;
         }
-        if is_tab_stop(&child) || child.isHidden() {
+        if is_tab_stop(child.as_any_object()) || child.is_hidden() {
             continue;
         }
         if predicate(&child) {
@@ -91,11 +147,11 @@ fn collect_descendants(
 /// `canBecomeKeyView` descendant exists.
 fn collect_key_candidates(container: &NSView) -> Vec<Retained<NSView>> {
     let mut out = Vec::new();
-    collect_descendants(container, &NSView::canBecomeKeyView, &mut out);
+    collect_descendants(container, &can_become_key_view, &mut out);
     if !out.is_empty() {
         return out;
     }
-    collect_descendants(container, &|v| v.acceptsFirstResponder(), &mut out);
+    collect_descendants(container, &|v| v.accepts_first_responder(), &mut out);
     out
 }
 
@@ -108,7 +164,7 @@ fn order_by_existing_chain(
     if candidates.len() <= 1 {
         return candidates;
     }
-    let ptrs: Vec<*const NSView> = candidates.iter().map(Retained::as_ptr).collect();
+    let ptrs: Vec<*const NSView> = candidates.iter().map(|c| c.as_ptr().cast_const()).collect();
     let mut has_pred = vec![false; candidates.len()];
     let mut next_idx: Vec<Option<usize>> = vec![None; candidates.len()];
     let mut any_link = false;
@@ -116,13 +172,13 @@ fn order_by_existing_chain(
     for (i, cand) in candidates.iter().enumerate() {
         // SAFETY: `cand` is a live retained `NSView` on the main thread; AppKit keeps active
         // key-view targets valid (or clears them on dealloc).
-        let Some(nxt) = (unsafe { cand.nextKeyView() }) else {
+        let Some(nxt) = (unsafe { next_key_view(cand) }) else {
             continue;
         };
-        if is_tab_stop(&nxt) || !nxt.isDescendantOf(container) {
+        if is_tab_stop(nxt.as_any_object()) || !is_descendant_of(&nxt, container) {
             continue;
         }
-        if let Some(j) = ptrs.iter().position(|&p| ptr::eq(p, Retained::as_ptr(&nxt)))
+        if let Some(j) = ptrs.iter().position(|&p| ptr::eq(p, nxt.as_ptr().cast_const()))
             && j != i
         {
             next_idx[i] = Some(j);
@@ -167,37 +223,35 @@ pub(super) fn link_key_views(before: &NSView, container: &NSView, after: &NSView
     if ordered.is_empty() {
         // SAFETY: clearing stale `nextKeyView` links on owned sentinels on the main thread.
         unsafe {
-            before.setNextKeyView(None);
-            after.setNextKeyView(None);
+            set_next_key_view(before, None);
+            set_next_key_view(after, None);
         }
         return;
     }
     // SAFETY: wiring `nextKeyView` across live `NSView`s in the same `ClipView` subtree;
     // AppKit retains every mounted subview and `Backend` owns both sentinel views.
     unsafe {
-        before.setNextKeyView(Some(&*ordered[0]));
+        set_next_key_view(before, Some(&ordered[0]));
         for pair in ordered.windows(2) {
-            let cur_next = pair[0].nextKeyView();
+            let cur_next = next_key_view(&pair[0]);
             if cur_next.as_deref().is_none_or(|n| !ptr::eq(n, &*pair[1])) {
-                pair[0].setNextKeyView(Some(&*pair[1]));
+                set_next_key_view(&pair[0], Some(&pair[1]));
             }
         }
         let last = &ordered[ordered.len() - 1];
-        last.setNextKeyView(Some(after));
-        after.setNextKeyView(None);
+        set_next_key_view(last, Some(after));
+        set_next_key_view(after, None);
     }
 }
 
 /// Finds `container`'s sibling `before`/`after` sentinel views inside its `ClipView` superview
 /// and refreshes the key-view loop (invoked from `ContainerView::didAddSubview:`).
 pub(super) fn link_key_views_for_container(container: &NSView) {
-    // SAFETY: `container` is a live `NSView` on the main thread; its `ClipView` superview
-    // (when attached) is kept alive by `Backend` across this call.
-    let Some(sup) = (unsafe { container.superview() }) else {
+    let Some(sup) = container.superview() else {
         return;
     };
     let subs = direct_subviews(&sup);
-    let mut stops = subs.into_iter().filter(|s| is_tab_stop(s));
+    let mut stops = subs.into_iter().filter(|s| is_tab_stop(s.as_any_object()));
     let (Some(before), Some(after)) = (stops.next(), stops.next()) else {
         return;
     };
@@ -214,26 +268,30 @@ fn is_responder_in(
     let Some(resp) = responder else {
         return false;
     };
-    if ptr::eq(resp, root.as_super()) {
+    let root_resp: &NSResponder = root;
+    if ptr::eq(resp, root_resp) {
         return include_root_and_stops;
     }
-    if !include_root_and_stops && is_tab_stop(resp) {
+    if !include_root_and_stops && is_tab_stop(resp.as_any_object()) {
         return false;
     }
-    let Some(resp_view) = resp.downcast_ref::<NSView>() else {
+    let Some(resp_view) = downcast_view(resp.as_any_object()) else {
         return false;
     };
-    if resp_view.isDescendantOf(root) {
+    if is_descendant_of(resp_view, root) {
         return true;
     }
-    if resp_view.respondsToSelector(sel!(delegate)) {
+    if resp_view.responds_to_selector(sel!(delegate)) {
         // SAFETY: `resp_view` responded to `delegate` on the main thread (e.g. an `NSTextField`
         // field editor `NSTextView`); retaining the returned object keeps it live for the check.
-        let del: Option<Retained<AnyObject>> = unsafe { msg_send![resp_view, delegate] };
-        if let Some(del_view) = del.as_deref().and_then(|d| d.downcast_ref::<NSView>())
+        let del = unsafe {
+            let raw: *mut AnyObject = msg_send![resp_view, delegate];
+            Retained::retain_raw(raw)
+        };
+        if let Some(del_view) = del.as_deref().and_then(downcast_view)
             && (include_root_and_stops || !ptr::eq(del_view, root))
         {
-            return del_view.isDescendantOf(root);
+            return is_descendant_of(del_view, root);
         }
     }
     false
@@ -267,7 +325,7 @@ pub(super) fn enter_container(
     after: &NSView,
     dir: FocusDir,
 ) -> bool {
-    if clip.isHidden() {
+    if clip.is_hidden() {
         return false;
     }
     link_key_views(before, container, after);
@@ -276,12 +334,15 @@ pub(super) fn enter_container(
     // `selectKeyViewFollowingView:` / `selectKeyViewPrecedingView:` set AppKit's key-view
     // selection direction (`NSSelectingNext` / `NSSelectingPrevious`) so `WKWebView` focuses its
     // first or last focusable DOM element.
-    if dir.is_backward() {
-        window.selectKeyViewPrecedingView(after);
-    } else {
-        window.selectKeyViewFollowingView(before);
+    // SAFETY: `window`, `before`, and `after` are live main-thread AppKit objects.
+    unsafe {
+        if dir.is_backward() {
+            let (): () = msg_send![window, selectKeyViewPrecedingView: ptr::from_ref(after)];
+        } else {
+            let (): () = msg_send![window, selectKeyViewFollowingView: ptr::from_ref(before)];
+        }
     }
-    if is_responder_inside_container(window.firstResponder().as_deref(), container) {
+    if is_responder_inside_container(window.first_responder().as_deref(), container) {
         return true;
     }
     // Fallback: try `makeFirstResponder:` directly on the first/last candidate.
@@ -292,8 +353,9 @@ pub(super) fn enter_container(
         Box::new(0..candidates.len())
     };
     for idx in indices {
-        if window.makeFirstResponder(Some(candidates[idx].as_super()))
-            && is_responder_inside_container(window.firstResponder().as_deref(), container)
+        let resp: &NSResponder = &candidates[idx];
+        if window.make_first_responder(Some(resp))
+            && is_responder_inside_container(window.first_responder().as_deref(), container)
         {
             return true;
         }
@@ -314,13 +376,15 @@ pub(super) fn reclaim_to_content_view(
     scope: Option<&NSView>,
 ) -> bool {
     let _guard = Guard::enter(&RECLAIMING);
-    let resp = window.firstResponder();
-    if resp.as_deref().is_some_and(|r| ptr::eq(r, winit_view.as_super())) {
+    let resp = window.first_responder();
+    let winit_resp: &NSResponder = winit_view;
+    let win_resp: &NSResponder = window;
+    if resp.as_deref().is_some_and(|r| ptr::eq(r, winit_resp)) {
         return true;
     }
     let should_reclaim = match resp.as_deref() {
         None => true,
-        Some(r) if ptr::eq(r, window.as_super()) => true,
+        Some(r) if ptr::eq(r, win_resp) => true,
         Some(r) => match scope {
             Some(root) => is_responder_inside_view(Some(r), root),
             None => true,
@@ -329,5 +393,5 @@ pub(super) fn reclaim_to_content_view(
     if !should_reclaim {
         return false;
     }
-    window.makeFirstResponder(Some(winit_view.as_super()))
+    window.make_first_responder(Some(winit_resp))
 }

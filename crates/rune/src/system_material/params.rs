@@ -163,7 +163,7 @@ impl MacVisualEffectMaterial {
 
 #[cfg(target_os = "macos")]
 const _: () = {
-    use objc2_app_kit::NSVisualEffectMaterial as Raw;
+    use rune_objc::app_kit::NSVisualEffectMaterial as Raw;
     assert!(MacVisualEffectMaterial::Titlebar.to_raw() == Raw::Titlebar.0);
     assert!(MacVisualEffectMaterial::Selection.to_raw() == Raw::Selection.0);
     assert!(MacVisualEffectMaterial::Menu.to_raw() == Raw::Menu.0);

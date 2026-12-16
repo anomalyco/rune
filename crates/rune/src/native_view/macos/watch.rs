@@ -5,18 +5,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
 use std::rc::{Rc, Weak as RcWeak};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::ThreadId;
 
-use objc2::rc::{Retained, Weak as ObjcWeak};
-use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
-use objc2::{ClassType, MainThreadMarker, msg_send, sel};
-use objc2_app_kit::{NSView, NSWindow};
-use objc2_foundation::{NSObject, NSString};
+use rune_objc::app_kit::{NSView, NSWindow};
+use rune_objc::foundation::{NSKeyValueObservingOptions, NSThread};
+use rune_objc::{
+    AnyObject, Class, Imp, NSString, Retained, Sel, Weak as ObjcWeak, lookup_class, msg_send,
+    register_once, sel,
+};
 
 use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::super::{NativeViewId, NativeViewInner};
@@ -64,15 +67,23 @@ impl DispatchState {
         state
     }
 
+    // TODO(rune-objc): take `Option<Retained<NSView>>` once `native_view/macos/mod.rs` migrates.
     pub(super) fn set_views(
         &self,
-        content_view: Option<Retained<NSView>>,
-        host_view: Option<Retained<NSView>>,
-        under_host_view: Option<Retained<NSView>>,
+        content_view: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
+        host_view: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
+        under_host_view: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
     ) {
-        *self.content_view.borrow_mut() = content_view;
-        *self.host_view.borrow_mut() = host_view;
-        *self.under_host_view.borrow_mut() = under_host_view;
+        let adopt = |v: Option<objc2::rc::Retained<objc2_app_kit::NSView>>| {
+            v.and_then(|r| {
+                let raw = objc2::rc::Retained::into_raw(r).cast::<NSView>();
+                // SAFETY: transfers the `+1` retain count of a live `NSView` from `objc2`.
+                unsafe { Retained::from_retained(raw) }
+            })
+        };
+        *self.content_view.borrow_mut() = adopt(content_view);
+        *self.host_view.borrow_mut() = adopt(host_view);
+        *self.under_host_view.borrow_mut() = adopt(under_host_view);
     }
 
     pub(super) fn set_slots(&self, slots: Vec<(NativeViewId, RcWeak<NativeViewInner>)>) {
@@ -123,7 +134,7 @@ impl DispatchState {
         let Some(cmd) = self.pending.take() else {
             return;
         };
-        if MainThreadMarker::new().is_none() {
+        if !NSThread::is_main_thread() {
             return;
         }
         let Some(content_view) = self.content_view.borrow().clone() else {
@@ -179,7 +190,7 @@ impl DispatchState {
 
     /// Whether `window.firstResponder` currently resides inside either the above or under host.
     pub(super) fn has_hosted_first_responder(&self) -> bool {
-        if MainThreadMarker::new().is_none() {
+        if !NSThread::is_main_thread() {
             return false;
         }
         let Some(content_view) = self.content_view.borrow().clone() else {
@@ -188,7 +199,7 @@ impl DispatchState {
         let Some(win) = content_view.window() else {
             return false;
         };
-        let resp = win.firstResponder();
+        let resp = win.first_responder();
         self.host_view
             .borrow()
             .as_deref()
@@ -206,8 +217,8 @@ impl DispatchState {
         if is_guard_active() {
             return;
         }
-        let resp = window.firstResponder();
-        if resp.as_deref().is_some_and(|r| is_tab_stop(r)) {
+        let resp = window.first_responder();
+        if resp.as_deref().is_some_and(|r| is_tab_stop(r.as_any_object())) {
             // Sentinel transitions report `TabbedOut` directly from `becomeFirstResponder`.
             return;
         }
@@ -262,8 +273,8 @@ struct KvoContext {
     dispatch: RcWeak<DispatchState>,
 }
 
-extern "C" fn first_responder_kvo_changed(
-    _: &AnyObject,
+unsafe extern "C-unwind" fn first_responder_kvo_changed(
+    _: *mut AnyObject,
     _: Sel,
     _key_path: *mut AnyObject,
     _object: *mut AnyObject,
@@ -292,30 +303,31 @@ extern "C" fn first_responder_kvo_changed(
 }
 
 fn kvo_observer_object() -> Option<Retained<AnyObject>> {
-    static CLASS: OnceLock<usize> = OnceLock::new();
-    let raw = *CLASS.get_or_init(|| {
-        const NAME: &CStr = c"RuneNativeViewFirstResponderObserver";
-        let class = AnyClass::get(NAME).or_else(|| {
-            let mut builder = ClassBuilder::new(NAME, NSObject::class())?;
-            // SAFETY: selector signature matches `observeValueForKeyPath:ofObject:change:context:`.
-            unsafe {
-                builder.add_method(
-                    sel!(observeValueForKeyPath:ofObject:change:context:),
-                    first_responder_kvo_changed as extern "C" fn(_, _, _, _, _, _),
-                );
-            }
-            Some(builder.register())
-        });
-        class.map_or(0, |c| c as *const AnyClass as usize)
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    type ObserveFn = unsafe extern "C-unwind" fn(
+        *mut AnyObject,
+        Sel,
+        *mut AnyObject,
+        *mut AnyObject,
+        *mut AnyObject,
+        *mut c_void,
+    );
+    let ns_object = lookup_class(c"NSObject")?;
+    let class = register_once(&CLASS, ns_object, c"RuneNativeViewFirstResponderObserver", |builder| {
+        // SAFETY: selector signature matches `observeValueForKeyPath:ofObject:change:context:`.
+        unsafe {
+            let imp = mem::transmute::<ObserveFn, Imp>(first_responder_kvo_changed);
+            let _ = builder.add_method(
+                sel!(observeValueForKeyPath:ofObject:change:context:),
+                imp,
+                c"v@:@@@^v",
+            );
+        }
     });
-    if raw == 0 {
-        return None;
-    }
-    // SAFETY: `raw` points to a registered static `AnyClass`.
-    let class = unsafe { &*(raw as *const AnyClass) };
-    // SAFETY: `+[NSObject new]` returns a retained instance of our observer class.
-    let observer: Retained<AnyObject> = unsafe { msg_send![class, new] };
-    Some(observer)
+    // SAFETY: `+[NSObject new]` returns a `+1` retained instance of our observer class.
+    let raw: *mut AnyObject = unsafe { msg_send![class, new] };
+    // SAFETY: `raw` is `+1` retained per the `new` method family.
+    unsafe { Retained::from_retained(raw) }
 }
 
 /// Scoped KVO observer watching `NSWindow.firstResponder` for direct user clicks (or app-driven
@@ -323,38 +335,40 @@ fn kvo_observer_object() -> Option<Retained<AnyObject>> {
 pub(super) struct FirstResponderWatch {
     window_ptr: usize,
     target: ObjcWeak<NSWindow>,
-    key_path: Retained<NSString>,
+    key_path: NSString,
     observer: Retained<AnyObject>,
     context: *mut KvoContext,
 }
 
 impl FirstResponderWatch {
     /// Registers a KVO observer on `window` for `"firstResponder"`.
+    // TODO(rune-objc): take `&NSWindow` once `native_view/macos/mod.rs` migrates.
     pub(super) fn attach(
-        window: &Retained<NSWindow>,
+        window: &objc2::rc::Retained<objc2_app_kit::NSWindow>,
         dispatch: &Rc<DispatchState>,
     ) -> Option<Self> {
+        // SAFETY: both `NSWindow` types are align-1 ZST wrappers around `NSWindow`.
+        let window = unsafe { &*objc2::rc::Retained::as_ptr(window).cast::<NSWindow>() };
         let observer = kvo_observer_object()?;
         let key_path = NSString::from_str("firstResponder");
-        let target = ObjcWeak::from_retained(window);
+        let target = ObjcWeak::new(window);
         let context = Box::into_raw(Box::new(KvoContext {
             thread: std::thread::current().id(),
-            window: ObjcWeak::from_retained(window),
+            window: ObjcWeak::new(window),
             dispatch: Rc::downgrade(dispatch),
         }));
         // SAFETY: `window` is a live `NSWindow` on the main thread; `Drop` removes the exact
         // observer, key path, and context before freeing `context`.
         unsafe {
-            let _: () = msg_send![
-                &**window,
-                addObserver: &*observer,
-                forKeyPath: &*key_path,
-                options: 0usize,
-                context: context.cast::<c_void>()
-            ];
+            window.add_observer_for_key_path(
+                &observer,
+                &key_path,
+                NSKeyValueObservingOptions::empty(),
+                context.cast::<c_void>(),
+            );
         }
         Some(Self {
-            window_ptr: Retained::as_ptr(window) as usize,
+            window_ptr: ptr::from_ref(window) as usize,
             target,
             key_path,
             observer,
@@ -362,8 +376,14 @@ impl FirstResponderWatch {
         })
     }
 
+    // TODO(rune-objc): take `*const NSWindow` once `native_view/macos/mod.rs` migrates.
     #[inline]
-    pub(super) fn watches_ptr(&self, window: *const NSWindow) -> bool {
+    pub(super) fn watches_ptr(&self, window: *const objc2_app_kit::NSWindow) -> bool {
+        self.window_ptr == window as usize
+    }
+
+    #[inline]
+    pub(super) fn watches_raw(&self, window: *const AnyObject) -> bool {
         self.window_ptr == window as usize
     }
 }
@@ -373,12 +393,11 @@ impl Drop for FirstResponderWatch {
         if let Some(target) = self.target.load() {
             // SAFETY: matches the registration in `FirstResponderWatch::attach`.
             unsafe {
-                let _: () = msg_send![
-                    &*target,
-                    removeObserver: &*self.observer,
-                    forKeyPath: &*self.key_path,
-                    context: self.context.cast::<c_void>()
-                ];
+                target.remove_observer_for_key_path_context(
+                    &self.observer,
+                    &self.key_path,
+                    self.context.cast::<c_void>(),
+                );
             }
         }
         // SAFETY: observer was removed above (or target has already deallocated); free `context`.

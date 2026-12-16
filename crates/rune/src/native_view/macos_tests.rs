@@ -6,18 +6,21 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::ffi::CStr;
+use std::mem;
 use std::ptr;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{ClassType, MainThreadMarker, msg_send};
-use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBackingStoreType, NSResponder, NSTextField, NSView, NSWindow,
+use rune_objc::app_kit::{
+    NSApplication, NSBackingStoreType, NSResponder, NSTextField, NSView, NSWindow,
     NSWindowStyleMask,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::NSObject;
+use rune_objc::foundation::NSThread;
+use rune_objc::{
+    AnyObject, BOOL, CGPoint, CGRect, CGSize, Class, Imp, NO, Retained, Sel, YES, class,
+    from_objc_bool, msg_send, register_once, sel,
+};
 use winit::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 
 use crate::system_material::PresentFlag;
@@ -25,11 +28,40 @@ use crate::{Color, Env, NativeView, NativeViewPlacement, Runtime, ScrollSpec, co
 
 use super::macos::NativeViews;
 
-fn make_offscreen_nsview(mtm: MainThreadMarker, w: f64, h: f64) -> Retained<NSView> {
+#[cfg(target_arch = "aarch64")]
+const BOOL_GETTER_TYPES: &CStr = c"B@:";
+#[cfg(not(target_arch = "aarch64"))]
+const BOOL_GETTER_TYPES: &CStr = c"c@:";
+
+fn make_offscreen_nsview(w: f64, h: f64) -> Retained<NSView> {
     let frame = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w, height: h } };
-    let view = NSView::initWithFrame(mtm.alloc(), frame);
-    view.setWantsLayer(true);
+    // SAFETY: invoked on AppKit's real main thread via `crate::testing::on_main`.
+    let view = unsafe { NSView::with_frame(frame) };
+    view.set_wants_layer(true);
     view
+}
+
+fn hit_test(view: &NSView, point: CGPoint) -> Option<Retained<NSView>> {
+    // SAFETY: main-thread `-[NSView hitTest:]` on a live `NSView`.
+    let raw: *mut NSView = unsafe { msg_send![view, hitTest: point] };
+    // SAFETY: retains borrowed `+0` `NSView *` if non-null.
+    unsafe { Retained::retain_raw(raw) }
+}
+
+fn make_editable_text_field(w: f64, h: f64) -> Retained<NSTextField> {
+    let frame = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w, height: h } };
+    // SAFETY: main-thread `NSTextField` allocation and configuration.
+    let tf = unsafe {
+        let alloc: *mut AnyObject = msg_send![class!(NSTextField), alloc];
+        let raw: *mut NSTextField = msg_send![alloc, initWithFrame: frame];
+        Retained::from_retained(raw).expect("NSTextField initWithFrame:")
+    };
+    // SAFETY: `tf` is a live `NSTextField` on the AppKit main thread.
+    unsafe {
+        let (): () = msg_send![&tf, setEditable: YES];
+        let (): () = msg_send![&tf, setSelectable: YES];
+    }
+    tf
 }
 
 fn ns_view(slot: &NativeView) -> Retained<NSView> {
@@ -41,7 +73,7 @@ fn ns_view(slot: &NativeView) -> Retained<NSView> {
         Err(err) => panic!("expected live AppKit window handle on main thread, got {err:?}"),
     };
     // SAFETY: `slot` owns a live `ContainerView` (`NSView`) on the main thread while borrowed.
-    unsafe { Retained::retain(ptr) }.unwrap_or_else(|| panic!("null AppKit NSView pointer"))
+    unsafe { Retained::retain_raw(ptr) }.unwrap_or_else(|| panic!("null AppKit NSView pointer"))
 }
 
 fn read_frame(view: &NSView) -> [f64; 4] {
@@ -51,7 +83,7 @@ fn read_frame(view: &NSView) -> [f64; 4] {
 
 #[test]
 fn off_main_thread_slot_is_unbacked_and_safe() {
-    if MainThreadMarker::new().is_some() {
+    if NSThread::is_main_thread() {
         // When run directly on main thread, skip the worker-thread assertion.
         return;
     }
@@ -67,7 +99,8 @@ fn container_creation_clone_sharing_and_child_autosize() {
     crate::testing::on_main();
 }
 
-fn container_creation_clone_sharing_and_child_autosize_on_main(mtm: MainThreadMarker) {
+// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
+fn container_creation_clone_sharing_and_child_autosize_on_main(_mtm: objc2::MainThreadMarker) {
     let slot = NativeView::new();
     let clone = slot.clone();
     assert!(slot.is_backed());
@@ -79,11 +112,11 @@ fn container_creation_clone_sharing_and_child_autosize_on_main(mtm: MainThreadMa
     assert!(ptr::eq(&*p1, &*p2), "clones must expose the exact same NSView container");
 
     // Adding a child NSView flips `has_subviews()` and sizes it to the container's bounds.
-    let child = make_offscreen_nsview(mtm, 10.0, 10.0);
-    p1.addSubview(&child);
+    let child = make_offscreen_nsview(10.0, 10.0);
+    p1.add_subview(&child);
     assert!(slot.has_subviews());
 
-    let root = make_offscreen_nsview(mtm, 400.0, 300.0);
+    let root = make_offscreen_nsview(400.0, 300.0);
     let mut rt = Runtime::new(
         slot.clone(),
         |s, _| {
@@ -113,15 +146,17 @@ fn container_creation_clone_sharing_and_child_autosize_on_main(mtm: MainThreadMa
         "child subview must auto-resize to fill container bounds"
     );
 
-    assert!(!clip.isHidden());
-    assert!((clip.alphaValue() - 0.6).abs() < 1e-4);
+    assert!(!clip.is_hidden());
+    // SAFETY: `clip` is a live main-thread `NSView`.
+    let alpha: f64 = unsafe { msg_send![&clip, alphaValue] };
+    assert!((alpha - 0.6).abs() < 1e-4);
     // SAFETY: live main-thread `CALayer` property queries on `ContainerView`'s backing layer.
     unsafe {
-        let layer: *mut AnyObject = msg_send![&*p1, layer];
+        let layer: *mut AnyObject = msg_send![&p1, layer];
         let radius: f64 = msg_send![layer, cornerRadius];
-        let masks: bool = msg_send![layer, masksToBounds];
+        let masks: BOOL = msg_send![layer, masksToBounds];
         assert!((radius - 12.0).abs() < 1e-4);
-        assert!(masks);
+        assert!(from_objc_bool(masks));
     }
 
     host.detach_all();
@@ -132,11 +167,12 @@ fn scroll_clip_keeps_full_child_size_and_shifts_inner_origin() {
     crate::testing::on_main();
 }
 
-fn scroll_clip_keeps_full_child_size_and_shifts_inner_origin_on_main(mtm: MainThreadMarker) {
+// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
+fn scroll_clip_keeps_full_child_size_and_shifts_inner_origin_on_main(_mtm: objc2::MainThreadMarker) {
     let slot = NativeView::new();
     let container = ns_view(&slot);
-    let child = make_offscreen_nsview(mtm, 1.0, 1.0);
-    container.addSubview(&child);
+    let child = make_offscreen_nsview(1.0, 1.0);
+    container.add_subview(&child);
 
     let mut rt = Runtime::new(
         slot.clone(),
@@ -153,7 +189,7 @@ fn scroll_clip_keeps_full_child_size_and_shifts_inner_origin_on_main(mtm: MainTh
     );
     rt.frame(0.0);
 
-    let root = make_offscreen_nsview(mtm, 200.0, 100.0);
+    let root = make_offscreen_nsview(200.0, 100.0);
     let mut host = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
     host.sync_into_view(&root, rt.native_views(), 1.0);
 
@@ -179,7 +215,8 @@ fn inert_hit_test_unmount_hide_reparent_and_drop_teardown() {
     crate::testing::on_main();
 }
 
-fn inert_hit_test_unmount_hide_reparent_and_drop_teardown_on_main(mtm: MainThreadMarker) {
+// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
+fn inert_hit_test_unmount_hide_reparent_and_drop_teardown_on_main(_mtm: objc2::MainThreadMarker) {
     struct State {
         slot: Option<NativeView>,
         inert: bool,
@@ -188,8 +225,8 @@ fn inert_hit_test_unmount_hide_reparent_and_drop_teardown_on_main(mtm: MainThrea
     let slot = NativeView::new();
     let container = ns_view(&slot);
     let clip = slot.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip view"));
-    let child = make_offscreen_nsview(mtm, 10.0, 10.0);
-    container.addSubview(&child);
+    let child = make_offscreen_nsview(10.0, 10.0);
+    container.add_subview(&child);
 
     let mut rt = Runtime::new(
         State { slot: Some(slot.clone()), inert: false, shown: true },
@@ -211,7 +248,7 @@ fn inert_hit_test_unmount_hide_reparent_and_drop_teardown_on_main(mtm: MainThrea
     );
     rt.frame(0.0);
 
-    let root_a = make_offscreen_nsview(mtm, 200.0, 200.0);
+    let root_a = make_offscreen_nsview(200.0, 200.0);
     let mut host_a = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
     host_a.sync_into_view(&root_a, rt.native_views(), 1.0);
     let host_a_view = host_a.host_view().unwrap_or_else(|| panic!("missing host view"));
@@ -219,9 +256,9 @@ fn inert_hit_test_unmount_hide_reparent_and_drop_teardown_on_main(mtm: MainThrea
     // Interactive: `root_a` is an unflipped NSView (height 200), so top-left y=25 inside flipped
     // `host_a` is bottom-left y=175 in `root_a`'s coordinate space; inside `host_a` itself, `clip`
     // takes top-left coordinates directly.
-    let inside_host = host_a_view.hitTest(CGPoint { x: 25.0, y: 175.0 });
-    let inside_clip = clip.hitTest(CGPoint { x: 25.0, y: 25.0 });
-    let outside_host = host_a_view.hitTest(CGPoint { x: 25.0, y: 25.0 });
+    let inside_host = hit_test(&host_a_view, CGPoint { x: 25.0, y: 175.0 });
+    let inside_clip = hit_test(&clip, CGPoint { x: 25.0, y: 25.0 });
+    let outside_host = hit_test(&host_a_view, CGPoint { x: 25.0, y: 25.0 });
     assert_eq!(inside_host.as_deref().map(ptr::from_ref), Some(ptr::from_ref(&*child)));
     assert_eq!(inside_clip.as_deref().map(ptr::from_ref), Some(ptr::from_ref(&*child)));
     assert!(outside_host.is_none());
@@ -231,27 +268,26 @@ fn inert_hit_test_unmount_hide_reparent_and_drop_teardown_on_main(mtm: MainThrea
     rt.invalidate();
     rt.frame(0.016);
     host_a.sync_into_view(&root_a, rt.native_views(), 1.0);
-    assert!(!clip.isHidden(), "inert must keep native view visible");
+    assert!(!clip.is_hidden(), "inert must keep native view visible");
     assert!(
-        host_a_view.hitTest(CGPoint { x: 25.0, y: 175.0 }).is_none(),
+        hit_test(&host_a_view, CGPoint { x: 25.0, y: 175.0 }).is_none(),
         "inert must suppress hitTest: via host"
     );
     assert!(
-        clip.hitTest(CGPoint { x: 25.0, y: 25.0 }).is_none(),
+        hit_test(&clip, CGPoint { x: 25.0, y: 25.0 }).is_none(),
         "inert must suppress hitTest: via clip"
     );
     // SAFETY: main-thread query of legacy `accessibilityIsIgnored` override on live `ClipView`.
-    let ignored: bool = unsafe { msg_send![&*clip, accessibilityIsIgnored] };
-    assert!(ignored, "inert must ignore accessibility");
+    let ignored: BOOL = unsafe { msg_send![&clip, accessibilityIsIgnored] };
+    assert!(from_objc_bool(ignored), "inert must ignore accessibility");
 
     // Unmount element: clip is hidden but remains attached to host_a.
     rt.state.shown = false;
     rt.invalidate();
     rt.frame(0.032);
     host_a.sync_into_view(&root_a, rt.native_views(), 1.0);
-    assert!(clip.isHidden(), "unmounting element must hide clip view");
-    // SAFETY: `clip` and its `host_a` superview are both retained live on the main thread.
-    let sup = unsafe { clip.superview() };
+    assert!(clip.is_hidden(), "unmounting element must hide clip view");
+    let sup = clip.superview();
     assert_eq!(
         sup.as_deref().map(ptr::from_ref),
         Some(ptr::from_ref(&*host_a_view)),
@@ -263,14 +299,13 @@ fn inert_hit_test_unmount_hide_reparent_and_drop_teardown_on_main(mtm: MainThrea
     rt.state.shown = true;
     rt.invalidate();
     rt.frame(0.048);
-    let root_b = make_offscreen_nsview(mtm, 200.0, 200.0);
+    let root_b = make_offscreen_nsview(200.0, 200.0);
     let mut host_b = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
     host_b.sync_into_view(&root_b, rt.native_views(), 1.0);
     let host_b_view = host_b.host_view().unwrap_or_else(|| panic!("missing host_b view"));
     host_a.detach_all();
-    assert!(!clip.isHidden());
-    // SAFETY: `clip` is still owned by `slot` and retained inside `host_b`.
-    let sup = unsafe { clip.superview() };
+    assert!(!clip.is_hidden());
+    let sup = clip.superview();
     assert_eq!(sup.as_deref().map(ptr::from_ref), Some(ptr::from_ref(&*host_b_view)));
 
     // Dropping the last strong NativeView clone detaches clip immediately and host_b prunes it.
@@ -297,7 +332,8 @@ fn z_order_reorders_subviews_to_match_paint_order() {
     crate::testing::on_main();
 }
 
-fn z_order_reorders_subviews_to_match_paint_order_on_main(mtm: MainThreadMarker) {
+// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
+fn z_order_reorders_subviews_to_match_paint_order_on_main(_mtm: objc2::MainThreadMarker) {
     let a = NativeView::new();
     let b = NativeView::new();
     let clip_a = a.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip a"));
@@ -317,97 +353,102 @@ fn z_order_reorders_subviews_to_match_paint_order_on_main(mtm: MainThreadMarker)
     );
     rt.frame(0.0);
 
-    let root = make_offscreen_nsview(mtm, 200.0, 200.0);
+    let root = make_offscreen_nsview(200.0, 200.0);
     let mut host = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
     host.sync_into_view(&root, rt.native_views(), 1.0);
     let host_view = host.host_view().unwrap_or_else(|| panic!("missing host"));
 
     let order = || -> Vec<*const NSView> {
         let subs = host_view.subviews();
-        (0..subs.count()).map(|i| Retained::as_ptr(&subs.objectAtIndex(i))).collect()
+        (0..subs.count())
+            .map(|i| subs.object_at_index(i).expect("subview").as_ptr().cast::<NSView>().cast_const())
+            .collect()
     };
-    assert_eq!(order(), vec![Retained::as_ptr(&clip_a), Retained::as_ptr(&clip_b)]);
+    assert_eq!(order(), vec![clip_a.as_ptr().cast_const(), clip_b.as_ptr().cast_const()]);
 
     rt.state.2 = true;
     rt.invalidate();
     rt.frame(0.016);
     host.sync_into_view(&root, rt.native_views(), 1.0);
-    assert_eq!(order(), vec![Retained::as_ptr(&clip_b), Retained::as_ptr(&clip_a)]);
+    assert_eq!(order(), vec![clip_b.as_ptr().cast_const(), clip_a.as_ptr().cast_const()]);
 
     host.detach_all();
 }
 
-objc2::define_class!(
-    /// Focusable offscreen `NSView` used as simulated Rune content view and hosted key views.
-    #[unsafe(super(NSView, NSResponder, NSObject))]
-    #[name = "RuneNativeViewTestFocusable"]
-    #[ivars = ()]
-    struct FocusableTestView;
+unsafe extern "C-unwind" fn return_yes(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    YES
+}
 
-    impl FocusableTestView {
-        #[unsafe(method(acceptsFirstResponder))]
-        fn accepts_first_responder(&self) -> bool {
-            true
+/// Focusable offscreen `NSView` used as simulated Rune content view and hosted key views.
+fn focusable_view_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    register_once(&CLASS, class!(NSView), c"RuneNativeViewTestFocusable", |b| {
+        type BoolFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL;
+        // SAFETY: selector encodings match `NSView`.
+        unsafe {
+            let yes = mem::transmute::<BoolFn, Imp>(return_yes);
+            let _ = b.add_method(sel!(acceptsFirstResponder), yes, BOOL_GETTER_TYPES);
+            let _ = b.add_method(sel!(canBecomeKeyView), yes, BOOL_GETTER_TYPES);
         }
+    })
+}
 
-        #[unsafe(method(canBecomeKeyView))]
-        fn can_become_key_view(&self) -> bool {
-            true
-        }
-    }
-);
-
-fn make_focusable_view(mtm: MainThreadMarker, frame: [f64; 4]) -> Retained<FocusableTestView> {
+fn make_focusable_view(frame: [f64; 4]) -> Retained<NSView> {
     let rect = CGRect {
         origin: CGPoint { x: frame[0], y: frame[1] },
         size: CGSize { width: frame[2], height: frame[3] },
     };
-    // SAFETY: `mtm` proves AppKit main thread; `initWithFrame:` immediately follows `set_ivars`.
+    // SAFETY: main-thread `NSView` subclass allocation and `initWithFrame:`.
     unsafe {
-        msg_send![super(mtm.alloc::<FocusableTestView>().set_ivars(())), initWithFrame: rect]
+        let alloc: *mut AnyObject = msg_send![focusable_view_class(), alloc];
+        let raw: *mut NSView = msg_send![alloc, initWithFrame: rect];
+        Retained::from_retained(raw).expect("focusable initWithFrame:")
     }
 }
 
 /// Offscreen, never-ordered-front `NSWindow` (`defer: true`) safe for headless SSH test runs.
 struct OffscreenWindow {
     window: Retained<NSWindow>,
-    root: Retained<FocusableTestView>,
+    root: Retained<NSView>,
 }
 
 impl OffscreenWindow {
-    fn new(mtm: MainThreadMarker, w: f64, h: f64) -> Self {
-        let _app = NSApplication::sharedApplication(mtm);
+    fn new(w: f64, h: f64) -> Self {
+        // SAFETY: invoked on AppKit's real main thread via `crate::testing::on_main`.
+        let _app = unsafe { NSApplication::shared_application() };
         let rect = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w, height: h } };
-        let root = make_focusable_view(mtm, [0.0, 0.0, w, h]);
+        let root = make_focusable_view([0.0, 0.0, w, h]);
         // SAFETY: `defer: true` creates an offscreen window without ordering it front;
-        // `setReleasedWhenClosed(false)` prevents double-release when `Retained` drops.
+        // `init_with_content_rect` disables `releasedWhenClosed`.
         let window = unsafe {
-            let win = NSWindow::initWithContentRect_styleMask_backing_defer(
-                mtm.alloc(),
+            NSWindow::init_with_content_rect(
                 rect,
                 NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
                 NSBackingStoreType::Buffered,
                 true,
-            );
-            win.setReleasedWhenClosed(false);
-            win
+            )
         };
-        window.setAutorecalculatesKeyViewLoop(false);
-        window.setContentView(Some(root.as_super()));
-        let _accepted = window.makeFirstResponder(Some(root.as_super().as_super()));
+        // SAFETY: `window` is a live `NSWindow` on the AppKit main thread.
+        unsafe {
+            let (): () = msg_send![&window, setAutorecalculatesKeyViewLoop: NO];
+        }
+        window.set_content_view(Some(&root));
+        let root_resp: &NSResponder = &root;
+        let _accepted = window.make_first_responder(Some(root_resp));
         Self { window, root }
     }
 
     fn root_view(&self) -> &NSView {
-        self.root.as_super()
+        &self.root
     }
 
     fn root_ptr(&self) -> Option<*const NSResponder> {
-        Some(ptr::from_ref(self.root.as_super().as_super()))
+        let r: &NSResponder = &self.root;
+        Some(ptr::from_ref(r))
     }
 
     fn first_responder(&self) -> Option<*const NSResponder> {
-        self.window.firstResponder().map(|r| Retained::as_ptr(&r))
+        self.window.first_responder().map(|r| r.as_ptr().cast_const())
     }
 }
 
@@ -442,7 +483,8 @@ fn keyboard_tab_forward_reverse_internal_and_exit_back_to_rune() {
     crate::testing::on_main();
 }
 
-fn keyboard_tab_forward_reverse_internal_and_exit_back_to_rune_on_main(mtm: MainThreadMarker) {
+// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
+fn keyboard_tab_forward_reverse_internal_and_exit_back_to_rune_on_main(_mtm: objc2::MainThreadMarker) {
     use crate::{Key, KeyEvent, Mods};
     use super::focus::{FocusDir, PlatformFocusEvent};
 
@@ -453,27 +495,29 @@ fn keyboard_tab_forward_reverse_internal_and_exit_back_to_rune_on_main(mtm: Main
     let after_stop = slot.inner.backend.after_stop_view().expect("after stop");
     assert_eq!(read_frame(&before_stop), [0.0, 0.0, 0.0, 0.0]);
     assert_eq!(read_frame(&after_stop), [0.0, 0.0, 0.0, 0.0]);
-    assert!(before_stop.hitTest(CGPoint { x: 0.0, y: 0.0 }).is_none());
-    assert!(after_stop.hitTest(CGPoint { x: 0.0, y: 0.0 }).is_none());
-    assert!(!before_stop.isAccessibilityElement());
+    assert!(hit_test(&before_stop, CGPoint { x: 0.0, y: 0.0 }).is_none());
+    assert!(hit_test(&after_stop, CGPoint { x: 0.0, y: 0.0 }).is_none());
+    // SAFETY: main-thread accessibility query on live sentinel.
+    let is_ax_el: BOOL = unsafe { msg_send![&before_stop, isAccessibilityElement] };
+    assert!(!from_objc_bool(is_ax_el));
     // SAFETY: main-thread query of legacy `accessibilityIsIgnored` override on live sentinel.
-    let ax_ig_a: bool = unsafe { msg_send![&*after_stop, accessibilityIsIgnored] };
-    assert!(ax_ig_a);
+    let ax_ig_a: BOOL = unsafe { msg_send![&after_stop, accessibilityIsIgnored] };
+    assert!(from_objc_bool(ax_ig_a));
 
     // Build a hosted panel containing two focusable subviews (`field_a`, `field_b`).
     let container = ns_view(&slot);
-    let panel = make_offscreen_nsview(mtm, 160.0, 80.0);
-    let field_a = make_focusable_view(mtm, [0.0, 0.0, 160.0, 30.0]);
-    let field_b = make_focusable_view(mtm, [0.0, 40.0, 160.0, 30.0]);
-    let ptr_a = Some(ptr::from_ref(field_a.as_super().as_super()));
-    let ptr_b = Some(ptr::from_ref(field_b.as_super().as_super()));
-    panel.addSubview(field_a.as_super());
-    panel.addSubview(field_b.as_super());
-    container.addSubview(&panel);
+    let panel = make_offscreen_nsview(160.0, 80.0);
+    let field_a = make_focusable_view([0.0, 0.0, 160.0, 30.0]);
+    let field_b = make_focusable_view([0.0, 40.0, 160.0, 30.0]);
+    let ptr_a = Some(field_a.as_ptr().cast::<NSResponder>().cast_const());
+    let ptr_b = Some(field_b.as_ptr().cast::<NSResponder>().cast_const());
+    panel.add_subview(&field_a);
+    panel.add_subview(&field_b);
+    container.add_subview(&panel);
     assert_eq!(container.subviews().count(), 1, "ContainerView must only contain app-owned subviews");
     assert!(slot.has_subviews());
 
-    let win = OffscreenWindow::new(mtm, 300.0, 200.0);
+    let win = OffscreenWindow::new(300.0, 200.0);
     let mut rt = Runtime::new(
         slot.clone(),
         |s, _| {
@@ -513,12 +557,14 @@ fn keyboard_tab_forward_reverse_internal_and_exit_back_to_rune_on_main(mtm: Main
     assert!(core.apply_native_view_focus_events(&mut app, evs));
 
     // Internal Tab advances `field_a` -> `field_b` without exiting to Rune.
-    win.window.selectKeyViewFollowingView(field_a.as_super());
+    // SAFETY: live main-thread `NSWindow` and key view.
+    unsafe { let (): () = msg_send![&win.window, selectKeyViewFollowingView: field_a.as_ptr()]; }
     assert_eq!(win.first_responder(), ptr_b);
     assert!(host.take_focus_events().is_empty(), "internal Tab inside container must not emit exit or click-in");
 
     // Tab past `field_b` lands on `after` sentinel -> reports TabbedOut(Forward) -> Rune focuses `after` & reclaims.
-    win.window.selectKeyViewFollowingView(field_b.as_super());
+    // SAFETY: live main-thread `NSWindow` and key view.
+    unsafe { let (): () = msg_send![&win.window, selectKeyViewFollowingView: field_b.as_ptr()]; }
     let exit_evs = host.take_focus_events();
     assert_eq!(
         exit_evs,
@@ -538,9 +584,11 @@ fn keyboard_tab_forward_reverse_internal_and_exit_back_to_rune_on_main(mtm: Main
     assert_eq!(win.first_responder(), ptr_b, "Shift+Tab must focus last key view");
 
     // Shift+Tab internally: `field_b` -> `field_a`, then past `field_a` -> `before` button & reclaim.
-    win.window.selectKeyViewPrecedingView(field_b.as_super());
+    // SAFETY: live main-thread `NSWindow` and key view.
+    unsafe { let (): () = msg_send![&win.window, selectKeyViewPrecedingView: field_b.as_ptr()]; }
     assert_eq!(win.first_responder(), ptr_a);
-    win.window.selectKeyViewPrecedingView(field_a.as_super());
+    // SAFETY: live main-thread `NSWindow` and key view.
+    unsafe { let (): () = msg_send![&win.window, selectKeyViewPrecedingView: field_a.as_ptr()]; }
     let back_evs = host.take_focus_events();
     assert_eq!(
         back_evs,
@@ -560,7 +608,8 @@ fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal() {
     crate::testing::on_main();
 }
 
-fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main(mtm: MainThreadMarker) {
+// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
+fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main(_mtm: objc2::MainThreadMarker) {
     use crate::{TextEdit, TextStyle, text_input};
     use super::focus::PlatformFocusEvent;
 
@@ -573,21 +622,21 @@ fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main(mtm
     }
     let slot = NativeView::new();
     let container = ns_view(&slot);
-    let panel = make_offscreen_nsview(mtm, 160.0, 80.0);
-    let view_1 = make_focusable_view(mtm, [0.0, 0.0, 80.0, 30.0]);
-    let view_2 = make_focusable_view(mtm, [80.0, 0.0, 80.0, 30.0]);
-    let ptr_1 = Some(ptr::from_ref(view_1.as_super().as_super()));
-    let ptr_2 = Some(ptr::from_ref(view_2.as_super().as_super()));
+    let panel = make_offscreen_nsview(160.0, 80.0);
+    let view_1 = make_focusable_view([0.0, 0.0, 80.0, 30.0]);
+    let view_2 = make_focusable_view([80.0, 0.0, 80.0, 30.0]);
+    let ptr_1 = Some(view_1.as_ptr().cast::<NSResponder>().cast_const());
+    let ptr_2 = Some(view_2.as_ptr().cast::<NSResponder>().cast_const());
     // Explicit reversed app key-view chain (`view_2 -> view_1`) must be preserved.
-    panel.addSubview(view_1.as_super());
-    panel.addSubview(view_2.as_super());
+    panel.add_subview(&view_1);
+    panel.add_subview(&view_2);
     // SAFETY: `view_1` and `view_2` are both retained siblings inside `panel` for this test.
     unsafe {
-        view_2.setNextKeyView(Some(view_1.as_super()));
+        let (): () = msg_send![&view_2, setNextKeyView: view_1.as_ptr()];
     }
-    container.addSubview(&panel);
+    container.add_subview(&panel);
 
-    let win = OffscreenWindow::new(mtm, 300.0, 220.0);
+    let win = OffscreenWindow::new(300.0, 220.0);
     let mut rt = Runtime::new(
         State {
             field: TextEdit::new("abc"),
@@ -658,7 +707,9 @@ fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main(mtm
     pump_focus(&mut rt, &host);
     assert_eq!(win.first_responder(), win.root_ptr());
     let after_stop = slot.inner.backend.after_stop_view().expect("after stop");
-    assert!(!after_stop.canBecomeKeyView(), "inert host must disable sentinel key view");
+    // SAFETY: main-thread `canBecomeKeyView` query on live sentinel.
+    let can_key: BOOL = unsafe { msg_send![&after_stop, canBecomeKeyView] };
+    assert!(!from_objc_bool(can_key), "inert host must disable sentinel key view");
     rt.state.inert = false;
     rt.invalidate();
     rt.frame(0.080);
@@ -669,7 +720,8 @@ fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main(mtm
     rt.frame(0.096);
     pump_focus(&mut rt, &host);
     assert!(rt.state.field.focused);
-    assert!(win.window.makeFirstResponder(Some(view_1.as_super().as_super())));
+    let view_1_resp: &NSResponder = &view_1;
+    assert!(win.window.make_first_responder(Some(view_1_resp)));
     let click_evs = host.take_focus_events();
     assert_eq!(click_evs, vec![PlatformFocusEvent::ClickedIn { view: slot.id() }]);
     let (core, mut app) = rt.split_mut();
@@ -690,8 +742,8 @@ fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main(mtm
     // Non-focusable subview emits `Refused` and leaves first responder on Rune root.
     let plain_slot = NativeView::new();
     let plain_cont = ns_view(&plain_slot);
-    let deco = make_offscreen_nsview(mtm, 60.0, 40.0);
-    plain_cont.addSubview(&deco);
+    let deco = make_offscreen_nsview(60.0, 40.0);
+    plain_cont.add_subview(&deco);
     let mut rt_plain = Runtime::new(
         plain_slot.clone(),
         |s, _| el().size(200.0, 120.0).child(el().key("deco").size(60.0, 40.0).native_view(s)),
@@ -717,19 +769,17 @@ fn keyboard_nstextfield_field_editor_entry_and_reclaim() {
     crate::testing::on_main();
 }
 
-fn keyboard_nstextfield_field_editor_entry_and_reclaim_on_main(mtm: MainThreadMarker) {
+// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
+fn keyboard_nstextfield_field_editor_entry_and_reclaim_on_main(_mtm: objc2::MainThreadMarker) {
     use super::focus::PlatformFocusEvent;
 
-    let frame = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 160.0, height: 28.0 } };
-    let tf = NSTextField::initWithFrame(mtm.alloc(), frame);
-    tf.setEditable(true);
-    tf.setSelectable(true);
+    let tf = make_editable_text_field(160.0, 28.0);
 
     let slot = NativeView::new();
     let container = ns_view(&slot);
-    container.addSubview(tf.as_super().as_super());
+    container.add_subview(&tf);
 
-    let win = OffscreenWindow::new(mtm, 260.0, 120.0);
+    let win = OffscreenWindow::new(260.0, 120.0);
     let mut rt = Runtime::new(
         slot.clone(),
         |s, _| el().size(260.0, 120.0).child(el().key("tf").size(160.0, 28.0).native_view(s)),
@@ -769,7 +819,8 @@ fn under_host_z_position_subview_order_modal_inert_and_reparent() {
     crate::testing::on_main();
 }
 
-fn under_host_z_position_subview_order_modal_inert_and_reparent_on_main(mtm: MainThreadMarker) {
+// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
+fn under_host_z_position_subview_order_modal_inert_and_reparent_on_main(_mtm: objc2::MainThreadMarker) {
     struct State {
         above: NativeView,
         under: NativeView,
@@ -778,17 +829,12 @@ fn under_host_z_position_subview_order_modal_inert_and_reparent_on_main(mtm: Mai
     }
     let above = NativeView::new();
     let under = NativeView::new();
-    let tf = NSTextField::initWithFrame(
-        mtm.alloc(),
-        CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 100.0, height: 28.0 } },
-    );
-    tf.setEditable(true);
-    tf.setSelectable(true);
-    ns_view(&under).addSubview(tf.as_super().as_super());
-    let above_child = make_offscreen_nsview(mtm, 40.0, 40.0);
-    ns_view(&above).addSubview(&above_child);
+    let tf = make_editable_text_field(100.0, 28.0);
+    ns_view(&under).add_subview(&tf);
+    let above_child = make_offscreen_nsview(40.0, 40.0);
+    ns_view(&above).add_subview(&above_child);
 
-    let win = OffscreenWindow::new(mtm, 260.0, 180.0);
+    let win = OffscreenWindow::new(260.0, 180.0);
     let mut rt = Runtime::new(
         State {
             above: above.clone(),
@@ -843,7 +889,10 @@ fn under_host_z_position_subview_order_modal_inert_and_reparent_on_main(mtm: Mai
     let subs = win.root_view().subviews();
     let pos = |v: &NSView| -> usize {
         (0..subs.count())
-            .find(|&k| ptr::eq(Retained::as_ptr(&subs.objectAtIndex(k)), ptr::from_ref(v)))
+            .find(|&k| {
+                subs.object_at_index(k)
+                    .is_some_and(|s| ptr::eq(s.as_ptr().cast::<NSView>().cast_const(), ptr::from_ref(v)))
+            })
             .expect("host present in contentView.subviews")
     };
     assert!(pos(&under_host) < pos(&above_host), "under_host must precede above host in subviews");
@@ -865,9 +914,9 @@ fn under_host_z_position_subview_order_modal_inert_and_reparent_on_main(mtm: Mai
     pump_focus(&mut rt, &host);
 
     let under_clip = under.inner.backend.clip_view().expect("under clip view");
-    assert!(!under_clip.isHidden(), "modal must keep under-host visible beneath canvas");
-    assert!(under_clip.hitTest(CGPoint { x: 40.0, y: 24.0 }).is_none());
-    let root_hit = win.root_view().hitTest(CGPoint { x: 40.0, y: 24.0 });
+    assert!(!under_clip.is_hidden(), "modal must keep under-host visible beneath canvas");
+    assert!(hit_test(&under_clip, CGPoint { x: 40.0, y: 24.0 }).is_none());
+    let root_hit = hit_test(win.root_view(), CGPoint { x: 40.0, y: 24.0 });
     assert_eq!(
         root_hit.as_deref().map(ptr::from_ref),
         Some(ptr::from_ref(win.root_view())),
@@ -881,9 +930,8 @@ fn under_host_z_position_subview_order_modal_inert_and_reparent_on_main(mtm: Mai
     rt.invalidate();
     rt.frame(0.048);
     host.sync_into_view(win.root_view(), rt.native_views(), 1.0);
-    // SAFETY: main-thread superview query on live clip view.
-    let sup = unsafe { under_clip.superview() }.expect("reparented superview");
-    assert!(ptr::eq(Retained::as_ptr(&sup), Retained::as_ptr(&above_host)));
+    let sup = under_clip.superview().expect("reparented superview");
+    assert!(ptr::eq(sup.as_ptr(), above_host.as_ptr()));
 
     host.detach_all();
 }

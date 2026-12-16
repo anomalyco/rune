@@ -9,9 +9,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-use objc2::{MainThreadMarker, msg_send};
+use rune_objc::foundation::NSThread;
+use rune_objc::{
+    AnyObject, BOOL, Retained, Sel, from_objc_bool, lookup_class, msg_send, msg_send_super,
+};
 
 use crate::platform::ios::keys::{
     HID_KEYBOARD_TAB, UI_KEY_MODIFIER_ALTERNATE, UI_KEY_MODIFIER_COMMAND, UI_KEY_MODIFIER_CONTROL,
@@ -47,7 +48,7 @@ pub(super) fn unregister_container(key: usize) {
 
 /// Reports unused plain `Tab` / `Shift+Tab` hardware-keyboard presses bubbling up from a hosted
 /// `UIView` back to Rune so focus advances out of the container.
-pub(super) extern "C" fn container_presses_began(
+pub(super) unsafe extern "C-unwind" fn container_presses_began(
     this: *mut AnyObject,
     _cmd: Sel,
     presses: *mut AnyObject,
@@ -60,29 +61,33 @@ pub(super) extern "C" fn container_presses_began(
         if presses.is_null() {
             return false;
         }
-        // SAFETY: UIKit invokes `pressesBegan:withEvent:` on the main thread with a live `NSSet`.
-        let all: Option<Retained<AnyObject>> = unsafe { msg_send![presses, allObjects] };
+        // SAFETY: UIKit invokes `pressesBegan:withEvent:` on the main thread with a live `NSSet`;
+        // `allObjects` returns a `+0` autoreleased `NSArray *` or `nil`.
+        let all = unsafe {
+            let raw: *mut AnyObject = msg_send![presses, allObjects];
+            Retained::retain_raw(raw)
+        };
         let Some(all) = all else {
             return false;
         };
         // SAFETY: main-thread inspection of `NSArray<UIPress *>` and `UIKey` properties.
         let tab_dir = unsafe {
-            let count: usize = msg_send![&*all, count];
+            let count: usize = msg_send![&all, count];
             let mut found = None;
             for i in 0..count {
-                let press: *mut AnyObject = msg_send![&*all, objectAtIndex: i];
+                let press: *mut AnyObject = msg_send![&all, objectAtIndex: i];
                 if press.is_null() {
                     continue;
                 }
-                let key: *mut AnyObject = msg_send![&*press, key];
+                let key: *mut AnyObject = msg_send![press, key];
                 if key.is_null() {
                     continue;
                 }
-                let code: isize = msg_send![&*key, keyCode];
+                let code: isize = msg_send![key, keyCode];
                 if code != HID_KEYBOARD_TAB {
                     continue;
                 }
-                let mods: isize = msg_send![&*key, modifierFlags];
+                let mods: isize = msg_send![key, modifierFlags];
                 let blocked =
                     UI_KEY_MODIFIER_COMMAND | UI_KEY_MODIFIER_CONTROL | UI_KEY_MODIFIER_ALTERNATE;
                 if mods & blocked == 0 {
@@ -108,12 +113,12 @@ pub(super) extern "C" fn container_presses_began(
     }))
     .unwrap_or(false);
     if !handled
-        && let Some(superclass) = AnyClass::get(c"UIView")
+        && let Some(superclass) = lookup_class(c"UIView")
     {
         // SAFETY: forwards unhandled presses to `-[UIView pressesBegan:withEvent:]` on main thread.
         unsafe {
-            let _: () =
-                msg_send![super(&*this, superclass), pressesBegan: presses, withEvent: event];
+            let (): () =
+                msg_send_super![this, superclass, pressesBegan: presses, withEvent: event];
         }
     }
 }
@@ -135,15 +140,15 @@ pub(super) unsafe fn collect_ios_responders(root: &AnyObject, out: &mut Vec<Reta
                 return;
             }
             let child: *mut AnyObject = msg_send![subs, objectAtIndex: i];
-            let Some(child) = Retained::retain(child) else {
+            let Some(child) = Retained::retain_raw(child) else {
                 continue;
             };
-            let hidden: bool = msg_send![&*child, isHidden];
-            if hidden {
+            let hidden: BOOL = msg_send![&child, isHidden];
+            if from_objc_bool(hidden) {
                 continue;
             }
-            let can: Bool = msg_send![&*child, canBecomeFirstResponder];
-            if can.as_bool() {
+            let can: BOOL = msg_send![&child, canBecomeFirstResponder];
+            if from_objc_bool(can) {
                 out.push(child);
             } else {
                 collect_ios_responders(&child, out);
@@ -159,8 +164,8 @@ pub(super) unsafe fn collect_ios_responders(root: &AnyObject, out: &mut Vec<Reta
 pub(super) unsafe fn has_first_responder_descendant(root: &AnyObject) -> bool {
     // SAFETY: caller guarantees UIKit main thread and a live `UIView`.
     unsafe {
-        let is_first: Bool = msg_send![root, isFirstResponder];
-        if is_first.as_bool() {
+        let is_first: BOOL = msg_send![root, isFirstResponder];
+        if from_objc_bool(is_first) {
             return true;
         }
         let subs: *mut AnyObject = msg_send![root, subviews];
@@ -192,9 +197,9 @@ pub(super) unsafe fn enter_ios_container(
 ) -> bool {
     // SAFETY: main-thread `UIView` / `UIResponder` checks and `becomeFirstResponder`.
     unsafe {
-        let hidden: bool = msg_send![clip, isHidden];
-        let interactive: bool = msg_send![clip, isUserInteractionEnabled];
-        if hidden || !interactive {
+        let hidden: BOOL = msg_send![clip, isHidden];
+        let interactive: BOOL = msg_send![clip, isUserInteractionEnabled];
+        if from_objc_bool(hidden) || !from_objc_bool(interactive) {
             return false;
         }
         let mut candidates = Vec::new();
@@ -203,7 +208,7 @@ pub(super) unsafe fn enter_ios_container(
             let subs: *mut AnyObject = msg_send![container, subviews];
             if let Some(subs) = subs.as_ref() {
                 let first: *mut AnyObject = msg_send![subs, firstObject];
-                if let Some(first) = Retained::retain(first) {
+                if let Some(first) = Retained::retain_raw(first) {
                     candidates.push(first);
                 }
             }
@@ -214,8 +219,8 @@ pub(super) unsafe fn enter_ios_container(
             Box::new(0..candidates.len())
         };
         for idx in ordered {
-            let ok: Bool = msg_send![&*candidates[idx], becomeFirstResponder];
-            if ok.as_bool() || has_first_responder_descendant(container) {
+            let ok: BOOL = msg_send![&candidates[idx], becomeFirstResponder];
+            if from_objc_bool(ok) || has_first_responder_descendant(container) {
                 return true;
             }
         }
@@ -290,7 +295,7 @@ impl IosDispatch {
         let Some(cmd) = self.pending.take() else {
             return;
         };
-        if MainThreadMarker::new().is_none() {
+        if !NSThread::is_main_thread() {
             return;
         }
         match cmd {
@@ -333,7 +338,7 @@ impl IosDispatch {
         // it so we never steal first responder from Rune's own `UITextInput` responder.
         unsafe {
             if has_first_responder_descendant(&scope) {
-                let _: Bool = msg_send![&*parent, becomeFirstResponder];
+                let _: BOOL = msg_send![&parent, becomeFirstResponder];
             }
         }
     }

@@ -6,26 +6,12 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use objc2::encode::{Encoding, RefEncode};
-use objc2::msg_send;
-use objc2::rc::Retained;
+use rune_objc::core_graphics::CGPath;
+use rune_objc::{AnyObject, CGFloat, CGPoint, CGRect, CGSize, Retained, lookup_class, msg_send};
 #[cfg(target_os = "macos")]
-use objc2::runtime::Bool;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use rune_objc::{BOOL, YES, from_objc_bool};
 
 use super::cutout::{ClipMask, MaskPlan};
-
-#[repr(C)]
-struct CGPath {
-    _priv: [u8; 0],
-}
-
-// SAFETY: CoreGraphics `CGPathRef` is `const struct CGPath *`, whose Objective-C type encoding
-// in QuartzCore (`-[CAShapeLayer setPath:]` / `-[CAShapeLayer path]`) is `^{CGPath=}`.
-unsafe impl RefEncode for CGPath {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGPath", &[]));
-}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -48,8 +34,8 @@ unsafe extern "C" {
 
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {
-    static kCAFillRuleEvenOdd: &'static AnyObject;
-    static kCAFillRuleNonZero: &'static AnyObject;
+    static kCAFillRuleEvenOdd: *const AnyObject;
+    static kCAFillRuleNonZero: *const AnyObject;
 }
 
 struct OwnedCgPath(*mut CGPath);
@@ -182,14 +168,14 @@ pub(crate) unsafe fn apply_clip_mask(
         let nil: *const AnyObject = ptr::null();
         // SAFETY: caller guarantees main thread and live `CALayer`; `nil` clears the mask.
         unsafe {
-            let _: () = msg_send![clip_layer, setMask: nil];
+            let (): () = msg_send![clip_layer, setMask: nil];
         }
         return;
     }
     let Some(path) = OwnedCgPath::new() else {
         return;
     };
-    let Some(shape_cls) = AnyClass::get(c"CAShapeLayer") else {
+    let Some(shape_cls) = lookup_class(c"CAShapeLayer") else {
         return;
     };
     match plan {
@@ -220,28 +206,31 @@ pub(crate) unsafe fn apply_clip_mask(
     // SAFETY: main-thread `CAShapeLayer` creation and property updates; `setPath:` copies/retains
     // the `CGPath` before `path` drops and releases our reference.
     unsafe {
-        let shape: Retained<AnyObject> = msg_send![shape_cls, new];
+        let shape_raw: *mut AnyObject = msg_send![shape_cls, new];
+        let Some(shape) = Retained::from_retained(shape_raw) else {
+            return;
+        };
         // On macOS, a flipped `NSView`'s backing `CALayer` already has `contentsAreFlipped == YES`
         // (top-down); flip `shape` only when `clip_layer` is unflipped. On iOS, `CALayer` is
         // natively top-down so `geometryFlipped` stays `NO`.
         #[cfg(target_os = "macos")]
         {
-            let parent_flipped: Bool = msg_send![clip_layer, contentsAreFlipped];
-            if !parent_flipped.as_bool() {
-                let _: () = msg_send![&*shape, setGeometryFlipped: Bool::YES];
+            let parent_flipped: BOOL = msg_send![clip_layer, contentsAreFlipped];
+            if !from_objc_bool(parent_flipped) {
+                let (): () = msg_send![&shape, setGeometryFlipped: YES];
             }
         }
         let scale: CGFloat = msg_send![clip_layer, contentsScale];
         if scale > 0.0 {
-            let _: () = msg_send![&*shape, setContentsScale: scale];
+            let (): () = msg_send![&shape, setContentsScale: scale];
         }
-        let _: () = msg_send![&*shape, setFrame: cg_rect([0.0, 0.0, clip_w, clip_h])];
-        let fill_rule: &AnyObject = match plan {
+        let (): () = msg_send![&shape, setFrame: cg_rect([0.0, 0.0, clip_w, clip_h])];
+        let fill_rule: *const AnyObject = match plan {
             MaskPlan::EvenOddCutouts => kCAFillRuleEvenOdd,
             _ => kCAFillRuleNonZero,
         };
-        let _: () = msg_send![&*shape, setFillRule: fill_rule];
-        let _: () = msg_send![&*shape, setPath: path.as_const_ptr()];
-        let _: () = msg_send![clip_layer, setMask: &*shape];
+        let (): () = msg_send![&shape, setFillRule: fill_rule];
+        let (): () = msg_send![&shape, setPath: path.as_const_ptr()];
+        let (): () = msg_send![clip_layer, setMask: shape.as_ptr()];
     }
 }

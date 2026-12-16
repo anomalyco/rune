@@ -207,31 +207,32 @@ fn a_live_resize_keeps_transactions_on_until_it_ends() {
 #[cfg(target_os = "macos")]
 #[test]
 fn live_resize_end_notification_turns_off_transactions_unless_materials_or_move_need_them() {
-    use objc2::{msg_send, rc::Retained, runtime::{AnyClass, AnyObject, Bool}};
+    use rune_objc::foundation::NSNotificationCenter;
+    use rune_objc::{AnyObject, NO, NSString, Retained, YES, from_objc_bool, lookup_class, msg_send};
     use std::{cell::Cell, rc::Rc};
     // SAFETY: `NSObject` and `CAMetalLayer` are standard classes whose `+new` returns a retained instance.
     let (window, layer): (Retained<AnyObject>, Retained<AnyObject>) = unsafe {
-        (msg_send![AnyClass::get(c"NSObject").unwrap(), new], msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new])
+        let w: *mut AnyObject = msg_send![lookup_class(c"NSObject").unwrap(), new];
+        let l: *mut AnyObject = msg_send![lookup_class(c"CAMetalLayer").expect("QuartzCore"), new];
+        (Retained::from_retained(w).unwrap(), Retained::from_retained(l).unwrap())
     };
     let flag = Rc::new(Cell::new(PresentFlag::default()));
     let token = macos::watch_live_end(&window, &layer, flag.clone()).expect("observer");
     let sync = || -> bool {
         // SAFETY: `layer` is a live `CAMetalLayer` owned by this test; `presentsWithTransaction` returns `BOOL`.
-        unsafe { let b: Bool = msg_send![&*layer, presentsWithTransaction]; b.as_bool() }
+        unsafe { from_objc_bool(msg_send![&layer, presentsWithTransaction]) }
     };
     let post_end = || {
+        let center = NSNotificationCenter::default_center();
+        let name = NSString::from_str("NSWindowDidEndLiveResizeNotification");
         // SAFETY: posts `NSWindowDidEndLiveResizeNotification` to the default notification center for the live test `window`.
-        unsafe {
-            let center: Retained<AnyObject> = msg_send![AnyClass::get(c"NSNotificationCenter").unwrap(), defaultCenter];
-            let name = objc2_foundation::NSString::from_str("NSWindowDidEndLiveResizeNotification");
-            let _: () = msg_send![&*center, postNotificationName: &*name, object: &*window];
-        }
+        unsafe { center.post_notification_name(&name, Some(&window), None); }
     };
     let mut f = flag.get();
     assert_eq!(f.live(true), Some(true));
     flag.set(f);
     // SAFETY: `layer` is a live `CAMetalLayer` owned by this test; `setPresentsWithTransaction:` takes `BOOL`.
-    unsafe { let _: () = msg_send![&*layer, setPresentsWithTransaction: Bool::YES]; }
+    unsafe { let (): () = msg_send![&layer, setPresentsWithTransaction: YES]; }
     assert!(sync());
     post_end();
     assert!(!sync(), "NSWindowDidEndLiveResizeNotification turns off transactions when idle");
@@ -242,7 +243,7 @@ fn live_resize_end_notification_turns_off_transactions_unless_materials_or_move_
     assert_eq!(f.live(true), None);
     flag.set(f);
     // SAFETY: `layer` is a live `CAMetalLayer` owned by this test; `setPresentsWithTransaction:` takes `BOOL`.
-    unsafe { let _: () = msg_send![&*layer, setPresentsWithTransaction: Bool::YES]; }
+    unsafe { let (): () = msg_send![&layer, setPresentsWithTransaction: YES]; }
     post_end();
     assert!(sync(), "materials keep transactions on after live resize ends");
     let mut f = flag.get();
@@ -256,14 +257,14 @@ fn live_resize_end_notification_turns_off_transactions_unless_materials_or_move_
     assert_eq!(f.live(true), None);
     flag.set(f);
     // SAFETY: `layer` is a live `CAMetalLayer` owned by this test; `setPresentsWithTransaction:` takes `BOOL`.
-    unsafe { let _: () = msg_send![&*layer, setPresentsWithTransaction: Bool::YES]; }
+    unsafe { let (): () = msg_send![&layer, setPresentsWithTransaction: YES]; }
     post_end();
     assert!(sync(), "sync_resize keeps transactions on across live-resize-end notification");
     let mut f = flag.get();
     assert_eq!(f.sync_resize(false), Some(false));
     flag.set(f);
     // SAFETY: `layer` is a live `CAMetalLayer` owned by this test; `setPresentsWithTransaction:` takes `BOOL`.
-    unsafe { let _: () = msg_send![&*layer, setPresentsWithTransaction: Bool::NO]; }
+    unsafe { let (): () = msg_send![&layer, setPresentsWithTransaction: NO]; }
     assert!(!sync());
     macos::unwatch_live_end(&token);
 }
@@ -417,14 +418,13 @@ fn sidebar_follows_continuous_corners_and_draws_fallback_when_non_native() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_make_view_configures_sidebar_and_popover_effect_views() {
-    use objc2::{msg_send, rc::Retained, runtime::{AnyClass, AnyObject, Bool}};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    let ns_view = AnyClass::get(c"NSView").expect("AppKit NSView");
+    use rune_objc::{AnyObject, BOOL, CGPoint, CGRect, CGSize, Retained, from_objc_bool, lookup_class, msg_send};
+    let ns_view = lookup_class(c"NSView").expect("AppKit NSView");
     // SAFETY: creates an off-window NSView in memory without any NSWindow.
     let host: Retained<AnyObject> = unsafe {
         let alloc: *mut AnyObject = msg_send![ns_view, alloc];
         let view: *mut AnyObject = msg_send![alloc, initWithFrame: CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 200.0, height: 120.0 } }];
-        Retained::from_raw(view).expect("NSView init")
+        Retained::from_retained(view).expect("NSView init")
     };
     assert_eq!(Mode::Legacy.resolve(SystemMaterial::Sidebar), SystemMaterial::Sidebar);
     assert_eq!(Mode::Legacy.resolve(SystemMaterial::Glass), SystemMaterial::Popover);
@@ -434,52 +434,51 @@ fn macos_make_view_configures_sidebar_and_popover_effect_views() {
     assert!(!popover.glass && popover.material == SystemMaterial::Popover);
     // SAFETY: reads AppKit NSVisualEffectView and CALayer properties on views owned by this test.
     unsafe {
-        let s_mat: isize = msg_send![&*sidebar.view, material];
-        let s_blend: isize = msg_send![&*sidebar.view, blendingMode];
-        let s_state: isize = msg_send![&*sidebar.view, state];
-        let s_layer: *mut AnyObject = msg_send![&*sidebar.view, layer];
-        let s_masks: Bool = msg_send![s_layer.as_ref().expect("sidebar layer"), masksToBounds];
+        let s_mat: isize = msg_send![sidebar.view(), material];
+        let s_blend: isize = msg_send![sidebar.view(), blendingMode];
+        let s_state: isize = msg_send![sidebar.view(), state];
+        let s_layer: *mut AnyObject = msg_send![sidebar.view(), layer];
+        let s_masks: BOOL = msg_send![s_layer.as_ref().expect("sidebar layer"), masksToBounds];
         assert_eq!((s_mat, s_blend, s_state), (7, 0, 0), "Sidebar must use NSVisualEffectMaterialSidebar, BehindWindow, FollowsWindowActiveState");
-        assert!(s_masks.as_bool(), "Sidebar layer must mask to bounds");
+        assert!(from_objc_bool(s_masks), "Sidebar layer must mask to bounds");
 
-        let p_mat: isize = msg_send![&*popover.view, material];
-        let p_blend: isize = msg_send![&*popover.view, blendingMode];
-        let p_state: isize = msg_send![&*popover.view, state];
+        let p_mat: isize = msg_send![popover.view(), material];
+        let p_blend: isize = msg_send![popover.view(), blendingMode];
+        let p_state: isize = msg_send![popover.view(), state];
         assert_eq!((p_mat, p_blend, p_state), (6, 0, 1), "Popover must keep NSVisualEffectMaterialPopover, BehindWindow, Active");
 
-        let _: () = msg_send![&*sidebar.view, removeFromSuperview];
-        let _: () = msg_send![&*popover.view, removeFromSuperview];
+        let (): () = msg_send![sidebar.view(), removeFromSuperview];
+        let (): () = msg_send![popover.view(), removeFromSuperview];
     }
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_material_host_is_hidden_from_accessibility_and_hit_tests() {
-    use objc2::{msg_send, rc::Retained, runtime::{AnyObject, Bool}};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use rune_objc::{AnyObject, BOOL, CGPoint, CGRect, CGSize, Retained, from_objc_bool, msg_send};
     let class = macos::host_class().expect("RuneMaterialHost class");
     // SAFETY: creates an off-window RuneMaterialHost in memory without any NSWindow.
     let host: Retained<AnyObject> = unsafe {
         let alloc: *mut AnyObject = msg_send![class, alloc];
         let view: *mut AnyObject = msg_send![alloc, initWithFrame: CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 200.0, height: 120.0 } }];
-        Retained::from_raw(view).expect("RuneMaterialHost init")
+        Retained::from_retained(view).expect("RuneMaterialHost init")
     };
     let slot = macos::make_view(SystemMaterial::Sidebar, &host).expect("sidebar slot");
     // SAFETY: queries standard NSAccessibility getters on a live NSView owned by this test.
     unsafe {
-        let is_el: Bool = msg_send![&*host, isAccessibilityElement];
-        let is_ignored: Bool = msg_send![&*host, accessibilityIsIgnored];
-        let children: *mut AnyObject = msg_send![&*host, accessibilityChildren];
-        let nav_children: *mut AnyObject = msg_send![&*host, accessibilityChildrenInNavigationOrder];
-        let hit: *mut AnyObject = msg_send![&*host, accessibilityHitTest: CGPoint { x: 10.0, y: 10.0 }];
-        assert!(!is_el.as_bool(), "RuneMaterialHost must not be an accessibility element");
-        assert!(is_ignored.as_bool(), "RuneMaterialHost must be ignored by accessibility");
+        let is_el: BOOL = msg_send![&host, isAccessibilityElement];
+        let is_ignored: BOOL = msg_send![&host, accessibilityIsIgnored];
+        let children: *mut AnyObject = msg_send![&host, accessibilityChildren];
+        let nav_children: *mut AnyObject = msg_send![&host, accessibilityChildrenInNavigationOrder];
+        let hit: *mut AnyObject = msg_send![&host, accessibilityHitTest: CGPoint { x: 10.0, y: 10.0 }];
+        assert!(!from_objc_bool(is_el), "RuneMaterialHost must not be an accessibility element");
+        assert!(from_objc_bool(is_ignored), "RuneMaterialHost must be ignored by accessibility");
         let count: usize = msg_send![children.as_ref().expect("accessibilityChildren must return an empty NSArray"), count];
         assert_eq!(count, 0, "RuneMaterialHost must hide backdrop effect subviews from accessibilityChildren");
         let nav_count: usize = msg_send![nav_children.as_ref().expect("accessibilityChildrenInNavigationOrder must return an empty NSArray"), count];
         assert_eq!(nav_count, 0, "RuneMaterialHost must hide backdrop effect subviews from navigation order");
         assert!(hit.is_null(), "RuneMaterialHost must never capture accessibilityHitTest:");
-        let _: () = msg_send![&*slot.view, removeFromSuperview];
+        let (): () = msg_send![slot.view(), removeFromSuperview];
     }
 }
 
