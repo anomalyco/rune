@@ -145,7 +145,18 @@ impl tooling_hooks::InteractionTrackerBackend for super::interaction::Tracker {
         if super::interaction::Tracker::breached(self, &note) {
             super::interaction::hurry();
         }
-        tooling_hooks::InteractionNote::new(note)
+        tooling_hooks::InteractionNote {
+            route: tooling_hooks::InteractionName {
+                hash: note.route.hash,
+                text: note.route.text,
+            },
+            control: tooling_hooks::InteractionName {
+                hash: note.control.hash,
+                text: note.control.text,
+            },
+            action: note.action,
+            rank: note.rank,
+        }
     }
 
     fn frame_begins(
@@ -166,9 +177,24 @@ impl tooling_hooks::InteractionTrackerBackend for super::interaction::Tracker {
         started: crate::time::Instant,
         handler: std::time::Duration,
     ) {
-        if let Some(note) = note.downcast::<super::interaction::Note>() {
-            super::interaction::Tracker::noted(self, note, at, started, handler);
-        }
+        super::interaction::Tracker::noted(
+            self,
+            super::interaction::Note {
+                route: super::interaction::Name {
+                    hash: note.route.hash,
+                    text: note.route.text,
+                },
+                control: super::interaction::Name {
+                    hash: note.control.hash,
+                    text: note.control.text,
+                },
+                action: note.action,
+                rank: note.rank,
+            },
+            at,
+            started,
+            handler,
+        );
     }
 
     fn set_reused(&mut self, spans: &mut dyn Iterator<Item = (usize, usize)>) {

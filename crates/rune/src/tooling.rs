@@ -572,7 +572,11 @@ pub(crate) mod record;
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code, unused_imports))]
 pub(crate) mod virtual_desktop;
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))] #[path = "tooling/lean_stubs.rs"] mod lean_stubs;
-#[cfg(not(any(feature = "tooling", feature = "devtools", test)))] pub(crate) use lean_stubs::interaction;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(feature = "tooling", feature = "devtools", test)),
+))]
+pub(crate) use lean_stubs::interaction;
 #[cfg(all(
     not(target_arch = "wasm32"),
     not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),

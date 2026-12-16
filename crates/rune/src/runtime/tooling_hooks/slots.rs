@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg(test)]
 use std::any::Any;
 #[cfg(debug_assertions)]
 use std::panic::Location;
@@ -53,7 +53,7 @@ pub(crate) struct IdleMeterSlot {
 impl IdleMeterSlot {
     #[cfg(debug_assertions)]
     #[inline]
-    fn get_or_init(&mut self) -> Option<&mut dyn IdleMeterBackend> {
+    fn get_or_init(&mut self) -> Option<&mut (dyn IdleMeterBackend + 'static)> {
         if self.inner.is_none()
             && let Some(hooks) = get()
         {
@@ -118,7 +118,7 @@ pub(crate) struct CommitMeterSlot {
 impl CommitMeterSlot {
     #[cfg(debug_assertions)]
     #[inline]
-    fn get_or_init(&mut self) -> Option<&mut dyn CommitMeterBackend> {
+    fn get_or_init(&mut self) -> Option<&mut (dyn CommitMeterBackend + 'static)> {
         if self.inner.is_none()
             && let Some(hooks) = get()
         {
@@ -167,21 +167,21 @@ impl CommitMeterSlot {
     }
 }
 
-/// Opaque action note handed back to [`InteractionTrackerSlot::ran`] after a timed handler runs.
+/// Interned route/control name carried inline by [`InteractionNote`].
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-pub(crate) struct InteractionNote(Box<dyn Any>);
+pub(crate) struct InteractionName {
+    pub(crate) hash: u64,
+    pub(crate) text: Arc<str>,
+}
 
+/// Inline action note handed back to [`InteractionTrackerSlot::ran`] after a timed handler runs
+/// (zero heap allocation, matching `tooling::interaction::Note` without importing it).
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-impl InteractionNote {
-    #[inline]
-    pub(crate) fn new<T: 'static>(value: T) -> Self {
-        Self(Box::new(value))
-    }
-
-    #[inline]
-    pub(crate) fn downcast<T: 'static>(self) -> Option<T> {
-        self.0.downcast::<T>().ok().map(|value| *value)
-    }
+pub(crate) struct InteractionNote {
+    pub(crate) route: InteractionName,
+    pub(crate) control: InteractionName,
+    pub(crate) action: &'static str,
+    pub(crate) rank: u8,
 }
 
 /// Zero-sized placeholder [`InteractionNote`] when interaction timing is compiled out.
@@ -239,7 +239,7 @@ pub(crate) struct InteractionTrackerSlot {
 impl InteractionTrackerSlot {
     #[cfg(any(feature = "tooling", feature = "devtools", test))]
     #[inline]
-    fn get_or_init(&mut self) -> Option<&mut dyn InteractionTrackerBackend> {
+    fn get_or_init(&mut self) -> Option<&mut (dyn InteractionTrackerBackend + 'static)> {
         if self.inner.is_none()
             && let Some(hooks) = get()
         {
