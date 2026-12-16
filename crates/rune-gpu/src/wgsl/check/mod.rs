@@ -420,7 +420,14 @@ pub fn validate_module(
         }
         let mut param_tys = Vec::with_capacity(f.params.len());
         for p in &f.params {
-            param_tys.push(ctx.resolve_type(&p.ty, p.span)?);
+            let pt = ctx.resolve_type(&p.ty, p.span)?;
+            let inner = match &pt { Type::Ptr { inner, .. } => inner.as_ref(), t => t };
+            if !matches!(pt, Type::Ptr { space: AddressSpace::Storage, .. })
+                && matrix::contains_runtime_sized_array(&ctx.structs, inner)
+            {
+                return Err(WgslError::at(p.span, format!("parameter '{}' cannot contain a runtime-sized array outside ptr<storage, ...>", p.name)));
+            }
+            param_tys.push(pt);
         }
         let return_ty = match &f.return_ty {
             Some(rt) => Some(ctx.resolve_type(rt, f.span)?),
@@ -669,6 +676,9 @@ impl CheckCtx {
                     };
                     let (elem, elem_depth) =
                         self.resolve_type_at_depth(elem_expr, span, in_uniform, depth + 1)?;
+                    if matrix::contains_runtime_sized_array(&self.structs, &elem) {
+                        return Err(WgslError::at(span, "array element type cannot contain a runtime-sized array"));
+                    }
                     let (esize, ealign) = self.size_and_align_for(&elem, in_uniform)?;
                     let raw_stride = checked_round_up(esize, ealign)?;
                     let stride = if in_uniform { checked_round_up(raw_stride, 16)? } else { raw_stride };

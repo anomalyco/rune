@@ -358,23 +358,26 @@ impl<'a> BodyChecker<'a> {
                 }
                 Ok(())
             }
-            Stmt::Return { value, span } => match (&self.ret_ty, value) {
-                (Type::Void, Some(_)) => {
-                    Err(WgslError::at(*span, "void function cannot return a value"))
-                }
-                (Type::Void, None) => Ok(()),
-                (_, None) => Err(WgslError::at(*span, "non-void function must return a value")),
-                (expected, Some(e)) => {
-                    let got = self.check_expr(e, *span)?;
-                    if !ops::types_return_compatible(expected, &got) {
-                        return Err(WgslError::at(
-                            *span,
-                            format!("return type mismatch: expected {expected:?}, got {got:?}"),
-                        ));
+            Stmt::Return { value, span } => {
+                let ret_ty = self.ret_ty.clone();
+                match (&ret_ty, value) {
+                    (Type::Void, Some(_)) => {
+                        Err(WgslError::at(*span, "void function cannot return a value"))
                     }
-                    Ok(())
+                    (Type::Void, None) => Ok(()),
+                    (_, None) => Err(WgslError::at(*span, "non-void function must return a value")),
+                    (expected, Some(e)) => {
+                        let got = self.check_expr(e, *span)?;
+                        if !ops::types_return_compatible(expected, &got) {
+                            return Err(WgslError::at(
+                                *span,
+                                format!("return type mismatch: expected {expected:?}, got {got:?}"),
+                            ));
+                        }
+                        Ok(())
+                    }
                 }
-            },
+            }
             Stmt::If { cond, then_body, else_body, span } => {
                 let ct = self.check_expr(cond, *span)?;
                 if ct != Type::Scalar(Scalar::Bool) {
@@ -577,7 +580,9 @@ impl<'a> BodyChecker<'a> {
                 .ok_or_else(|| WgslError::at(span, format!("undefined identifier '{name}'"))),
             Expr::Unary { op: UnOp::Deref, expr } => match self.check_expr(expr, span)? {
                 Type::Ptr { space, inner, access } => Ok((*inner, Some((space, access)))),
-                other => Ok((other, None)),
+                other => {
+                    Err(WgslError::at(span, format!("cannot dereference non-pointer type {other:?}")))
+                }
             },
             Expr::Member { base, field } => {
                 let (bt, bv) = self.eval_place(base, span, allow_vec_elem)?;
@@ -647,7 +652,9 @@ impl<'a> BodyChecker<'a> {
             }
             Expr::Unary { op: UnOp::Deref, expr } => match self.check_expr(expr, span)? {
                 Type::Ptr { inner, .. } => Ok(*inner),
-                other => Ok(other),
+                other => {
+                    Err(WgslError::at(span, format!("cannot dereference non-pointer type {other:?}")))
+                }
             },
             Expr::Unary { op, expr } => {
                 let inner = self.check_expr(expr, span)?;

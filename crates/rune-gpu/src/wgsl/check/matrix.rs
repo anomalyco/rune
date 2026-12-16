@@ -380,6 +380,83 @@ pub(super) fn detect_const_cycles(consts: &[ConstDecl]) -> Result<(), WgslError>
     Ok(())
 }
 
+enum CallItem<'a> {
+    Stmt(&'a Stmt),
+    Expr(&'a Expr),
+}
+
+fn collect_calls_in_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
+    let mut stack: Vec<CallItem<'a>> = stmts.iter().rev().map(CallItem::Stmt).collect();
+    while let Some(item) = stack.pop() {
+        match item {
+            CallItem::Stmt(stmt) => match stmt {
+                Stmt::Block(body) => stack.extend(body.iter().rev().map(CallItem::Stmt)),
+                Stmt::Let { init, .. }
+                | Stmt::Const { init, .. }
+                | Stmt::PhonyAssign { rhs: init, .. }
+                | Stmt::Expr(init)
+                | Stmt::IncrDecr { lhs: init, .. } => stack.push(CallItem::Expr(init)),
+                Stmt::Var { init, .. } | Stmt::Return { value: init, .. } => {
+                    if let Some(e) = init { stack.push(CallItem::Expr(e)); }
+                }
+                Stmt::Assign { lhs, rhs, .. } => {
+                    stack.push(CallItem::Expr(rhs));
+                    stack.push(CallItem::Expr(lhs));
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    if let Some(eb) = else_body {
+                        stack.extend(eb.iter().rev().map(CallItem::Stmt));
+                    }
+                    stack.extend(then_body.iter().rev().map(CallItem::Stmt));
+                    stack.push(CallItem::Expr(cond));
+                }
+                Stmt::For { init, cond, update, body, .. } => {
+                    stack.extend(body.iter().rev().map(CallItem::Stmt));
+                    if let Some(u) = update { stack.push(CallItem::Stmt(u)); }
+                    if let Some(c) = cond { stack.push(CallItem::Expr(c)); }
+                    if let Some(i) = init { stack.push(CallItem::Stmt(i)); }
+                }
+                Stmt::While { cond, body, .. } => {
+                    stack.extend(body.iter().rev().map(CallItem::Stmt));
+                    stack.push(CallItem::Expr(cond));
+                }
+                Stmt::Loop { body, continuing, .. } => {
+                    if let Some(cont) = continuing {
+                        stack.extend(cont.iter().rev().map(CallItem::Stmt));
+                    }
+                    stack.extend(body.iter().rev().map(CallItem::Stmt));
+                }
+                Stmt::Switch { selector, cases, .. } => {
+                    for case in cases.iter().rev() {
+                        stack.extend(case.body.iter().rev().map(CallItem::Stmt));
+                        stack.extend(case.selectors.iter().rev().map(CallItem::Expr));
+                    }
+                    stack.push(CallItem::Expr(selector));
+                }
+                Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+            },
+            CallItem::Expr(expr) => match expr {
+                Expr::Lit(_) | Expr::Ident(_) => {}
+                Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+                    stack.push(CallItem::Expr(expr));
+                }
+                Expr::Binary { left, right, .. } => {
+                    stack.push(CallItem::Expr(right));
+                    stack.push(CallItem::Expr(left));
+                }
+                Expr::Index { base, index } => {
+                    stack.push(CallItem::Expr(index));
+                    stack.push(CallItem::Expr(base));
+                }
+                Expr::Call { callee, args, .. } => {
+                    out.push(callee.as_str());
+                    stack.extend(args.iter().rev().map(CallItem::Expr));
+                }
+            },
+        }
+    }
+}
+
 pub(super) fn validate_call_graph(functions: &[FnDecl]) -> Result<(), WgslError> {
     let by_name: HashMap<&str, &FnDecl> = functions.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut state: HashMap<&str, u8> = HashMap::with_capacity(functions.len());
@@ -391,7 +468,7 @@ pub(super) fn validate_call_graph(functions: &[FnDecl]) -> Result<(), WgslError>
         }
         state.insert(start_name, 1);
         let mut calls = Vec::new();
-        collect_fn_calls(&start.body, &mut calls);
+        collect_calls_in_stmts(&start.body, &mut calls);
         stack.push((start_name, calls, 0));
         while !stack.is_empty() {
             let top = stack.len() - 1;
@@ -424,7 +501,7 @@ pub(super) fn validate_call_graph(functions: &[FnDecl]) -> Result<(), WgslError>
                 0 => {
                     state.insert(callee, 1);
                     let mut target_calls = Vec::new();
-                    collect_fn_calls(&target.body, &mut target_calls);
+                    collect_calls_in_stmts(&target.body, &mut target_calls);
                     stack.push((callee, target_calls, 0));
                 }
                 _ => {}

@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::matrix::{check_matrix_binary, validate_mat_ctor_args};
+use super::matrix::{check_matrix_binary, contains_runtime_sized_array, validate_mat_ctor_args};
 use super::{CheckCtx, ConstValue, Scalar, StructLayout, Type, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::{AddressSpace, BinOp, Expr, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
@@ -533,6 +533,12 @@ pub(super) fn resolve_type_ctor(
         "f32" => Some(Scalar::F32),
         _ => None,
     } {
+        if args.len() > 1 {
+            return Err(WgslError::at(
+                span,
+                format!("scalar constructor '{callee}' expects 0 or 1 arguments, got {}", args.len()),
+            ));
+        }
         return Ok(Some(Type::Scalar(s)));
     }
     if let Some(ty) = match callee {
@@ -590,6 +596,12 @@ pub(super) fn resolve_type_ctor(
     }
     if let Some(ty) = ctx.aliases.get(callee) {
         match ty {
+            Type::Scalar(_) if args.len() > 1 => {
+                return Err(WgslError::at(
+                    span,
+                    format!("scalar constructor '{callee}' expects 0 or 1 arguments, got {}", args.len()),
+                ));
+            }
             Type::Mat(c, r, s) => validate_mat_ctor_args(*c, *r, *s, args, arg_tys, consts, span)?,
             Type::Vec(n, s) => { let _ = validate_vec_ctor_args(*n, *s, true, args, arg_tys, consts, span)?; }
             Type::Struct(sn) => {
@@ -614,6 +626,9 @@ pub(super) fn resolve_type_ctor(
             return Ok(Some(Type::Array { elem, len: Some(len), stride: 0 }));
         }
         let elem = infer_array_ctor_elem(args, arg_tys, consts, span)?;
+        if contains_runtime_sized_array(&ctx.structs, &elem) {
+            return Err(WgslError::at(span, "array element type cannot contain a runtime-sized array"));
+        }
         return Ok(Some(Type::Array { elem: Box::new(elem), len: Some(arg_tys.len() as u32), stride: 0 }));
     }
     if callee == "bitcast" {

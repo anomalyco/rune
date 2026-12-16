@@ -15,11 +15,11 @@ fn assert_invalid(label: &str, src: &str) {
 
 #[test]
 fn deep_call_graph_validates_iteratively_without_stack_overflow() {
-    let mut src = String::from("fn f0() {}\n");
-    for i in 1..4000 {
+    let mut src = String::from("@compute @workgroup_size(1) fn main() { f3999(); }\n");
+    for i in (1..4000).rev() {
         writeln!(src, "fn f{i}() {{ f{}(); }}", i - 1).ok();
     }
-    src.push_str("@compute @workgroup_size(1) fn main() { f3999(); }\n");
+    src.push_str("fn f0() {}\n");
     parse_and_validate(&src).expect("4,000-deep acyclic call chain must validate iteratively");
 
     let mutual = "fn a() { b(); } fn b() { c(); } fn c() { a(); } @compute @workgroup_size(1) fn main() {}";
@@ -95,6 +95,7 @@ fn main() {
 fn symmetric_abstract_literals_pass_while_ill_typed_ops_and_ctors_fail() {
     let header = r#"
 const BASE = 2;
+alias MyF = f32;
 struct Pair { a: f32, b: u32, }
 @group(0) @binding(0) var<storage, read> buf: array<u32>;
 @group(0) @binding(1) var<storage, read> fixed: array<u32, 4>;
@@ -127,8 +128,12 @@ fn main() {{
     let n = arrayLength(&buf);
     let p = Pair(1, 2);
     let pz = Pair();
-    let _keep = a + b + c + d + sh2 + sh3 + n + p.b + pz.b + zero_v.x + u32(sh1) + u32(b_and) + u32(any(v_and));
-    let _keep_f = f + g + q.x + conv.x + pack.w + splat.z + arr1[0u] + arr2[1u] + p.a;
+    var px_val = 1i;
+    let px = &px_val;
+    let deref_v = *px;
+    let sc = f32() + f32(1.0) + MyF() + MyF(2.0) + f32(f16()) + f32(i32()) + f32(u32()) + f32(bool());
+    let _keep = a + b + c + d + sh2 + sh3 + n + p.b + pz.b + zero_v.x + u32(sh1 + deref_v) + u32(b_and) + u32(any(v_and));
+    let _keep_f = f + g + q.x + conv.x + pack.w + splat.z + arr1[0u] + arr2[1u] + p.a + sc;
 }}
 "#
     );
@@ -174,6 +179,16 @@ fn main() {{
         ("arrayLength non-ptr", "let _x = arrayLength(buf);"),
         ("arrayLength fixed storage", "let _x = arrayLength(&fixed);"),
         ("arrayLength private", "let _x = arrayLength(&priv_arr);"),
+        ("deref literal", "let _x = *1i;"),
+        ("deref scalar var", "var v = 1i; let _x = *v;"),
+        ("deref scalar let", "let v = 1i; let _x = *v;"),
+        ("addr-of deref non-ptr", "var v = 1i; let _x = &(*v);"),
+        ("f32 ctor 2 args", "let _x = f32(1.0, 2.0);"),
+        ("f16 ctor 2 args", "let _x = f16(1.0, 2.0);"),
+        ("i32 ctor 2 args", "let _x = i32(1i, 2i);"),
+        ("u32 ctor 2 args", "let _x = u32(1u, 2u);"),
+        ("bool ctor 2 args", "let _x = bool(true, false);"),
+        ("alias scalar ctor 2 args", "let _x = MyF(1.0, 2.0);"),
         ("shadowed abstract const", "let BASE = 2i; let x: u32 = 1u; let _y = BASE + x;"),
     ];
     for (label, stmt) in bad_stmts {
@@ -199,6 +214,18 @@ fn layout_attrs_zero_arrays_loop_continuing_switch_and_missing_returns_are_enfor
         ("rta in workgroup", "var<workgroup> w: array<f32>;"),
         ("rta local var", "fn g() { var a: array<f32>; }"),
         ("rta local let", "@group(0) @binding(0) var<storage, read> b: array<f32>; fn g() { let a = b; }"),
+        ("rta param", "fn g(a: array<u32>) {}"),
+        ("rta struct param", "struct R { a: array<u32>, } fn g(r: R) {}"),
+        ("rta function ptr param", "fn g(p: ptr<function, array<u32>>) {}"),
+        ("rta private struct ptr param", "struct R { a: array<u32>, } fn g(p: ptr<private, R>) {}"),
+        ("rta uniform ptr param", "fn g(p: ptr<uniform, array<u32>>) {}"),
+        ("rta workgroup ptr param", "fn g(p: ptr<workgroup, array<u32>>) {}"),
+        ("nested rta unsized", "@group(0) @binding(0) var<storage, read> b: array<array<u32>>;"),
+        ("nested rta fixed", "@group(0) @binding(0) var<storage, read> b: array<array<u32>, 4>;"),
+        ("nested rta struct fixed", "struct R { a: array<u32>, } @group(0) @binding(0) var<storage, read> b: array<R, 2>;"),
+        ("nested rta struct unsized", "struct R { a: array<u32>, } @group(0) @binding(0) var<storage, read> b: array<R>;"),
+        ("nested rta alias", "alias Rta = array<u32>; @group(0) @binding(0) var<storage, read> b: array<Rta, 2>;"),
+        ("rta untyped array ctor", "@group(0) @binding(0) var<storage, read> b: array<u32>; fn g() { let _x = array(b)[0u]; }"),
         ("continue in continuing", "fn g() { loop { continuing { continue; } } }"),
         ("continue in continuing if", "fn g() { loop { continuing { if (true) { continue; } break if true; } } }"),
         ("continue in continuing switch", "fn g() { loop { continuing { switch (0u) { default: { continue; } } break if true; } } }"),
@@ -208,6 +235,8 @@ fn layout_attrs_zero_arrays_loop_continuing_switch_and_missing_returns_are_enfor
         ("switch missing default", "fn g(x: i32) { switch (x) { case 1i: {} } }"),
         ("switch dup default", "fn g(x: i32) { switch (x) { default: {} default: {} } }"),
         ("switch dup combined default", "fn g(x: i32) { switch (x) { case 1i, default: {} default: {} } }"),
+        ("switch dup default same clause", "fn g(x: i32) { switch (x) { case 1i, default, default: {} } }"),
+        ("switch dup only default same clause", "fn g(x: i32) { switch (x) { case default, default: {} } }"),
         ("switch dup case", "fn g(x: i32) { switch (x) { case 1i: {} case 1i: {} default: {} } }"),
         ("switch dup multi case", "fn g(x: i32) { switch (x) { case 1i, 1i: {} default: {} } }"),
         ("switch signed mismatch", "fn g(x: i32) { switch (x) { case 1u: {} default: {} } }"),
@@ -227,6 +256,9 @@ fn layout_attrs_zero_arrays_loop_continuing_switch_and_missing_returns_are_enfor
     let ok = r#"
 struct StorageOk { @align(16) @size(32) a: vec2<f32>, tail: array<u32>, }
 @group(0) @binding(0) var<storage, read> s: StorageOk;
+@group(0) @binding(1) var<storage, read> rows: array<array<u32, 4>>;
+fn rta_len(p: ptr<storage, array<u32>>) -> u32 { return arrayLength(p); }
+fn rta_struct(p: ptr<storage, StorageOk, read>) -> u32 { return p.tail[0u]; }
 fn ret_if(c: bool) -> i32 { if (c) { return 1i; } else { return 2i; } }
 fn ret_sw(x: i32) -> i32 { switch (x) { case 1i, 2i: { return 1i; } default: { return 0i; } } }
 fn ret_loop() -> i32 { loop { for (var i = 0; i < 2; i++) { break; } return 1i; } }
@@ -243,7 +275,8 @@ fn main() {
         }
     }
     switch (0) { case 0u, 1u: {} default: {} }
-    let _k = ret_if(true) + ret_sw(1i) + ret_loop() + i32(s.tail[0u] + i);
+    switch (1i) { case 1i, default: {} }
+    let _k = ret_if(true) + ret_sw(1i) + ret_loop() + i32(s.tail[0u] + i + rta_len(&s.tail) + rta_struct(&s) + rows[0u][0u]);
 }
 "#;
     parse_and_validate(ok).expect("valid layout attrs, loop continuing, switch, and returns must pass");
