@@ -163,13 +163,13 @@ pub(crate) use rune_gpu as gpu;
 pub(crate) use rune_image::pixels;
 #[cfg(feature = "media")]
 pub(crate) use rune_media::{audio, recorder, video};
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use runtime::downcast_scene_windows;
 #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_imports))]
 pub(crate) use runtime::{
     SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows,
 };
 pub(crate) use tooling::virtual_desktop as desktop;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use window::spec::downcast_scene_windows;
 pub(crate) use window::titlebar;
 
 /// Accessibility audit, link, and semantic tree types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`], [`Runtime::accessibility_action`], and [`Runtime::a11y_audit`].
@@ -628,7 +628,7 @@ pub use runtime::{
     VirtualSelectionRange, VirtualSelectionRect, Waker, WheelCurve, commit_generation,
     gesture_arena, is_live_commit, provided, register_thread_rest_hook, register_thread_trim_hook,
     runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scene_clock, scene_focus,
-    scene_hover, scene_window,
+    scene_hover,
 };
 #[doc(hidden)]
 pub use runtime::{child_path, path_segment, scroll_watch_state};
@@ -691,6 +691,7 @@ pub use windows::{
     AnyWindowSpec, Display, LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions,
     ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
     TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
+    scene_window,
 };
 
 /// Exports the Android JNI entry point (`JNI_OnLoad`) for a Rune app compiled as a `cdylib`.
