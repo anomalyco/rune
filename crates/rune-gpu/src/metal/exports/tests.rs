@@ -517,3 +517,287 @@ fn empty_buffer_usage_reports_labeled_validation_error() {
         assert!(format!("{err}").contains("empty-usage-probe"), "unexpected error: {err}");
     }
 }
+
+#[test]
+fn metal_exports_texture_view_srgb_subresource_and_stencil_readback() {
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, ColorTargetState, ColorWrites, FilterMode,
+        MultisampleState, Origin3d, PipelineCompilationOptions, PrimitiveState,
+        SamplerBindingType, SamplerDescriptor, ShaderStages, TexelCopyTextureInfo, TextureAspect,
+        TextureSampleType, TextureViewDimension,
+    };
+    use objc2_metal::{MTLDevice, MTLTexture, MTLTextureType};
+
+    let Some((device, queue)) = open_metal() else { return };
+    let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vs_main(uint vid [[vertex_id]]) {
+    const float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return float4(pos[vid], 0.0, 1.0);
+}
+fragment float4 fs_2d(texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+    return tex.sample(smp, float2(0.5, 0.5), level(0.0));
+}
+fragment float4 fs_2d_array(texture2d_array<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+    return tex.sample(smp, float2(0.5, 0.5), 0u, level(0.0));
+}
+fragment float4 fs_stencil(texture2d<uint> tex [[texture(0)]]) {
+    return float4(float(tex.read(uint2(0, 0), 0u).x) / 255.0, 0.0, 0.0, 1.0);
+}
+"#;
+    let msl_src = objc2_foundation::NSString::from_str(msl);
+    let lib = MTLDevice::newLibraryWithSource_options_error(device.raw_metal_device(), &msl_src, None)
+        .expect("compile texture-view MSL library");
+    let shader = super::resources::ShaderModule {
+        raw: Arc::new(super::super::shader::ShaderModule::Library {
+            library: Ok(lib),
+            entries: vec![
+                ("vs_main".to_owned(), [1, 1, 1]),
+                ("fs_2d".to_owned(), [1, 1, 1]),
+                ("fs_2d_array".to_owned(), [1, 1, 1]),
+                ("fs_stencil".to_owned(), [1, 1, 1]),
+            ],
+        }),
+    };
+    let make_pipe = |fs: &str, sample_type, view_dimension, with_sampler| {
+        let mut entries = vec![BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Texture { sample_type, view_dimension, multisampled: false },
+            count: None,
+        }];
+        if with_sampler {
+            entries.push(BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
+        let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: Some(fs), entries: &entries });
+        let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor { label: Some(fs), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let pipe = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+            label: Some(fs),
+            layout: Some(&pl),
+            vertex: exports::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: PipelineCompilationOptions::default(), buffers: &[] },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(exports::FragmentState {
+                module: &shader,
+                entry_point: Some(fs),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState { format: TextureFormat::Rgba8Unorm, blend: None, write_mask: ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        (bgl, pipe)
+    };
+    let (bgl_2d, pipe_2d) = make_pipe("fs_2d", TextureSampleType::Float { filterable: true }, TextureViewDimension::D2, true);
+    let (bgl_arr, pipe_arr) = make_pipe("fs_2d_array", TextureSampleType::Float { filterable: true }, TextureViewDimension::D2Array, true);
+    let (bgl_st, pipe_st) = make_pipe("fs_stencil", TextureSampleType::Uint, TextureViewDimension::D2, false);
+    let sampler = device.create_sampler(&SamplerDescriptor { mag_filter: FilterMode::Nearest, min_filter: FilterMode::Nearest, ..Default::default() });
+    let sample_rgba = |bgl: &exports::BindGroupLayout, pipe: &exports::RenderPipeline, smp: Option<&exports::Sampler>, view: &exports::TextureView| -> [u8; 4] {
+        let mut entries = vec![exports::BindGroupEntry { binding: 0, resource: exports::BindingResource::TextureView(view) }];
+        if let Some(s) = smp {
+            entries.push(exports::BindGroupEntry { binding: 1, resource: exports::BindingResource::Sampler(s) });
+        }
+        let bg = device.create_bind_group(&exports::BindGroupDescriptor { label: None, layout: bgl, entries: &entries });
+        let target = device.create_texture(&exports::TextureDescriptor {
+            label: Some("tv_rt"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm, usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let tv = target.create_view(&TextureViewDescriptor::default());
+        let rb = device.create_buffer(&BufferDescriptor { label: Some("tv_rb"), size: 256 * 4, usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+                color_attachments: &[Some(exports::RenderPassColorAttachment {
+                    view: &tv, depth_slice: None, resolve_target: None,
+                    ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, &bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            TexelCopyBufferInfo { buffer: &rb, layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) } },
+            Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        );
+        enc.map_buffer_on_submit(&rb, MapMode::Read, .., |r| assert!(r.is_ok()));
+        queue.submit([enc.finish()]);
+        device.poll(PollType::wait_indefinitely()).expect("poll sample_rgba");
+        let px = {
+            let bytes = rb.slice(..).get_mapped_range().expect("mapped sample");
+            [bytes[0], bytes[1], bytes[2], bytes[3]]
+        };
+        rb.unmap();
+        px
+    };
+
+    // sRGB vs aliased plain Rgba8Unorm sampling.
+    let srgb = device.create_texture(&exports::TextureDescriptor {
+        label: Some("srgb_src"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[TextureFormat::Rgba8Unorm],
+    });
+    let texel = [106u8, 180, 64, 255];
+    queue.write_texture(srgb.as_image_copy(), &texel.repeat(16), TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) }, Extent3d { width: 4, height: 4, depth_or_array_layers: 1 });
+    let srgb_view = srgb.create_view(&TextureViewDescriptor::default());
+    let unorm_view = srgb.create_view(&TextureViewDescriptor { label: Some("unorm_alias"), format: Some(TextureFormat::Rgba8Unorm), ..Default::default() });
+    assert_eq!(srgb_view.raw.raw.mtl_format, MTLPixelFormat::RGBA8Unorm_sRGB);
+    assert!(core::ptr::addr_eq(
+        objc2::rc::Retained::as_ptr(srgb.raw.raw.raw.as_ref().expect("parent")),
+        objc2::rc::Retained::as_ptr(srgb_view.raw.raw.raw.as_ref().expect("whole view")),
+    ), "whole-texture default view must reuse the backing MTLTexture");
+    assert_eq!(unorm_view.raw.raw.mtl_format, MTLPixelFormat::RGBA8Unorm);
+    assert_eq!(unorm_view.raw.raw.raw.as_ref().expect("alias view").pixelFormat(), MTLPixelFormat::RGBA8Unorm);
+    let got_srgb = sample_rgba(&bgl_2d, &pipe_2d, Some(&sampler), &srgb_view);
+    for (got, exp) in got_srgb.into_iter().zip([37u8, 117, 13, 255]) {
+        assert!(got.abs_diff(exp) <= 1, "expected linearized sRGB ~[37, 117, 13, 255], got {got_srgb:?}");
+    }
+    assert_eq!(sample_rgba(&bgl_2d, &pipe_2d, Some(&sampler), &unorm_view), texel);
+
+    // 2-mip x 2-layer sub-mip and D2Array slice isolation.
+    let mip_arr = device.create_texture(&exports::TextureDescriptor {
+        label: Some("mip_arr"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 2 },
+        mip_level_count: 2, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST, view_formats: &[],
+    });
+    let fills = [(0u32, 0u32, 4u32, [10u8, 20, 30, 255]), (1, 0, 2, [40, 50, 60, 255]), (0, 1, 4, [70, 80, 90, 255]), (1, 1, 2, [200, 150, 100, 255])];
+    for (mip, layer, dim, color) in fills {
+        queue.write_texture(
+            TexelCopyTextureInfo { texture: &mip_arr, mip_level: mip, origin: Origin3d { x: 0, y: 0, z: layer }, aspect: TextureAspect::All },
+            &color.repeat((dim * dim) as usize),
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(dim * 4), rows_per_image: Some(dim) },
+            Extent3d { width: dim, height: dim, depth_or_array_layers: 1 },
+        );
+    }
+    for (mip, layer, _, color) in fills {
+        let v = mip_arr.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2), base_mip_level: mip, mip_level_count: Some(1),
+            base_array_layer: layer, array_layer_count: Some(1), ..Default::default()
+        });
+        assert_eq!(sample_rgba(&bgl_2d, &pipe_2d, Some(&sampler), &v), color, "mip={mip} layer={layer}");
+    }
+    let arr_slice = mip_arr.create_view(&TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array), base_mip_level: 1, mip_level_count: Some(1),
+        base_array_layer: 1, array_layer_count: Some(1), ..Default::default()
+    });
+    assert_eq!(arr_slice.raw.raw.raw.as_ref().expect("arr slice").textureType(), MTLTextureType::Type2DArray);
+    assert_eq!(sample_rgba(&bgl_arr, &pipe_arr, Some(&sampler), &arr_slice), [200, 150, 100, 255]);
+
+    // Depth32FloatStencil8 StencilOnly (`X32_Stencil8`) view and GPU readback.
+    let ds = device.create_texture(&exports::TextureDescriptor {
+        label: Some("ds32s8"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Depth32FloatStencil8, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    });
+    let st_view = ds.create_view(&TextureViewDescriptor { label: Some("stencil"), aspect: TextureAspect::StencilOnly, ..Default::default() });
+    let d_view = ds.create_view(&TextureViewDescriptor { label: Some("depth"), aspect: TextureAspect::DepthOnly, ..Default::default() });
+    assert_eq!(st_view.raw.raw.mtl_format, MTLPixelFormat::X32_Stencil8);
+    assert_eq!(st_view.raw.raw.raw.as_ref().expect("stencil view").pixelFormat(), MTLPixelFormat::X32_Stencil8);
+    assert_eq!(d_view.raw.raw.mtl_format, MTLPixelFormat::Depth32Float_Stencil8);
+    assert!(d_view.raw.raw.raw.is_some());
+    let ds_all = ds.create_view(&TextureViewDescriptor::default());
+    let dummy = device.create_texture(&exports::TextureDescriptor {
+        label: Some("ds_color"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    });
+    let dummy_view = dummy.create_view(&TextureViewDescriptor::default());
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let _rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &dummy_view, depth_slice: None, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(exports::RenderPassDepthStencilAttachment {
+                view: &ds_all,
+                depth_ops: Some(Operations { load: LoadOp::Clear(1.0), store: StoreOp::Store }),
+                stencil_ops: Some(Operations { load: LoadOp::Clear(0x5A), store: StoreOp::Store }),
+            }),
+            ..Default::default()
+        });
+    }
+    queue.submit([enc.finish()]);
+    assert_eq!(sample_rgba(&bgl_st, &pipe_st, None, &st_view), [0x5A, 0, 0, 255]);
+}
+
+#[test]
+fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
+    let Some((device, _queue)) = open_metal() else { return };
+    let expect_validation = |tex: &exports::Texture, desc: &TextureViewDescriptor<crate::types::Label<'_>>, why: &str| {
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let view = tex.create_view(desc);
+        assert!(view.raw.raw.raw.is_none(), "{why}: expected invalid view");
+        assert!(rune_core::task::block_on(scope.pop()).is_some(), "{why}: expected validation error");
+    };
+
+    let no_alias = device.create_texture(&exports::TextureDescriptor {
+        label: Some("no_alias"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 2 },
+        mip_level_count: 2, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST, view_formats: &[],
+    });
+    expect_validation(&no_alias, &TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() }, "undeclared view_formats");
+    expect_validation(&no_alias, &TextureViewDescriptor { usage: Some(TextureUsages::empty()), ..Default::default() }, "empty usage");
+    expect_validation(&no_alias, &TextureViewDescriptor { usage: Some(TextureUsages::STORAGE_BINDING), ..Default::default() }, "non-subset usage");
+    expect_validation(&no_alias, &TextureViewDescriptor { mip_level_count: Some(0), ..Default::default() }, "zero mip_level_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { array_layer_count: Some(0), ..Default::default() }, "zero array_layer_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_mip_level: 2, ..Default::default() }, "oob base_mip_level");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_mip_level: 1, mip_level_count: Some(2), ..Default::default() }, "oob mip_level_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_mip_level: 1, mip_level_count: Some(u32::MAX), ..Default::default() }, "overflow mip_level_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_array_layer: 2, ..Default::default() }, "oob base_array_layer");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_array_layer: 1, array_layer_count: Some(2), ..Default::default() }, "oob array_layer_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_array_layer: 1, array_layer_count: Some(u32::MAX), ..Default::default() }, "overflow array_layer_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { format: Some(TextureFormat::R64Uint), ..Default::default() }, "unsupported format");
+
+    let subset = no_alias.create_view(&TextureViewDescriptor { usage: Some(TextureUsages::TEXTURE_BINDING), ..Default::default() });
+    assert!(subset.raw.raw.raw.is_some());
+    assert_eq!(subset.raw.raw.usage, TextureUsages::TEXTURE_BINDING);
+
+    // 3D textures expose a single array layer (`layers == 1`).
+    let tex3d = device.create_texture(&exports::TextureDescriptor {
+        label: Some("tex3d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D3,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    assert!(tex3d.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
+    expect_validation(&tex3d, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "3D base_array_layer");
+
+    // Injected `TEXTURE_VIEW` fault reports OutOfMemory and leaves subsequent calls working.
+    let aliasable = device.create_texture(&exports::TextureDescriptor {
+        label: Some("aliasable"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[TextureFormat::Rgba8Unorm],
+    });
+    device.0.shared.set_faults(super::super::device::fault::TEXTURE_VIEW);
+    let oom_scope = device.push_error_scope(ErrorFilter::OutOfMemory);
+    let failed = aliasable.create_view(&TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() });
+    assert!(failed.raw.raw.raw.is_none());
+    assert!(rune_core::task::block_on(oom_scope.pop()).is_some(), "expected OOM from injected TEXTURE_VIEW fault");
+    assert!(aliasable.create_view(&TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() }).raw.raw.raw.is_some());
+
+    // Invalid parent silently produces an invalid view without emitting errors.
+    let bad_scope = device.push_error_scope(ErrorFilter::Validation);
+    let invalid = device.create_texture(&exports::TextureDescriptor {
+        label: Some("invalid_parent"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::R64Uint, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    assert!(rune_core::task::block_on(bad_scope.pop()).is_some());
+    let quiet_val = device.push_error_scope(ErrorFilter::Validation);
+    let quiet_oom = device.push_error_scope(ErrorFilter::OutOfMemory);
+    let orphan = invalid.create_view(&TextureViewDescriptor::default());
+    assert!(orphan.raw.raw.raw.is_none());
+    assert!(rune_core::task::block_on(quiet_oom.pop()).is_none());
+    assert!(rune_core::task::block_on(quiet_val.pop()).is_none());
+}

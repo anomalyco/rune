@@ -7,6 +7,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
+use objc2_foundation::NSRange;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{
@@ -16,7 +17,7 @@ use objc2_metal::{
 };
 
 use crate::lazy_init::{LazyInit, SubresourceRange};
-use super::format::{compact_pixel_format, try_pixel_format};
+use super::format::{compact_pixel_format, try_pixel_format, try_view_pixel_format};
 use super::shader::debug_stub;
 use super::store::Store;
 use super::submit::TextureUses;
@@ -464,6 +465,113 @@ impl MetalTexture {
         MetalTexture { raw: Arc::new(raw), shared: None }
     }
 
+    /// Creates a Metal texture view, validating usage/bounds/format and reusing the backing
+    /// `MTLTexture` when the view covers the entire texture with matching format and type.
+    pub(crate) fn create_view(
+        &self,
+        desc: &crate::types::TextureViewDescriptor<crate::types::Label<'_>>,
+    ) -> MetalView {
+        use crate::types::ErrorFilter;
+
+        let t = &self.raw;
+        let format = desc.format.unwrap_or(t.format);
+        let dimension = desc.dimension.unwrap_or_else(|| t.view_dimension());
+        let aspect = desc.aspect;
+        let usage = desc.usage.unwrap_or(t.usage);
+        let device_id = (!t.drawable).then(|| self.shared.as_deref().map(Shared::device_id)).flatten();
+        let make = |raw, view_mtl_format, mips, layers| {
+            let texture = t.needs_lazy_view().then(|| self.raw.clone());
+            let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
+            MetalView {
+                raw: super::pool::make_view_raw(self.shared.as_deref(), ViewRaw {
+                    raw, format, mtl_format: view_mtl_format, aspect, dimension, sample_count: t.sample_count,
+                    usage, device_id, drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
+                }),
+                shared: self.shared.clone(),
+            }
+        };
+        let raw_mips = desc.mip_level_count.unwrap_or_else(|| t.mips.saturating_sub(desc.base_mip_level));
+        let raw_layers = desc.array_layer_count.unwrap_or_else(|| t.layers.saturating_sub(desc.base_array_layer));
+        let (safe_mips, safe_layers) = (raw_mips.max(1), raw_layers.max(1));
+        let Some(tex) = &t.raw else {
+            return make(None, t.mtl_format, safe_mips, safe_layers);
+        };
+        let report = |filter, msg: String| {
+            if let Some(shared) = &self.shared {
+                shared.report(filter, format!("{}: {msg}", desc.label.unwrap_or("texture view")));
+            }
+        };
+        if !desc.usage.is_none_or(|u| !u.is_empty() && t.usage.contains(u)) {
+            report(ErrorFilter::Validation, format!("texture view usage {usage:?} must be a non-empty subset of {:?}", t.usage));
+            return make(None, t.mtl_format, safe_mips, safe_layers);
+        }
+        if desc.mip_level_count == Some(0) || desc.array_layer_count == Some(0) {
+            report(ErrorFilter::Validation, "texture view mip_level_count and array_layer_count must be nonzero".to_owned());
+            return make(None, t.mtl_format, safe_mips, safe_layers);
+        }
+        let in_bounds = desc.base_mip_level < t.mips
+            && desc.base_array_layer < t.layers
+            && desc.base_mip_level.checked_add(raw_mips).is_some_and(|e| e <= t.mips)
+            && desc.base_array_layer.checked_add(raw_layers).is_some_and(|e| e <= t.layers);
+        if !in_bounds {
+            report(ErrorFilter::Validation, format!(
+                "texture view range (mips {}..+{raw_mips}, layers {}..+{raw_layers}) out of bounds for {} mips, {} layers",
+                desc.base_mip_level, desc.base_array_layer, t.mips, t.layers,
+            ));
+            return make(None, t.mtl_format, safe_mips, safe_layers);
+        }
+        let (mips, layers) = (raw_mips, raw_layers);
+        // Preserve compact wide-color (`BGR10_XR*`) and planar (`NV12`/`P010`) backing formats.
+        let view_format = if !t.format.is_combined_depth_stencil_format()
+            && (desc.format.is_none() || desc.format == Some(t.format))
+        {
+            Some(t.mtl_format)
+        } else {
+            try_view_pixel_format(t.format, desc.format, aspect)
+        };
+        let Some(view_mtl_format) = view_format else {
+            report(ErrorFilter::Validation, super::unsupported_message(format_args!("texture view format {format:?} (aspect {aspect:?})")));
+            return make(None, t.mtl_format, mips, layers);
+        };
+        let raw_type = texture_type(dimension, t.sample_count);
+        let whole = view_mtl_format == t.mtl_format && raw_type == t.raw_type
+            && desc.base_mip_level == 0 && mips == t.mips
+            && desc.base_array_layer == 0 && layers == t.layers;
+        let raw = if whole {
+            Some(tex.clone())
+        } else if view_mtl_format != t.mtl_format && !tex.usage().contains(MTLTextureUsage::PixelFormatView) {
+            report(ErrorFilter::Validation, format!("cannot create {format:?} texture view without PixelFormatView usage"));
+            None
+        } else {
+            #[cfg(test)]
+            let injected = self.shared.as_ref().is_some_and(|s| s.take_fault(super::device::fault::TEXTURE_VIEW));
+            #[cfg(not(test))]
+            let injected = false;
+            let levels = NSRange::new(desc.base_mip_level as usize, mips as usize);
+            let slices = NSRange::new(desc.base_array_layer as usize, layers as usize);
+            // SAFETY: `in_bounds` verified `levels` and `slices` lie within `tex`, and
+            // `PixelFormatView` is verified whenever `view_mtl_format != t.mtl_format`.
+            let view = (!injected)
+                .then(|| unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(view_mtl_format, raw_type, levels, slices) })
+                .flatten();
+            match view {
+                Some(view) => {
+                    #[cfg(debug_assertions)]
+                    if let Some(label) = desc.label {
+                        view.setLabel(Some(&NSString::from_str(label)));
+                    } else if let Some(label) = tex.label() {
+                        view.setLabel(Some(&label));
+                    }
+                    Some(view)
+                }
+                None => {
+                    report(ErrorFilter::OutOfMemory, format!("Metal could not create {format:?} texture view"));
+                    None
+                }
+            }
+        };
+        make(raw, view_mtl_format, mips, layers)
+    }
 }
 
 /// Single-aspect 2D `Private` textures with `RENDER_ATTACHMENT` (single-sample or multisampled,

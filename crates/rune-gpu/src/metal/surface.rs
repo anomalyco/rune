@@ -292,6 +292,13 @@ impl MetalSurface {
             );
             return;
         };
+        if let Some(&bad_view) = config.view_formats.iter().find(|&&vf| try_pixel_format(vf).is_none()) {
+            device.shared.report(
+                crate::types::ErrorFilter::Validation,
+                super::unsupported_message(format_args!("surface view format {bad_view:?}")),
+            );
+            return;
+        }
         let mut action = match validate_color_space(config.format, config.color_space, edr::color_space_support()) {
             Ok(action) => action,
             Err(message) => {
@@ -406,7 +413,10 @@ impl MetalSurface {
                 ResolvedColorSpace::Preserve(saved) => layer.setColorspace(saved.as_deref()),
                 ResolvedColorSpace::Tagged(space) => layer.setColorspace(Some(&space)),
             }
-            layer.setFramebufferOnly(config.usage == crate::types::TextureUsages::RENDER_ATTACHMENT);
+            let has_view_alias = config.view_formats.iter().any(|&vf| vf != config.format);
+            layer.setFramebufferOnly(
+                config.usage == crate::types::TextureUsages::RENDER_ATTACHMENT && !has_view_alias,
+            );
             match config.alpha_mode {
                 crate::types::CompositeAlphaMode::Auto | crate::types::CompositeAlphaMode::Opaque => layer.setOpaque(true),
                 crate::types::CompositeAlphaMode::PreMultiplied | crate::types::CompositeAlphaMode::PostMultiplied => layer.setOpaque(false),

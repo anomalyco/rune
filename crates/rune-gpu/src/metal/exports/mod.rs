@@ -616,6 +616,9 @@ unsafe fn new_texture_from_iosurface(
     if desc.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT) {
         usage |= MTLTextureUsage::RenderTarget;
     }
+    if desc.view_formats.iter().any(|&vf| vf != desc.format) {
+        usage |= MTLTextureUsage::PixelFormatView;
+    }
     mtl_desc.setUsage(usage);
     mtl_desc.setStorageMode(MTLStorageMode::Shared);
     // SAFETY: caller guarantees `io_surface` is a valid `IOSurfaceRef` compatible with `mtl_desc` and `plane`.
