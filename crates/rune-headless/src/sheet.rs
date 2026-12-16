@@ -231,7 +231,9 @@ pub struct SheetMetrics {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub safe_top: f32,
+    pub safe_right: f32,
     pub safe_bottom: f32,
+    pub safe_left: f32,
     pub keyboard_inset: f32,
 }
 
@@ -243,7 +245,9 @@ impl SheetMetrics {
             viewport_width: finite_nonneg(viewport.0, 0.0),
             viewport_height: finite_nonneg(viewport.1, 0.0),
             safe_top: finite_nonneg(safe_area[0], 0.0),
+            safe_right: finite_nonneg(safe_area[1], 0.0),
             safe_bottom: finite_nonneg(safe_area[2], 0.0),
+            safe_left: finite_nonneg(safe_area[3], 0.0),
             keyboard_inset: finite_nonneg(keyboard_inset, 0.0),
         }
     }
@@ -253,7 +257,7 @@ impl SheetMetrics {
     pub fn max_sheet_height(&self, top_margin: f32) -> f32 {
         (self.viewport_height - self.safe_top - finite_nonneg(top_margin, 0.0) - self.keyboard_inset).max(0.0)
     }
-    /// Computes resting layout heights and bottom insets for `detent`.
+    /// Computes resting layout heights and safe-area content padding for `detent`.
     pub fn layout(&self, detent: SheetDetent, config: &SheetConfig) -> SheetLayout {
         let max_height = self.max_sheet_height(config.top_margin);
         let medium_height = (self.viewport_height * config.medium_fraction).clamp(0.0, max_height);
@@ -271,6 +275,8 @@ impl SheetMetrics {
             max_height,
             bottom_offset: self.keyboard_inset,
             content_bottom_padding: (self.safe_bottom - self.keyboard_inset).max(0.0),
+            content_left_padding: self.safe_left,
+            content_right_padding: self.safe_right,
         }
     }
 }
@@ -286,6 +292,8 @@ pub struct SheetLayout {
     pub max_height: f32,
     pub bottom_offset: f32,
     pub content_bottom_padding: f32,
+    pub content_left_padding: f32,
+    pub content_right_padding: f32,
 }
 
 /// Interaction phase of [`SheetState`].

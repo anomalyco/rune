@@ -89,6 +89,30 @@ fn live_slot(key: &str) -> Rc<LiveSheet> {
     created
 }
 
+struct DirProbe {
+    rtl: bool,
+    box_key: String,
+    start_key: String,
+}
+
+fn rect_x_bits(r: [f32; 4]) -> Option<u32> {
+    let x = r[0];
+    x.is_finite().then(|| if x == 0.0 { 0.0_f32.to_bits() } else { x.to_bits() })
+}
+
+/// Detects whether `key`'s sheet panel inherits `Direction::Rtl` by comparing an `El::unmirrored`
+/// 4 pt container against its flowing `x = 0` child. Only called when horizontal safe-area insets
+/// are asymmetric; `Cx::layout_with` settles within the same commit so frame 0 stays accurate.
+fn probe_inherited_rtl<S>(cx: &Cx<S>, key: &str) -> DirProbe {
+    let sheet_id = sheet_key(key);
+    let box_key = [sheet_id.as_str(), "-dir-probe"].concat();
+    let start_key = [sheet_id.as_str(), "-dir-start"].concat();
+    let origin = cx.layout_with(&box_key, rect_x_bits).flatten().map(f32::from_bits);
+    let start = cx.layout_with(&start_key, rect_x_bits).flatten().map(f32::from_bits);
+    let rtl = matches!((origin, start), (Some(ox), Some(sx)) if sx > ox + 0.5);
+    DirProbe { rtl, box_key, start_key }
+}
+
 /// Styled bottom sheet builder backed by an app-owned [`SheetState`].
 pub struct Sheet<'a> {
     key: String,
@@ -252,7 +276,9 @@ impl<'a> Sheet<'a> {
                     None => el(),
                 };
                 if has_trigger && this.focus_return.is_none() { this.focus_return = Some(trig_key); }
-                this.build_sheet(k, metrics, cfg, reduced, &slot, layer);
+                let dir_probe = (metrics.safe_left != metrics.safe_right)
+                    .then(|| probe_inherited_rtl(cx, &this.key));
+                this.build_sheet(k, metrics, cfg, reduced, &slot, dir_probe, layer);
                 returned
             }
             SheetPresentation::Dialog => {
@@ -383,10 +409,19 @@ impl<'a> Sheet<'a> {
         cfg: SheetConfig,
         reduced: bool,
         slot: &Rc<LiveSheet>,
+        dir_probe: Option<DirProbe>,
         layer: &mut Vec<El>,
     ) {
         let detent = cfg.clamp_detent(self.state.detent());
         let layout = metrics.layout(detent, &cfg);
+        // Rune mirrors El::pl/El::pr under Direction::Rtl, while safe-area insets are physical.
+        let (left_inset, right_inset) = if dir_probe.as_ref().is_some_and(|p| p.rtl) {
+            (layout.content_right_padding, layout.content_left_padding)
+        } else {
+            (layout.content_left_padding, layout.content_right_padding)
+        };
+        let pad_left = self.padding + left_inset;
+        let pad_right = self.padding + right_inset;
         let anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.disclosure).into() };
         let radius = k.radius.xl.max(MIN_SHEET_CORNER_RADIUS);
 
@@ -409,6 +444,27 @@ impl<'a> Sheet<'a> {
             .corners([radius, radius, 0.0, 0.0])
             .border_sides([1.0, 1.0, 0.0, 1.0], k.c.border_base)
             .child(crate::headless::dialog_focus_shield());
+        if let Some(probe) = dir_probe {
+            panel = panel.child(
+                el().key(probe.box_key)
+                    .role("none")
+                    .absolute(0.0, 0.0)
+                    .size(4.0, 0.0)
+                    .unmirrored()
+                    .inert()
+                    .a11y_hidden()
+                    .focusable(false)
+                    .child(
+                        el().key(probe.start_key)
+                            .role("none")
+                            .absolute(0.0, 0.0)
+                            .size(0.0, 0.0)
+                            .inert()
+                            .a11y_hidden()
+                            .focusable(false),
+                    ),
+            );
+        }
 
         if self.grabber {
             let label = self.grabber_label.clone().unwrap_or_else(|| DEFAULT_GRABBER_LABEL.to_owned());
@@ -462,7 +518,8 @@ impl<'a> Sheet<'a> {
             let mut header = row()
                 .key("header")
                 .w_full()
-                .px(self.padding)
+                .pl(pad_left)
+                .pr(pad_right)
                 .pt(if self.grabber { 4.0 } else { self.padding })
                 .pb(8.0)
                 .gap(8.0)
@@ -494,7 +551,8 @@ impl<'a> Sheet<'a> {
                 .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .px(self.padding)
+                .pl(pad_left)
+                .pr(pad_right)
                 .pt(4.0)
                 .pb(body_pb)
                 .children(self.body),
@@ -504,7 +562,8 @@ impl<'a> Sheet<'a> {
             panel = panel.child(
                 row().key("footer")
                     .w_full()
-                    .px(self.padding)
+                    .pl(pad_left)
+                    .pr(pad_right)
                     .pt(12.0)
                     .pb(12.0 + layout.content_bottom_padding)
                     .items_center()
