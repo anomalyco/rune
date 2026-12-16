@@ -375,3 +375,123 @@ fn multi_caret_delete_to_end_of_line_and_paragraph_keep_carets_valid() {
     assert_eq!(p.text, "aa\nbb\ncc3");
     assert_eq!(p.carets(), vec![Caret::caret(2), Caret::caret(5)]);
 }
+
+#[test]
+fn crlf_line_end_kill_select_page_and_transpose_never_split_crlf() {
+    let ev = |key: Key, mods: Mods| KeyEvent { key, mods };
+    let none = Mods::default();
+    let cmd = Mods { cmd: true, ..none };
+    let ctrl = Mods { ctrl: true, ..none };
+
+    // "ab\r\ncd": 'a'=0, 'b'=1, '\r'=2, '\n'=3, 'c'=4, 'd'=5.
+    // All line-end motions land at 2 (before `\r\n`), including when starting mid-CRLF at 3.
+    for start in [0, 1, 2, 3] {
+        for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
+            let mut e = TextEdit::new("ab\r\ncd");
+            e.set_caret(start);
+            e.key_in_on(&ev(Key::End, none), None, platform);
+            assert_eq!((e.anchor, e.focus), (2, 2), "End from {start} on {platform:?}");
+        }
+
+        let mut mac_end = TextEdit::new("ab\r\ncd").with_line_home_end(true);
+        mac_end.set_caret(start);
+        mac_end.key_in_on(&ev(Key::End, none), None, KeyPlatform::Mac);
+        assert_eq!((mac_end.anchor, mac_end.focus), (2, 2), "Mac line End from {start}");
+
+        let mut cmd_right = TextEdit::new("ab\r\ncd");
+        cmd_right.set_caret(start);
+        cmd_right.key_in_on(&ev(Key::Right, cmd), None, KeyPlatform::Mac);
+        assert_eq!((cmd_right.anchor, cmd_right.focus), (2, 2), "Cmd+Right from {start}");
+
+        let mut ctrl_e = TextEdit::new("ab\r\ncd");
+        ctrl_e.set_caret(start);
+        ctrl_e.key_in_on(&ev(Key::Text("e".into()), ctrl), None, KeyPlatform::Mac);
+        assert_eq!((ctrl_e.anchor, ctrl_e.focus), (2, 2), "Ctrl+E from {start}");
+
+        for edit_cmd in [EditCmd::MoveToEndOfLine { extend: false }, EditCmd::MoveToEndOfParagraph { extend: false }] {
+            let mut e = TextEdit::new("ab\r\ncd");
+            e.set_caret(start);
+            e.apply_command(edit_cmd, None, false, None, 10);
+            assert_eq!((e.anchor, e.focus), (2, 2), "{edit_cmd:?} from {start}");
+        }
+
+        for select_cmd in [EditCmd::SelectLine, EditCmd::SelectParagraph] {
+            let mut e = TextEdit::new("ab\r\ncd");
+            e.set_caret(start);
+            e.apply_command(select_cmd, None, false, None, 10);
+            assert_eq!(e.range(), (0, 2), "{select_cmd:?} from {start}");
+            assert_eq!(e.selected(), "ab");
+        }
+    }
+
+    // MoveToBeginningOfParagraph from mid-CRLF returns to the enclosing line start, and
+    // MoveParagraphForward advances cleanly past `\r\n` (including empty CRLF lines).
+    let mut para = TextEdit::new("ab\r\n\r\ncd");
+    para.set_caret(3);
+    para.apply_command(EditCmd::MoveToBeginningOfParagraph { extend: false }, None, false, None, 10);
+    assert_eq!(para.focus, 0);
+    for exp in [2, 4, 8] {
+        para.apply_command(EditCmd::MoveParagraphForward { extend: false }, None, false, None, 10);
+        assert_eq!(para.focus, exp);
+    }
+
+    // A lone trailing `\r` not followed by `\n` stays at the end of the line.
+    let mut lone_cr = TextEdit::new("ab\r");
+    lone_cr.set_caret(0);
+    lone_cr.apply_command(EditCmd::MoveToEndOfLine { extend: false }, None, false, None, 10);
+    assert_eq!(lone_cr.focus, 3);
+
+    // PageDown / PageUp onto shorter CRLF lines clamp before `\r\n`, never between `\r` and `\n`.
+    // "abcde"=0..5, "\r\n"=5..7, "xy"=7..9, "\r\n"=9..11, ""=11..11, "\r\n"=11..13, "12345"=13..18.
+    let mut paged = TextEdit::new("abcde\r\nxy\r\n\r\n12345");
+    paged.set_caret(5);
+    paged.apply_command(EditCmd::PageDown { extend: false }, None, false, None, 1);
+    assert_eq!(paged.focus, 9);
+    paged.apply_command(EditCmd::PageDown { extend: false }, None, false, None, 1);
+    assert_eq!(paged.focus, 11);
+    paged.set_caret(17);
+    paged.apply_command(EditCmd::PageUp { extend: false }, None, false, None, 1);
+    assert_eq!(paged.focus, 11);
+    paged.set_caret(17);
+    paged.apply_command(EditCmd::PageUp { extend: false }, None, false, None, 2);
+    assert_eq!(paged.focus, 9);
+
+    // Two Ctrl+K presses kill "ab", then "\r\n" atomically.
+    let mut k = TextEdit::new("ab\r\ncd");
+    k.set_caret(0);
+    k.key_in_on(&ev(Key::Text("k".into()), ctrl), None, KeyPlatform::Mac);
+    assert_eq!(k.text, "\r\ncd");
+    assert_eq!((k.anchor, k.focus), (0, 0));
+    k.key_in_on(&ev(Key::Text("k".into()), ctrl), None, KeyPlatform::Mac);
+    assert_eq!(k.text, "cd");
+    assert_eq!((k.anchor, k.focus), (0, 0));
+
+    // DeleteToEndOfLine and DeleteToEndOfParagraph match the same two-step CRLF kill semantics.
+    for del_cmd in [EditCmd::DeleteToEndOfLine, EditCmd::DeleteToEndOfParagraph] {
+        let mut kill = String::new();
+        let mut e = TextEdit::new("ab\r\ncd");
+        e.set_caret(0);
+        e.apply_command(del_cmd, None, false, Some(&mut kill), 10);
+        assert_eq!(e.text, "\r\ncd");
+        assert_eq!(kill, "ab");
+        e.apply_command(del_cmd, None, false, Some(&mut kill), 10);
+        assert_eq!(e.text, "cd");
+        assert_eq!(kill, "\r\n");
+    }
+
+    // Transpose before `\r\n` or mid-CRLF swaps "ab" -> "ba" and lands before `\r\n`,
+    // and never swaps across `\r` or `\n`.
+    for start in [2, 3] {
+        let mut t = TextEdit::new("ab\r\ncd");
+        t.set_caret(start);
+        t.apply_command(EditCmd::Transpose, None, false, None, 10);
+        assert_eq!(t.text, "ba\r\ncd", "Transpose from {start}");
+        assert_eq!((t.anchor, t.focus), (2, 2), "Transpose caret from {start}");
+    }
+    for (sample, pos) in [("ab\r\ncd", 4), ("a\r\ncd", 1), ("a\r\ncd", 2), ("\r\ncd", 1), ("ab\rcd", 3)] {
+        let mut t = TextEdit::new(sample);
+        t.set_caret(pos);
+        t.apply_command(EditCmd::Transpose, None, false, None, 10);
+        assert_eq!(t.text, sample, "Transpose must not cross line break in {sample:?} at {pos}");
+    }
+}

@@ -120,10 +120,15 @@ impl TextEdit {
         }
     }
 
-    fn kill_to_end(&self, a: usize, end: usize, only_newline: bool) -> usize {
+    pub(super) fn kill_to_end(&self, a: usize, end: usize, only_newline: bool) -> usize {
+        let bytes = self.text.as_bytes();
         if end > a {
             end
-        } else if a < self.text.len() && (!only_newline || self.text.as_bytes()[a] == b'\n') {
+        } else if a < bytes.len()
+            && (!only_newline
+                || bytes[a] == b'\n'
+                || (bytes[a] == b'\r' && bytes.get(a + 1) == Some(&b'\n')))
+        {
             next_char(&self.text, a)
         } else {
             a
@@ -180,7 +185,11 @@ impl TextEdit {
             }
             EditCmd::MoveParagraphForward { extend } => {
                 let end = self.paragraph_end(self.focus);
-                let to = if end == self.focus && end < self.text.len() { self.paragraph_end((end + 1).min(self.text.len())) } else { end };
+                let to = if end == self.focus && end < self.text.len() {
+                    self.paragraph_end(next_char(&self.text, end))
+                } else {
+                    end
+                };
                 self.set(to, extend);
             }
             EditCmd::MoveToBeginningOfDocument { extend } | EditCmd::MoveToEndOfDocument { extend } => {
@@ -444,11 +453,15 @@ impl TextEdit {
         if self.is_masked() || self.has_display_transforms() || !self.secondary.is_empty() || self.anchor != self.focus {
             return;
         }
-        let pos = self.focus;
+        let bytes = self.text.as_bytes();
+        let mut pos = self.focus;
+        if pos > 0 && bytes[pos - 1] == b'\r' && bytes.get(pos) == Some(&b'\n') {
+            pos -= 1;
+        }
         if pos == 0 {
             return;
         }
-        let (a, b, c) = if pos < self.text.len() && !self.text[pos..].starts_with('\n') {
+        let (a, b, c) = if pos < self.text.len() && !self.text[pos..].starts_with(['\n', '\r']) {
             (prev_char(&self.text, pos), pos, next_char(&self.text, pos))
         } else {
             let p2 = prev_char(&self.text, pos);
@@ -457,7 +470,7 @@ impl TextEdit {
             }
             (prev_char(&self.text, p2), p2, pos)
         };
-        if self.text[a..c].contains('\n') || self.marks.iter().any(|m| m.mark.is_pill() && m.start < c && a < m.end) {
+        if self.text[a..c].contains(['\n', '\r']) || self.marks.iter().any(|m| m.mark.is_pill() && m.start < c && a < m.end) {
             return;
         }
         let mut swapped = String::with_capacity(c - a);

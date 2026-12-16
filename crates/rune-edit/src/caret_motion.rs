@@ -121,13 +121,26 @@ fn run_after_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(us
         .map(|r| (c.start + r.1, r.2))
 }
 
+#[inline]
+fn clamp_pill(s: &str, (pa, pb): (usize, usize)) -> Option<(usize, usize)> {
+    let len = s.len();
+    let a = s.floor_char_boundary(pa.min(len));
+    let b = s.floor_char_boundary(pb.min(len));
+    (a < b).then_some((a, b))
+}
+
 /// One word back from byte `i` in `s`, treating each byte range in `pills` as an atomic word.
 /// Shared by `TextEdit` and selectable-text caret browsing.
 #[doc(hidden)]
 pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
-    let pill_before = |at: usize| pills.iter().find(|&&(a, b)| a < at && at <= b).map(|&(a, _)| a);
+    let pill_before = |at: usize| {
+        pills.iter().find_map(|&p| {
+            let (a, b) = clamp_pill(s, p)?;
+            (a < at && at <= b).then_some(a)
+        })
+    };
     let mut cache: Option<CachedLine> = None;
-    let mut j = i.min(s.len());
+    let mut j = s.floor_char_boundary(i.min(s.len()));
     loop {
         if let Some(start) = pill_before(j) {
             return start;
@@ -146,7 +159,13 @@ pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
             }
             Run::Word | Run::Punct => {
                 // A word runs back to a pill's end at most.
-                let pill_end = pills.iter().filter(|&&(_, b)| start < b && b < j).map(|&(_, b)| b).max();
+                let pill_end = pills
+                    .iter()
+                    .filter_map(|&p| {
+                        let (_, b) = clamp_pill(s, p)?;
+                        (start < b && b < j).then_some(b)
+                    })
+                    .max();
                 return pill_end.unwrap_or(start);
             }
         }
@@ -163,13 +182,25 @@ pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
 /// [`next_word_in`] evaluated under `platform`'s word-landing conventions.
 #[doc(hidden)]
 pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: super::KeyPlatform) -> usize {
-    let pill_after = |at: usize| pills.iter().find(|&&(a, b)| a <= at && at < b).map(|&(_, b)| b);
+    let pill_after = |at: usize| {
+        pills.iter().find_map(|&p| {
+            let (a, b) = clamp_pill(s, p)?;
+            (a <= at && at < b).then_some(b)
+        })
+    };
     let clip_to_pill_start = |from: usize, end: usize| {
-        pills.iter().filter(|&&(a, _)| from < a && a < end).map(|&(a, _)| a).min().unwrap_or(end)
+        pills
+            .iter()
+            .filter_map(|&p| {
+                let (a, _) = clamp_pill(s, p)?;
+                (from < a && a < end).then_some(a)
+            })
+            .min()
+            .unwrap_or(end)
     };
     let len = s.len();
     let mut cache: Option<CachedLine> = None;
-    let mut j = i.min(len);
+    let mut j = s.floor_char_boundary(i.min(len));
     if !platform.mac() {
         match pill_after(j) {
             Some(end) => j = end,

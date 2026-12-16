@@ -10,8 +10,16 @@ mod motion;
 mod paste;
 
 pub(super) fn str_line_edge(s: &str, at: usize, end: bool) -> usize {
+    let bytes = s.as_bytes();
+    let mut at = s.floor_char_boundary(at.min(s.len()));
+    if at > 0 && bytes[at - 1] == b'\r' && bytes.get(at) == Some(&b'\n') {
+        at -= 1;
+    }
     if end {
-        s[at..].find('\n').map_or(s.len(), |i| at + i)
+        s[at..].find('\n').map_or(s.len(), |i| {
+            let nl = at + i;
+            if nl > 0 && bytes[nl - 1] == b'\r' { nl - 1 } else { nl }
+        })
     } else {
         s[..at].rfind('\n').map_or(0, |i| i + 1)
     }
@@ -211,13 +219,7 @@ impl TextEdit {
                     }
                     let (a, b) = self.range();
                     let end = if a == b { self.line_edge(layout, true) } else { b };
-                    let to = if end > a {
-                        end
-                    } else if a < self.text.len() && self.text.as_bytes()[a] == b'\n' {
-                        next_char(&self.text, a)
-                    } else {
-                        a
-                    };
+                    let to = self.kill_to_end(a, end, true);
                     if to > a { self.replace((a, to), "", EditKind::DeleteRun); }
                     return out;
                 }
