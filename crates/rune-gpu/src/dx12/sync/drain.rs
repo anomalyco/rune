@@ -6,8 +6,7 @@
 use std::collections::VecDeque;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::ThreadId;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune_win32::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -385,68 +384,5 @@ impl DrainTracker {
             }
             std::thread::yield_now();
         }
-    }
-}
-
-#[derive(Default)]
-struct RetireState {
-    next_id: u64,
-    active: Vec<(u64, u64, ThreadId)>,
-}
-
-/// Tracks callback batches popped from `Dx12SyncState` and executing outside `reap_lock` so
-/// concurrent `PollType::Wait` callers wait for in-flight map/work-done callbacks before returning.
-#[derive(Default)]
-pub(super) struct CallbackRetireTracker {
-    state: Mutex<RetireState>,
-    cv: Condvar,
-}
-
-pub(super) struct CallbackRetireGuard<'a> {
-    tracker: &'a CallbackRetireTracker,
-    id: u64,
-}
-
-impl Drop for CallbackRetireGuard<'_> {
-    fn drop(&mut self) {
-        let mut guard = self.tracker.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.active.iter().position(|&(id, _, _)| id == self.id) {
-            guard.active.swap_remove(pos);
-            self.tracker.cv.notify_all();
-        }
-    }
-}
-
-impl CallbackRetireTracker {
-    pub(super) fn begin(&self, min_serial: u64) -> CallbackRetireGuard<'_> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let id = guard.next_id;
-        guard.next_id = guard.next_id.wrapping_add(1);
-        guard.active.push((id, min_serial, std::thread::current().id()));
-        CallbackRetireGuard { tracker: self, id }
-    }
-
-    pub(super) fn wait(&self, target_serial: u64, deadline: Option<rune_core::time::Instant>) -> bool {
-        let me = std::thread::current().id();
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.active.iter().any(|&(_, min_serial, tid)| min_serial <= target_serial && tid != me) {
-            match deadline {
-                None => guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner()),
-                Some(end) => {
-                    let Some(rem) = end.checked_duration_since(rune_core::time::now()) else {
-                        return false;
-                    };
-                    if rem.is_zero() {
-                        return false;
-                    }
-                    let (next, res) = self.cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
-                    guard = next;
-                    if res.timed_out() {
-                        return !guard.active.iter().any(|&(_, min_serial, tid)| min_serial <= target_serial && tid != me);
-                    }
-                }
-            }
-        }
-        true
     }
 }

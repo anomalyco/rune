@@ -600,7 +600,7 @@ impl VulkanBuffer {
                 _ => 0,
             }
         };
-        if target > 0 && !self.inner.shared.sync.wait_for_serial(&self.inner.shared, target, timeout)? {
+        if target > 0 && !self.inner.shared.sync.wait_for_serial_fence_only(&self.inner.shared, target, timeout)? {
             return Err(VulkanError::Vulkan { op: "buffer.map_sync", code: vk::Result::TIMEOUT });
         }
         let completed = self.inner.shared.sync.last_completed_serial();
