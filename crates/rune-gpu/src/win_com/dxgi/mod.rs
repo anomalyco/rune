@@ -17,8 +17,7 @@ use rune_win32::Win32::Foundation::{HANDLE, HWND, LUID};
 use rune_win32::Win32::Security::SECURITY_ATTRIBUTES;
 use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
-use crate::d3d11_interop::load_system_dll;
-use crate::win_com::{ComArg, ComResult, DxWrapper, Guid, HResult};
+use crate::win_com::{ComArg, ComResult, DxWrapper, Guid, HResult, load_system_dll};
 
 // ── Wrappers & Methods ────────────────────────────────────────────────────────────────────────
 

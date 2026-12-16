@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
+use super::buffer::VulkanBuffer;
 use super::device::{VulkanDeviceShared, VulkanTexture, VulkanTextureInner};
-use super::readback::VulkanBuffer;
 use super::sync::RetainedObject;
 use crate::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, Extent3d, Label, SamplerDescriptor,

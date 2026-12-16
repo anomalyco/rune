@@ -14,9 +14,10 @@ use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::win_com::d3d12::*;
 use crate::win_com::dxgi::*;
-use crate::win_com::{ComInterface, D3D_FEATURE_LEVEL, DxWrapper, Guid, HResult, ID3DBlob};
+use crate::win_com::{
+    ComInterface, D3D_FEATURE_LEVEL, DxWrapper, Guid, HResult, ID3DBlob, load_system_dll,
+};
 
-use crate::d3d11_interop::load_system_dll;
 use crate::dx12::Dx12Error;
 use crate::types;
 

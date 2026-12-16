@@ -16,10 +16,8 @@ use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::win_com::{
     ComInterface, ComUnknown, DxWrapper, Guid, HResult, IDCompositionDevice, IDCompositionTarget,
-    IDCompositionVisual, IDXGISwapChain3, hr_message,
+    IDCompositionVisual, IDXGISwapChain3, hr_message, load_system_dll,
 };
-
-use crate::d3d11_interop::load_system_dll;
 
 type DCompositionCreateDevice2Fn = unsafe extern "system" fn(
     rendering_device: *mut c_void,

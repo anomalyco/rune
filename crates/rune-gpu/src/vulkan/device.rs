@@ -11,6 +11,7 @@ use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::allocator::{AllocationKind, AllocatorStats, MemoryClass, VulkanAllocator};
+use super::buffer::{UploadRing, VulkanBuffer};
 use super::command::{CommandPoolRecycler, VulkanCommandEncoder, VulkanCommandPool};
 use super::descriptors::{
     DescriptorArena, VulkanBindGroup, VulkanBindGroupEntry, VulkanBindGroupLayout,
@@ -21,7 +22,6 @@ use super::pipeline::{
     ComputePipelineDesc, RenderPassKey, RenderPipelineDesc, ShaderError, VulkanComputePipeline,
     VulkanPipelineCache, VulkanRenderPipeline, VulkanShaderModule,
 };
-use super::readback::{UploadRing, VulkanBuffer};
 use super::sync::{VulkanQueue, VulkanSync};
 use crate::error_hub::{DeviceLostCallback, ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 pub use crate::types::DeviceKey;

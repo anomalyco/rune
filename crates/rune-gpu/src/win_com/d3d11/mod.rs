@@ -12,10 +12,9 @@ use rune_win32::Win32::Foundation::{HANDLE, HMODULE};
 use rune_win32::Win32::Security::SECURITY_ATTRIBUTES;
 use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
-use crate::d3d11_interop::load_system_dll;
 use crate::win_com::dxgi::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use crate::win_com::{
-    ComResult, D3D_DRIVER_TYPE, D3D_FEATURE_LEVEL, DxWrapper, HResult,
+    ComResult, D3D_DRIVER_TYPE, D3D_FEATURE_LEVEL, DxWrapper, HResult, load_system_dll,
 };
 
 pub const D3D11_SDK_VERSION: u32 = 7;

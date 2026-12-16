@@ -10,6 +10,7 @@
 #![allow(unsafe_code)]
 
 pub mod allocator;
+pub mod buffer;
 pub mod command;
 pub(crate) mod copy_check;
 pub mod descriptors;
@@ -41,6 +42,7 @@ pub use allocator::{
     MAX_DEDICATED_HOST_BUFFERS, MemoryClass, TlsfPool, VulkanAllocation, VulkanAllocator,
     compute_non_coherent_range, dedicated_device_image_cap, dedicated_host_buffer_cap,
 };
+pub use buffer::{UploadRef, UploadRing, UploadSliceGuard, VulkanBuffer};
 pub use command::{
     ColorAttachment, DepthStencilAttachment, RenderPassDesc, VulkanCommandBuffer,
     VulkanCommandEncoder, VulkanComputePass, VulkanRenderPass,
@@ -63,10 +65,7 @@ pub use pipeline::{
     VulkanPipelineCache, VulkanRenderPipeline, VulkanShaderModule,
 };
 pub use query::{VulkanExternalTexture, VulkanQuerySet};
-pub use readback::{
-    BufferMapState, MapGeneration, MappedLease, MappedLeaseMut, UploadRef, UploadRing,
-    UploadSliceGuard, VulkanBuffer,
-};
+pub use readback::{BufferMapState, MapGeneration, MappedLease, MappedLeaseMut};
 pub use surface::VulkanSurface;
 pub use swapchain::{
     AcquireOutcome, PresentRects, PresentRectsMode, VulkanSurfaceTexture, VulkanSwapchain,
