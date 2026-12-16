@@ -71,13 +71,11 @@ impl DraggedSlice {
 }
 
 impl TextEdit {
-    /// Clamps `dst` to a UTF-8 character boundary of `self.text` and snaps off mid-CRLF pairs,
-    /// overlapping atomic [`Mark::Pill`]s and display transforms, and non-editable [`Block::Rule`]
-    /// lines. Returns `None` when every line in the document is a [`Block::Rule`].
-    fn snap_drop_offset(&self, dst: usize) -> Option<usize> {
+    /// Expands `start` to the maximal union of overlapping [`Mark::Pill`]s, display transforms,
+    /// and CRLF pairs strictly containing either endpoint.
+    fn protected_drop_span(&self, start: usize) -> (usize, usize) {
         let bytes = self.text.as_bytes();
-        let mut at = input::snap_mid_crlf(bytes, Self::clamp_char_boundary(&self.text, dst));
-        let (mut lo, mut hi) = (at, at);
+        let (mut lo, mut hi) = (start, start);
         let expand = |probe: usize, lo: &mut usize, hi: &mut usize| {
             let mut absorb = |s: usize, e: usize| {
                 let s = Self::clamp_char_boundary(&self.text, s);
@@ -92,6 +90,9 @@ impl TextEdit {
             }
             if let Some((s, e)) = self.transform_around(probe) {
                 absorb(s, e);
+            }
+            if input::snap_mid_crlf(bytes, probe) < probe {
+                absorb(probe - 1, probe + 1);
             }
         };
         let (mut check_lo, mut check_hi) = (true, false);
@@ -109,10 +110,40 @@ impl TextEdit {
                 break;
             }
         }
+        (lo, hi)
+    }
+
+    /// Clamps `dst` to a UTF-8 character boundary of `self.text` and snaps off mid-CRLF pairs,
+    /// overlapping atomic [`Mark::Pill`]s and display transforms, and non-editable [`Block::Rule`]
+    /// lines. Returns `None` when no editable offset exists (for example, every line is a
+    /// [`Block::Rule`]).
+    fn snap_drop_offset(&self, dst: usize) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        let mut at = input::snap_mid_crlf(bytes, Self::clamp_char_boundary(&self.text, dst));
+        let (lo, hi) = self.protected_drop_span(at);
         if lo < hi {
             at = if at - lo <= hi - at { lo } else { hi };
         }
-        at = input::snap_mid_crlf(bytes, self.out_of_rule(at, true));
+        if self.on_rule(at) {
+            let escape = |forward: bool| {
+                let mut pos = at;
+                for _ in 0..=bytes.len() {
+                    let next = self.out_of_rule(pos, forward);
+                    let advanced = if forward { next > pos } else { next < pos };
+                    if !advanced {
+                        return None;
+                    }
+                    let (span_lo, span_hi) = self.protected_drop_span(next);
+                    pos = if forward { span_hi } else { span_lo };
+                    if !self.on_rule(pos) {
+                        return Some(pos);
+                    }
+                }
+                None
+            };
+            at = escape(true).or_else(|| escape(false))?;
+        }
+        at = input::snap_mid_crlf(bytes, at);
         (!self.on_rule(at)).then_some(at)
     }
 

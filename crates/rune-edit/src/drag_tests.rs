@@ -309,6 +309,23 @@ fn budgeted_rich_drag_preserves_pills_and_marks_and_snaps_off_crlf_transforms_an
     assert_eq!(osc.text, "aX1234567b");
     assert_eq!(osc.pills().collect::<Vec<_>>(), vec![(4..9, "p:y")]);
 
+    // A merged union ending or starting mid-CRLF absorbs the full `\r\n` pair instead of snapping
+    // back inside the protected span.
+    let mut crlf_overlap = TextEdit::new("abcdef\r\nz").rich();
+    crlf_overlap.replace_with_pill(1..4, "p:z", "bcd");
+    crlf_overlap.set_concealed([3..7]);
+    assert_eq!(crlf_overlap.snap_drop_offset(4), Some(1));
+    assert_eq!(crlf_overlap.snap_drop_offset(5), Some(8));
+    assert_eq!(crlf_overlap.snap_drop_offset(7), Some(8));
+    assert!(crlf_overlap.insert_text_at(5, "X"));
+    assert_eq!(crlf_overlap.text, "abcdef\r\nXz");
+    assert_eq!(crlf_overlap.pills().collect::<Vec<_>>(), vec![(1..4, "p:z")]);
+
+    let mut crlf_lead = TextEdit::new("a\r\nbcdefg").rich();
+    crlf_lead.replace_with_pill(5..8, "p:w", "def");
+    crlf_lead.set_concealed([2..6]);
+    assert_eq!(crlf_lead.snap_drop_offset(3), Some(1));
+
     let mut rule = TextEdit::from_parts(
         "ab\n\ncd",
         vec![],
@@ -321,6 +338,26 @@ fn budgeted_rich_drag_preserves_pills_and_marks_and_snaps_off_crlf_transforms_an
 
     let crlf_rule = TextEdit::from_parts("a\r\n", vec![], vec![Block::Paragraph, Block::Rule]);
     assert_eq!(crlf_rule.snap_drop_offset(3), Some(1));
+
+    // Escaping a `Block::Rule` never lands inside a concealed span (including via CRLF fallback).
+    let crlf_rule_conceal =
+        TextEdit::from_parts("a\r\n", vec![], vec![Block::Paragraph, Block::Rule])
+            .with_concealed([0..2]);
+    assert_eq!(crlf_rule_conceal.snap_drop_offset(3), Some(0));
+
+    let rule_conceal = TextEdit::from_parts(
+        "a\n\nb",
+        vec![],
+        vec![Block::Paragraph, Block::Rule, Block::Paragraph],
+    )
+    .with_concealed([2..4]);
+    assert_eq!(rule_conceal.snap_drop_offset(2), Some(4));
+
+    let trapped_rules =
+        TextEdit::from_parts("\na\n", vec![], vec![Block::Rule, Block::Paragraph, Block::Rule])
+            .with_concealed([0..3]);
+    assert_eq!(trapped_rules.snap_drop_offset(0), None);
+    assert_eq!(trapped_rules.snap_drop_offset(3), None);
 
     // Documents where every line is `Block::Rule` reject drops cleanly without mutating rules.
     let mut solo_rule = TextEdit::from_parts("", vec![], vec![Block::Rule]);
