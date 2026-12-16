@@ -9,7 +9,7 @@ use crate::vulkan::device::VulkanDevice;
 use crate::vulkan::sync::{SubmitSignal, VulkanQueue};
 use crate::vulkan::{VulkanError, VulkanInstance, lock_unpoison, vk_ffi as vk};
 
-use super::upload_ring::UPLOAD_SLAB_SIZE;
+use super::upload_ring::{UPLOAD_SLAB_SIZE, validate_upload_slice_request};
 use super::{BufferMapState, VulkanBuffer};
 
 fn open_test_device() -> Option<(VulkanDevice, VulkanQueue)> {
@@ -305,4 +305,31 @@ fn map_sync_timeout_rolls_back_pending_state_so_buffer_remains_usable() {
         .expect_err("map_sync must fail on lost device");
     assert!(matches!(err_lost, VulkanError::DeviceLost));
     assert!(!lock_unpoison(&buf.inner.map_state).is_mapped_or_pending());
+}
+
+#[test]
+fn validate_upload_slice_request_rejects_zero_oversized_and_overflowing_align() {
+    assert!(matches!(
+        validate_upload_slice_request(0, 4),
+        Err(VulkanError::InvalidArgument("upload slice size must be > 0"))
+    ));
+    assert!(matches!(
+        validate_upload_slice_request(64, (1u64 << 63) + 1),
+        Err(VulkanError::InvalidArgument("upload slice alignment overflow"))
+    ));
+    assert!(matches!(
+        validate_upload_slice_request(64, u64::MAX),
+        Err(VulkanError::InvalidArgument("upload slice alignment overflow"))
+    ));
+    assert!(matches!(validate_upload_slice_request(u64::MAX, 4), Err(VulkanError::OutOfMemory)));
+    assert!(matches!(
+        validate_upload_slice_request((isize::MAX as u64) + 1, 4),
+        Err(VulkanError::OutOfMemory)
+    ));
+    assert_eq!(validate_upload_slice_request(64, 0).expect("min align clamps to 4"), (64, 4));
+    assert_eq!(validate_upload_slice_request(64, 5).expect("rounds align up"), (64, 8));
+    assert_eq!(
+        validate_upload_slice_request(64, 1u64 << 63).expect("max power-of-two align"),
+        (64, 1u64 << 63)
+    );
 }
