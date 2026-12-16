@@ -263,7 +263,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     fn emit_stmt(&mut self, stmt: &Stmt) -> Result<(), WgslError> {
         match stmt {
-            Stmt::Block(s) => self.emit_block(s),
+            Stmt::Block(s) => {
+                let saved = self.locals.clone();
+                let res = self.emit_block(s);
+                self.locals = saved;
+                res
+            }
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
                 let hint = ty.as_ref().map(|t| resolve_ast_type(self.b.module, t)).transpose()?;
                 let v = self.emit_expr(init, hint.as_ref())?;
@@ -283,10 +288,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let ptr_ty = self.b.intern_type(SpvType::Ptr(SC_FUNCTION, Box::new(spv_ty)))?;
                 let ptr_id = self.b.alloc_id();
                 push_inst(&mut self.vars, OP_VARIABLE, &[ptr_ty, ptr_id, SC_FUNCTION]);
-                if let Some(iv) = init_val {
-                    let coerced = self.coerce(iv, &var_ty)?;
-                    push_inst(&mut self.body, OP_STORE, &[ptr_id, coerced.id]);
-                }
+                let init_id = match init_val {
+                    Some(iv) => self.coerce(iv, &var_ty)?.id,
+                    None => self.zero_value(&var_ty)?.id,
+                };
+                push_inst(&mut self.body, OP_STORE, &[ptr_id, init_id]);
                 self.locals.insert(name.clone(), LocalSlot::Var { ptr_id, ty: var_ty });
                 Ok(())
             }
@@ -303,8 +309,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     val = self.emit_binary_vals(matrix::assign_op_to_bin(*op), cur, val)?;
                 }
                 val = self.coerce(val, &dst_ty)?;
-                let store_id = self.convert_layout_for_sc(val.id, &dst_ty, sc)?;
-                push_inst(&mut self.body, OP_STORE, &[ptr_id, store_id]);
+                self.store_value_to_ptr(ptr_id, val.id, &dst_ty, sc)?;
                 Ok(())
             }
             Stmt::PhonyAssign { rhs, .. } => {
@@ -431,9 +436,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 push_inst(&mut self.body, OP_LABEL, &[body_lbl]);
                 self.terminated = false;
+                let saved_body = self.locals.clone();
                 self.loop_stack.push((merge_lbl, cont_lbl));
                 self.emit_block(body)?;
                 self.loop_stack.pop();
+                self.locals = saved_body;
                 if !self.terminated {
                     push_inst(&mut self.body, OP_BRANCH, &[cont_lbl]);
                 }

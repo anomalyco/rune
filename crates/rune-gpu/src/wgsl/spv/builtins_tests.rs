@@ -521,7 +521,7 @@ fn fs() -> @location(0) vec4<f32> {
     verify_hlsl_with_fxc("atan2_mixed_abstract_int", &hlsl.source, &hlsl.entry_points);
 }
 
-fn for_each_spv_inst(words: &[u32], mut f: impl FnMut(u16, &[u32])) {
+pub(super) fn for_each_spv_inst(words: &[u32], mut f: impl FnMut(u16, &[u32])) {
     let mut idx = 5usize;
     while idx < words.len() {
         let header = words[idx];

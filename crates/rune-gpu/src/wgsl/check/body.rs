@@ -598,11 +598,36 @@ impl<'a> BodyChecker<'a> {
             return Ok(Some(ty.clone()));
         }
         if callee == "array" {
-            let elem = match template_args.first() {
-                Some(TemplateArg::Type(t)) => self.ctx.resolve_type(t, span)?,
-                _ => arg_tys.first().cloned().unwrap_or(Type::Scalar(Scalar::F32)),
-            };
-            return Ok(Some(Type::Array { elem: Box::new(elem), len: Some(arg_tys.len() as u32), stride: 0 }));
+            if !template_args.is_empty() {
+                let Type::Array { elem, len: tpl_len, .. } = self.ctx.resolve_type(
+                    &TypeExpr::Template { name: callee.to_owned(), args: template_args.to_vec() },
+                    span,
+                )? else {
+                    unreachable!();
+                };
+                if tpl_len == Some(0) {
+                    return Err(WgslError::at(span, "array length must be a positive integer"));
+                }
+                let len = if arg_tys.is_empty() {
+                    tpl_len.ok_or_else(|| {
+                        WgslError::at(span, "zero-value array constructor requires an explicit length")
+                    })?
+                } else {
+                    if let Some(n) = tpl_len && arg_tys.len() != n as usize {
+                        return Err(WgslError::at(
+                            span,
+                            format!("array constructor expects {n} elements, got {}", arg_tys.len()),
+                        ));
+                    }
+                    arg_tys.len() as u32
+                };
+                return Ok(Some(Type::Array { elem, len: Some(len), stride: 0 }));
+            }
+            if arg_tys.is_empty() {
+                return Err(WgslError::at(span, "array() requires at least one element"));
+            }
+            let elem = Box::new(arg_tys[0].clone());
+            return Ok(Some(Type::Array { elem, len: Some(arg_tys.len() as u32), stride: 0 }));
         }
         if callee == "bitcast" {
             let target = match template_args.first() {
@@ -717,6 +742,8 @@ fn types_return_compatible(expected: &Type, got: &Type) -> bool {
         (Type::Scalar(Scalar::F32 | Scalar::F16), Type::Scalar(Scalar::F32 | Scalar::F16 | Scalar::I32)) => true,
         (Type::Scalar(Scalar::U32), Type::Scalar(Scalar::I32)) => true,
         (Type::Vec(n, Scalar::F32 | Scalar::F16), Type::Vec(m, Scalar::F32 | Scalar::F16)) if n == m => true,
+        (Type::Array { elem: e1, len: l1, stride: s1 }, Type::Array { elem: e2, len: l2, stride: s2 })
+            if e1 == e2 && l1 == l2 && (*s1 == 0 || *s2 == 0) => true,
         _ => false,
     }
 }
@@ -753,8 +780,8 @@ pub(super) fn types_compatible_with_expr(expected: &Type, got: &Type, expr: &Exp
         {
             true
         }
-        (Type::Array { elem: e1, len: l1, .. }, Type::Array { elem: e2, len: l2, stride: 0 })
-            if e1 == e2 && l1 == l2 => true,
+        (Type::Array { elem: e1, len: l1, stride: s1 }, Type::Array { elem: e2, len: l2, stride: s2 })
+            if e1 == e2 && l1 == l2 && (*s1 == 0 || *s2 == 0) => true,
         _ => false,
     }
 }

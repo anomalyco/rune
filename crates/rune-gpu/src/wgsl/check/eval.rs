@@ -85,13 +85,27 @@ pub(super) fn eval_const_in(
             let r = eval_const_in(consts, right, None)?;
             eval_bin_const(*op, l, r)?
         }
+        Expr::Call { callee, args, .. } if args.is_empty() => match callee.as_str() {
+            "u32" => ConstValue::U32(0),
+            "i32" => ConstValue::I32(0),
+            "f32" | "f16" => ConstValue::F32(0.0),
+            "bool" => ConstValue::Bool(false),
+            _ => return Err(WgslError::msg(format!("non-scalar const call '{callee}'"))),
+        },
         Expr::Call { callee, args, .. } if args.len() == 1 => {
             let v = eval_const_in(consts, &args[0], None)?;
             match callee.as_str() {
                 "u32" => ConstValue::U32(v.as_u32().unwrap_or(0)),
                 "i32" => ConstValue::I32(v.as_i32().unwrap_or(0)),
                 "f32" | "f16" => ConstValue::F32(v.as_f32().unwrap_or(0.0)),
-                "bool" => ConstValue::Bool(v.as_bool().unwrap_or(false)),
+                "bool" => ConstValue::Bool(match v {
+                    ConstValue::Bool(b) => b,
+                    ConstValue::U32(x) => x != 0,
+                    ConstValue::I32(x) => x != 0,
+                    ConstValue::F32(x) => x != 0.0,
+                    ConstValue::AbstractInt(x) => x != 0,
+                    ConstValue::AbstractFloat(x) => x != 0.0,
+                }),
                 _ => return Err(WgslError::msg(format!("non-scalar const call '{callee}'"))),
             }
         }

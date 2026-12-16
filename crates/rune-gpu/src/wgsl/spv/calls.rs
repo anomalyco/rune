@@ -158,6 +158,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     args.len()
                 )));
             }
+            if args.len() > layout::MAX_COMPOSITE_CONSTITUENTS as usize {
+                return Err(WgslError::msg(format!(
+                    "SPIR-V: array constructor with {} elements exceeds OpCompositeConstruct limit",
+                    args.len()
+                )));
+            }
             let mut elems = Vec::with_capacity(args.len());
             for a in args {
                 elems.push(self.emit_expr(a, elem_hint.as_ref())?);

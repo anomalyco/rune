@@ -14,6 +14,7 @@ use super::{WgslError, WgslStage};
 
 mod calls;
 mod fn_emit;
+mod layout;
 mod matrix;
 #[cfg(test)]
 pub(crate) use matrix::{
@@ -22,6 +23,8 @@ pub(crate) use matrix::{
 };
 #[cfg(test)]
 mod builtins_tests;
+#[cfg(test)]
+mod soundness_tests;
 use fn_emit as expr;
 
 pub(crate) const SPIRV_MAGIC: u32 = 0x0723_0203;
