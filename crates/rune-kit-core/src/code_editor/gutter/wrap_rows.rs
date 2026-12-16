@@ -439,7 +439,8 @@ fn line_metrics_per_logical_line_in_budget(
         (plan.matched_lines().saturating_mul(2) >= max_lines && len_delta <= 4).then(|| cand.identity())
     });
 
-    let cached = match best {
+    let is_full = best.is_none();
+    let mut cached = match best {
         Some(DiffPlan::SameLenBlocks { cand_idx, .. }) => build_same_len_blocks(
             &candidates[cand_idx],
             display_text,
@@ -466,6 +467,16 @@ fn line_metrics_per_logical_line_in_budget(
         ),
         None => full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false),
     };
+    let post_epoch = rune::text::font_epoch();
+    // Only cold global init (`0 -> 1` in `ensure_fonts` before shaping) reuses a full first pass;
+    // any other epoch bump re-measures once from scratch and skips caching if it moves again.
+    if post_epoch != font_epoch && !(is_full && font_epoch == 0 && post_epoch == 1) {
+        cached = full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false);
+        if rune::text::font_epoch() != post_epoch {
+            return_scratch(&scratch_slot, scratch);
+            return cached;
+        }
+    }
 
     let base_fp_bytes = scratch.hashes.len().saturating_mul(size_of::<u64>() + size_of::<u32>());
     let base_doc_bytes = cached.estimated_bytes().saturating_add(base_fp_bytes).saturating_add(96);
@@ -498,9 +509,6 @@ fn line_metrics_per_logical_line_in_budget(
         cached: cached.clone(),
     };
     if doc.estimated_bytes() <= budget {
-        // Re-read after measurement: cold-thread init and fallback face loads can bump font_epoch
-        // mid-call, so storing under the pre-measurement epoch would miss the next identical query.
-        let post_epoch = rune::text::font_epoch();
         let (config, config_key) = if post_epoch == font_epoch {
             (config, config_key)
         } else {
