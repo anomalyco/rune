@@ -13,6 +13,7 @@ mod input;
 mod keyboard;
 mod observers;
 mod schedule;
+pub(crate) mod turn_queue;
 mod window;
 
 use std::sync::OnceLock;

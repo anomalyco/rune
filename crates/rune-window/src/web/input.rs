@@ -22,6 +22,7 @@ use crate::keyboard::{Modifiers, ModifiersState};
 
 use super::canvas::EventListenerHandle;
 use super::event_loop::{EventBatchGuard, RunnerCore};
+use super::turn_queue::dedup_focus_change;
 use super::{BrowserEngine, browser_engine, keyboard, scale_factor};
 
 /// Zero-extends a signed 32-bit DOM `PointerEvent.pointerId` via `u32` so negative iOS Safari
@@ -556,7 +557,11 @@ impl CanvasInputListeners {
             canvas.clone(), "focus",
             Closure::<dyn FnMut(FocusEvent)>::new({
                 let (has_focus, emit) = (Rc::clone(&has_focus), Rc::clone(&emit));
-                move |_: FocusEvent| { has_focus.set(true); emit(WindowEvent::Focused(true)); }
+                move |_: FocusEvent| {
+                    if dedup_focus_change(&has_focus, true) {
+                        emit(WindowEvent::Focused(true));
+                    }
+                }
             }),
         )));
         self.handles.push(Box::new(EventListenerHandle::new(
@@ -566,10 +571,11 @@ impl CanvasInputListeners {
                     Rc::clone(&has_focus), Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
                 );
                 move |_: FocusEvent| {
-                    has_focus.set(false);
-                    active_buttons.set(ButtonsState::empty());
-                    sync_mods(ModifiersState::empty(), &mods, emit.as_ref());
-                    emit(WindowEvent::Focused(false));
+                    if dedup_focus_change(&has_focus, false) {
+                        active_buttons.set(ButtonsState::empty());
+                        sync_mods(ModifiersState::empty(), &mods, emit.as_ref());
+                        emit(WindowEvent::Focused(false));
+                    }
                 }
             }),
         )));
