@@ -3,52 +3,179 @@
 use std::sync::Arc;
 
 use super::Image;
-use crate::{DecodeFailure, Decoded, DecodedSlot, ReadyNotifyGuard};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use crate::State;
+use crate::{DecodeFailure, Decoded, DecodedSlot, ReadyNotifyGuard, State};
+
+type PanicPayload = Box<dyn std::any::Any + Send>;
+
+/// Wake handles cloned from `State::pixels` without retaining any strong `Arc<State>` (omitting
+/// `Pixels::keep`), so pixel subscribers can run strictly after dropping all worker `Arc<State>`.
+pub(crate) struct PendingPixels {
+    source: Arc<rune_core::live::Source>,
+    inner: Arc<crate::pixels::FrameInner>,
+}
+
+impl PendingPixels {
+    pub(crate) fn from_state(state: &State) -> Self {
+        Self {
+            source: Arc::clone(&state.pixels.source),
+            inner: Arc::clone(&state.pixels.inner),
+        }
+    }
+
+    fn notify(&self) {
+        self.source.notify();
+        self.inner.derived.notify();
+    }
+}
+
+fn notify_pixels_caught(pixels: Option<&PendingPixels>, first_panic: &mut Option<PanicPayload>) {
+    if let Some(pixels) = pixels
+        && let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pixels.notify();
+        }))
+        && first_panic.is_none()
+    {
+        *first_panic = Some(panic);
+    }
+}
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) type FollowerWake = (ReadyNotifyGuard, Option<rune_core::Waker>);
+pub(crate) struct PendingFollower {
+    notify: ReadyNotifyGuard,
+    pixels: Option<PendingPixels>,
+    waker: rune_core::Waker,
+}
 
-/// Owns the unwind-safe [`ReadyNotifyGuard`]s and any deferred subscriber panic for an image
-/// whose decoded state and pixel subscribers have already been published.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct PendingDeferredFollower {
+    notify: ReadyNotifyGuard,
+    pixels: Option<PendingPixels>,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl PendingDeferredFollower {
+    pub(crate) fn complete(self) {
+        if let Some(pixels) = &self.pixels {
+            pixels.notify();
+        }
+        drop(self.notify);
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct PendingDeferredFollowers {
+    followers: Vec<PendingDeferredFollower>,
+    first_panic: Option<PanicPayload>,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl PendingDeferredFollowers {
+    fn complete_into(self, first_panic: &mut Option<PanicPayload>) {
+        if first_panic.is_none() {
+            *first_panic = self.first_panic;
+        }
+        for follower in self.followers {
+            notify_pixels_caught(follower.pixels.as_ref(), first_panic);
+            drop(follower.notify);
+        }
+    }
+
+    #[cfg(all(test, feature = "png", feature = "gif"))]
+    fn complete(self) {
+        let mut first_panic = None;
+        self.complete_into(&mut first_panic);
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+enum DeferredTail {
+    PreDevice(std::sync::Weak<State>),
+    Rejected(std::sync::Weak<State>, u64),
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct PendingDeferred {
+    notify: ReadyNotifyGuard,
+    followers: PendingDeferredFollowers,
+    tail: DeferredTail,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl PendingDeferred {
+    fn complete(self) {
+        let mut first_panic = None;
+        self.followers.complete_into(&mut first_panic);
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self.tail {
+            DeferredTail::PreDevice(weak) => crate::gpu_upload::defer_pre_device_tail(weak),
+            DeferredTail::Rejected(weak, rejected_gen) => {
+                crate::gpu_upload::defer_rejected_tail(weak, rejected_gen);
+            }
+        })) && first_panic.is_none()
+        {
+            first_panic = Some(panic);
+        }
+        drop(self.notify);
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+enum FinishPending {
+    None,
+    Ready(PendingReady),
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    Deferred(PendingDeferred),
+}
+
+/// Owns the unwind-safe [`ReadyNotifyGuard`]s, pixel wake handles, and any deferred panic for an
+/// image whose decoded state (and all transitive followers' states) have already been published.
 ///
 /// Holds no strong `Arc<State>`, so callers can drop their last `Arc<State>` before calling
-/// [`Self::complete`] to run wakers.
+/// [`Self::complete`] to run pixel subscribers and completion wakers.
 pub(crate) struct PendingReady {
     notify: ReadyNotifyGuard,
+    pixels: Option<PendingPixels>,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    followers: Vec<FollowerWake>,
-    first_panic: Option<Box<dyn std::any::Any + Send>>,
+    followers: Vec<PendingFollower>,
+    first_panic: Option<PanicPayload>,
 }
 
 impl PendingReady {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn new(
         notify: ReadyNotifyGuard,
-        followers: Vec<FollowerWake>,
-        first_panic: Option<Box<dyn std::any::Any + Send>>,
+        pixels: Option<PendingPixels>,
+        followers: Vec<PendingFollower>,
+        first_panic: Option<PanicPayload>,
     ) -> Self {
-        Self { notify, followers, first_panic }
+        Self { notify, pixels, followers, first_panic }
     }
 
-    /// Fires queued follower wakers and then `waker`, dropping each [`ReadyNotifyGuard`] only
-    /// after its waker returns so external `Image::wait` callers observe waker completion while
-    /// re-entrant waits inside a waker do not deadlock. Resumes any deferred subscriber panic
-    /// afterward.
+    /// Fires queued follower pixel subscribers and wakers, then this image's pixel subscribers and
+    /// `waker`, dropping each [`ReadyNotifyGuard`] only after its waker returns so external
+    /// `Image::wait` callers observe waker completion while re-entrant waits inside subscribers or
+    /// wakers do not deadlock. Resumes any deferred subscriber panic afterward.
     pub(crate) fn complete(self, waker: Option<&rune_core::Waker>) {
+        let mut first_panic = self.first_panic;
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        for (child_notify, child_waker) in self.followers {
-            if let Some(child_waker) = child_waker {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child_waker())).ok();
-            }
-            drop(child_notify);
+        for follower in self.followers {
+            notify_pixels_caught(follower.pixels.as_ref(), &mut first_panic);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (follower.waker)();
+            }))
+            .ok();
+            drop(follower.notify);
         }
+        notify_pixels_caught(self.pixels.as_ref(), &mut first_panic);
         if let Some(waker) = waker {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
         }
         drop(self.notify);
-        if let Some(panic) = self.first_panic {
+        if let Some(panic) = first_panic {
             std::panic::resume_unwind(panic);
         }
     }
@@ -59,7 +186,7 @@ impl Image {
     // before `ready` flips true so `is_ready` (and `wait` when a GPU uploader is live) never
     // observes an undrawable image, and windows wake once when ready.
     pub(crate) fn finish(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
-        if let Some(pending) = self.finish_inner(decoded, false, false) {
+        if let FinishPending::Ready(pending) = self.finish_inner(decoded, false, false) {
             pending.complete(None);
         }
     }
@@ -75,18 +202,19 @@ impl Image {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let defer = false;
         match self.finish_inner(decoded, false, defer) {
-            Some(pending) => {
+            FinishPending::Ready(pending) => {
                 pending.complete(None);
                 false
             }
-            None => true,
+            _ => true,
         }
     }
 
-    /// Worker completion: stores the decoded frame, drops `self` (the worker's strong
-    /// `Arc<State>`) before invoking any waker so dropping the caller's handle immediately after
-    /// wake releases `State`, fires `waker` once when `ready` flips true, and notifies
-    /// `Image::wait` waiters strictly after `waker` returns.
+    /// Worker completion: stores the decoded frame, populates all follower states, drops `self`
+    /// (the worker's strong `Arc<State>`) before invoking any pixel subscriber, waker, or deferred
+    /// tail parking/flush so dropping the caller's handle immediately after wake releases `State`,
+    /// fires `waker` once when `ready` flips true, and notifies `Image::wait` waiters strictly
+    /// after `waker` returns.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn finish_from_worker(
         self,
@@ -95,8 +223,10 @@ impl Image {
     ) {
         let pending = self.finish_inner(decoded, true, false);
         drop(self);
-        if let Some(pending) = pending {
-            pending.complete(Some(waker));
+        match pending {
+            FinishPending::None => {}
+            FinishPending::Ready(pending) => pending.complete(Some(waker)),
+            FinishPending::Deferred(deferred) => deferred.complete(),
         }
     }
 
@@ -106,7 +236,7 @@ impl Image {
         decoded: Result<Decoded, impl Into<DecodeFailure>>,
         on_worker: bool,
         defer_sync_tail: bool,
-    ) -> Option<PendingReady> {
+    ) -> FinishPending {
         let reload = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
         use crate::gpu_upload::BudgetTailPublish;
         let (slot, has_mips, still_non_empty, budget_outcome) = match (decoded, reload) {
@@ -143,56 +273,48 @@ impl Image {
             }
         };
         if self.0.decoded.set(slot).is_err() {
-            return None;
+            return FinishPending::None;
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if still_non_empty && defer_sync_tail {
             self.0.notify_wait_deferred();
-            return None;
+            return FinishPending::None;
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if on_worker && still_non_empty && self.0.gpu_budget_active() {
-            match budget_outcome {
+            let tail = match budget_outcome {
                 BudgetTailPublish::NoUploader | BudgetTailPublish::NotBudgeted => {
-                    let _notify = self.0.begin_deferred_notify();
-                    crate::gpu_upload::defer_pre_device_tail(Arc::downgrade(&self.0));
-                    self.notify_followers_decoded();
-                    return None;
+                    Some(DeferredTail::PreDevice(Arc::downgrade(&self.0)))
                 }
                 BudgetTailPublish::Rejected(rejected_gen) => {
-                    let _notify = self.0.begin_deferred_notify();
-                    crate::gpu_upload::defer_rejected_tail(Arc::downgrade(&self.0), rejected_gen);
-                    self.notify_followers_decoded();
-                    return None;
+                    Some(DeferredTail::Rejected(Arc::downgrade(&self.0), rejected_gen))
                 }
-                BudgetTailPublish::Published(_) => {}
+                BudgetTailPublish::Published(_) => None,
+            };
+            if let Some(tail) = tail {
+                let notify = self.0.begin_deferred_notify();
+                let followers = self.notify_followers_decoded_pending();
+                return FinishPending::Deferred(PendingDeferred { notify, followers, tail });
             }
         }
-        let notify = self.0.begin_ready_notify()?;
-        let mut first_panic = None;
+        let Some(notify) = self.0.begin_ready_notify() else {
+            return FinishPending::None;
+        };
         if has_mips {
-            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.0.pixels.notify_all();
-            })) {
-                first_panic = Some(panic);
-            }
             if let BudgetTailPublish::Published(plan) = budget_outcome {
                 crate::gpu_upload::start_budget_heads_after_decode(&self.0, plan);
             } else if self.0.gpu.warm_requested() {
                 let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
             }
         }
+        let pixels = has_mips.then(|| PendingPixels::from_state(&self.0));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let mut followers = Vec::new();
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.drain_followers_into(&mut followers);
-        })) && first_panic.is_none()
-        {
-            first_panic = Some(panic);
-        }
-        Some(PendingReady {
+        let (followers, first_panic) = self.drain_followers_pending();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let first_panic = None;
+        FinishPending::Ready(PendingReady {
             notify,
+            pixels,
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             followers,
             first_panic,
@@ -200,10 +322,10 @@ impl Image {
     }
 
     /// Transitions `followers` from `Decoding` -> `AwaitingTail` and populates every follower's
-    /// `pixels` & `decoded` immediately on CPU decode completion so pure-CPU `wait()` never
-    /// deadlocks while tail publication is deferred before device registration.
+    /// `pixels` & `decoded` immediately without invoking pixel subscribers, returning deferred
+    /// notification handles so callers can drop all strong `Arc<State>` before notifying.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn notify_followers_decoded(&self) {
+    fn notify_followers_decoded_pending(&self) -> PendingDeferredFollowers {
         let snapshot: Vec<std::sync::Weak<State>> = {
             let mut guard = self.0.followers.lock().unwrap_or_else(|e| e.into_inner());
             match std::mem::replace(&mut *guard, crate::Followers::Done) {
@@ -214,36 +336,55 @@ impl Image {
                 }
                 other => {
                     *guard = other;
-                    return;
+                    return PendingDeferredFollowers { followers: Vec::new(), first_panic: None };
                 }
             }
         };
+        let mut followers = Vec::with_capacity(snapshot.len());
         let mut first_panic = None;
         for weak in snapshot {
-            if let Some(follower) = weak.upgrade()
-                && let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Image::new(follower).populate_decoded_from_canonical(&self.0, true);
-                }))
-                && first_panic.is_none()
-            {
-                first_panic = Some(panic);
+            let Some(follower) = weak.upgrade() else {
+                continue;
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Image::new(follower).populate_decoded_from_canonical_deferred(&self.0)
+            })) {
+                Ok(pending) => followers.push(pending),
+                Err(panic) if first_panic.is_none() => first_panic = Some(panic),
+                Err(_) => {}
             }
         }
-        if let Some(panic) = first_panic {
-            std::panic::resume_unwind(panic);
-        }
+        PendingDeferredFollowers { followers, first_panic }
+    }
+
+    /// Transitions `followers` from `Decoding` -> `AwaitingTail` and populates every follower's
+    /// `pixels` & `decoded` immediately on CPU decode completion so pure-CPU `wait()` never
+    /// deadlocks while tail publication is deferred before device registration.
+    #[cfg(all(test, feature = "png", feature = "gif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(crate) fn notify_followers_decoded(&self) {
+        self.notify_followers_decoded_pending().complete();
     }
 
     /// Transitions `followers` to `Done`, copies this canonical decode + published tails into
-    /// every live follower `State`, and appends each follower's deferred wake to `pending_wakes`
-    /// so callers can drop their strong `Arc<State>` before firing follower wakers.
+    /// every live follower `State` without invoking pixel subscribers or wakers, and returns each
+    /// follower's pending notifications plus the first panic captured while populating.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn drain_followers_into(&self, pending_wakes: &mut Vec<FollowerWake>) {
+    pub(crate) fn drain_followers_pending(&self) -> (Vec<PendingFollower>, Option<PanicPayload>) {
+        let mut followers = Vec::new();
+        let first_panic = self.drain_followers_into(&mut followers);
+        (followers, first_panic)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn drain_followers_into(
+        &self,
+        pending_followers: &mut Vec<PendingFollower>,
+    ) -> Option<PanicPayload> {
         let list = {
             let mut guard = self.0.followers.lock().unwrap_or_else(|e| e.into_inner());
             match std::mem::replace(&mut *guard, crate::Followers::Done) {
                 crate::Followers::Decoding(v) | crate::Followers::AwaitingTail(v) => v,
-                crate::Followers::Done => return,
+                crate::Followers::Done => return None,
             }
         };
         let mut first_panic = None;
@@ -255,8 +396,12 @@ impl Image {
                 Image::new(follower).finish_from_canonical_pending(&self.0)
             })) {
                 Ok(Some(pending)) => {
-                    pending_wakes.extend(pending.followers);
-                    pending_wakes.push((pending.notify, Some(waker)));
+                    pending_followers.extend(pending.followers);
+                    pending_followers.push(PendingFollower {
+                        notify: pending.notify,
+                        pixels: pending.pixels,
+                        waker,
+                    });
                     if first_panic.is_none() {
                         first_panic = pending.first_panic;
                     }
@@ -266,19 +411,18 @@ impl Image {
                 Err(_) => {}
             }
         }
-        if let Some(panic) = first_panic {
-            std::panic::resume_unwind(panic);
-        }
+        first_panic
     }
 
     /// Populates a follower's `pixels` and `decoded` from `canonical` (idempotently) while keeping
     /// a strong `Arc<State>` reference to `canonical` for the follower's lifetime so dropping the
-    /// original handle never expires `level_id` dedup while any follower stays alive.
+    /// original handle never expires `level_id` dedup while any follower stays alive. Returns
+    /// `(newly_set_with_mips, has_mips)`.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn populate_decoded_from_canonical(&self, canonical: &Arc<State>, deferred: bool) -> bool {
+    fn populate_decoded_from_canonical_core(&self, canonical: &Arc<State>) -> (bool, bool) {
         self.0.set_following(Some(Arc::clone(canonical)));
         if self.0.decoded.get().is_some() {
-            return matches!(self.0.decoded.get(), Some(Ok(_)));
+            return (false, matches!(self.0.decoded.get(), Some(Ok(_))));
         }
         let _ = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
         let (slot, has_mips) = match canonical.decoded.get() {
@@ -295,21 +439,41 @@ impl Image {
             None => (Err(DecodeFailure::from(crate::ImageError("canonical decode cancelled".into()))), false),
         };
         let set_ok = self.0.decoded.set(slot).is_ok();
-        if deferred {
-            let _notify = self.0.begin_deferred_notify();
-            if set_ok && has_mips && !self.0.has_any_live_uploader() {
-                self.0.pixels.notify_all();
-            }
-        }
-        matches!(self.0.decoded.get(), Some(Ok(_)))
+        (set_ok && has_mips, matches!(self.0.decoded.get(), Some(Ok(_))))
     }
 
-    /// Finalizes a follower `State` from a ready canonical `State` and returns its
-    /// [`PendingReady`] so worker callers can drop both follower and canonical `Arc<State>` before
-    /// invoking `waker`.
+    /// Populates a deferred follower from `canonical` and returns its pending deferred pixel
+    /// notification so callers can drop all strong `Arc<State>` before invoking subscribers.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn populate_decoded_from_canonical_deferred(
+        &self,
+        canonical: &Arc<State>,
+    ) -> PendingDeferredFollower {
+        let (newly_set_mips, _) = self.populate_decoded_from_canonical_core(canonical);
+        let notify = self.0.begin_deferred_notify();
+        let pixels = (newly_set_mips && !self.0.has_any_live_uploader())
+            .then(|| PendingPixels::from_state(&self.0));
+        PendingDeferredFollower { notify, pixels }
+    }
+
+    #[cfg(all(test, feature = "png", feature = "gif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(crate) fn populate_decoded_from_canonical(&self, canonical: &Arc<State>, deferred: bool) -> bool {
+        let (newly_set_mips, has_mips) = self.populate_decoded_from_canonical_core(canonical);
+        if deferred {
+            let _notify = self.0.begin_deferred_notify();
+            if newly_set_mips && !self.0.has_any_live_uploader() {
+                PendingPixels::from_state(&self.0).notify();
+            }
+        }
+        has_mips
+    }
+
+    /// Finalizes a follower `State` (and all transitive followers) from a ready canonical `State`
+    /// without invoking pixel subscribers or wakers, returning its [`PendingReady`] so worker
+    /// callers can drop both follower and canonical `Arc<State>` before notifying.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn finish_from_canonical_pending(&self, canonical: &Arc<State>) -> Option<PendingReady> {
-        let has_mips = self.populate_decoded_from_canonical(canonical, false);
+        let (_, has_mips) = self.populate_decoded_from_canonical_core(canonical);
         if has_mips {
             let pixel_gen = self.0.pixels.inner.generation.load(std::sync::atomic::Ordering::Acquire);
             for mut tail in canonical.gpu.clone_live_tails() {
@@ -318,25 +482,12 @@ impl Image {
             }
         }
         let notify = self.0.begin_ready_notify()?;
-        let mut first_panic = None;
-        if has_mips {
-            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.0.pixels.notify_all();
-            })) {
-                first_panic = Some(panic);
-            }
-            if self.0.gpu.warm_requested() {
-                let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
-            }
+        if has_mips && self.0.gpu.warm_requested() {
+            let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
         }
-        let mut followers = Vec::new();
-        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.drain_followers_into(&mut followers);
-        })) && first_panic.is_none()
-        {
-            first_panic = Some(panic);
-        }
-        Some(PendingReady { notify, followers, first_panic })
+        let pixels = has_mips.then(|| PendingPixels::from_state(&self.0));
+        let (followers, first_panic) = self.drain_followers_pending();
+        Some(PendingReady { notify, pixels, followers, first_panic })
     }
 
     /// Finalizes a follower `State` from a ready canonical `State`, sharing the canonical

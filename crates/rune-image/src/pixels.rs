@@ -154,7 +154,7 @@ pub(crate) struct FrameInner {
     /// identify reloadable GPU-only slots without taking the frame lock.
     pub(crate) has_on_reload: AtomicBool,
     /// Dedicated wake sources belonging to derived `Pixels::with_animation_control` handles.
-    derived: crate::animated::control::DerivedSources,
+    pub(crate) derived: crate::animated::control::DerivedSources,
     /// Off-UI-thread GPU residency slot shared with `Image`'s `State` (unset for raw `Pixels`).
     gpu: std::sync::OnceLock<Arc<crate::gpu_upload::GpuResidentSlot>>,
     /// Weak back-reference to the owning `Image` `State` so `ImageAtlas::place` can enqueue

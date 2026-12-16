@@ -23,7 +23,7 @@ use crate::{DecodeFailure, Decoded, DecodedSlot, ImageError, ImageId, ImageLimit
 
 mod finish;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) use finish::PendingReady;
+pub(crate) use finish::{PendingPixels, PendingReady};
 
 /// A cheap shared handle. Pending images paint nothing until their worker wakes the app.
 #[derive(Clone)]
