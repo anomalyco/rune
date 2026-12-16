@@ -102,7 +102,9 @@ impl State {
 
     /// Updates the post-sync anchor after tree building and platform `dispatch()` complete so
     /// slow synchronous UIA/AX calls start their next cooldown or deferral window *after*
-    /// returning rather than before starting.
+    /// returning rather than before starting. Callers that kept bounds deferred on a mid-motion
+    /// urgent sync (`BoundsMode::DeferInMotion`) must skip this so `State::Defer::cap_due` is
+    /// only extended once geometry actually flushes.
     #[inline]
     pub(crate) fn record_sync_finished(&mut self, finished_at: Instant) {
         match self {
@@ -154,13 +156,13 @@ pub(crate) enum Effect {
 }
 
 /// Whether `event` triggers the [`MOTION_MAX_DEFER`] safety-cap flush from [`State::Defer`],
-/// which must emit updated bounds even while non-streaming motion remains active.
+/// which must emit updated bounds even while non-streaming motion remains active (including when
+/// an urgent semantic turn arrives at or past `cap_due`).
 #[inline]
 pub(crate) fn is_defer_deadline(state: State, event: Event) -> bool {
     matches!(
         (state, event),
-        (State::Defer { cap_due }, Event::Turn { now, motion: true, urgent: false, .. })
-            if now >= cap_due
+        (State::Defer { cap_due }, Event::Turn { now, motion: true, .. }) if now >= cap_due
     )
 }
 
@@ -219,7 +221,11 @@ pub(crate) fn step_with_interval(
             urgent: true,
             ..
         } => {
-            *state = State::Defer { cap_due: now + MOTION_MAX_DEFER };
+            let cap_due = match *state {
+                State::Defer { cap_due } if now < cap_due => cap_due,
+                _ => now + MOTION_MAX_DEFER,
+            };
+            *state = State::Defer { cap_due };
             Effects::one(Effect::SyncNow)
         }
         Event::Turn {

@@ -445,17 +445,17 @@ fn desktop_throttle_state_machine_paces_motion_and_flushes_urgent_and_settle() {
     assert_eq!(state, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
     assert_eq!(state.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
-    // Urgent frame inside Defer flushes immediately and pushes the 1000 ms cap forward.
+    // Urgent frame inside Defer flushes immediately without extending the 1000 ms bounds cap.
     let t3 = t0 + Duration::from_millis(120);
     let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t3, motion: true, streaming: false, urgent: true }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
-    assert_eq!(state, State::Defer { cap_due: t3 + MOTION_MAX_DEFER });
-    assert_eq!(state.deadline(), Some(t3 + MOTION_MAX_DEFER));
+    assert_eq!(state, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(state.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
     // Perpetual motion stays deferred until MOTION_MAX_DEFER (1000 ms), then flushes once.
-    let t4 = t3 + Duration::from_millis(999);
+    let t4 = t0 + Duration::from_millis(999);
     assert!(throttle::step(&mut state, Event::Turn { now: t4, motion: true, streaming: false, urgent: false }).is_empty());
-    let cap = t3 + MOTION_MAX_DEFER;
+    let cap = t0 + MOTION_MAX_DEFER;
     let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: cap, motion: true, streaming: false, urgent: false }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
     assert_eq!(state, State::Defer { cap_due: cap + MOTION_MAX_DEFER });
@@ -552,7 +552,7 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
     assert!(rt.core().a11y_scroll_active());
     let focus_flush = link.update_paced(rt.core_mut(), &mut throttle, t_base + Duration::from_millis(24));
     assert!(focus_flush.is_some(), "focus change must flush immediately during active scroll");
-    assert_eq!(throttle.deadline(), Some(t_base + Duration::from_millis(24) + MOTION_MAX_DEFER));
+    assert_eq!(throttle.deadline(), Some(t_base + MOTION_MAX_DEFER));
 
     // Live-region announcement during active scroll must flush immediately (without a commit).
     let t_focus = t_base + Duration::from_millis(24);
@@ -571,8 +571,8 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
         link.update_paced(rt.core_mut(), &mut throttle, t_ann + Duration::from_millis(10)).is_none(),
         "non-urgent commit during active scroll must stay deferred",
     );
-    assert_eq!(throttle.deadline(), Some(t_ann + MOTION_MAX_DEFER));
-    let t_commit = t_ann + MOTION_MAX_DEFER;
+    assert_eq!(throttle.deadline(), Some(t_base + MOTION_MAX_DEFER));
+    let t_commit = t_base + MOTION_MAX_DEFER;
     assert!(
         link.update_paced(rt.core_mut(), &mut throttle, t_commit).is_some(),
         "1000 ms safety cap must flush deferred commit during active scroll",

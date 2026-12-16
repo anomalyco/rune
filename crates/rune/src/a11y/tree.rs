@@ -38,7 +38,7 @@ pub(crate) use cache::A11yWalkStats;
 pub(crate) use cache::input_focus_hash_impl;
 pub(crate) use stamp::focused_input_hash_impl;
 pub(super) use scroll::is_transform_container;
-pub(super) use update::{TreeCommitTarget, sync_in_place, update_with_revision};
+pub(super) use update::{BoundsMode, TreeCommitTarget, sync_in_place, update_with_revision};
 pub(crate) use walk::virtual_set_pos;
 pub(super) use walk::own_content_print;
 
@@ -708,7 +708,7 @@ pub(crate) fn current_revision(view: SemanticView<'_>) -> SemanticRevision {
 /// The AccessKit [`TreeUpdate`] to send the adapter, when active and something it shows changed.
 #[cfg(test)]
 pub(crate) fn update(host: &mut SemanticHost<'_>) -> Option<TreeUpdate> {
-    update_with_revision(host, false).map(|(upd, _)| upd)
+    update_with_revision(host, BoundsMode::Emit).map(|(upd, _)| upd)
 }
 
 /// The accessibility focus in the sent tree.
