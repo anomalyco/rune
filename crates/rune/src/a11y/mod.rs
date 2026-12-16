@@ -454,14 +454,14 @@ impl AccessibilityLink {
     }
 
     pub(super) fn update(&mut self, rt: &mut crate::runtime::RuntimeCore) -> Option<TreeUpdate> {
-        self.update_with_flush(rt, false)
+        self.update_with_bounds(rt, tree::BoundsMode::Emit)
     }
 
-    fn update_with_flush(&mut self, rt: &mut crate::runtime::RuntimeCore, flush_bounds: bool) -> Option<TreeUpdate> {
+    fn update_with_bounds(&mut self, rt: &mut crate::runtime::RuntimeCore, bounds: tree::BoundsMode) -> Option<TreeUpdate> {
         self.adopt(rt);
         if self.has_pending_reset() { return None; }
         let started = log().then(crate::time::now);
-        let (update, revision) = tree::update_with_revision(&mut rt.semantic_host(), flush_bounds)?;
+        let (update, revision) = tree::update_with_revision(&mut rt.semantic_host(), bounds)?;
         self.record_published_revision(revision);
         if let Some(t) = started { eprintln!("rune: a11y update ({revision}): {} nodes in {:.0} us", update.nodes.len(), t.elapsed().as_secs_f64() * 1e6); }
         Some(update)
@@ -504,7 +504,7 @@ impl AccessibilityLink {
         rt: &mut crate::runtime::RuntimeCore,
         target: &mut dyn tree::TreeCommitTarget,
     ) -> bool {
-        self.sync_in_place_with_flush(rt, false, target)
+        self.sync_in_place_with_bounds(rt, tree::BoundsMode::Emit, target)
     }
 
     #[cfg_attr(
@@ -523,10 +523,10 @@ impl AccessibilityLink {
         )),
         allow(dead_code)
     )]
-    fn sync_in_place_with_flush(
+    fn sync_in_place_with_bounds(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
-        flush_bounds: bool,
+        bounds: tree::BoundsMode,
         target: &mut dyn tree::TreeCommitTarget,
     ) -> bool {
         self.adopt(rt);
@@ -536,7 +536,7 @@ impl AccessibilityLink {
         let started = log().then(crate::time::now);
         let mut record = |rev| self.record_published_revision(rev);
         let Some(revision) =
-            tree::sync_in_place(&mut rt.semantic_host(), flush_bounds, target, &mut record)
+            tree::sync_in_place(&mut rt.semantic_host(), bounds, target, &mut record)
         else {
             return false;
         };
@@ -549,7 +549,7 @@ impl AccessibilityLink {
         true
     }
 
-    /// Evaluates the desktop pacing state machine and returns `Some(deadline_flush)` when a sync
+    /// Evaluates the desktop pacing state machine and returns `Some(bounds_mode)` when a sync
     /// should execute now, or `None` when deferred/inactive.
     #[cfg_attr(
         not(any(
@@ -567,7 +567,7 @@ impl AccessibilityLink {
         throttle: &mut throttle::State,
         now: crate::time::Instant,
         interval: std::time::Duration,
-    ) -> Option<bool> {
+    ) -> Option<tree::BoundsMode> {
         self.adopt(rt);
         if !rt.a11y_active() || self.has_pending_reset() {
             throttle.reset();
@@ -640,7 +640,13 @@ impl AccessibilityLink {
         for throttle::Effect::SyncNow in throttle::step_with_interval(throttle, event, interval) {
             sync = true;
         }
-        sync.then_some(deadline_flush)
+        sync.then_some(if deadline_flush {
+            tree::BoundsMode::ForceFlush
+        } else if matches!(*throttle, throttle::State::Defer { .. }) {
+            tree::BoundsMode::DeferInMotion
+        } else {
+            tree::BoundsMode::Emit
+        })
     }
 
     #[cfg_attr(
@@ -661,10 +667,10 @@ impl AccessibilityLink {
     ) -> bool {
         let interval = throttle::adaptive_interval(*last_sync_dur);
         let sync_start = now_fn();
-        let Some(deadline_flush) = self.should_sync_paced(rt, throttle, sync_start, interval) else {
+        let Some(bounds) = self.should_sync_paced(rt, throttle, sync_start, interval) else {
             return false;
         };
-        if self.sync_in_place_with_flush(rt, deadline_flush, target) {
+        if self.sync_in_place_with_bounds(rt, bounds, target) {
             after_sync(rt);
             let finished_at = now_fn();
             *last_sync_dur = finished_at.saturating_duration_since(sync_start);
@@ -683,8 +689,8 @@ impl AccessibilityLink {
         now: crate::time::Instant,
         interval: std::time::Duration,
     ) -> Option<TreeUpdate> {
-        let deadline_flush = self.should_sync_paced(rt, throttle, now, interval)?;
-        self.update_with_flush(rt, deadline_flush)
+        let bounds = self.should_sync_paced(rt, throttle, now, interval)?;
+        self.update_with_bounds(rt, bounds)
     }
 
     /// Runs paced tree building and `dispatch`, recording the full combined

@@ -21,6 +21,27 @@ use crate::runtime::semantic::SemanticHost;
 #[cfg(test)]
 use crate::runtime::semantic::SemanticView;
 
+/// Whether strictly bounds/transform-only element updates are emitted or deferred for a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            feature = "accessibility",
+            any(target_os = "windows", target_os = "macos", target_os = "linux")
+        )
+    )),
+    allow(dead_code)
+)]
+pub(in crate::a11y) enum BoundsMode {
+    /// Emit all changed bounds synchronously while keeping `scrolled_only` / `focus_only` fast paths.
+    Emit,
+    /// Suppress strictly bounds/transform-only updates while non-streaming motion is active.
+    DeferInMotion,
+    /// Force-flush bounds on the `MOTION_MAX_DEFER` deadline, bypassing geometry-skipping shortcuts.
+    ForceFlush,
+}
+
 /// Platform-bridge commit target allowing [`sync_in_place`] to mutate the shared canonical
 /// [`CanonicalTree`] under the active adapter's change handler without allocating an intermediate
 /// [`TreeUpdate`] `Vec`.
@@ -84,11 +105,11 @@ impl TreeCommitTarget for HeadlessCommitTarget {
 )]
 pub(in crate::a11y) fn sync_in_place(
     host: &mut SemanticHost<'_>,
-    flush_bounds: bool,
+    bounds_mode: BoundsMode,
     target: &mut dyn TreeCommitTarget,
     on_revision: &mut dyn FnMut(SemanticRevision),
 ) -> Option<SemanticRevision> {
-    sync_in_place_inner(host, flush_bounds, target, on_revision, None).map(|(_, _, _, rev)| rev)
+    sync_in_place_inner(host, bounds_mode, target, on_revision, None).map(|(_, _, _, rev)| rev)
 }
 
 /// Builds the incremental or full [`TreeUpdate`] for headless callers (`AccessibilityLink::service`,
@@ -96,12 +117,12 @@ pub(in crate::a11y) fn sync_in_place(
 /// unchanged turn.
 pub(in crate::a11y) fn update_with_revision(
     host: &mut SemanticHost<'_>,
-    flush_bounds: bool,
+    bounds_mode: BoundsMode,
 ) -> Option<(TreeUpdate, SemanticRevision)> {
     let mut out_nodes = Vec::new();
     let mut target = HeadlessCommitTarget;
     let (focus, full, kind, revision) =
-        sync_in_place_inner(host, flush_bounds, &mut target, &mut |_| {}, Some(&mut out_nodes))?;
+        sync_in_place_inner(host, bounds_mode, &mut target, &mut |_| {}, Some(&mut out_nodes))?;
     Some((
         TreeUpdate {
             nodes: out_nodes,
@@ -116,11 +137,12 @@ pub(in crate::a11y) fn update_with_revision(
 
 fn sync_in_place_inner(
     host: &mut SemanticHost<'_>,
-    flush_bounds: bool,
+    bounds_mode: BoundsMode,
     target: &mut dyn TreeCommitTarget,
     on_revision: &mut dyn FnMut(SemanticRevision),
     mut out_delta: Option<&mut Vec<(AkId, AkNode)>>,
 ) -> Option<(AkId, bool, UpdateKind, SemanticRevision)> {
+    let flush_bounds = bounds_mode == BoundsMode::ForceFlush;
     {
         let view = host.view();
         let nodes = view.nodes();
@@ -354,8 +376,10 @@ fn sync_in_place_inner(
                     keep
                 });
             }
-            let defer_bounds =
-                !full && !held && !flush_bounds && view.non_streaming_motion_active();
+            let defer_bounds = !full
+                && !held
+                && bounds_mode == BoundsMode::DeferInMotion
+                && view.non_streaming_motion_active();
             let defer_ok: Vec<bool> = if defer_bounds {
                 built
                     .iter()
@@ -516,13 +540,7 @@ fn sync_in_place_inner(
                                     && !b.reused_subs
                                     && old.node.children() != b.node.children()
                                 {
-                                    sub_stack.extend(
-                                        old.node
-                                            .children()
-                                            .iter()
-                                            .map(|c| c.0)
-                                            .filter(|&k| split_id(AkId(k)).1 != 0),
-                                    );
+                                    push_owned_sub_ids(&mut sub_stack, &old.node);
                                 }
                             }
                             if let Some(out) = out_delta.as_deref_mut() {
@@ -551,14 +569,7 @@ fn sync_in_place_inner(
                             if let Some(entry) = tx.entry(kid)
                                 && entry.pass != pass
                             {
-                                sub_stack.extend(
-                                    entry
-                                        .node
-                                        .children()
-                                        .iter()
-                                        .map(|c| c.0)
-                                        .filter(|&c| split_id(AkId(c)).1 != 0),
-                                );
+                                push_owned_sub_ids(&mut sub_stack, &entry.node);
                                 if tx.remove_known(kid) {
                                     if is_top_sent_id(k) {
                                         top_count -= 1;
@@ -580,14 +591,7 @@ fn sync_in_place_inner(
                                 if let Some(entry) = tx.entry(ps.id)
                                     && entry.pass != pass
                                 {
-                                    sub_stack.extend(
-                                        entry
-                                            .node
-                                            .children()
-                                            .iter()
-                                            .map(|c| c.0)
-                                            .filter(|&k| split_id(AkId(k)).1 != 0),
-                                    );
+                                    push_owned_sub_ids(&mut sub_stack, &entry.node);
                                     if tx.remove_known(ps.id) {
                                         if is_top_sent_id(ps.id.0) {
                                             top_count -= 1;
@@ -600,13 +604,7 @@ fn sync_in_place_inner(
                                             if let Some(sub) = tx.entry(kid)
                                                 && sub.pass != pass
                                             {
-                                                sub_stack.extend(
-                                                    sub.node
-                                                        .children()
-                                                        .iter()
-                                                        .map(|c| c.0)
-                                                        .filter(|&c| split_id(AkId(c)).1 != 0),
-                                                );
+                                                push_owned_sub_ids(&mut sub_stack, &sub.node);
                                                 if tx.remove_known(kid) && is_top_sent_id(k) {
                                                     top_count -= 1;
                                                 }
@@ -627,25 +625,13 @@ fn sync_in_place_inner(
                                 sub_stack.clear();
                                 for s in found.slots {
                                     if let Some(o) = tx.entry(s.id) {
-                                        sub_stack.extend(
-                                            o.node
-                                                .children()
-                                                .iter()
-                                                .map(|c| c.0)
-                                                .filter(|&k| split_id(AkId(k)).1 != 0),
-                                        );
+                                        push_owned_sub_ids(&mut sub_stack, &o.node);
                                     }
                                 }
                                 while let Some(k) = sub_stack.pop() {
                                     let kid = AkId(k);
                                     if let Some(o) = tx.entry(kid) {
-                                        sub_stack.extend(
-                                            o.node
-                                                .children()
-                                                .iter()
-                                                .map(|c| c.0)
-                                                .filter(|&c| split_id(AkId(c)).1 != 0),
-                                        );
+                                        push_owned_sub_ids(&mut sub_stack, &o.node);
                                     }
                                     tx.mark_pass(kid, pass);
                                 }
@@ -730,6 +716,10 @@ fn sync_in_place_inner(
     #[cfg(test)]
     check_sent(host.view(), suppressed_bounds);
     Some(result)
+}
+
+fn push_owned_sub_ids(stack: &mut Vec<u64>, node: &AkNode) {
+    stack.extend(node.children().iter().map(|c| c.0).filter(|&k| split_id(AkId(k)).1 != 0));
 }
 
 /// Whether `b` differs from `old_node` strictly in bounds and/or transform while all semantic

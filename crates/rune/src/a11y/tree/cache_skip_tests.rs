@@ -597,7 +597,10 @@ fn transform_container_roles_establish_local_frames_and_skip_descendants_across_
     ];
 
     fn view(s: &S, _: &mut Cx<S>) -> El {
-        let mut containers = col().key("containers").size(500.0, 500.0);
+        // Leave the wrapper unkeyed so it does not emit a `Role::Group` transform frame that
+        // absorbs `tablist`'s `(20, 0)` origin into `(0, 0)` (where identity is omitted) and
+        // swallows the subsequent +80 pt translation on behalf of the 7 tested roles.
+        let mut containers = col().size(500.0, 500.0);
         for &(container_role, child_role) in ROLES {
             let mut c = col()
                 .key(format!("c-{container_role}"))
@@ -654,7 +657,10 @@ fn transform_container_roles_establish_local_frames_and_skip_descendants_across_
 
 #[test]
 fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() {
+    use std::time::Duration;
+
     use crate::Spring;
+    use crate::a11y::throttle::State as ThrottleState;
 
     struct S {
         sidebar_w: f32,
@@ -662,7 +668,9 @@ fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() 
     }
 
     fn view(s: &S, _: &mut Cx<S>) -> El {
-        let mut items = col().key("items").size(400.0, 400.0);
+        // Leave layout wrappers unkeyed so they do not emit `Role::Group` transform frames that
+        // keep `btn-*` bounds at a fixed local `(0, y)` instead of shifting with `sidebar`.
+        let mut items = col().size(400.0, 400.0);
         for i in 0..24 {
             items = items.child(
                 el().key(format!("btn-{i}"))
@@ -677,13 +685,14 @@ fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() 
             .child(el().key("sidebar").size(s.sidebar_w, 500.0))
             .child(
                 col()
-                    .key("main")
                     .size(500.0, 500.0)
                     .child(
                         el().key("action")
                             .role("button")
                             .label(format!("Clicks {}", s.clicks))
-                            .size(120.0, 24.0),
+                            .size(120.0, 24.0)
+                            .focusable(true)
+                            .on_press(|s: &mut S| s.clicks += 1),
                     )
                     .child(items),
             )
@@ -691,11 +700,18 @@ fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() 
 
     let mut rt = Runtime::new(S { sidebar_w: 80.0, clicks: 0 }, view, (800.0, 500.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    let mut link = AccessibilityLink::new();
+    let mut throttle = ThrottleState::default();
+    let mut mirror = TreeMirror::default();
+    let t0 = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "Window");
+    let init = link.update_paced(rt.core_mut(), &mut throttle, t0).expect("initial tree");
+    mirror.apply(init);
     let initial_x0 = mirror.by_key("btn-0").unwrap().1.bounds().unwrap().x0;
 
     // Kick off a spring layout animation (non_streaming_motion_active() == true) and trigger an
-    // urgent semantic label update mid-flight.
+    // urgent CommitWhy::INPUT label update mid-flight on the paced desktop path.
     rt.update(|s, tx| {
         s.sidebar_w = 240.0;
         tx.motion(Spring::new(0.35, 0.0));
@@ -704,11 +720,18 @@ fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() 
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_non_streaming_motion_active());
 
-    rt.update(|s, _| s.clicks = 1);
+    let (ax, ay) = rt.find("action").expect("action center");
+    rt.pointer_move(ax, ay);
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
     assert!(rt.core().a11y_non_streaming_motion_active());
 
-    let mid = link.service(&mut rt, "Window").expect("urgent label change emits mid-motion");
+    let t_urg = t0 + Duration::from_millis(50);
+    let mid = link
+        .update_paced(rt.core_mut(), &mut throttle, t_urg)
+        .expect("urgent label change emits mid-motion");
     let action_id = mirror.by_key("action").unwrap().0;
     assert!(
         mid.nodes.iter().any(|(id, n)| *id == action_id && n.label() == Some("Clicks 1")),
@@ -727,14 +750,19 @@ fn mid_motion_suppresses_bounds_only_churn_and_flushes_settled_bounds_on_rest() 
         "suppressed sibling keeps prior bounds mid-motion"
     );
 
-    // Once the spring settles, the next update flushes all final settled bounds with full parity.
+    // Once the spring settles, the next paced update flushes all final settled bounds with full
+    // parity well before `MOTION_MAX_DEFER`.
     for _ in 0..180 {
         if !rt.frame(1.0 / 60.0) {
             break;
         }
     }
     assert!(!rt.core().a11y_non_streaming_motion_active());
-    let settled = step_and_assert(&mut rt, &mut link, &mut mirror, "post-motion settle flush");
+    let settled = link
+        .update_paced(rt.core_mut(), &mut throttle, t_urg + Duration::from_millis(16))
+        .expect("post-motion settle flush");
+    mirror.apply(settled.clone());
+    mirror.assert_matches_full(&rt, "post-motion settle flush");
     assert!(
         settled.nodes.iter().any(|(id, _)| *id == btn0_id),
         "settle flush must emit final bounds for previously suppressed btn-0"
@@ -764,8 +792,9 @@ fn deadline_flush_emits_updated_bounds_during_perpetual_motion() {
             .size(800.0, 200.0)
             .child(el().key("sidebar").size(s.sidebar_w, 200.0))
             .child(
+                // Leave the wrapper unkeyed so it does not emit a `Role::Group` transform frame
+                // that keeps `moved-btn` at a fixed local `x = 0` instead of shifting with `sidebar`.
                 col()
-                    .key("main")
                     .size(500.0, 200.0)
                     .child(
                         el().key("action")
