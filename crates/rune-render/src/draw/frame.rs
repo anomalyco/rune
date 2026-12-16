@@ -195,7 +195,21 @@ impl Renderer {
         owns_ring: bool,
         allow_cached_blur: bool,
     ) -> Option<u64> {
-        if range.is_empty() && range.end != self.count { return None; }
+        let load_preserves = matches!(load, rune_gpu::LoadOp::Load);
+        if !target_range_opens_pass(
+            &range,
+            self.count,
+            load_preserves,
+            timestamps.is_some(),
+            self.has_active_surfaces(),
+        ) {
+            return None;
+        }
+        let range = if range.start > range.end {
+            range.end..range.end
+        } else {
+            range
+        };
         self.validate_layer_range(&range);
         self.flush_uploads(encoder);
         let raw_range = range;
@@ -310,10 +324,10 @@ impl Renderer {
         });
         let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
         if !blurs {
-            if range.is_empty() && range.end != self.count { return None; }
-            self.submit_uploads();
             self.validate_layer_range(&range);
-            let mut active = ActivePass::borrowed(&mut pass).with_unscaled_viewport(unscaled);
+            let mut active = ActivePass::borrowed(&mut pass)
+                .with_opaque(load_is_opaque(&load))
+                .with_unscaled_viewport(unscaled);
             self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
             return None;
         }
@@ -334,7 +348,33 @@ impl Renderer {
     }
 }
 
+/// Whether `draw_target_range_with_timed` must open a render pass for `range`.
+///
+/// Non-empty ranges always open a pass. Empty or inverted ranges still open a pass when `load`
+/// does not preserve existing target pixels (`LoadOp::Clear` or `LoadOp::DontCare`) or when GPU
+/// timestamps are requested; a preserving empty range only opens a pass at the tail
+/// (`count..count`) when active native surfaces may sit after the final instance.
+fn target_range_opens_pass(
+    range: &std::ops::Range<u32>,
+    count: u32,
+    load_preserves_target: bool,
+    has_timestamps: bool,
+    has_active_surfaces: bool,
+) -> bool {
+    if range.start < range.end {
+        return true;
+    }
+    if !load_preserves_target || has_timestamps {
+        return true;
+    }
+    range.start == range.end && range.end == count && has_active_surfaces
+}
+
 /// Whether `load` initializes every destination pixel with opaque alpha (`>= 1.0`).
 fn load_is_opaque(load: &rune_gpu::LoadOp<rune_gpu::Color>) -> bool {
     matches!(load, rune_gpu::LoadOp::Clear(c) if c.a >= 1.0)
 }
+
+#[cfg(test)]
+#[path = "frame_tests.rs"]
+mod tests;
