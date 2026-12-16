@@ -21,10 +21,11 @@ mod mac {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
+    use rune_objc::foundation::{NSNotification, NSNotificationCenter};
+    use rune_objc::{
+        AnyObject, BOOL, NO, NSPoint, NSString, RcBlock, Retained, YES, autoreleasepool, class,
+        from_objc_bool, msg_send,
+    };
     use rune::*;
 
     use crate::menu_key_equivalent_macos::cg::{CFRelease, CGEvent, CGEventCreateKeyboardEvent};
@@ -138,8 +139,8 @@ mod mac {
                     .into_iter()
                     .filter(|w| !baseline.contains(w))
                     .filter(|&w| {
-                        let visible: bool = msg_send![w as *mut AnyObject, isVisible];
-                        visible
+                        let visible: BOOL = msg_send![w as *mut AnyObject, isVisible];
+                        from_objc_bool(visible)
                     })
                     .count()
             }
@@ -147,31 +148,27 @@ mod mac {
     }
 
     fn observe_menus() {
+        let center = NSNotificationCenter::default_center();
         for (name, begin) in [
             ("NSMenuDidBeginTrackingNotification", true),
             ("NSMenuDidEndTrackingNotification", false),
         ] {
-            let block = block2::RcBlock::new(move |note: *mut AnyObject| {
-                // SAFETY: `NSNotificationCenter` passes a live `NSNotification` on the main thread.
-                let menu: Option<Retained<AnyObject>> = unsafe {
-                    let raw: *mut AnyObject = msg_send![note, object];
-                    if begin { Retained::retain(raw) } else { None }
+            let block = RcBlock::new(move |note: std::ptr::NonNull<NSNotification>| {
+                let menu = if begin {
+                    // SAFETY: `NSNotificationCenter` passes a live `NSNotification` on the main thread.
+                    unsafe { note.as_ref() }.object()
+                } else {
+                    None
                 };
                 MENU.with(|slot| *slot.borrow_mut() = menu);
                 TRACKING.store(begin, Ordering::SeqCst);
             });
-            // SAFETY: main thread; the observer tokens are kept for the process lifetime.
-            let token: Option<Retained<AnyObject>> = unsafe {
-                let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
-                msg_send![
-                    center,
-                    addObserverForName: &*NSString::from_str(name),
-                    object: std::ptr::null::<AnyObject>(),
-                    queue: std::ptr::null::<AnyObject>(),
-                    usingBlock: &*block
-                ]
-            };
-            OBSERVERS.with(|o| o.borrow_mut().extend(token));
+            let ns_name = NSString::from_str(name);
+            let token = autoreleasepool(|| {
+                // SAFETY: main thread; the observer tokens are kept for the process lifetime.
+                unsafe { center.add_observer_for_name(Some(&ns_name), None, None, &block) }
+            });
+            OBSERVERS.with(|o| o.borrow_mut().push(token));
         }
     }
 
@@ -188,12 +185,12 @@ mod mac {
                 }
                 for w in windows().into_iter().filter(|w| !baseline.contains(w)) {
                     let class: *const AnyObject = msg_send![w as *mut AnyObject, className];
-                    println!("share_macos: picker window class {}", *(class as *const NSString));
+                    println!("share_macos: picker window class {}", NSString::read_ptr(class));
                 }
                 let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
                 let Some(&rune_window) = baseline.iter().find(|&&w| {
                     let class: *const AnyObject = msg_send![w as *mut AnyObject, className];
-                    (*(class as *const NSString)).to_string().starts_with("RuneWindow")
+                    NSString::read_ptr(class).starts_with("RuneWindow")
                 }) else {
                     panic!("no winit window to click");
                 };
@@ -204,7 +201,7 @@ mod mac {
                     let event: *mut AnyObject = msg_send![
                         class!(NSEvent),
                         mouseEventWithType: kind,
-                        location: objc2_foundation::NSPoint::new(8.0, 8.0),
+                        location: NSPoint::new(8.0, 8.0),
                         modifierFlags: 0usize,
                         timestamp: now,
                         windowNumber: number,
@@ -214,7 +211,7 @@ mod mac {
                         pressure: if kind == 1 { 1.0f32 } else { 0.0f32 }
                     ];
                     assert!(!event.is_null(), "NSEvent made the click");
-                    let _: () = msg_send![app, postEvent: event, atStart: false];
+                    let _: () = msg_send![app, postEvent: event, atStart: NO];
                 }
             }
         });
@@ -249,7 +246,7 @@ mod mac {
                     return "none".to_owned();
                 }
                 let class: *const AnyObject = msg_send![key, className];
-                (*(class as *const NSString)).to_string()
+                NSString::read_ptr(class)
             }
         })
     }
@@ -260,7 +257,7 @@ mod mac {
             // checked non-null.
             unsafe {
                 let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                let _: () = msg_send![app, activateIgnoringOtherApps: YES];
                 let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
                 let front: *mut AnyObject = msg_send![workspace, frontmostApplication];
                 !front.is_null() && {

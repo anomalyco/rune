@@ -19,8 +19,8 @@ pub fn main() { mac::main() }
 mod mac {
     use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
     use std::time::Duration;
-    use objc2::{class, msg_send, rc::Retained, runtime::{AnyObject, Bool}};
-    use objc2_foundation::{NSArray, NSPoint, NSRect, NSString};
+    use rune_objc::foundation::NSArray;
+    use rune_objc::{AnyObject, BOOL, NO, NSPoint, NSRect, NSString, Retained, class, from_objc_bool, msg_send};
     use rune::*;
     use crate::macos_support::{can_post_events, drag_pasteboard, on_main, release_real_button, wait, warp};
 
@@ -77,10 +77,11 @@ mod mac {
         // SAFETY: invoked on the AppKit main thread (`on_main`); queries live `NSWindow` properties.
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let windows: Retained<NSArray<AnyObject>> = msg_send![app, windows];
-            windows.iter().find(|w| { let n: isize = msg_send![&**w, windowNumber]; n == number as isize }).map(|w| {
-                let key: Bool = msg_send![&*w, isKeyWindow];
-                (msg_send![&*w, level], msg_send![&*w, styleMask], key.as_bool(), msg_send![&*w, frame])
+            let windows_raw: *mut NSArray = msg_send![app, windows];
+            let windows = Retained::retain_raw(windows_raw).expect("NSApplication.windows returned NULL");
+            windows.to_vec().into_iter().find(|w| { let n: isize = msg_send![w, windowNumber]; n == number as isize }).map(|w| {
+                let key: BOOL = msg_send![&w, isKeyWindow];
+                (msg_send![&w, level], msg_send![&w, styleMask], from_objc_bool(key), msg_send![&w, frame])
             })
         }
     }
@@ -88,8 +89,10 @@ mod mac {
     fn primary_height() -> f64 {
         // SAFETY: called on the AppKit main thread; queries `NSScreen.screens` and the first screen's `frame`.
         unsafe {
-            let screens: Retained<NSArray<AnyObject>> = msg_send![class!(NSScreen), screens];
-            let frame: NSRect = msg_send![&*screens.iter().next().expect("a screen"), frame];
+            let screens_raw: *mut NSArray = msg_send![class!(NSScreen), screens];
+            let screens = Retained::retain_raw(screens_raw).expect("NSScreen.screens returned NULL");
+            let first = screens.object_at_index(0).expect("a screen");
+            let frame: NSRect = msg_send![&first, frame];
             frame.size.height
         }
     }
@@ -107,7 +110,7 @@ mod mac {
                 let at = NSPoint::new(x - frame.origin.x, flipped - y - frame.origin.y);
                 let event: *mut AnyObject = msg_send![class!(NSEvent), mouseEventWithType: kind, location: at, modifierFlags: 0usize,
                     timestamp: now, windowNumber: number as isize, context: std::ptr::null_mut::<AnyObject>(), eventNumber: 0isize, clickCount: 1isize, pressure: 1.0f32];
-                let _: () = msg_send![app, postEvent: event, atStart: Bool::NO];
+                let _: () = msg_send![app, postEvent: event, atStart: NO];
             }
         }
     }
@@ -126,14 +129,14 @@ mod mac {
             let mut out = Vec::new();
             for i in 0..count {
                 let info: *mut AnyObject = msg_send![array, objectAtIndex: i];
-                let layer: *mut AnyObject = msg_send![info, objectForKey: &*key("kCGWindowLayer")];
+                let layer: *mut AnyObject = msg_send![info, objectForKey: key("kCGWindowLayer").as_objc_ptr()];
                 if layer.is_null() { continue; }
                 let layer: i32 = msg_send![layer, intValue];
                 if layer != level { continue; }
-                let bounds: *mut AnyObject = msg_send![info, objectForKey: &*key("kCGWindowBounds")];
+                let bounds: *mut AnyObject = msg_send![info, objectForKey: key("kCGWindowBounds").as_objc_ptr()];
                 if bounds.is_null() { continue; }
                 let get = |k: &str| -> f64 {
-                    let n: *mut AnyObject = msg_send![bounds, objectForKey: &*key(k)];
+                    let n: *mut AnyObject = msg_send![bounds, objectForKey: key(k).as_objc_ptr()];
                     if n.is_null() { f64::NAN } else { msg_send![n, doubleValue] }
                 };
                 out.push([get("X"), get("Y"), get("Width"), get("Height")]);
