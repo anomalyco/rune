@@ -1,8 +1,10 @@
+#[cfg(test)]
+use crate::Cx;
 use crate::runtime::RuntimeCore;
 pub(crate) use rune_el::runtime::cx::viewport::*;
 
 impl RuntimeCore {
-    /// Current resolved [`ViewportMetrics`] in view points (divided by [`Cx::zoom`]).
+    /// Current resolved [`ViewportMetrics`] in view points (divided by [`Cx::zoom`](crate::Cx::zoom)).
     #[inline]
     pub(in crate::runtime) fn cx_viewport_metrics(&self) -> ViewportMetrics {
         self.host.viewport_state.resolve(
@@ -13,7 +15,7 @@ impl RuntimeCore {
         )
     }
 
-    /// Whether the view has read [`Cx::keyboard_inset`] or [`Cx::visible_viewport`], signaling
+    /// Whether the view has read [`Cx::keyboard_inset`](crate::Cx::keyboard_inset) or [`Cx::visible_viewport`](crate::Cx::visible_viewport), signaling
     /// that the app manages keyboard-aware layout itself rather than relying on whole-canvas shift.
     #[cfg(any(target_arch = "wasm32", test))]
     #[inline]
@@ -22,8 +24,8 @@ impl RuntimeCore {
     }
 
     /// Overrides the visible unoccluded viewport rect `[x, y, width, height]` in logical window
-    /// points reported by [`Cx::visible_viewport`]. Passing `None` restores the automatic
-    /// derivation from host visual viewport / [`Cx::keyboard_inset`] / [`Cx::window_size`].
+    /// points reported by [`Cx::visible_viewport`](crate::Cx::visible_viewport). Passing `None` restores the automatic
+    /// derivation from host visual viewport / [`Cx::keyboard_inset`](crate::Cx::keyboard_inset) / [`Cx::window_size`](crate::Cx::window_size).
     pub fn set_visible_viewport(&mut self, rect: Option<[f32; 4]>) {
         if self.host.viewport_state.set_visible(rect) {
             if self.commit.window_size_read().both() {
@@ -35,8 +37,8 @@ impl RuntimeCore {
     }
 
     /// Overrides the stable pre-keyboard layout viewport size `(width, height)` in logical window
-    /// points reported by [`Cx::unoccluded_viewport_size`]. Passing `None` falls back to
-    /// [`Cx::window_size`].
+    /// points reported by [`Cx::unoccluded_viewport_size`](crate::Cx::unoccluded_viewport_size). Passing `None` falls back to
+    /// [`Cx::window_size`](crate::Cx::window_size).
     pub fn set_unoccluded_viewport_size(&mut self, size: Option<(f32, f32)>) {
         if self.host.viewport_state.set_unoccluded(size) && self.commit.window_size_read().both() {
             self.commit.dirty = true;
@@ -44,7 +46,7 @@ impl RuntimeCore {
     }
 
     /// Sets whether the host currently shrank the root layout surface for the software keyboard,
-    /// reported by [`Cx::keyboard_resizes_viewport`].
+    /// reported by [`Cx::keyboard_resizes_viewport`](crate::Cx::keyboard_resizes_viewport).
     pub fn set_keyboard_resizes_viewport(&mut self, resizes: bool) {
         if self.host.viewport_state.set_keyboard_resizes(resizes) && self.commit.window_size_read().both() {
             self.commit.dirty = true;
