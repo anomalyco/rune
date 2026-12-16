@@ -308,4 +308,78 @@ fn sweep_stale_staging_dirs_only_removes_expired_directories() {
     assert!(!sub.exists());
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn folder_promise_runs_writer_once_and_deep_copies_to_second_destination() {
+    let dir = temp_test_dir("folder-copy");
+    let first = dir.join("photos");
+    let second = dir.join("photos-copy");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+
+    let promise = PromisedFile::new("photos", move |dest| {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        std::fs::create_dir_all(dest.join("nested"))?;
+        std::fs::write(dest.join("root.txt"), b"top")?;
+        std::fs::write(dest.join("nested").join("leaf.txt"), b"deep")?;
+        std::fs::create_dir(dest.join("empty"))
+    })
+    .mime(PromisedFile::FOLDER_MIME);
+    assert_eq!(promise.mime_type(), Some("inode/directory"));
+
+    promise.fulfill_to(&first).expect("first folder fulfill");
+    promise.fulfill_to(&first).expect("same-dest folder fulfill");
+    promise.fulfill_to(&second).expect("second folder fulfill");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(second.join("root.txt")).unwrap(), b"top");
+    assert_eq!(std::fs::read(second.join("nested").join("leaf.txt")).unwrap(), b"deep");
+    assert!(second.join("empty").is_dir());
+
+    #[cfg(unix)]
+    {
+        let link_src = dir.join("with-link");
+        let link_dst = dir.join("with-link-copy");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let linked = PromisedFile::new("with-link", move |dest| {
+            std::fs::create_dir(dest)?;
+            std::os::unix::fs::symlink(&outside, dest.join("escape.txt"))
+        })
+        .mime(PromisedFile::FOLDER_MIME);
+        linked.fulfill_to(&link_src).expect("initial fulfill");
+        let err = linked.fulfill_to(&link_dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!link_dst.join("escape.txt").exists());
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stage_promises_removes_partial_directory_from_failed_folder_writer() {
+    let dir = temp_test_dir("folder-partial");
+    let promises = vec![
+        PromisedFile::new("good", |dest| {
+            std::fs::create_dir(dest)?;
+            std::fs::write(dest.join("ok.txt"), b"ok")
+        })
+        .mime(PromisedFile::FOLDER_MIME),
+        PromisedFile::new("broken", |dest| {
+            std::fs::create_dir_all(dest.join("sub"))?;
+            std::fs::write(dest.join("sub").join("half.bin"), b"part")?;
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))
+        })
+        .mime(PromisedFile::FOLDER_MIME),
+    ];
+
+    let staged = super::promise::stage_promises_in(&dir, &promises);
+    assert_eq!(staged, [dir.join("good")]);
+    assert_eq!(std::fs::read(dir.join("good").join("ok.txt")).unwrap(), b"ok");
+    assert!(
+        std::fs::symlink_metadata(dir.join("broken")).is_err(),
+        "partial directory from failed writer must be removed"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
 

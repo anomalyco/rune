@@ -114,6 +114,20 @@ impl PartialEq for PromisedFile {
 }
 
 impl PromisedFile {
+    /// MIME type hint marking a promised entry as a folder (`"inode/directory"`).
+    ///
+    /// Pass this to [`PromisedFile::mime`] when the writer closure creates a directory at the
+    /// destination path so macOS advertises `public.folder` on `NSFilePromiseProvider` instead of
+    /// a `public.data`-conforming dynamic UTI.
+    ///
+    /// ```
+    /// # use rune_transfer::PromisedFile;
+    /// let folder = PromisedFile::new("photos", |dest| std::fs::create_dir(dest))
+    ///     .mime(PromisedFile::FOLDER_MIME);
+    /// assert_eq!(folder.mime_type(), Some(PromisedFile::FOLDER_MIME));
+    /// ```
+    pub const FOLDER_MIME: &str = "inode/directory";
+
     /// Promises a file named `name` (sanitized to a safe leaf filename) whose contents are written
     /// to the destination path supplied to `write` when the user drops the drag.
     #[inline]
@@ -193,7 +207,7 @@ impl PromisedFile {
 
     /// Fulfills this promise into `dest` at most once. Concurrent callers wait for the first
     /// execution to finish and reuse its outcome; if already written to a different path, copies
-    /// from the previously written file rather than re-invoking the writer.
+    /// from the previously written file or directory rather than re-invoking the writer.
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub fn fulfill_to(&self, dest: &Path) -> io::Result<()> {
         let (write, on_error) = {
@@ -209,7 +223,11 @@ impl PromisedFile {
                         }
                         let prev = prev.clone();
                         drop(guard);
-                        std::fs::copy(&prev, dest)?;
+                        if std::fs::symlink_metadata(&prev)?.is_dir() {
+                            copy_dir_no_symlinks(&prev, dest)?;
+                        } else {
+                            std::fs::copy(&prev, dest)?;
+                        }
                         return Ok(());
                     }
                     PromiseSlot::Failed(kind, msg) => {
@@ -249,6 +267,36 @@ impl PromisedFile {
         drop(guard);
         result
     }
+}
+
+/// Recursively copies a directory tree from `src` into `dest`, rejecting symlinks and other
+/// non-regular entries so a promised folder copy never escapes or dereferences links.
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn copy_dir_no_symlinks(src: &Path, dest: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to copy symlink inside promised directory",
+            ));
+        }
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_no_symlinks(&from, &to)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&from, &to)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to copy non-regular entry inside promised directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Returns collision-free leaf filenames matching `promises` order.
@@ -315,7 +363,8 @@ pub fn sweep_stale_staging_dirs_in(
 }
 
 /// Fulfills each promise in `promises` into collision-free sanitized paths inside `dir`, removing
-/// any partial file left by a failing writer. Returns the successfully written paths in order.
+/// any partial file or directory left by a failing writer. Returns the successfully written paths
+/// in order.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn stage_promises_in(dir: &Path, promises: &[PromisedFile]) -> Vec<PathBuf> {
@@ -326,7 +375,11 @@ pub fn stage_promises_in(dir: &Path, promises: &[PromisedFile]) -> Vec<PathBuf> 
         match promise.fulfill_to(&dest) {
             Ok(()) => written.push(dest),
             Err(_) => {
-                std::fs::remove_file(&dest).ok();
+                if std::fs::remove_file(&dest).is_err()
+                    && std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir())
+                {
+                    std::fs::remove_dir_all(&dest).ok();
+                }
             }
         }
     }
