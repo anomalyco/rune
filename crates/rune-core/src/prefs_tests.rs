@@ -663,6 +663,32 @@ fn prefs_value_conversions_cover_tuples_slices_maps_and_reject_non_finite() {
 }
 
 #[test]
+fn prefs_nested_maps_use_last_duplicate_key_before_decoding() {
+    let raw = rune_json::parse_owned(r#"{"a":"old","a":2,"b":9}"#).unwrap();
+    let btree = BTreeMap::<String, u8>::from_prefs_value(&raw).unwrap();
+    assert_eq!(btree.len(), 2);
+    assert_eq!(btree.get("a"), Some(&2));
+    assert_eq!(btree.get("b"), Some(&9));
+
+    let hash = std::collections::HashMap::<String, u8>::from_prefs_value(&raw).unwrap();
+    assert_eq!(hash.len(), 2);
+    assert_eq!(hash.get("a"), Some(&2));
+    assert_eq!(hash.get("b"), Some(&9));
+
+    let bad_last = rune_json::parse_owned(r#"{"a":2,"a":"bad"}"#).unwrap();
+    assert_eq!(BTreeMap::<String, u8>::from_prefs_value(&bad_last), None);
+    assert_eq!(std::collections::HashMap::<String, u8>::from_prefs_value(&bad_last), None);
+
+    let store = MemStore::default();
+    store.put(&store::key("dup"), r#"{"labels":{"a":"old","a":2}}"#);
+    let prefs = store.open("dup");
+    assert_eq!(
+        prefs.get::<BTreeMap<String, u8>>("labels"),
+        Some(BTreeMap::from([(String::from("a"), 2)])),
+    );
+}
+
+#[test]
 fn prefs_cross_threads() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Prefs>();

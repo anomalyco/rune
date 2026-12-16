@@ -325,12 +325,20 @@ impl<K: AsRef<str>, V: ToPrefsValue> ToPrefsValue for BTreeMap<K, V> {
     }
 }
 
+fn dedup_object_entries(entries: &[(String, Value)]) -> BTreeMap<&str, &Value> {
+    let mut last = BTreeMap::new();
+    for (k, v) in entries {
+        last.insert(k.as_str(), v);
+    }
+    last
+}
+
 impl<V: FromPrefsValue> FromPrefsValue for BTreeMap<String, V> {
     fn from_prefs_value(value: &Value) -> Option<Self> {
         let entries = value.as_object()?;
         let mut out = BTreeMap::new();
-        for (k, v) in entries {
-            out.insert(k.clone(), V::from_prefs_value(v)?);
+        for (k, v) in dedup_object_entries(entries) {
+            out.insert(k.to_owned(), V::from_prefs_value(v)?);
         }
         Some(out)
     }
@@ -350,9 +358,10 @@ impl<K: AsRef<str>, V: ToPrefsValue, S> ToPrefsValue for HashMap<K, V, S> {
 impl<V: FromPrefsValue, S: BuildHasher + Default> FromPrefsValue for HashMap<String, V, S> {
     fn from_prefs_value(value: &Value) -> Option<Self> {
         let entries = value.as_object()?;
-        let mut out = HashMap::with_capacity_and_hasher(entries.len(), S::default());
-        for (k, v) in entries {
-            out.insert(k.clone(), V::from_prefs_value(v)?);
+        let deduped = dedup_object_entries(entries);
+        let mut out = HashMap::with_capacity_and_hasher(deduped.len(), S::default());
+        for (k, v) in deduped {
+            out.insert(k.to_owned(), V::from_prefs_value(v)?);
         }
         Some(out)
     }
@@ -401,9 +410,8 @@ impl_prefs_tuple!(6, 0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5);
 /// Parses a JSON object string into a sorted map (last matching key wins). Returns `None` when
 /// `text` is invalid JSON or its root is not an object.
 pub(super) fn parse_map_str(text: &str) -> Option<BTreeMap<String, Value>> {
-    let Value::Object(entries) = rune_json::parse_owned(text).ok()? else {
-        return None;
-    };
+    let mut root = rune_json::parse_owned(text).ok()?;
+    let entries = std::mem::take(root.as_object_mut()?);
     let mut map = BTreeMap::new();
     for (k, v) in entries {
         map.insert(k, v);

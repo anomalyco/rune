@@ -118,6 +118,22 @@ fn theme_err(args: std::fmt::Arguments<'_>) -> String {
 }
 
 #[cfg(feature = "json")]
+fn collect_last_wins<'a, V>(
+    len: usize,
+    iter: impl IntoIterator<Item = (&'a str, Option<V>)>,
+) -> HashMap<&'a str, V> {
+    let mut map = HashMap::with_capacity_and_hasher(len, Default::default());
+    for (k, opt_v) in iter {
+        if let Some(v) = opt_v {
+            map.insert(k, v);
+        } else {
+            map.remove(k);
+        }
+    }
+    map
+}
+
+#[cfg(feature = "json")]
 fn build_theme<'a, P, T, N>(
     name: Option<&'a str>,
     blend_mode: Option<&'a str>,
@@ -132,19 +148,10 @@ where
     T: IntoIterator<Item = (&'a str, Option<&'a str>)>,
     N: IntoIterator<Item = (&'a str, Option<f64>)>,
 {
-    let (palette_len, palette_strs) = if let Some((len, iter)) = palette {
-        let mut map = HashMap::with_capacity_and_hasher(len, Default::default());
-        for (k, opt_s) in iter {
-            if let Some(s) = opt_s {
-                map.insert(k, s);
-            } else {
-                map.remove(k);
-            }
-        }
-        (map.len(), map)
-    } else {
-        (0, HashMap::default())
-    };
+    let palette_strs =
+        palette.map_or_else(HashMap::default, |(len, iter)| collect_last_wins(len, iter));
+    let (tokens_len, tokens_iter) = tokens;
+    let token_strs = collect_last_wins(tokens_len, tokens_iter);
     let resolve = |val: &str| -> Result<Color, String> {
         if let Some(c) = hex(val) {
             return Ok(c);
@@ -155,15 +162,14 @@ where
             .ok_or_else(|| theme_err(format_args!("theme: unknown colour {val:?}")))?;
         hex(p).ok_or_else(|| theme_err(format_args!("theme: bad hex {p:?} for {val:?}")))
     };
-    let (tokens_len, tokens_iter) = tokens;
-    let mut colors = HashMap::with_capacity_and_hasher(tokens_len + palette_len, Default::default());
+    let mut colors =
+        HashMap::with_capacity_and_hasher(token_strs.len() + palette_strs.len(), Default::default());
     for (&k, &s) in &palette_strs {
         if let Some(c) = hex(s) {
             colors.insert(k.to_owned(), c);
         }
     }
-    for (k, opt_s) in tokens_iter {
-        let Some(s) = opt_s else { continue };
+    for (k, s) in token_strs {
         colors.insert(
             k.to_owned(),
             resolve(s).map_err(|mut e| {
@@ -180,11 +186,10 @@ where
         None
     };
     let numbers = if let Some((len, iter)) = numbers {
-        let mut map = HashMap::with_capacity_and_hasher(len, Default::default());
-        for (k, opt_f) in iter {
-            if let Some(f) = opt_f {
-                map.insert(k.to_owned(), f as f32);
-            }
+        let deduped = collect_last_wins(len, iter);
+        let mut map = HashMap::with_capacity_and_hasher(deduped.len(), Default::default());
+        for (k, f) in deduped {
+            map.insert(k.to_owned(), f as f32);
         }
         map
     } else {
@@ -335,5 +340,36 @@ mod tests {
         assert_eq!(from_str.num("radius"), from_val.num("radius"));
         assert_eq!(from_str.authored("bad"), None);
         assert!(Theme::from_json(src, false).is_err());
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn duplicate_keys_keep_last_entry_before_validation() {
+        let src = r##"{
+            "palette": { "base": "#111111", "kept": "#333333", "kept": 0 },
+            "dark": {
+                "bg": "missing",
+                "bg": "#ffffff",
+                "base": "#222222",
+                "base": 12,
+                "overridden": "missing",
+                "overridden": 99,
+                "cleared": "#444444",
+                "cleared": null
+            },
+            "numbers": { "radius": "bad", "radius": 12, "dropped": 4, "dropped": "nope" }
+        }"##;
+        let from_str = Theme::from_json(src, true).expect("last valid duplicate wins");
+        let parsed = rune_json::parse_owned(src).expect("parse owned");
+        let from_val = Theme::from_value(&parsed, true).expect("last valid duplicate wins");
+        for theme in [&from_str, &from_val] {
+            assert_eq!(theme.authored("bg"), hex("#ffffff"));
+            assert_eq!(theme.authored("base"), hex("#111111"));
+            assert_eq!(theme.authored("kept"), None);
+            assert_eq!(theme.authored("overridden"), None);
+            assert_eq!(theme.authored("cleared"), None);
+            assert_eq!(theme.num("radius"), 12.0);
+            assert_eq!(theme.numbers.get("dropped"), None);
+        }
     }
 }
