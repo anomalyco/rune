@@ -53,6 +53,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Set by `DragPayload::new` (and `DragPayload::tagged`).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub static USED_APP_DRAG: AtomicBool = AtomicBool::new(false);
+/// Set by `El::text_gradient` and `El::set_text_gradient` for non-empty text gradients.
+#[doc(hidden)] pub static USED_TEXT_GRADIENT: AtomicBool = AtomicBool::new(false);
+/// Set by `Tx::capture_subtree`, `Tx::capture_subtree_erased`, `CpuPainter::capture_subtree`,
+/// `Renderer::capture_subtree_pixels`, and `Runtime::capture_subtree_pixels`.
+#[doc(hidden)] pub static USED_SUBTREE_CAPTURE: AtomicBool = AtomicBool::new(false);
 
 /// Marks the text-editing subsystem used and preserves immediate `LAYER_EFFECTS_HOOK`
 /// registration (matching `register_edit_cold`).
@@ -183,6 +188,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
     USED_APP_DRAG.store(true, Ordering::Relaxed);
 }
 
+/// Marks per-glyph linear text-gradient shading used.
+#[inline(always)]
+#[doc(hidden)] pub fn mark_text_gradient() {
+    USED_TEXT_GRADIENT.store(true, Ordering::Release);
+}
+
+/// Marks isolated element-subtree capture and readback used.
+#[inline(always)]
+#[doc(hidden)] pub fn mark_subtree_capture() {
+    USED_SUBTREE_CAPTURE.store(true, Ordering::Release);
+}
+
 /// Whether selection hooks are needed (directly or transitively through `text-edit`).
 #[inline(always)]
 #[doc(hidden)] pub fn selection_used() -> bool {
@@ -242,4 +259,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[inline(always)]
 #[doc(hidden)] pub fn app_drag_used() -> bool {
     USED_APP_DRAG.load(Ordering::Relaxed)
+}
+
+/// Whether any non-empty text gradient has been applied in this process.
+#[inline(always)]
+#[doc(hidden)] pub fn text_gradient_used() -> bool {
+    USED_TEXT_GRADIENT.load(Ordering::Acquire)
+}
+
+/// Whether any isolated subtree capture entry point has been called in this process.
+#[inline(always)]
+#[doc(hidden)] pub fn subtree_capture_used() -> bool {
+    USED_SUBTREE_CAPTURE.load(Ordering::Acquire)
 }

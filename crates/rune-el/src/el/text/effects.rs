@@ -208,9 +208,9 @@ impl El {
         if let Some(t) = &mut self.text {
             let next = gradient.filter(|g| !g.is_empty()).map(Box::new);
             if next.is_some() {
-                if t.cold.text_gradient != next {
-                    t.cold.text_gradient = next;
-                }
+                // Latch before storing so Thin LTO strips gradient glyph shading when unused.
+                crate::el::used::mark_text_gradient();
+                if t.cold.text_gradient != next { t.cold.text_gradient = next; }
             } else if let Some(rare) = t
                 .cold
                 .get_mut_if_some()

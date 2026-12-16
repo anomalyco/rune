@@ -57,10 +57,10 @@ impl Tx {
         key: impl Into<String>,
         on_result: impl FnOnce(&mut S, Result<crate::Pixels, String>, &mut Tx) + 'static,
     ) {
+        // Latch before enqueueing so Thin LTO strips subtree readback when unused.
+        crate::el::used::mark_subtree_capture();
         let cb: SubtreeCaptureFn = Box::new(move |states, result, tx| {
-            if let Some(s) = states.cast::<S>() {
-                on_result(s, result, tx);
-            }
+            if let Some(s) = states.cast::<S>() { on_result(s, result, tx); }
         });
         self.cold_mut().subtree_captures.push(SubtreeCaptureRequest {
             key: key.into(),
@@ -79,6 +79,7 @@ impl Tx {
         key: impl Into<String>,
         on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<crate::Pixels, String>, &mut Tx) + 'static,
     ) {
+        crate::el::used::mark_subtree_capture();
         let cb: SubtreeCaptureFn = Box::new(move |states, result, tx| {
             on_result(crate::states::StateAccess::new(states), result, tx);
         });
