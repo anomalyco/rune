@@ -387,6 +387,18 @@ impl RuntimeCore {
 
     /// Steps the selection's phase and carries out what it asks for.
     pub(in crate::runtime) fn select_step(&mut self, event: phase::Event<'_>) {
+        // Plain tap / click release with no active selection, edge scroll, pending virtual caret
+        // seek, or frozen text snapshot is a no-op outside sticky caret metadata.
+        if matches!(event, phase::Event::Release)
+            && matches!(self.edit.selectable.phase, phase::Phase::Empty)
+            && self.edit.selectable.edge.is_idle()
+            && !self.edit.selectable.pending_move.is_seeking()
+            && self.edit.selectable.frozen_texts.is_empty()
+        {
+            self.edit.selectable.goal_x = None;
+            self.edit.selectable.affinity = crate::text::Affinity::Downstream;
+            return;
+        }
         // Only the held press's own drag keeps the list scrolling at its edge.
         if !matches!(event, phase::Event::Drag { .. }) { self.edit.stop_edge_scroll(); }
         self.edit.selectable.goal_x = None;

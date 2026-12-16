@@ -93,6 +93,8 @@ pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::PointerTarget;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(crate) use input::{InputWarmupScratch, WarmupStage};
 mod interaction;
 mod key_index;
 pub(crate) mod layout_read;

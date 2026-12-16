@@ -3,6 +3,8 @@ use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use rune_window::keyboard::ModifiersState;
 
 mod dom;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod warmup;
 mod window;
 
 #[wasm_bindgen(module = "/src/platform/web/bridge.js")]
@@ -160,6 +162,8 @@ pub(super) struct Bridge {
     media_keys: bool, autoscroll: bool, pub(super) preserve_host_focus: bool, rune_focused: bool,
     pub(super) click_through: web_math::click_through::ClickThroughSync,
     pub(super) touch_selection: web_math::touch_selection::WebTouchSelectionState,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    warmup_waiter: Option<web_math::input_warmup::WaiterId>,
 }
 
 /// Consumes the raw browser `WheelEvent` metadata queued in `bridge.js` whose logical
@@ -250,11 +254,22 @@ impl Bridge {
             announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
-            touch_selection: Default::default() }
+            touch_selection: Default::default(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            warmup_waiter: None }
     }
 
-    /// The first frame is on screen: a page swaps its static export for the live mirror.
-    pub(super) fn presented(&self) { presented_js(&self.handle); }
+    /// The first frame is on screen: a page swaps its static export for the live mirror, and
+    /// schedules one-shot idle warmup of the touch/press input path while any bridge stays live.
+    pub(super) fn presented(&mut self, shared: &Arc<crate::app::SharedCore>) {
+        presented_js(&self.handle);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if self.warmup_waiter.is_none() {
+            self.warmup_waiter = warmup::register_presented(shared.clone());
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let _ = shared;
+    }
 
     /// Opens `show` as the page's own menu, its top-left at its window point.
     pub(super) fn show_menu(&self, show: &crate::popup_menu::Show, dark: bool) {
@@ -273,8 +288,17 @@ impl Bridge {
         if self.preserve_host_focus && self.rune_focused != focused { self.rune_focused = focused; sync_rune_focus(&self.handle, focused); }
     }
 }
+pub(super) fn shutdown_warmup() {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    warmup::shutdown();
+}
+
 impl Drop for Bridge {
     fn drop(&mut self) {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if let Some(waiter) = self.warmup_waiter.take() {
+            warmup::unregister(waiter);
+        }
         self.dispose_viewport.call0(&JsValue::NULL).ok();
         destroy(&self.handle);
     }
