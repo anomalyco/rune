@@ -9,6 +9,16 @@ use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeInfo}
 
 use super::connection::XConnection;
 
+/// Maximum X11 DPI scale factor accepted from RandR, Xft/XSettings, or `WINIT_X11_SCALE_FACTOR`.
+pub(crate) const MAX_X11_SCALE_FACTOR: f64 = 20.0;
+
+/// Returns `true` if `scale` is a valid positive, finite, normal scale factor within
+/// [`MAX_X11_SCALE_FACTOR`].
+#[inline]
+pub(crate) fn is_valid_x11_scale_factor(scale: f64) -> bool {
+    validate_scale_factor(scale) && scale <= MAX_X11_SCALE_FACTOR
+}
+
 /// Computes a quantized 1/12th-step scale factor from physical pixel and millimeter extents.
 pub(crate) fn calc_dpi_factor(
     (width_px, height_px): (u32, u32),
@@ -20,7 +30,7 @@ pub(crate) fn calc_dpi_factor(
     let ppmm =
         ((f64::from(width_px) * f64::from(height_px)) / (width_mm as f64 * height_mm as f64)).sqrt();
     let dpi_factor = ((ppmm * (12.0 * 25.4 / 96.0)).round() / 12.0).max(1.0);
-    if validate_scale_factor(dpi_factor) && dpi_factor <= 20.0 {
+    if is_valid_x11_scale_factor(dpi_factor) {
         dpi_factor
     } else {
         1.0
@@ -61,14 +71,14 @@ impl XConnection {
                 return calc_dpi_factor(px, mm);
             }
             if let Ok(val) = f64::from_str(trimmed) {
-                if validate_scale_factor(val) {
+                if is_valid_x11_scale_factor(val) {
                     return val;
                 }
             }
         }
         if let Some(dpi) = self.get_xft_dpi() {
             let scale = dpi / 96.0;
-            if validate_scale_factor(scale) {
+            if is_valid_x11_scale_factor(scale) {
                 return scale;
             }
         }
@@ -124,8 +134,8 @@ impl XConnection {
                 let sz = m.size();
                 x >= pos.x
                     && y >= pos.y
-                    && x < pos.x.saturating_add(sz.width as i32)
-                    && y < pos.y.saturating_add(sz.height as i32)
+                    && x < pos.x.saturating_add(i32::try_from(sz.width).unwrap_or(i32::MAX))
+                    && y < pos.y.saturating_add(i32::try_from(sz.height).unwrap_or(i32::MAX))
             })
             .cloned()
             .or_else(|| self.primary_monitor())
