@@ -9,7 +9,6 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use zeroize::Zeroize;
 #[cfg(feature = "json")]
 use zeroize::Zeroizing;
 

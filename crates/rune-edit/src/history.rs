@@ -6,6 +6,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 
+use rune_core::wipe::wipe_bytes;
+
 use super::*;
 use crate::display_map::{TransformShift, join_transform_shifts, normalize_transform_shifts};
 
@@ -114,7 +116,7 @@ impl std::ops::Deref for RangedBytes {
 impl Drop for RangedBytes {
     fn drop(&mut self) {
         if let Self::Inline { len, buf } = self {
-            buf.zeroize();
+            wipe_bytes(buf);
             *len = 0;
         }
     }
