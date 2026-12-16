@@ -129,7 +129,7 @@ pub fn events(vals: &[Option<V>], tune: &Tune, weight: &dyn Fn(usize) -> f32) ->
             out.push(Event { kind: "changes-twice", k: a2, span: (a1 - 1, b2), size: first + second });
         }
     }
-    out.sort_by_key(|e| e.k);
+    rune_core::sort::sort_by_u64_key_stable(&mut out, |e| e.k as u64);
     out
 }
 

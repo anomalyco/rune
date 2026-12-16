@@ -130,7 +130,7 @@ pub fn regions(rec: &Recording, loops: &HashSet<usize>, found: &[Finding]) -> Ve
     let input_in = |a: usize, b: usize| rec.inputs.iter().any(|x| x.0 >= a && x.0 <= b);
     let mut guards: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
     let mut keys: Vec<(&'static str, usize)> = hits.keys().copied().collect();
-    keys.sort_unstable_by_key(|k| (k.1, k.0));
+    rune_core::sort::small_sort_unstable_by(&mut keys, |a, b| (a.1, a.0) < (b.1, b.0));
     let mut out = Vec::new();
     for key in keys {
         let (kind, k) = key;
@@ -150,7 +150,7 @@ pub fn regions(rec: &Recording, loops: &HashSet<usize>, found: &[Finding]) -> Ve
         // Connected regions of two cells or more.
         let mut seen: FxHashSet<usize> = FxHashSet::default();
         let mut starts: Vec<usize> = cells.keys().copied().collect();
-        starts.sort_unstable();
+        rune_core::sort::sort_usize(&mut starts);
         for s in starts {
             if !seen.insert(s) { continue; }
             let mut region = vec![s];

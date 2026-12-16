@@ -91,7 +91,7 @@ pub fn cleanup_stale_generations(staging_dir: &Path, keep_latest: usize) -> usiz
     if gens.len() <= keep_latest {
         return 0;
     }
-    gens.sort_by_key(|(generation, _)| *generation);
+    rune_core::sort::sort_by_u64_key_stable(&mut gens, |(generation, _)| *generation);
     let remove_count = gens.len() - keep_latest;
     let mut removed = 0usize;
     for (_, path) in gens.into_iter().take(remove_count) {

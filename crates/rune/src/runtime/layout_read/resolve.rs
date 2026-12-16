@@ -634,9 +634,7 @@ fn settle_retention_entries<V: Clone>(
             .collect();
         if cold.len() > cap {
             let excess = cold.len() - cap;
-            cold.select_nth_unstable_by(excess - 1, |a, b| {
-                a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-            });
+            rune_core::sort::small_sort_unstable_by(&mut cold, |a, b| a < b);
             for (_, k) in cold.into_iter().take(excess) {
                 drop_keys.push(k);
             }

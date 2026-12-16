@@ -132,7 +132,9 @@ pub(super) fn frame_leaves(rec: &Recording, k: usize) -> Vec<(usize, [f32; 4], f
             Some((i, r, area(&r)))
         })
         .collect();
-    leaves.sort_unstable_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
+    rune_core::sort::small_sort_unstable_by(&mut leaves, |a, b| {
+        (rune_core::sort::f32_sort_key(a.1[1]), a.0) < (rune_core::sort::f32_sort_key(b.1[1]), b.0)
+    });
     leaves
 }
 
@@ -226,7 +228,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
         }
     }
     let mut rest: Vec<_> = active.into_iter().collect();
-    rest.sort_unstable_by_key(|&(pair, ep)| (ep.0, pair));
+    rune_core::sort::small_sort_unstable_by(&mut rest, |a, b| (a.1.0, a.0) < (b.1.0, b.0));
     for (pair, ep) in rest {
         emit(out, pair, ep);
     }

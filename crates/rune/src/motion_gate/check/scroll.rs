@@ -83,7 +83,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
         }
     }
     let mut paths: Vec<&str> = by_path.keys().copied().collect();
-    paths.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut paths, |a, b| a < b);
 
     for path in paths {
         let samples = &by_path[path];
@@ -507,7 +507,7 @@ pub(super) fn fold_header_overlap(rec: &Recording, out: &mut Vec<Finding>) {
         }
     }
     let mut ordered: Vec<_> = hits.into_iter().collect();
-    ordered.sort_unstable_by_key(|&((h, b), (frame, _, _))| (frame, h, b));
+    rune_core::sort::small_sort_unstable_by(&mut ordered, |a, b| (a.1.0, a.0) < (b.1.0, b.0));
     for ((_, b), (frame, detail, extra)) in ordered {
         let detail = if extra > 0 {
             format!("{detail} (and {extra} later frames)")

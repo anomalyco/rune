@@ -551,7 +551,7 @@ impl SplitLoader {
             return Effects::none();
         }
         // Sort chunk names so multi-chunk expiry order is deterministic regardless of hash seed.
-        expired.sort();
+        rune_core::sort::small_sort_unstable_by(&mut expired, |a, b| a < b);
 
         let mut effects = Effects::none();
         for chunk in expired {

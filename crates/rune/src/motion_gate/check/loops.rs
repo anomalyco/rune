@@ -96,10 +96,14 @@ pub(super) fn jumps(rec: &Recording, out: &mut Vec<Finding>) {
         let moving: Vec<(usize, usize, f32)> = steps.windows(2).filter(|w| w[0].2 > 0.0 && w[1].2 > 0.0).map(|w| w[1]).collect();
         let mut sorted: Vec<f32> = moving.iter().filter(|s| s.1 == 1).map(|s| s.2).collect();
         if sorted.len() < 4 { continue; }
-        // Only the median is read: an O(n) select, not a full sort. `total_cmp` ties are
-        // bit-identical, so it picks the same value.
+        // Sort via `f32_sort_key` (`f32::total_cmp` order) to share the compact helper instead
+        // of monomorphizing `select_nth_unstable_by`; ties are bit-identical, so `sorted[mid]`
+        // picks the same median.
         let mid = sorted.len() / 2;
-        let usual = *sorted.select_nth_unstable_by(mid, f32::total_cmp).1;
+        rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| {
+            rune_core::sort::f32_sort_key(*a) < rune_core::sort::f32_sort_key(*b)
+        });
+        let usual = sorted[mid];
         let off = |&(_, frames, d): &(usize, usize, f32)| {
             let x = (d - frames as f32 * usual).rem_euclid(1.0);
             x.min(1.0 - x)

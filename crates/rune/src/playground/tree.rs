@@ -58,7 +58,12 @@ impl LiveCore {
                 None => runs.push((None, vec![i])),
             }
         }
-        if depth == 0 { runs.sort_by_key(|(g, _)| g.and_then(|g| first.iter().position(|&f| f == g)).unwrap_or(usize::MAX)); }
+        if depth == 0 {
+            rune_core::sort::sort_by_u64_key_stable(&mut runs, |(g, _)| {
+                g.and_then(|g| first.iter().position(|&f| f == g))
+                    .map_or(u64::MAX, |p| p as u64)
+            });
+        }
         for (group, inside) in runs {
             match group {
                 Some(_) => self.gather(&inside, depth + 1, first, out),
