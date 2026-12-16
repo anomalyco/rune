@@ -60,7 +60,7 @@ struct PendingWait {
 }
 
 /// Event-loop-owned bridge for `--inspect-socket`, stored on [`crate::window::Windows`].
-pub(in crate::window) struct InspectBridge {
+pub(crate) struct InspectBridge {
     /// Declared before `server` so pending waits cancel before `server` shuts down even if a
     /// field drops directly without calling `shutdown()`.
     waits: Vec<PendingWait>,
@@ -78,7 +78,7 @@ pub(in crate::window) struct InspectBridge {
 impl InspectBridge {
     /// Creates a new bridge wrapping a bound [`InspectServer`].
     #[cfg_attr(target_os = "android", allow(dead_code))]
-    pub(in crate::window) fn new(
+    pub(crate) fn new(
         server: InspectServer,
         default_window: Option<String>,
         background_locked: bool,

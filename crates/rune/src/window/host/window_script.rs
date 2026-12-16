@@ -166,9 +166,9 @@ impl super::Host {
         let Some(script) = self.window_script.as_mut() else { return };
         let app = &mut self.app;
         let turn = script.replay(now, |e, last_down, drag_target| {
-            let at = crate::tooling::script_point(app.rt(), e, last_down, drag_target)?;
+            let at = super::tooling_hooks::script_point(app.rt(), e, last_down, drag_target)?;
             let mut handled = false;
-            app.with_driver(&mut |rt, driver| handled = crate::tooling::script_input_at(rt, driver, &e.kind, at, Some(e.t)));
+            app.with_driver(&mut |rt, driver| handled = super::tooling_hooks::script_input_at(rt, driver, &e.kind, at, Some(e.t)));
             Ok((at, handled))
         });
         if !turn.lines.is_empty() {

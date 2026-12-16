@@ -222,7 +222,7 @@ impl WindowHooks {
     /// Runs `on_ready` once per native creation, timed by `perf_warn`.
     pub(in crate::window) fn run_ready(&mut self, handle: &crate::WindowHandle) {
         if let Some(ready) = self.on_ready.as_mut() {
-            crate::tooling::perf_warn::timed("on_ready", || ready(handle));
+            super::tooling_hooks::perf_warn_timed("on_ready", || ready(handle));
         }
     }
 }

@@ -556,7 +556,7 @@ impl Host {
                 Some(key) => native_handle.key() == key,
                 None => window_script::claim_first(),
             };
-            let script = replays.then(|| crate::tooling::read_window_script(&args).map(|events| window_script::WindowScript::new(events, crate::time::now()))).flatten();
+            let script = replays.then(|| super::tooling_hooks::read_window_script(&args).map(|events| window_script::WindowScript::new(events, crate::time::now()))).flatten();
             if replays { println!("rune-script-window {}", native_handle.key()); }
             script
         };
@@ -603,9 +603,9 @@ impl Host {
         let inspect_active = false;
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_background_lock =
-            inspect_active && args.inspect_background && crate::tooling::dev_tooling_enabled();
+            inspect_active && args.inspect_background && super::tooling_hooks::dev_tooling_enabled();
         let virtual_file_dialogs = crate::file_dialog::Presenter::virtual_dialogs_for(
-            crate::tooling::dev_tooling_enabled(),
+            super::tooling_hooks::dev_tooling_enabled(),
             inspect_active,
         );
         let file_dialog = crate::file_dialog::Presenter::new(waker.clone())

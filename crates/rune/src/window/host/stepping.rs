@@ -161,7 +161,7 @@ impl Host {
         }
         self.native_handle.native.ready.store(true, Ordering::Release);
         self.shared.set_window_error(None);
-        crate::tooling::perf_warn::launch::first_frame();
+        super::tooling_hooks::launch_first_frame();
         w.first_frame.notify();
         if w.first_frame.take_ready() { self.ready_owed(); }
         if reveal {

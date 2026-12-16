@@ -28,8 +28,7 @@ use crate::app::dev_state::{
     DESKTOP_MAX_FILE_BYTES, STATE_CONTROL_ENV, STATE_FILE_ENV, decode_desktop_bundle,
     encode_desktop_bundle,
 };
-use crate::app::{App, DevState, RuntimeConfig, Shared};
-use crate::tooling::AppSpec;
+use crate::app::{App, AppSpec, DevState, RuntimeConfig, Shared};
 
 /// Maximum time the control thread or shutdown path waits for the UI thread + writer thread to
 /// flush a snapshot before giving up.

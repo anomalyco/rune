@@ -42,9 +42,9 @@ use crate::runtime::Runtime;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::runtime::{AppDriver, RuntimeCore};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use crate::tooling::Args;
+use crate::app::Args;
 #[cfg(test)]
-use crate::tooling::Chrome;
+use crate::app::Chrome;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::windows::WindowSpec;
 use crate::windows::{AnyWindowSpec, Display};
@@ -357,6 +357,9 @@ pub(crate) use helpers::screen_origin_for;
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use wake::ParkedGpuInfo;
 pub(crate) use wake::{WakeEvent, WakeGate};
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) use host::tooling_hooks;
 
 #[cfg(test)]
 mod dispatch_env_tests;

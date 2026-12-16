@@ -38,6 +38,7 @@ pub(in crate::window) mod render;
 pub(in crate::window) mod shared;
 pub(in crate::window) mod shell_requests;
 pub(in crate::window) mod stepping;
+pub(crate) mod tooling_hooks;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 pub(in crate::window) mod window_script;
 
@@ -219,7 +220,7 @@ pub(crate) struct Host {
     /// Before `win` and `gpu`: fields drop in order, and the trace waits for the window's last
     /// present times.
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    pub(in crate::window) trace: Option<crate::tooling::Trace>,
+    pub(in crate::window) trace: Option<tooling_hooks::TraceHandle>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(in crate::window) trace_start: Option<Instant>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
@@ -508,14 +509,28 @@ impl Host {
             if self.trace.is_some() { return; }
             let Some(l) = self.win.as_ref() else { return };
             let hz = draw::display_hz(l).unwrap_or(60.0);
-            let rt = self.app.rt_mut();
-            let mut trace = crate::tooling::Trace::open_clock(path, rt.viewport, hz, rt.env.scale, "wall");
-            trace.all = self.args.trace_all;
             #[cfg(target_os = "macos")]
-            if let Some(log) = self.present_log.clone() && l.native.present.is_some() {
-                trace.record_presents(log, now);
-            }
-            trace.record_surface(self.meter.shared(), rt.host.app_stats);
+            let present = if l.native.present.is_some() {
+                self.present_log
+                    .clone()
+                    .map(|log| (log as Arc<dyn crate::frame::present_time::Source>, now))
+            } else {
+                None
+            };
+            let rt = self.app.rt_mut();
+            let Some(trace) = tooling_hooks::open_trace(tooling_hooks::TraceOpen {
+                path,
+                size: rt.viewport,
+                fps: hz,
+                scale: rt.env.scale,
+                all: self.args.trace_all,
+                #[cfg(target_os = "macos")]
+                present,
+                surface: self.meter.shared(),
+                app_stats: rt.host.app_stats,
+            }) else {
+                return;
+            };
             self.trace = Some(trace);
             self.trace_start = Some(now);
             rt.scene.store_mut().audit_retargets(true);
@@ -538,8 +553,8 @@ impl Host {
             let target_ms = target.zip(self.trace_start).map(|(target, start)| crate::frame::present_time::ms_since(start, target));
             // A frame count keeps the trace redrawing while idle, as below.
             let continuous = !self.idle || self.args.frames.is_some();
-            let timing = crate::tooling::FrameTiming { target_ms, drawable, continuous, hz };
-            trace.frame_timed_core(
+            let timing = tooling_hooks::TraceFrameTiming { target_ms, drawable, continuous, hz };
+            trace.frame_timed(
                 self.app.rt_mut(),
                 submitted.saturating_duration_since(self.trace_start.unwrap_or(now)).as_secs_f64() * 1000.0,
                 now.elapsed().as_secs_f64() * 1000.0,

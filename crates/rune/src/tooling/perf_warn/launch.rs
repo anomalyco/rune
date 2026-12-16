@@ -24,8 +24,9 @@ struct Launch {
 static LAUNCH: Mutex<Launch> = Mutex::new(Launch { run: None, init: None, view: None, done: false });
 
 /// `App::run` starts a window.
+#[cfg(debug_assertions)]
 #[inline(always)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn run_starts() {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
     {
@@ -77,8 +78,9 @@ impl Drop for FirstView {
 }
 
 /// The first window's first frame is ready.
+#[cfg(debug_assertions)]
 #[inline(always)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn first_frame() {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
     {
