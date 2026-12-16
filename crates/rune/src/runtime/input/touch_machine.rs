@@ -310,7 +310,7 @@ impl TouchState {
 
     pub(super) fn cancel_all(&mut self) -> Effects<TouchEffect> {
         match std::mem::take(self) {
-            Self::Single(f) => step_single_end(f, f.pos, f.at, true),
+            Self::Single(f) => { let (pos, at) = (f.pos, f.at); step_single_end(f, pos, at, true) }
             Self::TwoFinger(tf) => step_two_finger_end(tf, tf.first.id, tf.first.pos, true)
                 .map_or_else(Effects::none, |(_, e)| e),
             Self::Idle | Self::PostPinch(_) | Self::Draining(_) => Effects::none(),

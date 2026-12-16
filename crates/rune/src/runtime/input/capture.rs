@@ -344,16 +344,6 @@ impl PointerState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn note_primary_down(&mut self, touch: bool) {
-        self.buttons_down |= if touch { Self::BTN_TOUCH_PRIMARY } else { Self::BTN_PRIMARY };
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn note_primary_up(&mut self, touch: bool) {
-        self.buttons_down &= if touch { !Self::BTN_TOUCH_PRIMARY } else { !Self::BTN_PRIMARY };
-    }
-
-    #[inline]
     pub(in crate::runtime) fn clear_buttons_down(&mut self) {
         self.buttons_down = 0;
         self.other_buttons_down.clear();
