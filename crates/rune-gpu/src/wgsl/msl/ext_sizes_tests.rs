@@ -146,18 +146,18 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         "uint2 size;",
         "uint num_planes;",
         "uint _pad;",
-        "texture2d<float> ext_p0 [[texture(2)]]",
+        "texture2d<float> ext_p0_1 [[texture(2)]]",
         "texture2d<float> ext_p1 [[texture(3)]]",
         "texture2d<float> ext_p2 [[texture(4)]]",
         "constant _RuneExtTexParams& ext_params [[buffer(5)]]",
         "texture2d<float> tex2d [[texture(0)]]",
         "constant float4& u [[buffer(0)]]",
-        "_rune_ext_dims(ext_p0, ext_params)",
-        "_rune_ext_sample_clamp_to_edge(ext_p0, ext_p1, ext_p2, ext_params, smp, uv)",
-        "_rune_ext_load(ext_p0, ext_p1, ext_p2, ext_params, int2(0, 0))",
+        "_rune_ext_dims(ext_p0_1, ext_params)",
+        "_rune_ext_sample_clamp_to_edge(ext_p0_1, ext_p1, ext_p2, ext_params, smp, uv)",
+        "_rune_ext_load(ext_p0_1, ext_p1, ext_p2, ext_params, int2(0, 0))",
         "_rune_sample2d_clamp_to_edge(tex2d, smp, uv)",
-        "read_ext(pos.xy, u, ext_p0, ext_p1, ext_p2, ext_params, tex2d, smp)",
-        "const auto _rune_loc_ext_p0_0 = 1.0f;",
+        "read_ext(pos.xy, u, ext_p0_1, ext_p1, ext_p2, ext_params, tex2d, smp)",
+        "const auto ext_p0 = 1.0f;",
     ] {
         assert!(
             explicit.source.contains(expected),
@@ -179,7 +179,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         ..Default::default()
     };
     let auto_out = compile_to_msl(src, &auto_opts).expect("compile auto ext tex MSL");
-    assert!(auto_out.source.contains("ext_p0 [[texture(0)]]"), "MSL:\n{}", auto_out.source);
+    assert!(auto_out.source.contains("ext_p0_1 [[texture(0)]]"), "MSL:\n{}", auto_out.source);
     assert!(auto_out.source.contains("ext_p1 [[texture(2)]]"), "MSL:\n{}", auto_out.source);
     assert!(auto_out.source.contains("ext_p2 [[texture(3)]]"), "MSL:\n{}", auto_out.source);
     assert!(auto_out.source.contains("ext_params [[buffer(1)]]"), "MSL:\n{}", auto_out.source);
@@ -301,6 +301,10 @@ fn fs_plain() -> @location(0) vec4<f32> {
         "uint mid_len(const device uint* items, const device Buf& buf, device uint* out_buf, constant _mslBufferSizes& _buffer_sizes)",
         "uint no_len(const device uint* items, const device Buf& buf, device uint* out_buf)",
         "constant _mslBufferSizes& _buffer_sizes [[buffer(10)]]",
+        "threadgroup metal::array<uint, 256>* _tg_local_ids [[threadgroup(0)]]",
+        "threadgroup atomic_uint* _tg_local_n [[threadgroup(1)]]",
+        "threadgroup metal::array<uint, 256>& local_ids = *_tg_local_ids;",
+        "threadgroup atomic_uint& local_n = *_tg_local_n;",
         "uint(_buffer_sizes.size0 / sizeof(uint))",
         "uint((_buffer_sizes.size1 - 16u) / sizeof(float4))",
         "leaf_len(items, buf, out_buf, _buffer_sizes)",
@@ -383,4 +387,175 @@ fn cs() {
     assert!(out.source.contains("struct _mslBufferSizes_1 {"), "MSL:\n{}", out.source);
     assert!(out.source.contains("constant _mslBufferSizes_1& _buffer_sizes_1 [[buffer("), "MSL:\n{}", out.source);
     verify_msl_with_xcrun("ext_sizes_collisions", &out.source);
+}
+
+#[test]
+fn workgroup_threadgroup_abi_avoids_name_collisions() {
+    let src = r#"
+var<workgroup> wg: array<u32, 4>;
+var<workgroup> flag: atomic<u32>;
+@compute @workgroup_size(4)
+fn cs(@builtin(local_invocation_index) li: u32) {
+    let _tg_wg = 1u;
+    wg[li] = _tg_wg;
+    atomicAdd(&flag, _tg_wg);
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile workgroup ABI");
+    for expected in [
+        "threadgroup metal::array<uint, 4>* _tg_wg_1 [[threadgroup(0)]]",
+        "threadgroup atomic_uint* _tg_flag [[threadgroup(1)]]",
+        "threadgroup metal::array<uint, 4>& wg = *_tg_wg_1;",
+        "threadgroup atomic_uint& flag = *_tg_flag;",
+        "const auto _tg_wg = 1u;",
+    ] {
+        assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
+    }
+    verify_msl_with_xcrun("ext_sizes_wg_abi", &out.source);
+}
+
+#[test]
+fn wrapper_sampling_and_vertex_out_only_invariant() {
+    let src = r#"
+struct FsOnly {
+    @invariant @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(linear, sample) uv: vec2<f32>,
+};
+struct Shared {
+    @invariant @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(linear, centroid) uv: vec2<f32>,
+};
+@vertex fn vs_bare() -> @invariant @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment fn fs_bare(
+    @invariant @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(linear, centroid) a: vec2<f32>,
+    @location(1) @interpolate(perspective, sample) b: f32,
+) -> @location(0) vec4<f32> {
+    return vec4<f32>(a.x, b, pos.x, 1.0);
+}
+@fragment fn fs_only(in: FsOnly) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.uv, in.pos.z, 1.0);
+}
+@vertex fn vs_shared() -> Shared {
+    return Shared(vec4<f32>(0.0, 0.0, 0.0, 1.0), vec2<f32>(0.0, 0.0));
+}
+@fragment fn fs_shared(in: Shared) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.uv, in.pos.z, 1.0);
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile wrapper interp MSL");
+    for expected in [
+        "struct _RuneVsOut_vs_bare { float4 _pos [[position]] [[invariant]]; };",
+        "float2 _f0 [[user(locn0)]] [[centroid_no_perspective]];",
+        "float _f1 [[user(locn1)]] [[sample_perspective]];",
+        "float4 pos [[position]])",
+        "struct FsOnly {\n    float4 pos [[position]];\n    float2 uv [[user(locn0)]] [[sample_no_perspective]];\n};",
+        "struct _RuneVsOut_vs_shared {\n    float4 pos [[position]] [[invariant]];\n    float2 uv [[user(locn0)]] [[centroid_no_perspective]];\n};",
+        "struct _RuneStageIn_fs_shared {\n    float2 _f0 [[user(locn0)]] [[centroid_no_perspective]];\n};",
+    ] {
+        assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
+    }
+    assert_eq!(out.source.matches("[[invariant]]").count(), 2, "MSL:\n{}", out.source);
+    verify_msl_with_xcrun("ext_sizes_wrapper_invariant", &out.source);
+}
+
+#[test]
+fn external_texture_helper_param_expansion_and_collisions() {
+    let src = r#"
+alias VideoTex = texture_external;
+@group(0) @binding(0) var ext: texture_external;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<uniform> ext_p0: vec4<f32>;
+
+fn leaf(t: VideoTex, t_p0: f32, uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleBaseClampToEdge(t, smp, uv) + vec4<f32>(t_p0 + f32(textureDimensions(t).x));
+}
+
+fn relay(v: texture_external, uv: vec2<f32>) -> vec4<f32> {
+    return leaf(v, 1.0, uv) + textureLoad(v, vec2(0, 0));
+}
+
+@fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return relay(ext, p.xy) + ext_p0;
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile ext tex param MSL");
+    for expected in [
+        "float4 leaf(texture2d<float> t_p0_1, texture2d<float> t_p1, texture2d<float> t_p2, constant _RuneExtTexParams& t_params, float t_p0, float2 uv, texture2d<float> ext_p0_1, texture2d<float> ext_p1, texture2d<float> ext_p2, constant _RuneExtTexParams& ext_params, sampler smp, constant float4& ext_p0)",
+        "_rune_ext_sample_clamp_to_edge(t_p0_1, t_p1, t_p2, t_params, smp, uv)",
+        "_rune_ext_dims(t_p0_1, t_params)",
+        "leaf(v_p0, v_p1, v_p2, v_params, 1.0f, uv, ext_p0_1, ext_p1, ext_p2, ext_params, smp, ext_p0)",
+        "_rune_ext_load(v_p0, v_p1, v_p2, v_params, int2(0, 0))",
+        "relay(ext_p0_1, ext_p1, ext_p2, ext_params, p.xy, ext_p0_1, ext_p1, ext_p2, ext_params, smp, ext_p0)",
+    ] {
+        assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
+    }
+    verify_msl_with_xcrun("ext_sizes_ext_tex_helper_param", &out.source);
+}
+
+#[test]
+fn texture_sample_grad_and_store_infer_untyped_vec_scalars() {
+    let src = r#"
+@group(0) @binding(0) var t2: texture_2d<f32>;
+@group(0) @binding(1) var ta: texture_2d_array<f32>;
+@group(0) @binding(2) var smp: sampler;
+@group(0) @binding(3) var sf: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(4) var su: texture_storage_2d<r32uint, write>;
+@group(0) @binding(5) var si: texture_storage_2d<r32sint, write>;
+@group(0) @binding(6) var sfa: texture_storage_2d_array<rgba8unorm, write>;
+
+@compute @workgroup_size(1) fn cs() {
+    let g2 = textureSampleGrad(t2, smp, vec2(0), vec2(0), vec2(0), vec2(1, -1));
+    let ga = textureSampleGrad(ta, smp, vec2(0), 0, vec2(0), vec2(0));
+    textureStore(sf, vec2(0), vec4(1, 0, 0, 1));
+    textureStore(su, vec2(0), vec4(1));
+    textureStore(si, vec2(0), vec4(2));
+    textureStore(sfa, vec2(0), 0u, vec4(0));
+    _ = g2 + ga;
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile grad/store MSL");
+    for expected in [
+        "t2.sample(smp, float2(0), gradient2d(float2(0), float2(0)), int2(1, (-1)))",
+        "ta.sample(smp, float2(0), uint(0), gradient2d(float2(0), float2(0)))",
+        "sf.write(float4(1, 0, 0, 1), uint2(int2(0)))",
+        "su.write(uint4(1), uint2(int2(0)))",
+        "si.write(int4(2), uint2(int2(0)))",
+        "sfa.write(float4(0), uint2(int2(0)), uint(0u))",
+    ] {
+        assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
+    }
+    verify_msl_with_xcrun("ext_sizes_grad_store", &out.source);
+}
+
+#[test]
+fn array_length_resolves_scoped_and_chained_pointer_aliases() {
+    let src = r#"
+struct Buf {
+    count: u32,
+    tail: array<vec4<f32>>,
+};
+@group(0) @binding(0) var<storage, read> items: array<u32>;
+@group(0) @binding(1) var<storage, read> buf: Buf;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(1) fn cs() {
+    let p = &items;
+    let q = p;
+    let pt = &buf.tail;
+    var total = arrayLength(q) + arrayLength(pt);
+    {
+        let p = &buf.tail;
+        total += arrayLength(p);
+    }
+    out[0u] = total + arrayLength(p);
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile ptr alias MSL");
+    assert_eq!(out.source.matches("uint(_buffer_sizes.size0 / sizeof(uint))").count(), 2, "MSL:\n{}", out.source);
+    assert_eq!(out.source.matches("uint((_buffer_sizes.size1 - 16u) / sizeof(float4))").count(), 2, "MSL:\n{}", out.source);
+    assert!(!out.source.contains("arrayLength"), "MSL:\n{}", out.source);
+    verify_msl_with_xcrun("ext_sizes_rta_ptr_aliases", &out.source);
 }

@@ -11,8 +11,8 @@ use super::{GlobalSlot, MslWriter};
 use crate::wgsl::WgslStage;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::{
-    FieldBinding, FieldLayout, InterpolationSampling, InterpolationType, Scalar, Type,
-    ValidatedModule, is_integer_io_type, parse_mat_alias, parse_mat_dims,
+    FieldBinding, InterpolationSampling, InterpolationType, Scalar, Type, ValidatedModule,
+    is_integer_io_type, parse_mat_alias, parse_mat_dims,
 };
 
 /// Overloaded `sign` helpers for MSL: `metal::sign` only accepts floating-point types, so
@@ -343,23 +343,13 @@ pub(super) fn msl_builtin_attr(b: &str) -> &'static str {
     }
 }
 
-pub(super) fn msl_field_attr(
-    binding: &FieldBinding,
-    is_vs_in: bool,
-    is_frag_out: bool,
-    interpolation: Option<InterpolationType>,
-    ty: &Type,
-) -> String {
-    format_msl_field_attr(binding, is_vs_in, is_frag_out, interpolation, None, false, ty)
-}
-
-fn msl_field_attr_full(
-    binding: &FieldBinding,
-    is_vs_in: bool,
-    is_frag_out: bool,
-    fl: &FieldLayout,
-) -> String {
-    format_msl_field_attr(binding, is_vs_in, is_frag_out, fl.interpolation, fl.sampling, fl.invariant, &fl.ty)
+/// Shader-stage direction for formatting MSL I/O struct field attributes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MslIoRole {
+    VsIn,
+    VsOut,
+    FsIn,
+    FsOut,
 }
 
 fn msl_interp_attr(
@@ -382,10 +372,9 @@ fn msl_interp_attr(
     }
 }
 
-fn format_msl_field_attr(
+pub(super) fn msl_field_attr(
     binding: &FieldBinding,
-    is_vs_in: bool,
-    is_frag_out: bool,
+    role: MslIoRole,
     interpolation: Option<InterpolationType>,
     sampling: Option<InterpolationSampling>,
     invariant: bool,
@@ -394,22 +383,19 @@ fn format_msl_field_attr(
     match binding {
         FieldBinding::Builtin(b) => {
             let mut attr = msl_builtin_attr(b).to_owned();
-            if invariant && b == "position" && !is_vs_in && !is_frag_out {
+            if invariant && b == "position" && role == MslIoRole::VsOut {
                 attr.push_str(" [[invariant]]");
             }
             attr
         }
-        FieldBinding::Location { location, blend_src } => {
-            if let Some(src) = blend_src {
-                format!(" [[color({location}), index({src})]]")
-            } else if is_vs_in {
-                format!(" [[attribute({location})]]")
-            } else if is_frag_out {
-                format!(" [[color({location})]]")
-            } else {
+        FieldBinding::Location { location, blend_src } => match (blend_src, role) {
+            (Some(src), _) => format!(" [[color({location}), index({src})]]"),
+            (None, MslIoRole::VsIn) => format!(" [[attribute({location})]]"),
+            (None, MslIoRole::FsOut) => format!(" [[color({location})]]"),
+            (None, MslIoRole::VsOut | MslIoRole::FsIn) => {
                 format!(" [[user(locn{location})]]{}", msl_interp_attr(interpolation, sampling, ty))
             }
-        }
+        },
     }
 }
 
@@ -544,8 +530,16 @@ impl<'a> MslWriter<'a> {
         in_uniform: bool,
     ) {
         let layout = self.module.struct_layout_for(&s.name, in_uniform);
-        let is_vs_in = self.io_structs.get(&s.name) == Some(&WgslStage::Vertex);
         let is_frag_out = self.frag_out_structs.contains(&s.name);
+        let role = if self.io_structs.get(&s.name) == Some(&WgslStage::Vertex) {
+            MslIoRole::VsIn
+        } else if is_frag_out {
+            MslIoRole::FsOut
+        } else if self.vs_out_structs.contains(&s.name) {
+            MslIoRole::VsOut
+        } else {
+            MslIoRole::FsIn
+        };
         let plain_aggregate = self.conflicting_io_structs.contains(&s.name)
             || (!is_frag_out && struct_has_param_only_builtin(self.module, &s.name));
         writeln!(self.out, "struct {out_name} {{").ok();
@@ -582,7 +576,9 @@ impl<'a> MslWriter<'a> {
                     String::new()
                 } else {
                     fl.and_then(|fl| {
-                        fl.binding.as_ref().map(|b| msl_field_attr_full(b, is_vs_in, is_frag_out, fl))
+                        fl.binding.as_ref().map(|b| {
+                            msl_field_attr(b, role, fl.interpolation, fl.sampling, fl.invariant, &fl.ty)
+                        })
                     })
                     .unwrap_or_default()
                 };

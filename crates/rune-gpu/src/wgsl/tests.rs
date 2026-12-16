@@ -895,13 +895,13 @@ fn main(
     let msl = compile_to_msl(field_src, &MslOptions::default())
         .expect("field.wgsl with var<workgroup> must translate to MSL");
     assert!(
-        msl.source.contains("threadgroup metal::array<uint, 256> local_ids;"),
-        "expected threadgroup array in MSL:\n{}",
+        msl.source.contains("threadgroup metal::array<uint, 256>* _tg_local_ids [[threadgroup(0)]]"),
+        "expected threadgroup array param in MSL:\n{}",
         msl.source
     );
     assert!(
-        msl.source.contains("threadgroup atomic_uint local_n;"),
-        "expected threadgroup atomic_uint in MSL:\n{}",
+        msl.source.contains("threadgroup atomic_uint* _tg_local_n [[threadgroup(1)]]"),
+        "expected threadgroup atomic_uint param in MSL:\n{}",
         msl.source
     );
     assert!(msl.source.contains("atomic_store_explicit((&local_n), 0u, memory_order_relaxed)"));

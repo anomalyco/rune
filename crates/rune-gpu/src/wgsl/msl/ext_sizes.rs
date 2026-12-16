@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::bindings::{alloc_helper_name, collect_module_names};
@@ -18,8 +19,12 @@ use crate::wgsl::check::{
     ConstValue, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims,
 };
 
+/// Tracked storage runtime-sized array pointer alias: `(binding_idx, byte_offset, msl_elem_ty)`.
+pub(super) type RtaAlias = (usize, u32, String);
+
 /// Collision-free identifiers for synthesized module-scope MSL types, parameters, and helpers.
 pub(super) struct MslHelperNames {
+    used: HashSet<String>,
     pub(super) mat_mul_assign: String,
     pub(super) tex_dims2: String,
     pub(super) tex_dims3: String,
@@ -37,20 +42,35 @@ pub(super) struct MslHelperNames {
 impl MslHelperNames {
     pub(super) fn allocate(module: &ValidatedModule) -> Self {
         let mut used = collect_module_names(module);
+        let mat_mul_assign = alloc_helper_name(&mut used, "_rune_mat_mul_assign");
+        let tex_dims2 = alloc_helper_name(&mut used, "_rune_tex_dims2");
+        let tex_dims3 = alloc_helper_name(&mut used, "_rune_tex_dims3");
+        let ext_transfer = alloc_helper_name(&mut used, "_RuneExtTexTransfer");
+        let ext_params = alloc_helper_name(&mut used, "_RuneExtTexParams");
+        let ext_convert = alloc_helper_name(&mut used, "_rune_ext_convert");
+        let ext_dims = alloc_helper_name(&mut used, "_rune_ext_dims");
+        let ext_sample = alloc_helper_name(&mut used, "_rune_ext_sample_clamp_to_edge");
+        let ext_load = alloc_helper_name(&mut used, "_rune_ext_load");
+        let sample2d_clamp = alloc_helper_name(&mut used, "_rune_sample2d_clamp_to_edge");
+        let sizes_struct = alloc_helper_name(&mut used, "_mslBufferSizes");
+        let sizes_param = alloc_helper_name(&mut used, "_buffer_sizes");
         Self {
-            mat_mul_assign: alloc_helper_name(&mut used, "_rune_mat_mul_assign"),
-            tex_dims2: alloc_helper_name(&mut used, "_rune_tex_dims2"),
-            tex_dims3: alloc_helper_name(&mut used, "_rune_tex_dims3"),
-            ext_transfer: alloc_helper_name(&mut used, "_RuneExtTexTransfer"),
-            ext_params: alloc_helper_name(&mut used, "_RuneExtTexParams"),
-            ext_convert: alloc_helper_name(&mut used, "_rune_ext_convert"),
-            ext_dims: alloc_helper_name(&mut used, "_rune_ext_dims"),
-            ext_sample: alloc_helper_name(&mut used, "_rune_ext_sample_clamp_to_edge"),
-            ext_load: alloc_helper_name(&mut used, "_rune_ext_load"),
-            sample2d_clamp: alloc_helper_name(&mut used, "_rune_sample2d_clamp_to_edge"),
-            sizes_struct: alloc_helper_name(&mut used, "_mslBufferSizes"),
-            sizes_param: alloc_helper_name(&mut used, "_buffer_sizes"),
+            used, mat_mul_assign, tex_dims2, tex_dims3, ext_transfer, ext_params,
+            ext_convert, ext_dims, ext_sample, ext_load, sample2d_clamp, sizes_struct, sizes_param,
         }
+    }
+
+    pub(super) fn alloc(&mut self, base: &str) -> String {
+        alloc_helper_name(&mut self.used, base)
+    }
+
+    pub(super) fn alloc_ext_tex(&mut self, base: &str) -> [String; 4] {
+        [
+            self.alloc(&format!("{base}_p0")),
+            self.alloc(&format!("{base}_p1")),
+            self.alloc(&format!("{base}_p2")),
+            self.alloc(&format!("{base}_params")),
+        ]
     }
 }
 
@@ -188,13 +208,30 @@ fn combine_binary_types(op: BinOp, lt: Option<Type>, rt: Option<Type>) -> Option
 }
 
 impl<'a> MslWriter<'a> {
-    pub(super) fn write_workgroup_zero_init(&mut self, li_name: &str) {
-        writeln!(self.out, "    if ({li_name} == 0u) {{").ok();
-        let globals = self.workgroup_globals.clone();
-        for (name, ty) in &globals {
-            self.write_zero_init_target(name, ty, 2);
+    pub(super) fn write_workgroup_params(&mut self, first: &mut bool) {
+        for (idx, ((name, ty), ptr)) in self.workgroup_globals.iter().zip(&self.wg_ptr_names).enumerate() {
+            self.param_names.insert(ptr.clone());
+            self.used_names.insert(ptr.clone());
+            self.param_names.insert(msl_ident(name));
+            if !*first { self.out.push_str(", "); }
+            *first = false;
+            write!(self.out, "threadgroup {}* {ptr} [[threadgroup({idx})]]", msl_type_from_resolved(ty)).ok();
         }
-        writeln!(self.out, "    }}\n    threadgroup_barrier(mem_flags::mem_threadgroup);").ok();
+    }
+
+    pub(super) fn write_workgroup_prologue(&mut self, li: Option<&str>) {
+        for ((name, ty), ptr) in self.workgroup_globals.iter().zip(&self.wg_ptr_names) {
+            let msl_ty = msl_type_from_resolved(ty);
+            writeln!(self.out, "    threadgroup {msl_ty}& {} = *{ptr};", msl_ident(name)).ok();
+        }
+        if let Some(li_name) = li {
+            writeln!(self.out, "    if ({li_name} == 0u) {{").ok();
+            let globals = self.workgroup_globals.clone();
+            for (name, ty) in &globals {
+                self.write_zero_init_target(&msl_ident(name), ty, 2);
+            }
+            writeln!(self.out, "    }}\n    threadgroup_barrier(mem_flags::mem_threadgroup);").ok();
+        }
     }
 
     fn write_zero_init_target(&mut self, target: &str, ty: &Type, indent: usize) {
@@ -244,32 +281,49 @@ impl<'a> MslWriter<'a> {
         }
     }
 
+    pub(super) fn record_rta_alias(&mut self, name: &str, alias: Option<RtaAlias>) {
+        if let Some(a) = alias {
+            self.rta_aliases.insert(name.to_owned(), a);
+        } else {
+            self.rta_aliases.remove(name);
+        }
+    }
+
+    pub(super) fn resolve_rta_ptr(&self, expr: &Expr) -> Option<RtaAlias> {
+        match expr {
+            Expr::Ident(name) => self.rta_aliases.get(name).cloned(),
+            Expr::Unary { op: UnOp::AddrOf, expr: inner } => match inner.as_ref() {
+                Expr::Unary { op: UnOp::Deref, expr: ptr } => self.resolve_rta_ptr(ptr),
+                Expr::Ident(name) if !self.locals.contains_key(name) => {
+                    let &idx = self.sized_indices.get(name)?;
+                    let g = self.globals.iter().find(|g| g.name == *name)?;
+                    let Type::Array { elem, len: None, .. } = &g.ty else { return None };
+                    Some((idx, 0, msl_type_from_resolved(elem)))
+                }
+                Expr::Member { base, field } => {
+                    let root = match base.as_ref() {
+                        Expr::Unary { op: UnOp::Deref, expr } => expr.as_ref(),
+                        other => other,
+                    };
+                    let Expr::Ident(name) = root else { return None };
+                    if self.locals.contains_key(name) { return None; }
+                    let &idx = self.sized_indices.get(name)?;
+                    let g = self.globals.iter().find(|g| g.name == *name)?;
+                    let Type::Struct(sn) = &g.ty else { return None };
+                    let fl = self.module.struct_layout(sn)?.fields.iter().find(|f| f.name == *field)?;
+                    let Type::Array { elem, len: None, .. } = &fl.ty else { return None };
+                    Some((idx, fl.offset, msl_type_from_resolved(elem)))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(super) fn try_emit_array_length(&self, arg: &Expr) -> Option<String> {
         self.sizes_buffer?;
         let sizes = &self.names.sizes_param;
-        let (idx, offset, elem) = match unwrap_addr_of(arg) {
-            Expr::Ident(name) => {
-                let &idx = self.sized_indices.get(name)?;
-                let g = self.globals.iter().find(|g| g.name == *name)?;
-                let Type::Array { elem, len: None, .. } = &g.ty else { return None };
-                (idx, 0u32, elem)
-            }
-            Expr::Member { base, field } => {
-                let root = match base.as_ref() {
-                    Expr::Unary { op: UnOp::Deref, expr } => expr.as_ref(),
-                    other => other,
-                };
-                let Expr::Ident(name) = root else { return None };
-                let &idx = self.sized_indices.get(name)?;
-                let g = self.globals.iter().find(|g| g.name == *name)?;
-                let Type::Struct(sn) = &g.ty else { return None };
-                let fl = self.module.struct_layout(sn)?.fields.iter().find(|f| f.name == *field)?;
-                let Type::Array { elem, len: None, .. } = &fl.ty else { return None };
-                (idx, fl.offset, elem)
-            }
-            _ => return None,
-        };
-        let elem_ty = msl_type_from_resolved(elem);
+        let (idx, offset, elem_ty) = self.resolve_rta_ptr(arg)?;
         if offset == 0 {
             Some(format!("uint({sizes}.size{idx} / sizeof({elem_ty}))"))
         } else {
@@ -505,15 +559,29 @@ impl<'a> MslWriter<'a> {
             }
             "ldexp" => Some(if idx == 1 { Scalar::I32 } else { self.float_builtin_scalar(args, expected) }),
             c if is_float_only_builtin(c) => Some(self.float_builtin_scalar(args, expected)),
-            "textureSample" | "textureSampleLevel" | "textureSampleBias" | "textureSampleGrad"
+            "textureSample" | "textureSampleLevel" | "textureSampleBias"
             | "textureSampleCompare" | "textureSampleCompareLevel"
             | "textureSampleBaseClampToEdge" | "textureGatherCompare" => {
                 (idx == 2).then_some(Scalar::F32)
             }
+            "textureSampleGrad" => {
+                let g0 = if self.is_texture_array(args.first()) { 4 } else { 3 };
+                (idx == 2 || idx == g0 || idx == g0 + 1).then_some(Scalar::F32)
+            }
             "textureGather" => {
                 (idx == if self.is_texture_expr(args.first()) { 2 } else { 3 }).then_some(Scalar::F32)
             }
-            "textureLoad" | "textureStore" => (idx == 1).then_some(Scalar::I32),
+            "textureLoad" => (idx == 1).then_some(Scalar::I32),
+            "textureStore" => {
+                let val = if self.is_texture_array(args.first()) { 3 } else { 2 };
+                if idx == 1 {
+                    Some(Scalar::I32)
+                } else if idx == val {
+                    self.texture_read_scalar(args.first())
+                } else {
+                    None
+                }
+            }
             _ => {
                 let struct_name = if self.struct_names.contains(callee) {
                     Some(callee)
@@ -686,15 +754,21 @@ impl<'a> MslWriter<'a> {
                     };
                 }
                 let pass_sizes = self.sizes_buffer.is_some() && self.array_len_fns.contains(callee);
-                if self.helper_names.contains(callee)
-                    && (!self.globals.is_empty() || !self.private_globals.is_empty() || pass_sizes)
-                {
-                    let mut full = a;
+                if self.helper_names.contains(callee) {
+                    let mut full = Vec::with_capacity(a.len() + self.globals.len() + self.private_globals.len() + 1);
+                    for (arg_expr, arg_str) in args.iter().zip(a) {
+                        if let Some(parts) = self.ext_tex_parts_of(Some(arg_expr)) {
+                            full.extend(parts.iter().cloned());
+                        } else {
+                            full.push(arg_str);
+                        }
+                    }
                     for g in &self.globals {
-                        if g.ty == Type::TextureExternal {
-                            for sfx in ["p0", "p1", "p2", "params"] {
-                                full.push(format!("{}_{sfx}", g.name));
-                            }
+                        if let Some(parts) = (g.ty == Type::TextureExternal)
+                            .then(|| self.ext_global_names.get(&g.name))
+                            .flatten()
+                        {
+                            full.extend(parts.iter().cloned());
                         } else {
                             full.push(g.name.clone());
                         }

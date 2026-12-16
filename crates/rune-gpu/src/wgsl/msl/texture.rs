@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::ext_sizes::MslHelperNames;
@@ -28,19 +29,39 @@ enum MslTexKind {
     External,
 }
 
+/// Returns `true` when `ty` resolves (through aliases) to `texture_external`.
+pub(super) fn is_ext_tex_type(module: &ValidatedModule, ty: &TypeExpr) -> bool {
+    matches!(peel_ast_alias(module, ty), TypeExpr::Named(n) if n == "texture_external")
+}
+
+/// Allocates collision-free `[p0, p1, p2, params]` names for each `texture_external` global.
+pub(super) fn alloc_ext_tex_globals(
+    globals: &[GlobalSlot],
+    names: &mut MslHelperNames,
+) -> HashMap<String, [String; 4]> {
+    globals
+        .iter()
+        .filter(|g| g.ty == Type::TextureExternal)
+        .map(|g| (g.name.clone(), names.alloc_ext_tex(&g.name)))
+        .collect()
+}
+
 /// Formats the 4 expanded MSL parameters (3 texture planes + 1 params buffer) for `texture_external`.
-pub(super) fn format_ext_tex_params(g: &GlobalSlot, with_attr: bool, params_ty: &str) -> String {
-    let n = &g.name;
-    if with_attr {
-        let ([t0, t1, t2], b) = g.slot.external_texture.unwrap_or(([0, 1, 2], 0));
+pub(super) fn format_ext_tex_params(
+    parts: &[String; 4],
+    slots: Option<([u8; 3], u8)>,
+    params_ty: &str,
+) -> String {
+    let [p0, p1, p2, params] = parts;
+    if let Some(([t0, t1, t2], b)) = slots {
         format!(
-            "texture2d<float> {n}_p0 [[texture({t0})]], texture2d<float> {n}_p1 [[texture({t1})]], \
-             texture2d<float> {n}_p2 [[texture({t2})]], constant {params_ty}& {n}_params [[buffer({b})]]"
+            "texture2d<float> {p0} [[texture({t0})]], texture2d<float> {p1} [[texture({t1})]], \
+             texture2d<float> {p2} [[texture({t2})]], constant {params_ty}& {params} [[buffer({b})]]"
         )
     } else {
         format!(
-            "texture2d<float> {n}_p0, texture2d<float> {n}_p1, texture2d<float> {n}_p2, \
-             constant {params_ty}& {n}_params"
+            "texture2d<float> {p0}, texture2d<float> {p1}, texture2d<float> {p2}, \
+             constant {params_ty}& {params}"
         )
     }
 }
@@ -360,6 +381,31 @@ impl<'a> MslWriter<'a> {
         self.msl_texture_kind(expr).is_some_and(MslTexKind::is_3d)
     }
 
+    pub(super) fn is_texture_array(&self, expr: Option<&Expr>) -> bool {
+        self.msl_texture_kind(expr).is_some_and(MslTexKind::is_array)
+    }
+
+    pub(super) fn ext_tex_parts_of(&self, expr: Option<&Expr>) -> Option<&[String; 4]> {
+        let Expr::Ident(name) = expr? else { return None };
+        if self.renames.contains_key(name) || self.msl_texture_kind(expr) != Some(MslTexKind::External) {
+            return None;
+        }
+        self.ext_param_names
+            .get(name)
+            .or_else(|| (!self.locals.contains_key(name)).then(|| self.ext_global_names.get(name)).flatten())
+    }
+
+    pub(super) fn write_ext_tex_helper_param(&mut self, name: &str) {
+        self.has_ext_tex_param = true;
+        let parts = self.names.alloc_ext_tex(name);
+        for part in &parts {
+            self.param_names.insert(part.clone());
+            self.used_names.insert(part.clone());
+        }
+        self.out.push_str(&format_ext_tex_params(&parts, None, &self.names.ext_params));
+        self.ext_param_names.insert(name.to_owned(), parts);
+    }
+
     pub(super) fn texture_read_scalar(&self, expr: Option<&Expr>) -> Option<Scalar> {
         let Expr::Ident(name) = expr? else { return None };
         if let Some(te) = self.local_ast_tys.get(name) {
@@ -394,14 +440,10 @@ impl<'a> MslWriter<'a> {
     ) -> Option<String> {
         match callee {
             "textureSampleBaseClampToEdge" if a.len() == 3 => {
-                if self.msl_texture_kind(args.first()) == Some(MslTexKind::External) {
+                if let Some([p0, p1, p2, params]) = self.ext_tex_parts_of(args.first()) {
                     self.need_ext_tex_helpers.set(true);
-                    let ext = match args.first() {
-                        Some(Expr::Ident(n)) => n.as_str(),
-                        _ => a[0].as_str(),
-                    };
                     let (f, smp, uv) = (&self.names.ext_sample, &a[1], &a[2]);
-                    Some(format!("{f}({ext}_p0, {ext}_p1, {ext}_p2, {ext}_params, {smp}, {uv})"))
+                    Some(format!("{f}({p0}, {p1}, {p2}, {params}, {smp}, {uv})"))
                 } else {
                     self.need_sample2d_clamp.set(true);
                     let (f, tex, smp, uv) = (&self.names.sample2d_clamp, &a[0], &a[1], &a[2]);
@@ -496,13 +538,9 @@ impl<'a> MslWriter<'a> {
             }
             "textureLoad" => match self.msl_texture_kind(args.first()) {
                 Some(MslTexKind::External) if a.len() >= 2 => {
+                    let [p0, p1, p2, params] = self.ext_tex_parts_of(args.first())?;
                     self.need_ext_tex_helpers.set(true);
-                    let ext = match args.first() {
-                        Some(Expr::Ident(n)) => n.as_str(),
-                        _ => a[0].as_str(),
-                    };
-                    let (f, coord) = (&self.names.ext_load, &a[1]);
-                    Some(format!("{f}({ext}_p0, {ext}_p1, {ext}_p2, {ext}_params, {coord})"))
+                    Some(format!("{}({p0}, {p1}, {p2}, {params}, {})", self.names.ext_load, a[1]))
                 }
                 Some(MslTexKind::Tex2dArray | MslTexKind::Depth2dArray) if a.len() >= 4 => {
                     Some(format!("{}.read(uint2({}), uint({}), uint({}))", a[0], a[1], a[2], a[3]))
@@ -556,12 +594,9 @@ impl<'a> MslWriter<'a> {
             }
             "textureDimensions" if !a.is_empty() => match self.msl_texture_kind(args.first()) {
                 Some(MslTexKind::External) => {
+                    let [p0, _, _, params] = self.ext_tex_parts_of(args.first())?;
                     self.need_ext_tex_helpers.set(true);
-                    let ext = match args.first() {
-                        Some(Expr::Ident(n)) => n.as_str(),
-                        _ => a[0].as_str(),
-                    };
-                    Some(format!("{}({ext}_p0, {ext}_params)", self.names.ext_dims))
+                    Some(format!("{}({p0}, {params})", self.names.ext_dims))
                 }
                 Some(k) if k.is_3d() => Some(format!(
                     "uint3({0}.get_width(), {0}.get_height(), {0}.get_depth())",
