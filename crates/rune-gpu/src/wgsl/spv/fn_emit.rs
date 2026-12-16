@@ -619,17 +619,25 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         };
                     }
                 }
-                if let Some(cv) = self.b.module.const_value(name)
-                    && !self
-                        .b
-                        .module
-                        .ast
-                        .consts
-                        .iter()
-                        .any(|c| c.name == *name && expr_has_logical_op(&c.init))
-                {
+                if let Some(cv) = self.b.module.const_value(name) {
                     return match cv {
-                        crate::wgsl::check::ConstValue::Bool(v) => Ok(Val { id: self.b.intern_const_bool(v)?, ty: Type::Scalar(Scalar::Bool) }),
+                        crate::wgsl::check::ConstValue::Bool(v) => {
+                            // Keep the folded compile-time value (preserving abstract precision and
+                            // skipping `try_emit_const_ident`'s depth limit) while emitting a
+                            // branchless logical op for initializers containing `&&` or `||`.
+                            let log_op = self.b.module.ast.consts.iter()
+                                .find(|c| c.name == *name)
+                                .and_then(|c| expr_logical_op(&c.init));
+                            let mut id = self.b.intern_const_bool(v)?;
+                            if let Some((spv_op, identity)) = log_op {
+                                let bool_ty = self.b.intern_type(SpvType::Bool)?;
+                                let rhs = self.b.intern_const_bool(identity)?;
+                                let res = self.b.alloc_id();
+                                push_inst(&mut self.body, spv_op, &[bool_ty, res, id, rhs]);
+                                id = res;
+                            }
+                            Ok(Val { id, ty: Type::Scalar(Scalar::Bool) })
+                        }
                         crate::wgsl::check::ConstValue::U32(v) => Ok(Val { id: self.b.intern_const_u32(v)?, ty: Type::Scalar(Scalar::U32) }),
                         crate::wgsl::check::ConstValue::I32(v) => Ok(Val { id: self.b.intern_const_i32(v)?, ty: Type::Scalar(Scalar::I32) }),
                         crate::wgsl::check::ConstValue::F32(v) => Ok(Val { id: self.b.intern_const_f32(v)?, ty: Type::Scalar(Scalar::F32) }),
@@ -757,19 +765,20 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 }
 
-fn expr_has_logical_op(root: &Expr) -> bool {
+fn expr_logical_op(root: &Expr) -> Option<(u16, bool)> {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         match expr {
-            Expr::Binary { op: BinOp::LogAnd | BinOp::LogOr, .. } => return true,
+            Expr::Binary { op: BinOp::LogAnd, .. } => return Some((OP_LOGICAL_AND, true)),
+            Expr::Binary { op: BinOp::LogOr, .. } => return Some((OP_LOGICAL_OR, false)),
             Expr::Binary { left, right, .. } => {
-                stack.push(left);
                 stack.push(right);
+                stack.push(left);
             }
             Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => stack.push(expr),
             Expr::Index { base, index } => {
-                stack.push(base);
                 stack.push(index);
+                stack.push(base);
             }
             Expr::Call { template_args, args, .. } => {
                 for arg in template_args {
@@ -782,5 +791,5 @@ fn expr_has_logical_op(root: &Expr) -> bool {
             Expr::Lit(_) | Expr::Ident(_) => {}
         }
     }
-    false
+    None
 }
