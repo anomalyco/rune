@@ -179,7 +179,9 @@ fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
     let now = renderer.uploads.stats();
     assert_eq!(renderer.atlas_pages[0].0.height(), ATLAS_START_ROWS * 2, "page 1 doubled to 512 rows");
     let direct = now.direct > before.direct;
-    let expected_page1_bytes = if renderer.atlas_pages[0].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC) {
+    let expected_page1_bytes = if renderer.core.allows_atlas_t2t_copy()
+        && renderer.atlas_pages[0].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+    {
         staged_rect_bytes(300 + 4, 300 + 4, direct)
     } else {
         staged_rect_bytes(160 + 4, 160 + 4, direct) + staged_rect_bytes(300 + 4, 300 + 4, direct)
@@ -638,7 +640,9 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
 
     let has_copy_src = renderer.atlas_pages[0].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
-    let can_shrink = (has_copy_src && !cfg!(target_vendor = "apple"))
+    let can_shrink = (renderer.core.allows_atlas_t2t_copy()
+        && has_copy_src
+        && !cfg!(target_vendor = "apple"))
         || rune_gpu::uses_shared_textures(device);
     renderer.trim_unused(&mut text.atlas.resident_caches, &images);
     if !can_shrink {
