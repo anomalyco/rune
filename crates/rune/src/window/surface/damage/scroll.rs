@@ -162,7 +162,7 @@ fn vote_axis(
             .filter(|(_, i)| is_scroll_voter(i))
             .map(|(m, i)| (vote_key(i, axis), m as u32)),
     );
-    s.by_key.sort_unstable();
+    rune_core::sort::sort_u64_u32_pairs(&mut s.by_key);
     // Pre-filter oversized buckets in one O(N) compaction pass so every key left in `by_key` has
     // at most `MAX_VOTE_BUCKET` entries, preventing O(N^2) scans.
     let max_bucket = MAX_VOTE_BUCKET;

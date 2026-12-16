@@ -555,7 +555,7 @@ pub(in crate::window::surface::damage) fn finalize_with_holes_inline(
     if each.is_empty() {
         return InlineArea::Rects(RectList::new());
     }
-    each.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
+    rune_core::sort::small_sort_unstable_by(each, super::rect_yx_lt);
     const STACK_CAP: usize = 64;
     let mut buf = [[0u32; 4]; STACK_CAP];
     let mut len = 0usize;
@@ -582,6 +582,6 @@ pub(in crate::window::surface::damage) fn finalize_with_holes_inline(
     while len > RECTS {
         merge_min_waste_once(&mut buf, &mut len);
     }
-    buf[..len].sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
+    rune_core::sort::small_sort_unstable_by(&mut buf[..len], super::rect_yx_lt);
     RectList::try_from_slice(&buf[..len]).map_or(InlineArea::All, InlineArea::Rects)
 }

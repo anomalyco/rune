@@ -679,7 +679,7 @@ pub(super) fn try_cluster_middle(
         if total > ctx.max_area {
             return ClusterOutcome::Many;
         }
-        rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
+        rune_core::sort::small_sort_unstable_by(&mut rects, super::rect_yx_lt);
         return ClusterOutcome::Clustered(rects);
     }
 
@@ -745,7 +745,7 @@ pub(super) fn try_cluster_middle(
     if total > ctx.max_area {
         return if admit_geom { ClusterOutcome::Many } else { ClusterOutcome::Fallback };
     }
-    rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
+    rune_core::sort::small_sort_unstable_by(&mut rects, super::rect_yx_lt);
     ClusterOutcome::Clustered(rects)
 }
 

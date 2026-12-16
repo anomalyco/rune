@@ -125,7 +125,7 @@ fn proves_many_added_bloom(old: &[Instance], new: &[Instance]) -> bool {
 
 /// Counts occurrences of `h` in a sorted `(hash, index)` slice.
 #[inline]
-fn sorted_count(sorted: &[(u64, usize)], h: u64) -> usize {
+fn sorted_count(sorted: &[(u64, u32)], h: u64) -> usize {
     let lo = sorted.partition_point(|&(x, _)| x < h);
     sorted[lo..].iter().take_while(|&&(x, _)| x == h).count()
 }
@@ -417,12 +417,13 @@ pub(super) fn try_same_len_fast_diff(
     } else {
         s.fast_old.clear();
         s.fast_new.clear();
-        for &i in &s.diffs {
-            s.fast_old.push((hash(&old[i]), i));
-            s.fast_new.push((hash(&new[i]), i));
+        // Store the `s.diffs` slot (`< FAST_DIFF_MAX`) so `u32` never truncates 64-bit indices.
+        for (slot, &i) in s.diffs.iter().enumerate() {
+            s.fast_old.push((hash(&old[i]), slot as u32));
+            s.fast_new.push((hash(&new[i]), slot as u32));
         }
-        s.fast_old.sort_unstable_by_key(|&(h, _)| h);
-        s.fast_new.sort_unstable_by_key(|&(h, _)| h);
+        rune_core::sort::sort_u64_u32_pairs(&mut s.fast_old);
+        rune_core::sort::sort_u64_u32_pairs(&mut s.fast_new);
         // First pass: detect cancelling multiset counts before any pairing or emission.
         {
             let (mut oi, mut ni) = (0usize, 0usize);
@@ -488,9 +489,9 @@ pub(super) fn try_same_len_fast_diff(
                 let n_start = ni;
                 while ni < m && s.fast_new[ni].0 == next_h { ni += 1; }
                 let inst = if oi > o_start {
-                    &old[s.fast_old[o_start].1]
+                    &old[s.diffs[s.fast_old[o_start].1 as usize]]
                 } else {
-                    &new[s.fast_new[n_start].1]
+                    &new[s.diffs[s.fast_new[n_start].1 as usize]]
                 };
                 if let Some(r) = bounds(inst, size) {
                     s.each.push(r);
