@@ -165,6 +165,7 @@ pub(crate) struct OutputInfo {
     pub(crate) position: PhysicalPosition<i32>,
     pub(crate) size: PhysicalSize<u32>,
     pub(crate) scale_factor: i32,
+    pub(crate) committed_scale_factor: i32,
     pub(crate) refresh_rate_millihertz: Option<u32>,
     pub(crate) video_modes: Vec<VideoModeInfo>,
     pub(crate) snapshot: OutputSnapshotState,
@@ -182,6 +183,7 @@ impl OutputInfo {
             position: PhysicalPosition::new(0, 0),
             size: PhysicalSize::new(0, 0),
             scale_factor: 1,
+            committed_scale_factor: 1,
             refresh_rate_millihertz: None,
             video_modes: Vec::new(),
             snapshot: OutputSnapshotState::new(global_name, wl_version, has_xdg),
@@ -300,19 +302,16 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         let mut monitors = state.monitors.lock().unwrap();
-        let entry = match monitors
+        let Some(entry) = monitors
             .iter_mut()
             .find(|m| m.wl_output == *proxy || m.global_name == data.global_name)
-        {
-            Some(entry) => entry,
-            None => {
-                monitors.push(OutputInfo::new(data.global_name, proxy.clone(), None));
-                monitors.last_mut().unwrap()
-            }
+        else {
+            return;
         };
 
         let mut committed = false;
         let mut wake = false;
+        let mut resync_scale = false;
         match event {
             wl_output::Event::Geometry { x, y, transform, make, model, .. } => {
                 entry.position = PhysicalPosition::new(x, y);
@@ -346,6 +345,10 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
             wl_output::Event::Scale { factor } => {
                 entry.scale_factor = factor.max(1);
                 committed = entry.snapshot.on_scale(factor);
+                if proxy.version() < 2 {
+                    entry.committed_scale_factor = entry.scale_factor;
+                    resync_scale = true;
+                }
             }
             wl_output::Event::Name { name } => {
                 if !name.is_empty() {
@@ -353,10 +356,12 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
                 }
             }
             wl_output::Event::Done => {
+                entry.committed_scale_factor = entry.scale_factor;
                 committed = entry.snapshot.on_wl_done();
                 let snapshot = entry.clone();
                 upsert_monitor(&mut monitors, snapshot, same_output);
                 wake = true;
+                resync_scale = true;
             }
             _ => {}
         }
@@ -367,6 +372,9 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
         } else if wake {
             // Wake `AboutToWait` in case `wl_surface.enter` arrived before `wl_output.done`.
             state.dispatched_events = true;
+        }
+        if resync_scale {
+            state.resync_entered_output_scales();
         }
     }
 }
