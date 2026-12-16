@@ -308,19 +308,25 @@ impl Renderer {
                                 let old_lease = std::mem::replace(lease, Arc::clone(&new_lease));
                                 (
                                     false,
+                                    false,
                                     Some((old_lease, new_lease, remaining_bytes, group.supports_purgeable())),
                                 )
                             }
-                            None => (true, None),
-                            Some(_) => (false, None),
+                            None => (true, removed, None),
+                            Some(_) => (false, false, None),
                         }
                     });
-                if let Some((empty, reattach)) = update {
+                if let Some((empty, clear_bytes, reattach)) = update {
                     if empty {
                         if let Some((_, old_lease)) =
                             self.uploads.block_images.owned_head_groups.remove(&group_key)
                         {
                             old_lease.disarm_for_replace();
+                            if clear_bytes {
+                                images.attach_budget_head_control(
+                                    source_id, generation, 0, old_lease, false,
+                                );
+                            }
                         }
                     } else if let Some((old_lease, new_lease, remaining_bytes, supports_purgeable)) =
                         reattach

@@ -880,6 +880,7 @@ fn budgeted_non_grid_matching_astc_multi_mip_pages_keep_all_sibling_textures_ali
     assert_eq!(images.resident_bytes(), b1);
     assert_eq!(renderer.uploads.block_images.owned_head_groups.len(), 1);
     assert!(renderer.unbind_image_page(p1.page, &images));
+    assert_eq!(images.resident_bytes(), 0);
     assert!(renderer.uploads.block_images.owned_head_groups.is_empty());
     assert_eq!(renderer.image_texture_count(), 0);
 }
