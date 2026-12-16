@@ -292,7 +292,7 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`ExclusiveZone::Reserve`](crate::ExclusiveZone::Reserve) (positive zone), overlay-local
         /// holes are ignored while `bands` still apply. Ignored on other platforms.
         outside_hole_frame(frame: crate::OutsideHoleFrame) => outside_hole_frame;
-        /// Named review states, as [`AppSpec::scenes`](crate::tooling::AppSpec::scenes):
+        /// Named review states, as [`AppSpec::scenes`](crate::app::AppSpec::scenes):
         /// `--window <overlay key> --scene NAME` shows the overlay with this state applied before its
         /// first frame.
         scenes(scenes: &'static [(&'static str, fn(&mut T))]) => scenes;

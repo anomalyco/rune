@@ -6,9 +6,8 @@ use std::sync::Arc;
 use super::app::TypedWindowApp;
 use super::{Host, HostInit, HostWaker, SpecGeometry};
 use crate::SharedWindowSpec;
-use crate::app::Shared;
+use crate::app::{Args, Shared};
 use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
-use crate::tooling::Args;
 use crate::window::WindowHandle;
 
 pub(super) struct SharedFrameConfig<S: 'static> {

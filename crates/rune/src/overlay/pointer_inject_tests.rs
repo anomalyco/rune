@@ -5,7 +5,7 @@ use super::{
     button_mask, screen_to_local,
 };
 use crate::overlay::{KeyPolicy, Overlay, OverlayCore, OverlayOptions, OverlaySpec, Presence};
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::{
     Cx, Drag, El, GesturePhase, Haptic, Mods, OverlayInput, PointerButton, PointerInput,
     ScrollSpec, Tx, WheelDelta, col, el,

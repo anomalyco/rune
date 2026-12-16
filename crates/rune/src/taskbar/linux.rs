@@ -502,7 +502,7 @@ mod runtime {
 
     pub(super) fn register_window_app_id(window_id: u64, app_id: &str) {
         let (updates, multiprocess) = with_state(|s| {
-            let updates = s.aggregator.register_window_app_id(window_id, app_id, crate::tooling::app_id());
+            let updates = s.aggregator.register_window_app_id(window_id, app_id, crate::app::app_id());
             (updates, s.multiprocess)
         });
         if !updates.is_empty() {
@@ -512,7 +512,7 @@ mod runtime {
 
     pub(super) fn set(window_id: u64, state: Taskbar) {
         let (updates, multiprocess) = with_state(|s| {
-            let updates = s.aggregator.set(window_id, &state, crate::tooling::app_id());
+            let updates = s.aggregator.set(window_id, &state, crate::app::app_id());
             (updates, s.multiprocess)
         });
         if !updates.is_empty() {
@@ -522,7 +522,7 @@ mod runtime {
 
     pub(super) fn remove(window_id: u64) {
         let (updates, multiprocess) = with_state(|s| {
-            let updates = s.aggregator.remove(window_id, crate::tooling::app_id());
+            let updates = s.aggregator.remove(window_id, crate::app::app_id());
             (updates, s.multiprocess)
         });
         if !updates.is_empty() {
@@ -532,7 +532,7 @@ mod runtime {
 
     pub(super) fn set_desktop_id(id: &str) {
         let (updates, multiprocess) = with_state(|s| {
-            let updates = s.aggregator.set_desktop_id_override(id, crate::tooling::app_id());
+            let updates = s.aggregator.set_desktop_id_override(id, crate::app::app_id());
             (updates, s.multiprocess)
         });
         if !updates.is_empty() {

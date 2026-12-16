@@ -1,6 +1,12 @@
 //! Agent tooling: headless deterministic rendering, synthetic input scripts, element-tree dumps,
 //! motion-lint traces and frame strips. Same renderer as the window, fixed virtual clock.
 
+#[cfg(any(
+    not(all(target_arch = "wasm32", not(feature = "tooling"))),
+    feature = "devtools",
+    all(debug_assertions, feature = "json"),
+    test,
+))]
 use std::path::PathBuf;
 
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
@@ -17,7 +23,10 @@ use crate::runtime::Env;
 #[cfg(test)]
 use crate::runtime::{Cx, Runtime};
 
-pub use crate::tooling::headless_run::{HeadlessRun, PointerAction, ScriptEvent, ScriptPoint, TimedEvent, WindowFrame, headless_run};
+pub use crate::app::headless_run::headless_run;
+pub use crate::app::{
+    HeadlessRun, PointerAction, ScriptEvent, ScriptPoint, TimedEvent, WindowFrame,
+};
 
 pub use crate::app::{
     AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, FnFrameSink, FrameSink,
@@ -156,8 +165,14 @@ use {crate::edit::{Key, Mods}, crate::render::write_png, crate::runtime::Runtime
 #[cfg(any(feature = "tooling", feature = "devtools", test))] #[path = "tooling/strip.rs"] mod strip;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] #[path = "tooling/trace.rs"] mod trace;
 
-pub use args::Args;
+pub use crate::app::Args;
 pub use flags::{FlagSpec, FlagValue, flags};
+#[cfg(any(
+    not(all(target_arch = "wasm32", not(feature = "tooling"))),
+    feature = "devtools",
+    all(debug_assertions, feature = "json"),
+    test,
+))]
 pub(crate) use args::*;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] pub(crate) use events::*;
 pub use headless::{
@@ -363,7 +378,10 @@ fn probe_image_dimensions(path: &std::path::Path) -> Result<(u32, u32), String> 
 #[cfg(test)]
 include!("tooling/parser_tests.rs");
 
-pub(crate) mod headless_run;
+pub(crate) mod headless_run {
+    #[allow(unused_imports)]
+    pub(crate) use crate::app::headless_run::*;
+}
 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod inspect_socket;
@@ -380,7 +398,12 @@ pub(crate) mod record;
 pub(crate) mod virtual_desktop;
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))] #[path = "tooling/lean_stubs.rs"] mod lean_stubs;
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))] pub(crate) use lean_stubs::interaction;
-#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))] pub(crate) use lean_stubs::{record, virtual_desktop};
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),
+))]
+pub(crate) use lean_stubs::record;
+#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))] pub(crate) use lean_stubs::virtual_desktop;
 #[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
 #[allow(dead_code)]
 pub(crate) mod virtual_desktop {

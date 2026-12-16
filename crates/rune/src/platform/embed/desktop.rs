@@ -12,7 +12,7 @@ use crate::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use crate::render::Gpu;
 use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::{AppSpec, runtime_for_configured};
+use crate::app::{AppSpec, runtime_for_configured};
 
 use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 

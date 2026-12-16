@@ -27,7 +27,7 @@ impl OverlayCore {
         {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             attrs = attrs.with_override_redirect(true).with_x11_window_type(vec![WindowType::Notification]);
-            if let Some(id) = crate::tooling::app_id() {
+            if let Some(id) = crate::app::app_id() {
                 attrs = attrs.with_name(id, id);
             }
         }

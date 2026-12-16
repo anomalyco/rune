@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::app::{CloseResponse, OnWindow, RuntimeConfig, Shared, WindowRequests};
+use crate::app::{AppSpec, CloseResponse, OnWindow, RuntimeConfig, Shared, WindowRequests, runtime_for_configured};
 use crate::el::Tx;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
-use crate::tooling::{AppSpec, runtime_for_configured};
 use crate::window::WindowHandle;
 use crate::windows::{WindowPlacement, WindowSpec};
 use crate::{ColorScheme, Env, ResizeAnchor, Waker};

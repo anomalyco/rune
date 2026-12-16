@@ -2,7 +2,7 @@
 
 use super::{PageShellAction, PendingPage, StackEnv, TypedPage};
 use crate::ColorScheme;
-use crate::app::WindowRequests;
+use crate::app::{WindowRequests, runtime_for_configured};
 use crate::el::Shell;
 #[cfg(target_os = "android")]
 use crate::frame::clock::FrameClock;
@@ -11,7 +11,6 @@ use crate::platform::android::surface::AndroidSurface;
 #[cfg(target_os = "android")]
 use crate::platform::embed::EmbedFrame;
 use crate::runtime::{Env, HostRuntime, Waker, shared_runtime_for_spec};
-use crate::tooling::runtime_for_configured;
 
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {

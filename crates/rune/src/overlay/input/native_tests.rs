@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::window_hit_regions;
 use crate::overlay::{Overlay, OverlayOptions, OverlaySpec, Presence};
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::{Cx, El, OverlayInput};
 
 #[derive(Clone, Copy, Default)]

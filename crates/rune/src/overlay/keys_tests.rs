@@ -7,7 +7,7 @@ use super::{
 use crate::overlay::app::Overlay;
 use crate::overlay::presence::Presence;
 use crate::overlay::requests::{KeyRequest, Visibility};
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::{KeyPolicy, OverlayInput, OverlayOptions, OverlaySpec, OverlaySupport};
 
 #[test]

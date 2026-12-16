@@ -403,7 +403,7 @@ mod native {
             let c = &this.connection;
             c.change_property32(PropMode::REPLACE, window, kind, AtomEnum::ATOM, &[notification]).ok()?;
             c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, name.as_bytes()).ok()?;
-            let id = crate::tooling::app_id().unwrap_or(name);
+            let id = crate::app::app_id().unwrap_or(name);
             let class = [id.as_bytes(), b"\0", id.as_bytes(), b"\0"].concat();
             c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, &class).ok()?;
             // Start unmapped with an empty input shape: a prewarmed overlay takes no clicks before

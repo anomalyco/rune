@@ -197,7 +197,7 @@ mod dbus {
     /// Must run before any other portal call on `conn`; errors (older portals without `Registry`,
     /// or sandboxed / systemd-scoped apps that already carry an app id) are ignored.
     pub(crate) fn register_app_id(conn: &Connection) {
-        let Some(app_id) = registry_app_id(crate::tooling::app_id()) else { return };
+        let Some(app_id) = registry_app_id(crate::app::app_id()) else { return };
         let options: HashMap<&str, Value> = HashMap::new();
         conn.call::<_, ()>(
             Some(DEST),

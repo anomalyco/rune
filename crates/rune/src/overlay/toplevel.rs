@@ -12,7 +12,7 @@ impl OverlayCore {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(super) fn toplevel(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) -> Option<Live> {
         let mut attrs = self.base_window_attributes(true);
-        if let Some(id) = crate::tooling::app_id() {
+        if let Some(id) = crate::app::app_id() {
             attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
         }
         let window = match event_loop.create_window(attrs) {

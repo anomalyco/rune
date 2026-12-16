@@ -327,7 +327,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
     if !Gpu::test_adapter_available() {
         return;
     }
-    let _turn = crate::tooling::headless_run::test_turn();
+    let _turn = crate::app::headless_run::test_turn();
     const TERM_MARK: u32 = 91;
     const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 

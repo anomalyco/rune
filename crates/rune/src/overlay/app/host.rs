@@ -11,7 +11,7 @@ use crate::overlay::{
 };
 use crate::runtime::{Env, Runtime};
 use crate::text::TextSystem;
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 
 /// App-wide runtime defaults inherited by overlays unless overridden on `OverlaySpec`.
 #[derive(Clone, Copy, Debug)]

@@ -2,11 +2,10 @@
 //! process-exit helpers.
 
 use crate::compose::Compositor;
-use crate::tooling::{Args, HeadlessRun};
 
 use super::app_args::{ExtraArgsGuard, set_process_extra_args};
 use super::tooling_hooks;
-use super::{App, AppSpec};
+use super::{App, AppSpec, Args, HeadlessRun};
 
 /// Whether a run latches process-wide CLI/headless state (`App::run`, `run_windows*`) or scopes
 /// it to the calling thread via RAII guards (`App::try_run`, `try_run_windows*`).
@@ -96,7 +95,7 @@ pub fn try_run_windows_with_cpu_first<I: IntoIterator<Item: Into<crate::AnyWindo
 
 /// [`try_run_windows_with`], also returning the completed [`HeadlessRun`] report when this call
 /// ran headlessly and published one (`None` for windowed runs, `--help`, `--html`, or `--list-*`).
-/// Keeps [`headless_run`](crate::tooling::headless_run) scoped to the call and restores the
+/// Keeps [`headless_run`](fn@super::headless_run) scoped to the call and restores the
 /// previous slot on return or unwind.
 pub fn try_run_windows_with_report<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(
     options: crate::RunOptions,
@@ -143,7 +142,7 @@ pub fn try_run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec
 
 /// [`try_run_windows_with_args`], also returning the completed [`HeadlessRun`] report when this
 /// call ran headlessly and published one (`None` for windowed runs, `--help`, `--html`, or
-/// `--list-*`). Keeps [`headless_run`](crate::tooling::headless_run) scoped to the call and
+/// `--list-*`). Keeps [`headless_run`](fn@super::headless_run) scoped to the call and
 /// restores the previous slot on return or unwind.
 pub fn try_run_windows_with_args_report<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(
     options: crate::RunOptions,

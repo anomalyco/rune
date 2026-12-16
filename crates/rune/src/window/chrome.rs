@@ -7,7 +7,7 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::window::Window;
 
 use crate::runtime::RuntimeCore;
-use crate::tooling::Chrome;
+use crate::app::Chrome;
 use crate::window::surface::Win;
 
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]

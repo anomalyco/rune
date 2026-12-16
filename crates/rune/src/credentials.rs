@@ -396,7 +396,7 @@ fn headless() -> bool {
     cfg!(test)
         || headless_runtime_noted()
         || rune_core::env::var(MEMORY_ENV).is_some_and(|v| v == "memory")
-        || crate::tooling::headless_run().is_some()
+        || crate::app::headless_run().is_some()
         || crate::is_headless()
 }
 

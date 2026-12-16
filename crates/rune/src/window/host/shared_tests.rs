@@ -371,7 +371,7 @@ fn shared_window_headless_and_desktop_report_on_frame_encoded_and_on_frame_stage
     if !crate::render::Gpu::test_adapter_available() {
         return;
     }
-    let _turn = crate::tooling::headless_run::test_turn();
+    let _turn = crate::app::headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-shared-frame-hooks-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();

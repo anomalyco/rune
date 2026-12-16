@@ -56,7 +56,7 @@ fn wayland_layer_recreates_only_when_target_display_changes() {
 fn awaiting_layer_frame_is_frameless_steps_due_timers_and_pauses_ambient_loops() {
     use std::time::Duration;
     use super::{Overlay, OverlayOptions, OverlaySpec, Presence};
-    use crate::tooling::AppSpec;
+    use crate::app::AppSpec;
     use crate::{Cx, El, Tx};
 
     #[derive(Default)]
@@ -179,7 +179,7 @@ struct DragBarState {
 
 fn drag_bar_overlay(window_backed: bool) -> super::Overlay<DragBarState> {
     use super::{Overlay, OverlayOptions, OverlaySpec, Presence};
-    use crate::tooling::AppSpec;
+    use crate::app::AppSpec;
     use crate::{Cx, El, OverlayInput};
 
     fn view(s: &DragBarState, _: &mut Cx<DragBarState>) -> El {
@@ -316,7 +316,7 @@ fn deferred_overlay_window_drag_starts_only_after_crossing_threshold() {
 #[test]
 fn window_drag_clears_capture_disarms_drag_out_and_applies_pending_input() {
     use super::{Overlay, OverlayOptions, OverlaySpec, Presence};
-    use crate::tooling::AppSpec;
+    use crate::app::AppSpec;
     use crate::{Cx, El, OverlayInput};
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -476,7 +476,7 @@ fn position_owner_preserves_user_drag_until_explicit_placement_request() {
 #[test]
 fn overlay_without_window_drag_behaves_unchanged() {
     use super::{Overlay, OverlayOptions, OverlaySpec, PositionOwner, Presence};
-    use crate::tooling::AppSpec;
+    use crate::app::AppSpec;
     use crate::{Cx, El, OverlayInput};
 
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
@@ -509,7 +509,7 @@ fn overlay_without_window_drag_behaves_unchanged() {
 #[test]
 fn window_resize_in_overlay_is_drained_without_starting_a_drag() {
     use super::{Overlay, OverlayOptions, OverlaySpec, Presence};
-    use crate::tooling::AppSpec;
+    use crate::app::AppSpec;
     use crate::{Cx, El, OverlayInput};
     fn view(_: &(), _: &mut Cx<()>) -> El {
         crate::el().key("edge").size(100.0, 40.0).hit().window_resize(crate::ResizeEdge::East)
@@ -550,7 +550,7 @@ type TokenLog = Arc<std::sync::Mutex<Vec<(&'static str, Option<String>)>>>;
 #[test]
 fn activation_token_answers_ahead_of_hide_and_returns_none_when_hidden_or_non_layer() {
     use super::{Overlay, OverlayOptions, OverlaySpec, Presence};
-    use crate::tooling::AppSpec;
+    use crate::app::AppSpec;
     use crate::{Cx, El};
 
     fn view(_: &(), _: &mut Cx<()>) -> El { crate::el().size(40.0, 20.0) }
@@ -598,7 +598,7 @@ fn activation_token_answers_ahead_of_hide_and_returns_none_when_hidden_or_non_la
 #[test]
 fn activation_token_drains_with_none_on_hide_close_refusal_and_drop() {
     use super::{KeyPolicy, Overlay, OverlayOptions, OverlaySpec, Presence};
-    use crate::tooling::AppSpec;
+    use crate::app::AppSpec;
     use crate::{Cx, El};
 
     struct State {
@@ -676,7 +676,7 @@ fn activation_token_completes_async_after_same_turn_hide_times_out_and_cancels_o
     use super::{KeyPolicy, Overlay, OverlayOptions, OverlaySpec, Presence};
     use super::requests::TokenSource;
     use crate::platform::layer_shell_machine::activation::{TIMEOUT, TokenPoll};
-    use crate::tooling::AppSpec;
+    use crate::app::AppSpec;
     use crate::{Cx, El};
 
     struct State {
@@ -778,7 +778,7 @@ fn activation_token_completes_async_after_same_turn_hide_times_out_and_cancels_o
 #[test]
 fn occluded_and_hidden_overlay_wakes_deliver_poll_keys_once_with_poll_clock_and_injected_pointers() {
     use super::{Overlay, OverlayOptions, OverlaySpec, Presence};
-    use crate::tooling::AppSpec;
+    use crate::app::AppSpec;
     use crate::{Cx, El, Key, KeyEvent, Mods, OverlayInput, PointerButton, PointerInput, Tx, col, el};
 
     #[derive(Default)]

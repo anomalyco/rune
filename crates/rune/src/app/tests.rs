@@ -99,7 +99,7 @@ fn a_large_state_launches_on_a_1_mb_stack() {
         .spawn(|| {
             let spec = AppSpec::new("big", (100.0, 60.0), || Big { bytes: [1; 256 * 1024] }, |_: &Big, _: &mut Cx<Big>| el());
             let (spec, state, _, runtime) = App::new(spec).into_parts(None);
-            let rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, Env::new(true, 1.0), std::sync::Arc::new(|| {}), Some(runtime));
+            let rt = crate::app::runtime_for_configured(&spec, state, spec.size, Env::new(true, 1.0), std::sync::Arc::new(|| {}), Some(runtime));
             rt.state.bytes.iter().map(|&b| usize::from(b)).sum::<usize>()
         })
         .expect("spawn the launch thread");
@@ -771,7 +771,7 @@ fn app_spec_struct_literals_and_fn_pointer_init_remain_compatible() {
         on_key: None,
     };
     assert_eq!((full.init)(), 11);
-    assert_eq!(crate::tooling::initial_state(&full, Some("plus")), 42);
+    assert_eq!(crate::app::initial_state(&full, Some("plus")), 42);
     let (_, state, _, _) = App::new(full).into_parts(Some("plus"));
     assert_eq!(*state, 42);
 

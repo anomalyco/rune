@@ -12,7 +12,8 @@ use crate::file_dialog::{
 };
 use crate::overlay::headless::HeadlessOverlay;
 use crate::overlay::{Overlay, OverlayDefaults, OverlayHost, OverlaySpec, make_pending_overlay};
-use crate::tooling::{AppSpec, Args, tree_json_core};
+use crate::app::{AppSpec, Args};
+use crate::tooling::tree_json_core;
 use crate::{Cx, El, el};
 
 #[derive(Default)]

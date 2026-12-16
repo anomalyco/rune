@@ -708,6 +708,13 @@ pub use memory::{
     IslandMemory, IslandMemorySharing, RuntimeMemory, SharedIslandMemory, SurfaceConfigSummary,
 };
 
+pub(crate) mod args;
+pub(crate) mod headless_run;
+pub use args::Args;
+pub use headless_run::{
+    HeadlessRun, PointerAction, ScriptEvent, ScriptPoint, TimedEvent, WindowFrame, headless_run,
+};
+
 #[cfg(test)]
 mod memory_tests;
 #[cfg(test)]

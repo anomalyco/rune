@@ -2,12 +2,19 @@
 
 use super::*;
 
+pub use crate::app::Args;
+
 #[path = "args/options.rs"]
 mod options;
 #[path = "args/values.rs"]
 mod values;
 
-pub(crate) use values::{Length, PreferPrefs, TreeTime};
+#[cfg(any(not(all(target_arch = "wasm32", not(feature = "tooling"))), feature = "devtools", test))]
+pub(crate) use values::Length;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+pub(crate) use values::PreferPrefs;
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+pub(crate) use values::TreeTime;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) use values::LivePrefs;
 #[cfg(any(
@@ -22,132 +29,6 @@ pub(crate) use values::{
     mark_time, parse_font_smoothing, parse_scale, parse_scroll_bars, parse_text_scale,
     parse_tree_at, try_num,
 };
-
-#[cfg_attr(
-    not(any(feature = "tooling", feature = "devtools", test)),
-    allow(dead_code)
-)]
-#[derive(Clone, Default, Debug)]
-pub struct Args {
-    #[cfg(feature = "hot")]
-    pub(crate) snap_on_patch: Option<PathBuf>,
-    #[cfg(feature = "hot")]
-    pub(crate) hot_control: Option<PathBuf>,
-    pub snap: Option<PathBuf>,
-    /// `--plan FILE.json|-`: capture a JSON array of playground snapshot specs in one process
-    /// (`-` reads from stdin), reusing one app, font set, GPU device, renderer, and compositor.
-    pub(crate) plan: Option<PathBuf>,
-    pub scene: Option<String>,
-    pub at: Option<f64>,
-    pub size: Option<(f32, f32)>,
-    /// `--stage WxH`: playground stage size in points; sizes the window around its columns.
-    pub(crate) stage: Option<(f32, f32)>,
-    pub scale: Option<f32>,
-    pub theme: Option<String>,
-    /// `--prefer LIST`: comma-separated accessibility preferences (`reduce-motion`,
-    /// `reduce-transparency`, `increase-contrast`).
-    pub(crate) prefer: PreferPrefs,
-    /// `--text-scale N`: system text-size scale factor override (sanitised to `0.25..=5.0`).
-    pub(crate) text_scale: Option<f32>,
-    pub scroll_bars: Option<crate::ScrollBars>,
-    pub font_smoothing: Option<crate::FontSmoothing>,
-    pub script: Option<PathBuf>,
-    pub frames: Option<usize>,
-    pub start: f64,
-    pub fps: f64,
-    pub(crate) shutter: Option<Shutter>,
-    pub(crate) video_fps: Option<f64>,
-    pub(crate) seekable: bool,
-    pub(crate) until_idle: Option<f64>,
-    pub(crate) max_duration: Option<f64>,
-    pub(crate) clip_out: Option<PathBuf>,
-    pub(crate) stage_only: bool,
-    pub(crate) json: bool,
-    pub(crate) list_stories: Option<Option<PathBuf>>,
-    pub out: Option<PathBuf>,
-    pub tree: Option<PathBuf>,
-    /// `--tree-at T1,T2,...`: additional virtual times (seconds or `mark:NAME±S`) to write
-    /// `<tree>.<i>.json` at in one run.
-    pub(crate) tree_at: Vec<TreeTime>,
-    pub trace: Option<PathBuf>,
-    /// Trace the native window's submission clock instead of a virtual headless clock.
-    pub native: bool,
-    /// Trace every element, keyed or not (paths name the unkeyed ones).
-    pub trace_all: bool,
-    pub strip: Option<PathBuf>,
-    pub crops: Vec<[f32; 4]>,
-    pub every: usize,
-    pub cols: usize,
-    pub list_scenes: bool,
-    pub first_pixels: bool,
-    pub window: Option<String>,
-    pub list_windows: bool,
-    /// Draw where macOS will put the traffic lights over headless frames, and report elements
-    /// that overlap them.
-    pub chrome_overlay: bool,
-    /// Stream the dumped frames into ffmpeg, which writes this video.
-    pub(crate) video: Option<PathBuf>,
-    /// `--codec`, `--prores`, `--crf`, `--bitrate`: `--video` encoder and quality overrides.
-    pub(crate) video_codec: Option<record::VideoCodec>,
-    pub(crate) prores: Option<record::ProResProfile>,
-    pub(crate) crf: Option<u8>,
-    pub(crate) bitrate: Option<String>,
-    /// How long to dump frames for, when `frames` isn't given.
-    pub(crate) duration: Option<Length>,
-    /// `--at mark:NAME±S` and `--start mark:NAME±S`: a script mark's time plus an offset.
-    pub(crate) at_mark: Option<String>,
-    pub(crate) start_mark: Option<String>,
-    /// `--keys [CORNER]`: keycaps for script keys and chords over dumped frames.
-    pub(crate) keys: Option<crate::input::keycaps::Corner>,
-    /// `--keys-theme light|dark`; None (`auto`) follows the app's theme.
-    pub(crate) keys_theme: Option<bool>,
-    /// `--pointer`: a ripple where the script presses.
-    pub(crate) pointer: bool,
-    /// `--desktop BACKDROP`: every visible window composited at its frame over this image.
-    pub(crate) desktop: Option<PathBuf>,
-    /// `--playground [NAME]`: open the playground at launch, at the story named.
-    pub(crate) playground: Option<Option<String>>,
-    /// `--variant N|NAME`: the variant `--playground` opens its story on.
-    pub(crate) variant: Option<String>,
-    /// `--crop KEY`: crop pixel outputs to the element with this key or path; with `--playground`,
-    /// on the stage unless `whole_window`.
-    pub(crate) crop_key: Option<String>,
-    /// `--whole-window`: snapshots include the playground chrome; keyed crops search the whole window.
-    pub(crate) whole_window: bool,
-    /// `--settle`: run up to 3 zero-dt passes (and wait on `App::settle_ready` when installed)
-    /// before each captured `--snap`, `--tree`, `--video`, `--out`, `--strip`, or `--frames`
-    /// frame so layout callbacks (`on_layout`, `on_layout_tx`, `on_screen_layout`,
-    /// `on_drawn_layout`, `drawn_rect_into`, `on_visible`) and async updates settle before capture.
-    pub(crate) settle: bool,
-    /// `--html OUT.html`: write the scene as a static page (`tooling::html`).
-    pub(crate) html: Option<PathBuf>,
-    /// `--html-widths 360,640,1000`: the widths `--html` lays the page out at, each the
-    /// narrowest its `@media` rules apply to.
-    pub(crate) html_widths: Vec<f32>,
-    /// `--html-template FILE`: the page `--html` fills at `<!-- rune:css -->` and `<!-- rune:body -->`.
-    pub(crate) html_template: Option<PathBuf>,
-    /// `--realtime`: a headless run waits for the wall clock to reach each frame's time and
-    /// prints `rune-mark NAME T` as the script passes each mark, so a live server's replies and a
-    /// harness's actions keep pace with its script. It stands in for a window, so `App::on_ready`
-    /// runs after its first frame.
-    pub(crate) realtime: bool,
-    /// `--window-script FILE`: a real window replays the script's input on the wall clock from
-    /// its first drawn frame, through the same `script_input` a headless run uses, and drops the
-    /// system's pointer events while it does (`window::host::window_script`). Tooling, like
-    /// `--script`: only a command-line argument turns it on.
-    pub(crate) window_script: Option<PathBuf>,
-    /// `--inspect-socket PATH`: experimental newline-delimited JSON-RPC 2.0 live inspector/input
-    /// socket (`tooling::inspect_socket`), targeting a live window or an offscreen GPU headless
-    /// host when paired with `--realtime`, `--duration`, or `--max-duration`.
-    pub(crate) inspect_socket: Option<PathBuf>,
-    /// `--inspect-background`: keep driven real windows non-activating in the background.
-    #[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
-    pub(crate) inspect_background: bool,
-    /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
-    /// `--cpu-boot-threads N` threads (6 by default).
-    pub(crate) cpu_boot: Option<PathBuf>,
-    pub(crate) cpu_boot_threads: usize,
-}
 
 /// Whether this build reads Rune's developer flags from the process command line and starts
 /// interaction timing from an ambient `OTEL_EXPORTER_OTLP_ENDPOINT`. Always on in debug builds,
@@ -180,11 +61,6 @@ impl Args {
     /// ```
     pub const fn flags() -> &'static [super::flags::FlagSpec] {
         super::flags::flags()
-    }
-
-    /// Default tooling arguments, with no flags active.
-    pub(crate) fn defaults() -> Args {
-        Args { fps: 60.0, every: 1, cols: 10, cpu_boot_threads: 6, ..Default::default() }
     }
 
     pub fn parse() -> Args {

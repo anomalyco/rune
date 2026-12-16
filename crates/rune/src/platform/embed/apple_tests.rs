@@ -12,7 +12,7 @@ use rune_objc::quartz_core::CAMetalLayer;
 
 use super::{LayerHost, LayerHostOptions};
 use crate::testing::MainThreadMarker;
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::{App, WideColorBlend, WideColorDepth, col};
 
 #[test]
