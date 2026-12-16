@@ -155,6 +155,7 @@ pub struct BorrowedPass<'a, 'p> {
     /// Whether every destination pixel inside `bound` is guaranteed to have `alpha == 1.0`.
     opaque: bool,
     /// Whether this pass's backing `CommandEncoder` is tracked by `Renderer::flush_uploads`.
+    #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
     tracked_encoder: bool,
     /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching the
     /// prepared target size (required for write-only `PINNED_SLOT_RECT_OPAQUE`).
@@ -327,6 +328,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     }
 
     /// Whether this pass's backing `CommandEncoder` is known to be tracked by this renderer.
+    #[cfg(any(feature = "layer-effects", test))]
     #[inline]
     pub(crate) fn has_tracked_encoder(&self) -> bool {
         match self {
@@ -408,6 +410,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     }
 
     /// Notes that this pass bound and drew a cached tiled `El::cache` texture.
+    #[cfg(any(feature = "layer-effects", test))]
     #[inline]
     pub(crate) fn mark_read_tiled(&mut self) {
         match self {
@@ -725,6 +728,7 @@ impl Renderer {
         }
     }
 
+    #[cfg(any(feature = "layer-effects", test))]
     pub(crate) fn has_active_backdrop_blur_impl(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
         vw > 0
             && vh > 0

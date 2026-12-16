@@ -26,10 +26,12 @@ direct-dx12 = ["rune-gpu/direct-dx12"]
 # Linux/Android: opt-in direct static Vulkan backend.
 direct-vulkan = []
 # Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching,
-# background effect-pipeline prewarming, and `rune-gpu/effects-shaders`. On by default (and in
-# unit-test / `test-hooks` builds); disable (`default-features = false`) so lean builds compile
-# thin no-op layer/effect stubs and omit `EFFECTS_ARCHIVE` while keeping all public types intact.
-layer-effects = ["rune-gpu/effects-shaders"]
+# background effect-pipeline prewarming, and `rune-gpu/effects-shaders`. Implies `uber-shaders`
+# because blur and composite passes consume `uber_wgsl` constants/shaders (`uber-shaders` remains
+# independently toggleable without `layer-effects`). On by default (and in unit-test /
+# `test-hooks` builds); disable (`default-features = false`) so lean builds compile thin no-op
+# layer/effect stubs and omit `EFFECTS_ARCHIVE` while keeping the caller-facing surface intact.
+layer-effects = ["uber-shaders", "rune-gpu/effects-shaders"]
 # Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders
 # (`uber_wgsl_gen.rs.inc` plus `rune-gpu/uber-shaders`). On by default (and in unit-test /
 # `test-hooks` builds); disable (`default-features = false`) so `Renderer` boots in

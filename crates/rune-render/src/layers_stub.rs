@@ -644,6 +644,7 @@ impl Layers {
     #[inline] pub fn invalidate_caches_for_image_page(&mut self, _: usize) {}
     #[inline] pub fn prune_stale_image_bindings(&mut self) {}
     #[inline] pub fn prune_stale_glyph_bindings(&mut self) {}
+    #[inline] pub(crate) fn has_ready_pose_targets(&self, _: rune_gpu::TextureFormat, _: u32, _: bool) -> bool { true }
     #[inline] pub(crate) fn chrome_quads_outside_isolated_layers(&self, _: &rune_present::PosePlan) -> bool { true }
     #[inline] pub fn is_explicit_format(&self, f: rune_gpu::TextureFormat) -> bool { self.explicit_formats.contains(&f) }
     pub fn note_explicit_format(&mut self, f: rune_gpu::TextureFormat) { if !self.explicit_formats.contains(&f) { self.explicit_formats.push(f); } }
@@ -653,8 +654,19 @@ impl Layers {
     }
     #[inline] pub fn bump_atlas_content_gen(&mut self) { self.atlas_content_gen = self.atlas_content_gen.wrapping_add(1).max(1); }
     #[inline] pub fn bump_atlas_structural_gen(&mut self) { self.atlas_structural_gen = self.atlas_structural_gen.wrapping_add(1).max(1); self.bump_atlas_content_gen(); }
+    pub fn bump_all_image_content_versions(&mut self) {
+        self.page_bindings.bump_image_mutation();
+        for index in 0..self.page_bindings.image_content_versions.len() {
+            let v = self.page_bindings.alloc_version();
+            self.page_bindings.image_content_versions[index] = v;
+        }
+    }
+    #[inline] pub fn bump_image_content_gen(&mut self) {
+        self.image_content_gen = self.image_content_gen.wrapping_add(1).max(1);
+        self.bump_all_image_content_versions();
+    }
     #[inline] pub fn bump_image_structural_gen_only(&mut self) { self.image_structural_gen = self.image_structural_gen.wrapping_add(1).max(1); }
-    #[inline] pub fn bump_image_structural_gen(&mut self) { self.bump_image_structural_gen_only(); self.image_content_gen = self.image_content_gen.wrapping_add(1).max(1); }
+    #[inline] pub fn bump_image_structural_gen(&mut self) { self.bump_image_structural_gen_only(); self.bump_image_content_gen(); }
     pub fn resize_image_versions(&mut self, len: usize) {
         self.page_bindings.image_versions.resize(len, 0);
         self.page_bindings.image_content_versions.resize(len, 0);
@@ -781,6 +793,9 @@ impl Renderer {
     pub(crate) fn prepare_frame_layers(&mut self, _: &rune_gpu::Device, _: &rune_gpu::Queue, _: &[Instance], viewport: (u32, u32), _: &rune_staging::Staging, _: &mut dyn GlyphAtlas, _: bool, _: bool, _: Option<usize>, _: bool, _: u64) {
         self.layers.viewport = viewport;
     }
+
+    #[inline] pub(crate) fn prepare_layer_shader_impl(&mut self, _: &rune_gpu::Device, _: &rune_staging::Staging, _: usize, _: usize, _: [f32; 4]) {}
+    #[inline] pub(crate) fn check_layer_shaders_impl(&mut self, _: &rune_gpu::Device) {}
 
     #[inline]
     pub fn prepare_layers_inner(&mut self, _: &rune_gpu::Device, _: &rune_gpu::Queue, _: &[Instance], viewport: (u32, u32), _: bool) {

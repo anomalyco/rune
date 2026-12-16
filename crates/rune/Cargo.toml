@@ -323,10 +323,12 @@ direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render/direct-vulkan"]
 metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-compiler"]
 # Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching,
 # background effect prewarming, and precompiled effects/mipmap shader archives across `rune-gpu`
-# and `rune-render`. On by default (and in `rune` unit tests via `rune-render/test-hooks`);
-# disable with `default-features = false` (such as `examples/hello-400k`) to omit
-# `EFFECTS_ARCHIVE` and shader-backed layer passes while keeping public APIs intact.
-layer-effects = ["rune-gpu/effects-shaders", "rune-render/layer-effects"]
+# and `rune-render`. Implies `uber-shaders` because blur and composite passes consume `uber_wgsl`
+# constants/shaders (`uber-shaders` remains independently toggleable without `layer-effects`). On
+# by default (and in `rune` unit tests via `rune-render/test-hooks`); disable with
+# `default-features = false` (such as `examples/hello-400k`) to omit `EFFECTS_ARCHIVE` and
+# shader-backed layer passes while keeping public APIs intact.
+layer-effects = ["uber-shaders", "rune-gpu/effects-shaders", "rune-render/layer-effects"]
 # Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders across
 # `rune-gpu` and `rune-render`. On by default (and in `rune` unit tests via
 # `rune-render/test-hooks`); disable with `default-features = false` (such as

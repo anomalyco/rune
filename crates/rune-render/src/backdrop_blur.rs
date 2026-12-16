@@ -825,9 +825,9 @@ mod stub {
     use crate::ActivePass;
 
     pub mod hooks {
-        use super::WarmedBackdropBlur;
         use super::BackdropBlur;
-        use crate::{Instance, Renderer};
+        use super::WarmedBackdropBlur;
+        use crate::Renderer;
 
         pub(crate) struct BackdropBlurHooks {
             pub(crate) has_active_backdrop_blur: fn(&Renderer, (u32, u32), bool) -> bool,
