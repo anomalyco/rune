@@ -118,11 +118,31 @@ pub(super) fn try_enter_uniform_grid(
     let outer_w = known.width.unwrap_or(tracks_w + inset_sum.width).maybe_clamp(min_sz.width, max_sz.width).max(inset_sum.width);
     let outer_h = known.height.unwrap_or(tracks_h + inset_sum.height).maybe_clamp(min_sz.height, max_sz.height).max(inset_sum.height);
     let node_key = node.0 as u64;
+    let align_content = st.align_content();
+    let justify_content = st.justify_content();
+    let sig = UniformGridSig {
+        child_count: count,
+        cols: cols as u32,
+        rows: rows as u32,
+        col_w_bits: col_w.to_bits(),
+        row_h_bits: row_h.to_bits(),
+        gap_w_bits: gap_w.to_bits(),
+        gap_h_bits: gap_h.to_bits(),
+        pad_bits: rect_bits(pad),
+        border_bits: rect_bits(border),
+        outer_w_bits: outer_w.to_bits(),
+        outer_h_bits: outer_h.to_bits(),
+        align_items: st.align_items(),
+        justify_items: st.justify_items(),
+        align_content,
+        justify_content,
+        flow,
+    };
     if inputs.run_mode == RunMode::ComputeSize {
         let mut validated = false;
         let mut invalid = false;
         if let Some(ug) = solver.store.uniform_grids.get(&node_key)
-            && ug.sig.child_count == count
+            && ug.sig == sig
             && let Some(dirty_slice) = ug.dirty.dirty_slice()
         {
             let mut in_bounds = true;
@@ -159,8 +179,6 @@ pub(super) fn try_enter_uniform_grid(
 
     let eff_iw = (outer_w - inset_sum.width).max(0.0);
     let eff_ih = (outer_h - inset_sum.height).max(0.0);
-    let align_content = st.align_content();
-    let justify_content = st.justify_content();
     // Bail out on space-between/around/evenly (step != track + gap)
     let is_uniform_align = |a: AlignContent| !matches!(
         a.keyword(),
@@ -176,24 +194,6 @@ pub(super) fn try_enter_uniform_grid(
 
     let ov = st.overflow();
     let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
-    let sig = UniformGridSig {
-        child_count: count,
-        cols: cols as u32,
-        rows: rows as u32,
-        col_w_bits: col_w.to_bits(),
-        row_h_bits: row_h.to_bits(),
-        gap_w_bits: gap_w.to_bits(),
-        gap_h_bits: gap_h.to_bits(),
-        pad_bits: rect_bits(pad),
-        border_bits: rect_bits(border),
-        outer_w_bits: outer_w.to_bits(),
-        outer_h_bits: outer_h.to_bits(),
-        align_items: st.align_items(),
-        justify_items: st.justify_items(),
-        align_content,
-        justify_content,
-        flow,
-    };
 
     if sig.align_items.keyword == AlignItemsKeyword::Baseline {
         return None;

@@ -763,12 +763,14 @@ fn grid_fr_tracks_handle_non_finite_constraints_and_min_gt_max() {
     approx(st.box_layout(c0).w, 150.0);
     approx(st.box_layout(c1).w, 150.0);
 
-    // Non-finite available space and non-finite min_width/max_width leave all child boxes finite.
+    // Non-finite available space and non-finite min_width/max_width leave root and child boxes finite.
     for (avail_w, min_w, max_w) in [
         (AvailableSpace::Definite(f32::INFINITY), None, None),
         (AvailableSpace::Definite(f32::NEG_INFINITY), None, None),
         (AvailableSpace::Definite(f32::NAN), None, None),
         (AvailableSpace::MaxContent, Some(f32::INFINITY), None),
+        (AvailableSpace::MaxContent, Some(f32::INFINITY), Some(180.0)),
+        (AvailableSpace::MaxContent, Some(f32::NEG_INFINITY), Some(180.0)),
         (AvailableSpace::MaxContent, Some(f32::NAN), Some(180.0)),
         (AvailableSpace::MaxContent, Some(300.0), Some(f32::NAN)),
     ] {
@@ -794,6 +796,7 @@ fn grid_fr_tracks_handle_non_finite_constraints_and_min_gt_max() {
         let (r, _) = st_nf.sync_node(1, 0, g, None, false, rm, false);
         st_nf.finish_flatten();
         st_nf.compute_layout(r, Size::new(avail_w, AvailableSpace::MaxContent), def_leaf);
+        assert_box_finite(st_nf.box_layout(r));
         assert_box_finite(st_nf.box_layout(a));
         assert_box_finite(st_nf.box_layout(b));
         if min_w == Some(300.0) && max_w.is_some_and(f32::is_nan) {
@@ -823,7 +826,74 @@ fn grid_fr_tracks_handle_non_finite_constraints_and_min_gt_max() {
     let (r, _) = st_ff.sync_node(1, 0, g, None, false, rm, false);
     st_ff.finish_flatten();
     st_ff.compute_layout(r, Size::MAX_CONTENT, def_leaf);
+    assert_box_finite(st_ff.box_layout(r));
     for &c in &kids {
         assert_box_finite(st_ff.box_layout(c));
     }
+}
+
+#[test]
+fn dense_full_span_items_scan_remaining_boundary_minor_tracks() {
+    let auto_line = Line::new(GridPlacement::Auto, GridPlacement::Auto);
+    let full_span = Line::new(GridPlacement::Auto, span(4096));
+
+    // RowDense: two 4,096-row-spanning items in a 2-column grid land in col 0 and col 1.
+    let mut st = LayoutStore::new();
+    st.set_retain_grid_info(true);
+    st.begin_commit();
+    let mut kids = Vec::new();
+    for i in 0..2u64 {
+        let m = st.begin_children();
+        let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+        s.set_grid_column(auto_line);
+        s.set_grid_row(full_span);
+        kids.push(st.sync_node(i + 2, i as u32 + 1, s, None, false, m, false).0);
+    }
+    let rm = st.begin_children();
+    for &c in &kids { st.push_child(c); }
+    let mut g = LayoutStyle::rune_base(FlexDirection::Row);
+    g.set_grid_auto_flow(GridAutoFlow::RowDense);
+    g.set_grid_columns(&[(50.0, 0.0), (50.0, 0.0)]);
+    g.set_grid_auto_rows(&[GridTrack::fixed(1.0)]);
+    let (r, _) = st.sync_node(1, 0, g, None, false, rm, false);
+    st.finish_flatten();
+    st.compute_layout(r, Size::MAX_CONTENT, def_leaf);
+    let info = st.detailed_grid_info(r).expect("detailed grid info");
+    assert_eq!(info.columns.positions.len(), 2);
+    assert_eq!(info.rows.positions.len(), 4096);
+    assert_eq!(info.items.len(), 2);
+    assert_eq!((info.items[0].column_start, info.items[0].column_end), (1, 2));
+    assert_eq!((info.items[1].column_start, info.items[1].column_end), (2, 3));
+    approx(st.box_layout(kids[0]).x, 0.0);
+    approx(st.box_layout(kids[1]).x, 50.0);
+
+    // ColumnDense: two 4,096-column-spanning items in a 2-row grid land in row 0 and row 1.
+    let mut st_col = LayoutStore::new();
+    st_col.set_retain_grid_info(true);
+    st_col.begin_commit();
+    let mut col_kids = Vec::new();
+    for i in 0..2u64 {
+        let m = st_col.begin_children();
+        let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+        s.set_grid_column(full_span);
+        s.set_grid_row(auto_line);
+        col_kids.push(st_col.sync_node(i + 2, i as u32 + 1, s, None, false, m, false).0);
+    }
+    let rm = st_col.begin_children();
+    for &c in &col_kids { st_col.push_child(c); }
+    let mut gc = LayoutStyle::rune_base(FlexDirection::Row);
+    gc.set_grid_auto_flow(GridAutoFlow::ColumnDense);
+    gc.set_grid_rows(&[(50.0, 0.0), (50.0, 0.0)]);
+    gc.set_grid_auto_columns(&[GridTrack::fixed(1.0)]);
+    let (rc, _) = st_col.sync_node(1, 0, gc, None, false, rm, false);
+    st_col.finish_flatten();
+    st_col.compute_layout(rc, Size::MAX_CONTENT, def_leaf);
+    let info_col = st_col.detailed_grid_info(rc).expect("detailed grid info");
+    assert_eq!(info_col.columns.positions.len(), 4096);
+    assert_eq!(info_col.rows.positions.len(), 2);
+    assert_eq!(info_col.items.len(), 2);
+    assert_eq!((info_col.items[0].row_start, info_col.items[0].row_end), (1, 2));
+    assert_eq!((info_col.items[1].row_start, info_col.items[1].row_end), (2, 3));
+    approx(st_col.box_layout(col_kids[0]).y, 0.0);
+    approx(st_col.box_layout(col_kids[1]).y, 50.0);
 }

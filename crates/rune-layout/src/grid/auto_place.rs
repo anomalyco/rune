@@ -470,9 +470,9 @@ pub(super) fn collect_and_place(
                         cur_c = 0;
                         cur_r = cur_r.saturating_add(1);
                     }
-                    if cur_r >= max_r_pos {
+                    if cur_r > max_r_pos {
                         cur_r = max_r_pos;
-                        cur_c = cur_c.min(minor_limit - sp_c);
+                        cur_c = 0;
                         break;
                     }
                     if occ.is_free(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r) {
@@ -520,9 +520,9 @@ pub(super) fn collect_and_place(
                         cur_r = 0;
                         cur_c = cur_c.saturating_add(1);
                     }
-                    if cur_c >= max_c_pos {
+                    if cur_c > max_c_pos {
                         cur_c = max_c_pos;
-                        cur_r = cur_r.min(minor_limit - sp_r);
+                        cur_r = 0;
                         break;
                     }
                     if occ.is_free(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r) {
