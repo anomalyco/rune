@@ -396,24 +396,28 @@ fn parse_inotify_bytes(
 
         if raw.cookie != 0 && (raw.mask & libc::IN_MOVED_TO) != 0 {
             if let Some(prev) = pending_moves.remove(&raw.cookie) {
-                for (to_path, is_recursive) in targets {
-                    let target_is_dir = prev.is_dir || is_watchable_dir(&to_path, is_dir, follow);
+                for (to_path, _) in &targets {
                     for from_path in &prev.paths {
                         events.push(WatchEvent::new(
                             EventKind::Rename,
                             vec![from_path.clone(), to_path.clone()],
                         ));
-                        if target_is_dir {
-                            if is_recursive {
-                                if !table.rename_subtree(from_path, &to_path)
-                                    && table.register_recursive_tree(inotify_fd, &to_path, events)
-                                {
-                                    *needs_repair = true;
-                                    events.push(WatchEvent::rescan());
-                                }
-                            } else {
-                                table.retire_subtree(inotify_fd, from_path, prev.generation);
-                            }
+                    }
+                }
+                let target_is_dir = prev.is_dir
+                    || targets
+                        .iter()
+                        .any(|(to_path, _)| is_watchable_dir(to_path, is_dir, follow));
+                if target_is_dir {
+                    for to_path in table.relocate_moved_subtree(
+                        inotify_fd,
+                        &prev.paths,
+                        &targets,
+                        prev.generation,
+                    ) {
+                        if table.register_recursive_tree(inotify_fd, &to_path, events) {
+                            *needs_repair = true;
+                            events.push(WatchEvent::rescan());
                         }
                     }
                 }

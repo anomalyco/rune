@@ -351,6 +351,12 @@ fn scan_root(root: &Path, mode: RecursiveMode, follow_symlinks: bool) -> ScanRes
                 }
             }
             Err(err) => {
+                let is_cycle = follow_symlinks
+                    && err.kind() == io::ErrorKind::Other
+                    && err.raw_os_error().is_none();
+                if is_cycle {
+                    continue;
+                }
                 let failed_path = iter.last_error_path().map(Path::to_path_buf);
                 if err.kind() == io::ErrorKind::NotFound {
                     if let Some(path) = failed_path {
@@ -410,5 +416,72 @@ fn diff_snapshots(
             }
             (None, None) => break,
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn scan_root_skips_symlink_cycle_sentinel() {
+        let root = std::env::temp_dir()
+            .join(format!("rune-fs-watch-poll-cycle-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let _cleanup = Cleanup(root.clone());
+
+        let sub = root.join("sub");
+        let file = sub.join("file.txt");
+        let cycle = sub.join("loop");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        fs::write(&file, "v1").expect("write file");
+        symlink(&root, &cycle).expect("create symlink loop");
+
+        let scan = scan_root(&root, RecursiveMode::Recursive, true);
+        assert!(!scan.root_error, "symlink cycle must not mark root_error");
+        assert!(
+            scan.failed_prefixes.is_empty(),
+            "symlink cycle must not record failed_prefixes: {:?}",
+            scan.failed_prefixes
+        );
+        assert!(scan.entries.contains_key(&file));
+        assert!(scan.entries.contains_key(&cycle));
+
+        // Repeated scans with the cycle present, and after removing it, still diff cleanly.
+        fs::write(&file, "version-two").expect("modify file");
+        let with_cycle = scan_root(&root, RecursiveMode::Recursive, true);
+        assert!(!with_cycle.root_error);
+        assert!(with_cycle.failed_prefixes.is_empty());
+
+        fs::remove_file(&cycle).expect("remove symlink loop");
+        let after_remove = scan_root(&root, RecursiveMode::Recursive, true);
+        assert!(!after_remove.root_error);
+        assert!(after_remove.failed_prefixes.is_empty());
+
+        let mut events = Vec::new();
+        diff_snapshots(&scan.entries, &after_remove.entries, &mut events);
+        assert!(
+            events.iter().any(|ev| {
+                ev.kind == EventKind::Modify && ev.paths.len() == 1 && ev.paths[0] == file
+            }),
+            "expected Modify for {file:?}, got {events:?}"
+        );
+        assert!(
+            events.iter().any(|ev| {
+                ev.kind == EventKind::Remove && ev.paths.len() == 1 && ev.paths[0] == cycle
+            }),
+            "expected Remove for {cycle:?}, got {events:?}"
+        );
     }
 }
