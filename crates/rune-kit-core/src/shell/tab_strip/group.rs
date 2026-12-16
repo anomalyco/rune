@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use rune::{Anim, Color, Direction, Drag, El, MotionIntent, Spring, Tx, col, el, row};
 
-use super::auto_scroll;
+use super::auto_scroll::{self, GroupSnapshot};
 use super::drag::{Release, TabDragState, TearOutSpec};
 use super::layout::{Strip, TabBind};
 use super::TabGroupTearMove;
@@ -276,6 +276,31 @@ pub(super) struct GroupLayout {
     pub lanes: Vec<GroupLane>,
 }
 
+impl GroupLayout {
+    /// Builds per-group snapshot metadata carrying live resolved member IDs and half-open slot and
+    /// group reorder partitions bounded by pinned tabs and live [`TabBreak`](super::TabBreak)s.
+    pub(super) fn snapshots(&self) -> Vec<GroupSnapshot> {
+        let Some(first) = self.lanes.first() else { return Vec::new() };
+        let units = &first.units;
+        let mut group_prefix = Vec::with_capacity(units.len() + 1);
+        group_prefix.push(0usize);
+        for u in units.iter() {
+            let next = group_prefix[group_prefix.len() - 1] + usize::from(u.group_index.is_some());
+            group_prefix.push(next);
+        }
+        self.lanes
+            .iter()
+            .map(|l| GroupSnapshot {
+                id: l.id.clone(),
+                range: l.range.clone(),
+                tab_ids: l.tab_ids.clone(),
+                slot_partition: (units[l.lo_unit].tab_range.start, units[l.hi_unit - 1].tab_range.end),
+                group_partition: (group_prefix[l.lo_unit], group_prefix[l.hi_unit]),
+            })
+            .collect()
+    }
+}
+
 /// Bind context passed from `layout` to `TabBind::bind_group_header`.
 pub(super) struct GroupBindCtx<'a> {
     pub lane: GroupLane,
@@ -311,9 +336,7 @@ pub(super) fn drag_move(
         tx.live_only();
         return None;
     }
-    if drag.reordering() {
-        let _ = auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
-    }
+    let auto_scrolling = drag.reordering() && auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
     let scrolled = drag.scrolled_since(auto_scroll::offset(&t.auto, t.vertical));
     let (dx, dy) = (d.dx, d.dy);
     let (along, across) = if t.vertical {
@@ -324,11 +347,15 @@ pub(super) fn drag_move(
         (dx + scrolled, dy)
     };
     let was_torn = drag.torn_out();
-    if drag.follow_group(&t.lane, along, across, [dx, dy]) {
-        tx.animated();
-    }
+    let changed = drag.follow_group(&t.lane, along, across, [dx, dy]);
     let torn = drag.torn_out();
-    (want_tear_move && (torn || was_torn)).then(|| TabGroupTearMove {
+    let emit_tear = want_tear_move && (torn || was_torn);
+    if changed {
+        tx.animated();
+    } else if !auto_scrolling && !emit_tear {
+        tx.live_only();
+    }
+    emit_tear.then(|| TabGroupTearMove {
         id: t.lane.id.clone(),
         range: t.lane.range.clone(),
         tab_ids: t.lane.tab_ids.clone(),

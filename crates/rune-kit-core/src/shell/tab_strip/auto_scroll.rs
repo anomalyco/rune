@@ -5,10 +5,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Anim, Direction, Drag, El, Live, ScrollPos, Tx};
+use rune::{Anim, Direction, Drag, El, Live, ScrollPos, Transition, Tx, el};
+
+use super::TabSlot;
 
 /// Points a frame at the very end (dnd-kit's `acceleration`).
 const ACCELERATION: f32 = 8.0;
@@ -22,6 +25,22 @@ pub(super) const FRAME: Duration = Duration::from_micros(16_667);
 /// the map only if `KEPT` live strips are still held.
 const KEPT: usize = 64;
 
+/// Live normalized metadata for one tab group in [`DropOntoSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GroupSnapshot {
+    pub id: String,
+    pub range: Range<usize>,
+    /// Resolved member tab IDs (explicit [`TabGroup::tab_ids`](super::TabGroup::tab_ids) when set,
+    /// otherwise the tab IDs across `range`, or empty when `range` is empty with no explicit IDs).
+    pub tab_ids: Vec<String>,
+    /// Half-open tab-slot partition `(lo_slot, hi_slot)` allowed for reorder, bounded by pinned
+    /// tabs and live [`TabBreak`](super::TabBreak) barriers.
+    pub slot_partition: (usize, usize),
+    /// Half-open group-index partition `(lo_group, hi_group)` allowed for reorder, bounded by live
+    /// [`TabBreak`](super::TabBreak) barriers.
+    pub group_partition: (usize, usize),
+}
+
 /// Latest strip metadata published on each build so in-flight drag handlers observe current tab
 /// IDs, per-tab drop-onto eligibility (including lazy `> BAND_PAST` overrides), and partition
 /// membership even if the strip mutates mid-drag.
@@ -32,6 +51,9 @@ pub(super) struct DropOntoSnapshot {
     pub partitions: Vec<(usize, usize)>,
     pub pinned: Vec<bool>,
     pub hidden: Vec<bool>,
+    pub groups: Vec<GroupSnapshot>,
+    pub pinned_count: usize,
+    pub tear_lone: bool,
 }
 
 /// Where one strip's scroll viewport is and how far it has scrolled, plus its incoming-drag
@@ -114,9 +136,27 @@ pub(super) fn along_at_point(v: &View, point: [f32; 2], vertical: bool, rtl_x: b
     local + offset(v, vertical)
 }
 
-/// Publishes the latest strip drop-onto snapshot for held drag handlers.
-pub(super) fn set_drop_onto_snapshot(v: &View, snap: DropOntoSnapshot) {
-    *v.drop_onto.borrow_mut() = snap;
+/// Publishes the latest strip snapshot for held drag handlers and release revalidation.
+pub(super) fn publish_strip_snapshot(
+    v: &View,
+    slots: &[TabSlot<'_>],
+    allow: Vec<bool>,
+    partitions: Vec<(usize, usize)>,
+    hidden: Vec<bool>,
+    groups: Vec<GroupSnapshot>,
+    pinned_count: usize,
+    tear_lone: bool,
+) {
+    *v.drop_onto.borrow_mut() = DropOntoSnapshot {
+        ids: slots.iter().map(|s| s.id.as_ref().to_owned()).collect(),
+        allow,
+        partitions,
+        pinned: slots.iter().map(|s| s.pinned).collect(),
+        hidden,
+        groups,
+        pinned_count,
+        tear_lone,
+    };
 }
 
 /// Borrows the latest published strip drop-onto snapshot.
@@ -146,39 +186,72 @@ pub(super) fn cancel_dwell(v: &View) {
     }
 }
 
-/// Attaches the strip's incoming drop-onto dwell sentinel live opacity binding.
-pub(super) fn watch_dwell(sentinel: El, v: &View, anim: Anim) -> El {
-    sentinel.live_opacity(v.dwell_live.smooth_with(anim))
+fn hidden_sentinel(key: String) -> El {
+    el().key(key).absolute(0.0, 0.0).size(1.0, 1.0).transition(Transition::none()).a11y_hidden().inert()
+}
+
+/// Builds the strip's incoming drop-onto dwell sentinel with its live opacity binding attached.
+pub(super) fn watch_dwell(list_key: &str, v: &View, anim: Anim) -> El {
+    hidden_sentinel([list_key, "-incoming-dwell"].concat()).live_opacity(v.dwell_live.smooth_with(anim))
+}
+
+/// Builds the one-shot sentinel used to reconcile stale app-owned drag state on mount.
+pub(super) fn reconcile_sentinel(list_key: &str) -> El {
+    hidden_sentinel([list_key, "-reconcile"].concat())
 }
 
 /// During a drag: scrolls the strip keyed `key` a frame's step when the pointer is near an end
 /// that has more to show, and asks for the next frame's step while it stays there. Returns `true`
 /// when it scrolled and scheduled a next-frame repeat.
 pub(super) fn step(v: &View, key: &str, vertical: bool, d: &Drag, tx: &mut Tx) -> bool {
+    step_point(v, key, vertical, d.window_point(), d.direction() == Direction::Rtl, tx)
+}
+
+pub(super) fn step_point(v: &View, key: &str, vertical: bool, p: [f32; 2], drag_rtl: bool, tx: &mut Tx) -> bool {
     let (at, [x, y, w, h]) = (v.pos.get(), v.rect.get());
-    let p = d.window_point();
     let a = usize::from(vertical);
     let (start, len, across, side) = if vertical { (y, h, p[0], (x, w)) } else { (x, w, p[1], (y, h)) };
+    if !(p[0].is_finite()
+        && p[1].is_finite()
+        && at.offset[a].is_finite()
+        && at.max[a].is_finite()
+        && start.is_finite()
+        && len.is_finite()
+        && side.0.is_finite()
+        && side.1.is_finite())
+    {
+        return false;
+    }
     let within = (side.0 - TOLERANCE..=side.0 + side.1 + TOLERANCE).contains(&across);
     let band = len * THRESHOLD;
-    let rtl_x = !vertical && (at.direction == Direction::Rtl || d.direction() == Direction::Rtl);
+    let rtl_x = !vertical && (at.direction == Direction::Rtl || drag_rtl);
     let pos = if rtl_x { start + len - p[0] } else { p[a] - start };
+    let max_offset = at.max[a].max(0.0);
     let speed = match () {
         _ if !within || band <= 0.0 => 0.0,
         _ if pos <= band && at.offset[a] > 0.0 => -ACCELERATION * ((band - pos) / band),
-        _ if pos >= len - band && at.offset[a] < at.max[a] => ACCELERATION * ((pos - (len - band)) / band),
+        _ if pos >= len - band && at.offset[a] < max_offset => ACCELERATION * ((pos - (len - band)) / band),
         _ => 0.0,
     };
-    if speed == 0.0 {
+    if speed == 0.0 || !speed.is_finite() {
         return false;
     }
-    let to = (at.offset[a] + speed).clamp(0.0, at.max[a]);
+    let to = (at.offset[a] + speed).clamp(0.0, max_offset);
+    if (to - at.offset[a]).abs() <= f32::EPSILON {
+        return false;
+    }
     let mut moved = at;
     moved.offset[a] = to;
     v.pos.set(moved);
     if vertical { tx.scroll_to_instant(key, 0.0, to) } else { tx.scroll_to_instant(key, to, 0.0) }
     tx.drag_repeat_after(FRAME);
     true
+}
+
+#[cfg(test)]
+pub(super) fn seed_for_test(v: &View, pos: ScrollPos, rect: [f32; 4]) {
+    v.pos.set(pos);
+    v.rect.set(rect);
 }
 
 #[cfg(test)]

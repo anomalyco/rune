@@ -31,6 +31,8 @@ impl CacheEpoch {
 
 struct StripNaturals {
     epoch: CacheEpoch,
+    /// Per-runtime commit generation when this strip's entry was last opened or updated.
+    last_commit: u64,
     /// Unshrunk, unclamped raw `tab::intrinsic_width` per tab id.
     by_id: HashMap<String, f32>,
 }
@@ -38,8 +40,37 @@ struct StripNaturals {
 #[derive(Default)]
 struct NaturalCache(HashMap<String, StripNaturals>);
 
+fn rest_natural_cache(cache: &mut NaturalCache, commit_gen: u64) {
+    cache.0.retain(|_, entry| commit_gen > 0 && entry.last_commit == commit_gen);
+    for entry in cache.0.values_mut() {
+        if entry.by_id.capacity() > entry.by_id.len().saturating_mul(2).max(64) {
+            entry.by_id.shrink_to_fit();
+        }
+    }
+    if cache.0.is_empty() || cache.0.capacity() > cache.0.len().saturating_mul(2).max(8) {
+        cache.0.shrink_to_fit();
+    }
+}
+
 fn natural_cache() -> Rc<RefCell<NaturalCache>> {
-    rune::runtime_slot(NaturalCache::default, None)
+    rune::runtime_slot(NaturalCache::default, Some(rest_natural_cache))
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct NaturalCacheProbe(Rc<RefCell<NaturalCache>>);
+
+#[cfg(test)]
+impl NaturalCacheProbe {
+    pub(super) fn current() -> Self {
+        Self(natural_cache())
+    }
+    pub(super) fn contains(&self, key: &str) -> bool {
+        self.0.borrow().0.contains_key(key)
+    }
+    pub(super) fn len(&self) -> usize {
+        self.0.borrow().0.len()
+    }
 }
 
 /// Handle to one strip's runtime-scoped natural-width cache (for `> BAND_PAST` lazy strips).
@@ -52,6 +83,7 @@ pub(super) struct StripNaturalCache {
 impl StripNaturalCache {
     pub(super) fn open(key: &str, epoch: CacheEpoch, slots: &[TabSlot<'_>]) -> Self {
         let cache = natural_cache();
+        let commit = rune::runtime_commit_generation();
         {
             let mut guard = cache.borrow_mut();
             let strips = &mut guard.0;
@@ -60,7 +92,8 @@ impl StripNaturalCache {
             }
             let entry = strips
                 .entry(key.to_owned())
-                .or_insert_with(|| StripNaturals { epoch, by_id: HashMap::new() });
+                .or_insert_with(|| StripNaturals { epoch, last_commit: commit, by_id: HashMap::new() });
+            entry.last_commit = commit;
             if entry.epoch != epoch {
                 entry.epoch = epoch;
                 entry.by_id.clear();
@@ -87,11 +120,13 @@ impl StripNaturalCache {
         if !raw.is_finite() {
             return;
         }
+        let commit = rune::runtime_commit_generation();
         let mut guard = self.cache.borrow_mut();
         let entry = guard
             .0
             .entry(self.key.clone())
-            .or_insert_with(|| StripNaturals { epoch: self.epoch, by_id: HashMap::new() });
+            .or_insert_with(|| StripNaturals { epoch: self.epoch, last_commit: commit, by_id: HashMap::new() });
+        entry.last_commit = commit;
         if entry.epoch != self.epoch {
             entry.epoch = self.epoch;
             entry.by_id.clear();

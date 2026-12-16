@@ -28,6 +28,8 @@ mod help_tests;
 mod keyboard_and_metrics_tests;
 mod layout;
 #[cfg(test)]
+mod mutation_tests;
+#[cfg(test)]
 mod overflow_tests;
 #[cfg(test)]
 mod rtl_drag_tests;
@@ -246,6 +248,16 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         })
     }
 
+    fn bind_reconcile_drag(&self, sentinel: El, auto: &Rc<auto_scroll::View>) -> El {
+        let Some(access) = self.access.clone() else { return sentinel };
+        let auto = Rc::clone(auto);
+        sentinel.on_mount(move |s: &mut S, tx: &mut Tx| {
+            if !auto_scroll::with_drop_onto_snapshot(&auto, |snap| access(s).reconcile_snapshot(snap)) {
+                tx.live_only();
+            }
+        })
+    }
+
     fn bind_torn_anchor(&self, place: El) -> El {
         let Some(access) = self.access.clone() else { return place };
         place.on_layout_tx(move |s: &mut S, r, tx: &mut Tx| {
@@ -317,7 +329,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         let target = tab::DragTarget { lane, vertical, select_early, active, scroll: ctx.scroll_key.to_owned(), auto: ctx.auto.clone() };
         slot.claims_drag_axis(!vertical).drag_threshold(claim_threshold).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down => {
-                if tab::drag_down(access(s), &target, d, select.is_some(), tx)
+                if tab::drag_down(access(s), &target, d, &id, select.is_some(), tx)
                     && let Some(f) = &select
                 {
                     f(s, &id, tx);
@@ -333,9 +345,11 @@ impl<S: 'static> TabBind for TabHandlers<S> {
             }
             Phase::Up => match tab::drag_up(access(s), d, target.select_early, tx) {
                 Release::Click | Release::None => {}
-                Release::Reorder { from, to } => {
-                    if let Some(f) = &reorder {
-                        f(s, TabReorder { id: id.clone(), from, to }, tx);
+                Release::Reorder { to } => {
+                    if let Some(f) = &reorder
+                        && let Some(ev) = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| drag::validate_tab_reorder(snap, &id, to))
+                    {
+                        f(s, ev, tx);
                     }
                     access(s).dropped();
                 }
@@ -349,9 +363,13 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                         f(s, onto, tx);
                     }
                 }
-                Release::TearOut { from, offset } => {
-                    if let Some(f) = &tear {
-                        f(s, TabTearOut { id: id.clone(), index: from, offset, window_point: Some(d.window_point()), screen_point: d.screen_point() }, tx);
+                Release::TearOut { offset } => {
+                    if let Some(f) = &tear
+                        && let Some(out) = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| {
+                            drag::validate_tab_tear_out(snap, &id, offset, Some(d.window_point()), d.screen_point())
+                        })
+                    {
+                        f(s, out, tx);
                     }
                 }
                 Release::GroupReorder(_) | Release::GroupTearOut(_) => {}
@@ -386,23 +404,19 @@ impl<S: 'static> TabBind for TabHandlers<S> {
             }
             Phase::Up => match group::drag_up(access(s), d, tx) {
                 Release::GroupReorder(r) => {
-                    if let Some(f) = &reorder {
-                        let drag::GroupReorderRelease { id, from, to, from_group, to_group, tab_ids } = *r;
-                        f(s, TabGroupReorder { id, from, to, from_group, to_group, tab_ids: tab_ids.into_vec() }, tx);
+                    if let Some(f) = &reorder
+                        && let Some(ev) = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| drag::validate_group_reorder(snap, *r))
+                    {
+                        f(s, ev, tx);
                     }
                     access(s).dropped();
                 }
                 Release::GroupTearOut(t) => {
-                    if let Some(f) = &tear {
-                        let drag::GroupTearOutRelease { id, range, tab_ids, offset } = *t;
-                        let out = TabGroupTearOut {
-                            id,
-                            range,
-                            tab_ids: tab_ids.into_vec(),
-                            offset,
-                            window_point: Some(d.window_point()),
-                            screen_point: d.screen_point(),
-                        };
+                    if let Some(f) = &tear
+                        && let Some(out) = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| {
+                            drag::validate_group_tear_out(snap, *t, Some(d.window_point()), d.screen_point())
+                        })
+                    {
                         f(s, out, tx);
                     }
                 }

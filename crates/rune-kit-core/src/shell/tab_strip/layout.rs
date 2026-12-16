@@ -51,6 +51,7 @@ pub(super) trait TabBind {
     fn has_access(&self) -> bool;
     fn bind_root_hover(&self, root: El) -> El;
     fn bind_incoming_dwell(&self, sentinel: El) -> El;
+    fn bind_reconcile_drag(&self, sentinel: El, auto: &Rc<auto_scroll::View>) -> El;
     fn bind_torn_anchor(&self, place: El) -> El;
     fn bind_close_button(&self, button: IconButton, id: String, lock: f32, ratio_lock: Option<f32>) -> IconButton;
     fn bind_tab(&self, slot: El, ctx: TabBindCtx<'_>) -> El;
@@ -377,6 +378,9 @@ impl<'a> TabStripCore<'a> {
             room[b.before] += pad[0] + b.length + pad[1];
         }
         let prepared = PreparedGroups::prepare(std::mem::take(&mut self.groups), &slots, pinned, gap, vertical, &broken);
+        let barriers: Vec<bool> = (0..=count).map(|j| broken[j] || prepared.boundaries[j]).collect();
+        let snap_partitions: Vec<(usize, usize)> = (0..count).map(|i| { let r = rune_headless::tab_strip::partition_bounds(i, count, pinned, slots[i].pinned, &barriers); (r.start, r.end) }).collect();
+        let stale_drag = drag.reconcile_slots(&slots, &prepared, &snap_partitions, &broken, pinned);
         for (r, hr) in room.iter_mut().zip(&prepared.header_room) {
             *r += *hr;
         }
@@ -592,6 +596,7 @@ impl<'a> TabStripCore<'a> {
             });
         };
         let group_colors: Vec<Option<Color>> = prepared.groups.iter().map(|g| g.color).collect();
+        let snap_groups = group_layout.snapshots();
         let mut group_starts = vec![false; count + 1];
         for g in &prepared.groups {
             group_starts[g.range.start] = true;
@@ -634,13 +639,6 @@ impl<'a> TabStripCore<'a> {
                 *prev_was_tab = false;
             }
         };
-        let barriers: Vec<bool> = (0..=count).map(|j| broken[j] || prepared.boundaries[j]).collect();
-        let snap_partitions: Vec<(usize, usize)> = (0..count)
-            .map(|i| {
-                let r = rune_headless::tab_strip::partition_bounds(i, count, pinned, slots[i].pinned, &barriers);
-                (r.start, r.end)
-            })
-            .collect();
         for i in 0..count {
             if broken[i] || group_starts[i] {
                 space(&mut tabs, &mut run, i);
@@ -740,13 +738,7 @@ impl<'a> TabStripCore<'a> {
             vertical,
             scroll_key: st.scroll_key.clone(),
         });
-        auto_scroll::set_drop_onto_snapshot(&st.auto, auto_scroll::DropOntoSnapshot {
-            ids: slots.iter().map(|s| s.id.as_ref().to_owned()).collect(),
-            allow: snap_allow,
-            partitions: snap_partitions,
-            pinned: slots.iter().map(|s| s.pinned).collect(),
-            hidden: prepared.hidden,
-        });
+        auto_scroll::publish_strip_snapshot(&st.auto, &slots, snap_allow, snap_partitions, prepared.hidden, snap_groups, pinned, self.tear.is_some_and(|t| t.lone));
         space(&mut tabs, &mut run, count);
         place_breaks(&mut tabs, count, &mut prev_was_tab);
         place_groups(&mut tabs, count, &mut prev_was_tab, &mut group_ghost_header);
@@ -761,19 +753,8 @@ impl<'a> TabStripCore<'a> {
             let child = at_child.get(slot).copied().flatten().unwrap_or(tabs.len());
             tabs.insert(child, place);
         }
-        let dwell_sentinel = bind.has_access().then(|| {
-            let sentinel = auto_scroll::watch_dwell(
-                el().key([st.list_key.as_str(), "-incoming-dwell"].concat())
-                    .absolute(0.0, 0.0)
-                    .size(1.0, 1.0)
-                    .transition(Transition::none())
-                    .a11y_hidden()
-                    .inert(),
-                &st.auto,
-                dwell_anim,
-            );
-            bind.bind_incoming_dwell(sentinel)
-        });
+        let dwell_sentinel = bind.has_access().then(|| bind.bind_incoming_dwell(auto_scroll::watch_dwell(&st.list_key, &st.auto, dwell_anim)));
+        let reconcile_sentinel = (stale_drag && bind.has_access()).then(|| bind.bind_reconcile_drag(auto_scroll::reconcile_sentinel(&st.list_key), &st.auto));
         let fade = overflow.fade();
         let bar_style = self.scroll_bar.resolve(k);
         let root = if vertical {
@@ -782,14 +763,14 @@ impl<'a> TabStripCore<'a> {
             let basis = vertical_content_height(&pitches, &room, gap, st.drag.gap().map_or(0.0, |(_, p)| p), fade);
             let scroll = col().key(st.scroll_key.clone()).w_full().grow(1.0).flex_basis(basis).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(fade).child(list);
             let scroll = wrap_vertical_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base, bar_style);
-            col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel)
+            col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel).children(reconcile_sentinel)
         } else {
             let list = rune_headless::tab_strip::aria_tab_list(row().key(st.list_key.clone()), self.label, None).gap(gap).center_y().children(tabs);
             let list = match kbd_ctx { Some(ctx) => bind.bind_list_key(list, ctx), None => list };
             let scroll = row().key(st.scroll_key.clone()).h(st.row_height).shrink().min_w(0.0).scroll_x().scroll_x_wheel(self.scroll_x_wheel).scroll_fade(ScrollFade::strength(fade).linear().full_at(0.1)).scroll_margin(fade).child(list);
             let scroll = wrap_horizontal_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, st.row_height, st.base, self.chevrons, bar_style, k);
             // It grows into the space it's given, so its width is what the tabs may share.
-            row().key(self.key).h(st.row_height).max_h(st.row_height).grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(scroll).children(self.trailing).children(dwell_sentinel)
+            row().key(self.key).h(st.row_height).max_h(st.row_height).grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(scroll).children(self.trailing).children(dwell_sentinel).children(reconcile_sentinel)
         };
         bind.bind_root_hover(root)
     }

@@ -18,7 +18,7 @@ impl TabDragState {
     /// between two of them.
     pub(in super::super) fn break_shift(&self, before: usize, vertical: bool) -> [f32; 2] {
         match &self.gesture {
-            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from, .. }), grab, .. } if before > *from => {
+            Gesture::Dragging { active: ActiveDrag::Tab { mode: TabDragMode::TearOut { from, .. }, .. }, grab, .. } if before > *from => {
                 self.shift_axis(vertical, -grab.pitch)
             }
             Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::TearOut { from, drag_span, .. }), .. }
@@ -62,7 +62,7 @@ impl TabDragState {
     pub(in super::super) fn header_shift(&self, group_unit: usize, group_start: usize, vertical: bool) -> [f32; 2] {
         match &self.gesture {
             Gesture::Dragging { active: ActiveDrag::Group(_), .. } => self.unit_shift(group_unit, vertical),
-            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from, .. }), grab, .. } if group_start > *from => {
+            Gesture::Dragging { active: ActiveDrag::Tab { mode: TabDragMode::TearOut { from, .. }, .. }, grab, .. } if group_start > *from => {
                 self.shift_axis(vertical, -grab.pitch)
             }
             _ => [0.0; 2],
@@ -75,7 +75,7 @@ impl TabDragState {
             return unit.map_or([0.0; 2], |u| self.unit_shift(u, vertical));
         }
         match &self.gesture {
-            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, to, delta, pitch, .. }), drop_onto, .. } => {
+            Gesture::Dragging { active: ActiveDrag::Tab { mode: TabDragMode::Reorder { from, to, delta, pitch, .. }, .. }, drop_onto, .. } => {
                 let along = if index == *from {
                     *delta
                 } else if drop_onto.latched().is_some() {
@@ -89,7 +89,7 @@ impl TabDragState {
                 };
                 self.shift_axis(vertical, along)
             }
-            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from, offset }), grab, .. } => match index {
+            Gesture::Dragging { active: ActiveDrag::Tab { mode: TabDragMode::TearOut { from, offset }, .. }, grab, .. } => match index {
                 i if i == *from => *offset,
                 i if i > *from => self.shift_axis(vertical, -grab.pitch),
                 _ => [0.0; 2],
