@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
 
 use super::*;
@@ -60,6 +62,110 @@ Binary files a/img.png and b/img.png differ
     assert_eq!(files[1].new_path.as_deref(), Some("new.txt"));
     assert_eq!(files[2].status, FileStatus::Modified);
     assert!(files[2].binary);
+}
+
+#[test]
+fn strip_ansi_borrows_clean_input_without_allocating() {
+    let clean = "diff --git a/a.rs b/a.rs\n+plain line\n";
+    assert!(matches!(
+        strip_ansi(clean),
+        Cow::Borrowed(s) if std::ptr::eq(s, clean)
+    ));
+    assert!(matches!(strip_ansi(""), Cow::Borrowed("")));
+}
+
+#[test]
+fn parse_color_ui_always_matches_plain_under_parse_and_parse_folded() {
+    let plain = concat!(
+        "diff --git a/foo.txt b/foo.txt\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/foo.txt\n",
+        "+++ b/foo.txt\n",
+        "@@ -1,2 +1,3 @@\n",
+        " one\n",
+        "-gone\n",
+        "+two\n",
+        "+three   \n",
+    );
+    let colored = concat!(
+        "\x1b[1mdiff --git a/foo.txt b/foo.txt\x1b[m\n",
+        "\x1b[1mindex 1111111..2222222 100644\x1b[m\n",
+        "\x1b[1m--- a/foo.txt\x1b[m\n",
+        "\x1b[1m+++ b/foo.txt\x1b[m\n",
+        "\x1b[36m@@ -1,2 +1,3 @@\x1b[m\n",
+        " one\x1b[m\n",
+        "\x1b[31m-gone\x1b[m\n",
+        "\x1b[32m+\x1b[m\x1b[32mtwo\x1b[m\n",
+        "\x1b[32m+\x1b[m\x1b[32mthree\x1b[m\x1b[41m   \x1b[m\n",
+    );
+
+    let parsed_plain = parse(plain);
+    let parsed_colored = parse(colored);
+    assert_eq!(parsed_colored.len(), 1);
+    assert_eq!(parsed_colored[0].path(), "foo.txt");
+    assert_eq!(parsed_colored[0].hunks.len(), 1);
+    assert_eq!(parsed_colored[0].hunks[0].lines.len(), 4);
+    assert_eq!(parsed_colored[0].hunks[0].lines[2].text, "two");
+    assert_eq!(parsed_colored[0].hunks[0].lines[3].text, "three   ");
+    assert_eq!(parsed_colored, parsed_plain);
+
+    let folded_plain = parse_folded(plain, 3);
+    let folded_colored = parse_folded(colored, 3);
+    assert_eq!(folded_colored.len(), 1);
+    assert_eq!(folded_colored[0].backing(), DiffBacking::SourceBacked);
+    assert_eq!(folded_colored, folded_plain);
+
+    for files in [&parsed_colored, &folded_colored] {
+        for line in files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines) {
+            assert!(
+                !line.text.as_bytes().contains(&0x1b),
+                "unexpected ESC in line text: {:?}",
+                line.text
+            );
+        }
+    }
+}
+
+#[test]
+fn strip_ansi_and_parse_handle_bare_hunks_utf8_and_truncated_escapes() {
+    let plain_bare = concat!(
+        "--- a/note.txt\n",
+        "+++ b/note.txt\n",
+        "@@ -1 +1 @@\n",
+        "-café\n",
+        "+café 🎉\n",
+    );
+    let colored_bare = concat!(
+        "\x1b[1m--- a/note.txt\x1b[m\n",
+        "\x1b[1m+++ b/note.txt\x1b[m\n",
+        "\x1b[36m@@ -1 +1 @@\x1b[m\n",
+        "\x1b[31m-\x1b[mcaf\x1b[31mé\x1b[m\n",
+        "\x1b[32m+\x1b[mcafé \x1b[38;2;0;255;128m🎉\x1b[m\n",
+    );
+    let parsed_bare = parse(colored_bare);
+    assert_eq!(parsed_bare.len(), 1);
+    assert_eq!(parsed_bare, parse(plain_bare));
+    assert_eq!(parsed_bare[0].hunks[0].lines[0].text, "café");
+    assert_eq!(parsed_bare[0].hunks[0].lines[1].text, "café 🎉");
+    assert_eq!(parse_folded(colored_bare, 3), parse_folded(plain_bare, 3));
+
+    let plain_git_bare = "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n";
+    let colored_git_bare = "\x1b[1mdiff --git a/x b/x\x1b[m\n\x1b[36m@@ -1 +1 @@\x1b[m\n\x1b[31m-old\x1b[m\n\x1b[32m+new\x1b[m\n";
+    let parsed_git_bare = parse(colored_git_bare);
+    assert_eq!(parsed_git_bare.len(), 1);
+    assert_eq!(parsed_git_bare, parse(plain_git_bare));
+
+    // CSI intermediate bytes and 2-byte Fe escapes.
+    assert_eq!(strip_ansi("a\x1b[0 qb\x1bMc"), "abc");
+
+    // Truncated and UTF-8-adjacent escapes never panic or slice mid-codepoint.
+    assert_eq!(strip_ansi("\x1b"), "");
+    assert_eq!(strip_ansi("ok\x1b"), "ok");
+    assert_eq!(strip_ansi("ok\x1b["), "ok");
+    assert_eq!(strip_ansi("ok\x1b[32"), "ok");
+    assert_eq!(strip_ansi("ok\x1b[32é"), "oké");
+    assert_eq!(strip_ansi("ok\x1bé"), "oké");
+    assert_eq!(strip_ansi("日本語\x1b[31m中\x1b[m文"), "日本語中文");
 }
 
 #[test]
