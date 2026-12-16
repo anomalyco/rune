@@ -2370,8 +2370,7 @@ dependencies = [
  "js-sys",
  "rune",
  "rune-core",
- "serde",
- "serde_json",
+ "rune-json",
  "wasm-bindgen",
 ]
 

@@ -1,139 +1,145 @@
-//! Manual `serde` implementations for [`NodeProps`] and [`PropsPatch`].
+//! `rune-json` codec implementations for [`PropChange`], [`NodeProps`], and [`PropsPatch`].
 
-use std::fmt;
+use rune_json::Node;
 
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
-use serde::ser::SerializeStruct;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-use super::FieldKey;
+use super::{Decode, Encode, Error, Writer};
 use crate::props::{NodeProps, PropChange, PropsPatch};
 use crate::types::{
     ClipMode, ColorSpec, CursorKind, InputModeKind, ItemsAlign, Justify, RoleKind, ScrollMode,
     TextAlign,
 };
 
-macro_rules! impl_default_struct_serde {
+impl<T: Encode> Encode for PropChange<T> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
+        match self {
+            Self::Keep | Self::Clear => {
+                w.null();
+                Ok(())
+            }
+            Self::Set(value) => value.encode(w),
+        }
+    }
+}
+
+impl<T: Decode> Decode for PropChange<T> {
+    fn decode(node: Node<'_>) -> Result<Self, Error> {
+        if node.is_null() {
+            Ok(Self::Clear)
+        } else {
+            T::decode(node).map(Self::Set)
+        }
+    }
+}
+
+macro_rules! impl_default_struct_json {
     ($ty:ident, $name:literal, [$($field:ident : $fty:ty),+ $(,)?]) => {
-        impl Serialize for $ty {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                const LEN: usize = 0 $(+ { let _ = stringify!($field); 1 })+;
-                let mut state = serializer.serialize_struct($name, LEN)?;
-                $(state.serialize_field(stringify!($field), &self.$field)?;)+
-                state.end()
+        impl Encode for $ty {
+            fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
+                let mut obj = w.object();
+                $(obj.field(stringify!($field), &self.$field)?;)+
+                obj.end();
+                Ok(())
             }
         }
 
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                struct StructVisitor;
-
-                impl<'de> Visitor<'de> for StructVisitor {
-                    type Value = $ty;
-
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str(concat!("struct ", $name))
+        impl Decode for $ty {
+            fn decode(node: Node<'_>) -> Result<Self, Error> {
+                if let Some(mut seq) = node.iter_array() {
+                    let value = Self {
+                        $(
+                            $field: match seq.next() {
+                                Some(item) => <$fty as Decode>::decode(item)?,
+                                None => Default::default(),
+                            },
+                        )+
+                    };
+                    if seq.next().is_some() {
+                        return Err(Error::msg(concat!("trailing elements in struct ", $name)));
                     }
-
-                    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<$ty, A::Error> {
-                        Ok($ty {
-                            $($field: seq.next_element()?.unwrap_or_default(),)+
-                        })
-                    }
-
-                    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<$ty, A::Error> {
-                        $(let mut $field: Option<$fty> = None;)+
-                        while let Some(key) = map.next_key::<FieldKey<'de>>()? {
-                            match key.0.as_ref() {
-                                $(
-                                    stringify!($field) => {
-                                        if $field.is_some() {
-                                            return Err(de::Error::duplicate_field(stringify!($field)));
-                                        }
-                                        $field = Some(map.next_value()?);
-                                    }
-                                )+
-                                _ => {
-                                    let _ = map.next_value::<de::IgnoredAny>()?;
+                    return Ok(value);
+                }
+                let Some(map) = node.iter_object() else {
+                    return Err(Error::msg(concat!("expected struct ", $name)));
+                };
+                $(let mut $field: Option<$fty> = None;)+
+                for (key, value) in map {
+                    match key {
+                        $(
+                            stringify!($field) => {
+                                if $field.is_some() {
+                                    return Err(Error::duplicate_field(stringify!($field)));
                                 }
+                                $field = Some(<$fty as Decode>::decode(value)?);
                             }
-                        }
-                        Ok($ty {
-                            $($field: $field.unwrap_or_default(),)+
-                        })
+                        )+
+                        _ => {}
                     }
                 }
-
-                const FIELDS: &[&str] = &[$(stringify!($field),)+];
-                deserializer.deserialize_struct($name, FIELDS, StructVisitor)
+                Ok(Self {
+                    $($field: $field.unwrap_or_default(),)+
+                })
             }
         }
     };
 }
 
-macro_rules! impl_props_patch_serde {
+macro_rules! impl_props_patch_json {
     ([$($field:ident : $fty:ty => $skip:path),+ $(,)?]) => {
-        impl Serialize for PropsPatch {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let len = 0usize $(+ usize::from(!$skip(&self.$field)))+;
-                let mut state = serializer.serialize_struct("PropsPatch", len)?;
+        impl Encode for PropsPatch {
+            fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
+                let mut obj = w.object();
                 $(
                     if !$skip(&self.$field) {
-                        state.serialize_field(stringify!($field), &self.$field)?;
+                        obj.field(stringify!($field), &self.$field)?;
                     }
                 )+
-                state.end()
+                obj.end();
+                Ok(())
             }
         }
 
-        impl<'de> Deserialize<'de> for PropsPatch {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                struct PatchVisitor;
-
-                impl<'de> Visitor<'de> for PatchVisitor {
-                    type Value = PropsPatch;
-
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("struct PropsPatch")
+        impl Decode for PropsPatch {
+            fn decode(node: Node<'_>) -> Result<Self, Error> {
+                if let Some(mut seq) = node.iter_array() {
+                    let value = Self {
+                        $(
+                            $field: match seq.next() {
+                                Some(item) => <$fty as Decode>::decode(item)?,
+                                None => Default::default(),
+                            },
+                        )+
+                    };
+                    if seq.next().is_some() {
+                        return Err(Error::msg("trailing elements in struct PropsPatch"));
                     }
-
-                    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<PropsPatch, A::Error> {
-                        Ok(PropsPatch {
-                            $($field: seq.next_element()?.unwrap_or_default(),)+
-                        })
-                    }
-
-                    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PropsPatch, A::Error> {
-                        $(let mut $field: Option<$fty> = None;)+
-                        while let Some(key) = map.next_key::<FieldKey<'de>>()? {
-                            match key.0.as_ref() {
-                                $(
-                                    stringify!($field) => {
-                                        if $field.is_some() {
-                                            return Err(de::Error::duplicate_field(stringify!($field)));
-                                        }
-                                        $field = Some(map.next_value()?);
-                                    }
-                                )+
-                                _ => {
-                                    let _ = map.next_value::<de::IgnoredAny>()?;
+                    return Ok(value);
+                }
+                let Some(map) = node.iter_object() else {
+                    return Err(Error::msg("expected struct PropsPatch"));
+                };
+                $(let mut $field: Option<$fty> = None;)+
+                for (key, value) in map {
+                    match key {
+                        $(
+                            stringify!($field) => {
+                                if $field.is_some() {
+                                    return Err(Error::duplicate_field(stringify!($field)));
                                 }
+                                $field = Some(<$fty as Decode>::decode(value)?);
                             }
-                        }
-                        Ok(PropsPatch {
-                            $($field: $field.unwrap_or_default(),)+
-                        })
+                        )+
+                        _ => {}
                     }
                 }
-
-                const FIELDS: &[&str] = &[$(stringify!($field),)+];
-                deserializer.deserialize_struct("PropsPatch", FIELDS, PatchVisitor)
+                Ok(Self {
+                    $($field: $field.unwrap_or_default(),)+
+                })
             }
         }
     };
 }
 
-impl_default_struct_serde!(
+impl_default_struct_json!(
     NodeProps,
     "NodeProps",
     [
@@ -216,7 +222,7 @@ impl_default_struct_serde!(
     ]
 );
 
-impl_props_patch_serde!([
+impl_props_patch_json!([
     w: PropChange<f32> => PropChange::is_keep,
     h: PropChange<f32> => PropChange::is_keep,
     w_full: Option<bool> => Option::is_none,

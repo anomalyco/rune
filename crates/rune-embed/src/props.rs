@@ -50,26 +50,6 @@ impl<T> PropChange<T> {
     }
 }
 
-#[cfg(feature = "json")]
-impl<T: serde::Serialize> serde::Serialize for PropChange<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Keep | Self::Clear => serializer.serialize_none(),
-            Self::Set(v) => v.serialize(serializer),
-        }
-    }
-}
-
-#[cfg(feature = "json")]
-impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for PropChange<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match Option::<T>::deserialize(deserializer)? {
-            Some(v) => Ok(Self::Set(v)),
-            None => Ok(Self::Clear),
-        }
-    }
-}
-
 /// Full declarative property set for an embedded Rune node.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeProps {
