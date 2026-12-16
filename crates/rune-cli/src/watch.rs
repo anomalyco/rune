@@ -98,7 +98,7 @@ impl SnapshotDiff {
                 .chain(self.modified.iter())
                 .cloned(),
         );
-        all.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut all, |a, b| a < b);
         all.dedup();
         all
     }
@@ -181,7 +181,7 @@ pub fn is_ignored_file(path: &Path) -> bool {
 pub fn walk_files(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     walk_recursive(root, root, &mut out);
-    out.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
     out
 }
 

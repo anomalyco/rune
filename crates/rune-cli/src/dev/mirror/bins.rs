@@ -132,7 +132,7 @@ pub fn resolve_bin_entry_keys(
 
     if !candidates.is_empty() {
         let mut all: Vec<String> = candidates.into_iter().map(|(_, key)| key).collect();
-        all.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut all, |a, b| a < b);
         all.dedup();
         return all;
     }

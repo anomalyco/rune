@@ -1,0 +1,1 @@
+- Route the remaining 12 plain `sort_unstable()` call sites in `rune-cli` (`String`, `&str`, and `PathBuf` across `dev`, `pins`, `pins_sync`, and `watch`) through `rune_core::sort::small_sort_unstable_by` to avoid extra `ipnsort` monomorphizations without changing ordering or dependencies.
