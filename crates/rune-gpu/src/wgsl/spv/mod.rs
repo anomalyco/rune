@@ -16,7 +16,7 @@ mod image;
 mod layout;
 mod matrix;
 mod texture;
-use image::{reject_runtime_array, validate_storage_runtime_array};
+use image::{PrivConstCtx, reject_runtime_array, validate_storage_runtime_array};
 pub(crate) use image::{emit_io_var, field_binding_is_flat, resolve_ast_type, spv_builtin_id};
 pub(crate) use texture::{is_ast_ms_2d, spv_sampled_scalar};
 use texture::storage_format_info;
@@ -581,7 +581,7 @@ impl<'a> SpvBuilder<'a> {
         // 1. Emit global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private).
         let module = self.module;
         let globals = module.globals().to_vec();
-        let mut priv_const_memo = HashMap::new();
+        let mut priv_consts = PrivConstCtx::default();
         for g in &globals {
             let mut decorate_non_writable = false;
             let mut init_id = None;
@@ -656,7 +656,7 @@ impl<'a> SpvBuilder<'a> {
                         .find(|decl| decl.name == g.name)
                         .and_then(|decl| decl.init.as_ref())
                     {
-                        init_id = Some(self.emit_private_const_init(&g.ty, expr, 0, &mut priv_const_memo)?);
+                        init_id = Some(self.emit_private_const_init(&g.ty, expr, 0, &mut priv_consts)?);
                     }
                     (SC_PRIVATE, inner, false)
                 }

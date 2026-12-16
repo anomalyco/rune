@@ -14,7 +14,7 @@ use super::{
     DEC_FLAT, DEC_INDEX, DEC_LOCATION, OP_CONSTANT_COMPOSITE, OP_DECORATE, OP_VARIABLE, SC_INPUT,
     SC_OUTPUT, SpvBuilder, SpvType, push_inst,
 };
-use crate::wgsl::ast::{AccessMode, BinOp, Expr, Literal, TemplateArg, TypeExpr, UnOp};
+use crate::wgsl::ast::{AccessMode, BinOp, ConstDecl, Expr, Literal, TemplateArg, TypeExpr, UnOp};
 use crate::wgsl::check::{
     ConstValue, FieldBinding, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims,
 };
@@ -356,17 +356,32 @@ fn round_cv_f16(cv: ConstValue) -> Option<f32> {
     }))
 }
 
+#[derive(Default)]
+pub(super) struct PrivConstCtx<'a> {
+    memo: HashMap<&'a str, ConstValue>,
+    decls: Option<HashMap<&'a str, &'a ConstDecl>>,
+}
+
+impl<'a> PrivConstCtx<'a> {
+    fn decl(&mut self, module: &'a ValidatedModule, name: &str) -> Option<&'a ConstDecl> {
+        self.decls
+            .get_or_insert_with(|| module.ast.consts.iter().map(|c| (c.name.as_str(), c)).collect())
+            .get(name)
+            .copied()
+    }
+}
+
 fn eval_named_const<'a>(
     module: &'a ValidatedModule,
     name: &str,
     depth: usize,
-    memo: &mut HashMap<&'a str, ConstValue>,
+    ctx: &mut PrivConstCtx<'a>,
 ) -> Result<ConstValue, WgslError> {
-    if let Some(&cached) = memo.get(name) {
+    if let Some(&cached) = ctx.memo.get(name) {
         return Ok(cached);
     }
     check_not_override(module, name)?;
-    if let Some(decl) = module.ast.consts.iter().find(|c| c.name == name) {
+    if let Some(decl) = ctx.decl(module, name) {
         let ann = decl
             .ty
             .as_ref()
@@ -377,7 +392,7 @@ fn eval_named_const<'a>(
                 _ => resolve_ast_type_depth(module, t, depth + 1),
             })
             .transpose()?;
-        let val = eval_scalar_const(module, &decl.init, depth + 1, memo)?;
+        let val = eval_scalar_const(module, &decl.init, depth + 1, ctx)?;
         let out = match ann {
             Some(Type::Scalar(Scalar::F16)) => round_cv_f16(val).map_or(val, ConstValue::F32),
             Some(Type::Scalar(Scalar::F32)) => val.as_f32().map_or(val, ConstValue::F32),
@@ -385,7 +400,7 @@ fn eval_named_const<'a>(
             Some(Type::Scalar(Scalar::I32)) => val.as_i32().map_or(val, ConstValue::I32),
             _ => val,
         };
-        memo.insert(decl.name.as_str(), out);
+        ctx.memo.insert(decl.name.as_str(), out);
         return Ok(out);
     }
     module.const_value(name).ok_or_else(|| {
@@ -397,7 +412,7 @@ fn eval_scalar_const<'a>(
     module: &'a ValidatedModule,
     expr: &Expr,
     depth: usize,
-    memo: &mut HashMap<&'a str, ConstValue>,
+    ctx: &mut PrivConstCtx<'a>,
 ) -> Result<ConstValue, WgslError> {
     if depth > MAX_TYPE_DEPTH {
         return Err(WgslError::msg(
@@ -416,9 +431,9 @@ fn eval_scalar_const<'a>(
         Expr::Lit(Literal::Float(v, Some('f'))) => Ok(ConstValue::F32(*v as f32)),
         Expr::Lit(Literal::Float(v, Some('h'))) => Ok(ConstValue::F32(round_to_f16(*v))),
         Expr::Lit(Literal::Float(v, _)) => Ok(ConstValue::AbstractFloat(*v)),
-        Expr::Ident(name) => eval_named_const(module, name, depth, memo),
+        Expr::Ident(name) => eval_named_const(module, name, depth, ctx),
         Expr::Unary { op, expr } => {
-            let v = eval_scalar_const(module, expr, depth + 1, memo)?;
+            let v = eval_scalar_const(module, expr, depth + 1, ctx)?;
             match (op, v) {
                 (UnOp::Neg, ConstValue::F32(x)) => Ok(ConstValue::F32(-x)),
                 (UnOp::Neg, ConstValue::AbstractFloat(x)) => Ok(ConstValue::AbstractFloat(-x)),
@@ -438,8 +453,8 @@ fn eval_scalar_const<'a>(
             }
         }
         Expr::Binary { op, left, right } => {
-            let l = eval_scalar_const(module, left, depth + 1, memo)?;
-            let r = eval_scalar_const(module, right, depth + 1, memo)?;
+            let l = eval_scalar_const(module, left, depth + 1, ctx)?;
+            let r = eval_scalar_const(module, right, depth + 1, ctx)?;
             eval_bin_const(*op, l, r)
         }
         Expr::Call { callee, args, .. } if args.is_empty() => match callee.as_str() {
@@ -450,7 +465,7 @@ fn eval_scalar_const<'a>(
             _ => Err(WgslError::msg(PRIV_INIT_ERR)),
         },
         Expr::Call { callee, args, .. } if args.len() == 1 => {
-            let v = eval_scalar_const(module, &args[0], depth + 1, memo)?;
+            let v = eval_scalar_const(module, &args[0], depth + 1, ctx)?;
             let converted = match callee.as_str() {
                 "u32" => v.as_u32().map(ConstValue::U32),
                 "i32" => v.as_i32().map(ConstValue::I32),
@@ -604,7 +619,7 @@ impl<'a> SpvBuilder<'a> {
         args: &[Expr],
         out: &mut Vec<u32>,
         depth: usize,
-        memo: &mut HashMap<&'a str, ConstValue>,
+        ctx: &mut PrivConstCtx<'a>,
     ) -> Result<(), WgslError> {
         if depth > MAX_TYPE_DEPTH {
             return Err(WgslError::msg(
@@ -617,16 +632,10 @@ impl<'a> SpvBuilder<'a> {
                 Expr::Ident(name) => {
                     check_not_override(module, name)?;
                     if module.const_value(name).is_some() {
-                        let cv = eval_named_const(module, name, depth, memo)?;
+                        let cv = eval_named_const(module, name, depth, ctx)?;
                         out.push(self.intern_const_scalar(s, cv)?);
-                    } else if let Some(decl) = module.ast.consts.iter().find(|c| c.name == *name) {
-                        self.collect_vec_const_elems(
-                            s,
-                            std::slice::from_ref(&decl.init),
-                            out,
-                            depth + 1,
-                            memo,
-                        )?;
+                    } else if let Some(decl) = ctx.decl(module, name) {
+                        self.collect_vec_const_elems(s, std::slice::from_ref(&decl.init), out, depth + 1, ctx)?;
                     } else {
                         return Err(WgslError::msg(PRIV_INIT_ERR));
                     }
@@ -639,20 +648,20 @@ impl<'a> SpvBuilder<'a> {
                         let z = self.intern_const_zero_scalar(s)?;
                         out.extend(std::iter::repeat_n(z, usize::from(m)));
                     } else if inner.len() == 1
-                        && let Ok(cv) = eval_scalar_const(module, &inner[0], depth + 1, memo)
+                        && let Ok(cv) = eval_scalar_const(module, &inner[0], depth + 1, ctx)
                     {
                         let sid = self.intern_const_scalar(s, cv)?;
                         out.extend(std::iter::repeat_n(sid, usize::from(m)));
                     } else {
                         let before = out.len();
-                        self.collect_vec_const_elems(s, inner, out, depth + 1, memo)?;
+                        self.collect_vec_const_elems(s, inner, out, depth + 1, ctx)?;
                         if out.len() - before != usize::from(m) {
                             return Err(WgslError::msg(PRIV_INIT_ERR));
                         }
                     }
                 }
                 other => {
-                    let cv = eval_scalar_const(module, other, depth + 1, memo)?;
+                    let cv = eval_scalar_const(module, other, depth + 1, ctx)?;
                     out.push(self.intern_const_scalar(s, cv)?);
                 }
             }
@@ -665,7 +674,7 @@ impl<'a> SpvBuilder<'a> {
         ty: &Type,
         expr: &Expr,
         depth: usize,
-        memo: &mut HashMap<&'a str, ConstValue>,
+        ctx: &mut PrivConstCtx<'a>,
     ) -> Result<u32, WgslError> {
         if depth > MAX_TYPE_DEPTH {
             return Err(WgslError::msg(
@@ -673,18 +682,18 @@ impl<'a> SpvBuilder<'a> {
             ));
         }
         if let Type::Scalar(s) = ty {
-            let cv = eval_scalar_const(self.module, expr, depth, memo)?;
+            let cv = eval_scalar_const(self.module, expr, depth, ctx)?;
             return self.intern_const_scalar(*s, cv);
         }
         let module = self.module;
         if let Expr::Ident(name) = expr {
             check_not_override(module, name)?;
-            let Some(decl) = module.ast.consts.iter().find(|c| c.name == *name) else {
+            let Some(decl) = ctx.decl(module, name) else {
                 return Err(WgslError::msg(format!(
                     "SPIR-V: non-constant identifier '{name}' in private variable initializer"
                 )));
             };
-            return self.emit_private_const_init(ty, &decl.init, depth + 1, memo);
+            return self.emit_private_const_init(ty, &decl.init, depth + 1, ctx);
         }
         let Expr::Call { callee, template_args, args } = expr else {
             return Err(WgslError::msg(PRIV_INIT_ERR));
@@ -699,13 +708,13 @@ impl<'a> SpvBuilder<'a> {
                     return self.intern_const_null(ty);
                 }
                 if args.len() == 1
-                    && let Ok(cv) = eval_scalar_const(module, &args[0], depth + 1, memo)
+                    && let Ok(cv) = eval_scalar_const(module, &args[0], depth + 1, ctx)
                 {
                     let sid = self.intern_const_scalar(*s, cv)?;
                     return self.push_const_composite(ty, &vec![sid; usize::from(*n)]);
                 }
                 let mut elems = Vec::with_capacity(usize::from(*n));
-                self.collect_vec_const_elems(*s, args, &mut elems, depth + 1, memo)?;
+                self.collect_vec_const_elems(*s, args, &mut elems, depth + 1, ctx)?;
                 if elems.len() != usize::from(*n) {
                     return Err(WgslError::msg(PRIV_INIT_ERR));
                 }
@@ -722,19 +731,14 @@ impl<'a> SpvBuilder<'a> {
                 let mut cols = Vec::with_capacity(usize::from(*c));
                 if args.len() == usize::from(*c) {
                     for a in args {
-                        cols.push(self.emit_private_const_init(&col_ty, a, depth + 1, memo)?);
+                        cols.push(self.emit_private_const_init(&col_ty, a, depth + 1, ctx)?);
                     }
                 } else if args.len() == usize::from(*c) * usize::from(*r) {
                     let scalar_ty = Type::Scalar(*s);
                     for chunk in args.chunks_exact(usize::from(*r)) {
                         let mut col_elems = Vec::with_capacity(usize::from(*r));
                         for a in chunk {
-                            col_elems.push(self.emit_private_const_init(
-                                &scalar_ty,
-                                a,
-                                depth + 1,
-                                memo,
-                            )?);
+                            col_elems.push(self.emit_private_const_init(&scalar_ty, a, depth + 1, ctx)?);
                         }
                         cols.push(self.push_const_composite(&col_ty, &col_elems)?);
                     }
@@ -757,7 +761,7 @@ impl<'a> SpvBuilder<'a> {
                 }
                 let mut ids = Vec::with_capacity(args.len());
                 for a in args {
-                    ids.push(self.emit_private_const_init(elem, a, depth + 1, memo)?);
+                    ids.push(self.emit_private_const_init(elem, a, depth + 1, ctx)?);
                 }
                 self.push_const_composite(ty, &ids)
             }
@@ -778,7 +782,7 @@ impl<'a> SpvBuilder<'a> {
                 }
                 let mut ids = Vec::with_capacity(args.len());
                 for (a, fl) in args.iter().zip(&sl.fields) {
-                    ids.push(self.emit_private_const_init(&fl.ty, a, depth + 1, memo)?);
+                    ids.push(self.emit_private_const_init(&fl.ty, a, depth + 1, ctx)?);
                 }
                 self.push_const_composite(ty, &ids)
             }
