@@ -21,7 +21,7 @@ use super::geom::{
 use super::{MAX_RES_SCALE, MIN_RES_SCALE, PathBuf, PathBuilder, Segment, SegmentsIter};
 
 /// Upper bound on finite stroke width to avoid `f32` overflow in offset and join geometry.
-pub(super) const MAX_STROKE_WIDTH: f32 = 1e6;
+pub(super) const MAX_STROKE_WIDTH: f32 = 1e12;
 
 /// Stroke style parameters using `crate::geom::{Cap, Join}` directly.
 #[derive(Clone, Copy, PartialEq, Debug)]
