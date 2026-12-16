@@ -286,7 +286,7 @@ fn headless_snap_and_tree_with_settle_capture_settled_geometry_while_default_sta
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
 
-    let run_one = |name: &str, settle: bool| -> (image::RgbaImage, Value) {
+    let run_one = |name: &str, settle: bool| -> (crate::tooling::test_png::RgbaImage, Value) {
         let snap = dir.join(format!("{name}.png"));
         let tree = dir.join(format!("{name}.json"));
         let mut argv = vec![
@@ -297,7 +297,7 @@ fn headless_snap_and_tree_with_settle_capture_settled_geometry_while_default_sta
         if settle { argv.push("--settle".into()); }
         let spec = AppSpec::new("settle-e2e", (64.0, 64.0), State::default, view);
         crate::tooling::headless(App::new(spec), crate::tooling::Args::parse_from(argv));
-        let img = image::open(&snap).unwrap().into_rgba8();
+        let img = crate::tooling::test_png::open(&snap).unwrap();
         let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
         (img, json)
     };
@@ -459,7 +459,7 @@ fn settle_ready_waits_for_background_update_and_records_settled_status() {
     crate::tooling::headless(app, args);
     worker.join().unwrap();
 
-    let img = image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -675,7 +675,7 @@ fn settle_ready_waits_per_frame_for_out_frames_without_advancing_clock() {
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
 
-    let run = |tag: &str, delays_ms: [u64; 3]| -> (Vec<image::RgbaImage>, Value, Vec<f64>, Vec<(usize, f64)>) {
+    let run = |tag: &str, delays_ms: [u64; 3]| -> (Vec<crate::tooling::test_png::RgbaImage>, Value, Vec<f64>, Vec<(usize, f64)>) {
         let out = dir.join(tag);
         let clip = dir.join(format!("{tag}.json"));
         let (req_tx, req_rx) = std::sync::mpsc::channel::<usize>();
@@ -724,7 +724,7 @@ fn settle_ready_waits_per_frame_for_out_frames_without_advancing_clock() {
         worker.join().unwrap();
 
         let imgs = (0..3)
-            .map(|i| image::open(out.join(format!("frame_{i:04}.png"))).unwrap().into_rgba8())
+            .map(|i| crate::tooling::test_png::open(out.join(format!("frame_{i:04}.png"))).unwrap())
             .collect();
         let meta: Value = serde_json::from_str(&std::fs::read_to_string(&clip).unwrap()).unwrap();
         let seen = seen_times.lock().unwrap().clone();

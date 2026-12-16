@@ -249,7 +249,7 @@ fn try_run_windows_with_args_report_returns_published_report_for_sequential_nest
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(160, 120, ::image::Rgba([64, 64, 64, 255]))
+    crate::tooling::test_png::RgbaImage::from_pixel(160, 120, [64, 64, 64, 255])
         .save(&backdrop)
         .unwrap();
 

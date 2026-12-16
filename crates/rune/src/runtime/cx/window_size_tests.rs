@@ -322,7 +322,7 @@ fn headless_snap_and_tree_at_size_without_settle_renders_narrow_layout_on_frame_
     ];
     crate::tooling::headless(App::new(spec), crate::tooling::Args::parse_from(argv));
 
-    let img = image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 

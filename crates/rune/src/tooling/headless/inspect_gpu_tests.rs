@@ -311,7 +311,7 @@ fn headless_gpu_inspect_socket_captures_custom_compositor_output() {
     assert_eq!(snap["result"]["width"], 64);
     assert_eq!(snap["result"]["height"], 64);
 
-    let img = ::image::open(&png_path).expect("decode snap png").to_rgba8();
+    let img = crate::tooling::test_png::open(&png_path).expect("decode snap png");
     let px = img.get_pixel(32, 32).0;
     assert!(
         px[0] <= 2 && px[1] >= 250 && px[2] <= 2 && px[3] == 255,

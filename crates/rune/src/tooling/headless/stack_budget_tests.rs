@@ -99,7 +99,7 @@ fn headless_pool_runs_on_2mib_thread_stack() {
                 .args(cpu_args)
                 .try_run()
                 .expect("CPU-rendered headless run must complete on a 2 MiB thread");
-            let img = ::image::open(&snap_path).expect("CPU snap PNG must exist").into_rgba8();
+            let img = crate::tooling::test_png::open(&snap_path).expect("CPU snap PNG must exist");
             assert_eq!(img.dimensions(), (48, 32));
 
             std::fs::remove_dir_all(&dir).ok();

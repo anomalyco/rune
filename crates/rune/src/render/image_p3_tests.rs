@@ -25,11 +25,7 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
 
 /// Encodes straight-alpha RGBA8 pixels as a PNG3 tagged with Display P3 `cICP` (`[12, 13, 0, 1]`).
 fn encode_display_p3_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    use image::ImageEncoder;
-    let mut plain = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut plain)
-        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
-        .unwrap();
+    let plain = rune_codecs::png::encode_rgba8(w, h, rgba).unwrap();
     let ihdr_len = u32::from_be_bytes(plain[8..12].try_into().unwrap()) as usize;
     let split = 8 + 12 + ihdr_len;
     let mut out = Vec::with_capacity(plain.len() + 16);

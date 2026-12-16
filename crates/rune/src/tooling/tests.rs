@@ -256,7 +256,7 @@ fn single_window_snapshots_honor_transparency_and_physical_size() {
         let snap = dir.join(format!("{name}.png"));
         let args = Args { snap: Some(snap.clone()), scale: Some(2.0), size, ..Default::default() };
         if legacy { headless_configured(app, args, false); } else { headless(app, args); }
-        (std::fs::read(&snap).unwrap(), image::open(snap).unwrap().into_rgba8())
+        (std::fs::read(&snap).unwrap(), crate::tooling::test_png::open(snap).unwrap())
     };
     let plain = render("plain", crate::WindowOptions::default(), None, false);
     let legacy = render("legacy", crate::WindowOptions::default(), None, true);
@@ -467,7 +467,7 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
     let dir = std::env::temp_dir().join(format!("rune-desktop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
     let script = dir.join("script.json");
     // A click on the back window gives it the keyboard and brings it to the front.
     std::fs::write(&script, r#"[{"t": 0.1, "type": "tap", "x": 45, "y": 35}]"#).unwrap();
@@ -492,7 +492,7 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
     let (second_bytes, run) = render("b.png");
     assert_eq!(bytes, second_bytes, "byte-identical across runs");
     assert!(!std::ptr::eq(first_run, run), "consecutive runs return distinct reports");
-    let png = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
+    let png = crate::tooling::test_png::load_from_memory(&bytes).unwrap();
     let px = |x: u32, y: u32| png.get_pixel(x, y).0;
     assert_eq!(png.dimensions(), (240, 160));
     // The back window covers points (20, 20) to (70, 50); the panel (80, 50) to (100, 70).
@@ -540,11 +540,11 @@ fn pair(name: &'static str, color: crate::Color, other: Option<crate::AppHandle<
 }
 
 /// Runs `windows` over a grey 120x80-point backdrop at scale 2: the snap at `at`, and the run.
-fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl FnOnce() -> Vec<crate::AnyWindowSpec> + 'static) -> (::image::RgbaImage, &'static HeadlessRun) {
+fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl FnOnce() -> Vec<crate::AnyWindowSpec> + 'static) -> (crate::tooling::test_png::RgbaImage, &'static HeadlessRun) {
     let dir = std::env::temp_dir().join(format!("rune-desktop-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
     let (script_path, snap) = (dir.join("script.json"), dir.join("snap.png"));
     std::fs::write(&script_path, script).unwrap();
     KEYED.with(|k| k.borrow_mut().clear());
@@ -553,7 +553,7 @@ fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl
         "--scale", "2", "--fps", "10", "--at", &at, "--snap", snap.to_str().unwrap()];
     args.extend_from_slice(extra);
     let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap().unwrap();
-    let png = ::image::open(&snap).unwrap().into_rgba8();
+    let png = crate::tooling::test_png::open(&snap).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     (png, run)
 }
@@ -690,7 +690,7 @@ fn reopen_case(script: &str, accessory: bool, windows: impl FnOnce() -> Vec<crat
     let dir = std::env::temp_dir().join(format!("rune-reopen-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
     let (script_path, tree) = (dir.join("script.json"), dir.join("tree.json"));
     std::fs::write(&script_path, script).unwrap();
     let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),

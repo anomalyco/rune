@@ -499,15 +499,16 @@ fn write_png_rgba16le_writes_lossless_16bit_png_with_srgb_and_hdr_cicp_chunks() 
     // SDR 16-bit PNG writes lossless samples + sRGB chunk and omits cICP.
     let sdr_path = dir.join("frame_sdr.png");
     write_png_rgba16le(&sdr_path, 2, 1, &le, sdr).unwrap();
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&sdr_path).unwrap()));
-    let mut reader = decoder.read_info().unwrap();
-    assert_eq!(reader.info().color_type, png::ColorType::Rgba);
-    assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
-    assert_eq!(reader.info().srgb, Some(png::SrgbRenderingIntent::Perceptual));
-    assert_eq!(reader.info().coding_independent_code_points, None);
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    let decoded: Vec<u16> = buf[..info.buffer_size()]
+    let raw = rune_codecs::png::decode_raw(
+        &std::fs::read(&sdr_path).unwrap(),
+        rune_codecs::DecodeLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(raw.info.color_type, rune_codecs::png::ColorType::Rgba);
+    assert_eq!(raw.info.bit_depth, rune_codecs::png::BitDepth::Sixteen);
+    assert_eq!(raw.info.srgb, Some(rune_codecs::png::SrgbIntent::Perceptual));
+    assert_eq!(raw.info.cicp, None);
+    let decoded: Vec<u16> = raw.pixels
         .as_chunks::<2>()
         .0
         .iter()
@@ -530,16 +531,19 @@ fn write_png_rgba16le_writes_lossless_16bit_png_with_srgb_and_hdr_cicp_chunks() 
         assert_eq!(chunks[cicp_pos].1, expected_cicp);
         assert!(!chunks.iter().any(|(k, _)| k == b"sRGB"), "{name}: HDR PNG must not emit sRGB");
 
-        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
-        let reader = decoder.read_info().unwrap();
-        assert_eq!(reader.info().srgb, None);
+        let info = rune_codecs::png::read_info(
+            &std::fs::read(&path).unwrap(),
+            rune_codecs::DecodeLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(info.srgb, None);
         assert_eq!(
-            reader.info().coding_independent_code_points,
-            Some(png::CodingIndependentCodePoints {
+            info.cicp,
+            Some(rune_codecs::png::Cicp {
                 color_primaries: expected_cicp[0],
-                transfer_function: expected_cicp[1],
+                transfer_characteristics: expected_cicp[1],
                 matrix_coefficients: expected_cicp[2],
-                is_video_full_range_image: expected_cicp[3] != 0,
+                video_full_range: expected_cicp[3] != 0,
             })
         );
     }

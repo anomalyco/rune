@@ -974,11 +974,7 @@ fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
 #[test]
 fn load_keyed_and_with_limits_render_via_rune_reexports() {
     let _lock = image_lock();
-    let mut png = Vec::new();
-    let mut enc = png::Encoder::new(&mut png, 8, 4);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().unwrap().write_image_data(&[10, 200, 40, 255].repeat(8 * 4)).unwrap();
+    let png = crate::tooling::test_png::encode_solid_rgba(8, 4, [10, 200, 40, 255]);
 
     let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
     let key: crate::ImageId = [0x5A; 32];

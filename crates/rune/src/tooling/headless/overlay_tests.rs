@@ -483,7 +483,7 @@ fn gpu_overlay_snap_transparent_scene_and_trace() {
     );
     try_headless(app, args).unwrap();
 
-    let img = ::image::open(&snap).unwrap().to_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (120, 80));
     let inside = img.get_pixel(25, 25).0;
     let clear = img.get_pixel(100, 60).0;
@@ -506,7 +506,7 @@ fn gpu_desktop_overlay_composites_above_window_and_fades_out() {
     let _turn = crate::tooling::headless_run::test_turn();
     let dir = unique_temp_dir("desktop-fade");
     let bg = dir.join("bg.png");
-    ::image::RgbaImage::from_pixel(100, 100, ::image::Rgba([20, 20, 20, 255])).save(&bg).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(100, 100, [20, 20, 20, 255]).save(&bg).unwrap();
     let out = dir.join("frames");
     std::fs::create_dir_all(&out).unwrap();
 
@@ -563,7 +563,7 @@ fn gpu_desktop_overlay_composites_above_window_and_fades_out() {
 
     let px = |frame: usize| -> [u8; 4] {
         let p = out.join(format!("frame_{frame:04}.png"));
-        ::image::open(p).unwrap().to_rgba8().get_pixel(50, 50).0
+        crate::tooling::test_png::open(p).unwrap().get_pixel(50, 50).0
     };
     let f_shown = px(0);
     let f_mid = px(9);   // ~0.10 s into 0.20 s fade (started at frame 3 = 0.05 s)

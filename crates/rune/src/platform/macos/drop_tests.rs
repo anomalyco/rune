@@ -20,11 +20,7 @@ fn board(items: &[&[(&str, &[u8])]]) -> Option<Board> {
 }
 
 fn png() -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut e = png::Encoder::new(&mut out, 2, 1);
-    e.set_color(png::ColorType::Rgba);
-    e.write_header().unwrap().write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
-    out
+    rune_codecs::png::encode_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap()
 }
 
 fn found(pb: &NSPasteboard) -> Vec<Item> {

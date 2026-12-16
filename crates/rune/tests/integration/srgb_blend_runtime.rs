@@ -118,10 +118,7 @@ fn a_headless_run_follows_a_live_switch() {
         .args(["--snap", png.to_str().unwrap(), "--scale", "1", "--script", script.to_str().unwrap(), "--at", "0.5"].map(String::from))
         .try_run()
         .unwrap();
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png).unwrap()));
-    let mut reader = decoder.read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    reader.next_frame(&mut buf).unwrap();
+    let buf = rune_codecs::png::decode_rgba8(&std::fs::read(&png).unwrap(), rune_codecs::DecodeLimits::default()).unwrap().pixels;
     std::fs::remove_dir_all(&dir).unwrap();
     let at = (20 * 40 + 20) * 4;
     let px = &buf[at..at + 4];

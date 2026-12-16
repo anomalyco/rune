@@ -163,12 +163,9 @@ fn snap(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, comp: 
         .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), "1".to_string()])
         .try_run()
         .unwrap();
-    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
+    let decoded = rune_codecs::png::decode_rgba8(&std::fs::read(&path).unwrap(), rune_codecs::DecodeLimits::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (info.width, buf)
+    (decoded.info.width, decoded.pixels)
 }
 
 fn px(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
@@ -512,16 +509,13 @@ fn effect_slot_in_cached_subtree_draws_live_and_never_caches() {
         .try_run()
         .unwrap();
     let frame2 = dir.join("frame_0001.png");
-    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&frame2).unwrap())).read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
+    let decoded = rune_codecs::png::decode_rgba8(&std::fs::read(&frame2).unwrap(), rune_codecs::DecodeLimits::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
     let got = log.lock().unwrap().clone();
     assert_eq!(got, vec![(1, 0, true, false), (2, 0, true, false)], "cached subtree with effect slot stays live with 0 cache targets");
     // Frame 2 must show the red paint from frame 2, not frame 1's unpainted #282828.
-    let center = px(&buf, info.width, 40, 40);
+    let center = px(&decoded.pixels, decoded.info.width, 40, 40);
     assert!(center[0] > 240 && center[1] < 15 && center[2] < 15, "frame 2 drew live red at (40, 40): {center:?}");
 }
 

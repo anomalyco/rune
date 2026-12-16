@@ -344,7 +344,7 @@ fn hidden_shared_compose_window_script_taps_types_ime_and_focuses_secondary() {
     assert_eq!(final_out.compose_body, "hi!", "tap, type, and IME commit went to compose body");
     assert_eq!(final_out.compose_to, "ok", "focus_key and type went to compose to");
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (160, 100), "snap uses compose viewport size");
     let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Compose");
@@ -431,7 +431,7 @@ fn desktop_window_flag_focuses_selected_window_for_initial_key_resolution() {
     let backdrop = dir.join("backdrop.png");
     let script = dir.join("script.json");
     let tree = dir.join("tree.json");
-    ::image::RgbaImage::from_pixel(360, 120, ::image::Rgba([0, 0, 0, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(360, 120, [0, 0, 0, 255]).save(&backdrop).unwrap();
     std::fs::write(&script, r#"[
         { "t": 0.05, "type": "tap", "key": "body" },
         { "t": 0.15, "type": "key", "name": "Enter" }
