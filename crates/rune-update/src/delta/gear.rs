@@ -1,13 +1,14 @@
 //! Content-defined Gear-anchor `>= 1 MiB` identical-span skip for binary delta generation.
 //!
-//! Shift-invariant so large unchanged runtime bodies skip `divsufsort` even when preceding
+//! Shift-invariant so large unchanged runtime bodies skip suffix sorting even when preceding
 //! headers grow/shrink and trailing signatures change.
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::io;
 use std::ops::Range;
+
+use rune_patch::{Control, DiffParams, Match, PatchError, Translator, Writer};
 
 const MIN_SKIP_SPAN_BYTES: usize = 1024 * 1024;
 const EXPAND_BLOCK_BYTES: usize = 64 * 1024;
@@ -44,15 +45,14 @@ pub(super) fn diff_file_bytes(
     old_bytes: &[u8],
     new_bytes: &[u8],
     out: &mut Vec<u8>,
-    diff_params: &bidiff::DiffParams,
-) -> io::Result<()> {
+    diff_params: &DiffParams,
+) -> Result<(), PatchError> {
     let spans = find_identical_spans(old_bytes, new_bytes);
     if spans.is_empty() {
-        return bidiff::simple_diff_with_params(old_bytes, new_bytes, out, diff_params);
+        return rune_patch::diff_into_with_params(old_bytes, new_bytes, diff_params, out);
     }
-    let mut writer = bidiff::enc::Writer::new(out)?;
-    let mut translator =
-        bidiff::Translator::new(old_bytes, new_bytes, |control| writer.write(control));
+    let mut writer = Writer::new(out)?;
+    let mut translator = Translator::new(old_bytes, new_bytes, |control| writer.write(control));
     let (mut emitted_any, mut old_cursor, mut new_cursor) = (false, 0usize, 0usize);
     for span in spans {
         emit_diff_segment(
@@ -83,8 +83,7 @@ pub(super) fn diff_file_bytes(
         new_cursor..new_bytes.len(),
         diff_params,
     )?;
-    translator.close()?;
-    Ok(())
+    translator.close()
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -256,25 +255,25 @@ fn select_monotone_spans(candidates: Vec<IdenticalSpan>) -> Vec<IdenticalSpan> {
     chosen
 }
 
-fn translate_match<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
+fn translate_match<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
+    translator: &mut Translator<'_, F, PatchError>,
     emitted_any: &mut bool,
-    m: bidiff::Match,
-) -> io::Result<()> {
+    m: Match,
+) -> Result<(), PatchError> {
     *emitted_any = true;
     translator.translate(m)
 }
 
-fn ensure_zero_anchor<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
+fn ensure_zero_anchor<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
+    translator: &mut Translator<'_, F, PatchError>,
     emitted_any: &mut bool,
     first_old_start: usize,
-) -> io::Result<()> {
+) -> Result<(), PatchError> {
     if !*emitted_any && first_old_start > 0 {
         translate_match(
             translator,
             emitted_any,
-            bidiff::Match {
+            Match {
                 add_old_start: 0,
                 add_new_start: 0,
                 add_length: 0,
@@ -285,13 +284,13 @@ fn ensure_zero_anchor<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
     Ok(())
 }
 
-fn emit_identical_span<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
+fn emit_identical_span<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
+    translator: &mut Translator<'_, F, PatchError>,
     emitted_any: &mut bool,
     old_start: usize,
     new_start: usize,
     len: usize,
-) -> io::Result<()> {
+) -> Result<(), PatchError> {
     if len == 0 {
         return Ok(());
     }
@@ -303,7 +302,7 @@ fn emit_identical_span<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
         translate_match(
             translator,
             emitted_any,
-            bidiff::Match {
+            Match {
                 add_old_start,
                 add_new_start,
                 add_length: chunk,
@@ -315,15 +314,15 @@ fn emit_identical_span<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
     Ok(())
 }
 
-fn emit_diff_segment<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
-    translator: &mut bidiff::Translator<'_, F, io::Error>,
+fn emit_diff_segment<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
+    translator: &mut Translator<'_, F, PatchError>,
     emitted_any: &mut bool,
     old_bytes: &[u8],
     new_bytes: &[u8],
     old_range: Range<usize>,
     new_range: Range<usize>,
-    diff_params: &bidiff::DiffParams,
-) -> io::Result<()> {
+    diff_params: &DiffParams,
+) -> Result<(), PatchError> {
     if new_range.is_empty() {
         return Ok(());
     }
@@ -340,7 +339,7 @@ fn emit_diff_segment<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
         return translate_match(
             translator,
             emitted_any,
-            bidiff::Match {
+            Match {
                 add_old_start: old_range.start,
                 add_new_start: new_range.start,
                 add_length,
@@ -348,7 +347,7 @@ fn emit_diff_segment<F: FnMut(&bidiff::Control<'_>) -> io::Result<()>>(
             },
         );
     }
-    bidiff::diff(
+    rune_patch::diff_matches(
         &old_bytes[old_range.clone()],
         &new_bytes[new_range.clone()],
         diff_params,

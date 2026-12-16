@@ -1,7 +1,7 @@
 //! Bundle-level binary delta generator supporting both `rnpatch-v1` and `ocpatch-v1`.
 //!
 //! Walks `old_dir` and `new_dir` deterministically, classifies every entry as `Copy`, `Patch`
-//! (`bidiff` with Gear-anchor `>= 1 MiB` shift-skip), `Replace`, or `Symlink`, compresses all
+//! (`rune-patch` with Gear-anchor `>= 1 MiB` shift-skip), `Replace`, or `Symlink`, compresses all
 //! payloads in one Zstd frame, and writes the final self-verifying patch file.
 
 #![forbid(unsafe_code)]
@@ -222,7 +222,7 @@ pub fn create_patch(
             format::validate_sha256(sha, label)?;
         }
     }
-    let diff_params = bidiff::DiffParams::new(opts.sort_partitions, opts.scan_chunk_size)
+    let diff_params = rune_patch::DiffParams::new(opts.sort_partitions, opts.scan_chunk_size)
         .map_err(|e| format!("invalid bidiff params: {e}"))?;
     let old_tree = scan_tree(old_dir)?;
     let new_tree = scan_tree(new_dir)?;
@@ -260,7 +260,7 @@ fn build_patch_files(
     old_by_path: &BTreeMap<&str, &ScannedFile>,
     old_by_sha: &BTreeMap<&str, &str>,
     new_tree: &ScannedTree,
-    diff_params: &bidiff::DiffParams,
+    diff_params: &rune_patch::DiffParams,
     opts: &DiffOptions,
     tmp_payload: &Path,
     out_path: &Path,
