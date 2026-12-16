@@ -415,16 +415,85 @@ fn f() -> @location(0) vec4f {
     assert!(!hlsl.source.contains("array taps"), "HLSL:\n{}", hlsl.source);
     verify_hlsl_with_fxc("compositor_const_expr_array", &hlsl.source, &hlsl.entry_points);
 
-    let unsized = "@compute @workgroup_size(1) fn f() { var bad: array<vec2f>; }";
-    assert!(compile_to_hlsl(unsized, &HlslOptions::default()).is_err(), "expected unsized error");
+    let unsized_src = "@compute @workgroup_size(1) fn f() { var bad: array<vec2f>; }";
+    assert!(
+        compile_to_hlsl(unsized_src, &HlslOptions::default()).is_err(),
+        "expected unsized error"
+    );
+
+    let for_arr = r#"
+@fragment
+fn f() -> @location(0) vec4f {
+    var acc = 0.0;
+    for (var a: array<f32, 1 + 1>; a[0u] < 1.0; a[0u] += 1.0) {
+        acc += a[1u];
+    }
+    return vec4f(acc, 0.0, 0.0, 1.0);
+}
+"#;
+    let for_hlsl =
+        compile_to_hlsl(for_arr, &HlslOptions::default()).expect("compile for-init array HLSL");
+    assert!(
+        for_hlsl.source.contains("for (float a[2] = (float[2])0;"),
+        "HLSL:\n{}",
+        for_hlsl.source
+    );
+    assert!(!for_hlsl.source.contains("array a"), "HLSL:\n{}", for_hlsl.source);
+    verify_hlsl_with_fxc("compositor_for_init_array", &for_hlsl.source, &for_hlsl.entry_points);
+
+    let bad_for = "@compute @workgroup_size(1) fn f() { for (var bad: array<f32>; false; ) {} }";
+    assert!(
+        compile_to_hlsl(bad_for, &HlslOptions::default()).is_err(),
+        "expected unsized for-init array error"
+    );
+}
+
+#[test]
+fn const_eval_rejects_integer_overflow_and_div_by_zero() {
+    let cases = [
+        "9223372036854775807 + 1",
+        "(-9223372036854775807 - 1) - 1",
+        "9223372036854775807 * 2",
+        "-(-9223372036854775807 - 1)",
+        "(-9223372036854775807 - 1) / -1",
+        "(-9223372036854775807 - 1) % -1",
+        "1 / 0",
+        "1 % 0",
+        "4294967295u + 2u",
+        "1u - 2u",
+        "2147483647i + 1i",
+        "1u << 32u",
+        "1u >> 32u",
+        "1 << 64",
+        "1 << -1",
+    ];
+    for expr in cases {
+        let src = format!("@compute @workgroup_size(1) fn f() {{ var a: array<f32, {expr}>; }}");
+        assert!(parse_and_validate(&src).is_err(), "expected error for const len `{expr}`");
+    }
 }
 
 #[test]
 fn incr_decr_validates_vector_swizzle_bounds() {
-    for stmt in ["v.z++;", "v.w--;"] {
-        let bad = format!("@compute @workgroup_size(1) fn f() {{ var v = vec2i(1, 2); {stmt} }}");
-        assert!(parse_and_validate(&bad).is_err(), "expected error for `{stmt}`");
+    let bad_cases = [
+        "var v = vec2i(1, 2); v.z++;",
+        "var v = vec2i(1, 2); v.w--;",
+        "var v = vec2i(1, 2); v.xx++;",
+        "var v = vec2i(1, 2); v.xy++;",
+        "var v = vec2i(1, 2); v.xx.x++;",
+        "var v = vec2i(1, 2); v.xy[0]++;",
+        "var v = vec2i(1, 2); v++;",
+        "var f = 1.0; f++;",
+        "var b = true; b++;",
+        "let c = 1i; c++;",
+        "let c = 1i; (*(&c))++;",
+        "var x = 1i; (*x)++;",
+        "1i++;",
+    ];
+    for body in bad_cases {
+        let bad = format!("@compute @workgroup_size(1) fn f() {{ {body} }}");
+        assert!(parse_and_validate(&bad).is_err(), "expected error for `{body}`");
     }
-    let ok = "@compute @workgroup_size(1) fn f() { var v = vec2i(1, 2); v.x++; v.y--; }";
-    parse_and_validate(ok).expect("in-range vec2i component incr/decr must validate");
+    let ok = "@compute @workgroup_size(1) fn f() { var v = vec2i(1, 2); var u = 0u; var i = 0i; v.x++; v.y--; u++; i--; }";
+    parse_and_validate(ok).expect("writable scalar integer incr/decr must validate");
 }

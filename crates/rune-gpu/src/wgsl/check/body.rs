@@ -220,7 +220,15 @@ impl<'a> BodyChecker<'a> {
             }
             Stmt::IncrDecr { lhs, span, .. } => {
                 self.check_lvalue_mutable(lhs, *span)?;
-                let _ = self.check_expr(lhs, *span)?;
+                let lhs_ty = self.check_expr(lhs, *span)?;
+                if !matches!(lhs_ty, Type::Scalar(Scalar::I32 | Scalar::U32))
+                    || !self.is_scalar_ref_place(lhs, *span)?
+                {
+                    return Err(WgslError::at(
+                        *span,
+                        format!("increment/decrement target must be writable i32 or u32, got {lhs_ty:?}"),
+                    ));
+                }
                 Ok(())
             }
             Stmt::Return { value, span } => match (&self.ret_ty, value) {
@@ -368,6 +376,32 @@ impl<'a> BodyChecker<'a> {
                 Ok(())
             }
             _ => Err(WgslError::at(span, "invalid assignment target")),
+        }
+    }
+
+    fn is_scalar_ref_place(&self, expr: &Expr, span: Span) -> Result<bool, WgslError> {
+        match expr {
+            Expr::Ident(_) => Ok(true),
+            Expr::Index { base, .. } => self.is_scalar_ref_place(base, span),
+            Expr::Member { base, field } => {
+                if !self.is_scalar_ref_place(base, span)? {
+                    return Ok(false);
+                }
+                let bt = self.check_expr(base, span)?;
+                let mut cur = &bt;
+                while let Type::Ptr(inner) = cur {
+                    cur = inner;
+                }
+                Ok(!matches!(cur, Type::Vec(_, _)) || field.len() == 1)
+            }
+            Expr::Unary { op: UnOp::Deref, expr } => match expr.as_ref() {
+                Expr::Unary { op: UnOp::AddrOf, expr: inner } => {
+                    self.check_lvalue_mutable(inner, span)?;
+                    self.is_scalar_ref_place(inner, span)
+                }
+                other => Ok(matches!(self.check_expr(other, span)?, Type::Ptr(_))),
+            },
+            _ => Ok(false),
         }
     }
 
