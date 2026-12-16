@@ -147,8 +147,7 @@ pub(crate) mod playground {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Region { List, Stage, Side }
 
-    #[derive(Clone, Debug)]
-    pub(crate) enum Request { Trigger(char), Replay, Select(usize) }
+    pub(crate) use rune_el::playground::Request;
 
     pub(crate) enum Nav {
         Pass,
