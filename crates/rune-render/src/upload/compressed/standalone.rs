@@ -21,6 +21,7 @@ impl Renderer {
         format: rune_gpu::TextureFormat,
         base_mip: u32,
         mip_count: u32,
+        prefer_new: bool,
         dropped_or_replaced: &mut bool,
     ) -> Option<(rune_gpu::Texture, u32, bool)> {
         self.ensure_shared_entry(
@@ -36,15 +37,20 @@ impl Renderer {
             format,
             base_mip,
             mip_count,
+            prefer_new,
             dropped_or_replaced,
         )
     }
 
-    /// Ensures the shared multi-mip entry for `(kind, source_id)` covers `mip_level`, keeping an
-    /// existing live covering texture with the same `(generation, alloc_id, format)` intact instead
-    /// of clobbering it with a duplicate upload handle, rejecting unbindable/overflowing mip ranges
-    /// before insertion, and migrating or unbinding sibling slots against the old entry before
-    /// replacing it. Returns `(texture, view_mip, current_page_was_unbound)` on success.
+    /// Ensures the shared multi-mip entry for `(kind, source_id)` covers `mip_level`.
+    ///
+    /// When an existing live covering texture shares `(generation, alloc_id, format)`, it is kept
+    /// unless `prefer_new` is set for a differing covering handle (adopting a worker-resident
+    /// texture already pinned in `GpuResidentSlot` so native VRAM never holds both copies).
+    /// Rejects unbindable or overflowing mip ranges before insertion, unbinds stale/out-of-range
+    /// sibling slots against the old entry, migrates in-range siblings onto the replacement, and
+    /// inserts the replacement with `ref_count == migrated` before dropping the old entry. Returns
+    /// `(texture, view_mip, current_page_was_unbound)` on success.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn ensure_shared_entry(
         &mut self,
@@ -60,6 +66,7 @@ impl Renderer {
         format: rune_gpu::TextureFormat,
         base_mip: u32,
         mip_count: u32,
+        prefer_new: bool,
         dropped_or_replaced: &mut bool,
     ) -> Option<(rune_gpu::Texture, u32, bool)> {
         let existing_same_identity = if let Some(existing) =
@@ -68,7 +75,11 @@ impl Renderer {
             let same_identity = existing.generation == generation
                 && existing.alloc_id == alloc_id
                 && existing.format == format;
+            let adopt_resident = prefer_new
+                && existing.texture.as_ref() != &texture
+                && mip_covers(base_mip, mip_count, mip_level);
             if same_identity
+                && !adopt_resident
                 && mip_covers(existing.base_mip, existing.mip_count, mip_level)
                 && (existing.ref_count > 0
                     || (existing.base_mip == base_mip
@@ -145,7 +156,6 @@ impl Renderer {
             }
         }
 
-        let old_entry = shared_map_mut(&mut self.uploads.block_images, kind).remove(&source_id);
         let mut migrated = 0u32;
         for (j, sib_view_mip) in to_migrate {
             let bind = Self::image_bind_group_mip(
@@ -170,12 +180,7 @@ impl Renderer {
             *dropped_or_replaced = true;
             migrated = migrated.saturating_add(1);
         }
-        if let Some(old) = old_entry
-            && old.texture.as_ref() == &new_tex
-        {
-            drop(old.texture.into_inner());
-        }
-        shared_map_mut(&mut self.uploads.block_images, kind).insert(
+        let old_entry = shared_map_mut(&mut self.uploads.block_images, kind).insert(
             source_id,
             BlockGpuTexture {
                 texture: texture.into(),
@@ -187,6 +192,13 @@ impl Renderer {
                 ref_count: migrated,
             },
         );
+        if let Some(old) = old_entry {
+            if old.texture.as_ref() == &new_tex {
+                drop(old.texture.into_inner());
+            } else {
+                drop(old);
+            }
+        }
         Some((new_tex, mip_level - base_mip, current_replaced))
     }
 
@@ -290,6 +302,7 @@ impl Renderer {
                 uploaded.format,
                 uploaded.base_mip,
                 uploaded.mip_count,
+                true,
                 dropped_or_replaced,
             ) else {
                 return false;
@@ -319,7 +332,7 @@ impl Renderer {
             .get(&meta.source_id)
             .is_none_or(|st| {
                 st.generation != meta.generation
-                    || (meta.gpu_alloc_id != 0 && st.alloc_id != meta.gpu_alloc_id)
+                    || st.alloc_id != meta.gpu_alloc_id
                     || !mip_covers(st.base_mip, st.mip_count, meta.mip_level)
             });
         let (tex, view_mip, prior_replaced) = if need_upload {
@@ -424,6 +437,7 @@ impl Renderer {
                 format,
                 base_mip_u32,
                 gpu_mips,
+                false,
                 dropped_or_replaced,
             ) else {
                 images.clear_page_uploads(index);

@@ -34,11 +34,18 @@ impl Drop for GpuBudgetGuard {
 }
 
 fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    test_device_and_queue_with(rune_gpu::Features::empty())
+}
+
+fn test_device_and_queue_with(
+    required_features: rune_gpu::Features,
+) -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let desc = rune_gpu::DeviceDescriptor { required_features, ..Default::default() };
     let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
         rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-        && let Ok(pair) =
-            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
+        && adapter.features().contains(required_features)
+        && let Ok(pair) = rune_core::task::block_on(adapter.request_device(&desc))
     {
         return Some(pair);
     }
@@ -52,7 +59,10 @@ fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
             instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
         )
         .ok()?;
-        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
+        if !adapter.features().contains(required_features) {
+            return None;
+        }
+        rune_core::task::block_on(adapter.request_device(&desc)).ok()
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
@@ -314,15 +324,22 @@ fn multi_mip_standalone_sync_then_worker_adoption_preserves_ref_count_and_single
     let img = cache.rgba(side, side, vec![180u8; side as usize * side as usize * 4]);
     assert_eq!(img.wait(), Ok([side, side]));
 
-    let mip_hi = images.place(img.pixels(), [side as f32, side as f32]).expect("place mip 0");
+    let p0 = images.place(img.pixels(), [side as f32, side as f32]).expect("place mip 0");
+    let half = (side / 2) as f32;
+    let p1 = images.place(img.pixels(), [half, half]).expect("place mip 1");
     let quarter = (side / 4) as f32;
-    let mip_lo = images.place(img.pixels(), [quarter, quarter]).expect("place lower mip");
-    assert_ne!(mip_hi.page, mip_lo.page, "distinct mip levels must occupy distinct pages");
-    let meta_hi = images.pages[mip_hi.page].standalone_meta().expect("standalone mip 0");
-    let meta_lo = images.pages[mip_lo.page].standalone_meta().expect("standalone lower mip");
-    assert_eq!(meta_hi.source_id, meta_lo.source_id);
-    assert_ne!(meta_hi.mip_level, meta_lo.mip_level);
-    let source_id = meta_hi.source_id;
+    let p2 = images.place(img.pixels(), [quarter, quarter]).expect("place mip 2");
+    assert_ne!(p0.page, p1.page, "distinct mip levels must occupy distinct pages");
+    assert_ne!(p1.page, p2.page, "distinct mip levels must occupy distinct pages");
+    assert_ne!(p0.page, p2.page, "distinct mip levels must occupy distinct pages");
+    let meta0 = images.pages[p0.page].standalone_meta().expect("standalone mip 0");
+    let meta1 = images.pages[p1.page].standalone_meta().expect("standalone mip 1");
+    let meta2 = images.pages[p2.page].standalone_meta().expect("standalone mip 2");
+    assert_eq!(meta0.source_id, meta1.source_id);
+    assert_eq!(meta0.source_id, meta2.source_id);
+    assert_ne!(meta0.mip_level, meta1.mip_level);
+    assert_ne!(meta1.mip_level, meta2.mip_level);
+    let source_id = meta0.source_id;
 
     renderer.upload_images(&device, &queue, &mut images);
     let sync_tex = renderer
@@ -331,13 +348,13 @@ fn multi_mip_standalone_sync_then_worker_adoption_preserves_ref_count_and_single
         .standalone_textures
         .get(&source_id)
         .map(|st| {
-            assert_eq!(st.ref_count, 2);
+            assert_eq!(st.ref_count, 3);
             st.texture.clone_handle()
         })
         .expect("sync standalone texture entry");
-    let expected_bytes = crate::residency::texture_logical_bytes(&sync_tex);
+    let sync_bytes = crate::residency::texture_logical_bytes(&sync_tex);
     assert_eq!(renderer.image_texture_count(), 1);
-    assert_eq!(renderer.image_texture_bytes(), expected_bytes);
+    assert_eq!(renderer.image_texture_bytes(), sync_bytes);
 
     let key = crate::DeviceKey::next();
     renderer.set_device_key(key);
@@ -353,43 +370,116 @@ fn multi_mip_standalone_sync_then_worker_adoption_preserves_ref_count_and_single
         );
         std::thread::yield_now();
     }
-    assert!(images.page_gpu_handle(mip_hi.page, dev_key).is_some());
+    let worker_tex = images
+        .page_gpu_handle(p0.page, dev_key)
+        .expect("worker gpu handle")
+        .downcast::<crate::upload::worker::UploadedImageTexture>()
+        .map_err(|_| "unexpected worker handle type")
+        .expect("UploadedImageTexture")
+        .texture
+        .clone();
+    assert!(worker_tex != sync_tex, "worker upload should allocate a distinct texture handle");
+    let worker_bytes = crate::residency::texture_logical_bytes(&worker_tex);
 
     let mut dropped_or_replaced = false;
     let retry = renderer.upload_standalone_page(
         &device,
         &queue,
         &mut images,
-        mip_hi.page,
-        meta_hi,
+        p0.page,
+        meta0,
         Some(dev_key),
         false,
         &mut dropped_or_replaced,
     );
     assert!(!retry);
-    assert!(!dropped_or_replaced);
+    assert!(dropped_or_replaced, "adopting worker handle must replace sync texture and migrate siblings");
 
-    let st = renderer
-        .uploads
-        .block_images
-        .standalone_textures
-        .get(&source_id)
-        .expect("shared standalone entry preserved");
-    assert_eq!(st.ref_count, 2);
-    assert!(st.texture.as_ref() == &sync_tex, "live covering sync texture must be kept");
-    assert!(renderer.images[mip_hi.page].as_ref().is_some_and(|(t, _)| t.as_ref() == &sync_tex));
-    assert!(renderer.images[mip_lo.page].as_ref().is_some_and(|(t, _)| t.as_ref() == &sync_tex));
+    let (worker_base_mip, worker_mip_count, worker_format) = {
+        let st = renderer
+            .uploads
+            .block_images
+            .standalone_textures
+            .get(&source_id)
+            .expect("shared standalone entry preserved");
+        assert_eq!(st.ref_count, 3);
+        assert!(
+            st.texture.as_ref() == &worker_tex,
+            "resident worker texture must be adopted so only one native VRAM copy remains"
+        );
+        (st.base_mip, st.mip_count, st.format)
+    };
+    for (page, meta) in [(p0.page, meta0), (p1.page, meta1), (p2.page, meta2)] {
+        assert!(
+            renderer.images[page].as_ref().is_some_and(|(t, _)| t.as_ref() == &worker_tex),
+            "page {page} (mip {}) must bind the adopted worker texture",
+            meta.mip_level
+        );
+        assert_eq!(renderer.uploads.block_images.mip_levels[page], meta.mip_level - worker_base_mip);
+    }
     assert_eq!(renderer.image_texture_count(), 1);
-    assert_eq!(renderer.image_texture_bytes(), expected_bytes);
+    assert_eq!(renderer.image_texture_bytes(), worker_bytes);
 
-    assert!(renderer.unbind_image_page(mip_hi.page));
+    // Re-adopting the exact same worker handle on a sibling is a no-op.
+    let mut dropped_same = false;
+    let retry_same = renderer.upload_standalone_page(
+        &device,
+        &queue,
+        &mut images,
+        p1.page,
+        meta1,
+        Some(dev_key),
+        false,
+        &mut dropped_same,
+    );
+    assert!(!retry_same);
+    assert!(!dropped_same);
+
+    // A duplicate synchronous upload must not replace the already-adopted worker texture.
+    let dup_sync = Renderer::standalone_image_texture(
+        &device,
+        worker_format,
+        worker_tex.width(),
+        worker_tex.height(),
+        worker_mip_count,
+    );
+    let mut dropped_dup = false;
+    let (kept, _, prior_replaced) = renderer
+        .ensure_shared_standalone_entry(
+            &device,
+            &images,
+            p0.page,
+            source_id,
+            meta0.mip_level,
+            dup_sync,
+            meta0.generation,
+            meta0.gpu_alloc_id,
+            worker_format,
+            worker_base_mip,
+            worker_mip_count,
+            false,
+            &mut dropped_dup,
+        )
+        .expect("duplicate sync keeps adopted worker entry");
+    assert!(kept == worker_tex);
+    assert!(!prior_replaced);
+    assert!(!dropped_dup);
+    assert_eq!(renderer.image_texture_count(), 1);
+
+    assert!(renderer.unbind_image_page(p0.page));
+    assert_eq!(
+        renderer.uploads.block_images.standalone_textures.get(&source_id).map(|e| e.ref_count),
+        Some(2)
+    );
+    assert!(renderer.unbind_image_page(p1.page));
     assert_eq!(
         renderer.uploads.block_images.standalone_textures.get(&source_id).map(|e| e.ref_count),
         Some(1)
     );
-    assert!(renderer.unbind_image_page(mip_lo.page));
+    assert!(renderer.unbind_image_page(p2.page));
     assert!(!renderer.uploads.block_images.standalone_textures.contains_key(&source_id));
     assert_eq!(renderer.image_texture_count(), 0);
+    assert_eq!(renderer.image_texture_bytes(), 0);
 }
 
 #[test]
@@ -524,6 +614,7 @@ fn oversized_unmapped_mip_request_leaves_zero_orphan_standalone_textures() {
                 rune_gpu::TextureFormat::Rgba8UnormSrgb,
                 0,
                 0,
+                false,
                 &mut dropped_or_replaced,
             )
             .is_none()
@@ -542,6 +633,7 @@ fn oversized_unmapped_mip_request_leaves_zero_orphan_standalone_textures() {
                 rune_gpu::TextureFormat::Rgba8UnormSrgb,
                 u32::MAX,
                 2,
+                false,
                 &mut dropped_or_replaced,
             )
             .is_none()
@@ -563,4 +655,126 @@ fn oversized_unmapped_mip_request_leaves_zero_orphan_standalone_textures() {
     );
     assert!(renderer.prune_images(&ImageAtlas::default()));
     assert!(renderer.uploads.block_images.standalone_textures.is_empty());
+}
+
+#[test]
+fn disabling_gpu_budget_alloc_id_zero_rebind_leaves_no_orphan_textures() {
+    let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = test_device_and_queue_with(rune_gpu::Features::TEXTURE_COMPRESSION_BC)
+        .or_else(test_device_and_queue)
+    else {
+        return;
+    };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut images = ImageAtlas::default();
+    let cache = rune_image::ImageCache::new(Arc::new(|| {}));
+
+    let side = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
+    let img = cache.rgba(side, side, vec![160u8; side as usize * side as usize * 4]);
+    assert_eq!(img.wait(), Ok([side, side]));
+    let p0 = images.place(img.pixels(), [side as f32, side as f32]).expect("place mip 0");
+    let quarter = (side / 4) as f32;
+    let p1 = images.place(img.pixels(), [quarter, quarter]).expect("place lower mip");
+    assert_ne!(p0.page, p1.page);
+    let mut meta0 = images.pages[p0.page].standalone_meta().expect("standalone mip 0");
+    let mut meta1 = images.pages[p1.page].standalone_meta().expect("standalone lower mip");
+    let source_id = meta0.source_id;
+    super::super::hooks::sync_image_page_vectors(&mut renderer, images.pages.len());
+
+    meta0.gpu_alloc_id = 42;
+    meta1.gpu_alloc_id = 42;
+    let mut dropped = false;
+    assert!(!renderer.upload_standalone_page(&device, &queue, &mut images, p0.page, meta0, None, true, &mut dropped));
+    assert!(!renderer.upload_standalone_page(&device, &queue, &mut images, p1.page, meta1, None, true, &mut dropped));
+    let budgeted_tex = renderer
+        .uploads
+        .block_images
+        .standalone_textures
+        .get(&source_id)
+        .map(|st| {
+            assert_eq!(st.alloc_id, 42);
+            assert_eq!(st.ref_count, 2);
+            st.texture.clone_handle()
+        })
+        .expect("budgeted standalone entry");
+
+    // Simulate disabling the GPU budget (gpu_alloc_id drops from 42 to 0).
+    meta0.gpu_alloc_id = 0;
+    meta1.gpu_alloc_id = 0;
+    dropped = false;
+    assert!(!renderer.upload_standalone_page(&device, &queue, &mut images, p0.page, meta0, None, false, &mut dropped));
+    assert!(dropped, "alloc_id 42 -> 0 must replace the budgeted entry instead of aliasing it");
+    assert!(renderer.images[p1.page].is_none(), "stale alloc_id 42 sibling must be unbound");
+    let st = renderer
+        .uploads
+        .block_images
+        .standalone_textures
+        .get(&source_id)
+        .expect("unbudgeted standalone entry");
+    assert_eq!(st.alloc_id, 0);
+    assert_eq!(st.ref_count, 1);
+    assert!(st.texture.as_ref() != &budgeted_tex);
+    assert_eq!(
+        renderer.uploads.block_images.keys[p0.page],
+        Some((source_id, meta0.mip_level, meta0.generation, 0))
+    );
+    assert!(!renderer.upload_standalone_page(&device, &queue, &mut images, p1.page, meta1, None, false, &mut dropped));
+    assert_eq!(
+        renderer.uploads.block_images.standalone_textures.get(&source_id).map(|e| e.ref_count),
+        Some(2)
+    );
+
+    if device.features().contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC) {
+        let blk = cache.blocks(
+            [0x42; 32],
+            rune_image::Blocks {
+                format: rune_image::BlockFormat::Bc7,
+                size: [8, 8],
+                levels: vec![Arc::from(vec![0u8; 64]), Arc::from(vec![0u8; 16])],
+                gamut: rune_image::ColorGamut::Srgb,
+                srgb: true,
+                premultiplied: true,
+            },
+        );
+        assert_eq!(blk.wait(), Ok([8, 8]));
+        let bp0 = images.place(blk.pixels(), [8.0, 8.0]).expect("place block mip 0");
+        let bp1 = images.place(blk.pixels(), [4.0, 4.0]).expect("place block mip 1");
+        assert_ne!(bp0.page, bp1.page);
+        let mut bmeta0 = images.pages[bp0.page].block_meta().expect("block mip 0");
+        let mut bmeta1 = images.pages[bp1.page].block_meta().expect("block mip 1");
+        let bsid = bmeta0.source_id;
+        super::super::hooks::sync_image_page_vectors(&mut renderer, images.pages.len());
+
+        bmeta0.gpu_alloc_id = 42;
+        bmeta1.gpu_alloc_id = 42;
+        let mut bdropped = false;
+        assert!(!renderer.upload_block_page(&device, &queue, &mut images, bp0.page, bmeta0, None, true, &mut bdropped));
+        assert!(!renderer.upload_block_page(&device, &queue, &mut images, bp1.page, bmeta1, None, true, &mut bdropped));
+        assert_eq!(
+            renderer.uploads.block_images.textures.get(&bsid).map(|bt| (bt.alloc_id, bt.ref_count)),
+            Some((42, 2))
+        );
+
+        bmeta0.gpu_alloc_id = 0;
+        bmeta1.gpu_alloc_id = 0;
+        bdropped = false;
+        assert!(!renderer.upload_block_page(&device, &queue, &mut images, bp0.page, bmeta0, None, false, &mut bdropped));
+        assert!(bdropped);
+        assert!(renderer.images[bp1.page].is_none());
+        assert_eq!(
+            renderer.uploads.block_images.textures.get(&bsid).map(|bt| (bt.alloc_id, bt.ref_count)),
+            Some((0, 1))
+        );
+        assert!(!renderer.upload_block_page(&device, &queue, &mut images, bp1.page, bmeta1, None, false, &mut bdropped));
+        assert_eq!(
+            renderer.uploads.block_images.textures.get(&bsid).map(|bt| bt.ref_count),
+            Some(2)
+        );
+    }
+
+    assert!(renderer.prune_images(&ImageAtlas::default()));
+    assert!(renderer.uploads.block_images.standalone_textures.is_empty());
+    assert!(renderer.uploads.block_images.textures.is_empty());
+    assert_eq!(renderer.image_texture_count(), 0);
+    assert_eq!(renderer.image_texture_bytes(), 0);
 }

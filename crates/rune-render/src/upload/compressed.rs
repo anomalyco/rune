@@ -303,6 +303,7 @@ impl Renderer {
         format: rune_gpu::TextureFormat,
         base_mip: u32,
         mip_count: u32,
+        prefer_new: bool,
         dropped_or_replaced: &mut bool,
     ) -> Option<(rune_gpu::Texture, u32, bool)> {
         self.ensure_shared_entry(
@@ -318,6 +319,7 @@ impl Renderer {
             format,
             base_mip,
             mip_count,
+            prefer_new,
             dropped_or_replaced,
         )
     }
@@ -432,6 +434,7 @@ impl Renderer {
                 uploaded.format,
                 uploaded.base_mip,
                 uploaded.mip_count,
+                true,
                 dropped_or_replaced,
             ) else {
                 return false;
@@ -457,7 +460,7 @@ impl Renderer {
         if multi_mip_ok {
             let need_upload = self.uploads.block_images.textures.get(&meta.source_id).is_none_or(|bt| {
                 bt.generation != meta.generation
-                    || (meta.gpu_alloc_id != 0 && bt.alloc_id != meta.gpu_alloc_id)
+                    || bt.alloc_id != meta.gpu_alloc_id
                     || bt.format != target_format
                     || !mip_covers(bt.base_mip, bt.mip_count, meta.mip_level)
             });
@@ -535,6 +538,7 @@ impl Renderer {
                     target_format,
                     0,
                     meta.mip_count,
+                    false,
                     dropped_or_replaced,
                 ) else {
                     images.clear_page_uploads(index);
