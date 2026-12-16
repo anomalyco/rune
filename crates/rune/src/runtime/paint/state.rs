@@ -249,6 +249,10 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) interaction_gauge: procwatch::Lease,
     /// Strictly lazy per-window independent presentation bridge (`None` when unused: 0 allocs/threads).
     pub(crate) present: Option<Box<crate::present::PresentBridge>>,
+    /// Armed viewport and latest presenter frame recorded when a deferred web touch-scroll lift
+    /// starts coasting while a final pan delta is still staged in [`Self::present`].
+    pub(in crate::runtime::paint) deferred_touch_coast_pan:
+        Option<(rune_motion::NodeId, Option<crate::present::FrameId>)>,
     /// Still texts that copied their quads, for tests.
     #[cfg(test)]
     pub(super) quads_copied: u64,
@@ -379,6 +383,7 @@ impl PaintState {
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
             interaction_gauge: procwatch::Lease::empty(&INTERACTION_GAUGE),
             present: None,
+            deferred_touch_coast_pan: None,
             #[cfg(test)]
             quads_copied: 0,
         }

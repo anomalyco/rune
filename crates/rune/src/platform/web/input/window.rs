@@ -202,7 +202,16 @@ impl Running {
                 };
                 let event_time = web_math::web_touch_event_time(rt_now, ts_ms, perf_now_ms);
                 let was_select_drag = self.app.rt().touch_in_select_drag();
+                let (tx, ty) = web_math::viewport_keyboard::scale_winit_physical_point(
+                    (touch.location.x, touch.location.y),
+                    window.scale_factor(),
+                    self.app.rt().window_scale(),
+                );
                 if matches!(touch.phase, TouchPhase::Ended) {
+                    let surf_scale = f64::from(self.app.rt().window_scale());
+                    let release_pos = (surf_scale.is_finite() && surf_scale > 0.0)
+                        .then(|| self.app.map_window_point((tx / surf_scale) as f32, (ty / surf_scale) as f32))
+                        .flatten();
                     let rt = self.app.rt();
                     let before = rt.touch_selection_snapshot();
                     let had_range = before.is_some_and(|s| matches!(
@@ -210,13 +219,12 @@ impl Running {
                         crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
                     ));
                     touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
-                    touch_end_guard = Some((rt.touch_suppresses_activation(), rt.touch_gesture_active(), rt.focus_gen()));
+                    touch_end_guard = Some((
+                        rt.touch_suppresses_activation(),
+                        rt.touch_release_is_moved_gesture(touch.id, release_pos),
+                        rt.focus_gen(),
+                    ));
                 }
-                let (tx, ty) = web_math::viewport_keyboard::scale_winit_physical_point(
-                    (touch.location.x, touch.location.y),
-                    window.scale_factor(),
-                    self.app.rt().window_scale(),
-                );
                 let scaled_touch = rune_window::event::Touch {
                     location: rune_window::dpi::PhysicalPosition::new(tx, ty),
                     ..*touch
@@ -246,7 +254,8 @@ impl Running {
                         was_select_drag,
                     );
                     immediate = plan.immediate;
-                    touch_scroll_only = plan.scroll_only;
+                    touch_scroll_only = plan.scroll_only
+                        && self.app.rt_mut().prepare_deferred_touch_coast_for_pose();
                 } else {
                     touch_scroll_only = was_touch_pan && is_finger && self.app.rt().touch_pan_active_for(touch.id);
                 }
@@ -291,7 +300,16 @@ impl Running {
             if !rt.pointer_locked() {
                 self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());
             }
-        } else if matches!(event, WindowEvent::MouseInput { .. }) || (matches!(event, WindowEvent::Touch(_)) && !touch_scroll_only) {
+        } else if matches!(event, WindowEvent::MouseInput { .. })
+            || matches!(
+                event,
+                WindowEvent::Touch(t)
+                    if web_math::focus_policy::should_sync_click_through_on_deferred_touch(
+                        matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled),
+                        touch_scroll_only,
+                    )
+            )
+        {
             self.sync_click_through_state();
         }
         if matches!(event, WindowEvent::MouseWheel { .. }) || touch_scroll_only { self.frame_touch.mark_scroll(); } else { self.frame_touch.mark_full(); }

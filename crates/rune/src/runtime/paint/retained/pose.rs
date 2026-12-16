@@ -24,6 +24,7 @@ impl RuntimeCore {
         residual_delta: Vec2,
         moved: bool,
     ) -> bool {
+        self.paint.deferred_touch_coast_pan = None;
         self.route_wheel_to_retained_pose_checked(viewport_id, new_offset, residual_delta, moved)
             .is_ok()
     }
@@ -401,7 +402,8 @@ impl RuntimeCore {
         } else {
             false
         };
-        let bridge_ready = bridge.can_take_pose_only_frame();
+        let bridge_ready =
+            bridge.can_take_pose_only_frame() && !self.bridge_ready_is_deferred_touch_pan(bridge);
         let coast_pose = if allow_touch_coast && touch_coasting && !wheel_pose && !bridge_ready {
             if !bridge.has_base_stream() || bridge.contents.len() != 1 {
                 return Err(PoseRejectReason::NoArmedLayer);
