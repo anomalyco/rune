@@ -4,7 +4,7 @@ use std::net::IpAddr;
 
 use crate::error::{Error, Result};
 use crate::headers::validate_header_value;
-use crate::parse::read_final_response_head;
+use crate::parse::read_connect_response_head;
 use crate::stream::{IoStream, write_all_retry};
 use crate::url::{Scheme, Url, parse_host_port};
 
@@ -65,6 +65,7 @@ pub fn matches_no_proxy(no_proxy: &str, host: &str, port: u16) -> bool {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
     let host_lc = bare_host.to_ascii_lowercase();
+    let host_domain = host_lc.strip_suffix('.').unwrap_or(&host_lc);
     let host_ip = bare_host.parse::<IpAddr>().ok();
 
     for raw_entry in no_proxy.split(',') {
@@ -83,25 +84,29 @@ pub fn matches_no_proxy(no_proxy: &str, host: &str, port: u16) -> bool {
         {
             continue;
         }
-        let suffix = rule_host.strip_prefix('.').unwrap_or(rule_host);
-        if suffix.is_empty() {
-            continue;
-        }
-        let suffix_lc = suffix.to_ascii_lowercase();
         if let Some(ip) = host_ip {
-            if suffix.parse::<IpAddr>().is_ok_and(|rule_ip| rule_ip == ip)
+            if rule_host.parse::<IpAddr>().is_ok_and(|rule_ip| rule_ip == ip)
                 || matches_cidr(ip, rule_host)
             {
                 return true;
             }
             continue;
         }
-        if rule_host.contains('/') || suffix.parse::<IpAddr>().is_ok() {
+        let suffix = rule_host.strip_prefix('.').unwrap_or(rule_host);
+        if rule_host.contains('/')
+            || rule_host.parse::<IpAddr>().is_ok()
+            || suffix.parse::<IpAddr>().is_ok()
+        {
             continue;
         }
-        if host_lc == suffix_lc
-            || host_lc
-                .strip_suffix(suffix_lc.as_str())
+        let suffix_lc = suffix.to_ascii_lowercase();
+        let suffix_domain = suffix_lc.strip_suffix('.').unwrap_or(&suffix_lc);
+        if host_domain.is_empty() || suffix_domain.is_empty() {
+            continue;
+        }
+        if host_domain == suffix_domain
+            || host_domain
+                .strip_suffix(suffix_domain)
                 .is_some_and(|prefix| prefix.ends_with('.'))
         {
             return true;
@@ -120,9 +125,16 @@ fn matches_cidr(ip: IpAddr, rule: &str) -> bool {
     let Ok(prefix) = prefix_str.parse::<u8>() else {
         return false;
     };
-    let Ok(net) = addr_str.parse::<IpAddr>() else {
+    let bare_addr = addr_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(addr_str);
+    let Ok(net) = bare_addr.parse::<IpAddr>() else {
         return false;
     };
+    if addr_str.starts_with('[') && !net.is_ipv6() {
+        return false;
+    }
     match (ip, net) {
         (IpAddr::V4(host_v4), IpAddr::V4(net_v4)) => {
             if prefix > 32 {
@@ -153,6 +165,9 @@ fn parse_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
         let (addr, rest) = after_open.split_once(']')?;
         if rest.is_empty() {
             return Some((addr, None));
+        }
+        if rest.starts_with('/') {
+            return Some((entry, None));
         }
         let port = rest.strip_prefix(':')?.parse::<u16>().ok()?;
         return Some((addr, Some(port)));
@@ -252,7 +267,20 @@ pub(crate) fn parse_proxy_url(raw: &str) -> Result<ProxyEndpoint> {
                 "proxy URL has empty userinfo".to_owned(),
             ));
         }
-        let header = format!("Basic {}", encode_base64(userinfo.as_bytes()));
+        let (raw_user, raw_pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        let user = decode_proxy_userinfo(raw_user)?;
+        if user.contains(&b':') {
+            return Err(Error::ProxyFailed(
+                "proxy URL username must not contain ':'".to_owned(),
+            ));
+        }
+        let pass = decode_proxy_userinfo(raw_pass)?;
+        // RFC 7617 section 2: Basic credentials are always `user-id ":" password`.
+        let mut creds = Vec::with_capacity(user.len() + 1 + pass.len());
+        creds.extend_from_slice(&user);
+        creds.push(b':');
+        creds.extend_from_slice(&pass);
+        let header = format!("Basic {}", encode_base64(&creds));
         validate_header_value(&header).map_err(|e| Error::ProxyFailed(e.to_string()))?;
         (Some(header), hp)
     } else {
@@ -298,7 +326,7 @@ pub(crate) fn establish_connect_tunnel(
     })?;
 
     let mut seed = Vec::new();
-    let parsed = read_final_response_head(stream, &mut seed, max_header_bytes, max_headers)
+    let parsed = read_connect_response_head(stream, &mut seed, max_header_bytes, max_headers)
         .map_err(|err| match err {
             Error::InvalidResponse(msg) => {
                 Error::ProxyFailed(format!("invalid CONNECT response: {msg}"))
@@ -334,6 +362,47 @@ fn first_non_empty_env(keys: &[&str], lookup: &impl Fn(&str) -> Option<String>) 
 #[allow(clippy::disallowed_methods)] // zero-dependency leaf crate with no rune-core dependency
 fn read_env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
+}
+
+fn decode_proxy_userinfo(raw: &str) -> Result<Vec<u8>> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(Error::ProxyFailed(
+                    "proxy URL userinfo contains incomplete percent-encoding".to_owned(),
+                ));
+            }
+            let hi = decode_hex_digit(bytes[i + 1])?;
+            let lo = decode_hex_digit(bytes[i + 2])?;
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        if b < 0x20 || b == 0x7F {
+            return Err(Error::ProxyFailed(
+                "proxy URL userinfo contains disallowed control byte".to_owned(),
+            ));
+        }
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn decode_hex_digit(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(Error::ProxyFailed(
+            "proxy URL userinfo contains invalid percent-encoding".to_owned(),
+        )),
+    }
 }
 
 fn encode_base64(input: &[u8]) -> String {
