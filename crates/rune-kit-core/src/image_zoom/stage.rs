@@ -394,7 +394,11 @@ impl StageZoom {
     }
 }
 
-type Lens<S> = std::rc::Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut StageZoom>;
+type Lens<S> = std::rc::Rc<dyn for<'a> Fn(&'a mut S) -> Option<&'a mut StageZoom>>;
+
+fn pin_opt_lens<S, F: for<'a> Fn(&'a mut S) -> Option<&'a mut StageZoom> + 'static>(f: F) -> F {
+    f
+}
 
 trait StageBind {
     fn image(&self, e: El) -> El;
@@ -408,25 +412,35 @@ struct StageHandlers<S>(Lens<S>);
 impl<S: 'static> StageBind for StageHandlers<S> {
     fn image(&self, e: El) -> El {
         let lens = self.0.clone();
-        e.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| lens(s).drag(d, tx))
+        e.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+            if let Some(zoom) = lens(s) {
+                zoom.drag(d, tx);
+            }
+        })
     }
 
     fn stage(&self, e: El) -> El {
         let (wheel_lens, magnify_lens) = (self.0.clone(), self.0.clone());
-        e.on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).wheel(ev, tx))
-            .on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).magnify(ev, tx))
+        e.on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).is_some_and(|z| z.wheel(ev, tx)))
+            .on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).is_some_and(|z| z.magnify(ev, tx)))
     }
 
     fn layout(&self, e: El) -> El {
         let lens = self.0.clone();
         e.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            lens(s).observe_layout(r, tx);
+            if let Some(zoom) = lens(s) {
+                zoom.observe_layout(r, tx);
+            }
         })
     }
 
     fn action(&self, b: IconButton, f: fn(&mut StageZoom, &mut Tx)) -> IconButton {
         let lens = self.0.clone();
-        b.on_press(move |s: &mut S, tx: &mut Tx| f(lens(s), tx))
+        b.on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(zoom) = lens(s) {
+                f(zoom, tx);
+            }
+        })
     }
 }
 
@@ -535,6 +549,16 @@ pub struct Stage<S> {
 
 impl<S: 'static> Stage<S> {
     pub fn new(lens: impl for<'a> Fn(&'a mut S) -> &'a mut StageZoom + 'static, natural: [f32; 2], image: El) -> Stage<S> {
+        Self::new_opt(pin_opt_lens(move |s| Some(lens(s))), natural, image)
+    }
+
+    /// Like [`Self::new`], except `lens` may return `None` when the [`StageZoom`] is absent (for
+    /// example, after a dialog closes or a generation slot is replaced).
+    ///
+    /// When `lens` returns `None`, drag, layout, and preview-control button handlers do nothing,
+    /// wheel and magnify handlers return `false` so outer listeners receive the event, and none
+    /// call `Tx::live_only`.
+    pub fn new_opt(lens: impl for<'a> Fn(&'a mut S) -> Option<&'a mut StageZoom> + 'static, natural: [f32; 2], image: El) -> Stage<S> {
         Stage { core: StageCore::new(natural, image), handlers: StageHandlers(std::rc::Rc::new(lens)) }
     }
 

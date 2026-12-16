@@ -119,7 +119,14 @@ impl<S: 'static> FitDoubleClick<S> {
         })
     }
 
+    fn is_live(&self, s: &mut S) -> bool {
+        (self.get_mut)(s).is_some() && (self.get)(s).is_some()
+    }
+
     pub(super) fn run(self, s: &mut S, left: TableColumn, target: FitTarget, tx: &mut Tx) {
+        if !self.is_live(s) {
+            return;
+        }
         let count = (self.len)(s);
         if count > FULL_SCAN_LIMIT
             && let Some(rows_path) = target.rows_path.clone()
@@ -148,9 +155,14 @@ impl<S: 'static> FitDoubleClick<S> {
         scroll_y: Option<f32>,
         tx: &mut Tx,
     ) {
+        if !self.is_live(s) {
+            return;
+        }
         let count = (self.len)(s);
         let (is_sorted, built_window, viewport, row_h) = {
-            let st = (self.get)(s);
+            let Some(st) = (self.get)(s) else {
+                return;
+            };
             let rh = if st.row_height > 0.0 { st.row_height } else { target.style.row_height };
             (
                 st.sort().is_some_and(|(id, _)| id == left.id),
@@ -192,17 +204,33 @@ impl<S: 'static> FitDoubleClick<S> {
             self.row_nesting.as_ref(),
         );
         if self.fit_on_double_click {
-            let prev = (self.get)(s).column_width(&left.id);
+            if !self.is_live(s) {
+                return;
+            }
+            let Some(prev) = (self.get)(s).map(|st| st.column_width(&left.id)) else {
+                return;
+            };
             if prev != Some(fit.suggested) {
-                (self.get_mut)(s).set_column_width(left.id.clone(), fit.suggested);
+                let Some(st) = (self.get_mut)(s) else {
+                    return;
+                };
+                st.set_column_width(left.id.clone(), fit.suggested);
             }
             if let Some(f) = &self.on_column_fit {
                 f(s, &left.id, tx);
+                if !self.is_live(s) {
+                    return;
+                }
             }
             if let Some(f) = &self.on_column_fit_with {
                 f(s, &left.id, fit, tx);
+                if !self.is_live(s) {
+                    return;
+                }
             }
-            let final_w = (self.get)(s).column_width(&left.id);
+            let Some(final_w) = (self.get)(s).map(|st| st.column_width(&left.id)) else {
+                return;
+            };
             if final_w != prev {
                 if let (Some(f), Some(w)) = (&self.on_column_resize_end, final_w) {
                     f(s, &[(left.id.as_str(), w)], tx);
@@ -211,8 +239,14 @@ impl<S: 'static> FitDoubleClick<S> {
                 tx.live_only();
             }
         } else {
+            if !self.is_live(s) {
+                return;
+            }
             if let Some(f) = &self.on_column_fit {
                 f(s, &left.id, tx);
+                if !self.is_live(s) {
+                    return;
+                }
             }
             if let Some(f) = &self.on_column_fit_with {
                 f(s, &left.id, fit, tx);
@@ -521,7 +555,9 @@ impl<S: 'static> Table<S> {
     ///
     /// Returns `None` if `column` is not among the table's declared columns.
     pub fn measure_column_fit(&self, s: &S, k: &Kit, column: &str) -> Option<ColumnFit> {
-        let state = self.handlers.get.as_ref().map_or(&self.core.fallback_state, |g| g(s));
+        let resolved = self.handlers.get.as_ref().and_then(|g| g(s));
+        let missing = self.handlers.get.is_some() && resolved.is_none();
+        let state = resolved.unwrap_or(&self.core.fallback_state);
         let declared = self.core.columns();
         let visible = state.visible_columns(declared);
         let vis_pos = visible.iter().position(|c| c.id == column);
@@ -530,7 +566,7 @@ impl<S: 'static> Table<S> {
             .or_else(|| declared.iter().find(|c| c.id == column))?;
         let style = self.core.resolved_style(k);
         let is_sorted = state.sort().is_some_and(|(id, _)| id == col.id);
-        let has_custom_header = if !is_sorted || col.sortable {
+        let has_custom_header = if missing || !is_sorted || col.sortable {
             false
         } else {
             self.core.header_els.contains_key(&col.id)
@@ -550,7 +586,7 @@ impl<S: 'static> Table<S> {
             rows_path: None,
             overscan,
         };
-        let count = (self.handlers.len)(s);
+        let count = if missing { 0 } else { (self.handlers.len)(s) };
         let row_h = if state.row_height > 0.0 { state.row_height } else { style.row_height };
         let range =
             direct_sample_row_range(count, state.built_row_window(count), state.viewport, row_h, overscan);
