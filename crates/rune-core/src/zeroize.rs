@@ -64,20 +64,17 @@ impl<Z: Zeroize> Zeroize for Vec<Z> {
         for item in self.iter_mut() {
             item.zeroize();
         }
-        let elem_size = mem::size_of::<Z>();
-        if elem_size > 0 {
-            let spare = self.spare_capacity_mut();
-            if let Some(byte_len) = spare.len().checked_mul(elem_size)
-                && byte_len > 0
-            {
-                let ptr = spare.as_mut_ptr().cast::<u8>();
-                // SAFETY: `spare` is uniquely borrowed from `self`'s live allocation and covers
-                // `byte_len` contiguous writable bytes (`elem_size > 0`, no overflow). Raw
-                // volatile writes avoid forming a reference to uninitialized memory.
-                unsafe {
-                    for i in 0..byte_len {
-                        ptr::write_volatile(ptr.add(i), 0u8);
-                    }
+        let (elem_size, spare) = (mem::size_of::<Z>(), self.spare_capacity_mut());
+        if elem_size > 0
+            && let Some(byte_len) = spare.len().checked_mul(elem_size)
+            && byte_len > 0
+        {
+            let ptr = spare.as_mut_ptr().cast::<u8>();
+            // SAFETY: `spare` is uniquely borrowed for `byte_len` writable bytes (`elem_size > 0`,
+            // no overflow); raw volatile writes avoid forming a reference to uninitialized memory.
+            unsafe {
+                for i in 0..byte_len {
+                    ptr::write_volatile(ptr.add(i), 0u8);
                 }
             }
         }
@@ -85,20 +82,30 @@ impl<Z: Zeroize> Zeroize for Vec<Z> {
         self.clear();
     }
 }
-// Preserves the `Some`/`None` discriminant to match the `zeroize` crate.
+// Matches upstream `zeroize` 1.9.1: zeroize and drop `Some`, scrub raw bytes, then restore `None`.
 impl<Z: Zeroize> Zeroize for Option<Z> {
-    #[inline]
+    #[allow(unsafe_code)]
     fn zeroize(&mut self) {
         if let Some(value) = self {
             value.zeroize();
+            *self = None;
         }
+        let dst = ptr::from_mut(self);
+        // SAFETY: `dst` is valid, aligned, and uniquely borrowed, with any `Some` already dropped.
+        // Zeroing raw bytes clears stale payloads/padding; writing `None` restores niches safely.
+        unsafe {
+            for i in 0..mem::size_of::<Self>() {
+                ptr::write_volatile(dst.cast::<u8>().add(i), 0u8);
+            }
+            ptr::write_volatile(dst, None);
+        }
+        compiler_fence(Ordering::SeqCst);
     }
 }
 
 /// Wrapper that calls [`Zeroize::zeroize`] on its inner value when dropped.
 ///
-/// Derives `Debug` (delegating to `Z`) to match `zeroize::Zeroizing`; types that must redact
-/// secrets in debug output should wrap this in a newtype with a custom `Debug` implementation.
+/// Derives `Debug` (delegating to `Z`); wrap in a custom-`Debug` newtype to redact secrets.
 #[repr(transparent)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Zeroizing<Z: Zeroize>(Z);
@@ -130,16 +137,16 @@ impl<Z: Zeroize> DerefMut for Zeroizing<Z> {
         &mut self.0
     }
 }
-impl<Z: Zeroize> AsRef<Z> for Zeroizing<Z> {
+impl<T: ?Sized, Z: AsRef<T> + Zeroize> AsRef<T> for Zeroizing<Z> {
     #[inline]
-    fn as_ref(&self) -> &Z {
-        &self.0
+    fn as_ref(&self) -> &T {
+        self.0.as_ref()
     }
 }
-impl<Z: Zeroize> AsMut<Z> for Zeroizing<Z> {
+impl<T: ?Sized, Z: AsMut<T> + Zeroize> AsMut<T> for Zeroizing<Z> {
     #[inline]
-    fn as_mut(&mut self) -> &mut Z {
-        &mut self.0
+    fn as_mut(&mut self) -> &mut T {
+        self.0.as_mut()
     }
 }
 impl<Z: Zeroize> From<Z> for Zeroizing<Z> {
@@ -164,10 +171,12 @@ mod tests {
         v.zeroize();
         v
     }
-    unsafe fn assert_all_zero(ptr: *const u8, len: usize) {
-        for i in 0..len {
-            // SAFETY: Caller guarantees `ptr` is valid for `len` initialized readable bytes.
-            let byte = unsafe { ptr::read_volatile(ptr.add(i)) };
+    fn check_spare<T>(mut v: Vec<T>, cap: usize) {
+        assert!(v.is_empty() && v.capacity() == cap);
+        let spare = v.spare_capacity_mut();
+        for i in 0..spare.len() * mem::size_of::<T>() {
+            // SAFETY: `spare` is valid and all `cap * size_of::<T>()` bytes were zeroed.
+            let byte = unsafe { ptr::read_volatile(spare.as_ptr().cast::<u8>().add(i)) };
             assert_eq!(byte, 0, "offset {i}");
         }
     }
@@ -175,27 +184,23 @@ mod tests {
         v.truncate(keep);
         let cap = v.capacity();
         v.zeroize();
-        assert!(v.is_empty() && v.capacity() == cap);
-        // SAFETY: `v` is alive with `cap * size_of::<T>()` zero-initialized bytes from `zeroize`.
-        unsafe { assert_all_zero(v.as_ptr().cast::<u8>(), cap * mem::size_of::<T>()) };
+        check_spare(v, cap);
     }
     #[test]
     fn slices_arrays_and_scalars() {
         let mut buf = [0xAAu8; 25];
         buf[1..24].zeroize();
         assert_eq!((buf[0], &buf[1..24], buf[24]), (0xAA, &[0u8; 23][..], 0xAA));
-        let empty: &mut [u8] = &mut [];
-        empty.zeroize();
+        [0u8; 0].as_mut_slice().zeroize();
         assert_eq!((z([0xFFu8; 32]), z([u64::MAX; 8])), ([0; 32], [0; 8]));
         macro_rules! zeq { ($($v:expr => $e:expr),+ $(,)?) => { $(assert_eq!(z($v), $e);)+ }; }
         zeq!(
             1u8 => 0, 2u16 => 0, 3u32 => 0, 4u64 => 0, 5u128 => 0, 6usize => 0,
-            -1i8 => 0, -2i16 => 0, -3i32 => 0, -4i64 => 0, -5i128 => 0, -6isize => 0,
-            'x' => '\0', Some(9u8) => Some(0), None::<u8> => None,
+            -1i8 => 0, -2i16 => 0, -3i32 => 0, -4i64 => 0, -5i128 => 0, -6isize => 0, 'x' => '\0',
         );
-        assert!(!z(true));
+        assert!(!z(true) && z(Some(9u8)).is_none() && z(None::<u8>).is_none());
+        assert!(z(Some(true)).is_none());
     }
-
     #[test]
     fn heap_buffers_and_spare_capacity() {
         assert!(z(String::new()).is_empty());
@@ -206,16 +211,13 @@ mod tests {
                 s.clear();
             }
             s.zeroize();
-            assert!(s.is_empty() && s.capacity() == cap);
-            // SAFETY: `s` is alive with `cap` bytes initialized to zero by `zeroize`.
-            unsafe { assert_all_zero(s.as_ptr(), cap) };
+            check_spare(s.into_bytes(), cap);
         }
         check_vec::<u8>(Vec::new(), 0);
         check_vec(vec![0x5Au8; 41], 1);
         check_vec(vec![0xDEAD_BEEF_CAFE_BABEu64; 8], 2);
         check_vec(vec![(); 16], 16);
     }
-
     #[test]
     fn zeroizing_wrapper() {
         struct Spy(Rc<Cell<usize>>);
@@ -233,12 +235,14 @@ mod tests {
         assert_eq!(hits.get(), 2);
         let a = Zeroizing::new(String::from("abc"));
         let mut b = Zeroizing::from(String::from("abc"));
-        assert_eq!((&*a, a.as_ref().as_str()), (&*b, "abc"));
+        let (as_s, as_b): (&str, &[u8]) = (a.as_ref(), a.as_ref());
+        assert_eq!((a.as_str(), as_s, as_b), ("abc", "abc", b"abc".as_slice()));
         assert_eq!((&a, a.clone()), (&b, b.clone()));
         assert!(format!("{a:?}").contains("abc"));
         b.push('d');
-        b.as_mut().push('e');
-        assert_eq!(b.as_str(), "abcde");
+        let ms: &mut str = b.as_mut();
+        ms.make_ascii_uppercase();
+        assert_eq!(b.as_str(), "ABCD");
         assert!(Zeroizing::<String>::default().is_empty());
     }
 }
