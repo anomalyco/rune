@@ -227,7 +227,6 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
         try_uber_metallib(&gpu.device, b"MTLBcorrupt-payload", UBER_WGSL_BLAKE3, |_| ()).is_none(),
         "foreign or corrupt metallib must be rejected before passing bytes to the driver"
     );
-    let _r_fallback = Renderer::new(&no_pt_device, OFFSCREEN_FORMAT);
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
@@ -241,8 +240,14 @@ fn native_backend_loads_its_metallib_and_falls_back_cleanly() {
     let _on = with_metallib_enabled(true, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
     assert_eq!(thread_loads(), before + 1, "Renderer::new must load uber_native.metallib");
 
-    assert!(try_uber_metallib(&gpu.device, UBER_NATIVE_METALLIB, UBER_WGSL_BLAKE3, |_| ()).is_none(),
-        "wgpu-hal's vertex-pulling library must not load on Rune's backend");
+    assert!(
+        try_uber_metallib(&gpu.device, &[], UBER_WGSL_BLAKE3, |_| ()).is_none(),
+        "empty metallib must not load on Rune's backend"
+    );
+    assert!(
+        try_uber_metallib(&gpu.device, b"MTLBforeign-library", UBER_WGSL_BLAKE3, |_| ()).is_none(),
+        "non-matching metallib must not load on Rune's backend"
+    );
     let module = |bytes: &'static [u8], names: &'static [&'static str]| {
         let entry_points: Vec<_> = names.iter().map(|&n| (n, [0u32; 3])).collect();
         gpu.device

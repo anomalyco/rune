@@ -9,11 +9,11 @@ use std::fmt::Write as _;
 use super::HlslWriter;
 use super::helpers::{
     assign_bin_op_str, assign_op_str, bin_op_str, hlsl_emitted_type_size, hlsl_ident, hlsl_scalar,
-    hlsl_type_from_resolved,
+    hlsl_storage_tex_elem, hlsl_type_from_resolved,
 };
 use super::io::hlsl_field_io;
 use crate::wgsl::ast::{
-    AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl, module_calls_builtin,
+    AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl, TypeExpr, module_calls_builtin,
 };
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
@@ -245,58 +245,132 @@ const HLSL_UNPACK_HELPERS: &[(&str, &str)] = &[
     ),
 ];
 
-pub(super) fn emit_hlsl_builtin_call(callee: &str, a: &[String]) -> Option<String> {
-    Some(match callee {
-        "textureSample" if a.len() >= 3 => format!("{}.Sample({}, {})", a[0], a[1], a[2]),
-        "textureSampleBias" if a.len() >= 4 => {
-            format!("{}.SampleBias({}, {}, {})", a[0], a[1], a[2], a[3])
-        }
-        "textureSampleLevel" if a.len() >= 4 => {
-            format!("{}.SampleLevel({}, {}, {})", a[0], a[1], a[2], a[3])
-        }
-        "textureSampleGrad" if a.len() >= 6 => {
-            format!("{}.SampleGrad({}, {}, {}, {}, {})", a[0], a[1], a[2], a[3], a[4], a[5])
-        }
-        "textureSampleGrad" if a.len() == 5 => {
-            format!("{}.SampleGrad({}, {}, {}, {})", a[0], a[1], a[2], a[3], a[4])
-        }
-        "textureSampleCompare" if a.len() >= 4 => {
-            format!("{}.SampleCmp({}, {}, {})", a[0], a[1], a[2], a[3])
-        }
-        "textureSampleCompareLevel" if a.len() >= 4 => {
-            format!("{}.SampleCmpLevelZero({}, {}, {})", a[0], a[1], a[2], a[3])
-        }
-        "textureLoad" if a.len() >= 3 => format!("{}.Load(int3({}, {}))", a[0], a[1], a[2]),
-        "textureStore" if a.len() >= 3 => format!("{}[{}] = {}", a[0], a[1], a[2]),
-        "textureDimensions" if a.len() >= 2 => {
-            format!("_rune_tex_dims_2d_lod({}, (uint)({}))", a[0], a[1])
-        }
-        "textureDimensions" if !a.is_empty() => format!("_rune_tex_dims_2d({})", a[0]),
-        "select" if a.len() == 3 => format!("(({}) ? ({}) : ({}))", a[2], a[1], a[0]),
-        "mix" if a.len() == 3 => format!("lerp({}, {}, {})", a[0], a[1], a[2]),
-        "fma" if a.len() == 3 => format!("mad({}, {}, {})", a[0], a[1], a[2]),
-        "faceForward" if a.len() == 3 => format!("faceforward({}, {}, {})", a[0], a[1], a[2]),
-        "fract" if a.len() == 1 => format!("frac({})", a[0]),
-        "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
-        "quantizeToF16" if a.len() == 1 => format!("f16tof32(f32tof16({}))", a[0]),
-        "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
-        "dpdx" if a.len() == 1 => format!("ddx({})", a[0]),
-        "dpdxCoarse" if a.len() == 1 => format!("ddx_coarse({})", a[0]),
-        "dpdxFine" if a.len() == 1 => format!("ddx_fine({})", a[0]),
-        "dpdy" if a.len() == 1 => format!("ddy({})", a[0]),
-        "dpdyCoarse" if a.len() == 1 => format!("ddy_coarse({})", a[0]),
-        "dpdyFine" if a.len() == 1 => format!("ddy_fine({})", a[0]),
-        "countOneBits" if a.len() == 1 => format!("countbits({})", a[0]),
-        "reverseBits" if a.len() == 1 => format!("reversebits({})", a[0]),
-        "unpack2x16float" if a.len() == 1 => format!("_rune_unpack2x16float({})", a[0]),
-        "unpack2x16unorm" if a.len() == 1 => format!("_rune_unpack2x16unorm({})", a[0]),
-        "unpack2x16snorm" if a.len() == 1 => format!("_rune_unpack2x16snorm({})", a[0]),
-        "unpack4x8unorm" if a.len() == 1 => format!("_rune_unpack4x8unorm({})", a[0]),
-        "unpack4x8snorm" if a.len() == 1 => format!("_rune_unpack4x8snorm({})", a[0]),
-        "workgroupBarrier" => "GroupMemoryBarrierWithGroupSync()".to_owned(),
-        "storageBarrier" => "DeviceMemoryBarrierWithGroupSync()".to_owned(),
-        _ => return None,
+fn fmt_hlsl_sample(method: &str, a: &[String], arr2d: bool, extra: usize) -> Option<String> {
+    let rest_start = if arr2d { 4 } else { 3 };
+    if a.len() < rest_start + extra {
+        return None;
+    }
+    let loc = if arr2d { format!("float3({}, (float)({}))", a[2], a[3]) } else { a[2].clone() };
+    let mut out = format!("{}.{method}({}, {loc}", a[0], a[1]);
+    for arg in a[rest_start..].iter().take(extra + 1) {
+        out.push_str(", ");
+        out.push_str(arg);
+    }
+    out.push(')');
+    Some(out)
+}
+
+fn hlsl_elem_from_tex_type_name(ty: &str) -> Option<&'static str> {
+    if !(ty.starts_with("Texture") || ty.starts_with("RWTexture")) {
+        return None;
+    }
+    let start = ty.find('<')? + 1;
+    let end = ty.rfind('>')?;
+    Some(match ty.get(start..end)? {
+        "uint4" => "uint4",
+        "int4" => "int4",
+        "float" => "float",
+        _ => "float4",
     })
+}
+
+impl<'a> HlslWriter<'a> {
+    fn is_hlsl_texture_2d_array(&self, expr: Option<&Expr>) -> bool {
+        let Some(Expr::Ident(name)) = expr else { return false };
+        if let Some(lt) = self.locals.get(name) {
+            return lt.starts_with("Texture2DArray<");
+        }
+        let Some(g) = self.module.globals().iter().find(|g| g.name == *name) else {
+            return false;
+        };
+        match &g.ty {
+            Type::Texture2dArray(_) => true,
+            Type::TextureDepth2d => matches!(
+                self.global_ast_type(name),
+                Some(TypeExpr::Named(n)) if n == "texture_depth_2d_array"
+            ),
+            _ => false,
+        }
+    }
+
+    fn hlsl_texture_elem_type(&self, expr: Option<&Expr>) -> Option<&'static str> {
+        let Expr::Ident(name) = expr? else { return None };
+        if let Some(lt) = self.locals.get(name) {
+            return hlsl_elem_from_tex_type_name(lt);
+        }
+        let g = self.module.globals().iter().find(|g| g.name == *name)?;
+        match &g.ty {
+            Type::Texture2d(s)
+            | Type::Texture3d(s)
+            | Type::Texture2dArray(s)
+            | Type::TextureCube(s) => Some(match *s {
+                Scalar::U32 => "uint4",
+                Scalar::I32 => "int4",
+                _ => "float4",
+            }),
+            Type::TextureDepth2d => Some("float"),
+            Type::TextureStorage2d { format, .. } => Some(hlsl_storage_tex_elem(format)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn emit_hlsl_builtin_call(
+        &self,
+        callee: &str,
+        args: &[Expr],
+        a: &[String],
+    ) -> Option<String> {
+        let arr2d = self.is_hlsl_texture_2d_array(args.first());
+        match callee {
+            "textureSample" => return fmt_hlsl_sample("Sample", a, arr2d, 0),
+            "textureSampleBias" => return fmt_hlsl_sample("SampleBias", a, arr2d, 1),
+            "textureSampleLevel" => return fmt_hlsl_sample("SampleLevel", a, arr2d, 1),
+            "textureSampleGrad" => return fmt_hlsl_sample("SampleGrad", a, arr2d, 2),
+            "textureSampleCompare" => return fmt_hlsl_sample("SampleCmp", a, arr2d, 1),
+            "textureSampleCompareLevel" => {
+                return fmt_hlsl_sample("SampleCmpLevelZero", a, arr2d, 1);
+            }
+            _ => {}
+        }
+        Some(match callee {
+            "textureLoad" if arr2d && a.len() >= 4 => {
+                format!("{}.Load(int4({}, (int)({}), (int)({})))", a[0], a[1], a[2], a[3])
+            }
+            "textureLoad" if a.len() >= 3 => {
+                format!("{}.Load(int3({}, (int)({})))", a[0], a[1], a[2])
+            }
+            "textureLoad" if a.len() == 2 => format!("{}[{}]", a[0], a[1]),
+            "textureStore" if a.len() >= 3 => format!("{}[{}] = {}", a[0], a[1], a[2]),
+            "textureDimensions" if a.len() >= 2 => {
+                format!("_rune_tex_dims_2d_lod({}, (uint)({}))", a[0], a[1])
+            }
+            "textureDimensions" if !a.is_empty() => format!("_rune_tex_dims_2d({})", a[0]),
+            "select" if a.len() == 3 => format!("(({}) ? ({}) : ({}))", a[2], a[1], a[0]),
+            "mix" if a.len() == 3 => format!("lerp({}, {}, {})", a[0], a[1], a[2]),
+            "fma" if a.len() == 3 => format!("mad({}, {}, {})", a[0], a[1], a[2]),
+            "faceForward" if a.len() == 3 => format!("faceforward({}, {}, {})", a[0], a[1], a[2]),
+            "fract" if a.len() == 1 => format!("frac({})", a[0]),
+            "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
+            "quantizeToF16" if a.len() == 1 => format!("f16tof32(f32tof16({}))", a[0]),
+            "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
+            "dpdx" if a.len() == 1 => format!("ddx({})", a[0]),
+            "dpdxCoarse" if a.len() == 1 => format!("ddx_coarse({})", a[0]),
+            "dpdxFine" if a.len() == 1 => format!("ddx_fine({})", a[0]),
+            "dpdy" if a.len() == 1 => format!("ddy({})", a[0]),
+            "dpdyCoarse" if a.len() == 1 => format!("ddy_coarse({})", a[0]),
+            "dpdyFine" if a.len() == 1 => format!("ddy_fine({})", a[0]),
+            "countOneBits" if a.len() == 1 => format!("countbits({})", a[0]),
+            "reverseBits" if a.len() == 1 => format!("reversebits({})", a[0]),
+            "unpack2x16float" if a.len() == 1 => format!("_rune_unpack2x16float({})", a[0]),
+            "unpack2x16unorm" if a.len() == 1 => format!("_rune_unpack2x16unorm({})", a[0]),
+            "unpack2x16snorm" if a.len() == 1 => format!("_rune_unpack2x16snorm({})", a[0]),
+            "unpack4x8unorm" if a.len() == 1 => format!("_rune_unpack4x8unorm({})", a[0]),
+            "unpack4x8snorm" if a.len() == 1 => format!("_rune_unpack4x8snorm({})", a[0]),
+            "workgroupBarrier" => "GroupMemoryBarrierWithGroupSync()".to_owned(),
+            "storageBarrier" => "DeviceMemoryBarrierWithGroupSync()".to_owned(),
+            _ => return None,
+        })
+    }
 }
 
 fn record_array_mat_cx2(ty: &Type, needed: &mut BTreeSet<(u8, bool)>) {
@@ -578,9 +652,18 @@ impl<'a> HlslWriter<'a> {
             | "textureSampleBias"
             | "textureSampleGrad"
             | "textureSampleLevel"
-            | "textureSampleBaseClampToEdge"
-            | "textureLoad"
-            | "textureGather"
+            | "textureLoad" => {
+                Some(self.hlsl_texture_elem_type(args.first()).unwrap_or("float4").to_owned())
+            }
+            "textureGather" => Some(
+                match self.hlsl_texture_elem_type(args.get(1)) {
+                    Some("uint4") => "uint4",
+                    Some("int4") => "int4",
+                    _ => "float4",
+                }
+                .to_owned(),
+            ),
+            "textureSampleBaseClampToEdge"
             | "textureGatherCompare"
             | "unpack4x8snorm"
             | "unpack4x8unorm" => Some("float4".to_owned()),

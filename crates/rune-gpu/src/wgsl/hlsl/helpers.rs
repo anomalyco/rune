@@ -147,6 +147,16 @@ pub(super) fn hlsl_scalar(s: Scalar) -> &'static str {
     }
 }
 
+pub(super) fn hlsl_storage_tex_elem(format: &str) -> &'static str {
+    if format.ends_with("uint") {
+        "uint4"
+    } else if format.ends_with("sint") {
+        "int4"
+    } else {
+        "float4"
+    }
+}
+
 pub(super) fn hlsl_type_from_resolved(ty: &Type) -> String {
     match ty {
         Type::Void => "void".to_owned(),
@@ -155,6 +165,16 @@ pub(super) fn hlsl_type_from_resolved(ty: &Type) -> String {
         Type::Mat(c, r, s) => format!("{}{c}x{r}", hlsl_scalar(*s)),
         Type::Struct(name) => name.clone(),
         Type::Array { elem, .. } => hlsl_type_from_resolved(elem),
+        Type::Texture2d(s) => format!("Texture2D<{}4>", hlsl_scalar(*s)),
+        Type::Texture3d(s) => format!("Texture3D<{}4>", hlsl_scalar(*s)),
+        Type::Texture2dArray(s) => format!("Texture2DArray<{}4>", hlsl_scalar(*s)),
+        Type::TextureCube(s) => format!("TextureCube<{}4>", hlsl_scalar(*s)),
+        Type::TextureDepth2d => "Texture2D<float>".to_owned(),
+        Type::TextureStorage2d { format, .. } => {
+            format!("RWTexture2D<{}>", hlsl_storage_tex_elem(format))
+        }
+        Type::Sampler => "SamplerState".to_owned(),
+        Type::SamplerComparison => "SamplerComparisonState".to_owned(),
         _ => "float4".to_owned(),
     }
 }
@@ -367,10 +387,32 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
+    pub(super) fn resolve_ast_type_expr(&self, mut ty: &'a TypeExpr) -> &'a TypeExpr {
+        for _ in 0..=self.module.ast.aliases.len() {
+            let TypeExpr::Named(n) = ty else { break };
+            let Some(a) = self.module.ast.aliases.iter().find(|a| a.name == *n) else { break };
+            ty = &a.ty;
+        }
+        ty
+    }
+
+    pub(super) fn global_ast_type(&self, name: &str) -> Option<&'a TypeExpr> {
+        let te = self.module.ast.globals.iter().find(|g| g.name == name)?.ty.as_ref()?;
+        Some(self.resolve_ast_type_expr(te))
+    }
+
     pub(super) fn hlsl_type_expr(&self, ty: &TypeExpr) -> String {
         match ty {
             TypeExpr::Named(n) => {
                 if let Some(aliased) = self.module.aliases.get(n) {
+                    if matches!(aliased, Type::TextureDepth2d | Type::TextureCube(_))
+                        && let Some(a) = self.module.ast.aliases.iter().find(|a| a.name == *n)
+                    {
+                        let r = self.resolve_ast_type_expr(&a.ty);
+                        if !matches!(r, TypeExpr::Named(rn) if self.module.aliases.contains_key(rn)) {
+                            return self.hlsl_type_expr(r);
+                        }
+                    }
                     return hlsl_type_from_resolved(aliased);
                 }
                 match n.as_str() {
@@ -393,6 +435,10 @@ impl<'a> HlslWriter<'a> {
                     "vec4h" => "half4".to_owned(),
                     "sampler" => "SamplerState".to_owned(),
                     "sampler_comparison" => "SamplerComparisonState".to_owned(),
+                    "texture_depth_2d" => "Texture2D<float>".to_owned(),
+                    "texture_depth_2d_array" => "Texture2DArray<float>".to_owned(),
+                    "texture_depth_cube" => "TextureCube<float>".to_owned(),
+                    "texture_depth_cube_array" => "TextureCubeArray<float>".to_owned(),
                     other => parse_mat_alias(other)
                         .map_or_else(|| other.to_owned(), |(c, r, s)| format!("{}{c}x{r}", hlsl_scalar(s))),
                 }
@@ -412,19 +458,30 @@ impl<'a> HlslWriter<'a> {
                     };
                     format!("{s}{}", &name[3..])
                 }
-                "texture_2d" => {
+                "texture_2d"
+                | "texture_3d"
+                | "texture_2d_array"
+                | "texture_cube"
+                | "texture_cube_array" => {
                     let s = match args.first() {
                         Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
                         _ => "float".to_owned(),
                     };
-                    format!("Texture2D<{s}4>")
+                    let kind = match name.as_str() {
+                        "texture_2d" => "Texture2D",
+                        "texture_3d" => "Texture3D",
+                        "texture_2d_array" => "Texture2DArray",
+                        "texture_cube" => "TextureCube",
+                        _ => "TextureCubeArray",
+                    };
+                    format!("{kind}<{s}4>")
                 }
-                "texture_3d" => {
-                    let s = match args.first() {
-                        Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                        _ => "float".to_owned(),
+                "texture_storage_2d" => {
+                    let elem = match args.first() {
+                        Some(TemplateArg::Type(TypeExpr::Named(f))) => hlsl_storage_tex_elem(f),
+                        _ => "float4",
                     };
-                    format!("Texture3D<{s}4>")
+                    format!("RWTexture2D<{elem}>")
                 }
                 _ => name.clone(),
             },
@@ -605,6 +662,11 @@ impl<'a> HlslWriter<'a> {
                     return lt.clone();
                 }
                 if let Some(g) = self.module.globals().iter().find(|g| g.name == *n) {
+                    if matches!(g.ty, Type::TextureDepth2d | Type::TextureCube(_))
+                        && let Some(te) = self.global_ast_type(n)
+                    {
+                        return self.hlsl_type_expr(te);
+                    }
                     return hlsl_type_from_resolved(&g.ty);
                 }
                 if let Some(c) = self.module.ast.consts.iter().find(|c| c.name == *n) {

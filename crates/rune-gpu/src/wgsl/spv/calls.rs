@@ -7,6 +7,8 @@ use super::fn_emit::{FnCtx, LocalSlot};
 use crate::wgsl::check::{Scalar, Type};
 use crate::wgsl::WgslError;
 
+const OP_IMAGE_GATHER: u16 = 96;
+
 // GLSL.std.450 instruction numbers
 const GLSL_F_ABS: u32 = 4;
 const GLSL_S_ABS: u32 = 5;
@@ -36,6 +38,13 @@ const GLSL_F_MIX: u32 = 46;
 const GLSL_LENGTH: u32 = 66;
 const GLSL_NORMALIZE: u32 = 69;
 
+fn spv_tex_scalar(ty: &Type) -> Scalar {
+    // `spv/mod.rs` only emits typed `Image2dSampled(Scalar)`; storage images stay float.
+    match ty {
+        Type::Texture2d(s) => spv_sampled_scalar(*s),
+        _ => Scalar::F32,
+    }
+}
 
 impl<'a, 'b> FnCtx<'a, 'b> {
     pub(super) fn emit_call(
@@ -201,38 +210,46 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let img = self.emit_expr(&args[0], None)?;
                 let smp = self.emit_expr(&args[1], None)?;
                 let uv = self.emit_expr(&args[2], Some(&Type::Vec(2, Scalar::F32)))?;
-                let si_ty = self.b.intern_type(SpvType::SampledImage2d)?;
-                let si = self.b.alloc_id();
+                let (si_ty, si) = (self.b.intern_type(SpvType::SampledImage2d(spv_tex_scalar(&img.ty)))?, self.b.alloc_id());
                 push_inst(&mut self.body, OP_SAMPLED_IMAGE, &[si_ty, si, img.id, smp.id]);
-                let out_ty = Type::Vec(4, Scalar::F32);
-                let out_id_ty = self.b.intern_type(SpvType::Vec(4, Scalar::F32))?;
-                let id = self.b.alloc_id();
+                let (out_id_ty, id) = (self.b.intern_type(SpvType::Vec(4, Scalar::F32))?, self.b.alloc_id());
                 push_inst(&mut self.body, OP_IMAGE_SAMPLE_IMPLICIT_LOD, &[out_id_ty, id, si, uv.id]);
-                return Ok(Val { id, ty: out_ty });
+                return Ok(Val { id, ty: Type::Vec(4, Scalar::F32) });
             }
             "textureSampleLevel" if args.len() >= 4 => {
                 let img = self.emit_expr(&args[0], None)?;
                 let smp = self.emit_expr(&args[1], None)?;
                 let uv = self.emit_expr(&args[2], Some(&Type::Vec(2, Scalar::F32)))?;
                 let lod = self.emit_expr(&args[3], Some(&Type::Scalar(Scalar::F32)))?;
-                let si_ty = self.b.intern_type(SpvType::SampledImage2d)?;
-                let si = self.b.alloc_id();
+                let (si_ty, si) = (self.b.intern_type(SpvType::SampledImage2d(spv_tex_scalar(&img.ty)))?, self.b.alloc_id());
                 push_inst(&mut self.body, OP_SAMPLED_IMAGE, &[si_ty, si, img.id, smp.id]);
-                let out_ty = Type::Vec(4, Scalar::F32);
-                let out_id_ty = self.b.intern_type(SpvType::Vec(4, Scalar::F32))?;
-                let id = self.b.alloc_id();
+                let (out_id_ty, id) = (self.b.intern_type(SpvType::Vec(4, Scalar::F32))?, self.b.alloc_id());
                 push_inst(&mut self.body, OP_IMAGE_SAMPLE_EXPLICIT_LOD, &[out_id_ty, id, si, uv.id, 2, lod.id]);
-                return Ok(Val { id, ty: out_ty });
+                return Ok(Val { id, ty: Type::Vec(4, Scalar::F32) });
             }
             "textureLoad" if args.len() >= 3 => {
                 let img = self.emit_expr(&args[0], None)?;
                 let coord = self.emit_expr(&args[1], Some(&Type::Vec(2, Scalar::I32)))?;
                 let lod = self.emit_expr(&args[2], Some(&Type::Scalar(Scalar::I32)))?;
-                let out_ty = Type::Vec(4, Scalar::F32);
-                let out_id_ty = self.b.intern_type(SpvType::Vec(4, Scalar::F32))?;
-                let id = self.b.alloc_id();
+                let scalar = spv_tex_scalar(&img.ty);
+                let (out_id_ty, id) = (self.b.intern_type(SpvType::Vec(4, scalar))?, self.b.alloc_id());
                 push_inst(&mut self.body, OP_IMAGE_FETCH, &[out_id_ty, id, img.id, coord.id, 2, lod.id]);
-                return Ok(Val { id, ty: out_ty });
+                return Ok(Val { id, ty: Type::Vec(4, scalar) });
+            }
+            "textureGather" if args.len() == 4 => {
+                let comp = self.emit_expr(&args[0], Some(&Type::Scalar(Scalar::I32)))?;
+                let img = self.emit_expr(&args[1], None)?;
+                let Type::Texture2d(s) = img.ty else {
+                    return Err(WgslError::msg("SPIR-V: textureGather only supports texture_2d"));
+                };
+                let smp = self.emit_expr(&args[2], None)?;
+                let uv = self.emit_expr(&args[3], Some(&Type::Vec(2, Scalar::F32)))?;
+                let scalar = spv_sampled_scalar(s);
+                let (si_ty, si) = (self.b.intern_type(SpvType::SampledImage2d(scalar))?, self.b.alloc_id());
+                push_inst(&mut self.body, OP_SAMPLED_IMAGE, &[si_ty, si, img.id, smp.id]);
+                let (out_id_ty, id) = (self.b.intern_type(SpvType::Vec(4, scalar))?, self.b.alloc_id());
+                push_inst(&mut self.body, OP_IMAGE_GATHER, &[out_id_ty, id, si, uv.id, comp.id]);
+                return Ok(Val { id, ty: Type::Vec(4, scalar) });
             }
             "textureStore" if args.len() >= 3 => {
                 let img = self.emit_expr(&args[0], None)?;
@@ -414,8 +431,6 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
         Err(WgslError::msg(format!("SPIR-V: unsupported call '{callee}'")))
     }
-
-
 
     pub(super) fn emit_binary_vals(&mut self, op: BinOp, l: Val, r: Val) -> Result<Val, WgslError> {
         if matches!(l.ty, Type::Mat(..)) || matches!(r.ty, Type::Mat(..)) {
@@ -634,7 +649,6 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(Val { id, ty: ty.clone() })
     }
 }
-
 
 pub(super) fn is_handle_type(ty: &Type) -> bool {
     matches!(

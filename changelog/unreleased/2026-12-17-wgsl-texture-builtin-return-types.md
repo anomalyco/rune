@@ -1,0 +1,2 @@
+- Fix WGSL return-type validation for `textureSampleCompare` / `textureSampleCompareLevel` (`f32`) and typed/depth/storage `textureLoad` / `textureGather` (`vec4<T>` / `f32`), align HLSL typed/array/depth texture declarations, inference, and call lowering, and emit matching typed SPIR-V `OpTypeImage` / `OpImageFetch` / `OpImageGather` results.
+- Fix stale `UBER_METALLIB` / `no_pt_device` assertions in `metallib_tests.rs` left over from `#8098`.

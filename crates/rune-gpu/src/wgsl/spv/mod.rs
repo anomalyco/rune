@@ -223,10 +223,10 @@ pub(crate) enum SpvType {
     Struct { name: String, mode: StructLayoutMode },
     /// Wrapper block struct for a buffer global whose WGSL type is a non-struct (e.g. `array<u32>`).
     WrapBlock { elem: Box<SpvType>, non_writable: bool, uniform: bool },
-    Image2dSampled,
+    Image2dSampled(Scalar),
     Image2dStorageRgba8,
     Sampler,
-    SampledImage2d,
+    SampledImage2d(Scalar),
     Ptr(u32, Box<SpvType>),
     Fn(Box<SpvType>, Vec<SpvType>),
 }
@@ -367,7 +367,7 @@ impl<'a> SpvBuilder<'a> {
                 stride: if in_block { Some(*stride) } else { None },
             },
             Type::Struct(name) => SpvType::Struct { name: name.clone(), mode },
-            Type::Texture2d(_) => SpvType::Image2dSampled,
+            Type::Texture2d(s) => SpvType::Image2dSampled(spv_sampled_scalar(*s)),
             Type::TextureStorage2d { .. } => SpvType::Image2dStorageRgba8,
             Type::Sampler | Type::SamplerComparison => SpvType::Sampler,
             other => {
@@ -445,11 +445,12 @@ impl<'a> SpvBuilder<'a> {
             SpvType::WrapBlock { elem, non_writable, uniform } => {
                 self.intern_wrap_block(elem, *non_writable, *uniform)?
             }
-            SpvType::Image2dSampled => {
-                let f32_id = self.intern_type(SpvType::F32)?;
+            SpvType::Image2dSampled(s) => {
+                let st = match s { Scalar::I32 => SpvType::I32, Scalar::U32 => SpvType::U32, _ => SpvType::F32 };
+                let elem = self.intern_type(st)?;
                 let id = self.alloc_id();
                 // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
-                push_inst(&mut self.types_consts, OP_TYPE_IMAGE, &[id, f32_id, 1, 0, 0, 0, 1, 0]);
+                push_inst(&mut self.types_consts, OP_TYPE_IMAGE, &[id, elem, 1, 0, 0, 0, 1, 0]);
                 id
             }
             SpvType::Image2dStorageRgba8 => {
@@ -464,8 +465,8 @@ impl<'a> SpvBuilder<'a> {
                 push_inst(&mut self.types_consts, OP_TYPE_SAMPLER, &[id]);
                 id
             }
-            SpvType::SampledImage2d => {
-                let img = self.intern_type(SpvType::Image2dSampled)?;
+            SpvType::SampledImage2d(s) => {
+                let img = self.intern_type(SpvType::Image2dSampled(*s))?;
                 let id = self.alloc_id();
                 push_inst(&mut self.types_consts, OP_TYPE_SAMPLED_IMAGE, &[id, img]);
                 id
@@ -755,6 +756,10 @@ pub(crate) fn resolve_ast_type(module: &ValidatedModule, expr: &TypeExpr) -> Res
             other => Err(WgslError::msg(format!("SPIR-V: unsupported template type '{other}'"))),
         },
     }
+}
+
+pub(crate) fn spv_sampled_scalar(s: Scalar) -> Scalar {
+    match s { Scalar::I32 | Scalar::U32 => s, _ => Scalar::F32 }
 }
 
 pub(crate) fn field_binding_is_flat(ty: &Type) -> bool {
