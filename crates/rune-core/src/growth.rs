@@ -271,6 +271,10 @@ pub struct GrowTrack {
 const SETTLE: f32 = 1.0 / 16.0;
 const SETTLE_V: f32 = 1.5;
 
+fn with_safe_duration(spring: Spring, dur: f32) -> Spring {
+    Spring::try_new(dur, spring.bounce).unwrap_or(spring)
+}
+
 impl GrowTrack {
     pub fn settled(h: f32) -> GrowTrack {
         let h = if h.is_finite() { h } else { 0.0 };
@@ -584,7 +588,7 @@ impl GrowTrack {
         self.set_superseded(superseded);
         let base_dur = if self.duration.is_finite() { spring.duration.max(self.duration) } else { spring.duration };
         let dur_mul = if edge.duration.is_finite() { edge.duration.max(0.05) } else { 1.0 };
-        let spring = Spring::try_new(base_dur * dur_mul, spring.bounce).unwrap_or(spring);
+        let spring = with_safe_duration(spring, base_dur * dur_mul);
         let aim = self.stage.aim(self.target);
         let (h64, aim64, target64) = (self.exact_h(), f64::from(aim), f64::from(self.target));
         let rem64 = aim64 - h64;
@@ -632,7 +636,7 @@ impl GrowTrack {
             // `WHOLE_REACH` so long glides into spare room never lurch. Sample displacement from
             // `aim` and integrate in `f64` so large coordinates never stall short of `SETTLE`.
             let own = if matches!(self.stage, Stage::RideTo(_)) {
-                own.with_duration(own.duration.max(GROWTH.duration * (self.span / WHOLE_REACH).sqrt()))
+                with_safe_duration(own, own.duration.max(GROWTH.duration * (self.span / WHOLE_REACH).sqrt()))
             } else {
                 own
             };
@@ -647,7 +651,7 @@ impl GrowTrack {
             // Content that arrived complete has nothing to read as it opens: one critically
             // damped glide on the spring, however far, which a pinned viewport follows.
             self.rest_age = 0.0;
-            let spring = spring.with_duration(spring.duration * (self.span / WHOLE_REACH).sqrt().max(1.0));
+            let spring = with_safe_duration(spring, spring.duration * (self.span / WHOLE_REACH).sqrt().max(1.0));
             let rem_t = target64 - h64;
             let (o, v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
             let next64 = target64 + f64::from(o);

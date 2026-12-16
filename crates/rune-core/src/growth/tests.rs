@@ -970,3 +970,28 @@ fn non_finite_targets_zero_or_negative_dt_and_negative_catch_up_never_panic_or_p
     huge_dur.step_by(SUBSTEP, GROWTH, &StreamEdge { duration: 2.0, ..edge::FEATHER }, false, false);
     assert!(huge_dur.h.is_finite() && huge_dur.v.is_finite() && huge_dur.h > 0.0);
 }
+
+#[test]
+fn span_scaled_spring_durations_out_of_range_never_panic() {
+    let mut whole = GrowTrack { whole: true, duration: 6000.0, ..GrowTrack::settled(0.0) };
+    whole.retarget(1200.0);
+    assert_eq!(whole.span, 1200.0);
+    whole.step(GROWTH, &edge::FEATHER, false);
+    assert!(whole.h.is_finite() && whole.v.is_finite() && whole.mask.is_finite());
+
+    let mut fold_ride = GrowTrack::settled(0.0);
+    fold_ride.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, f32::INFINITY)));
+    fold_ride.retarget(1.0e12);
+    fold_ride.ride_up_within(1.0e12, 1.0e12, 0.0);
+    fold_ride.step(GROWTH, &edge::FEATHER, false);
+    assert!(fold_ride.h.is_finite() && fold_ride.v.is_finite() && fold_ride.h > 0.0 && fold_ride.h <= 1.0e12);
+
+    for bad_span in [f32::MAX, f32::INFINITY, f32::NAN, -10.0] {
+        for track in [&mut whole, &mut fold_ride] {
+            track.span = bad_span;
+            track.step(GROWTH, &edge::FEATHER, false);
+            assert!(track.h.is_finite() && track.v.is_finite() && track.mask.is_finite());
+        }
+    }
+    assert!(matches!(fold_ride.stage, Stage::RideTo(_)));
+}
