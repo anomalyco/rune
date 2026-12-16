@@ -33,7 +33,7 @@ pub(crate) struct HostState {
     pub(in crate::runtime) render_tier: Option<crate::RenderTier>,
     /// Live GPU adapter identity backing this window or overlay, reported by
     /// [`Cx::gpu_adapter_info`]. `None` on `CpuPainter`, headless without GPU, or while released.
-    pub(in crate::runtime) gpu_adapter_info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
+    pub(in crate::runtime) gpu_adapter_info: Option<std::sync::Arc<rune_core::AdapterInfo>>,
     /// When `true` on a transparent window, `clear_color()` clears to an opaque theme-matched
     /// fallback so a requested backdrop that could not activate never opens a transparent hole.
     pub(in crate::runtime) backdrop_opaque_fallback: bool,
@@ -785,7 +785,7 @@ impl HostState {
     #[inline]
     pub(in crate::runtime) fn set_gpu_adapter_info(
         &mut self,
-        info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
+        info: Option<std::sync::Arc<rune_core::AdapterInfo>>,
     ) -> bool {
         if self.gpu_adapter_info.as_deref() == info.as_deref() {
             return false;
@@ -801,7 +801,7 @@ impl RuntimeCore {
     /// running headless without a GPU, or while the GPU is released.
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
-    pub(crate) fn gpu_adapter_info(&self) -> Option<&rune_gpu::AdapterInfo> {
+    pub(crate) fn gpu_adapter_info(&self) -> Option<&rune_core::AdapterInfo> {
         self.host.gpu_adapter_info.as_deref()
     }
 
@@ -810,7 +810,7 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn set_gpu_adapter_info(
         &mut self,
-        info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
+        info: Option<std::sync::Arc<rune_core::AdapterInfo>>,
     ) -> bool {
         let changed = self.host.set_gpu_adapter_info(info);
         if changed {

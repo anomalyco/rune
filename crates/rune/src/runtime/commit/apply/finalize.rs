@@ -6,6 +6,18 @@
 
 use super::*;
 
+fn retained_node_flags(present_nodes: &[Node]) -> crate::memo::retained::RetainedNodeFlags {
+    let mut flags = crate::memo::retained::RetainedNodeFlags::default();
+    for n in present_nodes {
+        flags.has_non_reusable_global |= n.has_aspect_or_above_fit();
+        flags.has_redacted |= n.text().is_some_and(|t| t.redacted);
+        if flags.has_non_reusable_global && flags.has_redacted {
+            break;
+        }
+    }
+    flags
+}
+
 pub(super) struct FinalizeApply {
     pub(super) kind: relayout::CommitKind,
     pub(super) taffy: LayoutEngine,
@@ -308,9 +320,11 @@ impl RuntimeCore {
             .commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s);
         if self.commit.retained.is_active() || kind == relayout::CommitKind::Retained {
             let env_stamp = self.retained_env_stamp();
+            let present_nodes = &self.tree.nodes[..present_len];
+            let node_flags = || retained_node_flags(present_nodes);
             match kind {
                 relayout::CommitKind::Rebuild => self.commit.retained.commit_staged(
-                    &self.tree.nodes[..present_len],
+                    node_flags,
                     self.frame.live.waker(),
                     env_stamp,
                 ),
@@ -324,7 +338,7 @@ impl RuntimeCore {
                         .regions_rebuilt
                         .saturating_add(retained_rebuilt);
                     self.commit.retained.commit_splice(
-                        &self.tree.nodes[..present_len],
+                        node_flags,
                         env_stamp,
                         retained_region_reads,
                         #[cfg(debug_assertions)]
@@ -335,12 +349,14 @@ impl RuntimeCore {
                 relayout::CommitKind::Remount => self
                     .commit
                     .retained
-                    .refresh_global_node_flags(&self.tree.nodes[..present_len]),
+                    .refresh_global_node_flags(node_flags),
             }
         }
         if !matches!(kind, relayout::CommitKind::Relayout) {
             self.sync_effective_view_wall_wake();
         }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        crate::drag_out::ensure_portal_probe();
         if self.clock_generation_read() {
             self.host.clock_generation_cached = true;
         }

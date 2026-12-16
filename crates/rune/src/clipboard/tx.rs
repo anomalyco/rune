@@ -83,7 +83,7 @@ impl std::fmt::Debug for CopyImageCallback {
 impl Tx {
     #[inline(never)]
     fn set_copy(&mut self, write: crate::ClipboardWrite, cb: Option<CopyImageCallback>) {
-        super::register_clipboard();
+        crate::el::used::mark_clipboard();
         let cold = self.cold_mut();
         if let Some(old_copy) = cold.copy.take() { old_copy.fire_lost(); }
         if let Some(old) = cold.copy_image_callback.take() {
@@ -105,8 +105,8 @@ impl Tx {
 
     #[inline(never)]
     fn set_primary_selection_inner(&mut self, provider: PrimaryProvider) {
-        crate::runtime::hooks::register_selection();
-        super::register_clipboard();
+        crate::el::used::mark_selection();
+        crate::el::used::mark_clipboard();
         self.cold_mut().primary_selection = Some(provider);
     }
 
@@ -362,7 +362,7 @@ impl Tx {
     /// Clear the secret Rune copied last, from any window, if the clipboard still holds it
     /// (on lock, say). A secret copy asked for earlier in this handler is dropped.
     pub fn clear_secret_clipboard(&mut self) {
-        super::register_clipboard();
+        crate::el::used::mark_clipboard();
         let cold = self.cold_mut();
         if cold.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { cold.copy = None; }
         cold.clear_secret = true;
@@ -370,7 +370,7 @@ impl Tx {
 
     /// Read the OS clipboard asynchronously and paste into the focused field or root `on_paste`.
     pub fn request_paste(&mut self) {
-        super::register_clipboard();
+        crate::el::used::mark_clipboard();
         let paste = &mut self.cold_mut().paste;
         *paste = paste.saturating_add(1);
     }
@@ -421,7 +421,7 @@ impl Tx {
 
     #[inline(never)]
     fn push_clipboard_read(&mut self, read: PendingClipboardRead) {
-        super::register_clipboard();
+        crate::el::used::mark_clipboard();
         self.cold_mut().clipboard_reads.push(read);
     }
 

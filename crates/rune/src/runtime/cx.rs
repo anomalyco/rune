@@ -109,7 +109,7 @@ pub(crate) struct CxCore {
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
     pub(super) render_tier: Option<crate::RenderTier>,
-    pub(super) gpu_adapter_info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
+    pub(super) gpu_adapter_info: Option<std::sync::Arc<rune_core::AdapterInfo>>,
     /// `Cx::caption_color`, read once the view returns.
     pub(super) caption_color: Option<Color>,
     /// `Cx::foreground` and `Cx::focus_ring`, read once the view returns.

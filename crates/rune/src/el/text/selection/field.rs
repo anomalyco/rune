@@ -11,7 +11,7 @@ impl El {
     /// Learn Spelling. Off by default; a secure field never checks.
     pub fn spellcheck(mut self, on: bool) -> Self {
         if on {
-            crate::runtime::hooks::register_edit();
+            crate::el::used::mark_edit();
         }
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.spellcheck = on;
@@ -160,7 +160,7 @@ impl El {
     /// Binds the field to a `TextEdit` in app state. `f` may capture (a row index, say); wrap
     /// a closure in [`edit_access`] so its returned borrow is tied to the state.
     pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.access = Some(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s))))));
         }
@@ -175,7 +175,7 @@ impl El {
         mut self,
         f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
     ) -> Self {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.access = Some(Rc::new(edit_fn(move |s| f(downcast::<S>(s)))));
         }

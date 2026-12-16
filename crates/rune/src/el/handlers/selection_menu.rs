@@ -59,7 +59,7 @@ impl El {
         build: impl Fn(&S, &SelectionMenuContext, PopupMenu) -> PopupMenu + 'static,
         on_pick: impl Fn(&mut S, &str, &SelectionMenuContext, &mut Tx) + 'static,
     ) -> Self {
-        crate::runtime::hooks::register_selection();
+        crate::el::used::mark_selection();
         let build: SelectionMenuBuildFn =
             Rc::new(move |s, ctx, menu| build(downcast_ref::<S>(s), ctx, menu));
         let on_pick: SelectionMenuPickFn =
@@ -76,7 +76,7 @@ impl El {
         build: SelectionMenuBuildHandler,
         on_pick: SelectionMenuPickHandler,
     ) -> Self {
-        crate::runtime::hooks::register_selection();
+        crate::el::used::mark_selection();
         self.handlers.selection_menu = Some(Box::new(SelectionMenuSpec {
             build: build.0,
             on_pick: on_pick.0,

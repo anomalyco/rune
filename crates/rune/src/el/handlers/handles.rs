@@ -292,7 +292,7 @@ impl SecretEditLens {
     pub fn new<S: 'static>(
         f: impl for<'a> Fn(&'a mut S) -> &'a mut SecretInput + 'static,
     ) -> Self {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         rune_render::layers::register_layer_effects();
         Self(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s)).as_secure_edit_mut()))))
     }
@@ -307,7 +307,7 @@ impl SecretEditLens {
     pub fn new_opt<S: 'static>(
         f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut SecretInput> + 'static,
     ) -> Self {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         rune_render::layers::register_layer_effects();
         Self(Rc::new(edit_fn(move |s| f(downcast::<S>(s)).map(SecretInput::as_secure_edit_mut))))
     }
@@ -318,7 +318,7 @@ impl SecretEditLens {
     pub fn from_erased(
         f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut SecretInput + 'static,
     ) -> Self {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         rune_render::layers::register_layer_effects();
         Self(Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s)).as_secure_edit_mut()))))
     }
@@ -329,7 +329,7 @@ impl SecretEditLens {
     pub fn from_erased_opt(
         f: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut SecretInput> + 'static,
     ) -> Self {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         rune_render::layers::register_layer_effects();
         Self(Rc::new(edit_fn(move |s| {
             f(StateAccess::new(s)).map(SecretInput::as_secure_edit_mut)

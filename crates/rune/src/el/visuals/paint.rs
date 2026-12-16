@@ -410,7 +410,7 @@ impl El {
     /// Paints `shape` (strokes and fills in this element's points, origin top-left) over the
     /// fill and under any text. It does not affect layout or hit testing.
     pub fn shape(mut self, shape: Shape) -> Self {
-        crate::runtime::hooks::register_vector();
+        crate::el::used::mark_vector();
         let sh = (!shape.is_empty()).then(|| Rc::new(shape));
         if sh.is_some() || self.vis.cold.shape.is_some() || self.vis.cold.shape_builder.is_some() {
             let cold = self.vis.cold_mut();

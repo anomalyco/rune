@@ -68,6 +68,7 @@ pub(crate) fn text_inner(content: TextStr) -> El {
 }
 mod text_spec;
 mod tx;
+pub(crate) mod used;
 pub(crate) mod virtual_list;
 pub(crate) mod virtual_rows;
 mod visual;
@@ -501,7 +502,7 @@ pub fn icon(i: impl Into<IconSource>, size: f32) -> El {
 }
 
 fn icon_inner(source: IconSource, size: f32) -> El {
-    crate::runtime::hooks::register_icon();
+    crate::el::used::mark_icon();
     let size = match &source {
         IconSource::Static(ic) => crate::text::icon::swapped_size(ic, size),
         IconSource::Dynamic(_) => size,

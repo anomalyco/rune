@@ -45,9 +45,7 @@ mod macos;
 use macos as host;
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
 pub(crate) fn will_suppress_left_mouse_down(event: &objc2_app_kit::NSEvent) -> bool {
-    POPUP_MENU_HOOK
-        .get()
-        .is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
+    popup_menu_hooks().is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
 }
 #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod win32;
@@ -130,8 +128,23 @@ fn register_popup_menu_cold() {
     if let Some(turn) = crate::sync::lock_unpoisoned(&PENDING_TURN).clone() { host::start(turn); }
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(always)]
+fn popup_menu_hooks() -> Option<&'static PopupMenuHooks> {
+    if let Some(h) = POPUP_MENU_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::selection_used() {
+        register_popup_menu_cold();
+        return POPUP_MENU_HOOK.get();
+    }
+    None
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn popup_menu_hook_registered() -> bool { POPUP_MENU_HOOK.get().is_some() }
+pub(crate) fn popup_menu_hook_registered() -> bool {
+    POPUP_MENU_HOOK.get().is_some() || crate::el::used::selection_used()
+}
 
 /// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
 /// menus hold the event loop in a modal loop of their own while they track (including Win32
@@ -139,7 +152,7 @@ pub(crate) fn popup_menu_hook_registered() -> bool { POPUP_MENU_HOOK.get().is_so
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn start(turn: Waker) {
     *crate::sync::lock_unpoisoned(&PENDING_TURN) = Some(turn.clone());
-    if let Some(h) = POPUP_MENU_HOOK.get() { (h.start)(turn); }
+    if let Some(h) = popup_menu_hooks() { (h.start)(turn); }
 }
 
 /// Where a menu opens: over an element (by key, or a key path like `row-3/more`), or at a
@@ -419,7 +432,7 @@ impl Presenter {
 
     #[inline]
     pub(crate) fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) -> bool {
-        let Some(h) = POPUP_MENU_HOOK.get() else {
+        let Some(h) = popup_menu_hooks() else {
             return false;
         };
         (h.answer)(self, rt, app)
@@ -463,7 +476,7 @@ impl Presenter {
 
     #[inline]
     pub(crate) fn open_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, window: Option<&Arc<Window>>, paints: bool) -> bool {
-        let Some(h) = POPUP_MENU_HOOK.get() else {
+        let Some(h) = popup_menu_hooks() else {
             return false;
         };
         (h.open)(self, rt, app, window, paints)
@@ -511,7 +524,7 @@ impl Presenter {
 
     #[inline]
     pub(crate) fn cancel_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) {
-        let Some(h) = POPUP_MENU_HOOK.get() else {
+        let Some(h) = popup_menu_hooks() else {
             return;
         };
         (h.cancel)(self, rt, app);
@@ -533,7 +546,7 @@ impl Presenter {
         if self.session.is_none() {
             return;
         }
-        if let Some(h) = POPUP_MENU_HOOK.get() {
+        if let Some(h) = popup_menu_hooks() {
             (h.stop)(self);
         }
     }

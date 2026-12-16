@@ -409,7 +409,14 @@ fn register_edit_cold() {
 pub(crate) fn edit() -> Option<&'static EditHooks> {
     #[cfg(feature = "text-edit")]
     {
-        EDIT_HOOK.get()
+        if let Some(h) = EDIT_HOOK.get() {
+            return Some(h);
+        }
+        if crate::el::used::USED_EDIT.load(std::sync::atomic::Ordering::Relaxed) {
+            register_edit_cold();
+            return EDIT_HOOK.get();
+        }
+        None
     }
     #[cfg(not(feature = "text-edit"))]
     {

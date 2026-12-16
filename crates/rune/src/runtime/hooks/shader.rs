@@ -124,7 +124,14 @@ fn register_shader_cold() {
 /// in this process.
 #[inline(always)]
 pub(in crate::runtime) fn shader() -> Option<&'static ShaderHooks> {
-    SHADER_HOOK.get()
+    if let Some(h) = SHADER_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_SHADER.load(std::sync::atomic::Ordering::Relaxed) {
+        register_shader_cold();
+        return SHADER_HOOK.get();
+    }
+    None
 }
 
 #[inline]
