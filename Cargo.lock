@@ -3160,6 +3160,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-win32"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "rune-window"
 version = "0.0.1"
 dependencies = [

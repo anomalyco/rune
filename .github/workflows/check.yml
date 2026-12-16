@@ -66,6 +66,6 @@ jobs:
       - name: Check core Windows crates (lib, bins, tests, unified feature set)
         run: >-
           cargo check
-          -p rune -p rune-headless -p rune-kit -p rune-kit-core -p rune-notify -p rune-speech -p rune-perf-monitor -p rune-update
+          -p rune -p rune-headless -p rune-kit -p rune-kit-core -p rune-notify -p rune-speech -p rune-perf-monitor -p rune-update -p rune-win32
           --lib --bins --tests
           --features rune/speech,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
