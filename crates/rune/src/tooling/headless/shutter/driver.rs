@@ -5,7 +5,7 @@ use crate::time::Instant;
 
 use super::Shutter;
 use super::super::capture::OutputSink;
-use super::super::frame::{HeadlessLoop, SETTLE_PASSES, SettleReadyOutcome};
+use super::super::frame::HeadlessLoop;
 use super::super::rgba::{LinearRgbaFrame, RgbaFrame};
 use super::super::stepper::HeadlessStepper;
 use super::super::timings::PassTimings;
@@ -13,9 +13,6 @@ use super::super::windows::HostedWindow;
 
 #[path = "driver/capture.rs"]
 mod capture;
-
-/// Maximum sleep interval between `App::settle_ready` polls during a shuttered frame.
-const SETTLE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(2);
 
 impl HeadlessLoop<'_> {
     #[inline]
@@ -113,65 +110,6 @@ struct ShutteredFrameCtx {
     fp_cpu0: Option<crate::frame::profile::ThreadCpuMark>,
     #[cfg(feature = "frame-profile")]
     fp_events: usize,
-}
-
-fn wait_settle_ready_app(
-    state: &mut HeadlessLoop<'_>,
-    win: &mut HostedWindow,
-    k: usize,
-    real_t: f64,
-    timeout: std::time::Duration,
-    animating: &mut bool,
-) -> SettleReadyOutcome {
-    let start = crate::time::now();
-    if win.app.is_settle_ready() {
-        return SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 };
-    }
-    let deadline = start.checked_add(timeout);
-    loop {
-        let remaining = deadline.map(|d| d.saturating_duration_since(crate::time::now()));
-        match remaining {
-            Some(r) if r.is_zero() => {}
-            Some(r) => { state.wake.wait_timeout(r.min(SETTLE_POLL_STEP)); }
-            None => { state.wake.wait_timeout(SETTLE_POLL_STEP); }
-        }
-        win.shortcuts.drain();
-        win.menus.drain();
-        win.app.drain_updates(&mut win.menus);
-        let ready_before = win.app.is_settle_ready();
-        *animating = win.app.frame(0.0);
-        if let (_, Some(settled)) = win.app.settle_layout_passes(SETTLE_PASSES) {
-            *animating = settled;
-        }
-        if ready_before {
-            return SettleReadyOutcome {
-                ready: true,
-                timed_out: false,
-                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-            };
-        }
-        if win.app.is_settle_ready() {
-            win.shortcuts.drain();
-            win.menus.drain();
-            win.app.drain_updates(&mut win.menus);
-            *animating = win.app.frame(0.0);
-            if let (_, Some(settled)) = win.app.settle_layout_passes(SETTLE_PASSES) {
-                *animating = settled;
-            }
-            return SettleReadyOutcome {
-                ready: true,
-                timed_out: false,
-                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-            };
-        }
-        if deadline.is_some_and(|d| crate::time::now() >= d) {
-            let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "rune: --settle timed out on frame {k} (t={real_t:.3}s) after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)"
-            );
-            return SettleReadyOutcome { ready: false, timed_out: true, wait_ms };
-        }
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

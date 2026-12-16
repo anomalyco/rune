@@ -78,10 +78,19 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
                 animating = settled;
             }
-            if let Some(timeout) = self.app.settle_ready_timeout() {
-                let outcome = self.wait_settle_ready(timeout, &mut animating);
-                self.state.settle_outcome = Some(outcome);
-                self.state.settle_summary.record(outcome);
+            if !s.has_comp && let Some(timeout) = self.app.settle_ready_timeout() {
+                let outcome = super::settle::wait_settle_ready_app(
+                    self.app,
+                    self.shortcuts,
+                    self.menus,
+                    &s.wake,
+                    self.k,
+                    self.real_t,
+                    timeout,
+                    &mut animating,
+                );
+                s.settle_outcome = Some(outcome);
+                s.settle_summary.record(outcome);
             }
         }
         StepInfo {
@@ -208,6 +217,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             self.first_pixels = false;
             return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
         }
+        if self.state.args.settle && self.state.is_settle_frame(self.k) && self.state.has_comp {
+            return self.prepare_settled_compositor_frame(shot, want_pixels, first_pixels, info);
+        }
         if self.state.cpu.is_some() {
             let s = &*self.state;
             let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
@@ -215,6 +227,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             self.first_pixels = first_pixels;
             return RenderPrep::Ready(PreparedHeadlessFrame::Cpu(PreparedCpuFrame {
                 shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp, time_s: self.real_t },
+                prerendered_comp_animating: None,
             }));
         }
         let _upload = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Upload);
@@ -235,6 +248,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             capture: None,
             gpu_frame,
             copy_for_implicit_snap,
+            prerendered_comp_animating: None,
         }))
     }
 
@@ -259,15 +273,18 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 return false;
             }
             PreparedHeadlessFrame::Cpu(prepared) => {
-                let comp_animating = match s.cpu.as_mut().unwrap().paint_app(self.app, info.dt, info.update_ms) {
-                    Ok(anim) => anim,
-                    Err(hard) => {
-                        s.record_error(format!(
-                            "headless CPU renderer could not paint frame ({})",
-                            hard.name()
-                        ));
-                        return false;
-                    }
+                let comp_animating = match prepared.prerendered_comp_animating {
+                    Some(anim) => anim,
+                    None => match s.cpu.as_mut().unwrap().paint_app(self.app, info.dt, info.update_ms) {
+                        Ok(anim) => anim,
+                        Err(hard) => {
+                            s.record_error(format!(
+                                "headless CPU renderer could not paint frame ({})",
+                                hard.name()
+                            ));
+                            return false;
+                        }
+                    },
                 };
                 #[cfg(test)]
                 super::super::run_pool::note_headless_raster_frame();
@@ -306,7 +323,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 _ => (g.target.texture(), &g.target.view),
             };
             let view = g.alpha.as_ref().map_or(out_view, |a| &a.view);
-            let comp_animating = if has_comp {
+            let comp_animating = if let Some(anim) = prepared.prerendered_comp_animating {
+                anim
+            } else if has_comp {
                 self.app.render_compositor(HeadlessRenderArgs {
                     device: &g.gpu.device,
                     queue: &g.gpu.queue,
