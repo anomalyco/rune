@@ -7,17 +7,51 @@
 //!   restores the exact captured baseline on `1 -> 0` so releasing Rune's hold never clears a hold
 //!   the host app already engaged.
 //! - [`Controller`] (wrapped on iOS as `IosIdleInhibit`): per-`RuneView` controller driven by
-//!   [`State`] that only holds a reference while the view is visible, active, and requesting
-//!   keep-awake, releasing cleanly on disable, resign-active, background, detach, termination, or
-//!   drop.
+//!   [`State`] that only holds a reference while the view is visible, active, unpaused by the host,
+//!   and not app-backgrounded, releasing cleanly on disable, host pause, resign-active, background,
+//!   detach, termination, or drop.
 //!
 //! Compiled on iOS and on every host test target so multi-view refcounting, baseline restoration,
 //! lifecycle suspend/resume, idempotency, soft failure rollback, and drop release are verified
 //! off-device.
 
+use std::collections::VecDeque;
+
 use super::machine::{
     Effect, Event, RefCountEffect, RefCountEvent, RefCountState, State, step, step_refcount,
 };
+
+/// App/scene or explicit host lifecycle transition affecting [`Controller`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecycleSignal {
+    /// App/scene entered or left the active state (`ResignActive` / `BecomeActive`).
+    AppActive(bool),
+    /// App/scene entered or left the background (`DidEnterBackground` / `WillEnterForeground`).
+    AppBackgrounded(bool),
+    /// Host explicitly paused or resumed this view (`rune_ios_view_pause` / `rune_ios_view_resume`).
+    HostPaused(bool),
+}
+
+impl LifecycleSignal {
+    /// Whether this transition can lift a keep-awake suspension and should therefore drain pending
+    /// handle updates before re-acquiring.
+    pub(crate) const fn may_resume(self) -> bool {
+        matches!(
+            self,
+            Self::AppActive(true) | Self::AppBackgrounded(false) | Self::HostPaused(false)
+        )
+    }
+
+    /// Classifies an iOS background/foreground event from its dispatch origin (`true` for explicit
+    /// host `rune_ios_view_pause` / `rune_ios_view_resume`, `false` for UIKit/scene notifications).
+    pub(crate) const fn from_background(backgrounded: bool, from_host: bool) -> Self {
+        if from_host {
+            Self::HostPaused(backgrounded)
+        } else {
+            Self::AppBackgrounded(backgrounded)
+        }
+    }
+}
 
 /// Low-level reader/writer for `UIApplication.sharedApplication.idleTimerDisabled`.
 pub(crate) trait IdleTimerBackend {
@@ -121,6 +155,8 @@ pub(crate) struct Controller<O: IdleTimerOps> {
     state: State,
     visible: bool,
     active: bool,
+    host_paused: bool,
+    app_backgrounded: bool,
     holding: bool,
     logged_failure: bool,
     ops: O,
@@ -133,6 +169,8 @@ impl<O: IdleTimerOps> Controller<O> {
             state: State::new(requested),
             visible: false,
             active: true,
+            host_paused: false,
+            app_backgrounded: false,
             holding: false,
             logged_failure: false,
             ops,
@@ -151,7 +189,7 @@ impl<O: IdleTimerOps> Controller<O> {
     }
 
     /// Updates whether keep-awake is requested for this view, acquiring or releasing immediately
-    /// when the view is both visible and active.
+    /// when the view is visible, active, unpaused, and foregrounded.
     pub(crate) fn set_requested(&mut self, requested: bool) {
         self.apply_event(Event::SetRequested(requested));
     }
@@ -163,9 +201,38 @@ impl<O: IdleTimerOps> Controller<O> {
     }
 
     /// Updates whether the view's app/scene is active (`ResignActive` / `BecomeActive`).
+    ///
+    /// Becoming active also clears `app_backgrounded` (matching `ios::machine::step`) without
+    /// clearing an explicit `host_paused` hold.
     pub(crate) fn set_active(&mut self, active: bool) {
         self.active = active;
+        if active {
+            self.app_backgrounded = false;
+        }
         self.sync_shown();
+    }
+
+    /// Updates whether the host explicitly paused this view (`rune_ios_view_pause` / `resume`).
+    pub(crate) fn set_host_paused(&mut self, paused: bool) {
+        self.host_paused = paused;
+        self.sync_shown();
+    }
+
+    /// Updates whether the app/scene is backgrounded (`DidEnterBackground` / `WillEnterForeground`).
+    pub(crate) fn set_app_backgrounded(&mut self, backgrounded: bool) {
+        self.app_backgrounded = backgrounded;
+        self.sync_shown();
+    }
+
+    /// Applies a classified app/scene or explicit host lifecycle transition.
+    pub(crate) fn apply_lifecycle(&mut self, signal: LifecycleSignal) {
+        match signal {
+            LifecycleSignal::AppActive(active) => self.set_active(active),
+            LifecycleSignal::AppBackgrounded(backgrounded) => {
+                self.set_app_backgrounded(backgrounded);
+            }
+            LifecycleSignal::HostPaused(paused) => self.set_host_paused(paused),
+        }
     }
 
     /// Releases any active hold and marks the view hidden while preserving `requested` for a
@@ -176,7 +243,7 @@ impl<O: IdleTimerOps> Controller<O> {
     }
 
     fn sync_shown(&mut self) {
-        let event = if self.visible && self.active {
+        let event = if self.visible && self.active && !self.host_paused && !self.app_backgrounded {
             Event::Shown
         } else {
             Event::Hidden
@@ -254,15 +321,197 @@ impl IosIdleInhibit {
         self.0.set_visible(visible);
     }
 
-    /// Updates whether this view's app/scene is active (`ResignActive` / `BecomeActive`).
-    pub(crate) fn set_active(&mut self, active: bool) {
-        self.0.set_active(active);
+    /// Applies a classified app/scene or explicit host lifecycle transition.
+    pub(crate) fn apply_lifecycle(&mut self, signal: LifecycleSignal) {
+        self.0.apply_lifecycle(signal);
     }
 
     /// Releases any active hold while remembering `requested` for a future attach/show.
     pub(crate) fn release(&mut self) {
         self.0.release();
     }
+}
+
+#[derive(Default)]
+struct ViewOriginEntry {
+    id: usize,
+    step_depth: usize,
+    pump_origins: VecDeque<bool>,
+    guard_origins: VecDeque<bool>,
+}
+
+/// Preserves whether queued `Event::Backgrounded` / `Event::Foregrounded` inputs originated from
+/// explicit host pause/resume FFI (`true`) or UIKit/scene notifications (`false`) across
+/// `EventPump` deferral and `guard_read` replay, keyed by `ViewCell` address on the main thread.
+#[derive(Default)]
+pub(crate) struct PauseOriginTracker {
+    next_is_host: bool,
+    views: Vec<ViewOriginEntry>,
+}
+
+impl PauseOriginTracker {
+    /// Creates an empty tracker with no pending view entries.
+    pub(crate) const fn new() -> Self {
+        Self {
+            next_is_host: false,
+            views: Vec::new(),
+        }
+    }
+
+    /// Returns whether no view entries or pending host-step marker remain.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.next_is_host && self.views.is_empty()
+    }
+
+    /// Marks the immediately following `step_view_retained` call as originating from host FFI.
+    pub(crate) fn mark_next_host(&mut self) {
+        self.next_is_host = true;
+    }
+
+    /// Consumes and returns the marker set by [`Self::mark_next_host`].
+    pub(crate) fn take_next_host(&mut self) -> bool {
+        std::mem::take(&mut self.next_is_host)
+    }
+
+    /// Records the origin of an incoming `Backgrounded` / `Foregrounded` event before entering
+    /// `EventPump::dispatch_handled`. Pass `can_borrow_inner` = `cell.inner.try_borrow_mut().is_ok()`
+    /// so `EventPump::guard_read` replays reuse the origin captured when the event was deferred.
+    pub(crate) fn enqueue(&mut self, id: usize, from_host: bool, can_borrow_inner: bool) {
+        let entry = self.entry_mut(id);
+        let origin = if entry.step_depth == 0 && !from_host && can_borrow_inner {
+            entry.guard_origins.pop_front().unwrap_or(false)
+        } else {
+            from_host
+        };
+        entry.pump_origins.push_back(origin);
+    }
+
+    /// Records whether `dispatch_handled` ran its closure. When it did not run at `step_depth == 0`,
+    /// the event was deferred by `EventPump::guard_read` and will replay via `step_view_retained`.
+    pub(crate) fn finish_enqueue(&mut self, id: usize, ran: bool) {
+        if ran {
+            return;
+        }
+        if let Some(entry) = self.views.iter_mut().find(|entry| entry.id == id)
+            && entry.step_depth == 0
+            && let Some(origin) = entry.pump_origins.pop_back()
+        {
+            entry.guard_origins.push_back(origin);
+        }
+    }
+
+    /// Pops the FIFO origin for the `Backgrounded` / `Foregrounded` event about to run.
+    pub(crate) fn pop_running(&mut self, id: usize) -> bool {
+        let origin = self
+            .views
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.pump_origins.pop_front())
+            .unwrap_or(false);
+        self.prune(id);
+        origin
+    }
+
+    /// Marks entry into a synchronous `dispatch_handled` closure body for `id`.
+    pub(crate) fn enter_step(&mut self, id: usize) {
+        self.entry_mut(id).step_depth += 1;
+    }
+
+    /// Marks exit from a synchronous `dispatch_handled` closure body for `id`.
+    pub(crate) fn leave_step(&mut self, id: usize) {
+        if let Some(entry) = self.views.iter_mut().find(|entry| entry.id == id) {
+            entry.step_depth = entry.step_depth.saturating_sub(1);
+        }
+        self.prune(id);
+    }
+
+    /// Drops all tracked entries for a destroying or deallocating `RuneView`.
+    pub(crate) fn clear(&mut self, id: usize) {
+        self.views.retain(|entry| entry.id != id);
+    }
+
+    fn entry_mut(&mut self, id: usize) -> &mut ViewOriginEntry {
+        if let Some(idx) = self.views.iter().position(|entry| entry.id == id) {
+            return &mut self.views[idx];
+        }
+        self.views.push(ViewOriginEntry {
+            id,
+            ..ViewOriginEntry::default()
+        });
+        self.views.last_mut().expect("just pushed view origin entry")
+    }
+
+    fn prune(&mut self, id: usize) {
+        self.views.retain(|entry| {
+            entry.id != id
+                || entry.step_depth > 0
+                || !entry.pump_origins.is_empty()
+                || !entry.guard_origins.is_empty()
+        });
+    }
+}
+
+#[cfg(target_os = "ios")]
+thread_local! {
+    static PAUSE_ORIGINS: std::cell::RefCell<PauseOriginTracker> =
+        const { std::cell::RefCell::new(PauseOriginTracker::new()) };
+}
+
+/// RAII scope guarding one synchronous `dispatch_handled` step for a `RuneView`.
+#[cfg(target_os = "ios")]
+pub(crate) struct PauseStepGuard(usize);
+
+#[cfg(target_os = "ios")]
+impl Drop for PauseStepGuard {
+    fn drop(&mut self) {
+        PAUSE_ORIGINS.with(|origins| origins.borrow_mut().leave_step(self.0));
+    }
+}
+
+/// Marks the immediately following `step_view_retained` call as originating from host FFI.
+#[cfg(target_os = "ios")]
+pub(crate) fn mark_next_host_step() {
+    PAUSE_ORIGINS.with(|origins| origins.borrow_mut().mark_next_host());
+}
+
+/// Consumes the host-FFI origin marker set by [`mark_next_host_step`].
+#[cfg(target_os = "ios")]
+pub(crate) fn take_next_host_step() -> bool {
+    PAUSE_ORIGINS.with(|origins| origins.borrow_mut().take_next_host())
+}
+
+/// Records the origin of an incoming `Backgrounded` / `Foregrounded` event before `EventPump` runs.
+#[cfg(target_os = "ios")]
+pub(crate) fn enqueue_pause_origin(view_id: usize, from_host: bool, can_borrow_inner: bool) {
+    PAUSE_ORIGINS.with(|origins| {
+        origins
+            .borrow_mut()
+            .enqueue(view_id, from_host, can_borrow_inner);
+    });
+}
+
+/// Moves an unexecuted `Backgrounded` / `Foregrounded` origin to the `guard_read` replay queue.
+#[cfg(target_os = "ios")]
+pub(crate) fn finish_pause_enqueue(view_id: usize, ran: bool) {
+    PAUSE_ORIGINS.with(|origins| origins.borrow_mut().finish_enqueue(view_id, ran));
+}
+
+/// Enters a synchronous `dispatch_handled` step, popping the FIFO origin when `is_bg_fg` is true.
+#[cfg(target_os = "ios")]
+pub(crate) fn begin_pause_step(view_id: usize, is_bg_fg: bool) -> (PauseStepGuard, bool) {
+    PAUSE_ORIGINS.with(|origins| {
+        let mut tracker = origins.borrow_mut();
+        let from_host = is_bg_fg && tracker.pop_running(view_id);
+        tracker.enter_step(view_id);
+        (PauseStepGuard(view_id), from_host)
+    })
+}
+
+/// Clears all tracked pause origins for a destroying or deallocating `RuneView`.
+#[cfg(target_os = "ios")]
+pub(crate) fn clear_pause_origins(view_id: usize) {
+    PAUSE_ORIGINS.with(|origins| origins.borrow_mut().clear(view_id));
 }
 
 #[cfg(target_os = "ios")]

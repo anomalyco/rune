@@ -144,11 +144,17 @@ impl<S: 'static> BoxedApp<S> {
         self.idle_inhibit.set_visible(shown);
     }
 
-    pub(super) fn sync_keep_awake_active(&mut self, active: bool) {
-        let active = active && !self.terminated;
-        if active {
+    pub(super) fn sync_keep_awake_lifecycle(
+        &mut self,
+        signal: crate::platform::idle_inhibit::ios::LifecycleSignal,
+    ) {
+        if self.terminated {
+            self.idle_inhibit.release();
+            return;
+        }
+        if signal.may_resume() {
             self.drain_handle_events();
         }
-        self.idle_inhibit.set_active(active);
+        self.idle_inhibit.apply_lifecycle(signal);
     }
 }

@@ -364,7 +364,7 @@ mod tests {
         fn sync_edr_headroom(&mut self, _headroom: crate::EdrHeadroom) {}
         fn set_visible(&mut self, _visible: bool) {}
         fn set_active(&mut self, _active: bool) {}
-        fn set_keep_awake_active(&mut self, _active: bool) {}
+        fn set_keep_awake_lifecycle(&mut self, _signal: crate::platform::idle_inhibit::ios::LifecycleSignal) {}
         fn trim_memory(&mut self, _all: bool, _memory_warning: bool) -> bool { false }
         fn notify_clock_change(&mut self, _kind: crate::ClockChangeKind) {}
         fn scroll_to_top(&mut self) -> bool {

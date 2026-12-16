@@ -3,7 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::{Controller, IdleTimerBackend, IdleTimerOps, SharedIdleTimer};
+use super::{
+    Controller, IdleTimerBackend, IdleTimerOps, LifecycleSignal, PauseOriginTracker,
+    SharedIdleTimer,
+};
 
 #[derive(Debug)]
 struct FakeBackend {
@@ -390,4 +393,137 @@ fn controller_resigned_before_attach_and_soft_failure_recovery() {
     assert_eq!(fixture.borrow().release_calls, 1);
     assert_eq!(fixture.borrow().shared.count(), 0);
     assert!(!fixture.borrow().backend.value);
+}
+
+#[test]
+fn controller_tracks_host_pause_and_app_background_independently() {
+    assert_eq!(LifecycleSignal::from_background(true, true), LifecycleSignal::HostPaused(true));
+    assert_eq!(LifecycleSignal::from_background(false, true), LifecycleSignal::HostPaused(false));
+    assert_eq!(LifecycleSignal::from_background(true, false), LifecycleSignal::AppBackgrounded(true));
+    assert_eq!(LifecycleSignal::from_background(false, false), LifecycleSignal::AppBackgrounded(false));
+    assert!(!LifecycleSignal::HostPaused(true).may_resume());
+    assert!(!LifecycleSignal::AppBackgrounded(true).may_resume());
+    assert!(!LifecycleSignal::AppActive(false).may_resume());
+    assert!(LifecycleSignal::HostPaused(false).may_resume());
+    assert!(LifecycleSignal::AppBackgrounded(false).may_resume());
+    assert!(LifecycleSignal::AppActive(true).may_resume());
+
+    let fixture = SharedFixture::new(false);
+    let mut view = Controller::new(true, SharedOps(Rc::clone(&fixture)));
+    view.set_visible(true);
+    assert!(view.is_inhibiting());
+    assert_eq!(fixture.borrow().acquire_calls, 1);
+
+    // pause -> background -> foreground (even with SetVisible(true) + BecomeActive) keeps the hold
+    // released until an explicit host resume.
+    view.set_visible(false);
+    view.apply_lifecycle(LifecycleSignal::HostPaused(true));
+    assert!(!view.is_inhibiting());
+    assert_eq!(fixture.borrow().release_calls, 1);
+
+    view.apply_lifecycle(LifecycleSignal::AppBackgrounded(true));
+    view.set_visible(true);
+    view.apply_lifecycle(LifecycleSignal::AppBackgrounded(false));
+    assert!(!view.is_inhibiting());
+    assert_eq!(fixture.borrow().acquire_calls, 1);
+
+    view.apply_lifecycle(LifecycleSignal::AppActive(false));
+    view.apply_lifecycle(LifecycleSignal::AppActive(true));
+    assert!(!view.is_inhibiting());
+    assert_eq!(fixture.borrow().acquire_calls, 1);
+
+    // Explicit resume re-acquires without requiring a fresh SetVisible(true).
+    view.apply_lifecycle(LifecycleSignal::HostPaused(false));
+    assert!(view.is_inhibiting());
+    assert_eq!(fixture.borrow().acquire_calls, 2);
+
+    // pause -> resign -> background -> foreground -> become_active -> resume.
+    view.set_visible(false);
+    view.apply_lifecycle(LifecycleSignal::HostPaused(true));
+    view.apply_lifecycle(LifecycleSignal::AppActive(false));
+    view.apply_lifecycle(LifecycleSignal::AppBackgrounded(true));
+    view.set_visible(true);
+    view.apply_lifecycle(LifecycleSignal::AppBackgrounded(false));
+    view.apply_lifecycle(LifecycleSignal::AppActive(true));
+    assert!(!view.is_inhibiting());
+    view.apply_lifecycle(LifecycleSignal::HostPaused(false));
+    assert!(view.is_inhibiting());
+    assert_eq!(fixture.borrow().acquire_calls, 3);
+
+    // pause -> background -> resume stays released while the app is still backgrounded, then
+    // re-acquires on app foreground.
+    view.set_visible(false);
+    view.apply_lifecycle(LifecycleSignal::HostPaused(true));
+    view.apply_lifecycle(LifecycleSignal::AppBackgrounded(true));
+    view.set_visible(true);
+    view.apply_lifecycle(LifecycleSignal::HostPaused(false));
+    assert!(!view.is_inhibiting());
+    assert_eq!(fixture.borrow().acquire_calls, 3);
+
+    view.apply_lifecycle(LifecycleSignal::AppBackgrounded(false));
+    assert!(view.is_inhibiting());
+    assert_eq!(fixture.borrow().acquire_calls, 4);
+
+    // App background followed directly by BecomeActive (without WillEnterForeground) re-acquires
+    // when the host has not paused the view.
+    view.set_visible(false);
+    view.apply_lifecycle(LifecycleSignal::AppBackgrounded(true));
+    view.set_visible(true);
+    view.apply_lifecycle(LifecycleSignal::AppActive(true));
+    assert!(view.is_inhibiting());
+    assert_eq!(fixture.borrow().acquire_calls, 5);
+}
+
+#[test]
+fn pause_origin_tracker_preserves_origins_across_deferral_replay_and_views() {
+    let mut tracker = PauseOriginTracker::new();
+    assert!(tracker.is_empty());
+    assert!(!tracker.take_next_host());
+    tracker.mark_next_host();
+    assert!(!tracker.is_empty());
+    assert!(tracker.take_next_host());
+    assert!(!tracker.take_next_host());
+
+    // Reentrant host pause deferred inside an active app event stays isolated in FIFO order.
+    tracker.enqueue(1, false, true);
+    assert!(!tracker.pop_running(1));
+    tracker.enter_step(1);
+    tracker.enqueue(1, true, false);
+    tracker.finish_enqueue(1, false);
+    tracker.enqueue(2, true, true);
+    assert!(tracker.pop_running(2));
+    tracker.finish_enqueue(2, true);
+    tracker.leave_step(1);
+    assert!(tracker.pop_running(1));
+    tracker.finish_enqueue(1, true);
+    assert!(tracker.is_empty());
+
+    // Events deferred under guard_read (step_depth == 0, inner borrowed, ran == false) replay
+    // through step_view_retained (from_host == false) with their original host/app origins intact,
+    // even when an interleaved host event arrives mid-replay.
+    tracker.enqueue(1, true, false);
+    tracker.finish_enqueue(1, false);
+    tracker.enqueue(1, false, false);
+    tracker.finish_enqueue(1, false);
+
+    tracker.enqueue(1, false, true);
+    assert!(tracker.pop_running(1));
+    tracker.enter_step(1);
+    tracker.enqueue(1, true, false);
+    tracker.finish_enqueue(1, false);
+    tracker.leave_step(1);
+    assert!(tracker.pop_running(1));
+    tracker.finish_enqueue(1, true);
+
+    tracker.enqueue(1, false, true);
+    assert!(!tracker.pop_running(1));
+    tracker.finish_enqueue(1, true);
+    assert!(tracker.is_empty());
+
+    // Destroy clears any pending origins without leaking.
+    tracker.enqueue(9, true, false);
+    tracker.finish_enqueue(9, false);
+    assert!(!tracker.is_empty());
+    tracker.clear(9);
+    assert!(tracker.is_empty());
 }

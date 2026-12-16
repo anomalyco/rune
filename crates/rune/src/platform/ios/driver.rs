@@ -232,7 +232,8 @@ impl<S: 'static> BoxedApp<S> {
     }
 
     pub(super) fn drain_handle_events(&mut self) {
-        for event in std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.handle_events)) {
+        let events = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.handle_events));
+        for event in events {
             match event {
                 crate::window::WakeEvent::SystemChrome(_, chrome) => { self.handle.set_system_chrome_state(chrome); if let Some(host) = self.host.as_mut() { _ = host.runtime_mut().core_mut().set_system_chrome(chrome); } else if self.system_chrome != chrome { self.system_chrome = chrome; self.pending_system_chrome = Some(chrome); } }
                 crate::window::WakeEvent::KeepAwake(_, on) => self.set_keep_awake(on),
@@ -434,7 +435,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.sync_keep_awake_visible(visible);
     }
 
-    fn set_keep_awake_active(&mut self, active: bool) { self.sync_keep_awake_active(active); }
+    fn set_keep_awake_lifecycle(&mut self, signal: crate::platform::idle_inhibit::ios::LifecycleSignal) { self.sync_keep_awake_lifecycle(signal); }
 
     fn set_active(&mut self, active: bool) {
         if let Some(host) = &mut self.host {
