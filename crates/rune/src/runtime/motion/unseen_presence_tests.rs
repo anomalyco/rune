@@ -832,6 +832,7 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
     let sweeps_before = rt.commit.unseen_sweep_runs();
     let visited_before = rt.commit.unseen_visited_nodes();
     let finder_builds_before = rt.commit.old_finder_map_builds();
+    let finder_indexed_before = rt.commit.old_finder_indexed_nodes();
     rt.update(|s, _| {
         s.extra_offscreen = true;
         s.tick += 1;
@@ -848,10 +849,14 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
         visited_delta <= 64,
         "4,000 resting CleanApplySpan nodes must be skipped in O(1), visited {visited_delta}"
     );
-    assert_eq!(
-        rt.commit.old_finder_map_builds(),
-        finder_builds_before,
-        "mounting an offscreen node must not trigger an O(N) Finder::map build over resting spans"
+    assert!(
+        rt.commit.old_finder_map_builds() - finder_builds_before <= 1,
+        "at most one shared partial Finder::map build per commit across unseen + apply"
+    );
+    let finder_indexed_delta = rt.commit.old_finder_indexed_nodes() - finder_indexed_before;
+    assert!(
+        finder_indexed_delta <= 16,
+        "Finder::find_skipping must skip all 4,000 resting CleanApplySpan nodes, indexed {finder_indexed_delta}"
     );
     let new_id = rt
         .tree

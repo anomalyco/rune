@@ -11,13 +11,20 @@ use super::*;
 pub(in crate::runtime) struct Finder {
     next: usize,
     built: bool,
+    partial: bool,
     map: HashMap<NodeId, usize>,
     #[cfg(debug_assertions)]
     old_ptr: usize,
     #[cfg(debug_assertions)]
     old_len: usize,
+    #[cfg(debug_assertions)]
+    skip_ptr: usize,
+    #[cfg(debug_assertions)]
+    skip_len: usize,
     #[cfg(test)]
     builds: usize,
+    #[cfg(test)]
+    indexed: u64,
 }
 
 impl Finder {
@@ -34,6 +41,7 @@ impl Finder {
         if self.built {
             self.map.clear();
             self.built = false;
+            self.partial = false;
         }
     }
 
@@ -45,36 +53,91 @@ impl Finder {
 
     #[inline]
     pub(in crate::runtime) fn find(&mut self, old: &[Node], id: NodeId) -> Option<usize> {
+        self.find_inner(old, id, &[], false)
+    }
+
+    /// Like [`Self::find`], skipping matched `CleanApplySpan` old intervals when lazily populating
+    /// `map` so newly mounted nodes outside resting spans never trigger an `O(N)` full-tree index.
+    #[inline]
+    pub(in crate::runtime) fn find_skipping(
+        &mut self,
+        old: &[Node],
+        id: NodeId,
+        skip: &[crate::runtime::commit::memo_reuse::CleanApplySpan],
+    ) -> Option<usize> {
+        self.find_inner(old, id, skip, !skip.is_empty())
+    }
+
+    #[inline]
+    fn find_inner(
+        &mut self,
+        old: &[Node],
+        id: NodeId,
+        skip: &[crate::runtime::commit::memo_reuse::CleanApplySpan],
+        allow_partial: bool,
+    ) -> Option<usize> {
         #[cfg(debug_assertions)]
         if self.built {
             debug_assert!(
                 old.len() == self.old_len && (old.is_empty() || old.as_ptr() as usize == self.old_ptr),
                 "Finder reused across distinct old_nodes slices without reset()",
             );
+            if self.partial && allow_partial {
+                debug_assert!(
+                    skip.len() == self.skip_len && (skip.is_empty() || skip.as_ptr() as usize == self.skip_ptr),
+                    "Finder partial map reused across distinct CleanApplySpan slices",
+                );
+            }
         }
         let at = match old.get(self.next) {
             Some(n) if n.id == id => self.next,
             _ => {
-                if !self.built {
+                if !self.built || (self.partial && !allow_partial) {
                     self.map.clear();
-                    let sparse = old.len().saturating_mul(4).max(128);
-                    if self.map.capacity() > sparse {
-                        self.map.shrink_to(old.len().max(64));
-                    }
-                    self.map.reserve(old.len());
-                    for (i, n) in old.iter().enumerate() {
-                        self.map.insert(n.id, i);
+                    let ordered = allow_partial
+                        && skip.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start);
+                    if ordered {
+                        let mut skip_idx = 0usize;
+                        let mut i = 0usize;
+                        let n_old = old.len();
+                        while i < n_old {
+                            while skip_idx < skip.len() && skip[skip_idx].old_start + skip[skip_idx].len <= i {
+                                skip_idx += 1;
+                            }
+                            if let Some(sp) = skip.get(skip_idx) && sp.old_start == i && sp.len > 0 {
+                                i = (sp.old_start + sp.len).min(n_old);
+                                skip_idx += 1;
+                                continue;
+                            }
+                            self.map.insert(old[i].id, i);
+                            #[cfg(test)]
+                            { self.indexed += 1; }
+                            i += 1;
+                        }
+                        self.partial = true;
+                    } else {
+                        let sparse = old.len().saturating_mul(4).max(128);
+                        if self.map.capacity() > sparse {
+                            self.map.shrink_to(old.len().max(64));
+                        }
+                        self.map.reserve(old.len());
+                        for (i, n) in old.iter().enumerate() {
+                            self.map.insert(n.id, i);
+                        }
+                        #[cfg(test)]
+                        { self.indexed += old.len() as u64; }
+                        self.partial = false;
                     }
                     self.built = true;
                     #[cfg(debug_assertions)]
                     {
                         self.old_ptr = old.as_ptr() as usize;
                         self.old_len = old.len();
+                        self.skip_ptr = skip.as_ptr() as usize;
+                        self.skip_len = skip.len();
                     }
                     #[cfg(test)]
-                    {
-                        self.builds += 1;
-                    }
+                    { self.builds += 1; }
                 }
                 self.map.get(&id).copied()?
             }
@@ -91,6 +154,11 @@ impl Finder {
     #[cfg(test)]
     pub(in crate::runtime) fn map_builds(&self) -> usize {
         self.builds
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn indexed_nodes(&self) -> u64 {
+        self.indexed
     }
 
     #[cfg(test)]

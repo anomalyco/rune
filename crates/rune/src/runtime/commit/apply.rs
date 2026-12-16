@@ -292,7 +292,7 @@ impl RuntimeCore {
             // An inked live row carries its contents' exits whether it moves or only changes in
             // place (a Pending label leaving a row a new neighbour joins); geometry alone lands them.
             if live_row.is_some_and(|(_, row)| row.ink) && !nodes[i].instant_changes() && nodes[i].vis.child_exit.is_some() { exit_parents.insert(id); }
-            let old = last.find(&self.tree.nodes, id);
+            let old = last.find_skipping(&self.tree.nodes, id, &skip_spans);
             if can_skip_apply
                 && slid.is_empty()
                 && top_moved.is_empty()

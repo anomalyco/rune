@@ -23,9 +23,6 @@ pub(in crate::runtime) struct UnseenScratch {
     anc_seen_before: Vec<bool>,
     visited: Vec<usize>,
     dirty_unseen: Vec<usize>,
-    /// Per-sweep sparse map of old nodes OUTSIDE skipped `CleanApplySpan`s, built lazily on a
-    /// sequential miss so newly mounted nodes never force an O(N) `Finder::map` build over resting spans.
-    skip_old_map: HashMap<NodeId, usize>,
     /// The answer's buffer, given back once the commit is done with it.
     pub(in crate::runtime) unseen: Vec<bool>,
     /// Number of full clip-sweep passes executed by `unseen_before_and_after`.
@@ -38,10 +35,10 @@ pub(in crate::runtime) struct UnseenScratch {
 
 impl UnseenScratch {
     pub(in crate::runtime) fn rest(&mut self) {
-        use crate::runtime::rest::{shrink_clear, shrink_map};
+        use crate::runtime::rest::shrink_clear;
         let Self {
             seen, stamp, generation, olds, inner, after, alpha, anc_seen_before,
-            visited, dirty_unseen, skip_old_map, unseen,
+            visited, dirty_unseen, unseen,
             #[cfg(test)] sweep_runs: _,
             #[cfg(test)] visited_nodes: _,
         } = self;
@@ -49,7 +46,7 @@ impl UnseenScratch {
         shrink_clear(seen, 64); shrink_clear(stamp, 64); shrink_clear(olds, 64);
         shrink_clear(inner, 64); shrink_clear(after, 64); shrink_clear(alpha, 64);
         shrink_clear(anc_seen_before, 64); shrink_clear(visited, 64); shrink_clear(dirty_unseen, 64);
-        skip_old_map.clear(); shrink_map(skip_old_map, 64); shrink_clear(unseen, 64);
+        shrink_clear(unseen, 64);
     }
 }
 
@@ -406,7 +403,7 @@ impl RuntimeCore {
     ) -> Vec<bool> {
         let UnseenScratch {
             seen, stamp, generation, olds, inner, after, alpha, anc_seen_before,
-            visited, dirty_unseen, skip_old_map, unseen,
+            visited, dirty_unseen, unseen,
             #[cfg(test)] sweep_runs,
             #[cfg(test)] visited_nodes,
         } = scratch;
@@ -497,8 +494,6 @@ impl RuntimeCore {
         #[cfg(test)]
         { *sweep_runs += 1; }
         last.rewind();
-        let mut old_cursor = 0usize;
-        let mut skip_old_map_built = false;
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         *generation = generation.wrapping_add(1);
         if *generation == 0 {
@@ -536,7 +531,7 @@ impl RuntimeCore {
                     .filter(|&p| p < i && stamp[p] == cur_gen)
                     .is_some_and(|p| anc_seen_before[p]);
                 if descendant_closed && parent_seen {
-                    old_cursor = span.old_start + span.len;
+                    last.advance(span.old_start + span.len);
                     i = new_end;
                     skip_idx += 1;
                     continue;
@@ -547,41 +542,15 @@ impl RuntimeCore {
             stamp[i] = cur_gen;
             after[i] = false;
             let n = &nodes[i];
-            let old_i = if skip_old_ordered {
-                if self.tree.nodes.get(old_cursor).is_some_and(|o| o.id == n.id) {
-                    let at = old_cursor;
-                    old_cursor = at + 1;
-                    Some(at)
-                } else {
-                    if !skip_old_map_built {
-                        skip_old_map.clear();
-                        let mut os_idx = 0usize;
-                        let mut o = 0usize;
-                        while o < old_len {
-                            while os_idx < skip.len() && skip[os_idx].old_start + skip[os_idx].len <= o {
-                                os_idx += 1;
-                            }
-                            if let Some(sp) = skip.get(os_idx) && sp.old_start == o && sp.len > 0 {
-                                o = (sp.old_start + sp.len).min(old_len);
-                                os_idx += 1;
-                                continue;
-                            }
-                            #[cfg(test)]
-                            { *visited_nodes += 1; }
-                            skip_old_map.insert(self.tree.nodes[o].id, o);
-                            o += 1;
-                        }
-                        skip_old_map_built = true;
-                    }
-                    let found = skip_old_map.get(&n.id).copied();
-                    if let Some(at) = found {
-                        old_cursor = at + 1;
-                    }
-                    found
-                }
+            #[cfg(test)]
+            let indexed_before = last.indexed_nodes();
+            let old_i = if lazy_seen {
+                last.find_skipping(&self.tree.nodes, n.id, skip)
             } else {
                 last.find(&self.tree.nodes, n.id)
             };
+            #[cfg(test)]
+            { *visited_nodes += last.indexed_nodes() - indexed_before; }
             olds[i] = old_i;
             let self_seen = old_i.is_some_and(|o| {
                 if lazy_seen {
@@ -737,6 +706,8 @@ impl RuntimeCore {
             }
             let mut p = nodes[vi].parent();
             while let Some(j) = p {
+                #[cfg(test)]
+                { *visited_nodes += 1; }
                 if stamp[j] == cur_gen && after[j] {
                     break;
                 }
