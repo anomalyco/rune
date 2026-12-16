@@ -119,7 +119,7 @@ pub(super) fn build_multi_trigger(
                     .radius(k.radius.sm)
                     .fill(c.layer_02)
                     .border(1.0, c.border_base);
-                if spec.read_only {
+                if read_only {
                     pill.px(if touch { 10.0 } else { 6.0 }).child(inner)
                 } else {
                     let remove_visual = if touch {
@@ -210,7 +210,7 @@ pub(super) fn build_multi_trigger(
         t = t.read_only(true);
     }
     if !spec.disabled && !spec.selected.is_empty() {
-        t = bind.bind_trigger_chip_key(t, spec.key.to_owned(), selected_rc);
+        t = bind.bind_trigger_chip_key(t, spec.key.to_owned(), selected_rc, read_only);
     }
     if let Some(val) = trigger_value {
         t = t.a11y_value(val);

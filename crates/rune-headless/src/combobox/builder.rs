@@ -12,8 +12,9 @@ use super::{
     ComboboxChipKeyOutcome, ComboboxChipRemove, ComboboxChipState, ComboboxFilter, ComboboxLabels,
     ComboboxOption, ComboboxOptionState, ComboboxSearchKeyConfig, ComboboxSearchKeyOutcome,
     ComboboxState, combobox_chip_key, combobox_dir_probe, combobox_option_key,
-    combobox_search_label, handle_combobox_chip_key, handle_combobox_search_key_with,
-    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key, on_combobox_option_hover,
+    combobox_search_label, handle_combobox_chip_key_with, handle_combobox_search_key_with,
+    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key_with,
+    on_combobox_option_hover,
     on_combobox_search_change, resolve_combobox_multi_trigger_value,
     resolve_combobox_selected_labels, resolve_combobox_trigger_label, toggle_combobox,
 };
@@ -313,7 +314,7 @@ impl ErasedCombobox {
                                 Some(render) => render(chip_state).a11y_hidden(),
                                 None => text(label).a11y_hidden(),
                             };
-                            if self.read_only {
+                            if read_only {
                                 row().child(inner)
                             } else {
                                 let remove_btn =
@@ -371,8 +372,10 @@ impl ErasedCombobox {
                                         {
                                             return true;
                                         }
-                                        match handle_combobox_chip_key(
-                                            key_access(s.reborrow()),
+                                        let state = key_access(s.reborrow());
+                                        let effective_open = !read_only && state.is_open();
+                                        match handle_combobox_chip_key_with(
+                                            state,
                                             &key_name,
                                             &key_selected,
                                             index,
@@ -380,6 +383,7 @@ impl ErasedCombobox {
                                             &key_labels,
                                             ev,
                                             tx,
+                                            effective_open,
                                         ) {
                                             ComboboxChipKeyOutcome::Ignored => false,
                                             ComboboxChipKeyOutcome::Handled => true,
@@ -399,12 +403,15 @@ impl ErasedCombobox {
                         let trig_access = Rc::clone(&self.access);
                         let trig_key = self.key.clone();
                         t = t.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
-                            handle_combobox_trigger_chip_key(
-                                trig_access(s),
+                            let state = trig_access(s);
+                            let effective_open = !read_only && state.is_open();
+                            handle_combobox_trigger_chip_key_with(
+                                state,
                                 &trig_key,
                                 &selected_rc,
                                 ev,
                                 tx,
+                                effective_open,
                             )
                         }));
                     }

@@ -204,7 +204,15 @@ fn kit_chip_view(s: &KitChipApp, cx: &mut Cx<KitChipApp>) -> El {
             s.removed.push(id.to_owned());
         });
     if s.custom_trigger {
-        cb = cb.trigger(row().key("custom-trigger").size(160.0, 28.0).child(text("Custom")));
+        cb = cb.trigger(
+            row()
+                .key("custom-trigger")
+                .role("button")
+                .size(160.0, 28.0)
+                .focusable(true)
+                .tab_always(true)
+                .child(text("Custom")),
+        );
     }
     match s.mode {
         KitChipMode::Default => {}
@@ -627,7 +635,33 @@ fn multi_combobox_read_only_hides_remove_buttons_stays_undimmed_and_allows_rovin
         assert!(has_state(node, "collapsed") && !has_state(node, "expanded"));
     }
 
-    // disabled(true) overrides both invalid(true) and read_only(true).
+    // Programmatically opened read-only combobox still allows arrow-key entry into chips and
+    // returns focus to the trigger (not the unmounted search input) when exiting the trailing chip.
+    let mut open_ro_app = KitChipApp { read_only: true, ..KitChipApp::default() };
+    open_ro_app.combo.step(ComboboxEvent::Toggle { current: None });
+    assert!(open_ro_app.combo.is_open());
+    let mut open_ro_rt = Runtime::new(open_ro_app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
+    open_ro_rt.frame(0.0);
+    assert!(!has_el(&open_ro_rt, "tags-content"));
+    press(&mut open_ro_rt, Key::Tab, Mods::default());
+    press(&mut open_ro_rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&open_ro_rt).as_deref(), Some("tags-value-trigger"));
+    press(&mut open_ro_rt, Key::Left, Mods::default());
+    assert_eq!(focused_key(&open_ro_rt).as_deref(), Some("tags-chip-gamma"));
+    let open_ro_ann = polite_announcements(&open_ro_rt);
+    press(&mut open_ro_rt, Key::Backspace, Mods::default());
+    assert_eq!(open_ro_rt.state.selected, ["alpha", "beta", "gamma"]);
+    assert_eq!(polite_announcements(&open_ro_rt), open_ro_ann);
+    press(&mut open_ro_rt, Key::Right, Mods::default());
+    assert_eq!(focused_key(&open_ro_rt).as_deref(), Some("tags-value-trigger"));
+    assert_eq!(open_ro_rt.state.combo.focused_chip(), None);
+    assert!(!open_ro_rt.state.combo.search().focused);
+
+    // disabled(true) overrides both invalid(true) and read_only(true), and preserves disabled
+    // chip remove-button layout identically to disabled(true) alone.
+    let dis_only_app = KitChipApp { disabled: true, ..KitChipApp::default() };
+    let mut dis_only_rt = Runtime::new(dis_only_app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
+    dis_only_rt.frame(0.0);
     let dis_app = KitChipApp { disabled: true, invalid: true, read_only: true, ..KitChipApp::default() };
     let mut dis_rt = Runtime::new(dis_app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
     dis_rt.set_srgb_blend(false);
@@ -637,6 +671,13 @@ fn multi_combobox_read_only_hides_remove_buttons_stays_undimmed_and_allows_rovin
     assert!((dis_trig.layer_opacity - 0.5).abs() < 0.01);
     assert!(!dis_trig.focusable);
     assert!(outline_instances(&dis_rt, "tags-value-trigger", k.c.danger.fg).is_empty());
+    for id in ["alpha", "beta", "gamma"] {
+        assert!(find_el(&dis_rt, &format!("tags-chip-remove-{id}")).disabled);
+    }
+    let dis_chip = find_el(&dis_rt, "tags-chip-alpha");
+    let dis_only_chip = find_el(&dis_only_rt, "tags-chip-alpha");
+    assert!((dis_chip.rect[2] - dis_only_chip.rect[2]).abs() < 0.01);
+    assert_eq!(dis_chip.inset, dis_only_chip.inset);
     let tree = dis_rt.accessibility_json();
     let node = find_a11y(&tree, "tags-value-trigger").expect("trigger a11y");
     assert!(has_state(node, "disabled"));
@@ -646,4 +687,27 @@ fn multi_combobox_read_only_hides_remove_buttons_stays_undimmed_and_allows_rovin
     assert_eq!(focused_key(&dis_rt).as_deref(), Some("before"));
     press(&mut dis_rt, Key::Tab, Mods::default());
     assert_eq!(focused_key(&dis_rt).as_deref(), Some("after"));
+
+    // Disabled custom trigger receives disabled semantics and drops out of Tab order.
+    let dis_custom_app = KitChipApp {
+        custom_trigger: true,
+        disabled: true,
+        invalid: true,
+        read_only: true,
+        ..KitChipApp::default()
+    };
+    let mut dis_custom_rt = Runtime::new(dis_custom_app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
+    dis_custom_rt.frame(0.0);
+    let custom = find_el(&dis_custom_rt, "custom-trigger");
+    assert!(custom.disabled);
+    assert!(!custom.focusable);
+    let tree = dis_custom_rt.accessibility_json();
+    let node = find_a11y(&tree, "custom-trigger").expect("custom trigger a11y");
+    assert!(has_state(node, "disabled"));
+    assert!(!has_state(node, "invalid"));
+    assert!(!has_state(node, "read-only"));
+    press(&mut dis_custom_rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&dis_custom_rt).as_deref(), Some("before"));
+    press(&mut dis_custom_rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&dis_custom_rt).as_deref(), Some("after"));
 }

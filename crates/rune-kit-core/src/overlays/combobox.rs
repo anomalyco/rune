@@ -236,11 +236,15 @@ impl ComboboxCore {
     fn make_trigger(&mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
         let mut trigger = match self.trigger.take() {
             Some(mut trigger) => {
-                if self.invalid && !self.disabled {
-                    trigger = trigger.invalid(true);
-                }
-                if self.read_only && !self.disabled {
-                    trigger = trigger.read_only(true);
+                if self.disabled {
+                    trigger = trigger.disabled(true).focusable(false).tab_always(false);
+                } else {
+                    if self.invalid {
+                        trigger = trigger.invalid(true);
+                    }
+                    if self.read_only {
+                        trigger = trigger.read_only(true);
+                    }
                 }
                 trigger
             }

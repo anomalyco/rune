@@ -16,8 +16,9 @@ use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 pub use self::builder::{Combobox, ErasedCombobox};
 pub use self::chips::{
     ComboboxChipKeyOutcome, ComboboxChipRemove, ComboboxChipState, ComboboxLabels,
-    combobox_dir_probe, handle_combobox_chip_key, handle_combobox_search_preview_key,
-    handle_combobox_trigger_chip_key,
+    combobox_dir_probe, handle_combobox_chip_key, handle_combobox_chip_key_with,
+    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key,
+    handle_combobox_trigger_chip_key_with,
 };
 use crate::list_nav::{NavAction, NavPolicy};
 

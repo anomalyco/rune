@@ -492,11 +492,42 @@ fn multi_select_invalid_read_only_and_disabled_precedence_parity() {
         assert!(has_state(node, "collapsed") && !has_state(node, "expanded"));
     }
 
-    // Disabled overrides invalid and read-only and removes the Tab stop.
+    // Programmatically opened read-only combobox still allows arrow-key entry into chips and
+    // returns focus to the trigger (not the unmounted search input) on exit.
+    let mut open_ro_app = ChipApp { read_only: true, ..ChipApp::default() };
+    open_ro_app.combo.step(ComboboxEvent::Toggle { current: None });
+    assert!(open_ro_app.combo.is_open());
+    let mut open_ro_rt = Runtime::new(open_ro_app, chip_view, (420.0, 320.0), Env::new(true, 1.0));
+    open_ro_rt.frame(0.0);
+    assert!(!has_el(&open_ro_rt, "tags-content"));
+    press(&mut open_ro_rt, Key::Tab, Mods::default());
+    press(&mut open_ro_rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&open_ro_rt).as_deref(), Some("tags-value-trigger"));
+    press(&mut open_ro_rt, Key::Left, Mods::default());
+    assert_eq!(focused_key(&open_ro_rt).as_deref(), Some("tags-chip-gamma"));
+    press(&mut open_ro_rt, Key::Right, Mods::default());
+    assert_eq!(focused_key(&open_ro_rt).as_deref(), Some("tags-value-trigger"));
+    assert_eq!(open_ro_rt.state.combo.focused_chip(), None);
+    assert!(!open_ro_rt.state.combo.search().focused);
+
+    // Disabled overrides invalid and read-only, removes the Tab stop, and keeps disabled
+    // remove-button layout matching disabled(true) alone.
+    let dis_only_app = ChipApp { disabled: true, ..ChipApp::default() };
+    let mut dis_only_rt = Runtime::new(dis_only_app, chip_view, (420.0, 320.0), Env::new(true, 1.0));
+    dis_only_rt.frame(0.0);
     let dis_app = ChipApp { disabled: true, invalid: true, read_only: true, ..ChipApp::default() };
     let mut dis_rt = Runtime::new(dis_app, chip_view, (420.0, 320.0), Env::new(true, 1.0));
     dis_rt.frame(0.0);
     assert!(!find_el(&dis_rt, "tags-value-trigger").focusable);
+    for id in ["alpha", "beta", "gamma"] {
+        assert!(find_el(&dis_rt, &format!("tags-chip-remove-{id}")).disabled);
+    }
+    assert!(
+        (find_el(&dis_rt, "tags-chip-alpha").rect[2]
+            - find_el(&dis_only_rt, "tags-chip-alpha").rect[2])
+            .abs()
+            < 0.01
+    );
     let tree = dis_rt.accessibility_json();
     let node = find_a11y(&tree, "tags-value-trigger").expect("trigger");
     assert!(has_state(node, "disabled"));
