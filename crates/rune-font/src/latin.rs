@@ -83,12 +83,26 @@ impl AsciiCache {
                     continue;
                 }
                 let row = l << 7;
+                if let Some(prev_l) = gid[..l].iter().position(|&g| g == lg.0) {
+                    if let Some(ref mut table) = kern {
+                        let prev_row = prev_l << 7;
+                        table.copy_within(prev_row..prev_row + ASCII_LEN, row);
+                    }
+                    continue;
+                }
+                if !source.may_have_left(lg) {
+                    continue;
+                }
                 for r in 0..ASCII_LEN {
                     let rg = GlyphId(gid[r]);
                     if rg.0 == 0 {
                         continue;
                     }
-                    let val = source.pair_value(lg, rg);
+                    let val = if let Some(prev_r) = gid[..r].iter().position(|&g| g == rg.0) {
+                        kern.as_deref().map_or(0, |t| t[row | prev_r])
+                    } else {
+                        source.pair_value(lg, rg)
+                    };
                     if val != 0 {
                         let table = match kern {
                             Some(ref mut t) => t,
@@ -128,18 +142,19 @@ impl AsciiCache {
 
     /// Shapes an ASCII byte slice into `out` with zero heap allocations once `out` is warmed up.
     ///
-    /// Returns `false` without modifying `out` if any byte is non-ASCII (`>= 0x80`).
+    /// Returns `false` without modifying `out` if any byte is non-ASCII (`>= 0x80`) or if
+    /// reserving capacity for `bytes.len()` fails.
     pub fn shape_ascii_fast(&self, bytes: &[u8], scale: f32, out: &mut Vec<ShapedGlyph>) -> bool {
         if !bytes.is_ascii() {
             return false;
         }
-        out.clear();
         let len = bytes.len();
+        if len > out.capacity() && try_reserve(out, len - out.len()).is_err() {
+            return false;
+        }
+        out.clear();
         if len == 0 {
             return true;
-        }
-        if out.capacity() < len {
-            out.reserve(len);
         }
         match self.kern.as_deref() {
             Some(table) => {
@@ -290,23 +305,51 @@ impl LatinKern {
             *slot = cmap.map_codepoint(cp as u32).map_or(0, GlyphId::to_u16);
         }
         let mut pairs = Vec::new();
+        let mut row_ranges = [(0u32, 0u32); LATIN_LEN];
+        let mut row_vals = [0i16; LATIN_LEN];
         for l in 0..LATIN_LEN {
             let lg = GlyphId(gids[l]);
             if lg.0 == 0 {
                 continue;
             }
             let hi = (l as u16) << 8;
+            if let Some(prev_l) = gids[..l].iter().position(|&g| g == lg.0) {
+                let (start, end) = row_ranges[prev_l];
+                let start = start as usize;
+                let end = end as usize;
+                let count = end - start;
+                if count > 0 {
+                    let new_start = pairs.len();
+                    try_reserve(&mut pairs, count)?;
+                    for i in start..end {
+                        let (entry_key, val) = pairs[i];
+                        pairs.push((hi | (entry_key & 0x00FF), val));
+                    }
+                    row_ranges[l] = (new_start as u32, pairs.len() as u32);
+                }
+                continue;
+            }
+            if !source.may_have_left(lg) {
+                continue;
+            }
+            let row_start = pairs.len();
             for r in 0..LATIN_LEN {
                 let rg = GlyphId(gids[r]);
                 if rg.0 == 0 {
                     continue;
                 }
-                let val = source.pair_value(lg, rg);
+                let val = if let Some(prev_r) = gids[..r].iter().position(|&g| g == rg.0) {
+                    row_vals[prev_r]
+                } else {
+                    source.pair_value(lg, rg)
+                };
+                row_vals[r] = val;
                 if val != 0 {
                     try_reserve(&mut pairs, 1)?;
                     pairs.push((hi | r as u16, val));
                 }
             }
+            row_ranges[l] = (row_start as u32, pairs.len() as u32);
         }
         Ok(Self {
             pairs: pairs.into_boxed_slice(),

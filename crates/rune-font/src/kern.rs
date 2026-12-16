@@ -1,14 +1,19 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::be::{GlyphId, Tag, i16_at, slice_at, tags, tail_at, try_reserve, u16_at, u32_at};
+use crate::be::{
+    GlyphId, Tag, i16_at, slice_at, tags, tail_at, try_reserve, try_resize_fill, u16_at, u32_at,
+};
 use crate::error::FontError;
-use crate::ot::value::{value_record_size, value_x_advance};
 use crate::ot::layout::{class_def, coverage_index};
+use crate::ot::value::{value_record_size, value_x_advance};
 use crate::sfnt::FontRef;
 
 const LOOKUP_PAIR_POS: u16 = 2;
 const LOOKUP_EXTENSION_POS: u16 = 9;
+const MAX_LEGACY_KERN_SUBTABLES: u32 = 64;
+const MAX_GPOS_KERN_SUBTABLES: usize = 1024;
+const MAX_GPOS_KERN_SKIPPED: usize = 65_536;
 
 /// Zero-copy legacy `kern` table reader (OpenType version 0 and Apple AAT version 1, format 0).
 #[derive(Clone, Copy, Debug)]
@@ -50,7 +55,7 @@ impl<'a> Kern<'a> {
         let needle = ((left.0 as u32) << 16) | right.0 as u32;
         let mut total = 0i16;
         let mut off = if self.is_aat { 8usize } else { 4 };
-        for _ in 0..self.n_tables {
+        for _ in 0..self.n_tables.min(MAX_LEGACY_KERN_SUBTABLES) {
             if off >= self.data.len() {
                 break;
             }
@@ -109,6 +114,9 @@ impl<'a> Kern<'a> {
 
 fn search_kern_format_0(body: &[u8], needle: u32) -> Option<i16> {
     let n_pairs = u16_at(body, 0)? as usize;
+    if n_pairs == 0 {
+        return None;
+    }
     let pairs = slice_at(body, 8, n_pairs.checked_mul(6)?)?;
     let mut lo = 0usize;
     let mut hi = n_pairs;
@@ -127,9 +135,8 @@ fn search_kern_format_0(body: &[u8], needle: u32) -> Option<i16> {
 /// Zero-copy `GPOS` `kern` feature reader supporting `PairPos` Format 1 & 2 and `ExtensionPos`.
 #[derive(Clone, Debug)]
 pub struct GposKern<'a> {
-    lookup_list: &'a [u8],
-    lookup_count: u16,
-    lookups: Vec<u16>,
+    lookup_ranges: Vec<(u16, u16)>,
+    subtables: Vec<&'a [u8]>,
 }
 
 impl<'a> GposKern<'a> {
@@ -160,61 +167,146 @@ impl<'a> GposKern<'a> {
         lookups.dedup();
         lookups.retain(|&idx| idx < lookup_count);
 
+        let mut lookup_ranges = Vec::new();
+        let mut subtables = Vec::new();
+        if lookups.is_empty() {
+            return Ok(Self {
+                lookup_ranges,
+                subtables,
+            });
+        }
+
+        // Bitset of visited `Lookup` offsets within `lookup_list` (offsets are `u16`).
+        let mut seen_lookups = Vec::new();
+        let words = lookup_list.len().min(65_536).div_ceil(64);
+        try_resize_fill(&mut seen_lookups, words, 0u64)?;
+        let mut seen_subs = Vec::new();
+        // Caps ignored malformed or non-PairPos subtable entries across overlapping lookups.
+        let mut skipped = 0usize;
+
+        for &lookup_idx in &lookups {
+            if subtables.len() >= MAX_GPOS_KERN_SUBTABLES || skipped >= MAX_GPOS_KERN_SKIPPED {
+                break;
+            }
+            let Some(off) = u16_at(lookup_list, 2 + lookup_idx as usize * 2).map(|o| o as usize)
+            else {
+                break;
+            };
+            let Some(lookup) = tail_at(lookup_list, off) else {
+                continue;
+            };
+            let Some(lookup_type) = u16_at(lookup, 0) else {
+                continue;
+            };
+            let word = &mut seen_lookups[off >> 6];
+            let bit = 1u64 << (off & 63);
+            if (*word & bit) != 0 {
+                continue;
+            }
+            *word |= bit;
+            if lookup_type != LOOKUP_PAIR_POS && lookup_type != LOOKUP_EXTENSION_POS {
+                continue;
+            }
+            let Some(sub_count) = u16_at(lookup, 4).map(|c| c as usize) else {
+                continue;
+            };
+            let range_start = subtables.len();
+            seen_subs.clear();
+            for s in 0..sub_count {
+                if subtables.len() >= MAX_GPOS_KERN_SUBTABLES {
+                    break;
+                }
+                let Some(sub_off) = u16_at(lookup, 6 + s * 2).map(|o| o as usize) else {
+                    break;
+                };
+                let Some(sub) = resolve_pair_pos_subtable(lookup_type, lookup, sub_off) else {
+                    skipped += 1;
+                    if skipped >= MAX_GPOS_KERN_SKIPPED {
+                        break;
+                    }
+                    continue;
+                };
+                let sub_addr = sub.as_ptr().addr();
+                match seen_subs.binary_search(&sub_addr) {
+                    Ok(_) => continue,
+                    Err(pos) => {
+                        reserve_capped(&mut seen_subs, MAX_GPOS_KERN_SUBTABLES)?;
+                        seen_subs.insert(pos, sub_addr);
+                    }
+                }
+                reserve_capped(&mut subtables, MAX_GPOS_KERN_SUBTABLES)?;
+                subtables.push(sub);
+            }
+            if subtables.len() > range_start {
+                reserve_capped(&mut lookup_ranges, MAX_GPOS_KERN_SUBTABLES)?;
+                lookup_ranges.push((range_start as u16, subtables.len() as u16));
+            }
+        }
+
         Ok(Self {
-            lookup_list,
-            lookup_count,
-            lookups,
+            lookup_ranges,
+            subtables,
         })
     }
 
     /// Returns `true` when at least one `kern` lookup was resolved in `GPOS`.
     #[inline]
     pub fn has_lookups(&self) -> bool {
-        !self.lookups.is_empty()
+        !self.lookup_ranges.is_empty()
     }
 
     /// Returns the horizontal X-advance kerning adjustment in font units for `(left, right)`.
     pub fn pair_value(&self, left: GlyphId, right: GlyphId) -> i16 {
         let mut total = 0i16;
-        for &lookup_idx in &self.lookups {
-            if lookup_idx >= self.lookup_count {
-                continue;
-            }
-            if let Some(delta) = self.eval_lookup(lookup_idx, left, right) {
-                total = total.saturating_add(delta);
+        for &(start, end) in &self.lookup_ranges {
+            for &sub in &self.subtables[start as usize..end as usize] {
+                if let Some(delta) = eval_pair_pos(sub, left, right) {
+                    total = total.saturating_add(delta);
+                    break;
+                }
             }
         }
         total
     }
 
-    fn eval_lookup(&self, lookup_idx: u16, left: GlyphId, right: GlyphId) -> Option<i16> {
-        let off = u16_at(self.lookup_list, 2 + lookup_idx as usize * 2)? as usize;
-        let lookup = tail_at(self.lookup_list, off)?;
-        let lookup_type = u16_at(lookup, 0)?;
-        let sub_count = u16_at(lookup, 4)? as usize;
-        for s in 0..sub_count {
-            let sub_off = u16_at(lookup, 6 + s * 2)? as usize;
-            let raw_sub = tail_at(lookup, sub_off)?;
-            let (eff_type, sub) = if lookup_type == LOOKUP_EXTENSION_POS {
-                let fmt = u16_at(raw_sub, 0)?;
-                if fmt != 1 {
-                    continue;
-                }
-                let ext_type = u16_at(raw_sub, 2)?;
-                let ext_off = u32_at(raw_sub, 4)? as usize;
-                (ext_type, tail_at(raw_sub, ext_off)?)
-            } else {
-                (lookup_type, raw_sub)
-            };
-            if eff_type != LOOKUP_PAIR_POS {
-                continue;
-            }
-            if let Some(delta) = eval_pair_pos(sub, left, right) {
-                return Some(delta);
-            }
-        }
-        None
+    /// Returns `true` if any resolved `PairPos` subtable covers `left`.
+    #[inline]
+    pub(crate) fn may_have_left(&self, left: GlyphId) -> bool {
+        self.subtables.iter().any(|&sub| {
+            u16_at(sub, 2)
+                .and_then(|off| tail_at(sub, off as usize))
+                .and_then(|cov| coverage_index(cov, left))
+                .is_some()
+        })
     }
+}
+
+fn reserve_capped<T>(vec: &mut Vec<T>, cap: usize) -> Result<(), FontError> {
+    if vec.len() == vec.capacity() {
+        let grow = vec.len().max(8).min(cap.saturating_sub(vec.len()).max(1));
+        try_reserve(vec, grow)?;
+    }
+    Ok(())
+}
+
+fn resolve_pair_pos_subtable(lookup_type: u16, lookup: &[u8], sub_off: usize) -> Option<&[u8]> {
+    let raw_sub = tail_at(lookup, sub_off)?;
+    let (eff_type, sub) = if lookup_type == LOOKUP_EXTENSION_POS {
+        if u16_at(raw_sub, 0)? != 1 {
+            return None;
+        }
+        let ext_type = u16_at(raw_sub, 2)?;
+        let ext_off = u32_at(raw_sub, 4)? as usize;
+        (ext_type, tail_at(raw_sub, ext_off)?)
+    } else {
+        (lookup_type, raw_sub)
+    };
+    if eff_type != LOOKUP_PAIR_POS || !matches!(u16_at(sub, 0), Some(1 | 2)) {
+        return None;
+    }
+    let cov_off = u16_at(sub, 2)? as usize;
+    tail_at(sub, cov_off)?;
+    Some(sub)
 }
 
 fn collect_script_kern(
@@ -384,6 +476,15 @@ impl<'a> KernSource<'a> {
             Self::None => 0,
             Self::Legacy(k) => k.pair_value(left, right),
             Self::Gpos(g) => g.pair_value(left, right),
+        }
+    }
+
+    #[inline]
+    pub fn may_have_left(&self, left: GlyphId) -> bool {
+        match self {
+            Self::None => false,
+            Self::Legacy(_) => true,
+            Self::Gpos(g) => g.may_have_left(left),
         }
     }
 
