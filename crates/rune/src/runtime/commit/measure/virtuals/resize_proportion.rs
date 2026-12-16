@@ -14,6 +14,8 @@ use crate::el::virtual_list::VirtualList;
 
 const SIZE_EPS: f32 = 1e-3;
 const DELTA_EPS: f64 = 1e-6;
+/// Minimum mounted span ceiling (points) matching `VirtualList`'s default pinned-row floor.
+const PINNED_FLOOR_MIN_PX: f64 = 1200.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -74,6 +76,8 @@ pub(super) fn finish_measured(
 ) -> bool {
     let forced = pass.forced();
     let allow_eager_overscan_retry = matches!(pass, Pass::First | Pass::Retry { n: ..=6 });
+    let allow_window_retry = allow_eager_overscan_retry && input.windowed_pass && !input.hold_windows;
+    let prev_geom = input.prev_geom;
     let nodes = input.nodes;
     let list_idx = input.list_idx;
     let scroll_idx = input.scroll_idx;
@@ -112,13 +116,16 @@ pub(super) fn finish_measured(
                     && v.indexed
                     && v.fill_mode() == crate::el::VirtualFill::Eager
                     && v.unfilled(off, pinned) > 0)
+                || needs_resized_window_retry(v, prev_geom, off, pinned, allow_window_retry)
         }
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
                 nodes, list_idx, scroll_idx, motion, v, off, false, mode,
             );
-            v.viewport_uncovered(off, pinned) || (!forced && v.needs_window(off, pinned))
+            v.viewport_uncovered(off, pinned)
+                || (!forced && v.needs_window(off, pinned))
+                || needs_resized_window_retry(v, prev_geom, off, pinned, allow_window_retry)
         }
         AfterLayout::Retry => true,
     }
@@ -143,6 +150,98 @@ pub(super) struct PredictInput<'a> {
     pub nodes: &'a [Node],
 }
 
+/// Scrollport geometry captured before `measure_one_virtual` writes the pass's laid-out values.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreMeasureScrollGeom {
+    pub viewport: f32,
+    pub end_inset: f32,
+    pub top: f64,
+    pub tail: f64,
+}
+
+/// Whether a settled virtual list whose scrollport geometry changed during a windowed pass now
+/// targets a different row range than the one mounted before layout.
+fn needs_resized_window_retry(
+    v: &VirtualList,
+    prev: PreMeasureScrollGeom,
+    off: f64,
+    pinned: bool,
+    allow_window_retry: bool,
+) -> bool {
+    if !allow_window_retry
+        || v.row_count() == 0
+        || !v.viewport.is_finite()
+        || v.viewport <= 0.0
+        || v.has_deferred_overscan_fill()
+        || v.has_unhydrated_prefix()
+        || v.fill_mode() == crate::el::VirtualFill::Lazy
+    {
+        return false;
+    }
+    let tail = if v.nested || !v.sole_scroll_child { v.tail } else { 0.0 };
+    let eps = f64::from(SIZE_EPS);
+    let geom_changed = (v.viewport - prev.viewport).abs() > SIZE_EPS
+        || (v.viewport_end_inset - prev.end_inset).abs() > SIZE_EPS
+        || (v.top - prev.top).abs() > eps
+        || (tail - prev.tail).abs() > eps;
+    geom_changed && target_settled_row_range(v, off, pinned) != v.mounted_row_range()
+}
+
+/// Mirrors `VirtualList::select_with` under `SelectBudget::None` to compute the settled row range
+/// for `v`'s updated scrollport geometry without mutating `v`.
+fn target_settled_row_range(v: &VirtualList, off: f64, pinned: bool) -> std::ops::Range<usize> {
+    let rows = v.row_count();
+    let max = v.camera_max_offset();
+    let passed = v.passed() || (!v.sole_scroll_child && off >= v.extent());
+    let offset = if pinned { max } else if passed { off } else { off.min(max) };
+    let (mut start, end) = v.overscan(offset);
+    let vp = f64::from(v.viewport);
+    let overscan_vp = f64::from(v.overscan_vp());
+    if pinned {
+        let floor = v.pinned_rows();
+        let min_start = end.saturating_sub(floor);
+        if floor > 0 && start > min_start {
+            let gap = f64::from(v.gap_val());
+            let est = f64::from(v.estimate_val());
+            let max_px = (vp * (1.0 + overscan_vp)).max(PINNED_FLOOR_MIN_PX);
+            let mut mounted_px = if start < end {
+                (v.row_end(end) - v.prefix(start)).max(0.0)
+            } else {
+                0.0
+            };
+            let extents = v.extent_index();
+            while start > min_start {
+                let r = start - 1;
+                let step = extents.extent_of(r).unwrap_or(est) + if start < end { gap } else { 0.0 };
+                if mounted_px + step > max_px {
+                    break;
+                }
+                mounted_px += step;
+                start = r;
+            }
+        }
+    }
+    let (mut lo, mut hi) = (start, end);
+    if start < end {
+        let overscan_px = vp * overscan_vp;
+        for i in v.drawn.iter().filter_map(|k| v.index_of(k)) {
+            if v.is_sticky_header(i) {
+                continue;
+            }
+            let r = v.row_of_item(i);
+            if r < start && v.prefix(start) - v.prefix(r) <= overscan_px {
+                lo = lo.min(r);
+            }
+            if r >= end && v.row_end(r + 1) - v.row_end(end) <= overscan_px {
+                hi = hi.max(r + 1);
+            }
+        }
+    }
+    let lo = lo.min(rows);
+    let hi = hi.clamp(lo, rows);
+    lo..hi
+}
+
 /// Read-only inputs to [`ResizeProportions::confirm`].
 pub(super) struct ConfirmInput<'a> {
     pub committing: bool,
@@ -159,6 +258,9 @@ pub(super) struct ConfirmInput<'a> {
     pub first: bool,
     pub reduced_motion: bool,
     pub viewport: (f32, f32),
+    pub windowed_pass: bool,
+    pub hold_windows: bool,
+    pub prev_geom: PreMeasureScrollGeom,
 }
 
 impl ResizeProportions {

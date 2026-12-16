@@ -617,6 +617,9 @@ impl Measurement<'_> {
         let budgets_fresh_retry = (matches!(self.pass, Pass::Retry { n: ..=4 }) || self_covered_retry) && !eager_fill;
         let fresh_window = (shown.is_empty() || restored || v.replaced_view())
             && (!pinned || v.fill_mode() == crate::el::VirtualFill::Lazy || tx.commit.lands() || self.commits > 0);
+        let settle_resized_retry = matches!(self.pass, Pass::Retry { .. })
+            && !fresh_window
+            && !v.has_deferred_overscan_fill();
         let budget = if held
             && self.commits == 0
             && !tx.commit.lands()
@@ -626,7 +629,7 @@ impl Measurement<'_> {
         {
             crate::el::virtual_list::SelectBudget::None
         } else {
-            crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, tx.relayout, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown)
+            crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, tx.relayout || settle_resized_retry, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown)
         };
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
