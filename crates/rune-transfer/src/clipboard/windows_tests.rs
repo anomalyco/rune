@@ -457,7 +457,7 @@ fn unpack_dib_rejects_malformed_truncated_and_overflowing_headers() {
 
 #[test]
 fn dib_allows_fallback_only_for_size_valid_unsupported_formats() {
-    // Valid-sized legacy 8bpp / RLE4 / OS/2 BITMAPCOREHEADER may fall back to arboard.
+    // Valid-sized legacy 8bpp / RLE4 / OS/2 BITMAPCOREHEADER may enter legacy DIB decoding.
     assert!(dib_allows_fallback(&make_header(40, 64, 64, 8, BI_RGB)));
     assert!(dib_allows_fallback(&make_header(40, 64, 64, 4, BI_RLE4)));
     let mut core = vec![0u8; 12];
@@ -466,11 +466,11 @@ fn dib_allows_fallback_only_for_size_valid_unsupported_formats() {
     core[6..8].copy_from_slice(&16u16.to_le_bytes());
     assert!(dib_allows_fallback(&core));
 
-    // Oversized (>64 MP) and i32::MIN headers are blocked before reaching arboard.
+    // Oversized (>64 MP) and i32::MIN headers are blocked before legacy decoding.
     assert!(!dib_allows_fallback(&make_header(40, 10_000, 10_000, 8, BI_RLE8)));
     assert!(!dib_allows_fallback(&make_header(40, 1, i32::MIN, 8, BI_RGB)));
 
-    // Already-handled uncompressed 16/24/32bpp formats never re-enter arboard on failure.
+    // Already-handled uncompressed 16/24/32bpp formats never enter legacy DIB fallback on failure.
     assert!(!dib_allows_fallback(&make_header(124, 2, 2, 32, BI_BITFIELDS)));
     assert!(!dib_allows_fallback(&make_header(40, 2, 2, 24, BI_RGB)));
     assert!(!dib_allows_fallback(&[]));

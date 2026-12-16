@@ -145,10 +145,10 @@ fn a_failed_write_reports_and_keeps_the_earlier_copy() {
     assert_eq!(text(&m).as_deref(), Some("earlier"));
 }
 
-/// On Windows and Linux, a corrupt PNG in `ClipboardContent` must return an error without
+/// On Windows, a corrupt PNG in `ClipboardContent` must return an error without
 /// falling through to `set_text("")` and wiping the clipboard, and `Tx::copy_image` must reuse
 /// its pre-encoded RGBA buffer without decoding the freshly encoded PNG back to pixels.
-#[cfg(any(target_os = "windows", x11))]
+#[cfg(target_os = "windows")]
 #[test]
 fn write_one_form_never_clobbers_clipboard_with_empty_text_on_bad_png_and_borrows_preencoded_rgba() {
     // Valid 24-byte PNG signature + IHDR header (2x1), but no IDAT: `from_png` accepts header, decode fails.

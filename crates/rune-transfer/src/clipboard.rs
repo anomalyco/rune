@@ -24,7 +24,7 @@ use std::sync::mpsc;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::time::Duration;
 use rune_core::{machine::Seq, time::Instant};
-#[cfg(any(test, all(not(target_arch = "wasm32"), not(wayland_only))))]
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android"))]
 use zeroize::Zeroizing;
 
 mod backend;
@@ -251,7 +251,6 @@ impl Core {
             Request::Wake => {},
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
             Request::SupersedeWrite => {
-                cb.note_external_write();
                 self.fire_active_lost();
                 self.apply(cb, HoldEvent::Lost);
                 self.own_pills = None;

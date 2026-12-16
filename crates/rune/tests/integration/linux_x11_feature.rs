@@ -48,8 +48,8 @@ fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_x11rb_and_linux_a
     );
 
     assert!(
-        transfer_manifest.contains(r#"x11 = ["dep:x11rb", "dep:arboard"]"#),
-        "rune-transfer must define x11 feature enabling dep:x11rb and dep:arboard"
+        transfer_manifest.contains(r#"x11 = ["dep:x11rb"]"#),
+        "rune-transfer must define x11 feature enabling only dep:x11rb without arboard"
     );
     let linux_section = transfer_manifest
         .split(
@@ -57,18 +57,18 @@ fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_x11rb_and_linux_a
         )
         .nth(1)
         .expect("crates/rune-transfer/Cargo.toml must declare Linux/BSD target dependencies");
-    let linux_arboard_line = linux_section
+    let linux_x11rb_line = linux_section
         .lines()
         .take_while(|line| !line.trim_start().starts_with('['))
-        .find(|line| line.trim_start().starts_with("arboard = {"))
-        .expect("crates/rune-transfer/Cargo.toml must declare Linux arboard dependency");
+        .find(|line| line.trim_start().starts_with("x11rb = {"))
+        .expect("crates/rune-transfer/Cargo.toml must declare Linux x11rb dependency");
     assert!(
-        linux_arboard_line.contains("optional = true"),
-        "Linux arboard must be optional so Wayland-only builds omit X11 dependencies"
+        linux_x11rb_line.contains("optional = true"),
+        "Linux x11rb must be optional so Wayland-only builds omit X11 dependencies"
     );
     assert!(
-        !linux_arboard_line.contains("wayland-data-control")
+        !transfer_manifest.contains("arboard")
             && !transfer_manifest.contains("wl-clipboard-rs"),
-        "rune-transfer must route Wayland clipboard through its in-process data-control client without wl-clipboard-rs"
+        "rune-transfer must use its first-party Wayland data-control and X11 x11rb backends without arboard or wl-clipboard-rs"
     );
 }

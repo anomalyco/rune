@@ -1,11 +1,9 @@
-//! The OS clipboard: one worker thread over Wayland data-control / X11 / arboard, and the
-//! per-OS reads and writes.
+//! The OS clipboard: one worker thread over Wayland data-control / X11 / native OS boards, and
+//! the per-OS reads and writes.
 
 use super::*;
 
 mod direct;
-#[cfg(x11)]
-mod image;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 mod linux;
 
@@ -33,9 +31,9 @@ pub fn register_primary_hooks(hooks: PrimarySelectionHooks) {
     PRIMARY_HOOKS.set(hooks).ok();
 }
 
-/// Thin OS primary-selection board used by `rune`'s Linux `rune-primary` worker so `rune` does
-/// not need direct `arboard` dependencies. Prefers Wayland data-control (`ext_data_control_v1` /
-/// `zwlr_data_control_v1`) and falls back to X11 (`arboard`) when the `x11` feature is enabled.
+/// Thin OS primary-selection board used by `rune`'s Linux `rune-primary` worker. Prefers
+/// Wayland data-control (`ext_data_control_v1` / `zwlr_data_control_v1`) and falls back to
+/// Rune's first-party X11 (`x11rb`) selection worker when the `x11` feature is enabled.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub struct PrimaryBoard {
@@ -45,11 +43,8 @@ pub struct PrimaryBoard {
 #[cfg(target_os = "linux")]
 enum PrimaryBoardInner {
     Wayland(super::wayland::Clipboard),
-    #[cfg(not(wayland_only))]
-    X11 {
-        board: arboard::Clipboard,
-        owns_selection: bool,
-    },
+    #[cfg(x11)]
+    X11(super::x11::wire::X11Board),
 }
 
 #[cfg(target_os = "linux")]
@@ -58,14 +53,9 @@ impl PrimaryBoard {
         if let Some(wl) = super::wayland::Clipboard::open() {
             return Some(Self { inner: PrimaryBoardInner::Wayland(wl) });
         }
-        #[cfg(not(wayland_only))]
-        if let Ok(board) = arboard::Clipboard::new() {
-            return Some(Self {
-                inner: PrimaryBoardInner::X11 {
-                    board,
-                    owns_selection: false,
-                },
-            });
+        #[cfg(x11)]
+        if let Some(x11) = super::x11::wire::X11Board::open_primary() {
+            return Some(Self { inner: PrimaryBoardInner::X11(x11) });
         }
         None
     }
@@ -73,12 +63,9 @@ impl PrimaryBoard {
     pub fn write(&mut self, text: String) {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.write_primary(text),
-            #[cfg(not(wayland_only))]
-            PrimaryBoardInner::X11 { board, owns_selection } => {
-                use arboard::{LinuxClipboardKind, SetExtLinux};
-                if board.set().clipboard(LinuxClipboardKind::Primary).text(text).is_ok() {
-                    *owns_selection = true;
-                }
+            #[cfg(x11)]
+            PrimaryBoardInner::X11(x11) => {
+                x11.write_primary_text(text).ok();
             }
         }
     }
@@ -86,35 +73,32 @@ impl PrimaryBoard {
     pub fn read(&mut self) -> Option<String> {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.read_primary(),
-            #[cfg(not(wayland_only))]
-            PrimaryBoardInner::X11 { board, .. } => {
-                use arboard::{GetExtLinux, LinuxClipboardKind};
-                board.get().clipboard(LinuxClipboardKind::Primary).text().ok().filter(|t| !t.is_empty())
-            }
+            #[cfg(x11)]
+            PrimaryBoardInner::X11(x11) => x11.primary_text(),
         }
     }
 
     pub fn holds_selection(&self) -> bool {
         match &self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.holds_primary(),
-            #[cfg(not(wayland_only))]
-            PrimaryBoardInner::X11 { owns_selection, .. } => *owns_selection,
+            #[cfg(x11)]
+            PrimaryBoardInner::X11(x11) => x11.holds_selection(),
         }
     }
 
     pub fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.set_ownership_wake(wake),
-            #[cfg(not(wayland_only))]
-            PrimaryBoardInner::X11 { .. } => {}
+            #[cfg(x11)]
+            PrimaryBoardInner::X11(x11) => x11.set_ownership_wake(wake),
         }
     }
 
     pub fn is_alive(&self) -> bool {
         match &self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.is_alive(),
-            #[cfg(not(wayland_only))]
-            PrimaryBoardInner::X11 { .. } => true,
+            #[cfg(x11)]
+            PrimaryBoardInner::X11(x11) => x11.is_alive(),
         }
     }
 }
@@ -198,8 +182,6 @@ pub fn clear_secret_now() {
 #[doc(hidden)]
 pub fn shutdown() {
     if let Some(slot) = WORKER.get() { slot.shutdown(); }
-    #[cfg(x11)]
-    image::shutdown();
     #[cfg(target_os = "linux")]
     if let Some(h) = PRIMARY_HOOKS.get() { (h.shutdown)(); }
 }
@@ -370,101 +352,12 @@ impl Backend for WinBoard {
     }
 }
 
-#[cfg(x11)]
-impl Backend for arboard::Clipboard {
-    fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
-        write(self, copy)
-    }
-
-    fn write_offer(&mut self, offer: &ClipboardOffer, _secret: bool) -> Result<(), String> {
-        self.write(&ClipboardWrite::new(offer.to_content()))
-    }
-
-    fn text(&mut self) -> Option<Zeroizing<String>> {
-        self.get_text().ok().map(Zeroizing::new)
-    }
-
-    /// Text, HTML, and with `all` an image and files; RTF isn't read here. Reads `image/png` via
-    /// Wayland data-control (`ext_data_control_v1` / `zwlr_data_control_v1`) or native X11
-    /// (`x11rb`) without `arboard/image-data`.
-    fn content(&mut self, all: bool) -> Option<ClipboardContent> {
-        let text = self.text();
-        let html = self.get().html().ok();
-        let image = if all {
-            image::read_linux_clipboard_image()
-        } else {
-            None
-        };
-        let files = if all {
-            self.get().file_list().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        ClipboardContent::from_read_forms(ReadForms {
-            text,
-            html,
-            image,
-            files,
-            ..ReadForms::default()
-        })
-    }
-
-    fn available_formats(&mut self) -> Vec<String> {
-        self.content(true)
-            .map(|c| ClipboardOffer::from_content(&c).format_names())
-            .unwrap_or_default()
-    }
-
-    fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-        self.content(true)
-            .and_then(|c| ClipboardOffer::from_content(&c).resolve(mime))
-    }
-
-    fn primary_text(&mut self) -> Option<String> {
-        #[cfg(target_os = "linux")]
-        {
-            use arboard::{GetExtLinux, LinuxClipboardKind};
-            self.get()
-                .clipboard(LinuxClipboardKind::Primary)
-                .text()
-                .ok()
-                .filter(|t| !t.is_empty())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    }
-
-    fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-        is_plain_text_mime(mime)
-            .then(|| self.primary_text().map(String::into_bytes))
-            .flatten()
-    }
-
-    fn revision(&self) -> Option<u64> {
-        None
-    }
-
-    fn clear(&mut self) -> Result<(), String> {
-        arboard::Clipboard::clear(self).map_err(|e| e.to_string())
-    }
-}
-
-#[cfg(x11)]
-fn write(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), String> {
-    if copy.clear_after.is_none() && copy.content.is_rich() {
-        return write_one_form(cb, copy);
-    }
-    write_text(cb, copy).map_err(|e| e.to_string())
-}
-
-/// Windows and Linux hold one of Rune's forms per write: the files, else the image, else HTML
-/// beside the text (CF_HTML, `text/html`), else the text. RTF isn't written.
+/// Windows single-form write selector: files, else image (`PNG` + `CF_DIBV5`), else HTML beside
+/// plain text (`CF_HTML`), else plain text.
 ///
-/// An image write never falls through to `set_text` when pixel extraction fails: returning an
+/// An image write never falls through to plain text when pixel extraction fails: returning an
 /// error leaves the existing clipboard contents untouched instead of wiping them with empty text.
-#[cfg(any(target_os = "windows", x11))]
+#[cfg(target_os = "windows")]
 pub(super) enum OneForm<'a> {
     Files(&'a [std::path::PathBuf]),
     Image { png: &'a [u8], width: u32, height: u32, rgba: std::borrow::Cow<'a, [u8]> },
@@ -472,7 +365,7 @@ pub(super) enum OneForm<'a> {
     Text(&'a str),
 }
 
-#[cfg(any(target_os = "windows", x11))]
+#[cfg(target_os = "windows")]
 pub(super) fn prepare_one_form(copy: &ClipboardWrite) -> Result<OneForm<'_>, String> {
     let content = &copy.content;
     if !content.files().is_empty() { return Ok(OneForm::Files(content.files())); }
@@ -486,28 +379,9 @@ pub(super) fn prepare_one_form(copy: &ClipboardWrite) -> Result<OneForm<'_>, Str
     }
 }
 
-#[cfg(x11)]
-fn write_one_form(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), String> {
-    let error = |e: arboard::Error| e.to_string();
-    match prepare_one_form(copy)? {
-        OneForm::Files(files) => cb.set().file_list(files).map_err(error),
-        OneForm::Image {
-            png,
-            width,
-            height,
-            rgba,
-        } => {
-            let _ = (width, height, rgba);
-            image::write_linux_clipboard_image(png)
-        }
-        OneForm::Html(html, text) => cb.set().html(html, Some(text)).map_err(error),
-        OneForm::Text(text) => cb.set_text(text).map_err(error),
-    }
-}
-
 /// Returns straight-alpha sRGB RGBA8 for `image`, borrowing the pre-encoded buffer carried by
 /// `ClipboardWrite` when it matches so `Tx::copy_image` skips decoding its freshly encoded PNG.
-#[cfg(any(target_os = "windows", x11))]
+#[cfg(target_os = "windows")]
 fn extract_image_rgba<'a>(
     image: &ClipboardImage,
     pre: Option<&'a (u32, u32, Arc<[u8]>)>,
@@ -530,16 +404,6 @@ fn extract_image_rgba<'a>(
     {
         Err("clipboard image decoding requires rune's `png` feature".to_string())
     }
-}
-
-#[cfg(x11)]
-fn write_text(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), arboard::Error> {
-    let text = copy.content.text();
-    if copy.clear_after.is_none() {
-        return cb.set_text(text);
-    }
-    use arboard::SetExtLinux;
-    cb.set().exclude_from_history().text(text)
 }
 
 /// The system pasteboard, or `None` when this process has no window server session (over ssh

@@ -17,11 +17,16 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{AtomCache, IncrSender, x11_save_targets_names};
-use crate::clipboard::offer::{ClipboardOffer, MIME_PASSWORD_HINT};
+use super::{
+    AtomCache, IncrSender, x11_save_targets_names, x11_selection_atom, x11_should_save_targets,
+};
+use crate::clipboard::offer::{ClipboardOffer, MIME_PASSWORD_HINT, SelectionKind};
 use crate::pipe::timeout_ms;
 
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const INCR_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const WIRE_READ_TIMEOUT: Duration = Duration::from_secs(11);
+pub(super) const OUTGOING_INCR_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 const SAVE_TARGETS_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_INCR_CHUNK: usize = 256 * 1024;
 const MAX_ACTIVE_INCR: usize = 8;
@@ -37,6 +42,9 @@ pub(super) struct Atoms {
     clipboard_manager: u32,
     save_targets: u32,
     password_hint: u32,
+    utf8_string: u32,
+    string: u32,
+    text: u32,
     prop_data: u32,
     prop_save: u32,
     prop_ts: u32,
@@ -52,12 +60,14 @@ struct ActiveIncr {
     target_atom: u32,
     sender: IncrSender,
     deadline: Instant,
+    total_deadline: Instant,
 }
 
 pub(super) struct X11State {
     pub(super) conn: RustConnection,
     pub(super) window: u32,
     pub(super) atoms: Atoms,
+    pub(super) owned_kind: SelectionKind,
     chunk_size: usize,
     atom_cache: AtomCache,
     owned: Option<OwnedOffer>,
@@ -66,6 +76,10 @@ pub(super) struct X11State {
 
 impl X11State {
     pub(super) fn connect() -> Option<Self> {
+        Self::connect_selection(SelectionKind::Clipboard)
+    }
+
+    pub(super) fn connect_selection(owned_kind: SelectionKind) -> Option<Self> {
         let (conn, screen_num) = RustConnection::connect(None).ok()?;
         let screen = conn.setup().roots.get(screen_num)?;
         let window = conn.generate_id().ok()?;
@@ -96,6 +110,9 @@ impl X11State {
             clipboard_manager: intern(b"CLIPBOARD_MANAGER")?,
             save_targets: intern(b"SAVE_TARGETS")?,
             password_hint: intern(MIME_PASSWORD_HINT.as_bytes())?,
+            utf8_string: intern(b"UTF8_STRING")?,
+            string: u32::from(AtomEnum::STRING),
+            text: intern(b"TEXT")?,
             prop_data: intern(b"RUNE_CLIPBOARD_DATA")?,
             prop_save: intern(b"RUNE_SAVE_TARGETS")?,
             prop_ts: intern(b"RUNE_CLIPBOARD_TS")?,
@@ -114,6 +131,9 @@ impl X11State {
             ("CLIPBOARD_MANAGER", atoms.clipboard_manager),
             ("SAVE_TARGETS", atoms.save_targets),
             (MIME_PASSWORD_HINT, atoms.password_hint),
+            ("UTF8_STRING", atoms.utf8_string),
+            ("STRING", atoms.string),
+            ("TEXT", atoms.text),
             ("RUNE_CLIPBOARD_DATA", atoms.prop_data),
             ("RUNE_SAVE_TARGETS", atoms.prop_save),
             ("RUNE_CLIPBOARD_TS", atoms.prop_ts),
@@ -122,11 +142,16 @@ impl X11State {
             conn,
             window,
             atoms,
+            owned_kind,
             chunk_size,
             atom_cache,
             owned: None,
             incrs: FxHashMap::default(),
         })
+    }
+
+    pub(super) const fn owned_selection(&self) -> u32 {
+        x11_selection_atom(self.owned_kind, self.atoms.clipboard, self.atoms.primary)
     }
 
     fn intern(&mut self, name: &str) -> Option<u32> {
@@ -191,21 +216,25 @@ impl X11State {
             old.offer.fire_lost();
         }
         self.incrs.clear();
+        let selection = self.owned_selection();
         let ts = self.acquire_timestamp();
         self.conn
-            .set_selection_owner(self.window, self.atoms.clipboard, ts)
+            .set_selection_owner(self.window, selection, ts)
             .map_err(|e| e.to_string())?;
         self.conn.flush().ok();
         let owner = self
             .conn
-            .get_selection_owner(self.atoms.clipboard)
+            .get_selection_owner(selection)
             .map_err(|e| e.to_string())?
             .reply()
             .map_err(|e| e.to_string())?
             .owner;
         if owner != self.window {
             offer.fire_lost();
-            return Err("X11 server rejected clipboard ownership".into());
+            return Err(match self.owned_kind {
+                SelectionKind::Clipboard => "X11 server rejected clipboard ownership".into(),
+                SelectionKind::Primary => "X11 server rejected primary selection ownership".into(),
+            });
         }
         self.owned = Some(OwnedOffer { offer, secret, timestamp: ts });
         Ok(())
@@ -217,17 +246,17 @@ impl X11State {
         }
         self.incrs.clear();
         self.conn
-            .set_selection_owner(x11rb::NONE, self.atoms.clipboard, x11rb::CURRENT_TIME)
+            .set_selection_owner(x11rb::NONE, self.owned_selection(), x11rb::CURRENT_TIME)
             .map_err(|e| e.to_string())?;
         self.conn.flush().ok();
         Ok(())
     }
 
-    /// Hands every form of a non-secret owned offer to `CLIPBOARD_MANAGER` via `SAVE_TARGETS`
-    /// before shutdown.
+    /// Hands every form of a non-secret owned `CLIPBOARD` offer to `CLIPBOARD_MANAGER` via
+    /// `SAVE_TARGETS` before shutdown.
     pub(super) fn save_targets_on_exit(&mut self) {
         let Some(owned) = &self.owned else { return };
-        if owned.secret {
+        if !x11_should_save_targets(self.owned_kind, owned.secret) {
             return;
         }
         let mgr_owner = self
@@ -299,5 +328,17 @@ impl X11State {
 
     pub(super) fn has_active_work(&self) -> bool {
         self.owned.is_some() || !self.incrs.is_empty()
+    }
+
+    /// Returns `-1` (zero idle wakeups) when no outgoing INCR transfer is active, or the bounded
+    /// millisecond timeout until the next outgoing INCR deadline expires so stalled peers are
+    /// pruned promptly.
+    pub(super) fn next_incr_timeout_ms(&self) -> libc::c_int {
+        let Some(earliest) = self.incrs.values().map(|v| v.deadline.min(v.total_deadline)).min()
+        else {
+            return -1;
+        };
+        let rem = earliest.saturating_duration_since(rune_core::time::now());
+        if rem.is_zero() { 0 } else { timeout_ms(rem).max(1) }
     }
 }

@@ -446,9 +446,11 @@ pub(super) fn assemble_offered_content(
     mut read_matched: impl FnMut(&str, &str) -> Option<Vec<u8>>,
 ) -> Option<ClipboardContent> {
     let text = if offered.is_empty() {
-        ["UTF8_STRING", MIME_TEXT_UTF8, MIME_TEXT_PLAIN]
+        ["UTF8_STRING", MIME_TEXT_UTF8, MIME_TEXT_PLAIN, "STRING", "TEXT"]
             .into_iter()
-            .find_map(|probe| read_matched(probe, probe).and_then(|b| String::from_utf8(b).ok()))
+            .find_map(|probe| {
+                read_matched(MIME_TEXT_UTF8, probe).and_then(|b| String::from_utf8(b).ok())
+            })
             .map(zeroize::Zeroizing::new)
     } else {
         match_mime(&offered, MIME_TEXT_UTF8)
