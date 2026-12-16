@@ -540,7 +540,7 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     renderer.draw(&mut enc_sub, &view, [0.0, 0.0, 0.0, 1.0]);
     assert!(!renderer.layers.drop_shadow.borrowed_read_pending.load(Ordering::Acquire));
     let _ = renderer.submit(&queue, enc_sub);
-    let _ = rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely());
+    rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
     let ci = renderer.layers.drop_shadow.cache.iter().position(|e| e.encode_sync.is_confirmed()).expect("confirmed blur");
     assert!(!renderer.layers.drop_shadow.cache[ci].borrowed_read.load(Ordering::Acquire));
@@ -627,7 +627,7 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     }
     assert!(renderer.layers.drop_shadow.borrowed_read_pending.load(Ordering::Acquire));
     let _ = renderer.submit(&queue, enc_a);
-    let _ = rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely());
+    rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
     assert_eq!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire), 0);
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
     {
