@@ -2,7 +2,7 @@
 //! tracking, and fallback physical-key translation for Wayland `xdg_popup` surfaces.
 //!
 //! Reuses Rune's canonical `layer_shell::xkb`, `layer_shell_machine::{compose_cache, keyboard,
-//! keymap_cache}`, `input::{dead_key, xkb_mods, key_table::mods_from_keys}`, `shortcuts::us_char`,
+//! keymap_cache}`, `input::{xkb_mods, key_table::mods_from_keys}`, `shortcuts::us_char`,
 //! `window::consumed_from`, and winit's `PhysicalKeyExtScancode` in pure safe Rust.
 
 use std::cell::RefCell;
@@ -12,7 +12,6 @@ use std::os::unix::fs::FileExt;
 
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
-use crate::input::dead_key;
 use crate::input::key_table::mods_from_keys;
 use crate::input::xkb_mods::{ResolvedModMasks, resolve_keymap_masks};
 use crate::platform::layer_shell::{modifier_keysym, named_keysym, xkb};
@@ -330,7 +329,6 @@ pub(super) struct SeatKeymap {
     pending_mods: Option<(Mods, KeyModifierState)>,
     held_mod_sides: u16,
     compose: PopupComposeSlot,
-    escape_cancel: dead_key::State,
 }
 
 impl Default for SeatKeymap {
@@ -342,7 +340,6 @@ impl Default for SeatKeymap {
             pending_mods: None,
             held_mod_sides: 0,
             compose: PopupComposeSlot::None,
-            escape_cancel: dead_key::State::default(),
         }
     }
 }
@@ -372,7 +369,6 @@ impl SeatKeymap {
             pending_mods: None,
             held_mod_sides: 0,
             compose,
-            escape_cancel: dead_key::State::default(),
         })
     }
 
@@ -383,7 +379,6 @@ impl SeatKeymap {
         self.pending_mods = None;
         self.held_mod_sides = 0;
         self.compose.clear();
-        self.escape_cancel.reset();
     }
 
     pub(super) fn clear_xkb(&mut self) {
@@ -391,14 +386,12 @@ impl SeatKeymap {
         self.mod_masks = ResolvedModMasks::fallback();
         self.pending_mods = None;
         self.compose.clear();
-        self.escape_cancel.reset();
         let (mods, ext) = self.decoded_mods();
         reconcile_held_mod_sides(&mut self.held_mod_sides, mods, ext);
     }
 
     pub(super) fn reset_compose(&mut self) {
         self.compose.reset();
-        self.escape_cancel.reset();
     }
 
     pub(super) fn clear_pending_modifiers(&mut self) {
@@ -447,17 +440,26 @@ impl SeatKeymap {
         }
     }
 
-    /// Seeds held-modifier tracking from `wl_keyboard.enter`'s `keys` `wl_array` (native-endian
-    /// `u32` evdev scancodes) so modifiers held at enter time are visible even before the
-    /// following `wl_keyboard.modifiers` event arrives.
+    /// Recomputes depressed held-modifier tracking from `wl_keyboard.enter`'s `keys` `wl_array`
+    /// (native-endian `u32` evdev scancodes) while preserving latched and locked modifier bits
+    /// (such as Caps Lock and Num Lock), so stale depressed modifiers clear immediately on enter
+    /// before the following `wl_keyboard.modifiers` event arrives.
     pub(super) fn note_entered_keys(&mut self, keys: &[u8]) {
+        let had_mod_state = self.has_mod_state();
+        let mut snapshot = self.decoded_mods_with_depressed(false);
+        self.held_mod_sides = 0;
+        let mut saw_mod = false;
         for chunk in keys.chunks_exact(4) {
             let raw_key = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let physical = physical_from_raw(raw_key);
-            if let Some(mk) = self.resolve_mod_key(raw_key, physical) {
-                self.apply_mod_key(mk, true);
+            if let Some(mk) = self.resolve_mod_key(raw_key, physical)
+                && self.allow_mod_key(mk)
+            {
+                snapshot = apply_mod_transition(snapshot, mk, true, &mut self.held_mod_sides);
+                saw_mod = true;
             }
         }
+        self.pending_mods = (saw_mod || had_mod_state).then_some(snapshot);
     }
 
     pub(super) fn apply_keymap_fd(&mut self, fd: OwnedFd, size: u32) {
@@ -480,7 +482,6 @@ impl SeatKeymap {
         let (mods, ext) = self.decoded_mods();
         reconcile_held_mod_sides(&mut self.held_mod_sides, mods, ext);
         self.compose.on_keymap(self.xkb.is_some());
-        self.escape_cancel.reset();
     }
 
     pub(super) fn apply_modifiers(
@@ -505,11 +506,20 @@ impl SeatKeymap {
     }
 
     fn decoded_mods(&self) -> (Mods, KeyModifierState) {
+        self.decoded_mods_with_depressed(true)
+    }
+
+    fn decoded_mods_with_depressed(&self, include_depressed: bool) -> (Mods, KeyModifierState) {
         if let Some(xkb) = &self.xkb {
             let masks = self.mod_masks;
-            let active =
-                |name: &std::ffi::CStr| xkb.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
-            let eff = xkb.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
+            let components = if include_depressed {
+                xkb::STATE_MODS_EFFECTIVE
+            } else {
+                xkb::xkb_state_component::XKB_STATE_MODS_LATCHED
+                    | xkb::xkb_state_component::XKB_STATE_MODS_LOCKED
+            };
+            let active = |name: &std::ffi::CStr| xkb.mod_name_is_active(name, components);
+            let eff = xkb.serialize_mods(components);
             let mods = mods_from_keys(
                 active(xkb::MOD_NAME_SHIFT),
                 active(xkb::MOD_NAME_CTRL),
@@ -531,7 +541,11 @@ impl SeatKeymap {
         let Some(m) = self.mod_state else {
             return (Mods::default(), KeyModifierState::default());
         };
-        let eff = m.depressed | m.latched | m.locked;
+        let eff = if include_depressed {
+            m.depressed | m.latched | m.locked
+        } else {
+            m.latched | m.locked
+        };
         let masks = ResolvedModMasks::fallback();
         let mods = mods_from_keys(
             (eff & (1 << 0)) != 0,
@@ -586,32 +600,23 @@ impl SeatKeymap {
             let (mods, modifier_state) = self.current_mods();
             let is_escape = named == Some(Key::Escape);
             let action = compose_action(pressed, repeat, pre_mods);
-            let outcome = match (self.compose.for_key(action), action) {
-                (Some(compose), ComposeAction::Feed) => feed_compose(compose, sym),
-                (Some(compose), ComposeAction::ResetAndBypass) => {
-                    compose.reset();
-                    ComposeOutcome::Nothing
-                }
-                (_, ComposeAction::Bypass) | (None, _) => ComposeOutcome::Nothing,
-            };
-            let swallowed = if matches!(outcome, ComposeOutcome::Cancelled) && is_escape {
-                self.escape_cancel.arm_swallow_escape();
-                true
+            let outcome = if is_escape
+                && matches!(action, ComposeAction::Feed | ComposeAction::ResetAndBypass)
+            {
+                // Cancel any pending dead-key composition while still delivering `Key::Escape` so
+                // the popup dismisses immediately on the first `Escape` press.
+                self.compose.reset();
+                ComposeOutcome::Nothing
             } else {
-                self.escape_cancel
-                    .step_escape_swallow(is_escape, pressed, repeat)
+                match (self.compose.for_key(action), action) {
+                    (Some(compose), ComposeAction::Feed) => feed_compose(compose, sym),
+                    (Some(compose), ComposeAction::ResetAndBypass) => {
+                        compose.reset();
+                        ComposeOutcome::Nothing
+                    }
+                    (_, ComposeAction::Bypass) | (None, _) => ComposeOutcome::Nothing,
+                }
             };
-            if swallowed {
-                return TranslatedKey {
-                    physical,
-                    logical: None,
-                    text: None,
-                    consumed_mods: Mods::default(),
-                    logical_modifier: None,
-                    mods,
-                    modifier_state,
-                };
-            }
             let sym_utf8 = xkb::keysym_to_utf8(sym);
             let text = physical_text(pressed, &outcome, &state_utf8, &sym_utf8);
             let unmodified = base_sym.map(xkb::keysym_to_utf8).filter(|t| {

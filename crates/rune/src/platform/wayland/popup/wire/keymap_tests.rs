@@ -1,6 +1,6 @@
 //! Deterministic unit tests for Wayland `xdg_popup` `SeatKeymap`: post-transition dual-modifier
 //! tracking, `wl_keyboard.enter.keys` seeding, authoritative `wl_keyboard.modifiers`
-//! reconciliation, XKB dead-key compose, and dead-key `Escape` cancellation swallowing.
+//! reconciliation, XKB dead-key compose, and immediate dead-key `Escape` cancellation.
 
 use super::*;
 
@@ -180,6 +180,63 @@ fn entered_keys_seed_modifiers_and_clear_pending_preserves_authoritative_mask() 
 }
 
 #[test]
+fn entered_keys_empty_clears_stale_depressed_modifiers_and_preserves_locks() {
+    let mut fresh = SeatKeymap::default();
+    fresh.note_entered_keys(&[]);
+    assert!(!fresh.has_mod_state());
+
+    // Fallback path: empty enter clears stale depressed Shift/Ctrl/Alt/Super while preserving
+    // latched Ctrl and locked CapsLock/NumLock.
+    let mut km = SeatKeymap::default();
+    let all_depressed = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 6);
+    let locks = (1 << 1) | (1 << 4);
+    km.apply_modifiers(all_depressed, 1 << 2, locks, 0);
+    km.note_entered_keys(&[]);
+    let (mods, ext) = km.current_mods();
+    assert!(!mods.shift && mods.ctrl && mods.cmd && !mods.alt && !mods.logo);
+    assert!(ext.caps_lock() && ext.num_lock());
+
+    // Empty enter clears stale depressed Shift alone while keeping CapsLock and NumLock.
+    km.apply_modifiers(1 << 0, 0, locks, 0);
+    km.note_entered_keys(&[]);
+    let (mods, ext) = km.current_mods();
+    assert!(!mods.shift && !mods.ctrl && ext.caps_lock() && ext.num_lock());
+
+    // Empty enter also clears unconfirmed pending Shift before any `wl_keyboard.modifiers`.
+    let mut pending = SeatKeymap::default();
+    let _ = pending.translate_key(KEY_LEFTSHIFT, true, false);
+    assert!(pending.current_mods().0.shift);
+    pending.note_entered_keys(&[]);
+    assert!(!pending.current_mods().0.shift);
+
+    // Replacing a dual-Shift enter with only Ctrl clears both Shift sides and `held_mod_sides`.
+    km.note_entered_keys(&encode_keys(&[KEY_LEFTSHIFT, KEY_RIGHTSHIFT]));
+    km.note_entered_keys(&encode_keys(&[KEY_LEFTCTRL]));
+    assert!(!km.current_mods().0.shift && km.current_mods().0.ctrl);
+    let _ = km.translate_key(KEY_LEFTSHIFT, true, false);
+    assert!(!km.translate_key(KEY_LEFTSHIFT, false, false).mods.shift);
+
+    // XKB path: clears depressed modifiers, preserves latched and locked bits, and seeds remapped keys.
+    let Some(mut xkb_km) = SeatKeymap::from_in_memory_for_test(TEST_KEYMAP, None) else {
+        return;
+    };
+    xkb_km.apply_modifiers((1 << 0) | (1 << 2), 0, locks, 0);
+    xkb_km.note_entered_keys(&[]);
+    let (mods, ext) = xkb_km.current_mods();
+    assert!(!mods.shift && !mods.ctrl && ext.caps_lock() && ext.num_lock());
+
+    xkb_km.apply_modifiers(1 << 0, 1 << 0, 1 << 1, 0);
+    xkb_km.note_entered_keys(&[]);
+    let (mods, ext) = xkb_km.current_mods();
+    assert!(mods.shift && ext.caps_lock());
+
+    xkb_km.apply_modifiers(1 << 0, 0, 1 << 1, 0);
+    xkb_km.note_entered_keys(&encode_keys(&[KEY_CAPSLOCK]));
+    let (mods, ext) = xkb_km.current_mods();
+    assert!(!mods.shift && mods.ctrl && mods.cmd && ext.caps_lock());
+}
+
+#[test]
 fn xkb_remapped_and_extended_modifiers_resolve_before_modifiers_event() {
     let Some(mut km) = SeatKeymap::from_in_memory_for_test(TEST_KEYMAP, Some(TEST_COMPOSE)) else {
         return;
@@ -225,7 +282,7 @@ fn xkb_remapped_and_extended_modifiers_resolve_before_modifiers_event() {
 }
 
 #[test]
-fn xkb_dead_key_escape_cancels_compose_then_second_escape_dismisses() {
+fn xkb_dead_key_escape_cancels_compose_and_dismisses_immediately() {
     let Some(mut km) = SeatKeymap::from_in_memory_for_test(TEST_KEYMAP, Some(TEST_COMPOSE)) else {
         return;
     };
@@ -242,33 +299,31 @@ fn xkb_dead_key_escape_cancels_compose_then_second_escape_dismisses() {
     assert_eq!(dead.text, None);
     let _ = km.translate_key(KEY_LEFTBRACE, false, false);
 
-    // First Escape cancels compose and is swallowed (including repeat and matching release),
-    // matching `layer_shell`, main window, and overlay hosts so it does not dismiss the popup.
+    // First Escape cancels compose AND emits `Key::Escape` (matching normal Escape) so the popup
+    // dismisses on the first press; compose state is cleared immediately for subsequent keys.
     let cancel_esc = km.translate_key(KEY_ESC, true, false);
     assert_eq!(cancel_esc.physical, Some(PhysicalKeyCode::Escape));
-    assert_eq!(cancel_esc.logical, None);
-    assert_eq!(cancel_esc.text, None);
+    assert_eq!(cancel_esc.logical, Some(KeyEvent::from(Key::Escape)));
+    assert_eq!(cancel_esc.text.as_deref(), Some("\x1b"));
 
-    let repeat_esc = km.translate_key(KEY_ESC, true, true);
-    assert_eq!(repeat_esc.logical, None);
-    assert_eq!(repeat_esc.text, None);
+    let plain_a = km.translate_key(KEY_A, true, false);
+    assert_eq!(plain_a.logical, Some(KeyEvent::from(Key::Text("a".into()))));
+    assert_eq!(plain_a.text.as_deref(), Some("a"));
 
-    let release_esc = km.translate_key(KEY_ESC, false, false);
-    assert_eq!(release_esc.logical, None);
-    assert_eq!(release_esc.text, None);
-
-    // Second Escape fires `Key::Escape` to dismiss the popup.
-    let dismiss_esc = km.translate_key(KEY_ESC, true, false);
-    assert_eq!(dismiss_esc.logical, Some(KeyEvent::from(Key::Escape)));
-    assert_eq!(dismiss_esc.text.as_deref(), Some("\x1b"));
-    let _ = km.translate_key(KEY_ESC, false, false);
-
-    // A fresh Escape press without an intervening release also breaks out of `SwallowingEscape`.
-    let _ = km.translate_key(KEY_LEFTBRACE, true, false);
-    assert_eq!(km.translate_key(KEY_ESC, true, false).logical, None);
+    // Repeat and release after a cancelling Escape also pass through normally.
+    assert_eq!(km.translate_key(KEY_LEFTBRACE, true, false).logical, None);
+    let esc_down = km.translate_key(KEY_ESC, true, false);
+    assert_eq!(esc_down.logical, Some(KeyEvent::from(Key::Escape)));
+    assert_eq!(esc_down.text.as_deref(), Some("\x1b"));
+    let esc_repeat = km.translate_key(KEY_ESC, true, true);
+    assert_eq!(esc_repeat.logical, Some(KeyEvent::from(Key::Escape)));
+    assert_eq!(esc_repeat.text.as_deref(), Some("\x1b"));
+    let esc_up = km.translate_key(KEY_ESC, false, false);
+    assert_eq!(esc_up.logical, Some(KeyEvent::from(Key::Escape)));
+    assert_eq!(esc_up.text, None);
     assert_eq!(
-        km.translate_key(KEY_ESC, true, false).logical,
-        Some(KeyEvent::from(Key::Escape))
+        km.translate_key(KEY_A, true, false).text.as_deref(),
+        Some("a")
     );
 }
 
@@ -341,6 +396,10 @@ fn xkb_compose_outputs_cancels_fallback_chords_and_reset() {
     // Explicit `reset_compose` (focus change / pointer press) clears pending dead key.
     assert_eq!(km.translate_key(KEY_LEFTBRACE, true, false).logical, None);
     km.reset_compose();
+    assert_eq!(
+        km.translate_key(KEY_A, true, false).text.as_deref(),
+        Some("a")
+    );
     assert_eq!(
         km.translate_key(KEY_ESC, true, false).logical,
         Some(KeyEvent::from(Key::Escape))

@@ -37,7 +37,8 @@ pub(in super::super) fn apply_keyboard_focus_event(
     let Some(entry) = state.seats.get_mut(&seat) else {
         return;
     };
-    let prev_active = entry.input.keyboard_focus.active_popup();
+    let prev_focus = entry.input.keyboard_focus;
+    let prev_active = prev_focus.active_popup();
     let effects = step_keyboard_focus(&mut entry.input.keyboard_focus, event);
     let next_focus = entry.input.keyboard_focus;
     if prev_active != next_focus.active_popup()
@@ -48,8 +49,8 @@ pub(in super::super) fn apply_keyboard_focus_event(
                 | KeyboardFocusEvent::LeavePopup { .. }
                 | KeyboardFocusEvent::LeaveNonPopup { .. }
                 | KeyboardFocusEvent::Reset { .. }
-                | KeyboardFocusEvent::PopupDestroyed(_)
         )
+        || (matches!(event, KeyboardFocusEvent::PopupDestroyed(_)) && prev_focus != next_focus)
     {
         entry.input.keymap.reset_compose();
     }

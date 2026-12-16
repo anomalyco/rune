@@ -16,9 +16,13 @@ use rune_core::linux_wayland::{Connection, EventQueue, Proxy};
 use super::super::dispatch::QueueState;
 use super::super::keymap::SeatKeymap;
 use super::super::types::{
-    StagedConfigure, StagedGeometry, WirePopupEvent, WirePopupKey, WirePopupPhase, WireScaleState,
+    SeatEntry, StagedConfigure, StagedGeometry, WirePopupEvent, WirePopupKey, WirePopupPhase,
+    WireScaleState,
 };
-use super::{PointerFocusEvent, SeatPointerFocus, SeatPressedButtons, apply_pointer_focus_event};
+use super::{
+    KeyboardFocusEvent, PointerFocusEvent, SeatInputState, SeatKeyboardFocus, SeatPointerFocus,
+    SeatPressedButtons, apply_keyboard_focus_event, apply_pointer_focus_event,
+};
 use crate::platform::layer_shell_machine::frame_callback;
 use crate::platform::wayland::wire_test_support::{
     push_str, push_u32, send_done, send_msg, u32_at,
@@ -513,10 +517,12 @@ fn chorded_off_popup_press_lost_release_done_and_reset_keep_capture_clean() -> s
     );
     rig.state.staged.remove(&rig.child);
 
-    // 4. `Reset { emit_leave: true }` synthetically releases held buttons and emits one `Leave`.
+    // 4. `Reset { emit_leave: true }` clears held capture (single or chorded) and emits only
+    //    `PointerLeave` — never a synthetic `PointerButton` release at the last captured coord.
     rig.send([
         Cmd::PtrEnter(r, 6.0, 7.0),
         Cmd::PtrButton(9, BTN_LEFT, true),
+        Cmd::PtrButton(10, BTN_RIGHT, true),
     ]);
     let _ = rig.drain(1);
     apply_pointer_focus_event(
@@ -524,18 +530,19 @@ fn chorded_off_popup_press_lost_release_done_and_reset_keep_capture_clean() -> s
         3,
         PointerFocusEvent::Reset { emit_leave: true },
     );
+    assert_eq!(rig.drain(1), vec![ptr_leave(rid)]);
     assert_eq!(
-        rig.drain(1),
-        vec![
-            ptr_btn(rid, 0, PointerButton::Primary, false, 6.0, 7.0),
-            ptr_leave(rid)
-        ]
+        rig.state.seats[&3].input.pressed_buttons,
+        SeatPressedButtons::None
     );
+    rig.send([Cmd::PtrButton(11, BTN_LEFT, false)]);
+    assert!(rig.drain(1).is_empty());
 
-    // 5. `Reset { emit_leave: true }` after `Leave` still releases off-popup capture cleanly.
+    // 5. `Reset { emit_leave: true }` after `Leave` (or while hovering `child` during capture on
+    //    `root`) clears off-popup capture without synthesizing a button release or duplicate leave.
     rig.send([
         Cmd::PtrEnter(r, 8.0, 9.0),
-        Cmd::PtrButton(10, BTN_LEFT, true),
+        Cmd::PtrButton(12, BTN_LEFT, true),
         Cmd::PtrLeave(r),
     ]);
     let _ = rig.drain(1);
@@ -544,12 +551,27 @@ fn chorded_off_popup_press_lost_release_done_and_reset_keep_capture_clean() -> s
         3,
         PointerFocusEvent::Reset { emit_leave: true },
     );
+    assert!(rig.drain(1).is_empty());
     assert_eq!(
-        rig.drain(1),
-        vec![
-            ptr_btn(rid, 0, PointerButton::Primary, false, 8.0, 9.0),
-            ptr_leave(rid)
-        ]
+        rig.state.seats[&3].input.pressed_buttons,
+        SeatPressedButtons::None
+    );
+
+    rig.send([
+        Cmd::PtrEnter(r, 8.0, 9.0),
+        Cmd::PtrButton(13, BTN_LEFT, true),
+        Cmd::PtrEnter(c, 2.0, 3.0),
+    ]);
+    let _ = rig.drain(1);
+    apply_pointer_focus_event(
+        &mut rig.state,
+        3,
+        PointerFocusEvent::Reset { emit_leave: true },
+    );
+    assert_eq!(rig.drain(1), vec![ptr_leave(cid)]);
+    assert_eq!(
+        rig.state.seats[&3].input.pressed_buttons,
+        SeatPressedButtons::None
     );
 
     // 6. `PopupDestroyed` clears only that popup's capture; `Reset { emit_leave: false }` is silent.
@@ -673,7 +695,8 @@ fn wire_modifiers_sync_before_keys_and_pointer_without_duplicates() -> std::io::
     let _ = rig.drain(1);
     assert!(!rig.state.seats[&3].input.keymap.current_mods().0.shift);
 
-    // 6. Authoritative Shift survives popup focus handoff `root -> child`.
+    // 6. Empty `wl_keyboard.enter.keys` clears stale depressed Shift on handoff `root -> child`,
+    //    while keeping Shift active when `KEY_LEFTSHIFT` is present in `enter.keys`.
     rig.send([Cmd::KbdEnter(r, Vec::new()), Cmd::KbdMods(1 << 0)]);
     let _ = rig.drain(1);
     rig.send([Cmd::KbdEnter(c, Vec::new())]);
@@ -681,13 +704,23 @@ fn wire_modifiers_sync_before_keys_and_pointer_without_duplicates() -> std::io::
     assert_eq!(handoff.len(), 3);
     assert!(matches!(
         handoff[2],
-        WirePopupEvent::KeyboardModifiers { id, mods, .. } if id == cid && mods.shift
+        WirePopupEvent::KeyboardModifiers { id, mods, .. } if id == cid && !mods.shift
+    ));
+    rig.send([Cmd::KbdMods(1 << 0)]);
+    let _ = rig.drain(1);
+    rig.send([Cmd::KbdEnter(r, vec![KEY_LEFTSHIFT])]);
+    let held_handoff = rig.drain(1);
+    assert_eq!(held_handoff.len(), 3);
+    assert!(matches!(
+        held_handoff[2],
+        WirePopupEvent::KeyboardModifiers { id, mods, .. } if id == rid && mods.shift
     ));
     Ok(())
 }
 
 #[test]
-fn wire_dead_key_escape_swallows_cancel_and_pointer_press_resets_compose() -> std::io::Result<()> {
+fn wire_dead_key_escape_cancels_and_dismisses_and_pointer_press_resets_compose()
+-> std::io::Result<()> {
     let Some(km) = SeatKeymap::from_in_memory_for_test(MINIMAL_DEAD_KEYMAP, Some(MINIMAL_COMPOSE))
     else {
         return Ok(());
@@ -702,24 +735,26 @@ fn wire_dead_key_escape_swallows_cancel_and_pointer_press_resets_compose() -> st
         Cmd::KbdKey(2, KEY_ESC, 1),
         Cmd::KbdKey(3, KEY_ESC, 2),
         Cmd::KbdKey(4, KEY_ESC, 0),
-        Cmd::KbdKey(5, KEY_ESC, 1),
+        Cmd::KbdKey(5, KEY_A, 1),
     ]);
-    let logicals: Vec<(u32, Option<Key>)> = rig
+    let logicals: Vec<(u32, Option<Key>, Option<String>)> = rig
         .drain(1)
         .into_iter()
         .filter_map(|e| match e {
-            WirePopupEvent::KeyboardKey(k) => Some((k.serial, k.logical.map(|l| l.key))),
+            WirePopupEvent::KeyboardKey(k) => {
+                Some((k.serial, k.logical.as_ref().map(|l| l.key.clone()), k.text))
+            }
             _ => None,
         })
         .collect();
     assert_eq!(
         logicals,
         vec![
-            (1, None),
-            (2, None),
-            (3, None),
-            (4, None),
-            (5, Some(Key::Escape))
+            (1, None, None),
+            (2, Some(Key::Escape), Some("\x1b".into())),
+            (3, Some(Key::Escape), Some("\x1b".into())),
+            (4, Some(Key::Escape), None),
+            (5, Some(Key::Text("a".into())), Some("a".into())),
         ]
     );
 
@@ -759,5 +794,169 @@ fn wire_dead_key_escape_swallows_cancel_and_pointer_press_resets_compose() -> st
             ),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn destroying_unrelated_popup_preserves_other_seat_compose() -> std::io::Result<()> {
+    let Some((km3, km4)) =
+        SeatKeymap::from_in_memory_for_test(MINIMAL_DEAD_KEYMAP, Some(MINIMAL_COMPOSE)).zip(
+            SeatKeymap::from_in_memory_for_test(MINIMAL_DEAD_KEYMAP, Some(MINIMAL_COMPOSE)),
+        )
+    else {
+        return Ok(());
+    };
+    let mut rig = Rig::new()?;
+    rig.state.seats.get_mut(&3).expect("seat 3").input.keymap = km3;
+    let seat_proxy = rig.state.seats[&3].seat.clone();
+    rig.state.seats.insert(
+        4,
+        SeatEntry {
+            seat: seat_proxy,
+            has_pointer: false,
+            has_keyboard: true,
+            pointer: None,
+            keyboard: None,
+            input: SeatInputState {
+                keymap: km4,
+                ..SeatInputState::default()
+            },
+        },
+    );
+
+    rig.send([Cmd::KbdEnter(rig.root_sid, Vec::new())]);
+    apply_keyboard_focus_event(
+        &mut rig.state,
+        4,
+        KeyboardFocusEvent::EnterPopup { key: rig.child },
+    );
+    let _ = rig.drain(1);
+
+    // Start a dead-key sequence on both seat 3 (`root`) and seat 4 (`child`).
+    rig.send([Cmd::KbdKey(1, KEY_LEFTBRACE, 1)]);
+    assert_eq!(
+        rig.state
+            .seats
+            .get_mut(&4)
+            .expect("seat 4")
+            .input
+            .keymap
+            .translate_key(KEY_LEFTBRACE, true, false)
+            .logical,
+        None
+    );
+    let _ = rig.drain(1);
+
+    // Destroying `child` resets seat 4's focus/compose, leaving seat 3's composition intact.
+    rig.state.clear_focus_for_popup(rig.child);
+    assert_eq!(
+        rig.state.seats[&4].input.keyboard_focus,
+        SeatKeyboardFocus::Outside
+    );
+    assert_eq!(
+        rig.state
+            .seats
+            .get_mut(&4)
+            .expect("seat 4")
+            .input
+            .keymap
+            .translate_key(KEY_A, true, false)
+            .text
+            .as_deref(),
+        Some("a")
+    );
+    rig.send([Cmd::KbdKey(2, KEY_A, 1)]);
+    let composed: Vec<Option<String>> = rig
+        .drain(1)
+        .into_iter()
+        .filter_map(|e| match e {
+            WirePopupEvent::KeyboardKey(k) if k.serial == 2 => Some(k.text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(composed, vec![Some("á".into())]);
+
+    // Destroying `root` resets seat 3's composition once its own focused popup is destroyed.
+    rig.send([Cmd::KbdKey(3, KEY_LEFTBRACE, 1)]);
+    let _ = rig.drain(1);
+    rig.state.clear_focus_for_popup(rig.root);
+    assert_eq!(
+        rig.state.seats[&3].input.keyboard_focus,
+        SeatKeyboardFocus::Outside
+    );
+    assert_eq!(
+        rig.state
+            .seats
+            .get_mut(&3)
+            .expect("seat 3")
+            .input
+            .keymap
+            .translate_key(KEY_A, true, false)
+            .text
+            .as_deref(),
+        Some("a")
+    );
+
+    // Grab-routed focus also resets only when the routed popup itself is destroyed.
+    apply_keyboard_focus_event(
+        &mut rig.state,
+        4,
+        KeyboardFocusEvent::EnterNonPopup {
+            surface: 99,
+            routed: Some(rig.root),
+        },
+    );
+    let _ = rig
+        .state
+        .seats
+        .get_mut(&4)
+        .expect("seat 4")
+        .input
+        .keymap
+        .translate_key(KEY_LEFTBRACE, true, false);
+    apply_keyboard_focus_event(
+        &mut rig.state,
+        4,
+        KeyboardFocusEvent::PopupDestroyed(rig.child),
+    );
+    assert_eq!(
+        rig.state
+            .seats
+            .get_mut(&4)
+            .expect("seat 4")
+            .input
+            .keymap
+            .translate_key(KEY_A, true, false)
+            .text
+            .as_deref(),
+        Some("á")
+    );
+    let _ = rig
+        .state
+        .seats
+        .get_mut(&4)
+        .expect("seat 4")
+        .input
+        .keymap
+        .translate_key(KEY_LEFTBRACE, true, false);
+    apply_keyboard_focus_event(
+        &mut rig.state,
+        4,
+        KeyboardFocusEvent::PopupDestroyed(rig.root),
+    );
+    assert_eq!(
+        rig.state
+            .seats
+            .get_mut(&4)
+            .expect("seat 4")
+            .input
+            .keymap
+            .translate_key(KEY_A, true, false)
+            .text
+            .as_deref(),
+        Some("a")
+    );
+
+    rig.state.seats.remove(&4);
     Ok(())
 }
