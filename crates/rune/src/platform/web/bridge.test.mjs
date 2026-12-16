@@ -12792,3 +12792,143 @@ test('syncA11y patch.fl and focusA11y f.fl localize hidden input fallback labels
         bridge.destroy(h);
     }
 });
+
+test('touch telemetry normalizes negative iOS pointerId, handles iOS 18.2 zeroed coalesced samples, and keeps outer non-positive timeStamp as NaN', () => {
+    const { win, canvas, h } = setup();
+    const origPerf = globalThis.performance;
+    let perfNow = 1000;
+    Object.defineProperty(globalThis, 'performance', { value: { now: () => perfNow }, configurable: true });
+    const out = new Float64Array(10);
+    const rawNeg = -1680392814;
+    const normNeg = rawNeg >>> 0; // 2614574482
+    const PHASE_DOWN = 1;
+    const PHASE_MOVE = 2;
+    const PHASE_UP = 3;
+    try {
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: rawNeg, pressure: 0.5, timeStamp: 200 });
+        win.dispatchEvent({
+            type: 'pointermove',
+            target: canvas,
+            pointerType: 'touch',
+            pointerId: rawNeg,
+            button: -1,
+            timeStamp: 230,
+            getCoalescedEvents: () => [
+                { pointerId: 0, timeStamp: 0, pressure: 0.6 },
+                { pointerId: 0, timeStamp: 215, pressure: 0.7 },
+                { pointerId: rawNeg, timeStamp: -1, pressure: 0.8 },
+            ],
+        });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 260 });
+
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_DOWN), 200);
+        assert.equal(out[1], normNeg);
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_MOVE), 230, 'coalesced timeStamp === 0 falls back to outer');
+        assert.equal(out[1], normNeg, 'coalesced pointerId === 0 falls back to outer');
+        assert.equal(out[2], 0.6);
+        assert.equal(bridge.takeTouchTelemetry(h, rawNeg, out, PHASE_MOVE), 215, 'raw signed lookup matches and keeps positive coalesced timeStamp');
+        assert.equal(out[1], normNeg);
+        assert.equal(out[2], 0.7);
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_MOVE), 230, 'coalesced negative timeStamp falls back to outer');
+        assert.equal(out[1], normNeg);
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_UP), 260);
+        assert.equal(out[1], normNeg);
+        assert.ok(Number.isNaN(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_UP)));
+
+        // Outer events with timeStamp 0 or negative still yield NaN.
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 0 });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: -5 });
+        assert.ok(Number.isNaN(bridge.takeTouchTimestamp(h, normNeg)));
+        assert.ok(Number.isNaN(bridge.takeTouchTimestamp(h, normNeg)));
+    } finally {
+        Object.defineProperty(globalThis, 'performance', { value: origPerf, configurable: true });
+        bridge.destroy(h);
+    }
+});
+
+test('document contextmenu normalizes negative active pointerId while keeping sentinel -1 fallback unless -1 is active', () => {
+    const { doc, win, canvas, events, h } = setup();
+    const rawNeg = -1680392814;
+    const normNeg = rawNeg >>> 0;
+    const normMinusOne = (-1) >>> 0;
+    try {
+        // 1. Active positive touch 11: legacy sentinel pointerId -1 or 0 falls back to 11.
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: 11, timeStamp: 100 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: -1, button: -1, preventDefault() {} });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: 0, button: -1, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'touch_hold', id: 11 }, { kind: 'touch_hold', id: 11 }]);
+
+        // 2. When -1 itself is an active second touch, pointerId -1 emits (-1 >>> 0).
+        events.length = 0;
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: -1, timeStamp: 110 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: -1, button: -1, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'touch_hold', id: normMinusOne }]);
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: -1, timeStamp: 120 });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: 11, timeStamp: 130 });
+
+        // 3. Active negative touch (-1680392814): emits normalized u32 for both matching and sentinel contextmenu, and clears on pointerup.
+        events.length = 0;
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 200 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: rawNeg, button: -1, preventDefault() {} });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: -1, button: -1, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'touch_hold', id: normNeg }, { kind: 'touch_hold', id: normNeg }]);
+
+        events.length = 0;
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 300 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: rawNeg, button: -1, preventDefault() {} });
+        assert.deepEqual(events, []);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('forwardPointerToCanvas preserves src.timeStamp when forwarding touches from a11y links', () => {
+    const { canvas, h } = setup();
+    const origPE = globalThis.PointerEvent;
+    const forwarded = [];
+    canvas.addEventListener('pointerdown', e => forwarded.push(e));
+    canvas.addEventListener('pointerup', e => forwarded.push(e));
+    class StubPointerEvent {
+        constructor(type, init) {
+            Object.assign(this, { type, defaultPrevented: false }, init);
+        }
+        get timeStamp() { return 99999; }
+        preventDefault() { this.defaultPrevented = true; }
+    }
+    Object.defineProperty(globalThis, 'PointerEvent', { value: StubPointerEvent, configurable: true, writable: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([{
+            k: 'text', p: '#0/docs', r: [20, 20, 120, 30], t: 'Docs',
+            u: [{ t: 'Docs', h: 'https://example.com', p: '#0/docs', i: 0 }],
+        }]));
+        const link = h.a11y.querySelectorAll('a[href]')[0];
+        h.a11y.dispatchEvent({
+            type: 'pointerdown',
+            target: link,
+            pointerType: 'touch',
+            pointerId: -1680392814,
+            clientX: 40,
+            clientY: 30,
+            timeStamp: 1234.5,
+            preventDefault() {},
+        });
+        h.a11y.dispatchEvent({
+            type: 'pointerup',
+            target: link,
+            pointerType: 'touch',
+            pointerId: -1680392814,
+            clientX: 40,
+            clientY: 30,
+            timeStamp: 1289.25,
+            preventDefault() {},
+        });
+        assert.equal(forwarded.length, 2);
+        assert.equal(forwarded[0].timeStamp, 1234.5);
+        assert.equal(forwarded[0].pointerId, -1680392814);
+        assert.equal(forwarded[1].timeStamp, 1289.25);
+    } finally {
+        if (origPE === undefined) delete globalThis.PointerEvent;
+        else Object.defineProperty(globalThis, 'PointerEvent', { value: origPE, configurable: true, writable: true });
+        bridge.destroy(h);
+    }
+});

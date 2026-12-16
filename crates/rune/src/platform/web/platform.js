@@ -1435,6 +1435,8 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
         ['outline', 'none'],
         ['user-select', 'none'],
         ['-webkit-user-select', 'none'],
+        ['-webkit-touch-callout', 'none'],
+        ['-webkit-tap-highlight-color', 'transparent'],
     ];
     for (const [name, value] of props) style.setProperty(name, value);
     if (fitHeight || !Number.isFinite(specHeight) || specHeight <= 0) return;

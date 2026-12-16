@@ -1135,6 +1135,8 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
+        assert.equal(props.get('-webkit-touch-callout'), 'none');
+        assert.equal(props.get('-webkit-tap-highlight-color'), 'transparent');
         assert.equal(canvas.getBoundingClientRect().height, 560);
         assert.equal(attributes.has('width'), false, 'probe must not leave width attribute behind');
         assert.equal(attributes.has('height'), false, 'probe must not leave height attribute behind');

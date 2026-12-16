@@ -15,6 +15,8 @@ const GESTURE_PHASE_BEGAN = 0;
 const GESTURE_PHASE_CHANGED = 1;
 const GESTURE_PHASE_ENDED = 2;
 const GESTURE_INACTIVITY_MS = 1500;
+// Zero-extends signed 32-bit DOM PointerEvent.pointerId (matching Rust `raw as u32 as u64`).
+const normalizePointerId = (rawId) => (typeof rawId === 'number' && Number.isFinite(rawId) ? (rawId >>> 0) : Number.NaN);
 // Matches `KeyPlatform::from_browser_platform` (`crates/rune-edit/src/keys.rs`): prefers
 // `navigator.userAgentData.platform` (skipping empty or case-insensitive "unknown"), falling back
 // to `navigator.platform`.
@@ -669,8 +671,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const writePointerTelemetry = (buf, off, item, fallback) => {
         const pt = item.pointerType || fallback.pointerType || 'mouse';
         const kind = pt === 'touch' ? 1 : pt === 'pen' ? 2 : 0;
-        const rawId = typeof item.pointerId === 'number' ? item.pointerId : fallback.pointerId;
-        const id = typeof rawId === 'number' && Number.isFinite(rawId) && rawId >= 0 ? rawId : 0;
+        const hasItemId = typeof item.pointerId === 'number' && Number.isFinite(item.pointerId);
+        const hasFallbackId = typeof fallback.pointerId === 'number' && Number.isFinite(fallback.pointerId);
+        const rawId = hasItemId && !(item !== fallback && item.pointerId === 0 && hasFallbackId) ? item.pointerId : fallback.pointerId;
+        const normId = normalizePointerId(rawId);
+        const id = Number.isFinite(normId) ? normId : 0;
         if (kind === 0) {
             buf[off] = 0;
             buf[off + 1] = id;
@@ -723,8 +728,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const base = slot * TOUCH_SAMPLE_STRIDE;
         const ring = h.touchRing;
         writePointerTelemetry(ring, base, item, fallback);
-        ring[base + 10] = typeof fallback.pointerId === 'number' ? fallback.pointerId : Number.NaN;
-        ring[base + 11] = typeof item.timeStamp === 'number' ? item.timeStamp : Number.NaN;
+        ring[base + 10] = normalizePointerId(fallback.pointerId);
+        const rawTs = item !== fallback && !(item.timeStamp > 0) ? fallback.timeStamp : item.timeStamp;
+        ring[base + 11] = typeof rawTs === 'number' ? rawTs : Number.NaN;
         ring[base + 12] = phase;
     };
     const recordTouchTimestamp = (phase, event) => {
@@ -935,12 +941,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (ownsTarget(event.target) && event.button === 1 && h.autoscroll) {
             h.middleDownInAutoscroll = true;
         }
-        if (event.pointerType === 'touch' && typeof event.pointerId === 'number') {
-            h.activeTouchIds.add(event.pointerId);
+        const touchPid = event.pointerType === 'touch' ? normalizePointerId(event.pointerId) : Number.NaN;
+        if (Number.isFinite(touchPid)) {
+            h.activeTouchIds.add(touchPid);
             stepGesture({ kind: 'touch_down' });
         }
-        if (event.target === canvas && event.pointerType === 'touch' && h.activeTouchId === null) {
-            h.activeTouchId = event.pointerId;
+        if (event.target === canvas && Number.isFinite(touchPid) && h.activeTouchId === null) {
+            h.activeTouchId = touchPid;
         }
         recordTouchTimestamp(TOUCH_PHASE_DOWN, event);
     }, { capture: true, passive: true });
@@ -1084,9 +1091,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (event.target !== canvas) forwardPointerToCanvas(h, event.type, event);
         }
         const hadActivePointer = typeof pid === 'number' && h.activePointerIds.delete(pid);
-        if (event.pointerType === 'touch' && typeof pid === 'number') {
-            h.activeTouchIds.delete(pid);
-            if (pid === h.activeTouchId) h.activeTouchId = null;
+        const touchPid = event.pointerType === 'touch' ? normalizePointerId(pid) : Number.NaN;
+        if (Number.isFinite(touchPid)) {
+            h.activeTouchIds.delete(touchPid);
+            if (touchPid === h.activeTouchId) h.activeTouchId = null;
         }
         // Fallback if a page listener stops propagation before window bubble phase runs;
         // tagged with this press's generation and cancelled on bubblePointerEnd or a new press.
@@ -2324,7 +2332,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             && (event.pointerType === 'touch' || event.pointerType === undefined || event.pointerType === '');
         if (touchOrigin) {
             event.preventDefault();
-            const id = typeof event.pointerId === 'number' && event.pointerId > 0 ? event.pointerId : h.activeTouchId;
+            const rawId = event.pointerId;
+            const evId = normalizePointerId(rawId);
+            const useEventId = Number.isFinite(evId) && ((rawId !== 0 && rawId !== -1) || h.activeTouchIds.has(evId));
+            const id = useEventId ? evId : normalizePointerId(h.activeTouchId);
             send({ kind: 'touch_hold', id });
             return;
         }
@@ -4100,6 +4111,9 @@ function forwardPointerToCanvas(h, type, src) {
     const forwarded = typeof PointerEvent === 'function'
         ? new PointerEvent(type, init)
         : Object.assign({ type, timeStamp: src.timeStamp ?? performance.now(), defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
+    if (typeof src.timeStamp === 'number' && Number.isFinite(src.timeStamp) && forwarded.timeStamp !== src.timeStamp) {
+        Object.defineProperty(forwarded, 'timeStamp', { value: src.timeStamp });
+    }
     const ox = init.clientX - r.left;
     const oy = init.clientY - r.top;
     if (forwarded.offsetX !== ox || forwarded.offsetY !== oy) {
@@ -5417,6 +5431,7 @@ export function takeTouchTimestamp(h, id, phase = TOUCH_PHASE_ANY) {
 // steal a subsequent contact's samples when `pointerId` is reused), draining only stale `move`
 // samples belonging to the same contact.
 export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
+    const wantId = normalizePointerId(id);
     const len = h.touchLen;
     const ring = h.touchRing;
     const head = h.touchHead;
@@ -5425,7 +5440,7 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
     let match = -1;
     for (let k = 0; k < len; k++) {
         const base = ((head + k) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
-        if (ring[base + 10] !== id) continue;
+        if (ring[base + 10] !== wantId) continue;
         const entryPhase = ring[base + 12];
         if (wantPhase === TOUCH_PHASE_ANY || entryPhase === wantPhase) {
             match = k;
@@ -5447,7 +5462,7 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
             let stopDrain = false;
             for (let read = 0; read < len; read++) {
                 const src = ((head + read) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
-                const sameId = ring[src + 10] === id;
+                const sameId = ring[src + 10] === wantId;
                 const entryPhase = ring[src + 12];
                 if (sameId && !stopDrain) {
                     if (entryPhase === TOUCH_PHASE_MOVE) continue;
@@ -5477,7 +5492,7 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
         for (let read = 0; read < len; read++) {
             const src = ((head + read) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
             const drop = read === match
-                || (read < match && ring[src + 10] === id && ring[src + 12] === TOUCH_PHASE_MOVE);
+                || (read < match && ring[src + 10] === wantId && ring[src + 12] === TOUCH_PHASE_MOVE);
             if (drop) continue;
             if (write !== read) {
                 const dst = ((head + write) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;

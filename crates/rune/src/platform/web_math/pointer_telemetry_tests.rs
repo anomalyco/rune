@@ -252,3 +252,41 @@ fn web_gesture_dispatches_incremental_scale_and_rotation_phases_and_suppresses_c
     assert!(!web_wheel_suppressed_by_gesture(ctrl_alt, true));
     assert!(!web_wheel_suppressed_by_gesture(Mods::default(), true));
 }
+
+#[test]
+fn web_pointer_id_normalization_is_bijective_and_round_trips_through_f64() {
+    use std::collections::HashSet;
+
+    let cases: [(i32, u64); 6] = [
+        (i32::MIN, 0x8000_0000),
+        (-1_680_392_814, 2_614_574_482),
+        (-1, u64::from(u32::MAX)),
+        (0, 0),
+        (1, 1),
+        (i32::MAX, 0x7FFF_FFFF),
+    ];
+    let mut seen_u64 = HashSet::new();
+    let mut seen_bits = HashSet::new();
+    for (raw, expected) in cases {
+        let id = normalize_web_pointer_id_i32(raw);
+        assert_eq!(id, expected, "raw i32 {raw} should zero-extend via u32");
+        assert!(id <= u64::from(u32::MAX), "normalized id must not sign-extend");
+        assert!(seen_u64.insert(id), "duplicate normalized id for {raw}");
+
+        let encoded = encode_web_touch_lookup_id(id);
+        assert!(encoded.is_finite() && encoded.fract() == 0.0);
+        assert_eq!(encoded as u64, id);
+        assert_eq!((encoded as u32) as i32, raw);
+        assert!(seen_bits.insert(encoded.to_bits()), "duplicate f64 lookup id for {raw}");
+
+        // Sign-extended legacy u64 values map to the exact same unsigned 32-bit lookup key.
+        assert_eq!(encode_web_touch_lookup_id(raw as u64).to_bits(), encoded.to_bits());
+
+        let tel = decode_web_pointer_telemetry(
+            &[KIND_TOUCH, encoded, 0.5, 0.0, 0.0, 0.0, f64::NAN, f64::NAN, f64::NAN, 0.0],
+            1.0,
+        )
+        .expect("decoded touch telemetry");
+        assert_eq!(tel.id, id);
+    }
+}
