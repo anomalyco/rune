@@ -151,7 +151,10 @@ impl RuntimeCore {
         if boxes.is_empty() {
             return None;
         }
-        boxes.sort_unstable_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
+        rune_core::sort::small_sort_unstable_by(&mut boxes, |a, b| {
+            (rune_core::sort::f32_sort_key(a.1[1]), a.0)
+                < (rune_core::sort::f32_sort_key(b.1[1]), b.0)
+        });
         let bands = selection::selectable::group_bands(&boxes);
         if let Some(j) = selection::selectable::pick_band_text(&boxes, &bands, None, x, y) {
             let offset = self.hit_offset_at(j, x, y)?;

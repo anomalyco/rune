@@ -1,0 +1,1 @@
+- Replace 9 non-test slice sort call sites across `crates/rune/src/runtime/` leaf modules (`elements/text_hit`, `frame/mount`, `interaction`, `key_index`, `layout_seed`, `pick`, `text_fill`, `virtual_items`) with shared `rune_core::sort` helpers to eliminate per-closure `ipnsort` monomorphizations without changing ordering semantics.

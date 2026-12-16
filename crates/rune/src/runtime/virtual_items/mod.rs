@@ -1,7 +1,6 @@
 //! Runtime state for [`El::virtual_items`](crate::El::virtual_items): owned in a single
 //! `virtual_items` field on [`crate::runtime::commit::CommitState`].
 
-use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -102,12 +101,11 @@ pub(crate) struct VirtualItemsState {
 }
 
 #[inline]
-fn priority_cmp(a: f32, b: f32) -> Ordering {
-    match (a.is_finite(), b.is_finite()) {
-        (true, true) => a.total_cmp(&b),
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (false, false) => Ordering::Equal,
+fn priority_key(v: f32) -> u64 {
+    if v.is_finite() {
+        u64::from(rune_core::sort::f32_sort_key(v))
+    } else {
+        u64::MAX
     }
 }
 
@@ -247,13 +245,12 @@ impl ItemContainer {
                 .cloned()
                 .collect();
             if self.source.mount_budget().is_some() && entering.len() > 1 {
-                let mut scored: Vec<(f32, usize, ItemKey)> = entering
+                let mut scored: Vec<(u64, ItemKey)> = entering
                     .into_iter()
-                    .enumerate()
-                    .map(|(idx, k)| (self.source.mount_priority(k.as_str()), idx, k))
+                    .map(|k| (priority_key(self.source.mount_priority(k.as_str())), k))
                     .collect();
-                scored.sort_unstable_by(|a, b| priority_cmp(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
-                entering = scored.into_iter().map(|(_, _, k)| k).collect();
+                rune_core::sort::sort_by_u64_key_stable(&mut scored, |s| s.0);
+                entering = scored.into_iter().map(|(_, k)| k).collect();
             }
             (keys, set, entering)
         } else {

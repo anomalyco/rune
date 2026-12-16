@@ -348,7 +348,9 @@ impl RuntimeCore {
                     *slot = pos as u32;
                 }
             }
-            found.sort_unstable_by_key(|&j| std::cmp::Reverse(rank.get(j).copied().unwrap_or(0)));
+            rune_core::sort::small_sort_unstable_by(&mut found, |&a, &b| {
+                rank.get(b).copied().unwrap_or(0) < rank.get(a).copied().unwrap_or(0)
+            });
             rank.clear();
             if rank.capacity() > 16_384 && rank.capacity() > n_nodes.saturating_mul(4) {
                 rank.shrink_to(n_nodes.saturating_mul(2).max(256));

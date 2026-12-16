@@ -72,7 +72,7 @@ impl RuntimeCore {
             .map(|(k, r)| (k.clone(), *r))
             .collect();
         if rects.is_empty() { return None; }
-        rects.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        rune_core::sort::small_sort_unstable_by(&mut rects, |a, b| a.0 < b.0);
         Some(LayoutSeed { viewport: [self.viewport.0, self.viewport.1], scale: self.env.scale, zoom: self.host.zoom(), rects })
     }
 

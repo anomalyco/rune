@@ -50,7 +50,7 @@ impl types::TreeState {
             }
         }
         let mut top: Vec<usize> = (0..n).filter(|&i| count[i] > 0 && self.nodes[i].key.is_some() && (inner[i] as f64) < 0.9 * count[i] as f64).collect();
-        top.sort_unstable_by(|&a, &b| count[b].cmp(&count[a]).then_with(|| a.cmp(&b)));
+        rune_core::sort::small_sort_unstable_by(&mut top, |&a, &b| (count[b], a) < (count[a], b));
         top.truncate(3);
         top.into_iter().map(|i| (label(&self.nodes[i].path), count[i])).collect()
     }

@@ -469,7 +469,12 @@ impl RuntimeCore {
         }
 
         if candidates.len() > 1 {
-            candidates.sort_unstable_by_key(|&(i, _, _, tier)| (tier, Some(i) != focused, i));
+            rune_core::sort::small_sort_unstable_by(
+                &mut candidates,
+                |&(ia, _, _, ta), &(ib, _, _, tb)| {
+                    (ta, Some(ia) != focused, ia) < (tb, Some(ib) != focused, ib)
+                },
+            );
             if bounded {
                 let cursor = self.paint.text_fill_cursor;
                 let split = candidates.partition_point(|&(_, _, _, tier)| tier == 0);
@@ -545,7 +550,9 @@ impl RuntimeCore {
         let mut evicted_any = false;
         let mut evict_worked = false;
         if !evict_candidates.is_empty() {
-            evict_candidates.sort_unstable_by_key(|&(i, _)| (Some(i) != focused, i));
+            rune_core::sort::small_sort_unstable_by(&mut evict_candidates, |&(ia, _), &(ib, _)| {
+                (Some(ia) != focused, ia) < (Some(ib) != focused, ib)
+            });
             for &(i, rows) in &evict_candidates {
                 let rem_budget = if let Some(start) = started {
                     let elapsed = start.elapsed();
