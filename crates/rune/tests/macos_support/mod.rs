@@ -3,8 +3,8 @@
 
 use std::process::Command;
 use std::time::Duration;
-use objc2::{class, msg_send, rc::Retained, runtime::{AnyObject, Bool}};
-use objc2_foundation::{NSArray, NSPoint, NSString};
+use rune_objc::foundation::NSArray;
+use rune_objc::{AnyObject, BOOL, NSPoint, NSString, Retained, class, from_objc_bool, msg_send};
 use rune::AppHandle;
 
 pub const CUA_DRIVER: &str = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver";
@@ -72,11 +72,14 @@ pub fn drag_pasteboard() -> (Option<String>, Option<String>) {
     // SAFETY: invoked on the AppKit main thread (`on_main`); reads standard drag pasteboard types.
     unsafe {
         let name = NSString::from_str("Apple CFPasteboard drag");
-        let board: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithName: &*name];
-        let url: Option<Retained<NSString>> = msg_send![board, stringForType: &*NSString::from_str("public.file-url")];
-        let names: Option<Retained<NSArray<NSString>>> =
-            msg_send![board, propertyListForType: &*NSString::from_str("NSFilenamesPboardType")];
-        (url.map(|u| u.to_string()), names.and_then(|n| n.iter().next().map(|s| s.to_string())))
+        let board: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithName: name.as_objc_ptr()];
+        let url_raw: *const AnyObject = msg_send![board, stringForType: NSString::from_str("public.file-url").as_objc_ptr()];
+        let url = NSString::retain_ptr(url_raw).map(|u| u.to_string());
+        let names_raw: *mut NSArray =
+            msg_send![board, propertyListForType: NSString::from_str("NSFilenamesPboardType").as_objc_ptr()];
+        let names = Retained::retain_raw(names_raw)
+            .and_then(|n| n.object_at_index(0).map(|s| NSString::read_ptr(s.as_ptr())));
+        (url, names)
     }
 }
 
@@ -84,8 +87,8 @@ pub fn app_active() -> bool {
     // SAFETY: invoked on the AppKit main thread (`on_main`); queries `NSApplication.isActive`.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        let active: Bool = msg_send![app, isActive];
-        active.as_bool()
+        let active: BOOL = msg_send![app, isActive];
+        from_objc_bool(active)
     }
 }
 
@@ -110,8 +113,8 @@ pub fn activate_helper(handle: &AppHandle<()>, pid: i32) {
             unsafe {
                 let app: *mut AnyObject = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
                 !app.is_null() && {
-                    let done: Bool = msg_send![app, isFinishedLaunching];
-                    done.as_bool()
+                    let done: BOOL = msg_send![app, isFinishedLaunching];
+                    from_objc_bool(done)
                 }
             }
         })
@@ -121,7 +124,7 @@ pub fn activate_helper(handle: &AppHandle<()>, pid: i32) {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
             // NSApplicationActivateIgnoringOtherApps
-            let _: Bool = msg_send![app, activateWithOptions: 1usize << 1];
+            let _: BOOL = msg_send![app, activateWithOptions: 1usize << 1];
         }
     });
     let helper_front = || on_main(handle, move || frontmost_pid() == pid);

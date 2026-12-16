@@ -15,8 +15,8 @@ mod mac {
     use std::process::Command;
     use std::sync::Mutex;
     use std::time::Duration;
-    use objc2::{class, msg_send, rc::Retained, runtime::{AnyObject, Bool}};
-    use objc2_foundation::{NSArray, NSPoint, NSSize};
+    use rune_objc::foundation::NSArray;
+    use rune_objc::{AnyObject, BOOL, NSPoint, NSSize, Retained, class, from_objc_bool, msg_send};
     use rune::*;
     use crate::macos_support::{activate_helper, app_active, frontmost_pid, on_main, wait, warp};
 
@@ -43,11 +43,12 @@ mod mac {
         // SAFETY: invoked on the AppKit main thread (`on_main`); queries live `NSWindow` properties.
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let windows: Retained<NSArray<AnyObject>> = msg_send![app, windows];
-            windows.iter().find(|w| { let n: isize = msg_send![&**w, windowNumber]; n == number as isize }).map(|w| {
-                let key: Bool = msg_send![&*w, isKeyWindow];
-                let ignores: Bool = msg_send![&*w, ignoresMouseEvents];
-                (key.as_bool(), ignores.as_bool())
+            let windows_raw: *mut NSArray = msg_send![app, windows];
+            let windows = Retained::retain_raw(windows_raw).expect("NSApplication.windows returned NULL");
+            windows.to_vec().into_iter().find(|w| { let n: isize = msg_send![w, windowNumber]; n == number as isize }).map(|w| {
+                let key: BOOL = msg_send![&w, isKeyWindow];
+                let ignores: BOOL = msg_send![&w, ignoresMouseEvents];
+                (from_objc_bool(key), from_objc_bool(ignores))
             })
         }
     }
@@ -140,11 +141,12 @@ mod mac {
         // SAFETY: invoked on the AppKit main thread (`on_main`); queries live `NSWindow` properties.
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let windows: Retained<NSArray<AnyObject>> = msg_send![app, windows];
-            windows.iter().any(|w| {
-                let n: isize = msg_send![&*w, windowNumber];
-                let visible: Bool = msg_send![&*w, isVisible];
-                n == number as isize && visible.as_bool()
+            let windows_raw: *mut NSArray = msg_send![app, windows];
+            let windows = Retained::retain_raw(windows_raw).expect("NSApplication.windows returned NULL");
+            windows.to_vec().into_iter().any(|w| {
+                let n: isize = msg_send![&w, windowNumber];
+                let visible: BOOL = msg_send![&w, isVisible];
+                n == number as isize && from_objc_bool(visible)
             })
         }
     }

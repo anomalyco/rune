@@ -19,30 +19,35 @@ fn items(enabled: bool, checked: bool) -> Vec<MenuItem<State>> {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn native_status() {
-    use objc2::{MainThreadMarker, msg_send, sel};
-    use objc2_app_kit::{NSApplication, NSMenu};
-    // SAFETY: Invoked through AppHandle::update on the app thread; menus are retained.
+    use rune_objc::app_kit::{NSApplication, NSMenu};
+    use rune_objc::foundation::NSThread;
+    use rune_objc::{BOOL, Retained, from_objc_bool, msg_send, sel};
+    assert!(NSThread::is_main_thread(), "must run on the main thread");
+    // SAFETY: Invoked through AppHandle::update on the main app thread; returned menus are retained.
     unsafe {
-        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-        let root = app.mainMenu().unwrap();
-        let menu = root.itemAtIndex(0).unwrap().submenu().unwrap();
-        let titles: Vec<_> = (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).map(|i| i.title().to_string()).collect();
+        let app = NSApplication::shared_application();
+        let root = app.main_menu().unwrap();
+        let menu = root.item_at_index(0).unwrap().submenu().unwrap();
+        let titles: Vec<_> = (0..menu.number_of_items()).filter_map(|i| menu.item_at_index(i)).map(|i| i.title().to_string()).collect();
         assert!(titles.iter().any(|t| t.starts_with("Quit ")), "default Quit missing: {titles:?}");
         assert!(titles.iter().any(|t| t.starts_with("Hide ")), "default Hide missing");
-        let quick = (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).find(|i| i.title().to_string() == "Open Quick Panel");
+        let quick = (0..menu.number_of_items()).filter_map(|i| menu.item_at_index(i)).find(|i| i.title().to_string() == "Open Quick Panel");
         if let Some(item) = quick {
-            println!("NATIVE enabled={} checked={}", item.isEnabled(), item.state() == 1);
+            let enabled: BOOL = msg_send![&item, isEnabled];
+            println!("NATIVE enabled={} checked={}", from_objc_bool(enabled), item.state() == 1);
         } else { println!("NATIVE cleared"); }
-        if let Some(tools) = (0..root.numberOfItems()).filter_map(|i| root.itemAtIndex(i)).find(|i| i.title().to_string() == "Rune Tools").and_then(|i| i.submenu()) {
-            let items: Vec<_> = (0..tools.numberOfItems()).filter_map(|i| tools.itemAtIndex(i)).collect();
-            let separators: Vec<_> = items.iter().enumerate().filter(|(_, i)| i.isSeparatorItem()).map(|(n, _)| n).collect();
+        if let Some(tools) = (0..root.number_of_items()).filter_map(|i| root.item_at_index(i)).find(|i| i.title().to_string() == "Rune Tools").and_then(|i| i.submenu()) {
+            let items: Vec<_> = (0..tools.number_of_items()).filter_map(|i| tools.item_at_index(i)).collect();
+            let separators: Vec<_> = items.iter().enumerate().filter(|(_, i)| i.is_separator_item()).map(|(n, _)| n).collect();
             println!("NAMED items={} separators={separators:?}", items.len());
         }
-        let delegate: *mut objc2::runtime::AnyObject = msg_send![&*app, delegate];
-        let responds: bool = msg_send![delegate, respondsToSelector: sel!(applicationDockMenu:)];
-        assert!(responds);
-        let dock: Option<objc2::rc::Retained<NSMenu>> = msg_send![delegate, applicationDockMenu: &*app];
-        println!("DOCK items={}", dock.map_or(0, |m| m.numberOfItems()));
+        let delegate = app.delegate();
+        let delegate_ptr = delegate.as_ref().map_or(std::ptr::null_mut(), Retained::as_ptr);
+        let responds: BOOL = msg_send![delegate_ptr, respondsToSelector: sel!(applicationDockMenu:)];
+        assert!(from_objc_bool(responds));
+        let dock_raw: *mut NSMenu = msg_send![delegate_ptr, applicationDockMenu: app.as_ptr()];
+        let dock = Retained::retain_raw(dock_raw);
+        println!("DOCK items={}", dock.map_or(0, |m| m.number_of_items()));
         println!("DEFAULTS preserved");
     }
 }

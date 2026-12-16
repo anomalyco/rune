@@ -29,26 +29,32 @@ fn app(name: &'static str) -> App<State> {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn inspect(s: &State) -> serde_json::Value {
-    use objc2::{class, msg_send, runtime::AnyObject};
     use raw_window_handle::RawWindowHandle;
+    use rune_objc::app_kit::NSApplication;
+    use rune_objc::foundation::NSThread;
+    use rune_objc::{AnyObject, BOOL, NSRect, class, from_objc_bool, msg_send};
     let native = s.native.as_ref().and_then(|h| h.with_raw_handle(|raw| {
         let RawWindowHandle::AppKit(raw) = raw.as_raw() else { return serde_json::Value::Null };
-        // SAFETY: update closure runs on the event thread, the WindowHandle holds the view.
+        assert!(NSThread::is_main_thread(), "must run on the main thread");
+        // SAFETY: update closure runs on the main event thread, the WindowHandle holds the view.
         unsafe {
             let view = raw.ns_view.as_ptr().cast::<AnyObject>();
             let window: *mut AnyObject = msg_send![view, window];
-            let key: bool = msg_send![window, isKeyWindow];
-            let visible: bool = msg_send![window, isVisible];
+            let key: BOOL = msg_send![window, isKeyWindow];
+            let key = from_objc_bool(key);
+            let visible: BOOL = msg_send![window, isVisible];
+            let visible = from_objc_bool(visible);
             let alpha: f64 = msg_send![window, alphaValue];
-            let ignores_mouse: bool = msg_send![window, ignoresMouseEvents];
+            let ignores_mouse: BOOL = msg_send![window, ignoresMouseEvents];
+            let ignores_mouse = from_objc_bool(ignores_mouse);
             let style: usize = msg_send![window, styleMask];
             let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
             let frontmost: *mut AnyObject = msg_send![workspace, frontmostApplication];
             let frontmost_pid: i32 = msg_send![frontmost, processIdentifier];
-            let frame: objc2_foundation::NSRect = msg_send![window, frame];
-            let app = objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
+            let frame: NSRect = msg_send![window, frame];
+            let app = NSApplication::shared_application();
             serde_json::json!({"key":key,"visible":visible,"alpha":alpha,"ignores_mouse":ignores_mouse,
-                "ready":s.native.as_ref().unwrap().is_ready(),"style":style,"active":app.isActive(),
+                "ready":s.native.as_ref().unwrap().is_ready(),"style":style,"active":app.is_active(),
                 "frontmost_pid":frontmost_pid,"number":s.native.as_ref().unwrap().window_number(),
                 "frame":[frame.origin.x,frame.origin.y,frame.size.width,frame.size.height]})
         }

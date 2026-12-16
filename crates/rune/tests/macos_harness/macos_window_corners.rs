@@ -10,8 +10,8 @@ pub fn main() { mac::main() }
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
-    use objc2::{msg_send, sel};
+    use rune_objc::quartz_core::kCACornerCurveContinuous;
+    use rune_objc::{AnyObject, BOOL, Class, Imp, Method, Sel, class, from_objc_bool, msg_send, sel};
     use rune::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Mutex, OnceLock};
@@ -23,24 +23,29 @@ mod mac {
     static ORIGINAL: OnceLock<usize> = OnceLock::new();
     static WINDOW: OnceLock<WindowHandle> = OnceLock::new();
 
-    #[link(name = "QuartzCore", kind = "framework")]
+    #[link(name = "objc", kind = "dylib")]
     unsafe extern "C" {
-        static kCACornerCurveContinuous: &'static AnyObject;
+        fn class_getInstanceMethod(cls: *const Class, sel: Sel) -> *mut Method;
+        fn method_setImplementation(method: *mut Method, imp: Imp) -> Imp;
     }
 
-    unsafe extern "C" fn counted(this: *mut AnyObject, sel: Sel) {
+    unsafe extern "C-unwind" fn counted(this: *mut AnyObject, sel: Sel) {
         INVALIDATIONS.fetch_add(1, Ordering::SeqCst);
         // SAFETY: the original -[NSWindow invalidateShadow] implementation.
-        let original: unsafe extern "C" fn(*mut AnyObject, Sel) = unsafe { std::mem::transmute(*ORIGINAL.get().unwrap()) };
+        let original: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) = unsafe { std::mem::transmute(*ORIGINAL.get().unwrap()) };
         // SAFETY: forwards the exact `this` and `sel` received by the swizzled `invalidateShadow` IMP.
         unsafe { original(this, sel) }
     }
 
     /// Counts every `invalidateShadow` on any window that doesn't override it.
     fn count_invalidations() {
-        let method = AnyClass::get(c"NSWindow").and_then(|c| c.instance_method(sel!(invalidateShadow))).expect("NSWindow.invalidateShadow");
-        // SAFETY: the replacement has the method's signature and calls through to the original.
-        let original = unsafe { method.set_implementation(std::mem::transmute::<unsafe extern "C" fn(*mut AnyObject, Sel), Imp>(counted)) };
+        // SAFETY: `NSWindow` is loaded and `counted` matches `void (*)(id, SEL)` for `-[NSWindow invalidateShadow]`.
+        let original = unsafe {
+            let method = class_getInstanceMethod(class!(NSWindow), sel!(invalidateShadow));
+            assert!(!method.is_null(), "NSWindow.invalidateShadow");
+            let imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(counted);
+            method_setImplementation(method, imp)
+        };
         ORIGINAL.set(original as usize).ok();
     }
 
@@ -78,10 +83,10 @@ mod mac {
                 let layer: *mut AnyObject = msg_send![view, layer];
                 let window: *mut AnyObject = msg_send![view, window];
                 let curve: *mut AnyObject = msg_send![layer, cornerCurve];
-                let continuous: Bool = msg_send![curve, isEqualToString: kCACornerCurveContinuous];
-                let masks: Bool = msg_send![layer, masksToBounds];
-                let shadow: Bool = msg_send![window, hasShadow];
-                Readback { radius: msg_send![layer, cornerRadius], continuous: continuous.as_bool(), masks: masks.as_bool(), shadow: shadow.as_bool() }
+                let continuous: BOOL = msg_send![curve, isEqualToString: kCACornerCurveContinuous];
+                let masks: BOOL = msg_send![layer, masksToBounds];
+                let shadow: BOOL = msg_send![window, hasShadow];
+                Readback { radius: msg_send![layer, cornerRadius], continuous: from_objc_bool(continuous), masks: from_objc_bool(masks), shadow: from_objc_bool(shadow) }
             }
         }).expect("window handle")
     }

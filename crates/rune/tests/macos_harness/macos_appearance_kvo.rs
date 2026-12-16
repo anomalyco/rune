@@ -9,18 +9,13 @@ pub fn main() { mac::main() }
 #[cfg(target_os = "macos")]
 mod mac {
     use std::{process::Command, sync::atomic::{AtomicBool, Ordering}, time::Duration};
-    use objc2::{class, msg_send, runtime::AnyObject};
-    use objc2_foundation::{NSString, ns_string};
+    use rune_objc::foundation::{NSKeyValueChangeNewKey, NSKeyValueChangeOldKey};
+    use rune_objc::runtime::{class_getName, object_getClass};
+    use rune_objc::{AnyObject, NSString, class, msg_send};
     use rune_window::{application::ApplicationHandler, event::WindowEvent, event_loop::{ActiveEventLoop, ControlFlow, EventLoop}, window::{Theme, Window, WindowId}};
     use rune_window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     const CASE: &str = "RUNE_APPEARANCE_CASE";
-
-    #[link(name = "Foundation", kind = "framework")]
-    unsafe extern "C" {
-        static NSKeyValueChangeOldKey: *mut AnyObject;
-        static NSKeyValueChangeNewKey: *mut AnyObject;
-    }
 
     pub fn main() {
         if std::env::var_os(CASE).is_some() {
@@ -58,7 +53,7 @@ mod mac {
     fn appearance(name: &str) -> *mut AnyObject {
         let name = NSString::from_str(name);
         // SAFETY: `NSAppearance +appearanceNamed:` is called on the main thread with a live `NSString`.
-        unsafe { msg_send![class!(NSAppearance), appearanceNamed: &*name] }
+        unsafe { msg_send![class!(NSAppearance), appearanceNamed: name.as_objc_ptr()] }
     }
 
     fn null() -> *mut AnyObject {
@@ -74,8 +69,8 @@ mod mac {
             let change: *mut AnyObject = msg_send![class!(NSMutableDictionary), dictionary];
             let _: () = msg_send![change, setObject: old, forKey: NSKeyValueChangeOldKey];
             let _: () = msg_send![change, setObject: new, forKey: NSKeyValueChangeNewKey];
-            let key: &AnyObject = ns_string!("effectiveAppearance");
-            let _: () = msg_send![delegate, observeValueForKeyPath: key, ofObject: window, change: change, context: std::ptr::null_mut::<std::ffi::c_void>()];
+            let key = NSString::from_str("effectiveAppearance");
+            let _: () = msg_send![delegate, observeValueForKeyPath: key.as_objc_ptr(), ofObject: window, change: change, context: std::ptr::null_mut::<std::ffi::c_void>()];
         }
     }
 
@@ -161,8 +156,8 @@ mod mac {
                 let window: *mut AnyObject = msg_send![windows, objectAtIndex: i];
                 let delegate: *mut AnyObject = msg_send![window, delegate];
                 // The real isa, which KVO subclasses at runtime.
-                let class = (*window).class().name().to_string_lossy().into_owned();
-                let winit = !delegate.is_null() && (*delegate).class().name() == c"RuneWindowDelegate";
+                let class = std::ffi::CStr::from_ptr(class_getName(object_getClass(window))).to_string_lossy().into_owned();
+                let winit = !delegate.is_null() && std::ffi::CStr::from_ptr(class_getName(object_getClass(delegate))) == c"RuneWindowDelegate";
                 for _ in 0..50 {
                     toggle_style_mask(window, 2);
                     if winit {

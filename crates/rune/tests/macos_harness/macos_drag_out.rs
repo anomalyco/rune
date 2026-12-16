@@ -13,8 +13,8 @@ pub fn main() { mac::main() }
 mod mac {
     use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
     use std::time::Duration;
-    use objc2::{class, msg_send, rc::Retained, runtime::{AnyObject, Bool}};
-    use objc2_foundation::{NSArray, NSPoint, NSRect};
+    use rune_objc::foundation::NSArray;
+    use rune_objc::{AnyObject, BOOL, NO, NSPoint, NSRect, Retained, class, from_objc_bool, msg_send};
     use rune::*;
     use crate::macos_support::{can_post_events, drag_pasteboard, on_main, release_real_button, wait};
 
@@ -36,17 +36,18 @@ mod mac {
         // and posts synthetic `NSEvent`s to `NSApplication`.
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let windows: Retained<NSArray<AnyObject>> = msg_send![app, windows];
-            let window = windows.iter().find(|w| { let v: Bool = msg_send![&**w, isVisible]; v.as_bool() }).expect("a visible window");
-            let number: isize = msg_send![&*window, windowNumber];
-            let content: NSRect = msg_send![&*window, contentLayoutRect];
+            let windows_raw: *mut NSArray = msg_send![app, windows];
+            let windows = Retained::retain_raw(windows_raw).expect("NSApplication.windows returned NULL");
+            let window = windows.to_vec().into_iter().find(|w| { let v: BOOL = msg_send![w, isVisible]; from_objc_bool(v) }).expect("a visible window");
+            let number: isize = msg_send![&window, windowNumber];
+            let content: NSRect = msg_send![&window, contentLayoutRect];
             let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
             let now: f64 = msg_send![info, systemUptime];
             for &(kind, x, y) in events {
                 let at = NSPoint::new(content.origin.x + x, content.origin.y + content.size.height - y);
                 let event: *mut AnyObject = msg_send![class!(NSEvent), mouseEventWithType: kind, location: at, modifierFlags: 0usize,
                     timestamp: now, windowNumber: number, context: std::ptr::null_mut::<AnyObject>(), eventNumber: 0isize, clickCount: 1isize, pressure: 1.0f32];
-                let _: () = msg_send![app, postEvent: event, atStart: Bool::NO];
+                let _: () = msg_send![app, postEvent: event, atStart: NO];
             }
         }
     }

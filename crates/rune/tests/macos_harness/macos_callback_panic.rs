@@ -13,10 +13,9 @@ mod mac {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use block2::{Block, RcBlock};
-    use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
-    use objc2_app_kit::{NSApplication, NSEventMask};
-    use objc2_foundation::{NSDate, NSString};
+    use rune_objc::app_kit::{NSApplication, NSEventMask};
+    use rune_objc::foundation::{NSDate, NSThread};
+    use rune_objc::{AnyObject, NSString, RcBlock};
     use rune::{App, AppSpec, Cx, El, RunOptions, Tx, el};
     use rune_window::application::ApplicationHandler;
     use rune_window::event::WindowEvent;
@@ -32,7 +31,7 @@ mod mac {
         fn CFRunLoopGetMain() -> *mut c_void;
         fn CFRunLoopCopyCurrentMode(rl: *mut c_void) -> *const c_void;
         fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source_handled: u8) -> i32;
-        fn CFRunLoopPerformBlock(rl: *mut c_void, mode: *const c_void, block: &Block<dyn Fn()>);
+        fn CFRunLoopPerformBlock(rl: *mut c_void, mode: *const c_void, block: *const c_void);
         fn CFRunLoopWakeUp(rl: *mut c_void);
         fn CFRelease(cf: *const c_void);
     }
@@ -63,7 +62,7 @@ mod mac {
             if mode.is_null() {
                 return None;
             }
-            let s = (&*(mode as *const NSString)).to_string();
+            let s = NSString::read_ptr(mode.cast::<AnyObject>());
             CFRelease(mode);
             Some(s)
         }
@@ -276,7 +275,7 @@ mod mac {
             // winit's event_handler is ready when the tracking loop runs.
             let outer = RcBlock::new(move || {
                 let tracking = NSString::from_str("NSEventTrackingRunLoopMode");
-                let tracking_ref = (&*tracking as *const NSString).cast::<c_void>();
+                let tracking_ref = tracking.as_ptr().cast::<c_void>();
                 let inner_handle = trigger.clone();
                 let inner = RcBlock::new(move || {
                     inner_handle.update(|_: &mut (), _: &mut Tx| {
@@ -286,7 +285,7 @@ mod mac {
                 // SAFETY: main thread; CoreFoundation run-loop block and bounded 0.4s tracking loop.
                 unsafe {
                     let rl = CFRunLoopGetMain();
-                    CFRunLoopPerformBlock(rl, tracking_ref, &inner);
+                    CFRunLoopPerformBlock(rl, tracking_ref, inner.as_raw());
                     CFRunLoopWakeUp(rl);
                     CFRunLoopRunInMode(tracking_ref, 0.4, 0);
                 }
@@ -294,7 +293,7 @@ mod mac {
             // SAFETY: main thread; kCFRunLoopDefaultMode is valid for process lifetime.
             unsafe {
                 let rl = CFRunLoopGetMain();
-                CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, &outer);
+                CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, outer.as_raw());
                 CFRunLoopWakeUp(rl);
             }
         });
@@ -318,30 +317,29 @@ mod mac {
                 let proxy = self.proxy.clone();
                 let outer = RcBlock::new(move || {
                     let tracking = NSString::from_str("NSEventTrackingRunLoopMode");
-                    let tracking_ref = (&*tracking as *const NSString).cast::<c_void>();
+                    let tracking_ref = tracking.as_ptr().cast::<c_void>();
                     let p1 = proxy.clone();
                     let b1 = RcBlock::new(move || { p1.send_event(Wake).ok(); });
+                    assert!(NSThread::is_main_thread(), "must run on the main thread");
                     // SAFETY: main thread; bounded 0.5s live-resize-shaped tracking call.
                     unsafe {
                         let rl = CFRunLoopGetMain();
-                        CFRunLoopPerformBlock(rl, tracking_ref, &b1);
+                        CFRunLoopPerformBlock(rl, tracking_ref, b1.as_raw());
                         CFRunLoopWakeUp(rl);
-                        let mtm = MainThreadMarker::new().unwrap();
-                        let app = NSApplication::sharedApplication(mtm);
-                        let until = NSDate::dateWithTimeIntervalSinceNow(0.5);
+                        let app = NSApplication::shared_application();
+                        let until = NSDate::with_time_interval_since_now(0.5);
                         let t0 = rune::time::now();
-                        let ev: *mut AnyObject = msg_send![
-                            &*app,
-                            nextEventMatchingMask: NSEventMask::LeftMouseUp.0,
-                            untilDate: &*until,
-                            inMode: &*tracking,
-                            dequeue: true
-                        ];
+                        let ev = app.next_event_matching_mask(
+                            NSEventMask::LeftMouseUp,
+                            Some(&until),
+                            &tracking,
+                            true,
+                        );
                         let elapsed = t0.elapsed();
                         println!(
                             "PROBE nextEventMatchingMask(LeftMouseUp, 0.5s, NSEventTrackingRunLoopMode) saw_tracking={} ev_null={} elapsed={:?}",
                             SAW_TRACKING.load(Ordering::SeqCst),
-                            ev.is_null(),
+                            ev.is_none(),
                             elapsed
                         );
                         assert!(SAW_TRACKING.load(Ordering::SeqCst), "user_event must have fired inside NSEventTrackingRunLoopMode");
@@ -354,7 +352,7 @@ mod mac {
                 // SAFETY: main thread; kCFRunLoopDefaultMode is valid for process lifetime.
                 unsafe {
                     let rl = CFRunLoopGetMain();
-                    CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, &outer);
+                    CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, outer.as_raw());
                     CFRunLoopWakeUp(rl);
                 }
             }

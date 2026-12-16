@@ -12,8 +12,7 @@ mod mac {
     use std::process::Command;
     use std::sync::Mutex;
     use std::time::Duration;
-    use objc2::{class, msg_send, runtime::AnyObject};
-    use objc2_foundation::NSString;
+    use rune_objc::{AnyObject, NSString, class, msg_send};
     use rune::*;
     use crate::macos_support::{activate_helper, app_active, frontmost_pid, on_main, wait};
 
@@ -30,8 +29,8 @@ mod mac {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let window: *mut AnyObject = msg_send![app, keyWindow];
             if window.is_null() { return None }
-            let title: *mut NSString = msg_send![window, title];
-            (!title.is_null()).then(|| (*title).to_string())
+            let title: *const AnyObject = msg_send![window, title];
+            (!title.is_null()).then(|| NSString::read_ptr(title))
         }
     }
 

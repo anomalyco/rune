@@ -20,13 +20,21 @@ fn main() { mac::run(); }
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-    use objc2::{msg_send, sel};
     use rune::*;
+    use rune_objc::foundation::{NSNotification, NSNotificationCenter};
+    use rune_objc::runtime::{class_getName, object_getClass};
+    use rune_objc::{
+        AnyObject, BOOL, CGPoint, CGRect, CGSize, Class, ClassBuilder, Imp, NO, NSString, RcBlock,
+        Retained, Sel, YES, autoreleasepool, class, from_objc_bool, lookup_class, msg_send,
+        msg_send_super, sel,
+    };
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn object_setClass(obj: *mut AnyObject, cls: *const Class) -> *const Class;
+    }
 
     #[derive(Default)]
     struct State { n: u32 }
@@ -66,36 +74,43 @@ mod mac {
     }
 
     static LOG: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
-    static LAYER_BASE: OnceLock<&'static AnyClass> = OnceLock::new();
+    static LAYER_BASE: OnceLock<&'static Class> = OnceLock::new();
     /// The window's frame in screen points, kept on the main thread for the thread posting events.
     static FRAME: Mutex<[f64; 4]> = Mutex::new([0.0; 4]);
     static FAILED: Mutex<bool> = Mutex::new(false);
 
     fn log(ev: Ev) { LOG.lock().unwrap().push(ev); }
 
-    unsafe extern "C-unwind" fn next_drawable(this: &AnyObject, _: Sel) -> *mut AnyObject {
+    unsafe extern "C-unwind" fn next_drawable(this: *mut AnyObject, _: Sel) -> *mut AnyObject {
         // SAFETY: CAMetalLayer property reads and its own nextDrawable, on the main thread.
         unsafe {
             let size: CGSize = msg_send![this, drawableSize];
-            let sync: Bool = msg_send![this, presentsWithTransaction];
+            let sync: BOOL = msg_send![this, presentsWithTransaction];
             let start = rune::time::now();
-            let drawable: *mut AnyObject = msg_send![super(this, *LAYER_BASE.get().unwrap()), nextDrawable];
-            log(Ev::Acquire { at: rune::time::now(), px: (size.width, size.height), sync: sync.as_bool(), wait: start.elapsed() });
+            let base: *const Class = *LAYER_BASE.get().unwrap();
+            let drawable: *mut AnyObject = msg_send_super![this, base, nextDrawable];
+            log(Ev::Acquire { at: rune::time::now(), px: (size.width, size.height), sync: from_objc_bool(sync), wait: start.elapsed() });
             drawable
         }
     }
 
     /// Makes the layer an instance of a subclass of its class that logs each `nextDrawable`.
     fn hook_layer(layer: &AnyObject) {
-        let class = layer.class();
-        let name = std::ffi::CString::new(format!("LiveResizeProbe_{}", class.name().to_str().unwrap())).unwrap();
-        let mut builder = ClassBuilder::new(&name, class).expect("a fresh probe class");
-        // SAFETY: the signature matches -[CAMetalLayer nextDrawable].
-        unsafe { builder.add_method(sel!(nextDrawable), next_drawable as unsafe extern "C-unwind" fn(_, _) -> _) };
+        // SAFETY: `layer` is a live Objective-C object; `object_getClass` returns its registered class.
+        let base_cls: &'static Class = unsafe { &*object_getClass(layer) };
+        // SAFETY: `base_cls` is a registered Objective-C class with a static NUL-terminated name.
+        let base_name = unsafe { std::ffi::CStr::from_ptr(class_getName(base_cls)) }.to_str().unwrap();
+        let name = std::ffi::CString::new(format!("LiveResizeProbe_{base_name}")).unwrap();
+        let mut builder = ClassBuilder::new(base_cls, &name).expect("a fresh probe class");
+        // SAFETY: the signature matches `id (*)(id, SEL)` (`@@:`) for `-[CAMetalLayer nextDrawable]`.
+        unsafe {
+            let imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject, Imp>(next_drawable);
+            assert!(builder.add_method(sel!(nextDrawable), imp, c"@@:"));
+        }
         let probe = builder.register();
-        LAYER_BASE.set(class).unwrap();
+        assert!(LAYER_BASE.set(base_cls).is_ok());
         // SAFETY: the subclass adds no ivars, so the instance layout is unchanged.
-        unsafe { AnyObject::set_class(layer, probe) };
+        unsafe { let _ = object_setClass(std::ptr::from_ref(layer).cast_mut(), probe); }
     }
 
     fn store_frame(window: &AnyObject) {
@@ -107,61 +122,64 @@ mod mac {
     /// Logs each change of the content view's frame. winit observes the same notification, and
     /// observers run in the order they were added, so Rune has handled the change by then.
     fn watch_resizes(window: &AnyObject, view: &AnyObject) {
-        let (w, v) = (window as *const AnyObject as usize, view as *const AnyObject as usize);
-        let block = block2::RcBlock::new(move |_: *mut AnyObject| {
+        let (w, v) = (std::ptr::from_ref(window) as usize, std::ptr::from_ref(view) as usize);
+        let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
             // SAFETY: the window and its view outlive the run; reads on the main thread.
             unsafe {
                 let (window, view) = (&*(w as *const AnyObject), &*(v as *const AnyObject));
                 let frame: CGRect = msg_send![view, frame];
                 let scale: f64 = msg_send![window, backingScaleFactor];
-                let live: Bool = msg_send![window, inLiveResize];
-                log(Ev::Resized { at: rune::time::now(), px: (frame.size.width * scale, frame.size.height * scale), live: live.as_bool() });
+                let live: BOOL = msg_send![window, inLiveResize];
+                log(Ev::Resized { at: rune::time::now(), px: (frame.size.width * scale, frame.size.height * scale), live: from_objc_bool(live) });
                 store_frame(window);
             }
         });
-        // SAFETY: main thread; the center copies the block and the token lives for the run.
-        unsafe {
-            let center: Retained<AnyObject> = msg_send![AnyClass::get(c"NSNotificationCenter").unwrap(), defaultCenter];
-            let name = objc2_foundation::NSString::from_str("NSViewFrameDidChangeNotification");
-            let token: Option<Retained<AnyObject>> = msg_send![&*center, addObserverForName: &*name,
-                object: view, queue: std::ptr::null::<AnyObject>(), usingBlock: &*block];
-            std::mem::forget(token);
-        }
+        let center = NSNotificationCenter::default_center();
+        let name = NSString::from_str("NSViewFrameDidChangeNotification");
+        let token = autoreleasepool(|| {
+            // SAFETY: main thread; the center copies the block and the retained token lives for the run.
+            unsafe { center.add_observer_for_name(Some(&name), Some(view), None, &block) }
+        });
+        std::mem::forget(token);
     }
 
     fn check(name: &str, ok: bool, detail: impl std::fmt::Display) {
         if ok { println!("PASS {name}"); } else { println!("FAIL {name}: {detail}"); *FAILED.lock().unwrap() = true; }
     }
 
-    fn class_name(o: &AnyObject) -> String { o.class().name().to_string_lossy().into_owned() }
+    fn class_name(o: &AnyObject) -> String {
+        // SAFETY: `o` is a live Objective-C object; `class_getName` returns a static NUL-terminated name.
+        unsafe { std::ffi::CStr::from_ptr(class_getName(object_getClass(o))).to_string_lossy().into_owned() }
+    }
 
     fn metal_layer(layer: &AnyObject) -> Option<Retained<AnyObject>> {
-        // SAFETY: CALayer reads on the main thread.
+        // SAFETY: CALayer reads on the main thread; returned objects are `+0` and retained before returning.
         unsafe {
-            if class_name(layer).contains("MetalLayer") { return Retained::retain(layer as *const AnyObject as *mut AnyObject); }
-            let subs: Option<Retained<AnyObject>> = msg_send![layer, sublayers];
-            let subs = subs?;
-            let count: usize = msg_send![&*subs, count];
-            (0..count).find_map(|i| { let s: Retained<AnyObject> = msg_send![&*subs, objectAtIndex: i]; metal_layer(&s) })
+            if class_name(layer).contains("MetalLayer") { return Retained::retain_raw(std::ptr::from_ref(layer).cast_mut()); }
+            let subs: *mut AnyObject = msg_send![layer, sublayers];
+            if subs.is_null() { return None; }
+            let count: usize = msg_send![subs, count];
+            (0..count).find_map(|i| { let s: *mut AnyObject = msg_send![subs, objectAtIndex: i]; metal_layer(&*s) })
         }
     }
 
     /// Rune's window, its content view and its Metal layer.
     fn window() -> Option<(Retained<AnyObject>, Retained<AnyObject>, Retained<AnyObject>)> {
-        // SAFETY: AppKit reads on the main thread.
+        // SAFETY: AppKit reads on the main thread; `w` and `view` are `+0` and retained before returning.
         unsafe {
-            let app: Retained<AnyObject> = msg_send![AnyClass::get(c"NSApplication")?, sharedApplication];
-            let windows: Retained<AnyObject> = msg_send![&*app, windows];
-            let count: usize = msg_send![&*windows, count];
+            let app: *mut AnyObject = msg_send![lookup_class(c"NSApplication")?, sharedApplication];
+            let windows: *mut AnyObject = msg_send![app, windows];
+            let count: usize = msg_send![windows, count];
             (0..count).find_map(|i| {
-                let w: Retained<AnyObject> = msg_send![&*windows, objectAtIndex: i];
-                let visible: Bool = msg_send![&*w, isVisible];
-                if !visible.as_bool() { return None; }
-                let view: Retained<AnyObject> = msg_send![&*w, contentView];
-                let layer: Option<Retained<AnyObject>> = msg_send![&*view, layer];
-                let layer = layer?;
-                let layer = metal_layer(&layer)?;
-                Some((w, view, layer))
+                let w: *mut AnyObject = msg_send![windows, objectAtIndex: i];
+                let visible: BOOL = msg_send![w, isVisible];
+                if !from_objc_bool(visible) { return None; }
+                let view: *mut AnyObject = msg_send![w, contentView];
+                if view.is_null() { return None; }
+                let layer: *mut AnyObject = msg_send![view, layer];
+                if layer.is_null() { return None; }
+                let layer = metal_layer(&*layer)?;
+                Some((Retained::retain_raw(w)?, Retained::retain_raw(view)?, layer))
             })
         }
     }
@@ -172,18 +190,19 @@ mod mac {
 
     /// Posts a left mouse event at `at`, in the window's coordinates, to the app's queue.
     fn post(kind: usize, at: CGPoint, window_number: isize) {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // SAFETY: NSEvent and NSApplication class methods; postEvent:atStart: may be called
-            // from any thread.
+            // from any thread and retains the autoreleased event.
             unsafe {
-                let info: Retained<AnyObject> = msg_send![AnyClass::get(c"NSProcessInfo").unwrap(), processInfo];
-                let now: f64 = msg_send![&*info, systemUptime];
-                let event: Option<Retained<AnyObject>> = msg_send![AnyClass::get(c"NSEvent").unwrap(),
+                let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+                let now: f64 = msg_send![info, systemUptime];
+                let event: *mut AnyObject = msg_send![class!(NSEvent),
                     mouseEventWithType: kind, location: at, modifierFlags: 0usize, timestamp: now,
                     windowNumber: window_number, context: std::ptr::null_mut::<AnyObject>(), eventNumber: 0isize,
                     clickCount: 1isize, pressure: if kind == UP { 0.0f32 } else { 1.0f32 }];
-                let app: Retained<AnyObject> = msg_send![AnyClass::get(c"NSApplication").unwrap(), sharedApplication];
-                let _: () = msg_send![&*app, postEvent: &*event.unwrap(), atStart: false];
+                assert!(!event.is_null());
+                let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                let _: () = msg_send![app, postEvent: event, atStart: NO];
             }
         });
     }
@@ -287,19 +306,20 @@ mod mac {
                 let (window, view, layer) = window().expect("Rune's window and its Metal layer");
                 // SAFETY: CALayer and NSWindow reads and calls on the main thread.
                 unsafe {
-                    let gravity: Retained<AnyObject> = msg_send![&*layer, contentsGravity];
-                    let gravity: *const std::ffi::c_char = msg_send![&*gravity, UTF8String];
+                    let gravity: *mut AnyObject = msg_send![&layer, contentsGravity];
+                    let gravity: *const std::ffi::c_char = msg_send![gravity, UTF8String];
                     let gravity = std::ffi::CStr::from_ptr(gravity).to_string_lossy().into_owned();
-                    let flipped: Bool = msg_send![&*layer, contentsAreFlipped];
-                    let scale: f64 = msg_send![&*layer, contentsScale];
-                    let backing: f64 = msg_send![&*window, backingScaleFactor];
-                    let want = if flipped.as_bool() { "bottomLeft" } else { "topLeft" };
-                    check("late frames stay at the window's top left", gravity == want, format!("contentsGravity {gravity}, contents flipped: {}", flipped.as_bool()));
+                    let flipped: BOOL = msg_send![&layer, contentsAreFlipped];
+                    let flipped = from_objc_bool(flipped);
+                    let scale: f64 = msg_send![&layer, contentsScale];
+                    let backing: f64 = msg_send![&window, backingScaleFactor];
+                    let want = if flipped { "bottomLeft" } else { "topLeft" };
+                    check("late frames stay at the window's top left", gravity == want, format!("contentsGravity {gravity}, contents flipped: {flipped}"));
                     check("the layer's scale is the window's", scale == backing, format!("{scale} vs {backing}"));
-                    let number: isize = msg_send![&*window, windowNumber];
-                    let app: Retained<AnyObject> = msg_send![AnyClass::get(c"NSApplication").unwrap(), sharedApplication];
-                    let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
-                    let _: () = msg_send![&*window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+                    let number: isize = msg_send![&window, windowNumber];
+                    let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                    let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+                    let _: () = msg_send![&window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
                     store_frame(&window);
                     hook_layer(&layer);
                     watch_resizes(&window, &view);
@@ -326,8 +346,9 @@ mod mac {
             on_main(&handle, |s, _| {
                 let (_, _, layer) = window().expect("Rune's window and its Metal layer");
                 // SAFETY: `layer` is a live `CAMetalLayer` queried on the AppKit main thread.
-                let sync: Bool = unsafe { msg_send![&*layer, presentsWithTransaction] };
-                check("ending the drag clears presentsWithTransaction while idle", !sync.as_bool(), format!("presentsWithTransaction: {}", sync.as_bool()));
+                let sync: BOOL = unsafe { msg_send![&layer, presentsWithTransaction] };
+                let sync = from_objc_bool(sync);
+                check("ending the drag clears presentsWithTransaction while idle", !sync, format!("presentsWithTransaction: {sync}"));
                 s.n += 1;
             });
             std::thread::sleep(Duration::from_millis(300));
