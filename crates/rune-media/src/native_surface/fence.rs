@@ -141,7 +141,10 @@ impl MetalFence {
         }
         #[cfg(feature = "metal-backend")]
         {
-            let event = objc2::runtime::ProtocolObject::<dyn objc2_metal::MTLEvent>::from_ref(&*self.event);
+            // SAFETY: `MTLSharedEvent` conforms to `MTLEvent`, and `rune_objc::metal::MTLEvent` is
+            // an align-1 zero-sized opaque `id<MTLEvent>` wrapper over the same pointer.
+            #[allow(unsafe_code)]
+            let event = unsafe { &*std::ptr::from_ref(&*self.event).cast() };
             encoder.wait_for_metal_event(event, self.value);
             true
         }

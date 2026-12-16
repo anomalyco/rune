@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
-use objc2::rc::Retained;
-use objc2_metal::{MTLResource, MTLTexture};
+use rune_objc::Retained;
+use rune_objc::metal::MTLTexture;
 use rune_core::sync::Mutex;
 
 use crate::external_texture::{
@@ -43,7 +43,7 @@ pub(super) struct BoundExternalTexture {
     pub(super) views: Vec<Arc<ViewRaw>>,
     /// Three `MTLTexture` bindings in Naga's `[plane0, plane1, plane2]` order (unused planes
     /// alias `plane0`).
-    pub(super) planes: [Obj<dyn MTLTexture>; 3],
+    pub(super) planes: [Obj<MTLTexture>; 3],
     /// Constant buffer holding `NagaExternalTextureParams`.
     pub(super) params: Arc<Store>,
 }

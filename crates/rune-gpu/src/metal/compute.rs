@@ -7,11 +7,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
 #[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineState, MTLSize};
+use rune_objc::NSString;
+use rune_objc::Retained;
+use rune_objc::metal::{MTLCommandBuffer, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineState, MTLSize};
 use rune_core::sync::Mutex;
 
 
@@ -31,7 +30,7 @@ pub(crate) struct ComputePipeline {
 
 pub(crate) struct ComputeRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
-    pub(super) state: Option<Obj<dyn MTLComputePipelineState>>,
+    pub(super) state: Option<Obj<MTLComputePipelineState>>,
     pub(super) layout: Arc<LayoutRaw>,
     /// The `(binding, array_index)` storage entries whose sizes the shader reads, in order.
     pub(super) sized: Vec<(ResourceBinding, u32)>,
@@ -43,7 +42,7 @@ send_sync!(ComputeRaw);
 
 pub(super) fn open_pass_encoder<T>(
     rec: &Mutex<Rec>, shared: &Shared, keep: Keep, label: Option<&str>, kind: &str, drawable: bool,
-    make: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Option<T>,
+    make: impl FnOnce(&MTLCommandBuffer) -> Option<T>,
 ) -> Option<(T, Keep)> {
     let open = {
         let mut guard = rec.lock();
@@ -162,7 +161,7 @@ impl PassBindings {
 pub(crate) struct MetalComputePass {
     rec: Arc<Mutex<Rec>>,
     /// `None` when timestamp query set was invalid or Metal returned `nil` for the encoder.
-    raw: Option<Obj<dyn MTLComputeCommandEncoder>>,
+    raw: Option<Obj<MTLComputeCommandEncoder>>,
     keep: Keep,
     pipeline: Option<Arc<ComputeRaw>>,
     bindings: PassBindings,
@@ -172,7 +171,7 @@ send_sync!(MetalComputePass);
 super::shader::debug_stub!(ComputePipeline, ComputeRaw, MetalComputePass);
 
 impl MetalComputePass {
-    fn new(rec: Arc<Mutex<Rec>>, raw: Option<Obj<dyn MTLComputeCommandEncoder>>, keep: Keep) -> Self {
+    fn new(rec: Arc<Mutex<Rec>>, raw: Option<Obj<MTLComputeCommandEncoder>>, keep: Keep) -> Self {
         MetalComputePass { rec, raw, keep, pipeline: None, bindings: PassBindings::new(), slots: StageSlots::default() }
     }
 
@@ -198,7 +197,7 @@ impl MetalComputePass {
             return Self::new(rec, None, Keep::default());
         };
         #[cfg(debug_assertions)]
-        raw.setLabel(Some(&NSString::from_str(label.unwrap_or("rune metal compute pass"))));
+        raw.set_label(Some(&NSString::from_str(label.unwrap_or("rune metal compute pass"))));
         Self::new(rec, Some(raw), keep)
     }
 
@@ -244,7 +243,7 @@ impl MetalComputePass {
                         let at = usize::from(base.buffers + b.slot);
                         let addr = Retained::as_ptr(&buffer.raw).cast::<()>().addr();
                         if slots.bind_buffer(at, addr, offset) {
-                            enc.setBuffer_offset_atIndex(Some(&buffer.raw), offset, at);
+                            enc.set_buffer(Some(&buffer.raw), offset, at);
                             keep.retain(buffer);
                         }
                     }
@@ -252,14 +251,14 @@ impl MetalComputePass {
                         let at = usize::from(base.textures + slot);
                         let addr = Retained::as_ptr(texture).cast::<()>().addr();
                         if slots.bind_texture(at, addr) {
-                            enc.setTexture_atIndex(Some(texture), at);
+                            enc.set_texture(Some(texture), at);
                         }
                     }
                     for (slot, sampler) in &binds.samplers {
                         let at = usize::from(base.samplers + slot);
                         let addr = Retained::as_ptr(sampler).cast::<()>().addr();
                         if slots.bind_sampler(at, addr) {
-                            enc.setSamplerState_atIndex(Some(sampler), at);
+                            enc.set_sampler_state(Some(sampler), at);
                         }
                     }
                 }
@@ -292,10 +291,10 @@ impl MetalComputePass {
             return;
         };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
-        enc.setComputePipelineState(state);
+        enc.set_compute_pipeline_state(state);
         for (index, &size) in next.workgroup_memory.iter().enumerate() {
             // SAFETY: `index` and 16-byte-aligned `size` match the `threadgroup` arguments.
-            unsafe { enc.setThreadgroupMemoryLength_atIndex(size as usize, index) };
+            unsafe { enc.set_threadgroup_memory_length(size as usize, index) };
         }
         self.bindings.on_pipeline_change(relayout, next.layout.immediates);
         self.keep.retain(next);
@@ -316,7 +315,7 @@ impl MetalComputePass {
         if x == 0 || y == 0 || z == 0 || !self.flush() { return }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };
         let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
-        enc.dispatchThreadgroups_threadsPerThreadgroup(groups, pipeline.workgroup);
+        enc.dispatch_threadgroups(groups, pipeline.workgroup);
     }
 
     pub(super) fn dispatch_workgroups_indirect_direct(&mut self, buffer: &MetalBuffer, indirect_offset: crate::types::BufferAddress) {
@@ -336,14 +335,14 @@ impl MetalComputePass {
         if !self.flush() { return }
         let (Some(enc), Some(workgroup)) = (&self.raw, self.pipeline.as_ref().map(|p| p.workgroup)) else { return };
         // SAFETY: `offset` is 4-byte aligned and `offset..offset + 12` fits within `raw.size`.
-        unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(&raw.raw, offset, workgroup) };
+        unsafe { enc.dispatch_threadgroups_indirect(&raw.raw, offset, workgroup) };
         self.keep.push(raw);
     }
 }
 
 impl Drop for MetalComputePass {
     fn drop(&mut self) {
-        if let Some(raw) = &self.raw { raw.endEncoding(); }
+        if let Some(raw) = &self.raw { raw.end_encoding(); }
         recycle_pass_keep(&self.rec, &mut self.keep);
     }
 }

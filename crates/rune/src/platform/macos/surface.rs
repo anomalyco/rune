@@ -6,13 +6,27 @@ use objc2::msg_send;
 use objc2_app_kit::NSWindow;
 use super::ns_window;
 
+/// Bridges `rune_gpu::with_layer` (`&rune_objc::AnyObject`) to `&objc2::runtime::AnyObject`
+/// while `crates/rune` still uses `objc2`.
+pub(crate) fn with_objc_layer<R>(
+    surface: &rune_gpu::Surface<'_>,
+    f: impl FnOnce(&objc2::runtime::AnyObject) -> R,
+) -> Option<R> {
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: `rune_objc::AnyObject` and `objc2::runtime::AnyObject` are both align-1
+        // zero-sized opaque wrappers around `struct objc_object`; the borrow stays within `f`.
+        let objc = unsafe { &*std::ptr::from_ref(layer).cast::<objc2::runtime::AnyObject>() };
+        f(objc)
+    })
+}
+
 /// Presents the surface's drawables inside the current Core Animation transaction, so a
 /// window frame change and the frame drawn for it reach the screen together. Costs a
 /// wait for the GPU to schedule each frame, so it is on only while a frame moves.
 pub(crate) fn present_with_transaction(surface: &rune_gpu::Surface, on: bool) {
     use objc2::runtime::Bool;
     // SAFETY: a live CAMetalLayer, on the main thread, between frames.
-    crate::gpu::with_layer(surface, |layer| unsafe { let _: () = msg_send![layer, setPresentsWithTransaction: Bool::new(on)]; });
+    with_objc_layer(surface, |layer| unsafe { let _: () = msg_send![layer, setPresentsWithTransaction: Bool::new(on)]; });
 }
 
 /// Flushes the current Core Animation transaction immediately after a window's first frame
@@ -162,7 +176,7 @@ pub(crate) fn apply_wide_color_layer(
     color_space: rune_gpu::SurfaceColorSpace,
 ) {
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    crate::gpu::with_layer(surface, |layer| unsafe {
+    with_objc_layer(surface, |layer| unsafe {
         set_wide_color_layer(layer, color_space);
     });
 }
@@ -256,7 +270,7 @@ pub(crate) unsafe fn disable_layer_actions(layer: &objc2::runtime::AnyObject) {
 /// Updates `CAMetalLayer.contentsGravity` on a live surface to match `anchor`.
 pub(crate) fn set_contents_gravity(surface: &rune_gpu::Surface, anchor: crate::ResizeAnchor) {
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    crate::gpu::with_layer(surface, |layer| unsafe {
+    with_objc_layer(surface, |layer| unsafe {
         set_layer_contents_gravity(layer, anchor);
     });
 }
@@ -271,7 +285,7 @@ pub(crate) fn pin_contents(
 ) {
     use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    crate::gpu::with_layer(surface, |layer| unsafe {
+    with_objc_layer(surface, |layer| unsafe {
         set_layer_contents_gravity(layer, anchor);
         disable_layer_actions(layer);
         let _: () = msg_send![layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
@@ -304,7 +318,7 @@ pub(crate) fn set_drawable_size(surface: &rune_gpu::Surface<'_>, width: u32, hei
     use objc2_core_foundation::CGSize;
     let size = CGSize::new(f64::from(width.max(1)), f64::from(height.max(1)));
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    crate::gpu::with_layer(surface, |layer| unsafe {
+    with_objc_layer(surface, |layer| unsafe {
         let _: () = msg_send![layer, setDrawableSize: size];
     });
 }
@@ -316,7 +330,7 @@ pub(crate) fn sync_contents_scale(surface: &rune_gpu::Surface, scale: f32) {
     let scale = f64::from(scale);
     if !(scale.is_finite() && scale > 0.0) { return; }
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-    crate::gpu::with_layer(surface, |layer| unsafe {
+    with_objc_layer(surface, |layer| unsafe {
         let current: f64 = msg_send![layer, contentsScale];
         if (current - scale).abs() > f64::EPSILON {
             let _: () = msg_send![layer, setContentsScale: scale];
@@ -337,7 +351,7 @@ pub(crate) fn window_occluded(window: &winit::window::Window) -> bool {
 /// wgpu-core 30.0.1 never frees, so `acquire` asks this first.
 pub(crate) fn surface_occluded(surface: &rune_gpu::Surface<'_>) -> bool {
     // SAFETY: only reads the layer wgpu presents into, a CALayer, under wgpu's own lock.
-    crate::gpu::with_layer(surface, |layer| unsafe { layer_occluded(layer) }).unwrap_or(false)
+    with_objc_layer(surface, |layer| unsafe { layer_occluded(layer) }).unwrap_or(false)
 }
 
 /// `surface_occluded` for a layer: the same walk as wgpu-hal's `hosting_window`, except that a
@@ -419,7 +433,7 @@ impl PresumeShown {
         use objc2::{ClassType, Message, rc::Retained, runtime::AnyObject};
         // The layer is retained here and the lock released, so wgpu can take it to acquire. Only
         // messages every CALayer answers are sent to it.
-        let layer: Retained<AnyObject> = crate::gpu::with_layer(surface, |layer| layer.retain())?;
+        let layer: Retained<AnyObject> = with_objc_layer(surface, |layer| layer.retain())?;
         // SAFETY: CALayer delegate reads and writes on the main thread (window creation).
         unsafe {
             let previous: Option<Retained<AnyObject>> = msg_send![&*layer, delegate];

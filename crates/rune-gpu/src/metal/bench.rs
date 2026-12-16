@@ -3,7 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use objc2_metal::{MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
+use rune_objc::metal::{MTLClearColor, MTLGPUFamily, MTLLoadAction, MTLOrigin, MTLRegion, MTLRenderPassDescriptor, MTLSize, MTLStorageMode, MTLStoreAction};
 
 use super::*;
 
@@ -33,7 +33,7 @@ pub fn gpu() -> (crate::Device, crate::Queue) {
 #[doc(hidden)]
 pub fn enable_shared_textures(device: &crate::Device) -> bool {
     let shared = super::as_metal_device(device).unwrap().shared.clone();
-    if !shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple1) {
+    if !shared.device.supports_family(MTLGPUFamily::Apple1) {
         return false;
     }
     shared.set_shared_textures(true);
@@ -54,7 +54,7 @@ pub fn shared_textures_enabled(device: &crate::Device) -> bool {
 pub fn default_shared_textures_expected(device: &crate::Device) -> bool {
     let shared = &super::as_metal_device(device).unwrap().shared;
     crate::shared_texture::device_supports_shared_textures(
-        shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple1),
+        shared.device.supports_family(MTLGPUFamily::Apple1),
         &shared.device.name().to_string(),
     )
 }
@@ -86,16 +86,14 @@ pub fn buffers_created(device: &crate::Device) -> u64 {
 
 #[doc(hidden)]
 pub fn texture_is_shared_storage(tex: &crate::Texture) -> bool {
-    use objc2_metal::{MTLResource, MTLStorageMode};
     let raw = &super::as_metal_texture(tex).unwrap().raw;
-    raw.is_shared() && raw.raw.as_ref().is_some_and(|t| t.storageMode() == MTLStorageMode::Shared)
+    raw.is_shared() && raw.raw.as_ref().is_some_and(|t| t.storage_mode() == MTLStorageMode::Shared)
 }
 
 #[doc(hidden)]
 pub fn texture_is_private_storage(tex: &crate::Texture) -> bool {
-    use objc2_metal::{MTLResource, MTLStorageMode};
     let raw = &super::as_metal_texture(tex).unwrap().raw;
-    !raw.is_shared() && raw.raw.as_ref().is_some_and(|t| t.storageMode() == MTLStorageMode::Private)
+    !raw.is_shared() && raw.raw.as_ref().is_some_and(|t| t.storage_mode() == MTLStorageMode::Private)
 }
 
 #[doc(hidden)]
@@ -127,17 +125,16 @@ pub fn texture_active_uses(tex: &crate::Texture) -> usize {
 /// touching `lazy_init`, proving that deferred zeroing overwrites dirty memory.
 #[doc(hidden)]
 pub fn pollute_subresource(tex: &crate::Texture, mip: u32, layer: u32, byte: u8) {
-    use objc2_metal::{MTLOrigin, MTLRegion, MTLSize, MTLTexture};
     let raw = &super::as_metal_texture(tex).unwrap().raw;
     let mtl = raw.raw.as_ref().expect("valid MTLTexture");
     let block = raw.format.block_copy_size(None).expect("uncompressed format") as usize;
     let (w, h) = ((mtl.width() >> mip as usize).max(1), (mtl.height() >> mip as usize).max(1));
     let row = w * block;
     let dirty = vec![byte; row * h];
-    let ptr = std::ptr::NonNull::new(dirty.as_ptr().cast_mut()).expect("non-null slice").cast::<core::ffi::c_void>();
+    let ptr = dirty.as_ptr().cast::<core::ffi::c_void>();
     let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
     // SAFETY: `dirty` holds `w * h * block` bytes matching `region` at `(mip, layer)`.
-    unsafe { mtl.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip as usize, layer as usize, ptr, row, 0); }
+    unsafe { mtl.replace_region(region, mip as usize, layer as usize, ptr, row, 0); }
 }
 
 /// Waits until Metal completes every command buffer submitted so far, without retiring any.
@@ -145,7 +142,7 @@ pub fn pollute_subresource(tex: &crate::Texture, mip: u32, layer: u32, byte: u8)
 pub fn complete_unretired(device: &crate::Device) {
     let shared = &super::as_metal_device(device).unwrap().shared;
     for (_, cb) in shared.pending_cbs() {
-        cb.waitUntilCompleted();
+        cb.wait_until_completed();
     }
 }
 
@@ -194,15 +191,16 @@ pub fn dispatch_overhead() {
     };
     let direct = |writes: usize| {
         shared.pace();
-        let cb = shared.queue.commandBufferWithUnretainedReferences().unwrap();
+        // SAFETY: `_drain` waits for all submitted GPU work before `uniforms` and `target` drop.
+        let cb = unsafe { shared.queue.command_buffer_with_unretained_references() }.unwrap();
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: index 0 always exists.
-        let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-        color.setTexture(Some(&raw_target));
-        color.setLoadAction(MTLLoadAction::Clear);
-        color.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.2, alpha: 0.4 });
-        color.setStoreAction(MTLStoreAction::Store);
-        cb.renderCommandEncoderWithDescriptor(&pass).unwrap().endEncoding();
+        let color = unsafe { pass.color_attachments().object_at_indexed_subscript(0) };
+        color.set_texture(Some(&raw_target));
+        color.set_load_action(MTLLoadAction::Clear);
+        color.set_clear_color(MTLClearColor { red: 0.0, green: 0.0, blue: 0.2, alpha: 0.4 });
+        color.set_store_action(MTLStoreAction::Store);
+        cb.render_command_encoder(&pass).unwrap().end_encoding();
         for _ in 0..writes { raw_uniforms.write(0, bytes); }
         shared.commit(cb);
     };

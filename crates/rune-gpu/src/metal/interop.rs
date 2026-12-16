@@ -3,8 +3,10 @@
 
 #![allow(unsafe_code)]
 
-use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLDevice;
+use rune_objc::AnyObject;
+#[cfg(not(feature = "test-gpu-noop"))]
+use rune_objc::metal::MTLTexture;
+use rune_objc::metal::{MTLDevice, MTLEvent};
 
 use super::{
     EdrMetadata, MetalDevice, Obj, Owner, clear, encode, exports,
@@ -62,7 +64,7 @@ pub(super) fn as_metal_encoder(encoder: &crate::CommandEncoder) -> Option<&encod
 pub(super) fn as_metal_encoder(_encoder: &crate::CommandEncoder) -> Option<&encode::MetalEncoder> { None }
 
 /// The Metal device under `device`, when it's this backend's.
-pub fn raw_device(device: &crate::Device) -> Option<&ProtocolObject<dyn MTLDevice>> {
+pub fn raw_device(device: &crate::Device) -> Option<&MTLDevice> {
     as_metal_device(device).map(|d| &*d.shared.device)
 }
 
@@ -76,14 +78,14 @@ pub fn device_identity(device: &crate::Device) -> Option<usize> {
 /// (`encodeWaitForEvent`): for work another queue, device or API signals. A wait Metal gives up on
 /// fails the command buffer, which loses the device, so wait only for a signal that will come.
 /// False if `encoder` isn't this backend's.
-pub fn wait_for_event(encoder: &mut crate::CommandEncoder, event: &ProtocolObject<dyn objc2_metal::MTLEvent>, value: u64) -> bool {
+pub fn wait_for_event(encoder: &mut crate::CommandEncoder, event: &MTLEvent, value: u64) -> bool {
     as_metal_encoder(encoder).map(|e| e.wait_for_event(event, value)).is_some()
 }
 
 /// Once all of `encoder`'s work has finished, the GPU sets `event` to `value`
 /// (`encodeSignalEvent`, encoded at `finish`): for another queue, device or API to wait on. False
 /// if `encoder` isn't this backend's.
-pub fn signal_event_on_finish(encoder: &mut crate::CommandEncoder, event: &ProtocolObject<dyn objc2_metal::MTLEvent>, value: u64) -> bool {
+pub fn signal_event_on_finish(encoder: &mut crate::CommandEncoder, event: &MTLEvent, value: u64) -> bool {
     as_metal_encoder(encoder).map(|e| e.signal_on_finish(event, value)).is_some()
 }
 
@@ -128,13 +130,13 @@ pub(crate) fn set_texture_purgeable(
 ) -> Option<crate::PurgeableState> {
     let tex = as_metal_texture(texture)?;
     let raw = tex.raw.raw.as_ref()?;
-    let prev = objc2_metal::MTLResource::setPurgeableState(&**raw, state.to_mtl());
+    let prev = raw.set_purgeable_state(state.to_mtl());
     Some(crate::PurgeableState::from_mtl(prev))
 }
 
 /// A texture over `raw`, made on `raw_device`'s device and matching `desc`, which `owner` keeps valid.
 #[cfg(not(feature = "test-gpu-noop"))]
-pub fn texture_from_raw(raw: Obj<dyn objc2_metal::MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner) -> crate::Texture {
+pub fn texture_from_raw(raw: Obj<MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner) -> crate::Texture {
     exports::Texture::new(resource::MetalTexture::from_raw(raw, desc, owner, None))
 }
 
@@ -302,7 +304,7 @@ pub fn is_shared_texture_fence_complete(
     let signaled = tex
         .shared
         .as_ref()
-        .map_or(u64::MAX, |s| objc2_metal::MTLSharedEvent::signaledValue(&*s.event));
+        .map_or(u64::MAX, |s| s.event.signaled_value());
     uses.is_fence_complete(signaled, fence)
 }
 
@@ -558,6 +560,6 @@ pub fn create_compact_wide_color_texture(
 
 /// The CAMetalLayer a surface of this backend presents into.
 #[allow(dead_code)]
-pub(crate) fn layer<'s>(surface: &'s crate::Surface<'_>) -> Option<&'s objc2::runtime::AnyObject> {
-    as_metal_surface(surface).map(|s| -> &objc2::runtime::AnyObject { s.layer() })
+pub(crate) fn layer<'s>(surface: &'s crate::Surface<'_>) -> Option<&'s AnyObject> {
+    as_metal_surface(surface).map(|s| s.layer().as_any_object())
 }

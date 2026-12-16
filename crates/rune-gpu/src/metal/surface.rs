@@ -11,10 +11,9 @@ pub(super) mod raw_layer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2_core_foundation::{CFRetained, CGSize};
-use objc2_core_graphics::CGColorSpace;
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use rune_objc::core_graphics::CGColorSpace;
+use rune_objc::quartz_core::{CAMetalDrawable, CAMetalLayer};
+use rune_objc::{CGSize, CfRef, Retained, autoreleasepool};
 use rune_core::sync::Mutex;
 
 use crate::surface_hdr::{
@@ -50,7 +49,7 @@ struct ConfiguredSurface {
     /// When `configure` explicitly tags the layer (`Srgb`, `DisplayP3`, `Extended*`, `Bt2100*`),
     /// keeps the layer's pre-override `colorspace` (`Some(cs)` or `None` for unmanaged) so a later
     /// `SurfaceColorSpace::Auto` reconfigure restores it instead of leaving an HDR tag behind.
-    overridden_auto_colorspace: Option<Option<Retained<CGColorSpace>>>,
+    overridden_auto_colorspace: Option<Option<CfRef<CGColorSpace>>>,
 }
 
 impl std::fmt::Debug for ConfiguredSurface {
@@ -115,7 +114,7 @@ impl Drop for MetalSurface {
 
 #[derive(Debug)]
 pub(crate) struct MetalOutput {
-    pub(super) drawable: Option<Obj<dyn CAMetalDrawable>>,
+    pub(super) drawable: Option<Obj<CAMetalDrawable>>,
     /// The layer's `presentsWithTransaction` when the drawable was acquired.
     pub(super) transaction: bool,
     pub(super) surface_id: u64,
@@ -139,8 +138,8 @@ impl Drop for MetalOutput {
 send_sync!(MetalSurface, MetalOutput);
 
 enum ResolvedColorSpace {
-    Preserve(Option<Retained<CGColorSpace>>),
-    Tagged(CFRetained<CGColorSpace>),
+    Preserve(Option<CfRef<CGColorSpace>>),
+    Tagged(CfRef<CGColorSpace>),
 }
 
 /// A surface on a CAMetalLayer as given, or on one filling an AppKit or UIKit view (on the main thread).
@@ -267,7 +266,7 @@ impl MetalSurface {
             };
             cfg.max_in_flight = clamped;
         }
-        self.layer.setMaximumDrawableCount(clamped + 1);
+        self.layer.set_maximum_drawable_count(clamped + 1);
         true
     }
 
@@ -426,33 +425,33 @@ impl MetalSurface {
             self.wake_armed.store(false, Ordering::Release);
             self.needs_reconfigure.store(false, Ordering::Release);
 
-            layer.setDevice(Some(&device.shared.device));
-            layer.setPixelFormat(mtl_format);
+            layer.set_device(Some(&device.shared.device));
+            layer.set_pixel_format(mtl_format);
             edr::set_wants_edr(layer, wants_edr);
             if !wants_edr {
                 edr::clear_edr_metadata_if_present(layer);
             }
             match target_space {
-                ResolvedColorSpace::Preserve(saved) => layer.setColorspace(saved.as_deref()),
-                ResolvedColorSpace::Tagged(space) => layer.setColorspace(Some(&space)),
+                ResolvedColorSpace::Preserve(saved) => layer.set_colorspace(saved.as_deref()),
+                ResolvedColorSpace::Tagged(space) => layer.set_colorspace(Some(&space)),
             }
             let has_view_alias = config.view_formats.iter().any(|&vf| vf != config.format);
-            layer.setFramebufferOnly(
+            layer.set_framebuffer_only(
                 config.usage == crate::types::TextureUsages::RENDER_ATTACHMENT && !has_view_alias,
             );
             match config.alpha_mode {
-                crate::types::CompositeAlphaMode::Auto | crate::types::CompositeAlphaMode::Opaque => layer.setOpaque(true),
-                crate::types::CompositeAlphaMode::PreMultiplied | crate::types::CompositeAlphaMode::PostMultiplied => layer.setOpaque(false),
+                crate::types::CompositeAlphaMode::Auto | crate::types::CompositeAlphaMode::Opaque => layer.set_opaque(true),
+                crate::types::CompositeAlphaMode::PreMultiplied | crate::types::CompositeAlphaMode::PostMultiplied => layer.set_opaque(false),
                 _ => {}
             }
-            layer.setMaximumDrawableCount(max_in_flight + 1);
-            layer.setDrawableSize(CGSize::new(f64::from(config.width), f64::from(config.height)));
+            layer.set_maximum_drawable_count(max_in_flight + 1);
+            layer.set_drawable_size(CGSize::new(f64::from(config.width), f64::from(config.height)));
             // Allow `nextDrawable()` to time out cleanly into `SurfaceStatus::Timeout` instead of
             // blocking the AppKit main thread indefinitely if WindowServer holds all drawables.
             #[cfg(target_os = "macos")]
             {
-                layer.setAllowsNextDrawableTimeout(true);
-                layer.setDisplaySyncEnabled(!matches!(config.present_mode, crate::types::PresentMode::Immediate | crate::types::PresentMode::AutoNoVsync));
+                layer.set_allows_next_drawable_timeout(true);
+                layer.set_display_sync_enabled(!matches!(config.present_mode, crate::types::PresentMode::Immediate | crate::types::PresentMode::AutoNoVsync));
             }
             (prev_shared, prev_configured)
         };
@@ -490,7 +489,7 @@ impl MetalSurface {
             drop(layer_guard);
             return none(crate::types::SurfaceStatus::Occluded, shared);
         }
-        let transaction = self.layer.presentsWithTransaction();
+        let transaction = self.layer.presents_with_transaction();
         if off_main && transaction {
             // Never commit a synchronous Core Animation transaction from a leased worker thread.
             drop(layer_guard);
@@ -521,8 +520,8 @@ impl MetalSurface {
                 return none(crate::types::SurfaceStatus::Timeout, Some(shared.clone()));
             }
         }
-        let Some((drawable, raw_texture)) = autoreleasepool(|_| {
-            let drawable = self.layer.nextDrawable()?;
+        let Some((drawable, raw_texture)) = autoreleasepool(|| {
+            let drawable = self.layer.next_drawable()?;
             let texture = drawable.texture();
             Some((drawable, texture))
         }) else {
@@ -538,7 +537,7 @@ impl MetalSurface {
             return none(crate::types::SurfaceStatus::Timeout, shared);
         };
         self.acquired_drawables.fetch_add(1, Ordering::AcqRel);
-        let output_transaction = self.layer.presentsWithTransaction();
+        let output_transaction = self.layer.presents_with_transaction();
         let output = MetalOutput {
             drawable: Some(drawable),
             transaction: output_transaction,

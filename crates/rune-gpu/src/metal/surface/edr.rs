@@ -6,13 +6,14 @@
 use std::ffi::{CStr, c_void};
 use std::sync::LazyLock;
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, NSObjectProtocol};
-use objc2::sel;
-use objc2_core_foundation::{CFRetained, CFString};
-use objc2_core_graphics::CGColorSpace;
-use objc2_foundation::NSData;
-use objc2_quartz_core::{CAEDRMetadata, CAMetalLayer};
+use rune_objc::core_graphics::{
+    CGColorSpace, kCGColorSpaceDisplayP3, kCGColorSpaceExtendedLinearSRGB,
+    kCGColorSpaceExtendedSRGB, kCGColorSpaceSRGB,
+};
+use rune_objc::quartz_core::{CAEDRMetadata, CAMetalLayer};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use rune_objc::lookup_class;
+use rune_objc::{CFData, CFString, CfRef, Retained, autoreleasepool, sel};
 
 use crate::surface_hdr::{CgColorSpaceKey, ColorSpaceSupport, EdrMetadata};
 
@@ -80,162 +81,123 @@ static DYNAMIC_COLOR_SPACES: LazyLock<DynamicColorSpaces> = LazyLock::new(|| {
 
 pub(super) fn color_space_support() -> ColorSpaceSupport {
     let dyn_cs = &*DYNAMIC_COLOR_SPACES;
-    let bt2100_os = objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0);
+    let bt2100_os = super::super::os_at_least((11, 0, 0), (14, 0, 0), (14, 0, 0), (1, 0, 0));
     ColorSpaceSupport {
         bt2100: bt2100_os && dyn_cs.itur_2100_pq.is_some() && dyn_cs.itur_2100_hlg.is_some(),
         extended_display_p3: dyn_cs.extended_display_p3.is_some(),
     }
 }
 
-pub(super) fn resolve_cg_color_space(key: CgColorSpaceKey) -> Option<CFRetained<CGColorSpace>> {
-    let name: &'static CFString = match key {
+pub(super) fn resolve_cg_color_space(key: CgColorSpaceKey) -> Option<CfRef<CGColorSpace>> {
+    let name: *const CFString = match key {
         CgColorSpaceKey::Srgb => {
             // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics static constant.
-            unsafe { objc2_core_graphics::kCGColorSpaceSRGB }
+            unsafe { kCGColorSpaceSRGB }
         }
         CgColorSpaceKey::DisplayP3 => {
             // SAFETY: `kCGColorSpaceDisplayP3` is an immutable CoreGraphics static constant.
-            unsafe { objc2_core_graphics::kCGColorSpaceDisplayP3 }
+            unsafe { kCGColorSpaceDisplayP3 }
         }
         CgColorSpaceKey::ExtendedSrgbLinear => {
             // SAFETY: `kCGColorSpaceExtendedLinearSRGB` is an immutable CoreGraphics static constant.
-            unsafe { objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB }
+            unsafe { kCGColorSpaceExtendedLinearSRGB }
         }
         CgColorSpaceKey::ExtendedSrgb => {
             // SAFETY: `kCGColorSpaceExtendedSRGB` is an immutable CoreGraphics static constant.
-            unsafe { objc2_core_graphics::kCGColorSpaceExtendedSRGB }
+            unsafe { kCGColorSpaceExtendedSRGB }
         }
-        CgColorSpaceKey::ExtendedDisplayP3 => DYNAMIC_COLOR_SPACES.extended_display_p3?,
-        CgColorSpaceKey::Bt2100Pq => DYNAMIC_COLOR_SPACES.itur_2100_pq?,
-        CgColorSpaceKey::Bt2100Hlg => DYNAMIC_COLOR_SPACES.itur_2100_hlg?,
+        CgColorSpaceKey::ExtendedDisplayP3 => std::ptr::from_ref(DYNAMIC_COLOR_SPACES.extended_display_p3?),
+        CgColorSpaceKey::Bt2100Pq => std::ptr::from_ref(DYNAMIC_COLOR_SPACES.itur_2100_pq?),
+        CgColorSpaceKey::Bt2100Hlg => std::ptr::from_ref(DYNAMIC_COLOR_SPACES.itur_2100_hlg?),
     };
-    CGColorSpace::with_name(Some(name))
+    // SAFETY: `name` is a static immutable CoreGraphics `CFStringRef`.
+    unsafe { CGColorSpace::with_name(name) }
 }
 
 pub(super) fn set_wants_edr(layer: &CAMetalLayer, wants_edr: bool) {
-    if objc2::available!(macos = 10.11, ios = 16.0, tvos = 16.0, visionos = 1.0)
-        && layer.respondsToSelector(sel!(wantsExtendedDynamicRangeContent))
-        && layer.respondsToSelector(sel!(setWantsExtendedDynamicRangeContent:))
-        && layer.wantsExtendedDynamicRangeContent() != wants_edr
+    let obj = layer.as_any_object();
+    if super::super::os_at_least((10, 11, 0), (16, 0, 0), (16, 0, 0), (1, 0, 0))
+        && super::super::responds_to(obj, sel!(wantsExtendedDynamicRangeContent))
+        && super::super::responds_to(obj, sel!(setWantsExtendedDynamicRangeContent:))
+        && layer.wants_extended_dynamic_range_content() != wants_edr
     {
-        layer.setWantsExtendedDynamicRangeContent(wants_edr);
+        layer.set_wants_extended_dynamic_range_content(wants_edr);
     }
 }
 
 pub(super) fn clear_edr_metadata_if_present(layer: &CAMetalLayer) {
-    if !objc2::available!(macos = 10.15, ios = 16.0, tvos = 16.0, visionos = 1.0) {
+    if !super::super::os_at_least((10, 15, 0), (16, 0, 0), (16, 0, 0), (1, 0, 0)) {
         return;
     }
-    if layer.respondsToSelector(sel!(EDRMetadata))
-        && layer.respondsToSelector(sel!(setEDRMetadata:))
+    let obj = layer.as_any_object();
+    if super::super::responds_to(obj, sel!(EDRMetadata))
+        && super::super::responds_to(obj, sel!(setEDRMetadata:))
     {
-        autoreleasepool(|_| {
-            if layer.EDRMetadata().is_some() {
-                layer.setEDRMetadata(None);
+        autoreleasepool(|| {
+            if layer.edr_metadata().is_some() {
+                layer.set_edr_metadata(None);
             }
         });
     }
 }
 
-/// Returns the live `CAEDRMetadata` class when the OS version, runtime class table, and
-/// `CAEDRMetadata.isAvailable` all report support.
-///
-/// Gating on `available!` and `AnyClass::get` before calling typed `CAEDRMetadata::*` methods
-/// avoids panicking inside `objc2`'s dynamic class lookup on older deployment targets (for
-/// example iOS 15, below `CAEDRMetadata`'s iOS 16.0 introduction).
-fn available_ca_edr_metadata_class() -> Option<&'static AnyClass> {
-    if !objc2::available!(macos = 10.15, ios = 16.0, tvos = 16.0, visionos = 1.0) {
-        return None;
-    }
-    let cls = AnyClass::get(c"CAEDRMetadata")?;
-    (cls.metaclass().responds_to(sel!(isAvailable)) && CAEDRMetadata::isAvailable()).then_some(cls)
-}
-
 /// Whether Core Animation reports `CAEDRMetadata.isAvailable == true` on this OS and device.
 pub(in super::super) fn edr_metadata_available() -> bool {
-    available_ca_edr_metadata_class().is_some()
+    super::super::os_at_least((10, 15, 0), (16, 0, 0), (16, 0, 0), (1, 0, 0))
+        && CAEDRMetadata::is_available()
 }
 
 fn build_ca_edr_metadata(metadata: &EdrMetadata) -> Option<Retained<CAEDRMetadata>> {
-    if !metadata.is_valid() {
+    if !metadata.is_valid() || !edr_metadata_available() {
         return None;
     }
-    let metaclass = available_ca_edr_metadata_class()?.metaclass();
     match metadata {
         EdrMetadata::Hdr10 {
             min_nits,
             max_nits,
             optical_output_scale,
-        } => {
-            let selector = sel!(HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:);
-            if !metaclass.responds_to(selector) {
-                return None;
-            }
-            Some(
-                CAEDRMetadata::HDR10MetadataWithMinLuminance_maxLuminance_opticalOutputScale(
-                    *min_nits,
-                    *max_nits,
-                    *optical_output_scale,
-                ),
-            )
-        }
+        } => CAEDRMetadata::hdr10_with_min_max(*min_nits, *max_nits, *optical_output_scale),
         EdrMetadata::Hdr10Raw {
             display_info,
             content_info,
             optical_output_scale,
         } => {
-            let selector = sel!(HDR10MetadataWithDisplayInfo:contentInfo:opticalOutputScale:);
-            if !metaclass.responds_to(selector) {
-                return None;
-            }
-            let display_data = display_info.as_deref().map(NSData::with_bytes);
-            let content_data = content_info.as_deref().map(NSData::with_bytes);
-            Some(
-                CAEDRMetadata::HDR10MetadataWithDisplayInfo_contentInfo_opticalOutputScale(
-                    display_data.as_deref(),
-                    content_data.as_deref(),
-                    *optical_output_scale,
-                ),
+            let display_data = display_info.as_deref().map(CFData::from_bytes);
+            let content_data = content_info.as_deref().map(CFData::from_bytes);
+            CAEDRMetadata::hdr10_with_display_info(
+                display_data.as_deref(),
+                content_data.as_deref(),
+                *optical_output_scale,
             )
         }
-        EdrMetadata::Hlg => {
-            if !metaclass.responds_to(sel!(HLGMetadata)) {
-                return None;
-            }
-            Some(CAEDRMetadata::HLGMetadata())
-        }
+        EdrMetadata::Hlg => CAEDRMetadata::hlg(),
         EdrMetadata::HlgWithAmbientViewingEnvironment(bytes) => {
-            let selector = sel!(HLGMetadataWithAmbientViewingEnvironment:);
-            if !objc2::available!(macos = 14.0, ios = 17.0, tvos = 17.0, visionos = 1.0)
-                || !metaclass.responds_to(selector)
-            {
+            if !super::super::os_at_least((14, 0, 0), (17, 0, 0), (17, 0, 0), (1, 0, 0)) {
                 return None;
             }
-            let data = NSData::with_bytes(bytes);
-            Some(CAEDRMetadata::HLGMetadataWithAmbientViewingEnvironment(
-                &data,
-            ))
+            let data = CFData::from_bytes(bytes);
+            CAEDRMetadata::hlg_with_ambient_viewing_environment(&data)
         }
     }
 }
 
 fn apply_edr_metadata_to_layer(layer: &CAMetalLayer, metadata: Option<&EdrMetadata>) -> bool {
-    if !objc2::available!(macos = 10.15, ios = 16.0, tvos = 16.0, visionos = 1.0) {
+    if !super::super::os_at_least((10, 15, 0), (16, 0, 0), (16, 0, 0), (1, 0, 0)) {
         return false;
     }
-    if !layer.respondsToSelector(sel!(setEDRMetadata:)) {
+    if !super::super::responds_to(layer.as_any_object(), sel!(setEDRMetadata:)) {
         return false;
     }
-    autoreleasepool(|_| match metadata {
+    autoreleasepool(|| match metadata {
         None => {
-            layer.setEDRMetadata(None);
+            layer.set_edr_metadata(None);
             true
         }
         Some(meta) => {
             let Some(ca_meta) = build_ca_edr_metadata(meta) else {
                 return false;
             };
-            layer.setEDRMetadata(Some(&ca_meta));
+            layer.set_edr_metadata(Some(&ca_meta));
             true
         }
     })
@@ -250,16 +212,21 @@ pub(in super::super) fn set_edr_metadata(
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         crate::with_layer(surface, |layer| {
-            layer
-                .downcast_ref::<CAMetalLayer>()
-                .is_some_and(|metal_layer| apply_edr_metadata_to_layer(metal_layer, metadata))
+            let Some(cls) = lookup_class(c"CAMetalLayer") else {
+                return false;
+            };
+            if !super::super::is_kind_of_class(layer, cls) {
+                return false;
+            }
+            // SAFETY: verified above that `layer` is a `CAMetalLayer` instance.
+            let metal_layer = unsafe { &*std::ptr::from_ref(layer).cast::<CAMetalLayer>() };
+            apply_edr_metadata_to_layer(metal_layer, metadata)
         })
         .unwrap_or(false)
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
-        surface
-            .as_custom::<super::MetalSurface>()
+        super::super::as_metal_surface(surface)
             .is_some_and(|s| apply_edr_metadata_to_layer(s.layer(), metadata))
     }
 }

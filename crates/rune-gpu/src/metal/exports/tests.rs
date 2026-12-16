@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use objc2_metal::MTLPixelFormat;
+use rune_objc::metal::MTLPixelFormat;
 
 use crate::types::{
     BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, DeviceDescriptor,
@@ -287,12 +287,10 @@ fragment float4 fs_main() {
     return float4(0.0, 1.0, 0.0, 1.0);
 }
 "#;
-    let msl_src = objc2_foundation::NSString::from_str(msl);
-    let lib = objc2_metal::MTLDevice::newLibraryWithSource_options_error(
-        device.raw_metal_device(),
-        &msl_src,
-        None,
-    )
+    let msl_src = rune_objc::NSString::from_str(msl);
+    let lib = device
+        .raw_metal_device()
+        .new_library_with_source(&msl_src, None)
     .expect("compile native MSL fullscreen triangle library");
     let shader = super::resources::ShaderModule {
         raw: std::sync::Arc::new(super::super::shader::ShaderModule::Library {
@@ -526,7 +524,7 @@ fn metal_exports_texture_view_srgb_subresource_and_stencil_readback() {
         SamplerBindingType, SamplerDescriptor, ShaderStages, TexelCopyTextureInfo, TextureAspect,
         TextureSampleType, TextureViewDimension,
     };
-    use objc2_metal::{MTLDevice, MTLTexture, MTLTextureType};
+    use rune_objc::metal::MTLTextureType;
 
     let Some((device, queue)) = open_metal() else { return };
     let msl = r#"
@@ -546,8 +544,8 @@ fragment float4 fs_stencil(texture2d<uint> tex [[texture(0)]]) {
     return float4(float(tex.read(uint2(0, 0), 0u).x) / 255.0, 0.0, 0.0, 1.0);
 }
 "#;
-    let msl_src = objc2_foundation::NSString::from_str(msl);
-    let lib = MTLDevice::newLibraryWithSource_options_error(device.raw_metal_device(), &msl_src, None)
+    let msl_src = rune_objc::NSString::from_str(msl);
+    let lib = device.raw_metal_device().new_library_with_source(&msl_src, None)
         .expect("compile texture-view MSL library");
     let shader = super::resources::ShaderModule {
         raw: Arc::new(super::super::shader::ShaderModule::Library {
@@ -654,11 +652,11 @@ fragment float4 fs_stencil(texture2d<uint> tex [[texture(0)]]) {
     let unorm_view = srgb.create_view(&TextureViewDescriptor { label: Some("unorm_alias"), format: Some(TextureFormat::Rgba8Unorm), ..Default::default() });
     assert_eq!(srgb_view.raw.raw.mtl_format, MTLPixelFormat::RGBA8Unorm_sRGB);
     assert!(core::ptr::addr_eq(
-        objc2::rc::Retained::as_ptr(srgb.raw.raw.raw.as_ref().expect("parent")),
-        objc2::rc::Retained::as_ptr(srgb_view.raw.raw.raw.as_ref().expect("whole view")),
+        rune_objc::Retained::as_ptr(srgb.raw.raw.raw.as_ref().expect("parent")),
+        rune_objc::Retained::as_ptr(srgb_view.raw.raw.raw.as_ref().expect("whole view")),
     ), "whole-texture default view must reuse the backing MTLTexture");
     assert_eq!(unorm_view.raw.raw.mtl_format, MTLPixelFormat::RGBA8Unorm);
-    assert_eq!(unorm_view.raw.raw.raw.as_ref().expect("alias view").pixelFormat(), MTLPixelFormat::RGBA8Unorm);
+    assert_eq!(unorm_view.raw.raw.raw.as_ref().expect("alias view").pixel_format(), MTLPixelFormat::RGBA8Unorm);
     let got_srgb = sample_rgba(&bgl_2d, &pipe_2d, Some(&sampler), &srgb_view);
     for (got, exp) in got_srgb.into_iter().zip([37u8, 117, 13, 255]) {
         assert!(got.abs_diff(exp) <= 1, "expected linearized sRGB ~[37, 117, 13, 255], got {got_srgb:?}");
@@ -691,7 +689,7 @@ fragment float4 fs_stencil(texture2d<uint> tex [[texture(0)]]) {
         dimension: Some(TextureViewDimension::D2Array), base_mip_level: 1, mip_level_count: Some(1),
         base_array_layer: 1, array_layer_count: Some(1), ..Default::default()
     });
-    assert_eq!(arr_slice.raw.raw.raw.as_ref().expect("arr slice").textureType(), MTLTextureType::Type2DArray);
+    assert_eq!(arr_slice.raw.raw.raw.as_ref().expect("arr slice").texture_type(), MTLTextureType::Type2DArray);
     assert_eq!(sample_rgba(&bgl_arr, &pipe_arr, Some(&sampler), &arr_slice), [200, 150, 100, 255]);
 
     // Depth32FloatStencil8 StencilOnly (`X32_Stencil8`) view and GPU readback.
@@ -703,7 +701,7 @@ fragment float4 fs_stencil(texture2d<uint> tex [[texture(0)]]) {
     let st_view = ds.create_view(&TextureViewDescriptor { label: Some("stencil"), aspect: TextureAspect::StencilOnly, ..Default::default() });
     let d_view = ds.create_view(&TextureViewDescriptor { label: Some("depth"), aspect: TextureAspect::DepthOnly, ..Default::default() });
     assert_eq!(st_view.raw.raw.mtl_format, MTLPixelFormat::X32_Stencil8);
-    assert_eq!(st_view.raw.raw.raw.as_ref().expect("stencil view").pixelFormat(), MTLPixelFormat::X32_Stencil8);
+    assert_eq!(st_view.raw.raw.raw.as_ref().expect("stencil view").pixel_format(), MTLPixelFormat::X32_Stencil8);
     assert_eq!(d_view.raw.raw.mtl_format, MTLPixelFormat::Depth32Float_Stencil8);
     assert!(d_view.raw.raw.raw.is_some());
     let ds_all = ds.create_view(&TextureViewDescriptor::default());
@@ -735,7 +733,7 @@ fragment float4 fs_stencil(texture2d<uint> tex [[texture(0)]]) {
 #[test]
 fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     use crate::types::{TextureAspect, TextureViewDimension};
-    use objc2_metal::{MTLDevice, MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+    use rune_objc::metal::{MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
 
     let Some((device, _queue)) = open_metal() else { return };
     let expect_validation = |tex: &exports::Texture, desc: &TextureViewDescriptor<crate::types::Label<'_>>, why: &str| {
@@ -859,13 +857,13 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     // Imported texture with PixelFormatView set still rejects undeclared format, and reports errors via device shared;
     // imported 3D texture keeps layers == 1 and rejects base_array_layer >= 1.
     let raw_2d_desc = MTLTextureDescriptor::new();
-    raw_2d_desc.setTextureType(MTLTextureType::Type2D);
-    raw_2d_desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm_sRGB);
-    raw_2d_desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
-    raw_2d_desc.setStorageMode(MTLStorageMode::Private);
+    raw_2d_desc.set_texture_type(MTLTextureType::Type2D);
+    raw_2d_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm_sRGB);
+    raw_2d_desc.set_usage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
+    raw_2d_desc.set_storage_mode(MTLStorageMode::Private);
     // SAFETY: nonzero 2D dimensions within Metal limits.
-    unsafe { raw_2d_desc.setWidth(4); raw_2d_desc.setHeight(4); }
-    let raw_2d = device.raw_metal_device().newTextureWithDescriptor(&raw_2d_desc).expect("raw 2d");
+    unsafe { raw_2d_desc.set_width(4); raw_2d_desc.set_height(4); }
+    let raw_2d = device.raw_metal_device().new_texture_with_descriptor(&raw_2d_desc).expect("raw 2d");
     let imported_2d = device.texture_from_metal(raw_2d, &exports::TextureDescriptor {
         label: Some("imp_2d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
@@ -873,13 +871,13 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     }, Arc::new(()));
     expect_validation(&imported_2d, &TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() }, "undeclared alias with PixelFormatView");
     let raw_3d_desc = MTLTextureDescriptor::new();
-    raw_3d_desc.setTextureType(MTLTextureType::Type3D);
-    raw_3d_desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-    raw_3d_desc.setUsage(MTLTextureUsage::ShaderRead);
-    raw_3d_desc.setStorageMode(MTLStorageMode::Private);
+    raw_3d_desc.set_texture_type(MTLTextureType::Type3D);
+    raw_3d_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
+    raw_3d_desc.set_usage(MTLTextureUsage::ShaderRead);
+    raw_3d_desc.set_storage_mode(MTLStorageMode::Private);
     // SAFETY: nonzero 3D dimensions within Metal limits.
-    unsafe { raw_3d_desc.setWidth(4); raw_3d_desc.setHeight(4); raw_3d_desc.setDepth(4); }
-    let raw_3d = device.raw_metal_device().newTextureWithDescriptor(&raw_3d_desc).expect("raw 3d");
+    unsafe { raw_3d_desc.set_width(4); raw_3d_desc.set_height(4); raw_3d_desc.set_depth(4); }
+    let raw_3d = device.raw_metal_device().new_texture_with_descriptor(&raw_3d_desc).expect("raw 3d");
     let imported_3d = device.texture_from_metal(raw_3d, &exports::TextureDescriptor {
         label: Some("imp_3d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D3,
@@ -888,7 +886,7 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     assert!(imported_3d.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
     expect_validation(&imported_3d, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "imported 3D base_array_layer");
     // Imported textures clamp overstated mip/layer counts to the real MTLTexture (and scale TypeCube arrayLength by 6 faces).
-    let raw_1x1 = device.raw_metal_device().newTextureWithDescriptor(&raw_2d_desc).expect("raw 1x1");
+    let raw_1x1 = device.raw_metal_device().new_texture_with_descriptor(&raw_2d_desc).expect("raw 1x1");
     let clamped = device.texture_from_metal(raw_1x1, &exports::TextureDescriptor {
         label: Some("imp_clamped"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
         mip_level_count: 4, sample_count: 1, dimension: TextureDimension::D2,
@@ -898,13 +896,13 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     expect_validation(&clamped, &TextureViewDescriptor { base_mip_level: 1, ..Default::default() }, "clamped imported mip");
     expect_validation(&clamped, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "clamped imported layer");
     let raw_cube_desc = MTLTextureDescriptor::new();
-    raw_cube_desc.setTextureType(MTLTextureType::TypeCube);
-    raw_cube_desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-    raw_cube_desc.setUsage(MTLTextureUsage::ShaderRead);
-    raw_cube_desc.setStorageMode(MTLStorageMode::Private);
+    raw_cube_desc.set_texture_type(MTLTextureType::TypeCube);
+    raw_cube_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
+    raw_cube_desc.set_usage(MTLTextureUsage::ShaderRead);
+    raw_cube_desc.set_storage_mode(MTLStorageMode::Private);
     // SAFETY: nonzero square cube dimensions within Metal limits.
-    unsafe { raw_cube_desc.setWidth(4); raw_cube_desc.setHeight(4); }
-    let raw_cube = device.raw_metal_device().newTextureWithDescriptor(&raw_cube_desc).expect("raw cube");
+    unsafe { raw_cube_desc.set_width(4); raw_cube_desc.set_height(4); }
+    let raw_cube = device.raw_metal_device().new_texture_with_descriptor(&raw_cube_desc).expect("raw cube");
     let imported_cube = device.texture_from_metal(raw_cube, &exports::TextureDescriptor {
         label: Some("imp_cube"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 6 },
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,

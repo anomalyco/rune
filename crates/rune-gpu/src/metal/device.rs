@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicUsi
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
 
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2_foundation::NSString;
-use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
+use rune_objc::metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
+use rune_objc::{AnyObject, NSString, Retained, Sel, autoreleasepool, msg_send, sel};
 use rune_core::sync::Mutex;
 
 use super::encode::Zeros;
@@ -49,9 +48,9 @@ pub(crate) struct Shared {
     pub(crate) key: crate::types::DeviceKey,
     pub(crate) error_gen: AtomicU64,
     pub(crate) error_hub: Arc<crate::error_hub::ErrorHub>,
-    pub(super) device: Obj<dyn MTLDevice>,
-    pub(super) queue: Obj<dyn MTLCommandQueue>,
-    pub(super) event: Obj<dyn MTLSharedEvent>,
+    pub(super) device: Obj<MTLDevice>,
+    pub(super) queue: Obj<MTLCommandQueue>,
+    pub(super) event: Obj<MTLSharedEvent>,
     /// Highest MSL `(major, minor)` version accepted by `device`'s compiler, packed via
     /// `crate::msl_version::encode_msl_version` and lowered monotonically on version rejection.
     msl: AtomicU16,
@@ -105,9 +104,9 @@ pub(crate) struct Shared {
     default_external_texture_params: OnceLock<Arc<super::store::Store>>,
     /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
-    default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
+    default_depth_stencil: OnceLock<Obj<MTLDepthStencilState>>,
     /// Rune's precompiled pipelines, loaded lazily and released on shader-module trim.
-    pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibSet<Obj<dyn MTLLibrary>>>,
+    pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibSet<Obj<MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
     /// Held while one thread runs the callbacks retired work owes, so they run in order: a
@@ -263,7 +262,7 @@ impl Shared {
     /// A cached default `MTLDepthStencilState` (compare `Always`, depth writes off, no stencil)
     /// for resetting a render encoder without passing `nil` to `setDepthStencilState:`. Reports
     /// `OutOfMemory` and returns `None` if Metal refuses allocation, retrying on later calls.
-    pub(super) fn default_depth_stencil(&self) -> Option<&ProtocolObject<dyn MTLDepthStencilState>> {
+    pub(super) fn default_depth_stencil(&self) -> Option<&MTLDepthStencilState> {
         if let Some(state) = self.default_depth_stencil.get() {
             return Some(state);
         }
@@ -273,7 +272,7 @@ impl Shared {
             return None;
         }
         let desc = MTLDepthStencilDescriptor::new();
-        let Some(state) = self.device.newDepthStencilStateWithDescriptor(&desc) else {
+        let Some(state) = self.device.new_depth_stencil_state(&desc) else {
             self.report(crate::types::ErrorFilter::OutOfMemory, "Metal could not create default depth stencil state".to_owned());
             return None;
         };
@@ -394,10 +393,10 @@ impl Shared {
     /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
     /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
     pub(crate) fn current_allocated_size(&self) -> Option<u64> {
-        let raw: &ProtocolObject<dyn MTLDevice> = &self.device;
-        (objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
-            && device_class_responds_to(raw, objc2::sel!(currentAllocatedSize)))
-        .then(|| raw.currentAllocatedSize() as u64)
+        let raw: &MTLDevice = &self.device;
+        (super::os_at_least((10, 13, 0), (11, 0, 0), (11, 0, 0), (1, 0, 0))
+            && device_class_responds_to(raw, sel!(currentAllocatedSize)))
+        .then(|| raw.current_allocated_size() as u64)
     }
 
     /// Whether sampled textures on this device use `MTLStorageMode::Shared`.
@@ -446,22 +445,22 @@ pub(crate) struct MetalDevice {
 }
 super::shader::debug_stub!(Shared, MetalDevice);
 
-fn device_class_responds_to(device: &ProtocolObject<dyn MTLDevice>, sel: Sel) -> bool {
-    AnyObject::class(device.as_ref()).responds_to(sel)
+fn device_class_responds_to(device: &MTLDevice, sel: Sel) -> bool {
+    super::responds_to(device.as_any_object(), sel)
 }
 
 /// Queries `-[MTLDevice supports32BitFloatFiltering]` when the OS and device class expose it.
-pub(super) fn probe_float32_filtering(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
-    (objc2::available!(macos = 11.0, ios = 14.0, tvos = 16.0, visionos = 1.0)
-        && device_class_responds_to(raw, objc2::sel!(supports32BitFloatFiltering)))
-        .then(|| raw.supports32BitFloatFiltering())
+pub(super) fn probe_float32_filtering(raw: &MTLDevice) -> Option<bool> {
+    (super::os_at_least((11, 0, 0), (14, 0, 0), (16, 0, 0), (1, 0, 0))
+        && device_class_responds_to(raw, sel!(supports32BitFloatFiltering)))
+        .then(|| raw.supports_32bit_float_filtering())
 }
 
 /// Queries `-[MTLDevice supportsBCTextureCompression]` when the OS and device class expose it.
-pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
-    (objc2::available!(macos = 11.0, ios = 16.4, tvos = 16.4, visionos = 1.0)
-        && device_class_responds_to(raw, objc2::sel!(supportsBCTextureCompression)))
-        .then(|| raw.supportsBCTextureCompression())
+pub(super) fn probe_bc_texture_compression(raw: &MTLDevice) -> Option<bool> {
+    (super::os_at_least((11, 0, 0), (16, 4, 0), (16, 4, 0), (1, 0, 0))
+        && device_class_responds_to(raw, sel!(supportsBCTextureCompression)))
+        .then(|| raw.supports_bc_texture_compression())
 }
 
 /// Probes whether `obj` (an `MTLDevice` Objective-C object) exposes `MTLBinaryArchive` and a valid
@@ -482,33 +481,30 @@ pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) 
 /// - If that returned object responds to `name`, `-[arch name]` must take no arguments and return
 ///   an autoreleased `NSString *` (or `nil`).
 pub(super) unsafe fn probe_binary_archive_obj(obj: &AnyObject) -> Option<bool> {
-    let cls = AnyObject::class(obj);
-    if !(objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0)
-        && cls.responds_to(objc2::sel!(newBinaryArchiveWithDescriptor:error:))
-        && cls.responds_to(objc2::sel!(architecture)))
+    if !(super::os_at_least((13, 0, 0), (16, 0, 0), (16, 0, 0), (1, 0, 0))
+        && super::responds_to(obj, sel!(newBinaryArchiveWithDescriptor:error:))
+        && super::responds_to(obj, sel!(architecture)))
     {
         return Some(false);
     }
-    let has_valid_architecture = objc2::rc::autoreleasepool(|_| {
+    let has_valid_architecture = autoreleasepool(|| {
         // SAFETY: Caller guarantees `obj` implements `MTLDevice`-compatible `architecture` when
-        // present, and `cls.responds_to(sel!(architecture))` verified the selector exists on
-        // `obj`'s class. `-[MTLDevice architecture]` takes no arguments and returns an autoreleased
-        // `MTLArchitecture *` that may be `nil` at runtime despite SDK nonnull annotations.
-        let arch: Option<objc2::rc::Retained<AnyObject>> =
-            unsafe { objc2::msg_send![obj, architecture] };
-        let Some(arch) = arch else {
+        // present, and `responds_to` verified the selector exists. `-[MTLDevice architecture]`
+        // returns an autoreleased nullable `MTLArchitecture *`.
+        let arch_raw: *mut AnyObject = unsafe { msg_send![obj, architecture] };
+        // SAFETY: `arch_raw` is null or a valid Objective-C object retained here.
+        let Some(arch) = (unsafe { Retained::retain_raw(arch_raw) }) else {
             return false;
         };
-        if !AnyObject::class(&arch).responds_to(objc2::sel!(name)) {
+        if !super::responds_to(&arch, sel!(name)) {
             return false;
         }
-        // SAFETY: Caller guarantees the returned architecture object implements `MTLArchitecture`-
-        // compatible `name` when present, and `AnyObject::class(&arch).responds_to(sel!(name))`
-        // verified `name` exists on `arch`. `-[MTLArchitecture name]` takes no arguments and
-        // returns an autoreleased `NSString *` that may be `nil` or empty on unsupported devices.
-        let name: Option<objc2::rc::Retained<NSString>> =
-            unsafe { objc2::msg_send![&*arch, name] };
-        name.is_some_and(|n| !n.is_empty())
+        // SAFETY: Caller guarantees the returned architecture object implements `name` returning
+        // an autoreleased nullable `NSString *`, and `responds_to` verified the selector exists.
+        let name_raw: *const AnyObject = unsafe { msg_send![&*arch, name] };
+        // SAFETY: `name_raw` is null or a valid toll-free bridged `NSString *`.
+        let name = unsafe { NSString::retain_ptr(name_raw) };
+        name.is_some_and(|n| n.as_cf().utf16_len() > 0)
     });
     Some(has_valid_architecture)
 }
@@ -519,11 +515,11 @@ pub(super) unsafe fn probe_binary_archive_obj(obj: &AnyObject) -> Option<bool> {
 /// VMs), rejects paravirtualized GPUs (`Apple Paravirtual device` on both Intel and Apple Silicon
 /// VMs), and validates the Objective-C binary-archive and architecture selectors via
 /// [`probe_binary_archive_obj`].
-pub(super) fn probe_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
-    if !raw.supportsFamily(MTLGPUFamily::Apple1) {
+pub(super) fn probe_binary_archive(raw: &MTLDevice) -> Option<bool> {
+    if !raw.supports_family(MTLGPUFamily::Apple1) {
         return Some(false);
     }
-    let is_paravirtual = objc2::rc::autoreleasepool(|_| {
+    let is_paravirtual = autoreleasepool(|| {
         crate::features::is_paravirtual_metal_device_name(&raw.name().to_string())
     });
     if is_paravirtual {
@@ -532,33 +528,33 @@ pub(super) fn probe_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> Optio
     // SAFETY: `raw` is a typed `MTLDevice` protocol object, so `-[MTLDevice architecture]` (when
     // present) returns an autoreleased `MTLArchitecture *` (or `nil`) whose `-[MTLArchitecture name]`
     // returns an autoreleased `NSString *` (or `nil`).
-    unsafe { probe_binary_archive_obj(raw.as_ref()) }
+    unsafe { probe_binary_archive_obj(raw.as_any_object()) }
 }
 
 /// Whether `raw` can safely back a `PipelineCache` with an `MTLBinaryArchive`.
-pub(super) fn supports_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
-    raw.supportsFamily(MTLGPUFamily::Apple1) && matches!(probe_binary_archive(raw), Some(true))
+pub(super) fn supports_binary_archive(raw: &MTLDevice) -> bool {
+    raw.supports_family(MTLGPUFamily::Apple1) && matches!(probe_binary_archive(raw), Some(true))
 }
 
 /// Queries whether `-[MTLDevice argumentBuffersSupport]` reports Tier 2 or higher.
-pub(super) fn probe_argument_buffers_tier2(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
-    objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
-        && device_class_responds_to(raw, objc2::sel!(argumentBuffersSupport))
-        && raw.argumentBuffersSupport() >= MTLArgumentBuffersTier::Tier2
+pub(super) fn probe_argument_buffers_tier2(raw: &MTLDevice) -> bool {
+    super::os_at_least((10, 13, 0), (11, 0, 0), (11, 0, 0), (1, 0, 0))
+        && device_class_responds_to(raw, sel!(argumentBuffersSupport))
+        && raw.argument_buffers_support() >= MTLArgumentBuffersTier::Tier2
 }
 
 /// Queries whether both `supportsRaytracing` and `supportsRaytracingFromRender` are true.
-pub(super) fn probe_raytracing(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
-    objc2::available!(macos = 12.0, ios = 15.0, tvos = 16.0, visionos = 1.0)
-        && device_class_responds_to(raw, objc2::sel!(supportsRaytracing))
-        && raw.supportsRaytracing()
-        && device_class_responds_to(raw, objc2::sel!(supportsRaytracingFromRender))
-        && raw.supportsRaytracingFromRender()
+pub(super) fn probe_raytracing(raw: &MTLDevice) -> bool {
+    super::os_at_least((12, 0, 0), (15, 0, 0), (16, 0, 0), (1, 0, 0))
+        && device_class_responds_to(raw, sel!(supportsRaytracing))
+        && raw.supports_raytracing()
+        && device_class_responds_to(raw, sel!(supportsRaytracingFromRender))
+        && raw.supports_raytracing_from_render()
 }
 
 
 /// Probes the hardware and MSL capabilities of `device`.
-pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::MetalCapabilities {
+pub(super) fn capabilities(device: &Obj<MTLDevice>) -> crate::features::MetalCapabilities {
     let raw = &**device;
     let float32_filtering = probe_float32_filtering(raw);
     let bc_texture_compression = probe_bc_texture_compression(raw);
@@ -572,13 +568,13 @@ pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::Meta
         timestamp_at_draw_boundary: counter.draw_boundary,
         timestamp_at_dispatch_boundary: counter.dispatch_boundary,
         statistic_counter_set: counter.statistic_set,
-        apple1: raw.supportsFamily(MTLGPUFamily::Apple1),
-        apple2: raw.supportsFamily(MTLGPUFamily::Apple2),
-        apple3: raw.supportsFamily(MTLGPUFamily::Apple3),
-        apple6: raw.supportsFamily(MTLGPUFamily::Apple6),
-        apple9: raw.supportsFamily(MTLGPUFamily::Apple9),
-        mac2: raw.supportsFamily(MTLGPUFamily::Mac2),
-        metal3: raw.supportsFamily(MTLGPUFamily::Metal3),
+        apple1: raw.supports_family(MTLGPUFamily::Apple1),
+        apple2: raw.supports_family(MTLGPUFamily::Apple2),
+        apple3: raw.supports_family(MTLGPUFamily::Apple3),
+        apple6: raw.supports_family(MTLGPUFamily::Apple6),
+        apple9: raw.supports_family(MTLGPUFamily::Apple9),
+        mac2: raw.supports_family(MTLGPUFamily::Mac2),
+        metal3: raw.supports_family(MTLGPUFamily::Metal3),
         float32_filtering,
         bc_texture_compression,
         binary_archive,
@@ -602,13 +598,13 @@ pub(super) fn metal_language_version(lang: (u8, u8)) -> MTLLanguageVersion {
 
 /// Initial MSL version for this OS and `device`. Metal 3+ GPUs use the full OS-matching
 /// standard; legacy Metal 2 GPUs cap at MSL 3.1 (`crate::msl_version::select_msl_version`).
-pub(super) fn msl_version(device: &ProtocolObject<dyn MTLDevice>) -> ((u8, u8), MTLLanguageVersion) {
+pub(super) fn msl_version(device: &MTLDevice) -> ((u8, u8), MTLLanguageVersion) {
     let major = procwatch::os_version()
         .and_then(procwatch::OsVersion::major)
         .unwrap_or(0);
     #[cfg(not(target_os = "macos"))]
     let major = crate::msl_version::normalize_ios_major(major);
-    let lang = crate::msl_version::select_msl_version(major, device.supportsFamily(MTLGPUFamily::Metal3));
+    let lang = crate::msl_version::select_msl_version(major, device.supports_family(MTLGPUFamily::Metal3));
     (lang, metal_language_version(lang))
 }
 

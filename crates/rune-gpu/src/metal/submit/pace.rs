@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use objc2_metal::MTLSharedEvent;
+use rune_objc::metal::MTLSharedEvent;
 use rune_core::sync::{Condvar, Mutex};
 
 use crate::pace_state::{self, PaceThreadEvent};
@@ -265,7 +265,11 @@ impl PaceWaiter {
     }
 }
 
-fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: Arc<PaceWaiter>) {
+struct SendEvent(Obj<MTLSharedEvent>);
+super::super::send_sync!(SendEvent);
+
+fn pace_waiter_loop(weak: Weak<Shared>, event: SendEvent, waiter: Arc<PaceWaiter>) {
+    let event = event.0;
     let mut ready: Vec<ArmedPaceWake> = Vec::new();
     loop {
         let target = loop {
@@ -311,8 +315,8 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
                 return;
             }
         };
-        let signaled = event.signaledValue() >= target
-            || event.waitUntilSignaledValue_timeoutMS(target, PACE_WAIT_SLICE_MS);
+        let signaled = event.signaled_value() >= target
+            || event.wait_until_signaled_value(target, PACE_WAIT_SLICE_MS);
         let Some(shared) = weak.upgrade() else {
             return;
         };
@@ -322,7 +326,7 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
         } else if shared.lost.lock().message.is_none() {
             shared.reap_if_any_completed_through(target);
         }
-        let now_signaled = event.signaledValue();
+        let now_signaled = event.signaled_value();
         let (retired, oldest_pending, lost_now) = {
             let mut st = shared.lock();
             st.prune_retired_frames(now_signaled);
@@ -351,7 +355,7 @@ impl Shared {
     /// across all surfaces when `None`), returning `None` after clearing tracked frames if the
     /// device is lost.
     fn active_in_flight(&self, surface_id: Option<u64>) -> Option<(usize, Option<u64>)> {
-        let signaled = self.event.signaledValue();
+        let signaled = self.event.signaled_value();
         let mut st = self.lock();
         if self.lost.lock().message.is_some() {
             st.frames.clear();
@@ -371,17 +375,17 @@ impl Shared {
         if count < limit {
             return;
         }
-        if self.event.signaledValue() < at && !self.event.waitUntilSignaledValue_timeoutMS(at, 1000)
+        if self.event.signaled_value() < at && !self.event.wait_until_signaled_value(at, 1000)
         {
             if self.reap_if_any_completed_through(at) {
-                let signaled = self.event.signaledValue();
+                let signaled = self.event.signaled_value();
                 self.lock().prune_retired_frames(signaled);
             }
             return;
         }
         self.wait_cbs_through(at);
         self.retire_inner(true, false);
-        let signaled = self.event.signaledValue();
+        let signaled = self.event.signaled_value();
         self.lock().prune_retired_frames(signaled);
     }
 
@@ -406,7 +410,7 @@ impl Shared {
         max_in_flight: usize,
     ) -> Option<u64> {
         let wait_target = {
-            let signaled = self.event.signaledValue();
+            let signaled = self.event.signaled_value();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
@@ -418,15 +422,15 @@ impl Shared {
             wait_target
         };
         if let Some(at) = wait_target {
-            let signaled = self.event.signaledValue() >= at
-                || self.event.waitUntilSignaledValue_timeoutMS(at, 1000);
+            let signaled = self.event.signaled_value() >= at
+                || self.event.wait_until_signaled_value(at, 1000);
             if signaled {
                 self.wait_cbs_through(at);
                 self.retire_inner(true, false);
             } else {
                 self.reap_if_any_completed_through(at);
             }
-            let now_signaled = self.event.signaledValue();
+            let now_signaled = self.event.signaled_value();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
@@ -456,7 +460,7 @@ impl Shared {
     /// [`DrainOutcome::ExternalWait`] when a pending submission waits on an external `MTLEvent`.
     pub(in super::super) fn drain_surface(&self, surface_id: u64) -> DrainOutcome {
         let target = {
-            let signaled = self.event.signaledValue();
+            let signaled = self.event.signaled_value();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
@@ -485,7 +489,7 @@ impl Shared {
         };
         self.wait_cbs_through(target);
         self.retire_inner(true, false);
-        let signaled = self.event.signaledValue();
+        let signaled = self.event.signaled_value();
         let mut st = self.lock();
         st.prune_retired_frames(signaled);
         if self.lost.lock().message.is_some() {
@@ -556,7 +560,7 @@ impl Shared {
                 }
             };
             let weak = Arc::downgrade(self);
-            let event = self.event.clone();
+            let event = SendEvent(self.event.clone());
             let thread_waiter = Arc::clone(&waiter);
             if std::thread::Builder::new()
                 .name("rune-metal-pace".into())

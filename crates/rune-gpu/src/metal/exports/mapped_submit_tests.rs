@@ -121,14 +121,12 @@ fn record_while_mapped_mutate_unmap_then_submit_succeeds() {
         bind_group_layouts: &[Some(&cp_bgl)],
         immediate_size: 0,
     });
-    let msl = objc2_foundation::NSString::from_str(
+    let msl = rune_objc::NSString::from_str(
         "#include <metal_stdlib>\nusing namespace metal;\nkernel void cs_main(constant uint4& u [[buffer(0)]]) { (void)u; }\n",
     );
-    let lib = objc2_metal::MTLDevice::newLibraryWithSource_options_error(
-        device.raw_metal_device(),
-        &msl,
-        None,
-    )
+    let lib = device
+        .raw_metal_device()
+        .new_library_with_source(&msl, None)
     .expect("compile minimal MSL compute shader");
     let shader = exports::ShaderModule {
         raw: Arc::new(crate::metal::shader::ShaderModule::Library {

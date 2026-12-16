@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use objc2_metal::MTLBlitCommandEncoder;
-
 use super::{
     MetalEncoder, TextureCopy, buffer_to_texture, copy_range, extent, is_full_mip,
     metal_buffer_side, origin, refuse, slice_pairs, texture_to_buffer,
@@ -171,7 +169,7 @@ impl MetalEncoder {
             {
                 // SAFETY: `check_texture_copy` bounded the region by both textures.
                 unsafe {
-                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    blit.copy_from_texture_to_texture(
                         src_raw,
                         from_slice,
                         src_mip as usize,

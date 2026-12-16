@@ -1,9 +1,9 @@
 //! Fallible exhaustive mappings from `crate::types::TextureFormat` (all 42 WebGPU core formats plus
 //! `Depth32FloatStencil8`, 16-bit unorm CoreVideo planes, and BC1–BC7 / ETC2/EAC / ASTC
-//! compressed formats) to `objc2_metal::MTLPixelFormat`, and from `crate::types::VertexFormat` (all 41
-//! non-`Float64` WebGPU core vertex formats) to `objc2_metal::MTLVertexFormat`.
+//! compressed formats) to `rune_objc::metal::MTLPixelFormat`, and from `crate::types::VertexFormat` (all 41
+//! non-`Float64` WebGPU core vertex formats) to `rune_objc::metal::MTLVertexFormat`.
 
-use objc2_metal::{MTLPixelFormat, MTLVertexFormat};
+use rune_objc::metal::{MTLPixelFormat, MTLVertexFormat};
 
 /// Maps `format` to its `MTLPixelFormat`, or `None` when Rune's native Metal backend does not
 /// implement `format`.

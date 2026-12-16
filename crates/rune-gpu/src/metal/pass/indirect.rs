@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use objc2_metal::MTLRenderCommandEncoder;
-
 use crate::indirect::{IndirectDrawKind, validate_draw};
 use crate::types::{BufferAddress, BufferUsages, ErrorFilter};
 use super::super::Shared;
@@ -136,7 +134,7 @@ impl MetalPass {
                 for i in 0..count as usize {
                     // SAFETY: `validate_draw` verified INDIRECT usage, alignment, and bounds; `raw` is retained in `self.keep`.
                     unsafe {
-                        enc.drawPrimitives_indirectBuffer_indirectBufferOffset(
+                        enc.draw_primitives_indirect(
                             pipeline.primitive,
                             &raw.raw,
                             base + i * stride,
@@ -154,7 +152,7 @@ impl MetalPass {
                 for i in 0..count as usize {
                     // SAFETY: `validate_draw` verified INDIRECT usage, alignment, and bounds; `ibuf` and `raw` stay in `self.keep`.
                     unsafe {
-                        enc.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
+                        enc.draw_indexed_primitives_indirect(
                             pipeline.primitive,
                             *ikind,
                             &ibuf.raw,

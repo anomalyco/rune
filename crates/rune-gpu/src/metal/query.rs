@@ -26,17 +26,14 @@
 
 use std::sync::{Arc, OnceLock};
 
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_foundation::{NSRange, NSString};
-#[cfg(debug_assertions)]
-use objc2_metal::MTLResource;
-use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLBuffer, MTLCommandEncoder,
-    MTLComputePassDescriptor, MTLCounterDontSample,
-    MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor, MTLCounterSampleBufferError,
-    MTLCounterSamplingPoint, MTLCounterSet, MTLDevice, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLResourceOptions, MTLStorageMode, MTLVisibilityResultMode,
+use rune_objc::metal::{
+    MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLBuffer, MTLComputePassDescriptor,
+    MTLCounterDontSample, MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor,
+    MTLCounterSampleBufferError, MTLCounterSamplingPoint, MTLCounterSet, MTLDevice,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLResourceOptions, MTLStorageMode,
+    MTLVisibilityResultMode,
 };
+use rune_objc::{NSRange, NSString, Retained, sel};
 use rune_core::sync::Mutex;
 
 use crate::query_check::{
@@ -70,7 +67,7 @@ pub(super) struct CounterCaps {
 /// passes so Apple Silicon drivers do not elide an empty blit encoder. Kept outside
 /// `Shared::buffers`, matching `Zeros`.
 #[derive(Debug)]
-pub(super) struct TimestampScratch(pub(super) Obj<dyn MTLBuffer>);
+pub(super) struct TimestampScratch(pub(super) Obj<MTLBuffer>);
 send_sync!(TimestampScratch);
 
 impl TimestampScratch {
@@ -81,9 +78,9 @@ impl TimestampScratch {
         }
         let raw = shared
             .device
-            .newBufferWithLength_options(TIMESTAMP_SCRATCH_BYTES, MTLResourceOptions::StorageModeShared)?;
+            .new_buffer_with_length(TIMESTAMP_SCRATCH_BYTES, MTLResourceOptions::StorageModeShared)?;
         #[cfg(debug_assertions)]
-        raw.setLabel(Some(&NSString::from_str("rune metal timestamp scratch")));
+        raw.set_label(Some(&NSString::from_str("rune metal timestamp scratch")));
         Some(Self(raw))
     }
 }
@@ -92,8 +89,8 @@ impl TimestampScratch {
 #[derive(Debug)]
 pub(crate) enum QueryStorage {
     Invalid,
-    Occlusion(Obj<dyn MTLBuffer>),
-    Timestamp(Obj<dyn MTLCounterSampleBuffer>),
+    Occlusion(Obj<MTLBuffer>),
+    Timestamp(Obj<MTLCounterSampleBuffer>),
 }
 
 #[derive(Debug)]
@@ -105,14 +102,14 @@ impl QueryRaw {
         !matches!(self.0, QueryStorage::Invalid)
     }
 
-    pub(super) fn occlusion(&self) -> Option<&ProtocolObject<dyn MTLBuffer>> {
+    pub(super) fn occlusion(&self) -> Option<&MTLBuffer> {
         match &self.0 {
             QueryStorage::Occlusion(buf) => Some(&**buf),
             QueryStorage::Timestamp(_) | QueryStorage::Invalid => None,
         }
     }
 
-    pub(super) fn timestamp(&self) -> Option<&ProtocolObject<dyn MTLCounterSampleBuffer>> {
+    pub(super) fn timestamp(&self) -> Option<&MTLCounterSampleBuffer> {
         match &self.0 {
             QueryStorage::Timestamp(buf) => Some(&**buf),
             QueryStorage::Occlusion(_) | QueryStorage::Invalid => None,
@@ -139,35 +136,39 @@ pub(super) fn counter_error_filter(code: isize) -> crate::types::ErrorFilter {
 
 /// Probes Metal counter sets and sampling points on `device`, guarding against pre-macOS 11 /
 /// pre-iOS 14 runtimes and proxy classes that omit counter-sampling selectors.
-pub(super) fn probe_counter_caps(device: &ProtocolObject<dyn MTLDevice>) -> CounterCaps {
-    let available = objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0);
-    let cls = AnyObject::class(device.as_ref());
+pub(super) fn probe_counter_caps(device: &MTLDevice) -> CounterCaps {
+    let available = super::os_at_least((11, 0, 0), (14, 0, 0), (14, 0, 0), (1, 0, 0));
+    let obj = device.as_any_object();
     if !available
-        || !cls.responds_to(objc2::sel!(supportsCounterSampling:))
-        || !cls.responds_to(objc2::sel!(counterSets))
+        || !super::responds_to(obj, sel!(supportsCounterSampling:))
+        || !super::responds_to(obj, sel!(counterSets))
     {
         return CounterCaps::default();
     }
     let (mut has_timestamp, mut statistic_set) = (false, false);
-    if let Some(sets) = device.counterSets() {
-        for set in sets.iter() {
-            match set.name().to_string().as_str() {
+    if let Some(sets) = device.counter_sets() {
+        for i in 0..sets.len() {
+            let Some(ptr) = sets.get_raw(i) else { continue };
+            if ptr.is_null() { continue }
+            // SAFETY: `MTLDevice.counterSets` holds live `id<MTLCounterSet>` entries.
+            let set = unsafe { &*ptr.cast::<MTLCounterSet>() };
+            match set.name().to_string_utf8().as_str() {
                 "timestamp" => has_timestamp = true,
                 "statistic" => statistic_set = true,
                 _ => {}
             }
         }
     }
-    let at_stage = device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary);
+    let at_stage = device.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary);
     let timestamp_stage = has_timestamp && at_stage;
     if !timestamp_stage {
         return CounterCaps { statistic_set, ..CounterCaps::default() };
     }
     CounterCaps {
         timestamp_stage: true,
-        blit_boundary: device.supportsCounterSampling(MTLCounterSamplingPoint::AtBlitBoundary),
-        draw_boundary: device.supportsCounterSampling(MTLCounterSamplingPoint::AtDrawBoundary),
-        dispatch_boundary: device.supportsCounterSampling(MTLCounterSamplingPoint::AtDispatchBoundary),
+        blit_boundary: device.supports_counter_sampling(MTLCounterSamplingPoint::AtBlitBoundary),
+        draw_boundary: device.supports_counter_sampling(MTLCounterSamplingPoint::AtDrawBoundary),
+        dispatch_boundary: device.supports_counter_sampling(MTLCounterSamplingPoint::AtDispatchBoundary),
         statistic_set,
     }
 }
@@ -175,14 +176,14 @@ pub(super) fn probe_counter_caps(device: &ProtocolObject<dyn MTLDevice>) -> Coun
 /// Whether passes can sample timestamps at their boundaries: stage-boundary sampling and a
 /// `"timestamp"` counter set.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn supported(device: &Obj<dyn MTLDevice>) -> bool {
+pub(super) fn supported(device: &Obj<MTLDevice>) -> bool {
     probe_counter_caps(device).timestamp_stage
 }
 
 fn alloc_counter_buffer(
     shared: &Shared,
     desc: &MTLCounterSampleBufferDescriptor,
-) -> Result<Obj<dyn MTLCounterSampleBuffer>, (crate::types::ErrorFilter, String)> {
+) -> Result<Obj<MTLCounterSampleBuffer>, (crate::types::ErrorFilter, String)> {
     #[cfg(test)]
     {
         if shared.take_fault(super::device::fault::COUNTER_BUFFER_OOM) {
@@ -194,8 +195,11 @@ fn alloc_counter_buffer(
     }
     shared
         .device
-        .newCounterSampleBufferWithDescriptor_error(desc)
-        .map_err(|e| (counter_error_filter(e.code()), e.localizedDescription().to_string()))
+        .new_counter_sample_buffer(desc)
+        .map_err(|e| {
+            let (code, msg) = super::error_code_and_message(e);
+            (counter_error_filter(code), msg)
+        })
 }
 
 impl QuerySet {
@@ -236,7 +240,7 @@ impl QuerySet {
         }
         let Some(raw) = shared
             .device
-            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .new_buffer_with_length(len, MTLResourceOptions::StorageModeShared)
         else {
             shared.report(
                 crate::types::ErrorFilter::OutOfMemory,
@@ -246,7 +250,7 @@ impl QuerySet {
         };
         #[cfg(debug_assertions)]
         if let Some(lbl) = desc.label {
-            raw.setLabel(Some(&NSString::from_str(lbl)));
+            raw.set_label(Some(&NSString::from_str(lbl)));
         }
         Self {
             raw: Arc::new(QueryRaw(QueryStorage::Occlusion(raw))),
@@ -261,23 +265,35 @@ impl QuerySet {
             return Self::invalid(Some(QueryKind::Timestamp), desc.count);
         }
         let d = MTLCounterSampleBufferDescriptor::new();
-        d.setStorageMode(MTLStorageMode::Shared);
+        d.set_storage_mode(MTLStorageMode::Shared);
         // SAFETY: `validate_query_set_count` bounded `desc.count` to `1..=4096`, within Metal's
         // sample buffer limit.
-        unsafe { d.setSampleCount(desc.count as usize) };
+        unsafe { d.set_sample_count(desc.count as usize) };
         if let Some(lbl) = desc.label {
-            d.setLabel(&NSString::from_str(lbl));
+            d.set_label(Some(&NSString::from_str(lbl)));
         }
         #[cfg(test)]
         let hide_sets = shared.take_fault(super::device::fault::COUNTER_SETS);
         #[cfg(not(test))]
         let hide_sets = false;
-        let has_selector = objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0)
-            && AnyObject::class(shared.device.as_ref()).responds_to(objc2::sel!(counterSets));
+        let has_selector = super::os_at_least((11, 0, 0), (14, 0, 0), (14, 0, 0), (1, 0, 0))
+            && super::responds_to(shared.device.as_any_object(), sel!(counterSets));
         let timestamp = (!hide_sets && has_selector)
-            .then(|| shared.device.counterSets())
+            .then(|| shared.device.counter_sets())
             .flatten()
-            .and_then(|sets| sets.iter().find(|s| s.name().to_string() == "timestamp"));
+            .and_then(|sets| {
+                for i in 0..sets.len() {
+                    let Some(ptr) = sets.get_raw(i) else { continue };
+                    if ptr.is_null() { continue }
+                    // SAFETY: `MTLDevice.counterSets` holds live `id<MTLCounterSet>` entries.
+                    let set = unsafe { &*ptr.cast::<MTLCounterSet>() };
+                    if set.name().to_string_utf8() == "timestamp" {
+                        // SAFETY: `ptr` is retained before `sets` drops.
+                        return unsafe { Retained::retain_raw(ptr.cast_mut().cast::<MTLCounterSet>()) };
+                    }
+                }
+                None
+            });
         let Some(timestamp) = timestamp else {
             shared.report(
                 crate::types::ErrorFilter::Validation,
@@ -285,7 +301,7 @@ impl QuerySet {
             );
             return Self::invalid(Some(QueryKind::Timestamp), desc.count);
         };
-        d.setCounterSet(Some(&timestamp));
+        d.set_counter_set(Some(&timestamp));
         let storage = match alloc_counter_buffer(shared, &d) {
             Ok(raw) => QueryStorage::Timestamp(raw),
             Err((filter, message)) => {
@@ -308,7 +324,7 @@ fn attach_pass_timestamps_set(
     set: &QuerySet,
     (beginning, end): (Option<u32>, Option<u32>),
     caller: &str,
-    attach: impl FnOnce(&ProtocolObject<dyn MTLCounterSampleBuffer>, usize, usize),
+    attach: impl FnOnce(&MTLCounterSampleBuffer, usize, usize),
 ) -> bool {
     if !set.raw.is_valid() { return false }
     let Some(kind) = set.kind else { return false };
@@ -349,12 +365,12 @@ pub(super) fn attach_render_timestamps_direct(
         |sample_buf, start, end| {
             // SAFETY: attachment 0 exists on every `MTLRenderPassDescriptor`, and indices are validated.
             unsafe {
-                let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-                attachment.setSampleBuffer(Some(sample_buf));
-                attachment.setStartOfVertexSampleIndex(start);
-                attachment.setEndOfVertexSampleIndex(MTLCounterDontSample);
-                attachment.setStartOfFragmentSampleIndex(MTLCounterDontSample);
-                attachment.setEndOfFragmentSampleIndex(end);
+                let attachment = d.sample_buffer_attachments().object_at_indexed_subscript(0);
+                attachment.set_sample_buffer(Some(sample_buf));
+                attachment.set_start_of_vertex_sample_index(start);
+                attachment.set_end_of_vertex_sample_index(MTLCounterDontSample);
+                attachment.set_start_of_fragment_sample_index(MTLCounterDontSample);
+                attachment.set_end_of_fragment_sample_index(end);
             }
         },
     )
@@ -377,10 +393,10 @@ pub(super) fn attach_compute_timestamps_direct(
         |sample_buf, start, end| {
             // SAFETY: attachment 0 exists on every `MTLComputePassDescriptor`, and indices are validated.
             unsafe {
-                let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-                attachment.setSampleBuffer(Some(sample_buf));
-                attachment.setStartOfEncoderSampleIndex(start);
-                attachment.setEndOfEncoderSampleIndex(end);
+                let attachment = d.sample_buffer_attachments().object_at_indexed_subscript(0);
+                attachment.set_sample_buffer(Some(sample_buf));
+                attachment.set_start_of_encoder_sample_index(start);
+                attachment.set_end_of_encoder_sample_index(end);
             }
         },
     )
@@ -405,14 +421,14 @@ pub(super) fn attach_render_occlusion_direct(
         );
         return Err(());
     };
-    d.setVisibilityResultBuffer(Some(occ_buf));
+    d.set_visibility_result_buffer(Some(occ_buf));
     keep.push(set.raw.clone());
     Ok(Some(Box::new(OcclusionTracker::new(set.count))))
 }
 
 fn step_occlusion(
     rec: &Mutex<Rec>,
-    enc: Option<&ProtocolObject<dyn MTLRenderCommandEncoder>>,
+    enc: Option<&MTLRenderCommandEncoder>,
     tracker: Option<&mut OcclusionTracker>,
     mode: MTLVisibilityResultMode,
     caller: &str,
@@ -424,7 +440,7 @@ fn step_occlusion(
         None => Err(format!("{caller}: render pass has no occlusion_query_set")),
     };
     match result {
-        Ok(offset) => enc.setVisibilityResultMode_offset(mode, offset),
+        Ok(offset) => enc.set_visibility_result_mode(mode, offset),
         Err(msg) => {
             let shared = rec.lock().shared_arc();
             shared.report(crate::types::ErrorFilter::Validation, msg);
@@ -436,7 +452,7 @@ fn step_occlusion(
 /// (matching `wgpu-hal` and WebGPU's `0`/`1` boolean visibility contract).
 pub(super) fn begin_occlusion(
     rec: &Mutex<Rec>,
-    enc: Option<&ProtocolObject<dyn MTLRenderCommandEncoder>>,
+    enc: Option<&MTLRenderCommandEncoder>,
     tracker: Option<&mut OcclusionTracker>,
     query_index: u32,
 ) {
@@ -446,7 +462,7 @@ pub(super) fn begin_occlusion(
 /// Ends the active occlusion query on `enc`.
 pub(super) fn end_occlusion(
     rec: &Mutex<Rec>,
-    enc: Option<&ProtocolObject<dyn MTLRenderCommandEncoder>>,
+    enc: Option<&MTLRenderCommandEncoder>,
     tracker: Option<&mut OcclusionTracker>,
 ) {
     step_occlusion(rec, enc, tracker, MTLVisibilityResultMode::Disabled, "RenderPass::end_occlusion_query", OcclusionTracker::end);
@@ -455,11 +471,11 @@ pub(super) fn end_occlusion(
 /// Disables any unclosed occlusion query before `endEncoding`, returning its query index so
 /// `Drop` can report a validation error once the encoder is safely closed.
 pub(super) fn disable_active_occlusion(
-    enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    enc: &MTLRenderCommandEncoder,
     tracker: Option<&mut OcclusionTracker>,
 ) -> Option<u32> {
     let (index, offset) = tracker.and_then(OcclusionTracker::finish)?;
-    enc.setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, offset);
+    enc.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, offset);
     Some(index)
 }
 
@@ -539,7 +555,7 @@ pub(super) fn encode_write_timestamp_direct(
             // SAFETY: `validate_query_index` verified `query_index < set.count`, `sample_buf` is
             // kept alive in `rec.keep`, and `blit_boundary` verified `AtBlitBoundary` support.
             unsafe {
-                blit.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                blit.sample_counters_in_buffer(
                     sample_buf,
                     query_index as usize,
                     true,
@@ -557,21 +573,21 @@ pub(super) fn encode_write_timestamp_direct(
         // SAFETY: attachment 0 exists on every `MTLBlitPassDescriptor`, and `validate_query_index`
         // verified `query_index < set.count` on a device supporting `AtStageBoundary`.
         unsafe {
-            let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-            attachment.setSampleBuffer(Some(sample_buf));
-            attachment.setStartOfEncoderSampleIndex(MTLCounterDontSample);
-            attachment.setEndOfEncoderSampleIndex(query_index as usize);
+            let attachment = d.sample_buffer_attachments().object_at_indexed_subscript(0);
+            attachment.set_sample_buffer(Some(sample_buf));
+            attachment.set_start_of_encoder_sample_index(MTLCounterDontSample);
+            attachment.set_end_of_encoder_sample_index(query_index as usize);
         }
         let Some(blit) = shared.blit_encoder_with_descriptor(cb, &d, "write_timestamp") else {
             rec.poison("Metal could not create a timestamp blit command encoder");
             return;
         };
         #[cfg(debug_assertions)]
-        blit.setLabel(Some(&NSString::from_str("rune metal timestamp blit")));
+        blit.set_label(Some(&NSString::from_str("rune metal timestamp blit")));
         // Apple Silicon elides empty blit passes (leaving sample = 0); a 4-byte fill into our
         // tracked scratch buffer forces execution and orders consecutive `write_timestamp` calls.
-        blit.fillBuffer_range_value(&scratch.0, NSRange::new(0, 4), 1);
-        blit.endEncoding();
+        blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1);
+        blit.end_encoding();
         rec.keep.push(raw_arc);
         rec.keep.push(scratch);
     });
@@ -579,11 +595,11 @@ pub(super) fn encode_write_timestamp_direct(
 
 /// Resolves validated `first..first + count` queries from `set` into `dst` at `offset` on `blit`.
 pub(super) fn resolve_on_blit(
-    blit: &ProtocolObject<dyn MTLBlitCommandEncoder>,
+    blit: &MTLBlitCommandEncoder,
     set: &QueryRaw,
     first: u32,
     count: u32,
-    dst: &ProtocolObject<dyn MTLBuffer>,
+    dst: &MTLBuffer,
     offset: u64,
 ) {
     let Ok(dst_offset) = usize::try_from(offset) else { return };
@@ -592,7 +608,7 @@ pub(super) fn resolve_on_blit(
             // SAFETY: caller validated `first + count <= set.count` and destination bounds via
             // `check_resolve_query_set`; both resources stay alive in `rec.keep`.
             unsafe {
-                blit.resolveCounters_inRange_destinationBuffer_destinationOffset(
+                blit.resolve_counters(
                     sample_buf,
                     NSRange::new(first as usize, count as usize),
                     dst,
@@ -606,7 +622,7 @@ pub(super) fn resolve_on_blit(
             // byte_len <= occ_buf.length`) and `offset + byte_len <= dst.size`; both buffers stay
             // alive in `rec.keep`.
             unsafe {
-                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                blit.copy_from_buffer_to_buffer(
                     occ_buf,
                     src_offset,
                     dst,

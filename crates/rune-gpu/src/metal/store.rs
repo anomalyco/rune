@@ -9,8 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(debug_assertions)]
-use objc2_metal::MTLResource;
 use rune_core::sync::Mutex;
 
 use super::Shared;
@@ -286,7 +284,7 @@ impl Store {
                 if let Some(current) = &slots.current
                     && let Some(label) = current.raw.label()
                 {
-                    fresh.raw.setLabel(Some(&label));
+                    fresh.raw.set_label(Some(&label));
                 }
                 (Arc::new(fresh), u64::MAX)
             }
@@ -369,7 +367,7 @@ impl Store {
         // each spare had `Arc::strong_count == 1` (zero in-flight command buffers), so
         // `BufferRaw::drop` marks it `MTLPurgeableState::Empty` right before `objc_release`.
         if !dropped.is_empty() {
-            objc2::rc::autoreleasepool(|_| drop(dropped));
+            rune_objc::autoreleasepool(|| drop(dropped));
         }
         keep_registered
     }

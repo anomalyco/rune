@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use objc2_metal::{MTLPixelFormat as M, MTLVertexFormat as MV};
+use rune_objc::metal::{MTLPixelFormat as M, MTLVertexFormat as MV};
 use crate::types::{AstcBlock as B, AstcChannel as C, TextureFormat as F, VertexFormat as V};
 
 use super::{try_pixel_format, try_vertex_format};

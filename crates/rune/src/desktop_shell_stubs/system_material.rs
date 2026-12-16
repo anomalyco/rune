@@ -17,7 +17,7 @@ use crate::system_material::{MaterialDraw, PresentFlag, live};
 
 #[inline]
 fn metal_layer(surface: &rune_gpu::Surface<'_>) -> Option<Retained<AnyObject>> {
-    crate::gpu::with_layer(surface, objc2::Message::retain)
+    crate::platform::macos::with_objc_layer(surface, objc2::Message::retain)
 }
 
 pub(crate) struct Materials {

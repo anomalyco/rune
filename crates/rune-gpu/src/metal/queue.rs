@@ -4,9 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 #[cfg(debug_assertions)]
-use objc2_foundation::NSString;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLDrawable};
-use objc2::runtime::ProtocolObject;
+use rune_objc::NSString;
+use rune_objc::metal::MTLDrawable;
 
 use crate::lazy_init::{Effect, Event};
 use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, copy_range, is_full_mip, replace_texture, zero_shared_subresource};
@@ -49,7 +48,7 @@ impl MetalQueue {
         let staging = Arc::new(staging);
         self.0.upload("write_buffer", |blit| {
             // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above.
-            unsafe { blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
+            unsafe { blit.copy_from_buffer_to_buffer(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
         }, [staging.clone() as _, target.clone() as _], None);
     }
 
@@ -156,7 +155,7 @@ impl MetalQueue {
 
     pub(super) fn present_direct(&self, output: &MetalOutput) {
         let Some(drawable) = &output.drawable else { return };
-        let mtl_drawable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
+        let mtl_drawable: &MTLDrawable = drawable;
         let wait_cb = {
             let mut st = self.0.lock();
             let Held { cb, value, keep, has_external_wait } = match st.held.take() {
@@ -169,13 +168,13 @@ impl MetalQueue {
                         return;
                     };
                     #[cfg(debug_assertions)]
-                    cb.setLabel(Some(&NSString::from_str("rune metal present")));
+                    cb.set_label(Some(&NSString::from_str("rune metal present")));
                     st.last += 1;
                     Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
                 }
             };
             if !output.transaction {
-                cb.presentDrawable(mtl_drawable);
+                cb.present_drawable(mtl_drawable);
             }
             let wait_cb = output.transaction.then(|| cb.clone());
             self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
@@ -187,7 +186,7 @@ impl MetalQueue {
             wait_cb
         };
         if let Some(cb) = wait_cb {
-            cb.waitUntilScheduled();
+            cb.wait_until_scheduled();
             mtl_drawable.present();
         }
     }

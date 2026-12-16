@@ -191,7 +191,7 @@ mod metal_stubs {
         #[must_use]
         pub const fn try_raw_metal_device(
             &self,
-        ) -> Option<&objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>> {
+        ) -> Option<&rune_objc::metal::MTLDevice> {
             None
         }
 
@@ -199,7 +199,7 @@ mod metal_stubs {
         #[must_use]
         pub fn texture_from_metal(
             &self,
-            _raw: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
+            _raw: rune_objc::Retained<rune_objc::metal::MTLTexture>,
             desc: &crate::noop::exports::TextureDescriptor<'_>,
             _owner: crate::metal::Owner,
         ) -> NoopTexture {
@@ -228,7 +228,7 @@ mod metal_stubs {
         #[cfg(feature = "metal-backend")]
         pub fn wait_for_metal_event(
             &mut self,
-            _event: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLEvent>,
+            _event: &rune_objc::metal::MTLEvent,
             _value: u64,
         ) {
         }
@@ -236,7 +236,7 @@ mod metal_stubs {
         #[cfg(feature = "metal-backend")]
         pub fn signal_metal_event_on_finish(
             &mut self,
-            _event: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLEvent>,
+            _event: &rune_objc::metal::MTLEvent,
             _value: u64,
         ) {
         }
@@ -244,7 +244,7 @@ mod metal_stubs {
 
     impl NoopSurface<'_> {
         #[must_use]
-        pub const fn layer(&self) -> Option<&objc2::runtime::AnyObject> {
+        pub const fn layer(&self) -> Option<&rune_objc::AnyObject> {
             None
         }
     }

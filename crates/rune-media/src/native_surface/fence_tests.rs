@@ -589,23 +589,21 @@ mod linux_fence_tests {
 mod macos_fence_tests {
     #![allow(unsafe_code)]
 
-    #[cfg(feature = "wgpu-metal-fallback")]
+    #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
     use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw};
-    #[cfg(feature = "wgpu-metal-fallback")]
+    #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
     use super::super::macos::PixelBuffer;
     use super::super::*;
     use objc2::rc::Retained;
     use objc2_foundation::NSObject;
-    #[cfg(feature = "wgpu-metal-fallback")]
-    use objc2_metal::{MTLDevice, MTLSharedEvent};
-    #[cfg(feature = "wgpu-metal-fallback")]
+    #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    #[cfg(feature = "wgpu-metal-fallback")]
+    #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
     use std::sync::mpsc;
-    #[cfg(feature = "wgpu-metal-fallback")]
+    #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
     use std::time::Duration;
 
-    #[cfg(feature = "wgpu-metal-fallback")]
+    #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
     fn solid_bgra(bgra: [u8; 4]) -> PixelBuffer {
         PixelBuffer::from_bytes(&ByteFrame {
             width: 8,
@@ -628,16 +626,16 @@ mod macos_fence_tests {
         assert!(err.contains("MTLSharedEvent"), "unexpected error: {err}");
     }
 
-    #[cfg(feature = "wgpu-metal-fallback")]
+    #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
     #[test]
     fn macos_metal_shared_event_defer_and_gpu_wait() {
         let Some(gpu) = Gpu::headless_wgpu() else { return };
         let event = gpu
             .device
             .try_raw_metal_device()
-            .and_then(|d| d.newSharedEvent())
+            .and_then(|d| d.new_shared_event())
             .expect("MTLSharedEvent");
-        let raw = Retained::as_ptr(&event).cast_mut().cast::<std::ffi::c_void>();
+        let raw = event.as_ptr().cast::<std::ffi::c_void>();
 
         // 1. DeferUntilSignaled keeps frame 1 rendered until producer signals value 1.
         // SAFETY: `raw` is a live `MTLSharedEvent`.
@@ -719,7 +717,7 @@ mod macos_fence_tests {
         assert!(px_held[0] > 200 && px_held[1] < 20, "must keep drawing frame 1 while unsignaled, got {:?}", &px_held[..4]);
 
         // Signal event -> value 1; waiter bumps revision and wakes surface.
-        event.setSignaledValue(1);
+        event.set_signaled_value(1);
         wake_rx.recv_timeout(Duration::from_secs(5)).expect("defer wake after signal");
         assert!(surface.revision() > rev_before);
         renderer.prepare(&gpu.device, &gpu.queue, &d, (8, 8));
@@ -781,7 +779,7 @@ mod macos_fence_tests {
         renderer.submit(&gpu.queue, enc4);
         std::thread::sleep(Duration::from_millis(25));
         assert!(!completed.load(Ordering::SeqCst), "frame 3 must not finish before GPU fence signals");
-        event.setSignaledValue(2);
+        event.set_signaled_value(2);
         let px3 = target.read(&gpu.device);
         assert!(px3[2] > 200 && px3[0] < 20, "expected blue frame 3 after GPU signal, got {:?}", &px3[..4]);
         surface.clear();
