@@ -17,7 +17,7 @@ use crate::a11y::roles;
 #[derive(Clone, Copy)]
 struct FocusContainer {
     node: usize,
-    ak_role: rune_a11y::Role,
+    ak_role: crate::a11y::Role,
     aria_role: &'static str,
 }
 
@@ -47,9 +47,9 @@ fn is_context_owned_focus_role(focus_role: &str) -> bool {
 
 fn focus_container_role_for(
     focus_role: &str,
-    ancestor_role: rune_a11y::Role,
+    ancestor_role: crate::a11y::Role,
 ) -> Option<&'static str> {
-    use rune_a11y::Role;
+    use crate::a11y::Role;
     match (focus_role, ancestor_role) {
         ("listitem", Role::List) => Some("list"),
         ("option", Role::ListBox) => Some("listbox"),
@@ -68,16 +68,16 @@ fn focus_container_role_for(
     }
 }
 
-fn is_focus_container_boundary(role: rune_a11y::Role) -> bool {
-    use rune_a11y::Role;
+fn is_focus_container_boundary(role: crate::a11y::Role) -> bool {
+    use crate::a11y::Role;
     matches!(
         role,
         Role::Dialog | Role::AlertDialog | Role::Window | Role::Document
     )
 }
 
-fn is_nested_set_container(role: rune_a11y::Role) -> bool {
-    use rune_a11y::Role;
+fn is_nested_set_container(role: crate::a11y::Role) -> bool {
+    use crate::a11y::Role;
     matches!(
         role,
         Role::List
@@ -285,9 +285,9 @@ impl RuntimeCore {
         let role = self.a11y_role(i);
         let base_focus_role = role.map_or("group", roles::focus_role);
         let (container, row_ancestor) = self.resolve_focus_container(i, base_focus_role);
-        let focus_role = if role == Some(rune_a11y::Role::Cell)
+        let focus_role = if role == Some(crate::a11y::Role::Cell)
             && container
-                .is_some_and(|c| matches!(c.ak_role, rune_a11y::Role::Grid | rune_a11y::Role::TreeGrid))
+                .is_some_and(|c| matches!(c.ak_role, crate::a11y::Role::Grid | crate::a11y::Role::TreeGrid))
         {
             "gridcell"
         } else {
@@ -306,7 +306,7 @@ impl RuntimeCore {
         let description = self.mirror_description(i, (!name.is_empty()).then_some(name.as_str()), help_as_name);
         if !description.is_empty() { o.insert("d".into(), json!(description)); }
         let mut selected = role.is_some_and(roles::selectable_item).then_some(n.focus.selected);
-        let checked = n.a11y.checked.or_else(|| (role == Some(rune_a11y::Role::RadioButton)).then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
+        let checked = n.a11y.checked.or_else(|| (role == Some(crate::a11y::Role::RadioButton)).then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
         if let Some(c) = checked {
             match checked_attr(Some(focus_role)) {
                 Some(CheckedAttr::Pressed) => { o.insert("pr".into(), json!(checked_str(c))); }
@@ -408,7 +408,7 @@ impl RuntimeCore {
         for p in std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent())
         {
             let Some(anc_role) = self.a11y_role(p) else { continue; };
-            if is_cell && row_ancestor.is_none() && anc_role == rune_a11y::Role::Row {
+            if is_cell && row_ancestor.is_none() && anc_role == crate::a11y::Role::Row {
                 row_ancestor = Some(p);
                 continue;
             }
@@ -429,8 +429,8 @@ impl RuntimeCore {
         (None, row_ancestor)
     }
 
-    fn is_semantic_tree_group(&self, p: usize, p_role: Option<rune_a11y::Role>) -> bool {
-        if !matches!(p_role, None | Some(rune_a11y::Role::Group)) {
+    fn is_semantic_tree_group(&self, p: usize, p_role: Option<crate::a11y::Role>) -> bool {
+        if !matches!(p_role, None | Some(crate::a11y::Role::Group)) {
             return false;
         }
         let n = &self.tree.nodes[p];
@@ -447,7 +447,7 @@ impl RuntimeCore {
 
     fn is_semantic_tree_branch(&self, p: usize) -> bool {
         let p_role = self.a11y_role(p);
-        p_role == Some(rune_a11y::Role::TreeItem) || self.is_semantic_tree_group(p, p_role)
+        p_role == Some(crate::a11y::Role::TreeItem) || self.is_semantic_tree_group(p, p_role)
     }
 
     fn focus_node_pruned(&self, j: usize) -> bool {
@@ -465,7 +465,7 @@ impl RuntimeCore {
     fn non_virtual_set_pos(
         &self,
         i: usize,
-        role: rune_a11y::Role,
+        role: crate::a11y::Role,
         focus_role: &str,
         container: FocusContainer,
     ) -> Option<(usize, Option<usize>)> {

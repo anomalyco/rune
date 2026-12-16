@@ -432,7 +432,7 @@ define_erased_handler! {
     /// `(&mut S, &str, rune_a11y::Action, &mut Tx) -> bool`.
     ///
     /// Fits `on_a11y_action_handler`.
-    "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: rune_a11y::Action, tx: &mut Tx) -> bool;
+    "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: crate::a11y::Action, tx: &mut Tx) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, BackGestureEvent, &mut Tx) -> bool`.

@@ -2,9 +2,10 @@
 //! compact `RoleTag` indexing, debug nameless-control warnings, default live-region politeness,
 //! web DOM/ARIA mirror projection, and AccessKit role traits.
 
+#[path = "roles/catalog.rs"]
 mod catalog;
 
-use rune_a11y::Role;
+use crate::a11y::Role;
 
 use crate::LiveRegion;
 pub(crate) use catalog::{AkRole, ROLES, RoleSpec};

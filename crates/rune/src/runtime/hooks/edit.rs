@@ -246,12 +246,12 @@ pub(crate) struct EditHooks {
     ),
     pub(crate) a11y_hash_input_text: fn(&InputSpec, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_field_selection:
-        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<rune_a11y::TextSelection>,
+        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<crate::a11y::TextSelection>,
     pub(crate) a11y_field_display_selection: fn(&InputSpec, bool) -> Option<(usize, usize)>,
     pub(crate) a11y_input_drawn_text: for<'a> fn(&'a InputSpec) -> std::borrow::Cow<'a, str>,
     pub(crate) a11y_input_drawn_len:
         fn(Option<&crate::el::TextSpec>, &InputSpec) -> Option<usize>,
-    pub(crate) a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut rune_a11y::Node),
+    pub(crate) a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut crate::a11y::Node),
     pub(crate) a11y_uses_long_field: fn(SemanticView<'_>, usize) -> bool,
     pub(crate) a11y_long_field_lines_box_print:
         fn(SemanticView<'_>, usize, &crate::a11y::tree::Walk) -> u64,
@@ -260,7 +260,7 @@ pub(crate) struct EditHooks {
             SemanticView<'_>,
             usize,
             &crate::a11y::tree::Walk,
-        ) -> Vec<(rune_a11y::NodeId, rune_a11y::Node)>,
+        ) -> Vec<(crate::a11y::NodeId, crate::a11y::Node)>,
     pub(crate) a11y_hash_input_line_cache:
         fn(SemanticView<'_>, usize, &InputSpec, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_focused_input_hash: fn(SemanticView<'_>) -> u64,

@@ -2,7 +2,7 @@
 //! `click_by_role`, `focus_by_role`, `accessibility_action_by_role`, and their `*_in` scoped
 //! counterparts).
 
-use rune_a11y::{Action, ActionData, ActionRequest, Role, TreeId};
+use crate::a11y::{Action, ActionData, ActionRequest, Role, TreeId};
 
 use super::*;
 

@@ -237,6 +237,7 @@ use scroll::mode::ScrollMode;
 
 #[cfg(test)]
 pub(crate) use selection::links::count_span_box_queries;
+#[cfg_attr(not(any(feature = "a11y-tree", test)), allow(unused_imports))]
 pub(crate) use selection::links::origin as text_origin;
 pub(crate) use selection::selectable;
 pub use selection::selectable::{
