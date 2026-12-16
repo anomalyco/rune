@@ -50,12 +50,16 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let mut members: Vec<Box<dyn Member>> = windows.into_iter().enumerate()
         .map(|(i, w)| w.desktop(&args, i == scene_index, scale))
         .collect::<Result<_, _>>()?;
-    for m in &mut members { m.start(&desktop); }
+    let clipboard = rune_transfer::clipboard::memory();
+    for m in &mut members {
+        m.use_clipboard(&clipboard);
+        m.start(&desktop);
+    }
     let Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame } = timeline;
     let n = members.len();
     let mut desk = Desk {
         members, opened_on_frame: vec![None; n], z: (0..n).collect(), focus: Focus::of(None, true),
-        pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, script_prefs: Default::default(),
+        pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, clipboard, script_prefs: Default::default(),
     };
     let members = &desk.members;
     desk.z.sort_by_key(|&i| members[i].z_rank());
@@ -221,6 +225,10 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 Kind::Reopen => desk.reopen(&args, accessory, &desktop, real_t, Some(k), &mut selected)?,
                 Kind::Power(event) => for member in &mut desk.members { member.power_hook(*event); },
                 Kind::ClipboardChange => for member in &mut desk.members { member.clipboard_change_hook(); },
+                Kind::Clipboard(content) => {
+                    crate::clipboard::register_clipboard();
+                    desk.clipboard.set_offer(crate::ClipboardOffer::from_content(&content.clone().untrusted()));
+                }
                 Kind::Prefer(p) => { let patch = crate::tooling::LivePrefs::from_prefer(*p); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }
                 Kind::TextScale(s) => { let patch = crate::tooling::LivePrefs::from_text_scale(*s); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }
                 Kind::CloseRequest => {

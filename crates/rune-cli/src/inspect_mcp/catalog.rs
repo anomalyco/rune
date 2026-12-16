@@ -27,6 +27,7 @@ fn rune_input_event_item_schema() -> Value {
         "rotate",
         "smart-magnify",
         "pointer-motion",
+        "clipboard",
         "paste",
         "ime",
         "resize",
@@ -76,7 +77,9 @@ fn rune_input_event_item_schema() -> Value {
     props.insert("button".into(), json!({ "type": "string", "enum": buttons }));
     props.insert("phase".into(), json!({ "type": "string", "enum": phases }));
     props.insert("hold".into(), json!({ "type": ["number", "string"] }));
+    props.insert("clipboard".into(), json!({ "type": ["string", "object"] }));
     props.insert("paste".into(), json!({ "type": ["string", "object"] }));
+    props.insert("formats".into(), json!({ "type": "object" }));
     props.insert("drag_files".into(), json!({ "type": ["string", "object"] }));
     props.insert("drop_files".into(), json!({ "type": "object" }));
     json!({
@@ -90,7 +93,7 @@ fn rune_input_tool_decl() -> Value {
     let item_schema = rune_input_event_item_schema();
     json!({
         "name": "rune_input",
-        "description": "Inject synthetic pointer, wheel, keyboard, text, IME, modifier, or file-drop script events into a window. When multiple events in \"events\" carry distinct increasing \"t\" timestamps and awaitFrame is true, each timestamp step is dispatched across its own presented frame.",
+        "description": "Inject synthetic pointer, wheel, keyboard, text, clipboard, IME, modifier, or file-drop script events into a window. Use {\"clipboard\": \"...\" | {\"text\", \"html\", \"rtf\", \"formats\": {\"<mime>\": \"<utf8>\" | [<u8>] | {\"text\"|\"bytes\"}}}} (or {\"type\": \"clipboard\", ...}) to seed an isolated in-memory clipboard for app-driven reads (Tx::read_clipboard, Tx::clipboard_formats, Tx::read_clipboard_format), and optional \"formats\" on \"paste\" events for custom MIME payloads. When multiple events in \"events\" carry distinct increasing \"t\" timestamps and awaitFrame is true, each timestamp step is dispatched across its own presented frame.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -100,7 +103,7 @@ fn rune_input_tool_decl() -> Value {
                 },
                 "events": {
                     "type": "array",
-                    "description": "Ordered array of Rune script event objects (up to 4096 expanded events). Supports pointer (move, down, up, tap, click, double-click, triple-click, secondary-down, secondary-up, secondary-click, drag, wheel, scroll, fling, magnify, rotate, smart-magnify, pointer-motion), keyboard/text (type, key, key-up, shortcut, paste, ime), and shorthand keys (shortcut, physical, modifier, hold, paste, focus, focus_key, drag_files, drop_files, prefer, text_scale). Optional \"t\" (seconds) paces multi-step gestures across frames.",
+                    "description": "Ordered array of Rune script event objects (up to 4096 expanded events). Supports pointer (move, down, up, tap, click, double-click, triple-click, secondary-down, secondary-up, secondary-click, drag, wheel, scroll, fling, magnify, rotate, smart-magnify, pointer-motion), keyboard/text/clipboard (type, key, key-up, shortcut, clipboard, paste with optional \"formats\", ime), and shorthand keys (shortcut, physical, modifier, hold, clipboard, paste, focus, focus_key, drag_files, drop_files, prefer, text_scale). Optional \"t\" (seconds) paces multi-step gestures across frames.",
                     "items": item_schema
                 },
                 "event": {

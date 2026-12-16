@@ -506,11 +506,11 @@ fn table_cells_expose_column_and_row_headers_and_table_ax_header() {
     hl_row.set_children(vec![NodeId(22)]);
     let hl_cell = Node::new(Role::Cell);
 
-    let mut layout_table = Node::new(Role::LayoutTable);
+    let mut layout_table = Node::new(Role::GenericContainer);
     layout_table.set_children(vec![NodeId(31)]);
-    let mut lt_row = Node::new(Role::LayoutTableRow);
+    let mut lt_row = Node::new(Role::GenericContainer);
     lt_row.set_children(vec![NodeId(32)]);
-    let lt_cell = Node::new(Role::LayoutTableCell);
+    let lt_cell = Node::new(Role::GenericContainer);
 
     let orphan_cell = Node::new(Role::Cell);
     let plain_btn = Node::new(Role::Button);

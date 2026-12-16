@@ -60,7 +60,7 @@ fn zero_kept_workers_drains_and_accepts_more_work() {
         let s = Arc::clone(&start);
         let r = Arc::clone(&release);
         let d = Arc::clone(&done);
-        pool.run(format!("burst-1-{i}"), Box::new(move || {
+        pool.run(format!("burst-1-{i}").into(), Box::new(move || {
             s.wait();
             r.wait();
             d.fetch_add(1, Ordering::SeqCst);
@@ -119,7 +119,7 @@ fn retiring_worker_runs_tidy_with_one_kept_worker() {
     for i in 0..2 {
         let s = Arc::clone(&start);
         let r = Arc::clone(&release);
-        pool.run(format!("work-{i}"), Box::new(move || {
+        pool.run(format!("work-{i}").into(), Box::new(move || {
             s.wait();
             r.wait();
         }))
@@ -188,7 +188,7 @@ fn scale_up_under_load_and_scale_down_to_configured_floor() {
     for i in 0..4 {
         let s = Arc::clone(&start);
         let r = Arc::clone(&release);
-        pool.run(format!("load-{i}"), Box::new(move || {
+        pool.run(format!("load-{i}").into(), Box::new(move || {
             s.wait();
             r.wait();
         }))
@@ -364,7 +364,7 @@ fn spawn_after_uses_single_lazy_timer_thread_without_parking_workers() {
     let fired = Arc::new(AtomicUsize::new(0));
     for i in 0..16 {
         let fired = Arc::clone(&fired);
-        pool.run_after(format!("later-{i}"), Duration::from_millis(120), Box::new(move || {
+        pool.run_after(format!("later-{i}").into(), Duration::from_millis(120), Box::new(move || {
             fired.fetch_add(1, Ordering::SeqCst);
         }))
         .unwrap();
@@ -463,10 +463,10 @@ fn delayed_job_orders_by_due_then_fifo_seq() {
         heap.push(DelayedJob {
             due,
             seq,
-            job: (label.to_owned(), Box::new(|| {})),
+            job: (TaskName::from(label), Box::new(|| {})),
         });
     }
-    let popped: Vec<String> = std::iter::from_fn(|| heap.pop().map(|d| d.job.0)).collect();
+    let popped: Vec<String> = std::iter::from_fn(|| heap.pop().map(|d| d.job.0.as_str().to_owned())).collect();
     assert_eq!(popped, vec!["t0-0", "t0-1", "t0-2", "t1-0", "t1-1"]);
 }
 
@@ -609,7 +609,7 @@ fn default_policy_burst_reuse_deep_idle_hibernate_and_respawn() {
     for i in 0..4 {
         let s = Arc::clone(&start);
         let r = Arc::clone(&release);
-        pool.run(format!("burst-{i}"), Box::new(move || {
+        pool.run(format!("burst-{i}").into(), Box::new(move || {
             s.wait();
             r.wait();
         }))
@@ -683,7 +683,7 @@ fn explicit_set_keep_disables_default_hibernation() {
     for i in 0..2 {
         let s = Arc::clone(&start);
         let r = Arc::clone(&release);
-        pool.run(format!("explicit-{i}"), Box::new(move || {
+        pool.run(format!("explicit-{i}").into(), Box::new(move || {
             s.wait();
             r.wait();
         }))
@@ -720,7 +720,7 @@ fn explicit_set_keep_matching_default_count_disables_hibernation() {
     for i in 0..DEFAULT_KEEP {
         let s = Arc::clone(&start);
         let r = Arc::clone(&release);
-        pool.run(format!("default-floor-{i}"), Box::new(move || {
+        pool.run(format!("default-floor-{i}").into(), Box::new(move || {
             s.wait();
             r.wait();
         }))
@@ -792,7 +792,7 @@ fn hibernation_ignores_spurious_wakes_and_never_strands_tasks() {
         for j in 0..per_round {
             let done = Arc::clone(&completed);
             race_pool
-                .run(format!("race-{round}-{j}"), Box::new(move || {
+                .run(format!("race-{round}-{j}").into(), Box::new(move || {
                     done.fetch_add(1, Ordering::SeqCst);
                 }))
                 .unwrap();
@@ -811,4 +811,22 @@ fn hibernation_ignores_spurious_wakes_and_never_strands_tasks() {
         "expected race pool to hibernate cleanly to 0, got {}",
         race_pool.threads(),
     );
+}
+
+#[test]
+fn spawn_accepts_non_static_str_and_long_names() {
+    let short_local = format!("local-{}", 7);
+    let long_local = "x".repeat(64);
+    let (tx, rx) = mpsc::channel();
+    let tx2 = tx.clone();
+    crate::task::spawn(short_local.as_str(), move || { tx.send(1u8).ok(); }).expect("short &str");
+    crate::task::spawn(long_local.as_str(), move || { tx2.send(2u8).ok(); }).expect("long &str");
+    drop(short_local);
+    drop(long_local);
+    let mut got = vec![
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+    ];
+    got.sort_unstable();
+    assert_eq!(got, vec![1, 2]);
 }

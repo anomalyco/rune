@@ -185,20 +185,19 @@ impl Type for RelationType { const SIGNATURE: &'static Signature = <u32 as Type>
 #[repr(u32)]
 pub(crate) enum AtspiRole {
     Alert = 2, Canvas = 6, CheckBox = 7, CheckMenuItem = 8, ColumnHeader = 10, ComboBox = 11,
-    DateEditor = 12, Dialog = 16, Frame = 23, Image = 27, InternalFrame = 28, Label = 29,
+    DateEditor = 12, Dialog = 16, Frame = 23, Image = 27, Label = 29,
     List = 31, ListItem = 32, Menu = 33, MenuBar = 34, MenuItem = 35, PageTab = 37,
     PageTabList = 38, Panel = 39, PasswordText = 40, ProgressBar = 42, Button = 43,
     RadioButton = 44, RadioMenuItem = 45, RowHeader = 47, ScrollBar = 48, ScrollPane = 49,
     Separator = 50, Slider = 51, SpinButton = 52, StatusBar = 54, Table = 55, TableCell = 56,
     Terminal = 60, ToggleButton = 62, ToolBar = 63, ToolTip = 64, Tree = 65, TreeTable = 66,
     Unknown = 67, Window = 69, Extended = 70, Header = 71, Footer = 72, Paragraph = 73,
-    Application = 75, Embedded = 78, Entry = 79, Caption = 81, DocumentFrame = 82, Heading = 83,
-    Section = 85, RedundantObject = 86, Form = 87, Link = 88, TableRow = 90, TreeItem = 91,
+    Application = 75, Entry = 79, DocumentFrame = 82, Heading = 83,
+    Section = 85, Form = 87, Link = 88, TableRow = 90, TreeItem = 91,
     DocumentWeb = 95, Comment = 97, ListBox = 98, Notification = 101, LevelBar = 103,
-    TitleBar = 104, BlockQuote = 105, Audio = 106, Video = 107, Article = 109, Landmark = 110,
-    Log = 111, Marquee = 112, Math = 113, Timer = 115, Static = 116, DescriptionList = 121,
-    DescriptionTerm = 122, DescriptionValue = 123, Footnote = 124, ContentDeletion = 125,
-    ContentInsertion = 126,
+    BlockQuote = 105, Article = 109, Landmark = 110,
+    Log = 111, Timer = 115, Static = 116, DescriptionList = 121,
+    DescriptionTerm = 122, DescriptionValue = 123,
 }
 
 impl Serialize for AtspiRole {

@@ -10,7 +10,7 @@ use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, IsClipboardFormatAvailable, OpenClipboard as Win32OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -34,11 +34,7 @@ use crate::clipboard::offer::{
     parse_uri_list_paths, uri_list_from_paths,
 };
 
-fn register_format(name: &str) -> u32 {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `wide` is NUL-terminated UTF-16.
-    unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
-}
+use super::formats::register_format;
 
 /// Built-in NUL-terminated UTF-16 `"STATIC"` class name for short-lived message-only clipboard
 /// owner windows.

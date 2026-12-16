@@ -3,8 +3,7 @@
 //! Restartable native clipboard worker slot, idle keep-alive retirement, and shared Linux
 //! selection-ownership wake tracking.
 
-use std::sync::Condvar;
-
+use super::retire::{ControlMsg, RetireContext, RetireOutcome, RetireSlot};
 use super::*;
 
 /// Shared ownership flag for Linux Wayland/X11 clipboard backends: tracks whether the backend
@@ -32,90 +31,19 @@ impl SelectionOwnership {
     }
 }
 
-struct RunningWorker {
-    id: u64,
-    sender: mpsc::Sender<Request>,
-    handle: std::thread::JoinHandle<()>,
-    completed: mpsc::Receiver<()>,
-}
+const FORBID_TEST_MSG: &str = "unit test reached the OS clipboard; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)";
 
-struct SlotState {
-    worker: Option<RunningWorker>,
-    keep_alive: Option<Duration>,
-    next_id: u64,
-    latest_write: Arc<AtomicU64>,
-    active_threads: usize,
-    #[cfg(test)]
-    spawn_count: u64,
-}
-
-struct SlotInner {
-    state: Mutex<SlotState>,
-    exited: Condvar,
-}
-
-struct ExitGuard(Arc<SlotInner>);
-impl Drop for ExitGuard {
-    fn drop(&mut self) {
-        let mut state = lock(&self.0.state);
-        state.active_threads = state.active_threads.saturating_sub(1);
-        if state.active_threads == 0 {
-            self.0.exited.notify_all();
-        }
-    }
-}
-
-#[allow(clippy::large_enum_variant, reason = "consumed immediately on the clipboard worker thread")]
-enum RetireOutcome {
-    Exit,
-    Stay,
-    Request(Request),
-}
-
-struct RetireContext {
-    id: u64,
-    inner: Arc<SlotInner>,
-    wake_sender: mpsc::Sender<Request>,
-}
-
-impl RetireContext {
-    fn keep_alive(&self) -> Option<Duration> { lock(&self.inner.state).keep_alive }
-
-    /// Atomically checks the queue and keep-alive under the slot lock, detaching our own
-    /// `JoinHandle` on retirement so exiting threads release OS resources immediately.
-    fn try_retire(&self, recv: &mpsc::Receiver<Request>, idle_since: Instant) -> RetireOutcome {
-        let mut state = lock(&self.inner.state);
-        loop {
-            match recv.try_recv() {
-                Ok(Request::Wake) => continue,
-                Ok(Request::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
-                    return RetireOutcome::Exit;
-                }
-                Ok(req) => return RetireOutcome::Request(req),
-                Err(mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if state.worker.as_ref().is_none_or(|w| w.id != self.id) {
-            return RetireOutcome::Exit;
-        }
-        let Some(due) = state.keep_alive.and_then(|d| idle_since.checked_add(d)) else {
-            return RetireOutcome::Stay;
-        };
-        if rune_core::time::now() < due {
-            return RetireOutcome::Stay;
-        }
-        let retired = state.worker.take();
-        drop(state);
-        // Dropping `RunningWorker` detaches our `JoinHandle` so thread resources reclaim on exit.
-        drop(retired);
-        RetireOutcome::Exit
+fn classify_request(req: &Request) -> ControlMsg {
+    match req {
+        Request::Wake => ControlMsg::Wake,
+        Request::Shutdown => ControlMsg::Shutdown,
+        _ => ControlMsg::Work,
     }
 }
 
 pub(super) struct WorkerSlot {
-    inner: Arc<SlotInner>,
-    run: Arc<dyn Fn(mpsc::Receiver<Request>, RetireContext) + Send + Sync>,
-    forbid_in_test: bool,
+    slot: RetireSlot<Request>,
+    latest_write: Arc<AtomicU64>,
 }
 
 impl WorkerSlot {
@@ -124,24 +52,17 @@ impl WorkerSlot {
         forbid_in_test: bool,
     ) -> Self {
         let open = Arc::new(open);
-        Self {
-            inner: Arc::new(SlotInner {
-                state: Mutex::new(SlotState {
-                    worker: None,
-                    keep_alive: None,
-                    next_id: 1,
-                    latest_write: Arc::new(AtomicU64::new(0)),
-                    active_threads: 0,
-                    #[cfg(test)]
-                    spawn_count: 0,
-                }),
-                exited: Condvar::new(),
-            }),
-            run: Arc::new(move |recv, ctx| {
+        let slot = RetireSlot::new(
+            "rune-clipboard",
+            (forbid_in_test && cfg!(test)).then_some(FORBID_TEST_MSG),
+            move |recv, ctx| {
                 let open = Arc::clone(&open);
                 run_worker(recv, move || open(), Some(ctx));
-            }),
-            forbid_in_test,
+            },
+        );
+        Self {
+            slot,
+            latest_write: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -150,133 +71,96 @@ impl WorkerSlot {
         Self::with_open(open, false)
     }
 
-    fn ensure_worker_locked(&self, state: &mut SlotState) -> mpsc::Sender<Request> {
-        if let Some(worker) = &state.worker {
-            return worker.sender.clone();
-        }
-        if self.forbid_in_test && cfg!(test) {
-            panic!("unit test reached the OS clipboard; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)");
-        }
-        let id = state.next_id;
-        state.next_id = state.next_id.wrapping_add(1).max(1);
-        state.active_threads += 1;
-        #[cfg(test)]
-        { state.spawn_count += 1; }
-        let (sender, recv) = mpsc::channel();
-        let (done, completed) = mpsc::channel();
-        let inner = Arc::clone(&self.inner);
-        let run = Arc::clone(&self.run);
-        let wake_sender = sender.clone();
-        #[allow(clippy::expect_used, reason = "clipboard worker thread spawn")]
-        let handle = std::thread::Builder::new()
-            .name("rune-clipboard".into())
-            .spawn(move || {
-                let _exit = ExitGuard(Arc::clone(&inner));
-                run(recv, RetireContext { id, inner: Arc::clone(&inner), wake_sender });
-                // Backend dropped (including Linux handoff / disconnect) before acknowledging completion.
-                done.send(()).ok();
-            })
-            .expect("clipboard worker");
-        let tx = sender.clone();
-        state.worker = Some(RunningWorker { id, sender, handle, completed });
-        tx
-    }
-
     pub(super) fn send(&self, request: Request) -> bool {
-        let mut state = lock(&self.inner.state);
-        self.ensure_worker_locked(&mut state).send(request).is_ok()
+        match self.slot.send(request) {
+            Ok(()) => true,
+            Err(rejected) => {
+                reply_no_clipboard(rejected);
+                false
+            }
+        }
     }
 
     pub(super) fn send_if_running(&self, request: Request) {
-        let state = lock(&self.inner.state);
-        if let Some(worker) = &state.worker {
-            worker.sender.send(request).ok();
-        }
+        self.slot.send_if_running(request);
     }
 
     pub(super) fn send_write(&self, mut copy: ClipboardWrite, notify: Option<Notify>, revision_before: Option<u64>) {
-        let mut state = lock(&self.inner.state);
-        let sender = self.ensure_worker_locked(&mut state);
-        copy.bind(Route::System(sender.clone()));
-        let generation = state.latest_write.fetch_add(1, Ordering::AcqRel) + 1;
-        copy.stamp(generation, Arc::clone(&state.latest_write), revision_before);
-        sender.send(Request::Write(copy, notify)).ok();
+        let rejected = self.slot.with_sender(|sender| {
+            let Some(sender) = sender else {
+                return Some(Request::Write(copy, notify));
+            };
+            copy.bind(Route::System(sender.clone()));
+            let generation = self.latest_write.fetch_add(1, Ordering::AcqRel) + 1;
+            copy.stamp(generation, Arc::clone(&self.latest_write), revision_before);
+            sender.send(Request::Write(copy, notify)).err().map(|err| err.0)
+        });
+        if let Some(rejected) = rejected {
+            reply_no_clipboard(rejected);
+        }
     }
 
     pub(super) fn send_write_direct(&self, offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>>) -> bool {
-        let mut state = lock(&self.inner.state);
-        let sender = self.ensure_worker_locked(&mut state);
-        let _ = state.latest_write.fetch_add(1, Ordering::AcqRel);
-        sender.send(Request::WriteDirect { offer, reply }).is_ok()
+        let rejected = self.slot.with_sender(|sender| {
+            let Some(sender) = sender else {
+                return Some(Request::WriteDirect { offer, reply });
+            };
+            let _ = self.latest_write.fetch_add(1, Ordering::AcqRel);
+            sender
+                .send(Request::WriteDirect { offer, reply })
+                .err()
+                .map(|err| err.0)
+        });
+        if let Some(rejected) = rejected {
+            reply_no_clipboard(rejected);
+            return false;
+        }
+        true
     }
 
     /// Advances the write generation after a direct UI-thread write (Wayland focused
-    /// `wl_data_device`) so any in-flight encode is superseded and, if the worker is already
-    /// running, its secret hold / lost notice / pill state is released without spawning a thread.
+    /// `wl_data_device`) atomically with enqueueing `SupersedeWrite` under the slot lock so a
+    /// concurrent worker write cannot interleave and have its own state cleared.
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
     pub(super) fn note_external_write(&self) {
-        let state = lock(&self.inner.state);
-        state.latest_write.fetch_add(1, Ordering::AcqRel);
-        if let Some(worker) = &state.worker {
-            worker.sender.send(Request::SupersedeWrite).ok();
-        }
+        self.slot.with_existing_sender(|sender| {
+            self.latest_write.fetch_add(1, Ordering::AcqRel);
+            if let Some(tx) = sender {
+                tx.send(Request::SupersedeWrite).ok();
+            }
+        });
     }
 
     pub(super) fn set_keep_alive(&self, keep_alive: Option<Duration>) {
-        let mut state = lock(&self.inner.state);
-        if state.keep_alive == keep_alive {
-            return;
-        }
-        state.keep_alive = keep_alive;
-        if let Some(worker) = &state.worker {
-            worker.sender.send(Request::Wake).ok();
-        }
+        self.slot.set_keep_alive(keep_alive, Request::Wake);
     }
 
-    pub(super) fn keep_alive(&self) -> Option<Duration> { lock(&self.inner.state).keep_alive }
+    pub(super) fn keep_alive(&self) -> Option<Duration> {
+        self.slot.keep_alive()
+    }
 
     pub(super) fn shutdown(&self) {
-        let running = lock(&self.inner.state).worker.take();
-        if let Some(worker) = running {
-            worker.sender.send(Request::Shutdown).ok();
-            // A hung clipboard owner must not hang application exit. Join only after completion.
-            if worker.completed.recv_timeout(Duration::from_millis(250)).is_ok() {
-                worker.handle.join().ok();
-            }
-            return;
-        }
-        let deadline = rune_core::time::now() + Duration::from_millis(250);
-        let mut state = lock(&self.inner.state);
-        while state.active_threads > 0 {
-            let remaining = deadline.saturating_duration_since(rune_core::time::now());
-            if remaining.is_zero() {
-                break;
-            }
-            state = self.inner.exited.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner()).0;
-        }
+        self.slot.shutdown(Request::Shutdown);
     }
 
-#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")))))]
-    pub(super) fn is_running(&self) -> bool { lock(&self.inner.state).worker.is_some() }
+    #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")))))]
+    pub(super) fn is_running(&self) -> bool {
+        self.slot.is_running()
+    }
 
     #[cfg(test)]
-    pub(super) fn active_threads(&self) -> usize { lock(&self.inner.state).active_threads }
+    pub(super) fn active_threads(&self) -> usize {
+        self.slot.active_threads()
+    }
 
     #[cfg(test)]
-    pub(super) fn spawn_count(&self) -> u64 { lock(&self.inner.state).spawn_count }
+    pub(super) fn spawn_count(&self) -> u64 {
+        self.slot.spawn_count()
+    }
 
     #[cfg(test)]
     pub(super) fn wait_idle(&self, timeout: Duration) -> bool {
-        let deadline = rune_core::time::now() + timeout;
-        let mut state = lock(&self.inner.state);
-        while state.active_threads > 0 {
-            let remaining = deadline.saturating_duration_since(rune_core::time::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            state = self.inner.exited.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner()).0;
-        }
-        true
+        self.slot.wait_idle(timeout)
     }
 }
 
@@ -361,7 +245,7 @@ fn reply_no_clipboard(request: Request) {
 fn run_worker<B: Backend>(
     recv: mpsc::Receiver<Request>,
     mut open: impl FnMut() -> Option<B>,
-    retire: Option<RetireContext>,
+    retire: Option<RetireContext<Request>>,
 ) {
     let mut clipboard: Option<B> = None;
     let mut core = Core::default();
@@ -385,7 +269,7 @@ fn run_worker<B: Backend>(
                 })
                 .flatten();
             if let (Some(ctx), Some(at)) = (&retire, retire_at) && now >= at {
-                match ctx.try_retire(&recv, idle_since.unwrap_or(now)) {
+                match ctx.try_retire(&recv, idle_since.unwrap_or(now), |slot_ka| slot_ka, classify_request) {
                     RetireOutcome::Exit => break,
                     RetireOutcome::Request(req) => { pending = Some(req); continue; }
                     RetireOutcome::Stay => continue,
@@ -436,7 +320,7 @@ fn run_worker<B: Backend>(
         if clipboard.is_none() {
             clipboard = open();
             if let (Some(cb), Some(ctx)) = (&mut clipboard, &retire) {
-                let wake_tx = ctx.wake_sender.clone();
+                let wake_tx = ctx.wake_sender();
                 cb.set_ownership_wake(Arc::new(move || { wake_tx.send(Request::Wake).ok(); }));
             }
         }

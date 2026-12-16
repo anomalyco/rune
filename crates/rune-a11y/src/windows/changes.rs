@@ -160,10 +160,7 @@ pub(crate) fn is_bounds_or_transform_only(
     {
         return false;
     }
-    if !new_data.controls().is_empty()
-        || !new_data.labelled_by().is_empty()
-        || !new_data.described_by().is_empty()
-    {
+    if !new_data.controls().is_empty() || !new_data.labelled_by().is_empty() {
         return false;
     }
     if (new_node.is_item_like() || new_node.role() == Role::Row)

@@ -9,10 +9,7 @@ use crate::long_text::{
     byte_at_point as long_byte_at_point, content_key as long_content_key,
     drawn_state as long_drawn_state, long_text, spelling_run_at as long_spelling_run_at,
 };
-use crate::roles::{
-    Action, ActionData, ActionRequest, Color, TextAlign, TextDecorationStyle, TextPosition,
-    TextSelection,
-};
+use crate::roles::{Action, ActionData, ActionRequest, TextPosition, TextSelection};
 use crate::text::{TextPosition as TreeTextPosition, TextRange};
 use crate::tree::{A11yTree, NodeRef};
 
@@ -23,34 +20,10 @@ use super::wire::{
 };
 use super::wrapper::NodeWrapper;
 
-const TEXT_ATTRIBUTE_NAMES: [&str; 11] = [
-    "family-name", "size", "weight", "style", "strikethrough", "underline",
-    "bg-color", "fg-color", "language", "justification", "invalid",
-];
-
-fn color_to_string(c: Color) -> String { format!("{},{},{}", c.red, c.green, c.blue) }
+const TEXT_ATTRIBUTE_NAMES: [&str; 1] = ["invalid"];
 
 fn text_attribute_by_name(node: &NodeRef<'_>, name: &str) -> Option<String> {
     match name {
-        "family-name" => node.font_family().map(String::from),
-        "size" => node.font_size().map(|v| v.to_string()),
-        "weight" => node.font_weight().map(|v| v.to_string()),
-        "style" => node.is_italic().then(|| "italic".into()),
-        "strikethrough" => node.strikethrough().map(|_| "true".into()),
-        "underline" => node.underline().map(|d| {
-            match d.style { TextDecorationStyle::Double => "double", _ => "single" }.into()
-        }),
-        "bg-color" => node.background_color().map(color_to_string),
-        "fg-color" => node.foreground_color().map(color_to_string),
-        "language" => node.language().map(String::from),
-        "justification" => node.text_align().map(|a| {
-            match a {
-                TextAlign::Left => "left",
-                TextAlign::Center => "center",
-                TextAlign::Right => "right",
-                TextAlign::Justify => "fill",
-            }.into()
-        }),
         "invalid" => node.data().is_spelling_error().then(|| "spelling".into()),
         _ => None,
     }

@@ -281,7 +281,7 @@ impl IRawElementProviderSimple_Impl for PlatformNode_Impl {
                 }
                 match property_id {
                     UIA_FrameworkIdPropertyId => {
-                        let toolkit = tree.tree_info().toolkit_name.as_deref().unwrap_or("");
+                        let toolkit = tree.tree_info().toolkit_name.unwrap_or("");
                         result = StrWrapper::new(toolkit, &mut buffer).into();
                     }
                     UIA_ProviderDescriptionPropertyId => {
@@ -585,7 +585,7 @@ patterns! {
         (UIA_RangeValueMinimumPropertyId, Minimum, min_numeric_value, f64),
         (UIA_RangeValueMaximumPropertyId, Maximum, max_numeric_value, f64),
         (UIA_RangeValueSmallChangePropertyId, SmallChange, numeric_value_step, f64),
-        (UIA_RangeValueLargeChangePropertyId, LargeChange, numeric_value_jump, f64)
+        (UIA_RangeValueLargeChangePropertyId, LargeChange, numeric_value_step, f64)
     ), (
         fn SetValue(&self, value: f64) -> Result<()> {
             self.do_action(|| (Action::SetValue, Some(ActionData::NumericValue(value))))

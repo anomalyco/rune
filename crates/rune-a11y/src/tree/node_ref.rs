@@ -257,8 +257,6 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn is_required(&self) -> bool { self.node.is_required() }
 
-    #[inline] pub fn is_live_atomic(&self) -> bool { self.node.is_live_atomic() }
-
     #[inline] pub fn is_modal(&self) -> bool { self.node.is_modal() }
 
     #[inline] pub fn is_dialog(&self) -> bool { matches!(self.role(), Role::AlertDialog | Role::Dialog) }
@@ -321,7 +319,6 @@ impl<'a> NodeRef<'a> {
                     | Role::ListBox
                     | Role::MenuItemCheckBox
                     | Role::MenuItemRadio
-                    | Role::MenuListPopup
                     | Role::RadioButton
                     | Role::RadioGroup
                     | Role::Slider
@@ -337,11 +334,9 @@ impl<'a> NodeRef<'a> {
                 | Role::Definition
                 | Role::DescriptionList
                 | Role::Document
-                | Role::GraphicsDocument
                 | Role::Image
                 | Role::List
                 | Role::ListItem
-                | Role::PdfRoot
                 | Role::ProgressIndicator
                 | Role::RootWebArea
                 | Role::Term
@@ -355,13 +350,9 @@ impl<'a> NodeRef<'a> {
     pub fn supports_action(
         &self,
         action: Action,
-        filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
+        _filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
     ) -> bool {
-        if self.node.supports_action(action) {
-            return true;
-        }
-        self.filtered_parent(filter)
-            .is_some_and(|parent| parent.node.child_supports_action(action))
+        self.node.supports_action(action)
     }
 
     #[inline]
@@ -380,10 +371,7 @@ impl<'a> NodeRef<'a> {
             || self.node.is_expanded().is_some()
             || matches!(
                 self.role(),
-                Role::ComboBox
-                    | Role::EditableComboBox
-                    | Role::DisclosureTriangle
-                    | Role::TreeItem
+                Role::ComboBox | Role::EditableComboBox | Role::TreeItem
             )
     }
 
@@ -438,10 +426,8 @@ impl<'a> NodeRef<'a> {
                 | Role::EditableComboBox
                 | Role::Grid
                 | Role::ListBox
-                | Role::ListGrid
                 | Role::Menu
                 | Role::MenuBar
-                | Role::MenuListPopup
                 | Role::RadioGroup
                 | Role::TabList
                 | Role::Toolbar
@@ -524,8 +510,6 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn max_numeric_value(&self) -> Option<f64> { self.node.max_numeric_value() }
 
-    #[inline] pub fn numeric_value_jump(&self) -> Option<f64> { self.node.numeric_value_jump() }
-
     #[inline] pub fn scroll_x(&self) -> Option<f64> { self.node.scroll_x() }
 
     #[inline] pub fn scroll_x_min(&self) -> Option<f64> { self.node.scroll_x_min() }
@@ -540,24 +524,9 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn class_name(&self) -> Option<&'a str> { self.node.class_name() }
 
-    #[inline] pub fn column_index_text(&self) -> Option<&'a str> { self.node.column_index_text() }
-
-    #[inline] pub fn row_index_text(&self) -> Option<&'a str> { self.node.row_index_text() }
     #[inline] pub fn role_description(&self) -> Option<&'a str> { self.node.role_description() }
 
     #[inline] pub fn author_id(&self) -> Option<&'a str> { self.node.author_id() }
-
-    #[inline] pub fn html_id(&self) -> Option<&'a str> { self.node.html_id() }
-
-    #[inline] pub fn has_html_id(&self) -> bool { self.node.html_id().is_some() }
-
-    #[inline] pub fn braille_label(&self) -> Option<&'a str> { self.node.braille_label() }
-
-    #[inline] pub fn has_braille_label(&self) -> bool { self.node.braille_label().is_some() }
-
-    #[inline] pub fn braille_role_description(&self) -> Option<&'a str> { self.node.braille_role_description() }
-
-    #[inline] pub fn has_braille_role_description(&self) -> bool { self.node.braille_role_description().is_some() }
 
     #[inline] pub fn raw_value(&self) -> Option<&'a str> { self.node.value() }
 
@@ -574,14 +543,7 @@ impl<'a> NodeRef<'a> {
 
     #[inline]
     pub fn supports_url(&self) -> bool {
-        matches!(
-            self.role(),
-            Role::Link
-                | Role::DocBackLink
-                | Role::DocBiblioRef
-                | Role::DocGlossRef
-                | Role::DocNoteRef
-        ) && self.url().is_some()
+        self.role() == Role::Link && self.url().is_some()
     }
 
     #[inline] pub fn description(&self) -> Option<String> { self.node.description().map(str::to_owned) }

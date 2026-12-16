@@ -44,7 +44,7 @@ use std::{
 };
 #[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::fs::{rename_replace, write_atomic};
 
 #[cfg(feature = "json")]
 use serde::{Serialize, de::DeserializeOwned};
@@ -62,9 +62,6 @@ pub(crate) use store::StringStore;
 #[cfg(feature = "json")]
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 const FILE: &str = "prefs.json";
-#[cfg(feature = "json")]
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "json")]
 /// Why a change couldn't be saved. The value is still set in memory.
@@ -642,67 +639,6 @@ fn clear_file(path: &Path, values: &BTreeMap<String, Value>) -> Result<(), Prefs
     write_atomic(path, &json).map_err(classify_io_error)
 }
 
-#[cfg(feature = "json")]
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use io::Write;
-    use std::fmt::Write as _;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    #[cfg(not(target_os = "wasi"))]
-    let pid = std::process::id();
-    #[cfg(target_os = "wasi")]
-    let pid = 0u32;
-    // Formats straight into the `OsString`, with no temporary `String`.
-    write!(tmp, ".{pid}.{seq}.tmp").ok();
-    let tmp = PathBuf::from(tmp);
-    let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        rename_replace(&tmp, path)
-    })();
-    if result.is_err() { std::fs::remove_file(&tmp).ok(); }
-    result
-}
-
-#[cfg(feature = "json")]
-#[cfg(windows)]
-fn rename_replace(tmp: &Path, path: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-    // On Windows, renaming over an existing file fails transiently with ERROR_ACCESS_DENIED while
-    // a concurrent rename's replaced target is delete-pending or another reader holds the file,
-    // and with ERROR_SHARING_VIOLATION when another handle lacks delete sharing. Retry a bounded
-    // number of times (7 attempts, <= 31 ms sleep) on those two errors only.
-    const DELAYS_MS: [u64; 6] = [0, 1, 2, 4, 8, 16];
-    for delay in DELAYS_MS {
-        match std::fs::rename(tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(err)
-                if err.kind() == io::ErrorKind::PermissionDenied
-                    || err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
-            {
-                if delay == 0 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    std::fs::rename(tmp, path)
-}
-
-#[cfg(feature = "json")]
-#[cfg(all(not(windows), not(all(target_arch = "wasm32", target_os = "unknown"))))]
-fn rename_replace(tmp: &Path, path: &Path) -> io::Result<()> {
-    std::fs::rename(tmp, path)
-}
 
 pub(crate) fn sanitize(app_id: &str) -> String {
     let src = app_id.trim();
