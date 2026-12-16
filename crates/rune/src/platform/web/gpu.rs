@@ -441,31 +441,46 @@ pub(super) fn prepare_gpu_frame(
     let copy_dst = side.config.usage.contains(rune_gpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
-    let in_place = !images_changed && !compositor_draws_own;
-    #[cfg(feature = "web-video")]
-    let in_place = in_place && rt.surfaces.is_empty();
+    let has_surfaces = !rt.surfaces.is_empty();
     let fade_stops = rt.fade_stops();
     let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
     let pose_arming = stage_pose_arm(side, rt, size, images_changed, is_loop);
+    let whole_reason = super::web_math::present::web_gpu_whole_damage_reason(
+        super::web_math::present::WebGpuDamageGate {
+            images_changed,
+            has_surfaces,
+            compositor_draws_own,
+            gpu_whole_reason: side.gpu.whole_frames_reason(),
+            force_whole_frames: crate::window::damage::whole_frames(),
+            supports_clear: crate::render::supports_clear(clear),
+            size_cap_reason: side.renderer.core.damage_size_cap_reason(size, side.config.format),
+            scroll_active: rt.web_scroll_damage_active(),
+        },
+    );
     let (armed_loop, part, whole_why) = if pose_arming {
         side.damage.reset();
         (false, None, Some("retained pose arm"))
+    } else if let Some(why) = whole_reason {
+        if compositor_draws_own {
+            side.damage.reset();
+        } else {
+            side.damage.note_whole(size, clear, swap, atlas, fade_stops);
+        }
+        (false, None, Some(why))
     } else {
         let loop_ok = looped.as_deref().is_some_and(|patched| {
-            in_place
-                && side
-                    .damage
-                    .can_patch_loop(
-                        side.renderer.last_instances(),
-                        &rt.instances,
-                        patched,
-                        size,
-                        clear,
-                        swap,
-                        atlas,
-                        fade_stops,
-                    )
-                    .is_ok()
+            side.damage
+                .can_patch_loop(
+                    side.renderer.last_instances(),
+                    &rt.instances,
+                    patched,
+                    size,
+                    clear,
+                    swap,
+                    atlas,
+                    fade_stops,
+                )
+                .is_ok()
         });
         let armed_rects = if loop_ok {
             looped.as_deref().and_then(|patched| {
@@ -500,20 +515,11 @@ pub(super) fn prepare_gpu_frame(
                 swap,
                 atlas,
                 fade_stops,
-                in_place,
+                true,
                 skip_prefix,
                 false,
             ) {
-                crate::window::damage::Plan::All(why) => {
-                    let reason = if images_changed {
-                        "image"
-                    } else if compositor_draws_own {
-                        "compositor"
-                    } else {
-                        why
-                    };
-                    (false, None, Some(reason))
-                }
+                crate::window::damage::Plan::All(why) => (false, None, Some(why)),
                 crate::window::damage::Plan::Part { draw, present } => {
                     side.renderer.arm_damage_culled(
                         &side.gpu.device,

@@ -167,6 +167,14 @@ impl FrameState {
         self.active_frame_id
     }
 
+    /// Monotonic outer-frame ID of the current or most recently completed outer frame (`0` before
+    /// the first frame). Unlike [`Self::active_frame_id`], this stays set after `end_outer_frame`
+    /// so post-frame render planning (`prepare_gpu_frame`) can compare against per-frame stamps.
+    #[inline]
+    pub(in crate::runtime) fn last_outer_frame_id(&self) -> u64 {
+        self.public_frame_id
+    }
+
     pub(crate) fn merge_scene_setup(&mut self, setup: crate::SceneSetup) {
         if setup.is_empty() { return; }
         match &mut self.scene_setup {

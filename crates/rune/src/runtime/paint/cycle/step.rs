@@ -321,9 +321,9 @@ impl RuntimeCore {
         self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, patched, false);
         let icon_wake = if has_icons { self.sample_icon_slots(patched) } else { None };
         self.apply_opacity_plan(&opacity_plan, wall, patched);
-        if !scroll_steps.is_empty() {
-            self.apply_scroll_steps(&scroll_steps, patched);
-        }
+        self.scroll.scroll_motion_frame = if scroll_steps.is_empty() { 0 } else {
+            self.apply_scroll_steps(&scroll_steps, patched); self.frame.last_outer_frame_id()
+        };
         let applied_caret_pulse = caret_plan.is_some();
         if let Some(cp) = caret_plan {
             self.apply_caret_pulse(cp, wall, patched);
