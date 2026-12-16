@@ -12,6 +12,9 @@ use skrifa::raw::tables::layout::{
 use skrifa::raw::{FontRef, ReadError, TableProvider as _};
 use skrifa::{GlyphId, GlyphId16, Tag};
 
+use super::context::{
+    ContextRule, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST, compute_adj_mask, push_or_merge_rule,
+};
 use super::{ALL_AUDITED_MASK, ASCII_COUNT, PRINTABLE_MASK, TOTAL_SLOTS, has_byte, slot_to_byte};
 
 pub(super) struct AuditState {
@@ -19,6 +22,7 @@ pub(super) struct AuditState {
     pub ctx_unsafe: u128,
     pub edge_unsafe: u128,
     pub fallback_next_mask: [u128; ASCII_COUNT],
+    pub context_rules: Vec<ContextRule>,
     pub pair_deltas: Option<Vec<i32>>,
     pub any_skip_non_marks: bool,
     pub nested_unsafe: bool,
@@ -31,8 +35,8 @@ impl AuditState {
     pub fn new() -> Self {
         Self {
             eligible: 0, ctx_unsafe: 0, edge_unsafe: 0, fallback_next_mask: [0; ASCII_COUNT],
-            pair_deltas: None, any_skip_non_marks: false, nested_unsafe: false,
-            max_back: 0, max_look: 0, max_input_tail: 0,
+            context_rules: Vec::new(), pair_deltas: None, any_skip_non_marks: false,
+            nested_unsafe: false, max_back: 0, max_look: 0, max_input_tail: 0,
         }
     }
 }
@@ -157,7 +161,30 @@ fn record_pair_masks(left_mask: u128, right_mask: u128, st: &mut AuditState) {
     }
 }
 
-fn audit_rule_masks(
+fn record_rule_pair_fallback(
+    hits: u128,
+    first_back: Option<u128>,
+    first_rest: Option<u128>,
+    first_look: Option<u128>,
+    st: &mut AuditState,
+) {
+    if let Some(in1) = first_rest { record_pair_masks(hits, in1, st); return; }
+    match (first_back, first_look) {
+        (Some(b0), Some(l0)) => {
+            let (bs, ls) = (has_byte(b0, b' '), has_byte(l0, b' '));
+            if if bs != ls { !bs } else { b0.count_ones() <= l0.count_ones() } {
+                record_pair_masks(b0, hits, st);
+            } else {
+                record_pair_masks(hits, l0, st);
+            }
+        }
+        (Some(b0), None) => record_pair_masks(b0, hits, st),
+        (None, Some(l0)) => record_pair_masks(hits, l0, st),
+        (None, None) => st.eligible &= !hits,
+    }
+}
+
+pub(super) fn audit_rule_masks(
     in0: u128,
     backtrack: impl Iterator<Item = Result<u128, ReadError>>,
     rest_inputs: impl Iterator<Item = Result<u128, ReadError>>,
@@ -167,28 +194,57 @@ fn audit_rule_masks(
 ) -> Option<()> {
     let hits = in0 & st.eligible;
     if hits == 0 { return Some(()); }
-    let mut first_rest = None;
-    for m in rest_inputs { let m = m.ok()?; if m == 0 { return Some(()); } first_rest.get_or_insert(m); }
-    let mut first_back = None;
-    for m in backtrack { let m = m.ok()?; if m == 0 { st.ctx_unsafe |= hits; return Some(()); } first_back.get_or_insert(m); }
-    let mut first_look = None;
-    for m in lookahead { let m = m.ok()?; if m == 0 { st.ctx_unsafe |= hits; return Some(()); } first_look.get_or_insert(m); }
-    if skips { st.eligible &= !hits; return Some(()); }
-    if let Some(in1) = first_rest { record_pair_masks(hits, in1, st); return Some(()); }
-    match (first_back, first_look) {
-        (Some(b0), Some(l0)) => {
-            let (bs, ls) = (has_byte(b0, b' '), has_byte(l0, b' '));
-            if if bs != ls { !bs } else { b0.count_ones() <= l0.count_ones() } {
-                record_pair_masks(b0, hits, st);
-            } else {
-                record_pair_masks(hits, l0, st);
-            }
-            st.edge_unsafe |= hits;
-        }
-        (Some(b0), None) => { record_pair_masks(b0, hits, st); st.edge_unsafe |= hits; }
-        (None, Some(l0)) => { record_pair_masks(hits, l0, st); st.edge_unsafe |= hits; }
-        (None, None) => { st.eligible &= !hits; }
+    let (mut rest, mut rest_len) = ([0_u128; MAX_CTX_REST], 0_usize);
+    for m in rest_inputs {
+        let m = m.ok()?;
+        if m == 0 { return Some(()); }
+        if rest_len < MAX_CTX_REST { rest[rest_len] = m; }
+        rest_len += 1;
     }
+    let (mut back, mut back_len) = ([0_u128; MAX_CTX_BACK], 0_usize);
+    for m in backtrack {
+        let m = m.ok()?;
+        if m == 0 { st.ctx_unsafe |= hits; return Some(()); }
+        if back_len < MAX_CTX_BACK { back[back_len] = m; }
+        back_len += 1;
+    }
+    let (mut look, mut look_len) = ([0_u128; MAX_CTX_LOOK], 0_usize);
+    for m in lookahead {
+        let m = m.ok()?;
+        if m == 0 { st.ctx_unsafe |= hits; return Some(()); }
+        if look_len < MAX_CTX_LOOK { look[look_len] = m; }
+        look_len += 1;
+    }
+    bump_u8(&mut st.max_back, back_len);
+    bump_u8(&mut st.max_input_tail, rest_len);
+    bump_u8(&mut st.max_look, look_len);
+    if skips { st.eligible &= !hits; return Some(()); }
+    let total_pos = 1_usize.saturating_add(back_len).saturating_add(rest_len).saturating_add(look_len);
+    if back_len > 0 || look_len > 0 || (total_pos >= 3 && rest_len > 0) {
+        st.edge_unsafe |= hits;
+    }
+    if total_pos == 1 { st.eligible &= !hits; return Some(()); }
+    let first_back = (back_len > 0).then_some(back[0]);
+    let first_rest = (rest_len > 0).then_some(rest[0]);
+    let first_look = (look_len > 0).then_some(look[0]);
+    if total_pos == 2 {
+        record_rule_pair_fallback(hits, first_back, first_rest, first_look, st);
+        return Some(());
+    }
+    let non_print = hits & !PRINTABLE_MASK;
+    if non_print != 0 { st.eligible &= !non_print; }
+    let print_hits = hits & PRINTABLE_MASK;
+    if print_hits == 0 { return Some(()); }
+    if back_len <= MAX_CTX_BACK && rest_len <= MAX_CTX_REST && look_len <= MAX_CTX_LOOK {
+        let (bl, rl, ll) = (back_len as u8, rest_len as u8, look_len as u8);
+        let rule = ContextRule {
+            in0: print_hits,
+            adj_mask: compute_adj_mask(bl, rl, ll, &back, &rest, &look),
+            back_len: bl, rest_len: rl, look_len: ll, back, rest, look,
+        };
+        if push_or_merge_rule(&mut st.context_rules, rule) { return Some(()); }
+    }
+    record_rule_pair_fallback(print_hits, first_back, first_rest, first_look, st);
     Some(())
 }
 

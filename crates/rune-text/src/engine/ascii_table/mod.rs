@@ -8,11 +8,15 @@
 #![forbid(unsafe_code)]
 
 mod audit;
+mod context;
 pub mod segment;
+#[cfg(test)]
+mod tests;
 
 use skrifa::raw::{FontRef, TableProvider as _};
 use skrifa::{GlyphId, GlyphId16, MetadataProvider as _, Tag};
 
+pub(crate) use context::ContextRuleSet;
 pub use segment::SegmentPlan;
 
 #[cfg(test)]
@@ -71,7 +75,10 @@ pub struct AsciiShapeTable {
     pub(crate) edge_context_unsafe_mask: u128,
     pub(crate) fallback_first_mask: u128,
     pub(crate) fallback_second_mask: u128,
+    pub(super) pair_first_mask: u128,
+    pub(super) pair_second_mask: u128,
     pub(crate) fallback_next_mask: [u128; ASCII_COUNT],
+    pub(crate) context_rules: Option<Box<ContextRuleSet>>,
     kern_first_mask: u128,
     kern_second_mask: u128,
     glyph_id: [u16; ASCII_COUNT],
@@ -109,12 +116,31 @@ impl AsciiShapeTable {
         {
             return true;
         }
-        for pair in bytes.windows(2) {
-            let b0 = pair[0];
-            if b0 >= ASCII_START
-                && has_byte(self.fallback_next_mask[usize::from(b0 - ASCII_START)], pair[1])
-            {
-                return false;
+        if (used_mask & self.pair_first_mask) != 0 && (used_mask & self.pair_second_mask) != 0 {
+            for pair in bytes.windows(2) {
+                let b0 = pair[0];
+                if b0 >= ASCII_START
+                    && b0 <= ASCII_END
+                    && pair[1] < 128
+                    && has_byte(self.fallback_next_mask[usize::from(b0 - ASCII_START)], pair[1])
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(ctx) = self.context_rules.as_deref() {
+            let (active, active_in0) = ctx.active_for(used_mask);
+            if active != 0 {
+                for (i, &raw) in bytes.iter().enumerate() {
+                    let b = context::normalize_byte(raw);
+                    if b >= ASCII_START
+                        && b <= ASCII_END
+                        && has_byte(active_in0, b)
+                        && ctx.matches_any_at(bytes, i, active)
+                    {
+                        return false;
+                    }
+                }
             }
         }
         true
@@ -182,6 +208,7 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_right)
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
+            + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
     }
 
     /// Probes all 97 ASCII slots through `harfrust` and audits OpenType tables fail-closed.
@@ -330,8 +357,8 @@ fn build_inner(
         return None;
     }
 
-    let mut fallback_first_mask = 0_u128;
-    let mut fallback_second_mask = 0_u128;
+    let mut pair_first_mask = 0_u128;
+    let mut pair_second_mask = 0_u128;
     for s1 in 0..ASCII_COUNT {
         let b1 = slot_to_byte(s1);
         if !has_byte(st.eligible, b1) {
@@ -341,10 +368,16 @@ fn build_inner(
         let m = st.fallback_next_mask[s1] & st.eligible;
         st.fallback_next_mask[s1] = m;
         if m != 0 {
-            fallback_first_mask |= 1_u128 << b1;
-            fallback_second_mask |= m;
+            pair_first_mask |= 1_u128 << b1;
+            pair_second_mask |= m;
         }
     }
+    let context_rules = ContextRuleSet::from_audited(st.context_rules, st.eligible);
+    let (ctx_anchor_mask, ctx_adj_union_mask) = context_rules
+        .as_deref()
+        .map_or((0, 0), |ctx| (ctx.anchor_mask, ctx.adj_union_mask));
+    let fallback_first_mask = pair_first_mask | ctx_anchor_mask;
+    let fallback_second_mask = pair_second_mask | ctx_adj_union_mask;
 
     let (mut kern_first_mask, mut kern_second_mask) = (0_u128, 0_u128);
     let mut kern_offsets = [0_u16; ASCII_COUNT + 1];
@@ -387,7 +420,10 @@ fn build_inner(
         edge_context_unsafe_mask: st.edge_unsafe & st.eligible,
         fallback_first_mask,
         fallback_second_mask,
+        pair_first_mask,
+        pair_second_mask,
         fallback_next_mask: st.fallback_next_mask,
+        context_rules,
         kern_first_mask,
         kern_second_mask,
         glyph_id,
