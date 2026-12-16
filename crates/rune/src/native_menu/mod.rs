@@ -262,7 +262,7 @@ impl<S> Clone for MenuItem<S> {
 impl<S> MenuItem<S> {
     pub fn new(title: impl Into<String>, action: fn(&mut S, &mut Tx)) -> Self {
         crate::ensure_el_hooks();
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         Self { meta: ItemMeta::new(title.into()), kind: ItemKind::Action(MenuAction::Fn(action)) }
     }
     /// A menu item whose action is a closure capturing per-item data, such as an entry from a
@@ -289,7 +289,7 @@ impl<S> MenuItem<S> {
         action: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
     ) -> Self {
         crate::ensure_el_hooks();
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         Self {
             meta: ItemMeta::new(title.into()),
             kind: ItemKind::Action(MenuAction::Shared(Arc::new(action))),
@@ -516,7 +516,7 @@ impl<S: 'static> App<S> {
     /// toplevel windows.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
         register_native_menu();
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         self.shared.menus.push(&self.shared, item);
         self
     }
@@ -556,7 +556,7 @@ impl<S: 'static> AppHandle<S> {
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
         register_native_menu();
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         let items = items.into_iter();
         let mut actions = Vec::with_capacity(items.size_hint().0);
         let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();

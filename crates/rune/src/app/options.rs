@@ -157,7 +157,7 @@ impl<S: 'static> App<S> {
         /// })
         /// # ;
         /// ```
-        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture; rune_render::layers::register_layer_effects;
+        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture; rune_render::layers::register_layer_isolation;
     }
 
     app_setters! { @opt
