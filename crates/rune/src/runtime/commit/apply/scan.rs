@@ -34,6 +34,7 @@ pub(in crate::runtime) struct TreeScanSummary {
     pub(super) unkeyed_out_of_flow: Vec<usize>,
     /// Indices where `cold.rare.mount_whole` is true (`El::mount_whole`).
     pub(in crate::runtime::commit) mount_whole: Vec<usize>,
+    pub(in crate::runtime::commit) sticky: Vec<usize>,
     /// Sparse node flags, `InputIndices`, `versioned_shape_nodes`, `fade_stops`, and `return_to`
     /// for `0..present_len`, carried across `memo_reused` spans.
     pub(in crate::runtime) flags: super::super::prune::FlagSummary,
@@ -57,6 +58,7 @@ impl TreeScanSummary {
         self.instant_animated.clear();
         self.unkeyed_out_of_flow.clear();
         self.mount_whole.clear();
+        self.sticky.clear();
         self.flags.clear();
         self.node_lists.clear();
     }
@@ -153,6 +155,7 @@ impl TreeScanSummary {
             &mut self.instant_animated,
             &mut self.unkeyed_out_of_flow,
             &mut self.mount_whole,
+            &mut self.sticky,
         ] {
             shrink_vec(v, 16);
         }
@@ -176,6 +179,7 @@ impl TreeScanSummary {
             &mut self.instant_animated,
             &mut self.unkeyed_out_of_flow,
             &mut self.mount_whole,
+            &mut self.sticky,
         ] {
             shrink_clear(v, 16);
         }
@@ -197,6 +201,7 @@ impl TreeScanSummary {
             &self.instant_animated,
             &self.unkeyed_out_of_flow,
             &self.mount_whole,
+            &self.sticky,
         ]
         .into_iter()
         .map(|v| v.capacity() * size_of::<usize>())
@@ -225,9 +230,8 @@ impl TreeScanSummary {
                 if r.enter_in_instant {
                     instant_anim = true;
                 }
-                if r.mount_whole {
-                    self.mount_whole.push(i);
-                }
+                if r.mount_whole { self.mount_whole.push(i); }
+                if r.sticky.is_some() { self.sticky.push(i); }
             }
         }
         if let Some(vr) = n.vis.cold.get().and_then(|vc| vc.rare.get()) {
@@ -376,6 +380,7 @@ pub(super) fn scan_new_tree(
         carry_range(&prev.instant_animated, span.old_start, old_end, r, &mut next.instant_animated);
         carry_range(&prev.unkeyed_out_of_flow, span.old_start, old_end, r, &mut next.unkeyed_out_of_flow);
         carry_range(&prev.mount_whole, span.old_start, old_end, r, &mut next.mount_whole);
+        carry_range(&prev.sticky, span.old_start, old_end, r, &mut next.sticky);
         let span_has_virtual_list = carry_range(&prev.virtual_list, span.old_start, old_end, r, &mut next.virtual_list);
         let root_non_preorder = nodes[r].parent().is_some_and(|p| p >= r);
         next.flags.carry_range(&prev.flags, span.old_start, old_end, r, root_non_preorder);

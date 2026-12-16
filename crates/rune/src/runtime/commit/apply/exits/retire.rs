@@ -121,7 +121,7 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
     scene: &mut Scene,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    flying: &[(NodeId, MRect)],
+    flying: &super::super::flying::FlyingIndex,
     text: &mut TextSystem,
     scale: f32,
     reduced_motion: bool,
@@ -282,7 +282,7 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
                     collapse = Some(plan.local);
                 }
             }
-        } else if !tx.commit.lands() && !old.vis.flight_in_place && flying.iter().any(|f| f.0 == old.id) {
+        } else if !tx.commit.lands() && !old.vis.flight_in_place && flying.contains(old.id) {
             // A lifted flight paints outside its ancestors, so it can't fade with an exiting one.
             scene.remove(old.id);
             if !scene.contains(old.id) {

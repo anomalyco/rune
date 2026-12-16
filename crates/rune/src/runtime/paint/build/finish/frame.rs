@@ -102,9 +102,11 @@ impl RuntimeCore {
         self.paint.drawn_scale.clear();
         self.paint.seen.clear_and_resize(n_nodes);
         self.scroll.stuck.clear();
+        self.scroll.sticky_nodes.clear_painted();
         self.scroll.sticky_bands.clear();
         if self.tree.has_sticky {
             self.scroll.stuck.resize(n_nodes, [0.0; 2]);
+            self.scroll.sticky_nodes.begin_paint(&self.scroll.stuck);
             let mut holds_sig = 0u64;
             if self.scroll.requests.has_keeps() {
                 use std::hash::{Hash, Hasher};
