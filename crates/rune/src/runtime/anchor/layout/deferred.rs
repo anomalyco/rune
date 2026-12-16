@@ -1,10 +1,10 @@
 //! Deferred anchored-overlay placement and `DEFERRED_OFFSCREEN` reused-span fast placement.
 
 use super::{
-    MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_position,
-    clean_viewport_bounds, clear_resolved_anchor, in_subtree, inherited_zoom,
-    propagate_placed_subtree, rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor,
-    zoomed_gap, zoomed_rect,
+    MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_index,
+    anchor_position, boundary_index, clean_viewport_bounds, clear_resolved_anchor, in_subtree,
+    inherited_zoom, propagate_placed_subtree_with, rect_all_finite, sanitize_zoom, sticky,
+    store_resolved_anchor, zoomed_gap, zoomed_rect,
 };
 use crate::runtime::memo_reuse::ReusedSpan;
 
@@ -116,6 +116,15 @@ impl Measurement<'_> {
         nodes: &mut [Node],
         deferred: &mut Vec<(usize, Option<usize>, Option<usize>)>,
     ) {
+        self.place_deferred_with(nodes, deferred, &mut |_| {});
+    }
+
+    fn place_deferred_with(
+        &self,
+        nodes: &mut [Node],
+        deferred: &mut Vec<(usize, Option<usize>, Option<usize>)>,
+        on_cleared: &mut impl FnMut(usize),
+    ) {
         let mut remaining = std::mem::take(deferred);
         while !remaining.is_empty() {
             let mut next = Vec::new();
@@ -149,7 +158,7 @@ impl Measurement<'_> {
                     None => a.explicit_target(),
                 }) else {
                     clear_resolved_anchor(&mut nodes[i]);
-                    propagate_placed_subtree(nodes, i);
+                    propagate_placed_subtree_with(nodes, i, on_cleared);
                     progressed = true;
                     continue;
                 };
@@ -177,7 +186,7 @@ impl Measurement<'_> {
                 let (w, h) = (nodes[i].local.w, nodes[i].local.h);
                 if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
                     clear_resolved_anchor(&mut nodes[i]);
-                    propagate_placed_subtree(nodes, i);
+                    propagate_placed_subtree_with(nodes, i, on_cleared);
                     progressed = true;
                     continue;
                 }
@@ -226,18 +235,106 @@ impl Measurement<'_> {
                     .parent()
                     .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
                 let _ = store_resolved_anchor(&mut nodes[i], (x, y), (px, py), (w, h), (side, align));
-                propagate_placed_subtree(nodes, i);
+                propagate_placed_subtree_with(nodes, i, on_cleared);
                 progressed = true;
             }
             if !progressed {
                 for (i, _, _) in next {
                     clear_resolved_anchor(&mut nodes[i]);
-                    propagate_placed_subtree(nodes, i);
+                    propagate_placed_subtree_with(nodes, i, on_cleared);
                 }
                 break;
             }
             remaining = next;
         }
+    }
+
+    /// Re-resolves every non-offscreen `above` overlay (nested or detached, and transitively any
+    /// overlay anchored to or bounded by one) whose trigger or boundary lies inside a subtree
+    /// rooted in `moved_roots`, leaving independent overlays and subtrees beneath unmoved `above`
+    /// overlays untouched. Each overlay is queued at most once; cycles stay bounded and suppressed
+    /// via `place_deferred_with`.
+    pub(super) fn re_resolve_moved_overlays(&self, nodes: &mut [Node], moved_roots: &[usize]) {
+        let mut candidates = Vec::new();
+        for i in 0..nodes.len() {
+            if nodes[i].deferred_offscreen() {
+                continue;
+            }
+            let Some(a) = nodes[i].above.as_ref() else { continue };
+            let j = if a.rect.is_some() {
+                if a.explicit_target().is_none() {
+                    continue;
+                }
+                None
+            } else {
+                let Some(j) = anchor_index(nodes, i, a) else {
+                    continue;
+                };
+                Some(j)
+            };
+            candidates.push((i, j, boundary_index(nodes, i)));
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut moved = vec![false; nodes.len()];
+        let mut has_new_roots = false;
+        for &r in moved_roots {
+            if !moved[r] {
+                moved[r] = true;
+                has_new_roots = true;
+            }
+        }
+        let mut queued = vec![false; candidates.len()];
+        let mut batch = Vec::new();
+        while has_new_roots {
+            has_new_roots = false;
+            loop {
+                let mut added = false;
+                for (ci, &(i, j, b)) in candidates.iter().enumerate() {
+                    if queued[ci] {
+                        continue;
+                    }
+                    if j.is_some_and(|j| in_moved_subtree(nodes, &moved, j))
+                        || b.is_some_and(|b| in_moved_subtree(nodes, &moved, b))
+                    {
+                        queued[ci] = true;
+                        moved[i] = true;
+                        batch.push((i, j, b));
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            self.place_deferred_with(nodes, &mut batch, &mut |cleared| {
+                if !moved[cleared] {
+                    moved[cleared] = true;
+                    has_new_roots = true;
+                }
+            });
+        }
+    }
+}
+
+/// Whether `cur` is in `moved` or descends from a node in `moved` without crossing an unmoved
+/// `above` overlay (whose subtree is skipped by propagation).
+fn in_moved_subtree(nodes: &[Node], moved: &[bool], mut cur: usize) -> bool {
+    loop {
+        if moved[cur] {
+            return true;
+        }
+        if nodes[cur].above.is_some() {
+            return false;
+        }
+        let Some(p) = nodes[cur].parent() else {
+            return false;
+        };
+        cur = p;
     }
 }
 

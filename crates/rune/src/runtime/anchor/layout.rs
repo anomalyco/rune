@@ -96,9 +96,15 @@ pub(super) fn store_resolved_anchor(
 /// Recomputes every non-`above` descendant's target rect under `root` from its updated parent
 /// origin (`target[0..2]`) to 0 ULP, skipping nested `above` subtrees. Already-resolved nested
 /// `above` overlays keep their target rect while resyncing `local = target - parent.target`; if
-/// `lx` or `ly` is non-finite, the overlay is cleared via [`clear_resolved_anchor`] and
-/// propagation continues into its subtree.
-pub(super) fn propagate_placed_subtree(nodes: &mut [Node], root: usize) {
+/// `lx` or `ly` is non-finite, the overlay is cleared via [`clear_resolved_anchor`], reported to
+/// `on_cleared`, and propagation continues into its subtree. Callers moving a subtree after
+/// `Measurement::place_deferred` must re-resolve affected overlays via
+/// `Measurement::re_resolve_moved_overlays`.
+pub(super) fn propagate_placed_subtree_with(
+    nodes: &mut [Node],
+    root: usize,
+    on_cleared: &mut impl FnMut(usize),
+) {
     let mut c = root + 1;
     while c < nodes.len() {
         let Some(p) = nodes[c].parent() else { break };
@@ -119,6 +125,7 @@ pub(super) fn propagate_placed_subtree(nodes: &mut [Node], root: usize) {
                     nodes[c].local.y = ly;
                 } else {
                     clear_resolved_anchor(&mut nodes[c]);
+                    on_cleared(c);
                     c += 1;
                     continue;
                 }
@@ -139,6 +146,11 @@ pub(super) fn propagate_placed_subtree(nodes: &mut [Node], root: usize) {
         }
         c += 1;
     }
+}
+
+#[cfg(test)]
+pub(super) fn propagate_placed_subtree(nodes: &mut [Node], root: usize) {
+    propagate_placed_subtree_with(nodes, root, &mut |_| {});
 }
 
 /// Computes the usable window bounds `[x0, y0, x1, y1]` in view points for non-backdrop anchored
@@ -282,6 +294,7 @@ impl Measurement<'_> {
         };
         if text_check.is_none() { self.node_index.clear_solve_meta(); }
         if !reuse_index { self.node_index.rebuild(nodes.len()); }
+        let mut has_above = false;
         let mut has_above_fit = false;
         let mut clean_text_spans = Vec::new();
         let mut deferred = Vec::new();
@@ -323,6 +336,7 @@ impl Measurement<'_> {
             let (x, y) = (px + l.x, py + l.y);
             let mut deferred_anchor = false;
             if let Some(a) = &nodes[i].above {
+                has_above = true;
                 has_above_fit |= a.fit;
                 if a.rect.is_some() {
                     if let Some(target) = a.explicit_target() {
@@ -564,8 +578,14 @@ impl Measurement<'_> {
         if !deferred.is_empty() {
             self.place_deferred(nodes, &mut deferred);
         }
-        for i in span_y {
-            self.place_span_y(nodes, i);
+        if !span_y.is_empty() {
+            let mut moved_roots = Vec::new();
+            for i in span_y {
+                self.apply_span_y(nodes, i, &mut moved_roots);
+            }
+            if has_above && !moved_roots.is_empty() {
+                self.re_resolve_moved_overlays(nodes, &moved_roots);
+            }
         }
         PlaceSummary {
             has_above_fit,
@@ -573,7 +593,7 @@ impl Measurement<'_> {
         }
     }
 
-    fn place_span_y(&self, nodes: &mut [Node], i: usize) {
+    fn apply_span_y(&self, nodes: &mut [Node], i: usize, moved_roots: &mut Vec<usize>) {
         let Some(parent) = nodes[i].parent() else { return };
         let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
         let mut found = None;
@@ -598,12 +618,27 @@ impl Measurement<'_> {
             return;
         }
         let prev_y0_bits = nodes[i].target[1].to_bits();
+        let prev_y1_bits = nodes[i].target[3].to_bits();
         nodes[i].local.y = ly;
         nodes[i].local.h = h;
         nodes[i].target[1] = y0;
         nodes[i].target[3] = ny1;
-        if y0.to_bits() != prev_y0_bits {
-            propagate_placed_subtree(nodes, i);
+        let y0_changed = y0.to_bits() != prev_y0_bits;
+        let y1_changed = ny1.to_bits() != prev_y1_bits;
+        if y0_changed {
+            propagate_placed_subtree_with(nodes, i, &mut |cleared| moved_roots.push(cleared));
+        }
+        if y0_changed || y1_changed {
+            moved_roots.push(i);
+        }
+    }
+
+    #[cfg(test)]
+    fn place_span_y(&self, nodes: &mut [Node], i: usize) {
+        let mut moved_roots = Vec::new();
+        self.apply_span_y(nodes, i, &mut moved_roots);
+        if !moved_roots.is_empty() {
+            self.re_resolve_moved_overlays(nodes, &moved_roots);
         }
     }
 

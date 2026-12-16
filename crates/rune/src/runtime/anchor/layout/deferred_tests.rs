@@ -1,6 +1,5 @@
-use super::{
-    Node, deferred_span_fast_copies, propagate_placed_subtree, reset_deferred_span_fast_copies,
-};
+use super::super::propagate_placed_subtree;
+use super::{Node, deferred_span_fast_copies, reset_deferred_span_fast_copies};
 use crate::runtime::MRect;
 use crate::{Align, Cx, El, Env, Runtime, ScrollSpec, Side, col, el, row, text};
 
@@ -841,4 +840,152 @@ fn place_span_y_preserves_nested_anchored_overlays_and_guards_non_finite_targets
     m.place_span_y(&mut neg_zero, span_i);
     assert_eq!(neg_zero[span_child_i].target[1].to_bits(), (-0.0_f32).to_bits());
     assert_eq!(neg_zero[span_child_i].target[3].to_bits(), (-0.0_f32).to_bits());
+}
+
+#[test]
+fn span_y_of_re_resolves_affected_nested_and_detached_overlays() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let fixed = el().key("fixed").absolute(380.0, 30.0).size(60.0, 20.0);
+        let early_det = col()
+            .key("early-det")
+            .size(50.0, 60.0)
+            .child(el().key("early-det-child").absolute(2.0, 3.0).size(10.0, 8.0))
+            .anchored("trig", Side::Bottom, Align::Start, 4.0);
+        let nested_trig = col()
+            .key("nested-trig")
+            .size(50.0, 60.0)
+            .child(el().key("nested-trig-child").absolute(4.0, 5.0).size(10.0, 8.0))
+            .anchored("trig", Side::Bottom, Align::Start, 4.0);
+        let nested_bound = col()
+            .key("nested-bound")
+            .size(30.0, 30.0)
+            .child(el().key("nested-bound-child").absolute(1.0, 2.0).size(8.0, 6.0))
+            .anchored_rect([100.0, 515.0, 40.0, 20.0], Side::Top, Align::Start, 4.0)
+            .anchored_in("span-bound");
+        let indep = col()
+            .key("indep")
+            .size(40.0, 20.0)
+            .child(el().key("indep-child").absolute(3.0, 4.0).size(10.0, 8.0))
+            .anchored("fixed", Side::Bottom, Align::Start, 4.0);
+        let cyc_a = col()
+            .key("cyc-a")
+            .size(30.0, 20.0)
+            .anchored("cyc-b", Side::Bottom, Align::Start, 4.0)
+            .anchored_in("span");
+        let cyc_b = col()
+            .key("cyc-b")
+            .size(30.0, 20.0)
+            .anchored("cyc-a", Side::Bottom, Align::Start, 4.0);
+        let span = col()
+            .key("span")
+            .absolute(10.0, 20.0)
+            .size(200.0, 120.0)
+            .span_y_of("body")
+            .child(el().key("trig").absolute(10.0, 10.0).size(40.0, 20.0))
+            .child(el().key("span-bound").absolute(0.0, 0.0).size(200.0, 560.0))
+            .child(nested_trig)
+            .child(nested_bound)
+            .child(indep)
+            .child(cyc_a)
+            .child(cyc_b);
+        let late_det = col()
+            .key("late-det")
+            .size(30.0, 20.0)
+            .anchored("nested-trig-child", Side::Right, Align::Start, 4.0);
+        let indep_follower = col()
+            .key("indep-follower")
+            .size(24.0, 16.0)
+            .anchored("indep-child", Side::Right, Align::Start, 4.0);
+        let span_det = col()
+            .key("span-det")
+            .size(30.0, 30.0)
+            .anchored("span", Side::Bottom, Align::Start, 4.0);
+        let body = el().key("body").absolute(500.0, 490.0).size(80.0, 40.0);
+        let host = col()
+            .key("host")
+            .absolute(20.0, 10.0)
+            .size(760.0, 580.0)
+            .child(fixed)
+            .child(early_det)
+            .child(span)
+            .child(late_det)
+            .child(indep_follower)
+            .child(span_det)
+            .child(body);
+        col().size(800.0, 600.0).child(host)
+    }
+
+    let mut rt = Runtime::new((), view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let base = rt.core().tree.nodes.clone();
+    let idx = |k| node_idx(&base, k);
+    let (span_i, body_i) = (idx("span"), idx("body"));
+    let (nested_trig_i, nested_trig_child_i) = (idx("nested-trig"), idx("nested-trig-child"));
+    let (nested_bound_i, nested_bound_child_i) = (idx("nested-bound"), idx("nested-bound-child"));
+    let (early_det_i, early_det_child_i) = (idx("early-det"), idx("early-det-child"));
+    let (late_det_i, span_det_i) = (idx("late-det"), idx("span-det"));
+    let (indep_i, indep_child_i, indep_follower_i) =
+        (idx("indep"), idx("indep-child"), idx("indep-follower"));
+    let (cyc_a_i, cyc_b_i) = (idx("cyc-a"), idx("cyc-b"));
+
+    // 1. After deferred placement, `span_y_of` shifts `span` to y=500..540. Nested trigger and
+    //    boundary overlays flip, detached (early and transitive late) overlays re-target, and
+    //    independent overlays plus cycles bounded by `span` stay untouched/suppressed.
+    assert_eq!(base[nested_trig_i].target, [40.0, 446.0, 90.0, 506.0]);
+    assert_eq!(base[nested_trig_i].local, MRect::new(10.0, -54.0, 50.0, 60.0));
+    assert_eq!(base[nested_trig_child_i].target, [44.0, 451.0, 54.0, 459.0]);
+    assert_eq!(resolved_anchor_of(&base[nested_trig_i]), Some((Side::Top, Align::Start)));
+    assert_eq!(base[nested_bound_i].target, [100.0, 539.0, 130.0, 569.0]);
+    assert_eq!(base[nested_bound_i].local, MRect::new(70.0, 39.0, 30.0, 30.0));
+    assert_eq!(base[nested_bound_child_i].target, [101.0, 541.0, 109.0, 547.0]);
+    assert_eq!(resolved_anchor_of(&base[nested_bound_i]), Some((Side::Bottom, Align::Start)));
+    assert_eq!(base[early_det_i].target, [40.0, 446.0, 90.0, 506.0]);
+    assert_eq!(base[early_det_i].local, MRect::new(20.0, 436.0, 50.0, 60.0));
+    assert_eq!(base[early_det_child_i].target, [42.0, 449.0, 52.0, 457.0]);
+    assert_eq!(resolved_anchor_of(&base[early_det_i]), Some((Side::Top, Align::Start)));
+    assert_eq!(base[late_det_i].target, [58.0, 451.0, 88.0, 471.0]);
+    assert_eq!(base[late_det_i].local, MRect::new(38.0, 441.0, 30.0, 20.0));
+    assert_eq!(base[span_det_i].target, [30.0, 544.0, 60.0, 574.0]);
+    assert_eq!(base[indep_i].target, [400.0, 64.0, 440.0, 84.0]);
+    assert_eq!(base[indep_i].local, MRect::new(370.0, -436.0, 40.0, 20.0));
+    assert_eq!(base[indep_child_i].target, [403.0, 68.0, 413.0, 76.0]);
+    assert_eq!(base[indep_follower_i].target, [417.0, 68.0, 441.0, 84.0]);
+    assert_eq!((base[cyc_a_i].target, resolved_anchor_of(&base[cyc_a_i])), ([0.0; 4], None));
+    assert_eq!((base[cyc_b_i].target, resolved_anchor_of(&base[cyc_b_i])), ([0.0; 4], None));
+
+    let (core, app) = rt.split_mut();
+    let (m, _text) = core.measurement(&app, false);
+    let sentinel = [11.0, 22.0, 33.0, 44.0];
+
+    // 2. Height-only `span_y_of` update re-resolves overlays anchored to `span` (flipping `span-det`)
+    //    without touching an overlay anchored inside the unmoved nested `indep` overlay.
+    let mut tall = base.clone();
+    tall[body_i].target[3] = 570.0;
+    tall[indep_follower_i].target = sentinel;
+    m.place_span_y(&mut tall, span_i);
+    assert_eq!(tall[span_det_i].target, [30.0, 466.0, 60.0, 496.0]);
+    assert_eq!(tall[span_det_i].local, MRect::new(10.0, 456.0, 30.0, 30.0));
+    assert_eq!(resolved_anchor_of(&tall[span_det_i]), Some((Side::Top, Align::Start)));
+    assert_eq!(tall[indep_follower_i].target, sentinel);
+
+    // 3. Shifting `span` back up flips nested/detached overlays back and keeps `indep-follower`
+    //    untouched while resyncing `indep.local`.
+    let mut up = base.clone();
+    up[body_i].target = [520.0, 100.0, 600.0, 140.0];
+    up[indep_follower_i].target = sentinel;
+    m.place_span_y(&mut up, span_i);
+    assert_eq!(up[nested_trig_i].target, [40.0, 134.0, 90.0, 194.0]);
+    assert_eq!(up[nested_trig_i].local, MRect::new(10.0, 34.0, 50.0, 60.0));
+    assert_eq!(resolved_anchor_of(&up[nested_trig_i]), Some((Side::Bottom, Align::Start)));
+    assert_eq!(up[nested_bound_i].target, [100.0, 481.0, 130.0, 511.0]);
+    assert_eq!(up[nested_bound_child_i].target, [101.0, 483.0, 109.0, 489.0]);
+    assert_eq!(resolved_anchor_of(&up[nested_bound_i]), Some((Side::Top, Align::Start)));
+    assert_eq!(up[early_det_i].target, [40.0, 134.0, 90.0, 194.0]);
+    assert_eq!(up[late_det_i].target, [58.0, 139.0, 88.0, 159.0]);
+    assert_eq!(up[span_det_i].target, [30.0, 144.0, 60.0, 174.0]);
+    assert_eq!(up[indep_i].target, [400.0, 64.0, 440.0, 84.0]);
+    assert_eq!(up[indep_i].local, MRect::new(370.0, -36.0, 40.0, 20.0));
+    assert_eq!(up[indep_follower_i].target, sentinel);
+    assert_eq!((up[cyc_a_i].target, resolved_anchor_of(&up[cyc_a_i])), ([0.0; 4], None));
+    assert_eq!((up[cyc_b_i].target, resolved_anchor_of(&up[cyc_b_i])), ([0.0; 4], None));
 }
