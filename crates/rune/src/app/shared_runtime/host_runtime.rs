@@ -54,7 +54,7 @@ impl<S: 'static> HostRuntime<S> {
     ) -> Self {
         let (core, state, poll, on_key, hooks) = rt.into_parts();
         shared.install(state);
-        shared.set_defaults(defaults);
+        shared.set_defaults_any(Box::new(defaults));
         shared.set_turn_scope(hooks.turn_scope);
         let peer = shared.subscribe(waker);
         Self::Shared(SharedRuntime::new(core, shared, peer, poll, on_key, hooks))
@@ -77,7 +77,7 @@ impl<S: 'static> HostRuntime<S> {
                 let (core, state, poll, on_key, hooks) = rt.into_parts();
                 let shared = SharedState::new(state);
                 if let Some(d) = defaults {
-                    shared.set_defaults(d.clone());
+                    shared.set_defaults_any(Box::new(d.clone()));
                 }
                 shared.set_turn_scope(hooks.turn_scope);
                 let peer = shared.subscribe(waker);

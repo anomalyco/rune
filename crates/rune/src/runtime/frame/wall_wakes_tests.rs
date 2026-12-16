@@ -333,7 +333,8 @@ fn notify_clock_change_bumps_generation_invalidates_memos_and_invokes_app_hook()
 }
 #[test]
 fn wants_clock_watch_is_false_by_default_and_tracks_on_clock_change_entry_points() {
-    use crate::runtime::{SharedState, shared_runtime_for_spec};
+    use crate::app::shared_runtime::shared_runtime_for_spec;
+    use crate::runtime::SharedState;
     use crate::SharedWindowSpec;
 
     // Plain Runtime starts with clock watch off and stays off after committing a plain view.

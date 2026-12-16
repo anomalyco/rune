@@ -107,7 +107,7 @@ impl<S: 'static> TypedWindowApp<S> {
     ) -> Self {
         let shared = Arc::new(Shared::default());
         shared.core.connect(waker.clone());
-        let mut shared_rt = crate::runtime::shared_runtime_for_spec(
+        let mut shared_rt = crate::app::shared_runtime::shared_runtime_for_spec(
             &spec,
             shared_state,
             spec.size,

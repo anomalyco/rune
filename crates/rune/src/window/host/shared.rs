@@ -6,8 +6,9 @@ use std::sync::Arc;
 use super::app::TypedWindowApp;
 use super::{Host, HostInit, HostWaker, SpecGeometry};
 use crate::SharedWindowSpec;
+use crate::app::shared_runtime::shared_runtime_for_spec;
 use crate::app::{Args, Shared};
-use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults};
 use crate::window::WindowHandle;
 
 pub(super) struct SharedFrameConfig<S: 'static> {
@@ -98,7 +99,7 @@ impl Host {
         args: Args,
         cx: crate::window::Start<'_>,
     ) -> Self {
-        let defaults = shared_state.defaults();
+        let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
         let mut empty_overlays = Vec::new();
         let dynamic = cx.dynamic;
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]

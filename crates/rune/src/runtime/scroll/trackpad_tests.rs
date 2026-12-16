@@ -816,7 +816,8 @@ fn tx_set_trackpad_momentum_toggles_at_runtime_and_halts_in_flight_bounce_or_coa
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
-    use crate::runtime::{SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+    use crate::app::shared_runtime::shared_runtime_for_spec;
+    use crate::runtime::{SharedState, SharedWindowDefaults};
     use crate::window::{TypedWindowApp, WindowApp};
 
     let waker: crate::Waker = std::sync::Arc::new(|| {});
@@ -835,7 +836,7 @@ fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
     let win_off = TypedWindowApp::from_app(app_off, waker.clone());
     assert!(!win_off.rt().trackpad_momentum());
     let shared_off = SharedState::new(());
-    shared_off.set_defaults(defaults_off);
+    shared_off.set_defaults_any(Box::new(defaults_off));
     let shared_rt_off = shared_runtime_for_spec(
         &crate::SharedWindowSpec::new("secondary", "Secondary", (300.0, 300.0), list_view),
         shared_off,
@@ -855,7 +856,7 @@ fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
     let win_on = TypedWindowApp::from_app(app_on, waker.clone());
     assert!(win_on.rt().trackpad_momentum());
     let shared_on = SharedState::new(());
-    shared_on.set_defaults(defaults_on);
+    shared_on.set_defaults_any(Box::new(defaults_on));
     let shared_rt_on = shared_runtime_for_spec(
         &crate::SharedWindowSpec::new("secondary", "Secondary", (300.0, 300.0), list_view),
         shared_on,

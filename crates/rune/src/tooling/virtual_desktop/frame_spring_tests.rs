@@ -301,7 +301,7 @@ fn unset_on_frame_landed_is_zero_cost_and_shared_window_spec_wires_closure() {
         });
     assert!(shared_spec.on_frame_landed.is_some());
     let shared_state = crate::runtime::SharedState::new(());
-    let mut peer_rt = crate::runtime::shared_runtime_for_spec(
+    let mut peer_rt = crate::app::shared_runtime::shared_runtime_for_spec(
         &shared_spec,
         shared_state,
         (320.0, 240.0),

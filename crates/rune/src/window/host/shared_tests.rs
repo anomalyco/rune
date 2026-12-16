@@ -11,7 +11,8 @@ use crate::app::Shared;
 use crate::frame::encoded::FrameReports;
 use crate::frame::presented::FramePresentReports;
 use crate::frame::stage::StageGuard;
-use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::app::shared_runtime::shared_runtime_for_spec;
+use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults};
 use crate::window::host::app::{TypedWindowApp, WindowApp};
 use crate::{App, AppSpec, Cx, El, FrameOutcome, FrameStage, SharedWindowSpec, StageBoundary, el};
 
@@ -173,7 +174,7 @@ fn shared_window_ambient_and_unfocused_fps_inherit_primary_and_allow_override() 
     let pending = dyn_primary.take_pending_shared_windows();
     assert_eq!(pending.len(), 1);
     let promoted_defaults = match &dyn_primary.rt {
-        HostRuntime::Shared(s) => s.shared.defaults(),
+        HostRuntime::Shared(s) => s.shared.defaults_clone::<SharedWindowDefaults>(),
         _ => panic!("expected primary to promote to HostRuntime::Shared"),
     };
     assert_eq!(promoted_defaults.ambient_period, p30);
