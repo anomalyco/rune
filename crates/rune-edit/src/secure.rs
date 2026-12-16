@@ -348,6 +348,7 @@ impl TextEdit {
     pub fn set_secure(&mut self, secure: bool) {
         if self.secure != secure {
             self.content_rev.bump();
+            self.clear_drag_anchor();
         }
         self.secure = secure;
         if secure {

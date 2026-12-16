@@ -163,6 +163,10 @@ pub struct TextEdit {
     text_replacements: Option<Arc<[TextReplacement]>>,
     /// Optional locale/user typographic quote pair used by Smart Quotes.
     quote_style: Option<Arc<QuoteStyle>>,
+    /// Active pointer-drag anchor and additive caret baseline paired with the runtime's current
+    /// gesture so `amend_text` remaps them alongside carets. Excluded from `PartialEq`, `Hash`,
+    /// `Debug`, and detached view snapshots; preserved across `Clone`.
+    drag_anchor: amend::DragAnchorSlot,
 }
 
 impl std::fmt::Debug for TextEdit {
@@ -330,6 +334,7 @@ impl TextEdit {
             substitutions: self.substitutions,
             text_replacements: self.text_replacements.clone(),
             quote_style: self.quote_style.clone(),
+            drag_anchor: amend::DragAnchorSlot::default(),
         }
     }
 
@@ -380,6 +385,7 @@ impl TextEdit {
             substitutions,
             text_replacements,
             quote_style,
+            drag_anchor: _,
         } = self;
         let should_shrink =
             dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4);
@@ -435,6 +441,7 @@ impl TextEdit {
         dst.substitutions = *substitutions;
         dst.text_replacements = text_replacements.clone();
         dst.quote_style = quote_style.clone();
+        dst.drag_anchor.clear();
     }
 
     /// Clears every field of a non-secure detached snapshot for pooled reuse while retaining only
@@ -481,6 +488,7 @@ impl TextEdit {
             substitutions,
             text_replacements,
             quote_style,
+            drag_anchor,
         } = self;
         text.clear();
         *anchor = 0;
@@ -514,6 +522,7 @@ impl TextEdit {
         *substitutions = TextSubstitutions::default();
         *text_replacements = None;
         *quote_style = None;
+        drag_anchor.clear();
         true
     }
 

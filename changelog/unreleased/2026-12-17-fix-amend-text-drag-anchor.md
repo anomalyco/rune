@@ -1,0 +1,1 @@
+- TextEdit: stored the active pointer-drag anchor and additive multi-caret baseline on `TextEdit` and remapped them alongside carets during `amend_text` (including across `clone()`, secure fields, and same-turn uncommitted amends), while clearing them on undo/redo, replacement, security-mode changes, or out-of-band text mutations (#8674).
