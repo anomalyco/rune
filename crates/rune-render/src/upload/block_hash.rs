@@ -17,6 +17,9 @@ use super::{INSTANCE_WORDS, Instance, Kind, occlude};
 mod classify;
 mod digest;
 
+use classify::classify_patched_span_tracked;
+pub(super) use classify::classify_shadow_span_tracked;
+#[cfg(test)]
 pub(super) use classify::classify_shadow_span_counted;
 pub use classify::{classify_patched_span, classify_shadow_span};
 pub use digest::{
@@ -52,6 +55,79 @@ impl DiffOutcome {
     #[inline]
     pub const fn full(invalidate_occlusion: bool, rebatch: bool, uploaded_spans: u64, uploaded_instances: u64) -> Self {
         Self { rebatch, layer_structure_changed: true, invalidate_occlusion, layers_touched: true, uploaded_spans, uploaded_instances, first_changed: None }
+    }
+}
+
+/// Per-consumer earliest dirty indices collected alongside [`DiffOutcome`] so `write_instances`
+/// can resume batching, occlusion, and compact glyph packing past unrelated earlier mutations
+/// (for example a root-quad resize at slot `0`) without altering [`DiffOutcome`]'s public layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::upload) struct ConsumerFirstDirty {
+    /// Earliest slot where `params`, `RunKind`, or an `Effect`/`BackdropBlur` instance changed
+    /// (or `shared` when `prev_len != new_len`).
+    pub(in crate::upload) first_batch_changed: Option<usize>,
+    /// Earliest slot where `!occlude::preserves_occlusion(old, new)` (or `shared` on length change,
+    /// or `Some(0)` when the baseline occlusion map was already invalid).
+    pub(in crate::upload) first_occ_changed: Option<usize>,
+    /// Earliest slot `idx > 0` where `!occlude::preserves_occlusion(old, new)` (or `shared.max(1)`
+    /// on length change, or `Some(1)` when invalid).
+    pub(in crate::upload) first_occ_changed_after_zero: Option<usize>,
+    /// Earliest slot altering compact glyph packing, skipping `Kind::Layer -> Kind::Layer` slots
+    /// with unchanged `(layer_is_compact_inline, layer_blend_mode().is_normal())`.
+    pub(in crate::upload) first_compact_changed: Option<usize>,
+}
+
+impl ConsumerFirstDirty {
+    #[inline]
+    pub(in crate::upload) fn new(occ_valid: bool, prev_len: usize, new_len: usize) -> Self {
+        let shared = prev_len.min(new_len);
+        let same_len = prev_len == new_len;
+        Self {
+            first_batch_changed: (!same_len).then_some(shared),
+            first_occ_changed: if !occ_valid { Some(0) } else if !same_len { Some(shared) } else { None },
+            first_occ_changed_after_zero: if !occ_valid { Some(1) } else if !same_len { Some(shared.max(1)) } else { None },
+            first_compact_changed: (!same_len).then_some(shared),
+        }
+    }
+
+    #[inline]
+    pub(in crate::upload) fn needs_batch(&self, idx: usize) -> bool {
+        self.first_batch_changed.is_none_or(|cur| idx < cur)
+    }
+
+    #[inline]
+    pub(in crate::upload) fn needs_occ(&self, idx: usize) -> bool {
+        self.first_occ_changed.is_none_or(|cur| idx < cur)
+            || self.first_occ_changed_after_zero.is_none_or(|cur| idx.max(1) < cur)
+    }
+
+    #[inline]
+    pub(in crate::upload) fn needs_compact(&self, idx: usize) -> bool {
+        self.first_compact_changed.is_none_or(|cur| idx < cur)
+    }
+
+    #[inline]
+    pub(in crate::upload) fn needs_any(&self, idx: usize) -> bool {
+        self.needs_batch(idx) || self.needs_occ(idx) || self.needs_compact(idx)
+    }
+
+    #[inline]
+    pub(in crate::upload) fn note_batch(&mut self, idx: usize) {
+        self.first_batch_changed = Some(self.first_batch_changed.map_or(idx, |cur| cur.min(idx)));
+    }
+
+    #[inline]
+    pub(in crate::upload) fn note_occ(&mut self, idx: usize) {
+        self.first_occ_changed = Some(self.first_occ_changed.map_or(idx, |cur| cur.min(idx)));
+        if idx > 0 {
+            self.first_occ_changed_after_zero =
+                Some(self.first_occ_changed_after_zero.map_or(idx, |cur| cur.min(idx)));
+        }
+    }
+
+    #[inline]
+    pub(in crate::upload) fn note_compact(&mut self, idx: usize) {
+        self.first_compact_changed = Some(self.first_compact_changed.map_or(idx, |cur| cur.min(idx)));
     }
 }
 
@@ -258,7 +334,7 @@ pub fn diff_with_shadow_from_with(
     occ_valid: bool, layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
     mut write_span: impl FnMut(u64, &[u8]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, &mut |span, scan| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, None, &mut |span, scan| {
         image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, &mut write_span);
     })
 }
@@ -270,7 +346,7 @@ pub fn diff_shadow_with(
     layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
     mut emit_span: impl FnMut(usize, &[Instance]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, &mut |span, _| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, None, &mut |span, _| {
         emit_span(span.start, &instances[span]);
     })
 }
@@ -283,7 +359,7 @@ pub fn diff_shadow_with_edges(
     layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize, skip_suffix: usize,
     mut emit_span: impl FnMut(usize, &[Instance]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, skip_suffix, &mut |span, _| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, skip_suffix, None, &mut |span, _| {
         emit_span(span.start, &instances[span]);
     })
 }
@@ -304,9 +380,10 @@ pub fn diff_with_shadow_from(
 pub(super) fn diff_with_shadow_from_occ_spans(
     held: &mut Vec<Instance>, instances: &[Instance], occ_valid: bool, occ_empty_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize, skip_suffix: usize,
+    tracked: &mut ConsumerFirstDirty,
     mut flush_span: impl FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, skip_suffix, &mut flush_span)
+    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, skip_suffix, Some(tracked), &mut flush_span)
 }
 
 /// Diffs `instances` against a live `Baseline::Shadow` with zero block hashing, writing exact
@@ -341,6 +418,7 @@ fn diff_shadow_spans_from(
     layer_scopes: Option<&[(u32, u32)]>,
     skip_prefix: usize,
     skip_suffix: usize,
+    mut tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
     let prev_len = held.len();
@@ -389,7 +467,7 @@ fn diff_shadow_spans_from(
             .rfind(|&i| { *compared += 1; !same(&instances[i..=i], &held[i..=i]) })
             .map_or(first + 1, |i| i + 1);
         note_first_changed(first, prev_len, held, instances, &mut outcome, &mut keep_empty_occ);
-        join_shadow_span(held, instances, &mut open, first..last, scopes, &mut outcome, compared, flush_span);
+        join_shadow_span(held, instances, &mut open, first..last, scopes, &mut outcome, compared, tracked.as_deref_mut(), flush_span);
     };
 
     if prefix < scan_end {
@@ -410,10 +488,10 @@ fn diff_shadow_spans_from(
     }
     held.resize(instances.len(), Instance::zeroed());
     if instances.len() > shared {
-        join_shadow_span(held, instances, &mut open, shared..instances.len(), scopes, &mut outcome, &mut compared, flush_span);
+        join_shadow_span(held, instances, &mut open, shared..instances.len(), scopes, &mut outcome, &mut compared, tracked.as_deref_mut(), flush_span);
     }
     if let Some(span) = open {
-        write_shadow_span(held, instances, span, scopes, &mut outcome, &mut compared, flush_span);
+        write_shadow_span(held, instances, span, scopes, &mut outcome, &mut compared, tracked.as_deref_mut(), flush_span);
     }
     if keep_empty_occ {
         outcome.invalidate_occlusion = false;
@@ -432,9 +510,24 @@ pub fn write_patched_slots_with(
     layer_scopes: Option<&[(u32, u32)]>,
     mut write_span: impl FnMut(u64, &[u8]),
 ) -> DiffOutcome {
-    write_patched_slots_dyn(held, scratch, instances, patched, occ_valid, layer_scopes, &mut write_span)
+    write_patched_slots_dyn(held, scratch, instances, patched, occ_valid, layer_scopes, None, &mut write_span)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_patched_slots_tracked(
+    held: &mut [Instance],
+    scratch: &mut Vec<Instance>,
+    instances: &[Instance],
+    patched: &[u32],
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+    tracked: &mut ConsumerFirstDirty,
+    mut write_span: impl FnMut(u64, &[u8]),
+) -> DiffOutcome {
+    write_patched_slots_dyn(held, scratch, instances, patched, occ_valid, layer_scopes, Some(tracked), &mut write_span)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_patched_slots_dyn(
     held: &mut [Instance],
     scratch: &mut Vec<Instance>,
@@ -442,6 +535,7 @@ fn write_patched_slots_dyn(
     patched: &[u32],
     occ_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
+    mut tracked: Option<&mut ConsumerFirstDirty>,
     write_span: &mut dyn FnMut(u64, &[u8]),
 ) -> DiffOutcome {
     debug_assert!(
@@ -466,7 +560,7 @@ fn write_patched_slots_dyn(
         k += 1;
         if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
         if outcome.first_changed.is_none() { outcome.first_changed = Some(start); }
-        let scan = classify_patched_span(held, instances, start, end, scopes, &mut outcome);
+        let scan = classify_patched_span_tracked(held, instances, start, end, scopes, &mut outcome, tracked.as_deref_mut());
         held[start..end].copy_from_slice(&instances[start..end]);
         outcome.uploaded_spans += 1;
         outcome.uploaded_instances += (end - start) as u64;
@@ -502,18 +596,20 @@ fn join_shadow_span(
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
     compared: &mut u64,
+    tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) {
     match open {
         Some(o) if span.start <= o.end + BLOCK => o.end = span.end,
         _ => {
             if let Some(o) = open.replace(span) {
-                write_shadow_span(held, instances, o, scopes, outcome, compared, flush_span);
+                write_shadow_span(held, instances, o, scopes, outcome, compared, tracked, flush_span);
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_shadow_span(
     held: &mut [Instance],
     instances: &[Instance],
@@ -521,9 +617,10 @@ fn write_shadow_span(
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
     compared: &mut u64,
+    tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) {
-    let scan = classify_shadow_span_counted(held, instances, span.clone(), scopes, outcome, compared);
+    let scan = classify_shadow_span_tracked(held, instances, span.clone(), scopes, outcome, compared, tracked);
     held[span.clone()].copy_from_slice(&instances[span.clone()]);
     outcome.uploaded_spans += 1;
     outcome.uploaded_instances += span.len() as u64;
@@ -539,5 +636,5 @@ pub(super) fn diff_shadow_with_occ(
     layer_scopes: Option<&[(u32, u32)]>,
     skip_prefix: usize,
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, 0, &mut |_, _| {})
+    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, 0, None, &mut |_, _| {})
 }

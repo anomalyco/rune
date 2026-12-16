@@ -12,7 +12,7 @@ mod geometry;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use geometry::occluder_opaque_box;
 pub use geometry::{candidate_bounds, occluder_opaque_box_max_area};
-use geometry::{blur_composite_bounds, blur_source_reach, find_occluder, insert_occluder, rects_overlap};
+use geometry::{collect_slot0_occluders, find_occluder, insert_occluder, record_backdrop_blur};
 
 /// Sentinel stored in `Occlusion::occluded_by` when an instance is visible (not occluded).
 pub const VISIBLE: u32 = u32::MAX;
@@ -69,7 +69,7 @@ enum OcclusionState {
     /// Cached map was valid for `prev_len` and `[0..first_changed)` is proven unchanged, so
     /// `ensure` may bound its reverse scan to `[first_changed..)` (or the first fence below it)
     /// when cleanly separable.
-    DirtyFrom { first_changed: usize, prev_len: usize },
+    DirtyFrom { first_changed: usize, prev_len: usize, slot0_dirty: bool },
     /// Cached map matches the current uploaded instance slice.
     Valid,
 }
@@ -198,19 +198,26 @@ impl Occlusion {
     /// below it) when cleanly separable.
     #[inline]
     pub fn invalidate_from(&mut self, first_changed: usize) {
+        self.invalidate_from_inner(first_changed, false);
+    }
+
+    #[inline]
+    pub(super) fn invalidate_slot0_and_from(&mut self, first_after_zero: usize) {
+        self.invalidate_from_inner(first_after_zero, true);
+    }
+
+    #[inline]
+    fn invalidate_from_inner(&mut self, first_changed: usize, slot0_dirty: bool) {
         if first_changed == 0 {
             self.invalidate();
             return;
         }
         match self.state {
             OcclusionState::Valid if first_changed <= self.built_len => {
-                self.state = OcclusionState::DirtyFrom { first_changed, prev_len: self.built_len };
+                self.state = OcclusionState::DirtyFrom { first_changed, prev_len: self.built_len, slot0_dirty };
             }
-            OcclusionState::DirtyFrom { first_changed: prev_fc, prev_len } => {
-                self.state = OcclusionState::DirtyFrom {
-                    first_changed: prev_fc.min(first_changed),
-                    prev_len,
-                };
+            OcclusionState::DirtyFrom { first_changed: prev_fc, prev_len, slot0_dirty: prev_s0 } => {
+                self.state = OcclusionState::DirtyFrom { first_changed: prev_fc.min(first_changed), prev_len, slot0_dirty: prev_s0 || slot0_dirty };
             }
             _ => self.invalidate(),
         }
@@ -313,8 +320,8 @@ impl Occlusion {
     fn ensure_inner(&mut self, instances: &[Instance]) {
         match self.state {
             OcclusionState::Valid => return,
-            OcclusionState::DirtyFrom { first_changed, prev_len } => {
-                self.rebuild_from(instances, first_changed, prev_len);
+            OcclusionState::DirtyFrom { first_changed, prev_len, slot0_dirty } => {
+                self.rebuild_from(instances, first_changed, prev_len, slot0_dirty);
             }
             OcclusionState::Invalid => self.rebuild(instances),
         }
@@ -482,38 +489,15 @@ impl Occlusion {
                 return stop_on_fence;
             }
             Some(Kind::BackdropBlur) => {
-                if st.occ_len == 0 {
-                    return false;
-                }
-                let mut covered_by = VISIBLE;
-                if let Some(bounds) = blur_composite_bounds(inst)
-                    && let Some(occ_index) =
-                        find_occluder(&st.occluders[..st.occ_len], &st.blurs[..st.blur_len], bounds)
-                {
+                let covered_by = record_backdrop_blur(
+                    inst, i, &st.occluders, &mut st.occ_len, &mut st.blurs, &mut st.blur_len,
+                );
+                if covered_by != VISIBLE {
                     if self.occluded_by.is_empty() {
                         self.occluded_by.resize(instances.len(), VISIBLE);
                     }
-                    self.occluded_by[i] = occ_index;
+                    self.occluded_by[i] = covered_by;
                     self.culled_count += 1;
-                    covered_by = occ_index;
-                }
-                let Some(reach) = blur_source_reach(inst) else {
-                    st.occ_len = 0;
-                    st.blur_len = 0;
-                    return false;
-                };
-                if !st.occluders[..st.occ_len]
-                    .iter()
-                    .any(|o| o.index < covered_by && rects_overlap(o.opaque, reach))
-                {
-                    return false;
-                }
-                if st.blur_len < MAX_BLUR_GUARDS {
-                    st.blurs[st.blur_len] = BlurGuard { index: i as u32, covered_by, reach };
-                    st.blur_len += 1;
-                } else {
-                    st.occ_len = 0;
-                    st.blur_len = 0;
                 }
                 return false;
             }
@@ -545,7 +529,9 @@ impl Occlusion {
         }
 
         if let Some(opaque) = occluder_opaque_box_max_area(inst) {
-            st.any_occ = true;
+            if i > 0 {
+                st.any_occ = true;
+            }
             let area = (opaque[2] - opaque[0]) * (opaque[3] - opaque[1]);
             insert_occluder(
                 &mut st.occluders,
@@ -578,8 +564,6 @@ impl Occlusion {
             if let Some(inst) = instances.first() {
                 if inst.kind() == Some(Kind::Layer) && layer_disables_occlusion(inst) {
                     self.any_disable_layer = true;
-                } else if occluder_opaque_box_max_area(inst).is_some() {
-                    self.any_occluder = true;
                 }
             }
             return;
@@ -612,10 +596,13 @@ impl Occlusion {
     /// structural `Layer`/`LayerEnd`/`Effect`/native-surface fence at or below `first_changed`,
     /// with zero occlusion-disabling layers in `[0..first_changed)`). Falls back to full
     /// [`Self::rebuild`] on any non-separable case.
-    fn rebuild_from(&mut self, instances: &[Instance], first_changed: usize, prev_len: usize) {
+    fn rebuild_from(&mut self, instances: &[Instance], first_changed: usize, prev_len: usize, slot0_dirty: bool) {
         let len = instances.len();
         let prev_empty = self.occluded_by.is_empty();
-        let prefix_ok = first_changed > 0
+        let slot0_ok = !slot0_dirty
+            || instances.first().is_some_and(|i| i.kind() != Some(Kind::Layer) || !layer_disables_occlusion(i));
+        let prefix_ok = slot0_ok
+            && first_changed > 0
             && first_changed <= len
             && first_changed <= prev_len
             && len >= 2
@@ -630,15 +617,12 @@ impl Occlusion {
         // A fence at `first_changed - 1` (or a native-surface fence at `first_changed`) resets
         // `occ_len` and `blur_len` to 0 in both the prior and current frames, decoupling
         // `[0..first_changed)` from `[first_changed..)` unconditionally.
+        let slot0_only = slot0_dirty && first_changed == len && len == prev_len;
         let prev_boundary = &instances[first_changed - 1];
-        let boundary_fenced = matches!(
-            prev_boundary.kind(),
-            Some(Kind::LayerEnd | Kind::Effect)
-        ) || (prev_boundary.kind() == Some(Kind::Layer) && !layer_disables_occlusion(prev_boundary))
-            || self
-                .surface_fences
-                .binary_search(&(first_changed as u32))
-                .is_ok();
+        let boundary_fenced = slot0_only
+            || matches!(prev_boundary.kind(), Some(Kind::LayerEnd | Kind::Effect))
+            || (prev_boundary.kind() == Some(Kind::Layer) && !layer_disables_occlusion(prev_boundary))
+            || self.surface_fences.binary_search(&(first_changed as u32)).is_ok();
         let prev_no_occluders = prev_empty && !self.any_occluder;
         if !prev_empty && !boundary_fenced {
             self.rebuild(instances);
@@ -655,6 +639,10 @@ impl Occlusion {
             self.occluded_by.resize(len, VISIBLE);
         } else {
             self.culled_count = 0;
+        }
+        if slot0_dirty && !self.occluded_by.is_empty() && self.occluded_by[0] != VISIBLE {
+            self.occluded_by[0] = VISIBLE;
+            self.culled_count -= 1;
         }
         self.layer_ends.clear();
         self.built_len = len;
@@ -677,15 +665,39 @@ impl Occlusion {
             let _ = self.scan_step(instances, i, &mut st, false);
         }
 
+        let prefix_lo = usize::from(slot0_dirty);
         let mut stopped_early = boundary_fenced || (prev_no_occluders && st.occ_len == 0);
+        let mut stopped_at = stopped_early.then_some(first_changed);
         if !stopped_early {
-            // `prev_empty` and `!any_disable_layer` hold here: continue scanning down into
-            // `[0..first_changed)` and break as soon as a fence decouples the remaining prefix.
-            for i in (0..first_changed).rev() {
+            for i in (prefix_lo..first_changed).rev() {
                 if self.scan_step(instances, i, &mut st, true) {
-                    stopped_early = i > 0;
+                    stopped_early = i > prefix_lo;
+                    stopped_at = Some(i + 1);
                     break;
                 }
+            }
+        }
+        if slot0_dirty {
+            let mut s0_scanned = 0usize;
+            if let Some(limit) = stopped_at {
+                if self.any_occluder && limit > 1 {
+                    s0_scanned = collect_slot0_occluders(
+                        instances, limit, &self.surface_fences,
+                        &mut st.occluders, &mut st.occ_len, &mut st.blurs, &mut st.blur_len,
+                    );
+                    if 1 + s0_scanned >= limit {
+                        stopped_early = false;
+                    }
+                } else {
+                    st.occ_len = 0;
+                    st.blur_len = 0;
+                }
+                st.fence_idx = 0;
+            }
+            let _ = self.scan_step(instances, 0, &mut st, false);
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                self.last_scanned += s0_scanned;
             }
         }
         #[cfg(any(test, feature = "test-hooks"))]

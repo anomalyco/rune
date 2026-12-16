@@ -386,27 +386,22 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
         );
     }
 
-    // 4. Resize, scale, blend/precision, custom shaders (mounted native surfaces live in
-    //    `rt.surfaces`, not `rt.instances`, so `has_surfaces = true` stays admitted).
-    {
-        let mut with_surf = env;
-        with_surf.has_surfaces = true;
+    // 4. Scale, blend/precision, custom shaders (mounted native surfaces and device-pixel
+    //    viewport resizes stay admitted).
+    for mutate in [
+        |e: &mut PrefixEnv| e.has_surfaces = true,
+        |e: &mut PrefixEnv| e.target_viewport = (1024, 600),
+    ] {
+        let mut ok_env = env;
+        mutate(&mut ok_env);
         assert_eq!(
             validate_prefix_proof_with_mode(
-                Some(&proof),
-                true,
-                Some((&held, Some(7))),
-                Some(&stamp),
-                &with_surf,
-                None,
-                &live,
-                true,
+                Some(&proof), true, Some((&held, Some(7))), Some(&stamp), &ok_env, None, &live, true,
             ),
             admitted(192, 0, 0)
         );
     }
     for mutate in [
-        |e: &mut PrefixEnv| e.target_viewport = (1024, 600),
         |e: &mut PrefixEnv| e.srgb_mode.0 = !e.srgb_mode.0,
         |e: &mut PrefixEnv| e.first_custom_layer_draw = 0,
     ] {

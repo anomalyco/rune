@@ -55,23 +55,6 @@ pub(super) fn stage_wide(
     batch.write_buffer(inst_buf, off, bytes);
 }
 
-/// Earliest slot in `dirty_spans` overlapping `wide_skipped` or containing a glyph/layer marker
-/// (valid when `prev_len == instances.len()` and `!rebatch`, so `old.params == new.params`).
-#[inline]
-pub(super) fn first_compact_dirty_in_spans(
-    instances: &[Instance],
-    dirty_spans: &[(Range<usize>, SpanImageScan)],
-    wide_skipped: &[Range<u32>],
-) -> Option<usize> {
-    dirty_spans.iter().find_map(|(span, _)| {
-        (compact_glyph::span_overlaps_ranges(wide_skipped, span)
-            || instances[span.clone()]
-                .iter()
-                .any(compact_glyph::affects_compact_plan))
-        .then_some(span.start)
-    })
-}
-
 /// Flushes `dirty_spans` to the wide instance buffer (skipping `new_skipped` compact runs
 /// subject to hole coalescing) and repairs any previously skipped slots that left compact
 /// (`prev_skipped \ new_skipped`), recording actual emitted wide writes in `wide_writes` when

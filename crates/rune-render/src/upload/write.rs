@@ -12,7 +12,7 @@ mod env;
 mod flush;
 pub(super) mod spans;
 
-use flush::{WideWriteStats, first_compact_dirty_in_spans, stage_wide};
+use flush::{WideWriteStats, stage_wide};
 use spans::{push_dirty_bytes, slot_in_ranges};
 
 pub(super) struct WriteInstancesOutcome {
@@ -43,6 +43,28 @@ impl Uploads {
 }
 
 impl Renderer {
+    #[inline]
+    fn invalidate_occlusion_tracked(
+        &mut self,
+        occ_valid: bool,
+        prev_len: usize,
+        new_len: usize,
+        tracked: block_hash::ConsumerFirstDirty,
+    ) {
+        if occ_valid {
+            match tracked.first_occ_changed {
+                Some(0) => {
+                    let after = tracked.first_occ_changed_after_zero.unwrap_or(new_len).min(prev_len);
+                    self.uploads.occlusion.invalidate_slot0_and_from(after);
+                }
+                Some(fc) => self.uploads.occlusion.invalidate_from(fc),
+                None => self.uploads.occlusion.invalidate(),
+            }
+        } else {
+            self.uploads.occlusion.invalidate();
+        }
+    }
+
     /// Writes the spans of instances that differ from what the buffer holds, comparing a block
     /// at a time. Spans less than a block apart merge, so a scroll writes one span and a frame
     /// where a few instances move writes only those. Root-level contiguous eligible gray-glyph
@@ -115,6 +137,7 @@ impl Renderer {
             );
             let mut dirty_spans = std::mem::take(&mut self.uploads.dirty_spans);
             dirty_spans.clear();
+            let mut tracked = block_hash::ConsumerFirstDirty::new(occ_valid, prev_len, prev_len);
             let diff = {
                 let Baseline::Shadow {
                     instances: held,
@@ -126,20 +149,22 @@ impl Renderer {
                 };
                 *last_used = rune_core::time::now();
                 if touches_compact {
-                    block_hash::write_patched_slots_with(
+                    block_hash::write_patched_slots_tracked(
                         held,
                         &mut self.uploads.promoted,
                         instances,
                         patched,
                         occ_valid,
                         layer_scopes,
+                        &mut tracked,
                         |off, bytes| push_dirty_bytes(&mut dirty_spans, off, bytes.len()),
                     )
                 } else {
                     let inst_buf = self.instances.buffer();
                     let mut batch = staging.write_batch();
-                    block_hash::write_patched_slots_with(
+                    block_hash::write_patched_slots_tracked(
                         held, &mut self.uploads.promoted, instances, patched, occ_valid, layer_scopes,
+                        &mut tracked,
                         |off, bytes| stage_wide(&mut batch, inst_buf, &mut wide_writes, track_pack, off, bytes),
                     )
                 }
@@ -193,12 +218,7 @@ impl Renderer {
                 && (!dirty_spans.is_empty() || !self.compact_synced_for(allow_compact))
             {
                 let first_dirty = if self.compact_synced_for(allow_compact) {
-                    if !diff.rebatch {
-                        let ws = self.compact_glyphs.active().map_or(&[][..], |cg| cg.wide_skipped.as_slice());
-                        first_compact_dirty_in_spans(instances, &dirty_spans, ws).unwrap_or(instances.len())
-                    } else {
-                        diff.first_changed.unwrap_or(instances.len())
-                    }
+                    tracked.first_compact_changed.unwrap_or(instances.len())
                 } else {
                     0
                 };
@@ -224,11 +244,7 @@ impl Renderer {
             );
             self.uploads.batched &= !diff.rebatch;
             if diff.invalidate_occlusion {
-                if let Some(fc) = diff.first_changed.filter(|&fc| fc > 0 && occ_valid) {
-                    self.uploads.occlusion.invalidate_from(fc);
-                } else {
-                    self.uploads.occlusion.invalidate();
-                }
+                self.invalidate_occlusion_tracked(occ_valid, prev_len, instances.len(), tracked);
             }
             if (
                 self.uploads.promoted.capacity(),
@@ -251,7 +267,7 @@ impl Renderer {
                 );
             }
             let batch_resume = (was_batched && diff.rebatch)
-                .then_some(diff.first_changed)
+                .then_some(tracked.first_batch_changed)
                 .flatten()
                 .filter(|&fc| fc > 0)
                 .map(|fc| (fc, prev_len));
@@ -318,6 +334,7 @@ impl Renderer {
         dirty_spans.clear();
         let mut needs_compact_sync = false;
         let mut compact_first_dirty = 0usize;
+        let mut shadow_tracked = block_hash::ConsumerFirstDirty::default();
 
         let (diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
             (
@@ -333,6 +350,8 @@ impl Renderer {
                 let prev_len = held.len();
                 shadow_prev_len = Some(prev_len);
                 occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);
+                shadow_tracked =
+                    block_hash::ConsumerFirstDirty::new(occ_valid, prev_len, instances.len());
                 let res = if skip_span_count > 0 {
                     let all_clean = prefix::UploadCleanSpans::from_edges_and_spans(
                         skip_prefix,
@@ -349,6 +368,7 @@ impl Renderer {
                         occ_empty_valid,
                         layer_scopes,
                         all_clean,
+                        &mut shadow_tracked,
                         |span, scan| dirty_spans.push((span, scan)),
                     )
                 } else {
@@ -360,6 +380,7 @@ impl Renderer {
                         layer_scopes,
                         skip_prefix,
                         skip_suffix,
+                        &mut shadow_tracked,
                         |span, scan| dirty_spans.push((span, scan)),
                     )
                 };
@@ -367,22 +388,18 @@ impl Renderer {
                     .compact_glyphs
                     .active()
                     .map_or(&[][..], |cg| cg.wide_skipped.as_slice());
-                let can_bypass = draw::compact_glyph::can_bypass_compact_for_shadow_spans(
-                    prev_len,
-                    instances,
-                    dirty_spans.iter().map(|(r, _)| r.clone()),
-                    wide_skipped,
-                    res.0.rebatch,
-                    compact_synced,
-                    has_prev_compact,
-                );
+                let can_bypass = compact_synced
+                    && prev_len == instances.len()
+                    && !(instances.is_empty() && has_prev_compact)
+                    && shadow_tracked.first_compact_changed.is_none()
+                    && !dirty_spans
+                        .iter()
+                        .any(|(r, _)| draw::compact_glyph::span_overlaps_ranges(wide_skipped, r));
                 needs_compact_sync = !can_bypass;
                 if needs_compact_sync && compact_synced {
-                    compact_first_dirty = if !res.0.rebatch && prev_len == instances.len() {
-                        first_compact_dirty_in_spans(instances, &dirty_spans, wide_skipped).unwrap_or(instances.len())
-                    } else {
-                        res.0.first_changed.unwrap_or_else(|| prev_len.min(instances.len()))
-                    };
+                    compact_first_dirty = shadow_tracked
+                        .first_compact_changed
+                        .unwrap_or(instances.len());
                 }
                 res
             }
@@ -551,8 +568,8 @@ impl Renderer {
         );
         self.uploads.batched &= !diff.rebatch;
         if diff.invalidate_occlusion {
-            if let Some(fc) = shadow_prev_len.filter(|_| occ_valid).and(diff.first_changed).filter(|&fc| fc > 0) {
-                self.uploads.occlusion.invalidate_from(fc);
+            if let Some(prev_len) = shadow_prev_len {
+                self.invalidate_occlusion_tracked(occ_valid, prev_len, instances.len(), shadow_tracked);
             } else {
                 self.uploads.occlusion.invalidate();
             }
@@ -585,7 +602,8 @@ impl Renderer {
         let batch_resume = shadow_prev_len
             .filter(|_| was_batched && diff.rebatch)
             .and_then(|prev_len| {
-                diff.first_changed
+                shadow_tracked
+                    .first_batch_changed
                     .filter(|&fc| fc > 0)
                     .map(|fc| (fc, prev_len))
             });
@@ -661,3 +679,6 @@ impl Renderer {
 #[cfg(test)]
 #[path = "write_tests.rs"]
 mod write_tests;
+#[cfg(test)]
+#[path = "resize_reuse_tests.rs"]
+mod resize_reuse_tests;
