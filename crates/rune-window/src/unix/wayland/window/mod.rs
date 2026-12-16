@@ -36,8 +36,7 @@ use super::output::OutputInfo;
 use super::state::ActivationTokenData;
 use super::{logical_to_physical_rounded, make_window_id};
 use self::configure::{
-    ConfirmedConfigure, XdgSizeConstraints, XdgWindowStates, clamp_requested_inner_size,
-    position_within_surface,
+    XdgSizeConstraints, XdgWindowStates, accept_requested_inner_size, position_within_surface,
 };
 
 static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -210,16 +209,14 @@ impl WindowBackend for WaylandWindow {
 
     fn request_inner_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
         let mut st = self.state.lock().unwrap();
-        if st.initial_configure_done
-            && st.last_configure.is_some_and(ConfirmedConfigure::is_maximized_or_fullscreen)
-        {
-            return Some(logical_to_physical_rounded(st.size, st.scale_factor));
-        }
-        let logical = clamp_requested_inner_size(
+        let Some(logical) = accept_requested_inner_size(
             size.to_logical::<u32>(st.scale_factor),
+            st.initial_configure_done,
             st.last_configure,
             st.configured_resize_size,
-        );
+        ) else {
+            return Some(logical_to_physical_rounded(st.size, st.scale_factor));
+        };
         st.size = logical;
         if !st.resizable {
             self.sync_size_constraints(&st);

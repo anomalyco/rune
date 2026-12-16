@@ -35,9 +35,9 @@ use super::output::OutputInfo;
 use super::seat::keyboard::fire_repeat_timer;
 use super::seat::serial::{register_live_display, unregister_live_display};
 use super::state::{WaylandState, WindowObjectData, should_mark_dispatched};
-use super::window::configure::{PendingConfigure, clamp_xdg_size};
+use super::window::configure::{PendingConfigure, accept_requested_inner_size};
 use super::window::{WaylandWindow, WaylandWindowState};
-use super::make_window_id;
+use super::{logical_to_physical_rounded, make_window_id};
 
 struct ProxyShared<T> {
     queue: Mutex<VecDeque<T>>,
@@ -559,17 +559,26 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                             },
                         );
                         let final_phys = *size_cell.lock().unwrap();
+                        let mut accepted_phys = final_phys;
                         if final_phys != initial {
                             if let Some(win) = self.state.borrow().windows.get(&window_id).cloned() {
                                 let mut st = win.lock().unwrap();
                                 let logical = final_phys.to_logical::<u32>(scale_factor);
-                                st.size = clamp_xdg_size(logical);
-                                st.apply_window_geometry();
-                                st.apply_viewport();
-                                st.reload_opaque_region();
+                                if let Some(accepted) = accept_requested_inner_size(
+                                    logical,
+                                    st.initial_configure_done,
+                                    st.last_configure,
+                                    st.configured_resize_size,
+                                ) {
+                                    st.size = accepted;
+                                    st.apply_window_geometry();
+                                    st.apply_viewport();
+                                    st.reload_opaque_region();
+                                }
+                                accepted_phys = logical_to_physical_rounded(st.size, scale_factor);
                             }
                         }
-                        app.window_event(&active, window_id, WindowEvent::Resized(final_phys));
+                        app.window_event(&active, window_id, WindowEvent::Resized(accepted_phys));
                     }
                 }
             }

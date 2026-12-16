@@ -1,7 +1,7 @@
 //! Wayland backend unit tests covering cursor XCursor/SHM integration, `xdg_toplevel` WM
 //! capabilities configure transitions, and `zwp_text_input_v3` protocol invariants.
 
-use crate::dpi::LogicalSize;
+use crate::dpi::{LogicalSize, PhysicalSize};
 use crate::event::Ime;
 use crate::platform::wayland::{
     WaylandTextInputMachine, pad_argb8888_buffer, plan_wayland_cursor_surface,
@@ -11,9 +11,11 @@ use crate::window::{ImePurpose, WaylandWmCapabilities, WindowId};
 
 use super::cursor::parse_xcursor;
 use super::shm::rgba_to_premultiplied_argb8888;
+use super::logical_to_physical_rounded;
 use super::window::configure::{
     ConfirmedConfigure, PendingConfigure, XdgDecorationMode, XdgSizeConstraintOp,
-    XdgSizeConstraints, XdgWindowStates, clamp_requested_inner_size, clamp_u32_to_xdg_i32,
+    XdgSizeConstraints, XdgWindowStates, accept_requested_inner_size, clamp_requested_inner_size,
+    clamp_u32_to_xdg_i32,
     clamp_xdg_size, commit_pending_configure, evaluate_configure, normalize_xdg_min_max,
     opaque_region_rects, parse_wm_capabilities, plan_xdg_size_constraint_ops,
     resolve_configure_size, resolve_resize_bounds, resolve_xdg_size_constraints,
@@ -553,5 +555,74 @@ fn request_inner_size_clamps_to_configured_bounds_during_resizing() {
     assert_eq!(
         clamp_requested_inner_size(LogicalSize::new(1200, 950), floating, b3),
         LogicalSize::new(1200, 950)
+    );
+}
+
+#[test]
+fn scale_factor_override_preserves_maximized_and_clamps_resizing() {
+    let apply_override = |current: LogicalSize<u32>,
+                          override_phys: PhysicalSize<u32>,
+                          scale: f64,
+                          configured: bool,
+                          last: Option<ConfirmedConfigure>,
+                          resize_bounds: (Option<u32>, Option<u32>)| {
+        let requested = override_phys.to_logical::<u32>(scale);
+        let logical = accept_requested_inner_size(requested, configured, last, resize_bounds)
+            .unwrap_or(current);
+        (logical, logical_to_physical_rounded(logical, scale))
+    };
+
+    let maximized = Some(ConfirmedConfigure {
+        states: XdgWindowStates::ACTIVATED | XdgWindowStates::MAXIMIZED,
+        ..ConfirmedConfigure::default()
+    });
+    let fullscreen = Some(ConfirmedConfigure {
+        states: XdgWindowStates::ACTIVATED | XdgWindowStates::FULLSCREEN,
+        ..ConfirmedConfigure::default()
+    });
+    let resizing = Some(ConfirmedConfigure {
+        states: XdgWindowStates::ACTIVATED | XdgWindowStates::RESIZING,
+        ..ConfirmedConfigure::default()
+    });
+
+    // Maximized and fullscreen ignore conflicting scale-factor overrides once configured.
+    for state in [maximized, fullscreen] {
+        assert_eq!(
+            apply_override(
+                LogicalSize::new(1920, 1080),
+                PhysicalSize::new(1600, 1200),
+                2.0,
+                true,
+                state,
+                (None, None),
+            ),
+            (LogicalSize::new(1920, 1080), PhysicalSize::new(3840, 2160))
+        );
+    }
+
+    // RESIZING clamps override to configured bounds and reports matching physical size.
+    assert_eq!(
+        apply_override(
+            LogicalSize::new(900, 700),
+            PhysicalSize::new(2400, 1900),
+            2.0,
+            true,
+            resizing,
+            (Some(1000), Some(800)),
+        ),
+        (LogicalSize::new(1000, 800), PhysicalSize::new(2000, 1600))
+    );
+
+    // Pre-initial-configure override still accepts and clamps into 1..=i32::MAX.
+    assert_eq!(
+        apply_override(
+            LogicalSize::new(800, 600),
+            PhysicalSize::new(u32::MAX, 0),
+            1.0,
+            false,
+            maximized,
+            (None, None),
+        ),
+        (LogicalSize::new(i32::MAX as u32, 1), PhysicalSize::new(i32::MAX as u32, 1))
     );
 }

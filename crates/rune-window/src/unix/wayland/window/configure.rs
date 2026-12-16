@@ -399,6 +399,28 @@ pub(crate) fn resolve_resize_bounds(
     )
 }
 
+/// Resolves a client-requested logical window size against `xdg-shell` state constraints.
+///
+/// Returns `None` once the initial configure has completed and the window is `maximized` or
+/// `fullscreen`, because the compositor owns that geometry and a client resize would risk
+/// `xdg_wm_base.invalid_surface_state`. Otherwise returns `Some(size)` clamped into
+/// `1..=i32::MAX` and, while `RESIZING` is active, to any non-zero compositor-configured maximum
+/// axis.
+#[inline]
+pub(crate) fn accept_requested_inner_size(
+    requested: LogicalSize<u32>,
+    initial_configure_done: bool,
+    last_configure: Option<ConfirmedConfigure>,
+    configured_resize_size: (Option<u32>, Option<u32>),
+) -> Option<LogicalSize<u32>> {
+    if initial_configure_done
+        && last_configure.is_some_and(ConfirmedConfigure::is_maximized_or_fullscreen)
+    {
+        return None;
+    }
+    Some(clamp_requested_inner_size(requested, last_configure, configured_resize_size))
+}
+
 /// Clamps a client-requested logical window size into `1..=i32::MAX` and, while `RESIZING` is
 /// active, to any non-zero compositor-configured maximum axis per `xdg-shell`.
 #[inline]
