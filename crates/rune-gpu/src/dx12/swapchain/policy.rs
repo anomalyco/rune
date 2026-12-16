@@ -3,12 +3,12 @@
 
 #![allow(unsafe_code)]
 
-use rune_win32::Win32::Foundation::{HANDLE, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, LUID, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use rune_win32::Win32::System::Threading::WaitForSingleObject;
 
 use crate::types;
 use crate::win_com::dxgi::*;
-use crate::win_com::is_invalid_handle;
+use crate::win_com::{hr_message, is_invalid_handle};
 
 use super::SurfaceError;
 
@@ -145,4 +145,277 @@ pub(crate) fn clamp_dirty_rects(rects: &[RECT], width: u32, height: u32) -> Vec<
             }
         })
         .collect()
+}
+
+pub(super) struct WaitableHandle(HANDLE);
+// SAFETY: Win32 waitable object handle is a kernel object safe to move across threads.
+unsafe impl Send for WaitableHandle {}
+// SAFETY: `WaitForSingleObject` on a kernel handle is thread-safe.
+unsafe impl Sync for WaitableHandle {}
+
+impl WaitableHandle {
+    pub(super) fn from_raw(raw: HANDLE) -> Option<Self> {
+        if is_invalid_handle(raw) { None } else { Some(Self(raw)) }
+    }
+
+    #[inline]
+    pub(super) fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for WaitableHandle {
+    fn drop(&mut self) {
+        if !is_invalid_handle(self.0) {
+            // SAFETY: owned waitable handle returned by `GetFrameLatencyWaitableObject`.
+            unsafe { CloseHandle(self.0); }
+        }
+    }
+}
+
+/// Tracks the single outstanding swapchain frame and whether a `FRAME_LATENCY_WAITABLE_OBJECT`
+/// semaphore permit was already consumed without a matching `Present1` call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FramePermitState {
+    acquired: bool,
+    cached_waitable_permit: bool,
+}
+
+impl FramePermitState {
+    /// Reserves the active-frame slot and returns `Ok(true)` when the caller must wait on the
+    /// frame-latency waitable handle outside the surface mutex before completing acquisition.
+    pub(crate) fn begin_acquire(&mut self, uses_wait: bool) -> Result<bool, SurfaceError> {
+        if self.acquired {
+            return Err(SurfaceError::Other(
+                "cannot acquire a second DX12 surface texture while one is still active".into(),
+            ));
+        }
+        self.acquired = true;
+        Ok(uses_wait && !self.cached_waitable_permit)
+    }
+
+    /// Completes a wait started by [`Self::begin_acquire`] for the same swapchain generation.
+    pub(crate) fn finish_wait(&mut self, waited: &Result<(), SurfaceError>) {
+        if waited.is_ok() {
+            self.cached_waitable_permit = true;
+        } else {
+            self.acquired = false;
+        }
+    }
+
+    /// Records a waitable permit consumed against a retained waitable handle after a concurrent
+    /// in-place `ResizeBuffers` replaced the swapchain generation while a waiter was blocked.
+    pub(crate) fn record_waitable_permit(&mut self) {
+        self.cached_waitable_permit = true;
+    }
+
+    /// Acquires the active-frame slot synchronously, invoking `wait_fn` at most once per
+    /// `Present1` when `uses_wait` is true.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn acquire_with(
+        &mut self,
+        uses_wait: bool,
+        wait_fn: impl FnOnce() -> Result<(), SurfaceError>,
+    ) -> Result<(), SurfaceError> {
+        if self.begin_acquire(uses_wait)? {
+            let res = wait_fn();
+            self.finish_wait(&res);
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Clears both the active-frame flag and any cached waitable permit when `Present1` runs.
+    pub(crate) fn on_present_called(&mut self) {
+        self.acquired = false;
+        self.cached_waitable_permit = false;
+    }
+
+    /// Releases the active-frame flag while retaining any cached waitable permit so dropping an
+    /// unpresented frame or rejecting `Present1` before submission never starves the semaphore.
+    pub(crate) fn on_drop_unpresented(&mut self) {
+        self.acquired = false;
+    }
+}
+
+pub(super) const fn present_sync_and_flags(
+    mode: types::PresentMode,
+    allow_tearing: bool,
+) -> (u32, DXGI_PRESENT) {
+    match mode {
+        types::PresentMode::Immediate if allow_tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
+        types::PresentMode::Immediate | types::PresentMode::Mailbox => (0, DXGI_PRESENT(0)),
+        types::PresentMode::Fifo
+        | types::PresentMode::FifoRelaxed
+        | types::PresentMode::AutoVsync
+        | types::PresentMode::AutoNoVsync => (1, DXGI_PRESENT(0)),
+    }
+}
+
+/// Validates that `factory` contains `adapter_luid` via `EnumAdapterByLuid` BEFORE calling
+/// `CreateSwapChainForHwnd` / `CreateSwapChainForComposition`.
+pub fn ensure_factory_has_adapter_luid(
+    factory: &IDXGIFactory4,
+    adapter_luid: LUID,
+) -> Result<(), SurfaceError> {
+    // SAFETY: `factory` is a live `IDXGIFactory4`.
+    match unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(adapter_luid) } {
+        Ok(_) => Ok(()),
+        Err(err) => Err(SurfaceError::Other(format!(
+            "DXGI factory lacks adapter LUID ({:#x}, {:#x}): {}",
+            adapter_luid.HighPart,
+            adapter_luid.LowPart,
+            hr_message(err)
+        ))),
+    }
+}
+
+pub(super) fn build_swapchain_desc1(
+    config: &types::SurfaceConfiguration,
+    format: DXGI_FORMAT,
+    buffer_count: u32,
+    is_composition: bool,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+) -> DXGI_SWAP_CHAIN_DESC1 {
+    DXGI_SWAP_CHAIN_DESC1 {
+        Width: config.width,
+        Height: config.height,
+        Format: format,
+        Stereo: false.into(),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: buffer_count,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: map_alpha_mode(config.alpha_mode, is_composition),
+        Flags: flags.0 as u32,
+    }
+}
+
+#[must_use]
+pub(super) fn build_default_config(
+    caps: types::SurfaceCapabilities,
+    width: u32,
+    height: u32,
+) -> Option<types::SurfaceConfiguration> {
+    Some(types::SurfaceConfiguration {
+        usage: types::TextureUsages::RENDER_ATTACHMENT,
+        format: *caps.formats.first()?,
+        color_space: Default::default(),
+        width,
+        height,
+        present_mode: *caps.present_modes.first()?,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: *caps.alpha_modes.first()?,
+        view_formats: Vec::new(),
+    })
+}
+
+#[must_use]
+pub(super) fn build_surface_capabilities(
+    supports_allow_tearing: bool,
+    is_external_visual: bool,
+) -> types::SurfaceCapabilities {
+    let mut present_modes = vec![types::PresentMode::Fifo, types::PresentMode::Mailbox];
+    if supports_allow_tearing {
+        present_modes.push(types::PresentMode::Immediate);
+    }
+    let alpha_modes = if is_external_visual {
+        vec![types::CompositeAlphaMode::PreMultiplied, types::CompositeAlphaMode::Opaque]
+    } else {
+        vec![types::CompositeAlphaMode::Opaque, types::CompositeAlphaMode::PreMultiplied]
+    };
+    let formats = vec![
+        types::TextureFormat::Bgra8UnormSrgb,
+        types::TextureFormat::Bgra8Unorm,
+        types::TextureFormat::Rgba8UnormSrgb,
+        types::TextureFormat::Rgba8Unorm,
+        types::TextureFormat::Rgb10a2Unorm,
+        types::TextureFormat::Rgba16Float,
+    ];
+    let format_capabilities = formats
+        .iter()
+        .map(|&format| types::SurfaceFormatCapabilities {
+            format,
+            color_spaces: match format {
+                types::TextureFormat::Rgba16Float => {
+                    types::SurfaceColorSpaces::SRGB | types::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR
+                }
+                types::TextureFormat::Rgb10a2Unorm => {
+                    types::SurfaceColorSpaces::SRGB | types::SurfaceColorSpaces::BT2100_PQ
+                }
+                _ => types::SurfaceColorSpaces::SRGB,
+            },
+        })
+        .collect();
+    types::SurfaceCapabilities {
+        formats,
+        format_capabilities,
+        present_modes,
+        alpha_modes,
+        usages: types::TextureUsages::RENDER_ATTACHMENT
+            | types::TextureUsages::COPY_SRC
+            | types::TextureUsages::COPY_DST,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FramePermitState, SurfaceError};
+    use crate::dx12::{Dx12Error, is_dxgi_device_lost_hresult};
+    use crate::win_com::HResult;
+
+    #[test]
+    fn dxgi_device_hung_and_driver_internal_error_classify_as_device_lost() {
+        for code in [0x887A_0005u32, 0x887A_0006, 0x887A_0007, 0x887A_0020] {
+            assert!(is_dxgi_device_lost_hresult(code), "expected device lost for {code:#010x}");
+            let err = Dx12Error::from_win("test", &HResult(code as i32));
+            assert!(err.is_device_lost(), "expected Dx12Error::DeviceLost for {code:#010x}");
+        }
+        for code in [0x0000_0000u32, 0x8007_000E, 0x887A_0001, 0x887A_000A] {
+            assert!(!is_dxgi_device_lost_hresult(code), "unexpected device lost for {code:#010x}");
+            let err = Dx12Error::from_win("test", &HResult(code as i32));
+            assert!(!err.is_device_lost(), "unexpected Dx12Error::DeviceLost for {code:#010x}");
+        }
+    }
+
+    #[test]
+    fn frame_permit_state_reuses_waitable_permit_across_unpresented_drops_and_blocks_double_acquire() {
+        let mut state = FramePermitState::default();
+        let mut waits = 0u32;
+
+        // Failed wait does not latch acquired or cache a waitable permit.
+        let err = state.acquire_with(true, || {
+            waits += 1;
+            Err(SurfaceError::Timeout)
+        });
+        assert_eq!(err, Err(SurfaceError::Timeout));
+        assert_eq!(waits, 1);
+
+        // Acquiring without waitable mode never invokes wait_fn or caches a permit.
+        assert_eq!(state.acquire_with(false, || { waits += 1; Ok(()) }), Ok(()));
+        assert_eq!(waits, 1);
+        state.on_drop_unpresented();
+
+        // First successful wait consumes one semaphore permit and marks the frame acquired.
+        assert_eq!(state.acquire_with(true, || { waits += 1; Ok(()) }), Ok(()));
+        assert_eq!(waits, 2);
+
+        // Double-acquire while a frame is still active fails without consuming another permit.
+        assert!(matches!(
+            state.acquire_with(true, || { waits += 1; Ok(()) }),
+            Err(SurfaceError::Other(_))
+        ));
+        assert_eq!(waits, 2);
+
+        // Dropping unpresented releases acquired while reusing the cached waitable permit.
+        state.on_drop_unpresented();
+        assert_eq!(state.acquire_with(true, || { waits += 1; Ok(()) }), Ok(()));
+        assert_eq!(waits, 2);
+
+        // Presenting clears both flags so the next acquire waits again.
+        state.on_present_called();
+        assert_eq!(state.acquire_with(true, || { waits += 1; Ok(()) }), Ok(()));
+        assert_eq!(waits, 3);
+    }
 }

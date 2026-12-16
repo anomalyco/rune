@@ -11,12 +11,11 @@ use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, HWND, LUID, RECT};
+use rune_win32::Win32::Foundation::{HANDLE, HWND, RECT};
 
 use crate::win_com::dxgi::*;
 use crate::win_com::{
     D3D12_RESOURCE_STATE_PRESENT, DxWrapper, ID3D12Resource, IDCompositionVisual, hr_message,
-    is_invalid_handle,
 };
 
 use super::dcomp::{DCompEvent, DCompState};
@@ -26,11 +25,17 @@ use super::sync::{Dx12Queue, Dx12SyncState};
 use super::upload::Dx12Texture;
 use crate::types;
 
-use policy::map_alpha_mode;
+use policy::{
+    FramePermitState, WaitableHandle, build_default_config, build_surface_capabilities,
+    build_swapchain_desc1, present_sync_and_flags,
+};
 pub(crate) use policy::{
     can_resize_swapchain, clamp_dirty_rects, mode_uses_waitable, wait_for_frame_latency,
 };
-pub use policy::{map_surface_color_space, swapchain_flags, swapchain_flags_with_waitable};
+pub use policy::{
+    ensure_factory_has_adapter_luid, map_surface_color_space, swapchain_flags,
+    swapchain_flags_with_waitable,
+};
 
 /// Surface configuration / acquisition / presentation error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,39 +61,6 @@ impl fmt::Display for SurfaceError {
 
 impl std::error::Error for SurfaceError {}
 
-/// Validates that `factory` contains `adapter_luid` via `EnumAdapterByLuid` BEFORE calling
-/// `CreateSwapChainForHwnd` / `CreateSwapChainForComposition`.
-pub fn ensure_factory_has_adapter_luid(
-    factory: &IDXGIFactory4,
-    adapter_luid: LUID,
-) -> Result<(), SurfaceError> {
-    // SAFETY: `factory` is a live `IDXGIFactory4`.
-    match unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(adapter_luid) } {
-        Ok(_) => Ok(()),
-        Err(err) => Err(SurfaceError::Other(format!(
-            "DXGI factory lacks adapter LUID ({:#x}, {:#x}): {}",
-            adapter_luid.HighPart,
-            adapter_luid.LowPart,
-            hr_message(err)
-        ))),
-    }
-}
-
-struct WaitableHandle(HANDLE);
-// SAFETY: Win32 waitable object handle is a kernel object safe to move across threads.
-unsafe impl Send for WaitableHandle {}
-// SAFETY: `WaitForSingleObject` on a kernel handle is thread-safe.
-unsafe impl Sync for WaitableHandle {}
-
-impl Drop for WaitableHandle {
-    fn drop(&mut self) {
-        if !is_invalid_handle(self.0) {
-            // SAFETY: owned waitable handle returned by `GetFrameLatencyWaitableObject`.
-            unsafe { CloseHandle(self.0); }
-        }
-    }
-}
-
 /// Live configured swapchain resources owned inside [`SwapchainState::Configured`].
 pub struct ConfiguredSwapchain {
     pub raw: IDXGISwapChain3,
@@ -101,7 +73,9 @@ pub struct ConfiguredSwapchain {
     pub is_composition: bool,
     pub(crate) has_waitable: bool,
     pub(crate) max_latency: u32,
-    waitable: Option<WaitableHandle>,
+    waitable: Option<Arc<WaitableHandle>>,
+    permit: FramePermitState,
+    generation: u64,
     pub(crate) sync: Arc<Dx12SyncState>,
 }
 
@@ -197,6 +171,7 @@ struct SurfaceInner {
     state: SwapchainState,
     dcomp: DCompState,
     dirty_rects: Vec<RECT>,
+    next_generation: u64,
 }
 
 /// Concrete zero-vtable DX12 presentation surface.
@@ -223,6 +198,7 @@ impl Dx12Surface {
                 state: SwapchainState::Unconfigured,
                 dcomp: DCompState::Cold,
                 dirty_rects: Vec::new(),
+                next_generation: 0,
             })),
         }
     }
@@ -379,7 +355,7 @@ impl Dx12Surface {
 
         let effect = guard.state.step_configure(allow_tearing, is_composition, has_waitable);
 
-        let (swapchain3, waitable) = match effect {
+        let (swapchain3, waitable, permit) = match effect {
             SwapchainEffect::ResizeExisting => {
                 let SwapchainState::Configured(mut existing) =
                     std::mem::replace(&mut guard.state, SwapchainState::Unconfigured)
@@ -400,36 +376,28 @@ impl Dx12Surface {
                     if guard.dcomp.is_bound() {
                         let _ = guard.dcomp.step(DCompEvent::Reset);
                     }
-                    drop(existing);
                     let code = err.0 as u32;
-                    if code == 0x887A_0005 || code == 0x887A_0007 {
+                    if super::is_dxgi_device_lost_hresult(code) {
+                        existing.sync.removed.store(true, Ordering::Release);
+                        let _ = guard.state.step(SwapchainEvent::SurfaceLost);
+                        drop(existing);
                         return Err(SurfaceError::Lost);
                     }
+                    drop(existing);
                     return Err(SurfaceError::Other(format!("ResizeBuffers: {}", hr_message(err))));
                 }
                 if has_waitable && existing.max_latency != max_latency {
                     // SAFETY: `max_latency` is clamped to `1..=15` and `FRAME_LATENCY_WAITABLE_OBJECT` is set.
                     unsafe { existing.raw.SetMaximumFrameLatency(max_latency) }.ok();
                 }
-                // Preserve the existing waitable handle across `ResizeBuffers` without closing or
-                // re-calling `GetFrameLatencyWaitableObject`.
-                (existing.raw, existing.waitable)
+                // Preserve the waitable handle and any cached permit across `ResizeBuffers` while
+                // clearing `acquired` so a superseded waiter or stale frame cannot block acquire.
+                existing.permit.on_drop_unpresented();
+                (existing.raw, existing.waitable, existing.permit)
             }
             SwapchainEffect::CreateFresh => {
                 ensure_factory_has_adapter_luid(&self.factory, device.adapter_luid())?;
-                let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                    Width: config.width,
-                    Height: config.height,
-                    Format: non_srgb,
-                    Stereo: false.into(),
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: buffer_count,
-                    Scaling: DXGI_SCALING_STRETCH,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                    AlphaMode: map_alpha_mode(config.alpha_mode, is_composition),
-                    Flags: flags.0 as u32,
-                };
+                let sc_desc = build_swapchain_desc1(config, non_srgb, buffer_count, is_composition, flags);
                 let sc1: IDXGISwapChain1 = match (&self.target, is_composition) {
                     (SurfaceTargetKind::Hwnd(hwnd), false) => {
                         // SAFETY: `factory`, `queue`, and `hwnd` are live; LUID & queue validated.
@@ -506,11 +474,11 @@ impl Dx12Surface {
                     unsafe { sc3.SetMaximumFrameLatency(max_latency) }.ok();
                     // SAFETY: returns owned waitable handle for this newly created swapchain.
                     let raw = unsafe { sc3.GetFrameLatencyWaitableObject() };
-                    if is_invalid_handle(raw) { None } else { Some(WaitableHandle(raw)) }
+                    WaitableHandle::from_raw(raw).map(Arc::new)
                 } else {
                     None
                 };
-                (sc3, waitable)
+                (sc3, waitable, FramePermitState::default())
             }
             _ => return Err(SurfaceError::Lost),
         };
@@ -541,6 +509,7 @@ impl Dx12Surface {
             buffers.push(device.texture_from_raw(res, &tex_desc, D3D12_RESOURCE_STATE_PRESENT));
         }
 
+        guard.next_generation = guard.next_generation.wrapping_add(1);
         guard.state = SwapchainState::Configured(Box::new(ConfiguredSwapchain {
             raw: swapchain3,
             buffers,
@@ -553,6 +522,8 @@ impl Dx12Surface {
             has_waitable,
             max_latency,
             waitable,
+            permit,
+            generation: guard.next_generation,
             sync: Arc::clone(&device.sync),
         }));
         drop(guard);
@@ -596,20 +567,51 @@ impl Dx12Surface {
             SwapchainEffect::RejectNotConfigured => return Err(SurfaceError::Outdated),
             _ => return Err(SurfaceError::Lost),
         }
-        let SwapchainState::Configured(sc) = &guard.state else {
+        let (generation, pending_wait) = {
+            let SwapchainState::Configured(sc) = &mut guard.state else {
+                return Err(SurfaceError::Lost);
+            };
+            let waitable = matches!(self.waitable_mode, types::Dx12UseFrameLatencyWaitableObject::Wait)
+                .then(|| sc.waitable.clone())
+                .flatten();
+            let need_wait = sc.permit.begin_acquire(waitable.is_some())?;
+            (sc.generation, need_wait.then_some(waitable).flatten())
+        };
+        if let Some(waitable) = pending_wait {
+            drop(guard);
+            let wait_res = wait_for_frame_latency(&self.waitable_mode, Some(waitable.raw()), 1_000);
+            guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let SwapchainState::Configured(sc) = &mut guard.state else {
+                return Err(match wait_res {
+                    Err(e) => e,
+                    Ok(()) if guard.state.is_lost() => SurfaceError::Lost,
+                    Ok(()) => SurfaceError::Outdated,
+                });
+            };
+            if sc.generation != generation {
+                if wait_res.is_ok()
+                    && sc.waitable.as_ref().is_some_and(|w| Arc::ptr_eq(w, &waitable))
+                {
+                    sc.permit.record_waitable_permit();
+                }
+                return Err(wait_res.err().unwrap_or(SurfaceError::Outdated));
+            }
+            sc.permit.finish_wait(&wait_res);
+            wait_res?;
+        }
+        let SwapchainState::Configured(sc) = &mut guard.state else {
             return Err(SurfaceError::Lost);
         };
-        wait_for_frame_latency(
-            &self.waitable_mode,
-            sc.waitable.as_ref().map(|w| w.0),
-            1_000,
-        )?;
         // SAFETY: `sc.raw` is a live `IDXGISwapChain3`.
         let idx = unsafe { sc.raw.GetCurrentBackBufferIndex() } as usize;
-        let texture = sc.buffers.get(idx).cloned().ok_or(SurfaceError::Outdated)?;
+        let Some(texture) = sc.buffers.get(idx).cloned() else {
+            sc.permit.on_drop_unpresented();
+            return Err(SurfaceError::Outdated);
+        };
         Ok(Dx12SurfaceTexture {
             texture,
             inner: Arc::clone(&self.inner),
+            generation: sc.generation,
             presented: false,
         })
     }
@@ -620,50 +622,10 @@ impl Dx12Surface {
 
     #[must_use]
     pub fn get_capabilities(&self, _adapter: &crate::dx12::device::Dx12Adapter) -> types::SurfaceCapabilities {
-        let mut present_modes = vec![types::PresentMode::Fifo, types::PresentMode::Mailbox];
-        if self.supports_allow_tearing {
-            present_modes.push(types::PresentMode::Immediate);
-        }
-        let alpha_modes = match self.target {
-            SurfaceTargetKind::ExternalVisual(_) => {
-                vec![types::CompositeAlphaMode::PreMultiplied, types::CompositeAlphaMode::Opaque]
-            }
-            SurfaceTargetKind::Hwnd(_) => {
-                vec![types::CompositeAlphaMode::Opaque, types::CompositeAlphaMode::PreMultiplied]
-            }
-        };
-        let formats = vec![
-            types::TextureFormat::Bgra8UnormSrgb,
-            types::TextureFormat::Bgra8Unorm,
-            types::TextureFormat::Rgba8UnormSrgb,
-            types::TextureFormat::Rgba8Unorm,
-            types::TextureFormat::Rgb10a2Unorm,
-            types::TextureFormat::Rgba16Float,
-        ];
-        let format_capabilities = formats
-            .iter()
-            .map(|&format| types::SurfaceFormatCapabilities {
-                format,
-                color_spaces: match format {
-                    types::TextureFormat::Rgba16Float => {
-                        types::SurfaceColorSpaces::SRGB | types::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR
-                    }
-                    types::TextureFormat::Rgb10a2Unorm => {
-                        types::SurfaceColorSpaces::SRGB | types::SurfaceColorSpaces::BT2100_PQ
-                    }
-                    _ => types::SurfaceColorSpaces::SRGB,
-                },
-            })
-            .collect();
-        types::SurfaceCapabilities {
-            formats,
-            format_capabilities,
-            present_modes,
-            alpha_modes,
-            usages: types::TextureUsages::RENDER_ATTACHMENT
-                | types::TextureUsages::COPY_SRC
-                | types::TextureUsages::COPY_DST,
-        }
+        build_surface_capabilities(
+            self.supports_allow_tearing,
+            matches!(self.target, SurfaceTargetKind::ExternalVisual(_)),
+        )
     }
 
     #[must_use]
@@ -673,18 +635,7 @@ impl Dx12Surface {
         width: u32,
         height: u32,
     ) -> Option<types::SurfaceConfiguration> {
-        let caps = self.get_capabilities(adapter);
-        Some(types::SurfaceConfiguration {
-            usage: types::TextureUsages::RENDER_ATTACHMENT,
-            format: *caps.formats.first()?,
-            color_space: Default::default(),
-            width,
-            height,
-            present_mode: *caps.present_modes.first()?,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: *caps.alpha_modes.first()?,
-            view_formats: Vec::new(),
-        })
+        build_default_config(self.get_capabilities(adapter), width, height)
     }
 
     #[must_use]
@@ -705,7 +656,7 @@ impl Dx12Surface {
     pub fn waitable_handle(&self) -> Option<HANDLE> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match &guard.state {
-            SwapchainState::Configured(sc) => sc.waitable.as_ref().map(|w| w.0),
+            SwapchainState::Configured(sc) => sc.waitable.as_ref().map(|w| w.raw()),
             _ => None,
         }
     }
@@ -753,40 +704,60 @@ impl Drop for Dx12Surface {
 pub struct Dx12SurfaceTexture {
     pub texture: Dx12Texture,
     inner: Arc<Mutex<SurfaceInner>>,
+    generation: u64,
     presented: bool,
+}
+
+impl Drop for Dx12SurfaceTexture {
+    fn drop(&mut self) {
+        if self.presented {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let SwapchainState::Configured(sc) = &mut guard.state {
+            if sc.generation == self.generation {
+                sc.permit.on_drop_unpresented();
+            }
+        }
+    }
 }
 
 impl Dx12SurfaceTexture {
     /// Presents this frame via `IDXGISwapChain1::Present1`, clamping staged dirty rects to the
     /// current swapchain extent and passing `DXGI_PRESENT_ALLOW_TEARING` when `Immediate` + tearing.
     pub fn present(mut self) -> Result<(), SurfaceError> {
-        self.presented = true;
+        let state = self.texture.committed_subresource_state(0);
+        if state != D3D12_RESOURCE_STATE_PRESENT {
+            return Err(SurfaceError::Other(format!(
+                "cannot present DX12 backbuffer in state {state:?}; expected D3D12_RESOURCE_STATE_PRESENT"
+            )));
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let raw_dirty = std::mem::take(&mut guard.dirty_rects);
-        let SwapchainState::Configured(sc) = &guard.state else {
+        let inner = &mut *guard;
+        let SwapchainState::Configured(sc) = &mut inner.state else {
             return Err(SurfaceError::Lost);
         };
+        if sc.generation != self.generation {
+            return Err(SurfaceError::Outdated);
+        }
+        let raw_dirty = std::mem::take(&mut inner.dirty_rects);
         let mut dirty = clamp_dirty_rects(&raw_dirty, sc.width, sc.height);
-        let (sync_interval, flags) = match sc.present_mode {
-            types::PresentMode::Immediate if sc.allow_tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
-            types::PresentMode::Immediate | types::PresentMode::Mailbox => (0, DXGI_PRESENT(0)),
-            types::PresentMode::Fifo
-            | types::PresentMode::FifoRelaxed
-            | types::PresentMode::AutoVsync
-            | types::PresentMode::AutoNoVsync => (1, DXGI_PRESENT(0)),
-        };
+        let (sync_interval, flags) = present_sync_and_flags(sc.present_mode, sc.allow_tearing);
         let params = DXGI_PRESENT_PARAMETERS {
             DirtyRectsCount: dirty.len() as u32,
             pDirtyRects: if dirty.is_empty() { std::ptr::null_mut() } else { dirty.as_mut_ptr() },
             pScrollRect: std::ptr::null_mut(),
             pScrollOffset: std::ptr::null_mut(),
         };
+        self.presented = true;
+        sc.permit.on_present_called();
         // SAFETY: `sc.raw` is a live `IDXGISwapChain3`; `params` and `dirty` outlive `Present1`.
         let hr = unsafe { sc.raw.Present1(sync_interval, flags, &params) };
         if hr.is_err() {
             let code = hr.0 as u32;
-            if code == 0x887A_0005 || code == 0x887A_0007 {
-                let _ = guard.state.step(SwapchainEvent::SurfaceLost);
+            if super::is_dxgi_device_lost_hresult(code) {
+                sc.sync.removed.store(true, Ordering::Release);
+                let _ = inner.state.step(SwapchainEvent::SurfaceLost);
                 return Err(SurfaceError::Lost);
             }
             return Err(SurfaceError::Other(format!("Present1 failed: {hr:?}")));

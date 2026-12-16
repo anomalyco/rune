@@ -2,6 +2,7 @@
 //! helpers for `dx12::exports`.
 
 use core::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use rune_win32::Win32::Foundation::{HANDLE, RECT};
@@ -121,23 +122,45 @@ impl fmt::Debug for SurfaceTexture {
 }
 
 impl SurfaceTexture {
-    /// Transitions the acquired backbuffer into `D3D12_RESOURCE_STATE_PRESENT` and presents via
-    /// `IDXGISwapChain1::Present1` (P1-2).
+    fn report_transition_error(&self, err: &Dx12Error) {
+        if err.is_device_lost() {
+            self.device.sync.removed.store(true, Ordering::Release);
+            self.device.sync.fail_and_run_pending_maps_on_loss();
+        }
+        resources::report_dx12_error(&self.device.error_hub, err);
+    }
+
+    /// Transitions the acquired backbuffer into `D3D12_RESOURCE_STATE_PRESENT` (flushing any
+    /// staged `queue.write_texture` updates) and presents via `IDXGISwapChain1::Present1`.
+    /// Drops the acquired swapchain texture without presenting if transition submission fails
+    /// so the waitable frame-latency permit is retained for the next acquire.
     pub fn present(mut self) {
-        if let Some(st) = self.raw.take() {
-            if let Ok(mut enc) = self
-                .device
-                .create_command_encoder(&CommandEncoderDescriptor { label: Some("dx12_present") })
-            {
+        let Some(st) = self.raw.take() else { return };
+        let transition_res = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor { label: Some("dx12_present") })
+            .and_then(|mut enc| {
                 enc.transition_for_present(&st.texture);
-                if let Ok(cb) = enc.finish() {
-                    let queue = Dx12Queue { sync: Arc::clone(&self.device.sync) };
-                    if let Err(err) = queue.submit([cb]) {
-                        resources::report_dx12_error(&self.device.error_hub, &err);
-                    }
-                }
-            }
-            if let Err(err) = st.present() {
+                enc.finish()
+            })
+            .and_then(|cb| {
+                let queue = Dx12Queue { sync: Arc::clone(&self.device.sync) };
+                queue.submit([cb])
+            });
+        if let Err(err) = transition_res {
+            drop(st);
+            self.report_transition_error(&err);
+            return;
+        }
+        if let Err(err) = st.present() {
+            if matches!(err, SurfaceError::Lost) {
+                self.device.sync.removed.store(true, Ordering::Release);
+                self.device.sync.fail_and_run_pending_maps_on_loss();
+                self.device.error_hub.mark_lost_now(
+                    crate::types::DeviceLostReason::Unknown,
+                    format!("In SurfaceTexture::present: {err}"),
+                );
+            } else {
                 self.device
                     .error_hub
                     .report_internal(format!("In SurfaceTexture::present: {err}"));
