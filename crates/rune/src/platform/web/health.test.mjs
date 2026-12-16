@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, disposeAllGpuWatches, hasNavigatorGpu, isChromiumBrowser, isSoftwareDevice, probeWebGpuCanvas, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
+import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, disposeAllGpuWatches, hasNavigatorGpu, isChromiumBrowser, isSoftwareDevice, popScopes, probeWebGpuCanvas, pushScopes, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
 
 test('restoreGpu clears foreign onuncapturederror without duplicating watchGpu listeners', async () => {
     let resolveLost;
@@ -782,4 +782,86 @@ test('isChromiumBrowser detects Blink/Chromium via userAgentData.brands and UA w
     // 5. Missing/empty navigator -> false.
     assert.equal(isChromiumBrowser(null), false);
     assert.equal(isChromiumBrowser({}), false);
+});
+
+test('post-configure pushScopes/popScopes captures unscoped getCurrentTexture GPU errors while steady-state acquires make zero scope calls and route to uncapturederror', async () => {
+    disposeAllGpuWatches();
+    const errorScopeStack = [];
+    const listeners = new Set();
+    let pushCalls = 0;
+    let popCalls = 0;
+
+    const device = {
+        addEventListener(type, fn) {
+            if (type === 'uncapturederror') listeners.add(fn);
+        },
+        removeEventListener(type, fn) {
+            if (type === 'uncapturederror') listeners.delete(fn);
+        },
+        lost: new Promise(() => {}),
+        pushErrorScope(filter) {
+            pushCalls += 1;
+            errorScopeStack.push({ filter, error: null });
+        },
+        popErrorScope() {
+            popCalls += 1;
+            assert.ok(errorScopeStack.length > 0, 'popErrorScope must match a pushed LIFO scope');
+            const scope = errorScopeStack.pop();
+            return Promise.resolve(scope.error);
+        },
+    };
+
+    const emitGpuError = (kind, filter, message) => {
+        const error = { constructor: { name: kind }, message };
+        for (let i = errorScopeStack.length - 1; i >= 0; i -= 1) {
+            if (errorScopeStack[i].filter === filter) {
+                if (!errorScopeStack[i].error) errorScopeStack[i].error = error;
+                return;
+            }
+        }
+        for (const fn of listeners) {
+            fn({ error, preventDefault() {} });
+        }
+    };
+
+    // Unscoped WebGpuSurface::get_current_texture() invokes context.getCurrentTexture() directly
+    // without pushing or popping inner browser error scopes.
+    const context = {
+        getCurrentTexture(message) {
+            emitGpuError('GPUInternalError', 'internal', message);
+            return { label: 'swapchain-texture' };
+        },
+    };
+
+    const uncaptured = [];
+    const dispose = watchGpu(
+        device,
+        (kind, msg) => uncaptured.push([kind, msg]),
+        () => {},
+        false,
+    );
+
+    // 1. Post-configure acquire: caller wraps acquire in pushScopes/popScopes, which captures the
+    // swapchain GPU error because getCurrentTexture() pushes zero shadowing inner scopes.
+    pushScopes(device);
+    context.getCurrentTexture('SharedImage GOB-alignment failure');
+    const captured = await popScopes(device);
+    assert.equal(pushCalls, 3);
+    assert.equal(popCalls, 3);
+    assert.equal(errorScopeStack.length, 0);
+    assert.equal(captured, 'GPUInternalError: SharedImage GOB-alignment failure');
+    assert.deepEqual(uncaptured, []);
+
+    // 2. Steady-state acquire: zero scopes pushed or popped, and runtime swapchain errors route
+    // directly to the device's uncapturederror listener.
+    pushCalls = 0;
+    popCalls = 0;
+    context.getCurrentTexture('steady-state swapchain error');
+    assert.equal(pushCalls, 0);
+    assert.equal(popCalls, 0);
+    assert.equal(errorScopeStack.length, 0);
+    assert.deepEqual(uncaptured, [['GPUInternalError', 'steady-state swapchain error']]);
+
+    dispose();
+    disposeAllGpuWatches();
 });

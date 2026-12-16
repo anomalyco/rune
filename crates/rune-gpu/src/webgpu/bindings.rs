@@ -115,8 +115,8 @@ extern "C" {
     pub type GpuCanvasContext;
     #[wasm_bindgen(method, catch)]
     pub fn configure(this: &GpuCanvasContext, configuration: &Object) -> Result<(), JsValue>;
-    #[wasm_bindgen(method)]
-    pub fn unconfigure(this: &GpuCanvasContext);
+    #[wasm_bindgen(method, catch)]
+    pub fn unconfigure(this: &GpuCanvasContext) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = getCurrentTexture)]
     pub fn get_current_texture(this: &GpuCanvasContext) -> Result<GpuTexture, JsValue>;
 
