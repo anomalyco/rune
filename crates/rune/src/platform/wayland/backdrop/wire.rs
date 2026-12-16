@@ -378,7 +378,3 @@ impl Drop for SurfaceBlur {
         self.mark_closed();
     }
 }
-
-/// Kept for teardown call sites; Wayland blur managers live on `SharedGlobals` and tear down
-/// automatically when the last `SurfaceBlur`, `LayerSurface`, and `SharedGlobalsHandle` drop.
-pub(crate) fn shutdown() {}

@@ -391,6 +391,17 @@ pub(in crate::platform::wayland) enum RawParent<'a> {
     Toplevel(NonNull<c_void>),
 }
 
+fn register_teardown() {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Transient,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Transient,
+        shutdown,
+    );
+}
+
 fn with_live_controller(
     display_ptr: usize,
     raw_display: *mut c_void,
@@ -400,7 +411,10 @@ fn with_live_controller(
         let mut controllers = controllers.borrow_mut();
         let ForeignSlot::Live(controller) = controllers
             .entry(display_ptr)
-            .or_insert_with(|| DisplayTransient::open(raw_display))
+            .or_insert_with(|| {
+                register_teardown();
+                DisplayTransient::open(raw_display)
+            })
         else {
             return (None, TransientOutcome::Unsupported);
         };

@@ -47,6 +47,27 @@ use crate::platform::wayland::serial::wire::{SerialGuard, attach as attach_seria
 mod lazy;
 pub(crate) use lazy::{ClaimDispatch, provide, take_wanted, try_claim};
 
+/// Set once any display slot enters `CONTROLLERS` so event-loop polls skip TLS init when unused
+/// and LTO can dead-strip primary selection when no selection hook is registered.
+static HAS_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+pub(super) fn has_any_controller() -> bool {
+    HAS_CONTROLLER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn register_teardown() {
+    HAS_CONTROLLER.store(true, std::sync::atomic::Ordering::Release);
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::PrimarySelection,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::PrimarySelection,
+        shutdown,
+    );
+}
+
 thread_local! {
     /// One per-`wl_display` primary-selection slot on the UI thread, torn down before `wl_display` closes.
     static CONTROLLERS: RefCell<FxHashMap<usize, DisplaySlot>> = RefCell::new(FxHashMap::default());
@@ -590,12 +611,13 @@ pub(crate) fn ensure_for_display(display: RawDisplayHandle) {
     ensure_for_display_ptr(display.display.as_ptr() as usize);
 }
 
-fn ensure_for_display_ptr(display_ptr: usize) {
+pub(crate) fn ensure_for_display_ptr(display_ptr: usize) {
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
         if let Entry::Vacant(entry) = map.entry(display_ptr)
             && let Some(slot) = Controller::open(display_ptr)
         {
+            register_teardown();
             entry.insert(slot);
         }
     });
@@ -604,6 +626,9 @@ fn ensure_for_display_ptr(display_ptr: usize) {
 /// Reads the Wayland primary selection via `zwp_primary_selection_v1`, or returns `Fallback`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn try_read(target: String, wake: Waker, deliver: DeliverFn) -> ReadDispatch {
+    if !has_any_controller() {
+        return ReadDispatch::Fallback(target);
+    }
     let mut args = Some((target, wake, deliver));
     let outcome = CONTROLLERS.try_with(|map| {
         let mut map = map.borrow_mut();
@@ -638,7 +663,9 @@ pub(crate) fn try_read(target: String, wake: Waker, deliver: DeliverFn) -> ReadD
 }
 
 /// Drains completed off-thread pipe reads into `Client` reply channels on the UI thread.
+#[inline]
 pub(crate) fn drain_completed_reads(wake_needed: bool) {
+    if !has_any_controller() { return; }
     CONTROLLERS.try_with(|map| {
         for slot in map.borrow_mut().values_mut() {
             if let DisplaySlot::Live(controller) = slot {
@@ -651,7 +678,9 @@ pub(crate) fn drain_completed_reads(wake_needed: bool) {
 
 /// Dispatches already-read Wayland events and completed pipe workers on the UI thread.
 /// Returns `true` if our owned primary-selection source was cancelled since the last check.
+#[inline]
 pub(crate) fn dispatch_pending() -> bool {
+    if !has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         let mut lost = false;
         for slot in map.borrow_mut().values_mut() {
@@ -665,14 +694,18 @@ pub(crate) fn dispatch_pending() -> bool {
 }
 
 /// True strictly while a live controller owns a `zwp_primary_selection_source_v1`.
+#[inline]
 pub(crate) fn needs_wake_on_read() -> bool {
+    if !has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(|slot| matches!(slot, DisplaySlot::Live(c) if c.needs_wake_on_read()))
     }).unwrap_or(false)
 }
 
 /// Syscall-free check for whether an owned primary-selection queue has unread events.
+#[inline]
 pub(crate) fn has_pending_events() -> bool {
+    if !has_any_controller() { return false; }
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(|slot| matches!(slot, DisplaySlot::Live(c) if c.has_pending_events()))
     }).unwrap_or(false)
@@ -681,6 +714,7 @@ pub(crate) fn has_pending_events() -> bool {
 /// Marks the primary-selection controller for `display_ptr` dead so `Drop` skips
 /// `libwayland-client` teardown after a fatal display error or once winit closes `wl_display`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
+    if !has_any_controller() { return; }
     CONTROLLERS
         .try_with(|map| {
             if let Ok(mut map) = map.try_borrow_mut()
@@ -694,6 +728,7 @@ pub(crate) fn mark_display_dead(display_ptr: usize) {
 
 /// Tears down all primary-selection controllers strictly before winit closes `wl_display`.
 pub(crate) fn shutdown() {
+    if !has_any_controller() { return; }
     let drained = CONTROLLERS
         .try_with(|map| {
             map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default()

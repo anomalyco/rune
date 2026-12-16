@@ -50,8 +50,37 @@ fn display_owners() -> &'static Mutex<FxHashMap<usize, ThreadId>> {
     DISPLAY_OWNERS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
+/// Set once any popup controller slot is initialized so event checks and display-dead cleanup skip
+/// `CONTROLLERS` TLS access (and let LTO dead-strip `DisplayPopups`) when no popup is ever opened.
+static HAS_CONTROLLERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+fn has_any_controller() -> bool {
+    HAS_CONTROLLERS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn register_shutdown() {
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Popup,
+        shutdown,
+    );
+}
+
+fn register_controller_teardown() {
+    HAS_CONTROLLERS.store(true, std::sync::atomic::Ordering::Release);
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Popup,
+        mark_display_dead,
+    );
+    register_shutdown();
+}
+
 /// Registers the current thread as the sole UI thread allowed to access `display_ptr`.
 pub(crate) fn register_display_thread(display_ptr: usize) {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Popup,
+        mark_display_dead,
+    );
     crate::sync::lock_unpoisoned(display_owners()).insert(display_ptr, std::thread::current().id());
 }
 
@@ -253,6 +282,7 @@ pub(crate) fn set_host_waker(display_ptr: usize, host_id: u64, waker: Option<Rc<
                 let mut map = map.borrow_mut();
                 match waker {
                     Some(w) => {
+                        register_shutdown();
                         map.insert((display_ptr, host_id), w);
                     }
                     None => {
@@ -352,6 +382,7 @@ unsafe fn open_raw_inner(
     let (result, wakers) = CONTROLLERS.with(|cell| {
         let mut map = cell.borrow_mut();
         let slot = map.entry(display_ptr).or_insert_with(|| {
+            register_controller_teardown();
             // SAFETY: guaranteed by `open_raw_inner` caller contract.
             unsafe { DisplayPopups::open(display_ptr) }
         });
@@ -576,6 +607,9 @@ pub(crate) fn consumes_parent_window_event(
     window: &Window,
     event: &winit::event::WindowEvent,
 ) -> bool {
+    if !has_any_controller() {
+        return false;
+    }
     let Some(kind) = classify_parent_event(event) else {
         return false;
     };
@@ -610,6 +644,15 @@ pub(crate) fn forget_host(display_ptr: usize, host_id: u64) {
 /// GPU surface so neither `PopupSurface` nor `DisplayPopups::drop` touches a freed `wl_display`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
     unregister_display_thread(display_ptr);
+    if !has_any_controller() {
+        return;
+    }
+    mark_controllers_dead_cold(display_ptr);
+}
+
+#[cold]
+#[inline(never)]
+fn mark_controllers_dead_cold(display_ptr: usize) {
     let dropped_watch = try_with_live_controller(display_ptr, DisplayPopups::mark_dead).flatten();
     drop(dropped_watch);
 }
@@ -624,6 +667,9 @@ pub(crate) fn shutdown() {
             }
         })
         .ok();
+    if !has_any_controller() {
+        return;
+    }
     let drained = CONTROLLERS
         .try_with(|cell| cell.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
         .unwrap_or_default();
