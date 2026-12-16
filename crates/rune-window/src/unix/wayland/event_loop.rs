@@ -174,6 +174,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             floating_size: initial_size,
             min_inner_size: attrs.min_inner_size.map(|s| s.to_logical::<u32>(1.0)),
             max_inner_size: attrs.max_inner_size.map(|s| s.to_logical::<u32>(1.0)),
+            sent_size_constraints: None,
             scale_factor: 1.0,
             preferred_buffer_scale: None,
             has_fractional_scale: false,

@@ -118,11 +118,11 @@ fn confirmed_configure_wm_state_and_evaluate_configure_track_has_capabilities() 
 
     // Transition from has_capabilities false -> true with empty caps must trigger reconfigure.
     let sz = LogicalSize::new(640, 480);
-    let transition = evaluate_configure(5, Some(before), after_empty, sz, sz);
+    let transition = evaluate_configure(5, Some(before), after_empty, true, sz, sz);
     assert!(transition.resized);
 
     // Repeating the same confirmed empty capabilities does not spuriously mark resized.
-    let steady = evaluate_configure(5, Some(after_empty), after_empty, sz, sz);
+    let steady = evaluate_configure(5, Some(after_empty), after_empty, true, sz, sz);
     assert!(!steady.resized);
 }
 
@@ -793,4 +793,103 @@ fn request_inner_size_clamps_to_normalized_min_max_on_resizable_windows_and_allo
     assert_eq!(accept_requested_inner_size(ls(1600, 900), true, floating, (None, None), false, min, max), (ls(1600, 900), Some(ls(1600, 900))));
     assert_eq!(accept_requested_inner_size(ls(0, u32::MAX), true, floating, (None, None), false, min, max), (ls(1, max_i32), Some(ls(1, max_i32))));
     assert_eq!(accept_requested_inner_size(ls(1600, 900), true, tiled, (None, None), false, min, max), (ls(1600, 900), None));
+}
+
+#[test]
+fn fixed_size_rejected_resize_signals_constraint_resync_on_unmaximize_and_untile() {
+    let ls = LogicalSize::new;
+    let floating =
+        ConfirmedConfigure { states: XdgWindowStates::ACTIVATED, ..Default::default() };
+    let initial_sent = resolve_xdg_size_constraints(false, ls(640, 480), None, None);
+
+    // Entering maximized/tiled keeps floating fixed-size constraints; a rejected resize latches
+    // the new target, and returning to floating signals a resync (even when the latched target
+    // matches the maximized size).
+    for (state, state_size, requested) in [
+        (XdgWindowStates::MAXIMIZED, ls(1920, 1080), ls(800, 500)),
+        (XdgWindowStates::TILED_LEFT, ls(960, 1080), ls(720, 540)),
+        (XdgWindowStates::MAXIMIZED, ls(1920, 1080), ls(1920, 1080)),
+    ] {
+        let mut pending = PendingConfigure {
+            new_size: (Some(state_size.width), Some(state_size.height)),
+            states: XdgWindowStates::ACTIVATED | state,
+            ..Default::default()
+        };
+        let (non_float, cur, enter_out) = commit_pending_configure(
+            6,
+            &mut pending,
+            Some(floating),
+            false,
+            ls(640, 480),
+            ls(640, 480),
+            None,
+            None,
+        );
+        assert_eq!(cur, state_size);
+        assert!(!enter_out.resync_size_constraints);
+
+        let (latched, accepted) = accept_requested_inner_size(
+            requested,
+            true,
+            Some(non_float),
+            (None, None),
+            false,
+            None,
+            None,
+        );
+        assert_eq!((latched, accepted), (requested, None));
+
+        pending.new_size = (Some(0), Some(0));
+        pending.states = XdgWindowStates::ACTIVATED;
+        let (restored_cfg, restored, exit_out) = commit_pending_configure(
+            6,
+            &mut pending,
+            Some(non_float),
+            false,
+            cur,
+            latched,
+            None,
+            None,
+        );
+        assert!(restored_cfg.is_floating());
+        assert_eq!(restored, requested);
+        assert!(exit_out.resync_size_constraints);
+
+        let next_constraints = resolve_xdg_size_constraints(false, restored, None, None);
+        let (_, op_count) = plan_xdg_size_constraint_ops(Some(initial_sent), next_constraints);
+        assert!(op_count > 0);
+        assert_eq!(next_constraints.min, (requested.width as i32, requested.height as i32));
+        assert_eq!(next_constraints.max, next_constraints.min);
+    }
+
+    // Steady floating fixed-size and resizable unmaximize configures do not signal a resync.
+    let mut pending =
+        PendingConfigure { states: XdgWindowStates::ACTIVATED, ..Default::default() };
+    let (_, _, steady_out) = commit_pending_configure(
+        6,
+        &mut pending,
+        Some(floating),
+        false,
+        ls(640, 480),
+        ls(640, 480),
+        None,
+        None,
+    );
+    assert!(!steady_out.resync_size_constraints);
+
+    let max_cfg = ConfirmedConfigure {
+        states: XdgWindowStates::ACTIVATED | XdgWindowStates::MAXIMIZED,
+        ..Default::default()
+    };
+    let (_, _, resizable_out) = commit_pending_configure(
+        6,
+        &mut pending,
+        Some(max_cfg),
+        true,
+        ls(1920, 1080),
+        ls(800, 600),
+        None,
+        None,
+    );
+    assert!(!resizable_out.resync_size_constraints);
 }

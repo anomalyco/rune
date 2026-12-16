@@ -331,6 +331,10 @@ impl ConfirmedConfigure {
 pub(crate) struct ConfigureOutcome {
     pub(crate) resized: bool,
     pub(crate) occluded: Option<bool>,
+    /// Whether `xdg_toplevel` size constraints must be resynchronized (for example when a
+    /// fixed-size `!resizable` window restores a latched floating target after unmaximizing or
+    /// untiling, or changes size while floating).
+    pub(crate) resync_size_constraints: bool,
 }
 
 /// Computes any `WindowEvent::Occluded` transition implied by `xdg_toplevel` v6+ `SUSPENDED`.
@@ -352,11 +356,13 @@ pub(crate) fn suspended_occlusion_transition(
     (is_suspended != was_suspended).then_some(is_suspended)
 }
 
-/// Evaluates whether a configure transition requires a resize event and/or occlusion event.
+/// Evaluates whether a configure transition requires a resize event, occlusion event, and/or
+/// fixed-size constraint resynchronization.
 pub(crate) fn evaluate_configure(
     xdg_toplevel_version: u32,
     previous: Option<ConfirmedConfigure>,
     next: ConfirmedConfigure,
+    resizable: bool,
     current_size: LogicalSize<u32>,
     target_size: LogicalSize<u32>,
 ) -> ConfigureOutcome {
@@ -375,7 +381,10 @@ pub(crate) fn evaluate_configure(
         .unwrap_or(true);
     let occluded = suspended_occlusion_transition(xdg_toplevel_version, old_states, next.states);
     let resized = state_change_requires_resize || target_size != current_size;
-    ConfigureOutcome { resized, occluded }
+    let resync_size_constraints = !resizable
+        && next.is_floating()
+        && (target_size != current_size || previous.is_some_and(|p| !p.is_floating()));
+    ConfigureOutcome { resized, occluded, resync_size_constraints }
 }
 
 /// Tracks the compositor-configured `RESIZING` upper bounds `(max_width, max_height)`.
@@ -564,8 +573,14 @@ pub(crate) fn commit_pending_configure(
         min_inner_size,
         max_inner_size,
     );
-    let outcome =
-        evaluate_configure(xdg_toplevel_version, previous, next, current_size, target_size);
+    let outcome = evaluate_configure(
+        xdg_toplevel_version,
+        previous,
+        next,
+        resizable,
+        current_size,
+        target_size,
+    );
     (next, target_size, outcome)
 }
 
