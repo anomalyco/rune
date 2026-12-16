@@ -127,13 +127,16 @@ pub(crate) fn step_covered_trim(
     }
 }
 
-/// Combined per-canvas rAF wake pacing, covered-wake sustained-trim, and unseen-rest hook state
-/// held on `Running`.
+/// Combined per-canvas rAF wake pacing, covered-wake sustained-trim, unseen-rest hook, and
+/// same-turn draw-latch state held on `Running`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WebRafState {
     pub(crate) phase: WebRafPhase,
     pub(crate) covered_trim: CoveredTrim,
     pub(crate) unseen_rest_hook: UnseenRestHook,
+    /// Set when [`RestEvent::Drew`] stepped during the current event-loop turn so the trailing
+    /// `about_to_wait` skips emitting [`RestEvent::Woke`] on that same turn.
+    pub(crate) rest_drew_this_turn: bool,
 }
 
 impl WebRafState {
@@ -167,7 +170,37 @@ pub(crate) const fn initial_web_raf_state(occluded: bool, hidden: bool) -> WebRa
         },
         covered_trim: CoveredTrim::Idle,
         unseen_rest_hook: UnseenRestHook::Rested,
+        rest_drew_this_turn: false,
     }
+}
+
+/// Records a [`RestEvent`] in `raf`: [`RestEvent::Drew`] marks the DOM-first unseen `on_rest` hook
+/// pending and sets the same-turn draw latch so the trailing `about_to_wait` skips emitting
+/// [`RestEvent::Woke`] on the same event-loop turn (preventing immediate
+/// [`RestEffect::GiveBackUnused`] when `rest_after` is `Duration::ZERO`), while
+/// [`RestEvent::Woke`] and [`RestEvent::Unseen`] clear the latch.
+#[inline]
+pub(crate) fn note_web_rest_event(raf: &mut WebRafState, event: RestEvent) {
+    match event {
+        RestEvent::Drew { .. } => {
+            raf.unseen_rest_hook = UnseenRestHook::Pending;
+            raf.rest_drew_this_turn = true;
+        }
+        RestEvent::CheckSustainedTrim { .. } => {}
+        RestEvent::Woke { .. } | RestEvent::Unseen => {
+            raf.rest_drew_this_turn = false;
+        }
+    }
+}
+
+/// Consumes the same-turn post-draw latch during `about_to_wait`, returning `true` when the canvas
+/// should emit [`RestEvent::Woke`] (it did not already step [`RestEvent::Drew`] during this turn).
+///
+/// Call unconditionally once per canvas before branching on `covered` or `should_end` so a canvas
+/// that became occluded after drawing never carries a stale latch into a later turn.
+#[inline]
+pub(crate) fn take_about_to_wait_rest_wake(raf: &mut WebRafState) -> bool {
+    !std::mem::replace(&mut raf.rest_drew_this_turn, false)
 }
 
 /// Consumes a pending unseen `App::on_rest` obligation when `Rest` is already `Rest::Rested`
@@ -323,6 +356,7 @@ pub(crate) fn step_web_occluded(
     let had_deferred = cap.deferred();
     if occluded {
         cap.clear_deferred();
+        raf.rest_drew_this_turn = false;
         let _ = step_web_raf(raf, WebRafEvent::Occluded(true));
         if had_deferred {
             let _ = step_web_raf(raf, WebRafEvent::CoveredDirty);
