@@ -144,16 +144,23 @@ pub(crate) fn par_display_width(crop_w: u32, raw_par: Option<u64>) -> u32 {
     scaled.round().clamp(1.0, f64::from(MAX_MF_VIDEO_DIM)) as u32
 }
 
+/// Largest Media Foundation timestamp (100 ns ticks) representable exactly in `f64`
+/// (`2^63 - 1024 = 9_223_372_036_854_774_784`, strictly below `i64::MAX`).
+pub(crate) const MAX_MF_TICKS: i64 = i64::MAX - 1023;
+const _: () = assert!((MAX_MF_TICKS as f64) as i64 == MAX_MF_TICKS && MAX_MF_TICKS < i64::MAX);
+
 /// Converts a seek position in seconds to Media Foundation 100 ns ticks, returning `0` for
-/// non-finite or non-positive values and saturating overflowing positions into `0..=i64::MAX`.
+/// non-finite or non-positive values and clamping overflowing positions into `0..=MAX_MF_TICKS`.
 pub(crate) fn seconds_to_mf_ticks(seconds: f64) -> i64 {
+    const TICKS_PER_SECOND: f64 = 10_000_000.0;
     if !seconds.is_finite() || seconds <= 0.0 {
         return 0;
     }
-    const TICKS_PER_SECOND: f64 = 10_000_000.0;
-    const MAX_SECONDS: f64 = (i64::MAX - 1024) as f64 / TICKS_PER_SECOND;
-    let ticks = seconds.clamp(0.0, MAX_SECONDS) * TICKS_PER_SECOND;
-    ticks.min(i64::MAX as f64) as i64
+    let ticks = seconds * TICKS_PER_SECOND;
+    if !ticks.is_finite() || ticks >= MAX_MF_TICKS as f64 {
+        return MAX_MF_TICKS;
+    }
+    ticks as i64
 }
 
 /// Clamps an `MF_MT_MINIMUM_DISPLAY_APERTURE` box `(offset_x, offset_y, width, height)` inside

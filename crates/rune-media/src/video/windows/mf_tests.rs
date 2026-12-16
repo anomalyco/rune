@@ -1,5 +1,5 @@
 use super::{
-    Anchor, LayerColorSpace, MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_PIXELS, clamp_aperture,
+    Anchor, LayerColorSpace, MAX_MF_TICKS, MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_PIXELS, clamp_aperture,
     layer_input_space, mf_picture_color, nv12_luma_rows, par_display_width, seconds_to_mf_ticks,
     validate_mf_coded_size,
 };
@@ -204,8 +204,12 @@ fn mf_coded_size_par_and_seek_ticks_reject_oversized_and_clamp_extreme_inputs() 
     assert_eq!(seconds_to_mf_ticks(0.25), 2_500_000);
     assert_eq!(seconds_to_mf_ticks(1.5), 15_000_000);
     assert_eq!(seconds_to_mf_ticks(900_000_000_000.0), 9_000_000_000_000_000_000);
-    for huge in [1e20, 1e300, f64::MAX] {
-        assert_eq!(seconds_to_mf_ticks(huge), i64::MAX, "seconds={huge:?}");
+    assert_eq!(seconds_to_mf_ticks(f64::INFINITY), 0);
+    assert!(MAX_MF_TICKS < i64::MAX);
+    for huge in [(i64::MAX as f64) / 10_000_000.0, 1e20, 1e30, 1e300, f64::MAX] {
+        let ticks = seconds_to_mf_ticks(huge);
+        assert_eq!(ticks, MAX_MF_TICKS, "seconds={huge:?}");
+        assert!(ticks < i64::MAX, "seconds={huge:?}");
     }
 }
 
