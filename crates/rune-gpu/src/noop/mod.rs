@@ -11,6 +11,7 @@
 pub mod command;
 pub mod dispatch;
 pub mod resources;
+mod texture;
 
 use core::fmt;
 use core::future::{Ready, ready};
@@ -82,25 +83,35 @@ pub(crate) struct NoopDeviceInner {
     pub(crate) counters: NoopCounters,
     next_encoder_id: AtomicU64,
     last_submission: AtomicU64,
-    pending_callbacks: Mutex<VecDeque<PendingCallback>>,
+    pending_callbacks: Mutex<VecDeque<(u64, PendingCallback)>>,
 }
 
 impl NoopDeviceInner {
     pub(crate) fn enqueue_callback(&self, cb: PendingCallback) {
+        let at = self.last_submission.load(Ordering::Acquire);
+        self.enqueue_callback_at(at, cb);
+    }
+
+    pub(crate) fn enqueue_callback_at(&self, at: u64, cb: PendingCallback) {
         self.pending_callbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_back(cb);
+            .push_back((at, cb));
     }
 
-    fn drain_callbacks(&self) {
-        let drained: Vec<PendingCallback> = {
+    fn drain_callbacks_through(&self, target: u64) {
+        let mut drained = Vec::new();
+        {
             let mut guard = self
                 .pending_callbacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.drain(..).collect()
-        };
+            while guard.front().is_some_and(|(at, _)| *at <= target) {
+                if let Some((_, cb)) = guard.pop_front() {
+                    drained.push(cb);
+                }
+            }
+        }
         for cb in drained {
             match cb {
                 PendingCallback::Map(f) | PendingCallback::WorkDone(f) => f(),
@@ -328,11 +339,19 @@ impl NoopDevice {
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
         self.inner.hub.fire_pending_destroy_on_poll();
-        self.inner.drain_callbacks();
-        Ok(match poll_type {
-            PollType::Wait { .. } => PollStatus::WaitSucceeded,
-            PollType::Poll => PollStatus::QueueEmpty,
-        })
+        let (target, status) = match poll_type {
+            PollType::Wait { submission_index: Some(idx), .. } => {
+                let last = self.inner.last_submission.load(Ordering::Acquire);
+                if idx.index > last {
+                    return Err(PollError::WrongSubmissionIndex(idx.index, last));
+                }
+                (idx.index, PollStatus::WaitSucceeded)
+            }
+            PollType::Wait { submission_index: None, .. } => (u64::MAX, PollStatus::WaitSucceeded),
+            PollType::Poll => (u64::MAX, PollStatus::QueueEmpty),
+        };
+        self.inner.drain_callbacks_through(target);
+        Ok(status)
     }
 
     #[must_use]
@@ -468,27 +487,29 @@ impl NoopQueue {
 
     pub fn write_texture(
         &self,
-        _texture: TexelCopyTextureInfo<&NoopTexture>,
-        _data: &[u8],
-        _data_layout: TexelCopyBufferLayout,
-        _size: Extent3d,
+        texture: TexelCopyTextureInfo<&NoopTexture>,
+        data: &[u8],
+        data_layout: TexelCopyBufferLayout,
+        size: Extent3d,
     ) {
+        texture.texture.write_texels(texture.mip_level, texture.origin, data, data_layout, size);
     }
 
     pub fn submit<I: IntoIterator<Item = NoopCommandBuffer>>(
         &self,
         command_buffers: I,
     ) -> SubmissionIndex {
-        for cb in command_buffers {
+        let batch: Vec<NoopCommandBuffer> = command_buffers.into_iter().collect();
+        if batch.is_empty() {
+            return SubmissionIndex::new(self.inner.last_submission.load(Ordering::Acquire));
+        }
+        let idx = self.inner.last_submission.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut deferred_maps = Vec::new();
+        let mut work_done = Vec::new();
+        for cb in batch {
             for op in cb.ops {
                 match op {
-                    RecordedOp::CopyBuffer {
-                        src,
-                        src_offset,
-                        dst,
-                        dst_offset,
-                        size,
-                    } => {
+                    RecordedOp::CopyBuffer { src, src_offset, dst, dst_offset, size } => {
                         if let (Ok(s), Ok(l)) = (usize::try_from(src_offset), usize::try_from(size)) {
                             let bytes = {
                                 let guard = src.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,24 +522,30 @@ impl NoopQueue {
                             }
                         }
                     }
-                    RecordedOp::ClearBuffer {
-                        buffer,
-                        offset,
-                        size,
-                    } => buffer.clear_bytes(offset, size),
-                    RecordedOp::MapOnSubmit {
-                        buffer,
-                        mode,
-                        range,
-                        callback,
-                    } => buffer.slice(range).map_async(mode, callback),
-                    RecordedOp::WorkDone(cb) => {
-                        self.inner.enqueue_callback(PendingCallback::WorkDone(cb));
+                    RecordedOp::CopyBufferToTexture { src, layout, dst, mip_level, origin, size } => {
+                        dst.copy_from_buffer(&src, layout, mip_level, origin, size);
+                    }
+                    RecordedOp::CopyTextureToBuffer { src, mip_level, origin, dst, layout, size } => {
+                        src.copy_to_buffer(mip_level, origin, &dst, layout, size);
+                    }
+                    RecordedOp::CopyTextureToTexture { src, src_mip, src_origin, dst, dst_mip, dst_origin, size } => {
+                        src.copy_to_texture(src_mip, src_origin, &dst, dst_mip, dst_origin, size);
+                    }
+                    RecordedOp::ClearBuffer { buffer, offset, size } => buffer.clear_bytes(offset, size),
+                    RecordedOp::ClearTexture { texture, range } => texture.clear_subresources(&range),
+                    RecordedOp::MapOnSubmit { buffer, mode, range, callback } => {
+                        deferred_maps.push((buffer, mode, range, callback));
                     }
                 }
             }
+            work_done.extend(cb.work_done);
         }
-        let idx = self.inner.last_submission.fetch_add(1, Ordering::AcqRel) + 1;
+        for (buffer, mode, range, callback) in deferred_maps {
+            buffer.slice(range).map_async(mode, callback);
+        }
+        for cb in work_done {
+            self.inner.enqueue_callback_at(idx, PendingCallback::WorkDone(cb));
+        }
         SubmissionIndex::new(idx)
     }
 

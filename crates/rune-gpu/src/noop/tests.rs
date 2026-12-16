@@ -7,9 +7,11 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, Xcb
 
 use crate::types::{
     Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, CompositeAlphaMode,
-    DeviceDescriptor, DeviceLostReason, ErrorFilter, Extent3d, InstanceDescriptor, MapMode,
-    PollType, PresentMode, RequestAdapterOptions, SurfaceConfiguration, SurfaceTargetUnsafe,
-    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    DeviceDescriptor, DeviceLostReason, ErrorFilter, Extent3d, InstanceDescriptor, Limits,
+    MapMode, Origin3d, PollError, PollType, PresentMode, RequestAdapterOptions, SubmissionIndex,
+    SurfaceConfiguration, SurfaceTargetUnsafe, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDimension, TextureFormat, TextureUsages,
+    TextureViewDescriptor,
 };
 
 use super::dispatch::{NativeOrNoop, selects_noop};
@@ -251,7 +253,15 @@ fn buffer_slice_out_of_bounds_panics_instead_of_clamping() {
 #[test]
 fn oversized_buffer_reports_oom_instead_of_allocating_zero_bytes() {
     let instance = enabled_instance();
-    let (_adapter, device, _queue) = open_device(&instance);
+    let adapter = rune_core::task::block_on(
+        instance.request_adapter(&RequestAdapterOptions::default()),
+    )
+    .expect("noop adapter");
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_limits: Limits { max_buffer_size: u64::MAX, ..Limits::defaults() },
+        ..DeviceDescriptor::default()
+    }))
+    .expect("noop device");
     let scope = device.push_error_scope(ErrorFilter::OutOfMemory);
     let _buf = device.create_buffer(&BufferDescriptor {
         label: Some("huge"),
@@ -291,4 +301,179 @@ fn render_and_compute_pass_bind_group_ergonomics_and_forget_lifetime() {
         cp.set_bind_group(0, None, &[]);
     }
     let _cb = enc.finish();
+}
+
+#[test]
+fn create_buffer_rejects_invalid_size_usage_and_alignment_with_validation() {
+    let (_adapter, device, _queue) = open_device(&enabled_instance());
+    let max = device.limits().max_buffer_size;
+    let cases = [
+        ("over_max", max + 4, BufferUsages::COPY_DST, false),
+        ("empty_usage", 16, BufferUsages::empty(), false),
+        ("unknown_bits", 16, BufferUsages::from_bits_retain(1 << 31), false),
+        ("rw_map", 16, BufferUsages::MAP_READ | BufferUsages::MAP_WRITE, false),
+        ("unaligned_mapped", 6, BufferUsages::COPY_DST, true),
+    ];
+    for (label, size, usage, mapped_at_creation) in cases {
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let buf = device.create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation,
+        });
+        assert!(rune_core::task::block_on(scope.pop()).is_some(), "{label}: expected validation error");
+        assert!(buf.slice(..).get_mapped_range().is_err(), "{label}: invalid buffer must stay unmapped");
+    }
+}
+
+#[test]
+fn work_done_orders_after_map_drops_unsubmitted_and_poll_respects_index() {
+    let (_adapter, device, queue) = open_device(&enabled_instance());
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    let unsubmitted_ran = Arc::new(AtomicBool::new(false));
+    let ur = Arc::clone(&unsubmitted_ran);
+    let enc_drop = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc_drop.on_submitted_work_done(move || ur.store(true, Ordering::Release));
+    drop(enc_drop.finish());
+    device.poll(PollType::wait_indefinitely()).unwrap();
+    assert!(!unsubmitted_ran.load(Ordering::Acquire));
+
+    let make_buf = || {
+        device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    let (b1, b2) = (make_buf(), make_buf());
+    let mut enc1 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    let (e1, e2) = (Arc::clone(&events), Arc::clone(&events));
+    enc1.on_submitted_work_done(move || e1.lock().unwrap().push("done_1"));
+    enc1.map_buffer_on_submit(&b1, MapMode::Read, .., move |r| {
+        assert!(r.is_ok());
+        e2.lock().unwrap().push("map_1");
+    });
+    let s1 = queue.submit([enc1.finish()]);
+
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    let (e3, e4) = (Arc::clone(&events), Arc::clone(&events));
+    enc2.on_submitted_work_done(move || e3.lock().unwrap().push("done_2"));
+    enc2.map_buffer_on_submit(&b2, MapMode::Read, .., move |r| {
+        assert!(r.is_ok());
+        e4.lock().unwrap().push("map_2");
+    });
+    let s2 = queue.submit([enc2.finish()]);
+
+    device.poll(PollType::Wait { submission_index: Some(s1), timeout: None }).unwrap();
+    assert_eq!(*events.lock().unwrap(), vec!["map_1", "done_1"]);
+
+    let bad = device.poll(PollType::Wait {
+        submission_index: Some(SubmissionIndex::new(s2.index + 1)),
+        timeout: None,
+    });
+    assert!(matches!(bad, Err(PollError::WrongSubmissionIndex(req, last)) if req == s2.index + 1 && last == s2.index));
+
+    device.poll(PollType::Wait { submission_index: Some(s2), timeout: None }).unwrap();
+    assert_eq!(*events.lock().unwrap(), vec!["map_1", "done_1", "map_2", "done_2"]);
+    b1.unmap();
+    b2.unmap();
+}
+
+#[test]
+fn texture_subrect_b2t_t2t_self_copy_and_t2b_preserves_neighbors_and_zeros() {
+    let (_adapter, device, queue) = open_device(&enabled_instance());
+    let tex = device.create_texture(&exports::TextureDescriptor {
+        label: Some("tex"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let up = device.create_buffer(&BufferDescriptor {
+        label: Some("up"),
+        size: 512,
+        usage: BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    {
+        let mut v = up.slice(..).get_mapped_range_mut().unwrap();
+        v[0..8].copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
+        v[256..264].copy_from_slice(&[7, 8, 9, 255, 10, 11, 12, 255]);
+    }
+    up.unmap();
+    let rb = device.create_buffer(&BufferDescriptor {
+        label: Some("rb"),
+        size: 256 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let sub = Extent3d { width: 2, height: 2, depth_or_array_layers: 1 };
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_texture(
+        TexelCopyBufferInfo {
+            buffer: &up,
+            layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(2) },
+        },
+        TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Origin3d { x: 1, y: 1, z: 0 }, aspect: TextureAspect::All },
+        sub,
+    );
+    enc.copy_texture_to_texture(
+        TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Origin3d { x: 1, y: 1, z: 0 }, aspect: TextureAspect::All },
+        TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Origin3d { x: 2, y: 2, z: 0 }, aspect: TextureAspect::All },
+        sub,
+    );
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) },
+        },
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+    enc.map_buffer_on_submit(&rb, MapMode::Read, .., |r| assert!(r.is_ok()));
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).unwrap();
+    let view = rb.slice(..).get_mapped_range().unwrap();
+    let px = |x: usize, y: usize| &view[y * 256 + x * 4..y * 256 + x * 4 + 4];
+    assert_eq!(px(0, 0), &[0, 0, 0, 0]);
+    assert_eq!(px(1, 1), &[1, 2, 3, 255]);
+    assert_eq!(px(2, 1), &[4, 5, 6, 255]);
+    assert_eq!(px(1, 2), &[7, 8, 9, 255]);
+    assert_eq!(px(2, 2), &[1, 2, 3, 255]);
+    assert_eq!(px(3, 2), &[4, 5, 6, 255]);
+    assert_eq!(px(2, 3), &[7, 8, 9, 255]);
+    assert_eq!(px(3, 3), &[10, 11, 12, 255]);
+    assert_eq!(px(3, 0), &[0, 0, 0, 0]);
+    drop(view);
+    rb.unmap();
+
+    // Unallocated metadata-only textures allocate zero bytes and read back zeroes.
+    let huge = device.create_texture(&exports::TextureDescriptor {
+        label: Some("huge"),
+        size: Extent3d { width: 65536, height: 65536, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    queue.write_buffer(&rb, 0, &[0xFF; 4]);
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc2.copy_texture_to_buffer(
+        huge.as_image_copy(),
+        TexelCopyBufferInfo { buffer: &rb, layout: TexelCopyBufferLayout::default() },
+        Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
+    enc2.map_buffer_on_submit(&rb, MapMode::Read, 0..4, |r| assert!(r.is_ok()));
+    queue.submit([enc2.finish()]);
+    device.poll(PollType::wait_indefinitely()).unwrap();
+    assert_eq!(&*rb.slice(0..4).get_mapped_range().unwrap(), &[0, 0, 0, 0]);
+    rb.unmap();
 }

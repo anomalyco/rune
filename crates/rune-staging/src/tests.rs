@@ -16,6 +16,11 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 pub(crate) fn gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    // Lock pass-through hooks before `Instance::new` so `--lib` tests exercise real staging blits.
+    crate::set_direct(|_, _, _| false);
+    crate::set_direct_texture(|_, _, _| false);
+    crate::set_direct_texture_rect(|_, _, _, _, _, _| false);
+    crate::set_direct_copy_texture_rows(|_, _, _| false);
     let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     let adapter = match block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,
