@@ -150,7 +150,7 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
                 match wayland::WaylandEventLoop::<T>::new() {
                     Ok(el) => Ok(EventLoop::from_inner(UnixEventLoop::Wayland(el))),
                     Err(wl_err) => {
-                        log::debug!("Wayland connection unavailable ({wl_err}); falling back to X11");
+                        crate::diag_log!(debug, "Wayland connection unavailable ({wl_err}); falling back to X11");
                         x11::X11EventLoop::<T>::new()
                             .map(|el| EventLoop::from_inner(UnixEventLoop::X11(el)))
                             .map_err(|x11_err| {

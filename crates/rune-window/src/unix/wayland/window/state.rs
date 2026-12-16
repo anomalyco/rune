@@ -273,7 +273,7 @@ impl WaylandWindowState {
                     (Some(ti), Some(xdg))
                 }
                 Err(err) => {
-                    log::warn!("Wayland set_window_icon failed: {err}");
+                    crate::diag_log!(warn, "Wayland set_window_icon failed: {err}");
                     return;
                 }
             },

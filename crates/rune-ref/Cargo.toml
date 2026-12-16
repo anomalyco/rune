@@ -12,7 +12,7 @@ gpu = ["dep:rune", "dep:rune-fx", "dep:rune-gpu"]
 [dependencies]
 libm = { version = "=0.2.16", default-features = false, features = ["force-soft-floats"] }
 rune-core = { workspace = true }
-half = { workspace = true }
+rune-paint = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 rune = { workspace = true, default-features = true, optional = true }
