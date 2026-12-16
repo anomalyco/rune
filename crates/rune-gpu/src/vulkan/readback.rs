@@ -1,6 +1,7 @@
-//! Persistently mapped Vulkan upload ring (`UploadRing`) with `Arc<UploadSlab>` lease &
-//! submission pinning (P0-1), concrete `VulkanBuffer` with cycle-free GPU retirement (P1-4),
-//! mapped-buffer submit rejection (P0-2), and sound CPU readback lease guards.
+//! Concrete `VulkanBuffer` with cycle-free GPU retirement (P1-4), mapped-buffer submit
+//! rejection (P0-2), and sound CPU readback lease guards.
+//!
+//! Persistently mapped upload-ring types live in `upload_ring` and are re-exported here.
 
 use core::ops::{Deref, DerefMut, Range};
 use core::ptr::NonNull;
@@ -11,316 +12,14 @@ use std::sync::{Arc, Mutex};
 use super::vk_ffi as vk;
 
 use super::{VulkanError, lock_unpoison};
-use super::allocator::{AllocationKind, MemoryClass, VulkanAllocation, VulkanAllocator, align_up};
+use super::allocator::{AllocationKind, MemoryClass, VulkanAllocation};
 use super::device::VulkanDeviceShared;
 use super::sync::RetainedObject;
 use crate::types::{BufferAsyncError, BufferDescriptor, BufferUsages, COPY_BUFFER_ALIGNMENT, Label, MapMode};
 
-const UPLOAD_SLAB_SIZE: u64 = 2 * 1024 * 1024;
-const MAX_IDLE_UPLOAD_SLABS: usize = 3;
-
-#[derive(Default)]
-struct UploadSlabMeta {
-    cursor: u64,
-    active_leases: u32,
-    dirty_since_submit: bool,
-    pinned_submissions: u32,
-}
-
-/// Shared upload slab without any back-reference to `VulkanDeviceShared` (zero `Arc` cycle).
-pub struct UploadSlab {
-    pub(crate) id: u64,
-    pub(crate) buffer: vk::Buffer,
-    pub(crate) allocation: Mutex<Option<VulkanAllocation>>,
-    pub(crate) size: u64,
-    pub(crate) oversized: bool,
-    meta: Mutex<UploadSlabMeta>,
-}
-
-// SAFETY: `UploadSlab` owns a unique persistently mapped `vk::Buffer` + `VulkanAllocation`.
-unsafe impl Send for UploadSlab {}
-// SAFETY: All interior state is synchronized by `Mutex`; disjoint mapped slices are carved
-// exclusively by advancing `cursor` and pinned via `active_leases` + `pinned_submissions`.
-unsafe impl Sync for UploadSlab {}
-
-impl UploadSlab {
-    fn can_reset_or_reclaim(m: &UploadSlabMeta) -> bool {
-        m.active_leases == 0 && !m.dirty_since_submit && m.pinned_submissions == 0
-    }
-
-    pub(crate) fn pin_for_submit(&self) {
-        let mut m = lock_unpoison(&self.meta);
-        m.dirty_since_submit = false;
-        m.pinned_submissions = m.pinned_submissions.saturating_add(1);
-    }
-
-    pub(crate) fn destroy_raw(&self, raw: &vk::Device, allocator: &VulkanAllocator) {
-        if let Some(alloc) = lock_unpoison(&self.allocation).take() {
-            // SAFETY: slab has zero active leases/pins or device is shutting down after idle wait.
-            unsafe { raw.destroy_buffer(self.buffer) };
-            // SAFETY: `alloc` was created from `allocator` on live `raw`.
-            unsafe { allocator.free(raw, alloc) };
-        }
-    }
-}
-
-/// Reference to a suballocated slice inside a persistently mapped `UploadRing` slab.
-///
-/// Retains its `Arc<UploadSlab>` so command buffers copying from it pin the exact slab until
-/// GPU completion (P0-1).
-#[derive(Clone)]
-pub struct UploadRef {
-    pub(crate) slab: Arc<UploadSlab>,
-    pub slab_id: u64,
-    pub buffer: vk::Buffer,
-    pub offset: u64,
-    pub size: u64,
-}
-
-/// RAII write guard for a suballocated slice in a persistently mapped `UploadRing` slab.
-///
-/// Pins `active_leases` on the slab so `seal` / `unpin` can NEVER reset or free the slab while
-/// this guard is alive (P0-1), and flushes non-coherent host memory with atom alignment (P1-6).
-pub struct UploadSliceGuard<'a> {
-    raw: &'a vk::Device,
-    allocator: &'a VulkanAllocator,
-    slab: Arc<UploadSlab>,
-    rel_offset: u64,
-    flushed: bool,
-    slice: &'a mut [u8],
-}
-
-impl UploadSliceGuard<'_> {
-    /// Explicitly flushes non-coherent host memory and propagates any Vulkan error (P1-6).
-    pub fn flush(mut self) -> Result<(), VulkanError> {
-        self.flush_inner()
-    }
-
-    fn flush_inner(&mut self) -> Result<(), VulkanError> {
-        if self.flushed { return Ok(()); }
-        self.flushed = true;
-        if let Some(ref alloc) = *lock_unpoison(&self.slab.allocation) {
-            // SAFETY: `self.raw` owns the persistently mapped upload slab `alloc`.
-            unsafe { self.allocator.flush_range(self.raw, alloc, self.rel_offset, self.slice.len() as u64) }?;
-        }
-        Ok(())
-    }
-}
-
-impl Deref for UploadSliceGuard<'_> {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] { self.slice }
-}
-
-impl DerefMut for UploadSliceGuard<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] { self.slice }
-}
-
-impl Drop for UploadSliceGuard<'_> {
-    fn drop(&mut self) {
-        self.flush_inner().ok();
-        let mut m = lock_unpoison(&self.slab.meta);
-        m.active_leases = m.active_leases.saturating_sub(1);
-    }
-}
-
-struct UploadRingState {
-    next_id: u64,
-    slabs: Vec<Arc<UploadSlab>>,
-}
-
-/// Persistently mapped CPU-to-GPU upload ring with lease-safe submission pinning.
-pub struct UploadRing {
-    state: Mutex<UploadRingState>,
-}
-
-impl Default for UploadRing {
-    fn default() -> Self { Self::new() }
-}
-
-impl UploadRing {
-    #[must_use]
-    pub fn new() -> Self {
-        Self { state: Mutex::new(UploadRingState { next_id: 1, slabs: Vec::new() }) }
-    }
-
-    pub fn alloc_slice<'a>(
-        &'a self,
-        raw: &'a vk::Device,
-        allocator: &'a VulkanAllocator,
-        size: u64,
-        align: u64,
-    ) -> Result<(UploadRef, UploadSliceGuard<'a>), VulkanError> {
-        if size == 0 {
-            return Err(VulkanError::InvalidArgument("upload slice size must be > 0"));
-        }
-        let align = align.max(4).next_power_of_two();
-
-        if size <= UPLOAD_SLAB_SIZE {
-            let state = lock_unpoison(&self.state);
-            for slab in &state.slabs {
-                if slab.oversized { continue; }
-                let mut meta = lock_unpoison(&slab.meta);
-                if let Some(aligned) = align_up(meta.cursor, align) {
-                    if aligned.checked_add(size).is_some_and(|end| end <= slab.size) {
-                        meta.cursor = aligned + size;
-                        meta.active_leases = meta.active_leases.saturating_add(1);
-                        meta.dirty_since_submit = true;
-                        let ptr = lock_unpoison(&slab.allocation)
-                            .as_ref()
-                            .and_then(VulkanAllocation::mapped_ptr)
-                            .ok_or(VulkanError::OutOfMemory)?;
-                        let slab_arc = Arc::clone(slab);
-                        drop(meta);
-                        drop(state);
-                        // SAFETY: `[aligned..aligned+size)` is uniquely carved out of `slab_arc`
-                        // and pinned by `active_leases > 0`.
-                        let slice = unsafe {
-                            core::slice::from_raw_parts_mut(ptr.as_ptr().add(aligned as usize), size as usize)
-                        };
-                        return Ok((
-                            UploadRef { slab: Arc::clone(&slab_arc), slab_id: slab_arc.id, buffer: slab_arc.buffer, offset: aligned, size },
-                            UploadSliceGuard { raw, allocator, slab: slab_arc, rel_offset: aligned, flushed: false, slice },
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Allocate fresh slab outside ring mutex.
-        let oversized = size > UPLOAD_SLAB_SIZE;
-        let slab_size = if oversized { size } else { UPLOAD_SLAB_SIZE };
-        let buf_info = vk::BufferCreateInfo {
-            size: slab_size,
-            usage: vk::BufferUsageFlags::TRANSFER_SRC,
-            sharing_mode: vk::SharingMode::EXCLUSIVE,
-            ..Default::default()
-        };
-        // SAFETY: `buf_info` has positive size and `TRANSFER_SRC` usage.
-        let buffer = unsafe { raw.create_buffer(&buf_info) }
-            .map_err(|e| VulkanError::from_vk("vkCreateBuffer(upload_slab)", e))?;
-        // SAFETY: `buffer` is a live `VkBuffer` on `raw`.
-        let reqs = unsafe { raw.get_buffer_memory_requirements(buffer) };
-        // SAFETY: `raw` owns `allocator` and `buffer`.
-        let allocation = match unsafe { allocator.allocate(raw, reqs, MemoryClass::HostUpload, AllocationKind::Buffer(buffer)) } {
-            Ok(a) => a,
-            Err(err) => {
-                // SAFETY: destroy unbound buffer on error.
-                unsafe { raw.destroy_buffer(buffer) };
-                return Err(err);
-            }
-        };
-        // SAFETY: `allocation` satisfies `reqs` for `buffer`.
-        if let Err(err) = unsafe { raw.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()) } {
-            // SAFETY: destroy unbound buffer before freeing memory.
-            unsafe { raw.destroy_buffer(buffer) };
-            // SAFETY: `allocation` came from `allocator` on live `raw`.
-            unsafe { allocator.free(raw, allocation) };
-            return Err(VulkanError::from_vk("vkBindBufferMemory(upload_slab)", err));
-        }
-
-        let ptr = allocation.mapped_ptr().ok_or(VulkanError::OutOfMemory)?;
-        let slab = {
-            let mut state = lock_unpoison(&self.state);
-            let id = state.next_id;
-            state.next_id += 1;
-            let slab = Arc::new(UploadSlab {
-                id,
-                buffer,
-                allocation: Mutex::new(Some(allocation)),
-                size: slab_size,
-                oversized,
-                meta: Mutex::new(UploadSlabMeta {
-                    cursor: size,
-                    active_leases: 1,
-                    dirty_since_submit: true,
-                    pinned_submissions: 0,
-                }),
-            });
-            state.slabs.push(Arc::clone(&slab));
-            slab
-        };
-
-        // SAFETY: `[0..size)` is exclusively reserved at the start of `slab` (`active_leases == 1`).
-        let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), size as usize) };
-        Ok((
-            UploadRef { slab: Arc::clone(&slab), slab_id: slab.id, buffer: slab.buffer, offset: 0, size },
-            UploadSliceGuard { raw, allocator, slab, rel_offset: 0, flushed: false, slice },
-        ))
-    }
-
-    /// Seals dirty slabs (and any explicitly referenced slabs) for an imminent `vkQueueSubmit`.
-    pub(crate) fn seal_pending_pins(&self, extra_slabs: &[Arc<UploadSlab>]) -> Vec<Arc<UploadSlab>> {
-        let state = lock_unpoison(&self.state);
-        let mut pinned: Vec<Arc<UploadSlab>> = Vec::new();
-        for slab in &state.slabs {
-            let mut m = lock_unpoison(&slab.meta);
-            if m.dirty_since_submit {
-                m.dirty_since_submit = false;
-                m.pinned_submissions = m.pinned_submissions.saturating_add(1);
-                pinned.push(Arc::clone(slab));
-            }
-        }
-        drop(state);
-        for slab in extra_slabs {
-            if !pinned.iter().any(|p| Arc::ptr_eq(p, slab)) {
-                slab.pin_for_submit();
-                pinned.push(Arc::clone(slab));
-            }
-        }
-        pinned
-    }
-
-    /// Releases one submission pin on `slab` after GPU completion. Never resets or frees a slab
-    /// while `active_leases > 0`, `dirty_since_submit`, or `pinned_submissions > 0` (P0-1).
-    pub(crate) fn unpin_slab(&self, raw: &vk::Device, allocator: &VulkanAllocator, slab: &Arc<UploadSlab>) {
-        let to_destroy: Vec<Arc<UploadSlab>> = {
-            let mut state = lock_unpoison(&self.state);
-            {
-                let mut m = lock_unpoison(&slab.meta);
-                m.pinned_submissions = m.pinned_submissions.saturating_sub(1);
-                if UploadSlab::can_reset_or_reclaim(&m) && !slab.oversized {
-                    m.cursor = 0;
-                }
-            }
-            let mut drop_list = Vec::new();
-            let mut idle_standard = 0usize;
-            let mut idx = 0;
-            while idx < state.slabs.len() {
-                let s = &state.slabs[idx];
-                let reclaimable = UploadSlab::can_reset_or_reclaim(&lock_unpoison(&s.meta));
-                if reclaimable {
-                    if s.oversized {
-                        drop_list.push(state.slabs.swap_remove(idx));
-                        continue;
-                    }
-                    idle_standard += 1;
-                    if idle_standard > MAX_IDLE_UPLOAD_SLABS {
-                        drop_list.push(state.slabs.swap_remove(idx));
-                        continue;
-                    }
-                }
-                idx += 1;
-            }
-            drop_list
-        };
-        for dead in to_destroy {
-            dead.destroy_raw(raw, allocator);
-        }
-    }
-
-    pub(crate) fn destroy_all(&self, raw: &vk::Device, allocator: &VulkanAllocator) {
-        let slabs = core::mem::take(&mut lock_unpoison(&self.state).slabs);
-        for slab in slabs {
-            slab.destroy_raw(raw, allocator);
-        }
-    }
-
-    #[must_use]
-    pub fn live_slab_count(&self) -> usize { lock_unpoison(&self.state).slabs.len() }
-}
+#[path = "upload_ring.rs"]
+mod upload_ring;
+pub use self::upload_ring::{UploadRef, UploadRing, UploadSlab, UploadSliceGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MapGeneration(pub u64);
@@ -591,17 +290,34 @@ impl VulkanBuffer {
         self.begin_map_at_locked(mode, range, wait_serial)
     }
 
+    fn rollback_pending_map(&self, map_gen: MapGeneration) {
+        let mut state = lock_unpoison(&self.inner.map_state);
+        if matches!(*state, BufferMapState::Pending { generation, .. } if generation == map_gen.0) {
+            state.unmap().ok();
+        }
+    }
+
     pub fn map_sync(&self, mode: MapMode, range: Range<u64>, timeout: Option<Duration>) -> Result<MapGeneration, VulkanError> {
         let map_gen = self.begin_map(mode, range)?;
         let target = {
             let state = lock_unpoison(&self.inner.map_state);
             match *state {
-                BufferMapState::Pending { wait_serial, .. } => wait_serial,
+                BufferMapState::Pending { generation, wait_serial, .. } if generation == map_gen.0 => wait_serial,
                 _ => 0,
             }
         };
-        if target > 0 && !self.inner.shared.sync.wait_for_serial_fence_only(&self.inner.shared, target, timeout)? {
-            return Err(VulkanError::Vulkan { op: "buffer.map_sync", code: vk::Result::TIMEOUT });
+        if target > 0 {
+            match self.inner.shared.sync.wait_for_serial_fence_only(&self.inner.shared, target, timeout) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.rollback_pending_map(map_gen);
+                    return Err(VulkanError::Vulkan { op: "buffer.map_sync", code: vk::Result::TIMEOUT });
+                }
+                Err(err) => {
+                    self.rollback_pending_map(map_gen);
+                    return Err(err);
+                }
+            }
         }
         let completed = self.inner.shared.sync.last_completed_serial();
         match lock_unpoison(&self.inner.map_state).try_complete(map_gen, completed)? {
@@ -789,3 +505,7 @@ impl Drop for MappedLeaseMut {
         lock_unpoison(&self.inner.map_state).release_write_lease();
     }
 }
+
+#[cfg(test)]
+#[path = "readback_tests.rs"]
+mod tests;
