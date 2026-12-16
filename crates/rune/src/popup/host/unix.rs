@@ -179,6 +179,10 @@ impl PopupBackend for UnixDesktopBackend {
         self.active.as_mut().set_buffer_scale(id, scale_factor)
     }
 
+    fn is_frame_pending(&self, id: PopupId) -> bool {
+        self.active.as_ref().is_frame_pending(id)
+    }
+
     fn destroy(&mut self, id: PopupId) {
         self.active.as_mut().destroy(id);
     }

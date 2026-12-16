@@ -11,6 +11,8 @@ mod pointer;
 pub(super) use keyboard::{apply_keyboard_focus_event, handle_keyboard_event};
 pub(super) use pointer::{apply_pointer_focus_event, handle_pointer_event};
 
+use rune_core::fx::FxHashMap;
+
 use super::keymap::SeatKeymap;
 use super::types::WirePopupKey;
 use crate::machine::Effects;
@@ -117,21 +119,93 @@ pub(super) fn step_pointer_focus(
     }
 }
 
-/// Explicit per-seat keyboard focus state across popup surfaces.
+/// Explicit per-seat keyboard focus state across popup and parent non-popup surfaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SeatKeyboardFocus {
+    /// Keyboard is not entered on any popup surface or tracked non-popup surface.
     #[default]
     Outside,
+    /// Compositor explicitly entered a popup `wl_surface`.
     OnPopup {
         key: WirePopupKey,
     },
+    /// Compositor entered a non-popup surface (such as the parent toplevel). When `routed` is
+    /// `Some(key)`, Hyprland-style grabbing fallback routes keys and modifiers to `key`.
+    OnNonPopup {
+        surface: u32,
+        routed: Option<WirePopupKey>,
+    },
+    /// Non-popup surface received `wl_keyboard.leave` while `routed` was active; held briefly
+    /// within the dispatch batch so a same-batch KWin `leave(parent) -> enter(popup)` avoids a
+    /// spurious blur, then flushed to `Outside` + `Focus(routed, false)` if no popup enter follows.
+    PendingNonPopupLeave {
+        surface: u32,
+        routed: WirePopupKey,
+    },
+}
+
+impl SeatKeyboardFocus {
+    /// Popup currently receiving keyboard keys/modifiers on this seat, if any.
+    pub(super) const fn active_popup(self) -> Option<WirePopupKey> {
+        match self {
+            Self::OnPopup { key }
+            | Self::OnNonPopup {
+                routed: Some(key),
+                ..
+            } => Some(key),
+            Self::Outside
+            | Self::OnNonPopup { routed: None, .. }
+            | Self::PendingNonPopupLeave { .. } => None,
+        }
+    }
+
+    /// Parent non-popup surface ID and routed popup when using Hyprland-style grab routing.
+    pub(super) const fn routed_non_popup(self) -> Option<(u32, WirePopupKey)> {
+        match self {
+            Self::OnNonPopup {
+                surface,
+                routed: Some(key),
+            } => Some((surface, key)),
+            _ => None,
+        }
+    }
+
+    /// Popup that currently believes it holds keyboard focus (including held `PendingNonPopupLeave`).
+    const fn focused_popup(self) -> Option<WirePopupKey> {
+        match self {
+            Self::OnPopup { key }
+            | Self::OnNonPopup {
+                routed: Some(key),
+                ..
+            }
+            | Self::PendingNonPopupLeave { routed: key, .. } => Some(key),
+            Self::Outside | Self::OnNonPopup { routed: None, .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KeyboardFocusEvent {
-    Enter(Option<WirePopupKey>),
-    Leave(WirePopupKey),
-    Reset { emit_leave: bool },
+    EnterPopup {
+        key: WirePopupKey,
+    },
+    EnterNonPopup {
+        surface: u32,
+        routed: Option<WirePopupKey>,
+    },
+    LeavePopup {
+        key: WirePopupKey,
+    },
+    LeaveNonPopup {
+        surface: u32,
+    },
+    ReconcileGrab {
+        routed: Option<WirePopupKey>,
+    },
+    FlushPendingLeave,
+    Reset {
+        emit_leave: bool,
+    },
     PopupDestroyed(WirePopupKey),
 }
 
@@ -140,53 +214,52 @@ pub(super) enum KeyboardFocusEffect {
     Focus { key: WirePopupKey, focused: bool },
 }
 
+fn focus_transition(
+    prev: Option<WirePopupKey>,
+    next: Option<WirePopupKey>,
+) -> Effects<KeyboardFocusEffect> {
+    match (prev, next) {
+        (Some(old), Some(new)) if old == new => Effects::none(),
+        (Some(old), Some(new)) => Effects::two(
+            KeyboardFocusEffect::Focus {
+                key: old,
+                focused: false,
+            },
+            KeyboardFocusEffect::Focus {
+                key: new,
+                focused: true,
+            },
+        ),
+        (None, Some(new)) => Effects::one(KeyboardFocusEffect::Focus {
+            key: new,
+            focused: true,
+        }),
+        (Some(old), None) => Effects::one(KeyboardFocusEffect::Focus {
+            key: old,
+            focused: false,
+        }),
+        (None, None) => Effects::none(),
+    }
+}
+
 pub(super) fn step_keyboard_focus(
     state: &mut SeatKeyboardFocus,
     event: KeyboardFocusEvent,
 ) -> Effects<KeyboardFocusEffect> {
-    match (*state, event) {
-        (SeatKeyboardFocus::OnPopup { key: old }, KeyboardFocusEvent::Enter(Some(new_key)))
-            if old == new_key =>
-        {
-            Effects::none()
-        }
-        (SeatKeyboardFocus::OnPopup { key: old }, KeyboardFocusEvent::Enter(Some(new_key))) => {
+    match event {
+        KeyboardFocusEvent::EnterPopup { key: new_key } => {
+            let prev = state.focused_popup();
             *state = SeatKeyboardFocus::OnPopup { key: new_key };
-            Effects::two(
-                KeyboardFocusEffect::Focus {
-                    key: old,
-                    focused: false,
-                },
-                KeyboardFocusEffect::Focus {
-                    key: new_key,
-                    focused: true,
-                },
-            )
+            focus_transition(prev, Some(new_key))
         }
-        (SeatKeyboardFocus::Outside, KeyboardFocusEvent::Enter(Some(new_key))) => {
-            *state = SeatKeyboardFocus::OnPopup { key: new_key };
-            Effects::one(KeyboardFocusEffect::Focus {
-                key: new_key,
-                focused: true,
-            })
+        KeyboardFocusEvent::EnterNonPopup { surface, routed } => {
+            let prev = state.focused_popup();
+            *state = SeatKeyboardFocus::OnNonPopup { surface, routed };
+            focus_transition(prev, routed)
         }
-        (SeatKeyboardFocus::OnPopup { key: old }, KeyboardFocusEvent::Enter(None)) => {
-            *state = SeatKeyboardFocus::Outside;
-            Effects::one(KeyboardFocusEffect::Focus {
-                key: old,
-                focused: false,
-            })
-        }
-        (SeatKeyboardFocus::OnPopup { key: cur }, KeyboardFocusEvent::Leave(key)) if cur == key => {
-            *state = SeatKeyboardFocus::Outside;
-            Effects::one(KeyboardFocusEffect::Focus {
-                key: cur,
-                focused: false,
-            })
-        }
-        (SeatKeyboardFocus::OnPopup { key }, KeyboardFocusEvent::Reset { emit_leave }) => {
-            *state = SeatKeyboardFocus::Outside;
-            if emit_leave {
+        KeyboardFocusEvent::LeavePopup { key } => {
+            if matches!(*state, SeatKeyboardFocus::OnPopup { key: cur } if cur == key) {
+                *state = SeatKeyboardFocus::Outside;
                 Effects::one(KeyboardFocusEffect::Focus {
                     key,
                     focused: false,
@@ -195,13 +268,174 @@ pub(super) fn step_keyboard_focus(
                 Effects::none()
             }
         }
-        (SeatKeyboardFocus::OnPopup { key: cur }, KeyboardFocusEvent::PopupDestroyed(key))
-            if cur == key =>
-        {
+        KeyboardFocusEvent::LeaveNonPopup { surface } => match *state {
+            SeatKeyboardFocus::OnNonPopup {
+                surface: cur,
+                routed: Some(key),
+            } if cur == surface => {
+                *state = SeatKeyboardFocus::PendingNonPopupLeave {
+                    surface: cur,
+                    routed: key,
+                };
+                Effects::none()
+            }
+            SeatKeyboardFocus::OnNonPopup {
+                surface: cur,
+                routed: None,
+            } if cur == surface => {
+                *state = SeatKeyboardFocus::Outside;
+                Effects::none()
+            }
+            _ => Effects::none(),
+        },
+        KeyboardFocusEvent::ReconcileGrab { routed } => match *state {
+            SeatKeyboardFocus::OnNonPopup {
+                surface,
+                routed: prev,
+            } => {
+                *state = SeatKeyboardFocus::OnNonPopup { surface, routed };
+                focus_transition(prev, routed)
+            }
+            SeatKeyboardFocus::PendingNonPopupLeave { routed: prev, .. }
+                if routed != Some(prev) =>
+            {
+                *state = SeatKeyboardFocus::Outside;
+                Effects::one(KeyboardFocusEffect::Focus {
+                    key: prev,
+                    focused: false,
+                })
+            }
+            _ => Effects::none(),
+        },
+        KeyboardFocusEvent::FlushPendingLeave => match *state {
+            SeatKeyboardFocus::PendingNonPopupLeave { routed, .. } => {
+                *state = SeatKeyboardFocus::Outside;
+                Effects::one(KeyboardFocusEffect::Focus {
+                    key: routed,
+                    focused: false,
+                })
+            }
+            _ => Effects::none(),
+        },
+        KeyboardFocusEvent::Reset { emit_leave } => {
+            let prev = state.focused_popup();
             *state = SeatKeyboardFocus::Outside;
-            Effects::none()
+            if emit_leave {
+                focus_transition(prev, None)
+            } else {
+                Effects::none()
+            }
         }
-        _ => Effects::none(),
+        KeyboardFocusEvent::PopupDestroyed(dead) => match *state {
+            SeatKeyboardFocus::OnPopup { key } if key == dead => {
+                *state = SeatKeyboardFocus::Outside;
+                Effects::none()
+            }
+            SeatKeyboardFocus::OnNonPopup {
+                surface,
+                routed: Some(key),
+            } if key == dead => {
+                *state = SeatKeyboardFocus::OnNonPopup {
+                    surface,
+                    routed: None,
+                };
+                Effects::none()
+            }
+            SeatKeyboardFocus::PendingNonPopupLeave { routed, .. } if routed == dead => {
+                *state = SeatKeyboardFocus::Outside;
+                Effects::none()
+            }
+            _ => Effects::none(),
+        },
+    }
+}
+
+const MAX_SUPPRESSED_KEYS: usize = 64;
+
+/// Explicit two-stage lifecycle for one `(parent_surface_id, raw_key)` key press consumed by a
+/// Hyprland-style grabbing popup so parent windows drop routed presses, client-side repeats, and
+/// post-dismiss releases without leaking or swallowing pre-existing held keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuppressedKeyStage {
+    /// Wire `wl_keyboard.key(Pressed)` was routed to a popup; awaiting the matching parent
+    /// `WindowEvent::KeyboardInput` (even if the popup already dismissed on press).
+    WireRouted,
+    /// Parent `WindowEvent::KeyboardInput(Pressed)` was suppressed; now suppressing client-side
+    /// repeats and awaiting the matching parent `Released`.
+    ParentHeld { wire_seen: bool },
+}
+
+/// Tracks `(parent_surface_id, raw_key)` keys consumed by grabbing popups while the compositor
+/// leaves `wl_keyboard` entered on the parent toplevel.
+#[derive(Default)]
+pub(super) struct ParentKeySuppressor {
+    entries: FxHashMap<(u32, u32), SuppressedKeyStage>,
+}
+
+impl ParentKeySuppressor {
+    pub(super) fn has_active(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    /// Stage 1: records a wire `wl_keyboard.key(Pressed)` routed to a popup on `surface_id`.
+    pub(super) fn note_routed_press(&mut self, surface_id: u32, raw_key: u32) {
+        let key = (surface_id, raw_key);
+        if let Some(stage) = self.entries.get_mut(&key) {
+            if let SuppressedKeyStage::ParentHeld { wire_seen } = stage
+                && !*wire_seen
+            {
+                *wire_seen = true;
+            }
+            return;
+        }
+        if self.entries.len() < MAX_SUPPRESSED_KEYS {
+            self.entries.insert(key, SuppressedKeyStage::WireRouted);
+        }
+    }
+
+    /// Stage 2: decides whether a parent window `KeyboardInput` must be suppressed, advancing
+    /// `WireRouted -> ParentHeld` on press, suppressing client-side repeats, and releasing cleanly
+    /// on `Released` (even after the popup closed).
+    pub(super) fn consume_parent_key(
+        &mut self,
+        surface_id: u32,
+        raw_key: Option<u32>,
+        pressed: bool,
+        repeat: bool,
+        all_focused_routed: bool,
+    ) -> bool {
+        let Some(code) = raw_key else {
+            return pressed && !repeat && all_focused_routed;
+        };
+        let key = (surface_id, code);
+        match (pressed, repeat) {
+            (true, false) => {
+                if let Some(stage) = self.entries.get_mut(&key) {
+                    *stage = SuppressedKeyStage::ParentHeld { wire_seen: true };
+                    true
+                } else if all_focused_routed {
+                    if self.entries.len() < MAX_SUPPRESSED_KEYS {
+                        self.entries
+                            .insert(key, SuppressedKeyStage::ParentHeld { wire_seen: false });
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            // Never insert a suppression entry on client-side repeat: a key pressed BEFORE the
+            // grab opened must keep receiving its repeats and final release on the parent.
+            (true, true) => self.entries.contains_key(&key),
+            (false, _) => self.entries.remove(&key).is_some(),
+        }
+    }
+
+    pub(super) fn clear_surface(&mut self, surface_id: u32) {
+        self.entries.retain(|&(sid, _), _| sid != surface_id);
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.entries.clear();
     }
 }
 
