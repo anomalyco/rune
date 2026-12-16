@@ -26,6 +26,22 @@ impl RuntimeCore {
         self.pointer.left()
     }
 
+    /// Converts physical surface pixels into view points (dividing by [`Self::input_scale`] =
+    /// scale × zoom).
+    #[inline]
+    pub(crate) fn physical_point(&self, x: f64, y: f64) -> (f32, f32) {
+        let scale = self.input_scale();
+        (x as f32 / scale, y as f32 / scale)
+    }
+
+    /// Converts logical window points (CSS pixels on web) into view points (dividing by
+    /// [`Self::zoom`]).
+    #[inline]
+    pub(crate) fn window_point(&self, x: f32, y: f32) -> (f32, f32) {
+        let zoom = self.zoom();
+        (x / zoom, y / zoom)
+    }
+
     /// Maps a logical window point `(x, y)` (before `Cx::zoom`) into a logical view point,
     /// returning `None` for non-finite inputs, off-plane/occluded results, or non-finite callback
     /// outputs. Falls back to dividing by [`Self::zoom`] when no pointer map is installed.
@@ -44,7 +60,7 @@ impl RuntimeCore {
         if !zoom.is_finite() || zoom <= 0.0 {
             return None;
         }
-        let (vx, vy) = crate::input::host_events::window_point(self, pt.0, pt.1);
+        let (vx, vy) = self.window_point(pt.0, pt.1);
         finite_pair(vx, vy)
     }
 
@@ -77,7 +93,7 @@ impl RuntimeCore {
         if !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        let (vx, vy) = crate::input::host_events::physical_point(self, x, y);
+        let (vx, vy) = self.physical_point(x, y);
         finite_pair(vx, vy)
     }
 
