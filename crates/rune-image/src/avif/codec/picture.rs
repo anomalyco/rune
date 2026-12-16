@@ -8,9 +8,9 @@ use rav1d::include::dav1d::headers::{
     DAV1D_PIXEL_LAYOUT_I444, Dav1dPixelLayout, Dav1dSequenceHeader,
 };
 use rav1d::include::dav1d::picture::Dav1dPicture;
-use yuv::{YuvRange, YuvStandardMatrix};
 
 use super::super::limits::too_large;
+use super::convert::{Range, StandardMatrix};
 use super::invalid;
 use crate::ImageError;
 
@@ -20,11 +20,11 @@ pub(super) fn seq_hdr(pic: &Dav1dPicture) -> Option<&Dav1dSequenceHeader> {
     Some(unsafe { ptr.as_ref() })
 }
 
-pub(super) fn picture_range(pic: &Dav1dPicture) -> YuvRange {
+pub(super) fn picture_range(pic: &Dav1dPicture) -> Range {
     if seq_hdr(pic).is_some_and(|h| h.color_range != 0) {
-        YuvRange::Full
+        Range::Full
     } else {
-        YuvRange::Limited
+        Range::Limited
     }
 }
 
@@ -50,7 +50,7 @@ pub(super) fn picture_chroma(layout: Dav1dPixelLayout) -> Result<Chroma, ImageEr
 pub(super) enum Matrix {
     Identity,
     YCgCo,
-    Standard(YuvStandardMatrix),
+    Standard(StandardMatrix),
 }
 
 pub(super) fn picture_matrix(pic: &Dav1dPicture) -> Result<Matrix, ImageError> {
@@ -58,11 +58,11 @@ pub(super) fn picture_matrix(pic: &Dav1dPicture) -> Result<Matrix, ImageError> {
     match mc {
         DAV1D_MC_IDENTITY => Ok(Matrix::Identity),
         DAV1D_MC_SMPTE_YCGCO => Ok(Matrix::YCgCo),
-        DAV1D_MC_BT709 => Ok(Matrix::Standard(YuvStandardMatrix::Bt709)),
-        DAV1D_MC_FCC => Ok(Matrix::Standard(YuvStandardMatrix::Fcc)),
-        DAV1D_MC_BT470BG | DAV1D_MC_BT601 | DAV1D_MC_UNKNOWN => Ok(Matrix::Standard(YuvStandardMatrix::Bt601)),
-        DAV1D_MC_SMPTE240 => Ok(Matrix::Standard(YuvStandardMatrix::Smpte240)),
-        DAV1D_MC_BT2020_NCL | DAV1D_MC_BT2020_CL => Ok(Matrix::Standard(YuvStandardMatrix::Bt2020)),
+        DAV1D_MC_BT709 => Ok(Matrix::Standard(StandardMatrix::Bt709)),
+        DAV1D_MC_FCC => Ok(Matrix::Standard(StandardMatrix::Fcc)),
+        DAV1D_MC_BT470BG | DAV1D_MC_BT601 | DAV1D_MC_UNKNOWN => Ok(Matrix::Standard(StandardMatrix::Bt601)),
+        DAV1D_MC_SMPTE240 => Ok(Matrix::Standard(StandardMatrix::Smpte240)),
+        DAV1D_MC_BT2020_NCL | DAV1D_MC_BT2020_CL => Ok(Matrix::Standard(StandardMatrix::Bt2020)),
         _ => Err(invalid("unsupported matrix coefficients")),
     }
 }
