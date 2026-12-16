@@ -218,8 +218,8 @@ impl RuntimeCore {
     }
 
     /// Maps a logical window-point hover move `(x, y)` through the installed pointer map (or
-    /// default [`Self::zoom`]) and routes it with explicit W3C pointer telemetry, leaving hover
-    /// when mapped off-plane (`None`).
+    /// default [`Self::zoom`]), divides reported contact size by [`Self::zoom`], and routes it
+    /// with explicit W3C pointer telemetry, leaving hover when mapped off-plane (`None`).
     #[cfg_attr(not(any(test, target_os = "android", target_os = "ios")), allow(dead_code))]
     #[inline]
     pub(crate) fn dispatch_window_hover(
@@ -230,7 +230,13 @@ impl RuntimeCore {
         telemetry: PointerTelemetry,
     ) -> bool {
         match self.map_window_point(app, x, y) {
-            Some((vx, vy)) => self.dispatch_platform_hover(app, vx, vy, telemetry),
+            Some((vx, vy)) => {
+                let scaled = PointerTelemetry {
+                    metrics: telemetry.metrics.map(|m| m.div_contact_size(self.zoom())),
+                    ..telemetry
+                };
+                self.dispatch_platform_hover(app, vx, vy, scaled)
+            }
             None => self.observe_pointer_leave(),
         }
     }

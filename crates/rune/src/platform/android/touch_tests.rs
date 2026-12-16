@@ -861,6 +861,8 @@ fn android_finger_and_stylus_touch_share_logical_coordinates_and_scaled_contact_
     let hover = *log.lock().unwrap().moves.last().expect("stylus hover move");
     assert_eq!((hover.pointer_kind(), hover.touch()), (PointerKind::Pen, false));
     assert_eq!((hover.window_x, hover.window_y, hover.x, hover.y), (60.0, 110.0, 60.0, 30.0));
+    let [hw, hh] = hover.metrics().and_then(|m| m.contact_size).expect("stylus hover contact_size");
+    assert!((hw - 4.0).abs() < 1e-3 && (hh - 6.0).abs() < 1e-3, "got ({hw}, {hh})");
 
     drive_android_stack(&mut machine, &mut stack, touch_ev(ACTION_DOWN, 7, 120.0, 220.0, 500, stylus_tel));
     drive_android_stack(&mut machine, &mut stack, touch_ev(ACTION_UP, 7, 120.0, 220.0, 520, stylus_tel));
