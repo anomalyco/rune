@@ -182,8 +182,33 @@ impl RuntimeCore {
     /// lines inside its visible clip with no time budget, so a jump, scrollbar drag, `End` or
     /// restored session never paints interior lines blank for a frame; `fill_text` keeps its
     /// budget for the margin and off-screen paragraphs.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fill_visible_by_line(
+        &mut self,
+        i: usize,
+        r: [f32; 4],
+        exact_off: [f32; 2],
+        sc: f32,
+        cover: Option<(f32, [f32; 2])>,
+        scale_motion: ScaleMotion,
+        rest: f32,
+        moving_to_one: bool,
+        gliding: bool,
+        shown: [f32; 2],
+    ) {
+        let n = &self.tree.nodes[i];
+        if n.text().is_none()
+            || !matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting())
+        {
+            return;
+        }
+        self.fill_visible_by_line_cold(i, r, exact_off, sc, cover, scale_motion, rest, moving_to_one, gliding, shown);
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_visible_by_line_cold(
         &mut self,
         i: usize,
         r: [f32; 4],

@@ -38,7 +38,17 @@ impl RuntimeCore {
 
     /// Queues `on_at_bottom` and `on_far_from_bottom` for viewports whose state changed this
     /// frame.
+    #[inline]
     pub(in crate::runtime) fn report_at_bottom(&mut self) {
+        if self.node_lists().at_bottom.is_empty() {
+            return;
+        }
+        self.report_at_bottom_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_at_bottom_cold(&mut self) {
         let lists = self.node_lists();
         for &i in &lists.at_bottom {
             let n = &self.tree.nodes[i];
@@ -84,7 +94,17 @@ impl RuntimeCore {
     }
 
     /// Queues `on_near_top` for viewports whose top-proximity state changed this frame.
+    #[inline]
     pub(in crate::runtime) fn report_near_top(&mut self) {
+        if self.node_lists().at_bottom.is_empty() {
+            return;
+        }
+        self.report_near_top_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_near_top_cold(&mut self) {
         let lists = self.node_lists();
         for &i in &lists.at_bottom {
             let n = &self.tree.nodes[i];

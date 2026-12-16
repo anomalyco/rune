@@ -6,6 +6,8 @@ use super::super::*;
 use crate::runtime::paint::build::layers::{LayerScope, NodeLayers};
 
 impl paint_state::PaintState {
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::type_complexity)]
     pub(super) fn snapshot_open_turned_layer(
         &mut self,
@@ -48,6 +50,8 @@ impl paint_state::PaintState {
     /// for a bordered `clip_rounded`/`clip_corners`, `El::scroll`, `El::clip`, collapsing
     /// container, fold lift, or flight cover), plus a `"soft_clip"` diagnostic when scroll/clip
     /// edge fades are non-zero.
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::build) fn snapshot_push_child_clip(
         &mut self,
@@ -100,6 +104,8 @@ impl paint_state::PaintState {
 
 impl RuntimeCore {
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_reopen_raised_layers(
         &mut self,
         node_parent: Option<usize>,
@@ -157,6 +163,8 @@ impl RuntimeCore {
         self.paint.order_above = chain;
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_close_layers(
         &mut self,
         to_parent: Option<Option<usize>>,
@@ -185,6 +193,8 @@ impl RuntimeCore {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_open_node_layers(
         &mut self,
         node: NodeLayers<'_>,
@@ -379,6 +389,8 @@ impl RuntimeCore {
 
 
     /// Modulates colors of commands emitted by node `i` when `eff_brightness != 1.0`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_apply_brightness(
         &mut self,
         i: usize,
@@ -430,6 +442,8 @@ impl RuntimeCore {
     }
 
     /// Applies a 5×4 sRGB colour-matrix filter to commands emitted by node `i`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_apply_color_matrix(
         &mut self,
         i: usize,

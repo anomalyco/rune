@@ -297,11 +297,18 @@ impl RuntimeCore {
     /// viewport height. Whenever scroll moved near or past the materialized window edge, lays out
     /// and shapes newly-entering rows in place BEFORE paint (zero blank frames!) and releases
     /// `NodeText::layout`s on rows that scrolled far outside the active window.
+    #[inline]
     pub(in crate::runtime) fn materialize_eager_scroll_culls(&mut self) -> bool {
         if self.commit.eager_scroll_cull.is_empty() || !self.commit.layout.supports_subtree_layout()
         {
             return false;
         }
+        self.materialize_eager_scroll_culls_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_eager_scroll_culls_cold(&mut self) -> bool {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
         let mut any_materialized = false;

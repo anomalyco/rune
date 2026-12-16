@@ -554,10 +554,14 @@ impl RuntimeCore {
     /// Re-break only moving labels, without displacing siblings or filling the
     /// shared layout cache with intermediate widths. Restore the canonical break
     /// on the final sample, including when width converged a tick before `prop::FRAME`.
+    #[inline]
     pub(in crate::runtime) fn wrap_presented_text(&mut self) -> bool {
-        if self.motion.reflow_widths.is_empty() && self.motion.wrap_glides.is_empty() {
-            return false;
-        }
+        if self.motion.reflow_widths.is_empty() && self.motion.wrap_glides.is_empty() { return false; }
+        self.wrap_presented_text_cold()
+    }
+    #[cold]
+    #[inline(never)]
+    fn wrap_presented_text_cold(&mut self) -> bool {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let scale = self.env.scale;
         let mut wrapped = false;

@@ -658,7 +658,7 @@ impl RuntimeCore {
         SnapshotFrame { animating, snapshot }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn paint_or_snapshot_node_box(
         &mut self,
         node: primitives::NodePaint<'_>,
@@ -675,6 +675,8 @@ impl RuntimeCore {
 
 
     /// Snapshot stand-in for `paint_app_drag_preview` (emits no GPU instances).
+    #[cold]
+    #[inline(never)]
     pub(super) fn snapshot_drag_preview(&mut self) {
         self.pointer.app_drag.preview.clear_drawn();
         if crate::app_drag::peek_global().is_some() && self.app_drag_window_pointer().is_some() {
@@ -684,6 +686,8 @@ impl RuntimeCore {
 
     /// Snapshot stand-in for `help::draw_tooltip` (emits card fill/border and a diagnostic for
     /// tooltip text/arrow/shadows without rasterizing into the glyph atlas).
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn snapshot_tooltip(
         &mut self,

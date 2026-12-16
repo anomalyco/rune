@@ -138,6 +138,12 @@ impl RuntimeCore {
         if !self.tree.has_versioned_shapes() {
             return;
         }
+        self.begin_versioned_shape_frame_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn begin_versioned_shape_frame_cold(&self) {
         let mode = self.paint.passive_shape_mode;
         for &i in &self.tree.versioned_shape_nodes {
             if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
@@ -152,6 +158,12 @@ impl RuntimeCore {
         if !self.tree.has_versioned_shapes() {
             return;
         }
+        self.clear_versioned_shape_frame_revs_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_versioned_shape_frame_revs_cold(&self) {
         for &i in &self.tree.versioned_shape_nodes {
             if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
                 sb.clear_frame_rev();
@@ -170,6 +182,12 @@ impl RuntimeCore {
         if !self.tree.has_versioned_shapes() {
             return;
         }
+        self.finish_versioned_shape_frame_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_versioned_shape_frame_cold(&mut self) {
         let mode = self.paint.passive_shape_mode;
         let record_window = !self.paint.is_snapshot();
         // Pass 1: record per-window `painted_revs` (or isolated `headless_shape_revs` during
@@ -520,8 +538,18 @@ impl RuntimeCore {
         true
     }
 
+    #[inline]
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
         self.paint.fast.node_unshiftable_shape = false;
+        let n = &self.tree.nodes[i];
+        if !n.vis.has_shape() && n.vis.pixels.is_none() {
+            return;
+        }
+        self.paint_box_shape_and_pixels_cold(i, b);
+    }
+
+    #[inline(never)]
+    fn paint_box_shape_and_pixels_cold(&mut self, i: usize, b: &LeafBox) {
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
         let now = self.t;

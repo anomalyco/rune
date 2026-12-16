@@ -345,6 +345,8 @@ pub(super) fn emit_layout_runs(
 }
 
 impl RuntimeCore {
+    #[cold]
+    #[inline(never)]
     pub(super) fn snapshot_leaf_text(
         &mut self,
         args: SnapshotTextArgs,

@@ -1,6 +1,8 @@
 //! Per-frame motion stepping, delayed-motion wakes, loop visibility and layer paint order.
 use super::*;
 
+mod cold;
+
 impl RuntimeCore {
     /// Effective reduced-motion flag from the last commit (seeded from
     /// [`Self::set_system_reduced_motion`] and optionally overridden by [`Cx::reduced_motion`]).
@@ -167,7 +169,7 @@ impl RuntimeCore {
         self.step_scroll_by(step as f32, true);
     }
 
-    fn finish_live_size_in_motion(
+    pub(super) fn finish_live_size_in_motion(
         &mut self,
         app: &mut dyn AppDriver,
         res: commit::live_size::LiveSizeResult,
@@ -252,10 +254,7 @@ impl RuntimeCore {
             self.motion.note_loop_clock_step(self.clock, self.t);
         }
         if self.scene.tracing() {
-            for node in &self.tree.nodes {
-                self.scene.trace_name(node.id, node.trace_name);
-                self.scene.trace_namespace(node.id, node.trace_namespace);
-            }
+            self.trace_scene_nodes_cold();
         }
         self.motion.step_loops_into_scene(
             &self.tree.nodes,
@@ -307,25 +306,10 @@ impl RuntimeCore {
             .prune_landed_flights(&self.scene, self.tracing());
         gate_flipped |= prune_flipped;
         if pruned {
-            self.update_layer_paint_order();
-            if self
-                .tree
-                .fresh_input_indices()
-                .is_none_or(|ix| !ix.modal_nodes.is_empty())
-            {
-                self.refresh_modal_index();
-            }
+            self.handle_pruned_flights_cold();
         }
         if gate_flipped {
-            let took = self.take_live_wake();
-            if self.latch_live(took) {
-                sources |= AnimSource::LIVE;
-                animating = true;
-                waits = None;
-            }
-            let gate_size = self.apply_live_sizes(app);
-            self.finish_live_size_in_motion(app, gate_size, &mut animating, &mut sources);
-            self.scene.present();
+            self.handle_gate_flipped_cold(app, &mut animating, &mut sources, &mut waits);
         }
         let mut source = |on: bool, bit: u16| {
             if on {
@@ -341,9 +325,7 @@ impl RuntimeCore {
             && !self.commit.virtuals.is_empty()
             && self.virtual_viewport_uncovered()
         {
-            self.commit_virtual_scroll(app, &Tx::default());
-            self.scene.present();
-            self.commit.sync_scene_gauge(&self.scene);
+            self.commit_uncovered_virtual_scroll_cold(app);
         }
         let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
@@ -405,30 +387,13 @@ impl RuntimeCore {
             && !wrapped_text
             && shadow_landed.is_empty();
         let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
-        if self.tree.has_cache
-            && self.paint.node_caches.iter().any(|(id, c)| {
-                c.awaiting_elision
-                    && self.text.atlas.resident_caches.get(&id.0) == Some(&c.signature)
-            })
-        {
-            self.paint.fast.clear_idle_stamp();
+        if self.tree.has_cache && !self.paint.node_caches.is_empty() {
+            self.invalidate_resident_cache_idle_cold();
         }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
             self.try_skip_idle_build(motion_clean)
         {
-            self.motion.set_non_text_fill_animating(animating);
-            let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
-                .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
-                .flatten();
-            let scroll_hold_wake = [hold_wake, phased_hold_wake, chrome_hold_wake]
-                .into_iter()
-                .flatten()
-                .min_by(f64::total_cmp);
-            if scroll_hold_wake.is_some() {
-                self.wake_for_scroll_hold(scroll_hold_wake);
-            }
-            self.commit.sync_scene_gauge(&self.scene);
-            return animating;
+            return self.handle_idle_build_skip_wakes_cold(animating, hold_wake, chrome_hold_wake);
         }
         let scroll_moved = scroll_anim || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
@@ -439,30 +404,11 @@ impl RuntimeCore {
         let mut build_anim = self.build();
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         let mut chrome_projected = false;
-        for _ in 0..3 {
-            if !self.follow_keeps() {
-                break;
-            }
-            if self.project_kept_chrome(instant_scroll) {
-                chrome_projected = true;
-                self.sync_scroll_updates(
-                    app,
-                    completions_queued,
-                    &mut sources,
-                    &mut waits,
-                    &mut animating,
-                );
-                self.paint
-                    .record_moved(self.scene.paint_changed().iter().copied());
-            }
-            // Preserve `PaintKeep` reuse across same-frame scroll compensation when the frame was
-            // not forced fresh (`off_once`) and the prior pass did not mutate interaction tracks or
-            // land unseen virtual entrances. Without advancing `keep.frame`, `keep_begin` sees
-            // `second == true` and drops `PaintKeep` (`k.on = false`), forcing a full-tree repaint.
-            if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
-                self.paint.advance_keep_frame();
-            }
-            build_anim |= self.build();
+        if !self.scroll.requests.is_empty() {
+            self.follow_keeps_repaint_loop_cold(
+                app, instant_scroll, forced_off, completions_queued,
+                &mut sources, &mut waits, &mut animating, &mut build_anim, &mut chrome_projected,
+            );
         }
         self.clear_finished_shut_holds();
         self.finish_keeps();
@@ -472,24 +418,10 @@ impl RuntimeCore {
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {
-            if self.tell_scroll_offsets(instant_scroll) {
-                chrome_projected = true;
-                self.sync_scroll_updates(
-                    app,
-                    completions_queued,
-                    &mut sources,
-                    &mut waits,
-                    &mut animating,
-                );
-                self.paint
-                    .record_moved(self.scene.paint_changed().iter().copied());
-            }
-            if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
-                self.paint.advance_keep_frame();
-            }
-            let repaint_anim = self.build();
-            build_anim |= repaint_anim;
-            post_anim |= repaint_anim;
+            self.edge_scroll_repaint_cold(
+                app, instant_scroll, forced_off, completions_queued,
+                &mut sources, &mut waits, &mut animating, &mut build_anim, &mut post_anim, &mut chrome_projected,
+            );
         }
         post_anim |= edge.queued;
         post_anim |= self.laid_drag_edge_scroll();
@@ -570,40 +502,20 @@ impl RuntimeCore {
         if !animating && !self.paint.is_snapshot() && raster_check::on() {
             self.check_resting_raster();
         }
-        if let Some(at) = waits {
-            self.wake_for_motion(at);
-        }
-        if !animating && let Some(at) = self.slack_hold_wake_at() {
-            self.wake_for_motion(at);
-        }
-        if reveals && self.reveal_fps() > 0.0 {
-            if animating {
-                sources |= AnimSource::REVEAL;
-            } else {
-                self.wake_for_motion(
-                    self.t + (1.0 / f64::from(self.reveal_fps())) * f64::from(self.time_scale),
-                );
-            }
-        }
-        if let Some(at) = self.paint.icon_anim_wake() {
-            self.wake_for_icon_anim(at);
-        }
-        // An instant scroll's hold draws nothing until it ends: wake for the one frame that
-        // resolves hover then, taken from the state each frame so a re-arm moves it on.
-        let chrome_hold_wake = if !told_scroll && !chrome_projected {
-            chrome_hold_wake
-        } else {
-            self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock))
-        };
-        let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
-            .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
-            .flatten();
-        let scroll_hold_wake = [hold_wake, phased_hold_wake, chrome_hold_wake]
-            .into_iter()
-            .flatten()
-            .min_by(f64::total_cmp);
-        if scroll_hold_wake.is_some() {
-            self.wake_for_scroll_hold(scroll_hold_wake);
+        if waits.is_some()
+            || (!animating && !self.scroll.scrolls.is_empty())
+            || (reveals && self.reveal_fps() > 0.0)
+            || self.paint.icon_anim_wake().is_some()
+            || hold_wake.is_some()
+            || chrome_hold_wake.is_some()
+            || told_scroll
+            || chrome_projected
+            || (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
+        {
+            self.finish_motion_wakes_cold(
+                waits, animating, reveals, told_scroll, chrome_projected,
+                hold_wake, chrome_hold_wake, &mut sources,
+            );
         }
         self.note_atlas_miss_recovery();
         self.images.end_frame();
@@ -735,7 +647,7 @@ impl RuntimeCore {
     /// Subtree (preorder) paint order, then each flying element's subtree on top. A sticky
     /// element paints after its normal siblings (and before overlay siblings), so it covers the
     /// rows it's stuck over.
-    #[inline]
+    #[inline(never)]
     pub(in crate::runtime) fn update_layer_paint_order(&mut self) {
         let Self {
             paint,

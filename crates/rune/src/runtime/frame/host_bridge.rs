@@ -53,6 +53,8 @@ impl window_requests::HostState {
 }
 
 impl RuntimeCore {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn open_urls(&mut self, links: Vec<crate::open_url::Link>) {
         if crate::compose::offscreen_dialogs_suppressed() {
             if !links.is_empty() {
@@ -74,6 +76,8 @@ impl RuntimeCore {
 
     /// `open_urls` with the opener as a seam, for tests: each `Tx::open_url_then` callback is
     /// queued with its link's result.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn open_urls_with(
         &mut self,
         links: Vec<crate::open_url::Link>,
@@ -99,6 +103,8 @@ impl RuntimeCore {
     /// Applies queued `Tx::push_url` / `Tx::replace_url` requests: mutates browser history on
     /// live `wasm32` pages, resolves and records them in headless runs, and no-ops on live native
     /// windows or offscreen renders.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn apply_history_urls(&mut self, requests: Vec<crate::open_url::HistoryRequest>) {
         if crate::compose::offscreen_dialogs_suppressed() {
             return;

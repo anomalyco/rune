@@ -7,6 +7,7 @@ impl timer_wake::FrameState {
     /// Latches live text and bindings on nodes `live` (`NodeLists::live`) of `nodes`.
     /// Only `nodes[..present_len]` are mounted in `taffy`; retired exiting nodes at
     /// `i >= present_len` keep updating their text in place without touching `taffy`.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn latch_live(
         &mut self,

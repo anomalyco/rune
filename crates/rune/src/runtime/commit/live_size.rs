@@ -90,6 +90,8 @@ impl RuntimeCore {
 
     /// Reads active `P_LIVE_W` / `P_LIVE_H` smoothed spring values after `Scene::frame()` ticks
     /// and applies any changed dimensions in place.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn apply_animated_live_sizes(&mut self, app: &dyn ViewDriver) -> LiveSizeResult {
         if !self.frame.live_size_springs {
             return LiveSizeResult::default();

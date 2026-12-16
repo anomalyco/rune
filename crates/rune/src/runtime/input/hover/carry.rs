@@ -139,9 +139,21 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn land_carried_interaction(&mut self) {
         if self.tree.built_matches() {
-            self.pointer.hover_hold.carried.clear();
+            if self.pointer.hover_hold.carried.ready
+                || !self.pointer.hover_hold.carried.flips.is_empty()
+                || self.pointer.hover_hold.carried.secondary_check.is_some()
+                || self.pointer.hover_hold.carried.tint_check.is_some()
+            {
+                self.pointer.hover_hold.carried.clear();
+            }
             return;
         }
+        self.land_carried_interaction_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn land_carried_interaction_cold(&mut self) {
         if self.pointer.hover_hold.carried.ready {
             self.pointer.hover_hold.carried.ready = false;
             let mut carried = std::mem::take(&mut self.pointer.hover_hold.carried.flips);

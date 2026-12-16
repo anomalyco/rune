@@ -504,9 +504,12 @@ impl RuntimeCore {
     /// end of paint in O(N) time.
     #[inline]
     pub(in crate::runtime::paint) fn prune_versioned_shape_slots(&mut self) {
-        if self.paint.fast.shape_slots.is_empty() && self.paint.fast.painted_revs.is_empty() {
-            return;
-        }
+        if self.paint.fast.shape_slots.is_empty() && self.paint.fast.painted_revs.is_empty() { return; }
+        self.prune_versioned_shape_slots_cold();
+    }
+    #[cold]
+    #[inline(never)]
+    fn prune_versioned_shape_slots_cold(&mut self) {
         if !self.tree.has_versioned_shapes() {
             self.paint.fast.shape_slots.clear();
             self.paint.fast.painted_revs.clear();

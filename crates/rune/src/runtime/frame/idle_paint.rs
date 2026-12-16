@@ -253,13 +253,20 @@ impl RuntimeCore {
     /// Attempts to skip [`RuntimeCore::build`] during a quiet resting frame (zero-patch idle
     /// skip, content-only same-size `Pixels` refresh, active/passive versioned-shape splice, or
     /// in-place patching of `loop_step`-compatible loops and animated SVG icons).
+    #[inline]
     pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> IdleBuildSkip {
         self.paint.fast.last_idle_quiet_skip = false;
+        if !motion_clean || self.paint.fast.idle_stamp.is_none() || !self.frame.queue.is_empty() {
+            return IdleBuildSkip::Rebuild;
+        }
+        self.try_skip_idle_build_active()
+    }
+
+    #[inline(never)]
+    fn try_skip_idle_build_active(&mut self) -> IdleBuildSkip {
         let headless = self.paint.fast.headless_step;
         if self.paint.fast.has_snapshot_recorder()
             || (!headless && self.paint.fast.headless_geom_only)
-            || !motion_clean
-            || !self.frame.queue.is_empty()
         {
             return IdleBuildSkip::Rebuild;
         }

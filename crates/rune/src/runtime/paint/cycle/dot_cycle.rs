@@ -480,6 +480,8 @@ impl RuntimeCore {
     /// Paints an element's [`crate::DotCycle`] either as a macOS Core Animation candidate (0 GPU
     /// dot instances, 0 wakes) or directly as GPU `KIND_RECT` dot instances with `CyclePaint` and
     /// `PaintKeep` tracking.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint) fn paint_dot_cycle(&mut self, p: DotCyclePaint<'_>) {
         let Some(spec) = self.tree.nodes[p.i].vis.cold.get().and_then(|c| c.dot_cycle.as_deref()).copied() else { return };
         if !(spec.view.is_finite() && spec.view > 0.0 && p.w > 0.0 && p.h > 0.0 && spec.color.a > 0.0) { return; }
@@ -684,11 +686,18 @@ impl RuntimeCore {
 
     /// Resolves pending macOS Core Animation dot-cycle candidates after all normal nodes, modals,
     /// popups, sticky headers, tooltips, and drag previews have emitted their instances.
+    #[inline]
     pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
         }
         if self.paint.ca_dot_candidates.is_empty() { return; }
+        self.resolve_ca_dot_cycles_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_ca_dot_cycles_cold(&mut self) {
         let candidates = std::mem::take(&mut self.paint.ca_dot_candidates);
         let retained_active = self.paint.has_active_retained_layers();
         let retained_busy = self.paint.has_busy_retained_layers();

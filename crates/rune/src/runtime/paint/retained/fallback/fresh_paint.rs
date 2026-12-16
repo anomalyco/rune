@@ -175,6 +175,8 @@ impl RuntimeCore {
     /// Bakes a falling-back retained layer's live pose directly into `pinh`/`pcold_buf` via
     /// `RigidGlide` before painting node `i` when retained slice replay cannot safely round or
     /// translate an integer-snapped slice (atlas masks, shapes, or active `pixel_snap.easing()`).
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint) fn maybe_prepare_retained_fallback_paint(
         &mut self,
         i: usize,

@@ -532,6 +532,8 @@ impl RuntimeCore {
         any_loop
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn prune_exited(&mut self) {
         let _apply_time = (!self.tree.nodes.is_empty())
             .then(|| crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply));

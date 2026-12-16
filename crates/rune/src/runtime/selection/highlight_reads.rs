@@ -459,6 +459,8 @@ impl RuntimeCore {
     /// Resolves and delivers batched post-layout highlight reads queued on `tx` after the current
     /// frame's commit, layout, and scroll pass. Mutations and requests made by callbacks take
     /// effect on the next frame.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn run_post_layout_highlight_reads(
         &mut self,
         app: &mut dyn AppDriver,

@@ -95,8 +95,8 @@ impl RuntimeCore {
 
     /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes. Leaves all three
     /// vectors empty (`len == 0`, never allocating until a `GrowthSpec` stack is active).
+    #[inline]
     pub(in crate::runtime) fn place_growth_rows(&mut self) {
-        let n_nodes = self.tree.nodes.len();
         self.paint.row_dy.clear();
         self.paint.row_h.clear();
         self.paint.row_mask.clear();
@@ -105,6 +105,20 @@ impl RuntimeCore {
         self.paint.row_dy_exact.clear();
         self.paint.clear_row_lifts();
         self.motion.has_active_growth = false;
+        if self.motion.stacks.is_empty()
+            && self.scroll.fold_sections.is_empty()
+            && self.motion.fold_headers.is_empty()
+            && self.motion.ride_dy.is_empty()
+        {
+            return;
+        }
+        self.place_growth_rows_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn place_growth_rows_cold(&mut self) {
+        let n_nodes = self.tree.nodes.len();
         if self.motion.stacks.is_empty() {
             if !self.scroll.fold_sections.is_empty() {
                 self.scroll.fold_sections.retain(|(row, section), _| {

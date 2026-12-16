@@ -147,6 +147,8 @@ impl RuntimeCore {
 
     /// Updates animated SVG wake/activity flags for `ic` on node `i` during `frame_snapshot`
     /// without rasterizing into the glyph atlas.
+    #[cold]
+    #[inline(never)]
     pub(super) fn observe_headless_animated_icon(
         &mut self,
         i: usize,
@@ -176,6 +178,8 @@ impl RuntimeCore {
         );
     }
 
+    #[cold]
+    #[inline(never)]
     fn observe_headless_node_icon(
         &mut self,
         i: usize,
@@ -237,6 +241,8 @@ impl RuntimeCore {
     /// dot-cycle, and animated-SVG wake flags with zero GPU `Instance`s, zero `SnapshotFrame`
     /// commands, and zero glyph/image atlas rasterization (reusing scratch buffers rather than
     /// building GPU material/web-image/snapshot command lists).
+    #[cold]
+    #[inline(never)]
     pub(super) fn headless_step_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
         let primitives::NodePaint {
             i, s, now, pinh, pcold_buf, r, r_exact, shape: (snaps, _, _),

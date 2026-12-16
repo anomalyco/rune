@@ -25,6 +25,15 @@ pub(in crate::runtime) struct EndOfFrameRequests {
 
 impl EndOfFrameRequests {
     #[inline]
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        self.open_urls.is_empty()
+            && self.open_paths.is_empty()
+            && self.open_with_paths.is_empty()
+            && self.look_ups.is_empty()
+            && self.haptics.is_empty()
+    }
+
+    #[inline]
     pub(in crate::runtime) fn take_from(tx: &mut Tx) -> Self {
         let Some(cold) = tx.cold.as_deref_mut() else {
             return Self::default();
@@ -491,6 +500,7 @@ impl RuntimeCore {
     }
 
     /// Brackets `FrameStage::Poll` around the initial app `poll()` pass.
+    #[inline(never)]
     pub(super) fn poll_frame_staged(
         &mut self,
         app: &mut dyn AppDriver,
@@ -505,6 +515,8 @@ impl RuntimeCore {
     }
 
     /// Brackets `FrameStage::Poll` around the playground `poll()` pass.
+    #[cold]
+    #[inline(never)]
     pub(super) fn poll_playground_staged(
         &mut self,
         app: &mut dyn AppDriver,
@@ -527,6 +539,7 @@ impl RuntimeCore {
     }
 
     /// Brackets `FrameStage::Poll` around follow-up app `poll()` rounds when a follow-up poll is due.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn poll_follow_ups_staged(
         &mut self,
@@ -603,8 +616,31 @@ impl RuntimeCore {
     /// returned: ends pointer capture/hover without re-entrancy and delivers the cancelled
     /// `Phase::Up` drag and hover-leave actions in this same frame. Returns whether a held
     /// drag was cancelled.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn flush_cancel_pointer(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+        handler_ran: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) -> bool {
+        if tx.cold().is_none_or(|c| !c.cancel_pointer && c.handoff_drag_out.is_none()) {
+            return false;
+        }
+        self.flush_cancel_pointer_cold(
+            app, tx, ran, ran_shared, why, handler_ran,
+            #[cfg(debug_assertions)] ran_other,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn flush_cancel_pointer_cold(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &mut Tx,
@@ -670,6 +706,8 @@ impl RuntimeCore {
     /// Lands a host settle for the tree as it stands before this frame's input, then lets the
     /// input's own commit animate what it changes. `apply` clears the settle latch as this
     /// commit applies it: the settle is spent here, so nothing is deferred or dropped.
+    #[cold]
+    #[inline(never)]
     fn settle_before_input(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, why: &mut u16) {
         let deferred = EndOfFrameRequests::take_from(tx);
         self.latch_requests(app, tx);
@@ -731,3 +769,7 @@ impl RuntimeCore {
         !self.tree.aspect_snap.is_empty()
     }
 }
+
+#[cfg(test)]
+#[path = "frame/cold_outline_guard_tests.rs"]
+mod cold_outline_guard_tests;

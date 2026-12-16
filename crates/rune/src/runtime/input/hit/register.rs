@@ -2,7 +2,48 @@
 use super::*;
 
 impl RuntimeCore {
+    #[inline]
     pub(in crate::runtime) fn register_node_hits(
+        &mut self,
+        i: usize,
+        pinh_clip: [f32; 4],
+        (effective_opacity, visible): (f32, bool),
+        rect_pt: [f32; 4],
+        (press_k, press_xy, press_anchor, press_off): (f32, Option<[f32; 2]>, [f32; 2], [f32; 2]),
+    ) {
+        if !visible || effective_opacity <= 0.001 {
+            return;
+        }
+        let n = &self.tree.nodes[i];
+        let may_hit = n.vis_flags.hit()
+            || n.vis_flags.raise()
+            || n.handlers.get().is_some()
+            || n.input.is_some()
+            || n.scroll.is_some()
+            || n.above.is_some()
+            || n.sticky.is_some()
+            || n.is_portal_surface()
+            || n.role() == "textbox"
+            || n.window_drag() != crate::el::WindowDrag::None
+            || n.focus.get().is_some_and(|f| f.enabled)
+            || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
+            || n.cold.get().is_some_and(|c| c.help.is_some())
+            || self.is_selectable(i)
+            || self.is_line_widget_child(i)
+            || n.text().and_then(|t| t.cold.get()).is_some_and(|c| {
+                !c.links.is_empty()
+                    || c.on_hover_offset.is_some()
+                    || (self.tree.has_text_help && !c.helps.is_empty())
+                    || (self.tree.has_icon_help && !c.pills.is_empty())
+            });
+        if !may_hit {
+            return;
+        }
+        self.register_node_hits_active(i, pinh_clip, (effective_opacity, visible), rect_pt, (press_k, press_xy, press_anchor, press_off));
+    }
+
+    #[inline(never)]
+    fn register_node_hits_active(
         &mut self,
         i: usize,
         pinh_clip: [f32; 4],
