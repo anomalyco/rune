@@ -1,0 +1,1 @@
+- TextEdit: consolidated same-text pointer-drag anchor validation, step pruning, and selection extension into a single `matches_live` check per drag move (avoiding three full-text hashes per move on large non-secure fields; follow-up to #8692).

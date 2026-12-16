@@ -149,6 +149,16 @@ impl TextEdit {
     #[doc(hidden)]
     pub fn extend_drag_anchor(&mut self, _id: u64, _at: (usize, usize), _affinity: Affinity, _node_is_secure: bool) {}
     #[doc(hidden)]
+    pub fn step_drag_anchor(
+        &mut self,
+        _id: u64,
+        _drawn_rev: u64,
+        _node_is_secure: bool,
+        _resolve: impl FnOnce(&Self) -> Option<((usize, usize), Affinity)>,
+    ) -> bool {
+        false
+    }
+    #[doc(hidden)]
     pub fn prune_drag_amend_steps(&mut self, _id: u64, _drawn_rev: u64) {}
     #[doc(hidden)]
     pub fn map_amend_range_from(&self, _id: u64, _drawn_rev: u64, _range: (usize, usize)) -> Option<(usize, usize)> { None }

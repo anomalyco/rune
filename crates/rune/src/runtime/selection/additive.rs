@@ -156,11 +156,13 @@ impl RuntimeCore {
                 self.edit.clear_input_click();
                 return false;
             }
-            if !e.has_drag_anchor(gesture_id) {
+            if gesture_id == 0 {
+                e.clear_drag_anchor();
                 self.edit.drop_input_drag();
                 return false;
             }
             let Some(committed) = self.tree.nodes[i].input.as_deref() else {
+                e.clear_drag_anchor();
                 self.edit.drop_input_drag();
                 return false;
             };
@@ -172,20 +174,31 @@ impl RuntimeCore {
                 && drawn.is_revealed() == e.is_revealed();
             let before = e.carets();
             if same_text {
-                e.prune_drag_amend_steps(gesture_id, drawn_rev);
                 let mut e = super::click::EditOverrideGuard::new(e, overrides);
-                let Some(h) = super::field_lines::resolve_input_hit(
-                    &e,
-                    geometry.as_deref().zip(geom_point),
-                    layout.as_ref().zip(point),
-                    s,
-                    single,
-                ) else {
+                let mut hit = false;
+                let valid = e.step_drag_anchor(gesture_id, drawn_rev, node_is_secure, |e| {
+                    let h = super::field_lines::resolve_input_hit(
+                        e,
+                        geometry.as_deref().zip(geom_point),
+                        layout.as_ref().zip(point),
+                        s,
+                        single,
+                    )?;
+                    hit = true;
+                    Some((super::click::unit_at(e, h, unit), h.side))
+                });
+                if !valid {
+                    self.edit.drop_input_drag();
                     return false;
-                };
-                let at = super::click::unit_at(&e, h, unit);
-                e.extend_drag_anchor(gesture_id, at, h.side, node_is_secure);
+                }
+                if !hit {
+                    return false;
+                }
             } else if drawn.same_model(e) && drawn_rev != e.content_revision() {
+                if !e.has_drag_anchor(gesture_id) {
+                    self.edit.drop_input_drag();
+                    return false;
+                }
                 let Some(h) = super::field_lines::resolve_input_hit(
                     drawn,
                     geometry.as_deref().zip(geom_point),

@@ -595,3 +595,126 @@ fn drag_anchor_invalidation_security_and_snapshot_semantics() {
     sec.set_secure(false);
     assert!(sec.drag_anchor.0.is_none());
 }
+
+#[test]
+fn drag_anchor_step_validates_once_and_preserves_semantics() {
+    let mut e = TextEdit::new("a one two");
+    let rev0 = e.content_revision();
+    e.set_caret(2);
+    e.set_drag_anchor(7, (2, 2), None);
+    e.amend_text("abcdefg one two");
+    let rev1 = e.content_revision();
+    assert_eq!(e.drag_anchor.0.as_ref().unwrap().steps.len(), 1);
+
+    // Older drawn revision validates once, extends, and keeps recorded steps unpruned.
+    let (valid, checks) = count_matches_live(|| {
+        e.step_drag_anchor(7, rev0, false, |edit| {
+            assert_eq!(edit.text, "abcdefg one two");
+            Some(((12, 12), Affinity::Downstream))
+        })
+    });
+    assert!(valid);
+    assert_eq!(checks, 1);
+    assert_eq!((e.anchor, e.focus), (8, 12));
+    assert_eq!(e.selected(), "one ");
+    assert_eq!(e.drag_anchor.0.as_ref().unwrap().steps.len(), 1);
+
+    // Caught-up drawn revision with a missing hit validates once, prunes steps, and keeps both the
+    // selection and the anchor alive.
+    let (valid, checks) =
+        count_matches_live(|| e.step_drag_anchor(7, rev1, false, |_| None));
+    assert!(valid);
+    assert_eq!(checks, 1);
+    assert_eq!((e.anchor, e.focus), (8, 12));
+    assert!(e.drag_anchor.0.as_ref().unwrap().steps.is_empty());
+
+    // Caught-up step also clears overflow while reversing across the anchor.
+    for n in 0..=MAX_DRAG_AMEND_STEPS {
+        e.amend_text(format!("abcdefg one two!{n}"));
+    }
+    assert!(e.drag_anchor.0.as_ref().unwrap().steps_overflow);
+    let rev_ov = e.content_revision();
+    let (valid, checks) = count_matches_live(|| {
+        e.step_drag_anchor(7, rev_ov, false, |_| Some(((4, 4), Affinity::Downstream)))
+    });
+    assert!(valid);
+    assert_eq!(checks, 1);
+    assert!(!e.drag_anchor.0.as_ref().unwrap().steps_overflow);
+    assert!(e.drag_anchor.0.as_ref().unwrap().steps.is_empty());
+    assert_eq!((e.anchor, e.focus), (8, 4));
+
+    // Equal-length direct mutation cancels on the single live check without calling `resolve`.
+    let mut raw = TextEdit::new("abc");
+    raw.set_caret(1);
+    raw.set_drag_anchor(5, (1, 1), None);
+    let raw_rev = raw.content_revision();
+    raw.text = "xyz".into();
+    let mut resolved = false;
+    let (valid, checks) = count_matches_live(|| {
+        raw.step_drag_anchor(5, raw_rev, false, |_| {
+            resolved = true;
+            Some(((3, 3), Affinity::Downstream))
+        })
+    });
+    assert!(!valid);
+    assert_eq!(checks, 1);
+    assert!(!resolved);
+    assert!(raw.drag_anchor.0.is_none());
+    assert_eq!((raw.anchor, raw.focus), (1, 1));
+
+    // Mismatched id, zero id, and absent anchor skip `matches_live` and `resolve`.
+    let mut z = TextEdit::new("abc");
+    let z_rev = z.content_revision();
+    z.set_drag_anchor(5, (1, 1), None);
+    let (valid, checks) = count_matches_live(|| {
+        z.step_drag_anchor(6, z_rev, false, |_| panic!("must not resolve mismatched id"))
+    });
+    assert!(!valid);
+    assert_eq!(checks, 0);
+    assert!(z.drag_anchor.0.is_none());
+
+    z.set_drag_anchor(5, (1, 1), None);
+    let (valid, checks) = count_matches_live(|| {
+        z.step_drag_anchor(0, z_rev, false, |_| panic!("must not resolve zero id"))
+    });
+    assert!(!valid);
+    assert_eq!(checks, 0);
+    assert!(z.drag_anchor.0.is_none());
+
+    let (valid, checks) = count_matches_live(|| {
+        z.step_drag_anchor(5, z_rev, false, |_| panic!("must not resolve absent anchor"))
+    });
+    assert!(!valid);
+    assert_eq!(checks, 0);
+
+    // Matches `extend_drag_anchor` for additive multi-caret extension and `node_is_secure`.
+    let mut expected = TextEdit::new("one two three four");
+    expected.set_caret(2);
+    let base = expected.snapshot_carets();
+    expected.set_primary_with_saved_carets(14, 14, Affinity::Downstream, &base);
+    expected.set_drag_anchor(3, (14, 14), Some(base));
+    let mut actual = expected.clone();
+    let rev = actual.content_revision();
+    for (at, node_is_secure) in [((0, 0), false), ((8, 8), false), ((8, 8), true)] {
+        expected.extend_drag_anchor(3, at, Affinity::Upstream, node_is_secure);
+        let (valid, checks) = count_matches_live(|| {
+            actual.step_drag_anchor(3, rev, node_is_secure, |_| Some((at, Affinity::Upstream)))
+        });
+        assert!(valid);
+        assert_eq!(checks, 1);
+        assert_eq!(actual.carets(), expected.carets());
+    }
+
+    // Secure fields validate once without storing a plaintext hash.
+    let mut sec = TextEdit::new("secret");
+    sec.set_secure(true);
+    sec.set_drag_anchor(4, (2, 2), None);
+    let sec_rev = sec.content_revision();
+    let (valid, checks) = count_matches_live(|| {
+        sec.step_drag_anchor(4, sec_rev, false, |_| Some(((5, 5), Affinity::Downstream)))
+    });
+    assert!(valid);
+    assert_eq!(checks, 1);
+    assert_eq!((sec.anchor, sec.focus), (2, 5));
+    assert!(sec.drag_anchor.0.as_ref().unwrap().text_hash.is_none());
+}
