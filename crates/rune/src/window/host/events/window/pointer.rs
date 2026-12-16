@@ -44,16 +44,6 @@ pub(super) const fn should_sync_cursor_after_mouse_button(
     !(immediate_dispatched && was_shown)
 }
 
-/// Cancels an active touch contact before cancelling pointer capture when an OS window drag or
-/// resize takes over the grab, so `RuntimeCore::touching()` cannot stay stuck `true` and suppress
-/// subsequent mouse input.
-pub(super) fn cancel_touch_for_os_grab(app: &mut dyn WindowApp, touch: winit::event::Touch) {
-    let mut cancel = touch;
-    cancel.phase = winit::event::TouchPhase::Cancelled;
-    app.touch(&cancel);
-    app.rt_mut().cancel_pointer();
-}
-
 #[inline]
 fn drain_wayland_serial(wayland: bool, window: &Window) {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -165,8 +155,9 @@ impl Host {
         let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         // Deferred mouse drags on Linux cross the drag threshold during motion while the
         // original press serial is still current on Wayland.
-        if let Some(action) = app.rt_mut().take_titlebar_action() {
-            l.run_titlebar_action(app.rt_mut(), action);
+        if let Some(action) = app.rt_mut().take_titlebar_action()
+            && l.run_titlebar_action(app.rt_mut(), action)
+        {
             finish_host_titlebar_action(app, action);
         }
         // AppKit needs the drag session started inside this mouse-dragged event.
@@ -250,23 +241,16 @@ impl Host {
         );
         app.touch(&touch);
         let mut os_grab = false;
-        if let Some(action) = app.rt_mut().take_titlebar_action() {
-            l.run_titlebar_action(app.rt_mut(), action);
-            if action == crate::runtime::TitlebarAction::Drag {
-                cancel_touch_for_os_grab(app, touch);
-                os_grab = true;
-            }
-            finish_host_titlebar_action(app, action);
+        if let Some(action) = app.rt_mut().take_titlebar_action()
+            && l.run_titlebar_action(app.rt_mut(), action)
+        {
+            os_grab = finish_host_titlebar_action(app, action);
         }
         if let Some(edge) = app.rt_mut().take_resize_action()
             && l.drag_resize_window(edge)
         {
-            if os_grab {
-                app.rt_mut().cancel_pointer();
-            } else {
-                cancel_touch_for_os_grab(app, touch);
-                os_grab = true;
-            }
+            cancel_os_grab_pointer(app);
+            os_grab = true;
         }
         if os_grab {
             let focused = l.window.has_focus();
@@ -354,14 +338,15 @@ impl Host {
                                 crate::marks::input_handled(false);
                                 app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(map_mods(self.mods)));
                                 // AppKit needs the drag started inside this mouse-down.
-                                if let Some(action) = app.rt_mut().take_titlebar_action() {
-                                    l.run_titlebar_action(app.rt_mut(), action);
+                                if let Some(action) = app.rt_mut().take_titlebar_action()
+                                    && l.run_titlebar_action(app.rt_mut(), action)
+                                {
                                     finish_host_titlebar_action(app, action);
                                 }
                                 if let Some(edge) = app.rt_mut().take_resize_action()
                                     && l.drag_resize_window(edge)
                                 {
-                                    app.rt_mut().cancel_pointer();
+                                    cancel_os_grab_pointer(app);
                                 }
                             }
                             (ElementState::Released, false) => app.pointer_up(x, y),

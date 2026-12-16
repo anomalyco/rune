@@ -462,11 +462,12 @@ impl Host {
             #[cfg(target_os = "windows")] { crate::platform::win32::apply_window_styles(&w.window, &self.windows_window); self.reapply_win32_opacity(); }
             self.placement_watch.mark_dirty();
         }
-        if let Some(menu) = self.app.rt_mut().take_window_menu() && native_dialogs && let Some(w) = self.shown_win() {
+        if let Some(menu) = self.app.rt_mut().take_window_menu() && native_dialogs && self.life.shown() && let Some(w) = &mut self.win {
             let rt = self.app.rt();
             let at = (menu == crate::runtime::WindowMenu::Pointer)
                 .then(|| rt.pointer().map(|(x, y)| (x * rt.zoom(), y * rt.zoom()))).flatten();
             chrome::window_menu(&w.window, menu, at);
+            super::events::finish_os_grab(&mut *self.app, w);
         }
         // A new `Cx::set_titlebar` or `Cx::titlebar_height` resizes the caption buttons and the band
         // the frame hit-tests, and moves the traffic lights.
