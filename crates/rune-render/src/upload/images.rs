@@ -12,6 +12,7 @@ impl Renderer {
     /// Uploads changed rectangles and adopts off-thread GPU textures for the runtime's image atlas
     /// in O(changed) time (independent of the total number of tracked images, #6505), then
     /// releases any retained CPU `ImagePage::data` shadow buffers.
+    #[inline]
     pub fn upload_images(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas) {
         self.upload_images_inner(device, queue, images, false);
     }
@@ -19,10 +20,12 @@ impl Renderer {
     /// Like [`Self::upload_images`], but keeps CPU `ImagePage::data` buffers while a CPU painter
     /// still shares the atlas (e.g. during Windows CPU-to-GPU handover before commit).
     #[cfg(target_os = "windows")]
+    #[inline]
     pub fn upload_images_retaining_cpu(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas) {
         self.upload_images_inner(device, queue, images, true);
     }
 
+    #[inline]
     fn upload_images_inner(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
         super::hooks::upload_images_dispatch(self, device, queue, images, retain_cpu);
     }
@@ -411,6 +414,16 @@ impl Renderer {
     /// its floor. Returns whether any texture was held. The next `upload_images` recreates
     /// textures/bind groups for pages still present in `ImageAtlas`.
     pub fn clear_images(&mut self) -> bool {
+        if !rune_core::render_used::image_used() {
+            let shrunk = self.reset_drawn_frame_buffers_for_give_back();
+            #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+            if shrunk {
+                self.report_pools();
+            }
+            #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
+            let _ = shrunk;
+            return false;
+        }
         let had = self.images.iter().any(Option::is_some);
         let shrunk = self.reset_drawn_frame_buffers_for_give_back();
         let had_slots = !self.images.is_empty()
@@ -447,15 +460,17 @@ impl Renderer {
     /// instance buffer (4x hysteresis). Releases layer image bind groups only for dropped slots so
     /// unaffected targets stay bound and no freed texture is held. Returns whether any GPU image
     /// texture was dropped.
+    #[inline]
     pub fn prune_images(&mut self, images: &ImageAtlas) -> bool {
         // Trim quiet CPU compact-glyph delta shadows independently of live GPU device availability.
         self.trim_compact_glyph_cpu_shadow(Some(rune_core::time::now()));
         let used_bytes = u64::from(self.count).saturating_mul(std::mem::size_of::<Instance>() as u64);
         let shrunk = self.shrink_instance_buffer_if_oversized(used_bytes);
-        if self.images.is_empty()
-            && self.uploads.block_images.page_rings.is_empty()
-            && self.uploads.block_images.textures.is_empty()
-            && self.uploads.block_images.standalone_textures.is_empty()
+        if !rune_core::render_used::image_used()
+            || (self.images.is_empty()
+                && self.uploads.block_images.page_rings.is_empty()
+                && self.uploads.block_images.textures.is_empty()
+                && self.uploads.block_images.standalone_textures.is_empty())
         {
             #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
             if shrunk { self.report_pools(); }

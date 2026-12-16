@@ -68,10 +68,38 @@ pub(crate) struct BlockImageHooks {
 
 static IMAGE_UPLOAD_HOOK: OnceLock<ImageUploadHooks> = OnceLock::new();
 static BLOCK_IMAGE_HOOK: OnceLock<BlockImageHooks> = OnceLock::new();
+#[cfg(not(any(test, feature = "test-hooks")))]
+static MINIMAL_IMAGE_UPLOAD_HOOK: OnceLock<ImageUploadHooks> = OnceLock::new();
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[cold]
+#[inline(never)]
+fn register_minimal_image_upload_cold() {
+    MINIMAL_IMAGE_UPLOAD_HOOK
+        .set(ImageUploadHooks {
+            upload_images_inner: upload_images_minimal,
+            prune_images_pages: prune_images_minimal,
+        })
+        .ok();
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+fn minimal_image_upload() -> Option<&'static ImageUploadHooks> {
+    if let Some(h) = MINIMAL_IMAGE_UPLOAD_HOOK.get() {
+        return Some(h);
+    }
+    if rune_core::render_used::image_used() {
+        register_minimal_image_upload_cold();
+        return MINIMAL_IMAGE_UPLOAD_HOOK.get();
+    }
+    None
+}
 
 /// Registers the full GPU image-atlas upload and pruning hooks once on first image-element use.
 #[inline]
 pub fn register_image_upload() {
+    rune_core::render_used::mark_image_upload();
     if IMAGE_UPLOAD_HOOK.get().is_some() {
         return;
     }
@@ -116,7 +144,7 @@ pub(crate) fn image_upload() -> Option<&'static ImageUploadHooks> {
     if let Some(h) = IMAGE_UPLOAD_HOOK.get() {
         return Some(h);
     }
-    if rune_core::render_used::block_image_used() {
+    if rune_core::render_used::block_image_used() || rune_core::render_used::image_upload_used() {
         register_image_upload_cold();
         return IMAGE_UPLOAD_HOOK.get();
     }
@@ -138,11 +166,16 @@ pub(crate) fn block_image() -> Option<&'static BlockImageHooks> {
 #[cold]
 #[inline(never)]
 fn register_block_image_from_latch_cold() {
-    register_block_image();
+    if IMAGE_UPLOAD_HOOK.get().is_none() {
+        register_image_upload_cold();
+    }
+    if BLOCK_IMAGE_HOOK.get().is_none() {
+        register_block_image_cold();
+    }
 }
 
 /// Test-only inspection of whether `IMAGE_UPLOAD_HOOK` has been registered (including via the
-/// `rune_core::render_used::block_image_used` latch).
+/// `rune_core::render_used::{block_image_used, image_upload_used}` latches).
 #[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 pub fn image_upload_registered() -> bool {
@@ -158,8 +191,10 @@ pub fn block_image_registered() -> bool {
 }
 
 /// Routes `Renderer::upload_images_inner`: fast-exits when both atlas and renderer hold zero
-/// image pages; otherwise runs `IMAGE_UPLOAD_HOOK` (or the lightweight plain-RGBA shelf fallback
-/// for color emoji / gradient text / color icons in apps without image-bearing elements).
+/// image pages (or before `image_used()` is latched); otherwise runs `IMAGE_UPLOAD_HOOK` (or the
+/// lazily hooked plain-RGBA shelf fallback for color emoji / gradient text / color icons in apps
+/// without image-bearing elements).
+#[inline]
 pub(super) fn upload_images_dispatch(
     renderer: &mut Renderer,
     device: &rune_gpu::Device,
@@ -171,6 +206,24 @@ pub(super) fn upload_images_dispatch(
         (h.upload_images_inner)(renderer, device, queue, images, retain_cpu);
         return;
     }
+    if !rune_core::render_used::image_used() {
+        if !(retain_cpu || renderer.uploads.retain_cpu_for_handover) {
+            images.release_cpu_pages();
+        }
+        return renderer.refresh_layer_bindings(device);
+    }
+    upload_images_unhooked_cold(renderer, device, queue, images, retain_cpu);
+}
+
+#[cold]
+#[inline(never)]
+fn upload_images_unhooked_cold(
+    renderer: &mut Renderer,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    images: &mut ImageAtlas,
+    retain_cpu: bool,
+) {
     if images.pages.is_empty() && renderer.images.is_empty() {
         let mut scratch = std::mem::take(&mut renderer.uploads.block_images.dirty_scratch);
         images.take_dirty_pages(&mut scratch);
@@ -188,12 +241,13 @@ pub(super) fn upload_images_dispatch(
         }
     }
     #[cfg(not(any(test, feature = "test-hooks")))]
-    {
-        upload_images_minimal(renderer, device, queue, images, retain_cpu);
+    if let Some(h) = minimal_image_upload() {
+        (h.upload_images_inner)(renderer, device, queue, images, retain_cpu);
     }
 }
 
 /// Routes `Renderer::prune_images` page cleanup once `renderer.images` is non-empty.
+#[inline]
 pub(super) fn prune_images_dispatch(
     renderer: &mut Renderer,
     images: &ImageAtlas,
@@ -212,7 +266,7 @@ pub(super) fn prune_images_dispatch(
     }
     #[cfg(not(any(test, feature = "test-hooks")))]
     {
-        prune_images_minimal(renderer, images, shrunk)
+        minimal_image_upload().is_some_and(|h| (h.prune_images_pages)(renderer, images, shrunk))
     }
 }
 

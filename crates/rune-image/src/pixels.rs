@@ -254,13 +254,14 @@ impl FrameInner {
 
 impl Drop for FrameInner {
     fn drop(&mut self) {
-        if crate::residency::gpu_budget_active() {
+        if rune_core::render_used::image_used() && crate::residency::gpu_budget_active() {
             crate::residency::on_source_dropped(self.source_id);
         }
     }
 }
 
 fn next_pixels_id() -> u64 {
+    rune_core::render_used::mark_image();
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }

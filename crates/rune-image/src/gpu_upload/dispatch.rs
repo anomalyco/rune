@@ -139,9 +139,14 @@ fn current_epoch() -> u64 {
     }
 }
 
-/// Registers a weak device uploader handle, pruning any dead entries.
-pub fn register_gpu_uploader(uploader: Weak<dyn GpuImageUploader>) {
-    let key = uploader.upgrade().map(|u| u.device_key());
+/// Registers a weak device uploader handle without flushing deferred pre-device tails, returning
+/// `true` when a live uploader was inserted so callers can invoke
+/// [`flush_pending_pre_device_tails`] outside locks that completion wakers could re-enter.
+pub fn register_gpu_uploader_no_flush(uploader: Weak<dyn GpuImageUploader>) -> bool {
+    let key = uploader
+        .upgrade()
+        .filter(|u| u.is_live())
+        .map(|u| u.device_key());
     {
         let mut list = UPLOADERS.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|w| {
@@ -154,6 +159,15 @@ pub fn register_gpu_uploader(uploader: Weak<dyn GpuImageUploader>) {
     }
     if key.is_some() {
         UPLOADER_GEN.fetch_add(1, Ordering::AcqRel);
+        true
+    } else {
+        false
+    }
+}
+
+/// Registers a weak device uploader handle, pruning any dead entries.
+pub fn register_gpu_uploader(uploader: Weak<dyn GpuImageUploader>) {
+    if register_gpu_uploader_no_flush(uploader) {
         flush_pending_pre_device_tails();
     }
 }
@@ -235,6 +249,7 @@ fn park_pending_tail_no_flush(state: Weak<State>) -> bool {
     }
     // Register before enqueueing (outside the mutex) so later flushes always find `DECODE_HOOKS`,
     // including direct `finish_from_worker` / `run_publish_tail_job` callers without `ImageCache`.
+    rune_core::render_used::mark_image();
     crate::decode::register_decode_hooks();
     let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
     pending.retain(|w| w.strong_count() > 0);
@@ -316,8 +331,19 @@ pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
     let _ = state;
 }
 
-fn flush_pending_pre_device_tails() {
+/// Flushes any deferred pre-device GPU tail publications once a live uploader is registered.
+#[inline]
+pub fn flush_pending_pre_device_tails() {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    if rune_core::render_used::image_used() {
+        flush_pending_pre_device_tails_cold();
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cold]
+#[inline(never)]
+fn flush_pending_pre_device_tails_cold() {
     loop {
         let batch = {
             let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());

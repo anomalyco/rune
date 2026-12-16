@@ -36,6 +36,7 @@ impl std::fmt::Debug for Image {
 impl Image {
     /// A handle on `state`, whose pixels keep it in the cache while drawn.
     pub(crate) fn new(state: Arc<State>) -> Image {
+        rune_core::render_used::mark_image();
         state.pixels.attach_image_state(Arc::clone(&state.gpu), Arc::downgrade(&state));
         let pixels = state.pixels.clone().keeping(state.clone());
         Image(state, pixels)

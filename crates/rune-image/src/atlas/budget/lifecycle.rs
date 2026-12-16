@@ -522,7 +522,20 @@ impl ImageAtlas {
     /// window again draws on frame 1 with 0 decodes & 0 writes), keeps tails resident, and drops
     /// unmanaged `Pixels` pages.
     #[doc(hidden)]
+    #[inline]
     pub fn rest_unseen(&mut self) {
+        if !rune_core::render_used::image_used() {
+            if !self.gpu_budget_active() {
+                let _cleared = self.clear();
+            }
+            return;
+        }
+        self.rest_unseen_impl();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rest_unseen_impl(&mut self) {
         if !self.gpu_budget_active() {
             let _cleared = self.clear();
             return;
@@ -543,6 +556,7 @@ impl ImageAtlas {
 
     /// Responds to OS memory pressure (`MemoryPressure::Warning` or `MemoryPressure::Critical`).
     #[doc(hidden)]
+    #[inline]
     pub fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
         let _ = self.on_memory_pressure_with_moves(critical, unseen, |_, _| false);
     }
@@ -550,11 +564,26 @@ impl ImageAtlas {
     /// Like [`Self::on_memory_pressure`], keeping `pinned(page, rect)` slots in place and
     /// returning every relocated slot so callers remap runtime & presenter image UVs/pages.
     #[doc(hidden)]
+    #[inline]
     pub fn on_memory_pressure_with_moves(
         &mut self,
         critical: bool,
         unseen: bool,
         pinned: impl Fn(usize, [u32; 4]) -> bool,
+    ) -> Vec<RelocatedSlot> {
+        if !rune_core::render_used::image_used() {
+            return Vec::new();
+        }
+        self.on_memory_pressure_with_moves_impl(critical, unseen, &pinned)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_memory_pressure_with_moves_impl(
+        &mut self,
+        critical: bool,
+        unseen: bool,
+        pinned: &dyn Fn(usize, [u32; 4]) -> bool,
     ) -> Vec<RelocatedSlot> {
         if !self.gpu_budget_active() {
             return Vec::new();
@@ -564,7 +593,7 @@ impl ImageAtlas {
                 self.rest_unseen();
                 return Vec::new();
             }
-            return self.rest_budgeted_pinned(&pinned);
+            return self.rest_budgeted_pinned(pinned);
         }
         for (page, x, y, w) in self
             .deferred_prev_frame
@@ -577,7 +606,7 @@ impl ImageAtlas {
         }
         let scope = self.budget_scope();
         residency::evict_heads_on_critical_pressure(self.atlas_id, scope, unseen);
-        self.prune_evicted_and_unmanaged_on_rest(unseen, &pinned)
+        self.prune_evicted_and_unmanaged_on_rest(unseen, pinned)
     }
 
     fn prune_evicted_and_unmanaged_on_rest(

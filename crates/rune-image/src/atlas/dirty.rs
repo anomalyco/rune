@@ -59,7 +59,16 @@ impl ImageAtlas {
     /// and `Damage::plan` already diffs unmounted quads; full resets, clears, and in-place page
     /// reclaims (`dirty_whole`) still return [`DirtyImages::Whole`].
     #[doc(hidden)]
+    #[inline]
     pub fn dirty_images(&self) -> DirtyImages {
+        if !rune_core::render_used::image_used() {
+            return DirtyImages::None;
+        }
+        self.dirty_images_impl()
+    }
+
+    #[inline(never)]
+    fn dirty_images_impl(&self) -> DirtyImages {
         if self.dirty_whole {
             return DirtyImages::Whole;
         }
@@ -106,7 +115,16 @@ impl ImageAtlas {
     /// Returns `Some(updated)` containing `(pixels_id, new_generation)` for each refreshed slot,
     /// or `None` without mutating any slot or page when a full `build()` pass is required.
     #[doc(hidden)]
+    #[inline]
     pub fn try_refresh_shown_in_place(&mut self) -> Option<Vec<(u64, u64)>> {
+        if !rune_core::render_used::image_used() {
+            return Some(Vec::new());
+        }
+        self.try_refresh_shown_in_place_impl()
+    }
+
+    #[inline(never)]
+    fn try_refresh_shown_in_place_impl(&mut self) -> Option<Vec<(u64, u64)>> {
         if !self.deferred_this_frame.is_empty() || !self.deferred_prev_frame.is_empty() {
             return None;
         }

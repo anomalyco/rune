@@ -89,16 +89,16 @@ impl AnimTrack {
     }
 }
 
-impl Drop for ImageAtlas {
-    fn drop(&mut self) {
+impl ImageAtlas {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn drop_impl(&mut self) {
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), false);
         for (_, track) in self.starts.drain() {
             track.trim();
         }
     }
-}
 
-impl ImageAtlas {
     /// Retained CPU heap bytes across atlas pages, slot/animation tables, and deferred lists
     /// (excluding `Arc`-shared `Decoded` pixel buffers tracked directly by `MipChain`).
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -136,11 +136,9 @@ impl ImageAtlas {
         self.backing
     }
 
-    /// Switches how the atlas stages pixel data. `Backing::Gpu` drops all retained
-    /// `ImagePage::data` buffers immediately and uploads future dirty rectangles directly from
-    /// `Pixels`. `Backing::Cpu` materializes `ImagePage::data` for active pages so the CPU
-    /// painter can borrow them directly.
-    pub fn set_backing(&mut self, backing: Backing) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn set_backing_impl(&mut self, backing: Backing) {
         if backing == Backing::Gpu && self.backing == Backing::Gpu && !self.has_cpu_page_data {
             return;
         }
@@ -245,16 +243,6 @@ impl ImageAtlas {
             }
         }
         self.sync_gauge();
-    }
-
-    /// Releases all retained `ImagePage::data` CPU buffers and switches to `Backing::Gpu`.
-    pub fn release_cpu_pages(&mut self) {
-        self.set_backing(Backing::Gpu);
-    }
-
-    /// Total CPU heap bytes currently retained in `ImagePage::data` buffers across all pages.
-    pub fn cpu_bytes(&self) -> usize {
-        self.pages.iter().map(ImagePage::cpu_bytes).sum()
     }
 
     /// Whether active page `index` grew since the last GPU upload while its previously uploaded
@@ -472,7 +460,8 @@ impl ImageAtlas {
     /// page `index` from its live slots and pending writes, for CPU painting after `data` was
     /// released on GPU upload. Any `with_gpu_only(true)` slot whose CPU pixels were already
     /// released triggers an async re-decode so a subsequent CPU read gets real pixels.
-    pub fn read_page_rgba(&self, index: usize) -> Vec<u8> {
+    #[inline(never)]
+    pub(super) fn read_page_rgba_impl(&self, index: usize) -> Vec<u8> {
         let Some(page) = self.pages.get(index) else { return Vec::new() };
         if !page.is_active() { return Vec::new(); }
         if page.is_block() { return self.read_block_page_rgba(index); }
@@ -747,10 +736,9 @@ impl ImageAtlas {
         }
     }
 
-    /// Marks every row for upload (a new texture or lost device).
-    pub fn invalidate(&mut self) {
-        self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
-        self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
+    #[cold]
+    #[inline(never)]
+    pub(super) fn invalidate_impl(&mut self) {
         if self.pages.iter().any(ImagePage::is_active) || !self.dirty_pages.is_empty() {
             self.dirty_whole = true;
         }

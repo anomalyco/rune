@@ -11,6 +11,7 @@
 mod batch;
 #[cfg(not(target_arch = "wasm32"))]
 mod encode;
+mod guard;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, VecDeque};
@@ -23,9 +24,13 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use rune_image::{GpuImageUploader, GpuResidentSlot, GpuUploadPayload};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::DeviceKey;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::pipelines::cache::DeviceId;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use guard::evict_image_uploader_by_key;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use guard::{evict_stale_for_device, touch_active_for_device};
+pub use guard::ImageUploadGuard;
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod counters;
@@ -194,6 +199,7 @@ static WORKER_REGISTRY: Mutex<Vec<(Option<DeviceId>, Weak<ImageUploadWorker>)>> 
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn for_device(device: &rune_gpu::Device, fallback_key: u64) -> Option<Arc<ImageUploadWorker>> {
+    guard::activate_pending_uploaders();
     let id = DeviceId::of(device);
     let (found, pruned) = {
         let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,10 +231,10 @@ pub(crate) fn for_device(device: &rune_gpu::Device, fallback_key: u64) -> Option
     found
 }
 
-/// Immediately evicts the off-UI-thread image upload worker registered for `device_key` (called on
-/// device loss or removal so no further uploads start and dead GPU texture handles drop immediately).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn evict_image_uploader_by_key(device_key: u64) {
+#[cold]
+#[inline(never)]
+pub(super) fn evict_image_uploader_by_key_cold(device_key: u64) {
     let evicted = {
         let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         let mut evicted = Vec::new();
@@ -254,6 +260,8 @@ pub fn evict_image_uploader_by_key(device_key: u64) {
 /// Test hook: adjusts the bounded GPU residency LRU limits for `device_key` and evicts any excess.
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub fn set_resident_budget_for_test(device_key: u64, max_entries: usize, max_bytes: u64) {
+    rune_core::render_used::mark_image_upload();
+    guard::activate_pending_uploaders();
     let worker = {
         let reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         reg.iter()
@@ -274,15 +282,14 @@ pub fn set_resident_budget_for_test(device_key: u64, max_entries: usize, max_byt
     }
 }
 
-/// Marks slots currently active in a window as freshly used on `device_key` so multi-window
-/// rest eviction on a shared device never drops textures actively shown by another window.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn touch_active_for_device(
+#[cold]
+#[inline(never)]
+pub(super) fn touch_active_for_device_cold(
     device_key: u64,
     active_slot_ptrs: &std::collections::HashSet<usize>,
     now: rune_core::time::Instant,
 ) {
-    if active_slot_ptrs.is_empty() { return; }
     let worker = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter()
         .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key));
     let Some(worker) = worker else { return };
@@ -298,7 +305,9 @@ pub(crate) fn touch_active_for_device(
 /// whose device-wide `last_used` timestamp is at least `min_age` old (preserving textures shown
 /// in this or any sibling window sharing the device).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn evict_stale_for_device(
+#[cold]
+#[inline(never)]
+pub(super) fn evict_stale_for_device_cold(
     device_key: u64,
     keep_slot_ptrs: &std::collections::HashSet<usize>,
     now: rune_core::time::Instant,
@@ -449,7 +458,7 @@ impl ImageUploadWorker {
         }
     }
 
-    fn evict_without_join(&self) {
+    pub(super) fn evict_without_join(&self) {
         self.alive.store(false, Ordering::Release);
         rune_image::unregister_gpu_uploader(self.device_key);
         self.tail_pool.clear();
@@ -473,7 +482,7 @@ impl ImageUploadWorker {
         }
     }
 
-    fn shutdown_and_join(&self) {
+    pub(super) fn shutdown_and_join(&self) {
         self.evict_without_join();
         let pruned = {
             let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -693,103 +702,72 @@ fn worker_loop(worker: Arc<ImageUploadWorker>) {
     }
 }
 
-/// Owned lifetime guard for a device's off-UI-thread image upload worker.
-///
-/// Declared on `Gpu` ahead of `Gpu::device` (like `DevicePipelineGuard`): dropping `ImageUploadGuard`
-/// unregisters the worker, cancels queued uploads, evicts all resident texture handles for this
-/// device, joins every active worker task, and drops the worker's `wgpu::Device`/`wgpu::Queue`
-/// clones strictly before `Gpu::device` drops.
-pub struct ImageUploadGuard {
-    #[cfg(not(target_arch = "wasm32"))]
-    worker: Arc<ImageUploadWorker>,
-}
-
-impl ImageUploadGuard {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn register(
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        device_key: DeviceKey,
-        lost: Arc<AtomicBool>,
-    ) -> Self {
-        let device_id = DeviceId::of(device);
-        let max_texture_dim = device.limits().max_texture_dimension_2d.max(1);
-        rune_image::pixels::limit_side(max_texture_dim);
-        let key_u64 = device_key.as_u64();
-        let worker = Arc::new(ImageUploadWorker {
-            device_key: key_u64,
-            device_id,
-            max_texture_dim,
-            alive: Arc::new(AtomicBool::new(true)),
-            lost,
-            tail_pool: super::tail_pool::DeviceTailPool::new(key_u64, max_texture_dim),
-            state: Mutex::new(WorkerState {
-                closed: false,
-                active_workers: 0,
-                queue: UploadJobQueue::default(),
-                gpu: Some((device.clone(), queue.clone())),
-                lru: VecDeque::new(),
-                resident_bytes: 0,
-                max_entries: DEFAULT_MAX_RESIDENT_ENTRIES,
-                max_bytes: DEFAULT_MAX_RESIDENT_BYTES,
-            }),
-            done_cvar: Condvar::new(),
-        });
-        let (registered, pruned) = {
-            let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            let mut pruned = Vec::new();
-            reg.retain(|(id, w)| {
-                let Some(u) = w.upgrade() else {
-                    return false;
-                };
-                if (device_id.is_some() && *id == device_id) || !u.is_live() {
-                    u.alive.store(false, Ordering::Release);
-                    pruned.push(u);
-                    false
-                } else {
-                    true
-                }
-            });
-            if worker.lost.load(Ordering::Acquire) {
-                worker.alive.store(false, Ordering::Release);
-                worker.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
-                (false, pruned)
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn create_worker_locked(
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    key_u64: u64,
+    lost: Arc<AtomicBool>,
+) -> (Arc<ImageUploadWorker>, Vec<Arc<ImageUploadWorker>>, bool) {
+    let device_id = DeviceId::of(device);
+    let max_texture_dim = device.limits().max_texture_dimension_2d.max(1);
+    rune_image::pixels::limit_side(max_texture_dim);
+    let worker = Arc::new(ImageUploadWorker {
+        device_key: key_u64,
+        device_id,
+        max_texture_dim,
+        alive: Arc::new(AtomicBool::new(true)),
+        lost,
+        tail_pool: super::tail_pool::DeviceTailPool::new(key_u64, max_texture_dim),
+        state: Mutex::new(WorkerState {
+            closed: false,
+            active_workers: 0,
+            queue: UploadJobQueue::default(),
+            gpu: Some((device.clone(), queue.clone())),
+            lru: VecDeque::new(),
+            resident_bytes: 0,
+            max_entries: DEFAULT_MAX_RESIDENT_ENTRIES,
+            max_bytes: DEFAULT_MAX_RESIDENT_BYTES,
+        }),
+        done_cvar: Condvar::new(),
+    });
+    let (registered, pruned) = {
+        let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pruned = Vec::new();
+        reg.retain(|(id, w)| {
+            let Some(u) = w.upgrade() else {
+                return false;
+            };
+            if (device_id.is_some() && *id == device_id) || !u.is_live() {
+                u.alive.store(false, Ordering::Release);
+                pruned.push(u);
+                false
             } else {
-                reg.push((device_id, Arc::downgrade(&worker)));
-                (true, pruned)
+                true
             }
-        };
-        for dead in pruned {
-            dead.evict_without_join();
+        });
+        if worker.lost.load(Ordering::Acquire) {
+            worker.alive.store(false, Ordering::Release);
+            worker.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+            (false, pruned)
+        } else {
+            reg.push((device_id, Arc::downgrade(&worker)));
+            (true, pruned)
         }
-        if registered {
-            let uploader_weak = Arc::downgrade(&worker) as Weak<dyn GpuImageUploader>;
-            rune_image::register_gpu_uploader(uploader_weak);
-        }
-        Self { worker }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub fn device_key(&self) -> u64 {
-        self.worker.device_key
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn evict(&self) {
-        self.worker.evict_without_join();
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub fn noop() -> Self {
-        Self {}
-    }
+    };
+    (worker, pruned, registered)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl Drop for ImageUploadGuard {
-    fn drop(&mut self) {
-        self.worker.shutdown_and_join();
+pub(super) fn finish_worker_registration(
+    uploader: Option<Weak<dyn GpuImageUploader>>,
+    pruned: Vec<Arc<ImageUploadWorker>>,
+) {
+    for dead in pruned {
+        dead.evict_without_join();
+    }
+    if let Some(uploader_weak) = uploader {
+        rune_image::register_gpu_uploader(uploader_weak);
     }
 }
 
