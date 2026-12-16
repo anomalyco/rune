@@ -503,7 +503,7 @@ impl RuntimeCore {
         parent_inh.cold == 0 || self.paint.inh_cold_of(&parent_inh).first_fade >= 1.0
     }
 
-    fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) {
+    pub(in crate::runtime::paint::keep) fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) {
         let paint = &mut self.paint;
         let (has_cold, has_clips, has_mods) = (!paint.keep.inh_cold.is_empty(), !paint.keep.inh_clips.is_empty(), !paint.keep.inh_mods.is_empty());
         if !has_cold && !has_clips && !has_mods {
