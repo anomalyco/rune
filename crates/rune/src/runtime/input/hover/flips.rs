@@ -59,7 +59,7 @@ impl RuntimeCore {
             }
         }
         if out.len() > sorted_len {
-            out.sort_unstable();
+            rune_core::sort::sort_u32(out);
             out.dedup();
         }
     }

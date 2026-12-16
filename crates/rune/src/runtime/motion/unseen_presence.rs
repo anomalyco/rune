@@ -263,7 +263,7 @@ impl RuntimeCore {
         #[cfg(test)]
         { self.motion.unseen_exit_checks += checks; }
         if unmount.len() > 1 {
-            unmount.sort_unstable_by_key(|&(i, _)| i);
+            rune_core::sort::small_sort_unstable_by(&mut unmount, |a, b| a.0 < b.0);
         }
         if self.tracing() && !unmount.is_empty() {
             let ids: HashSet<NodeId> = unmount.iter().map(|&(_, id)| id).collect();

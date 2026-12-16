@@ -92,7 +92,7 @@ impl RuntimeCore {
             };
             order.push(entry);
         }
-        order.sort_unstable_by_key(|&(_, key)| key);
+        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.1 < b.1);
         order.into_iter().map(|(i, _)| i).collect()
     }
 

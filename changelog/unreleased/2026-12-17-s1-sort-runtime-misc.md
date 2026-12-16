@@ -1,0 +1,1 @@
+- Replace 15 `sort_unstable*` call sites across `rune`'s runtime scroll, virtual-list, motion, and input modules with `rune_core::sort` helpers (`small_sort_unstable_by`, `sort_usize`, and `sort_u32`) to eliminate per-closure `ipnsort` monomorphizations without changing ordering semantics.

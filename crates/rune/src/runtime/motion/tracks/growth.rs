@@ -69,7 +69,7 @@ impl RuntimeCore {
                 .filter_map(|&cid| self.tree.node_index.get(&cid).copied().map(|ci| (ci, cid))),
         );
         if stack_order.len() > 1 {
-            stack_order.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            rune_core::sort::small_sort_unstable_by(&mut stack_order, |a, b| b.0 < a.0);
         }
         for &(ci, cid) in &stack_order {
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else {

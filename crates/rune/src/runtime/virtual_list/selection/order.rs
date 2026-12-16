@@ -326,7 +326,7 @@ impl RuntimeCore {
             }
         }
         if all.len() > 1 {
-            all.sort_unstable_by_key(|(_, ln, _, _)| *ln);
+            rune_core::sort::small_sort_unstable_by(&mut all, |a, b| a.1 < b.1);
             let mut filtered: Vec<(String, usize, usize, usize)> = Vec::with_capacity(all.len());
             for item in all {
                 if filtered.last().is_some_and(|&(_, outer_ln, _, _)| self.tree.is_descendant(item.1, outer_ln)) {

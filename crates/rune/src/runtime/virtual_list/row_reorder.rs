@@ -62,7 +62,7 @@ impl Reorder {
         }
         self.before.clear();
         self.before.extend(self.kept.iter().map(|&(id, k)| (k, id)));
-        self.before.sort_unstable_by_key(|&(k, _)| k);
+        rune_core::sort::small_sort_unstable_by(&mut self.before, |a, b| a.0 < b.0);
         let mut top = 0.0;
         self.was.clear();
         for (idx, &(_, id)) in self.before.iter().enumerate() {

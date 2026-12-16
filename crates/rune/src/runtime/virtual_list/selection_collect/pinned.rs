@@ -209,7 +209,7 @@ impl RuntimeCore {
                 candidates.push(idx);
             }
         }
-        candidates.sort_unstable();
+        rune_core::sort::sort_usize(&mut candidates);
         candidates.dedup();
         if candidates.len() < row_end - row_start + 1 {
             ctx.skipped_unbuilt = true;
