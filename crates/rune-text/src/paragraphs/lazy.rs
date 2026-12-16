@@ -424,7 +424,8 @@ impl TextSystem {
             let mut r = (laid.lazy.is_some() && self.is_system_fallback_epoch(laid.shaped_epoch.get())).then(|| Rc::new(laid.clone()))?;
             if !self.refresh_waiting_for_fill(&mut r) { return None; }
             let (b, m) = self.fill_paragraphs(&r, budget, rows, reach)?;
-            return Some((b, m || b.height != laid.height));
+            let moved = m || b.height != laid.height;
+            return Some((b, moved));
         }
         let mut lazy = laid.lazy.clone()?;
         let cache_key = lazy.cache_key;
