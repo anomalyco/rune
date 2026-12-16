@@ -11,7 +11,7 @@ pub(crate) mod use_shaper;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
-use crate::be::{F2Dot14, Tag, tags, try_reserve, u16_at, u32_at};
+use crate::be::{F2Dot14, Tag, tags, try_reserve, try_resize_fill, u16_at, u32_at};
 use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::ot::context::BufEdit;
@@ -28,7 +28,10 @@ pub use thai_lao::modified_combining_class as thai_combining_class;
 pub use tibetan::modified_combining_class as tibetan_combining_class;
 pub use use_shaper::{USE_TABLE_BYTES, UseCategory, categorize as use_category};
 
-const INSERTION_SORT_LIMIT: usize = 32;
+pub(crate) const INSERTION_SORT_LIMIT: usize = 32;
+const MAX_STAGED_LINKS: usize = 262_144;
+const STAGED_RESERVE_CHUNK: usize = 1024;
+const STAGED_DEDUP_THRESHOLD: usize = 4096;
 
 /// Runs script-specific preprocessing (decomposition, syllable segmentation, masks, reordering).
 pub(crate) fn preprocess(
@@ -104,7 +107,7 @@ pub(crate) fn run_gsub(
     match shaper {
         ComplexShaper::Indic { script, .. } => {
             step(0..=indic::FINAL_STAGE - 1, glyphs)?;
-            indic::final_reorder(glyphs, script, has_rphf);
+            indic::final_reorder(glyphs, scratch, script, has_rphf)?;
             step(indic::FINAL_STAGE..=u8::MAX, glyphs)
         }
         ComplexShaper::Khmer => {
@@ -114,7 +117,7 @@ pub(crate) fn run_gsub(
         }
         ComplexShaper::Myanmar { is_v2: true } => {
             step(0..=myanmar::REORDER_STAGE - 1, glyphs)?;
-            myanmar::reorder(glyphs);
+            myanmar::reorder(glyphs, scratch)?;
             step(myanmar::REORDER_STAGE..=myanmar::CLEAR_STAGE - 1, glyphs)?;
             clear_syllables(glyphs);
             step(myanmar::CLEAR_STAGE..=u8::MAX, glyphs)
@@ -238,6 +241,66 @@ pub(crate) fn sort_marks_by_class(
         }
     }
     Ok(())
+}
+
+/// Stably sorts `syl` by `GlyphInfo::indic_pos` (all Indic and Myanmar position tags lie in
+/// `0..16`), using in-place insertion sort for short slices and a stable counting sort via
+/// `scratch` otherwise.
+///
+/// Returns `true` when at least one glyph moved.
+pub(crate) fn sort_by_indic_pos(
+    syl: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+) -> Result<bool, FontError> {
+    let len = syl.len();
+    if len < 2 {
+        return Ok(false);
+    }
+    if len <= INSERTION_SORT_LIMIT {
+        let mut changed = false;
+        for a in 1..len {
+            let key = syl[a];
+            let mut b = a;
+            while b > 0 && syl[b - 1].indic_pos > key.indic_pos {
+                syl[b] = syl[b - 1];
+                b -= 1;
+                changed = true;
+            }
+            syl[b] = key;
+        }
+        return Ok(changed);
+    }
+    let mut counts = [0usize; 16];
+    let mut prev = 0u8;
+    let mut sorted = true;
+    for g in syl.iter() {
+        let pos = g.indic_pos.min(15);
+        debug_assert!(g.indic_pos < 16, "indic_pos out of counting-sort range");
+        if pos < prev {
+            sorted = false;
+        }
+        prev = pos;
+        counts[pos as usize] += 1;
+    }
+    if sorted {
+        return Ok(false);
+    }
+    let mut total = 0usize;
+    for c in &mut counts {
+        let count = *c;
+        *c = total;
+        total += count;
+    }
+    scratch.clear();
+    try_reserve(scratch, len)?;
+    scratch.extend_from_slice(syl);
+    for &g in scratch.iter() {
+        let pos = g.indic_pos.min(15) as usize;
+        syl[counts[pos]] = g;
+        counts[pos] += 1;
+    }
+    scratch.clear();
+    Ok(true)
 }
 
 /// Non-overlapping per-glyph OpenType feature bitmasks stored on [`crate::ShapeBuffer`].
@@ -455,11 +518,40 @@ pub(crate) fn collect_staged_lookups(
     let Some(lang_sys) = layout.find_lang_sys(script, language) else {
         return Ok(false);
     };
+    let feature_count = u16_at(layout.feature_list, 0).unwrap_or(0) as usize;
+    let valid_features = feature_count.min(layout.feature_list.len() / 6);
+    if valid_features == 0 {
+        return Ok(false);
+    }
+    let mut seen_stack = [0u64; 16];
+    let mut seen_heap = Vec::new();
+    let seen: &mut [u64] = if valid_features <= 1024 {
+        &mut seen_stack
+    } else {
+        try_resize_fill(&mut seen_heap, valid_features.div_ceil(64), 0u64)?;
+        &mut seen_heap
+    };
+    let mut mark_seen = |fi: u16| -> bool {
+        let idx = fi as usize;
+        if idx >= valid_features {
+            return false;
+        }
+        let word = &mut seen[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        if (*word & bit) != 0 {
+            return false;
+        }
+        *word |= bit;
+        true
+    };
+
     let subst_table = layout.matching_feature_subst(coords);
+    let mut remaining_links = MAX_STAGED_LINKS;
+    let mut dedup_at = STAGED_DEDUP_THRESHOLD;
     let mut has_kern = false;
 
     let req_idx = u16_at(lang_sys, 2).unwrap_or(0xFFFF);
-    if req_idx != 0xFFFF {
+    if req_idx != 0xFFFF && mark_seen(req_idx) {
         has_kern |= add_staged_feature(
             layout,
             shaper,
@@ -469,13 +561,20 @@ pub(crate) fn collect_staged_lookups(
             is_rtl,
             features,
             subst_table,
+            &mut remaining_links,
+            &mut dedup_at,
             out,
         )?;
     }
     let feat_count = u16_at(lang_sys, 4).unwrap_or(0) as usize;
     let max_feats = lang_sys.len().saturating_sub(6) / 2;
     for i in 0..feat_count.min(max_feats) {
-        if let Some(fi) = u16_at(lang_sys, 6 + i * 2) {
+        if remaining_links == 0 {
+            break;
+        }
+        if let Some(fi) = u16_at(lang_sys, 6 + i * 2)
+            && mark_seen(fi)
+        {
             has_kern |= add_staged_feature(
                 layout,
                 shaper,
@@ -485,18 +584,25 @@ pub(crate) fn collect_staged_lookups(
                 is_rtl,
                 features,
                 subst_table,
+                &mut remaining_links,
+                &mut dedup_at,
                 out,
             )?;
         }
     }
 
+    dedup_staged_lookups(out);
+    Ok(has_kern)
+}
+
+fn dedup_staged_lookups(out: &mut Vec<LookupEntry>) {
+    if out.len() < 2 {
+        return;
+    }
     out.sort_unstable_by_key(|e| (e.stage, e.index));
     let mut write = 0usize;
     for read in 0..out.len() {
         let entry = out[read];
-        if entry.index >= layout.lookup_count {
-            continue;
-        }
         if write > 0 && out[write - 1].stage == entry.stage && out[write - 1].index == entry.index {
             out[write - 1].only_rtlm &= entry.only_rtlm;
             out[write - 1].mask = if out[write - 1].mask == 0 || entry.mask == 0 {
@@ -513,7 +619,6 @@ pub(crate) fn collect_staged_lookups(
         }
     }
     out.truncate(write);
-    Ok(has_kern)
 }
 
 fn add_staged_feature(
@@ -525,6 +630,8 @@ fn add_staged_feature(
     is_rtl: bool,
     features: &[FeatureSetting],
     subst_table: Option<&[u8]>,
+    remaining_links: &mut usize,
+    dedup_at: &mut usize,
     out: &mut Vec<LookupEntry>,
 ) -> Result<bool, FontError> {
     let Some(count) = u16_at(layout.feature_list, 0) else {
@@ -562,18 +669,37 @@ fn add_staged_feature(
         return Ok(false);
     };
     let lc = u16_at(feat, 2).unwrap_or(0) as usize;
-    let take = lc.min(feat.len().saturating_sub(4) / 2);
-    try_reserve(out, take)?;
-    for i in 0..take {
-        if let Some(li) = u16_at(feat, 4 + i * 2) {
-            out.push(LookupEntry {
-                index: li,
-                value,
-                only_rtlm: tag == tags::RTLM,
-                mask,
-                stage,
-            });
-        }
+    let take = lc
+        .min(feat.len().saturating_sub(4) / 2)
+        .min(*remaining_links);
+    *remaining_links -= take;
+    if take == 0 {
+        return Ok(false);
     }
-    Ok(tag == tags::KERN && take > 0)
+    let mut offset = 0usize;
+    while offset < take {
+        let end = (offset + STAGED_RESERVE_CHUNK).min(take);
+        for i in offset..end {
+            if let Some(li) = u16_at(feat, 4 + i * 2)
+                && li < layout.lookup_count
+            {
+                if out.len() == out.capacity() {
+                    try_reserve(out, end - i)?;
+                }
+                out.push(LookupEntry {
+                    index: li,
+                    value,
+                    only_rtlm: tag == tags::RTLM,
+                    mask,
+                    stage,
+                });
+            }
+        }
+        if out.len() >= *dedup_at {
+            dedup_staged_lookups(out);
+            *dedup_at = out.len().saturating_mul(2).max(STAGED_DEDUP_THRESHOLD);
+        }
+        offset = end;
+    }
+    Ok(tag == tags::KERN)
 }

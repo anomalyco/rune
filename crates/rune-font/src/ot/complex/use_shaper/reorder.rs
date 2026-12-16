@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::be::{GlyphId, try_reserve};
 use crate::cmap::Cmap;
 use crate::error::FontError;
-use crate::ot::complex::{glyph_mask, merge_cluster_range};
+use crate::ot::complex::{INSERTION_SORT_LIMIT, glyph_mask, merge_cluster_range};
 use crate::ot::layout::GlyphInfo;
 
 use super::syllable::{SyllableType, next_syllable};
@@ -154,7 +154,7 @@ pub(super) fn reorder(
     let mut start = 0usize;
     while start < glyphs.len() {
         let end = next_syllable(glyphs, start);
-        reorder_syllable(glyphs, start, end);
+        reorder_syllable(glyphs, scratch, start, end)?;
         start = end;
     }
     Ok(())
@@ -268,9 +268,58 @@ const fn is_reorderable_syllable(kind: u8) -> bool {
         || kind == SyllableType::BrokenCluster as u8
 }
 
-fn reorder_syllable(glyphs: &mut [GlyphInfo], start: usize, end: usize) {
-    if end.saturating_sub(start) < 2 || !is_reorderable_syllable(glyphs[start].syllable & 0x0F) {
-        return;
+#[inline]
+const fn is_pre_use(g: GlyphInfo) -> bool {
+    matches!(g.indic_cat, cat::V_PRE | cat::VM_PRE) && g.lig_comp == 0
+}
+
+/// Applies the exact cumulative cluster-merge effect of calling
+/// `merge_cluster_range(glyphs, seg_start, i + 1)` before `rotate_right(1)` for every `is_pre_use`
+/// index `i` in `(seg_start + 1)..=last_pre` in a single forward pass.
+fn merge_pre_segment_clusters(glyphs: &mut [GlyphInfo], seg_start: usize, last_pre: usize) {
+    let mut left = seg_start;
+    let mut right = seg_start;
+    let mut cur_min = glyphs[seg_start].cluster;
+    let mut merged_min = cur_min;
+    for i in (seg_start + 1)..=last_pre {
+        let eff = if i < right {
+            merged_min
+        } else {
+            glyphs[i].cluster
+        };
+        cur_min = cur_min.min(eff);
+        if is_pre_use(glyphs[i]) {
+            if cur_min != eff {
+                let mut r = i + 1;
+                while r < glyphs.len() && glyphs[r].cluster == eff {
+                    r += 1;
+                }
+                right = r;
+            } else {
+                right = right.max(i + 1);
+            }
+            if cur_min != merged_min {
+                while left > 0 && glyphs[left - 1].cluster == merged_min {
+                    left -= 1;
+                }
+            }
+            merged_min = cur_min;
+        }
+    }
+    for g in &mut glyphs[left..right] {
+        g.cluster = merged_min;
+    }
+}
+
+fn reorder_syllable(
+    glyphs: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+    start: usize,
+    end: usize,
+) -> Result<(), FontError> {
+    let len = end.saturating_sub(start);
+    if len < 2 || !is_reorderable_syllable(glyphs[start].syllable & 0x0F) {
+        return Ok(());
     }
     // Move leading Repha forward to just before the first post-base glyph or unligated halant.
     if glyphs[start].indic_cat == cat::R {
@@ -289,14 +338,58 @@ fn reorder_syllable(glyphs: &mut [GlyphInfo], start: usize, end: usize) {
     }
     // Move `VPre` / `VMPre` (and `pref`-substituted `MPre`, promoted to `VPre` by `record_pref`)
     // backward to the syllable start or right after the preceding unligated halant.
-    let mut j = start;
-    for i in start..end {
-        let g = glyphs[i];
-        if is_halant_use(g) {
-            j = i + 1;
-        } else if matches!(g.indic_cat, cat::V_PRE | cat::VM_PRE) && g.lig_comp == 0 && j < i {
-            merge_cluster_range(glyphs, j, i + 1);
-            glyphs[j..=i].rotate_right(1);
+    if len <= INSERTION_SORT_LIMIT {
+        let mut j = start;
+        for i in start..end {
+            let g = glyphs[i];
+            if is_halant_use(g) {
+                j = i + 1;
+            } else if is_pre_use(g) && j < i {
+                merge_cluster_range(glyphs, j, i + 1);
+                glyphs[j..=i].rotate_right(1);
+            }
         }
+        return Ok(());
     }
+    let mut seg_start = start;
+    while seg_start < end {
+        if is_halant_use(glyphs[seg_start]) {
+            seg_start += 1;
+            continue;
+        }
+        let mut seg_end = seg_start + 1;
+        let mut last_pre = None;
+        while seg_end < end && !is_halant_use(glyphs[seg_end]) {
+            if is_pre_use(glyphs[seg_end]) {
+                last_pre = Some(seg_end);
+            }
+            seg_end += 1;
+        }
+        if let Some(last_pre) = last_pre {
+            merge_pre_segment_clusters(glyphs, seg_start, last_pre);
+            let span = &mut glyphs[seg_start..=last_pre];
+            scratch.clear();
+            try_reserve(scratch, span.len())?;
+            scratch.extend_from_slice(span);
+            let mut write = 0usize;
+            for &g in scratch[1..].iter().rev() {
+                if is_pre_use(g) {
+                    span[write] = g;
+                    write += 1;
+                }
+            }
+            span[write] = scratch[0];
+            write += 1;
+            for &g in &scratch[1..] {
+                if !is_pre_use(g) {
+                    span[write] = g;
+                    write += 1;
+                }
+            }
+            debug_assert_eq!(write, span.len());
+            scratch.clear();
+        }
+        seg_start = seg_end + 1;
+    }
+    Ok(())
 }

@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    base_tables, build_layout, build_lookup, build_sfnt, cov1, gsub_single2, pi32, pu16, pu32,
+    base_tables, build_layout, build_lookup, build_sfnt, cov1, gsub_multiple, gsub_single2, pi32,
+    pu16, pu32,
 };
 use rune_font::{
     Cmap, ComplexShaper, Direction, EmbeddedBitmaps, FontError, FontRef, GlyphId, IndicScript,
@@ -611,4 +612,287 @@ fn p4_cmap_formats_10_13_symbol_and_macroman() {
     assert_eq!(cmac.map('é'), Some(GlyphId(15)));
     assert_eq!(cmac.map('€'), Some(GlyphId(16)));
     assert_eq!(cmac.map('\u{0080}'), None);
+}
+
+fn build_script_layout(script: Tag, features: &[(Tag, &[u16])], lookups: &[Vec<u8>]) -> Vec<u8> {
+    let mut data = build_layout(features, lookups, None);
+    data[12..16].copy_from_slice(&script.to_bytes());
+    data
+}
+
+fn build_aliased_gsub(
+    script: Tag,
+    req_idx: u16,
+    lang_feats: &[u16],
+    features: &[(Tag, usize)],
+    tables: &[&[u16]],
+    lookup_count: u16,
+) -> Vec<u8> {
+    let mut sl = Vec::new();
+    pu16(&mut sl, 1);
+    sl.extend_from_slice(&script.to_bytes());
+    for v in [8u16, 4, 0, 0, req_idx, lang_feats.len() as u16] {
+        pu16(&mut sl, v);
+    }
+    for &fi in lang_feats {
+        pu16(&mut sl, fi);
+    }
+    let mut fl = Vec::new();
+    pu16(&mut fl, features.len() as u16);
+    let mut t_off = 2 + features.len() * 6;
+    let mut table_offs = Vec::with_capacity(tables.len());
+    for t in tables {
+        table_offs.push(u16::try_from(t_off).unwrap());
+        t_off += 4 + t.len() * 2;
+    }
+    for &(tag, tid) in features {
+        fl.extend_from_slice(&tag.to_bytes());
+        pu16(&mut fl, table_offs[tid]);
+    }
+    for t in tables {
+        pu16(&mut fl, 0);
+        pu16(&mut fl, t.len() as u16);
+        for &li in *t {
+            pu16(&mut fl, li);
+        }
+    }
+    let mut ll = Vec::new();
+    pu16(&mut ll, lookup_count);
+    for _ in 0..lookup_count {
+        pu16(&mut ll, 0);
+    }
+    let feat_off = u16::try_from(10 + sl.len()).unwrap();
+    let lookup_off = u16::try_from(10 + sl.len() + fl.len()).unwrap();
+    let mut out = Vec::with_capacity(10 + sl.len() + fl.len() + ll.len());
+    for v in [1u16, 0, 10, feat_off, lookup_off] {
+        pu16(&mut out, v);
+    }
+    out.extend_from_slice(&sl);
+    out.extend_from_slice(&fl);
+    out.extend_from_slice(&ll);
+    out
+}
+
+#[test]
+fn complex_staged_lookups_repeated_and_aliased_features_bounded() {
+    let plan_for = |gsub: Vec<u8>| {
+        let mut t = base_tables(16, &[('\u{0915}', 1)], &[]);
+        t.push((tags::GSUB, gsub));
+        let bytes = build_sfnt(SFNT_TRUETYPE, t);
+        let font = FontRef::from_data(&bytes).unwrap();
+        let plan = ShapePlan::new(&font, tags::DEV2, None, Direction::Ltr, &[], &[]).unwrap();
+        assert_eq!(
+            plan.complex_shaper(),
+            ComplexShaper::Indic {
+                script: IndicScript::Devanagari,
+                is_v2: true,
+            }
+        );
+        plan
+    };
+
+    // Stack bitset (<= 1024 features): `req_idx` keeps non-default `ss01`, duplicates and
+    // out-of-range lookup indices are filtered.
+    let mut lang_stack = vec![0u16; 4000];
+    lang_stack.extend(std::iter::repeat_n(1u16, 2000));
+    let p_stack = plan_for(build_aliased_gsub(
+        tags::DEV2,
+        0,
+        &lang_stack,
+        &[(Tag::new(*b"ss01"), 0), (tags::CCMP, 1)],
+        &[&[0, 99, 0], &[1, 100]],
+        2,
+    ));
+    assert_eq!(p_stack.gsub_lookup_count(), 2);
+
+    // Heap bitset (> 1024 features) with 1,199 aliased `ccmp` records (613,888 > 262,144 links):
+    // triggers periodic deduplication and stops at the link cap before reaching feature 1,199.
+    let mut shared: Vec<u16> = Vec::with_capacity(512);
+    for i in 0..512usize {
+        shared.push(if i % 2 == 0 { 0 } else { 999 });
+    }
+    let mut feats_cap = vec![(tags::CCMP, 0usize); 1199];
+    feats_cap.push((tags::LIGA, 1));
+    let mut lang_cap: Vec<u16> = (0..1200u16).collect();
+    lang_cap.extend(std::iter::repeat_n(0u16, 1000));
+    let p_cap = plan_for(build_aliased_gsub(
+        tags::DEV2,
+        0,
+        &lang_cap,
+        &feats_cap,
+        &[shared.as_slice(), &[1]],
+        2,
+    ));
+    assert_eq!(p_cap.gsub_lookup_count(), 1);
+
+    // Heap bitset (> 1024 features) below the cap: feature index 1024 is visited and deduplicated,
+    // and non-default `req_idx = 0` is retained even when repeated in `lang_feats`.
+    let mut feats_heap = vec![(Tag::new(*b"ss02"), 0usize); 1024];
+    feats_heap.push((tags::CCMP, 1));
+    let mut lang_heap: Vec<u16> = (0..1025u16).collect();
+    lang_heap.extend([0, 1024, 1024]);
+    let p_heap = plan_for(build_aliased_gsub(
+        tags::DEV2,
+        0,
+        &lang_heap,
+        &feats_heap,
+        &[&[0], &[1]],
+        2,
+    ));
+    assert_eq!(p_heap.gsub_lookup_count(), 2);
+}
+
+#[test]
+fn use_post_gsub_large_vpre_reordering_matches_reference_in_linear_time() {
+    // Javanese ka=1, ta=2, taling=3 (VPre), dirga_mure=4 (VPre), pangkon=5 (H), tarung=6 (VPst),
+    // Lepcha VMPre U+1C34=7, U+1C35=8, Balinese FAbv U+1B03=9.
+    let cmap = [
+        ('\u{A98F}', 1),
+        ('\u{A9A0}', 2),
+        ('\u{A9BA}', 3),
+        ('\u{A9BB}', 4),
+        ('\u{A9C0}', 5),
+        ('\u{A9B4}', 6),
+        ('\u{1C34}', 7),
+        ('\u{1C35}', 8),
+        ('\u{1B03}', 9),
+    ];
+    let expanded: Vec<u16> = (100..300u16).collect();
+    // Ligating `3 + 4 -> 10` sets `lig_id != 0`, so `10 -> 100..300` keeps `lig_comp == 0` on all
+    // 200 expanded VPres. Expanding unligated `7` and `8` gives `lig_comp = 1` on `41` and `51`.
+    let lookups = vec![
+        build_lookup(4, 0, None, &[&gsub_lig(3, &[4], 10)]),
+        build_lookup(2, 0, None, &[&gsub_multiple(10, &expanded)]),
+        build_lookup(2, 0, None, &[&gsub_multiple(7, &[40, 41])]),
+        build_lookup(2, 0, None, &[&gsub_multiple(8, &[50, 51])]),
+    ];
+    let mut tables = base_tables(320, &cmap, &[]);
+    tables.push((
+        tags::GSUB,
+        build_script_layout(tags::JAVA, &[(tags::CCMP, &[0, 1, 2, 3])], &lookups),
+    ));
+    let bytes = build_sfnt(SFNT_TRUETYPE, tables);
+    let font = FontRef::from_data(&bytes).unwrap();
+    let plan = ShapePlan::new(&font, tags::JAVA, None, Direction::Ltr, &[], &[]).unwrap();
+    assert_eq!(plan.complex_shaper(), ComplexShaper::Use);
+
+    let mut buf = ShapeBuffer::new();
+    let text = "\u{A98F}\u{A9C0}\u{A9A0}\u{A9BA}\u{A9BB}\u{A9B4}\u{1C34}\u{1C35}\u{1B03}";
+    plan.shape(&font, text, &[], &mut buf).unwrap();
+
+    // Exact expected order: unligated halant `5` stops reordering; reversed `pre` glyphs move
+    // before `2`, `lig_comp == 1` stays in place, `51` joins cluster `6`, and `9` stays at `24`.
+    let mut expected_gids = vec![1u16, 5, 50, 40];
+    expected_gids.extend((100..300u16).rev());
+    expected_gids.extend([2, 6, 41, 51, 9]);
+    let mut expected_clusters = vec![0u32, 3];
+    expected_clusters.extend(std::iter::repeat_n(6u32, 206));
+    expected_clusters.push(24);
+    assert_eq!(shape_gids(&buf), expected_gids);
+    assert_eq!(shape_clusters(&buf), expected_clusters);
+}
+
+#[test]
+fn myanmar_and_indic_post_gsub_large_syllable_reordering_is_linear_and_exact() {
+    let mut buf = ShapeBuffer::new();
+
+    // Myanmar (`mym2`): ka=1, vblw=3, vpre=4, anusvara=5, mr=10.
+    let myan_cmap = [
+        ('\u{1000}', 1),
+        ('\u{102F}', 3),
+        ('\u{1031}', 4),
+        ('\u{1036}', 5),
+        ('\u{103C}', 10),
+    ];
+    let vpre_exp: Vec<u16> = (100..150u16).collect();
+    let vblw_exp: Vec<u16> = (150..200u16).collect();
+    let anus_exp: Vec<u16> = (200..220u16).collect();
+    let myan_lookups = vec![
+        build_lookup(2, 0, None, &[&gsub_multiple(4, &vpre_exp)]),
+        build_lookup(2, 0, None, &[&gsub_multiple(3, &vblw_exp)]),
+        build_lookup(2, 0, None, &[&gsub_multiple(5, &anus_exp)]),
+    ];
+    let mut myan_tables = base_tables(240, &myan_cmap, &[]);
+    myan_tables.push((
+        tags::GSUB,
+        build_script_layout(tags::MYM2, &[(tags::CCMP, &[0, 1, 2])], &myan_lookups),
+    ));
+    let myan_bytes = build_sfnt(SFNT_TRUETYPE, myan_tables);
+    let myan_font = FontRef::from_data(&myan_bytes).unwrap();
+    let myan_plan =
+        ShapePlan::new(&myan_font, tags::MYM2, None, Direction::Ltr, &[], &[]).unwrap();
+    myan_plan
+        .shape(&myan_font, "\u{1000}\u{103C}\u{1031}\u{102F}\u{1036}", &[], &mut buf)
+        .unwrap();
+    let mut myan_expected: Vec<u16> = (100..150u16).rev().collect();
+    myan_expected.extend([10, 1]);
+    myan_expected.extend(200..220u16);
+    myan_expected.extend(150..200u16);
+    assert_eq!(shape_gids(&buf), myan_expected);
+    assert_eq!(shape_clusters(&buf), vec![0u32; 122]);
+
+    // Already-sorted long Myanmar syllable (> 32 glyphs) must not merge clusters.
+    myan_plan
+        .shape(&myan_font, "\u{1000}\u{102F}", &[], &mut buf)
+        .unwrap();
+    let mut sorted_clusters = vec![0u32];
+    sorted_clusters.extend(std::iter::repeat_n(3u32, 50));
+    assert_eq!(shape_clusters(&buf), sorted_clusters);
+
+    // Indic (`dev2`): ka=1, ta=2, halant=4, matra_i=5, matra_aa=6, zwnj=8, matra_u=9.
+    let indic_cmap = [
+        ('\u{0915}', 1),
+        ('\u{0924}', 2),
+        ('\u{094D}', 4),
+        ('\u{093F}', 5),
+        ('\u{093E}', 6),
+        ('\u{200C}', 8),
+        ('\u{0941}', 9),
+    ];
+    let indic_lookups = vec![
+        build_lookup(2, 0, None, &[&gsub_multiple(5, &vpre_exp)]),
+        build_lookup(2, 0, None, &[&gsub_multiple(1, &[20, 21])]),
+    ];
+    let mut indic_tables = base_tables(200, &indic_cmap, &[]);
+    indic_tables.push((
+        tags::GSUB,
+        build_script_layout(tags::DEV2, &[(tags::CCMP, &[0, 1])], &indic_lookups),
+    ));
+    let indic_bytes = build_sfnt(SFNT_TRUETYPE, indic_tables);
+    let indic_font = FontRef::from_data(&indic_bytes).unwrap();
+    let indic_plan =
+        ShapePlan::new(&indic_font, tags::DEV2, None, Direction::Ltr, &[], &[]).unwrap();
+
+    // Post-GSUB `final_reorder_syllable` with `base > 32`, explicit halant, and trailing ZWNJ.
+    indic_plan
+        .shape(&indic_font, "\u{0915}\u{094D}\u{200C}\u{0924}\u{093F}", &[], &mut buf)
+        .unwrap();
+    let mut indic_expected = vec![20u16, 21, 4, 8];
+    indic_expected.extend((100..150u16).rev());
+    indic_expected.push(2);
+    assert_eq!(shape_gids(&buf), indic_expected);
+    assert_eq!(shape_clusters(&buf), vec![0u32; 55]);
+
+    // Initial reordering counting sort (> 32 glyphs): unsorted merges, already-sorted preserves.
+    let plain_bytes = build_sfnt(SFNT_TRUETYPE, base_tables(16, &indic_cmap, &[]));
+    let plain_font = FontRef::from_data(&plain_bytes).unwrap();
+    let plain_plan =
+        ShapePlan::new(&plain_font, tags::DEV2, None, Direction::Ltr, &[], &[]).unwrap();
+    let unsorted = format!(
+        "\u{0924}{}{}{}",
+        "\u{093E}".repeat(20),
+        "\u{0941}".repeat(20),
+        "\u{093F}".repeat(5),
+    );
+    plain_plan.shape(&plain_font, &unsorted, &[], &mut buf).unwrap();
+    let mut init_expected = vec![5u16; 5];
+    init_expected.push(2);
+    init_expected.extend(std::iter::repeat_n(9u16, 20));
+    init_expected.extend(std::iter::repeat_n(6u16, 20));
+    assert_eq!(shape_gids(&buf), init_expected);
+    assert_eq!(shape_clusters(&buf), vec![0u32; 46]);
+
+    let sorted = format!("\u{0924}{}", "\u{093E}".repeat(40));
+    plain_plan.shape(&plain_font, &sorted, &[], &mut buf).unwrap();
+    assert_eq!(shape_clusters(&buf), (0..41u32).map(|i| i * 3).collect::<Vec<_>>());
 }
