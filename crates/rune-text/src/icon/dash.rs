@@ -21,6 +21,10 @@ pub(crate) const MAX_DASH_SEGMENTS: usize = 2048;
 /// huge control-point coordinates or tiny flatness tolerances cannot stall the UI thread or
 /// allocate unbounded contour segments.
 pub(crate) const MAX_DASH_SUBDIVISIONS: usize = 8192;
+/// Minimum finite resolution scale accepted before icon dashing falls back to solid.
+const MIN_DASH_RES_SCALE: f32 = 1e-4;
+/// Maximum finite resolution scale accepted before icon dashing falls back to solid.
+const MAX_DASH_RES_SCALE: f32 = 1e4;
 
 /// Normalized SVG `stroke-dasharray`: `len == 0` means `none`, otherwise even `2..=MAX_DASH_ARRAY`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -259,7 +263,7 @@ pub(crate) fn apply_dash_into(
     scratch: &mut DashScratch,
     out: &mut PathBuf,
 ) -> DashResult {
-    if !res.is_finite() || res <= 0.0 || !spec.offset.is_finite() {
+    if !(MIN_DASH_RES_SCALE..=MAX_DASH_RES_SCALE).contains(&res) || !spec.offset.is_finite() {
         return DashResult::Solid;
     }
     let raw = spec.array.as_slice();
@@ -375,6 +379,9 @@ pub(super) fn measure_path_length_with_budget(
     res_scale: f32,
     budget: &mut usize,
 ) -> Option<f64> {
+    if !(MIN_DASH_RES_SCALE..=MAX_DASH_RES_SCALE).contains(&res_scale) {
+        return None;
+    }
     let mut scratch = DashScratch::default();
     path_dash::measure_contours(path, res_scale, budget, &mut scratch)
 }

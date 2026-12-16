@@ -610,7 +610,7 @@ fn stroker_guards_res_scale_width_and_miter_limit() {
         f32::INFINITY,
         f32::NEG_INFINITY,
         f32::from_bits(1),
-        MAX_STROKE_WIDTH + 1.0,
+        f32::from_bits(MAX_STROKE_WIDTH.to_bits() + 1),
         1e30,
         f32::MAX,
     ] {
