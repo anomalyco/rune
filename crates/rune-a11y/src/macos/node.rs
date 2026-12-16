@@ -476,6 +476,10 @@ impl PlatformNode {
             if unsafe { ns_str_eq(attr, ns_string!("AXARIACurrent")) } {
                 return aria_current_str(node).map(NSString::from_str);
             }
+            // SAFETY: `attr` is null or a valid Objective-C object from `accessibilityAttributeValue:`.
+            if unsafe { ns_str_eq(attr, ns_string!("AXLanguage")) } {
+                return node.language().map(NSString::from_str);
+            }
             None
         })
         .flatten()

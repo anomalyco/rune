@@ -1,0 +1,1 @@
+- Expose macOS `AXLanguage` accessibility attributes via `accessibilityAttributeValue:`, `accessibilityAttributedStringForRange:`, and language-aware `accessibilityStyleRangeForIndex:` splitting (honoring ancestor inheritance, `""` resets, `.secure()` scrubbing, and long-text field segments).

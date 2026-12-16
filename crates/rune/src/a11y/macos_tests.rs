@@ -9,6 +9,7 @@ const MACOS_ROLES_RS: &str = include_str!("../../../rune-a11y/src/macos/roles.rs
 const MACOS_NODE_RS: &str = include_str!("../../../rune-a11y/src/macos/node.rs");
 const MACOS_NODE_CLASS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/class.rs");
 const MACOS_NODE_ACTIONS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/actions.rs");
+const MACOS_NODE_TEXT_RS: &str = include_str!("../../../rune-a11y/src/macos/node/text.rs");
 const MACOS_TABLE_RS: &str = include_str!("../../../rune-a11y/src/macos/table.rs");
 const RUNE_WINDOW_MACOS_A11Y_RS: &str = include_str!("../../../rune-window/src/macos/a11y.rs");
 const RUNE_WINDOW_MACOS_VIEW_RS: &str = include_str!("../../../rune-window/src/macos/view.rs");
@@ -747,4 +748,24 @@ fn text_input_selection_navigation_and_edits_emit_accesskit_transitions_for_maco
     assert_eq!(run_node.value(), Some("hi world"));
     let edited_sel = input_node.text_selection().expect("selection after edit");
     assert_eq!((edited_sel.anchor.character_index, edited_sel.focus.character_index), (2, 2));
+}
+
+#[test]
+fn rune_a11y_macos_exposes_ax_language() {
+    assert!(
+        MACOS_NODE_RS.contains("ns_string!(\"AXLanguage\")")
+            && MACOS_NODE_RS.contains("node.language().map(NSString::from_str)"),
+        "crates/rune-a11y/src/macos/node.rs must expose AXLanguage via accessibilityAttributeValue:"
+    );
+    assert!(
+        MACOS_NODE_ACTIONS_RS
+            .contains("aria_current_str(node).is_some() || node.language().is_some()"),
+        "crates/rune-a11y/src/macos/node/actions.rs must allow accessibilityAttributeValue: when language is set"
+    );
+    assert!(
+        MACOS_NODE_TEXT_RS.contains("ns_string!(\"AXLanguage\")")
+            && MACOS_NODE_TEXT_RS.contains("run_node.language() == want_lang")
+            && MACOS_NODE_TEXT_RS.contains("node.language()"),
+        "crates/rune-a11y/src/macos/node/text.rs must attach AXLanguage to attributed strings and split style runs on language"
+    );
 }
