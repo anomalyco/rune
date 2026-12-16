@@ -148,6 +148,7 @@ impl<'a> HlslWriter<'a> {
         if module_calls_builtin(&self.module.ast, "sign") {
             self.out.push_str(HLSL_SIGN_HELPERS);
         }
+        self.write_unpack_helpers();
 
         // Top-level constants (topological order so chained consts compile in FXC)
         for c in topo_sorted_consts(&self.module.ast.consts) {
@@ -231,17 +232,7 @@ impl<'a> HlslWriter<'a> {
             let (sp, reg) = self.opts.immediates_register.unwrap_or(cbv);
             for g in self.module.globals() {
                 if g.space == AddressSpace::Immediate {
-                    if let Type::Mat(c, 2, s) = g.ty {
-                        emit_cbuffer_mat_cx2(&mut self.out, "_Imm", &g.name, reg, sp, c, s);
-                    } else {
-                        let ty = hlsl_type_from_resolved(&g.ty);
-                        writeln!(
-                            self.out,
-                            "cbuffer _Imm_{} : register(b{reg}, space{sp}) {{ {ty} {}; }};",
-                            g.name, g.name
-                        )
-                        .ok();
-                    }
+                    emit_cbuffer_global(&mut self.out, "_Imm", &g.name, &g.ty, reg, sp);
                 }
             }
             cbv.0 += 1;
@@ -325,17 +316,7 @@ impl<'a> HlslWriter<'a> {
                 }
                 _ if g.space == AddressSpace::Uniform => {
                     let (sp, reg) = explicit.unwrap_or_else(|| { let c = cbv; cbv.1 += 1; c });
-                    if let Type::Mat(c, 2, s) = g.ty {
-                        emit_cbuffer_mat_cx2(&mut self.out, "_U", &g.name, reg, sp, c, s);
-                    } else {
-                        let ty = hlsl_type_from_resolved(&g.ty);
-                        writeln!(
-                            self.out,
-                            "cbuffer _U_{} : register(b{reg}, space{sp}) {{ {ty} {}; }};",
-                            g.name, g.name
-                        )
-                        .ok();
-                    }
+                    emit_cbuffer_global(&mut self.out, "_U", &g.name, &g.ty, reg, sp);
                 }
                 _ if g.space == AddressSpace::Storage => {
                     // Matches DX12 raw buffer views (`D3D12_BUFFER_{SRV,UAV}_FLAG_RAW`).
@@ -716,28 +697,10 @@ impl<'a> HlslWriter<'a> {
 
     fn emit_call(&self, callee: &str, template_args: &[TemplateArg], args: &[Expr]) -> String {
         let a: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
+        if let Some(builtin) = emit_hlsl_builtin_call(callee, &a) {
+            return builtin;
+        }
         match callee {
-            "textureSample" if a.len() >= 3 => format!("{}.Sample({}, {})", a[0], a[1], a[2]),
-            "textureSampleLevel" if a.len() >= 4 => {
-                format!("{}.SampleLevel({}, {}, {})", a[0], a[1], a[2], a[3])
-            }
-            "textureLoad" if a.len() >= 3 => {
-                format!("{}.Load(int3({}, {}))", a[0], a[1], a[2])
-            }
-            "textureStore" if a.len() >= 3 => format!("{}[{}] = {}", a[0], a[1], a[2]),
-            "textureDimensions" if a.len() >= 2 => {
-                format!("_rune_tex_dims_2d_lod({}, (uint)({}))", a[0], a[1])
-            }
-            "textureDimensions" if !a.is_empty() => format!("_rune_tex_dims_2d({})", a[0]),
-            "select" if a.len() == 3 => format!("(({}) ? ({}) : ({}))", a[2], a[1], a[0]),
-            "mix" if a.len() == 3 => format!("lerp({}, {}, {})", a[0], a[1], a[2]),
-            "fract" if a.len() == 1 => format!("frac({})", a[0]),
-            "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
-            "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
-            "dpdx" if a.len() == 1 => format!("ddx({})", a[0]),
-            "dpdy" if a.len() == 1 => format!("ddy({})", a[0]),
-            "workgroupBarrier" => "GroupMemoryBarrierWithGroupSync()".to_owned(),
-            "storageBarrier" => "DeviceMemoryBarrierWithGroupSync()".to_owned(),
             "bitcast" if a.len() == 1 => {
                 let target = match template_args.first() {
                     Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),

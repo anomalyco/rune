@@ -297,12 +297,13 @@ pub fn validate_module(
         ctx.aliases.insert(a.name.clone(), ty);
     }
 
+    let uniform_structs = matrix::collect_uniform_structs(&ast, &ctx.aliases);
     let mut seen_structs = HashSet::new();
     for s in &ast.structs {
         if !seen_structs.insert(s.name.clone()) {
             return Err(WgslError::at(s.span, format!("duplicate struct '{}'", s.name)));
         }
-        let layout = ctx.layout_struct(s)?;
+        let layout = ctx.layout_struct(s, uniform_structs.contains(&s.name))?;
         ctx.structs.insert(s.name.clone(), layout);
     }
 
@@ -330,7 +331,7 @@ pub fn validate_module(
     let mut seen_bindings = HashSet::new();
     for g in &ast.globals {
         let ty = match &g.ty {
-            Some(t) => ctx.resolve_type(t, g.span)?,
+            Some(t) => ctx.resolve_type_with_uniform(t, g.span, g.space == AddressSpace::Uniform)?,
             None => {
                 if let Some(init) = &g.init {
                     ctx.infer_const_type(init)
@@ -492,14 +493,17 @@ impl CheckCtx {
         None
     }
 
-    fn layout_struct(&self, decl: &StructDecl) -> Result<StructLayout, WgslError> {
+    fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<StructLayout, WgslError> {
         let mut fields = Vec::with_capacity(decl.fields.len());
         let mut offset = 0u32;
         let mut max_align = 1u32;
 
         for f in &decl.fields {
-            let ty = self.resolve_type(&f.ty, f.span)?;
-            let (base_size, base_align) = self.size_and_align(&ty)?;
+            let ty = self.resolve_type_with_uniform(&f.ty, f.span, in_uniform)?;
+            let (base_size, mut base_align) = self.size_and_align(&ty)?;
+            if in_uniform && matches!(ty, Type::Array { .. }) {
+                base_align = checked_round_up(base_align, 16)?;
+            }
             let explicit_align = self.attr_u32(&f.attrs, "align")?;
             let explicit_size = self.attr_u32(&f.attrs, "size")?;
             let align = explicit_align.unwrap_or(base_align).max(base_align);
@@ -573,10 +577,18 @@ impl CheckCtx {
     }
 
     pub(crate) fn resolve_type(&self, expr: &TypeExpr, span: Span) -> Result<Type, WgslError> {
+        self.resolve_type_with_uniform(expr, span, false)
+    }
+
+    fn resolve_type_with_uniform(&self, expr: &TypeExpr, span: Span, in_uniform: bool) -> Result<Type, WgslError> {
         match expr {
             TypeExpr::Named(name) => {
                 if let Some(aliased) = self.aliases.get(name) {
-                    return Ok(aliased.clone());
+                    return if in_uniform {
+                        matrix::apply_uniform_array_stride(aliased.clone())
+                    } else {
+                        Ok(aliased.clone())
+                    };
                 }
                 if self.structs.contains_key(name) {
                     return Ok(Type::Struct(name.clone()));
@@ -636,9 +648,10 @@ impl CheckCtx {
                     let Some(TemplateArg::Type(elem_expr)) = args.first() else {
                         return Err(WgslError::at(span, "array<> requires element type"));
                     };
-                    let elem = self.resolve_type(elem_expr, span)?;
+                    let elem = self.resolve_type_with_uniform(elem_expr, span, in_uniform)?;
                     let (esize, ealign) = self.size_and_align(&elem)?;
-                    let stride = checked_round_up(esize, ealign)?;
+                    let raw_stride = checked_round_up(esize, ealign)?;
+                    let stride = if in_uniform { checked_round_up(raw_stride, 16)? } else { raw_stride };
                     let len = match args.get(1) {
                         Some(TemplateArg::Expr(e)) => Some(
                             self.eval_const(e, None)?.as_u32().ok_or_else(|| {

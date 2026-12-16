@@ -331,6 +331,7 @@ fn validator_rejects_mismatched_matrix_dimensions() {
         ("mat4x4f + mat4x4h", "let b = mat4x4f() + mat4x4h();"),
         ("mat4x4f * mat4x4h", "let b = mat4x4f() * mat4x4h();"),
         ("mat4x4f * 2.0h", "let b = mat4x4f() * 2.0h;"),
+        ("mat4x4h * 2.0f", "let b = mat4x4h() * 2.0f;"),
         ("mat4x4f * vec4h", "let b = mat4x4f() * vec4h(1.0h);"),
     ];
     for (label, body) in bad_cases {
@@ -369,18 +370,30 @@ fn cs_main() {
     verify_hlsl_with_fxc("matrix_vector_builtins", &hlsl.source, &hlsl.entry_points);
 
     let extra_src = r#"
-struct U { m22: mat2x2f, m44: mat4x4f, bits: u32 }
+struct U { m22: mat2x2f, m44: mat4x4f, bits: u32, uv: vec2f, dx: vec2f, dy: vec2f }
 @group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+@group(0) @binding(3) var<storage, read_write> results: array<f32>;
 @compute @workgroup_size(1)
 fn cs_main() {
-    let p2 = u.m22 * unpack2x16float(u.bits);
-    let p4 = u.m44 * unpack4x8unorm(u.bits);
-    let _x = p2.x + p4.y;
+    let p2f = u.m22 * unpack2x16float(u.bits);
+    let p2u = u.m22 * unpack2x16unorm(u.bits);
+    let p2s = u.m22 * unpack2x16snorm(u.bits);
+    let p4u = u.m44 * unpack4x8unorm(u.bits);
+    let p4s = u.m44 * unpack4x8snorm(u.bits);
+    let tg = u.m44 * textureSampleGrad(tex, smp, u.uv, u.dx, u.dy);
+    results[0u] = p2f.x + p2u.y + p2s.x + p4u.y + p4s.z + tg.w;
 }
 "#;
-    let extra = compile_to_hlsl(extra_src, &HlslOptions::default()).expect("compile unpack mul HLSL");
-    assert!(extra.source.contains("const float2 p2 = mul(unpack2x16float(u.bits),"), "HLSL:\n{}", extra.source);
-    assert!(extra.source.contains("const float4 p4 = mul(unpack4x8unorm(u.bits), u.m44);"), "HLSL:\n{}", extra.source);
+    let extra = compile_to_hlsl(extra_src, &HlslOptions::default()).expect("compile unpack/grad HLSL");
+    assert!(extra.source.contains("const float2 p2f = mul(_rune_unpack2x16float(u.bits),"), "HLSL:\n{}", extra.source);
+    assert!(extra.source.contains("const float2 p2u = mul(_rune_unpack2x16unorm(u.bits),"), "HLSL:\n{}", extra.source);
+    assert!(extra.source.contains("const float2 p2s = mul(_rune_unpack2x16snorm(u.bits),"), "HLSL:\n{}", extra.source);
+    assert!(extra.source.contains("const float4 p4u = mul(_rune_unpack4x8unorm(u.bits), u.m44);"), "HLSL:\n{}", extra.source);
+    assert!(extra.source.contains("const float4 p4s = mul(_rune_unpack4x8snorm(u.bits), u.m44);"), "HLSL:\n{}", extra.source);
+    assert!(extra.source.contains("const float4 tg = mul(tex.SampleGrad(smp, u.uv, u.dx, u.dy), u.m44);"), "HLSL:\n{}", extra.source);
+    verify_hlsl_with_fxc("matrix_unpack_and_sample_grad", &extra.source, &extra.entry_points);
 }
 
 #[test]
@@ -430,6 +443,35 @@ fn cs_main() {
 
     let spv = compile_to_spv(src, &SpvOptions::default()).expect("compile arrays/storage SPIR-V");
     verify_spirv_with_spirv_val("matrix_arrays_and_raw_storage", &spv);
+
+    // Uniform array stride rounds up to 16 bytes (mat3x2f: 24 -> 32, so 2 elems -> trailing offset 64);
+    // storage array stride stays unpadded (24, so 2 elems -> trailing offset 48).
+    let layout_src = r#"
+struct UPad32 { a32: array<mat3x2f, 2>, canary: f32 }
+struct SPad32 { a32: array<mat3x2f, 2>, canary: f32 }
+@group(0) @binding(0) var<uniform> u: UPad32;
+@group(0) @binding(1) var<storage, read> s: SPad32;
+@group(0) @binding(2) var<uniform> bare32: array<mat3x2<f32>, 2>;
+@group(0) @binding(3) var<uniform> bare44: array<mat4x4<f32>, 2>;
+@group(0) @binding(4) var<storage, read_write> results: array<f32>;
+@compute @workgroup_size(1)
+fn cs_main() {
+    let a = bare32[1u] * vec3f(1.0, 2.0, 3.0);
+    let b = bare44[1u] * vec4f(1.0, 2.0, 3.0, 4.0);
+    let c = u.a32[0u] * vec3f(1.0, 0.0, 0.0);
+    results[0u] = a.x + b.w + c.y + u.canary + s.canary;
+}
+"#;
+    let validated = parse_and_validate(layout_src).expect("validate uniform/storage array layout");
+    assert_eq!(validated.struct_layout("UPad32").unwrap().fields[1].offset, 64);
+    assert_eq!(validated.struct_layout("SPad32").unwrap().fields[1].offset, 48);
+    let l_hlsl = compile_to_hlsl(layout_src, &HlslOptions::default()).expect("compile bare uniform arrays HLSL");
+    assert!(l_hlsl.source.contains("_rune_mat_elem_3x2 bare32[2];"), "HLSL:\n{}", l_hlsl.source);
+    assert!(l_hlsl.source.contains("float4x4 bare44[2];"), "HLSL:\n{}", l_hlsl.source);
+    assert!(l_hlsl.source.contains("_rune_mat_elem_3x2_load(bare32[1u])"), "HLSL:\n{}", l_hlsl.source);
+    verify_hlsl_with_fxc("matrix_bare_uniform_arrays", &l_hlsl.source, &l_hlsl.entry_points);
+    let l_spv = compile_to_spv(layout_src, &SpvOptions::default()).expect("compile bare uniform arrays SPIR-V");
+    verify_spirv_with_spirv_val("matrix_bare_uniform_arrays", &l_spv);
 }
 
 #[test]
@@ -465,6 +507,9 @@ fn cs_main() {
         ("self-cycle", "const X = X;"),
         ("3-cycle", "const A = B; const B = C; const C = A;"),
         ("unresolved", "const BAD = UNKNOWN_CONST;"),
+        ("annotated unresolved", "const BAD: mat2x2f = UNKNOWN;"),
+        ("annotated self-cycle", "const BAD_CYCLE: f32 = BAD_CYCLE;"),
+        ("annotated mismatch", "const BAD_TY: mat2x2f = 1.0;"),
     ] {
         let src = format!("{decls} @compute @workgroup_size(1) fn f() {{}}");
         assert!(parse_and_validate(&src).is_err(), "expected error for const `{label}`");

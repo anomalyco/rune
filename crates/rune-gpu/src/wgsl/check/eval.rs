@@ -13,6 +13,7 @@ impl CheckCtx {
             Expr::Lit(Literal::Bool(_)) => Type::Scalar(Scalar::Bool),
             Expr::Lit(Literal::Int(_, Some('u'))) => Type::Scalar(Scalar::U32),
             Expr::Lit(Literal::Int(_, _)) => Type::Scalar(Scalar::I32),
+            Expr::Lit(Literal::Float(_, Some('h'))) => Type::Scalar(Scalar::F16),
             Expr::Lit(Literal::Float(_, _)) => Type::Scalar(Scalar::F32),
             Expr::Call { callee, template_args, .. } => {
                 if let Ok(t) = self.resolve_type(

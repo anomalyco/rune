@@ -11,7 +11,9 @@ use super::helpers::{
     assign_bin_op_str, assign_op_str, bin_op_str, hlsl_emitted_type_size, hlsl_field_semantic,
     hlsl_ident, hlsl_scalar, hlsl_type_from_resolved,
 };
-use crate::wgsl::ast::{AssignOp, BinOp, ConstDecl, Expr, StructDecl};
+use crate::wgsl::ast::{
+    AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl, module_calls_builtin,
+};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,22 +194,149 @@ pub(super) fn topo_sorted_consts(consts: &[ConstDecl]) -> Vec<&ConstDecl> {
     order
 }
 
+pub(super) fn emit_cbuffer_global(
+    out: &mut String,
+    prefix: &str,
+    name: &str,
+    ty: &Type,
+    reg: u32,
+    sp: u32,
+) {
+    match ty {
+        Type::Mat(c, 2, s) => emit_cbuffer_mat_cx2(out, prefix, name, reg, sp, *c, *s),
+        Type::Array { elem, len: Some(n), .. } => {
+            let ident = hlsl_ident(name);
+            let ety = if let Type::Mat(c, 2, s) = **elem {
+                mat_elem_struct_name(c, s)
+            } else {
+                hlsl_type_from_resolved(elem)
+            };
+            writeln!(
+                out,
+                "cbuffer {prefix}_{ident} : register(b{reg}, space{sp}) {{ {ety} {ident}[{n}]; }};"
+            )
+            .ok();
+        }
+        _ => {
+            let hlsl_ty = hlsl_type_from_resolved(ty);
+            writeln!(out, "cbuffer {prefix}_{name} : register(b{reg}, space{sp}) {{ {hlsl_ty} {name}; }};")
+                .ok();
+        }
+    }
+}
+
+const HLSL_UNPACK_HELPERS: &[(&str, &str)] = &[
+    (
+        "unpack2x16float",
+        "float2 _rune_unpack2x16float(uint x) { return float2(f16tof32(x & 0xffffu), f16tof32(x >> 16u)); }\n",
+    ),
+    (
+        "unpack2x16unorm",
+        "float2 _rune_unpack2x16unorm(uint x) { return float2(x & 0xffffu, x >> 16u) / 65535.0; }\n",
+    ),
+    (
+        "unpack2x16snorm",
+        "float2 _rune_unpack2x16snorm(uint x) { return clamp(float2(asint(x << 16u) >> 16, asint(x) >> 16) / 32767.0, -1.0, 1.0); }\n",
+    ),
+    (
+        "unpack4x8unorm",
+        "float4 _rune_unpack4x8unorm(uint x) { return float4(x & 0xffu, (x >> 8u) & 0xffu, (x >> 16u) & 0xffu, (x >> 24u) & 0xffu) / 255.0; }\n",
+    ),
+    (
+        "unpack4x8snorm",
+        "float4 _rune_unpack4x8snorm(uint x) { return clamp(float4(asint(x << 24u) >> 24, asint(x << 16u) >> 24, asint(x << 8u) >> 24, asint(x) >> 24) / 127.0, -1.0, 1.0); }\n",
+    ),
+];
+
+pub(super) fn emit_hlsl_builtin_call(callee: &str, a: &[String]) -> Option<String> {
+    Some(match callee {
+        "textureSample" if a.len() >= 3 => format!("{}.Sample({}, {})", a[0], a[1], a[2]),
+        "textureSampleBias" if a.len() >= 4 => {
+            format!("{}.SampleBias({}, {}, {})", a[0], a[1], a[2], a[3])
+        }
+        "textureSampleLevel" if a.len() >= 4 => {
+            format!("{}.SampleLevel({}, {}, {})", a[0], a[1], a[2], a[3])
+        }
+        "textureSampleGrad" if a.len() >= 5 => {
+            format!("{}.SampleGrad({}, {}, {}, {})", a[0], a[1], a[2], a[3], a[4])
+        }
+        "textureSampleCompare" if a.len() >= 4 => {
+            format!("{}.SampleCmp({}, {}, {})", a[0], a[1], a[2], a[3])
+        }
+        "textureSampleCompareLevel" if a.len() >= 4 => {
+            format!("{}.SampleCmpLevelZero({}, {}, {})", a[0], a[1], a[2], a[3])
+        }
+        "textureLoad" if a.len() >= 3 => format!("{}.Load(int3({}, {}))", a[0], a[1], a[2]),
+        "textureStore" if a.len() >= 3 => format!("{}[{}] = {}", a[0], a[1], a[2]),
+        "textureDimensions" if a.len() >= 2 => {
+            format!("_rune_tex_dims_2d_lod({}, (uint)({}))", a[0], a[1])
+        }
+        "textureDimensions" if !a.is_empty() => format!("_rune_tex_dims_2d({})", a[0]),
+        "select" if a.len() == 3 => format!("(({}) ? ({}) : ({}))", a[2], a[1], a[0]),
+        "mix" if a.len() == 3 => format!("lerp({}, {}, {})", a[0], a[1], a[2]),
+        "fma" if a.len() == 3 => format!("mad({}, {}, {})", a[0], a[1], a[2]),
+        "faceForward" if a.len() == 3 => format!("faceforward({}, {}, {})", a[0], a[1], a[2]),
+        "fract" if a.len() == 1 => format!("frac({})", a[0]),
+        "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
+        "quantizeToF16" if a.len() == 1 => format!("f16tof32(f32tof16({}))", a[0]),
+        "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
+        "dpdx" if a.len() == 1 => format!("ddx({})", a[0]),
+        "dpdxCoarse" if a.len() == 1 => format!("ddx_coarse({})", a[0]),
+        "dpdxFine" if a.len() == 1 => format!("ddx_fine({})", a[0]),
+        "dpdy" if a.len() == 1 => format!("ddy({})", a[0]),
+        "dpdyCoarse" if a.len() == 1 => format!("ddy_coarse({})", a[0]),
+        "dpdyFine" if a.len() == 1 => format!("ddy_fine({})", a[0]),
+        "countOneBits" if a.len() == 1 => format!("countbits({})", a[0]),
+        "reverseBits" if a.len() == 1 => format!("reversebits({})", a[0]),
+        "unpack2x16float" if a.len() == 1 => format!("_rune_unpack2x16float({})", a[0]),
+        "unpack2x16unorm" if a.len() == 1 => format!("_rune_unpack2x16unorm({})", a[0]),
+        "unpack2x16snorm" if a.len() == 1 => format!("_rune_unpack2x16snorm({})", a[0]),
+        "unpack4x8unorm" if a.len() == 1 => format!("_rune_unpack4x8unorm({})", a[0]),
+        "unpack4x8snorm" if a.len() == 1 => format!("_rune_unpack4x8snorm({})", a[0]),
+        "workgroupBarrier" => "GroupMemoryBarrierWithGroupSync()".to_owned(),
+        "storageBarrier" => "DeviceMemoryBarrierWithGroupSync()".to_owned(),
+        _ => return None,
+    })
+}
+
+fn record_array_mat_cx2(ty: &Type, needed: &mut BTreeSet<(u8, bool)>) {
+    let mut cur = ty;
+    let mut in_array = false;
+    while let Type::Array { elem, .. } = cur {
+        in_array = true;
+        cur = elem;
+    }
+    if in_array && let Type::Mat(c, 2, sc) = *cur {
+        needed.insert((c, sc == Scalar::F16));
+    }
+}
+
 impl<'a> HlslWriter<'a> {
+    pub(super) fn write_unpack_helpers(&mut self) {
+        let mut any = false;
+        for &(name, def) in HLSL_UNPACK_HELPERS {
+            if module_calls_builtin(&self.module.ast, name) {
+                self.out.push_str(def);
+                any = true;
+            }
+        }
+        if any {
+            self.out.push('\n');
+        }
+    }
+
     pub(super) fn write_cbuffer_mat_elem_helpers(&mut self) {
         let mut needed: BTreeSet<(u8, bool)> = BTreeSet::new();
         for sn in &self.buffer_structs {
             if let Some(sl) = self.module.struct_layout(sn) {
                 for fl in &sl.fields {
-                    let mut cur = &fl.ty;
-                    let mut in_array = false;
-                    while let Type::Array { elem, .. } = cur {
-                        in_array = true;
-                        cur = elem;
-                    }
-                    if in_array && let Type::Mat(c, 2, sc) = *cur {
-                        needed.insert((c, sc == Scalar::F16));
-                    }
+                    record_array_mat_cx2(&fl.ty, &mut needed);
                 }
+            }
+        }
+        for g in self.module.globals() {
+            if matches!(g.space, AddressSpace::Uniform | AddressSpace::Immediate) {
+                record_array_mat_cx2(&g.ty, &mut needed);
             }
         }
         for (c, is_f16) in needed {
@@ -407,17 +536,33 @@ impl<'a> HlslWriter<'a> {
     }
 
     pub(super) fn try_emit_split_mat_array_read(&self, base: &Expr, index: &Expr) -> Option<String> {
-        let Expr::Member { base: owner, field } = base else { return None };
-        let owner_ty = self.infer_hlsl_expr_type(owner);
-        if !self.buffer_structs.contains(&owner_ty) {
-            return None;
+        match base {
+            Expr::Ident(name)
+                if !self.locals.contains_key(name) && !self.local_array_elems.contains_key(name) =>
+            {
+                let g = self.module.globals().iter().find(|g| g.name == *name)?;
+                if !matches!(g.space, AddressSpace::Uniform | AddressSpace::Immediate) {
+                    return None;
+                }
+                let Type::Array { elem, .. } = &g.ty else { return None };
+                let Type::Mat(c, 2, sc) = **elem else { return None };
+                let sname = mat_elem_struct_name(c, sc);
+                Some(format!("{sname}_load({}[{}])", hlsl_ident(name), self.emit_expr(index)))
+            }
+            Expr::Member { base: owner, field } => {
+                let owner_ty = self.infer_hlsl_expr_type(owner);
+                if !self.buffer_structs.contains(&owner_ty) {
+                    return None;
+                }
+                let sl = self.module.struct_layout(&owner_ty)?;
+                let fl = sl.fields.iter().find(|f| f.name == *field)?;
+                let Type::Array { elem, .. } = &fl.ty else { return None };
+                let Type::Mat(c, 2, sc) = **elem else { return None };
+                let sname = mat_elem_struct_name(c, sc);
+                Some(format!("{sname}_load({}[{}])", self.emit_expr(base), self.emit_expr(index)))
+            }
+            _ => None,
         }
-        let sl = self.module.struct_layout(&owner_ty)?;
-        let fl = sl.fields.iter().find(|f| f.name == *field)?;
-        let Type::Array { elem, .. } = &fl.ty else { return None };
-        let Type::Mat(c, 2, sc) = **elem else { return None };
-        let sname = mat_elem_struct_name(c, sc);
-        Some(format!("{sname}_load({}[{}])", self.emit_expr(base), self.emit_expr(index)))
     }
 
     pub(super) fn infer_hlsl_builtin_type(&self, callee: &str, args: &[Expr]) -> Option<String> {

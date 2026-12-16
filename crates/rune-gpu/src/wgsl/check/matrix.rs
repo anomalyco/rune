@@ -2,13 +2,69 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::body::{Binding, BodyChecker, FnSig, is_abstract_int_expr};
-use super::{CheckCtx, ConstValue, Scalar, Type};
+use super::body::{Binding, BodyChecker, FnSig, is_abstract_int_expr, types_compatible_with_expr};
+use super::{CheckCtx, ConstValue, Scalar, Type, checked_round_up};
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
+
+fn mark_resolved_structs(ty: &Type, structs: &HashMap<&str, &StructDecl>, aliases: &HashMap<String, Type>, out: &mut HashSet<String>) {
+    match ty {
+        Type::Struct(name) => {
+            if out.insert(name.clone()) && let Some(decl) = structs.get(name.as_str()) {
+                for f in &decl.fields {
+                    mark_type_expr_structs(&f.ty, structs, aliases, out);
+                }
+            }
+        }
+        Type::Array { elem, .. } => mark_resolved_structs(elem, structs, aliases, out),
+        _ => {}
+    }
+}
+
+fn mark_type_expr_structs(te: &TypeExpr, structs: &HashMap<&str, &StructDecl>, aliases: &HashMap<String, Type>, out: &mut HashSet<String>) {
+    match te {
+        TypeExpr::Named(name) => {
+            if let Some(aliased) = aliases.get(name) {
+                mark_resolved_structs(aliased, structs, aliases, out);
+            } else if out.insert(name.clone()) && let Some(decl) = structs.get(name.as_str()) {
+                for f in &decl.fields {
+                    mark_type_expr_structs(&f.ty, structs, aliases, out);
+                }
+            }
+        }
+        TypeExpr::Template { name, args } if name == "array" => {
+            if let Some(TemplateArg::Type(elem)) = args.first() {
+                mark_type_expr_structs(elem, structs, aliases, out);
+            }
+        }
+        TypeExpr::Template { .. } => {}
+    }
+}
+
+pub(super) fn collect_uniform_structs(ast: &Module, aliases: &HashMap<String, Type>) -> HashSet<String> {
+    let structs: HashMap<&str, &StructDecl> = ast.structs.iter().map(|s| (s.name.as_str(), s)).collect();
+    let mut out = HashSet::new();
+    for g in &ast.globals {
+        if g.space == AddressSpace::Uniform && let Some(te) = &g.ty {
+            mark_type_expr_structs(te, &structs, aliases, &mut out);
+        }
+    }
+    out
+}
+
+pub(super) fn apply_uniform_array_stride(ty: Type) -> Result<Type, WgslError> {
+    match ty {
+        Type::Array { elem, len, stride } => Ok(Type::Array {
+            elem: Box::new(apply_uniform_array_stride(*elem)?),
+            len,
+            stride: checked_round_up(stride, 16)?,
+        }),
+        other => Ok(other),
+    }
+}
 
 pub(super) fn const_val_type(cv: &ConstValue) -> Type {
     match cv {
@@ -138,8 +194,18 @@ pub(super) fn resolve_const_types<'a>(
     }
     let probe = BodyChecker::new_probe(ctx, fn_sigs, globals, &const_types);
     for c in &ast.consts {
-        if !const_types.contains_key(c.name.as_str()) {
-            let _ty = probe.check_expr(&c.init, c.span)?;
+        let init_ty = probe.check_expr(&c.init, c.span)?;
+        if c.ty.is_some()
+            && let Some(declared) = const_types.get(c.name.as_str())
+            && !types_compatible_with_expr(declared, &init_ty, &c.init)
+        {
+            return Err(WgslError::at(
+                c.span,
+                format!(
+                    "const '{}' initializer type mismatch: expected {declared:?}, got {init_ty:?}",
+                    c.name
+                ),
+            ));
         }
     }
     Ok(const_types)

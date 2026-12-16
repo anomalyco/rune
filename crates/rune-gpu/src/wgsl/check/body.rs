@@ -368,6 +368,7 @@ impl<'a> BodyChecker<'a> {
             Expr::Lit(Literal::Bool(_)) => Ok(Type::Scalar(Scalar::Bool)),
             Expr::Lit(Literal::Int(_, Some('u'))) => Ok(Type::Scalar(Scalar::U32)),
             Expr::Lit(Literal::Int(_, _)) => Ok(Type::Scalar(Scalar::I32)),
+            Expr::Lit(Literal::Float(_, Some('h'))) => Ok(Type::Scalar(Scalar::F16)),
             Expr::Lit(Literal::Float(_, _)) => Ok(Type::Scalar(Scalar::F32)),
             Expr::Ident(name) => {
                 if let Some(b) = self.lookup(name) {
@@ -697,7 +698,7 @@ pub(super) fn is_abstract_int_expr(expr: &Expr) -> bool {
     }
 }
 
-fn types_compatible_with_expr(expected: &Type, got: &Type, expr: &Expr) -> bool {
+pub(super) fn types_compatible_with_expr(expected: &Type, got: &Type, expr: &Expr) -> bool {
     if expected == got {
         return true;
     }
@@ -715,6 +716,8 @@ fn types_compatible_with_expr(expected: &Type, got: &Type, expr: &Expr) -> bool 
         {
             true
         }
+        (Type::Array { elem: e1, len: l1, .. }, Type::Array { elem: e2, len: l2, stride: 0 })
+            if e1 == e2 && l1 == l2 => true,
         (Type::Ptr(a), Type::Ptr(b)) => a == b,
         _ => false,
     }

@@ -60,7 +60,7 @@ pub(super) fn hlsl_emitted_type_size(ty: &Type, module: &ValidatedModule) -> u32
         }
         Type::Array { elem, len: Some(n), stride } => {
             if let Type::Mat(c, 2, s) = **elem && *n > 0 {
-                let elem_size = u32::from(*c) * 2 * s.size();
+                let elem_size = u32::from(c) * 2 * s.size();
                 let elem_stride = (elem_size + 15) & !15;
                 (*n - 1).saturating_mul(elem_stride).saturating_add(elem_size)
             } else {
@@ -426,6 +426,12 @@ impl<'a> HlslWriter<'a> {
                         for i in 0..c {
                             writeln!(self.out, "    _r.{fid}_col{i} = asfloat(_b.Load2(_off + {}u));", fl.offset + u32::from(i) * 8).ok();
                         }
+                    } else if let Type::Array { elem, len, stride } = &fl.ty {
+                        if let Some(n) = len {
+                            let eoff = format!("(_off + {}u + _i * {}u)", fl.offset, (*stride).max(4));
+                            let load = raw_load_expr("_b", &eoff, elem, is_rw);
+                            writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{ _r.{fid}[_i] = {load}; }}").ok();
+                        }
                     } else {
                         let foff = format!("(_off + {}u)", fl.offset);
                         let load = raw_load_expr("_b", &foff, &fl.ty, is_rw);
@@ -440,6 +446,12 @@ impl<'a> HlslWriter<'a> {
                 if is_buf && let Type::Mat(c, 2, Scalar::F32) = fl.ty {
                     for i in 0..c {
                         writeln!(self.out, "    _b.Store2(_off + {}u, asuint(_v.{fid}_col{i}));", fl.offset + u32::from(i) * 8).ok();
+                    }
+                } else if let Type::Array { elem, len, stride } = &fl.ty {
+                    if let Some(n) = len {
+                        let eoff = format!("(_off + {}u + _i * {}u)", fl.offset, (*stride).max(4));
+                        let st = raw_store_stmt("_b", &eoff, elem, &format!("_v.{fid}[_i]"));
+                        writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{ {st}; }}").ok();
                     }
                 } else {
                     let foff = format!("(_off + {}u)", fl.offset);
@@ -539,6 +551,7 @@ impl<'a> HlslWriter<'a> {
             Expr::Lit(Literal::Bool(_)) => "bool".to_owned(),
             Expr::Lit(Literal::Int(_, Some('u'))) => "uint".to_owned(),
             Expr::Lit(Literal::Int(_, _)) => "int".to_owned(),
+            Expr::Lit(Literal::Float(_, Some('h'))) => "half".to_owned(),
             Expr::Lit(Literal::Float(_, _)) => "float".to_owned(),
             Expr::Ident(n) => {
                 if let Some(lt) = self.locals.get(n) {
