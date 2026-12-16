@@ -66,6 +66,15 @@ impl Renderer {
     /// staying unchanged across in-place disjoint shelf writes and unrelated offscreen page appends.
     #[inline]
     pub fn armed_pose_image_binding_hash(&self) -> u64 {
+        if !rune_core::render_used::retained_layer_used() {
+            return 0;
+        }
+        self.armed_pose_image_binding_hash_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn armed_pose_image_binding_hash_cold(&self) -> u64 {
         let Some(pose) = self.pose.as_deref() else {
             return 0;
         };
@@ -84,6 +93,9 @@ impl Renderer {
     /// R3 residency ledger under `ResourceOwner::InstanceBuffers`.
     #[inline]
     pub fn add_pose_residency(&self, ib: &mut OwnerResidency) {
+        if !rune_core::render_used::retained_layer_used() {
+            return;
+        }
         if let Some(pose) = &self.pose {
             let bytes = pose.buffer_bytes();
             let used = if pose.is_armed() { bytes } else { 0 };
@@ -95,6 +107,15 @@ impl Renderer {
     /// rebind, format switch, or fallback to standard `prepare_ui`.
     #[inline]
     pub fn disarm_pose(&mut self) {
+        if !rune_core::render_used::retained_layer_used() {
+            return;
+        }
+        self.disarm_pose_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn disarm_pose_cold(&mut self) {
         if let Some(pose) = self.pose.take()
             && pose.armed.is_some()
         {
@@ -108,6 +129,9 @@ impl Renderer {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn clear_staged_pose(&mut self) {
+        if !rune_core::render_used::retained_layer_used() {
+            return;
+        }
         if let Some(pose) = self.pose.as_deref_mut() {
             pose.staged = None;
             pose.last_submit = None;
@@ -115,8 +139,37 @@ impl Renderer {
     }
 
     /// Stages a one-shot [`StagedPoseOp`] for the immediately following `draw_ui` / `Frame::draw_ui`.
+    ///
+    /// Standalone producer entrypoint: latches `RETAINED_LAYER` so direct `rune-render` callers
+    /// can stage pose ops without going through `El::retained_layer`. Internal frame-loop callers
+    /// in `rune` use [`Self::stage_pose_op_if_latched`] so unused pose code stays dead-strippable.
+    #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn stage_pose_op(&mut self, device: &rune_gpu::Device, op: StagedPoseOp) {
+        rune_core::render_used::mark_retained_layer();
+        self.stage_pose_op_cold(device, op);
+    }
+
+    /// Non-latching counterpart to [`Self::stage_pose_op`] for internal `rune` frame-loop callers
+    /// already running under an active `RETAINED_LAYER` latch.
+    #[doc(hidden)]
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn stage_pose_op_if_latched(&mut self, device: &rune_gpu::Device, op: StagedPoseOp) {
+        if !rune_core::render_used::retained_layer_used() {
+            debug_assert!(
+                false,
+                "Renderer::stage_pose_op_if_latched called without mark_retained_layer()"
+            );
+            return;
+        }
+        self.stage_pose_op_cold(device, op);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn stage_pose_op_cold(&mut self, device: &rune_gpu::Device, op: StagedPoseOp) {
         let pose = self.ensure_pose_state(device);
         pose.last_submit = None;
         pose.staged = Some(op);
@@ -125,13 +178,33 @@ impl Renderer {
     /// Consumes the staged one-shot [`StagedPoseOp`], if any.
     #[inline]
     pub fn take_staged_pose_op(&mut self) -> Option<StagedPoseOp> {
+        if !rune_core::render_used::retained_layer_used() {
+            return None;
+        }
         self.pose.as_deref_mut().and_then(|p| p.staged.take())
     }
 
     /// Returns `true` when this renderer already holds an armed GPU layout for the given
     /// `(layer_id, content_key, base_stream_rev, viewport)` and current atlas/binding epochs.
+    #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn is_armed_for(
+        &self,
+        layer_id: RetainedLayerId,
+        content_key: LayerContentKey,
+        base_stream_rev: u64,
+        viewport: (u32, u32),
+    ) -> bool {
+        if !rune_core::render_used::retained_layer_used() {
+            return false;
+        }
+        self.is_armed_for_cold(layer_id, content_key, base_stream_rev, viewport)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn is_armed_for_cold(
         &self,
         layer_id: RetainedLayerId,
         content_key: LayerContentKey,
@@ -154,7 +227,17 @@ impl Renderer {
 
     /// Returns `true` when this renderer holds an armed GPU layout matching `plan` and has no
     /// active isolated layers, effects, backdrop blurs, or native surfaces requiring full draw.
+    #[inline]
     pub fn can_execute_pose_plan(&self, plan: &PosePlan) -> bool {
+        if !rune_core::render_used::retained_layer_used() {
+            return false;
+        }
+        self.can_execute_pose_plan_cold(plan)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn can_execute_pose_plan_cold(&self, plan: &PosePlan) -> bool {
         let Some(pose) = self.pose.as_deref() else {
             return false;
         };
@@ -193,8 +276,24 @@ impl Renderer {
     /// Preflights whether this renderer has a live armed GPU layout for `(layer_id, content_key, viewport)`
     /// with pose-disjoint stationary layers (when present) and zero active effects, backdrop blurs,
     /// or native surfaces before stepping runtime pose.
+    #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn can_preflight_pose(
+        &self,
+        layer_id: RetainedLayerId,
+        content_key: LayerContentKey,
+        viewport: (u32, u32),
+    ) -> bool {
+        if !rune_core::render_used::retained_layer_used() {
+            return false;
+        }
+        self.can_preflight_pose_cold(layer_id, content_key, viewport)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn can_preflight_pose_cold(
         &self,
         layer_id: RetainedLayerId,
         content_key: LayerContentKey,
@@ -236,6 +335,26 @@ impl Renderer {
     /// [`PoseGpuState`] for subsequent 16-byte `PoseOnly` frames.
     #[allow(clippy::too_many_arguments)]
     pub fn arm_pose_ui(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        atlas: &mut dyn GlyphAtlas,
+        prefix: &[Instance],
+        retained: &[Instance],
+        suffix: &[Instance],
+        viewport: (u32, u32),
+        plan: PosePlan,
+    ) -> bool {
+        // Direct caller entrypoint (unreachable in standard `rune` builds unless invoked
+        // explicitly); internal `arm_and_draw_pose_cold` calls `arm_pose_ui_inner` behind the latch.
+        rune_core::render_used::mark_retained_layer();
+        self.arm_pose_ui_inner(device, queue, atlas, prefix, retained, suffix, viewport, plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn arm_pose_ui_inner(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
@@ -355,18 +474,25 @@ impl Renderer {
     /// Returns `true` when this renderer currently holds an armed GPU pose layout.
     #[inline]
     pub fn is_pose_armed(&self) -> bool {
-        self.pose.as_deref().is_some_and(PoseGpuState::is_armed)
+        rune_core::render_used::retained_layer_used()
+            && self.pose.as_deref().is_some_and(PoseGpuState::is_armed)
     }
 
     /// Total 16-byte GPU pose projection uniform writes recorded by this renderer.
     #[inline]
     pub fn pose_16b_writes(&self) -> u64 {
+        if !rune_core::render_used::retained_layer_used() {
+            return 0;
+        }
         self.pose.as_deref().map_or(0, |p| p.pose_16b_writes)
     }
 
     /// Total changed 128-byte scroll-chrome quad writes recorded by this renderer during pose draws.
     #[inline]
     pub fn pose_chrome_quad_writes(&self) -> u64 {
+        if !rune_core::render_used::retained_layer_used() {
+            return 0;
+        }
         self.pose
             .as_deref()
             .map_or(0, |p| p.pose_chrome_quad_writes)
@@ -375,12 +501,18 @@ impl Renderer {
     /// Total scroll-chrome payload bytes written by this renderer during pose draws.
     #[inline]
     pub fn pose_chrome_bytes(&self) -> u64 {
+        if !rune_core::render_used::retained_layer_used() {
+            return 0;
+        }
         self.pose.as_deref().map_or(0, |p| p.pose_chrome_bytes)
     }
 
     /// Payload summary of the most recently completed pose draw on this renderer.
     #[inline]
     pub fn last_pose_submit(&self) -> Option<PoseSubmit> {
+        if !rune_core::render_used::retained_layer_used() {
+            return None;
+        }
         self.pose.as_deref().and_then(|p| p.last_submit)
     }
 
@@ -388,12 +520,18 @@ impl Renderer {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn take_last_pose_submit(&mut self) -> Option<PoseSubmit> {
+        if !rune_core::render_used::retained_layer_used() {
+            return None;
+        }
         self.pose.as_deref_mut().and_then(|p| p.last_submit.take())
     }
 
     /// Total pose-only frames drawn by this renderer.
     #[inline]
     pub fn pose_draws(&self) -> u64 {
+        if !rune_core::render_used::retained_layer_used() {
+            return 0;
+        }
         self.pose.as_deref().map_or(0, |p| p.pose_draws)
     }
 

@@ -74,7 +74,23 @@ impl Renderer {
     /// Captures an immutable [`PoseLeaseEncoder`] from this armed renderer when the frame is a
     /// plain single-layer `PoseOnly` scene (`layers.plan_is_empty()`, `effects.is_empty()`,
     /// `!has_backdrop_blur()`, `!has_active_surfaces()`, and zero scroll chrome quads).
+    #[inline]
     pub fn build_pose_lease_encoder(
+        &self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        surface_format: rune_gpu::TextureFormat,
+        clear_color: [f32; 4],
+    ) -> Option<PoseLeaseEncoder> {
+        if !rune_core::render_used::retained_layer_used() {
+            return None;
+        }
+        self.build_pose_lease_encoder_cold(device, queue, surface_format, clear_color)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_pose_lease_encoder_cold(
         &self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
@@ -230,19 +246,33 @@ impl PoseLeaseEncoder {
     }
 
     /// Creates the matching view on `texture` and encodes + submits `plan`.
+    #[inline]
     pub fn encode_to_texture(&self, texture: &rune_gpu::Texture, plan: &PosePlan) -> bool {
+        if !rune_core::render_used::retained_layer_used() {
+            return false;
+        }
         let view = texture.create_view(&rune_gpu::TextureViewDescriptor {
             format: self.view_format,
             ..Default::default()
         });
-        self.encode_to_view(&view, plan)
+        self.encode_to_view_cold(&view, plan)
     }
 
     /// Encodes and submits one `PoseOnly` frame matching `plan` into `view`.
     ///
     /// Returns `false` without submitting if `plan` disagrees with the armed layout, carries
     /// non-zero scroll chrome (`chrome_count != 0`), or targets a non-mip-0 view.
+    #[inline]
     pub fn encode_to_view(&self, view: &rune_gpu::TextureView, plan: &PosePlan) -> bool {
+        if !rune_core::render_used::retained_layer_used() {
+            return false;
+        }
+        self.encode_to_view_cold(view, plan)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn encode_to_view_cold(&self, view: &rune_gpu::TextureView, plan: &PosePlan) -> bool {
         if plan.chrome_count != 0
             || plan.layer_id != self.armed.layer_id
             || plan.content_key != self.armed.content_key

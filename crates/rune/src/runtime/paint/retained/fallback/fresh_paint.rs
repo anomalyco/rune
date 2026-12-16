@@ -178,7 +178,7 @@ impl RuntimeCore {
     /// translate an integer-snapped slice (atlas masks, shapes, or active `pixel_snap.easing()`).
     #[cold]
     #[inline(never)]
-    pub(in crate::runtime::paint) fn maybe_prepare_retained_fallback_paint(
+    pub(in crate::runtime::paint::retained) fn maybe_prepare_retained_fallback_paint_impl(
         &mut self,
         i: usize,
         s: f32,
@@ -301,7 +301,9 @@ impl RuntimeCore {
     /// Applies a baked retained-fallback `scroll_delta` onto child `dx`/`dy`/`next_rigid` and
     /// `RigidGlide` so scrolled fallback descendants paint fresh at true eased coordinates.
     /// Returns `true` when it stepped `RigidGlide` for node `i` (skipping a duplicate step).
-    pub(in crate::runtime::paint) fn apply_baked_retained_fallback_scroll(
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn apply_baked_retained_fallback_scroll_impl(
         &mut self,
         i: usize,
         s: f32,
@@ -376,7 +378,9 @@ impl RuntimeCore {
     /// Consumes a late retained-fallback rejection retry request (including stationary scrollports
     /// that failed post-paint scroll-chrome certification) and prepares `PresentBridge` + `layers`
     /// scratch for one fresh same-frame ordinary paint pass.
-    pub(in crate::runtime::paint) fn take_retained_fallback_retry(
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn take_retained_fallback_retry_impl(
         &mut self,
         layers: &mut Vec<(usize, usize, usize)>,
     ) -> bool {

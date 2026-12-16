@@ -279,7 +279,7 @@ impl RuntimeCore {
         });
         if st_active {
             self.note_lazy_pose_arm_viewport(Some(vp_id));
-            let bridge = self.ensure_present_bridge(false);
+            let bridge = self.ensure_present_bridge_inner(false);
             if bridge.armed_pose_layer().is_none()
                 && !bridge.wants_lazy_pose_arm()
                 && bridge.consecutive_zero_pose_arms() < PresentBridge::MAX_ZERO_YIELD_REARMS
@@ -292,7 +292,9 @@ impl RuntimeCore {
     /// Returns `true` when pending `ImageAtlas` writes are either empty or strictly disjoint
     /// offscreen shelf writes that neither recreate/replace a bound page texture nor overlap any
     /// armed visible or retained instance's sampled texel slot (fail-closed otherwise).
-    pub(crate) fn dirty_images_safe_for_pose_only(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn dirty_images_safe_for_pose_only_impl(&self) -> bool {
         let rects = match self.images.dirty_images() {
             crate::pixels::DirtyImages::None => return true,
             crate::pixels::DirtyImages::Whole => return false,

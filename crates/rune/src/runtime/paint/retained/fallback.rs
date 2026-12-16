@@ -34,7 +34,7 @@ impl RuntimeCore {
     /// Populates `overlay_occluders` topmost-first (fail-closed past 512), commits all captured
     /// retained layers to the presenter, and composites the active `PresentedFrame` into
     /// `self.instances` and live `.hit()` `self.hit.overlay_hits`.
-    pub(in crate::runtime::paint) fn finish_retained_paint(&mut self) {
+    #[cold] #[inline(never)] pub(super) fn finish_retained_paint_impl(&mut self) {
         if self.paint.present.is_none() || self.paint.is_snapshot() {
             return;
         }

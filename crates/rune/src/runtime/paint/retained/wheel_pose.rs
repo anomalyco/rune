@@ -52,7 +52,7 @@ impl RuntimeCore {
     /// Routes a notched-wheel retarget (`wheel_notch`) on `viewport_id` into the retained pose
     /// fast path, requesting lazy pose arming when unarmed and marking scroll animation active
     /// when an armed layer can step the [`scroll_wheel::WheelEase`] curve inside `PoseOnly`.
-    pub(in crate::runtime) fn route_wheel_notch_to_retained_pose(
+    #[cold] #[inline(never)] pub(super) fn route_wheel_notch_to_retained_pose_impl(
         &mut self,
         viewport_id: NodeId,
         aim_y: f64,
@@ -155,7 +155,7 @@ impl RuntimeCore {
     /// retained scrollport currently in pass-through (e.g. an unrevealed `Phase::Hidden` or
     /// fading overlay `.hover_target()` scrollbar), so `PoseOnly` arms on the first settled frame
     /// instead of waiting through an entire fade-in / glide without an arm request.
-    pub(in crate::runtime) fn request_lazy_pose_arm_for_passthrough_wheel(
+    #[cold] #[inline(never)] pub(super) fn request_lazy_pose_arm_for_passthrough_wheel_impl(
         &mut self,
         viewport_id: NodeId,
     ) {
@@ -666,7 +666,7 @@ impl RuntimeCore {
 
     /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
     /// wheel, `WheelEase`, `TouchCoast`, or presenter frame fell back to `Full` at the frame gate.
-    pub(crate) fn record_pose_gate_rejection(
+    #[cold] #[inline(never)] pub(super) fn record_pose_gate_rejection_impl(
         &mut self,
         wheel_only: bool,
         other_input: bool,

@@ -698,8 +698,8 @@ impl RuntimeCore {
     /// Synchronizes certified scroll-chrome hit/drawn geometry and saved `ScrollPos` to the exact
     /// [`crate::present::PresentedFrame`] visible at `present_event_time_s()` right before pointer
     /// hit-testing or drag dispatch (O(1) no-op when unchanged or no retained pose chrome is active).
-    #[inline]
-    pub(in crate::runtime) fn sync_presented_scroll_chrome_for_input(&mut self) {
+    #[cold] #[inline(never)]
+    pub(super) fn sync_presented_scroll_chrome_for_input_impl(&mut self) {
         if self.pointer.captured() || !self.paint.has_active_retained_layers() {
             return;
         }
@@ -724,8 +724,8 @@ impl RuntimeCore {
 
     /// Clears `chrome_watch` on the active retained scroll root when a prepared `PoseOnly` frame
     /// is retired without settling so the next full frame re-dispatches `on_normal_scroll`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn clear_retained_pose_chrome_watch(&mut self) {
+    #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn clear_retained_pose_chrome_watch_impl(&mut self) {
         let root_id = self
             .paint
             .present
@@ -740,7 +740,7 @@ impl RuntimeCore {
 
     /// Reconciles full content and scroll chrome synchronously after a prepared `PosePlan` is
     /// rejected late by the GPU bridge, ensuring zero stale suffix chrome and zero double scroll.
-    pub(crate) fn reconcile_retired_pose_frame(&mut self) {
+    #[cold] #[inline(never)] pub(super) fn reconcile_retired_pose_frame_impl(&mut self) {
         if !self.tree.built || !self.tree.built_matches() {
             return;
         }
@@ -761,7 +761,7 @@ impl RuntimeCore {
 
     /// Retires a failed staged `PoseOnly` frame and reconciles full paint + scroll chrome so
     /// falling through to `prepare_ui` + `draw` renders authoritative content and chrome together.
-    pub(crate) fn retire_and_reconcile_failed_pose(
+    #[cold] #[inline(never)] pub(super) fn retire_and_reconcile_failed_pose_impl(
         &mut self,
         encoded_frame_id: FrameId,
         reason: PoseRejectReason,

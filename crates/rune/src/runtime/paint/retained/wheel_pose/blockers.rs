@@ -303,7 +303,7 @@ impl RuntimeCore {
     /// `PoseOnly` again on the very next frame, preventing `ArmAndDraw -> Disarm` thrashing.
     #[inline]
     pub(crate) fn has_continuous_pose_blocker(&self) -> bool {
-        self.has_continuous_pose_blocker_for(None)
+        !rune_core::render_used::retained_layer_used() || self.has_continuous_pose_blocker_for(None)
     }
 
     /// Like [`Self::has_continuous_pose_blocker`], optionally scoping stationary chrome effect
@@ -371,8 +371,8 @@ impl RuntimeCore {
     /// Returns `true` when the runtime is otherwise ready for `PoseOnly` and the only runtime
     /// blocker is a due `frame` poll wake (`poll.cadence` / `wake_after`), or when the runtime is
     /// already `PoseOnly`-ready and the host wants to drain a pure `app_wake_pending`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn can_pre_poll_for_pose(&self, app_wake_pending: bool) -> bool {
+    #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime::paint::retained) fn can_pre_poll_for_pose_impl(&self, app_wake_pending: bool) -> bool {
         let now_clock = self.now_clock();
         let frame_poll_due = self
             .frame
@@ -391,8 +391,8 @@ impl RuntimeCore {
     /// `TimerWake::Asked` armed so the ensuing `Full` frame never double-polls), or `false` if
     /// the poll was a pure no-op (re-arming subsequent wakes from the poll clock so `PoseOnly`
     /// proceeds without disarming).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn pre_poll_for_pose(&mut self, app: &mut dyn crate::runtime::AppDriver) -> bool {
+    #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime::paint::retained) fn pre_poll_for_pose_impl(&mut self, app: &mut dyn crate::runtime::AppDriver) -> bool {
         if !self.any_wheel_ease_active()
             && let Err((reason, ran)) = self.try_slide_armed_visible_rows_for_pose(app)
         {
@@ -434,8 +434,8 @@ impl RuntimeCore {
     /// Like [`Self::step_retained_pose_only`], passing `app` so a certified virtual list's
     /// read-only `on_visible_rows` callback can slide `VirtualWindowCertificate` bounds in-place
     /// without breaking out of `PoseOnly`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn step_retained_pose_only_with_driver(
+    #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime::paint::retained) fn step_retained_pose_only_with_driver_impl(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
         target_size_px: [u32; 2],

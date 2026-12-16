@@ -186,7 +186,7 @@ fn try_consume_staged_pose_ui(
                     && bridge.contents.len() == 1
                 {
                     let z_slot = bridge.contents[0].z_slot.min(bridge.base_instances.len());
-                    renderer.arm_and_draw_pose(
+                    renderer.arm_and_draw_pose_if_latched(
                         device,
                         queue,
                         encoder,
