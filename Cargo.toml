@@ -51,6 +51,7 @@ members = [
     "crates/rune-perf-monitor",
     "crates/rune-psychoscript",
     "crates/rune-taffy",
+    "crates/rune-webp",
     "crates/rune-win32",
     "crates/rune-window",
     "themes/opencode",
@@ -198,6 +199,7 @@ rune-text = { path = "crates/rune-text", default-features = false, features = ["
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
 rune-unicode = { path = "crates/rune-unicode" }
 rune-update = { path = "crates/rune-update", default-features = false }
+rune-webp = { path = "crates/rune-webp" }
 rune-win32 = { path = "crates/rune-win32" }
 rune-window = { path = "crates/rune-window", default-features = false }
 rune-theme-opencode = { path = "themes/opencode" }
