@@ -109,7 +109,7 @@ pub(in crate::metal) fn new(
         default_depth_stencil: OnceLock::new(),
         builtin: Mutex::new(crate::builtin_lib::BuiltinLibSet::new()),
         lost: Mutex::new(Lost::default()),
-        dispatch: Mutex::new(()),
+        callback_retires: crate::retire::CallbackRetireTracker::default(),
         scopes: Mutex::new(ErrorScopes::default()),
         uncaptured: Mutex::new(None),
         #[cfg(test)]
