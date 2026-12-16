@@ -1,9 +1,9 @@
-//! SPIR-V 1.3 storage image format metadata, AST type resolution, runtime-array struct detection,
-//! entry-point I/O variable emission, and constant initializers for `var<private>` globals.
+//! SPIR-V 1.3 AST type resolution, runtime-array struct detection, entry-point I/O variable
+//! emission, and constant initializers for `var<private>` globals.
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::calls::parse_vec_ctor;
 use super::layout::MAX_COMPOSITE_CONSTITUENTS;
@@ -11,8 +11,8 @@ use super::matrix::{OP_CONSTANT_NULL, resolve_array_len};
 use super::{
     BI_FRAG_COORD, BI_FRONT_FACING, BI_GLOBAL_INVOCATION_ID, BI_INSTANCE_INDEX, BI_LOCAL_INVOCATION_ID,
     BI_LOCAL_INVOCATION_INDEX, BI_POSITION, BI_VERTEX_INDEX, BI_WORKGROUP_ID, DEC_BUILTIN,
-    DEC_FLAT, DEC_INDEX, DEC_LOCATION, OP_CONSTANT_COMPOSITE, OP_DECORATE, OP_TYPE_IMAGE,
-    OP_VARIABLE, SC_INPUT, SC_OUTPUT, SpvBuilder, SpvType, push_inst,
+    DEC_FLAT, DEC_INDEX, DEC_LOCATION, OP_CONSTANT_COMPOSITE, OP_DECORATE, OP_VARIABLE, SC_INPUT,
+    SC_OUTPUT, SpvBuilder, SpvType, push_inst,
 };
 use crate::wgsl::ast::{AccessMode, BinOp, Expr, Literal, TemplateArg, TypeExpr, UnOp};
 use crate::wgsl::check::{
@@ -22,69 +22,6 @@ use crate::wgsl::{WgslError, WgslStage};
 
 const MAX_TYPE_DEPTH: usize = 64;
 const PRIV_INIT_ERR: &str = "SPIR-V: private variable initializer must be a constant expression";
-
-/// Maps a WGSL storage texture texel format to `(sampled_scalar, spv_image_format, is_extended)`.
-///
-/// Covers all 13 core SPIR-V `Shader` formats, all extended `StorageImageExtendedFormats`
-/// formats (`OpCapability 49`), and `bgra8unorm` (`Unknown = 0`, requiring formatless
-/// read/write capabilities based on access mode).
-pub(crate) fn storage_format_info(format: &str) -> Result<(Scalar, u32, bool), WgslError> {
-    let info = match format {
-        // 13 core Shader formats
-        "rgba32float" => (Scalar::F32, 1, false),
-        "rgba16float" => (Scalar::F32, 2, false),
-        "r32float" => (Scalar::F32, 3, false),
-        "rgba8unorm" => (Scalar::F32, 4, false),
-        "rgba8snorm" => (Scalar::F32, 5, false),
-        "rgba32sint" => (Scalar::I32, 21, false),
-        "rgba16sint" => (Scalar::I32, 22, false),
-        "rgba8sint" => (Scalar::I32, 23, false),
-        "r32sint" => (Scalar::I32, 24, false),
-        "rgba32uint" => (Scalar::U32, 30, false),
-        "rgba16uint" => (Scalar::U32, 31, false),
-        "rgba8uint" => (Scalar::U32, 32, false),
-        "r32uint" => (Scalar::U32, 33, false),
-        // Extended formats requiring StorageImageExtendedFormats (49)
-        "rg32float" => (Scalar::F32, 6, true),
-        "rg16float" => (Scalar::F32, 7, true),
-        "rg11b10ufloat" => (Scalar::F32, 8, true),
-        "r16float" => (Scalar::F32, 9, true),
-        "rgba16unorm" => (Scalar::F32, 10, true),
-        "rgb10a2unorm" => (Scalar::F32, 11, true),
-        "rg16unorm" => (Scalar::F32, 12, true),
-        "rg8unorm" => (Scalar::F32, 13, true),
-        "r16unorm" => (Scalar::F32, 14, true),
-        "r8unorm" => (Scalar::F32, 15, true),
-        "rgba16snorm" => (Scalar::F32, 16, true),
-        "rg16snorm" => (Scalar::F32, 17, true),
-        "rg8snorm" => (Scalar::F32, 18, true),
-        "r16snorm" => (Scalar::F32, 19, true),
-        "r8snorm" => (Scalar::F32, 20, true),
-        "rg32sint" => (Scalar::I32, 25, true),
-        "rg16sint" => (Scalar::I32, 26, true),
-        "rg8sint" => (Scalar::I32, 27, true),
-        "r16sint" => (Scalar::I32, 28, true),
-        "r8sint" => (Scalar::I32, 29, true),
-        "rgb10a2uint" => (Scalar::U32, 34, true),
-        "rg32uint" => (Scalar::U32, 35, true),
-        "rg16uint" => (Scalar::U32, 36, true),
-        "rg8uint" => (Scalar::U32, 37, true),
-        "r16uint" => (Scalar::U32, 38, true),
-        "r8uint" => (Scalar::U32, 39, true),
-        // No dedicated SPIR-V ImageFormat enum for bgra8unorm; emit Unknown (0).
-        "bgra8unorm" => (Scalar::F32, 0, false),
-        other => {
-            return Err(WgslError::msg(format!(
-                "SPIR-V: unsupported storage texture format '{other}'"
-            )));
-        }
-    };
-    Ok(info)
-}
-
-const fn is_extended_storage_format(fmt: u32) -> bool {
-    matches!(fmt, 6..=20 | 25..=29 | 34..=39)
-}
 
 /// Validates runtime-sized array placement in `var<storage>`; returns `Ok(true)` only for a
 /// top-level struct whose trailing field is a direct runtime-sized array of a fixed-size type.
@@ -371,27 +308,96 @@ fn check_not_override(module: &ValidatedModule, name: &str) -> Result<(), WgslEr
     Ok(())
 }
 
-fn eval_named_const(module: &ValidatedModule, name: &str, depth: usize) -> Result<ConstValue, WgslError> {
+/// Rounds `v` directly to IEEE-754 binary16 (round-to-nearest, ties-to-even) and widens to `f32`.
+fn round_to_f16(v: f64) -> f32 {
+    let b = v.to_bits();
+    let sign = ((b >> 32) as u32) & 0x8000_0000;
+    let exp = ((b >> 52) & 0x7ff) as i32;
+    let mant = b & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        return f32::from_bits(sign | if mant == 0 { 0x7f80_0000 } else { 0x7fc0_0000 });
+    }
+    let rne = |sig: u64, sh: u32| -> u32 {
+        let q = (sig >> sh) as u32;
+        let r = sig & ((1u64 << sh) - 1);
+        let half = 1u64 << (sh - 1);
+        q + u32::from(r > half || (r == half && (q & 1) != 0))
+    };
+    let e = exp - 1008; // rebias binary64 (1023) to binary16 (15)
+    let (h_exp, h_mant) = if e >= 31 {
+        (31, 0)
+    } else if e > 0 {
+        let m = rne(mant, 42);
+        (e as u32 + (m >> 10), m & 0x3ff)
+    } else if e >= -10 {
+        let m = rne(mant | (1u64 << 52), (43 - e) as u32);
+        (m >> 10, m & 0x3ff)
+    } else {
+        (0, 0)
+    };
+    f32::from_bits(if h_exp >= 31 {
+        sign | 0x7f80_0000
+    } else if h_exp == 0 && h_mant == 0 {
+        sign
+    } else if h_exp == 0 {
+        let sh = h_mant.leading_zeros() - 21;
+        sign | ((113 - sh) << 23) | (((h_mant << sh) & 0x3ff) << 13)
+    } else {
+        sign | ((h_exp + 112) << 23) | (h_mant << 13)
+    })
+}
+
+fn round_cv_f16(cv: ConstValue) -> Option<f32> {
+    Some(round_to_f16(match cv {
+        ConstValue::F32(v) => f64::from(v),
+        ConstValue::AbstractFloat(v) => v,
+        ConstValue::AbstractInt(v) => v as f64,
+        _ => return None,
+    }))
+}
+
+fn eval_named_const<'a>(
+    module: &'a ValidatedModule,
+    name: &str,
+    depth: usize,
+    memo: &mut HashMap<&'a str, ConstValue>,
+) -> Result<ConstValue, WgslError> {
+    if let Some(&cached) = memo.get(name) {
+        return Ok(cached);
+    }
     check_not_override(module, name)?;
     if let Some(decl) = module.ast.consts.iter().find(|c| c.name == name) {
-        let ann = decl.ty.as_ref().map(|t| resolve_ast_type_depth(module, t, depth + 1)).transpose()?;
-        let val = eval_scalar_const(module, &decl.init, depth + 1)?;
-        return Ok(match ann {
-            Some(Type::Scalar(Scalar::F32 | Scalar::F16)) => val.as_f32().map_or(val, ConstValue::F32),
+        let ann = decl
+            .ty
+            .as_ref()
+            .map(|t| match t {
+                TypeExpr::Named(n) if n == "f16" && !module.aliases.contains_key(n) => {
+                    Ok(Type::Scalar(Scalar::F16))
+                }
+                _ => resolve_ast_type_depth(module, t, depth + 1),
+            })
+            .transpose()?;
+        let val = eval_scalar_const(module, &decl.init, depth + 1, memo)?;
+        let out = match ann {
+            Some(Type::Scalar(Scalar::F16)) => round_cv_f16(val).map_or(val, ConstValue::F32),
+            Some(Type::Scalar(Scalar::F32)) => val.as_f32().map_or(val, ConstValue::F32),
             Some(Type::Scalar(Scalar::U32)) => val.as_u32().map_or(val, ConstValue::U32),
             Some(Type::Scalar(Scalar::I32)) => val.as_i32().map_or(val, ConstValue::I32),
             _ => val,
-        });
+        };
+        memo.insert(decl.name.as_str(), out);
+        return Ok(out);
     }
     module.const_value(name).ok_or_else(|| {
         WgslError::msg(format!("SPIR-V: non-constant identifier '{name}' in private variable initializer"))
     })
 }
 
-fn eval_scalar_const(
-    module: &ValidatedModule,
+fn eval_scalar_const<'a>(
+    module: &'a ValidatedModule,
     expr: &Expr,
     depth: usize,
+    memo: &mut HashMap<&'a str, ConstValue>,
 ) -> Result<ConstValue, WgslError> {
     if depth > MAX_TYPE_DEPTH {
         return Err(WgslError::msg(
@@ -407,11 +413,12 @@ fn eval_scalar_const(
             .map(ConstValue::I32)
             .map_err(|_| WgslError::msg("SPIR-V: i32 constant literal out of range")),
         Expr::Lit(Literal::Int(v, _)) => Ok(ConstValue::AbstractInt(*v)),
-        Expr::Lit(Literal::Float(v, Some('f' | 'h'))) => Ok(ConstValue::F32(*v as f32)),
+        Expr::Lit(Literal::Float(v, Some('f'))) => Ok(ConstValue::F32(*v as f32)),
+        Expr::Lit(Literal::Float(v, Some('h'))) => Ok(ConstValue::F32(round_to_f16(*v))),
         Expr::Lit(Literal::Float(v, _)) => Ok(ConstValue::AbstractFloat(*v)),
-        Expr::Ident(name) => eval_named_const(module, name, depth),
+        Expr::Ident(name) => eval_named_const(module, name, depth, memo),
         Expr::Unary { op, expr } => {
-            let v = eval_scalar_const(module, expr, depth + 1)?;
+            let v = eval_scalar_const(module, expr, depth + 1, memo)?;
             match (op, v) {
                 (UnOp::Neg, ConstValue::F32(x)) => Ok(ConstValue::F32(-x)),
                 (UnOp::Neg, ConstValue::AbstractFloat(x)) => Ok(ConstValue::AbstractFloat(-x)),
@@ -431,8 +438,8 @@ fn eval_scalar_const(
             }
         }
         Expr::Binary { op, left, right } => {
-            let l = eval_scalar_const(module, left, depth + 1)?;
-            let r = eval_scalar_const(module, right, depth + 1)?;
+            let l = eval_scalar_const(module, left, depth + 1, memo)?;
+            let r = eval_scalar_const(module, right, depth + 1, memo)?;
             eval_bin_const(*op, l, r)
         }
         Expr::Call { callee, args, .. } if args.is_empty() => match callee.as_str() {
@@ -443,14 +450,19 @@ fn eval_scalar_const(
             _ => Err(WgslError::msg(PRIV_INIT_ERR)),
         },
         Expr::Call { callee, args, .. } if args.len() == 1 => {
-            let v = eval_scalar_const(module, &args[0], depth + 1)?;
+            let v = eval_scalar_const(module, &args[0], depth + 1, memo)?;
             let converted = match callee.as_str() {
                 "u32" => v.as_u32().map(ConstValue::U32),
                 "i32" => v.as_i32().map(ConstValue::I32),
-                "f32" | "f16" => match v {
+                "f32" => match v {
                     ConstValue::U32(x) => Some(ConstValue::F32(x as f32)),
                     ConstValue::I32(x) => Some(ConstValue::F32(x as f32)),
                     other => other.as_f32().map(ConstValue::F32),
+                },
+                "f16" => match v {
+                    ConstValue::U32(x) => Some(ConstValue::F32(round_to_f16(f64::from(x)))),
+                    ConstValue::I32(x) => Some(ConstValue::F32(round_to_f16(f64::from(x)))),
+                    other => round_cv_f16(other).map(ConstValue::F32),
                 },
                 "bool" => Some(ConstValue::Bool(match v {
                     ConstValue::Bool(b) => b,
@@ -541,39 +553,13 @@ fn eval_bin_const(op: BinOp, l: ConstValue, r: ConstValue) -> Result<ConstValue,
 }
 
 impl<'a> SpvBuilder<'a> {
-    pub(super) fn intern_storage_image_2d(&mut self, s: Scalar, fmt: u32) -> Result<u32, WgslError> {
-        if is_extended_storage_format(fmt) {
-            self.need_storage_ext_formats = true;
-        }
-        let elem = self.intern_type(match s {
-            Scalar::I32 => SpvType::I32,
-            Scalar::U32 => SpvType::U32,
-            _ => SpvType::F32,
-        })?;
-        let id = self.alloc_id();
-        // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2(storage), Format=fmt
-        push_inst(&mut self.types_consts, OP_TYPE_IMAGE, &[id, elem, 1, 0, 0, 0, 2, fmt]);
-        Ok(id)
-    }
-
     fn intern_const_scalar(&mut self, s: Scalar, cv: ConstValue) -> Result<u32, WgslError> {
         match s {
-            Scalar::Bool => {
-                let v = cv.as_bool().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?;
-                self.intern_const_bool(v)
-            }
-            Scalar::U32 => {
-                let v = cv.as_u32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?;
-                self.intern_const_u32(v)
-            }
-            Scalar::I32 => {
-                let v = cv.as_i32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?;
-                self.intern_const_i32(v)
-            }
-            Scalar::F32 | Scalar::F16 => {
-                let v = cv.as_f32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?;
-                self.intern_const_f32(v)
-            }
+            Scalar::Bool => self.intern_const_bool(cv.as_bool().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
+            Scalar::U32 => self.intern_const_u32(cv.as_u32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
+            Scalar::I32 => self.intern_const_i32(cv.as_i32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
+            Scalar::F32 => self.intern_const_f32(cv.as_f32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
+            Scalar::F16 => self.intern_const_f32(round_cv_f16(cv).ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
         }
     }
 
@@ -618,6 +604,7 @@ impl<'a> SpvBuilder<'a> {
         args: &[Expr],
         out: &mut Vec<u32>,
         depth: usize,
+        memo: &mut HashMap<&'a str, ConstValue>,
     ) -> Result<(), WgslError> {
         if depth > MAX_TYPE_DEPTH {
             return Err(WgslError::msg(
@@ -630,7 +617,7 @@ impl<'a> SpvBuilder<'a> {
                 Expr::Ident(name) => {
                     check_not_override(module, name)?;
                     if module.const_value(name).is_some() {
-                        let cv = eval_named_const(module, name, depth)?;
+                        let cv = eval_named_const(module, name, depth, memo)?;
                         out.push(self.intern_const_scalar(s, cv)?);
                     } else if let Some(decl) = module.ast.consts.iter().find(|c| c.name == *name) {
                         self.collect_vec_const_elems(
@@ -638,6 +625,7 @@ impl<'a> SpvBuilder<'a> {
                             std::slice::from_ref(&decl.init),
                             out,
                             depth + 1,
+                            memo,
                         )?;
                     } else {
                         return Err(WgslError::msg(PRIV_INIT_ERR));
@@ -651,20 +639,20 @@ impl<'a> SpvBuilder<'a> {
                         let z = self.intern_const_zero_scalar(s)?;
                         out.extend(std::iter::repeat_n(z, usize::from(m)));
                     } else if inner.len() == 1
-                        && let Ok(cv) = eval_scalar_const(module, &inner[0], depth + 1)
+                        && let Ok(cv) = eval_scalar_const(module, &inner[0], depth + 1, memo)
                     {
                         let sid = self.intern_const_scalar(s, cv)?;
                         out.extend(std::iter::repeat_n(sid, usize::from(m)));
                     } else {
                         let before = out.len();
-                        self.collect_vec_const_elems(s, inner, out, depth + 1)?;
+                        self.collect_vec_const_elems(s, inner, out, depth + 1, memo)?;
                         if out.len() - before != usize::from(m) {
                             return Err(WgslError::msg(PRIV_INIT_ERR));
                         }
                     }
                 }
                 other => {
-                    let cv = eval_scalar_const(module, other, depth + 1)?;
+                    let cv = eval_scalar_const(module, other, depth + 1, memo)?;
                     out.push(self.intern_const_scalar(s, cv)?);
                 }
             }
@@ -677,6 +665,7 @@ impl<'a> SpvBuilder<'a> {
         ty: &Type,
         expr: &Expr,
         depth: usize,
+        memo: &mut HashMap<&'a str, ConstValue>,
     ) -> Result<u32, WgslError> {
         if depth > MAX_TYPE_DEPTH {
             return Err(WgslError::msg(
@@ -684,7 +673,7 @@ impl<'a> SpvBuilder<'a> {
             ));
         }
         if let Type::Scalar(s) = ty {
-            let cv = eval_scalar_const(self.module, expr, depth)?;
+            let cv = eval_scalar_const(self.module, expr, depth, memo)?;
             return self.intern_const_scalar(*s, cv);
         }
         let module = self.module;
@@ -695,7 +684,7 @@ impl<'a> SpvBuilder<'a> {
                     "SPIR-V: non-constant identifier '{name}' in private variable initializer"
                 )));
             };
-            return self.emit_private_const_init(ty, &decl.init, depth + 1);
+            return self.emit_private_const_init(ty, &decl.init, depth + 1, memo);
         }
         let Expr::Call { callee, template_args, args } = expr else {
             return Err(WgslError::msg(PRIV_INIT_ERR));
@@ -710,13 +699,13 @@ impl<'a> SpvBuilder<'a> {
                     return self.intern_const_null(ty);
                 }
                 if args.len() == 1
-                    && let Ok(cv) = eval_scalar_const(module, &args[0], depth + 1)
+                    && let Ok(cv) = eval_scalar_const(module, &args[0], depth + 1, memo)
                 {
                     let sid = self.intern_const_scalar(*s, cv)?;
                     return self.push_const_composite(ty, &vec![sid; usize::from(*n)]);
                 }
                 let mut elems = Vec::with_capacity(usize::from(*n));
-                self.collect_vec_const_elems(*s, args, &mut elems, depth + 1)?;
+                self.collect_vec_const_elems(*s, args, &mut elems, depth + 1, memo)?;
                 if elems.len() != usize::from(*n) {
                     return Err(WgslError::msg(PRIV_INIT_ERR));
                 }
@@ -733,7 +722,7 @@ impl<'a> SpvBuilder<'a> {
                 let mut cols = Vec::with_capacity(usize::from(*c));
                 if args.len() == usize::from(*c) {
                     for a in args {
-                        cols.push(self.emit_private_const_init(&col_ty, a, depth + 1)?);
+                        cols.push(self.emit_private_const_init(&col_ty, a, depth + 1, memo)?);
                     }
                 } else if args.len() == usize::from(*c) * usize::from(*r) {
                     let scalar_ty = Type::Scalar(*s);
@@ -744,6 +733,7 @@ impl<'a> SpvBuilder<'a> {
                                 &scalar_ty,
                                 a,
                                 depth + 1,
+                                memo,
                             )?);
                         }
                         cols.push(self.push_const_composite(&col_ty, &col_elems)?);
@@ -767,7 +757,7 @@ impl<'a> SpvBuilder<'a> {
                 }
                 let mut ids = Vec::with_capacity(args.len());
                 for a in args {
-                    ids.push(self.emit_private_const_init(elem, a, depth + 1)?);
+                    ids.push(self.emit_private_const_init(elem, a, depth + 1, memo)?);
                 }
                 self.push_const_composite(ty, &ids)
             }
@@ -788,7 +778,7 @@ impl<'a> SpvBuilder<'a> {
                 }
                 let mut ids = Vec::with_capacity(args.len());
                 for (a, fl) in args.iter().zip(&sl.fields) {
-                    ids.push(self.emit_private_const_init(&fl.ty, a, depth + 1)?);
+                    ids.push(self.emit_private_const_init(&fl.ty, a, depth + 1, memo)?);
                 }
                 self.push_const_composite(ty, &ids)
             }

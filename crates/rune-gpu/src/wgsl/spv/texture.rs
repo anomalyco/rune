@@ -7,7 +7,7 @@
 
 use super::calls::parse_vec_ctor;
 use super::fn_emit::{FnCtx, LocalSlot};
-use super::image::{module_const_only, storage_format_info};
+use super::image::module_const_only;
 use super::{
     OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT_COMPOSITE, OP_IMAGE_FETCH,
     OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_READ, OP_IMAGE_SAMPLE_EXPLICIT_LOD,
@@ -66,6 +66,69 @@ pub(crate) fn spv_sampled_scalar(s: Scalar) -> Scalar {
     }
 }
 
+/// Maps a WGSL storage texture texel format to `(sampled_scalar, spv_image_format, is_extended)`.
+///
+/// Covers all 13 core SPIR-V `Shader` formats, all extended `StorageImageExtendedFormats`
+/// formats (`OpCapability 49`), and `bgra8unorm` (`Unknown = 0`, requiring formatless
+/// read/write capabilities based on access mode).
+pub(crate) fn storage_format_info(format: &str) -> Result<(Scalar, u32, bool), WgslError> {
+    let info = match format {
+        // 13 core Shader formats
+        "rgba32float" => (Scalar::F32, 1, false),
+        "rgba16float" => (Scalar::F32, 2, false),
+        "r32float" => (Scalar::F32, 3, false),
+        "rgba8unorm" => (Scalar::F32, 4, false),
+        "rgba8snorm" => (Scalar::F32, 5, false),
+        "rgba32sint" => (Scalar::I32, 21, false),
+        "rgba16sint" => (Scalar::I32, 22, false),
+        "rgba8sint" => (Scalar::I32, 23, false),
+        "r32sint" => (Scalar::I32, 24, false),
+        "rgba32uint" => (Scalar::U32, 30, false),
+        "rgba16uint" => (Scalar::U32, 31, false),
+        "rgba8uint" => (Scalar::U32, 32, false),
+        "r32uint" => (Scalar::U32, 33, false),
+        // Extended formats requiring StorageImageExtendedFormats (49)
+        "rg32float" => (Scalar::F32, 6, true),
+        "rg16float" => (Scalar::F32, 7, true),
+        "rg11b10ufloat" => (Scalar::F32, 8, true),
+        "r16float" => (Scalar::F32, 9, true),
+        "rgba16unorm" => (Scalar::F32, 10, true),
+        "rgb10a2unorm" => (Scalar::F32, 11, true),
+        "rg16unorm" => (Scalar::F32, 12, true),
+        "rg8unorm" => (Scalar::F32, 13, true),
+        "r16unorm" => (Scalar::F32, 14, true),
+        "r8unorm" => (Scalar::F32, 15, true),
+        "rgba16snorm" => (Scalar::F32, 16, true),
+        "rg16snorm" => (Scalar::F32, 17, true),
+        "rg8snorm" => (Scalar::F32, 18, true),
+        "r16snorm" => (Scalar::F32, 19, true),
+        "r8snorm" => (Scalar::F32, 20, true),
+        "rg32sint" => (Scalar::I32, 25, true),
+        "rg16sint" => (Scalar::I32, 26, true),
+        "rg8sint" => (Scalar::I32, 27, true),
+        "r16sint" => (Scalar::I32, 28, true),
+        "r8sint" => (Scalar::I32, 29, true),
+        "rgb10a2uint" => (Scalar::U32, 34, true),
+        "rg32uint" => (Scalar::U32, 35, true),
+        "rg16uint" => (Scalar::U32, 36, true),
+        "rg8uint" => (Scalar::U32, 37, true),
+        "r16uint" => (Scalar::U32, 38, true),
+        "r8uint" => (Scalar::U32, 39, true),
+        // No dedicated SPIR-V ImageFormat enum for bgra8unorm; emit Unknown (0).
+        "bgra8unorm" => (Scalar::F32, 0, false),
+        other => {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: unsupported storage texture format '{other}'"
+            )));
+        }
+    };
+    Ok(info)
+}
+
+const fn is_extended_storage_format(fmt: u32) -> bool {
+    matches!(fmt, 6..=20 | 25..=29 | 34..=39)
+}
+
 pub(crate) fn is_ast_ms_2d<'a>(module: &'a ValidatedModule, mut ty: &'a TypeExpr) -> bool {
     for _ in 0..=module.ast.aliases.len() {
         match ty {
@@ -118,6 +181,21 @@ impl<'a> SpvBuilder<'a> {
             OP_TYPE_IMAGE,
             &[id, elem, 1, 0, u32::from(arrayed), u32::from(ms), 1, 0],
         );
+        Ok(id)
+    }
+
+    pub(super) fn intern_storage_image_2d(&mut self, s: Scalar, fmt: u32) -> Result<u32, WgslError> {
+        if is_extended_storage_format(fmt) {
+            self.need_storage_ext_formats = true;
+        }
+        let elem = self.intern_type(match s {
+            Scalar::I32 => SpvType::I32,
+            Scalar::U32 => SpvType::U32,
+            _ => SpvType::F32,
+        })?;
+        let id = self.alloc_id();
+        // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2(storage), Format=fmt
+        push_inst(&mut self.types_consts, OP_TYPE_IMAGE, &[id, elem, 1, 0, 0, 0, 2, fmt]);
         Ok(id)
     }
 

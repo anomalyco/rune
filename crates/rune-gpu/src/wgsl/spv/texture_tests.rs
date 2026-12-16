@@ -936,3 +936,53 @@ fn cs_main() {
         assert!(err.to_string().contains("SPIR-V: @blend_src"), "{label}: unexpected error: {err}");
     }
 }
+
+#[test]
+fn private_init_f16_rounding_and_const_dag_memoization() {
+    let mut src = String::from(
+        "enable f16;\n\
+         alias Half = f16;\n\
+         const H: f16 = 2048.25;\n\
+         const HA: Half = 2048.25;\n\
+         const H_LIT = 2048.25h;\n\
+         const H_CAST = f16(2048.25);\n\
+         const H_TIE_EVEN: f16 = 2049.0;\n\
+         const H_TIE_UP: f16 = 2051.0;\n\
+         const C0 = 1.0;\n",
+    );
+    for i in 1..32 {
+        src.push_str(&format!("const C{i} = C{} + C{};\n", i - 1, i - 1));
+    }
+    src.push_str(
+        "var<private> p_h: f16 = H;\n\
+         var<private> p_hf: f32 = f32(H);\n\
+         var<private> p_ha: f32 = f32(HA);\n\
+         var<private> p_hlit: f32 = f32(H_LIT);\n\
+         var<private> p_hcast: f32 = f32(H_CAST);\n\
+         var<private> p_ht0: f32 = f32(H_TIE_EVEN);\n\
+         var<private> p_ht1: f32 = f32(H_TIE_UP);\n\
+         var<private> p_habs: f16 = 2048.25;\n\
+         var<private> p_dag: f32 = C31;\n\
+         var<private> p_dag2: f32 = C31;\n\
+         @group(0) @binding(0) var<storage, read_write> out: vec4<f32>;\n\
+         @compute @workgroup_size(1)\n\
+         fn cs_main() {\n\
+             out = vec4<f32>(f32(p_h) + p_hf + p_ha, p_hlit + p_hcast + f32(p_habs), p_ht0 + p_ht1, p_dag + p_dag2);\n\
+         }\n",
+    );
+    let spv = compile_to_spv(&src, &SpvOptions::default()).expect("f16/dag private init compiles");
+    let mut const_raw: HashMap<u32, u32> = HashMap::new();
+    let mut priv_inits: Vec<u32> = Vec::new();
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_CONSTANT if inst.len() >= 4 => { const_raw.insert(inst[2], inst[3]); }
+        OP_VARIABLE if inst.len() >= 5 && inst[3] == SC_PRIVATE => priv_inits.push(inst[4]),
+        _ => {}
+    });
+    let dag = 2_147_483_648.0f32;
+    let want = [2048.0f32, 2048.0, 2048.0, 2048.0, 2048.0, 2048.0, 2052.0, 2048.0, dag, dag];
+    assert_eq!(priv_inits.len(), want.len());
+    for (i, expected) in want.into_iter().enumerate() {
+        assert_eq!(const_raw.get(&priv_inits[i]), Some(&expected.to_bits()), "priv_inits[{i}]");
+    }
+    verify_spirv_with_spirv_val("private_init_f16_and_dag", &spv);
+}
