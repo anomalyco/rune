@@ -134,6 +134,45 @@ pub(crate) fn position_marks_fallback(
     }
 }
 
+/// Maps fixed-position script combining classes (Hebrew, Arabic/Syriac, Thai/Lao, Tibetan) onto
+/// standard HarfBuzz visual attachment classes (`200..=240`) before bbox positioning.
+fn recategorize_combining_class(ch: char, mut ccc: u8) -> u8 {
+    if ccc >= 200 {
+        return ccc;
+    }
+    let u = ch as u32;
+    if (u & !0xFF) == 0x0E00 {
+        if ccc == 0 {
+            ccc = match u {
+                0x0E31 | 0x0E34..=0x0E37 | 0x0E47 | 0x0E4C..=0x0E4E => 232,
+                0x0EB1 | 0x0EB4..=0x0EB7 | 0x0EBB | 0x0ECC | 0x0ECD => 230,
+                0x0EBC => 220,
+                _ => 0,
+            };
+        } else if u == 0x0E3A {
+            ccc = 222;
+        }
+    }
+    match ccc {
+        // Hebrew below: sheva..qamats, qubuts, meteg.
+        10..=18 | 20 | 22 => 220,
+        // Hebrew above-left: holam, sin dot; rafe (214); shin dot (232); varika (230).
+        19 | 25 => 228,
+        23 => 214,
+        24 => 232,
+        26 => 230,
+        // Arabic/Syriac: kasratan/kasra below; remaining tashkil above.
+        29 | 32 => 220,
+        27 | 28 | 30 | 31 | 33..=36 => 230,
+        // Thai, Lao, and Tibetan.
+        103 => 222,
+        107 => 232,
+        118 | 129 | 132 => 220,
+        122 | 130 => 230,
+        other => other,
+    }
+}
+
 fn compute_mark_offset(
     ch: char,
     base: Rect,
@@ -141,11 +180,11 @@ fn compute_mark_offset(
     mark: Rect,
     y_gap: f32,
 ) -> (f32, f32) {
-    let ccc = rune_unicode::canonical_combining_class(ch);
+    let ccc = recategorize_combining_class(ch, rune_unicode::canonical_combining_class(ch));
     let base_cx = 0.5 * (base.x_min + base.x_max);
     let mark_cx = 0.5 * (mark.x_min + mark.x_max);
     let dx = match ccc {
-        214 | 218 | 228 => base.x_min - mark.x_min,
+        200 | 218 | 228 => base.x_min - mark.x_min,
         216 | 222 | 232 => base.x_max - mark.x_max,
         224 => base.x_min - mark.x_max - y_gap,
         226 => base.x_max - mark.x_min + y_gap,
@@ -163,8 +202,7 @@ fn compute_mark_offset(
             cluster.y_min = cluster.y_min.min(mark.y_min + shift);
             shift
         }
-        224 | 226 => 0.0,
-        _ => {
+        0 | 214 | 216 | 228 | 230 | 232 | 234 => {
             let limit = cluster.y_max + y_gap;
             let shift = if mark.y_min < limit {
                 limit - mark.y_min
@@ -174,6 +212,7 @@ fn compute_mark_offset(
             cluster.y_max = cluster.y_max.max(mark.y_max + shift);
             shift
         }
+        _ => 0.0,
     };
     (dx, dy)
 }

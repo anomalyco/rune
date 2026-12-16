@@ -48,7 +48,7 @@ impl ShaperData {
     pub fn new(font: &FontRef<'_>) -> Self {
         let range_of = |tag: Tag| -> Option<(u32, u32)> {
             let rec = font.table_record(tag)?;
-            let _ = slice_at(font.data(), rec.offset as usize, rec.length as usize)?;
+            slice_at(font.data(), rec.offset as usize, rec.length as usize)?;
             Some((rec.offset, rec.length))
         };
         let valid = |tag: Tag, ok: bool| if ok { range_of(tag) } else { None };
@@ -270,8 +270,8 @@ impl ShaperInstance {
             settings.push((v.tag, v.value));
         }
         let mut coords = Vec::new();
-        if !settings.is_empty() {
-            let _ = font.normalize_coords(&settings, &mut coords);
+        if !settings.is_empty() && font.normalize_coords(&settings, &mut coords).is_err() {
+            coords.clear();
         }
         Self::from_coords(font, &coords)
     }
@@ -438,7 +438,7 @@ impl<'a> Shaper<'a> {
 
         let owned_plan;
         let plan = if let Some(cached) = options.plan
-            && cached.matches_ranged_features(options.features)
+            && cached.matches_features(options.features)
         {
             cached
         } else {

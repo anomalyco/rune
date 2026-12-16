@@ -689,11 +689,13 @@ fn add_staged_feature<'a>(
         shaper.gsub_stage(tag, is_rtl)
     };
     let fallback_stage = if is_gpos { 1 } else { 20 };
-    let (stage, mask) = match (spec, user_val, required, ranged.is_ranged_tag(tag)) {
-        (Some((st, mk)), _, _, _) => (st, mk),
-        (None, Some(_), _, _) | (None, _, _, true) => (fallback_stage, 0),
-        (None, None, true, false) => (0, 0),
-        (None, None, false, false) => return Ok(false),
+    let frac_mask = ranged.auto_frac_mask(tag);
+    let (stage, mask, base_feat_mask) = match (spec, user_val, required, ranged.is_ranged_tag(tag), frac_mask != 0) {
+        (Some((st, mk)), _, _, _, _) => (st, mk, frac_mask),
+        (None, Some(_), _, _, _) | (None, _, _, true, _) => (fallback_stage, 0, 0),
+        (None, None, true, false, _) => (0, 0, 0),
+        (None, None, false, false, true) => (fallback_stage, 0, frac_mask),
+        (None, None, false, false, false) => return Ok(false),
     };
     let Some(feat) = subst_table
         .and_then(|st| lookup_indexed_feature_subst(st, subst_index, feature_idx))
@@ -759,7 +761,9 @@ fn add_staged_feature<'a>(
             }
         }
     } else {
-        push_mode(user_val.unwrap_or(1), 0, remaining_links, dedup_at, out, &mut added_any)?;
+        push_mode(
+            user_val.unwrap_or(1), base_feat_mask, remaining_links, dedup_at, out, &mut added_any,
+        )?;
     }
     Ok(tag == tags::KERN && added_any)
 }

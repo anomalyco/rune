@@ -82,19 +82,30 @@ impl<'a> StxHeader<'a> {
 /// Looks up a big-endian `u16` value for `gid` in an AAT lookup table (formats 0, 2, 4, 6, 8, 10).
 #[inline]
 pub(crate) fn lookup_u16(data: &[u8], gid: u16) -> Option<u16> {
-    let b = lookup_bytes(data, gid, 2)?;
-    Some(u16::from_be_bytes([b[0], b[1]]))
+    lookup_value(data, gid, 2).map(|v| v as u16)
 }
 
 /// Looks up a big-endian `u32` value for `gid` in an AAT lookup table (formats 0, 2, 4, 6, 8, 10).
 #[inline]
 pub(crate) fn lookup_u32(data: &[u8], gid: u16) -> Option<u32> {
-    let b = lookup_bytes(data, gid, 4)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    lookup_value(data, gid, 4)
 }
 
-/// Looks up a `val_size`-byte value slice for `gid` in an AAT `SFNTLookupTable`.
-pub(crate) fn lookup_bytes(data: &[u8], gid: u16, val_size: usize) -> Option<&[u8]> {
+#[inline]
+fn decode_be_uint(bytes: &[u8]) -> Option<u32> {
+    match bytes.len() {
+        1 => Some(u32::from(bytes[0])),
+        2 => Some(u32::from(u16::from_be_bytes([bytes[0], bytes[1]]))),
+        4 => Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        _ => None,
+    }
+}
+
+/// Looks up and widens a value for `gid` in an AAT `SFNTLookupTable`.
+///
+/// Format 8 always encodes 16-bit values; format 10 always decodes its declared `unitSize`
+/// (`1`, `2`, or `4` bytes) before widening to `u32`.
+fn lookup_value(data: &[u8], gid: u16, val_size: usize) -> Option<u32> {
     if gid == DELETED_GLYPH || val_size == 0 {
         return None;
     }
@@ -102,14 +113,18 @@ pub(crate) fn lookup_bytes(data: &[u8], gid: u16, val_size: usize) -> Option<&[u
         // Format 0: simple flat array indexed by glyph ID.
         0 => {
             let off = 2usize.checked_add((gid as usize).checked_mul(val_size)?)?;
-            slice_at(data, off, val_size)
+            decode_be_uint(slice_at(data, off, val_size)?)
         }
         // Format 2: binary-searched segment single (lastGlyph, firstGlyph, value).
         2 => {
             let min_unit = 4usize.checked_add(val_size)?;
             let (recs, unit, count) = bin_search_records(data, min_unit)?;
             let idx = find_segment(recs, unit, count, gid)?;
-            slice_at(recs, idx.checked_mul(unit)?.checked_add(4)?, val_size)
+            decode_be_uint(slice_at(
+                recs,
+                idx.checked_mul(unit)?.checked_add(4)?,
+                val_size,
+            )?)
         }
         // Format 4: binary-searched segment array (lastGlyph, firstGlyph, offset from table start).
         4 => {
@@ -119,7 +134,7 @@ pub(crate) fn lookup_bytes(data: &[u8], gid: u16, val_size: usize) -> Option<&[u
             let first = u16_at(recs, base + 2)?;
             let arr_off = u16_at(recs, base + 4)? as usize;
             let elem_off = (gid.checked_sub(first)? as usize).checked_mul(val_size)?;
-            slice_at(data, arr_off.checked_add(elem_off)?, val_size)
+            decode_be_uint(slice_at(data, arr_off.checked_add(elem_off)?, val_size)?)
         }
         // Format 6: binary-searched single glyph table (glyph, value).
         6 => {
@@ -134,13 +149,17 @@ pub(crate) fn lookup_bytes(data: &[u8], gid: u16, val_size: usize) -> Option<&[u
                     Ordering::Less => lo = mid + 1,
                     Ordering::Greater => hi = mid,
                     Ordering::Equal => {
-                        return slice_at(recs, mid.checked_mul(unit)?.checked_add(2)?, val_size);
+                        return decode_be_uint(slice_at(
+                            recs,
+                            mid.checked_mul(unit)?.checked_add(2)?,
+                            val_size,
+                        )?);
                     }
                 }
             }
             None
         }
-        // Format 8: trimmed array (firstGlyph, glyphCount, values[glyphCount]).
+        // Format 8: trimmed array of 16-bit values (firstGlyph, glyphCount, u16[glyphCount]).
         8 => {
             let first = u16_at(data, 2)?;
             let count = u16_at(data, 4)?;
@@ -148,13 +167,13 @@ pub(crate) fn lookup_bytes(data: &[u8], gid: u16, val_size: usize) -> Option<&[u
             if delta >= count {
                 return None;
             }
-            let off = 6usize.checked_add((delta as usize).checked_mul(val_size)?)?;
-            slice_at(data, off, val_size)
+            let off = 6usize.checked_add((delta as usize).checked_mul(2)?)?;
+            u16_at(data, off).map(u32::from)
         }
-        // Format 10: trimmed array with explicit valueSize.
+        // Format 10: trimmed array with explicit unitSize (1, 2, or 4 bytes).
         10 => {
             let unit = u16_at(data, 2)? as usize;
-            if unit < val_size {
+            if !matches!(unit, 1 | 2 | 4) {
                 return None;
             }
             let first = u16_at(data, 4)?;
@@ -164,7 +183,7 @@ pub(crate) fn lookup_bytes(data: &[u8], gid: u16, val_size: usize) -> Option<&[u
                 return None;
             }
             let off = 8usize.checked_add((delta as usize).checked_mul(unit)?)?;
-            slice_at(data, off, val_size)
+            decode_be_uint(slice_at(data, off, unit)?)
         }
         _ => None,
     }
@@ -203,4 +222,28 @@ fn find_segment(recs: &[u8], unit: usize, count: usize, gid: u16) -> Option<usiz
     let last = u16_at(recs, base)?;
     let first = u16_at(recs, base + 2)?;
     (first <= gid && gid <= last).then_some(lo)
+}
+
+const MAX_EOT_DONT_ADVANCE: u8 = 8;
+
+/// Advances an AAT state-machine cursor, capping `DONT_ADVANCE` transitions at end-of-text.
+#[inline]
+pub(crate) fn advance_state(
+    state: &mut u16,
+    idx: &mut usize,
+    eot_steps: &mut u8,
+    new_state: u16,
+    dont_advance: bool,
+    is_eot: bool,
+) -> bool {
+    if is_eot {
+        if !dont_advance || new_state == *state || *eot_steps >= MAX_EOT_DONT_ADVANCE {
+            return false;
+        }
+        *eot_steps += 1;
+    } else if !dont_advance {
+        *idx += 1;
+    }
+    *state = new_state;
+    true
 }

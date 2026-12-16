@@ -1,10 +1,11 @@
 use alloc::vec::Vec;
 
-use crate::be::{F2Dot14, GlyphId, Tag, tags, try_reserve};
+use crate::be::{F2Dot14, GlyphId, Tag, round_f32_to_i32, tags, try_reserve};
 use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::glyf::{GlyphScratch, apply_gvar_glyph_advances};
 use crate::latin::ShapedGlyph;
+use crate::ot::aat::feat::has_ranged_aat_feature;
 use crate::ot::aat::{FeatureSelector, TAG_TRAK, collect_aat_selectors, step_budget};
 use crate::ot::buffer::{
     BufferClusterLevel, DecodedContext, enforce_monotone_clusters, is_non_decreasing_clusters,
@@ -14,7 +15,8 @@ use crate::ot::complex::{self, ComplexShaper, collect_staged_lookups, glyph_mask
 use crate::ot::context::{BufEdit, OuterContext};
 use crate::ot::fallback::position_marks_fallback;
 use crate::ot::features::{
-    Feature, RangedPlan, TAG_DNOM, TAG_FRAC, TAG_NUMR, TAG_RAND, TAG_RVRN, is_trak_enabled,
+    Feature, RangedPlan, TAG_DNOM, TAG_FRAC, TAG_NUMR, TAG_RAND, TAG_RVRN, globals_match,
+    is_kern_enabled_at, is_trak_enabled_at,
 };
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
@@ -220,11 +222,13 @@ pub struct ShapePlan {
     has_thai_ot: bool,
     gsub_lookups: Vec<LookupEntry>,
     gpos_lookups: Vec<LookupEntry>,
+    global_features: Vec<FeatureSetting>,
     ranged: RangedPlan,
     aat_selectors: Vec<FeatureSelector>,
     use_morx: bool,
     use_kerx: bool,
     use_trak: bool,
+    trak_default: bool,
     kern_enabled: bool,
     use_legacy_kern: bool,
 }
@@ -368,17 +372,19 @@ impl ShapePlan {
                 globals,
                 coords,
             );
-        let kern_enabled = resolve_feature_value(tags::KERN, false, is_rtl, globals) != 0
-            || ranged.is_ranged_tag(tags::KERN);
+        let kern_enabled = resolve_feature_value(tags::KERN, false, is_rtl, globals) != 0;
         let use_morx = tv.has_morx() && gsub_lookups.is_empty();
         let use_kerx = !has_gpos_table && tv.has_kerx();
-        let use_legacy_kern = kern_enabled && !has_gpos_kern && !use_kerx && tv.has_kern();
-        let use_trak = tv.has_trak()
-            && globals
-                .iter()
-                .rev()
-                .find(|s| s.tag == TAG_TRAK)
-                .is_none_or(|s| s.value != 0);
+        let use_legacy_kern = (kern_enabled || ranged.is_ranged_tag(tags::KERN))
+            && !has_gpos_kern
+            && !use_kerx
+            && tv.has_kern();
+        let trak_default = globals
+            .iter()
+            .rev()
+            .find(|s| s.tag == TAG_TRAK)
+            .is_none_or(|s| s.value != 0);
+        let use_trak = tv.has_trak() && (trak_default || ranged.is_ranged_tag(TAG_TRAK));
         let mut aat_selectors = Vec::new();
         if use_morx {
             let feat = tv.feat();
@@ -393,6 +399,9 @@ impl ShapePlan {
                 collect_aat_selectors(&conv, feat.as_ref(), &mut aat_selectors)?;
             }
         }
+        let mut global_features = Vec::new();
+        try_reserve(&mut global_features, globals.len())?;
+        global_features.extend_from_slice(globals);
         Ok(Self {
             script,
             direction,
@@ -401,19 +410,21 @@ impl ShapePlan {
             has_thai_ot,
             gsub_lookups,
             gpos_lookups,
+            global_features,
             ranged,
             aat_selectors,
             use_morx,
             use_kerx,
             use_trak,
+            trak_default,
             kern_enabled,
             use_legacy_kern,
         })
     }
 
     #[inline]
-    pub(crate) fn matches_ranged_features(&self, features: &[Feature]) -> bool {
-        self.ranged.covers_ranged(features)
+    pub(crate) fn matches_features(&self, features: &[Feature]) -> bool {
+        self.ranged.covers_ranged(features) && globals_match(&self.global_features, features)
     }
 
     /// Returns `true` when this plan executes an AAT `morx` table.
@@ -589,8 +600,12 @@ impl ShapePlan {
 
         if self.use_morx {
             if let Some(morx) = tv.morx() {
+                let feat = has_ranged_aat_feature(features).then(|| tv.feat()).flatten();
                 let mut aat_budget = step_budget(input_len);
-                morx.apply(is_rtl, &self.aat_selectors, &mut buf.glyphs, max_len, &mut aat_budget)?;
+                morx.apply(
+                    is_rtl, &self.aat_selectors, features, feat.as_ref(), &mut buf.glyphs,
+                    max_len, &mut aat_budget,
+                )?;
             }
         } else {
             complex::preprocess(
@@ -613,9 +628,9 @@ impl ShapePlan {
         }
 
         for g in &mut buf.glyphs {
-            let base = hmtx.advance(g.gid).unwrap_or(0) as f32;
-            let delta = hvar.map_or(0.0, |h| h.advance_delta(g.gid, coords));
-            g.x_advance = base + delta;
+            let base = hmtx.advance(g.gid).unwrap_or(0) as i32;
+            let delta = hvar.map_or(0, |h| round_f32_to_i32(h.advance_delta(g.gid, coords)));
+            g.x_advance = base.saturating_add(delta) as f32;
         }
         if varied && hvar.is_none() && tv.has_gvar_outlines() {
             apply_gvar_glyph_advances(&tv.font, &mut buf.glyphs, coords, &mut buf.glyf_scratch)?;
@@ -687,8 +702,9 @@ impl ShapePlan {
             let ankr = tv.ankr();
             let mut aat_budget = step_budget(buf.glyphs.len());
             kerx.apply(
-                &tv.font, ankr.as_ref(), coords, is_rtl, self.kern_enabled, &mut buf.glyphs,
-                &mut buf.glyf_scratch, &mut aat_budget,
+                &tv.font, ankr.as_ref(), coords, is_rtl,
+                |cl| is_kern_enabled_at(self.kern_enabled, features, cl as usize),
+                &mut buf.glyphs, &mut buf.glyf_scratch, &mut aat_budget,
             );
         }
 
@@ -697,6 +713,13 @@ impl ShapePlan {
             && let Some(kern) = tv.kern()?
         {
             for i in 0..buf.glyphs.len() - 1 {
+                if !is_kern_enabled_at(self.kern_enabled, features, buf.glyphs[i].cluster as usize)
+                    || !is_kern_enabled_at(
+                        self.kern_enabled, features, buf.glyphs[i + 1].cluster as usize,
+                    )
+                {
+                    continue;
+                }
                 let delta = kern.pair_value(buf.glyphs[i].gid, buf.glyphs[i + 1].gid);
                 buf.glyphs[i].x_advance += delta as f32;
             }
@@ -709,10 +732,12 @@ impl ShapePlan {
         }
 
         if let Some(pt) = point_size
-            && is_trak_enabled(self.use_trak, features)
+            && self.use_trak
             && let Some(trak) = tv.trak()
         {
-            trak.apply_horizontal(pt, &mut buf.glyphs);
+            trak.apply_horizontal(
+                pt, |cl| is_trak_enabled_at(self.trak_default, features, cl), &mut buf.glyphs,
+            );
         }
 
         if is_rtl {

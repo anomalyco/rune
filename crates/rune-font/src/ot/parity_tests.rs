@@ -3,9 +3,9 @@ use alloc::vec::Vec;
 use core::str::FromStr;
 
 use crate::be::{F2Dot14, Tag, tags};
-use crate::ot::buffer::{BufferClusterLevel, GlyphBuffer, UnicodeBuffer};
+use crate::ot::buffer::{BufferClusterLevel, GlyphBuffer, UnicodeBuffer, Variation};
 use crate::ot::features::{Feature, TAG_DNOM, TAG_FRAC, TAG_NUMR, TAG_RAND, TAG_RVRN};
-use crate::ot::lang::Language;
+use crate::ot::lang::{LangTags, Language};
 use crate::ot::shape::{DEFAULT_FEATURES, Direction, ShapePlan};
 use crate::ot::shaper::{ShapeOptions, ShaperData, ShaperInstance};
 use crate::sfnt::{FontRef, SFNT_TRUETYPE};
@@ -94,7 +94,7 @@ pub(super) fn base_tables(
     ]
 }
 
-fn cov1(gids: &[u16]) -> Vec<u8> {
+pub(super) fn cov1(gids: &[u16]) -> Vec<u8> {
     let mut o = Vec::new();
     pu16(&mut o, 1);
     pu16(&mut o, gids.len() as u16);
@@ -104,7 +104,7 @@ fn cov1(gids: &[u16]) -> Vec<u8> {
     o
 }
 
-fn build_lookup(ltype: u16, subs: &[&[u8]]) -> Vec<u8> {
+pub(super) fn build_lookup(ltype: u16, subs: &[&[u8]]) -> Vec<u8> {
     let mut o = Vec::new();
     pu16(&mut o, ltype);
     pu16(&mut o, 0);
@@ -120,7 +120,7 @@ fn build_lookup(ltype: u16, subs: &[&[u8]]) -> Vec<u8> {
     o
 }
 
-fn gsub_single2(from: &[u16], to: &[u16]) -> Vec<u8> {
+pub(super) fn gsub_single2(from: &[u16], to: &[u16]) -> Vec<u8> {
     let c = cov1(from);
     let mut o = Vec::new();
     pu16(&mut o, 2);
@@ -133,7 +133,7 @@ fn gsub_single2(from: &[u16], to: &[u16]) -> Vec<u8> {
     o
 }
 
-fn build_layout_langs(
+pub(super) fn build_layout_langs(
     script: Tag,
     dflt_feats: &[u16],
     langs: &[(Tag, &[u16])],
@@ -150,7 +150,7 @@ fn build_layout_langs(
         pu16(&mut st, ls_off as u16);
         ls_off += 6 + lfeats.len() * 2;
     }
-    for &f in [dflt_feats]
+    for f in [dflt_feats]
         .into_iter()
         .chain(langs.iter().map(|(_, lf)| *lf))
     {
@@ -269,6 +269,26 @@ fn bcp47_language_mapping_and_locl_resolution() {
         tags_of("ar-MA").as_slice(),
         &[Tag::new(*b"MOR "), Tag::new(*b"ARA ")]
     );
+    assert_eq!(
+        Variation::default(),
+        Variation {
+            tag: Tag::new([0; 4]),
+            value: 0.0
+        }
+    );
+    assert_eq!(LangTags::default(), LangTags::EMPTY);
+    assert_eq!(tags_of("x-hbotabcd").as_slice(), &[Tag::new(*b"ABCD")]);
+    assert_eq!(
+        tags_of("fa-x-hbotabc-zxc").as_slice(),
+        &[Tag::new(*b"ABC ")]
+    );
+    assert_eq!(
+        tags_of("my-x-hbot-4d4f4e54-zxc").as_slice(),
+        &[Tag::new(*b"MONT")]
+    );
+    assert_eq!(tags_of("x-hbot-44464c54").as_slice(), &[Tag::new(*b"dflt")]);
+    assert_eq!(tags_of("x-hbot-64666c74").as_slice(), &[Tag::new(*b"DFLT")]);
+    assert!(tags_of("asdf-x-hbot-zxc").is_empty());
     assert!(Language::from_str("").is_err());
     assert!(Language::from_str("en--US").is_err());
     assert!(Language::from_str("en!").is_err());

@@ -4,7 +4,7 @@
 use crate::be::{fixed_at, i16_at, round_f32_to_i32, slice_at, u16_at, u32_at};
 use crate::error::FontError;
 use crate::ot::aat::TAG_TRAK;
-use crate::ot::fallback::is_unicode_nonspacing_mark;
+use crate::ot::fallback::is_unicode_mark;
 use crate::ot::layout::GlyphInfo;
 use crate::ot::normalize::is_default_ignorable;
 
@@ -124,8 +124,14 @@ impl<'a> Trak<'a> {
         round_f32_to_i32(self.horizontal_tracking(point_size))
     }
 
-    /// Applies rounded horizontal track-0 tracking to base (non-mark, non-ignorable) glyphs.
-    pub(crate) fn apply_horizontal(&self, point_size: f32, glyphs: &mut [GlyphInfo]) {
+    /// Applies rounded horizontal track-0 tracking once per grapheme/cluster whose `enabled_at`
+    /// predicate returns `true`, skipping combining marks and default-ignorables.
+    pub(crate) fn apply_horizontal(
+        &self,
+        point_size: f32,
+        enabled_at: impl Fn(usize) -> bool,
+        glyphs: &mut [GlyphInfo],
+    ) {
         let ptem = if point_size > 0.0 && point_size.is_finite() {
             point_size
         } else {
@@ -136,11 +142,18 @@ impl<'a> Trak<'a> {
             return;
         }
         let delta_f = delta as f32;
+        let mut prev_cluster: Option<u32> = None;
         for g in glyphs {
-            if is_unicode_nonspacing_mark(g.codepoint) || is_default_ignorable(g.codepoint) {
+            if is_unicode_mark(g.codepoint) || is_default_ignorable(g.codepoint) {
                 continue;
             }
-            g.x_advance += delta_f;
+            if prev_cluster == Some(g.cluster) {
+                continue;
+            }
+            prev_cluster = Some(g.cluster);
+            if enabled_at(g.cluster as usize) {
+                g.x_advance += delta_f;
+            }
         }
     }
 }

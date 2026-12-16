@@ -6,7 +6,7 @@ use core::ops::{Bound, RangeBounds};
 
 use rune_unicode::GeneralCategory;
 
-use crate::be::{Tag, try_reserve};
+use crate::be::{Tag, tags, try_reserve};
 use crate::error::FontError;
 use crate::ot::layout::{GlyphInfo, resolve_feature_value};
 use crate::ot::shape::FeatureSetting;
@@ -311,26 +311,69 @@ impl RangedPlan {
             }
         }
         if self.auto_frac {
-            apply_fraction_masks(glyphs)
+            apply_fraction_masks(glyphs, is_rtl)
         } else {
             false
         }
     }
 }
 
-/// Returns `true` when `features` enables the AAT `trak` table (default enabled unless explicitly
-/// set to `0` by the last `trak` entry).
+/// Returns `true` when the effective (last-wins) global feature settings in `features` match
+/// `stored` without heap allocation.
+pub(crate) fn globals_match(stored: &[FeatureSetting], features: &[Feature]) -> bool {
+    let last_stored = |tag: Tag| stored.iter().rev().find(|s| s.tag == tag).map(|s| s.value);
+    let last_feat = |tag: Tag| {
+        features
+            .iter()
+            .rev()
+            .find(|f| f.is_global() && f.tag == tag)
+            .map(|f| f.value)
+    };
+    stored
+        .iter()
+        .all(|s| last_stored(s.tag) != Some(s.value) || last_feat(s.tag) == Some(s.value))
+        && features.iter().all(|f| {
+            !f.is_global()
+                || last_feat(f.tag) != Some(f.value)
+                || last_stored(f.tag) == Some(f.value)
+        })
+}
+
+/// Returns `true` when `tag` is enabled at `cluster` given default/global state `base`.
 #[inline]
-pub(crate) fn is_trak_enabled(base: bool, features: &[Feature]) -> bool {
+pub(crate) fn is_tag_enabled_at(
+    base: bool,
+    tag: Tag,
+    features: &[Feature],
+    cluster: usize,
+) -> bool {
     features
         .iter()
         .rev()
-        .find(|f| f.tag == TAG_TRAK)
+        .find(|f| f.tag == tag && f.contains_cluster(cluster))
         .map_or(base, |f| f.value != 0)
 }
 
-/// Marks decimal digits flanking `U+2044` (FRACTION SLASH) with `numr`/`dnom`/`frac` masks.
-pub(crate) fn apply_fraction_masks(glyphs: &mut [GlyphInfo]) -> bool {
+/// Returns `true` when AAT `trak` is enabled at `cluster`.
+#[inline]
+pub(crate) fn is_trak_enabled_at(base: bool, features: &[Feature], cluster: usize) -> bool {
+    is_tag_enabled_at(base, TAG_TRAK, features, cluster)
+}
+
+/// Returns `true` when `kern` is enabled at `cluster`.
+#[inline]
+pub(crate) fn is_kern_enabled_at(base: bool, features: &[Feature], cluster: usize) -> bool {
+    is_tag_enabled_at(base, tags::KERN, features, cluster)
+}
+
+/// Marks decimal digits flanking `U+2044` (FRACTION SLASH) on both sides with `numr`/`dnom`/`frac`
+/// masks, swapping `numr` and `dnom` for backward/RTL runs (matching HarfBuzz).
+pub(crate) fn apply_fraction_masks(glyphs: &mut [GlyphInfo], is_rtl: bool) -> bool {
+    let (pre_mask, post_mask) = if is_rtl {
+        (MASK_DNOM | MASK_FRAC, MASK_NUMR | MASK_FRAC)
+    } else {
+        (MASK_NUMR | MASK_FRAC, MASK_DNOM | MASK_FRAC)
+    };
     let mut found = false;
     let n = glyphs.len();
     for i in 0..n {
@@ -345,15 +388,15 @@ pub(crate) fn apply_fraction_masks(glyphs: &mut [GlyphInfo]) -> bool {
         while end < n && is_decimal_number(glyphs[end].codepoint) {
             end += 1;
         }
-        if start == i && end == i + 1 {
+        if start == i || end == i + 1 {
             continue;
         }
         for g in &mut glyphs[start..i] {
-            g.feat_mask |= MASK_NUMR | MASK_FRAC;
+            g.feat_mask |= pre_mask;
         }
         glyphs[i].feat_mask |= MASK_FRAC;
         for g in &mut glyphs[i + 1..end] {
-            g.feat_mask |= MASK_DNOM | MASK_FRAC;
+            g.feat_mask |= post_mask;
         }
         found = true;
     }

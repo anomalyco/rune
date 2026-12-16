@@ -350,10 +350,15 @@ fn apply_multiple(
         return Ok(None);
     };
     if count == 0 {
-        if pos + 1 < glyphs.len() {
-            merge_cluster_range(glyphs, pos, pos + 2);
-        } else if pos > 0 {
-            merge_cluster_range(glyphs, pos - 1, pos + 1);
+        let cluster = glyphs[pos].cluster;
+        let survives = (pos > 0 && glyphs[pos - 1].cluster == cluster)
+            || (pos + 1 < glyphs.len() && glyphs[pos + 1].cluster == cluster);
+        if !survives {
+            if pos > 0 {
+                merge_cluster_range(glyphs, pos - 1, pos + 1);
+            } else if pos + 1 < glyphs.len() {
+                merge_cluster_range(glyphs, pos, pos + 2);
+            }
         }
         if let Some(edits) = edits {
             let idx = u32::try_from(pos).map_err(|_| FontError::Overflow)?;

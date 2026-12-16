@@ -6,7 +6,7 @@ use core::str::FromStr;
 
 use crate::be::Tag;
 
-const MAX_LANG_BYTES: usize = 32;
+const MAX_LANG_BYTES: usize = 48;
 const MAX_LANG_TAGS: usize = 4;
 
 /// Error returned when parsing an empty or non-ASCII BCP-47 language tag.
@@ -41,22 +41,14 @@ impl Language {
     /// Callers try each candidate in order before falling back to the script's default `LangSys`.
     pub fn to_opentype_tags(&self) -> LangTags {
         let s = self.as_str();
+        if let Some(tag) = parse_hbot_override(s) {
+            return LangTags::one(tag);
+        }
         let mut parts = s.split('-');
         let Some(mut primary) = parts.next() else {
             return LangTags::EMPTY;
         };
-
-        // HarfBuzz private-use escape: `x-hbotXXXXXXXX` encodes a raw 4-byte OpenType tag.
-        if primary == "x" {
-            if let Some(ext) = parts.next()
-                && let Some(hex) = ext.strip_prefix("hbot")
-                && let Some(raw) = parse_hex_u32(hex)
-            {
-                return LangTags::one(Tag::from_u32(raw));
-            }
-            return LangTags::EMPTY;
-        }
-        if primary == "und" {
+        if primary == "x" || primary == "und" {
             return LangTags::EMPTY;
         }
 
@@ -218,10 +210,17 @@ impl fmt::Display for Language {
 
 /// Ordered list of up to four candidate OpenType `LangSys` tags returned by
 /// [`Language::to_opentype_tags`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LangTags {
     tags: [Tag; MAX_LANG_TAGS],
     len: u8,
+}
+
+impl Default for LangTags {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
 }
 
 impl LangTags {
@@ -281,6 +280,46 @@ impl AsRef<[Tag]> for LangTags {
 #[inline]
 const fn t(bytes: &[u8; 4]) -> Tag {
     Tag::new(*bytes)
+}
+
+/// Parses HarfBuzz private-use `-hbot` overrides inside a BCP-47 `x-` section (both standalone
+/// `x-hbot...` and trailing `en-x-hbot...`), supporting both 4-char `hbotabcd` tags and
+/// hexadecimal `hbot-XXXXXXXX` raw tags.
+fn parse_hbot_override(s: &str) -> Option<Tag> {
+    let priv_use = if let Some(rest) = s.strip_prefix("x-") {
+        rest
+    } else {
+        let idx = s.find("-x-")?;
+        &s[idx + 3..]
+    };
+    let mut iter = priv_use.split('-').peekable();
+    while let Some(sub) = iter.next() {
+        let mut raw = if sub == "hbot" {
+            let hex = iter.peek()?;
+            parse_hex_u32(hex.get(..8)?)?
+        } else if let Some(rest) = sub.strip_prefix("hbot") {
+            let mut bytes = [b' '; 4];
+            let mut n = 0usize;
+            for b in rest.bytes().take(4) {
+                if !b.is_ascii_alphanumeric() {
+                    break;
+                }
+                bytes[n] = b.to_ascii_uppercase();
+                n += 1;
+            }
+            if n == 0 {
+                return None;
+            }
+            u32::from_be_bytes(bytes)
+        } else {
+            continue;
+        };
+        if raw & 0xDFDF_DFDF == u32::from_be_bytes(*b"DFLT") {
+            raw ^= !0xDFDF_DFDF;
+        }
+        return Some(Tag::from_u32(raw));
+    }
+    None
 }
 
 fn parse_hex_u32(hex: &str) -> Option<u32> {

@@ -56,10 +56,20 @@ pub struct GlyphPosition {
 }
 
 /// User-space OpenType variation axis setting passed to [`super::ShaperInstance::from_variations`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Variation {
     pub tag: Tag,
     pub value: f32,
+}
+
+impl Default for Variation {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            tag: Tag::new([0; 4]),
+            value: 0.0,
+        }
+    }
 }
 
 /// Input buffer holding `(char, cluster)` entries, segment properties, and up to
@@ -321,14 +331,19 @@ impl GlyphBuffer {
 /// Merges Unicode combining marks (`Mn`/`Me`/`Mc`) into their preceding base cluster for
 /// [`BufferClusterLevel::MonotoneGraphemes`].
 pub(crate) fn merge_grapheme_clusters(glyphs: &mut [Slot]) {
-    let mut base: Option<usize> = None;
-    for i in 0..glyphs.len() {
+    let mut i = 0usize;
+    while i < glyphs.len() {
         if is_unicode_mark(glyphs[i].codepoint) {
-            if let Some(b) = base {
-                merge_cluster_range(glyphs, b, i + 1);
-            }
-        } else {
-            base = Some(i);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < glyphs.len() && is_unicode_mark(glyphs[i].codepoint) {
+            i += 1;
+        }
+        if i - start >= 2 {
+            merge_cluster_range(glyphs, start, i);
         }
     }
 }

@@ -6,13 +6,19 @@ use alloc::vec::Vec;
 
 use crate::be::{GlyphId, slice_at, tail_at, try_reserve, u16_at, u32_at};
 use crate::error::FontError;
-use crate::ot::aat::feat::{FeatureSelector, resolve_chain_flags};
-use crate::ot::aat::state::{CLASS_EOT, STATE_SOT, StxHeader, lookup_u16};
+use crate::ot::aat::feat::{
+    Feat, FeatureSelector, has_ranged_aat_feature, resolve_chain_flags, resolve_cluster_chain_flags,
+};
+use crate::ot::aat::state::{
+    CLASS_EOT, STATE_SOT, StxHeader, advance_state as step_stx, lookup_u16,
+};
 use crate::ot::aat::{
     DELETED_GLYPH, MAX_AAT_CHAINS, MAX_AAT_LIG_ACTIONS, MAX_AAT_LIG_STACK, MAX_AAT_SUBTABLES,
     TAG_MORX,
 };
 use crate::ot::complex::merge_cluster_range;
+use crate::ot::context::MAX_CONTEXT_LENGTH;
+use crate::ot::features::Feature;
 use crate::ot::layout::GlyphInfo;
 
 const COV_VERTICAL: u32 = 0x8000_0000;
@@ -36,8 +42,6 @@ const LIG_ACTION_STORE: u32 = 0x4000_0000;
 const INS_SET_MARK: u16 = 0x8000;
 const INS_CURRENT_BEFORE: u16 = 0x0800;
 const INS_MARKED_BEFORE: u16 = 0x0400;
-
-const MAX_EOT_DONT_ADVANCE: u8 = 8;
 
 /// All 16 AAT rearrangement verbs encoded as `(left_count, right_count, reverse_left, reverse_right)`.
 const REARRANGEMENT_VERBS: [(usize, usize, bool, bool); 16] = [
@@ -103,6 +107,8 @@ impl<'a> Morx<'a> {
         &self,
         is_rtl: bool,
         selectors: &[FeatureSelector],
+        features: &[Feature],
+        feat: Option<&Feat<'_>>,
         glyphs: &mut Vec<GlyphInfo>,
         max_len: usize,
         budget: &mut usize,
@@ -110,6 +116,7 @@ impl<'a> Morx<'a> {
         if glyphs.is_empty() || *budget == 0 {
             return Ok(());
         }
+        let ranged_aat = has_ranged_aat_feature(features);
         let mut chain_off = 8usize;
         let mut has_deleted = false;
         let chain_limit = (self.n_chains as usize).min(MAX_AAT_CHAINS);
@@ -170,7 +177,7 @@ impl<'a> Morx<'a> {
                 if (coverage & COV_VERTICAL) != 0 && (coverage & COV_ALL_DIRECTIONS) == 0 {
                     continue;
                 }
-                if (sub_flags & active_flags) == 0 {
+                if !ranged_aat && (sub_flags & active_flags) == 0 {
                     continue;
                 }
                 let body = &sub[12..];
@@ -184,25 +191,22 @@ impl<'a> Morx<'a> {
                 if reverse {
                     glyphs.reverse();
                 }
-                let res = match sub_type {
-                    0 => {
-                        apply_rearrangement(body, glyphs, budget);
-                        Ok(())
-                    }
-                    1 => {
-                        apply_contextual(body, glyphs, &mut has_deleted, budget);
-                        Ok(())
-                    }
-                    2 => {
-                        apply_ligature(body, glyphs, &mut has_deleted, budget);
-                        Ok(())
-                    }
-                    4 => {
-                        apply_non_contextual(body, glyphs, &mut has_deleted, budget);
-                        Ok(())
-                    }
-                    5 => apply_insertion(body, glyphs, max_len, &mut has_deleted, budget),
-                    _ => Ok(()),
+                let res = if ranged_aat {
+                    apply_subtable_ranged(
+                        sub_type,
+                        body,
+                        sub_flags,
+                        default_flags,
+                        feat_slice,
+                        features,
+                        feat,
+                        glyphs,
+                        max_len,
+                        &mut has_deleted,
+                        budget,
+                    )
+                } else {
+                    dispatch_subtable(sub_type, body, glyphs, max_len, &mut has_deleted, budget)
                 };
                 if reverse {
                     glyphs.reverse();
@@ -215,6 +219,81 @@ impl<'a> Morx<'a> {
         }
         Ok(())
     }
+}
+
+fn dispatch_subtable(
+    sub_type: u8,
+    body: &[u8],
+    glyphs: &mut Vec<GlyphInfo>,
+    max_len: usize,
+    has_deleted: &mut bool,
+    budget: &mut usize,
+) -> Result<(), FontError> {
+    match sub_type {
+        0 => apply_rearrangement(body, glyphs, budget),
+        1 => apply_contextual(body, glyphs, has_deleted, budget),
+        2 => apply_ligature(body, glyphs, has_deleted, budget),
+        4 => apply_non_contextual(body, glyphs, has_deleted, budget),
+        5 => return apply_insertion(body, glyphs, max_len, has_deleted, budget),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_subtable_ranged(
+    sub_type: u8,
+    body: &[u8],
+    sub_flags: u32,
+    default_flags: u32,
+    feat_slice: &[u8],
+    features: &[Feature],
+    feat: Option<&Feat<'_>>,
+    glyphs: &mut Vec<GlyphInfo>,
+    max_len: usize,
+    has_deleted: &mut bool,
+    budget: &mut usize,
+) -> Result<(), FontError> {
+    let mut i = 0usize;
+    while i < glyphs.len() && *budget > 0 {
+        let on = |cl: u32| {
+            (sub_flags
+                & resolve_cluster_chain_flags(
+                    default_flags,
+                    feat_slice,
+                    features,
+                    feat,
+                    cl as usize,
+                ))
+                != 0
+        };
+        if !on(glyphs[i].cluster) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < glyphs.len() && on(glyphs[i].cluster) {
+            i += 1;
+        }
+        let end = i;
+        match sub_type {
+            0 => apply_rearrangement(body, &mut glyphs[start..end], budget),
+            1 => apply_contextual(body, &mut glyphs[start..end], has_deleted, budget),
+            2 => apply_ligature(body, &mut glyphs[start..end], has_deleted, budget),
+            4 => apply_non_contextual(body, &mut glyphs[start..end], has_deleted, budget),
+            5 => {
+                let mut sub = Vec::new();
+                try_reserve(&mut sub, end - start)?;
+                sub.extend_from_slice(&glyphs[start..end]);
+                let sub_max = max_len.saturating_sub(glyphs.len() - (end - start));
+                apply_insertion(body, &mut sub, sub_max, has_deleted, budget)?;
+                let new_len = sub.len();
+                glyphs.splice(start..end, sub);
+                i = start + new_len;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn apply_rearrangement(body: &[u8], glyphs: &mut [GlyphInfo], budget: &mut usize) {
@@ -268,7 +347,7 @@ fn apply_rearrangement(body: &[u8], glyphs: &mut [GlyphInfo], budget: &mut usize
 fn rearrange_span(glyphs: &mut [GlyphInfo], start: usize, end: usize, verb: usize) {
     let (l, r, rev_l, rev_r) = REARRANGEMENT_VERBS[verb];
     let len = end - start;
-    if len < l + r || (l == 0 && r == 0) {
+    if len < l + r || len > MAX_CONTEXT_LENGTH || (l == 0 && r == 0) {
         return;
     }
     let mut left = [GlyphInfo::default(); 2];
@@ -394,12 +473,15 @@ fn apply_ligature(
             break;
         };
         if (flags & LIG_SET_COMPONENT) != 0 && !is_eot {
-            if stack_len == MAX_AAT_LIG_STACK {
-                stack.copy_within(1..MAX_AAT_LIG_STACK, 0);
-                stack_len -= 1;
+            // Avoid duplicating the top component across `DONT_ADVANCE` transitions.
+            if stack_len == 0 || stack[stack_len - 1] != idx {
+                if stack_len == MAX_AAT_LIG_STACK {
+                    stack.copy_within(1..MAX_AAT_LIG_STACK, 0);
+                    stack_len -= 1;
+                }
+                stack[stack_len] = idx;
+                stack_len += 1;
             }
-            stack[stack_len] = idx;
-            stack_len += 1;
         }
         if (flags & LIG_PERFORM_ACTION) != 0
             && let Some(start_action) = u16_at(extra, 0)
@@ -440,9 +522,8 @@ fn run_ligature_actions(
 ) {
     let mut cursor = *stack_len;
     let mut lig_idx = 0u32;
-    let mut min_pos = usize::MAX;
-    let mut max_pos = 0usize;
-    let mut touched = 0usize;
+    let mut pending = [0usize; MAX_AAT_LIG_STACK];
+    let mut pending_len = 0usize;
     let mut stored = [0usize; MAX_AAT_LIG_STACK];
     let mut stored_len = 0usize;
 
@@ -479,10 +560,6 @@ fn run_ligature_actions(
             break;
         };
         lig_idx = next_lig;
-        min_pos = min_pos.min(pos);
-        max_pos = max_pos.max(pos);
-        touched += 1;
-
         let is_last = (action & LIG_ACTION_LAST) != 0;
         let is_store = (action & LIG_ACTION_STORE) != 0;
         if is_last || is_store {
@@ -495,27 +572,35 @@ fn run_ligature_actions(
             glyphs[pos].gid = GlyphId(lig_gid);
             glyphs[pos].substituted = true;
             *has_deleted |= lig_gid == DELETED_GLYPH;
+            let (mut min_pos, mut max_pos) = (pos, pos);
+            for &dp in &pending[..pending_len] {
+                glyphs[dp].gid = GlyphId(DELETED_GLYPH);
+                *has_deleted = true;
+                min_pos = min_pos.min(dp);
+                max_pos = max_pos.max(dp);
+            }
+            pending_len = 0;
+            if min_pos < max_pos {
+                merge_cluster_range(glyphs, min_pos, max_pos + 1);
+            }
             if stored_len < MAX_AAT_LIG_STACK {
                 stored[stored_len] = pos;
                 stored_len += 1;
             }
-        } else {
-            glyphs[pos].gid = GlyphId(DELETED_GLYPH);
-            *has_deleted = true;
+            *stack_len = cursor;
+        } else if pending_len < MAX_AAT_LIG_STACK {
+            pending[pending_len] = pos;
+            pending_len += 1;
         }
         if is_last {
-            *stack_len = cursor;
-            for &sp in stored[..stored_len].iter().rev() {
-                if *stack_len < MAX_AAT_LIG_STACK {
-                    stack[*stack_len] = sp;
-                    *stack_len += 1;
-                }
-            }
             break;
         }
     }
-    if touched >= 2 && min_pos <= max_pos && max_pos < glyphs.len() {
-        merge_cluster_range(glyphs, min_pos, max_pos + 1);
+    for &sp in stored[..stored_len].iter().rev() {
+        if *stack_len < MAX_AAT_LIG_STACK {
+            stack[*stack_len] = sp;
+            *stack_len += 1;
+        }
     }
 }
 
@@ -593,6 +678,9 @@ fn apply_insertion(
                 mark = Some(m + mark_count);
             }
         }
+        if (flags & INS_SET_MARK) != 0 && !is_eot && idx < glyphs.len() {
+            mark = Some(idx);
+        }
         let curr_count = ((flags >> 5) & 0x001F) as usize;
         if curr_idx != 0xFFFF && curr_count > 0 && !is_eot && idx < glyphs.len() {
             let before = (flags & INS_CURRENT_BEFORE) != 0;
@@ -607,12 +695,11 @@ fn apply_insertion(
                 max_len,
                 has_deleted,
             )?;
-            if before {
+            if (flags & FLAG_DONT_ADVANCE) == 0 {
                 idx += curr_count;
+            } else if !before {
+                idx += 1;
             }
-        }
-        if (flags & INS_SET_MARK) != 0 && !is_eot && idx < glyphs.len() {
-            mark = Some(idx);
         }
         if !advance_state(
             &mut state,
@@ -678,20 +765,10 @@ fn insert_glyphs(
 fn advance_state(
     state: &mut u16,
     idx: &mut usize,
-    eot_steps: &mut u8,
-    new_state: u16,
-    flags: u16,
-    is_eot: bool,
+    eot: &mut u8,
+    ns: u16,
+    fl: u16,
+    e: bool,
 ) -> bool {
-    let dont_advance = (flags & FLAG_DONT_ADVANCE) != 0;
-    if is_eot {
-        if !dont_advance || new_state == *state || *eot_steps >= MAX_EOT_DONT_ADVANCE {
-            return false;
-        }
-        *eot_steps += 1;
-    } else if !dont_advance {
-        *idx += 1;
-    }
-    *state = new_state;
-    true
+    step_stx(state, idx, eot, ns, (fl & FLAG_DONT_ADVANCE) != 0, e)
 }

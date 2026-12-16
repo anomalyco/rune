@@ -6,10 +6,12 @@ use core::cmp::Ordering;
 use crate::be::{F2Dot14, GlyphId, i16_at, i32_at, slice_at, tail_at, u16_at, u32_at};
 use crate::error::FontError;
 use crate::glyf::{GlyphScratch, outline_glyf_glyph};
-use crate::ot::aat::state::{CLASS_EOT, STATE_SOT, StxHeader, lookup_u16, lookup_u32};
+use crate::ot::aat::state::{
+    CLASS_EOT, STATE_SOT, StxHeader, advance_state, lookup_u16, lookup_u32,
+};
 use crate::ot::aat::{MAX_AAT_SUBTABLES, TAG_ANKR, TAG_KERX};
 use crate::ot::fallback::NullSink;
-use crate::ot::layout::{ATTACH_MARK, ATTACH_NONE, GlyphInfo};
+use crate::ot::layout::{ATTACH_CURSIVE, ATTACH_MARK, ATTACH_NONE, GlyphInfo};
 use crate::sfnt::FontRef;
 
 const SUBTABLE_HEADER_LEN: usize = 12;
@@ -28,7 +30,6 @@ const F4_DONT_ADVANCE: u16 = 0x4000;
 const F4_ACTION_OFFSET_MASK: u32 = 0x00FF_FFFF;
 
 const F6_VALUES_ARE_LONG: u32 = 0x0000_0001;
-const MAX_EOT_STEPS: u8 = 8;
 
 /// Zero-copy AAT `ankr` (anchor point) table reader (v0).
 #[derive(Clone, Copy, Debug)]
@@ -155,7 +156,7 @@ impl<'a> Kerx<'a> {
         ankr: Option<&Ankr<'_>>,
         coords: &[F2Dot14],
         is_rtl: bool,
-        apply_kern: bool,
+        kern_at: impl Fn(u32) -> bool,
         glyphs: &mut [GlyphInfo],
         scratch: &mut GlyphScratch,
         budget: &mut usize,
@@ -163,6 +164,7 @@ impl<'a> Kerx<'a> {
         if glyphs.len() < 2 || *budget == 0 {
             return;
         }
+        let mut seen_cross_stream = false;
         let mut off = 8usize;
         for _ in 0..(self.n_tables as usize).min(MAX_AAT_SUBTABLES) {
             if *budget == 0 {
@@ -189,10 +191,15 @@ impl<'a> Kerx<'a> {
                 continue;
             }
             let format = (cov & COV_FORMAT_MASK) as u8;
-            if format != 4 && !apply_kern {
-                continue;
-            }
             let cross_stream = (cov & COV_CROSS_STREAM) != 0;
+            if !seen_cross_stream && cross_stream {
+                seen_cross_stream = true;
+                // Link glyphs into a logical-order cursive chain; RTL reversal flips `-1` to `+1`.
+                for g in glyphs.iter_mut() {
+                    g.attach_type = ATTACH_CURSIVE;
+                    g.attach_chain = -1;
+                }
+            }
             let reverse = is_rtl != ((cov & COV_BACKWARDS) != 0);
             if reverse {
                 flip_glyphs(glyphs);
@@ -200,15 +207,19 @@ impl<'a> Kerx<'a> {
             let body = &sub[SUBTABLE_HEADER_LEN..];
             match format {
                 0 if tuple_count == 0 => {
-                    apply_simple(glyphs, cross_stream, |l, r| lookup_format_0(body, l, r));
+                    apply_simple(glyphs, cross_stream, &kern_at, |l, r| {
+                        lookup_format_0(body, l, r)
+                    });
                 }
-                1 => apply_format_1(body, tuple_count, cross_stream, glyphs, budget),
+                1 => apply_format_1(body, tuple_count, cross_stream, &kern_at, glyphs, budget),
                 2 if tuple_count == 0 => {
-                    apply_simple(glyphs, cross_stream, |l, r| lookup_format_2(sub, l, r));
+                    apply_simple(glyphs, cross_stream, &kern_at, |l, r| {
+                        lookup_format_2(sub, l, r)
+                    });
                 }
                 4 => apply_format_4(body, font, ankr, coords, glyphs, scratch, budget),
                 6 => {
-                    apply_simple(glyphs, cross_stream, |l, r| {
+                    apply_simple(glyphs, cross_stream, &kern_at, |l, r| {
                         lookup_format_6(sub, tuple_count, l, r)
                     });
                 }
@@ -231,18 +242,21 @@ fn flip_glyphs(glyphs: &mut [GlyphInfo]) {
 fn apply_simple(
     glyphs: &mut [GlyphInfo],
     cross_stream: bool,
+    kern_at: &impl Fn(u32) -> bool,
     lookup: impl Fn(GlyphId, GlyphId) -> Option<i32>,
 ) {
     for i in 0..glyphs.len() - 1 {
+        if !kern_at(glyphs[i].cluster) || !kern_at(glyphs[i + 1].cluster) {
+            continue;
+        }
         let Some(val) = lookup(glyphs[i].gid, glyphs[i + 1].gid) else {
             continue;
         };
+        if val == 0 {
+            continue;
+        }
         if cross_stream {
-            if val == i16::MIN as i32 {
-                glyphs[i].y_offset = 0.0;
-            } else {
-                glyphs[i].y_offset += val as f32;
-            }
+            glyphs[i + 1].y_offset = val as f32;
         } else {
             glyphs[i].x_advance += val as f32;
         }
@@ -314,6 +328,7 @@ fn apply_format_1(
     body: &[u8],
     tuple_count: u32,
     cross_stream: bool,
+    kern_at: &impl Fn(u32) -> bool,
     glyphs: &mut [GlyphInfo],
     budget: &mut usize,
 ) {
@@ -341,6 +356,9 @@ fn apply_format_1(
         let Some((new_state, flags, extra)) = stx.entry(state, class) else {
             break;
         };
+        if (flags & F1_RESET) != 0 {
+            depth = 0;
+        }
         if (flags & F1_PUSH) != 0 && !is_eot {
             if depth == F1_STACK_CAP {
                 stack.copy_within(1..F1_STACK_CAP, 0);
@@ -376,25 +394,22 @@ fn apply_format_1(
                     } else if glyphs[pos].attach_type != ATTACH_NONE {
                         glyphs[pos].y_offset += val as f32;
                     }
-                } else {
+                } else if kern_at(glyphs[pos].cluster) {
                     glyphs[pos].x_advance += val as f32;
                     glyphs[pos].x_offset += val as f32;
                 }
             }
         }
-        if (flags & F1_RESET) != 0 {
-            depth = 0;
+        if !advance_state(
+            &mut state,
+            &mut idx,
+            &mut eot_steps,
+            new_state,
+            (flags & F1_DONT_ADVANCE) != 0,
+            is_eot,
+        ) {
+            break;
         }
-        let dont_advance = (flags & F1_DONT_ADVANCE) != 0;
-        if is_eot {
-            if !dont_advance || new_state == state || eot_steps >= MAX_EOT_STEPS {
-                break;
-            }
-            eot_steps += 1;
-        } else if !dont_advance {
-            idx += 1;
-        }
-        state = new_state;
     }
 }
 
@@ -459,16 +474,16 @@ fn apply_format_4(
         if (flags & F4_MARK) != 0 && !is_eot {
             mark = Some(idx);
         }
-        let dont_advance = (flags & F4_DONT_ADVANCE) != 0;
-        if is_eot {
-            if !dont_advance || new_state == state || eot_steps >= MAX_EOT_STEPS {
-                break;
-            }
-            eot_steps += 1;
-        } else if !dont_advance {
-            idx += 1;
+        if !advance_state(
+            &mut state,
+            &mut idx,
+            &mut eot_steps,
+            new_state,
+            (flags & F4_DONT_ADVANCE) != 0,
+            is_eot,
+        ) {
+            break;
         }
-        state = new_state;
     }
 }
 

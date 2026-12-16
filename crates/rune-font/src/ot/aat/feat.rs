@@ -92,7 +92,9 @@ impl<'a> Feat<'a> {
     }
 }
 
-/// Converts OpenType [`Feature`] overrides into AAT [`FeatureSelector`] entries.
+/// Converts global OpenType [`Feature`] overrides into AAT [`FeatureSelector`] entries.
+///
+/// Ranged (non-global) features are skipped here and resolved per cluster during `morx` execution.
 pub fn collect_aat_selectors(
     features: &[Feature],
     feat: Option<&Feat<'_>>,
@@ -100,19 +102,53 @@ pub fn collect_aat_selectors(
 ) -> Result<(), FontError> {
     out.clear();
     for f in features {
-        let Some((feature_type, on_sel, off_sel, default_excl)) = ot_tag_to_aat(f.tag) else {
+        if !f.is_global() {
+            continue;
+        }
+        let Some(sel) = feature_to_selector(*f, feat) else {
             continue;
         };
-        let selector = if f.value != 0 { on_sel } else { off_sel };
-        let is_exclusive = feat.map_or(default_excl, |t| t.is_exclusive(feature_type));
         try_reserve(out, 1)?;
-        out.push(FeatureSelector {
-            feature_type,
-            selector,
-            is_exclusive,
-        });
+        out.push(sel);
     }
     Ok(())
+}
+
+/// Returns `true` when `features` contains a non-global entry mapping to an AAT feature.
+#[inline]
+pub(crate) fn has_ranged_aat_feature(features: &[Feature]) -> bool {
+    features
+        .iter()
+        .any(|f| !f.is_global() && ot_tag_to_aat(f.tag).is_some())
+}
+
+/// Resolves a `morx` chain's flags for `cluster` by replaying matching entries in `features`.
+pub(crate) fn resolve_cluster_chain_flags(
+    default_flags: u32,
+    feat_entries: &[u8],
+    features: &[Feature],
+    feat: Option<&Feat<'_>>,
+    cluster: usize,
+) -> u32 {
+    let mut flags = default_flags;
+    for &f in features {
+        if f.contains_cluster(cluster)
+            && let Some(sel) = feature_to_selector(f, feat)
+        {
+            flags = resolve_chain_flags(flags, feat_entries, core::slice::from_ref(&sel));
+        }
+    }
+    flags
+}
+
+#[inline]
+fn feature_to_selector(f: Feature, feat: Option<&Feat<'_>>) -> Option<FeatureSelector> {
+    let (feature_type, on_sel, off_sel, default_excl) = ot_tag_to_aat(f.tag)?;
+    Some(FeatureSelector {
+        feature_type,
+        selector: if f.value != 0 { on_sel } else { off_sel },
+        is_exclusive: feat.map_or(default_excl, |t| t.is_exclusive(feature_type)),
+    })
 }
 
 /// Applies `selectors` onto a `morx` chain's `default_flags` using its raw 12-byte feature table.

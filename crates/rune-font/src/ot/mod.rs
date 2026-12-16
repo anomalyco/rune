@@ -25,6 +25,8 @@ pub(crate) mod value;
 mod aat_tests;
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod regression_tests;
 
 #[allow(unused_imports)]
 pub use buffer::{

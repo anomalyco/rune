@@ -13,7 +13,7 @@ use crate::ot::shape::Direction;
 use crate::ot::shaper::{ShapeOptions, ShaperData};
 use crate::sfnt::FontRef;
 
-fn aat_lookup8(first: u16, vals: &[u16]) -> Vec<u8> {
+pub(super) fn aat_lookup8(first: u16, vals: &[u16]) -> Vec<u8> {
     let mut o = Vec::new();
     pu16(&mut o, 8);
     pu16(&mut o, first);
@@ -24,9 +24,10 @@ fn aat_lookup8(first: u16, vals: &[u16]) -> Vec<u8> {
     o
 }
 
-fn aat_lookup8_u32(first: u16, vals: &[u32]) -> Vec<u8> {
+pub(super) fn aat_lookup10_u32(first: u16, vals: &[u32]) -> Vec<u8> {
     let mut o = Vec::new();
-    pu16(&mut o, 8);
+    pu16(&mut o, 10);
+    pu16(&mut o, 4);
     pu16(&mut o, first);
     pu16(&mut o, vals.len() as u16);
     for &v in vals {
@@ -35,7 +36,7 @@ fn aat_lookup8_u32(first: u16, vals: &[u32]) -> Vec<u8> {
     o
 }
 
-fn wrap_morx(
+pub(super) fn wrap_morx(
     version: u16,
     default_flags: u32,
     feat_entries: &[(u16, u16, u32, u32)],
@@ -70,7 +71,7 @@ fn wrap_morx(
     out
 }
 
-fn wrap_kerx(version: u16, subs: &[(u32, u32, &[u8])]) -> Vec<u8> {
+pub(super) fn wrap_kerx(version: u16, subs: &[(u32, u32, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     pu16(&mut out, version);
     pu16(&mut out, 0);
@@ -381,8 +382,8 @@ fn kerx_formats_0_1_2_4_6_and_ankr() {
     }
 
     // Format 6 (long): (2, 3) -> -15.
-    let left6 = aat_lookup8_u32(2, &[2]);
-    let right6 = aat_lookup8_u32(3, &[1]);
+    let left6 = aat_lookup10_u32(2, &[2]);
+    let right6 = aat_lookup10_u32(3, &[1]);
     let l6_off = 12 + 24;
     let r6_off = l6_off + left6.len();
     let a6_off = r6_off + right6.len();
