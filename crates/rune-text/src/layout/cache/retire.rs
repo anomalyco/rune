@@ -105,6 +105,8 @@ pub(super) struct ParagraphRetireQueue {
     lease: procwatch::Lease,
     tracker: LayoutTrackerHandle,
     stepped_in_frame: bool,
+    frame_slices: u32,
+    fallback_slices: u32,
 }
 
 impl Drop for ParagraphRetireQueue {
@@ -121,10 +123,13 @@ impl ParagraphRetireQueue {
             lease: procwatch::Lease::empty(&LAYOUTS_GAUGE),
             tracker,
             stepped_in_frame: false,
+            frame_slices: 0,
+            fallback_slices: 0,
         }
     }
 
     #[inline] pub(super) fn is_empty(&self) -> bool { self.batches.is_empty() }
+    #[inline] pub(super) fn slice_counts(&self) -> (u32, u32) { (self.frame_slices, self.fallback_slices) }
     #[inline] pub(super) fn queued_records(&self) -> usize { self.queued_records }
     #[inline] pub(super) fn mark_stepped_in_frame(&mut self) { self.stepped_in_frame = true; }
     #[inline] pub(super) fn take_stepped_in_frame(&mut self) -> bool {
@@ -474,6 +479,11 @@ impl Cache<Rc<BrokenParagraph>> {
         self.retired.as_deref().map_or(0, ParagraphRetireQueue::queued_records)
     }
 
+    #[inline]
+    pub(crate) fn retired_slice_counts(&self) -> (u32, u32) {
+        self.retired.as_deref().map_or((0, 0), ParagraphRetireQueue::slice_counts)
+    }
+
     #[cfg(test)] #[inline]
     pub(crate) fn retired_batch_count(&self) -> usize {
         self.retired.as_deref().map_or(0, ParagraphRetireQueue::batch_count)
@@ -622,6 +632,7 @@ impl Cache<Rc<BrokenParagraph>> {
     fn step_retired_paragraphs_capped(&mut self, max_shaped: usize, budget: Duration) -> bool {
         let Some(queue) = self.retired.as_deref_mut() else { return false };
         queue.mark_stepped_in_frame();
+        queue.frame_slices = queue.frame_slices.saturating_add(1);
         let more = queue.drain_step(&mut self.recycle, max_shaped, budget);
         if !more { self.retired = None; }
         more
@@ -633,6 +644,7 @@ impl Cache<Rc<BrokenParagraph>> {
         if self.in_runtime_frame { return; }
         let Some(queue) = self.retired.as_deref_mut() else { return };
         if queue.take_stepped_in_frame() { return; }
+        queue.fallback_slices = queue.fallback_slices.saturating_add(1);
         if !queue.drain_step(&mut self.recycle, usize::MAX, RETIRE_ACTIVE_BUDGET) {
             self.retired = None;
         }
@@ -662,6 +674,10 @@ impl TextSystem {
     /// Number of queued `Paragraph` records currently awaiting time-sliced retirement.
     #[doc(hidden)] #[inline]
     pub fn retired_paragraph_records(&self) -> usize { self.layouts.retired_paragraph_records() }
+
+    /// Count of `(frame_slices, fallback_slices)` executed on the active retirement queue.
+    #[doc(hidden)] #[inline]
+    pub fn retired_slice_counts(&self) -> (u32, u32) { self.layouts.retired_slice_counts() }
 
     /// Recycled `BrokenParagraph` pool capacity currently held by this text system.
     #[doc(hidden)] #[inline]

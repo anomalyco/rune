@@ -13,11 +13,11 @@ impl<S: 'static> Runtime<S> {
         impl<S: 'static> Drop for Guard<'_, S> {
             fn drop(&mut self) {
                 if self.owned {
-                    self.rt.core_mut().frame.end_outer_frame();
+                    self.rt.core_mut().end_outer_frame_scope();
                 }
             }
         }
-        let owned = self.core_mut().frame.begin_outer_frame();
+        let owned = self.core_mut().begin_outer_frame_scope();
         let mut guard = Guard { rt: self, owned };
         f(&mut *guard.rt)
     }

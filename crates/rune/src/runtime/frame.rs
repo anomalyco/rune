@@ -353,6 +353,25 @@ impl RuntimeCore {
     /// the frame's time. Then everything, including what the commit started, steps `dt`. A late
     /// frame or a sleeping host's gap belongs to old tracks, never to targets first observed
     /// on this frame.
+    /// Begins an outer frame scope across both `FrameState` and `TextSystem` (suppressing
+    /// `TextSystem::end_commit` fallback retirement and capping retirement to one slice per
+    /// outer frame). Returns `true` when this call owns the scope.
+    #[inline]
+    pub(in crate::runtime) fn begin_outer_frame_scope(&mut self) -> bool {
+        if !self.frame.begin_outer_frame() {
+            return false;
+        }
+        self.text.begin_runtime_frame();
+        true
+    }
+
+    /// Ends the outer frame scope started by [`Self::begin_outer_frame_scope`].
+    #[inline]
+    pub(in crate::runtime) fn end_outer_frame_scope(&mut self) {
+        self.text.end_runtime_frame();
+        self.frame.end_outer_frame();
+    }
+
     pub(crate) fn frame_split(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
         struct Guard<'a> {
             core: &'a mut RuntimeCore,
@@ -361,15 +380,11 @@ impl RuntimeCore {
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 if self.owned {
-                    self.core.text.end_runtime_frame();
-                    self.core.frame.end_outer_frame();
+                    self.core.end_outer_frame_scope();
                 }
             }
         }
-        let owned = self.frame.begin_outer_frame();
-        if owned {
-            self.text.begin_runtime_frame();
-        }
+        let owned = self.begin_outer_frame_scope();
         let mut guard = Guard { core: self, owned };
         guard.core.frame_split_inner(app, catch_up, dt)
     }

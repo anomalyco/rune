@@ -418,3 +418,52 @@ fn post_frame_cold_trim_enqueuing_retirement_arms_quiet_wakeup_without_dirtying_
     assert!(drain_frames >= 1);
     assert!(!rt.animating());
 }
+
+#[test]
+fn runtime_frame_with_commit_and_timer_substep_runs_single_retirement_slice_with_zero_fallback() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = setup_settled_editor(3_000, false);
+    // Promote into protected SLRU so post-frame ColdTrim enqueues with `stepped_in_frame == false`.
+    rt.update(|s, _| s.time_scale = Some(1.0));
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|s, tx| {
+        s.route = Route::Home;
+        tx.request_cold_trim();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core_mut().apply_pending_cold_trim());
+    assert!(rt.core().text.has_retired_paragraphs());
+    assert_eq!(rt.core().text.retired_slice_counts(), (0, 0));
+
+    // Trigger a view commit (running `end_commit` inside `Runtime::frame`) while an immediate
+    // post-trim timer wake ALSO causes `frame_split` to execute a timer sub-step + final step.
+    // `Runtime::frame()` must activate `begin_outer_frame_scope()` so `end_commit()` runs 0
+    // fallback slices and the entire outer frame executes strictly 1 retirement slice.
+    let commits_before = rt.stats.commits;
+    rt.update(|s, _| s.animate_exit = !s.animate_exit);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.stats.commits > commits_before, "frame must have committed and called end_commit");
+    assert!(
+        rt.core().text.has_retired_paragraphs(),
+        "single active slice must leave remaining records of 3,000-line layout queued"
+    );
+    assert_eq!(
+        rt.core().text.retired_slice_counts(),
+        (1, 0),
+        "Runtime::frame() with commit + timer sub-step must run exactly 1 frame slice and 0 end_commit fallback slices"
+    );
+
+    let mut steps = 0usize;
+    while rt.core().text.has_retired_paragraphs() {
+        rt.frame(1.0 / 60.0);
+        steps += 1;
+        if rt.core().text.has_retired_paragraphs() {
+            let (frame_slices, fallback_slices) = rt.core().text.retired_slice_counts();
+            assert_eq!(fallback_slices, 0, "Runtime::frame() must never run end_commit fallback");
+            assert_eq!(frame_slices as usize, 1 + steps);
+        }
+        assert!(steps < 2_000);
+    }
+    assert!(!rt.core().text.has_retired_paragraphs());
+}
