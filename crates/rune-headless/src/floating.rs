@@ -164,13 +164,22 @@ impl FloatingPlacement {
 
     /// Computes the floating rectangle bounded inside `bounds` (`[x0, y0, x1, y1]`).
     pub fn compute_in(&self, anchor: [f32; 4], size: (f32, f32), bounds: [f32; 4]) -> FloatingRect {
-        let (w, h) = (size.0.max(0.0), size.1.max(0.0));
+        let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let anchor = anchor.map(finite_or_zero);
+        let bounds = bounds.map(finite_or_zero);
+        let (w, h) = (finite_or_zero(size.0).max(0.0), finite_or_zero(size.1).max(0.0));
         let (orig_side, orig_align) = self.placement.split();
-        let (left_min, top_min) = (bounds[0] + self.margin, bounds[1] + self.margin);
-        let (right_max, bottom_max) = (bounds[2] - self.margin, bounds[3] - self.margin);
+        let (left_min, top_min) = (
+            (bounds[0] + self.margin).clamp(-f32::MAX, f32::MAX),
+            (bounds[1] + self.margin).clamp(-f32::MAX, f32::MAX),
+        );
+        let (right_max, bottom_max) = (
+            (bounds[2] - self.margin).clamp(-f32::MAX, f32::MAX),
+            (bounds[3] - self.margin).clamp(-f32::MAX, f32::MAX),
+        );
         let along = |lo: f32, hi: f32, len: f32, align: Align| match align {
             Align::Start => lo,
-            Align::Center => (lo + hi - len) * 0.5,
+            Align::Center => ((f64::from(lo) + f64::from(hi) - f64::from(len)) * 0.5) as f32,
             Align::End => hi - len,
         };
 

@@ -499,3 +499,50 @@ fn floating_builder_setters_and_combobox_facade_expose_scope() {
         .item(MenuItem::new("a", "Alpha"))
         .build_anchored(&mut layer);
 }
+
+#[test]
+fn floating_compute_in_sanitizes_non_finite_inputs_and_centers_in_f64() {
+    let sanitized = FloatingPlacement::new(Placement::BottomStart).compute_in(
+        [f32::NAN; 4],
+        (f32::NAN, f32::INFINITY),
+        [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, f32::NAN],
+    );
+    assert_eq!(sanitized.rect, [8.0, 8.0, 8.0, 8.0]);
+
+    let neg = FloatingPlacement::new(Placement::BottomStart).compute_in(
+        [f32::INFINITY, 0.0, f32::NEG_INFINITY, 10.0],
+        (-10.0, f32::NEG_INFINITY),
+        [0.0, 0.0, 200.0, 200.0],
+    );
+    assert!(neg.rect.iter().all(|v| v.is_finite()));
+    assert_eq!(neg.rect[2] - neg.rect[0], 0.0);
+    assert_eq!(neg.rect[3] - neg.rect[1], 0.0);
+
+    // Center alignment computes in f64 so large anchor coordinates do not overflow on lo + hi.
+    let big = f32::MAX * 0.75;
+    let centered = FloatingPlacement::new(Placement::Bottom)
+        .margin(0.0)
+        .gap(0.0)
+        .flip(false)
+        .shift(false)
+        .compute_in(
+            [big, 0.0, big, 10.0],
+            (100.0, 20.0),
+            [-f32::MAX, -f32::MAX, f32::MAX, f32::MAX],
+        );
+    assert!(centered.rect.iter().all(|v| v.is_finite()));
+    assert_eq!(centered.rect[0], big);
+
+    // Overflowing bounds + margin stays finite before clamping on both vertical and horizontal paths.
+    let clamped_v = FloatingPlacement::new(Placement::BottomStart)
+        .margin(f32::MAX)
+        .compute_in([0.0, 0.0, 10.0, 10.0], (20.0, 20.0), [f32::MAX; 4]);
+    assert_eq!(clamped_v.rect[0], f32::MAX);
+    assert_eq!(clamped_v.rect[1], f32::MAX);
+
+    let clamped_h = FloatingPlacement::new(Placement::RightStart)
+        .margin(f32::MAX)
+        .compute_in([0.0, 0.0, 10.0, 10.0], (20.0, 20.0), [f32::MAX; 4]);
+    assert_eq!(clamped_h.rect[0], f32::MAX);
+    assert_eq!(clamped_h.rect[1], f32::MAX);
+}

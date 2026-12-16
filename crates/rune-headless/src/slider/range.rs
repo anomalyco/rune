@@ -108,34 +108,49 @@ impl RangeSliderSpec {
 
     /// Active `(min, max)` bounds for `handle` given current `(low, high)` and `gap`.
     pub fn bounds(self, handle: RangeHandle, low: f32, high: f32) -> (f64, f64) {
-        let (min64, max64) = (self.min64(), self.max64());
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        let gap = if self.gap.is_finite() && self.gap > 0.0 {
+            self.gap.min(max64 - min64)
+        } else {
+            0.0
+        };
         match handle {
-            RangeHandle::Low => (min64, (f64::from(high) - self.gap).clamp(min64, max64)),
-            RangeHandle::High => ((f64::from(low) + self.gap).clamp(min64, max64), max64),
+            RangeHandle::Low => {
+                let hi = if high.is_nan() { max64 } else { f64::from(high) };
+                (min64, (hi - gap).clamp(min64, max64))
+            }
+            RangeHandle::High => {
+                let lo = if low.is_nan() { min64 } else { f64::from(low) };
+                ((lo + gap).clamp(min64, max64), max64)
+            }
         }
     }
 
     /// Clamps `target` into `[bound_min, bound_max]` and snaps to `explicit_step` without crossing
     /// either bound.
     pub fn snap_in(self, target: f64, bound_min: f64, bound_max: f64) -> f32 {
-        let lo = bound_min.min(bound_max);
-        let hi = bound_max.max(bound_min);
-        let lo_f = (lo as f32).clamp(self.min, self.max);
-        let hi_f = (hi as f32).clamp(lo_f, self.max);
-        let clamped = target.clamp(lo, hi);
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        let b_lo = if bound_min.is_nan() { min64 } else { bound_min };
+        let b_hi = if bound_max.is_nan() { max64 } else { bound_max };
+        let lo = b_lo.min(b_hi).clamp(min64, max64);
+        let hi = b_hi.max(b_lo).clamp(lo, max64);
+        let lo_f = (lo as f32).clamp(min, max);
+        let hi_f = (hi as f32).clamp(lo_f, max);
+        let clamped = if target.is_nan() { lo } else { target.clamp(lo, hi) };
         let snapped = match self.explicit_step {
-            Some(step) if step > 0.0 => {
-                let min64 = self.min64();
+            Some(step) if step.is_finite() && step > 0.0 => {
                 let n = ((clamped - min64) / step).round();
                 if !n.is_finite() {
                     (clamped as f32).clamp(lo_f, hi_f)
                 } else {
-                    let cand = (min64 + n * step).clamp(min64, self.max64()) as f32;
+                    let cand = (min64 + n * step).clamp(min64, max64) as f32;
                     if cand > hi_f {
-                        let dn = (min64 + (n - 1.0) * step).clamp(min64, self.max64()) as f32;
+                        let dn = (min64 + (n - 1.0) * step).clamp(min64, max64) as f32;
                         if dn >= lo_f && dn <= hi_f { dn } else { hi_f }
                     } else if cand < lo_f {
-                        let up = (min64 + (n + 1.0) * step).clamp(min64, self.max64()) as f32;
+                        let up = (min64 + (n + 1.0) * step).clamp(min64, max64) as f32;
                         if up >= lo_f && up <= hi_f { up } else { lo_f }
                     } else {
                         cand
@@ -149,29 +164,42 @@ impl RangeSliderSpec {
 
     /// Maps a normalized `0.0..=1.0` fraction onto a snapped value inside `[bound_min, bound_max]`.
     pub fn value_from_frac(self, frac: f32, bound_min: f64, bound_max: f64) -> f32 {
-        let f = f64::from(frac.clamp(0.0, 1.0));
-        self.snap_in(self.min64() + f * self.span64(), bound_min, bound_max)
+        let f = if frac.is_nan() { 0.0 } else { f64::from(frac.clamp(0.0, 1.0)) };
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        self.snap_in(min64 + f * (max64 - min64), bound_min, bound_max)
     }
 
     /// Steps `handle` by `delta` keyboard increments while respecting `gap` and `step`.
     pub fn step_by(self, handle: RangeHandle, low: f32, high: f32, delta: i32) -> f32 {
         let (bound_min, bound_max) = self.bounds(handle, low, high);
         let current = handle.pick(low, high);
-        if self.span64() <= 0.0 || self.kbd_step <= 0.0 {
-            return current;
+        let (min, max) = self.ordered_bounds();
+        let (min64, max64) = (f64::from(min), f64::from(max));
+        if max64 - min64 <= 0.0 || !self.kbd_step.is_finite() || self.kbd_step <= 0.0 {
+            return if current.is_finite() { current.clamp(min, max) } else { min };
         }
-        let target = f64::from(current) + f64::from(delta) * self.kbd_step;
+        let base = if current.is_nan() {
+            match handle {
+                RangeHandle::Low => bound_min,
+                RangeHandle::High => bound_max,
+            }
+        } else {
+            f64::from(current)
+        };
+        let target = base + f64::from(delta) * self.kbd_step;
         self.snap_in(target, bound_min, bound_max)
     }
 
     /// Resolves `Home` (`to_max = false`) or `End` (`to_max = true`) for `handle`.
     pub fn limit_for(self, handle: RangeHandle, low: f32, high: f32, to_max: bool) -> f32 {
+        let (min, max) = self.ordered_bounds();
         let (bound_min, bound_max) = self.bounds(handle, low, high);
         match (handle, to_max) {
-            (RangeHandle::Low, false) => self.min,
+            (RangeHandle::Low, false) => min,
             (RangeHandle::Low, true) => self.snap_in(bound_max, bound_min, bound_max),
             (RangeHandle::High, false) => self.snap_in(bound_min, bound_min, bound_max),
-            (RangeHandle::High, true) => self.max,
+            (RangeHandle::High, true) => max,
         }
     }
 

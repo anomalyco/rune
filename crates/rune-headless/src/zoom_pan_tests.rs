@@ -469,3 +469,79 @@ fn bounded_to_viewport_fits_padded_room_and_clamps_to_unpadded_viewport() {
     let r = z.content_rect();
     assert!(close(r[0], 0.0) && close(r[1], 0.0), "edge-to-edge top-left: {r:?}");
 }
+
+#[test]
+fn zoom_pan_sanitizes_non_finite_bounds_scales_and_gestures() {
+    assert_eq!(clamp_axis(f32::NAN, 400.0, 200.0), 0.0);
+    assert_eq!(clamp_axis(10.0, f32::INFINITY, 200.0), 0.0);
+    assert_eq!(clamp_axis(10.0, 400.0, f32::NAN), 0.0);
+    assert_eq!(clamp_axis(f32::MAX, f32::MAX, -f32::MAX), f32::MAX);
+
+    let bad = ZoomPanGeom {
+        content: [800.0, 600.0],
+        viewport: [f32::INFINITY, f32::NAN],
+        padding: f32::NEG_INFINITY,
+        min_scale: f32::NAN,
+        max_scale: -2.0,
+        grows: false,
+        bounds: CanvasBounds::Bounded,
+    };
+    assert_eq!(bad.room(), [1.0, 1.0]);
+    assert_eq!(bad.clamp_scale(f32::NAN), 1.0);
+    assert_eq!(bad.clamp_scale(0.01), DEFAULT_MIN_SCALE);
+    assert_eq!(bad.clamp_scale(100.0), DEFAULT_MAX_SCALE);
+    assert_eq!(bad.clamp_pan_rotated(f32::NAN, [f32::INFINITY, f32::NAN], QuarterTurn::Zero), [0.0, 0.0]);
+
+    let bad_vp = ZoomPanGeom { bounds: CanvasBounds::BoundedToViewport, ..bad };
+    assert_eq!(bad_vp.clamp_pan(1.0, [f32::INFINITY, -f32::INFINITY]), [0.0, 0.0]);
+    assert_eq!(ZoomPanGeom::unbounded([100.0, 100.0]).clamp_pan(1.0, [f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+
+    let inverted = ZoomPanGeom { min_scale: 4.0, max_scale: 2.0, ..ZoomPanGeom::default() };
+    assert_eq!(inverted.clamp_scale(f32::NAN), 4.0);
+    assert_eq!(inverted.clamp_scale(1.0), 4.0);
+
+    let g = ZoomPanGeom { content: [800.0, 600.0], viewport: [400.0, 300.0], ..ZoomPanGeom::default() };
+    assert_eq!(
+        g.fit_rect_rotated([f32::NAN, 0.0, 100.0, 100.0], QuarterTurn::Cw90),
+        (g.fit_scale_with(ZoomFitMode::Fit, QuarterTurn::Cw90), [0.0, 0.0])
+    );
+    assert_eq!(
+        g.fit_rect_rotated([0.0, 0.0, f32::INFINITY, 100.0], QuarterTurn::Zero),
+        (g.fit_scale(), [0.0, 0.0])
+    );
+
+    assert_eq!(g.zoom_about_rotated(1.0, [0.0, 0.0], f32::NAN, [200.0, 150.0], QuarterTurn::Zero), None);
+    assert_eq!(g.zoom_about_rotated(1.0, [0.0, 0.0], 2.0, [f32::NAN, 150.0], QuarterTurn::Zero), None);
+    assert_eq!(g.zoom_about_rotated(1.0, [0.0, 0.0], 2.0, [200.0, f32::INFINITY], QuarterTurn::Zero), None);
+    assert!(
+        g.zoom_about_rotated(1.0, [0.0, 0.0], f32::INFINITY, [200.0, 150.0], QuarterTurn::Zero)
+            .is_some_and(|(s, p)| s == DEFAULT_MAX_SCALE && p[0].is_finite() && p[1].is_finite())
+    );
+
+    assert_eq!(wheel_zoom_factor(f32::NAN), 1.0);
+    assert_eq!(wheel_zoom_factor(f32::INFINITY), 1.0);
+    assert_eq!(wheel_zoom_factor(f32::NEG_INFINITY), 1.0);
+    assert_eq!(magnify_zoom_factor(f32::NAN), 1.0);
+    assert_eq!(magnify_zoom_factor(f32::INFINITY), 1.0);
+    assert_eq!(magnify_zoom_factor(f32::NEG_INFINITY), 1.0);
+
+    let mut gs = ZoomPanGesture::default();
+    assert!(step_gesture(&mut gs, ZoomPanEvent::Down { view: ZoomPanView::Fit }).is_empty());
+    assert!(step_gesture(&mut gs, ZoomPanEvent::Moved { travel: [f32::NAN, 10.0] }).is_empty());
+    assert!(step_gesture(&mut gs, ZoomPanEvent::Moved { travel: [10.0, f32::INFINITY] }).is_empty());
+    assert!(!gs.panning());
+    assert!(step_gesture_with_threshold(&mut gs, ZoomPanEvent::Moved { travel: [1.0, 0.0] }, f32::NAN).is_empty());
+    assert_eq!(
+        step_gesture_with_threshold(&mut gs, ZoomPanEvent::Moved { travel: [4.0, 0.0] }, f32::INFINITY),
+        Effects::one(ZoomPanEffect::Pan([4.0, 0.0]))
+    );
+
+    let mut z = ZoomPan::new_unbounded();
+    z.measure(ZoomPanGeom::unbounded([400.0, 300.0]));
+    let mut tx = Tx::default();
+    assert!(!z.pan_by([f32::NAN, 0.0], &mut tx));
+    assert!(!z.pan_by([0.0, f32::INFINITY], &mut tx));
+    assert!(!z.hold(f32::NAN, [0.0, 0.0], &mut tx));
+    assert!(!z.hold(1.0, [f32::INFINITY, 0.0], &mut tx));
+    assert_eq!(z.resolved().1, [0.0, 0.0]);
+}
