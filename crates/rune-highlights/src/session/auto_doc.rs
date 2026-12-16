@@ -12,7 +12,7 @@ use crate::auto::{
 
 use super::edit::{
     ByteLoc, ResolvedEdit, append_merged, check_byte_in_line, checked_byte_to_utf16,
-    checked_utf16_to_byte, sort_and_check_overlaps,
+    checked_utf16_to_byte, push_coalesced_line_change, sort_and_check_overlaps,
 };
 use super::types::EditRange;
 use super::{
@@ -634,18 +634,13 @@ impl AutoDoc {
                     {
                         prev_line.ending = LineEnding::Crlf;
                         next_byte_len += 1;
-                        if let Some(last_change) = changes.last_mut()
-                            && last_change.old_lines.end == e.sl
-                        {
-                            last_change.old_lines.end = e.el + 1;
-                        } else {
-                            old_start = old_start.saturating_sub(1);
-                            new_start = new_lines.len() - 1;
-                            changes.push(LineChange {
-                                old_lines: old_start..(e.el + 1),
-                                new_lines: new_start..new_lines.len(),
-                            });
-                        }
+                        old_start = old_start.saturating_sub(1);
+                        new_start = new_lines.len() - 1;
+                        push_coalesced_line_change(
+                            &mut changes,
+                            old_start..(e.el + 1),
+                            new_start..new_lines.len(),
+                        );
                         break;
                     }
                     if slice.starts_with('\n')
@@ -655,10 +650,8 @@ impl AutoDoc {
                         prev_line.ending = LineEnding::Crlf;
                         next_byte_len += 1;
                         slice = &slice[1..];
-                        if changes.last().is_none_or(|c: &LineChange| c.old_lines.end < e.sl) {
-                            old_start = old_start.saturating_sub(1);
-                            new_start = new_lines.len() - 1;
-                        }
+                        old_start = old_start.saturating_sub(1);
+                        new_start = new_lines.len() - 1;
                     }
 
                     let sbytes = slice.as_bytes();
@@ -676,10 +669,11 @@ impl AutoDoc {
                         }
                         from = nstart;
                     }
-                    changes.push(LineChange {
-                        old_lines: old_start..(e.el + 1),
-                        new_lines: new_start..new_lines.len(),
-                    });
+                    push_coalesced_line_change(
+                        &mut changes,
+                        old_start..(e.el + 1),
+                        new_start..new_lines.len(),
+                    );
                     break;
                 }
                 next_heap_bytes += line.heap_bytes();
