@@ -255,7 +255,7 @@ impl VulkanSync {
         }
         let immediate = {
             let mut state = lock_unpoison(&self.state);
-            if self.last_completed.load(Ordering::Acquire) >= serial {
+            if self.last_completed.load(Ordering::Acquire) >= serial || shared.is_hardware_lost() {
                 Some(obj)
             } else {
                 state.retained.push(serial, vec![obj]);
