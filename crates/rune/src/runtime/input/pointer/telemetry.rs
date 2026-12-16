@@ -185,7 +185,7 @@ impl RuntimeCore {
     /// the touch pipeline (`touch() == true`, scroll panning, touch long-press), while stylus and
     /// indirect pointer events (`Pen` / `Mouse`) unify on hover/pointer routing (`touch() == false`).
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn dispatch_platform_pointer(
         &mut self,
         app: &mut dyn AppDriver,
@@ -215,6 +215,66 @@ impl RuntimeCore {
         telemetry: PointerTelemetry,
     ) -> bool {
         self.with_pointer_telemetry(telemetry, |rt| rt.observe_pointer(app, x, y))
+    }
+
+    /// Maps a logical window-point hover move `(x, y)` through the installed pointer map (or
+    /// default [`Self::zoom`]), divides reported contact size by [`Self::zoom`], and routes it
+    /// with explicit W3C pointer telemetry, leaving hover when mapped off-plane (`None`).
+    #[cfg_attr(not(any(test, target_os = "android", target_os = "ios")), allow(dead_code))]
+    #[inline]
+    pub(crate) fn dispatch_window_hover(
+        &mut self,
+        app: &dyn ViewDriver,
+        x: f32,
+        y: f32,
+        telemetry: PointerTelemetry,
+    ) -> bool {
+        match self.map_window_point(app, x, y) {
+            Some((vx, vy)) => {
+                let scaled = PointerTelemetry {
+                    metrics: telemetry.metrics.map(|m| m.div_contact_size(self.zoom())),
+                    ..telemetry
+                };
+                self.dispatch_platform_hover(app, vx, vy, scaled)
+            }
+            None => self.observe_pointer_leave(),
+        }
+    }
+
+    /// Maps a logical window-point touch or stylus event `(x, y)` through the installed pointer
+    /// map (or default [`Self::zoom`]), divides reported contact size by [`Self::zoom`] for touch
+    /// and stylus contacts, and routes finger contacts through the touch pipeline while routing
+    /// stylus and indirect pointers through the unified hover/pointer pipeline.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(any(test, target_os = "android", target_os = "ios")), allow(dead_code))]
+    #[inline]
+    pub(crate) fn dispatch_window_platform_pointer(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: u64,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        time: f64,
+        telemetry: PointerTelemetry,
+    ) -> bool {
+        let mapped = self.map_window_point(app, x, y);
+        let scaled = if matches!(telemetry.kind, PointerKind::Touch | PointerKind::Pen) {
+            let zoom = self.zoom();
+            PointerTelemetry {
+                metrics: telemetry.metrics.map(|m| m.div_contact_size(zoom)),
+                ..telemetry
+            }
+        } else {
+            telemetry
+        };
+        if scaled.kind == PointerKind::Touch {
+            self.with_pointer_telemetry(scaled, |rt| {
+                rt.dispatch_mapped_touch(app, id, phase, mapped, time, cx::PrimaryPointer::Touch)
+            })
+        } else {
+            self.dispatch_mapped_phased_pointer(app, phase, mapped, scaled)
+        }
     }
 
     /// Resolves the hovered cursor and element geometry in logical window points (`to_window`)
@@ -402,10 +462,7 @@ impl<S: 'static> Runtime<S> {
         y: f32,
         telemetry: PointerTelemetry,
     ) -> bool {
-        self.with_scoped_driver(|core, app| match core.map_window_point(app, x, y) {
-            Some((vx, vy)) => core.dispatch_platform_hover(app, vx, vy, telemetry),
-            None => core.observe_pointer_leave(),
-        })
+        self.with_scoped_driver(|core, app| core.dispatch_window_hover(app, x, y, telemetry))
     }
 
     /// Maps a logical window-point touch or stylus event `(x, y)` through the installed pointer
@@ -424,26 +481,7 @@ impl<S: 'static> Runtime<S> {
         telemetry: PointerTelemetry,
     ) -> bool {
         self.with_scoped_driver(|core, app| {
-            let mapped = core.map_window_point(app, x, y);
-            if telemetry.kind == PointerKind::Touch {
-                let zoom = core.zoom();
-                let scaled = PointerTelemetry {
-                    metrics: telemetry.metrics.map(|m| m.div_contact_size(zoom)),
-                    ..telemetry
-                };
-                core.with_pointer_telemetry(scaled, |rt| {
-                    rt.dispatch_mapped_touch(
-                        app,
-                        id,
-                        phase,
-                        mapped,
-                        time,
-                        cx::PrimaryPointer::Touch,
-                    )
-                })
-            } else {
-                core.dispatch_mapped_phased_pointer(app, phase, mapped, telemetry)
-            }
+            core.dispatch_window_platform_pointer(app, id, phase, x, y, time, telemetry)
         })
     }
 

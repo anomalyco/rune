@@ -398,7 +398,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
-                core.dispatch_platform_pointer(app, id, phase, x, y, time_secs, telemetry);
+                let _ = core.dispatch_window_platform_pointer(app, id, phase, x, y, time_secs, telemetry);
             });
         }
     }

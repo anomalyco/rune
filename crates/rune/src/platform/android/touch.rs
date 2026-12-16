@@ -413,15 +413,19 @@ fn safe_zoom(core: &crate::runtime::RuntimeCore) -> f32 {
     if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
 }
 
-/// Applies a decoded [`AndroidWheel`] to `core`, honoring `RuntimeCore::wheel_line()` overrides,
-/// desktop-matching `Ctrl+wheel` pinch-to-zoom, and pointer position sync.
+/// Applies a decoded [`AndroidWheel`] to `core`, mapping window dp coordinates through the
+/// installed pointer map (or `core.zoom()`), dividing scroll deltas by `core.zoom()`, and
+/// honoring `RuntimeCore::wheel_line()` overrides, desktop-matching `Ctrl+wheel` pinch-to-zoom,
+/// and pointer position sync.
 pub(crate) fn apply_android_wheel(
     core: &mut crate::runtime::RuntimeCore,
     app: &dyn crate::runtime::ViewDriver,
     wheel: AndroidWheel,
 ) {
+    let Some((vx, vy)) = core.map_window_point(app, wheel.x, wheel.y) else {
+        return;
+    };
     let zoom = safe_zoom(core);
-    let (vx, vy) = (wheel.x / zoom, wheel.y / zoom);
     if core.pointer() != Some((vx, vy)) {
         core.with_pointer_telemetry(PointerTelemetry::mouse(), |rt| rt.pointer_move(app, vx, vy));
     }
@@ -452,8 +456,8 @@ pub(crate) fn apply_android_wheel(
     );
 }
 
-/// Applies a decoded Android hover move in window dp to `core`, scaling into logical view
-/// points by `core.zoom()`.
+/// Applies a decoded Android hover move in window dp to `core`, mapping into logical view points
+/// through the installed pointer map (or `core.zoom()`).
 pub(crate) fn apply_android_hover(
     core: &mut crate::runtime::RuntimeCore,
     app: &dyn crate::runtime::ViewDriver,
@@ -461,12 +465,12 @@ pub(crate) fn apply_android_hover(
     y: f32,
     telemetry: PointerTelemetry,
 ) {
-    let zoom = safe_zoom(core);
-    core.dispatch_platform_hover(app, x / zoom, y / zoom, telemetry);
+    let _ = core.dispatch_window_hover(app, x, y, telemetry);
 }
 
-/// Applies a decoded Android mouse drag move in window dp to `core`, scaling into logical view
-/// points by `core.zoom()`.
+/// Applies a decoded Android mouse drag move in window dp to `core`, mapping into logical view
+/// points through the installed pointer map (or `core.zoom()`), and leaving hover when mapped
+/// off-plane (`None`).
 pub(crate) fn apply_android_pointer_move(
     core: &mut crate::runtime::RuntimeCore,
     app: &dyn crate::runtime::ViewDriver,
@@ -474,14 +478,19 @@ pub(crate) fn apply_android_pointer_move(
     y: f32,
     telemetry: PointerTelemetry,
 ) {
-    let zoom = safe_zoom(core);
-    let (vx, vy) = (x / zoom, y / zoom);
-    core.with_pointer_telemetry(telemetry, |rt| rt.pointer_move(app, vx, vy));
+    let mapped = core.map_window_point(app, x, y);
+    core.with_pointer_telemetry(telemetry, |rt| match mapped {
+        Some((vx, vy)) => rt.pointer_move(app, vx, vy),
+        None => {
+            let _ = rt.observe_pointer_leave();
+        }
+    });
 }
 
-/// Applies a decoded Android mouse button press or release in window dp to `core`, scaling into
-/// logical view points by `core.zoom()` and syncing pointer position before delivering the button
-/// transition through `RuntimeCore::button_down` / `button_up`.
+/// Applies a decoded Android mouse button press or release in window dp to `core`, mapping into
+/// logical view points through the installed pointer map (or `core.zoom()`), syncing pointer
+/// position before delivering `RuntimeCore::button_down` / `button_up`, and releasing any active
+/// capture cleanly when mapped off-plane (`None`).
 pub(crate) fn apply_android_mouse_button(
     core: &mut crate::runtime::RuntimeCore,
     app: &mut dyn crate::runtime::AppDriver,
@@ -491,16 +500,21 @@ pub(crate) fn apply_android_mouse_button(
     pressed: bool,
     telemetry: PointerTelemetry,
 ) {
-    let zoom = safe_zoom(core);
-    let (vx, vy) = (x / zoom, y / zoom);
-    core.with_pointer_telemetry(telemetry, |rt| {
-        if rt.pointer() != Some((vx, vy)) {
-            rt.pointer_move(app, vx, vy);
+    let mapped = core.map_window_point(app, x, y);
+    core.with_pointer_telemetry(telemetry, |rt| match mapped {
+        Some((vx, vy)) => {
+            if rt.pointer() != Some((vx, vy)) {
+                rt.pointer_move(app, vx, vy);
+            }
+            if pressed {
+                rt.button_down(app, vx, vy, button);
+            } else {
+                rt.button_up(app, vx, vy, button);
+            }
         }
-        if pressed {
-            rt.button_down(app, vx, vy, button);
-        } else {
-            rt.button_up(app, vx, vy, button);
+        None if pressed => rt.pointer_leave(),
+        None => {
+            let _ = rt.release_off_plane(app, button);
         }
     });
 }
