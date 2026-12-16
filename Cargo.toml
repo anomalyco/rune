@@ -5,6 +5,7 @@ members = [
     "crates/rune-a11y",
     "crates/rune-alloc",
     "crates/rune-audio",
+    "crates/rune-avif-parse",
     "crates/rune-base64",
     "crates/rune-brotli",
     "crates/rune-cli",
@@ -174,6 +175,7 @@ rune = { path = "crates/rune", default-features = false }
 rune-a11y = { path = "crates/rune-a11y" }
 rune-alloc = { path = "crates/rune-alloc" }
 rune-audio = { path = "crates/rune-audio" }
+rune-avif-parse = { path = "crates/rune-avif-parse" }
 rune-base64 = { path = "crates/rune-base64" }
 rune-brotli = { path = "crates/rune-brotli" }
 rune-codecs = { path = "crates/rune-codecs" }
