@@ -543,7 +543,9 @@ impl Glides {
                 let f = eased(since);
                 let [a, b] = l.outs.map(|(rest, w)| (rest, w * (1.0 - f)));
                 let mut outs = [(l.pose, f), a, b];
-                outs.sort_by(|x, y| y.1.total_cmp(&x.1));
+                rune_core::sort::sort_by_u64_key_stable(&mut outs, |x| {
+                    u64::from(!rune_core::sort::f32_sort_key(x.1))
+                });
                 l.outs = [outs[0], outs[1]];
             }
             (l.pose, l.phase) = (cur, LayerPhase::Moving { last: t });

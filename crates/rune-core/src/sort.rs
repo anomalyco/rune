@@ -79,7 +79,7 @@ where
 ///
 /// # Panics
 ///
-/// Panics if `slice.len() >= u32::MAX as usize` (one sentinel value is reserved while applying
+/// Panics if `slice.len() > u32::MAX as usize` (one sentinel value is reserved while applying
 /// permutation cycles in place).
 #[inline]
 pub fn sort_by_u64_key_stable<T, F>(slice: &mut [T], mut key: F)
@@ -167,8 +167,8 @@ fn sort_by_u64_key_stable_inner<T>(slice: &mut [T], key: &mut dyn FnMut(&T) -> u
         return;
     }
     assert!(
-        len < u32::MAX as usize,
-        "sort_by_u64_key_stable requires slice.len() < u32::MAX",
+        len <= u32::MAX as usize,
+        "sort_by_u64_key_stable requires slice.len() <= u32::MAX",
     );
     let mut prev = key(&slice[0]);
     let mut sorted = true;

@@ -548,7 +548,9 @@ impl RuntimeCore {
         } else if pressed.is_some() && focused.is_some() && pressed != focused {
             // Keep shared ancestors (such as the root) after both focused elements.
             let shared: Vec<usize> = focus::ancestor_indices(&self.tree.nodes, focused).collect();
-            chain.sort_by_key(|i| shared.iter().position(|s| s == i).map_or(0, |p| p + 1));
+            rune_core::sort::sort_by_u64_key_stable(&mut chain, |i| {
+                shared.iter().position(|s| s == i).map_or(0, |p| p + 1) as u64
+            });
         }
         // An unfocused key pressed before a modal opened falls back to outer pre-modal handlers
         // after the active modal scope declines.

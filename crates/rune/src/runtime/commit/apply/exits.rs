@@ -70,9 +70,11 @@ impl SiblingIndex {
         {
             return Self::Linear(siblings);
         }
-        // Stable sort preserves original `push_sib` order among equal `mid` values (including
-        // `-0.0 == +0.0` via `partial_cmp`), keeping exact tie-breaking semantics.
-        siblings.sort_by(|a, b| a.mid.partial_cmp(&b.mid).unwrap_or(std::cmp::Ordering::Equal));
+        // Stable sort preserves original `push_sib` order among equal `mid` values; normalize
+        // `-0.0` to `+0.0` so signed zeros share the same key (matching `partial_cmp`).
+        rune_core::sort::sort_by_u64_key_stable(&mut siblings, |s| {
+            u64::from(rune_core::sort::f32_sort_key(s.mid + 0.0))
+        });
         let n = siblings.len();
         let mut pref_lo = Vec::with_capacity(n);
         pref_lo.push((0, false));

@@ -127,7 +127,11 @@ impl RuntimeCore {
                 candidates.push((i, rank, pos, handler));
             }
         }
-        candidates.sort_by_key(|c| std::cmp::Reverse((c.1, c.2)));
+        // Descending by `(rank, pos)`, breaking ties by ascending node index `c.0` (matching
+        // insertion order of a stable sort) without truncating `usize` `pos` on 64-bit targets.
+        rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| {
+            (b.1, b.2, a.0) < (a.1, a.2, b.0)
+        });
 
         let has_app = app.has_on_back_gesture();
         if candidates.is_empty() && !has_app {

@@ -208,7 +208,11 @@ impl Measurement<'_> {
                 if let Some(slot) = paths.get_mut(count) { slot.clear(); slot.push_str(p); } else { paths.push(p.clone()); }
                 count += 1;
             }
-            if count > 1 { paths[..count].sort_unstable_by_key(String::len); }
+            if count > 1 {
+                rune_core::sort::small_sort_unstable_by(&mut paths[..count], |a, b| {
+                    a.len() < b.len()
+                });
+            }
             for i in 0..count {
                 let path = paths[i].as_str();
                 let Some(v) = self.virtuals.get(path) else { continue };
@@ -504,7 +508,7 @@ impl Measurement<'_> {
                 &[]
             };
             if para_changed.len() > 1 {
-                para_changed.sort_by_key(|&(idx, _)| idx);
+                rune_core::sort::sort_by_u64_key_stable(&mut para_changed, |&(idx, _)| idx as u64);
                 para_changed.dedup_by_key(|(idx, _)| *idx);
             }
             let (mut clean_idx, mut span_idx, mut pc_idx, mut i) = (0usize, 0usize, 0usize, 0usize);
