@@ -248,8 +248,9 @@ pub(super) fn handle_auto_close_char(edit: &mut TextEdit, ch: char) -> bool {
         };
         let wrapped = wrap_selection_text(ch, &edit.text[a..b], close);
         if !replacements_fit_budget(edit, [(a, b, wrapped.as_str())]) {
-            commit_snap(edit);
-            return false;
+            // Consume the keystroke without mutating text or selection so default input cannot
+            // replace the user's selected text with a bare opening delimiter.
+            return true;
         }
         let inner_len = b - a;
         edit.undo_group(|e| {
@@ -303,13 +304,15 @@ fn handle_auto_close_char_multi(edit: &mut TextEdit, ch: char) -> bool {
     let open_len = ch.len_utf8();
     let mut plan = Vec::with_capacity(entries.len());
     let mut any_special = false;
+    let mut any_wrap = false;
     let mut any_text_change = false;
 
-    for entry in entries {
+    for &entry in &entries {
         if entry.start < entry.end {
             any_text_change = true;
             if let Some(close) = pair_closer(ch) {
                 any_special = true;
+                any_wrap = true;
                 let inner_len = entry.end - entry.start;
                 let (ra, rf) = if entry.forward {
                     (open_len, open_len + inner_len)
@@ -382,11 +385,13 @@ fn handle_auto_close_char_multi(edit: &mut TextEdit, ch: char) -> bool {
         }
         return false;
     }
-    let applied = apply_caret_edits(edit, &plan, any_text_change);
-    if !applied && snapped {
+    if apply_caret_edits(edit, &plan, any_text_change) || any_wrap {
+        return true;
+    }
+    if snapped {
         set_snapped_carets(edit, &entries);
     }
-    applied
+    false
 }
 
 /// Deletes both halves of an empty matching pair (`()`, `[]`, `{}`, `""`, `''`, `\`\``) on
@@ -420,7 +425,7 @@ fn handle_auto_close_backspace_multi(edit: &mut TextEdit) -> bool {
     let mut deletions: Vec<(bool, usize, usize)> = Vec::with_capacity(entries.len());
     let mut any_pair = false;
 
-    for entry in entries {
+    for &entry in &entries {
         if entry.start < entry.end {
             deletions.push((entry.primary, entry.start, entry.end));
         } else if entry.start == 0 {
@@ -465,6 +470,5 @@ fn handle_auto_close_backspace_multi(edit: &mut TextEdit) -> bool {
             });
         }
     }
-    apply_caret_edits(edit, &plan, true);
-    true
+    apply_caret_edits(edit, &plan, true)
 }

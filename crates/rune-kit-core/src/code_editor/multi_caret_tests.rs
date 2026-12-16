@@ -461,6 +461,20 @@ fn caret_stamp_and_runtime_on_input_selection_track_secondary_carets() {
     assert_eq!(rt.state.code.text, "(foo) (bar)");
     assert_eq!(rt.state.code.carets(), vec![Caret::selection(1, 4), Caret::selection(7, 10)]);
     assert_eq!(rt.state.sel_events, 1);
+
+    // Runtime over-budget wrap consumes `(` without overwriting selected text.
+    rt.update(|s, _| {
+        s.code.set_max_len(Some(9));
+        s.code.replace_text("foo bar");
+        s.code.set_selection(0, 3);
+        assert!(s.code.add_selection(4, 7));
+        s.sel_events = 0;
+    });
+    rt.frame(0.0);
+    press(&mut rt, Key::Text("(".into()));
+    assert_eq!(rt.state.code.text, "foo bar");
+    assert_eq!(rt.state.code.carets(), vec![Caret::selection(0, 3), Caret::selection(4, 7)]);
+    assert_eq!(rt.state.sel_events, 0);
 }
 
 fn assert_no_lone_cr(text: &str) {
@@ -508,11 +522,13 @@ fn max_len_and_input_budget_prevent_truncation_data_loss() {
     assert_eq!(stops.text, "a\nb");
     assert_eq!(stops.carets(), vec![Caret::caret(1), Caret::caret(3)]);
 
-    // Auto-close wrap aborts cleanly instead of truncating wrapped text, while overtype still runs.
+    // Auto-close wrap over budget consumes the key (`true`) without mutating text or selections so
+    // default typing cannot overwrite the selected text, while collapsed auto-close still declines
+    // (`false`) to let a bare delimiter insert, and overtype still runs.
     let mut wrap1 = TextEdit::new("abc");
     wrap1.set_max_len(Some(4));
     wrap1.set_selection(0, 3);
-    assert!(!handle_auto_close_char(&mut wrap1, '('));
+    assert!(handle_auto_close_char(&mut wrap1, '('));
     assert_eq!(wrap1.text, "abc");
     assert_eq!(wrap1.carets(), vec![Caret::selection(0, 3)]);
 
@@ -520,9 +536,16 @@ fn max_len_and_input_budget_prevent_truncation_data_loss() {
     wrap_multi.set_max_len(Some(9));
     wrap_multi.set_selection(0, 3);
     assert!(wrap_multi.add_selection(4, 7));
-    assert!(!handle_auto_close_char(&mut wrap_multi, '('));
+    assert!(handle_auto_close_char(&mut wrap_multi, '('));
     assert_eq!(wrap_multi.text, "foo bar");
     assert_eq!(wrap_multi.carets(), vec![Caret::selection(0, 3), Caret::selection(4, 7)]);
+
+    let mut collapsed_fit1 = TextEdit::new("ab");
+    collapsed_fit1.set_max_len(Some(3));
+    collapsed_fit1.set_caret(2);
+    assert!(!handle_auto_close_char(&mut collapsed_fit1, '('));
+    collapsed_fit1.insert("(");
+    assert_eq!(collapsed_fit1.text, "ab(");
 
     let mut over = TextEdit::new("() ()");
     over.set_max_len(Some(5));
@@ -532,7 +555,8 @@ fn max_len_and_input_budget_prevent_truncation_data_loss() {
     assert_eq!(over.text, "() ()");
     assert_eq!(over.carets(), vec![Caret::caret(2), Caret::caret(5)]);
 
-    // Multi-caret auto-indent Enter aborts when combined insertion exceeds `max_len`.
+    // Multi-caret auto-indent Enter aborts when combined insertion exceeds `max_len`, and avoids
+    // intermediate truncation when an earlier shrinking edit makes room for a later growing edit.
     let mut enter = TextEdit::new("fn a() {}\nfn b() {}");
     enter.set_max_len(Some(22));
     enter.set_caret(8);
@@ -541,13 +565,34 @@ fn max_len_and_input_budget_prevent_truncation_data_loss() {
     assert_eq!(enter.text, "fn a() {}\nfn b() {}");
     assert_eq!(enter.carets(), vec![Caret::caret(8), Caret::caret(18)]);
 
-    // Outdent on a buffer already over `max_len` removes only leading spaces without truncating text.
+    let mut enter_net_fit = TextEdit::new("xxxxxx\n{}");
+    enter_net_fit.set_max_len(Some(8));
+    enter_net_fit.set_selection(0, 6);
+    assert!(enter_net_fit.add_caret(8));
+    auto_indent_enter(&mut enter_net_fit, IndentStyle::Spaces(2));
+    assert_eq!(enter_net_fit.text, "\n\n{\n  \n}");
+    assert_eq!(enter_net_fit.carets(), vec![Caret::caret(1), Caret::caret(6)]);
+    assert_eq!(enter_net_fit.input_budget(), Some(InputBudget::chars(8)));
+
+    // Outdent on buffers already over `max_len` uses prefix-only deletions so neither final nor
+    // intermediate reverse-order states truncate line content.
     let mut out = TextEdit::new("      abc");
     out.set_max_len(Some(3));
     out.set_caret(6);
     assert!(outdent_selection(&mut out, IndentStyle::Spaces(4)));
     assert_eq!(out.text, "  abc");
     assert_eq!(out.carets(), vec![Caret::caret(2)]);
+
+    let mut out_multi = TextEdit::new("  a\nx\n  abc");
+    out_multi.set_max_len(Some(7));
+    out_multi.set_caret(2);
+    assert!(out_multi.add_caret(8));
+    assert!(outdent_selection(&mut out_multi, IndentStyle::Spaces(2)));
+    assert_eq!(out_multi.text, "a\nx\nabc");
+    assert_eq!(out_multi.carets(), vec![Caret::caret(0), Caret::caret(4)]);
+    out_multi.undo();
+    assert_eq!(out_multi.text, "  a\nx\n  abc");
+    assert_eq!(out_multi.carets(), vec![Caret::caret(2), Caret::caret(8)]);
 
     // Matches `InputBudget`'s `LengthUnit` (`Chars` vs `Utf16`) and `BudgetScope`.
     let mut chars_ok = TextEdit::new("🦀");

@@ -300,25 +300,42 @@ pub(super) fn apply_caret_edits(edit: &mut TextEdit, edits: &[CaretEdit], any_te
     if !replacements_fit_budget(edit, edits.iter().map(|e| (e.start, e.end, e.replacement.as_str()))) {
         return false;
     }
+    // The combined final length is already verified against the active programmatic budget; suspend
+    // it while splicing in reverse order so a later-index growing edit (or shrinking edit on an
+    // initially-over-budget buffer) is not truncated before earlier-index deletions run.
+    let saved_budget = active_programmatic_budget(edit).filter(|_| edits.iter().any(|e| !e.replacement.is_empty()));
+    struct RestoreBudget<'a>(&'a mut TextEdit, Option<InputBudget>);
+    impl Drop for RestoreBudget<'_> {
+        fn drop(&mut self) {
+            if self.1.is_some() {
+                self.0.set_input_budget(self.1);
+            }
+        }
+    }
 
     let n = edits.len();
     let mut raw = vec![(0usize, 0usize); n];
     let mut deltas = vec![0isize; n];
     edit.undo_group(|tx| {
+        let guard = RestoreBudget(tx, saved_budget);
+        if saved_budget.is_some() {
+            guard.0.set_input_budget(None);
+        }
         for (i, e) in edits.iter().enumerate().rev() {
             if e.start == e.end && e.replacement.is_empty() {
                 raw[i] = (e.start + e.new_anchor_rel, e.start + e.new_focus_rel);
                 continue;
             }
-            let before_len = tx.text.len();
-            tx.set_selection(e.start, e.end);
-            let (sel_a, sel_b) = tx.range();
-            tx.insert(&e.replacement);
-            let after_len = tx.text.len();
+            let before_len = guard.0.text.len();
+            guard.0.set_selection(e.start, e.end);
+            let (sel_a, sel_b) = guard.0.range();
+            guard.0.insert(&e.replacement);
+            let after_len = guard.0.text.len();
             deltas[i] = after_len as isize - before_len as isize;
             let inserted = after_len.saturating_add(sel_b - sel_a).saturating_sub(before_len);
             raw[i] = (sel_a + e.new_anchor_rel.min(inserted), sel_a + e.new_focus_rel.min(inserted));
         }
+        drop(guard);
         let mut primary = None;
         let mut secondary = Vec::with_capacity(n.saturating_sub(1));
         let mut shift = 0isize;
@@ -446,47 +463,28 @@ pub fn outdent_selection(edit: &mut TextEdit, style: IndentStyle) -> bool {
 
     let mut removals: Vec<(usize, usize, usize)> = Vec::new();
     let mut total_removed = 0usize;
-    let mut patches: Vec<(usize, usize, String)> = Vec::new();
     for (block_start, block_end) in runs {
-        let slice = &edit.text[block_start..block_end];
-        let mut out = String::with_capacity(slice.len());
-        let mut run_removed = 0usize;
         let mut offset = block_start;
-        for (idx, line) in slice.split('\n').enumerate() {
-            if idx > 0 {
-                out.push('\n');
-            }
+        for line in edit.text[block_start..block_end].split('\n') {
             let rm = leading_outdent_bytes(line, max_spaces);
-            out.push_str(&line[rm..]);
             if rm > 0 {
                 removals.push((offset, rm, total_removed));
                 total_removed += rm;
-                run_removed += rm;
             }
             offset += line.len() + 1;
-        }
-        if run_removed > 0 {
-            patches.push((block_start, block_end, out));
         }
     }
 
     if total_removed == 0 {
         return false;
     }
-    // If existing text still exceeds the active programmatic budget after outdenting, remove only
-    // the leading whitespace via empty inserts so `TextEdit::insert` never truncates line content.
-    let use_prefix_deletes = !replacements_fit_budget(edit, patches.iter().map(|(s, e, out)| (*s, *e, out.as_str())));
+    // Delete only each line's removed leading whitespace via empty inserts so outdent never calls
+    // `insert` with non-empty text (preventing intermediate `InputBudget` truncation on an
+    // already-over-budget buffer).
     edit.undo_group(|tx| {
-        if use_prefix_deletes {
-            for &(offset, rm, _) in removals.iter().rev() {
-                tx.set_selection(offset, offset + rm);
-                tx.insert("");
-            }
-        } else {
-            for (block_start, block_end, out) in patches.iter().rev() {
-                tx.set_selection(*block_start, *block_end);
-                tx.insert(out);
-            }
+        for &(offset, rm, _) in removals.iter().rev() {
+            tx.set_selection(offset, offset + rm);
+            tx.insert("");
         }
         let mut primary = None;
         let mut secondary = Vec::with_capacity(entries.len().saturating_sub(1));
