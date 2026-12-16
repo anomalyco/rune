@@ -476,38 +476,8 @@ impl Texture {
 
     #[must_use]
     pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> TextureView {
-        let t = &self.raw.raw;
-        let format = desc.format.unwrap_or(t.format);
-        let dimension = desc.dimension.unwrap_or_else(|| t.view_dimension());
-        let mips = desc.mip_level_count.unwrap_or_else(|| t.mips.saturating_sub(desc.base_mip_level)).max(1);
-        let layers = desc.array_layer_count.unwrap_or_else(|| t.layers.saturating_sub(desc.base_array_layer)).max(1);
-        let aspect = desc.aspect;
-        let view_raw = super::super::resource::ViewRaw {
-            raw: t.raw.clone(),
-            format,
-            mtl_format: t.mtl_format,
-            aspect,
-            dimension,
-            sample_count: t.sample_count,
-            usage: t.usage,
-            device_id: (!t.drawable)
-                .then(|| self.raw.shared.as_deref().map(super::super::Shared::device_id))
-                .flatten(),
-            drawable: t.drawable,
-            uses: t.uses.clone(),
-            texture: t.needs_lazy_view().then(|| self.raw.raw.clone()),
-            range: crate::lazy_init::SubresourceRange {
-                base_mip: desc.base_mip_level,
-                mips,
-                base_layer: desc.base_array_layer,
-                layers,
-            },
-            owner: t.owner.clone(),
-        };
-        TextureView { raw: Arc::new(MetalView {
-                raw: super::super::pool::make_view_raw(self.raw.shared.as_deref(), view_raw),
-                shared: self.raw.shared.clone(),
-            }),
+        TextureView {
+            raw: Arc::new(self.raw.create_view(desc)),
             texture: self.clone(),
         }
     }

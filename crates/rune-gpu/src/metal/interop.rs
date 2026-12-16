@@ -135,7 +135,7 @@ pub(crate) fn set_texture_purgeable(
 /// A texture over `raw`, made on `raw_device`'s device and matching `desc`, which `owner` keeps valid.
 #[cfg(direct_metal)]
 pub fn texture_from_raw(raw: Obj<dyn objc2_metal::MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner) -> crate::Texture {
-    exports::Texture::new(resource::MetalTexture::from_raw(raw, desc, owner))
+    exports::Texture::new(resource::MetalTexture::from_raw(raw, desc, owner, None))
 }
 
 /// Whether `module`, made on this backend, can make pipelines from all its entry points: false

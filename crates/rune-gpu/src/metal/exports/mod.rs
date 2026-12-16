@@ -324,7 +324,7 @@ impl Device {
         desc: &TextureDescriptor<'_>,
         owner: Owner,
     ) -> Texture {
-        Texture::new(MetalTexture::from_raw(raw, desc, owner))
+        Texture::new(MetalTexture::from_raw(raw, desc, owner, Some(self.0.shared.clone())))
     }
 
     /// Zero-copy `IOSurfaceRef` -> `MTLTexture` import via
@@ -617,6 +617,9 @@ unsafe fn new_texture_from_iosurface(
     }
     if desc.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT) {
         usage |= MTLTextureUsage::RenderTarget;
+    }
+    if desc.view_formats.iter().any(|&vf| vf != desc.format) {
+        usage |= MTLTextureUsage::PixelFormatView;
     }
     mtl_desc.setUsage(usage);
     mtl_desc.setStorageMode(MTLStorageMode::Shared);
