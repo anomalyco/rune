@@ -341,7 +341,7 @@ impl Renderer {
         let old_vp_clip = [-0.0, -0.0, layers.viewport.0 as f32, layers.viewport.1 as f32];
         let vp_clip = [-0.0, -0.0, viewport.0 as f32, viewport.1 as f32];
         let mut any_clip_changed = false;
-        let mut all_vis_exact = true;
+        let mut any_vis_changed = false;
         // Preorder DFS guarantees `parent < child`, so one parent-first pass computes effective
         // clips in `O(#layers)` with zero heap allocation up to 64 layers.
         const INLINE_CLIP_STACK: usize = 64;
@@ -442,24 +442,25 @@ impl Renderer {
             } else {
                 None
             };
-            if let Some(v) = exact_vis {
-                if i < INLINE_CLIP_STACK {
-                    vis_stack[i] = v;
-                } else {
-                    let idx = i - INLINE_CLIP_STACK;
-                    if vis_overflow.len() <= idx {
-                        vis_overflow.resize(idx + 1, [0.0; 4]);
-                    }
-                    vis_overflow[idx] = v;
-                }
+            let Some(v) = exact_vis else {
+                return false;
+            };
+            if v.map(f32::to_bits) != l.vis.map(f32::to_bits)
+                || v.map(f32::to_bits) != l.edges.map(f32::to_bits)
+            {
+                any_vis_changed = true;
+            }
+            if i < INLINE_CLIP_STACK {
+                vis_stack[i] = v;
             } else {
-                all_vis_exact = false;
+                let idx = i - INLINE_CLIP_STACK;
+                if vis_overflow.len() <= idx {
+                    vis_overflow.resize(idx + 1, [0.0; 4]);
+                }
+                vis_overflow[idx] = v;
             }
         }
-        if (any_clip_changed || viewport_changed) && !all_vis_exact {
-            return false;
-        }
-        if any_clip_changed || viewport_changed {
+        if any_clip_changed || viewport_changed || any_vis_changed {
             for i in 0..self.layers.plan.len() {
                 let l = self.layers.plan[i];
                 if (l.end as usize) < check_from {

@@ -413,4 +413,32 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
         "clamped overflow child must fail closed on viewport grow"
     );
     assert_inline_plan_parity(&renderer, &reference, "clamped overflow child after viewport grow");
+
+    // 5. Child moving past `inst.rect` on a steady viewport/clip must fail closed immediately so
+    //    `vis`/`edges` do not stay stale at `inst.rect` and mislead a subsequent viewport grow.
+    let mut move_scene = vec![
+        rect_inst([0.0, 0.0, 800.0, 560.0], [0.1, 0.1, 0.12, 1.0]),
+        inline_layer([200.0, 0.0, 300.0, 300.0], [200.0, 0.0, 800.0, 800.0]),
+        glyph_inst(220.0, 100.0), // inside marker rect initially -> vis bottom = 300
+        Instance::end_layer(),
+    ];
+    renderer.next_instances(8, None, &move_scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &move_scene, (800, 560));
+    let prepares_mv = renderer.layers.prepares;
+    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 500.0, 300.0]);
+
+    move_scene[2] = glyph_inst(220.0, 650.0); // extends past marker rect & clamps to 560
+    renderer.next_instances(9, None, &move_scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &move_scene, (800, 560));
+    reference.prepare_layers(&device, &queue, &move_scene, (800, 560));
+    assert_eq!(renderer.layers.prepares, prepares_mv + 1, "child move past marker rect must fail closed");
+    assert_inline_plan_parity(&renderer, &reference, "child move past marker rect");
+
+    move_scene[0].rect[3] = 720.0;
+    renderer.next_instances(10, None, &move_scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &move_scene, (800, 720));
+    reference.prepare_layers(&device, &queue, &move_scene, (800, 720));
+    assert_eq!(renderer.layers.prepares, prepares_mv + 2, "grow after clamped child move must rescan");
+    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 500.0, 662.0]);
+    assert_inline_plan_parity(&renderer, &reference, "viewport grow after child move");
 }
