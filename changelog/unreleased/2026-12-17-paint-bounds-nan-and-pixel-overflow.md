@@ -1,0 +1,7 @@
+- **Harden `rune-paint` transform bounds, layer transform decoding, effect bleed clamping, and `pixel_bounds` clamping:**
+  - `affine_bounds` and `turned_bounds` now return `[f32::NAN; 4]` when any input rect/matrix/pivot component is `NaN`, `angle` is non-finite, or any transformed corner evaluates to `NaN` (including `0.0 * ±inf` and `inf - inf`), and return `[0.0; 4]` for strictly inverted rectangles.
+  - `LayerTransform::inverse_bounds` now returns `None` for non-finite or strictly inverted input rectangles, non-finite transforms or overflowing inverse bounds on `Rotate`/`Affine`, and `Perspective` rectangles whose inverse projection lies wholly behind the camera (instead of collapsing to `Some([0.0; 4])`).
+  - `Instance::affine` now zeroes stale perspective homography entries in `fill[0..3]` when overwriting a `Kind::Layer` previously configured with `Instance::perspective`, preserving `fill[3]` opacity.
+  - `Instance::layer_transform` now returns `None` for non-`Kind::Layer` instances instead of reading `border[1..4]` as a rotation transform.
+  - `Instance::layer_bounds_non_scope` now clamps `Kind::Effect` bleed (`params[2]`) with `.max(0.0)` to match `damage_quad_bounds`, preventing negative or `NaN` bleed values from shrinking or poisoning layer bounds.
+  - `Instance::pixel_bounds` now returns `[0; 4]` for non-positive targets (`w <= 0 || h <= 0`) and clamps converted integer bounds to `[0, w]` and `[0, h]` before re-checking non-emptiness so targets whose `f32` cast rounds upward cannot produce out-of-range coordinates.
