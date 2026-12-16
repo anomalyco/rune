@@ -177,7 +177,7 @@ pub fn safe_cwd(
 ) -> PathBuf {
     let usable = |p: &Path| {
         p.is_dir()
-            && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok()
+            && crate::tx::sys::access_exec_ok(p)
             && !old_appdir.is_some_and(|ad| path_is_inside(p, ad))
     };
     if let Ok(cwd) = std::env::current_dir()

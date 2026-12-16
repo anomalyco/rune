@@ -2629,7 +2629,6 @@ dependencies = [
  "rune-sha",
  "rune-win32",
  "rune-zstd",
- "rustix",
  "schannel",
  "security-framework",
  "serde",

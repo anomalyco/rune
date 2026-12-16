@@ -7,11 +7,11 @@
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use rune_sha::Sha256;
-use rustix::fs::Mode;
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tx::linux::FAULT_ROLLBACK_RENAME;
@@ -359,11 +359,8 @@ pub(super) fn prewarm_and_swap_unpacked(
         .map_err(|e| SwapError::RetireStage(format!("could not open staged binary: {e}")))?;
     let target_mode = appimage::sanitize_exec_mode(bin_stat.mode);
     if (bin_stat.mode & 0o7777) != target_mode {
-        rustix::fs::fchmod(&bin_file, Mode::from_raw_mode(target_mode)).map_err(|e| {
-            SwapError::RetireStage(format!(
-                "could not set mode on staged binary: {}",
-                io::Error::from(e)
-            ))
+        crate::tx::sys::fchmod(bin_file.as_fd(), target_mode).map_err(|e| {
+            SwapError::RetireStage(format!("could not set mode on staged binary: {e}"))
         })?;
     }
     if do_prewarm {
@@ -548,11 +545,8 @@ pub(super) fn prewarm_and_swap(
         .open_regular_ro(&staged_name)
         .map_err(|e| SwapError::RetireStage(format!("could not open staged AppImage: {e}")))?;
     if (staged_stat.mode & 0o7777) != target_mode {
-        rustix::fs::fchmod(&staged_file, Mode::from_raw_mode(target_mode)).map_err(|e| {
-            SwapError::RetireStage(format!(
-                "could not set mode on staged AppImage: {}",
-                io::Error::from(e)
-            ))
+        crate::tx::sys::fchmod(staged_file.as_fd(), target_mode).map_err(|e| {
+            SwapError::RetireStage(format!("could not set mode on staged AppImage: {e}"))
         })?;
     }
     if do_prewarm {
