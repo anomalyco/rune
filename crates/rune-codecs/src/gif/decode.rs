@@ -165,6 +165,7 @@ struct GifCore {
     pending_gce: Option<GraphicControl>,
     lzw: Option<Box<LzwState>>,
     finished: bool,
+    failed: Option<CodecError>,
 }
 
 impl GifCore {
@@ -210,6 +211,7 @@ impl GifCore {
             pending_gce: None,
             lzw: None,
             finished: false,
+            failed: None,
         };
         core.advance_to_block(bytes)?;
         Ok(core)
@@ -224,6 +226,21 @@ impl GifCore {
     }
 
     fn next_frame_into(
+        &mut self,
+        bytes: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<GifFrameInfo>, CodecError> {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        let res = self.next_frame_into_inner(bytes, out);
+        if let Err(err) = &res {
+            self.failed = Some(*err);
+        }
+        res
+    }
+
+    fn next_frame_into_inner(
         &mut self,
         bytes: &[u8],
         out: &mut Vec<u8>,
@@ -408,6 +425,9 @@ impl GifCore {
             self.pos = sub_end;
             self.skip_sub_blocks(bytes)
         } else if app_id == b"ICCRGBG1012" {
+            if self.info.icc_profile.is_some() {
+                return self.skip_sub_blocks(bytes);
+            }
             let max_bytes = self.limits.max_bytes;
             let mut profile = try_alloc_vec(0, max_bytes)?;
             loop {
@@ -436,7 +456,7 @@ impl GifCore {
                 profile.extend_from_slice(&bytes[self.pos..sub_end]);
                 self.pos = sub_end;
             }
-            if !profile.is_empty() && self.info.icc_profile.is_none() {
+            if !profile.is_empty() {
                 self.info.icc_profile = Some(profile);
             }
             Ok(())
