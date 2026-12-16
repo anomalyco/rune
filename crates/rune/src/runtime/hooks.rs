@@ -43,9 +43,7 @@ pub(crate) use edit::{
 };
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use edit::{
-    ime_take_direct_commit, ime_take_key_commands, key_commands_from_macos_selectors,
-};
+pub(crate) use edit::key_commands_from_macos_selectors;
 pub(in crate::runtime) use edit::{
     input_prep_flags, placeholder_measure_key, prepare_secure_input_text, single_line_scroll,
     spell_misspelled_at, spell_pause_state_sig, spell_pause_tick, spell_pause_waiting_for,
