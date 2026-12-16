@@ -164,7 +164,12 @@ impl Math {
         let hit: Vec<usize> = (first..self.spans.len()).take_while(|&i| self.spans[i].0.start < r.end).collect();
         let inside = hit.iter().copied().find(|&i| self.spans[i].0.start <= r.start && r.end <= self.spans[i].0.end);
         if let Some(i) = inside
-            && matches!(ev, Event::Start(_) | Event::End(_) | Event::Text(_))
+            && matches!(
+                ev,
+                Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+                    | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image)
+                    | Event::Text(_)
+            )
         {
             self.set_down(b, src, i);
             return true;

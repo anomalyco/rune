@@ -487,16 +487,19 @@ fn ordered_list_sibling_items_and_interruption_rules() {
     assert_eq!(nested_two.iter().filter(|e| matches!(e, Event::Start(Tag::List(_)))).count(), 1);
     assert_eq!(nested_two.iter().filter(|e| matches!(e, Event::Start(Tag::Item))).count(), 1);
 
-    // Different ordered delimiter starting at `2` cannot interrupt paragraph (CommonMark §5.2).
+    // Different ordered delimiter at the list boundary closes the first list and starts a new
+    // one even when starting at `2` (CommonMark §5.3 Example 302, matching `pulldown-cmark` 0.13).
     let diff_delim = events_only("1. first\n2) second\n", Options::empty());
-    assert_eq!(diff_delim.iter().filter(|e| matches!(e, Event::Start(Tag::Item))).count(), 1);
+    assert_eq!(diff_delim.iter().filter(|e| matches!(e, Event::Start(Tag::List(_)))).count(), 2);
+    assert_eq!(diff_delim.iter().filter(|e| matches!(e, Event::Start(Tag::Item))).count(), 2);
 }
 
 #[test]
 fn reference_expansion_budget_caps_owned_clones() {
-    // 4 KB destination containing an entity so `dest` is `Cow::Owned`.
+    // 4 KB destination containing an entity so `dest` is `Cow::Owned`. Separate shortcut
+    // references with spaces because adjacent `[a][a]` is one full reference link (§6.3).
     let dest = format!("https://example.com/{}&amp;x", "a".repeat(4_000));
-    let refs = "[a]".repeat(2_000);
+    let refs = "[a] ".repeat(2_000);
     let src = format!("[a]: {dest}\n\n{refs}\n");
     let evs = events_only(&src, Options::empty());
     let expanded = evs.iter().filter(|e| matches!(e, Event::Start(Tag::Link { .. }))).count();
@@ -505,7 +508,7 @@ fn reference_expansion_budget_caps_owned_clones() {
 
     // Unescaped destination stays `Cow::Borrowed` and does not exhaust the budget.
     let raw_dest = format!("https://example.com/{}", "b".repeat(4_000));
-    let raw_src = format!("[b]: {raw_dest}\n\n{}\n", "[b]".repeat(2_000));
+    let raw_src = format!("[b]: {raw_dest}\n\n{}\n", "[b] ".repeat(2_000));
     let raw_evs = events_only(&raw_src, Options::empty());
     let raw_expanded = raw_evs
         .iter()
@@ -517,7 +520,8 @@ fn reference_expansion_budget_caps_owned_clones() {
 #[test]
 fn comment_bare_url_depth_paren_math_and_html5_entities() {
     // Repeated unclosed HTML comments before a closing comment stay linear and emit the tail.
-    let comments = format!("{}a-->", "<!-- ".repeat(5_000));
+    // Prefix non-space text so the line does not start a type-2 HTML block (CommonMark §4.6).
+    let comments = format!("x {}a-->", "<!-- ".repeat(5_000));
     let cevs = events_only(&comments, Options::empty());
     assert!(cevs.iter().any(|e| matches!(e, Event::InlineHtml(h) if h == "<!-- a-->")));
 

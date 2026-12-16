@@ -336,7 +336,7 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 cursor,
                 last_matched,
                 depth,
-                matches!(bp.arena[tip].kind, NodeKind::Paragraph { .. }) || in_table,
+                all_matched && matches!(bp.arena[tip].kind, NodeKind::Paragraph { .. }),
             ) {
                 last_matched = bp.open.len() - 1;
                 all_matched = true;
@@ -532,8 +532,9 @@ fn try_open_list_item(
     };
     let is_list = open_list.is_some();
     let same_list = open_list == Some((marker.ordered, marker.delimiter));
-    // CommonMark §5.2: the non-empty / start-at-1 restriction applies when interrupting
-    // a paragraph to begin a new list, not when starting a sibling item in the same list.
+    // CommonMark §5.2/§5.3 (matching `pulldown-cmark` 0.13): the non-empty / start-at-1
+    // restriction applies only when interrupting a paragraph inside its own container
+    // (`all_matched`), not when opening a list at an enclosing list/container boundary.
     if interrupts && !same_list && (marker.rest_blank || (marker.ordered && marker.start != 1)) {
         return None;
     }

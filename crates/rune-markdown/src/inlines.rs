@@ -307,7 +307,7 @@ fn parse_segmap<'a>(
                 } else if let Some(total_e) = scan_inline_html(&buf[..end], i, &mut cache) {
                     flush_text(&mut toks, text_start, i);
                     toks.push(Tok::InlineHtml(
-                        segs.to_cow(i, total_e),
+                        segs.to_raw_cow(i, total_e),
                         segs.span(i, total_e),
                     ));
                     i = total_e;
