@@ -388,6 +388,16 @@ impl RuntimeCore {
                 self.step_pinned_with_stop(i, laid, was_direct);
             }
             let stack_growing = laid.is_some() && self.viewport_growing(i);
+            // Carry the remaining distance, not yesterday's offset, through
+            // animated growth. Re-estimation and viewport resizing add no travel.
+            let follow_growth = self.scroll.scrolls.get(&id)
+                .filter(|st| sp.stick_bottom && st.max > prev_max && st.mode.returning_to_end(st.max))
+                .and_then(|st| {
+                    let c = self.scroll_stack(i)?;
+                    let stack = self.motion.stacks.get(&self.tree.nodes[c].id)?;
+                    Some((st.max - prev_max).min(f64::from(stack.grown)))
+                })
+                .unwrap_or_default();
             let allow_rubber_y = self.allows_rubber_band(id, false);
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 continue;
@@ -469,6 +479,7 @@ impl RuntimeCore {
                         {
                             moving = true;
                         } else {
+                            st.offset += follow_growth;
                             moving |= scroll_bottom::glide(st, dt);
                         }
                         if direct {

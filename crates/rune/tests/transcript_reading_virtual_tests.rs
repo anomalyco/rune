@@ -599,3 +599,72 @@ fn case_d_wheel_notch_preserves_direction_and_120pt_travel_across_nested_remeasu
         }
     }
 }
+
+/// A reply keeps wrapping while a long return is slowing down. Its footer
+/// must arrive once, even when another line arrives just before the pin.
+#[test]
+fn streaming_during_a_return_does_not_push_the_footer_back_down() {
+    tail_return(false, false);
+}
+
+#[test]
+fn an_arriving_step_during_a_return_does_not_push_the_footer_back_down() {
+    tail_return(true, false);
+}
+
+#[test]
+fn following_the_edge_keeps_a_growing_footer_in_step_with_the_return() {
+    tail_return(false, true);
+    tail_return(true, true);
+}
+
+fn tail_return(steps: bool, follow_edge: bool) {
+    fn view(state: &(bool, usize), _: &mut Cx<(bool, usize)>) -> El {
+        let (steps, count) = *state;
+        let last = 59 + if steps { count } else { 0 };
+        let h = 44.0 + if steps { 0.0 } else { count as f32 * 22.0 };
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default())
+            .virtual_rows_version(count as u32)
+            .virtual_rows(last + 1, 44.0, move |_: &(bool, usize), i| {
+                if i == last { "tail".into() } else { format!("row-{i}").into() }
+            }, move |_: &(bool, usize), i| {
+                match i {
+                    58 => el().w_full().h(h).streaming(!steps),
+                    _ if i == last => col().w_full().h(44.0).child(el().key("footer").h(30.0)),
+                    _ => el().w_full().h(44.0),
+                }
+            });
+        col().key("view").size(400.0, 480.0).scroll(ScrollSpec::stick_bottom()).child(rows)
+    }
+    let mut rt = Runtime::new((steps, 0usize), view, (400.0, 480.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.instant();
+        tx.release_stick_bottom("view");
+        tx.scroll_to("view", 0.0, 300.0);
+    });
+    let step = 1.0 / 120.0;
+    for _ in 0..10 { rt.frame(step); }
+    assert_eq!(rt.scroll_at_bottom("view"), Some(false));
+    rt.update(|_, tx| {
+        tx.animated();
+        if follow_edge { tx.follow_edge(); }
+        tx.scroll_to_glide("view", 0.0, f32::MAX, rune::ScrollGlide::new()
+            .spring(rune::Spring::new(0.225, 0.0)).pre_jump(false));
+    });
+    for _ in 0..37 { rt.frame(step); }
+    let mut y = rt.presented("footer").unwrap().0[1];
+    assert!(y > 436.5 && y < 465.0, "expected a moving tail, got {y}");
+    for tick in 0..200 {
+        if matches!(tick, 0 | 14 | 32) {
+            rt.update(|state, tx| { state.1 += 1; tx.animated(); });
+        }
+        rt.frame(step);
+        let next = rt.presented("footer").unwrap().0[1];
+        assert!(next <= y + 0.1, "footer reversed at {tick}: {y} -> {next}");
+        y = next;
+    }
+    assert!((y - 436.0).abs() < 0.1, "landed at {y}");
+    assert_eq!(rt.scroll_at_bottom("view"), Some(true));
+    assert!(!rt.animating());
+}

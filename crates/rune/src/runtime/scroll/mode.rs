@@ -164,6 +164,16 @@ impl ScrollMode {
     /// It follows its content's bottom.
     pub(in crate::runtime) fn pinned(self) -> bool { matches!(self, ScrollMode::Pinned(_)) }
 
+    /// A programmatic return follows the end as it moves. A wheel, a hand,
+    /// a snap or a reveal with an explicitly detached target stays independent.
+    pub(in crate::runtime) fn returning_to_end(self, max: f64) -> bool {
+        match self {
+            ScrollMode::Glide { direct: false, to: GlideTo::Bottom, .. } => true,
+            ScrollMode::Glide { direct: false, to: GlideTo::Offset(y), .. } => y >= max,
+            _ => false,
+        }
+    }
+
     /// The running glide's speed (points a second), while one runs.
     pub(in crate::runtime) fn glide(self) -> Option<f32> {
         match self {
