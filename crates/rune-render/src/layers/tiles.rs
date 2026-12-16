@@ -11,6 +11,8 @@
 //! strictly disjoint integer rectangles (`any(p < 0.0) || any(p >= rect.zw)` discards outside each
 //! tile), so group opacity, rounded clips, and soft fades match a monolithic target bit-for-bit.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::num::NonZeroU32;
 use std::ops::Range;
 
@@ -21,6 +23,8 @@ pub mod grid;
 pub use grid::*;
 pub mod gpu;
 mod over_budget;
+#[cfg(test)]
+mod tests;
 pub use cull::*;
 pub use gpu::scope_is_tileable;
 
@@ -36,6 +40,37 @@ pub const MAX_TILED_COORD: f32 = (1u32 << 19) as f32;
 pub const MAX_VISIBLE_TILES_PER_LAYER: usize = 256;
 /// Allocation bucket quantum matching `plan::BUCKET`.
 const TILE_BUCKET: u32 = 64;
+/// Maximum pooled `Vec<u64>` coord buffers kept across frames for `sync_resident_cache_tiles`.
+const MAX_RESIDENT_COORD_POOL: usize = 16;
+/// Capacity ceiling per pooled coord buffer retained after an unusually wide tile burst.
+const MAX_RESIDENT_COORD_CAP: usize = MAX_VISIBLE_TILES_PER_LAYER;
+
+#[inline]
+fn target_is_reusable(t: &Target) -> bool {
+    !t.encode_sync.has_unsubmitted() && !t.encode_sync.has_unsubmitted_readers()
+}
+
+fn take_coord_buf(pool: &mut Vec<Vec<u64>>, min_cap: usize) -> Vec<u64> {
+    if let Some(pos) = pool.iter().position(|v| v.capacity() >= min_cap) {
+        return pool.swap_remove(pos);
+    }
+    if let Some(mut buf) = pool.pop() {
+        buf.reserve(min_cap);
+        return buf;
+    }
+    Vec::with_capacity(min_cap)
+}
+
+fn recycle_coord_buf(pool: &mut Vec<Vec<u64>>, mut buf: Vec<u64>) {
+    if buf.capacity() == 0 || pool.len() >= MAX_RESIDENT_COORD_POOL {
+        return;
+    }
+    buf.clear();
+    if buf.capacity() > MAX_RESIDENT_COORD_CAP * 2 {
+        buf.shrink_to(MAX_RESIDENT_COORD_CAP);
+    }
+    pool.push(buf);
+}
 
 /// Lightweight descriptor of a retained tile for pure, device-free admission checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +238,13 @@ pub struct RetainedTile {
     pub target: Target,
 }
 
+impl RetainedTile {
+    #[inline]
+    fn is_confirmed(&self) -> bool {
+        self.target.encode_sync.is_confirmed()
+    }
+}
+
 /// Per-renderer storage for active and retained tiled `El::cache` targets.
 #[derive(Default)]
 pub struct TiledLayers {
@@ -210,6 +252,9 @@ pub struct TiledLayers {
     pub retained: Vec<RetainedTile>,
     /// 1-based `active` index per layer slot (`Option<NonZeroU32>` = 4 B/entry vs 16 B `Option<usize>`).
     pub by_layer: Vec<Option<NonZeroU32>>,
+    /// Reusable `Vec<u64>` coord buffers recycled from `Atlas::resident_cache_tiles` so
+    /// `sync_resident_cache_tiles` avoids per-frame heap allocations at 160 Hz.
+    resident_coords_pool: Vec<Vec<u64>>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub drawn_instances: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -232,15 +277,36 @@ impl TiledLayers {
         self.active.clear();
         self.retained.clear();
         self.by_layer.clear();
+        self.resident_coords_pool.clear();
     }
 
-    /// Moves all active tiles into the retained LRU pool at the start of `prepare_layers`.
+    /// Moves confirmed active tiles into the retained LRU pool at the start of `prepare_layers`.
+    ///
+    /// Tiles whose recorded render pass has not been confirmed through `Renderer::before_submit`
+    /// (for example after a prepare-only frame, a dropped or held unsubmitted encoder, or an
+    /// out-of-order overwrite) are dropped instead of retained so unrendered blank textures can
+    /// never be matched as cache hits or advertised as resident.
     pub fn park_active_to_retained(&mut self) {
         self.by_layer.clear();
-        // One reservation for every parked tile instead of regrowing `retained` push by push.
-        self.retained.reserve(self.active.iter().map(|layer| layer.tiles.len()).sum());
+        self.retained.retain(RetainedTile::is_confirmed);
+        let confirmed: usize = self
+            .active
+            .iter()
+            .map(|layer| {
+                layer
+                    .tiles
+                    .iter()
+                    .filter(|tile| tile.target.encode_sync.is_confirmed())
+                    .count()
+            })
+            .sum();
+        // One reservation for every confirmed parked tile instead of regrowing `retained` push by push.
+        self.retained.reserve(confirmed);
         for layer in self.active.drain(..) {
             for tile in layer.tiles {
+                if !tile.target.encode_sync.is_confirmed() {
+                    continue;
+                }
                 self.retained.push(RetainedTile {
                     key: tile.key,
                     tile_size: layer.tile_size,
@@ -301,8 +367,11 @@ impl TiledLayers {
         while i < self.retained.len() {
             if self.retained[i].target.cached_images.contains(&page) {
                 let mut rt = self.retained.swap_remove(i);
+                let reusable = target_is_reusable(&rt.target);
                 rt.target.recycle();
-                spare.push(rt.target);
+                if reusable {
+                    spare.push(rt.target);
+                }
             } else {
                 i += 1;
             }
@@ -312,8 +381,11 @@ impl TiledLayers {
             while j < al.tiles.len() {
                 if al.tiles[j].target.cached_images.contains(&page) {
                     let mut tile = al.tiles.swap_remove(j);
+                    let reusable = target_is_reusable(&tile.target);
                     tile.target.recycle();
-                    spare.push(tile.target);
+                    if reusable {
+                        spare.push(tile.target);
+                    }
                 } else {
                     j += 1;
                 }
@@ -354,10 +426,112 @@ impl TiledLayers {
         (bytes, count)
     }
 
+    fn sync_resident_tiles(&mut self, out: &mut HashMap<u64, ResidentTileEntry>) {
+        let active = &self.active;
+        let retained = &self.retained;
+        let pool = &mut self.resident_coords_pool;
+        if active.is_empty() && retained.is_empty() {
+            if !out.is_empty() {
+                for (_, (_, _, _, coords)) in out.drain() {
+                    recycle_coord_buf(pool, coords);
+                }
+            }
+            return;
+        }
+        let layer_ready = |al: &ActiveTiledLayer| {
+            al.complete
+                && al
+                    .tiles
+                    .iter()
+                    .all(|t| t.needs_render || t.target.encode_sync.is_confirmed())
+        };
+        let is_incomplete = |node: u64| active.iter().any(|al| al.node == node && !layer_ready(al));
+        // Clear surviving entries in place and recycle stale entries into `pool` before inserting
+        // so replacement nodes reuse freed `Vec<u64>` capacity in the same frame.
+        if !out.is_empty() {
+            out.retain(|&node, (_, _, _, coords)| {
+                coords.clear();
+                let keep = active
+                    .iter()
+                    .any(|al| al.node == node && layer_ready(al) && !al.tiles.is_empty())
+                    || (!is_incomplete(node)
+                        && retained
+                            .iter()
+                            .any(|rt| rt.key.node == node && rt.is_confirmed()));
+                if !keep {
+                    recycle_coord_buf(pool, std::mem::take(coords));
+                }
+                keep
+            });
+        }
+        for al in active.iter() {
+            if !layer_ready(al) || al.tiles.is_empty() {
+                continue;
+            }
+            let entry = match out.entry(al.node) {
+                Entry::Occupied(e) => {
+                    let entry = e.into_mut();
+                    if entry.3.is_empty() {
+                        entry.0 = al.sig;
+                        entry.1 = al.tile_size;
+                        entry.2 = al.layer_size;
+                    }
+                    entry
+                }
+                Entry::Vacant(e) => {
+                    let coords = take_coord_buf(pool, al.tiles.len());
+                    e.insert((al.sig, al.tile_size, al.layer_size, coords))
+                }
+            };
+            entry.3.reserve(al.tiles.len());
+            for tile in &al.tiles {
+                entry.3.push(pack_tile_coord(tile.key.col, tile.key.row));
+            }
+        }
+        for rt in retained.iter() {
+            if !rt.is_confirmed() || is_incomplete(rt.key.node) {
+                continue;
+            }
+            match out.entry(rt.key.node) {
+                Entry::Occupied(e) => {
+                    let entry = e.into_mut();
+                    if entry.3.is_empty() {
+                        entry.0 = rt.key.sig;
+                        entry.1 = rt.tile_size;
+                        entry.2 = rt.layer_size;
+                    }
+                    if entry.0 == rt.key.sig && entry.1 == rt.tile_size && entry.2 == rt.layer_size {
+                        entry.3.push(pack_tile_coord(rt.key.col, rt.key.row));
+                    }
+                }
+                Entry::Vacant(e) => {
+                    let mut coords = take_coord_buf(pool, 1);
+                    coords.push(pack_tile_coord(rt.key.col, rt.key.row));
+                    e.insert((rt.key.sig, rt.tile_size, rt.layer_size, coords));
+                }
+            }
+        }
+        for (_, _, _, coords) in out.values_mut() {
+            coords.sort_unstable();
+            coords.dedup();
+        }
+    }
+
     pub fn shrink_scratch(&mut self, plan_len: usize) {
         let keep = plan_len.max(64);
         if self.by_layer.capacity() > 2 * keep {
             self.by_layer.shrink_to(keep);
+        }
+        let keep_pool = self
+            .active
+            .len()
+            .max(self.retained.len())
+            .min(MAX_RESIDENT_COORD_POOL);
+        if self.resident_coords_pool.len() > keep_pool {
+            self.resident_coords_pool.truncate(keep_pool);
+        }
+        if self.resident_coords_pool.capacity() > MAX_RESIDENT_COORD_POOL {
+            self.resident_coords_pool.shrink_to(MAX_RESIDENT_COORD_POOL);
         }
     }
 }
