@@ -19,7 +19,7 @@ use crate::time::Instant;
 use crate::video::{LayerStatus, LayerSurface};
 use std::sync::Arc;
 use std::time::Duration;
-use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
+use rune_gpu::win_com::IDCompositionVisual;
 
 /// How long no layer shows before the UI's swap chain goes back to opaque.
 const OPAQUE_AFTER: Duration = Duration::from_secs(2);

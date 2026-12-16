@@ -412,7 +412,7 @@ fn dynamic_cbv_and_storage_offsets_enforce_alignment_and_buffer_bounds() {
     }
     // Out-of-bounds dynamic CBV offsets rejected immediately.
     assert!(state.set_bind_group(1, &style, &[512]).is_err(), "512 + 256 > 512 must fail");
-    assert!(state.set_bind_group(1, &style, &[u32::MAX & !255]).is_err(), "huge offset must fail");
+    assert!(state.set_bind_group(1, &style, &[!255u32]).is_err(), "huge offset must fail");
 
     // Non-zero base_offset + bound_size exceeding buffer_size rejected.
     let tail_style = MockGroup {

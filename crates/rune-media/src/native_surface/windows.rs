@@ -23,10 +23,9 @@ mod device;
 pub(crate) mod format;
 mod shared;
 
-pub use ::windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+pub use rune_gpu::win_com::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D12Resource,
 };
-pub use ::windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 pub use d3d11::D3d11FrameBridge;
 pub use device::adapter_luid;
 pub(crate) use device::{DecodedPlanes, note_adapter, release_decoded, release_removed_device};
@@ -36,13 +35,11 @@ pub use shared::SharedTexture;
 
 use super::*;
 #[cfg(test)]
-use ::windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 #[cfg(test)]
-use ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-use ::windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 #[cfg(test)]
-use ::windows::core::HSTRING;
-use ::windows::core::Interface;
+use rune_gpu::win_com::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, wide_nul};
+use rune_gpu::win_com::{DxWrapper, ID3D12Fence};
 use cache::{CachedFence, CachedTexture, RetainedFence, retire_fences_on};
 #[cfg(test)]
 use cache::{STALE_IMPORTS, TextureKey};
@@ -179,7 +176,7 @@ impl Importer {
                     self.device.texture_from_d3d12_plane(
                         planes.resource.clone(),
                         &desc,
-                        ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        rune_gpu::win_com::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                         plane,
                     )
                 };

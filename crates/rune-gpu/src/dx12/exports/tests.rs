@@ -330,7 +330,7 @@ float4 ps_main(VsOut i) : SV_Target {
 
 #[test]
 fn dx12_swapchain_flags_with_waitable_respects_all_policies() {
-    use windows::Win32::Graphics::Dxgi::{
+    use crate::win_com::{
         DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
         DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     };
@@ -404,9 +404,10 @@ fn dx12_swapchain_flags_with_waitable_respects_all_policies() {
 
 #[test]
 fn dx12_wait_for_frame_latency_never_blocks_under_dont_wait_and_consumes_under_wait() {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Threading::{CreateSemaphoreW, ReleaseSemaphore};
-    use windows::core::PCWSTR;
+    use core::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{CreateSemaphoreW, ReleaseSemaphore};
+    use crate::win_com::is_invalid_handle;
 
     use crate::types::{
         Dx12BackendOptions, Dx12UseFrameLatencyWaitableObject, InstanceFlags,
@@ -418,18 +419,19 @@ fn dx12_wait_for_frame_latency_never_blocks_under_dont_wait_and_consumes_under_w
     struct SemGuard(HANDLE);
     impl Drop for SemGuard {
         fn drop(&mut self) {
-            if !self.0.is_invalid() {
+            if !is_invalid_handle(self.0) {
                 // SAFETY: `self.0` is an owned Win32 semaphore created by `CreateSemaphoreW`.
-                unsafe { CloseHandle(self.0).ok(); }
+                unsafe { CloseHandle(self.0); }
             }
         }
     }
 
-    // SAFETY: creates an unnamed Win32 semaphore with initial count 0 and max count 2.
-    let sem = SemGuard(
-        unsafe { CreateSemaphoreW(None, 0, 2, PCWSTR::null()) }
-            .expect("create 0-count test semaphore"),
-    );
+    let sem = SemGuard({
+        // SAFETY: creates an unnamed Win32 semaphore with initial count 0 and max count 2.
+        let h = unsafe { CreateSemaphoreW(ptr::null(), 0, 2, ptr::null()) };
+        assert!(!h.is_null(), "create 0-count test semaphore");
+        h
+    });
 
     // 0-count semaphore: DontWait and None must return immediately without blocking or timing out.
     assert_eq!(
@@ -448,7 +450,7 @@ fn dx12_wait_for_frame_latency_never_blocks_under_dont_wait_and_consumes_under_w
 
     // Release 1 permit: DontWait must NOT consume it, while Wait consumes it once and then times out.
     // SAFETY: `sem.0` is a live semaphore handle with max count 2 and current count 0.
-    unsafe { ReleaseSemaphore(sem.0, 1, None) }.expect("release semaphore permit");
+    assert_ne!(unsafe { ReleaseSemaphore(sem.0, 1, ptr::null_mut()) }, 0, "release semaphore permit");
     assert_eq!(
         wait_for_frame_latency(&Dx12UseFrameLatencyWaitableObject::DontWait, Some(sem.0), 1_000),
         Ok(())
@@ -470,7 +472,7 @@ fn dx12_wait_for_frame_latency_never_blocks_under_dont_wait_and_consumes_under_w
     assert_eq!(
         wait_for_frame_latency(
             &Dx12UseFrameLatencyWaitableObject::Wait,
-            Some(HANDLE::default()),
+            Some(ptr::null_mut()),
             5,
         ),
         Ok(())

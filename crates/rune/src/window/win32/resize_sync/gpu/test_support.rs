@@ -1,7 +1,10 @@
 //! Test-only D3D11 readback and GPU-copy helpers on [`DragDevice`] for off-screen drag resize tests.
 
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use rune_gpu::win_com::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC, ID3D11Texture2D,
+};
 
 use super::{DragDevice, SharedDragTarget, d3d_err};
 
@@ -16,11 +19,7 @@ impl DragDevice {
         copy_size: (u32, u32),
         ready_value: u64,
     ) -> Result<(Vec<u8>, u64), String> {
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
 
         let (width, height) = copy_size;
         let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -87,10 +86,7 @@ impl DragDevice {
 
     /// Creates a plain default-usage BGRA8 D3D11 texture for off-screen GPU-copy tests.
     pub(in crate::window::win32::resize_sync) fn create_test_dst_texture(&self, size: (u32, u32)) -> Result<ID3D11Texture2D, String> {
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
             Height: size.1,
@@ -123,7 +119,7 @@ impl DragDevice {
         copy_size: (u32, u32),
         ready_value: u64,
     ) -> Result<u64, String> {
-        use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
+
         let src_box = D3D11_BOX {
             left: 0,
             top: 0,

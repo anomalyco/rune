@@ -7,10 +7,9 @@
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+use windows_sys::Win32::Foundation::RECT;
+use crate::win_com::d3d12::*;
+use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
 
 use super::Dx12CommandEncoder;
 use super::pass_state::{GraphicsCommandSink, RootCommandSink};
@@ -46,7 +45,7 @@ struct Dx12GraphicsSink<'a> {
 impl Dx12GraphicsSink<'_> {
     #[inline]
     fn list(&self) -> &ID3D12GraphicsCommandList {
-        self.encoder.list.as_ref().expect("render pass has open list")
+        self.encoder.list.as_deref().expect("render pass has open list")
     }
 }
 
@@ -139,7 +138,7 @@ struct Dx12ComputeSink<'a> {
 impl Dx12ComputeSink<'_> {
     #[inline]
     fn list(&self) -> &ID3D12GraphicsCommandList {
-        self.encoder.list.as_ref().expect("compute pass has open list")
+        self.encoder.list.as_deref().expect("compute pass has open list")
     }
 }
 
@@ -230,7 +229,7 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     fn list(&self) -> &ID3D12GraphicsCommandList {
-        self.encoder.list.as_ref().expect("render pass has open list")
+        self.encoder.list.as_deref().expect("render pass has open list")
     }
 
     fn flush_before_draw(&mut self, special: [u32; 3]) -> Result<(), Dx12Error> {
@@ -456,7 +455,7 @@ impl<'a> Dx12ComputePass<'a> {
     }
 
     fn list(&self) -> &ID3D12GraphicsCommandList {
-        self.encoder.list.as_ref().expect("compute pass has open list")
+        self.encoder.list.as_deref().expect("compute pass has open list")
     }
 
     fn flush_before_dispatch(&mut self, special: [u32; 3]) -> Result<(), Dx12Error> {

@@ -277,14 +277,14 @@ fn surface_importer_imports_macos_iosurface_pixel_buffer_zero_copy() {
 #[cfg(target_os = "windows")]
 #[test]
 fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
-    use ::windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
-    use ::windows::Win32::Graphics::Direct3D12::{
-        D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-        D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Fence, ID3D12Resource,
+    use rune_gpu::win_com::{
+        D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC, ID3D12Fence,
+        ID3D12Resource, wide_nul,
     };
-    use ::windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-    use ::windows::core::HSTRING;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 
     let Some(gpu) = Gpu::headless_wgpu() else { return };
     #[allow(unsafe_code)]
@@ -295,7 +295,7 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
         let tex_name = format!("Local\\rune-importer-test-tex-{pid}");
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
-            Dimension: ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Alignment: 0,
             Width: 16,
             Height: 16,
@@ -310,11 +310,11 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
         raw.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
             .expect("shared texture");
         let resource = resource.expect("resource");
-        let tex_handle = raw.CreateSharedHandle(&resource, None, GENERIC_ALL.0, &HSTRING::from(&tex_name)).expect("tex handle");
+        let tex_handle = raw.CreateSharedHandle(&resource, None, GENERIC_ALL, Some(wide_nul(&tex_name).as_ptr())).expect("tex handle");
 
         let fence_name = format!("Local\\rune-importer-test-fence-{pid}");
         let fence: ID3D12Fence = raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED).expect("shared fence");
-        let fence_handle = raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, &HSTRING::from(&fence_name)).expect("fence handle");
+        let fence_handle = raw.CreateSharedHandle(&fence, None, GENERIC_ALL, Some(wide_nul(&fence_name).as_ptr())).expect("fence handle");
         (tex_name, resource, tex_handle, fence_name, fence, fence_handle)
     };
     struct CloseOnDrop(HANDLE);
@@ -322,7 +322,7 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
         #[allow(unsafe_code)]
         fn drop(&mut self) {
             // SAFETY: `self.0` is a valid NT handle created by `CreateSharedHandle` and owned uniquely here.
-            unsafe { CloseHandle(self.0) }.ok();
+            unsafe { CloseHandle(self.0) };
         }
     }
     let _guards = (CloseOnDrop(tex_handle), CloseOnDrop(fence_handle));

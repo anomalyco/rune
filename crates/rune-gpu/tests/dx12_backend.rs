@@ -29,13 +29,11 @@ use rune_gpu::dx12::{
     Dx12VertexState, ensure_factory_has_adapter_luid, map_surface_color_space,
     supports_d3d12_placed_suballocation, swapchain_flags,
 };
-use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Direct3D12::{
+use windows_sys::Win32::Foundation::LUID;
+use rune_gpu::win_com::{
     D3D12_RESOURCE_HEAP_TIER_1, D3D12_RESOURCE_HEAP_TIER_2, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_PRESENT,
-};
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    D3D12_RESOURCE_STATE_PRESENT, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
 };
 
 fn dxbc_path(name: &str) -> std::path::PathBuf {
@@ -841,7 +839,7 @@ fn concurrent_submits_early_drop_retention_and_upload_slice_pinning() {
             drop(buf);
             dev.poll(PollType::wait_indefinitely()).expect("mt poll");
             rb.map_async(MapMode::Read, 0..256, |r| assert!(r.is_ok()));
-            dev.poll(PollType::Poll).expect("mt poll map");
+            dev.poll(PollType::wait_indefinitely()).expect("mt poll map");
             let view = rb.get_mapped_range(0..256).expect("mt view");
             assert_eq!(&*view, payload.as_slice());
             drop(view);

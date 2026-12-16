@@ -103,7 +103,7 @@ pub(crate) fn running_under_wine() -> bool {
 /// Rejects names containing path separators, drive prefixes, or embedded NULs.
 /// Callers must not pass the returned handle to `FreeLibrary`.
 pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
-    rune_gpu::d3d11_interop::load_system_dll(name).map_or(std::ptr::null_mut(), |h| h.0)
+    rune_gpu::d3d11_interop::load_system_dll(name).unwrap_or(std::ptr::null_mut())
 }
 
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {

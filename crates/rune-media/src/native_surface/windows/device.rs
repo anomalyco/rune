@@ -3,7 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use ::windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource};
+use rune_gpu::win_com::{ID3D12Device, ID3D12Fence, ID3D12Resource};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 

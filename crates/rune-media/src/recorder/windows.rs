@@ -177,8 +177,8 @@ impl SinkWriterApi {
             "Media Foundation isn't installed (a Windows N edition without the Media Feature Pack)"
                 .to_string()
         };
-        let plat = rune_gpu::d3d11_interop::load_system_dll("mfplat.dll").ok_or_else(missing)?;
-        let rw = rune_gpu::d3d11_interop::load_system_dll("mfreadwrite.dll").ok_or_else(missing)?;
+        let plat = rune_gpu::d3d11_interop::load_system_dll("mfplat.dll").map(HMODULE).ok_or_else(missing)?;
+        let rw = rune_gpu::d3d11_interop::load_system_dll("mfreadwrite.dll").map(HMODULE).ok_or_else(missing)?;
         // SAFETY: Every symbol name and function-pointer type matches Microsoft's Media Foundation
         // SDK declarations (`mfapi.h` / `mfreadwrite.h`).
         unsafe {

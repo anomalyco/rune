@@ -331,7 +331,7 @@ fn elapsed_us(started: Instant, now: Instant) -> u64 {
 
 #[cfg(target_os = "windows")]
 fn surface_waitable(surface: &rune_gpu::Surface) -> Option<HANDLE> {
-    surface.waitable_handle().map(|h| h.0)
+    surface.waitable_handle()
 }
 
 #[cfg(target_os = "windows")]

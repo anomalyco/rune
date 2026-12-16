@@ -729,7 +729,7 @@ impl super::Gpu {
     /// Whether `self.instance` borrows the same DX12 `IDXGIFactory4` instance as `other`.
     #[cfg(target_os = "windows")]
     pub(crate) fn shares_dx12_instance(&self, other: &rune_gpu::Instance) -> bool {
-        use windows::core::Interface;
+        use rune_gpu::win_com::DxWrapper;
         matches!(
             (self.instance.raw_factory(), other.raw_factory()),
             (Some(a), Some(b)) if a.as_raw() == b.as_raw()

@@ -20,7 +20,7 @@ use std::num::NonZeroU32;
 use std::ptr;
 use std::sync::Arc;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::win_com::d3d12::*;
 
 use crate::dx12::device::D3d12Lib;
 use crate::dx12::shader::RootSignatureBindings;

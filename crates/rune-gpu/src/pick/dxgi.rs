@@ -2,12 +2,11 @@
 //! making zero D3D12 devices and waking zero sleeping discrete GPUs during enumeration.
 
 use super::{Pick, Reason};
-use windows::Win32::Graphics::Dxgi::{
+use crate::win_com::{
     CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1,
-    IDXGIFactory1, IDXGIFactory6,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, DxWrapper,
+    IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
 };
-use windows::core::Interface;
 
 /// The pick and how many hardware adapters DXGI lists; `None` when the instance has no DXGI
 /// factory, an app adapter selector is installed without `WGPU_ADAPTER_NAME`, or an automatic

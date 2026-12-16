@@ -25,7 +25,7 @@ use super::super::{Kind, MediaSource, Meta};
 use rune_core::time::Instant;
 use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
-use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_DECODER, ID3D11Texture2D};
+use rune_gpu::win_com::{ComInterface, D3D11_BIND_DECODER, DxWrapper, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::Interface;
@@ -678,8 +678,9 @@ impl Decoder {
         let texture = unsafe {
             sample.GetBufferByIndex(0).ok().and_then(|b| b.cast::<IMFDXGIBuffer>().ok()).and_then(|b| {
                 let mut raw = std::ptr::null_mut();
-                b.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
-                Some((ID3D11Texture2D::from_raw(raw), b.GetSubresourceIndex().ok()?))
+                let iid = windows::core::GUID::from_u128(ID3D11Texture2D::IID.to_u128());
+                b.GetResource(&iid, &mut raw).ok()?;
+                Some((ID3D11Texture2D::from_raw_opt(raw)?, b.GetSubresourceIndex().ok()?))
             })
         };
         // Rune replaced its device (a lost one, a driver update): the ring's textures and fences

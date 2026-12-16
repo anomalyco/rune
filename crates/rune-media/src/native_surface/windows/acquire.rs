@@ -3,9 +3,10 @@
 #![allow(unsafe_code)]
 
 use crate::native_surface::fence::{PollStatus, WaitStep};
-use ::windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use ::windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence};
-use ::windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use core::ptr;
+use rune_gpu::win_com::{HResult, ID3D12Device, ID3D12Fence};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 
 /// Separates cached acquire and release fences for the same surface so they never evict each other.
@@ -45,7 +46,7 @@ pub(super) fn open_handle_fence(
     let mut fence: Option<ID3D12Fence> = None;
     // SAFETY: `handle` is a live kernel handle owned by `OwnedHandle`; `OpenSharedHandle` takes
     // its own internal reference on success and does not close `handle`.
-    unsafe { raw_dev.OpenSharedHandle(HANDLE(handle.as_raw_handle()), &mut fence) }
+    unsafe { raw_dev.OpenSharedHandle(handle.as_raw_handle(), &mut fence) }
         .map_err(|e| format!("open shared acquire fence handle: {e}"))?;
     fence.ok_or_else(|| "open shared acquire fence handle: no object".into())
 }
@@ -87,7 +88,7 @@ unsafe impl Send for OwnedWinEvent {}
 impl Drop for OwnedWinEvent {
     fn drop(&mut self) {
         // SAFETY: `self.0` was created by `CreateEventW` and is closed exactly once here.
-        unsafe { CloseHandle(self.0) }.ok();
+        unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -112,10 +113,13 @@ pub(super) fn make_wait_step(fence: ID3D12Fence, value: u64) -> WaitStep {
         }
         if event.is_none() {
             // SAFETY: creates an unnamed manual-reset Win32 event initially unsignaled.
-            match unsafe { CreateEventW(None, true, false, None) } {
-                Ok(h) => event = Some(OwnedWinEvent(h)),
-                Err(e) => return PollStatus::Failed(format!("create producer fence event: {e}")),
+            let h = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            if h.is_null() {
+                // SAFETY: reads the calling thread's Win32 error code immediately after `CreateEventW`.
+                let err = HResult::from_win32(unsafe { GetLastError() });
+                return PollStatus::Failed(format!("create producer fence event: {err}"));
             }
+            event = Some(OwnedWinEvent(h));
         }
         let Some(ev) = event.as_ref() else {
             return PollStatus::Pending;

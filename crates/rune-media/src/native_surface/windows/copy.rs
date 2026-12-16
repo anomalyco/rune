@@ -5,7 +5,7 @@
 
 use super::{COPY_SLOTS, format};
 use crate::native_surface::{Format, pipeline};
-use ::windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use rune_gpu::win_com::ID3D12Resource;
 use std::sync::{Arc, Weak};
 
 /// Cached `rune_gpu::Texture` HAL wrapper(s) over an opened shared `ID3D12Resource`, created once per
@@ -156,9 +156,9 @@ pub(super) fn wrap_shared_resource(
         desc.size.depth_or_array_layers = array_size;
         desc.usage = rune_gpu::TextureUsages::COPY_SRC;
         let initial_state = if array_size == 1 {
-            ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON
+            rune_gpu::win_com::D3D12_RESOURCE_STATE_COMMON
         } else {
-            ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE
+            rune_gpu::win_com::D3D12_RESOURCE_STATE_COPY_SOURCE
         };
         let source = device.texture_from_d3d12(resource.clone(), &desc, initial_state);
         return CachedSourceTextures::Single(source);
@@ -171,7 +171,7 @@ pub(super) fn wrap_shared_resource(
         device.texture_from_d3d12_plane(
             res,
             &desc,
-            ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+            rune_gpu::win_com::D3D12_RESOURCE_STATE_COPY_SOURCE,
             plane_idx,
         )
     };

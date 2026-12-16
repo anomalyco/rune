@@ -8,18 +8,14 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LUID, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_PRESENT, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
-    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_COLOR_SPACE_TYPE, DXGI_SAMPLE_DESC,
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LUID, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+use crate::win_com::dxgi::*;
+use crate::win_com::{
+    D3D12_RESOURCE_STATE_PRESENT, DxWrapper, ID3D12Resource, IDCompositionVisual, hr_message,
+    is_invalid_handle,
 };
-use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::Threading::WaitForSingleObject;
-use windows::core::Interface;
 
 use super::dcomp::{DCompEvent, DCompState};
 use super::device::Dx12Device;
@@ -65,7 +61,7 @@ pub fn ensure_factory_has_adapter_luid(
             "DXGI factory lacks adapter LUID ({:#x}, {:#x}): {}",
             adapter_luid.HighPart,
             adapter_luid.LowPart,
-            err.message()
+            hr_message(err)
         ))),
     }
 }
@@ -132,7 +128,7 @@ pub(crate) fn wait_for_frame_latency(
     let Some(handle) = waitable else {
         return Ok(());
     };
-    if handle.is_invalid() {
+    if is_invalid_handle(handle) {
         return Ok(());
     }
     // SAFETY: waiting on swapchain's waitable frame-latency handle (bounded by `timeout_ms`).
@@ -204,9 +200,9 @@ unsafe impl Sync for WaitableHandle {}
 
 impl Drop for WaitableHandle {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
+        if !is_invalid_handle(self.0) {
             // SAFETY: owned waitable handle returned by `GetFrameLatencyWaitableObject`.
-            unsafe { CloseHandle(self.0).ok(); }
+            unsafe { CloseHandle(self.0); }
         }
     }
 }
@@ -455,7 +451,7 @@ impl Dx12Surface {
                         flags,
                     )
                 }
-                .map_err(|e| SurfaceError::Other(format!("ResizeBuffers: {}", e.message())))?;
+                .map_err(|e| SurfaceError::Other(format!("ResizeBuffers: {}", hr_message(e))))?;
                 existing.raw
             }
             SwapchainEffect::CreateFresh => {
@@ -486,7 +482,7 @@ impl Dx12Surface {
                             )
                         }
                         .map_err(|e| {
-                            SurfaceError::Other(format!("CreateSwapChainForHwnd: {}", e.message()))
+                            SurfaceError::Other(format!("CreateSwapChainForHwnd: {}", hr_message(e)))
                         })?;
                         // SAFETY: disable DXGI Alt+Enter interception on our HWND.
                         unsafe {
@@ -510,7 +506,7 @@ impl Dx12Surface {
                         .map_err(|e| {
                             SurfaceError::Other(format!(
                                 "CreateSwapChainForComposition: {}",
-                                e.message()
+                                hr_message(e)
                             ))
                         })?;
                         let sc3: IDXGISwapChain3 = sc
@@ -532,12 +528,12 @@ impl Dx12Surface {
                         .map_err(|e| {
                             SurfaceError::Other(format!(
                                 "CreateSwapChainForComposition: {}",
-                                e.message()
+                                hr_message(e)
                             ))
                         })?;
                         // SAFETY: attaching swapchain to caller-provided `IDCompositionVisual`.
                         unsafe { visual.SetContent(&sc) }
-                            .map_err(|e| SurfaceError::Other(format!("SetContent: {}", e.message())))?;
+                            .map_err(|e| SurfaceError::Other(format!("SetContent: {}", hr_message(e))))?;
                         sc
                     }
                 };
@@ -549,13 +545,13 @@ impl Dx12Surface {
 
         // SAFETY: `swapchain3` is a live `IDXGISwapChain3` and `color_space` is validated.
         unsafe { swapchain3.SetColorSpace1(color_space) }
-            .map_err(|e| SurfaceError::Other(format!("SetColorSpace1: {}", e.message())))?;
+            .map_err(|e| SurfaceError::Other(format!("SetColorSpace1: {}", hr_message(e))))?;
         let waitable = if has_waitable {
             // SAFETY: `max_latency` is clamped to `1..=15` and `FRAME_LATENCY_WAITABLE_OBJECT` is set.
             unsafe { swapchain3.SetMaximumFrameLatency(max_latency) }.ok();
             // SAFETY: returns owned waitable handle for this swapchain.
             let raw = unsafe { swapchain3.GetFrameLatencyWaitableObject() };
-            if raw.is_invalid() { None } else { Some(WaitableHandle(raw)) }
+            if is_invalid_handle(raw) { None } else { Some(WaitableHandle(raw)) }
         } else {
             None
         };
@@ -578,7 +574,7 @@ impl Dx12Surface {
         for idx in 0..buffer_count {
             // SAFETY: `idx < buffer_count` on live `swapchain3`.
             let res: ID3D12Resource = unsafe { swapchain3.GetBuffer(idx) }
-                .map_err(|e| SurfaceError::Other(format!("GetBuffer({idx}): {}", e.message())))?;
+                .map_err(|e| SurfaceError::Other(format!("GetBuffer({idx}): {}", hr_message(e))))?;
             buffers.push(device.texture_from_raw(res, &tex_desc, D3D12_RESOURCE_STATE_PRESENT));
         }
 

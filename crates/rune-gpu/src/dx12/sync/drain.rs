@@ -4,16 +4,16 @@
 #![allow(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use windows::Win32::System::Threading::{CreateEventA, WaitForSingleObject};
-use windows::core::Interface;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::{CreateEventA, WaitForSingleObject};
+
+use crate::win_com::d3d12::*;
+use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, DxWrapper, HResult};
 
 use crate::dx12::Dx12Error;
 
@@ -31,8 +31,12 @@ unsafe impl Sync for WinEvent {}
 impl WinEvent {
     fn new() -> Result<Self, Dx12Error> {
         // SAFETY: creates an unnamed auto-reset unsignaled event.
-        let handle = unsafe { CreateEventA(None, false, false, None) }
-            .map_err(|e| Dx12Error::from_win("CreateEventA", &e))?;
+        let handle = unsafe { CreateEventA(ptr::null(), 0, 0, ptr::null()) };
+        if handle.is_null() {
+            // SAFETY: reads the calling thread's Win32 error code immediately after `CreateEventA`.
+            let err = HResult::from_win32(unsafe { GetLastError() });
+            return Err(Dx12Error::from_win("CreateEventA", &err));
+        }
         Ok(Self(handle))
     }
 }
@@ -40,7 +44,7 @@ impl WinEvent {
 impl Drop for WinEvent {
     fn drop(&mut self) {
         // SAFETY: `self.0` is an owned Win32 event handle created by `CreateEventA`.
-        unsafe { CloseHandle(self.0).ok(); }
+        unsafe { CloseHandle(self.0); }
     }
 }
 
@@ -160,7 +164,7 @@ impl Dx12Fence {
             if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_TIMEOUT {
                 return Err(Dx12Error::HResult {
                     context: "WaitForSingleObject(Dx12Fence)",
-                    message: format!("unexpected wait status {:#x}", wait_res.0),
+                    message: format!("unexpected wait status {:#x}", wait_res),
                 });
             }
         }

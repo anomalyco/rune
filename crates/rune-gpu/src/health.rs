@@ -124,7 +124,7 @@ pub struct Removal {
 
 /// D3D12 fences are free-threaded.
 #[cfg(target_os = "windows")]
-struct RemovalFence(windows::Win32::Graphics::Direct3D12::ID3D12Fence);
+struct RemovalFence(crate::win_com::ID3D12Fence);
 #[cfg(target_os = "windows")]
 // SAFETY: ID3D12Fence is free-threaded; it is only read.
 #[allow(unsafe_code)]
@@ -143,7 +143,7 @@ impl Removal {
             // SAFETY: a fence made on the device's D3D12 interface, only ever read.
             let fence = device
                 .try_raw_d3d12_device()
-                .and_then(|d| unsafe { d.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.ok())
+                .and_then(|d| unsafe { d.CreateFence(0, crate::win_com::D3D12_FENCE_FLAG_NONE) }.ok())
                 .map(RemovalFence);
             Removal { fence }
         }

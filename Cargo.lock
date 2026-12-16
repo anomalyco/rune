@@ -1255,7 +1255,8 @@ name = "hello-floor"
 version = "0.0.1"
 dependencies = [
  "rune",
- "windows",
+ "rune-gpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1847,7 +1848,6 @@ dependencies = [
  "rune-gpu",
  "rune-light",
  "rune-motion",
- "windows",
 ]
 
 [[package]]
@@ -3311,7 +3311,6 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "web-sys",
- "windows",
  "windows-sys 0.61.2",
 ]
 

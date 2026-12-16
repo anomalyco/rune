@@ -623,8 +623,8 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
 #[test]
 #[allow(unsafe_code)]
 fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
-    use windows::Win32::Foundation::LUID;
-    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
+    use windows_sys::Win32::Foundation::LUID;
+    use crate::win_com::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
 
     let mut desc = crate::InstanceDescriptor::new_without_display_handle();
     desc.backends = crate::Backends::DX12;
@@ -637,7 +637,7 @@ fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
     // SAFETY: plain read-only LUID lookup on a live IDXGIFactory4.
     let err = unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(bogus) }
         .expect_err("synthetic LUID must not exist in DXGI factory");
-    assert_eq!(err.code(), DXGI_ERROR_NOT_FOUND);
+    assert_eq!(err, DXGI_ERROR_NOT_FOUND);
     assert!(
         crate::dx12::ensure_factory_has_adapter_luid(factory, bogus).is_err(),
         "ensure_factory_has_adapter_luid must refuse unknown LUIDs before CreateSwapChain"

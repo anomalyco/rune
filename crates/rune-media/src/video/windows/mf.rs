@@ -108,7 +108,7 @@ fn load() -> Result<Library, String> {
 
 /// A DLL from System32 only, never the app's folder or the current directory, cached process-wide.
 pub(super) fn system_library(name: &str) -> Option<HMODULE> {
-    rune_gpu::d3d11_interop::load_system_dll(name)
+    rune_gpu::d3d11_interop::load_system_dll(name).map(HMODULE)
 }
 
 /// `name` from `module` as a function of type `F`.

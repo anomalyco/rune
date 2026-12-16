@@ -6,8 +6,8 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
+use crate::win_com::d3d12::*;
+use crate::win_com::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, DualHandle, SamplerIndexBuffer};
 use crate::dx12::upload::{Dx12Buffer, Dx12Sampler, Dx12TextureView};

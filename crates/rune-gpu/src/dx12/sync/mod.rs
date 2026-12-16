@@ -12,8 +12,8 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
+use crate::win_com::d3d12::*;
+use crate::win_com::{DxWrapper, SendCom};
 
 use crate::dx12::command::{
     AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, Dx12CommandBuffer,
@@ -73,8 +73,8 @@ pub struct Dx12SyncState {
     pub upload_ring: Arc<UploadRing>,
     pub removed: Arc<AtomicBool>,
     pub(crate) submit_lock: Mutex<()>,
-    allocator_pool: Mutex<Vec<(ID3D12CommandAllocator, AllocatorTrimState)>>,
-    temp_lists: Mutex<Vec<Option<ID3D12CommandList>>>,
+    allocator_pool: Mutex<Vec<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState)>>,
+    temp_lists: Mutex<Vec<Option<SendCom<ID3D12CommandList>>>>,
     in_flight: Mutex<VecDeque<InFlightSubmission>>,
     pub(crate) work_callbacks: Mutex<Vec<PendingWorkCallback>>,
     pub(crate) map_callbacks: Mutex<Vec<PendingMapCallback>>,
@@ -111,7 +111,7 @@ impl Dx12SyncState {
     pub(crate) fn acquire_allocator(
         &self,
         vendor_id: u32,
-    ) -> Result<(ID3D12CommandAllocator, AllocatorTrimState), Dx12Error> {
+    ) -> Result<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState), Dx12Error> {
         if let Some(entry) = self
             .allocator_pool
             .lock()
@@ -124,13 +124,14 @@ impl Dx12SyncState {
         let alloc: ID3D12CommandAllocator =
             unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
                 .map_err(|e| Dx12Error::from_win("CreateCommandAllocator", &e))?;
-        Ok((alloc, AllocatorTrimState::for_vendor(vendor_id)))
+        // SAFETY: freshly created allocator is exclusively owned by the returned encoder/pool slot.
+        Ok((unsafe { SendCom::from_wrapper(alloc) }, AllocatorTrimState::for_vendor(vendor_id)))
     }
 
     /// Drives `AllocatorTrimState`, resetting or recreating a retired allocator before pooling it.
     pub(crate) fn release_allocator(
         &self,
-        allocator: ID3D12CommandAllocator,
+        allocator: SendCom<ID3D12CommandAllocator>,
         mut trim_state: AllocatorTrimState,
         stats: SubmissionStats,
     ) {
@@ -146,7 +147,8 @@ impl Dx12SyncState {
                 match unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) } {
                     Ok(fresh) => {
                         let _ = trim_state.step(AllocatorTrimEvent::Recreated);
-                        Some(fresh)
+                        // SAFETY: freshly created allocator is exclusively owned and pooled under a Mutex.
+                        Some(unsafe { SendCom::from_wrapper(fresh) })
                     }
                     Err(_) => {
                         let _ = trim_state.step(AllocatorTrimEvent::RecreateFailed);
@@ -324,10 +326,12 @@ impl Dx12SyncState {
         // SAFETY: close preamble command list prior to execution.
         unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("Close(preamble)", &e))?;
         Ok(Some(Dx12CommandBuffer {
-            allocator: Some(allocator),
+            // SAFETY: preamble allocator is exclusively owned by this command buffer.
+            allocator: Some(unsafe { SendCom::from_wrapper(allocator) }),
             trim_state: None,
             stats: SubmissionStats::default(),
-            list: Some(list),
+            // SAFETY: closed preamble command list is exclusively owned by this command buffer.
+            list: Some(unsafe { SendCom::from_wrapper(list) }),
             drain_marker,
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
@@ -467,7 +471,7 @@ impl Dx12Queue {
         command_buffers: impl IntoIterator<Item = Dx12CommandBuffer>,
     ) -> Result<types::SubmissionIndex, Dx12Error> {
         let user_buffers: Vec<Dx12CommandBuffer> = command_buffers.into_iter().collect();
-        let mut dropped_list_refs: Vec<Option<ID3D12CommandList>> = Vec::new();
+        let mut dropped_list_refs: Vec<Option<SendCom<ID3D12CommandList>>> = Vec::new();
         let mut immediate_callbacks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         let result = {
             let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -512,9 +516,12 @@ impl Dx12Queue {
                         all_markers.push(m);
                     }
                     if let Some(ref list) = cb.list {
-                        lists_guard.push(Some(list.cast::<ID3D12CommandList>().map_err(|e| {
+                        let cast = list.cast::<ID3D12CommandList>().map_err(|e| {
                             Dx12Error::from_win("cast ID3D12CommandList", &e)
-                        })?));
+                        })?;
+                        // SAFETY: temporary ref stays strictly inside `temp_lists` and is released
+                        // synchronously after `ExecuteCommandLists` returns.
+                        lists_guard.push(Some(unsafe { SendCom::from_wrapper(cast) }));
                     }
                 }
                 let used_lists = lists_guard.len();
@@ -527,7 +534,7 @@ impl Dx12Queue {
                     }
                     // SAFETY: `ExecuteCommandLists` reads the COM slice synchronously; every list
                     // remains owned by `submitted_buffers` through GPU completion.
-                    unsafe { self.sync.queue.ExecuteCommandLists(&lists_guard) };
+                    unsafe { self.sync.queue.ExecuteCommandLists(SendCom::as_option_slice(&lists_guard)) };
                 }
                 // Move COM refs out so `Release()` runs strictly OUTSIDE `temp_lists` and `submit_lock`!
                 dropped_list_refs.extend(lists_guard.drain(..));

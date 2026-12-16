@@ -9,8 +9,8 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use crate::win_com::d3d12::*;
+use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, SendCom};
 
 use super::resource::{Dx12Buffer, Dx12Texture};
 use crate::dx12::command::RetainedResources;
@@ -634,10 +634,12 @@ impl UploadRing {
         // SAFETY: closing open upload command list prior to submission.
         unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("Close(upload)", &e))?;
         Ok(Some(Dx12CommandBuffer {
-            allocator: Some(allocator),
+            // SAFETY: upload allocator is exclusively owned by this command buffer.
+            allocator: Some(unsafe { SendCom::from_wrapper(allocator) }),
             trim_state: None,
             stats: Default::default(),
-            list: Some(list),
+            // SAFETY: closed upload command list is exclusively owned by this command buffer.
+            list: Some(unsafe { SendCom::from_wrapper(list) }),
             drain_marker,
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
