@@ -304,9 +304,10 @@ impl UploadRing {
             }
         };
         // SAFETY: `allocation` satisfies `reqs` for `buffer`.
-        if let Err(err) =
-            unsafe { raw.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()) }
-        {
+        let bind_res = unsafe {
+            raw.bind_buffer_memory(buffer, allocation.memory(), allocation.offset())
+        };
+        if let Err(err) = bind_res {
             // SAFETY: destroy unbound buffer before freeing memory.
             unsafe { raw.destroy_buffer(buffer) };
             // SAFETY: `allocation` came from `allocator` on live `raw`.
