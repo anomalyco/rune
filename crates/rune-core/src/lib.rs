@@ -11,6 +11,9 @@ pub mod blend_mode;
 #[doc(hidden)]
 pub mod cold;
 pub mod color;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod com;
 pub mod color_matrix;
 pub mod diagnostic;
 pub mod dirs;
@@ -45,6 +48,9 @@ pub mod time;
 pub mod tok;
 pub mod tracked;
 pub mod vector;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod win_reg;
 
 pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
 pub use blend_mode::BlendMode;
