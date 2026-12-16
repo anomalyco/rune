@@ -10,6 +10,7 @@ use crate::app::shared_runtime::shared_runtime_for_spec;
 use crate::app::{Args, Shared};
 use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults};
 use crate::window::WindowHandle;
+use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 
 pub(super) struct SharedFrameConfig<S: 'static> {
     pub(super) vsync: bool,
@@ -115,7 +116,7 @@ impl Host {
         let shared: Arc<Shared<S>> = Arc::default();
         shared.core.connect(prepared.waker.clone());
         let shared_core = shared.core.clone();
-        let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
+        let shortcuts = ShortcutsGuard::attach(&shared, prepared.waker.clone(), false, wayland);
         let menus = crate::native_menu::hooks::attach(&shared, false);
 
         let SharedFrameConfig {
@@ -325,7 +326,7 @@ impl Host {
                 gpu_pool,
                 wayland,
                 keeps_loop: false,
-                incoming: crate::open_url::incoming::Listeners::default(),
+                incoming: IncomingListeners::default(),
             },
         )
     }
