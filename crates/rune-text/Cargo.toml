@@ -150,7 +150,7 @@ rune-win32 = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+rune-json = { workspace = true }
 
 [[test]]
 name = "add_font"
