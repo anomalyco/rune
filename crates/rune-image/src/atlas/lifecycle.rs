@@ -421,10 +421,11 @@ impl ImageAtlas {
             let hi_shown = self.pages[hi].shown;
             for &(_, _, dst, _) in &plan {
                 let p = &mut self.pages[dst];
-                if p.shelves.used_rows() > p.height {
+                let min_len = (p.width as usize).saturating_mul(p.height as usize).saturating_mul(4);
+                if p.shelves.used_rows() > p.height || (!p.data().is_empty() && p.data().len() < min_len) {
                     p.height = ImagePage::tight_rows(p.shelves.used_rows());
                     if !p.data().is_empty() {
-                        let new_len = p.width as usize * p.height as usize * 4;
+                        let new_len = (p.width as usize).saturating_mul(p.height as usize).saturating_mul(4);
                         p.data_mut().resize(new_len, 0);
                     }
                     (p.full_upload, p.resized, p.gpu_uploaded, p.dirty_overflow) = (true, false, false, false);
@@ -550,6 +551,15 @@ impl ImageAtlas {
         page.remap_pending(&placements);
         for p in &mut page.pending { p.disjoint = false; }
         page.shelves = fresh;
+        let prev_h = page.height;
+        page.shrink_to_tight_rows();
+        if page.height == prev_h {
+            (page.full_upload, page.resized, page.gpu_uploaded, page.dirty_overflow) = (true, false, false, false);
+            page.shelves.reset_virgin_after_recreate();
+            page.reset_deferred_gpu_only_uploaded();
+            (page.dirty, page.dirty_rects) = (Some((0, page.height)), Vec::new());
+            page.bump_content_gen();
+        }
         let gpu_backed = page.data().is_empty();
         let cutoff = self.non_standalone_slot_cutoff();
         let mut moved_keys = Vec::new();
@@ -566,6 +576,8 @@ impl ImageAtlas {
         for (key, new) in moved_keys {
             self.queue_relocated_gpu_slot(page_idx, key, new, reloads);
         }
+        self.mark_page_dirty(page_idx);
+        if gpu_backed { self.collect_page_gpu_only_reloads(page_idx, true, reloads); }
         true
     }
 
@@ -772,3 +784,7 @@ impl ImageAtlas {
         if self.deferred_this_frame.capacity() > this_cap { self.deferred_this_frame.shrink_to(this_cap); }
     }
 }
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;
