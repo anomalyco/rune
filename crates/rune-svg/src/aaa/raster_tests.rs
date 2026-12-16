@@ -1,6 +1,6 @@
-use crate::aaa::{Mask, Scratch, Style};
+use crate::aaa::{Mask, Rule, Scratch, Style, fill_bounded};
 use crate::geom::{Cap, Command, Fill, Format, Join, Origin, Placement, Point, Transform, Vector};
-use crate::path_stroke::{PathBuilder, Stroke};
+use crate::path_stroke::{PathBuf, PathBuilder, Stroke};
 
 fn rect_cmds(x0: f32, y0: f32, x1: f32, y1: f32) -> [Command; 5] {
     [
@@ -348,4 +348,83 @@ fn empty_and_non_finite_paths_return_empty_without_panicking() {
     let (buf2, at2) = Mask::new(&nan_cmds).render();
     assert!(buf2.is_empty());
     assert_eq!(at2, Placement::default());
+}
+
+fn rect_path(x0: f32, y0: f32, x1: f32, y1: f32) -> PathBuf {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y0);
+    pb.line_to(x1, y1);
+    pb.line_to(x0, y1);
+    pb.close();
+    pb.finish().expect("non-empty rect path")
+}
+
+#[test]
+fn fill_bounded_rejects_short_slices_and_fixed_point_overflow_coordinates() {
+    let small = rect_path(2.0, 2.0, 6.0, 6.0);
+
+    let mut short = vec![0xA5u8; 63];
+    assert_eq!(fill_bounded(&small, Rule::NonZero, 8, 8, &mut short), None);
+    assert!(short.iter().all(|&b| b == 0xA5));
+
+    let mut empty = Vec::new();
+    assert_eq!(fill_bounded(&small, Rule::NonZero, 0, 8, &mut empty), None);
+    assert_eq!(fill_bounded(&small, Rule::NonZero, 8, 0, &mut empty), None);
+
+    let mut guard = vec![0xA5u8; 16];
+    assert_eq!(
+        fill_bounded(&small, Rule::NonZero, usize::MAX, 2, &mut guard),
+        None
+    );
+    assert!(guard.iter().all(|&b| b == 0xA5));
+
+    let mut padded = vec![0xA5u8; 70];
+    assert_eq!(
+        fill_bounded(&small, Rule::NonZero, 8, 8, &mut padded),
+        Some([2, 2, 6, 6])
+    );
+    for y in 0..8 {
+        for x in 0..8 {
+            let expected = if (2..6).contains(&x) && (2..6).contains(&y) {
+                255
+            } else {
+                0xA5
+            };
+            assert_eq!(padded[y * 8 + x], expected);
+        }
+    }
+    assert!(padded[64..].iter().all(|&b| b == 0xA5));
+
+    let at_limit = rect_path(8180.0, 0.0, 8191.0, 4.0);
+    let mut wide = vec![0u8; 8192 * 4];
+    assert_eq!(
+        fill_bounded(&at_limit, Rule::NonZero, 8192, 4, &mut wide),
+        Some([8180, 0, 8191, 4])
+    );
+    assert_eq!(wide[8185], 255);
+    assert_eq!(wide[8179], 0);
+
+    let over_limit = rect_path(8180.0, 0.0, 8192.0, 4.0);
+    let mut wide_guard = vec![0x5Au8; 8192 * 4];
+    assert_eq!(
+        fill_bounded(&over_limit, Rule::NonZero, 8192, 4, &mut wide_guard),
+        None
+    );
+    assert!(wide_guard.iter().all(|&b| b == 0x5A));
+
+    let frac_over = rect_path(8180.0, 0.0, 8191.5, 4.0);
+    assert_eq!(
+        fill_bounded(&frac_over, Rule::NonZero, 8192, 4, &mut wide_guard),
+        None
+    );
+    assert!(wide_guard.iter().all(|&b| b == 0x5A));
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 8192.0, -8192.0] {
+        let mut mutated = rect_path(1.0, 1.0, 5.0, 5.0);
+        mutated.points[0].x = bad;
+        let mut buf = vec![0x5Au8; 64];
+        assert_eq!(fill_bounded(&mutated, Rule::NonZero, 8, 8, &mut buf), None);
+        assert!(buf.iter().all(|&b| b == 0x5A));
+    }
 }

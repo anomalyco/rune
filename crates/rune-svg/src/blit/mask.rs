@@ -1,17 +1,55 @@
 //! Non-recursive path coverage rasterization (`aaa` + analytic fallback + `crispEdges`),
 //! `<clipPath>` alpha masks, and `<mask>` luminance/alpha application.
 
-use crate::aaa::{self, Mask, Rule, Scratch};
+use crate::aaa::{self, MAX_AAA_COORD, Mask, Rule, Scratch};
 use crate::blit::pixmap::{Pixmap, mul255};
 use crate::compile::ClipPlan;
 use crate::compile::defs::{MaskType, Units, bbox_to_user_tf};
 use crate::compile::shapes::{concat_tf, transform_rect_aabb};
-use crate::geom::{Fill, Format, Origin, Transform};
+use crate::geom::{Fill, Format, Origin, Transform, Vector};
 use crate::limits::{CompileBudget, SvgError};
 use crate::path_stroke::PathBuf;
 
-/// Rasterizes `path` (already in layer-local device pixels) into `out` (`w * h` bytes, cleared first).
-pub(crate) fn rasterize_path_mask(
+/// Ensures a scratch coverage buffer holds at least `len` bytes without re-zeroing its existing
+/// prefix. Callers must preserve the invariant that retained bytes are already zeroed.
+#[inline]
+pub(crate) fn ensure_zeroed_mask(buf: &mut Vec<u8>, len: usize) {
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+}
+
+/// Zeroes only the `[x0, y0, x1, y1]` rectangle inside a row-major mask slice with row `stride`,
+/// clamping safely against `stride` and `mask.len()`.
+#[inline]
+pub(crate) fn clear_mask_rect(mask: &mut [u8], stride: usize, rect: [u32; 4]) {
+    if stride == 0 || mask.is_empty() || rect[3] <= rect[1] {
+        return;
+    }
+    let x0 = (rect[0] as usize).min(stride);
+    let x1 = (rect[2] as usize).min(stride);
+    if x1 <= x0 {
+        return;
+    }
+    for y in rect[1] as usize..rect[3] as usize {
+        let Some(row) = y.checked_mul(stride) else {
+            break;
+        };
+        let Some(start) = row.checked_add(x0) else {
+            break;
+        };
+        if start >= mask.len() {
+            break;
+        }
+        let end = row.saturating_add(x1).min(mask.len());
+        mask[start..end].fill(0);
+    }
+}
+
+/// Rasterizes `path` (already in layer-local device pixels) into `out` (`w * h` bytes, assumed
+/// zeroed on entry), returning the clipped dirty rectangle `[x0, y0, x1, y1]` when any region may
+/// have been written. Pixels outside the returned rectangle are left untouched.
+pub(crate) fn rasterize_path_mask_bounded(
     path: &PathBuf,
     rule: Rule,
     w: usize,
@@ -19,43 +57,58 @@ pub(crate) fn rasterize_path_mask(
     crisp_edges: bool,
     scratch: &mut Scratch,
     out: &mut [u8],
-) {
-    out.fill(0);
-    if w == 0 || h == 0 || path.verbs().is_empty() {
-        return;
+) -> Option<[u32; 4]> {
+    let needed = w.checked_mul(h)?;
+    if w == 0 || h == 0 || out.len() < needed || path.verbs().is_empty() {
+        return None;
     }
     let b = path.bounds();
-    let max_coord = b
-        .left()
-        .abs()
-        .max(b.top().abs())
-        .max(b.right().abs())
-        .max(b.bottom().abs());
-    let ir_w = b.right().ceil() - b.left().floor();
-    let ir_h = b.bottom().ceil() - b.top().floor();
-    if !crisp_edges
-        && max_coord < 30_000.0
-        && ir_w > 0.0
-        && ir_h > 0.0
-        && ir_w <= 4096.0
-        && ir_h <= 4096.0
-        && (ir_w as u64) * (ir_h as u64) <= 4096 * 4096
-    {
-        aaa::fill(path, rule, w, h, out);
-        return;
+    let x0_f = f64::from(b.left()).floor();
+    let y0_f = f64::from(b.top()).floor();
+    let x1_f = f64::from(b.right()).ceil();
+    let y1_f = f64::from(b.bottom()).ceil();
+    if !(x0_f.is_finite() && y0_f.is_finite() && x1_f.is_finite() && y1_f.is_finite()) {
+        return None;
+    }
+    let max_x = f64::from(w.min(i32::MAX as usize) as u32);
+    let max_y = f64::from(h.min(i32::MAX as usize) as u32);
+    let x0 = x0_f.clamp(0.0, max_x) as usize;
+    let y0 = y0_f.clamp(0.0, max_y) as usize;
+    let x1 = x1_f.clamp(0.0, max_x) as usize;
+    let y1 = y1_f.clamp(0.0, max_y) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
     }
 
+    if !crisp_edges
+        && x1_f - x0_f <= 4096.0
+        && y1_f - y0_f <= 4096.0
+        && [b.left(), b.top(), b.right(), b.bottom()]
+            .iter()
+            .all(|v| v.abs() <= MAX_AAA_COORD)
+        && path
+            .points()
+            .iter()
+            .all(|p| p.x.abs() <= MAX_AAA_COORD && p.y.abs() <= MAX_AAA_COORD)
+    {
+        return aaa::fill_bounded(path, rule, w, h, &mut out[..needed]);
+    }
+
+    let cw = (x1 - x0) as u32;
+    let ch = (y1 - y0) as u32;
     let style = match rule {
         Rule::NonZero => Fill::NonZero,
         Rule::EvenOdd => Fill::EvenOdd,
     };
-    Mask::from_path(path, scratch)
+    let placed = Mask::from_path(path, scratch)
         .style(style)
         .format(Format::Alpha)
         .origin(Origin::TopLeft)
-        .size(w as u32, h as u32)
+        .offset(Vector::new(-(x0 as f32), -(y0 as f32)))
+        .size(cw, ch)
         .crisp_edges(crisp_edges)
-        .render_into(out, None);
+        .render_into(&mut out[y0 * w + x0..needed], Some(w));
+    (placed.width > 0 && placed.height > 0).then_some([x0 as u32, y0 as u32, x1 as u32, y1 as u32])
 }
 
 /// Evaluates a [`ClipPlan`] (including chained `parent_clip`s and per-shape `child_clip`s)
@@ -163,7 +216,15 @@ pub(crate) fn apply_clip_plan<'a>(
                         return Err(e);
                     }
                 };
-                rasterize_path_mask(&p, sh.rule, w, h, false, scratch, &mut shape_mask);
+                let _ = rasterize_path_mask_bounded(
+                    &p,
+                    sh.rule,
+                    w,
+                    h,
+                    false,
+                    scratch,
+                    &mut shape_mask,
+                );
                 top.pending_shape_mask = Some(shape_mask);
                 match make_eval(sub_clip, EvalTarget::ChildShapeIntersect, budget) {
                     Ok(sub_frame) => frames.push(sub_frame),
@@ -172,11 +233,20 @@ pub(crate) fn apply_clip_plan<'a>(
                         return Err(e);
                     }
                 }
-            } else {
-                rasterize_path_mask(&p, sh.rule, w, h, false, scratch, &mut tmp_mask);
-                for (dst, &src) in top.level_mask.iter_mut().zip(tmp_mask.iter()) {
-                    if src > *dst {
-                        *dst = src;
+            } else if let Some([x0, y0, x1, y1]) =
+                rasterize_path_mask_bounded(&p, sh.rule, w, h, false, scratch, &mut tmp_mask)
+            {
+                let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+                for y in y0..y1 {
+                    let row = y * w;
+                    for (dst, src_slot) in top.level_mask[row + x0..row + x1]
+                        .iter_mut()
+                        .zip(&mut tmp_mask[row + x0..row + x1])
+                    {
+                        let src = std::mem::take(src_slot);
+                        if src > *dst {
+                            *dst = src;
+                        }
                     }
                 }
             }

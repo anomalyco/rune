@@ -40,13 +40,35 @@ pub fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
     let _ = fill_bounded(path, rule, w, h, out);
 }
 
+/// Maximum absolute device-pixel coordinate accepted by [`fill_bounded`].
+///
+/// `edge::fdot6_to_fixed(edge::to_fdot6(v, ACCURACY))` shifts coordinates left by
+/// `6 + ACCURACY + 10 = 18` bits into `i32`, so `|v| >= 8192` overflows 32-bit fixed point.
+pub(crate) const MAX_AAA_COORD: f32 = 8191.0;
+
 /// Covers only the clipped bounding rectangle `[x0, y0, x1, y1]` of `path` inside `out`
 /// (`w` × `h`, row-major) without clearing or touching pixels outside that rectangle.
 /// Returns `Some([x0, y0, x1, y1])` when at least one clipped pixel region was written.
 pub fn fill_bounded(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) -> Option<[u32; 4]> {
+    let needed = w.checked_mul(h)?;
+    if w == 0 || h == 0 || out.len() < needed {
+        return None;
+    }
     let b = path.bounds();
+    if ![b.left(), b.top(), b.right(), b.bottom()]
+        .iter()
+        .all(|v| v.abs() <= MAX_AAA_COORD)
+        || !path
+            .points()
+            .iter()
+            .all(|p| p.x.abs() <= MAX_AAA_COORD && p.y.abs() <= MAX_AAA_COORD)
+    {
+        return None;
+    }
     let ir = [b.left().floor() as i32, b.top().floor() as i32, b.right().ceil() as i32, b.bottom().ceil() as i32];
-    let clip = [ir[0].max(0), ir[1].max(0), ir[2].min(w as i32), ir[3].min(h as i32)];
+    let w_i32 = w.min(i32::MAX as usize) as i32;
+    let h_i32 = h.min(i32::MAX as usize) as i32;
+    let clip = [ir[0].max(0), ir[1].max(0), ir[2].min(w_i32), ir[3].min(h_i32)];
     if clip[2] <= clip[0] || clip[3] <= clip[1] {
         return None;
     }
