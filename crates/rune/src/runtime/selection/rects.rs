@@ -319,7 +319,7 @@ impl RuntimeCore {
             if multi.is_empty() {
                 return None;
             }
-            multi.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut multi, |a, b| a < b);
             multi.retain_mut(|range| {
                 let (da, db) = inp.edit.display_selection_range(range.0, range.1);
                 *range = (da, db);
