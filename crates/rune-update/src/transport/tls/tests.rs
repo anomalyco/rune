@@ -110,9 +110,9 @@ fn windows_map_io_or_tls_preserves_raw_network_errors() {
         );
     }
 
-    let wrapped_timeout = ureq::Error::Timeout(ureq::Timeout::Global).into_io();
-    let mapped_timeout = map_io_or_tls(wrapped_timeout, "TLS handshake failed");
-    assert!(matches!(mapped_timeout, ureq::Error::Timeout(_)));
+    let timed_out = io::Error::new(ErrorKind::TimedOut, "request read timeout");
+    let mapped_timeout = map_io_or_tls(timed_out, "TLS handshake failed");
+    assert!(matches!(mapped_timeout, rune_http::Error::Timeout(_)));
     assert!(!is_tls_error(&mapped_timeout));
 
     // SEC_E_INVALID_TOKEN (0x80090308), CERT_E_UNTRUSTEDROOT (0x800B0109), and generic TLS errors.

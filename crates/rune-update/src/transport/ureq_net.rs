@@ -1,11 +1,14 @@
-//! Built-in `ureq` + OS-native TLS HTTP transport (`feature = "net"` on desktop).
+//! Built-in `rune-http` + OS-native TLS HTTP transport (`feature = "net"` on desktop).
 
 #![forbid(unsafe_code)]
 
-use std::io::Read;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+use rune_http::{Client, ClientConfig, ProxyConfig, Request, Response};
+
+#[cfg(debug_assertions)]
+use super::loopback;
 use super::tls::{NativeTlsConnector, is_tls_error};
 use super::{HttpRequest, HttpResponse, Transport, TransportError};
 #[cfg(debug_assertions)]
@@ -13,51 +16,24 @@ use crate::feed::is_loopback_http;
 use crate::feed::{allowed_update_url, requires_https, resolve_asset_url};
 
 const MAX_HTTPS_REDIRECTS: usize = 5;
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const INPUT_BUFFER_SIZE: usize = 64 * 1024 + 1;
-const OUTPUT_BUFFER_SIZE: usize = 32 * 1024;
-const MAX_RESPONSE_HEADER_SIZE: usize = 64 * 1024;
+pub(super) const MAX_RESPONSE_HEADER_SIZE: usize = 64 * 1024;
 
-fn build_https_agent() -> ureq::Agent {
-    use ureq::unversioned::transport::{ConnectProxyConnector, Connector, TcpConnector};
-
-    let config = ureq::Agent::config_builder()
-        .input_buffer_size(INPUT_BUFFER_SIZE)
-        .output_buffer_size(OUTPUT_BUFFER_SIZE)
-        .max_response_header_size(MAX_RESPONSE_HEADER_SIZE)
-        .max_idle_connections(1)
-        .max_idle_connections_per_host(1)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
-        .build();
-    let chain =
-        ().chain(ConnectProxyConnector::default())
-            .chain(TcpConnector::default())
-            .chain(NativeTlsConnector);
-    ureq::Agent::with_parts(
-        config,
-        chain,
-        ureq::unversioned::resolver::DefaultResolver::default(),
-    )
+#[allow(clippy::disallowed_methods)] // `net` does not depend on `rune-core`
+pub(super) fn monotonic_now() -> Instant {
+    Instant::now()
 }
 
-#[cfg(debug_assertions)]
-fn build_loopback_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .input_buffer_size(INPUT_BUFFER_SIZE)
-        .output_buffer_size(OUTPUT_BUFFER_SIZE)
-        .max_response_header_size(MAX_RESPONSE_HEADER_SIZE)
-        .max_idle_connections(1)
-        .max_idle_connections_per_host(1)
-        .max_redirects(0)
-        .proxy(None)
-        .http_status_as_error(false)
-        .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
-        .build()
-        .into()
+fn build_https_client() -> Client {
+    let config = ClientConfig::new()
+        .max_header_bytes(MAX_RESPONSE_HEADER_SIZE)
+        .connect_timeout(Some(DEFAULT_CONNECT_TIMEOUT))
+        .header_timeout(Some(DEFAULT_HEADER_TIMEOUT))
+        .timeout(Some(DEFAULT_TIMEOUT))
+        .proxy(ProxyConfig::FromEnv);
+    Client::with_config(config).with_tls(Arc::new(NativeTlsConnector))
 }
 
 /// Resolves an HTTPS redirect `Location` (full `https://`, origin-relative `/...`, or
@@ -89,18 +65,19 @@ pub(crate) fn resolve_https_redirect(
     Ok(resolved)
 }
 
-/// Built-in `ureq` + OS-native TLS HTTP transport (`feature = "net"`).
+/// Built-in `rune-http` + OS-native TLS HTTP transport (`feature = "net"`).
 ///
 /// Uses each platform's native TLS stack and system certificate store (Schannel on Windows,
 /// `Security.framework` on macOS, runtime-`dlopen` OpenSSL on Linux/BSD) with TLS 1.2+ enforced,
-/// `max_idle_connections(1)`, `max_idle_connections_per_host(1)`, per-request
+/// environment HTTP/HTTPS proxy and `CONNECT` tunneling, `Range` / `206` support, per-request
 /// [`HttpRequest::timeout`] (separating connect/header timeouts from long streaming body reads),
-/// and a dedicated debug-only loopback agent with `.max_redirects(0)` and `.proxy(None)`.
+/// manual HTTPS-only redirect validation (up to 5 hops), and a dedicated debug-only loopback
+/// transport with single-connection HTTP/1.1 keep-alive reuse, zero redirects, and no proxy.
 pub struct UreqTransport {
     timeout: Duration,
-    https_agent: OnceLock<ureq::Agent>,
+    https_client: OnceLock<Client>,
     #[cfg(debug_assertions)]
-    loopback_agent: OnceLock<ureq::Agent>,
+    loopback_pool: OnceLock<loopback::LoopbackPool>,
 }
 
 impl Default for UreqTransport {
@@ -113,9 +90,9 @@ impl UreqTransport {
     pub fn new() -> Self {
         Self {
             timeout: DEFAULT_TIMEOUT,
-            https_agent: OnceLock::new(),
+            https_client: OnceLock::new(),
             #[cfg(debug_assertions)]
-            loopback_agent: OnceLock::new(),
+            loopback_pool: OnceLock::new(),
         }
     }
 
@@ -124,58 +101,38 @@ impl UreqTransport {
         self
     }
 
-    fn send_once(
-        agent: &ureq::Agent,
-        url: &str,
-        headers: &[(String, String)],
-        total_timeout: Duration,
-    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-        let connect_timeout = total_timeout.min(DEFAULT_CONNECT_TIMEOUT);
-        let header_timeout = total_timeout.min(DEFAULT_HEADER_TIMEOUT);
-        let mut builder = agent
-            .get(url)
-            .config()
-            .timeout_connect(Some(connect_timeout))
-            .timeout_recv_response(Some(header_timeout))
-            .timeout_global(Some(total_timeout))
-            .build();
-        for (k, v) in headers {
-            builder = builder.header(k.as_str(), v.as_str());
-        }
-        builder.call()
-    }
-
     fn execute_https(
         &self,
         url: &str,
         headers: &[(String, String)],
         total_timeout: Duration,
-    ) -> Result<ureq::http::Response<ureq::Body>, TransportError> {
-        let agent = self.https_agent.get_or_init(build_https_agent);
-        Self::send_once(agent, url, headers, total_timeout).map_err(map_ureq_err)
+    ) -> Result<Response, TransportError> {
+        let client = self.https_client.get_or_init(build_https_client);
+        let connect_timeout = total_timeout.min(DEFAULT_CONNECT_TIMEOUT);
+        let header_timeout = total_timeout.min(DEFAULT_HEADER_TIMEOUT);
+        let mut request = Request::get(url)
+            .connect_timeout(connect_timeout)
+            .header_timeout(header_timeout)
+            .timeout(total_timeout);
+        request.headers = headers.to_vec();
+        client.send(&request).map_err(map_http_err)
     }
 
-    fn into_http_response(resp: ureq::http::Response<ureq::Body>) -> HttpResponse {
-        let status = resp.status().as_u16();
-        let headers = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|val| (k.as_str().to_owned(), val.to_owned()))
-            })
-            .collect();
-        let body: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
+    fn into_http_response(resp: Response) -> HttpResponse {
+        let (status, headers, body) = resp.into_parts();
+        let mut headers = headers.into_vec();
+        for (k, _) in &mut headers {
+            k.make_ascii_lowercase();
+        }
         HttpResponse {
             status,
             headers,
-            body,
+            body: Box::new(body),
         }
     }
 }
 
-fn map_ureq_err(err: ureq::Error) -> TransportError {
+pub(super) fn map_http_err(err: rune_http::Error) -> TransportError {
     if is_tls_error(&err) {
         TransportError::Tls(err.to_string())
     } else {
@@ -183,7 +140,7 @@ fn map_ureq_err(err: ureq::Error) -> TransportError {
     }
 }
 
-fn is_redirect_status(status: u16) -> bool {
+pub(super) fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
@@ -200,18 +157,11 @@ impl Transport for UreqTransport {
 
         #[cfg(debug_assertions)]
         if is_loopback_http(&req.url) {
-            let agent = self.loopback_agent.get_or_init(build_loopback_agent);
-            let resp = Self::send_once(agent, &req.url, &req.headers, total_timeout)
-                .map_err(map_ureq_err)?;
-            let status = resp.status().as_u16();
-            if is_redirect_status(status) {
-                return Err(TransportError::RedirectRefused(format!(
-                    "refusing redirect ({status}) on loopback transport"
-                )));
-            }
-            return Ok(Self::into_http_response(resp));
+            let pool = self.loopback_pool.get_or_init(loopback::LoopbackPool::new);
+            return loopback::send(pool, &req.url, &req.headers, total_timeout);
         }
 
+        let deadline = monotonic_now().checked_add(total_timeout);
         let mut current_url = req.url.clone();
         for _ in 0..=MAX_HTTPS_REDIRECTS {
             if requires_https(&current_url) && !current_url.starts_with("https://") {
@@ -219,12 +169,24 @@ impl Transport for UreqTransport {
                     "refusing HTTPS downgrade to {current_url}"
                 )));
             }
-            let resp = self.execute_https(&current_url, &req.headers, total_timeout)?;
-            let status = resp.status().as_u16();
+            let remaining = match deadline {
+                Some(limit) => {
+                    let rem = limit.saturating_duration_since(monotonic_now());
+                    if rem.is_zero() {
+                        return Err(TransportError::Network(
+                            "HTTP timeout: request timeout".to_owned(),
+                        ));
+                    }
+                    rem
+                }
+                None => total_timeout,
+            };
+            let resp = self.execute_https(&current_url, &req.headers, remaining)?;
+            let status = resp.status();
             if !is_redirect_status(status) {
                 return Ok(Self::into_http_response(resp));
             }
-            let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+            let Some(loc) = resp.header("location") else {
                 return Err(TransportError::RedirectRefused(format!(
                     "redirect {status} missing Location header"
                 )));

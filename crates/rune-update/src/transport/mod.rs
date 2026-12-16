@@ -1,11 +1,18 @@
 //! HTTP transport abstraction, exact-size streaming [`VerifiedBodyReader`], and optional
-//! `ureq` + OS-native TLS backend (`feature = "net"` on desktop).
+//! `rune-http` + OS-native TLS backend (`feature = "net"` on desktop).
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use crate::model::{Checksum, UpdateError};
+
+#[cfg(all(
+    debug_assertions,
+    feature = "net",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod loopback;
 
 #[cfg(all(
     feature = "net",

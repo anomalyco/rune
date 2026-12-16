@@ -27,6 +27,8 @@ mod headers;
 mod message;
 mod parse;
 mod proxy;
+#[cfg(test)]
+mod proxy_tests;
 mod stream;
 mod url;
 
