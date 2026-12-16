@@ -232,9 +232,7 @@ impl RuntimeCore {
         use input::KeyOutcome::Handled;
         let physical_key = one.physical_key;
         if self.element_key(app, ev, one, layer_scope) { return Handled; }
-        one.physical_key = None;
         if self.default_button_key(app, ev, one, layer_scope) { return Handled; }
-        one.physical_key = physical_key;
         if self.playground_nav(app, ev, one) { return Handled; }
         if self.focused_input().is_some() {
             self.edit.input_click.clear_last();
@@ -261,7 +259,7 @@ impl RuntimeCore {
             return Handled;
         }
         if !ext_mod {
-            match self.focus_key(app, ev, shown, layer_scope, one) {
+            match self.focus_key(app, ev, shown, layer_scope, physical_key, one) {
                 focus::FocusKeyOutcome::Local => {
                     return if !self.commit.dirty && !one.cold().is_some_and(|c| c.non_reveal_frame_work()) {
                         input::KeyOutcome::Local
@@ -288,7 +286,7 @@ impl RuntimeCore {
             if cmd == 'c' { one.local_only = true; }
             return Handled;
         }
-        if self.try_focused_key_edit(app, ev, commands, read_only, key_platform, ext_mod, one) {
+        if one.with_physical_key(physical_key, |one| self.try_focused_key_edit(app, ev, commands, read_only, key_platform, ext_mod, one)) {
             return Handled;
         }
         if self.focused_input().is_none() && self.caret_browse_key(app, ev, one) {
@@ -686,6 +684,7 @@ impl RuntimeCore {
         app_closure: bool,
         tx: &mut Tx,
     ) -> bool {
+        let submit_key = tx.physical_key.take();
         if self.focused_input_disabled() { return false; }
         if self.kbd.focus.path().is_none() { return false; }
         let Some((access, submit, change, selection_change, animate_layout, single_line, secure, revealed_override, line_home_end_override, overrides)) =
@@ -766,11 +765,11 @@ impl RuntimeCore {
         {
             log_event!(self, "submit {}", self.kbd.focus.path().unwrap_or_default());
             tx.commit = tx.commit.animated();
-            sub(app.states(), tx);
+            tx.with_physical_key(submit_key, |tx| sub(app.states(), tx));
         } else if out.submit {
             // A field with nothing to submit passes Return to the default button, as in a sheet.
             let layer_scope = self.active_key_layer().filter(|&l| self.focus_inside_layer(l));
-            delegated_default = self.press_default_button_in(app, tx, layer_scope);
+            delegated_default = tx.with_physical_key(submit_key, |tx| self.press_default_button_in(app, tx, layer_scope));
             if !delegated_default && layer_scope.is_some() {
                 tx.commit = prev_commit;
                 return false;

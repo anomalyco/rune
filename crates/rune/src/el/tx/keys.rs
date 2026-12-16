@@ -107,14 +107,23 @@ impl Tx {
         if self.key_rtl { crate::Direction::Rtl } else { crate::Direction::Ltr }
     }
 
-    /// In a key handler, the physical key behind the logical key it's seeing: where the key
-    /// sits, whatever the keyboard layout and Shift make it type. `KeyEvent` carries the
-    /// character, which moves between layouts once Shift is held (`⌘⇧7` arrives as
-    /// `Key::Command('&')` on a US layout and `Key::Command('/')` on a German one), so a shifted
-    /// shortcut matches this instead: `tx.physical_key() == Some(PhysicalKeyCode::Digit7)`.
-    /// `None` for a key with no physical origin (`Runtime::key`, a script's `"key"` without a
-    /// `"code"`) and outside key handlers. Headless hosts and embedders can supply both with
-    /// [`Runtime::key_with`](crate::Runtime::key_with) or
+    /// In a key handler, in [`El::on_press`](crate::El::on_press) or
+    /// [`El::on_link`](crate::El::on_link) when a key activates a control or link, or in
+    /// [`El::on_submit`](crate::El::on_submit) when Return submits a text field, returns the
+    /// physical key behind the logical key: where the key sits, whatever the keyboard layout and
+    /// Shift make it type. `KeyEvent` carries the character, which moves between layouts once
+    /// Shift is held (`⌘⇧7` arrives as `Key::Command('&')` on a US layout and `Key::Command('/')`
+    /// on a German one), so a shifted shortcut matches this instead:
+    /// `tx.physical_key() == Some(PhysicalKeyCode::Digit7)`. This also distinguishes keys that
+    /// share a logical key on activation, such as `PhysicalKeyCode::Enter` and
+    /// `PhysicalKeyCode::NumpadEnter`. Returns `None` when no physical code was supplied
+    /// (`Runtime::key`, `Runtime::key_up`, or a script's `"key"` without a `"code"`), in
+    /// non-keyboard activations (pointer, touch, or accessibility presses), and in ordinary edit
+    /// or passive callbacks such as [`El::on_input_change`](crate::El::on_input_change),
+    /// [`El::on_input_selection`](crate::El::on_input_selection),
+    /// [`El::on_pressing_change`](crate::El::on_pressing_change), and
+    /// [`El::on_focus_group_move`](crate::El::on_focus_group_move). Headless hosts and embedders
+    /// can supply both with [`Runtime::key_with`](crate::Runtime::key_with) or
     /// [`Runtime::physical_key_input`](crate::Runtime::physical_key_input).
     pub fn physical_key(&self) -> Option<crate::PhysicalKeyCode> { self.physical_key }
 
@@ -192,6 +201,23 @@ impl Tx {
             }
         }
         let prev = self.input_cause.replace(cause);
+        let mut guard = Guard { tx: self, prev };
+        f(guard.tx)
+    }
+
+    /// Runs `f` with [`Tx::physical_key`] set to `key`, restoring the previous value on normal
+    /// return or unwind.
+    pub(crate) fn with_physical_key<R>(&mut self, key: Option<crate::PhysicalKeyCode>, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct Guard<'a> {
+            tx: &'a mut Tx,
+            prev: Option<crate::PhysicalKeyCode>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.tx.physical_key = self.prev;
+            }
+        }
+        let prev = std::mem::replace(&mut self.physical_key, key);
         let mut guard = Guard { tx: self, prev };
         f(guard.tx)
     }

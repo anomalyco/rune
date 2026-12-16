@@ -567,3 +567,6 @@ mod tests;
 #[cfg(test)]
 #[path = "modifier_batch_tests.rs"]
 mod modifier_batch_tests;
+#[cfg(test)]
+#[path = "physical_activation_tests.rs"]
+mod physical_activation_tests;
