@@ -14,7 +14,7 @@ const COPY_SLOTS: usize = 3;
 #[derive(Clone)]
 pub(super) struct DirectAhbEntry {
     pub(super) texture: rune_gpu::Texture,
-    pub(super) raw_image: ash::vk::Image,
+    pub(super) raw_image: rune_gpu::vk::Image,
 }
 
 pub(super) struct DirectAhbPool {
@@ -223,7 +223,7 @@ impl Importer {
         surface: usize,
         size: [u32; 2],
         format: rune_gpu::TextureFormat,
-    ) -> Result<(rune_gpu::Texture, ash::vk::Framebuffer, Option<Arc<()>>), String> {
+    ) -> Result<(rune_gpu::Texture, rune_gpu::vk::Framebuffer, Option<Arc<()>>), String> {
         let i = match self.blits.iter().position(|p| p.surface == surface) {
             Some(i) => i,
             None => {

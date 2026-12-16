@@ -1,11 +1,11 @@
 //! Shared Vulkan `VK_KHR_external_semaphore_fd` (`SYNC_FD`) wait-semaphore helpers, `poll(2)`
-//! deferral, and barrier enum-to-`ash::vk` conversions used by `linux` and `android`.
+//! deferral, and barrier enum-to-`rune_gpu::vk` conversions used by `linux` and `android`.
 
 #![allow(unsafe_code)]
 
 use crate::native_surface::dmabuf_barrier::{AccessMask, BarrierSpec, ImageLayout, PipelineStage};
 use crate::native_surface::fence::{WaitStep, poll_sync_fd};
-use ash::vk;
+use rune_gpu::vk;
 use std::os::fd::{AsRawFd, OwnedFd};
 
 fn vk_layout(layout: ImageLayout) -> vk::ImageLayout {
@@ -38,7 +38,7 @@ fn vk_access(access: AccessMask) -> vk::AccessFlags {
 
 /// Records `spec` for `(image, aspect_mask)` entries into `cmd`.
 pub(crate) fn encode_barrier_into(
-    raw: &ash::Device,
+    raw: &vk::Device,
     cmd: vk::CommandBuffer,
     spec: BarrierSpec,
     images: &[(vk::Image, vk::ImageAspectFlags)],
@@ -46,32 +46,32 @@ pub(crate) fn encode_barrier_into(
     if images.is_empty() {
         return;
     }
-    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = images
+    let barriers: Vec<vk::ImageMemoryBarrier> = images
         .iter()
-        .map(|&(image, aspect_mask)| {
-            vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk_access(spec.src_access))
-                .dst_access_mask(vk_access(spec.dst_access))
-                .old_layout(vk_layout(spec.old_layout))
-                .new_layout(vk_layout(spec.new_layout))
-                .src_queue_family_index(spec.src_queue_family)
-                .dst_queue_family_index(spec.dst_queue_family)
-                .image(image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
+        .map(|&(image, aspect_mask)| vk::ImageMemoryBarrier {
+            src_access_mask: vk_access(spec.src_access),
+            dst_access_mask: vk_access(spec.dst_access),
+            old_layout: vk_layout(spec.old_layout),
+            new_layout: vk_layout(spec.new_layout),
+            src_queue_family_index: spec.src_queue_family,
+            dst_queue_family_index: spec.dst_queue_family,
+            image,
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            ..Default::default()
         })
         .collect();
-    let mem_barrier = spec.memory_barrier.map(|m| {
-        vk::MemoryBarrier::default()
-            .src_access_mask(vk_access(m.src_access))
-            .dst_access_mask(vk_access(m.dst_access))
+    let mem_barrier = spec.memory_barrier.map(|m| vk::MemoryBarrier {
+        src_access_mask: vk_access(m.src_access),
+        dst_access_mask: vk_access(m.dst_access),
+        ..Default::default()
     });
-    let mem_barriers: &[vk::MemoryBarrier<'_>] = mem_barrier.as_slice();
+    let mem_barriers: &[vk::MemoryBarrier] = mem_barrier.as_slice();
     // SAFETY: `cmd` is recording on `raw`, and every entry in `barriers` is a live single-mip,
     // single-layer 2D `VkImage` on `raw` with a valid aspect mask.
     unsafe {
@@ -141,26 +141,23 @@ pub(crate) fn import_sync_file_semaphore(
     fd: OwnedFd,
     missing_vulkan_err: &str,
 ) -> Result<vk::Semaphore, String> {
-    let instance = device
-        .try_raw_vk_instance()
-        .ok_or_else(|| missing_vulkan_err.to_string())?;
     let raw_device = device
         .try_raw_vk_device()
         .ok_or_else(|| missing_vulkan_err.to_string())?;
     // SAFETY: creates a plain binary `VkSemaphore` with default flags on `raw_device`.
-    let semaphore =
-        unsafe { raw_device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
-            .map_err(|e| format!("create sync_file wait semaphore: {e}"))?;
-    let ext = ash::khr::external_semaphore_fd::Device::new(instance, raw_device);
+    let semaphore = unsafe { raw_device.create_semaphore(&vk::SemaphoreCreateInfo::default()) }
+        .map_err(|e| format!("create sync_file wait semaphore: {e}"))?;
     let raw_fd = fd.as_raw_fd();
-    let info = vk::ImportSemaphoreFdInfoKHR::default()
-        .semaphore(semaphore)
-        .flags(vk::SemaphoreImportFlags::TEMPORARY)
-        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
-        .fd(raw_fd);
+    let info = vk::ImportSemaphoreFdInfoKHR {
+        semaphore,
+        flags: vk::SemaphoreImportFlags::TEMPORARY,
+        handle_type: vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD,
+        fd: raw_fd,
+        ..Default::default()
+    };
     // SAFETY: `semaphore` is a fresh binary semaphore on `raw_device` and `raw_fd` is a live
     // `OwnedFd`; `VK_KHR_external_semaphore_fd` is verified enabled by the caller.
-    match unsafe { ext.import_semaphore_fd(&info) } {
+    match unsafe { raw_device.import_semaphore_fd(&info) } {
         Ok(()) => {
             // Vulkan now owns `raw_fd`; release `OwnedFd` without closing it.
             std::mem::forget(fd);
@@ -169,7 +166,7 @@ pub(crate) fn import_sync_file_semaphore(
         Err(e) => {
             drop(fd);
             // SAFETY: `semaphore` was never submitted to any queue.
-            unsafe { raw_device.destroy_semaphore(semaphore, None) };
+            unsafe { raw_device.destroy_semaphore(semaphore) };
             Err(format!("import sync_file fence semaphore: {e}"))
         }
     }
@@ -194,7 +191,7 @@ pub(crate) fn destroy_semaphores(device: &rune_gpu::Device, semaphores: Vec<vk::
     if let Some(raw_device) = device.try_raw_vk_device() {
         for sem in semaphores {
             // SAFETY: caller guarantees `sem` was either never submitted or its submission finished.
-            unsafe { raw_device.destroy_semaphore(sem, None) };
+            unsafe { raw_device.destroy_semaphore(sem) };
         }
     }
 }

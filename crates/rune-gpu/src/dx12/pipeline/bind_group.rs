@@ -19,6 +19,7 @@ use crate::types;
 pub struct Dx12BindGroupLayout {
     pub label: Option<String>,
     pub entries: Vec<types::BindGroupLayoutEntry>,
+    pub(crate) sig: Arc<[types::BindGroupLayoutEntry]>,
 }
 
 impl Dx12BindGroupLayout {
@@ -26,6 +27,7 @@ impl Dx12BindGroupLayout {
         Self {
             label: label.map(str::to_owned),
             entries: entries.to_vec(),
+            sig: Arc::from(entries),
         }
     }
 }
@@ -66,11 +68,21 @@ pub struct Dx12BindGroupDescriptor<'a> {
 }
 
 /// Dynamic buffer entry stored in exact `layout.entries` declaration order so `set_bind_group`
-/// consumes `dynamic_offsets` matching `wgpu-hal`'s interleaved uniform/storage ABI.
-#[derive(Clone, Copy, Debug)]
+/// consumes `dynamic_offsets` matching `wgpu-hal`'s interleaved uniform/storage ABI and validates
+/// alignment and buffer bounds before emitting root CBVs or offset constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DynamicBufferEntry {
-    Uniform(u64),
-    Storage,
+    Uniform {
+        base_va: u64,
+        base_offset: u64,
+        bound_size: u64,
+        buffer_size: u64,
+    },
+    Storage {
+        base_offset: u64,
+        bound_size: u64,
+        buffer_size: u64,
+    },
 }
 
 /// RAII guard ensuring temporary CPU-only staging descriptors are freed on every return path.
@@ -125,6 +137,7 @@ impl Drop for Dx12BindGroupInner {
 #[derive(Clone)]
 pub struct Dx12BindGroup {
     pub(crate) view_table: Option<DualHandle>,
+    pub(crate) layout_sig: Arc<[types::BindGroupLayoutEntry]>,
     pub(crate) dynamic_buffers: Arc<[DynamicBufferEntry]>,
     pub(crate) buffers_to_bind: Arc<[(Dx12Buffer, D3D12_RESOURCE_STATES)]>,
     pub(crate) views_to_bind: Arc<[(Dx12TextureView, D3D12_RESOURCE_STATES)]>,
@@ -155,7 +168,17 @@ fn push_buffer_descriptor(
     }
     match (ty, has_dynamic_offset) {
         (types::BufferBindingType::Uniform, true) => {
-            dynamic_buffers.push(DynamicBufferEntry::Uniform(bb.buffer.gpu_va + bb.offset));
+            if bb.offset % u64::from(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0 {
+                return Err(Dx12Error::InvalidArgument(
+                    "dynamic uniform buffer base offset must be 256-byte aligned".into(),
+                ));
+            }
+            dynamic_buffers.push(DynamicBufferEntry::Uniform {
+                base_va: bb.buffer.gpu_va + bb.offset,
+                base_offset: bb.offset,
+                bound_size: raw_size,
+                buffer_size: bb.buffer.size(),
+            });
             buffers_to_bind.push((bb.buffer.clone(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
         }
         (types::BufferBindingType::Uniform, false) => {
@@ -172,7 +195,11 @@ fn push_buffer_descriptor(
         }
         (types::BufferBindingType::Storage { read_only: true }, dyn_off) => {
             if dyn_off {
-                dynamic_buffers.push(DynamicBufferEntry::Storage);
+                dynamic_buffers.push(DynamicBufferEntry::Storage {
+                    base_offset: bb.offset,
+                    bound_size: raw_size,
+                    buffer_size: bb.buffer.size(),
+                });
             }
             let raw = temp.alloc(device)?;
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -199,7 +226,11 @@ fn push_buffer_descriptor(
         }
         (types::BufferBindingType::Storage { read_only: false }, dyn_off) => {
             if dyn_off {
-                dynamic_buffers.push(DynamicBufferEntry::Storage);
+                dynamic_buffers.push(DynamicBufferEntry::Storage {
+                    base_offset: bb.offset,
+                    bound_size: raw_size,
+                    buffer_size: bb.buffer.size(),
+                });
             }
             let raw = temp.alloc(device)?;
             let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -226,6 +257,11 @@ fn push_buffer_descriptor(
 }
 
 impl Dx12BindGroup {
+    #[inline]
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self._inner).addr()
+    }
+
     pub(crate) fn new(
         device: &ID3D12Device,
         heaps: &Arc<DescriptorHeaps>,
@@ -439,6 +475,7 @@ impl Dx12BindGroup {
 
         Ok(Self {
             view_table,
+            layout_sig: Arc::clone(&desc.layout.sig),
             dynamic_buffers: dynamic_buffers.into(),
             buffers_to_bind: buffers_to_bind.into(),
             views_to_bind: views_to_bind.into(),

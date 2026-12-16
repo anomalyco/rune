@@ -57,6 +57,8 @@ mod splice_tests;
 #[cfg(test)]
 mod tests;
 mod types;
+#[cfg(test)]
+mod waiting_flow_tests;
 
 use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, lookup_edit_hint, next_line_start, with_isolates};
 #[cfg(test)]

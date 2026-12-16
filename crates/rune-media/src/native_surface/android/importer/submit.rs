@@ -89,7 +89,7 @@ impl Importer {
         batch: bool,
         source: Arc<CachedBlitSource>,
         src_lease: Option<Arc<()>>,
-        wait_sem: Option<ash::vk::Semaphore>,
+        wait_sem: Option<rune_gpu::vk::Semaphore>,
     ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
         let (target_tex, framebuffer, lease) =
             match self.acquire_blit_target(surface, frame.validated.size, source.key.target_format)

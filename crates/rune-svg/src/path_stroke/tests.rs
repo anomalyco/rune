@@ -1,7 +1,7 @@
 
 #![allow(clippy::excessive_precision)]
 
-use zeno::{Cap, Join, Point, Transform};
+use crate::geom::{Cap, Join, Point, Transform};
 
 use super::conic::AutoConicToQuads;
 use super::dash::{DashScratch, EmitDashResult, emit_dashed, measure_contours};

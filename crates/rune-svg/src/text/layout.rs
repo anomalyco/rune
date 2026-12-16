@@ -1,6 +1,6 @@
 //! SVG `<text>`, `<tspan>`, `<tref>`, and `<foreignObject>` plain-text layout & outline emission.
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::compile::defs::DefsTable;
 use crate::compile::style::{DominantBaseline, InheritedStyle, TextAnchor};

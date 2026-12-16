@@ -114,7 +114,7 @@ impl SyncCounter {
                 Some(Self { counter, state: SyncRequestState::Idle })
             }
             Err(err) => {
-                log::warn!("failed to set _NET_WM_SYNC_REQUEST_COUNTER: {err}");
+                crate::diag_log!(warn, "failed to set _NET_WM_SYNC_REQUEST_COUNTER: {err}");
                 if let Ok(c) = xcb.sync_destroy_counter(counter) {
                     c.ignore_error();
                 }

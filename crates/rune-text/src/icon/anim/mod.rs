@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
 use rune_motion::{AnimPlayback, AnimRate, PlaybackClock};
-use zeno::Point;
+use rune_svg::Point;
 
 use super::Facing;
 use super::dynamic::{IconCacheKey, IconData};

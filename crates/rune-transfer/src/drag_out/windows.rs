@@ -20,20 +20,42 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, atomic::{AtomicU8, AtomicUsize, Ordering}};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering},
+};
 
-use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, S_OK};
+use rune_core::com::ole::IDataObject;
+use rune_core::com::{
+    ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, co_create,
+    iunknown_vtbl_for_slot,
+};
+use windows_sys::Win32::Foundation::{
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, TRUE,
+};
 #[cfg(feature = "png")]
-use windows::Win32::Foundation::{POINT, SIZE};
-#[cfg(feature = "png")]
-use windows::Win32::Graphics::Gdi::HBITMAP;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize};
-use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{CLSID_DragDropHelper, DSH_ALLOWDROPDESCRIPTIONTEXT, IDragSourceHelper, IDragSourceHelper2, ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent, ILRemoveLastID, SHCreateDataObject, SHDRAGIMAGE};
-use windows::core::{BOOL, HRESULT, Interface, PCWSTR, implement};
+use windows_sys::Win32::Foundation::{POINT, SIZE};
+use windows_sys::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+};
+use windows_sys::Win32::System::Ole::{
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+    DROPEFFECT_NONE, DoDragDrop, OleInitialize, OleUninitialize,
+};
+use windows_sys::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows_sys::Win32::UI::Shell::{
+    DSH_ALLOWDROPDESCRIPTIONTEXT, ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent,
+    ILRemoveLastID, SHDRAGIMAGE,
+};
+use windows_sys::core::BOOL;
 
+use super::ole_com::{
+    CLSID_DRAG_DROP_HELPER, IDragSourceHelper, IDragSourceHelper2, IDropSource, IDropSourceVtbl,
+    create_shell_data_object, ffi_guard_hr,
+};
 use super::{DragImage, DragItem, DragOperation, DragOutStart, DragOutcome, path_text};
 
 type Done = Box<dyn FnOnce(DragOutcome)>;
@@ -61,6 +83,28 @@ struct DragGuard;
 impl Drop for DragGuard {
     fn drop(&mut self) {
         DRAGGING.with(|d| d.set(false));
+    }
+}
+
+/// Scoped guard balancing a successful `OleInitialize` (`S_OK` or `S_FALSE`) with
+/// `OleUninitialize` on drop, after all COM pointers created inside the scope are released.
+struct OleGuard;
+
+impl OleGuard {
+    /// Initializes OLE STA on the current thread; returns `None` if initialization fails
+    /// (for example `RPC_E_CHANGED_MODE` on an MTA thread).
+    unsafe fn init() -> Option<Self> {
+        // SAFETY: `OleInitialize(NULL)` initializes or increments the OLE STA refcount on the
+        // calling thread; both `S_OK` and `S_FALSE` require a balancing `OleUninitialize`.
+        let hr = HResult(unsafe { OleInitialize(ptr::null()) });
+        (hr == HResult::S_OK || hr == HResult::S_FALSE).then_some(Self)
+    }
+}
+
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        // SAFETY: Balances the successful `OleInitialize` call in `OleGuard::init`.
+        unsafe { OleUninitialize() };
     }
 }
 
@@ -130,32 +174,53 @@ fn run(hwnd: usize, id: usize) {
 
 fn session(p: &Pending) -> Option<DragOutcome> {
     let item = &p.start.item;
-    // SAFETY: the UI thread is OLE's apartment (the drop target made it one; again is a no-op).
-    // Every object made here is released when it drops; media handed to `SetData` with
-    // `fRelease` belong to the data object.
+    // SAFETY: `_ole` ensures the UI thread is an OLE STA apartment before any COM/OLE call and
+    // drops last (after `source`, `data`, and `helper`) so `OleUninitialize` runs after every
+    // `ComPtr` is released. Media handed to `SetData` with `fRelease = TRUE` belong to `data`.
     unsafe {
-        OleInitialize(None).ok();
+        let _ole = OleGuard::init()?;
         let data = populate_data_object(item)?;
-        if let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) {
+        if let Ok(helper) =
+            co_create::<IDragSourceHelper>(&CLSID_DRAG_DROP_HELPER, CLSCTX_INPROC_SERVER)
+        {
             // Allow drop targets' CFSTR_DROPDESCRIPTION labels ("Copy to …", "Move to …") to
             // render beneath the drag image, including when initialized from a custom bitmap.
             if let Ok(helper2) = helper.cast::<IDragSourceHelper2>() {
-                helper2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32).ok();
+                let _ = (helper2.vtbl().SetFlags)(
+                    helper2.as_raw(),
+                    DSH_ALLOWDROPDESCRIPTIONTEXT as u32,
+                );
             }
             let picture = p.picture.as_ref().and_then(|pic| drag_image(pic, &p.start, p.scale));
             match picture {
-                Some(shdi) => if helper.InitializeFromBitmap(&shdi, &data).is_err() { windows_sys::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage.0); },
+                Some(shdi) => {
+                    let hr = (helper.vtbl().InitializeFromBitmap)(
+                        helper.as_raw(),
+                        &shdi,
+                        data.as_raw(),
+                    );
+                    if hr.is_err() {
+                        windows_sys::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage);
+                    }
+                }
                 // The shell's own picture of the files, under the pointer.
-                None if !item.paths().is_empty() => { helper.InitializeFromWindow(None, None, &data).ok(); }
+                None if !item.paths().is_empty() => {
+                    let _ = (helper.vtbl().InitializeFromWindow)(
+                        helper.as_raw(),
+                        ptr::null_mut(),
+                        ptr::null(),
+                        data.as_raw(),
+                    );
+                }
                 None => {}
             }
         }
         let within_app = item.drops_within_app();
         if !within_app { (p.set_drop_target_muted)(true); }
         let end = Arc::new(AtomicU8::new(SourceEnd::None as u8));
-        let source: IDropSource = Source { end: Arc::clone(&end) }.into();
+        let source = DropSourceCom::create(Arc::clone(&end));
         let mut effect = DROPEFFECT_NONE;
-        let result = DoDragDrop(&data, &source, effects(item), &mut effect);
+        let result = HResult(DoDragDrop(data.as_raw(), source.as_raw(), effects(item), &mut effect));
         if !within_app { (p.set_drop_target_muted)(false); }
         Some(outcome(result, effect, SourceEnd::from_raw(end.load(Ordering::Acquire))))
     }
@@ -172,7 +237,7 @@ use crate::clipboard::windows::formats::{
 ///
 /// # Safety
 /// The caller must have initialized COM/OLE on the current thread and pass a live `IDataObject`.
-unsafe fn write_url_formats(data: &IDataObject, url: &str) -> bool {
+unsafe fn write_url_formats(data: &ComPtr<IDataObject>, url: &str) -> bool {
     use crate::clipboard::windows::{WinClipboardTarget, encode_drag_url};
 
     let mut wrote = false;
@@ -206,7 +271,7 @@ unsafe fn write_url_formats(data: &IDataObject, url: &str) -> bool {
 /// The caller must have initialized COM/OLE on the current thread (for example via
 /// `OleInitialize`) before calling this function.
 #[doc(hidden)]
-pub unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
+pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject>> {
     use crate::clipboard::windows::{
         WinClipboardTarget, WinFormatKind, encode_drag_mime, encode_utf16_nul, mime_to_win_format,
     };
@@ -225,7 +290,7 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
         }
         let mut has_text = false;
         if let Some(text) = item.plain_text() {
-            set(&data, CF_UNICODETEXT.0, hglobal(&encode_utf16_nul(text))?);
+            set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(text))?);
             has_text = true;
         }
         let mut has_url = false;
@@ -253,7 +318,7 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
                 continue;
             };
             let fmt = match encoded.target {
-                WinClipboardTarget::UnicodeText => CF_UNICODETEXT.0,
+                WinClipboardTarget::UnicodeText => CF_UNICODETEXT,
                 WinClipboardTarget::HtmlFormat => {
                     let id = html_format();
                     if id == 0 { continue; }
@@ -297,9 +362,9 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
         }
         if !has_text {
             if let Some(first) = item.paths().first() {
-                set(&data, CF_UNICODETEXT.0, hglobal(&encode_utf16_nul(&native(first)))?);
+                set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(&native(first)))?);
             } else if let Some(url) = &fallback_url {
-                set(&data, CF_UNICODETEXT.0, hglobal(&encode_utf16_nul(url))?);
+                set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(url))?);
             }
         }
         if !item.promises().is_empty() {
@@ -311,22 +376,26 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
 
 /// The shell's data object for the files (their folder's items, when they share one), else an
 /// empty one; the shell's takes any format `SetData` gives it, which the drag image needs.
-unsafe fn data_object(item: &DragItem) -> Option<IDataObject> {
+unsafe fn data_object(item: &DragItem) -> Option<ComPtr<IDataObject>> {
     // SAFETY: each ID list made here is freed before returning; the data object copies them.
     unsafe {
-        let full: Vec<*mut ITEMIDLIST> = item.paths().iter().map(|f| ILCreateFromPathW(PCWSTR(wide(&native(f)).as_ptr()))).collect();
+        let full: Vec<*mut ITEMIDLIST> =
+            item.paths().iter().map(|f| ILCreateFromPathW(wide(&native(f)).as_ptr())).collect();
         let shell = if !full.is_empty() && full.iter().all(|p| !p.is_null()) {
             let parent = ILClone(full[0]);
-            let ok = !parent.is_null() && ILRemoveLastID(Some(parent)).as_bool() && full.iter().all(|&f| ILIsParent(parent, f, true).as_bool());
-            let children: Vec<*const ITEMIDLIST> = full.iter().map(|&f| ILFindLastID(f) as *const _).collect();
-            let data = ok.then(|| SHCreateDataObject::<_, IDataObject>(Some(parent), Some(&children), None).ok()).flatten();
-            if !parent.is_null() { ILFree(Some(parent)); }
+            let ok = !parent.is_null()
+                && ILRemoveLastID(parent) != 0
+                && full.iter().all(|&f| ILIsParent(parent, f, TRUE) != 0);
+            let children: Vec<*const ITEMIDLIST> =
+                full.iter().map(|&f| ILFindLastID(f).cast_const()).collect();
+            let data = ok.then(|| create_shell_data_object(parent, &children)).flatten();
+            if !parent.is_null() { ILFree(parent); }
             data
         } else { None };
-        for f in full.into_iter().filter(|p| !p.is_null()) { ILFree(Some(f)); }
+        for f in full.into_iter().filter(|p| !p.is_null()) { ILFree(f); }
         if let Some(data) = shell { return Some(data); }
-        let data = SHCreateDataObject::<_, IDataObject>(None, None, None).ok()?;
-        if !item.paths().is_empty() { set(&data, CF_HDROP.0, drop_files(item)?); }
+        let data = create_shell_data_object(ptr::null(), &[])?;
+        if !item.paths().is_empty() { set(&data, CF_HDROP, drop_files(item)?); }
         Some(data)
     }
 }
@@ -359,25 +428,34 @@ pub(super) fn hglobal(bytes: &[u8]) -> Option<HGLOBAL> {
             return None;
         }
         if !bytes.is_empty() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast(), bytes.len());
+            ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast(), bytes.len());
         }
         GlobalUnlock(h);
-        Some(HGLOBAL(h))
+        Some(h)
     }
 }
 
 /// Hands `medium` to `data` as `format`; the data object owns it on success, otherwise it is
 /// freed here so a refused format does not leak.
-unsafe fn set(data: &IDataObject, format: u16, medium: HGLOBAL) {
-    let format = FORMATETC { cfFormat: format, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-    let stg = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: medium }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
+unsafe fn set(data: &ComPtr<IDataObject>, format: u16, medium: HGLOBAL) {
+    let format = FORMATETC {
+        cfFormat: format,
+        ptd: ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL as u32,
+    };
+    let stg = STGMEDIUM {
+        tymed: TYMED_HGLOBAL as u32,
+        u: STGMEDIUM_0 { hGlobal: medium },
+        pUnkForRelease: ptr::null_mut(),
+    };
     // SAFETY: a valid format and an HGLOBAL medium the call takes ownership of on success.
-    if unsafe { data.SetData(&format, &stg, true) }.is_err() {
+    if unsafe { (data.vtbl().SetData)(data.as_raw(), &format, &stg, TRUE) }.is_err() {
         // SAFETY: `SetData` failed, so ownership of `medium` remained with the caller.
-        unsafe { windows_sys::Win32::Foundation::GlobalFree(medium.0); }
+        unsafe { windows_sys::Win32::Foundation::GlobalFree(medium); }
     }
 }
-
 
 /// The picture as the drag image manager takes it: a top-down 32-bit DIB of premultiplied BGRA,
 /// with where the pointer sits in it.
@@ -394,9 +472,9 @@ fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<S
     // SAFETY: a plain C struct, all zeroes valid.
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
-    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut bits: *mut c_void = ptr::null_mut();
     // SAFETY: a DIB section of w x h 32-bit pixels, which `bits` then points into.
-    let bitmap = unsafe { CreateDIBSection(std::ptr::null_mut(), &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0) };
+    let bitmap = unsafe { CreateDIBSection(ptr::null_mut(), &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0) };
     if bitmap.is_null() || bits.is_null() { return None; }
     // SAFETY: the section holds exactly w * h * 4 bytes.
     let out = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize) };
@@ -405,7 +483,7 @@ fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<S
         let pre = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
         o.copy_from_slice(&[pre(p[2]), pre(p[1]), pre(p[0]), p[3]]);
     }
-    Some(SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: h }, ptOffset: offset, hbmpDragImage: HBITMAP(bitmap), crColorKey: windows::Win32::Foundation::COLORREF(0xFFFF_FFFF) })
+    Some(SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: h }, ptOffset: offset, hbmpDragImage: bitmap, crColorKey: 0xFFFF_FFFF })
 }
 
 #[cfg(not(feature = "png"))]
@@ -420,7 +498,7 @@ fn effects(item: &DragItem) -> DROPEFFECT {
         .into_iter().filter(|&(op, _)| item.offers(op)).fold(DROPEFFECT_NONE, |m, (_, e)| m | e)
 }
 
-/// How [`Source::QueryContinueDrag`] told OLE to end the drag loop.
+/// How [`DropSourceCom::query_continue_drag`] told OLE to end the drag loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum SourceEnd {
@@ -443,13 +521,13 @@ impl SourceEnd {
     }
 }
 
-fn outcome(result: HRESULT, effect: DROPEFFECT, end: SourceEnd) -> DragOutcome {
-    if result == DRAGDROP_S_DROP {
-        if effect.0 & DROPEFFECT_COPY.0 != 0 { DragOutcome::Copied }
-        else if effect.0 & DROPEFFECT_MOVE.0 != 0 { DragOutcome::Moved }
-        else if effect.0 & DROPEFFECT_LINK.0 != 0 { DragOutcome::Linked }
+fn outcome(result: HResult, effect: DROPEFFECT, end: SourceEnd) -> DragOutcome {
+    if result == HResult(DRAGDROP_S_DROP) {
+        if effect & DROPEFFECT_COPY != 0 { DragOutcome::Copied }
+        else if effect & DROPEFFECT_MOVE != 0 { DragOutcome::Moved }
+        else if effect & DROPEFFECT_LINK != 0 { DragOutcome::Linked }
         else { DragOutcome::NotAccepted }
-    } else if result == DRAGDROP_S_CANCEL {
+    } else if result == HResult(DRAGDROP_S_CANCEL) {
         match end {
             SourceEnd::Escaped => DragOutcome::Escaped,
             SourceEnd::Released => DragOutcome::NotAccepted,
@@ -466,25 +544,76 @@ pub(super) fn wide(s: &str) -> Vec<u16> { rune_core::text::encode_wide_nul(s) }
 fn native(path: &std::path::Path) -> String { path_text(path).replace('/', "\\") }
 
 /// Ends the drag when the left button comes up, cancels it on Escape; the system's cursors.
-#[implement(IDropSource)]
-struct Source {
+#[repr(C)]
+struct DropSourceCom {
+    vtbl: *const IDropSourceVtbl,
+    refs: AtomicU32,
     end: Arc<AtomicU8>,
 }
 
-impl IDropSource_Impl for Source_Impl {
-    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        if escape.as_bool() {
-            self.end.store(SourceEnd::Escaped as u8, Ordering::Release);
-            return DRAGDROP_S_CANCEL;
-        }
-        if keys.0 & MK_LBUTTON.0 == 0 {
-            self.end.store(SourceEnd::Released as u8, Ordering::Release);
-            return DRAGDROP_S_DROP;
-        }
-        S_OK
+const _: () = {
+    assert!(std::mem::offset_of!(DropSourceCom, vtbl) == 0);
+};
+
+// SAFETY: `DropSourceCom` is `#[repr(C)]` with its single `IDropSourceVtbl` pointer at slot 0,
+// allocated via `Box::into_raw` with initial refcount 1.
+unsafe impl ComServer for DropSourceCom {
+    fn ref_count(&self) -> &AtomicU32 {
+        &self.refs
     }
 
-    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT { DRAGDROP_S_USEDEFAULTCURSORS }
+    unsafe fn query_interface(this: *mut Self, iid: &Guid) -> Option<*mut c_void> {
+        if *iid == IDropSource::IID { Some(this.cast::<c_void>()) } else { None }
+    }
+}
+
+impl DropSourceCom {
+    const VTBL: IDropSourceVtbl = IDropSourceVtbl {
+        base: iunknown_vtbl_for_slot::<Self, 0>(),
+        QueryContinueDrag: Self::query_continue_drag,
+        GiveFeedback: Self::give_feedback,
+    };
+
+    fn create(end: Arc<AtomicU8>) -> ComPtr<IDropSource> {
+        let raw = Box::into_raw(Box::new(Self {
+            vtbl: &Self::VTBL,
+            refs: AtomicU32::new(1),
+            end,
+        }))
+        .cast::<c_void>();
+        // SAFETY: `raw` is a non-null `DropSourceCom` with `IDropSourceVtbl` at offset 0 and refcount 1.
+        unsafe { ComPtr::from_raw(raw).unwrap_unchecked() }
+    }
+
+    unsafe extern "system" fn query_continue_drag(
+        this: *mut c_void,
+        escape: BOOL,
+        keys: MODIFIERKEYS_FLAGS,
+    ) -> HResult {
+        if this.is_null() {
+            return HResult::E_POINTER;
+        }
+        ffi_guard_hr(HResult::E_UNEXPECTED, || {
+            // SAFETY: `this` is slot 0 of a live `DropSourceCom`.
+            let base = unsafe { &*base_from_slot::<Self, 0>(this) };
+            if escape != 0 {
+                base.end.store(SourceEnd::Escaped as u8, Ordering::Release);
+                return HResult(DRAGDROP_S_CANCEL);
+            }
+            if keys & MK_LBUTTON == 0 {
+                base.end.store(SourceEnd::Released as u8, Ordering::Release);
+                return HResult(DRAGDROP_S_DROP);
+            }
+            HResult::S_OK
+        })
+    }
+
+    unsafe extern "system" fn give_feedback(this: *mut c_void, _effect: DROPEFFECT) -> HResult {
+        if this.is_null() {
+            return HResult::E_POINTER;
+        }
+        HResult(DRAGDROP_S_USEDEFAULTCURSORS)
+    }
 }
 
 #[cfg(test)]

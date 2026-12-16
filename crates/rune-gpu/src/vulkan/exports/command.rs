@@ -8,7 +8,7 @@ use core::ops::{Range, RangeBounds};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use super::super::vk_ffi as vk;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
@@ -92,7 +92,7 @@ impl CommandEncoder {
     /// Any handles used inside `f` must belong to this device and stay alive until GPU completion.
     pub unsafe fn with_raw_vk_cmd<R>(
         &mut self,
-        f: impl FnOnce(&ash::Device, vk::CommandBuffer) -> R,
+        f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
     ) -> Option<R> {
         if self.active_pass.load(Ordering::Acquire) {
             self.hub.report_validation(

@@ -188,13 +188,11 @@ rune-theme-opencode = { path = "themes/opencode" }
 block2 = "0.6"
 brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25", features = ["derive", "min_const_generics"] }
-half = "2"
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
-jpeg-decoder = { version = "0.3", default-features = false }
 js-sys = "0.3"
 libc = "0.2.191"
-miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false }
 objc2-core-foundation = { version = "0.3", default-features = false }
@@ -217,7 +215,6 @@ web-sys = "0.3"
 windows = "0.62"
 windows-core = "0.62"
 windows-sys = "0.61"
-zeno = "0.3.3"
 zeroize = "1.8"
 
 # Full debug info for the workspace crates made a single `rune` test build use 18-23 GB of RAM;
@@ -355,8 +352,6 @@ opt-level = 3
 [profile.release.package.rune-taffy]
 opt-level = 3
 [profile.release.package.rune-svg]
-opt-level = 3
-[profile.release.package.zeno]
 opt-level = 3
 
 # Benchmarks and perf numbers. Same codegen as release, keeping symbols for profiling and

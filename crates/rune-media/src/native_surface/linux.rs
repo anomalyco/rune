@@ -43,8 +43,8 @@ pub use dmabuf_format::{
 };
 
 const _: () = {
-    assert!(dmabuf_barrier::VK_QUEUE_FAMILY_EXTERNAL == ash::vk::QUEUE_FAMILY_EXTERNAL);
-    assert!(dmabuf_barrier::VK_QUEUE_FAMILY_FOREIGN_EXT == ash::vk::QUEUE_FAMILY_FOREIGN_EXT);
+    assert!(dmabuf_barrier::VK_QUEUE_FAMILY_EXTERNAL == rune_gpu::vk::QUEUE_FAMILY_EXTERNAL);
+    assert!(dmabuf_barrier::VK_QUEUE_FAMILY_FOREIGN_EXT == rune_gpu::vk::QUEUE_FAMILY_FOREIGN_EXT);
 };
 
 /// Where one memory plane of a dmabuf lies in its file, in bytes.
@@ -160,12 +160,12 @@ type CopyEntry = (rune_gpu::Device, [rune_gpu::Texture; 2], Option<Arc<()>>);
 struct DirectSampleState {
     device: rune_gpu::Device,
     textures: [rune_gpu::Texture; 2],
-    raw_image: ash::vk::Image,
+    raw_image: rune_gpu::vk::Image,
     aspects: BarrierAspects,
     external_queue_family: ExternalQueueFamily,
     queue_family_index: u32,
     lease: Option<Arc<()>>,
-    wait_sem: Option<ash::vk::Semaphore>,
+    wait_sem: Option<rune_gpu::vk::Semaphore>,
     sampled: bool,
 }
 
@@ -442,8 +442,8 @@ pub(crate) fn prepare_direct_submit<'a>(
     queue: &rune_gpu::Queue,
     dmabufs: impl IntoIterator<Item = &'a Dmabuf>,
 ) -> (Option<DirectBarriers>, Option<acquire::WaitSemGuard>) {
-    let mut raw_images: Vec<(ash::vk::Image, BarrierAspects)> = Vec::new();
-    let mut wait_sems: Vec<ash::vk::Semaphore> = Vec::new();
+    let mut raw_images: Vec<(rune_gpu::vk::Image, BarrierAspects)> = Vec::new();
+    let mut wait_sems: Vec<rune_gpu::vk::Semaphore> = Vec::new();
     let mut barrier_params: Option<(ExternalQueueFamily, u32)> = None;
 
     for dmabuf in dmabufs {

@@ -680,26 +680,6 @@ pub(super) fn take_lay_out_text_calls() -> usize {
     LAY_OUT_TEXT_CALLS.with(|c| c.replace(0))
 }
 
-fn elide_custom_layout(
-    text: &TextSystem,
-    spec: &TextSpec,
-    content: &str,
-    w: f32,
-    scale: f32,
-    mut custom: Rc<crate::text::CustomTextLayout>,
-) -> (Rc<crate::text::CustomTextLayout>, Option<text_layout::Elision>) {
-    let mut elided = None;
-    let max_w = w * custom.scale;
-    if spec.truncate && super::text_layout::custom_first_line_width(&custom) > max_w + 0.5 {
-        if let Some((cut, e)) = super::text_layout::truncated_custom(text, spec, content, scale, max_w) {
-            (custom, elided) = (cut, Some(e));
-        }
-    } else if let Some((cut, e)) = super::text_layout::clamped_custom(text, spec, content, w, scale, &custom) {
-        (custom, elided) = (cut, Some(e));
-    }
-    (custom, elided)
-}
-
 fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32, live: bool) {
     #[cfg(test)]
     LAY_OUT_TEXT_CALLS.with(|c| c.set(c.get() + 1));
@@ -771,7 +751,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             }
             if let Some(TextLayout::Custom(custom)) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
                 let content = spec.display_str(n.input.as_deref());
-                let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
+                let (custom, elided) = super::text_layout::elide_custom_layout(text, spec, content, w, scale, custom);
                 return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
             }
         }
@@ -805,12 +785,15 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             TextLayout::Single(l) => l,
             TextLayout::Custom(custom) => {
                 let content = spec.display_str(n.input.as_deref());
-                let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
+                let (custom, elided) = super::text_layout::elide_custom_layout(text, spec, content, w, scale, custom);
                 return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
             }
             other @ TextLayout::Columns(_) => return finish_text_layout(n, Some(other), None, text.text_epoch()),
             TextLayout::Paragraphs(mut p) => {
                 text.prepare_highlights(&mut p, &spec.cold.highlights);
+                if let Some(inp) = n.input.as_deref() && !inp.edit.is_secure() {
+                    text.prepare_byte(&mut p, super::text_layout::caret_index(&inp.edit, spec.display_str(Some(inp))));
+                }
                 return finish_text_layout(n, Some(TextLayout::Paragraphs(p)), None, text.text_epoch());
             }
         }

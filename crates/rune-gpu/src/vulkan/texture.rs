@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use crate::types::{
     Extent3d, Label, Origin3d, TexelCopyTextureInfo, TextureAspect, TextureDimension,
@@ -139,20 +139,22 @@ impl VulkanTexture {
         });
         let level_count = desc.mip_level_count.unwrap_or(self.inner.mip_level_count.saturating_sub(desc.base_mip_level)).max(1);
         let layer_count = desc.array_layer_count.unwrap_or(self.inner.array_layer_count.saturating_sub(desc.base_array_layer)).max(1);
-        let info = vk::ImageViewCreateInfo::default()
-            .image(self.inner.raw)
-            .view_type(super::texture_view_dim_to_vk(dim))
-            .format(super::texture_format_to_vk(format))
-            .components(self.inner.view_components)
-            .subresource_range(vk::ImageSubresourceRange {
+        let info = vk::ImageViewCreateInfo {
+            image: self.inner.raw,
+            view_type: super::texture_view_dim_to_vk(dim),
+            format: super::texture_format_to_vk(format),
+            components: self.inner.view_components,
+            subresource_range: vk::ImageSubresourceRange {
                 aspect_mask: super::texture_aspect_flags(format, desc.aspect),
                 base_mip_level: desc.base_mip_level,
                 level_count,
                 base_array_layer: desc.base_array_layer,
                 layer_count,
-            });
+            },
+            ..Default::default()
+        };
         // SAFETY: `self.inner.raw` is kept alive by the view's `Arc`.
-        let raw = unsafe { self.inner.shared.raw.create_image_view(&info, None) }
+        let raw = unsafe { self.inner.shared.raw.create_image_view(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateImageView", e))?;
         Ok(VulkanTextureView {
             inner: Arc::new(VulkanTextureViewInner {

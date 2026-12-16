@@ -125,7 +125,7 @@ fn main() {
         let first = args.get(1).map(String::as_str);
         if !matches!(
             first,
-            Some("--version" | "--stage-warm" | "--grandchild-sleep")
+            Some("--version" | "--stage-warm" | "--grandchild-sleep" | "--hold-file")
         ) {
             let probe_stamp_app = stamp.app.clone();
             let probe_stamp_ver = stamp.version.clone();
@@ -200,6 +200,30 @@ fn main() {
             .get(2)
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(500);
+        std::thread::sleep(Duration::from_millis(ms));
+        std::process::exit(0);
+    }
+
+    #[cfg(windows)]
+    if args.get(1).map(String::as_str) == Some("--hold-file") {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let Some(target) = args.get(2) else {
+            std::process::exit(2);
+        };
+        let Some(marker) = args.get(3) else {
+            std::process::exit(2);
+        };
+        let ms = args
+            .get(4)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(10_000);
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(target)
+            .expect("open target with share_mode(0)");
+        std::fs::write(marker, format!("{}", std::process::id())).ok();
         std::thread::sleep(Duration::from_millis(ms));
         std::process::exit(0);
     }

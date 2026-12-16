@@ -905,7 +905,7 @@ fn wgsl_generated_constants_match_naga_ir() {
 }
 
 /// Bit-exact Rust mirror of `unpack_f16` / `unpack_f16x2` in `clip.wgsl` and `video.wgsl`, checked against
-/// `half::f16::to_f32` across all 65,536 binary16 bit patterns (zeros, subnormals, normals,
+/// `rune_paint::f16_bits_to_f32` across all 65,536 binary16 bit patterns (zeros, subnormals, normals,
 /// infinities, and quiet/signaling NaNs).
 #[test]
 fn unpack_f16x2_matches_half_for_all_65536_inputs() {
@@ -925,7 +925,7 @@ fn unpack_f16x2_matches_half_for_all_65536_inputs() {
         let hi = lo.wrapping_mul(257).wrapping_add(0x5A3Cu16);
         let [got_lo, got_hi] = unpack_f16x2(u32::from(lo) | (u32::from(hi) << 16));
         for (bits, got) in [(lo, got_lo), (hi, got_hi)] {
-            let want = half::f16::from_bits(bits).to_f32();
+            let want = rune_paint::f16_bits_to_f32(bits);
             assert_eq!(got.to_bits(), want.to_bits(), "mismatch for f16 0x{bits:04x}");
         }
     }

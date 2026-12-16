@@ -24,14 +24,15 @@ pub(super) fn split_run(
     let r = &paragraphs[k];
     let (r_start, r_end, r_y, mut line_offset) = r.resolved_coords(sh);
     let (n, h) = (r.lines as usize, lazy.ascii.height);
-    let pick = |y: f32| ((f64::from(y) - f64::from(r_y)) / f64::from(h)).floor().clamp(0.0, n as f64) as usize;
+    let base_y = f64::from(r_y) + f64::from(r.y_frac);
+    let pick = |y: f32| ((f64::from(y) - base_y) / f64::from(h)).floor().clamp(0.0, n as f64) as usize;
     let (top, bottom) = (pick(rows.0), (pick(rows.1) + 1).min(n));
     let room = SPLIT_LINES.saturating_sub(bottom.saturating_sub(top)).div_ceil(2);
     let a = top.saturating_sub(room).min(n.saturating_sub(SPLIT_LINES));
     let b = (bottom + room).max(a + SPLIT_LINES).min(n);
     let mut out = Vec::with_capacity(b - a + 2);
     let mut flow = k.checked_sub(1).map_or(lazy.start_flow, |i| paragraphs[i].flow());
-    let mut y = f64::from(r_y);
+    let mut y = base_y;
     // The run gathered before `a` or after `b`: its first byte, its lines and its widest line's width.
     let mut run: Option<(usize, u32, f32)> = None;
     let run_slice = lazy.content.slice(r_start..r_end);

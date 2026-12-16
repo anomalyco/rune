@@ -575,7 +575,8 @@ pub struct Paragraph {
     raw_start: u32,
     raw_end: u32,
     raw_y: f32,
-    /// Fractional vertical phase (`y - y.floor()`) a wrapped paragraph's lines were broken from.
+    /// Fractional vertical phase (`y - y.floor()`) a wrapped shaped paragraph's lines were broken
+    /// from, or signed rounding remainder (`y - y.round()`) for an unshaped waiting record.
     pub(crate) y_frac: f32,
     pub height: f32,
     /// Its layout's width and full width, so a later edit that keeps it reads neither from it.
@@ -667,6 +668,14 @@ impl Paragraph {
         }
     }
 
+    /// Splits unrounded vertical cursor `y` into `(raw_y, signed_remainder)` for a waiting record.
+    #[inline]
+    pub(super) fn waiting_y_parts(y: f64) -> (f32, f32) {
+        let py = y.round() as f32;
+        let rem = (y - f64::from(py)) as f32;
+        (py, if rem == 0.0 { 0.0 } else { rem })
+    }
+
     /// Constructs an unshaped waiting paragraph or packed waiting run at vertical cursor `y`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -675,8 +684,9 @@ impl Paragraph {
         extra: Option<Box<ParagraphExtra>>, layout: Rc<BrokenParagraph>, lines: u32, line_offset: u32, flow: Flow, run: bool,
     ) -> Self {
         let visual_lines_cap = Self::compute_visual_lines_cap(false, false, 0, lines);
+        let (raw_y, y_frac) = Self::waiting_y_parts(y);
         Self {
-            raw_start: Self::sat_u32(start), raw_end: Self::sat_u32(end), raw_y: y.round() as f32, y_frac: 0.0, height,
+            raw_start: Self::sat_u32(start), raw_end: Self::sat_u32(end), raw_y, y_frac, height,
             widths: [width, width], key, extra, layout, lines, raw_line_offset: line_offset, flags: Self::pack_flags(flow, false, run), visual_lines_cap,
         }
     }

@@ -209,7 +209,7 @@ fn manifest_gates_skrifa_autohint_shaping_behind_opt_in_feature() {
 /// `dilation_elements`, `monotone`, and `bands_into` + texel encoder) so 0-ULP differential tests
 /// catch any regression in production `BuildScratch` helpers.
 mod reference_build {
-    use zeno::Command;
+    use rune_svg::Command;
 
     use crate::outline::build::Built;
 
@@ -253,7 +253,7 @@ mod reference_build {
     }
 
     fn contours(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Vec<Vec<Quad>> {
-        let p = |v: zeno::Point| [(v.x as f64 + v.y as f64 * skew) * unit, v.y as f64 * unit];
+        let p = |v: rune_svg::Point| [(v.x as f64 + v.y as f64 * skew) * unit, v.y as f64 * unit];
         let mut out: Vec<Vec<Quad>> = Vec::new();
         let (mut cur, mut start, mut open) = ([0.0; 2], [0.0; 2], false);
         let close = |out: &mut Vec<Vec<Quad>>, cur: [f64; 2], start: [f64; 2]| {
@@ -566,37 +566,37 @@ fn build_into_with_scratch_matches_reference_zero_ulp_across_inter_and_post_clos
     }
 
     // Synthetic post-Close trailing segment & CW winding reversal parity cases.
-    let edge_cases: [&[zeno::Command]; 3] = [
+    let edge_cases: [&[rune_svg::Command]; 3] = [
         // Leading LineTo before MoveTo + LineTo/QuadTo/CurveTo after Close without a new MoveTo.
         &[
-            zeno::Command::LineTo([5.0, 5.0].into()),
-            zeno::Command::MoveTo([0.0, 0.0].into()),
-            zeno::Command::LineTo([100.0, 0.0].into()),
-            zeno::Command::LineTo([100.0, 80.0].into()),
-            zeno::Command::Close,
-            zeno::Command::LineTo([40.0, 120.0].into()),
-            zeno::Command::QuadTo([20.0, 140.0].into(), [10.0, 90.0].into()),
-            zeno::Command::CurveTo([0.0, 60.0].into(), [5.0, 20.0].into(), [0.0, 0.0].into()),
+            rune_svg::Command::LineTo([5.0, 5.0].into()),
+            rune_svg::Command::MoveTo([0.0, 0.0].into()),
+            rune_svg::Command::LineTo([100.0, 0.0].into()),
+            rune_svg::Command::LineTo([100.0, 80.0].into()),
+            rune_svg::Command::Close,
+            rune_svg::Command::LineTo([40.0, 120.0].into()),
+            rune_svg::Command::QuadTo([20.0, 140.0].into(), [10.0, 90.0].into()),
+            rune_svg::Command::CurveTo([0.0, 60.0].into(), [5.0, 20.0].into(), [0.0, 0.0].into()),
         ],
         // MoveTo immediately followed by Close, then trailing segments (empty-before-close parity).
         &[
-            zeno::Command::MoveTo([10.0, 10.0].into()),
-            zeno::Command::Close,
-            zeno::Command::LineTo([90.0, 10.0].into()),
-            zeno::Command::LineTo([50.0, 110.0].into()),
+            rune_svg::Command::MoveTo([10.0, 10.0].into()),
+            rune_svg::Command::Close,
+            rune_svg::Command::LineTo([90.0, 10.0].into()),
+            rune_svg::Command::LineTo([50.0, 110.0].into()),
         ],
         // Clockwise negative-area multi-contour triggering in-place per-contour reversal.
         &[
-            zeno::Command::MoveTo([0.0, 0.0].into()),
-            zeno::Command::LineTo([0.0, 200.0].into()),
-            zeno::Command::LineTo([200.0, 200.0].into()),
-            zeno::Command::LineTo([200.0, 0.0].into()),
-            zeno::Command::Close,
-            zeno::Command::MoveTo([50.0, 50.0].into()),
-            zeno::Command::LineTo([150.0, 50.0].into()),
-            zeno::Command::LineTo([150.0, 150.0].into()),
-            zeno::Command::LineTo([50.0, 150.0].into()),
-            zeno::Command::Close,
+            rune_svg::Command::MoveTo([0.0, 0.0].into()),
+            rune_svg::Command::LineTo([0.0, 200.0].into()),
+            rune_svg::Command::LineTo([200.0, 200.0].into()),
+            rune_svg::Command::LineTo([200.0, 0.0].into()),
+            rune_svg::Command::Close,
+            rune_svg::Command::MoveTo([50.0, 50.0].into()),
+            rune_svg::Command::LineTo([150.0, 50.0].into()),
+            rune_svg::Command::LineTo([150.0, 150.0].into()),
+            rune_svg::Command::LineTo([50.0, 150.0].into()),
+            rune_svg::Command::Close,
         ],
     ];
     for (idx, cmds) in edge_cases.into_iter().enumerate() {
@@ -678,7 +678,7 @@ fn extract_scratch_enforces_outlier_caps_soft_trim_and_rest_zeroes_gauge() {
     assert_eq!(extract_scratch_lens_for_test(), ([0; 3], [0; 5]), "finish_call must clear active scratch vecs");
     let ([cmd_cap, _, texel_cap], _) = extract_scratch_caps_for_test();
     let (heap_after, build_after, gauge_after) = extract_scratch_bytes_for_test();
-    assert!(cmd_cap * std::mem::size_of::<zeno::Command>() <= EXTRACT_COMMANDS_MAX_BYTES);
+    assert!(cmd_cap * std::mem::size_of::<rune_svg::Command>() <= EXTRACT_COMMANDS_MAX_BYTES);
     assert!(texel_cap * std::mem::size_of::<[u32; 4]>() <= EXTRACT_TEXELS_MAX_BYTES);
     assert!(build_after <= EXTRACT_BUILD_MAX_BYTES);
     assert_eq!(gauge_after, heap_after, "post-cap lease must match trimmed heap bytes");

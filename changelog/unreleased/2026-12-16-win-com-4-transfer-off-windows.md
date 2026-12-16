@@ -1,0 +1,1 @@
+- Migrate `rune-transfer` Windows OLE drag-out and promised-file COM interop (`IDropSource`, `PromiseDataObject`, `IDragSourceHelper`, `IDragSourceHelper2`, `IDataObjectAsyncCapability`) off `windows` and `windows-core` onto `rune_core::com` and `windows-sys`.

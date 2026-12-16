@@ -363,12 +363,12 @@ fn full_corpus() {
     let mut cg = vec![0u8; TILE.0 * TILE.1];
     let mut off = cg.clone();
     let undilated_no_hint = ApplePipeline { hint: false, ..ApplePipeline::UNSMOOTHED };
-    let undilated_zeno = ApplePipeline { flatten: false, ..ApplePipeline::UNSMOOTHED };
+    let undilated_analytic = ApplePipeline { flatten: false, ..ApplePipeline::UNSMOOTHED };
     let runs = [
         ("on", ApplePipeline::SMOOTHED, true),
         ("off", ApplePipeline::UNSMOOTHED, false),
         ("off, no hinter", undilated_no_hint, false),
-        ("off, zeno flattening", undilated_zeno, false),
+        ("off, analytic flattening", undilated_analytic, false),
     ];
     for c in lines("cases.jsonl") {
         masks.read_exact(&mut cg).unwrap();
@@ -403,7 +403,7 @@ fn full_corpus() {
         println!("{g:<20} {}", s.line());
     }
     assert!(worst < 1e-11 && structure == paths.len());
-    // zeno's f32 coverage at a different integer offset than the spec's tiles adds the odd level.
+    // f32 coverage at a different integer offset than the spec's tiles adds the odd level.
     assert!(groups["on: all"].max <= 4 && groups["off: all"].max <= 3);
 }
 

@@ -18,7 +18,7 @@ use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData, CTFontOrientation,
 };
 use crate::fonts::blob::FontBlob as Blob;
-use zeno::Placement;
+use rune_svg::Placement;
 
 /// The widest and tallest image drawn, in pixels, as for a COLR glyph: a larger glyph has none.
 const MAX_SIDE: usize = 1024;

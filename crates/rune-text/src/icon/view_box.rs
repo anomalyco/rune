@@ -3,7 +3,7 @@
 //! Shared across all three icon paths (static monochrome, animated monochrome, and multi-colour
 //! `rune-svg`) so non-square and non-zero-origin viewBoxes centre identically everywhere.
 
-use zeno::Transform;
+use rune_svg::Transform;
 
 use super::anim::parse::MAX_VIEW_DIM;
 

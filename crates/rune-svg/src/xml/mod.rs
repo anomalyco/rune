@@ -3,7 +3,7 @@
 pub(crate) mod entity;
 pub(crate) mod scan;
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::limits::{CompileBudget, SvgError};
 use scan::{RawAttr, XmlScanner, XmlToken};

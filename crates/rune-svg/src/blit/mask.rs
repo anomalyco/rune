@@ -1,15 +1,14 @@
-//! Non-recursive path coverage rasterization (`aaa` + `zeno` fallback + `crispEdges`),
+//! Non-recursive path coverage rasterization (`aaa` + analytic fallback + `crispEdges`),
 //! `<clipPath>` alpha masks, and `<mask>` luminance/alpha application.
 
-use zeno::{Command, Fill, Format, Mask as ZenoMask, Origin, Scratch, Transform, Vector};
-
-use crate::aaa::{self, Rule};
+use crate::aaa::{self, Mask, Rule, Scratch};
 use crate::blit::pixmap::{Pixmap, mul255};
 use crate::compile::ClipPlan;
 use crate::compile::defs::{MaskType, Units, bbox_to_user_tf};
 use crate::compile::shapes::{concat_tf, transform_rect_aabb};
+use crate::geom::{Fill, Format, Origin, Transform};
 use crate::limits::{CompileBudget, SvgError};
-use crate::path_stroke::{PathBuf, Segment};
+use crate::path_stroke::PathBuf;
 
 /// Rasterizes `path` (already in layer-local device pixels) into `out` (`w * h` bytes, cleared first).
 pub(crate) fn rasterize_path_mask(
@@ -46,42 +45,17 @@ pub(crate) fn rasterize_path_mask(
         return;
     }
 
-    let mut cmds: Vec<Command> = Vec::with_capacity(path.verbs().len());
-    for seg in path.segments() {
-        match seg {
-            Segment::MoveTo(p) => cmds.push(Command::MoveTo([p.x, p.y].into())),
-            Segment::LineTo(p) => cmds.push(Command::LineTo([p.x, p.y].into())),
-            Segment::QuadTo(c, p) => {
-                cmds.push(Command::QuadTo([c.x, c.y].into(), [p.x, p.y].into()))
-            }
-            Segment::CubicTo(c1, c2, p) => cmds.push(Command::CurveTo(
-                [c1.x, c1.y].into(),
-                [c2.x, c2.y].into(),
-                [p.x, p.y].into(),
-            )),
-            Segment::ConicTo(c, p, _) => {
-                cmds.push(Command::QuadTo([c.x, c.y].into(), [p.x, p.y].into()));
-            }
-            Segment::Close => cmds.push(Command::Close),
-        }
-    }
     let style = match rule {
         Rule::NonZero => Fill::NonZero,
         Rule::EvenOdd => Fill::EvenOdd,
     };
-    ZenoMask::with_scratch(&cmds[..], scratch)
+    Mask::from_path(path, scratch)
         .style(style)
         .format(Format::Alpha)
         .origin(Origin::TopLeft)
         .size(w as u32, h as u32)
-        .offset(Vector::new(0.0, 0.0))
+        .crisp_edges(crisp_edges)
         .render_into(out, None);
-
-    if crisp_edges {
-        for a in out.iter_mut() {
-            *a = if *a >= 128 { 255 } else { 0 };
-        }
-    }
 }
 
 /// Evaluates a [`ClipPlan`] (including chained `parent_clip`s and per-shape `child_clip`s)

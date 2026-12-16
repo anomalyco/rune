@@ -105,8 +105,7 @@ windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Syste
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 # Raw Vulkan external memory/semaphore interop (`native_surface::linux` dmabufs and
-# `native_surface::android` AHardwareBuffer import).
-ash = "0.38"
+# `native_surface::android` AHardwareBuffer import) via `rune_gpu::vk`.
 libc = { workspace = true }
 
 

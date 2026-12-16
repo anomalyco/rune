@@ -18,7 +18,7 @@ mod bounds;
 
 use std::collections::HashMap;
 
-use zeno::{Fill, Point, Transform};
+use rune_svg::{Fill, Point, Transform};
 
 use super::area;
 use super::convex;

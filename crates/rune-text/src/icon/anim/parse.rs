@@ -5,7 +5,7 @@
 //! commands, polyline points, keyframes, transform ops, clock ranges, and coordinate bounds).
 //! Shared cap numbers are sourced directly from `rune_image::SvgLimits`.
 
-use zeno::{Cap, Fill, Join, Transform};
+use rune_svg::{Cap, Fill, Join, Transform};
 
 use super::super::convex;
 use super::super::dash::{self, DashArray, MAX_DASH_VAL};

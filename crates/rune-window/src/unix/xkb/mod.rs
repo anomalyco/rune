@@ -347,7 +347,7 @@ impl KeyboardContext {
         let keymap = XkbKeymap::from_fd(&self.context, fd, size);
         let state = keymap.as_ref().and_then(XkbState::new_wayland);
         if keymap.is_none() || state.is_none() {
-            log::warn!("failed to update Wayland XKB keymap");
+            crate::diag_log!(warn, "failed to update Wayland XKB keymap");
         }
         self.state = state;
         self.keymap = keymap;
@@ -358,7 +358,7 @@ impl KeyboardContext {
         let keymap = XkbKeymap::from_x11_keymap(&self.context, xcb, self.core_keyboard_id);
         let state = keymap.as_ref().and_then(|km| XkbState::new_x11(xcb, km));
         if keymap.is_none() || state.is_none() {
-            log::warn!("failed to update X11 XKB keymap");
+            crate::diag_log!(warn, "failed to update X11 XKB keymap");
         }
         self.state = state;
         self.keymap = keymap;
@@ -598,6 +598,6 @@ where
 fn byte_slice_to_smol_str(bytes: &[u8]) -> Option<SmolStr> {
     std::str::from_utf8(bytes)
         .map(SmolStr::new)
-        .map_err(|e| log::warn!("UTF-8 received from libxkbcommon ({bytes:?}) was invalid: {e}"))
+        .map_err(|e| crate::diag_log!(warn, "UTF-8 received from libxkbcommon ({bytes:?}) was invalid: {e}"))
         .ok()
 }

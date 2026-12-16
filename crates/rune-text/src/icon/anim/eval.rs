@@ -3,7 +3,7 @@
 #[path = "sample.rs"]
 mod sample;
 
-use zeno::{Cap, Fill, Join, Point, Transform};
+use rune_svg::{Cap, Fill, Join, Point, Transform};
 
 use super::AnimState;
 use super::parse::{

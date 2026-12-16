@@ -46,11 +46,11 @@ pub(crate) struct Importer {
     external_queue_family: ExternalQueueFamily,
     caps: ImportCapabilities,
     pending_copy: Option<rune_gpu::CommandEncoder>,
-    pending_copy_sources: Vec<(rune_gpu::Texture, ash::vk::Image)>,
-    unique_copy_images: Vec<ash::vk::Image>,
+    pending_copy_sources: Vec<(rune_gpu::Texture, rune_gpu::vk::Image)>,
+    unique_copy_images: Vec<rune_gpu::vk::Image>,
     pending_blit_cbs: Vec<rune_gpu::CommandBuffer>,
     pending_batch: Vec<PendingFrame>,
-    pending_wait_sems: Vec<ash::vk::Semaphore>,
+    pending_wait_sems: Vec<rune_gpu::vk::Semaphore>,
     has_submitted: bool,
 }
 

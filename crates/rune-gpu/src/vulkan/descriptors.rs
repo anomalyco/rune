@@ -8,7 +8,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::device::{VulkanDeviceShared, VulkanTexture, VulkanTextureInner};
@@ -53,38 +53,20 @@ impl VulkanBindGroupLayout {
             if matches!(entry.ty, BindingType::ExternalTexture) {
                 // Multi-plane external texture: 3 SAMPLED_IMAGE descriptors at entry.binding +
                 // companion 208-byte ExternalTextureParams UNIFORM_BUFFER at a non-colliding slot.
-                vk_bindings.push(
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(entry.binding)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .descriptor_count(3)
-                        .stage_flags(stages),
-                );
+                vk_bindings.push(vk::DescriptorSetLayoutBinding { binding: entry.binding, descriptor_type: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 3, stage_flags: stages, ..Default::default() });
                 binding_flags.push(vk::DescriptorBindingFlags::empty());
 
                 let params_binding = next_synthetic_binding;
                 next_synthetic_binding = next_synthetic_binding.saturating_add(1);
                 external_params_bindings.push((entry.binding, params_binding));
-                vk_bindings.push(
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(params_binding)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                        .descriptor_count(1)
-                        .stage_flags(stages),
-                );
+                vk_bindings.push(vk::DescriptorSetLayoutBinding { binding: params_binding, descriptor_type: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1, stage_flags: stages, ..Default::default() });
                 binding_flags.push(vk::DescriptorBindingFlags::empty());
                 continue;
             }
             let (desc_type, is_dynamic) = binding_type_to_vk(&entry.ty);
             if is_dynamic { dynamic_offset_count += 1; }
             let count = entry.count.map_or(1, |c| c.get());
-            vk_bindings.push(
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(entry.binding)
-                    .descriptor_type(desc_type)
-                    .descriptor_count(count)
-                    .stage_flags(stages),
-            );
+            vk_bindings.push(vk::DescriptorSetLayoutBinding { binding: entry.binding, descriptor_type: desc_type, descriptor_count: count, stage_flags: stages, ..Default::default() });
             // P1-9: gate `PARTIALLY_BOUND` strictly on `descriptor_binding_partially_bound`.
             let flag = if entry.count.is_some() && shared.has_descriptor_binding_partially_bound {
                 needs_indexing_flags = true;
@@ -95,15 +77,15 @@ impl VulkanBindGroupLayout {
             binding_flags.push(flag);
         }
 
-        let mut flags_info =
-            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
-        let mut create_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
+        let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo { binding_count: binding_flags.len() as u32, p_binding_flags: binding_flags.as_ptr(), ..Default::default() };
+        let mut create_info = vk::DescriptorSetLayoutCreateInfo { binding_count: vk_bindings.len() as u32, p_bindings: vk_bindings.as_ptr(), ..Default::default() };
         if needs_indexing_flags {
-            create_info = create_info.push_next(&mut flags_info);
+            // SAFETY: both structs have Vulkan headers and stay live across `vkCreateDescriptorSetLayout`.
+            unsafe { vk::push_next(&mut create_info, &mut flags_info) };
         }
 
         // SAFETY: `create_info` and optional `flags_info` reference live slices on `shared.raw`.
-        let raw = unsafe { shared.raw.create_descriptor_set_layout(&create_info, None) }
+        let raw = unsafe { shared.raw.create_descriptor_set_layout(&create_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateDescriptorSetLayout", e))?;
 
         Ok(Self {
@@ -138,7 +120,7 @@ impl VulkanBindGroupLayout {
 impl Drop for VulkanBindGroupLayout {
     fn drop(&mut self) {
         // SAFETY: `self.raw` belongs to `self.shared`.
-        unsafe { self.shared.raw.destroy_descriptor_set_layout(self.raw, None) };
+        unsafe { self.shared.raw.destroy_descriptor_set_layout(self.raw) };
     }
 }
 
@@ -184,14 +166,12 @@ impl DescriptorArena {
         Self { state: Mutex::new(ArenaState { next_id: 1, chunks: Vec::new() }) }
     }
 
-    pub(crate) fn allocate(&self, raw: &ash::Device, layout: vk::DescriptorSetLayout) -> Result<(u64, vk::DescriptorSet), VulkanError> {
+    pub(crate) fn allocate(&self, raw: &vk::Device, layout: vk::DescriptorSetLayout) -> Result<(u64, vk::DescriptorSet), VulkanError> {
         let layouts = [layout];
         {
             let mut state = lock_unpoison(&self.state);
             if let Some(chunk) = state.chunks.last_mut() {
-                let info = vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(chunk.raw)
-                    .set_layouts(&layouts);
+                let info = vk::DescriptorSetAllocateInfo { descriptor_pool: chunk.raw, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
                 // SAFETY: `chunk.raw` and `layout` are live handles on `raw`, synchronized by mutex.
                 match unsafe { raw.allocate_descriptor_sets(&info) } {
                     Ok(mut sets) => {
@@ -213,21 +193,18 @@ impl DescriptorArena {
             vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: MAX_SETS_PER_CHUNK * 8 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: MAX_SETS_PER_CHUNK * 4 },
         ];
-        let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-            .max_sets(MAX_SETS_PER_CHUNK)
-            .pool_sizes(&pool_sizes);
+        let pool_info = vk::DescriptorPoolCreateInfo { flags: vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET, max_sets: MAX_SETS_PER_CHUNK, pool_size_count: pool_sizes.len() as u32, p_pool_sizes: pool_sizes.as_ptr(), ..Default::default() };
         // SAFETY: `pool_info` has positive `max_sets` and valid `pool_sizes`.
-        let pool = unsafe { raw.create_descriptor_pool(&pool_info, None) }
+        let pool = unsafe { raw.create_descriptor_pool(&pool_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateDescriptorPool", e))?;
 
-        let alloc_info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+        let alloc_info = vk::DescriptorSetAllocateInfo { descriptor_pool: pool, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
         // SAFETY: `pool` was freshly created exclusively by this call.
         let mut sets = match unsafe { raw.allocate_descriptor_sets(&alloc_info) } {
             Ok(sets) => sets,
             Err(err) => {
                 // SAFETY: `pool` has zero allocated sets; destroy on failure.
-                unsafe { raw.destroy_descriptor_pool(pool, None) };
+                unsafe { raw.destroy_descriptor_pool(pool) };
                 return Err(VulkanError::from_vk("vkAllocateDescriptorSets(fresh)", err));
             }
         };
@@ -240,7 +217,7 @@ impl DescriptorArena {
         Ok((id, set))
     }
 
-    pub(crate) fn free(&self, raw: &ash::Device, pool_id: u64, set: vk::DescriptorSet) {
+    pub(crate) fn free(&self, raw: &vk::Device, pool_id: u64, set: vk::DescriptorSet) {
         let retired_pool: Option<vk::DescriptorPool> = {
             let mut state = lock_unpoison(&self.state);
             let last_idx = state.chunks.len().saturating_sub(1);
@@ -258,15 +235,15 @@ impl DescriptorArena {
         };
         if let Some(pool) = retired_pool {
             // SAFETY: `pool` has zero live sets and has been removed from `chunks`.
-            unsafe { raw.destroy_descriptor_pool(pool, None) };
+            unsafe { raw.destroy_descriptor_pool(pool) };
         }
     }
 
-    pub(crate) fn destroy_all(&self, raw: &ash::Device) {
+    pub(crate) fn destroy_all(&self, raw: &vk::Device) {
         let pools: Vec<vk::DescriptorPool> = lock_unpoison(&self.state).chunks.drain(..).map(|c| c.raw).collect();
         for pool in pools {
             // SAFETY: device is shutting down after idle wait.
-            unsafe { raw.destroy_descriptor_pool(pool, None) };
+            unsafe { raw.destroy_descriptor_pool(pool) };
         }
     }
 
@@ -523,19 +500,23 @@ impl VulkanBindGroup {
         let (pool_id, raw) = shared.descriptor_arena.allocate(&shared.raw, layout.raw)?;
         let guard = AllocSetGuard { shared, pool_id, set: raw, armed: true };
 
-        let writes: Vec<vk::WriteDescriptorSet<'_>> = write_specs
+        let writes: Vec<vk::WriteDescriptorSet> = write_specs
             .iter()
             .filter(|spec| spec.3 > 0)
             .map(|&(binding, ty, start, count, is_buf)| {
-                let base = vk::WriteDescriptorSet::default()
-                    .dst_set(raw)
-                    .dst_binding(binding)
-                    .descriptor_type(ty);
+                let mut w = vk::WriteDescriptorSet {
+                    dst_set: raw,
+                    dst_binding: binding,
+                    descriptor_count: count as u32,
+                    descriptor_type: ty,
+                    ..Default::default()
+                };
                 if is_buf {
-                    base.buffer_info(&buf_infos[start..start + count])
+                    w.p_buffer_info = buf_infos[start..start + count].as_ptr();
                 } else {
-                    base.image_info(&img_infos[start..start + count])
+                    w.p_image_info = img_infos[start..start + count].as_ptr();
                 }
+                w
             })
             .collect();
 
@@ -603,11 +584,9 @@ impl VulkanPipelineLayout {
             }
         }
         let set_layouts: Vec<vk::DescriptorSetLayout> = bind_group_layouts.iter().map(|l| l.raw).collect();
-        let create_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(push_constant_ranges);
+        let create_info = vk::PipelineLayoutCreateInfo { set_layout_count: set_layouts.len() as u32, p_set_layouts: set_layouts.as_ptr(), push_constant_range_count: push_constant_ranges.len() as u32, p_push_constant_ranges: push_constant_ranges.as_ptr(), ..Default::default() };
         // SAFETY: all `set_layouts` were verified to belong to `shared.raw`.
-        let raw = unsafe { shared.raw.create_pipeline_layout(&create_info, None) }
+        let raw = unsafe { shared.raw.create_pipeline_layout(&create_info) }
             .map_err(|e| VulkanError::from_vk("vkCreatePipelineLayout", e))?;
         let push_constant_stages = push_constant_ranges
             .iter()
@@ -665,7 +644,7 @@ fn push_ranges_equal(a: &[vk::PushConstantRange], b: &[vk::PushConstantRange]) -
 impl Drop for VulkanPipelineLayout {
     fn drop(&mut self) {
         // SAFETY: `self.raw` belongs to `self.shared`.
-        unsafe { self.shared.raw.destroy_pipeline_layout(self.raw, None) };
+        unsafe { self.shared.raw.destroy_pipeline_layout(self.raw) };
     }
 }
 
@@ -699,25 +678,27 @@ impl VulkanSampler {
         shared: &Arc<VulkanDeviceShared>,
         desc: &SamplerDescriptor<Label<'_>>,
     ) -> Result<Self, VulkanError> {
-        let info = vk::SamplerCreateInfo::default()
-            .mag_filter(super::filter_to_vk(desc.mag_filter))
-            .min_filter(super::filter_to_vk(desc.min_filter))
-            .mipmap_mode(super::mipmap_filter_to_vk(desc.mipmap_filter))
-            .address_mode_u(super::address_mode_to_vk(desc.address_mode_u))
-            .address_mode_v(super::address_mode_to_vk(desc.address_mode_v))
-            .address_mode_w(super::address_mode_to_vk(desc.address_mode_w))
-            .anisotropy_enable(desc.anisotropy_clamp > 1)
-            .max_anisotropy(f32::from(desc.anisotropy_clamp.max(1)))
-            .compare_enable(desc.compare.is_some())
-            .compare_op(desc.compare.map_or(vk::CompareOp::NEVER, super::compare_fn_to_vk))
-            .min_lod(desc.lod_min_clamp)
-            .max_lod(desc.lod_max_clamp)
-            .border_color(desc.border_color.map_or(
+        let info = vk::SamplerCreateInfo {
+            mag_filter: super::filter_to_vk(desc.mag_filter),
+            min_filter: super::filter_to_vk(desc.min_filter),
+            mipmap_mode: super::mipmap_filter_to_vk(desc.mipmap_filter),
+            address_mode_u: super::address_mode_to_vk(desc.address_mode_u),
+            address_mode_v: super::address_mode_to_vk(desc.address_mode_v),
+            address_mode_w: super::address_mode_to_vk(desc.address_mode_w),
+            anisotropy_enable: vk::Bool32::from(desc.anisotropy_clamp > 1),
+            max_anisotropy: f32::from(desc.anisotropy_clamp.max(1)),
+            compare_enable: vk::Bool32::from(desc.compare.is_some()),
+            compare_op: desc.compare.map_or(vk::CompareOp::NEVER, super::compare_fn_to_vk),
+            min_lod: desc.lod_min_clamp,
+            max_lod: desc.lod_max_clamp,
+            border_color: desc.border_color.map_or(
                 vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
                 super::border_color_to_vk,
-            ));
+            ),
+            ..Default::default()
+        };
         // SAFETY: `info` has valid sampler fields for `shared.raw`.
-        let raw = unsafe { shared.raw.create_sampler(&info, None) }
+        let raw = unsafe { shared.raw.create_sampler(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSampler", e))?;
         Ok(Self {
             inner: Arc::new(VulkanSamplerInner {

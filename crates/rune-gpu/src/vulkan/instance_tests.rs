@@ -23,14 +23,14 @@ fn direct_drivers_scope_restores_on_return_and_unwind() {
 /// Simulates a Vulkan driver walking `PhysicalDeviceProperties2::p_next` and populating
 /// `VkPhysicalDevicePCIBusInfoPropertiesEXT`.
 fn write_pci_bus_info(
-    props2: &mut vk::PhysicalDeviceProperties2<'_>,
+    props2: &mut vk::PhysicalDeviceProperties2,
     domain: u32,
     bus: u32,
     device: u32,
     function: u32,
 ) {
     assert_eq!(props2.s_type, vk::StructureType::PHYSICAL_DEVICE_PROPERTIES_2);
-    let mut next = props2.p_next.cast::<vk::BaseOutStructure<'_>>();
+    let mut next = props2.p_next.cast::<vk::BaseOutStructure>();
     let mut found = false;
     while !next.is_null() {
         // SAFETY: `props2.p_next` chains valid `#[repr(C)]` Vulkan output structs whose first
@@ -39,7 +39,7 @@ fn write_pci_bus_info(
         if s_type == vk::StructureType::PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT {
             // SAFETY: `s_type` identifies this chained node as `PhysicalDevicePCIBusInfoPropertiesEXT`,
             // which was mutably borrowed via `push_next` for the duration of this callback.
-            let pci = unsafe { &mut *next.cast::<vk::PhysicalDevicePCIBusInfoPropertiesEXT<'_>>() };
+            let pci = unsafe { &mut *next.cast::<vk::PhysicalDevicePCIBusInfoPropertiesEXT>() };
             pci.pci_domain = domain;
             pci.pci_bus = bus;
             pci.pci_device = device;
@@ -116,7 +116,7 @@ fn query_pci_bus_id_uses_khr_loader_pre_1_1_and_handles_missing_loader_or_extens
         true,
         vk::API_VERSION_1_0,
         |_| panic!("core 1.1 path must not run when device_api_version < 1.1"),
-        None::<fn(&mut vk::PhysicalDeviceProperties2<'_>)>,
+        None::<fn(&mut vk::PhysicalDeviceProperties2)>,
     );
     assert_eq!(no_loader, "");
 
@@ -135,7 +135,7 @@ fn query_pci_bus_id_uses_khr_loader_pre_1_1_and_handles_missing_loader_or_extens
 #[test]
 fn vulkan_1_3_instance_enables_khr_props2_and_queries_vulkan_1_0_device_via_khr() {
     let mut ext_prop = vk::ExtensionProperties::default();
-    let name_bytes = khr::get_physical_device_properties2::NAME.to_bytes_with_nul();
+    let name_bytes = vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME.to_bytes_with_nul();
     for (dst, &src) in ext_prop.extension_name.iter_mut().zip(name_bytes) {
         *dst = src as c_char;
     }
@@ -146,7 +146,7 @@ fn vulkan_1_3_instance_enables_khr_props2_and_queries_vulkan_1_0_device_via_khr(
         InstanceFlags::empty(),
     );
     assert!(
-        enabled.contains(&khr::get_physical_device_properties2::NAME),
+        enabled.contains(&vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME),
         "Vulkan 1.3 instance must still enable VK_KHR_get_physical_device_properties2 when advertised",
     );
 
@@ -171,13 +171,13 @@ fn pick_selects_compositor_nvidia_dgpu_over_amd_igpu_using_queried_pci_bus_id() 
         true,
         vk::API_VERSION_1_3,
         |props2| write_pci_bus_info(props2, 0, 1, 0, 0),
-        None::<fn(&mut vk::PhysicalDeviceProperties2<'_>)>,
+        None::<fn(&mut vk::PhysicalDeviceProperties2)>,
     );
     let amd_pci = query_pci_bus_id_with(
         true,
         vk::API_VERSION_1_3,
         |props2| write_pci_bus_info(props2, 0, 0x0f, 0, 0),
-        None::<fn(&mut vk::PhysicalDeviceProperties2<'_>)>,
+        None::<fn(&mut vk::PhysicalDeviceProperties2)>,
     );
     assert_eq!(nvidia_pci, "0000:01:00.0");
     assert_eq!(amd_pci, "0000:0f:00.0");

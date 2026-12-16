@@ -170,8 +170,10 @@ impl Shaper {
             t.can_shape(old_text.as_bytes(), old_mask, true, true)
                 && t.can_shape(new_text.as_bytes(), new_mask, true, true)
         });
-        self.ascii_cache
-            .insert(plan_key, built.map_or(AsciiTableState::Ineligible, AsciiTableState::Ready));
+        self.ascii_cache.insert(
+            plan_key,
+            built.map_or(AsciiTableState::Ineligible, |t| AsciiTableState::Ready(std::sync::Arc::from(t))),
+        );
         self.sync_retained_bytes();
         certified
     }

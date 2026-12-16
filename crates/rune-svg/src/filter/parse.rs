@@ -3,7 +3,7 @@
 //! Never recurses into tree compilation: `<feImage>` element references and embedded sub-SVGs
 //! are returned as [`PendingFeImage`] work items scheduled on the caller's explicit heap worklist.
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::blit::pixmap::BlendMode;
 use crate::compile::defs::{DefsTable, Units, ancestor_chain, parse_opacity};

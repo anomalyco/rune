@@ -689,5 +689,9 @@ pub(in crate::runtime) fn resolve_input_hit(
 }
 
 #[cfg(test)]
+#[path = "deferred_line_tests.rs"]
+mod deferred_line_tests;
+
+#[cfg(test)]
 #[path = "input_visual_line_tests.rs"]
 mod input_visual_line_tests;

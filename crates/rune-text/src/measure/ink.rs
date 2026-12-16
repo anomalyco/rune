@@ -11,7 +11,8 @@ use crate::PositionedItem;
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
-use zeno::{Command, Format, Mask, Origin, Placement, Scratch, Vector};
+use rune_svg::aaa::{Mask, Scratch};
+use rune_svg::{Command, Format, Origin, Placement, Vector};
 
 use super::super::Face;
 use super::with_text;
@@ -209,14 +210,11 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
                         let mut pen = InkPen(&mut path);
                         if outline.draw(DrawSettings::unhinted(Size::new(face.size), LocationRef::new(&location)), &mut pen).is_ok() && !path.is_empty() {
                             let offset = Vector::new(pen_x.fract(), 0.0);
-                            mask.clear();
                             let at = Mask::with_scratch(&path[..], &mut scratch)
                                 .format(Format::Alpha)
                                 .origin(Origin::BottomLeft)
                                 .offset(offset)
-                                .render_offset(offset)
-                                .inspect(|fmt, w, h| mask.resize(fmt.buffer_size(w, h), 0))
-                                .render_into(&mut mask[..], None);
+                                .render_into_vec(&mut mask);
                             accumulate(&mut acc, pen_x, pen_y, at, &mask, 1);
                         }
                     }

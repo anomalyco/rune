@@ -1,6 +1,6 @@
 //! `SkScan_AAAPath.cpp`'s alpha arithmetic and blitters, into a mask.
 
-use super::Mask;
+use super::AaaMask as Mask;
 use super::edge::{Fixed, MAX, ONE, ceil_to_fixed, ceil_to_int, fixed_mul, floor_to_fixed, floor_to_int, sat_add};
 
 pub(super) fn get_partial_alpha_fixed(alpha: u8, partial: Fixed) -> u8 {

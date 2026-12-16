@@ -31,7 +31,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 struct DirectOpened {
     texture: rune_gpu::Texture,
-    raw_image: ash::vk::Image,
+    raw_image: rune_gpu::vk::Image,
     aspects: BarrierAspects,
 }
 
@@ -63,15 +63,15 @@ pub(crate) struct Importer {
     has_external_semaphore_fd: bool,
     modifiers: DeviceModifiers,
     direct_opened: DmabufSlotRing<DmabufBuffer, DirectOpened>,
-    opened: VecDeque<(Weak<DmabufBuffer>, rune_gpu::Texture, ash::vk::Image, BarrierAspects)>,
+    opened: VecDeque<(Weak<DmabufBuffer>, rune_gpu::Texture, rune_gpu::vk::Image, BarrierAspects)>,
     copies: Vec<CopyPool>,
     post: PostProcess,
     pending_copy: Option<rune_gpu::CommandEncoder>,
-    pending_sources: Vec<(rune_gpu::Texture, ash::vk::Image, BarrierAspects)>,
+    pending_sources: Vec<(rune_gpu::Texture, rune_gpu::vk::Image, BarrierAspects)>,
     pending_batch: Vec<PendingCopy>,
-    pending_wait_sems: Vec<ash::vk::Semaphore>,
-    raw_images: Vec<(ash::vk::Image, BarrierAspects)>,
-    unique_images: Vec<(ash::vk::Image, BarrierAspects)>,
+    pending_wait_sems: Vec<rune_gpu::vk::Semaphore>,
+    raw_images: Vec<(rune_gpu::vk::Image, BarrierAspects)>,
+    unique_images: Vec<(rune_gpu::vk::Image, BarrierAspects)>,
 }
 
 impl Drop for Importer {
@@ -485,7 +485,7 @@ impl Importer {
             buffer,
             plan,
             &desc,
-            ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            rune_gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         )?;
         Ok(DirectOpened { texture, raw_image, aspects })
     }
@@ -495,7 +495,7 @@ impl Importer {
         &mut self,
         buffer: &Arc<DmabufBuffer>,
         plan: ImportPlan,
-    ) -> Result<(rune_gpu::Texture, ash::vk::Image, BarrierAspects), String> {
+    ) -> Result<(rune_gpu::Texture, rune_gpu::vk::Image, BarrierAspects), String> {
         self.opened.retain(|(live, _, _, _)| live.strong_count() > 0);
         if let Some((_, texture, raw_image, aspects)) =
             self.opened.iter().find(|(live, _, _, _)| std::ptr::eq(live.as_ptr(), Arc::as_ptr(buffer)))
@@ -512,11 +512,11 @@ impl Importer {
             buffer,
             plan,
             &desc,
-            ash::vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            rune_gpu::vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         )?;
         self.opened.push_back((Arc::downgrade(buffer), texture.clone(), raw_image, aspects));
         let bytes =
-            |opened: &VecDeque<(Weak<DmabufBuffer>, rune_gpu::Texture, ash::vk::Image, BarrierAspects)>| {
+            |opened: &VecDeque<(Weak<DmabufBuffer>, rune_gpu::Texture, rune_gpu::vk::Image, BarrierAspects)>| {
                 opened.iter().filter_map(|(b, _, _, _)| b.upgrade()).map(|b| b.bytes()).sum::<u64>()
             };
         while self.opened.len() > OPENED

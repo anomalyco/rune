@@ -143,7 +143,7 @@ const EXTRACT_TEXELS_MAX_BYTES: usize = 32 * 1024;
 const EXTRACT_BUILD_MAX_BYTES: usize = 64 * 1024;
 
 struct ExtractScratch {
-    commands: Vec<zeno::Command>,
+    commands: Vec<rune_svg::Command>,
     location: Vec<skrifa::instance::NormalizedCoord>,
     texels: Vec<[u32; 4]>,
     build: build::BuildScratch,
@@ -164,7 +164,7 @@ impl ExtractScratch {
     fn heap_bytes(&self) -> usize {
         self.commands
             .capacity()
-            .saturating_mul(std::mem::size_of::<zeno::Command>())
+            .saturating_mul(std::mem::size_of::<rune_svg::Command>())
             .saturating_add(
                 self.location
                     .capacity()
@@ -189,7 +189,7 @@ impl ExtractScratch {
         self.location.clear();
         self.texels.clear();
         self.build.clear_active();
-        if self.commands.capacity().saturating_mul(std::mem::size_of::<zeno::Command>())
+        if self.commands.capacity().saturating_mul(std::mem::size_of::<rune_svg::Command>())
             > EXTRACT_COMMANDS_MAX_BYTES
         {
             self.commands = Vec::new();
@@ -327,7 +327,7 @@ fn extract_commands_into(
     glyph: u16,
     upem: u16,
     hinting: Hinting,
-    commands: &mut Vec<zeno::Command>,
+    commands: &mut Vec<rune_svg::Command>,
     location: &mut Vec<skrifa::instance::NormalizedCoord>,
 ) -> Option<f64> {
     commands.clear();
@@ -501,7 +501,7 @@ fn skrifa_hinted_into(
     glyph: u16,
     ppem: f32,
     kind: HintKind,
-    commands: &mut Vec<zeno::Command>,
+    commands: &mut Vec<rune_svg::Command>,
     location: &mut Vec<skrifa::instance::NormalizedCoord>,
 ) -> Option<()> {
     use skrifa::outline::{DrawSettings, HintingInstance};
@@ -557,16 +557,16 @@ fn skrifa_hinted_into(
 }
 
 /// Collects skrifa's outline into a caller-reused command buffer.
-struct Pen<'a>(&'a mut Vec<zeno::Command>);
+struct Pen<'a>(&'a mut Vec<rune_svg::Command>);
 
 impl skrifa::outline::OutlinePen for Pen<'_> {
-    fn move_to(&mut self, x: f32, y: f32) { self.0.push(zeno::Command::MoveTo([x, y].into())); }
-    fn line_to(&mut self, x: f32, y: f32) { self.0.push(zeno::Command::LineTo([x, y].into())); }
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.0.push(zeno::Command::QuadTo([cx0, cy0].into(), [x, y].into())); }
+    fn move_to(&mut self, x: f32, y: f32) { self.0.push(rune_svg::Command::MoveTo([x, y].into())); }
+    fn line_to(&mut self, x: f32, y: f32) { self.0.push(rune_svg::Command::LineTo([x, y].into())); }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.0.push(rune_svg::Command::QuadTo([cx0, cy0].into(), [x, y].into())); }
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.0.push(zeno::Command::CurveTo([cx0, cy0].into(), [cx1, cy1].into(), [x, y].into()));
+        self.0.push(rune_svg::Command::CurveTo([cx0, cy0].into(), [cx1, cy1].into(), [x, y].into()));
     }
-    fn close(&mut self) { self.0.push(zeno::Command::Close); }
+    fn close(&mut self) { self.0.push(rune_svg::Command::Close); }
 }
 
 /// Shrinks this thread's outline-fill and outline-extract scratch buffers and, on `idle_rest`,
@@ -620,7 +620,7 @@ fn skrifa_hinted(
     glyph: u16,
     ppem: f32,
     kind: HintKind,
-) -> Option<Vec<zeno::Command>> {
+) -> Option<Vec<rune_svg::Command>> {
     let mut commands = Vec::new();
     let mut location = Vec::new();
     skrifa_hinted_into(font, id, index, coords, glyph, ppem, kind, &mut commands, &mut location)?;
