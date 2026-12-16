@@ -1054,6 +1054,7 @@ test('checkWasmSupport validates real MVP and feature probes on the host runtime
         'simd128',
         'tail-call',
         'threads',
+        'wide-arithmetic',
     ]);
     assert.equal(WebAssembly.validate(MVP_WASM_BYTES), true);
 
@@ -1063,6 +1064,11 @@ test('checkWasmSupport validates real MVP and feature probes on the host runtime
         assert.deepEqual([...probe.slice(0, 8)], [...MVP_WASM_BYTES], `${feature} probe must start with wasm header`);
         if (feature === 'exception-handling' && nodeMajor < 25) {
             // Standardized try_table exception handling shipped in V8 13.7 (Node 25+).
+            assert.equal(typeof WebAssembly.validate(probe), 'boolean');
+            continue;
+        }
+        if (feature === 'wide-arithmetic') {
+            // Wide arithmetic (i64.mul_wide_u) is enabled in JSC/Bun; older Node/V8 builds return false.
             assert.equal(typeof WebAssembly.validate(probe), 'boolean');
             continue;
         }
@@ -1262,4 +1268,50 @@ test('bootRune aborts before any import, fetch, GPU probe, reload, listener, or 
     assert.equal(notifiedBeforeThrow, true);
     assert.deepEqual(counts, { imports: 0, fetches: 0, gpu: 0, reloads: 0, storage: 0, listeners: 0 });
     assert.deepEqual(globalObj, {});
+});
+
+test('checkWasmSupport handles optional wide-arithmetic probe (#8629)', async () => {
+    const probe = WASM_FEATURE_PROBES['wide-arithmetic'];
+    assert.ok(probe instanceof Uint8Array);
+    assert.equal(DEFAULT_WASM_FEATURES.includes('wide-arithmetic'), false);
+    assert.deepEqual([...probe], [
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x0c, 0x01, 0x0a, 0x00, 0x42, 0x00, 0x42, 0x00, 0xfc, 0x16, 0x1a, 0x1a, 0x0b,
+    ]);
+
+    const hostSupported = WebAssembly.validate(probe);
+    assert.equal(typeof hostSupported, 'boolean');
+    if (process.versions.bun) {
+        assert.equal(hostSupported, true);
+    }
+    const hostRes = await checkWasmSupport({ wasmFeatures: ['wide-arithmetic'] });
+    assert.equal(hostRes.supported, hostSupported);
+    assert.equal(hostRes.reason, hostSupported ? 'ok' : 'missing-features');
+    assert.deepEqual([...hostRes.unsupported], hostSupported ? [] : ['wide-arithmetic']);
+
+    const supportedRes = await checkWasmSupport({
+        wasmFeatures: ['wide-arithmetic'],
+        webAssembly: {
+            validate: (bytes) => bytes === MVP_WASM_BYTES || bytes === probe,
+            compile: async () => ({}),
+            instantiate: async () => ({}),
+        },
+    });
+    assert.equal(supportedRes.supported, true);
+    assert.equal(supportedRes.reason, 'ok');
+    assert.deepEqual([...supportedRes.unsupported], []);
+
+    const missingRes = await checkWasmSupport({
+        wasmFeatures: ['mutable-globals', 'wide-arithmetic'],
+        webAssembly: {
+            validate: (bytes) => bytes !== probe,
+            compile: async () => ({}),
+            instantiate: async () => ({}),
+        },
+    });
+    assert.equal(missingRes.supported, false);
+    assert.equal(missingRes.reason, 'missing-features');
+    assert.deepEqual([...missingRes.unsupported], ['wide-arithmetic']);
 });

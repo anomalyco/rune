@@ -1377,8 +1377,7 @@ DEFAULT_WASM_FEATURES_JSON='["mutable-globals","sign-ext","nontrapping-float-to-
 # Scans a pre-bindgen `.wasm` binary's `"target_features"` custom section(s) and prints the
 # merged, canonically ordered JSON array of required WebAssembly probe keys (always starting from
 # DEFAULT_WASM_FEATURES_JSON). Used (`+`, 0x2b) and required (`=`, 0x3d) entries matching known
-# VM feature probes are added; disallowed (`-`) and non-VM flags (such as `wide-arithmetic`) are
-# ignored.
+# VM feature probes are added; disallowed (`-`) and unknown/non-VM flags are ignored.
 collect_wasm_features() {
     local existing_json=${1:-} wasm_path=${2:-} out_val
     out_val=$(python3 - "$existing_json" "$wasm_path" <<'PY'
@@ -1399,6 +1398,7 @@ OPTIONAL_MAP = {
     "tail-call": "tail-call",
     "exception-handling": "exception-handling",
     "atomics": "threads",
+    "wide-arithmetic": "wide-arithmetic",
 }
 CANONICAL_ORDER = DEFAULTS + [
     "extended-const",
@@ -1407,6 +1407,7 @@ CANONICAL_ORDER = DEFAULTS + [
     "tail-call",
     "exception-handling",
     "threads",
+    "wide-arithmetic",
 ]
 ALLOWED = set(CANONICAL_ORDER)
 

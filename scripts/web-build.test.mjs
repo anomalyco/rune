@@ -3402,7 +3402,7 @@ test('emits default wasm_features in assets.json and stamps BUILD_WASM_FEATURES 
     }
 });
 
-test('scans pre-bindgen target_features custom section (+simd128, =atomics) and ignores non-VM/disallowed flags (#8629)', async () => {
+test('scans pre-bindgen target_features custom section (+simd128, +wide-arithmetic, =atomics) and ignores unknown/disallowed flags (#8629)', async () => {
     const ws = makeStubWorkspace();
     try {
         const primaryWasm = join(ws.dir, 'primary.wasm');
@@ -3410,6 +3410,7 @@ test('scans pre-bindgen target_features custom section (+simd128, =atomics) and 
         writeFileSync(primaryWasm, makeWasmWithTargetFeatures([
             ['+', 'simd128'],
             ['+', 'wide-arithmetic'],
+            ['+', 'call-indirect-overlong'],
             ['-', 'tail-call'],
         ]));
         writeFileSync(webglWasm, makeWasmWithTargetFeatures([
@@ -3428,14 +3429,14 @@ test('scans pre-bindgen target_features custom section (+simd128, =atomics) and 
         // confirming web-build.sh scans the pre-bindgen cargo artifact.
         execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
 
-        const expected = [...EXPECTED_DEFAULT_WASM_FEATURES, 'simd128', 'threads'];
+        const expected = [...EXPECTED_DEFAULT_WASM_FEATURES, 'simd128', 'threads', 'wide-arithmetic'];
         const assetsDoc = JSON.parse(readFileSync(join(ws.out, 'assets.json'), 'utf8'));
         assert.deepEqual(assetsDoc.wasm_features, expected);
 
         const loaderJs = readFileSync(join(ws.out, 'loader.js'), 'utf8');
         assert.ok(
             loaderJs.includes(`const BUILD_WASM_FEATURES = ${JSON.stringify(expected)};`),
-            'loader.js must embed merged target_features without non-VM flags',
+            'loader.js must embed merged target_features without unknown flags',
         );
 
         const builtLoader = await import(`${pathToFileURL(join(ws.out, 'loader.js')).href}?t=feat-${Date.now()}`);
@@ -3449,6 +3450,17 @@ test('scans pre-bindgen target_features custom section (+simd128, =atomics) and 
         assert.equal(simdMissing.supported, false);
         assert.equal(simdMissing.reason, 'missing-features');
         assert.deepEqual([...simdMissing.unsupported], ['simd128']);
+
+        const wideMissing = await builtLoader.checkWasmSupport({
+            webAssembly: {
+                validate: (bytes) => bytes !== builtLoader.WASM_FEATURE_PROBES['wide-arithmetic'],
+                compile: async () => ({}),
+                instantiate: async () => ({}),
+            },
+        });
+        assert.equal(wideMissing.supported, false);
+        assert.equal(wideMissing.reason, 'missing-features');
+        assert.deepEqual([...wideMissing.unsupported], ['wide-arithmetic']);
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }

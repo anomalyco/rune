@@ -117,8 +117,9 @@ validates and instantiates, and validate minimal probes for each required WebAss
   `multivalue`, `bulk-memory`, and `reference-types` (matching Chrome/Edge 96+, Firefox 79+, and
   Safari/iOS Safari 15.0+). `scripts/web-build.sh` also scans each pre-`wasm-bindgen` `.wasm`
   `target_features` custom section for extra opt-in features (`extended-const`, `simd128`,
-  `relaxed-simd`, `tail-call`, `exception-handling`, and `atomics` → `threads`), recording the
-  merged list in `assets.json` (`wasm_features`) and stamping it into `loader.js`.
+  `relaxed-simd`, `tail-call`, `exception-handling`, `atomics` → `threads`, and
+  `wide-arithmetic`), recording the merged list in `assets.json` (`wasm_features`) and stamping
+  it into `loader.js`.
 - **Content Security Policy:** Sites serving a CSP header must include `script-src
   'wasm-unsafe-eval'`. If the browser blocks compiling the 8-byte probe, the check reports
   `reason: 'csp-blocked'` with `unsupported: ['wasm-unsafe-eval']` without downloading the app.
