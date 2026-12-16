@@ -160,6 +160,15 @@ pub fn register_dlopen_hooks(hooks: HotDlopenHooks) {
     DLOPEN_HOOKS.get_or_init(|| hooks);
 }
 
+#[inline]
+fn dlopen_hooks() -> Option<HotDlopenHooks> {
+    if let Some(hooks) = DLOPEN_HOOKS.get().copied() {
+        return Some(hooks);
+    }
+    crate::runtime::host_hooks_bootstrap::ensure_hot_dlopen_hooks();
+    DLOPEN_HOOKS.get().copied()
+}
+
 struct RawLibrary {
     handle: *mut (),
     symbol: unsafe fn(*mut (), &str) -> Result<*const (), HotLibraryError>,
@@ -176,7 +185,7 @@ unsafe impl Sync for RawLibrary {}
 impl RawLibrary {
     #[allow(unsafe_code)]
     unsafe fn open(path: &Path) -> Result<Self, HotLibraryError> {
-        let Some(hooks) = DLOPEN_HOOKS.get().copied() else {
+        let Some(hooks) = dlopen_hooks() else {
             return Err(HotLibraryError::LoadFailed {
                 path: path.to_path_buf(),
                 detail: "hot-reload dynamic loader hooks are not registered".to_owned(),

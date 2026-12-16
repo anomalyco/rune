@@ -15,6 +15,8 @@ use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, R
 use crate::runtime::Waker;
 #[cfg(test)]
 use crate::runtime::hot::ENABLED;
+#[cfg(test)]
+pub(crate) use crate::runtime::hot::Hub;
 use crate::runtime::hot::atomic_write;
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::runtime::hot::{
@@ -30,7 +32,7 @@ pub use crate::runtime::hot::{
 pub(crate) use crate::runtime::hot::{
     HotArg, HotCloneArg, patched_or_original, wrap_args_1, wrap_args_2, wrap_args_3,
 };
-pub(crate) use crate::runtime::hot::{Hub, Session, original_only, originals_only};
+pub(crate) use crate::runtime::hot::{Session, original_only, originals_only};
 use crate::runtime::{AppDriver, Env, RuntimeCore};
 use crate::tooling::{AppSpec, Args, path_error, runtime_for_configured, tree_json_core};
 
