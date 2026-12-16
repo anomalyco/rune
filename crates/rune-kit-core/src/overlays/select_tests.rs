@@ -165,6 +165,7 @@ fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_match_build() {
             .on_choose(|s: &mut App, id, _| {
                 s.current = Some(id.to_owned());
                 s.custom_label = None;
+                s.highlighted = None;
                 s.chooses.push(id.to_owned());
                 s.open = false;
             })
@@ -400,9 +401,10 @@ fn select_option_disabled_dims_exposes_a11y_blocks_clicks_and_skips_keyboard_nav
     assert!((berry.layer_opacity - 1.0).abs() < 0.01);
     assert_ne!(beta.fill, k.c.hover, "highlighted disabled option must not receive hover fill");
 
-    // Disabled current option still displays its checkmark and selected a11y state, while focus
-    // lands on the first enabled option ("alpha").
-    assert!(legacy.item_selected);
+    // Disabled current option still displays its checkmark and selected a11y state, while roving
+    // `item_selected` (`focus_selected`) and focus follow the first enabled option ("alpha").
+    assert!(!legacy.item_selected);
+    assert!(alpha.item_selected);
     assert_eq!(check_opacity(&rt, "tier-option-legacy"), 1.0);
     assert_eq!(focused_key(&rt).as_deref(), Some("tier-option-alpha"));
 

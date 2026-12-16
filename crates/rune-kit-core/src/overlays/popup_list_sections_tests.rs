@@ -90,12 +90,14 @@ fn section_headers_dividers_option_positions_and_is_selectable() {
     assert_eq!(live_el(&rt, "cmd-divider-sep").unwrap().role, "separator");
     assert!(!live_el(&rt, "cmd-option-open").unwrap().item_selected);
 
-    // Accessibility tree: divider is hidden, listbox setSize counts only the 3 options (2 enabled + 1 disabled),
-    // and positions are 1, 2, 3 (skipping headers & dividers).
+    // Accessibility tree: divider is hidden, the keyed `rows` group owns `setSize` (matching
+    // `combobox-open.json` and `a11y/overlays.rs`) counting only the 3 options (2 enabled + 1
+    // disabled), and positions are 1, 2, 3 (skipping headers & dividers).
     let tree = rt.accessibility_json();
     assert!(find_a11y(&tree, "cmd-divider-sep").is_none(), "divider is a11y_hidden");
-    let vp = find_a11y(&tree, "viewport").expect("listbox viewport");
-    assert_eq!(vp["setSize"], 3, "setSize counts selectable + disabled options only");
+    assert!(find_a11y(&tree, "viewport").is_some(), "listbox viewport");
+    let rows = find_a11y(&tree, "rows").expect("listbox rows group");
+    assert_eq!(rows["setSize"], 3, "setSize counts selectable + disabled options only");
     assert_eq!(find_a11y(&tree, "cmd-option-open").unwrap()["position"], 1);
     assert_eq!(find_a11y(&tree, "cmd-option-locked").unwrap()["position"], 2);
     assert_eq!(find_a11y(&tree, "cmd-option-save").unwrap()["position"], 3);
@@ -608,7 +610,7 @@ fn lazy_from_count_and_from_count_keyed_stay_lazy_with_row_is_option_and_row_is_
     settle(&mut rt);
     assert!(built.get() > 0 && built.get() < 40, "1000-row option-only list must stay lazy, built={}", built.get());
     let opt_only_tree = rt.accessibility_json();
-    assert_eq!(find_a11y(&opt_only_tree, "viewport").unwrap()["setSize"], 1_000);
+    assert_eq!(find_a11y(&opt_only_tree, "rows").unwrap()["setSize"], 1_000);
     assert_eq!(find_a11y(&opt_only_tree, "lz-option-0").unwrap()["position"], 1);
     assert_eq!(find_a11y(&opt_only_tree, "lz-option-1").unwrap()["position"], 2);
 
@@ -633,7 +635,7 @@ fn lazy_from_count_and_from_count_keyed_stay_lazy_with_row_is_option_and_row_is_
     assert!(opt1.item_selected);
     let div40_tree = rt.accessibility_json();
     assert_eq!(
-        find_a11y(&div40_tree, "viewport").unwrap()["setSize"],
+        find_a11y(&div40_tree, "rows").unwrap()["setSize"],
         59,
         "60-row lazy list with divider at index 40 must report setSize = 59, not 60"
     );
@@ -662,7 +664,7 @@ fn lazy_from_count_and_from_count_keyed_stay_lazy_with_row_is_option_and_row_is_
     assert!(!inner.item_selected, "active on section header must clamp to None");
 
     let mixed_tree = rt.accessibility_json();
-    assert_eq!(find_a11y(&mixed_tree, "viewport").unwrap()["setSize"], 58);
+    assert_eq!(find_a11y(&mixed_tree, "rows").unwrap()["setSize"], 58);
     let opt1_a11y = find_a11y(&mixed_tree, "lz-option-item-1").expect("composite option in a11y");
     assert_eq!(opt1_a11y["position"], 1);
     assert_eq!(find_a11y(&mixed_tree, "lz-option-item-3").unwrap()["position"], 2);

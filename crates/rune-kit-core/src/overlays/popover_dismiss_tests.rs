@@ -224,7 +224,11 @@ fn popover_content_key_escape_override_focus_return_shadows_and_on_key() {
         closes: usize,
     }
 
-    fn view(s: &S, _: &mut Cx<S>) -> El {
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        // Disable default neighbor focus rescue (which picks the last focusable sibling before the
+        // overlay layer) so step 6 isolates `focus_return(false)`; step 4's explicit `focus_return`
+        // still restores `custom-return`.
+        cx.no_focus_rescue();
         let mut k = Kit::neutral(true);
         k.popover_escape = s.kit_escape;
         let mut layer = Vec::new();
