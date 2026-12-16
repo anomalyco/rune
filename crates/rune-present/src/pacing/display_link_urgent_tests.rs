@@ -219,6 +219,19 @@ fn display_link_normalizes_zero_and_handles_max_period() {
         Duration::MAX,
         true,
     ));
+    max.note_submitted(1, t1, Duration::from_millis(1));
+    max.note_presented(1, Some(t2));
+    assert_eq!(max.drain().phase(), DrainPhase::default());
+    assert_eq!(max.drain().min_seen_lag(), Some(Duration::from_millis(16)));
+    let mut drain = PresentDrain::new();
+    assert_eq!(
+        drain.on_tick_opportunity(Some(t0), t1, Duration::MAX, false, false),
+        TickDecision::Draw
+    );
+    assert_eq!(
+        drain.on_tick_opportunity(Some(t0), t1, Duration::MAX / 6, false, false),
+        TickDecision::Draw
+    );
 }
 
 #[test]
