@@ -74,6 +74,22 @@ impl KeyboardState {
     }
 }
 
+/// Converts a Wayland evdev scancode into an XKB keycode (`evdev + 8`), rejecting overflow.
+#[inline]
+pub(crate) fn evdev_to_xkb_keycode(key: u32) -> Option<u32> {
+    key.checked_add(8)
+}
+
+/// Returns whether a `wl_keyboard.leave` for `leaving` should clear the seat's keyboard focus.
+#[inline]
+pub(crate) fn should_clear_keyboard_focus(
+    current: Option<WindowId>,
+    leaving: WindowId,
+    current_still_open: bool,
+) -> bool {
+    current.is_some_and(|id| id == leaving || !current_still_open)
+}
+
 /// Returns `Some(window_id)` only if the focused window is still live and not closed, clearing
 /// stale focus otherwise.
 pub(crate) fn focused_window_id(
@@ -189,29 +205,28 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
             wl_keyboard::Event::Leave { surface, .. } => {
                 state.serial_tracker.lock().unwrap().on_keyboard_leave(seat_global, surface.id().protocol_id());
                 let window_id = make_window_id(&surface);
-                kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
-
-                let Some(win) = state.windows.get(&window_id) else {
-                    if kb.focused_window.is_some_and(|id| {
-                        id == window_id || !state.windows.contains_key(&id)
-                    }) {
-                        kb.focused_window = None;
+                let current_still_open =
+                    kb.focused_window.is_some_and(|id| state.windows.contains_key(&id));
+                if should_clear_keyboard_focus(kb.focused_window, window_id, current_still_open) {
+                    kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
+                    kb.focused_window = None;
+                }
+                if let Some(win) = state.windows.get(&window_id) {
+                    let lost_focus = win.lock().unwrap().remove_seat_focus(&seat_id);
+                    if lost_focus {
+                        state.events_sink.push_window_event(
+                            WindowEvent::ModifiersChanged(Modifiers::default()),
+                            window_id,
+                        );
+                        state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
                     }
-                    return;
-                };
-                kb.focused_window = None;
-                let lost_focus = win.lock().unwrap().remove_seat_focus(&seat_id);
-                if lost_focus {
-                    state.events_sink.push_window_event(
-                        WindowEvent::ModifiersChanged(Modifiers::default()),
-                        window_id,
-                    );
-                    state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
                 }
             }
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(KeyState::Pressed), .. } => {
                 state.serial_tracker.lock().unwrap().on_keyboard_key(seat_global, serial, true);
-                let keycode = key + 8;
+                let Some(keycode) = evdev_to_xkb_keycode(key) else {
+                    return;
+                };
                 let Some(window_id) = focused_window_id(
                     &state.windows,
                     &state.closed_flags,
@@ -247,7 +262,9 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
             }
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(KeyState::Released), .. } => {
                 state.serial_tracker.lock().unwrap().on_keyboard_key(seat_global, serial, false);
-                let keycode = key + 8;
+                let Some(keycode) = evdev_to_xkb_keycode(key) else {
+                    return;
+                };
                 if let Some(window_id) = focused_window_id(
                     &state.windows,
                     &state.closed_flags,

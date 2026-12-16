@@ -33,9 +33,11 @@ use crate::window::{AsyncRequestSerial, WindowId};
 
 use super::cursor::apply_pointer_cursor;
 use super::output::{OutputData, OutputInfo, remove_monitor, same_output, upsert_monitor};
-use super::seat::gestures::{PinchGestureData, cancel_pinch_gesture};
+use super::seat::gestures::{PinchGestureData, PinchState};
 use super::seat::serial::WaylandSerialTracker;
-use super::seat::{SeatData, SeatState};
+use super::seat::{
+    SeatData, SeatState, teardown_seat_keyboard, teardown_seat_pointer, teardown_seat_touch,
+};
 use super::window::WaylandWindowState;
 use super::logical_to_physical_rounded;
 
@@ -59,6 +61,21 @@ pub(crate) fn should_mark_dispatched(
     has_redraws: bool,
 ) -> bool {
     read_ok && (wake_on_wayland_read || has_events || has_redraws)
+}
+
+/// Returns the maximum clamped integer scale factor (`>= 1`) across a window's currently entered
+/// live outputs, or `None` when no live entered outputs remain.
+pub(crate) fn max_entered_output_scale(scales: impl IntoIterator<Item = i32>) -> Option<f64> {
+    scales.into_iter().map(|s| s.max(1)).max().map(f64::from)
+}
+
+/// Resets an active pinch gesture to [`PinchState::Idle`] when its target window closes, leaving
+/// gestures targeting other windows untouched.
+pub(crate) fn reset_pinch_for_window(data: &PinchGestureData, closed_id: WindowId) {
+    let mut guard = data.state.lock().unwrap();
+    if matches!(*guard, PinchState::Active { window_id, .. } if window_id == closed_id) {
+        *guard = PinchState::Idle;
+    }
 }
 
 /// Central mutable Wayland protocol state dispatched by `EventQueue<WaylandState>`.
@@ -164,7 +181,13 @@ impl WaylandState {
                 }
                 if let Some(ptr) = seat.pointer.as_mut() {
                     if ptr.surface == Some(id) {
-                        ptr.surface = None;
+                        ptr.clear_surface_focus();
+                    }
+                }
+                seat.touch_points.retain(|_, tp| tp.window_id != id);
+                if let Some(pinch) = seat.pinch_gesture.as_ref() {
+                    if let Some(pdata) = pinch.data::<PinchGestureData>() {
+                        reset_pinch_for_window(pdata, id);
                     }
                 }
                 if let Some(ti) = seat.text_input.as_mut() {
@@ -297,6 +320,55 @@ impl WaylandState {
         let phys = logical_to_physical_rounded(size, new_scale);
         self.events_sink.push_scale_factor_changed(window_id, new_scale, phys);
     }
+
+    /// Recomputes fallback integer scales from currently entered live outputs for windows that
+    /// have neither a `wp_fractional_scale_v1` scale nor a `wl_surface.preferred_buffer_scale`.
+    pub(crate) fn resync_entered_output_scales(&mut self) {
+        if self.windows.is_empty() {
+            return;
+        }
+        let output_scales: Vec<(WlOutput, i32)> = {
+            let monitors = self.monitors.lock().unwrap();
+            monitors.iter().map(|m| (m.wl_output.clone(), m.scale_factor)).collect()
+        };
+        let updates: Vec<(WindowId, f64)> = self
+            .windows
+            .iter()
+            .filter_map(|(&wid, win)| {
+                let st = win.lock().unwrap();
+                if st.has_fractional_scale
+                    || st.preferred_buffer_scale.is_some()
+                    || st.entered_outputs.is_empty()
+                {
+                    return None;
+                }
+                let scale = max_entered_output_scale(st.entered_outputs.iter().filter_map(|o| {
+                    output_scales.iter().find_map(|(mo, s)| (mo == o).then_some(*s))
+                }))?;
+                Some((wid, scale))
+            })
+            .collect();
+        for (wid, scale) in updates {
+            self.update_window_scale(wid, scale);
+        }
+    }
+
+    /// Removes a destroyed `wl_output` from every window's `entered_outputs` list and resyncs
+    /// fallback output scales when any window referenced it.
+    pub(crate) fn prune_removed_output(&mut self, removed: &WlOutput) {
+        let mut any_pruned = false;
+        for win in self.windows.values() {
+            let mut st = win.lock().unwrap();
+            let before = st.entered_outputs.len();
+            st.entered_outputs.retain(|o| o != removed);
+            if st.entered_outputs.len() != before {
+                any_pruned = true;
+            }
+        }
+        if any_pruned {
+            self.resync_entered_output_scales();
+        }
+    }
 }
 
 impl Dispatch<WlRegistry, ()> for WaylandState {
@@ -426,26 +498,29 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     }
                 }
                 // Remove destroyed output and wake `AboutToWait` even without `wl_surface.leave`.
-                {
+                let removed_output = {
                     let mut monitors = state.monitors.lock().unwrap();
-                    let removed = monitors
-                        .iter()
-                        .find(|m| m.global_name == name)
-                        .cloned();
+                    let removed = monitors.iter().find(|m| m.global_name == name).cloned();
                     if let Some(rem) = removed {
                         if remove_monitor(&mut monitors, &rem, same_output) {
                             state.outputs_generation.fetch_add(1, Ordering::Release);
                             state.dispatched_events = true;
                         }
-                        if let Some(xdg) = rem.xdg_output {
-                            xdg.destroy();
-                        }
-                        if rem.wl_output.version() >= 3 {
-                            rem.wl_output.release();
-                        }
+                        Some(rem)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(rem) = removed_output {
+                    state.prune_removed_output(&rem.wl_output);
+                    if let Some(xdg) = rem.xdg_output {
+                        xdg.destroy();
+                    }
+                    if rem.wl_output.version() >= 3 {
+                        rem.wl_output.release();
                     }
                 }
-                // Remove destroyed seat: cancel pinch gesture and destroy `zwp_text_input_v3`.
+                // Remove destroyed seat via the shared capability teardown helpers and flush IME.
                 let dead_seat_id = state
                     .seats
                     .iter()
@@ -453,31 +528,26 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 if let Some(seat_id) = dead_seat_id {
                     state.serial_tracker.lock().unwrap().on_seat_removed(name);
                     if let Some(mut seat) = state.seats.remove(&seat_id) {
-                        if let Some(pinch) = seat.pinch_gesture.take() {
-                            if let Some(pdata) = pinch.data::<PinchGestureData>() {
-                                cancel_pinch_gesture(&mut state.events_sink, &state.windows, pdata);
+                        if let Some(mut ti) = seat.text_input.take() {
+                            for (wid, ime) in ti.on_enter_unknown() {
+                                if state.windows.contains_key(&wid) {
+                                    state.events_sink.push_window_event(WindowEvent::Ime(ime), wid);
+                                }
                             }
-                            pinch.destroy();
-                        }
-                        if let Some(ti) = seat.text_input.take() {
                             ti.proxy.destroy();
                         }
-                        if let Some(mut kb) = seat.keyboard.take() {
-                            kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
-                            if kb.keyboard.version() >= 3 {
-                                kb.keyboard.release();
-                            }
-                        }
-                        if let Some(ptr) = seat.pointer.take() {
-                            ptr.destroy();
-                        }
+                        teardown_seat_pointer(&mut seat, &state.windows, &mut state.events_sink);
+                        teardown_seat_touch(&mut seat, &state.windows, &mut state.events_sink);
+                        teardown_seat_keyboard(
+                            &mut seat,
+                            &seat_id,
+                            &mut state.timer_queue,
+                            &mut state.repeat_timer_seats,
+                            &state.windows,
+                            &mut state.events_sink,
+                        );
                         if seat.seat.version() >= 5 {
                             seat.seat.release();
-                        }
-                        for (&wid, win) in &state.windows {
-                            if win.lock().unwrap().remove_seat_focus(&seat_id) {
-                                state.events_sink.push_window_event(WindowEvent::Focused(false), wid);
-                            }
                         }
                     }
                 }

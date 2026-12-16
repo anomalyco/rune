@@ -2,7 +2,7 @@
 
 use rune_core::linux_wayland::protocol::wl_pointer::AxisSource;
 
-use crate::dpi::LogicalPosition;
+use crate::dpi::{LogicalPosition, validate_scale_factor};
 use crate::event::{MouseScrollDelta, TouchPhase};
 
 /// Per-axis accumulated data for a single `wl_pointer` frame.
@@ -15,8 +15,26 @@ pub(crate) struct AxisFrame {
 }
 
 impl AxisFrame {
+    pub(crate) fn add_absolute(&mut self, v: f64) {
+        if !v.is_finite() {
+            return;
+        }
+        let sum = self.absolute + v;
+        self.absolute = if sum.is_finite() { sum } else { 0.0 };
+    }
+
+    pub(crate) fn add_discrete(&mut self, d: i32) {
+        self.discrete = self.discrete.saturating_add(d);
+    }
+
+    pub(crate) fn add_value120(&mut self, v: i32) {
+        self.value120 = self.value120.saturating_add(v);
+    }
+
     pub(crate) fn has_motion(self) -> bool {
-        self.value120 != 0 || self.discrete != 0 || self.absolute != 0.0
+        self.value120 != 0
+            || self.discrete != 0
+            || (self.absolute.is_finite() && self.absolute != 0.0)
     }
 }
 
@@ -89,15 +107,20 @@ pub(crate) fn translate_axis_frame(
             Some(AxisSource::Finger | AxisSource::Continuous) => FINGER_POINTS_PER_AXIS_UNIT,
             _ => 1.0,
         };
-        let dx = -h.absolute * gain;
-        let dy = -v.absolute * gain;
+        let h_abs = if h.absolute.is_finite() { h.absolute } else { 0.0 };
+        let v_abs = if v.absolute.is_finite() { v.absolute } else { 0.0 };
+        let scale = if validate_scale_factor(scale_factor) { scale_factor } else { 1.0 };
+        let dx = -h_abs * gain;
+        let dy = -v_abs * gain;
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        let phys = LogicalPosition::new(dx, dy).to_physical::<f64>(scale);
+        if !phys.x.is_finite() || !phys.y.is_finite() {
+            return None;
+        }
         let moved = dx != 0.0 || dy != 0.0;
-        (
-            MouseScrollDelta::PixelDelta(
-                LogicalPosition::new(dx, dy).to_physical(scale_factor),
-            ),
-            moved,
-        )
+        (MouseScrollDelta::PixelDelta(phys), moved)
     };
 
     if !moved && (!all_moving_stopped || !active) {

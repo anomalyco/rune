@@ -300,19 +300,16 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         let mut monitors = state.monitors.lock().unwrap();
-        let entry = match monitors
+        let Some(entry) = monitors
             .iter_mut()
             .find(|m| m.wl_output == *proxy || m.global_name == data.global_name)
-        {
-            Some(entry) => entry,
-            None => {
-                monitors.push(OutputInfo::new(data.global_name, proxy.clone(), None));
-                monitors.last_mut().unwrap()
-            }
+        else {
+            return;
         };
 
         let mut committed = false;
         let mut wake = false;
+        let mut resync_scale = false;
         match event {
             wl_output::Event::Geometry { x, y, transform, make, model, .. } => {
                 entry.position = PhysicalPosition::new(x, y);
@@ -346,6 +343,9 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
             wl_output::Event::Scale { factor } => {
                 entry.scale_factor = factor.max(1);
                 committed = entry.snapshot.on_scale(factor);
+                if proxy.version() < 2 {
+                    resync_scale = true;
+                }
             }
             wl_output::Event::Name { name } => {
                 if !name.is_empty() {
@@ -357,6 +357,7 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
                 let snapshot = entry.clone();
                 upsert_monitor(&mut monitors, snapshot, same_output);
                 wake = true;
+                resync_scale = true;
             }
             _ => {}
         }
@@ -367,6 +368,9 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
         } else if wake {
             // Wake `AboutToWait` in case `wl_surface.enter` arrived before `wl_output.done`.
             state.dispatched_events = true;
+        }
+        if resync_scale {
+            state.resync_entered_output_scales();
         }
     }
 }
