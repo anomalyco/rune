@@ -24,7 +24,6 @@ pub(super) struct ReadyGpu {
 
 /// Startup parameters for [`gpu_side`].
 pub(super) struct GpuSideConfig {
-    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) size: (u32, u32),
     pub(super) start_covered: bool,
     pub(super) transparent: bool,
@@ -36,7 +35,6 @@ pub(super) struct GpuSide {
     _gpu_watch: health::GpuWatch,
     pub(super) gpu: Gpu,
     pub(super) surface: rune_gpu::Surface<'static>,
-    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) config: rune_gpu::SurfaceConfiguration,
     pub(super) renderer: Renderer,
     pub(super) backend: rune_gpu::Backend,
@@ -225,7 +223,7 @@ pub(super) fn gpu_side(
     proxy: EventLoopProxy<Wake>,
 ) -> Result<GpuSide, String> {
     let ReadyGpu { gpu, surface, renderer: prebuilt } = ready;
-    let GpuSideConfig { canvas, size, start_covered, transparent, policy } = init;
+    let GpuSideConfig { size, start_covered, transparent, policy } = init;
     let Some((config, format, effective_transparent)) = canvas_config(&gpu, &surface, size, rt.srgb_blend(), transparent) else {
         drop(prebuilt);
         gpu.device.destroy();
@@ -291,7 +289,6 @@ pub(super) fn gpu_side(
         _gpu_watch,
         gpu,
         surface,
-        canvas,
         config,
         renderer,
         backend,

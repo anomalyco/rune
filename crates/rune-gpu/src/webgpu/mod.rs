@@ -74,6 +74,15 @@ pub const fn classify_adapter_device_type(is_fallback_adapter: bool) -> DeviceTy
     if is_fallback_adapter { DeviceType::Cpu } else { DeviceType::Other }
 }
 
+/// Returns `(update_width, update_height)` indicating which canvas backing-store axes differ from
+/// `current` so callers avoid redundant `set_width` / `set_height` assignments that reset the DOM
+/// canvas resource in browsers even when the dimensions are unchanged.
+#[inline]
+#[must_use]
+pub const fn canvas_dimension_updates(current: (u32, u32), target: (u32, u32)) -> (bool, bool) {
+    (current.0 != target.0, current.1 != target.1)
+}
+
 /// Classification of a synchronous JS exception thrown by `GPUCanvasContext.getCurrentTexture()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcquireExceptionStatus {

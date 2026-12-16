@@ -595,3 +595,12 @@ fn webgpu_hot_paths_stay_zero_from_str_zero_inline_js_and_stateless_es_module() 
         );
     }
 }
+
+#[test]
+fn canvas_dimension_updates_skips_unchanged_axes_to_prevent_dom_canvas_reset() {
+    assert_eq!(canvas_dimension_updates((800, 600), (800, 600)), (false, false));
+    assert_eq!(canvas_dimension_updates((800, 600), (1024, 600)), (true, false));
+    assert_eq!(canvas_dimension_updates((800, 600), (800, 768)), (false, true));
+    assert_eq!(canvas_dimension_updates((800, 600), (1024, 768)), (true, true));
+    assert_eq!(canvas_dimension_updates((0, 0), (0, 0)), (false, false));
+}

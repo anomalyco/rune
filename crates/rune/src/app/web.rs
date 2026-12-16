@@ -498,13 +498,15 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// On Chromium WebGPU, controls how long a visible canvas stays idle after a multi-frame
-    /// burst before Rune synchronously reconfigures its `GPUCanvasContext` inside the next
-    /// `requestAnimationFrame` and repaints once to release spare swap-chain buffers back down to
-    /// a single backing texture.
+    /// On Chromium WebGPU, controls how long a focused, visible canvas stays idle after a
+    /// multi-frame burst before Rune synchronously reconfigures its `GPUCanvasContext` in place
+    /// inside the next `requestAnimationFrame` and repaints once to release spare swap-chain
+    /// buffers back down to a single backing texture.
     ///
-    /// Defaults to `Some(Duration::from_secs(3))`. Pass `None` (or `Some(Duration::ZERO)`) to
-    /// disable automatic idle and window-blur reconfiguration while keeping explicit
+    /// Automatic idle reconfiguration runs only while the window is focused and visible (never on
+    /// `window.blur`), while hiding or occluding the tab unconfigures immediately. Defaults to
+    /// `Some(Duration::from_secs(3))`. Pass `None` (or `Some(Duration::ZERO)`) to disable
+    /// automatic idle reconfiguration while keeping explicit
     /// [`AppHandle::release_surface_buffers`] available. Sibling [`WebIsland`] canvases inherit
     /// this setting unless overridden with [`WebIsland::web_idle_surface_reconfigure`].
     /// `globalThis.RUNE_IDLE_SURFACE_RECONFIGURE` overrides both without a rebuild
