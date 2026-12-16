@@ -126,7 +126,7 @@ fn copy_slice_aligned(spec: &TextSpec, start: usize, end: usize) -> Option<Strin
         .filter_map(|&r| uncopied_char_span(raw, r))
         .filter(|&(s, e)| e > start && s < end)
         .collect();
-    cuts.sort_unstable_by_key(|&(s, _)| s);
+    rune_core::sort::small_sort_unstable_by(&mut cuts, |a, b| a.0 < b.0);
     let mut out = String::with_capacity((end - start).min(raw.len()));
     let mut at = start;
     for (s, e) in cuts {
@@ -160,6 +160,11 @@ pub(in crate::runtime) fn same_keyed_path(a: &str, b: &str) -> bool {
     let (Some((ka, ta)), Some((kb, tb))) = (split(a), split(b)) else { return false };
     ta == tb && ka.split('/').filter(|s| !element_path::is_unkeyed_segment(s))
         .eq(kb.split('/').filter(|s| !element_path::is_unkeyed_segment(s)))
+}
+
+/// Orders `selection_group` boxes by top edge (`f32::total_cmp`), then node index.
+fn group_box_lt(a: &(usize, [f32; 4]), b: &(usize, [f32; 4])) -> bool {
+    (rune_core::sort::f32_sort_key(a.1[1]), a.0) < (rune_core::sort::f32_sort_key(b.1[1]), b.0)
 }
 
 impl RuntimeCore {
@@ -532,7 +537,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn group_point(&self, g: usize, anchor: virtual_selection::EndRef, x: f32, y: f32) -> Option<(usize, usize)> {
         use virtual_selection::EndRef;
         let mut boxes: Vec<_> = self.group_texts(g).into_iter().filter_map(|j| Some((j, self.shown_box(j)?))).collect();
-        boxes.sort_unstable_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
+        rune_core::sort::small_sort_unstable_by(&mut boxes, group_box_lt);
         let bands = group_bands(&boxes);
         let anchor_node = match anchor { EndRef::Mounted(i) => Some(i), EndRef::Offscreen(..) => None };
         if let Some(j) = pick_band_text(&boxes, &bands, anchor_node, x, y) {

@@ -271,10 +271,10 @@ fn inline_html(spec: &crate::el::TextSpec, a: usize, b: usize) -> String {
     }
 
     cuts.retain(|&c| c >= a && c <= b && content.is_char_boundary(c));
-    cuts.sort_unstable();
+    rune_core::sort::sort_usize(&mut cuts);
     cuts.dedup();
-    marks.sort_unstable_by_key(|&(start, _, _)| start);
-    link_ranges.sort_unstable_by_key(|&(start, _, _)| start);
+    rune_core::sort::small_sort_unstable_by(&mut marks, |a, b| a.0 < b.0);
+    rune_core::sort::small_sort_unstable_by(&mut link_ranges, |a, b| a.0 < b.0);
 
     let mut active_marks: BinaryHeap<Reverse<(usize, u8)>> = BinaryHeap::new();
     let mut mark_counts = [0usize; 4];

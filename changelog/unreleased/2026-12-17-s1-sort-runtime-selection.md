@@ -1,0 +1,1 @@
+- Replace 10 non-test slice sort calls across `crates/rune/src/runtime/selection/` (excluding `link_decos.rs`) with shared `rune_core::sort` helpers (`sort_usize`, `small_sort_unstable_by`, and `f32_sort_key`) to avoid per-closure `ipnsort` monomorphizations without changing ordering semantics or crate dependencies.

@@ -228,7 +228,7 @@ impl BgIndex {
             }
         }
         if self.candidates.len() > 1 {
-            self.candidates.sort_unstable();
+            rune_core::sort::sort_usize(&mut self.candidates);
             self.candidates.dedup();
         }
         let split = has_rings && has_ring && hits_left && hits_right;

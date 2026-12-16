@@ -110,7 +110,7 @@ impl LineMetricsCache {
                     y1: base + fm.descent.abs(),
                 })
             }).collect();
-            v.sort_unstable_by_key(|r| r.start);
+            rune_core::sort::small_sort_unstable_by(&mut v, |a, b| a.start < b.start);
             let mut max_end = 0;
             for r in &mut v {
                 max_end = max_end.max(r.end);

@@ -379,7 +379,7 @@ impl RuntimeCore {
                         ix.extend_marked(sel, &mut candidates);
                     }
                 }
-                candidates.sort_unstable();
+                rune_core::sort::sort_usize(&mut candidates);
                 candidates.dedup();
                 for i in candidates {
                     visit(i);
