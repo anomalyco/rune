@@ -545,3 +545,131 @@ fn a11y_handler_token_clear_preserves_newer_registration() {
     assert_eq!(clear_slot_if_token(&mut slot, 2), Some("second"));
     assert_eq!(slot, None);
 }
+
+#[test]
+fn macos_ime_multiline_dictation_commits_marked_and_direct_text() {
+    let samples = [
+        "first\nsecond",
+        "first\r\nsecond",
+        "first\rsecond",
+        "第一段\n第二段\r\n第三段",
+        "👍\n",
+        "\nleading",
+    ];
+
+    for sample in samples {
+        let mut ime = MacosIme::default();
+
+        // Direct multiline commit outside keyDown: (e.g. dictation or text replacement).
+        assert_eq!(ime.insert_text(false, sample), InsertTextAction::CommitDirect);
+
+        // Marked multiline commit outside keyDown: (AppKit dictation commit).
+        assert!(ime.set_marked_text(true));
+        assert_eq!(ime.state(), ImeState::Preedit);
+        assert_eq!(ime.insert_text(true, sample), InsertTextAction::CommitMarked);
+        assert_eq!(ime.state(), ImeState::Ground);
+
+        // Marked multiline commit inside keyDown:.
+        assert!(!ime.set_marked_text(true));
+        let old = ime.begin_key_down();
+        assert_eq!(ime.insert_text(true, sample), InsertTextAction::CommitMarked);
+        assert_eq!(ime.state(), ImeState::Committed);
+        assert!(!ime.finish_key_down(old));
+        assert_eq!(ime.state(), ImeState::Ground);
+    }
+
+    // Empty CommitMarked parity is preserved, while empty CommitDirect remains ignored.
+    let mut ime = MacosIme::default();
+    assert_eq!(ime.insert_text(false, ""), InsertTextAction::None);
+    assert!(ime.set_marked_text(true));
+    assert_eq!(ime.insert_text(true, ""), InsertTextAction::CommitMarked);
+    assert_eq!(ime.state(), ImeState::Ground);
+}
+
+#[test]
+fn macos_ime_mouse_down_recovers_multiline_marked_text_without_double_commit() {
+    let mut ime = MacosIme::default();
+
+    // Marked multiline text still active after handleEvent commits and clears.
+    assert!(ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert_eq!(ime.finish_mouse_down(true, "first\nsecond"), MouseDownAction::ClearAndCommit);
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Marked multiline text unmarked by AppKit without insertText: still commits once.
+    assert!(!ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert!(ime.unmark_text());
+    assert_eq!(
+        ime.finish_mouse_down(false, "第一段\r\n第二段"),
+        MouseDownAction::CommitUnmarked,
+    );
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Native commit during handleEvent takes precedence and never double-commits.
+    assert!(!ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert_eq!(ime.insert_text(true, "first\nsecond"), InsertTextAction::CommitMarked);
+    assert_eq!(ime.finish_mouse_down(false, "first\nsecond"), MouseDownAction::None);
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Native commit that leaves stale marked text clears without committing a second time.
+    assert!(!ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert_eq!(ime.insert_text(true, "first\r\nsecond"), InsertTextAction::CommitMarked);
+    assert_eq!(ime.finish_mouse_down(true, "first\r\nsecond"), MouseDownAction::ClearOnly);
+    assert_eq!(ime.state(), ImeState::Ground);
+}
+
+#[test]
+fn macos_ime_rejects_bare_line_breaks_and_control_sequences_and_keeps_committed_forwarding_strict() {
+    let rejected = [
+        "\r",
+        "\n",
+        "\r\n",
+        " \r\n ",
+        "\t",
+        "\x1b",
+        "\x7f",
+        "\0",
+        "first\n\x1b[1m",
+        "a\0b",
+        "a\u{0085}b",
+    ];
+
+    for sample in rejected {
+        let mut ime = MacosIme::default();
+        assert_eq!(ime.insert_text(false, sample), InsertTextAction::None);
+
+        assert!(ime.set_marked_text(true));
+        assert_eq!(ime.insert_text(true, sample), InsertTextAction::None);
+        assert_eq!(ime.state(), ImeState::Preedit);
+
+        assert!(ime.begin_mouse_down(true));
+        assert_eq!(ime.finish_mouse_down(true, sample), MouseDownAction::ClearOnly);
+        assert_eq!(ime.state(), ImeState::Ground);
+
+        assert!(!ime.set_marked_text(true));
+        assert!(ime.begin_mouse_down(true));
+        assert!(ime.unmark_text());
+        assert_eq!(ime.finish_mouse_down(false, sample), MouseDownAction::None);
+        assert_eq!(ime.state(), ImeState::Ground);
+    }
+
+    // Follow-up text during KeyDownPhase::Committed keeps strict !has_control forwarding:
+    // multiline or control text never forwards the keyDown:, while printable delimiters do.
+    let mut ime = MacosIme::default();
+    assert!(ime.set_marked_text(true));
+    let old = ime.begin_key_down();
+    assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
+    assert_eq!(ime.insert_text(false, "a\nb"), InsertTextAction::None);
+    assert!(!ime.finish_key_down(old));
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    assert!(!ime.set_marked_text(true));
+    let old = ime.begin_key_down();
+    assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
+    assert_eq!(ime.insert_text(false, " "), InsertTextAction::None);
+    assert!(ime.finish_key_down(old));
+    assert_eq!(ime.state(), ImeState::Ground);
+}

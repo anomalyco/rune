@@ -131,6 +131,22 @@ pub(crate) struct MacosIme {
     forward_key_to_app: bool,
 }
 
+/// Allows `\n`/`\r` only alongside non-whitespace content; rejects all other control scalars.
+fn is_text_insertion(text: &str) -> bool {
+    let mut has_break = false;
+    let mut has_content = false;
+    for ch in text.chars() {
+        if matches!(ch, '\n' | '\r') {
+            has_break = true;
+        } else if ch.is_control() {
+            return false;
+        } else if !ch.is_whitespace() {
+            has_content = true;
+        }
+    }
+    !has_break || has_content
+}
+
 impl MacosIme {
     pub(crate) fn state(&self) -> ImeState {
         self.state
@@ -186,8 +202,9 @@ impl MacosIme {
 
     pub(crate) fn insert_text(&mut self, has_marked_text: bool, text: &str) -> InsertTextAction {
         let has_control = text.chars().any(char::is_control);
+        let insertable = is_text_insertion(text);
 
-        if has_marked_text && self.is_enabled() && !has_control {
+        if has_marked_text && self.is_enabled() && insertable {
             if self.key_down_phase == KeyDownPhase::Idle {
                 self.state = ImeState::Ground;
             } else {
@@ -203,7 +220,7 @@ impl MacosIme {
         if self.key_down_phase == KeyDownPhase::Idle
             && !has_marked_text
             && !text.is_empty()
-            && !has_control
+            && insertable
         {
             if self.state == ImeState::Committed {
                 self.state = ImeState::Ground;
@@ -274,7 +291,7 @@ impl MacosIme {
         if phase == MouseDownPhase::Idle {
             return MouseDownAction::None;
         }
-        let committable = !text.is_empty() && !text.chars().any(char::is_control);
+        let committable = !text.is_empty() && is_text_insertion(text);
         if phase == MouseDownPhase::Committed {
             if has_marked_text {
                 if self.is_enabled() {
