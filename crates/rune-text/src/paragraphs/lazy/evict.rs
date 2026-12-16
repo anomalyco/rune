@@ -57,12 +57,12 @@ struct EvictStats {
     any_shared_evicted: bool, waiting_removed: usize, waiting_added: usize,
     base_w: Top2Width, base_fw: Top2Width,
     old_hits_w: u32, old_sec_w: bool, old_hits_fw: u32, old_sec_fw: bool,
-    new_w: Top2Width, new_fw: Top2Width, exhausted: bool,
+    new_w: Top2Width, new_fw: Top2Width, any_fixed_wrap_added: bool, exhausted: bool,
 }
 
 impl EvictStats {
     fn new(base_w: Top2Width, base_fw: Top2Width) -> Self {
-        Self { inspected: 0, evicted_shaped: 0, evicted_bytes: 0, unclean_removed: 0, any_shared_evicted: false, waiting_removed: 0, waiting_added: 0, base_w, base_fw, old_hits_w: 0, old_sec_w: false, old_hits_fw: 0, old_sec_fw: false, new_w: Top2Width::default(), new_fw: Top2Width::default(), exhausted: false }
+        Self { inspected: 0, evicted_shaped: 0, evicted_bytes: 0, unclean_removed: 0, any_shared_evicted: false, waiting_removed: 0, waiting_added: 0, base_w, base_fw, old_hits_w: 0, old_sec_w: false, old_hits_fw: 0, old_sec_fw: false, new_w: Top2Width::default(), new_fw: Top2Width::default(), any_fixed_wrap_added: false, exhausted: false }
     }
 
     #[inline]
@@ -177,6 +177,7 @@ fn flush_open(g: OpenRun, paragraphs: &[Paragraph], shifts: &ShiftTable, ctx: &E
     let height = advance_waiting_y(0.0, g.lines, ctx.ascii.height) as f32;
     let para = Paragraph::waiting_record(g.a, g.b, g.y, height, g.widths[0], key, None, Rc::clone(&ctx.ascii.empty), g.lines, g.line_offset, g.flow, true)
         .with_waiting_meta(g.widths[1], g.fixed_wrap);
+    stats.any_fixed_wrap_added |= g.fixed_wrap;
     stats.note_added_waiting(g.widths);
     staged.push(para);
 }
@@ -520,6 +521,7 @@ impl TextSystem {
         } else if let Some(mut lz) = old_lazy {
             let m = Rc::make_mut(&mut lz);
             (m.cost_stats, m.waiting_stats) = (cost_stats, waiting_stats);
+            m.has_fixed_wrap_runs |= stats.any_fixed_wrap_added;
             Some(lz)
         } else {
             let rc_str = pl.keyed.as_ref().and_then(|k| k.content.as_ref()).filter(|c| ***c == *content).cloned().unwrap_or_else(|| Rc::from(content));
@@ -529,7 +531,7 @@ impl TextSystem {
                 style: meta.style, scale: pl.scale, wrap_anywhere: meta.wrap_anywhere,
                 cache_key, style_key, forced: meta.forced, start_flow,
                 element_features: meta.element_features.clone(), mono_tab_columns: meta.mono_tab_columns,
-                byte_order: meta.byte_order, ascii, cost_stats, waiting_stats,
+                byte_order: meta.byte_order, has_fixed_wrap_runs: stats.any_fixed_wrap_added, ascii, cost_stats, waiting_stats,
             }))
         };
         #[cfg(debug_assertions)]

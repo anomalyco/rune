@@ -464,7 +464,7 @@ impl TextSystem {
 
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
-        let mut waiting = 0usize;
+        let (mut waiting, mut has_fixed_wrap_runs) = (0usize, false);
         let active_blocks = &spec.blocks[..n.min(spec.blocks.len())];
         let code_vgap = f64::from(spec.code_block.margin_y_px(scale) + spec.code_block.layout_pad_y_px(scale));
         // Widgets sharing a line keep their declared order (stable sort); already-sorted input
@@ -519,6 +519,7 @@ impl TextSystem {
                 };
                 if let Some((line_h, height, widths, lines, layout, run, fixed_wrap)) = wait {
                     waiting += 1;
+                    has_fixed_wrap_runs |= fixed_wrap;
                     exact_int_y &= line_h.fract() == 0.0 && height.fract() == 0.0;
                     width_top2.push(widths[0]);
                     full_width_top2.push(widths[1]);
@@ -770,7 +771,7 @@ impl TextSystem {
                 content: lazy_content,
                 spans: keyed.as_ref().and_then(|k| k.spans.clone()).unwrap_or_else(|| if layout_spans.is_empty() { Rc::from(&[][..]) } else { Rc::from(layout_spans.as_slice()) }),
                 disjoint_spans: layout_disjoint,
-                style, scale, wrap_anywhere: spec.wrap_anywhere, cache_key, style_key, forced, start_flow, element_features: Box::from(spec.element_features), mono_tab_columns: spec.mono_tab_columns, byte_order: spec.is_byte_order(), ascii,
+                style, scale, wrap_anywhere: spec.wrap_anywhere, cache_key, style_key, forced, start_flow, element_features: Box::from(spec.element_features), mono_tab_columns: spec.mono_tab_columns, byte_order: spec.is_byte_order(), has_fixed_wrap_runs, ascii,
                 cost_stats: if has_shaped_blank { (types::ParagraphLayoutId::next(), 0, 0) } else { (id, shaped_bytes, shaped_count) },
                 waiting_stats: (id, waiting),
             })

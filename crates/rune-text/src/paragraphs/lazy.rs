@@ -36,6 +36,8 @@ pub(crate) struct Lazy {
     pub(super) element_features: Box<[([u8; 4], u16)]>,
     pub(super) mono_tab_columns: std::num::NonZeroU8,
     pub(super) byte_order: bool,
+    /// Conservative `O(1)` flag set whenever any waiting record in this layout carries `FLAG_FIXED_WRAP`.
+    pub(super) has_fixed_wrap_runs: bool,
     pub(super) ascii: Rc<AsciiLine>,
     /// `(owner_id, shaped_bytes, shaped_count)` for O(1) `cache_cost` updates while `owner_id`
     /// matches the owning [`ParagraphLayout::id`].

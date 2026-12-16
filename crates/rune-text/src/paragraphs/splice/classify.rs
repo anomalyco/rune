@@ -209,6 +209,7 @@ pub(super) struct SplicedLazyCtx<'a, 'b> {
     pub(super) any_tail_rebroken: bool,
     pub(super) still_waiting: bool,
     pub(super) next_waiting: Option<usize>,
+    pub(super) new_mid_has_fw: bool,
 }
 
 /// Computes exact `(old_bytes, old_count, new_bytes, new_count, ambiguous)` for replacing
@@ -400,6 +401,7 @@ pub(super) fn finish_spliced_lazy(
             lz_mut.cache_key = ctx.cache_key;
             lz_mut.cost_stats = next_cost_stats;
             lz_mut.waiting_stats = next_waiting_stats;
+            lz_mut.has_fixed_wrap_runs |= ctx.new_mid_has_fw;
             return Some(lz);
         }
         let ascii = probe_ascii.expect("Settled -> Lazy splice requires probe_ascii");
@@ -431,6 +433,7 @@ pub(super) fn finish_spliced_lazy(
             element_features: Box::from(ctx.spec.element_features),
             mono_tab_columns: ctx.spec.mono_tab_columns,
             byte_order: ctx.spec.is_byte_order(),
+            has_fixed_wrap_runs: ctx.new_mid_has_fw,
             ascii,
             cost_stats: next_cost_stats,
             waiting_stats: next_waiting_stats,

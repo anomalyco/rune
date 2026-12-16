@@ -474,6 +474,10 @@ fn adding_layout_span_disables_fixed_wrap_without_dropping_rows_or_a11y_coverage
             pl1.paragraphs.iter().all(|p| !p.is_fixed_wrap()),
             "{label}: adding a layout span must not retain stale fixed-wrap waiting runs"
         );
+        assert!(
+            pl1.lazy.as_deref().is_none_or(|l| !l.has_fixed_wrap_runs),
+            "{label}: cleared layout must reset has_fixed_wrap_runs so later edits stay O(1)"
+        );
         assert_eq!(a11y_piece_coverage(&pl1, &doc, label), doc.len(), "{label}: pre-drain a11y coverage");
 
         let mut partial = Rc::clone(&pl1);

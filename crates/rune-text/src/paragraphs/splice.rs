@@ -93,10 +93,8 @@ impl TextSystem {
         let old_mid_all_shaped = ps[head_len..tail_start].iter().all(Paragraph::is_shaped);
         let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
         if let Some(pl) = prev_ref.lazy.as_deref() {
-            let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0);
-            if !can_defer || !pl.has_config_parity(spec, scale, style_key, forced, start_flow)
-                || (!can_fw_now && ps.iter().any(|p| !p.is_shaped() && p.is_fixed_wrap()))
-            {
+            let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0) && scale.is_finite() && scale > 0.0;
+            if !can_defer || !pl.has_config_parity(spec, scale, style_key, forced, start_flow) || (pl.has_fixed_wrap_runs && !can_fw_now) {
                 return SpliceOutcome::Fallback;
             }
             if !old_mid_all_shaped
@@ -401,12 +399,13 @@ impl TextSystem {
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
         let (mut new_w_top2, mut new_fw_top2) = (types::Top2Width::default(), types::Top2Width::default());
-        let mut new_mid_unclean = 0u32;
+        let (mut new_mid_unclean, mut new_mid_has_fw) = (0u32, false);
         let mut new_mid = take_dirty_paragraphs(dirty_len);
         for (idx, &(a, b, flow, key, _, run)) in dirty_found.iter().enumerate() {
             if let Some(r) = run {
                 let ascii = probe_ascii.as_deref().expect("waiting run requires probe_ascii");
                 let line_h = ascii.height;
+                new_mid_has_fw |= r.fixed_wrap;
                 new_w_top2.push(r.widths[0]);
                 new_fw_top2.push(r.widths[1]);
                 exact_int_y &= line_h.fract() == 0.0 && r.height.fract() == 0.0;
@@ -753,7 +752,7 @@ impl TextSystem {
                 mid_has_blank,
                 any_tail_rebroken,
                 still_waiting,
-                next_waiting,
+                next_waiting, new_mid_has_fw,
             },
             &keyed,
             prev_lazy_rc,
