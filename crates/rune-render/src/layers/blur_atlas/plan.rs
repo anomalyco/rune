@@ -1,6 +1,7 @@
 //! Eligibility planning, arbitrary-depth isolation ordering, Frame-1 cohort pre-packing (including
 //! delayed-only pages) with strict `1.25×` padded-area shrink checking, and unchanged-layer validation.
 
+pub(super) mod bvh;
 pub(super) mod reuse;
 
 use super::super::plan::{Planned, rect_of};
@@ -41,6 +42,129 @@ pub(super) fn has_blur_atlas_candidate(plan: &[Layer], has_cohort: bool) -> bool
             .any(|l| l.planned == Planned::Inline && l.blur > 0.0 && l.blur.is_finite())
 }
 
+fn try_finalize_depth_page(
+    plan: &mut [Layer],
+    page: &mut PackedPage,
+    atlas_max_dim: u32,
+    scratch: &mut BlurAtlasScratch,
+) -> FinalizeOutcome {
+    if page.tiles.is_empty() && page.cohort_slots.is_empty() {
+        return FinalizeOutcome::Drop;
+    }
+    let mut direct_max = [0u32; 2];
+    scratch.red_inputs.clear();
+    for (slot_idx, tile) in page.tiles.iter().enumerate() {
+        let sigma = plan[tile.layer_index].blur;
+        match blur_tier(sigma, tile.sub_size) {
+            BlurTier::Small => {}
+            BlurTier::Direct => {
+                direct_max[0] = direct_max[0].max(tile.atlas_pos[0] + tile.sub_size[0]);
+                direct_max[1] = direct_max[1].max(tile.atlas_pos[1] + tile.sub_size[1]);
+            }
+            BlurTier::Reduced => {
+                let fsize = [tile.sub_size[0] as f32, tile.sub_size[1] as f32];
+                let red = layer_blur::reduced_extent(fsize, sigma);
+                scratch.red_inputs.push(PackInput {
+                    layer_index: slot_idx,
+                    width: (red[0].ceil().max(1.0) as u32).min(atlas_max_dim),
+                    height: (red[1].ceil().max(1.0) as u32).min(atlas_max_dim),
+                });
+            }
+        }
+    }
+    if !scratch.red_inputs.is_empty() {
+        if let Some(red_size) = pack_reduced_layout_into(
+            scratch.red_inputs.as_slice(),
+            atlas_max_dim,
+            &mut scratch.pack_sort,
+            &mut scratch.pack_keep,
+            &mut scratch.pack_tiles,
+            &mut page.reduced_tiles,
+        ) {
+            debug_assert_eq!(page.reduced_tiles.len(), scratch.red_inputs.len());
+            page.reduced_extent = Some(red_size);
+        } else if page.tiles.len() >= 2 {
+            return FinalizeOutcome::Split;
+        } else {
+            return FinalizeOutcome::Drop;
+        }
+    } else {
+        page.reduced_tiles.clear();
+        page.reduced_extent = None;
+    }
+    if direct_max[0] > 0 && direct_max[1] > 0 {
+        page.direct_extent = Some(if !page.cohort_slots.is_empty() {
+            page.size
+        } else {
+            [
+                bucket_dim(direct_max[0], atlas_max_dim),
+                bucket_dim(direct_max[1], atlas_max_dim),
+            ]
+        });
+    } else if page.cohort_slots.iter().any(|cs| cs.needs_direct_scratch) {
+        page.cohort_direct_reserve = Some(page.size);
+    }
+    for tile in &page.tiles {
+        plan[tile.layer_index].blur_atlas = true;
+    }
+    FinalizeOutcome::Keep
+}
+
+/// Finalizes Direct and Reduced scratch layouts for `pages[base..]` in place (preserving
+/// delayed-only cohort pages that hold `!page.cohort_slots.is_empty()`). Splits pages whose
+/// Reduced tiles exceed one reduced layout so Reduced blur is NEVER silently dropped.
+pub(super) fn finalize_packed_range(
+    plan: &mut [Layer],
+    pages: &mut Vec<PackedPage>,
+    base: usize,
+    atlas_max_dim: u32,
+    scratch: &mut BlurAtlasScratch,
+) {
+    let mut i = base;
+    while i < pages.len() {
+        match try_finalize_depth_page(plan, &mut pages[i], atlas_max_dim, scratch) {
+            FinalizeOutcome::Keep => i += 1,
+            FinalizeOutcome::Drop => {
+                let page = pages.remove(i);
+                scratch.recycle_page(page);
+            }
+            FinalizeOutcome::Split => {
+                let page = pages.remove(i);
+                let mid = page.tiles.len() / 2;
+                scratch.split_reduced_out.clear();
+                for slice in [&page.tiles[..mid], &page.tiles[mid..]] {
+                    scratch.pack_inputs.clear();
+                    scratch.pack_inputs.extend(slice.iter().map(|t| PackInput {
+                        layer_index: t.layer_index,
+                        width: t.sub_size[0],
+                        height: t.sub_size[1],
+                    }));
+                    let start = scratch.split_reduced_out.len();
+                    pack_depth_pages_into(
+                        &scratch.pack_inputs,
+                        page.depth,
+                        atlas_max_dim,
+                        &mut scratch.pack_sort,
+                        &mut scratch.pack_keep,
+                        &mut scratch.plan_pages_pool,
+                        &mut scratch.split_reduced_out,
+                    );
+                    for sp in &mut scratch.split_reduced_out[start..] {
+                        for st in &mut sp.tiles {
+                            let r = rect_to_i32(rect_of(plan[st.layer_index].edges));
+                            st.capture_rect = r;
+                            st.sub_offset = [0, 0];
+                            st.sub_size = [r[2] as u32, r[3] as u32];
+                        }
+                    }
+                }
+                scratch.recycle_page(page);
+                pages.splice(i..i, scratch.split_reduced_out.drain(..));
+            }
+        }
+    }
+}
+
 impl Renderer {
     #[inline]
     fn effective_atlas_max_dim(&self) -> u32 {
@@ -49,130 +173,6 @@ impl Renderer {
             return ov.min(self.max_texture_dim);
         }
         self.max_texture_dim.min(MAX_ATLAS_DIM)
-    }
-
-    fn try_finalize_depth_page(
-        &mut self,
-        page: &mut PackedPage,
-        atlas_max_dim: u32,
-        scratch: &mut BlurAtlasScratch,
-    ) -> FinalizeOutcome {
-        if page.tiles.is_empty() && page.cohort_slots.is_empty() {
-            return FinalizeOutcome::Drop;
-        }
-        let mut direct_max = [0u32; 2];
-        scratch.red_inputs.clear();
-        for (slot_idx, tile) in page.tiles.iter().enumerate() {
-            let sigma = self.layers.plan[tile.layer_index].blur;
-            match blur_tier(sigma, tile.sub_size) {
-                BlurTier::Small => {}
-                BlurTier::Direct => {
-                    direct_max[0] = direct_max[0].max(tile.atlas_pos[0] + tile.sub_size[0]);
-                    direct_max[1] = direct_max[1].max(tile.atlas_pos[1] + tile.sub_size[1]);
-                }
-                BlurTier::Reduced => {
-                    let fsize = [tile.sub_size[0] as f32, tile.sub_size[1] as f32];
-                    let red = layer_blur::reduced_extent(fsize, sigma);
-                    scratch.red_inputs.push(PackInput {
-                        layer_index: slot_idx,
-                        width: (red[0].ceil().max(1.0) as u32).min(atlas_max_dim),
-                        height: (red[1].ceil().max(1.0) as u32).min(atlas_max_dim),
-                    });
-                }
-            }
-        }
-        if !scratch.red_inputs.is_empty() {
-            if let Some(red_size) = pack_reduced_layout_into(
-                scratch.red_inputs.as_slice(),
-                atlas_max_dim,
-                &mut scratch.pack_sort,
-                &mut scratch.pack_keep,
-                &mut scratch.pack_tiles,
-                &mut page.reduced_tiles,
-            ) {
-                debug_assert_eq!(page.reduced_tiles.len(), scratch.red_inputs.len());
-                page.reduced_extent = Some(red_size);
-            } else if page.tiles.len() >= 2 {
-                return FinalizeOutcome::Split;
-            } else {
-                return FinalizeOutcome::Drop;
-            }
-        } else {
-            page.reduced_tiles.clear();
-            page.reduced_extent = None;
-        }
-        if direct_max[0] > 0 && direct_max[1] > 0 {
-            page.direct_extent = Some(if !page.cohort_slots.is_empty() {
-                page.size
-            } else {
-                [
-                    bucket_dim(direct_max[0], atlas_max_dim),
-                    bucket_dim(direct_max[1], atlas_max_dim),
-                ]
-            });
-        } else if page.cohort_slots.iter().any(|cs| cs.needs_direct_scratch) {
-            page.cohort_direct_reserve = Some(page.size);
-        }
-        for tile in &page.tiles {
-            self.layers.plan[tile.layer_index].blur_atlas = true;
-        }
-        FinalizeOutcome::Keep
-    }
-
-    /// Finalizes Direct and Reduced scratch layouts for `pages[base..]` in place (preserving
-    /// delayed-only cohort pages that hold `!page.cohort_slots.is_empty()`). Splits pages whose
-    /// Reduced tiles exceed one reduced layout so Reduced blur is NEVER silently dropped.
-    fn finalize_packed_range(
-        &mut self,
-        pages: &mut Vec<PackedPage>,
-        base: usize,
-        atlas_max_dim: u32,
-        scratch: &mut BlurAtlasScratch,
-    ) {
-        let mut i = base;
-        while i < pages.len() {
-            match self.try_finalize_depth_page(&mut pages[i], atlas_max_dim, scratch) {
-                FinalizeOutcome::Keep => i += 1,
-                FinalizeOutcome::Drop => {
-                    let page = pages.remove(i);
-                    scratch.recycle_page(page);
-                }
-                FinalizeOutcome::Split => {
-                    let page = pages.remove(i);
-                    let mid = page.tiles.len() / 2;
-                    let mut sub_out = Vec::new();
-                    for slice in [&page.tiles[..mid], &page.tiles[mid..]] {
-                        scratch.pack_inputs.clear();
-                        scratch.pack_inputs.extend(slice.iter().map(|t| PackInput {
-                            layer_index: t.layer_index,
-                            width: t.sub_size[0],
-                            height: t.sub_size[1],
-                        }));
-                        let start = sub_out.len();
-                        pack_depth_pages_into(
-                            &scratch.pack_inputs,
-                            page.depth,
-                            atlas_max_dim,
-                            &mut scratch.pack_sort,
-                            &mut scratch.pack_keep,
-                            &mut scratch.plan_pages_pool,
-                            &mut sub_out,
-                        );
-                        for sp in &mut sub_out[start..] {
-                            for st in &mut sp.tiles {
-                                let r =
-                                    rect_to_i32(rect_of(self.layers.plan[st.layer_index].edges));
-                                st.capture_rect = r;
-                                st.sub_offset = [0, 0];
-                                st.sub_size = [r[2] as u32, r[3] as u32];
-                            }
-                        }
-                    }
-                    scratch.recycle_page(page);
-                    pages.splice(i..i, sub_out);
-                }
-            }
-        }
     }
 
     /// Identifies all eligible blurred layers (`N >= 1`, explicit `El::blur`, `Transition::blur`,
@@ -328,7 +328,7 @@ impl Renderer {
                     self.pack_depth0_with_cohort(&active, atlas_max_dim, &mut scratch, &mut pages);
                 }
                 scratch.by_depth[0] = active;
-                self.finalize_packed_range(&mut pages, base, atlas_max_dim, &mut scratch);
+                finalize_packed_range(&mut self.layers.plan, &mut pages, base, atlas_max_dim, &mut scratch);
                 continue;
             }
             if scratch.by_depth[depth].is_empty() {
@@ -360,7 +360,7 @@ impl Renderer {
                     tile.sub_size = [r[2] as u32, r[3] as u32];
                 }
             }
-            self.finalize_packed_range(&mut pages, base, atlas_max_dim, &mut scratch);
+            finalize_packed_range(&mut self.layers.plan, &mut pages, base, atlas_max_dim, &mut scratch);
         }
         self.layers.blur_atlas.scratch = scratch;
         BlurAtlasPlan { pages }
