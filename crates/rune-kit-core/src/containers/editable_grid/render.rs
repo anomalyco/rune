@@ -130,7 +130,7 @@ fn handle_editor_preview_key<S>(
     tx: &mut Tx,
 ) -> bool {
     let plain_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
-    if !plain_mods || !(hooks.get)(s).is_editing() {
+    if !plain_mods || (hooks.get)(s).editing_cell() != Some(coord) {
         return false;
     }
     let after = match ev.key {
@@ -420,10 +420,10 @@ fn build_inline_editor<S: 'static>(
             let err = {
                 let s_ref: &S = s;
                 let st = get_chg(s_ref);
-                let Some(cell) = st.editing_cell() else {
+                if st.editing_cell() != Some(coord) {
                     return;
-                };
-                val_fn(s_ref, cell, &col_id_for_change, &st.editor().text)
+                }
+                val_fn(s_ref, coord, &col_id_for_change, &st.editor().text)
             };
             get_mut_chg(s).validate_draft(|_, _| err);
         });
@@ -724,7 +724,9 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                             if !is_cell_editable(s, &dbl_hooks.vis_cols, coord, &edit_dbl) {
                                 return;
                             }
-                            if !commit_before_cell_switch(s, coord, false, &dbl_hooks, tx) {
+                            if !commit_before_cell_switch(s, coord, false, &dbl_hooks, tx)
+                                || (dbl_hooks.get)(s).is_editing()
+                            {
                                 return;
                             }
                             let initial = read_cell_text(s, &dbl_hooks.vis_cols, coord, &text_dbl);

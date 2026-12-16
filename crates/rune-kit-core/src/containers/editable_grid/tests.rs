@@ -651,9 +651,10 @@ fn probe_view(s: &ProbeApp, _: &mut Cx<ProbeApp>) -> El {
         a.cell_text_calls.set(a.cell_text_calls.get() + 1);
         a.value_at(row, col)
     })
-    .validate(|a: &ProbeApp, coord, _col, draft| {
+    .validate(|a: &ProbeApp, coord, col, draft| {
         assert_eq!(a.grid.grid_key(), "audit-grid", "validate saw wiped GridEditState");
         assert_eq!(a.grid.editing_cell(), Some(coord), "validate saw mismatched editing_cell");
+        assert_eq!(col, AUDIT_COLS[coord.col], "validate saw stale column id");
         assert_eq!(a.grid.editor().text, draft, "validate saw mismatched editor text");
         a.validate_calls.set(a.validate_calls.get() + 1);
         None
@@ -946,4 +947,44 @@ fn editable_grid_post_commit_blur_uses_live_only_and_active_blur_rebuilds() {
     assert_eq!(switched.stats.commits, commits, "stale-cell blur must add 0 commits");
     assert_eq!(switched.state.builds.get(), builds, "stale-cell blur must add 0 rebuilds");
     assert_eq!(switched.live_only_events(), skips + 1, "stale-cell blur must call tx.live_only()");
+}
+
+#[test]
+fn editable_grid_double_press_keeps_chained_edit_and_ignores_stale_editor_callbacks() {
+    let mut rt = start_probe_runtime(4);
+    let (dx, dy) = center_of(&rt, "audit-grid-cell-1-1");
+    rt.pointer_move(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.frame(0.0); // Drain press_on_down clicks before arming the edit committed on release.
+    rt.state.grid.begin_edit(CellCoord::new(0, 1), "Item 0", Some("Dirty".into()), None, None);
+    rt.state.chain_on_commit = Some(CellCoord::new(0, 3));
+    rt.pointer_up(dx, dy);
+    settle(&mut rt);
+    assert_eq!(rt.state.rows[0].name, "Dirty");
+    assert_eq!(rt.state.grid.editing_cell(), Some(CellCoord::new(0, 3)));
+    assert_eq!(rt.state.grid.editor().text, "note-0");
+
+    let open_then_switch = || {
+        let mut r = start_probe_runtime(4);
+        r.key(KeyEvent::from(Key::Enter));
+        settle(&mut r);
+        r.state.grid.begin_edit(CellCoord::new(0, 2), "10", Some("99".into()), None, None);
+        r
+    };
+    let mut kp = open_then_switch();
+    let vc = kp.state.validate_calls.get();
+    kp.key(KeyEvent::from(Key::Enter));
+    kp.frame(0.0);
+    assert_eq!((kp.state.grid.editing_cell(), kp.state.grid.editor().text.as_str()), (Some(CellCoord::new(0, 2)), "99"));
+    assert_eq!((kp.state.rows[0].qty.as_str(), kp.state.cell_commits.len(), kp.state.validate_calls.get()), ("10", 0, vc));
+
+    let mut chg = open_then_switch();
+    assert!(!chg.state.grid.validate_draft(|_, _| Some("keep".into())));
+    let vc = chg.state.validate_calls.get();
+    chg.key(KeyEvent::from(Key::Text("5".into())));
+    chg.frame(0.0);
+    assert_eq!((chg.state.grid.editor().text.as_str(), chg.state.validate_calls.get()), ("995", vc));
+    assert_eq!(chg.state.grid.validation_error(), Some("keep"));
 }
