@@ -189,7 +189,7 @@ fn rest_reclaims_cache_and_bounds_stay_enforced() {
         max_width_bits: None,
         options_bits: encode_options(RichLayoutOptions::default()),
         language: None,
-        style,
+        style: StyleKey::from(style),
     };
     for i in 0..MAX_ENTRIES + 64 {
         let s = format!("row-{i}");
@@ -239,7 +239,7 @@ fn tombstone_churn_and_oversized_table_compact_without_draining_to_zero() {
         max_width_bits: None,
         options_bits: encode_options(RichLayoutOptions::default()),
         language: None,
-        style,
+        style: StyleKey::from(style),
     };
     let max_cap = max_map_cap();
     assert!(max_cap > 0);
@@ -293,7 +293,7 @@ fn admissible_large_entry_after_short_churn_stays_cached() {
         max_width_bits: None,
         options_bits: encode_options(RichLayoutOptions::default()),
         language: None,
-        style,
+        style: StyleKey::from(style),
     };
     for i in 0..400 {
         let s = format!("s-{i}");
@@ -325,4 +325,95 @@ fn admissible_large_entry_after_short_churn_stays_cached() {
     assert_eq!(cache.get(max_h, &max_text, meta), Some((655.0, 16.0)));
     assert!(cache.entries.contains_key(&max_h));
     assert!(cache.heap_bytes() <= MAX_BYTES);
+}
+
+#[test]
+fn non_finite_styles_max_widths_and_scales_hit_cache_and_stay_finite() {
+    clear_cache();
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let mut ts = TextSystem::new_with_shared_default(&shared, ("Inter", "Inter"));
+    let mut ts_b = TextSystem::new_with_shared_default(&shared, ("Inter", "Inter"));
+    let base = TextStyle::new(14.0, 400.0);
+    let _ = lend(&mut ts, || measure("warmup", &[], base, None));
+    clear_cache();
+
+    let nan_a = f32::NAN;
+    let nan_b = f32::from_bits(0x7fc0_0001);
+    let neg_nan = f32::from_bits(0xffc0_0042);
+
+    // Distinct NaN payloads across style fields and max_width collapse to one canonical cache key.
+    let style_nan_a = TextStyle::new(nan_a, nan_a).lh(nan_a).tracking(nan_a).optical_size(nan_a);
+    let style_nan_b = TextStyle::new(nan_b, nan_b).lh(nan_b).tracking(nan_b).optical_size(nan_b);
+    let style_nan_c = TextStyle::new(neg_nan, nan_a).lh(nan_b).tracking(neg_nan).optical_size(neg_nan);
+    let opts = RichLayoutOptions::default();
+    let mut calls = 0usize;
+    let first = get_or_measure(&mut ts, MeasureKind::Measure, "nan-probe", style_nan_a, Some(nan_a), opts, |_| {
+        calls += 1;
+        (12.0, 18.0)
+    });
+    let second = get_or_measure(&mut ts, MeasureKind::Measure, "nan-probe", style_nan_b, Some(nan_b), opts, |_| {
+        calls += 1;
+        (99.0, 99.0)
+    });
+    let third = get_or_measure(&mut ts, MeasureKind::Measure, "nan-probe", style_nan_c, Some(neg_nan), opts, |_| {
+        calls += 1;
+        (88.0, 88.0)
+    });
+    assert_eq!((first, second, third), ((12.0, 18.0), (12.0, 18.0), (12.0, 18.0)));
+    assert_eq!(calls, 1, "distinct NaN payloads must share one MeasureCache entry");
+
+    // Displace `last` with another key and verify `entries` lookup still hits on NaN equality.
+    let _ = get_or_measure(&mut ts, MeasureKind::Measure, "other", base, Some(f32::INFINITY), opts, |_| {
+        calls += 1;
+        (20.0, 16.0)
+    });
+    let from_map = get_or_measure(&mut ts, MeasureKind::Measure, "nan-probe", style_nan_b, Some(nan_a), opts, |_| {
+        calls += 1;
+        (77.0, 77.0)
+    });
+    assert_eq!(from_map, first);
+    assert_eq!(calls, 2, "NaN key must hit MeasureCache::entries after last-slot eviction");
+
+    // -0.0 and +0.0 across all float fields and max_width match and hash identically.
+    let pos_zero = TextStyle::new(0.0, 0.0).lh(0.0).tracking(0.0).optical_size(0.0);
+    let neg_zero = TextStyle::new(-0.0, -0.0).lh(-0.0).tracking(-0.0).optical_size(-0.0);
+    assert_eq!(StyleKey::from(pos_zero), StyleKey::from(neg_zero));
+    let k_pos = MeasureKey { kind: MeasureKind::Measure, max_width_bits: normalize_max_width(Some(0.0)), options_bits: 0, language: None, style: StyleKey::from(pos_zero) };
+    let k_neg = MeasureKey { kind: MeasureKind::Measure, max_width_bits: normalize_max_width(Some(-0.0)), options_bits: 0, language: None, style: StyleKey::from(neg_zero) };
+    assert_eq!(k_pos, k_neg);
+    assert_eq!(MeasureCache::hash_key("z", k_pos), MeasureCache::hash_key("z", k_neg));
+    assert_ne!(normalize_max_width(None), normalize_max_width(Some(nan_a)));
+    assert_eq!(normalize_max_width(Some(nan_a)), normalize_max_width(Some(nan_b)));
+    assert_ne!(normalize_max_width(Some(f32::INFINITY)), normalize_max_width(Some(f32::NEG_INFINITY)));
+
+    let z_before = calls;
+    let _ = get_or_measure(&mut ts, MeasureKind::Measure, "zero", pos_zero, Some(0.0), opts, |_| { calls += 1; (5.0, 5.0) });
+    let _ = get_or_measure(&mut ts, MeasureKind::Measure, "zero", neg_zero, Some(-0.0), opts, |_| { calls += 1; (6.0, 6.0) });
+    assert_eq!(calls, z_before + 1, "-0.0 and +0.0 must share one MeasureCache entry");
+
+    // Non-float and optical-size fields remain distinct in StyleKey.
+    assert_ne!(StyleKey::from(base.optical_sizing(OpticalSize::Auto)), StyleKey::from(base.optical_sizing(OpticalSize::FontDefault)));
+    assert_ne!(StyleKey::from(base), StyleKey::from(base.italic()));
+    assert_ne!(StyleKey::from(base), StyleKey::from(base.mono()));
+    assert_ne!(StyleKey::from(base), StyleKey::from(base.variations("'wght' 500")));
+    assert_ne!(StyleKey::from(base), StyleKey::from(base.features("'tnum' 1")));
+
+    // End-to-end `measure` with Some(NaN) max_width stays finite and hits cache across NaN payloads.
+    clear_cache();
+    let m_nan = lend(&mut ts, || measure("Hello", &[], base, Some(nan_a)));
+    assert!(m_nan.0.is_finite() && m_nan.1.is_finite());
+    assert!(cache_len_for_test() > 0, "Some(NaN) max_width must populate MeasureCache");
+    let shaped_before = ts_b.shaped;
+    let m_nan2 = lend(&mut ts_b, || measure("Hello", &[], base, Some(nan_b)));
+    assert_eq!(ts_b.shaped, shaped_before, "repeated NaN max_width must hit MeasureCache");
+    assert_eq!((m_nan.0.to_bits(), m_nan.1.to_bits()), (m_nan2.0.to_bits(), m_nan2.1.to_bits()));
+
+    // TextSystem::measure treats non-finite and non-positive scales as 1.0 and stays finite.
+    let expected = ts.measure("Scale check", base, 1.0);
+    assert!(expected.0.is_finite() && expected.1.is_finite());
+    for bad_scale in [0.0, -0.0, -2.0, nan_a, nan_b, f32::INFINITY, f32::NEG_INFINITY] {
+        let got = ts.measure("Scale check", base, bad_scale);
+        assert!(got.0.is_finite() && got.1.is_finite(), "non-finite measure for scale={bad_scale:?}");
+        assert_eq!((got.0.to_bits(), got.1.to_bits()), (expected.0.to_bits(), expected.1.to_bits()));
+    }
 }

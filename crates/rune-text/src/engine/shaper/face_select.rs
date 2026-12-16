@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::ops::ControlFlow;
 
-use crate::fonts::collection::{FaceInfo, FamilyId, FontCollection};
+use crate::fonts::collection::{FaceInfo, FamilyId, FontCollection, matching};
 use crate::fonts::locale::{Attributes, Language, Script};
 
 use super::super::ascii_table::ASCII_START;
@@ -47,6 +47,7 @@ impl FaceBucketCache {
 
     #[inline]
     fn get_faces(&self, fid: FamilyId, attrs: Attributes) -> Option<&[FaceInfo]> {
+        let attrs = matching::sanitize_attributes(attrs);
         let &(_, _, s, e) = self.buckets.iter().find(|&&(f, a, _, _)| f == fid && a == attrs)?;
         Some(&self.faces[s as usize..e as usize])
     }
@@ -176,4 +177,37 @@ pub fn face_covers_ascii(face: &FaceInfo, used_mask: u128) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts::blob::FontBlob;
+    use crate::fonts::locale::{FontStyle, FontWeight, FontWidth};
+
+    #[test]
+    fn cached_bucket_lookup_hits_for_nan_and_clamped_attributes() {
+        const INTER_REG: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+        let mut col = FontCollection::new();
+        col.register_fonts(FontBlob::from_static(INTER_REG), None);
+        let fid = col.family_id("Inter").unwrap();
+        let mut cluster = GraphemeCluster::default();
+        cluster.chars.push(('A', false, true));
+        let (latn, mut fam_buf, mut cache) = (Script::from_bytes(*b"Latn"), Vec::new(), FaceBucketCache::default());
+        let nan_attrs = Attributes::new(FontWidth::from_ratio(f32::NAN), FontStyle::Oblique(Some(f32::NAN)), FontWeight::new(f32::NAN));
+        let clamped = Attributes::new(FontWidth::from_ratio(999.0), FontStyle::Oblique(Some(120.0)), FontWeight::new(9999.0));
+        for (idx, attrs) in [(0, nan_attrs), (1, clamped)] {
+            let sel = select_face_for_cluster_cached(&col, idx, &[fid], attrs, latn, None, &cluster, &mut fam_buf, &mut cache).unwrap();
+            assert_eq!(sel.family, Some(fid));
+            assert_eq!(cache.last_query, Some((idx, false, latn)));
+            assert_eq!(cache.get_faces(fid, attrs).map(<[FaceInfo]>::len), Some(1));
+        }
+        assert_eq!(cache.buckets.len(), 2);
+        let inf_attrs = Attributes::new(FontWidth::from_ratio(f32::INFINITY), FontStyle::Oblique(Some(f32::INFINITY)), FontWeight::new(f32::NEG_INFINITY));
+        let sel = select_face_for_cluster_cached(&col, 2, &[fid], inf_attrs, latn, None, &cluster, &mut fam_buf, &mut cache).unwrap();
+        assert_eq!(sel.family, Some(fid));
+        assert_eq!(cache.last_query, Some((2, false, latn)));
+        assert_eq!(cache.buckets.len(), 2);
+        assert_eq!(cache.get_faces(fid, inf_attrs).map(<[FaceInfo]>::len), Some(1));
+    }
 }

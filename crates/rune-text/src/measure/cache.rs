@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rune_core::fx::{FxHashMap, FxHasher};
-use rune_core::tok::TextStyle;
+use rune_core::tok::{Family, OpticalSize, TextStyle};
 
 use crate::layout::cache::{CacheLease, hashbrown_map_bytes};
 use crate::{RichLayoutOptions, TextSystem};
@@ -46,13 +46,70 @@ pub(super) enum MeasureKind {
     Advance,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[inline]
+fn canon_f32_bits(x: f32) -> u32 {
+    if x == 0.0 { 0 } else if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum OpticalSizeKey {
+    Auto,
+    FontDefault,
+    Fixed(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StyleKey {
+    size_bits: u32,
+    weight_bits: u32,
+    family: Family,
+    line_height_bits: u32,
+    tracking_bits: u32,
+    variations: &'static str,
+    features: &'static str,
+    optical_size: OpticalSizeKey,
+    italic: bool,
+}
+
+impl From<TextStyle> for StyleKey {
+    #[inline]
+    fn from(style: TextStyle) -> Self {
+        let TextStyle {
+            size,
+            weight,
+            family,
+            line_height,
+            tracking,
+            variations,
+            features,
+            optical_size,
+            italic,
+        } = style;
+        Self {
+            size_bits: canon_f32_bits(size),
+            weight_bits: canon_f32_bits(weight),
+            family,
+            line_height_bits: canon_f32_bits(line_height),
+            tracking_bits: canon_f32_bits(tracking),
+            variations,
+            features,
+            optical_size: match optical_size {
+                OpticalSize::Auto => OpticalSizeKey::Auto,
+                OpticalSize::FontDefault => OpticalSizeKey::FontDefault,
+                OpticalSize::Fixed(pt) => OpticalSizeKey::Fixed(canon_f32_bits(pt)),
+            },
+            italic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MeasureKey {
     kind: MeasureKind,
     max_width_bits: Option<u32>,
     options_bits: u32,
     language: Option<crate::Language>,
-    style: TextStyle,
+    style: StyleKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,12 +201,8 @@ fn encode_options(options: RichLayoutOptions) -> u32 {
 }
 
 #[inline]
-fn normalize_max_width(max_width: Option<f32>) -> Option<Option<u32>> {
-    match max_width {
-        None => Some(None),
-        Some(w) if w.is_nan() => None,
-        Some(w) => Some(Some(if w == 0.0 { 0.0f32.to_bits() } else { w.to_bits() })),
-    }
+fn normalize_max_width(max_width: Option<f32>) -> Option<u32> {
+    max_width.map(canon_f32_bits)
 }
 
 struct MeasureEntry {
@@ -411,10 +464,14 @@ pub(super) fn get_or_measure(
 ) -> (f32, f32) {
     t.follow_full_faces();
     t.follow_global_epochs();
-    let Some(max_width_bits) = normalize_max_width(max_width) else {
-        return compute(t);
+    let max_width_bits = normalize_max_width(max_width);
+    let meta = MeasureKey {
+        kind,
+        max_width_bits,
+        options_bits: encode_options(options),
+        language: options.language_value(),
+        style: StyleKey::from(style),
     };
-    let meta = MeasureKey { kind, max_width_bits, options_bits: encode_options(options), language: options.language_value(), style };
     let hash = MeasureCache::hash_key(text, meta);
     let scope_before = scope_of(t);
     let hit = CACHE.with_borrow_mut(|c| {

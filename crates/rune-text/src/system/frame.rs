@@ -196,6 +196,7 @@ impl TextSystem {
 
     /// Size in points, rounded up to whole device pixels so layout stays on the pixel grid.
     pub fn measure(&mut self, text: &str, style: TextStyle, scale: f32) -> (f32, f32) {
+        let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         if let Some(m) = self.try_measure_custom(
             text,
             style,
@@ -205,16 +206,15 @@ impl TextSystem {
             LineHeightMode::Relative,
             false,
             DEFAULT_MONO_TAB_COLUMNS,
-            scale,
+            s,
         ) {
-            let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
             return (
                 crate::text_width(m.full_width() * s) / s,
                 m.spec_height_px(style, s, false, LineHeightMode::Relative) / s,
             );
         }
-        let l = self.layout_rich(text, &[], style, scale, None);
-        (crate::text_width(l.full_width()) / scale, layout_height(&l, style, scale) / scale)
+        let l = self.layout_rich(text, &[], style, s, None);
+        (crate::text_width(l.full_width()) / s, layout_height(&l, style, s) / s)
     }
 
 }
