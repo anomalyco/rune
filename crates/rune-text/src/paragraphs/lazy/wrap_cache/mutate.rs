@@ -122,15 +122,22 @@ impl FixedWrapCache {
             self.stamp.doc_len = new_doc_len;
             return;
         }
-        let data_budget = payload_budget(max_bytes).saturating_sub(
-            self.shifts.len().saturating_add(2).min(MAX_WRAP_SHIFTS).saturating_mul(size_of::<WrapShiftSpan>()),
-        );
+        let shift_bytes = self.shifts.capacity()
+            .max(self.shifts.len().saturating_add(2))
+            .saturating_mul(size_of::<WrapShiftSpan>());
+        let data_budget = payload_budget(max_bytes).saturating_sub(shift_bytes);
+        let row_cap_bytes = self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>());
+        let run_cap_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
         let kept_runs = self.runs.len() - (d_hi - d_lo);
-        let max_runs = (data_budget / 8) / size_of::<FixedWrapRunDigest>();
+        let max_runs = (data_budget / 8)
+            .min(data_budget.saturating_sub(row_cap_bytes))
+            / size_of::<FixedWrapRunDigest>();
         new_runs.truncate(max_runs.saturating_sub(kept_runs));
         let kept_rows = self.rows.len() - (r_hi - r_lo);
-        let run_bytes = kept_runs.saturating_add(new_runs.len()).saturating_mul(size_of::<FixedWrapRunDigest>());
-        let max_rows = data_budget.saturating_sub(run_bytes) / size_of::<FixedWrapRow>();
+        let next_run_bytes = run_cap_bytes.max(
+            kept_runs.saturating_add(new_runs.len()).saturating_mul(size_of::<FixedWrapRunDigest>()),
+        );
+        let max_rows = data_budget.saturating_sub(next_run_bytes) / size_of::<FixedWrapRow>();
         new_rows.truncate(max_rows.saturating_sub(kept_rows));
         let can_lazy = old_doc_len <= i32::MAX as usize && new_doc_len <= i32::MAX as usize;
         if can_lazy
@@ -214,8 +221,14 @@ impl FixedWrapCache {
                 if !self.materialize_shifts() {
                     return;
                 }
-                let max_runs = (budget / 8) / size_of::<FixedWrapRunDigest>();
-                if self.runs.is_empty() {
+                let shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
+                let row_bytes = self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>());
+                let max_runs = (budget / 8)
+                    .min(budget.saturating_sub(shift_bytes).saturating_sub(row_bytes))
+                    / size_of::<FixedWrapRunDigest>();
+                if max_runs == 0 {
+                    self.runs = Vec::new();
+                } else if self.runs.is_empty() {
                     staged.runs.truncate(max_runs);
                     if staged.runs.capacity() > max_runs {
                         staged.runs.shrink_to_fit();
@@ -275,9 +288,12 @@ impl FixedWrapCache {
                 if !self.materialize_shifts() {
                     return;
                 }
+                let shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
                 let run_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
-                let max_rows = budget.saturating_sub(run_bytes) / size_of::<FixedWrapRow>();
-                if self.rows.is_empty() {
+                let max_rows = budget.saturating_sub(shift_bytes).saturating_sub(run_bytes) / size_of::<FixedWrapRow>();
+                if max_rows == 0 {
+                    self.rows = Vec::new();
+                } else if self.rows.is_empty() {
                     staged.rows.truncate(max_rows);
                     if staged.rows.capacity() > max_rows {
                         staged.rows.shrink_to_fit();
@@ -321,6 +337,16 @@ impl FixedWrapCache {
         self.enforce_cap(max_bytes);
         self.sync_gauge();
     }
+
+    #[cfg(test)]
+    pub(in crate::paragraphs::lazy) fn run_capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+
+    #[cfg(test)]
+    pub(in crate::paragraphs::lazy) fn row_capacity(&self) -> usize {
+        self.rows.capacity()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,7 +371,8 @@ fn try_splice_shifts(
     let d_diff = isize::try_from(d_ins).ok()?.checked_sub(isize::try_from(d_hi - d_lo).ok()?)?;
     let (r_lo_u, d_lo_u) = (u32::try_from(r_lo).ok()?, u32::try_from(d_lo).ok()?);
     let (r_new_hi_u, d_new_hi_u) = (u32::try_from(r_lo + r_ins).ok()?, u32::try_from(d_lo + d_ins).ok()?);
-    let mut out = Vec::with_capacity(shifts.len() + 2);
+    let mut out = Vec::new();
+    out.reserve_exact(shifts.len().saturating_add(2));
     let push = |out: &mut Vec<WrapShiftSpan>, fr: u32, fd: u32, db: i32| -> bool {
         if let Some(last) = out.last_mut() {
             if fr < last.from_row || fd < last.from_run {

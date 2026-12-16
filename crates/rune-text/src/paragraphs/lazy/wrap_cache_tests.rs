@@ -574,6 +574,52 @@ fn stage_and_merge_stay_bounded_under_small_cap_for_100k_tab_rows() {
     assert!(cache.heap_bytes() <= cap, "tight-cap merge heap_bytes {} > {cap}", cache.heap_bytes());
     assert_eq!(cache.gauge_bytes(), cache.heap_bytes());
     assert!(cache.row_count() <= max_rows);
+
+    // Full-of-rows cache must never transiently allocate runs past max_bytes (0-byte remainder).
+    let cap_exact = box_bytes + max_rows * 24;
+    let mut full_rows_stage = WrapStage::with_max_bytes(cap_exact);
+    for i in 0..max_rows {
+        full_rows_stage.push_row(i * 2, 1, m, false, false);
+    }
+    let mut full_cache = FixedWrapCache::empty_with_stamp(stamp);
+    full_cache.merge_staged_with_cap(full_rows_stage, cap_exact);
+    assert_eq!(full_cache.row_count(), max_rows);
+    assert_eq!(full_cache.row_capacity(), max_rows);
+    assert_eq!(full_cache.run_capacity(), 0);
+    assert_eq!(full_cache.heap_bytes(), cap_exact);
+
+    let make_runs = |count: usize, limit: usize| {
+        let mut s = WrapStage::with_max_bytes(limit);
+        for i in 0..count {
+            s.push_run(i * 4, i * 4 + 3, i as u64);
+        }
+        s
+    };
+    full_cache.merge_staged_with_cap(make_runs(64, 64 * 1024), cap_exact);
+    assert_eq!(full_cache.run_count(), 0, "full-of-rows cache must not insert digests past cap");
+    assert_eq!(full_cache.run_capacity(), 0, "full-of-rows cache must keep runs capacity 0");
+    assert_eq!(full_cache.heap_bytes(), cap_exact);
+    assert_eq!(full_cache.gauge_bytes(), cap_exact);
+
+    // Exact 16-byte remainder fits exactly 1 run digest with no geometric doubling.
+    let cap_plus_one = cap_exact + 16;
+    full_cache.merge_staged_with_cap(make_runs(64, 64 * 1024), cap_plus_one);
+    assert_eq!(full_cache.run_count(), 1);
+    assert_eq!(full_cache.run_capacity(), 1);
+    assert_eq!(full_cache.heap_bytes(), cap_plus_one);
+    assert_eq!(full_cache.gauge_bytes(), cap_plus_one);
+
+    // Edit-splice path also respects existing row capacity before reserving new runs.
+    let full_rc = Rc::new(std::cell::RefCell::new(full_cache));
+    let mut edit_runs = WrapStage::with_max_bytes(cap_plus_one);
+    for i in 0..16usize {
+        edit_runs.push_run(i * 4, i * 4 + 3, 100 + i as u64);
+    }
+    let updated = super::finish_layout_wrap_cache(Some(full_rc), Some((stamp, stamp)), Some((0, 64, 64)), edit_runs)
+        .expect("updated cache");
+    assert!(updated.borrow().heap_bytes() <= cap_plus_one);
+    assert_eq!(updated.borrow().run_count(), 0);
+    assert!(updated.borrow().run_capacity() <= 1);
 }
 
 #[test]
