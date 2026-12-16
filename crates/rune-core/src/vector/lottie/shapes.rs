@@ -6,7 +6,9 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use serde_json::{Map, Value};
 
 use crate::color::Color;
-use crate::shape::{DEFAULT_MITER_LIMIT, FillRule, LineCap, LineJoin, Path};
+use crate::shape::{
+    Area, DEFAULT_MITER_LIMIT, FillRule, LineCap, LineJoin, Path, rounded_rect_points,
+};
 
 use super::anim::{
     LowerCtx, TimeMap, parse_color_track, parse_path_track, parse_scalar_track, parse_vec2_track,
@@ -17,7 +19,7 @@ use super::limits::{LottieError, LottieWarningKind};
 use super::lower::find_group_transform;
 use super::parse::{field_array, field_bool, field_f32, field_i64, field_str};
 use super::super::item::VectorShape;
-use super::super::morph::{MorphPath, regular_polygon_path, star_path};
+use super::super::morph::{MorphPath, ellipse_path, regular_polygon_path, star_path};
 use super::super::scene::{MAX_GROUP_DEPTH, VectorGroup, VectorNode};
 use super::super::style::{VectorFill, VectorPaint, VectorStroke};
 use super::super::track::{Track, TrackKey};
@@ -38,22 +40,79 @@ pub(super) struct TrimSpec {
     offset: Track<f32>,
 }
 
+#[derive(Clone, Default)]
+struct AreaCache {
+    non_zero: Option<Area>,
+    even_odd: Option<Area>,
+}
+
+impl AreaCache {
+    fn get_or_insert(
+        &mut self,
+        rule: FillRule,
+        charged: &mut usize,
+        ctx: &mut LowerCtx<'_>,
+        build: impl FnOnce() -> Area,
+    ) -> Result<Area, LottieError> {
+        let slot = match rule {
+            FillRule::NonZero => &mut self.non_zero,
+            FillRule::EvenOdd => &mut self.even_odd,
+        };
+        if let Some(area) = slot {
+            return Ok(area.clone());
+        }
+        let area = build();
+        let verts = area.vertex_count();
+        let extra = verts.saturating_sub(*charged);
+        if extra > 0 {
+            ctx.count_vertices(extra)?;
+        }
+        *charged = (*charged).max(verts);
+        Ok(slot.insert(area).clone())
+    }
+
+    fn max_vertices(&self) -> usize {
+        self.non_zero
+            .as_ref()
+            .map_or(0, Area::vertex_count)
+            .max(self.even_odd.as_ref().map_or(0, Area::vertex_count))
+    }
+}
+
 #[derive(Clone)]
 enum ShapeGeom {
-    Path(Track<Path>),
+    Path {
+        track: Track<Path>,
+        areas: AreaCache,
+        charged: usize,
+    },
     Rect {
         center: Track<[f32; 2]>,
         size: Track<[f32; 2]>,
         radius: Track<f32>,
     },
+    StaticRect {
+        rect: [f32; 4],
+        radii: [f32; 4],
+        points: Vec<[f32; 2]>,
+        areas: AreaCache,
+        vertices: usize,
+    },
     Ellipse {
         center: Track<[f32; 2]>,
         radius: Track<[f32; 2]>,
+    },
+    StaticEllipse {
+        path: Path,
+        areas: AreaCache,
+        vertices: usize,
     },
     PolyStar {
         path: Path,
         center: Track<[f32; 2]>,
         rotate: Track<f32>,
+        areas: AreaCache,
+        vertices: usize,
     },
 }
 
@@ -135,8 +194,14 @@ pub(super) fn lower_shape_items(
             "sh" => {
                 ctx.count_shape()?;
                 let rev = field_i64(item, "d").unwrap_or(1) == 3;
-                let path = parse_path_track(item.get("ks"), rev, time, ctx)?;
-                geoms.push((idx, ShapeGeom::Path(path), false));
+                let before_verts = ctx.vertices_seen;
+                let track = parse_path_track(item.get("ks"), rev, time, ctx)?;
+                let charged = ctx.vertices_seen.saturating_sub(before_verts);
+                geoms.push((
+                    idx,
+                    ShapeGeom::Path { track, areas: AreaCache::default(), charged },
+                    false,
+                ));
             }
             "rc" => {
                 ctx.count_shape()?;
@@ -149,7 +214,18 @@ pub(super) fn lower_shape_items(
                 ctx.count_shape()?;
                 let center = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
                 let radius = parse_vec2_track(item.get("s"), [0.0, 0.0], 0.5, time, ctx)?;
-                geoms.push((idx, ShapeGeom::Ellipse { center, radius }, false));
+                // Bake constant center directly into the flattened path so gradient coordinates
+                // remain group-local on the emitted `VectorShape` (identity local transform).
+                // Like `ShapeGeom::Ellipse`, `d` is ignored so static and animated ellipses match.
+                let geom = if center.is_constant() && radius.is_constant() {
+                    let path = ellipse_path(center.sample(0.0), radius.sample(0.0));
+                    let vertices = path_vertex_count(&path);
+                    ctx.count_vertices(vertices)?;
+                    ShapeGeom::StaticEllipse { path, areas: AreaCache::default(), vertices }
+                } else {
+                    ShapeGeom::Ellipse { center, radius }
+                };
+                geoms.push((idx, geom, false));
             }
             "sr" => {
                 ctx.count_shape()?;
@@ -159,6 +235,8 @@ pub(super) fn lower_shape_items(
                 let ir_t = parse_scalar_track(item.get("ir"), 10.0, 1.0, time, ctx)?;
                 let center = parse_vec2_track(item.get("p"), [0.0, 0.0], 1.0, time, ctx)?;
                 let rotate = parse_scalar_track(item.get("r"), 0.0, PI / 180.0, time, ctx)?;
+                // `VectorGeometry` has no animated polystar variant: `pt`/`or`/`ir` are sampled
+                // at `t = 0.0` (and `os`/`is` ignored), while `p` and `r` animate via transform.
                 let count = (pts_t.sample(0.0).round() as isize).clamp(3, 256) as usize;
                 let outer = or_t.sample(0.0).max(0.0);
                 let inner = ir_t.sample(0.0).max(0.0);
@@ -167,8 +245,19 @@ pub(super) fn lower_shape_items(
                 } else {
                     regular_polygon_path([0.0, 0.0], outer, count, -FRAC_PI_2)
                 };
-                ctx.count_vertices(path_vertex_count(&path))?;
-                geoms.push((idx, ShapeGeom::PolyStar { path, center, rotate }, false));
+                let vertices = path_vertex_count(&path);
+                ctx.count_vertices(vertices)?;
+                geoms.push((
+                    idx,
+                    ShapeGeom::PolyStar {
+                        path,
+                        center,
+                        rotate,
+                        areas: AreaCache::default(),
+                        vertices,
+                    },
+                    false,
+                ));
             }
             "tm" => {
                 group_trim = Some(parse_trim(item, time, ctx)?);
@@ -186,6 +275,38 @@ pub(super) fn lower_shape_items(
                 );
             }
             _ => {}
+        }
+    }
+
+    // Freeze constant `"rc"` entries only after scanning the full group so `"rd"` is resolved.
+    for (_, geom, _) in &mut geoms {
+        if let ShapeGeom::Rect { center, size, radius } = geom
+            && center.is_constant()
+            && size.is_constant()
+        {
+            let eff_radius = if radius.is_constant() && radius.sample(0.0) <= 0.0 {
+                round_radius.as_ref().unwrap_or(radius)
+            } else {
+                radius
+            };
+            if eff_radius.is_constant() {
+                let c = center.sample(0.0);
+                let s = size.sample(0.0);
+                let rect = [c[0] - s[0] * 0.5, c[1] - s[1] * 0.5, s[0], s[1]];
+                let r = eff_radius.sample(0.0);
+                let radii = [if r.is_finite() { r.max(0.0) } else { 0.0 }; 4];
+                let raw_points = rounded_rect_points(rect, radii);
+                let points = if raw_points.len() < 3 { Vec::new() } else { raw_points };
+                let vertices = points.len();
+                ctx.count_vertices(vertices)?;
+                *geom = ShapeGeom::StaticRect {
+                    rect,
+                    radii,
+                    points,
+                    areas: AreaCache::default(),
+                    vertices,
+                };
+            }
         }
     }
 
@@ -395,13 +516,17 @@ fn build_uniform_radii_track(radius: &Track<f32>) -> Track<[f32; 4]> {
 
 fn geom_cost(geom: &ShapeGeom) -> (usize, usize) {
     match geom {
-        ShapeGeom::Path(track) => (path_track_vertex_count(track), track.key_count()),
+        ShapeGeom::Path { track, areas, .. } => {
+            (path_track_vertex_count(track).max(areas.max_vertices()), track.key_count())
+        }
         ShapeGeom::Rect { center, size, radius } => {
             (0, center.key_count() + size.key_count() + radius.key_count())
         }
+        ShapeGeom::StaticRect { vertices, .. } => (*vertices, 0),
         ShapeGeom::Ellipse { center, radius } => (0, center.key_count() + radius.key_count()),
-        ShapeGeom::PolyStar { path, center, rotate } => {
-            (path_vertex_count(path), center.key_count() + rotate.key_count())
+        ShapeGeom::StaticEllipse { vertices, .. } => (*vertices, 0),
+        ShapeGeom::PolyStar { center, rotate, vertices, .. } => {
+            (*vertices, center.key_count() + rotate.key_count())
         }
     }
 }
@@ -445,6 +570,7 @@ fn emit_painted_geoms(
         .as_ref()
         .map_or(0, fill_copy_cost)
         .saturating_add(stroke.as_ref().map_or(0, stroke_copy_cost));
+    let fill_rule = fill.as_ref().map(|f| f.rule);
     let mut paint_used = false;
     for (g_idx, geom, emitted) in geoms.iter_mut().rev() {
         if *g_idx >= paint_idx {
@@ -465,10 +591,20 @@ fn emit_painted_geoms(
         }
         *emitted = true;
         paint_used = true;
-        let mut shape = match &*geom {
-            ShapeGeom::Path(track) => {
+        let mut shape = match geom {
+            ShapeGeom::Path { track, areas, charged } => {
                 if track.is_constant() {
-                    VectorShape::path(track.sample(0.0))
+                    if let Some(rule) = fill_rule {
+                        let area = areas.get_or_insert(rule, charged, ctx, || {
+                            match track.as_constant() {
+                                Some(p) => Area::new(p, rule),
+                                None => Area::new(&track.sample(0.0), rule),
+                            }
+                        })?;
+                        VectorShape::area(area)
+                    } else {
+                        VectorShape::path(track.sample(0.0))
+                    }
                 } else {
                     VectorShape::morph(MorphPath::from_track(track.clone()))
                 }
@@ -483,10 +619,31 @@ fn emit_painted_geoms(
                 let radii = build_uniform_radii_track(eff_radius);
                 VectorShape::animated_rect(origin, size.clone(), radii)
             }
+            ShapeGeom::StaticRect { rect, radii, points, areas, vertices } => {
+                if let Some(rule) = fill_rule {
+                    let (r, rd) = (*rect, *radii);
+                    VectorShape::area(areas.get_or_insert(rule, vertices, ctx, || {
+                        Area::from_rounded_rect_points(r, rd, points.clone(), rule)
+                    })?)
+                } else if points.is_empty() {
+                    VectorShape::path(Path::new())
+                } else {
+                    VectorShape::path(Path::new().polygon(points.clone()))
+                }
+            }
             ShapeGeom::Ellipse { center, radius } => {
                 VectorShape::ellipse(center.clone(), radius.clone())
             }
-            ShapeGeom::PolyStar { path, center, rotate } => {
+            ShapeGeom::StaticEllipse { path, areas, vertices } => {
+                if let Some(rule) = fill_rule {
+                    VectorShape::area(areas.get_or_insert(rule, vertices, ctx, || {
+                        Area::new(path, rule)
+                    })?)
+                } else {
+                    VectorShape::path(path.clone())
+                }
+            }
+            ShapeGeom::PolyStar { path, center, rotate, areas, vertices } => {
                 let xform = if center.is_constant() && rotate.is_constant() {
                     Track::constant(
                         Transform2D::new()
@@ -519,7 +676,14 @@ fn emit_painted_geoms(
                     Track::try_from_keys(keys)
                         .unwrap_or_else(|| Track::constant(Transform2D::IDENTITY))
                 };
-                VectorShape::path(path.clone()).transform(xform)
+                let base = if let Some(rule) = fill_rule {
+                    VectorShape::area(
+                        areas.get_or_insert(rule, vertices, ctx, || Area::new(path, rule))?,
+                    )
+                } else {
+                    VectorShape::path(path.clone())
+                };
+                base.transform(xform)
             }
         };
         if let Some(f) = &fill {

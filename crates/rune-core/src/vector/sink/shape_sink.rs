@@ -100,6 +100,14 @@ impl VectorSink for ShapeSink<'_> {
         if area.is_empty() || opacity <= ALPHA_EPS || !world_transform.is_finite() {
             return;
         }
+        if let Some((rect, radii)) = area.rounded_rect()
+            && !self.has_active_clip()
+            && anti_alias
+            && world_transform.is_axis_aligned_positive()
+        {
+            self.fill_rect(rect, radii, anti_alias, paint, world_transform, opacity);
+            return;
+        }
         let paint = paint.with_opacity(opacity);
         if paint.is_invisible() {
             return;
@@ -120,7 +128,7 @@ impl VectorSink for ShapeSink<'_> {
                     (clipped.len() >= 3).then_some(clipped)
                 })
                 .collect();
-            self.emit_contours(contours, FillRule::NonZero, anti_alias, paint, world_transform);
+            self.emit_contours(contours, area.rule(), anti_alias, paint, world_transform);
             return;
         }
         let transformed_area = area.transformed(world_transform.0);
