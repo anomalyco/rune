@@ -958,32 +958,32 @@ fn try_slide_armed_visible_rows_handles_negative_or_nan_scroll_max_without_panic
 
     let mut rt = Runtime::new((), view, (240.0, 190.0), Env::new(true, 1.0));
     settle_initial(&mut rt);
-    rt.update(|_, tx| tx.scroll_to_y("obs-scroll", 80.0));
     for _ in 0..24 {
-        let _ = rt.frame(1.0 / 60.0);
         if rt.core().present_layer_content(RetainedLayerId(77)).is_some_and(|c| {
-            c.virtual_window.as_ref().is_some_and(|w| w.has_visible_rows_observer && w.observed_visible_start > 0)
-        }) && !rt.core().has_pending_input()
-        {
-            break;
-        }
+            c.virtual_window.as_ref().is_some_and(|w| w.has_visible_rows_observer && w.observed_visible_start == 0)
+        }) { break; }
+        let _ = rt.frame(1.0 / 60.0);
     }
     arm_bridge_direct(&mut rt, [240, 190]);
     let base_armed = rt.core().paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).expect("armed").clone();
-    let valid_max = base_armed.virtual_window.as_ref().expect("virtual_window").scroll_max_y_pt;
+    let vw = base_armed.virtual_window.as_ref().expect("virtual_window");
+    assert!(vw.has_visible_rows_observer && vw.observed_visible_start == 0 && vw.preserves_visible_range_at(vw.list_offset_at(0.0)));
+    let valid_max = vw.scroll_max_y_pt;
 
     for (bad_max, bad_offset) in [
-        (-1.0, 80.0),
-        (f64::NAN, 80.0),
-        (f64::NEG_INFINITY, 80.0),
+        (-5.0, 0.0),
+        (-5.0, 80.0),
+        (f64::NAN, 0.0),
+        (f64::NEG_INFINITY, 0.0),
         (f64::INFINITY, f64::NAN),
         (valid_max, f64::NAN),
+        (valid_max, f64::MAX),
     ] {
         let mut armed = base_armed.clone();
         armed.virtual_window.as_mut().unwrap().scroll_max_y_pt = bad_max;
         let _ = rt.core_mut().paint.present.as_deref_mut().unwrap().commit_armed_pose(armed);
         rt.core_mut().scroll.scrolls.get_mut(&base_armed.root_node).unwrap().offset = bad_offset;
         let res = rt.with_scoped_driver(|core, drv| core.try_slide_armed_visible_rows_for_pose(drv));
-        assert!(res.is_err(), "bad_max={bad_max}, bad_offset={bad_offset} must reject cleanly");
+        assert!(matches!(res, Err((_, false))), "bad_max={bad_max}, bad_offset={bad_offset} must reject cleanly");
     }
 }

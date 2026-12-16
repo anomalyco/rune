@@ -484,15 +484,17 @@ impl RuntimeCore {
             return Err((PoseRejectReason::GenerationMismatch, false));
         };
         let (sx, sy) = (st.x.offset, st.offset);
-        let max_y = if cert.scroll_max_y_pt.is_finite() {
-            cert.scroll_max_y_pt.max(0.0)
-        } else {
-            0.0
-        };
-        let sy_cl = if sy.is_finite() { sy.clamp(0.0, max_y) } else { 0.0 };
-        let lo = cert.list_offset_at(sy_cl);
+        let max_y = cert.scroll_max_y_pt;
+        if !max_y.is_finite() || max_y < 0.0 {
+            return Err((PoseRejectReason::GenerationMismatch, false));
+        }
         let snapped_raw = f64::from(grid(sy as f32, armed.dpi_scale));
-        let snapped_y = if snapped_raw.is_finite() { snapped_raw.clamp(0.0, max_y) } else { 0.0 };
+        if !sy.is_finite() || !snapped_raw.is_finite() {
+            return Err((PoseRejectReason::OutsidePaintedCoverage, false));
+        }
+        let sy_cl = sy.clamp(0.0, max_y);
+        let lo = cert.list_offset_at(sy_cl);
+        let snapped_y = snapped_raw.clamp(0.0, max_y);
         let snapped_lo = cert.list_offset_at(snapped_y);
         if cert.preserves_visible_range_at(lo) && cert.preserves_visible_range_at(snapped_lo) {
             return Ok(());
