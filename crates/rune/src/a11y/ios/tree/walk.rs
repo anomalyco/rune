@@ -32,7 +32,8 @@ impl IosWalker<'_> {
             return;
         }
 
-        // Skip root's scale transform (points -> physical px); UIKit works in logical points.
+        // `ctx.transform` starts at `Affine::scale(zoom)` (view points -> UIKit window points);
+        // skip `root.transform()` because it includes `window_scale` (device pixels per point).
         let transform = if ctx.is_root {
             ctx.transform
         } else {

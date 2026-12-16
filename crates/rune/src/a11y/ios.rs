@@ -247,6 +247,7 @@ pub(crate) fn scroll_direction_to_action(
 struct IosCommitTarget<'a> {
     tree: &'a mut IosTreeState,
     outcome: &'a mut IosUpdateOutcome,
+    zoom: f32,
 }
 
 impl crate::a11y::tree::TreeCommitTarget for IosCommitTarget<'_> {
@@ -257,7 +258,7 @@ impl crate::a11y::tree::TreeCommitTarget for IosCommitTarget<'_> {
         _apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
         apply_reset(&mut shared.write());
-        *self.outcome = self.tree.sync_shared(shared.clone());
+        *self.outcome = self.tree.sync_shared(shared.clone(), self.zoom);
     }
 
     fn commit_delta(
@@ -266,7 +267,7 @@ impl crate::a11y::tree::TreeCommitTarget for IosCommitTarget<'_> {
         apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
         apply(&mut shared.write(), &mut rune_a11y::NoopChangeHandler);
-        *self.outcome = self.tree.sync_shared(shared.clone());
+        *self.outcome = self.tree.sync_shared(shared.clone(), self.zoom);
     }
 }
 
@@ -331,9 +332,13 @@ impl IosAdapter {
         let mut commit = IosCommitTarget {
             tree: &mut self.tree,
             outcome: &mut outcome,
+            zoom: rt.zoom(),
         };
         if !self.link.sync_in_place(rt, &mut commit) {
-            return IosSyncOutcome::default();
+            let Some(resynced) = self.tree.resync_zoom(rt.zoom()) else {
+                return IosSyncOutcome::default();
+            };
+            outcome = resynced;
         }
         IosSyncOutcome {
             changed: outcome.changed,
@@ -379,10 +384,14 @@ impl IosAdapter {
                     let mut commit = IosCommitTarget {
                         tree: &mut self.tree,
                         outcome: &mut applied,
+                        zoom: rt.zoom(),
                     };
                     if self.link.sync_in_place(rt, &mut commit) {
                         out.changed |= applied.changed;
                         out.notifications.extend(applied.notifications);
+                    } else if let Some(resynced) = self.tree.resync_zoom(rt.zoom()) {
+                        out.changed |= resynced.changed;
+                        out.notifications.extend(resynced.notifications);
                     }
                 }
                 Effect::WakeAfter { attempt, delay } => {
