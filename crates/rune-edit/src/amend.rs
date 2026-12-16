@@ -25,6 +25,88 @@ fn map_offset(old: &str, new: &str, pre: usize, old_mid: usize, new_mid: usize, 
 
 const MAX_DRAG_AMEND_STEPS: usize = 16;
 
+/// How an `AmendStep` maps a byte offset strictly inside `(pre, pre + old_mid)` to match
+/// `map_offset` without retaining plaintext.
+#[derive(Clone)]
+enum AmendSpan {
+    /// Both replaced slices are ASCII (or the edit is a pure insertion/deletion on a non-secure
+    /// field), so character offsets equal relative byte offsets without heap allocation.
+    Ascii,
+    /// Per-character UTF-8 byte lengths (`1..=4`) for the old and new replaced slices when at
+    /// least one side is non-ASCII. Never stores character bytes.
+    Utf8 { old: Vec<u8>, new: Vec<u8> },
+    /// Secure field: stores no per-character lengths and fails closed (`None`) for offsets
+    /// strictly inside `(pre, pre + old_mid)`.
+    Opaque,
+}
+
+#[derive(Clone)]
+struct AmendStep {
+    base_rev: u64,
+    pre: usize,
+    old_mid: usize,
+    new_mid: usize,
+    span: AmendSpan,
+}
+
+impl AmendStep {
+    fn new(
+        base_rev: u64,
+        old: &str,
+        new: &str,
+        pre: usize,
+        old_mid: usize,
+        new_mid: usize,
+        secure: bool,
+    ) -> Self {
+        let span = if secure {
+            AmendSpan::Opaque
+        } else if old_mid == 0 || new_mid == 0 {
+            AmendSpan::Ascii
+        } else {
+            let old_slice = &old[pre..pre + old_mid];
+            let new_slice = &new[pre..pre + new_mid];
+            if old_slice.is_ascii() && new_slice.is_ascii() {
+                AmendSpan::Ascii
+            } else {
+                AmendSpan::Utf8 {
+                    old: old_slice.chars().map(|c| c.len_utf8() as u8).collect(),
+                    new: new_slice.chars().map(|c| c.len_utf8() as u8).collect(),
+                }
+            }
+        };
+        Self { base_rev, pre, old_mid, new_mid, span }
+    }
+
+    fn map_pos(&self, pos: usize) -> Option<usize> {
+        if pos <= self.pre {
+            return Some(pos);
+        }
+        if pos >= self.pre + self.old_mid {
+            return Some((pos - self.old_mid).saturating_add(self.new_mid));
+        }
+        let rel = pos - self.pre;
+        match &self.span {
+            AmendSpan::Ascii => Some(self.pre + rel.min(self.new_mid)),
+            AmendSpan::Utf8 { old, new } => {
+                let mut byte = 0usize;
+                let mut chars = 0usize;
+                for &len in old {
+                    let next = byte + usize::from(len);
+                    if next > rel {
+                        break;
+                    }
+                    byte = next;
+                    chars += 1;
+                }
+                let out: usize = new.iter().take(chars).map(|&len| usize::from(len)).sum();
+                Some(self.pre + out)
+            }
+            AmendSpan::Opaque => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct DragAnchor {
     id: u64,
@@ -35,9 +117,9 @@ struct DragAnchor {
     /// Non-secure FxHash of `text`; always `None` when `secure` so plaintext fingerprints are
     /// never retained on secret fields.
     text_hash: Option<u64>,
-    /// Incremental `(base_rev, pre, old_mid, new_mid)` spans for uncommitted `amend_text` calls;
-    /// stores byte lengths only (never text) so secret fields retain no plaintext.
-    steps: Vec<(u64, usize, usize, usize)>,
+    /// Incremental spans for uncommitted `amend_text` calls; stores byte lengths (and, on
+    /// non-secure non-ASCII replacements, per-character UTF-8 byte lengths) — never plaintext.
+    steps: Vec<AmendStep>,
     steps_overflow: bool,
 }
 
@@ -83,7 +165,7 @@ impl DragAnchor {
                 self.steps.clear();
                 self.steps_overflow = true;
             } else {
-                self.steps.push((self.rev, pre, old_mid, new_mid));
+                self.steps.push(AmendStep::new(self.rev, old, new, pre, old_mid, new_mid, secure));
             }
         }
         self.rev = rev;
@@ -490,7 +572,8 @@ impl TextEdit {
 
     /// Maps a byte range `(a, b)` recorded at `drawn_rev` onto `self.text` by folding the active
     /// drag anchor's incremental `amend_text` spans. Returns `None` when the anchor is missing or
-    /// mismatched, the step buffer overflowed, or `drawn_rev` is not recorded.
+    /// mismatched, the step buffer overflowed, `drawn_rev` is not recorded, or an offset falls
+    /// strictly inside a replaced span on a secure field.
     #[doc(hidden)]
     pub fn map_amend_range_from(
         &self,
@@ -510,20 +593,12 @@ impl TextEdit {
         if g.steps_overflow {
             return None;
         }
-        let start = g.steps.iter().position(|&(base_rev, _, _, _)| base_rev == drawn_rev)?;
-        let map = |mut pos: usize| {
-            for &(_, pre, old_mid, new_mid) in &g.steps[start..] {
-                pos = if pos <= pre {
-                    pos
-                } else if pos < pre + old_mid {
-                    pre + new_mid
-                } else {
-                    (pos - old_mid).saturating_add(new_mid)
-                };
-            }
-            pos
+        let start = g.steps.iter().position(|step| step.base_rev == drawn_rev)?;
+        let map = |pos: usize| {
+            let mapped = g.steps[start..].iter().try_fold(pos, |p, step| step.map_pos(p))?;
+            Some(clamp(mapped))
         };
-        Some((clamp(map(a)), clamp(map(b))))
+        Some((map(a)?, map(b)?))
     }
 
     fn replace_text_recorded_inner(&mut self, next: String) {

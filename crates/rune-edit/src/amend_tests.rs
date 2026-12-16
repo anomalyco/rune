@@ -448,6 +448,51 @@ fn drag_anchor_remaps_across_amend_for_insert_delete_multibyte_and_additive() {
     wide.set_drag_anchor(1, (0, 0), None);
     wide.amend_text("İx");
     assert_eq!(wide.map_amend_range_from(1, wide_rev, (1, 2)), Some((2, 3)));
+
+    // Offsets strictly inside replaced spans keep map_offset's character-offset semantics across
+    // chained amends for ASCII (no allocation) and multibyte width changes; secure fields omit
+    // char-length metadata and fail closed inside the replaced span while mapping outside it.
+    let mut ascii = TextEdit::new("abc");
+    let ascii_rev = ascii.content_revision();
+    ascii.set_drag_anchor(1, (0, 0), None);
+    ascii.amend_text("ABC");
+    ascii.amend_text("ABC!");
+    assert!(matches!(ascii.drag_anchor.0.as_ref().unwrap().steps[0].span, AmendSpan::Ascii));
+    assert_eq!(ascii.map_amend_range_from(1, ascii_rev, (1, 2)), Some((1, 2)));
+
+    let mut mb = TextEdit::new("aé");
+    let mb_rev = mb.content_revision();
+    mb.set_drag_anchor(1, (0, 0), None);
+    mb.amend_text("aÉ");
+    mb.amend_text("aÉ!");
+    assert_eq!(mb.map_amend_range_from(1, mb_rev, (1, 3)), Some((1, 3)));
+
+    let mut expand = TextEdit::new("aix");
+    let expand_rev = expand.content_revision();
+    expand.set_drag_anchor(1, (0, 0), None);
+    expand.amend_text("AİX");
+    expand.amend_text("AİX!");
+    assert_eq!(expand.map_amend_range_from(1, expand_rev, (1, 2)), Some((1, 3)));
+    assert_eq!(expand.map_amend_range_from(1, expand_rev, (2, 3)), Some((3, 4)));
+
+    let mut shrink = TextEdit::new("aİx");
+    let shrink_rev = shrink.content_revision();
+    shrink.set_drag_anchor(1, (0, 0), None);
+    shrink.amend_text("AIX");
+    shrink.amend_text("AIX!");
+    assert_eq!(shrink.map_amend_range_from(1, shrink_rev, (1, 3)), Some((1, 2)));
+
+    let mut sec = TextEdit::new("xabcy");
+    sec.set_secure(true);
+    let sec_rev = sec.content_revision();
+    sec.set_drag_anchor(1, (0, 0), None);
+    sec.amend_text("xABCDy");
+    sec.amend_text("xABCDy!");
+    assert!(matches!(sec.drag_anchor.0.as_ref().unwrap().steps[0].span, AmendSpan::Opaque));
+    assert_eq!(sec.map_amend_range_from(1, sec_rev, (2, 3)), None);
+    assert_eq!(sec.map_amend_range_from(1, sec_rev, (1, 2)), None);
+    assert_eq!(sec.map_amend_range_from(1, sec_rev, (0, 1)), Some((0, 1)));
+    assert_eq!(sec.map_amend_range_from(1, sec_rev, (4, 5)), Some((5, 6)));
 }
 
 #[test]
