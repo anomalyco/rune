@@ -7,38 +7,7 @@ use crate::{QuitCleanup, QuitReason};
 use crate::el::Tx;
 use super::App;
 
-/// Decision returned by [`App::on_quit_request`], [`App::on_quit_request_with_reason`],
-/// [`WindowSpec::on_quit_request`](crate::WindowSpec::on_quit_request), and
-/// [`WindowSpec::on_quit_request_with_reason`](crate::WindowSpec::on_quit_request_with_reason)
-/// when macOS asks whether the application should terminate (Dock Quit, the default Quit menu
-/// item / unhandled ⌘Q, logout, restart, or shutdown).
-///
-/// ```no_run
-/// use rune::{App, AppSpec, QuitResponse, el};
-///
-/// App::new(AppSpec::new("Notes", (480.0, 320.0), || (true, false), |_, _| el()))
-///     .on_quit_request(|(dirty, confirm), _| {
-///         if *dirty { *confirm = true; QuitResponse::Defer } else { QuitResponse::Quit }
-///     })
-///     .run();
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuitResponse {
-    /// Allow the application quit to proceed (running [`App::on_quit`] and [`App::on_close`]
-    /// as usual, and letting a macOS logout or shutdown continue).
-    Quit,
-    /// Cancel this quit request, keep the app running, and commit any state or [`Tx`] changes
-    /// made in the hook (for example showing an unsaved-changes confirmation dialog). Resume
-    /// later with [`Tx::request_quit`] / [`Tx::quit`] or cancel with [`Tx::cancel_quit`].
-    Defer,
-}
-
-impl QuitResponse {
-    /// Alias for [`QuitResponse::Quit`] expressing consent to proceed with a quit, relaunch,
-    /// last-window close, or update handoff.
-    #[allow(non_upper_case_globals)]
-    pub const Allow: Self = Self::Quit;
-}
+pub use rune_el::runtime_pods::quit::QuitResponse;
 
 /// Stored callback for [`App::on_quit_request`] or [`App::on_quit_request_with_reason`].
 pub(crate) enum QuitRequestHook<S> {
