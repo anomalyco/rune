@@ -44,7 +44,7 @@ struct Resolved {
 }
 
 fn sanitize_dim(points: f32) -> f32 {
-    if points.is_finite() { points.max(1.0) } else { 1.0 }
+    crate::controls::finite_pos(points).unwrap_or(1.0)
 }
 
 /// What a [`SegmentedControl`] segment draws in its leading icon slot: a static vector [`Icon`], a
@@ -295,7 +295,10 @@ impl SegmentedControl {
     /// share of what is left (a long translation beside short ones). Whether the labels read whole
     /// is [`Self::labels_fit`].
     pub fn width(mut self, w: Option<f32>) -> Self {
-        self.width = w.map_or(Width::Fill, Width::Points);
+        self.width = match w {
+            Some(pts) => crate::controls::finite_pos(pts).map_or(Width::Default, Width::Points),
+            None => Width::Fill,
+        };
         self
     }
     /// Equal segments, each as wide as the widest segment needs (any language, any font).
@@ -305,6 +308,9 @@ impl SegmentedControl {
     }
     /// Force a segment's visual state (hover, focus, disabled).
     pub fn segment_state(mut self, i: usize, s: State) -> Self {
+        if i >= self.labels.len() {
+            return self;
+        }
         if self.states.len() <= i {
             self.states.resize(i + 1, State::Rest);
         }

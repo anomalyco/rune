@@ -96,7 +96,7 @@ impl SegmentedControl {
             )
         };
         match (self.selected, rw) {
-            (Some(sel), ResolvedWidth::Points(w)) if !uses_grid => {
+            (Some(sel), ResolvedWidth::Points(w)) if !uses_grid && sel < count => {
                 let (x, seg) = match &sized {
                     Some(ws) if sel < ws.len() => (inset + ws[..sel].iter().sum::<f32>() + gap * sel as f32, ws[sel]),
                     _ => {

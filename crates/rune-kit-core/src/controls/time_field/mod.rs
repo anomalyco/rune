@@ -33,6 +33,7 @@ pub(crate) struct SegmentedFieldChrome {
     pub(crate) style: Option<TextStyle>,
     pub(crate) height: Option<f32>,
     pub(crate) width: Option<f32>,
+    default_width: f32,
     pub(crate) plain: bool,
     pub(crate) invalid: bool,
     pub(crate) read_only: bool,
@@ -95,6 +96,7 @@ impl SegmentedFieldChrome {
             style: None,
             height: None,
             width: Some(default_width),
+            default_width,
             plain: false,
             invalid: false,
             read_only: false,
@@ -117,7 +119,8 @@ impl SegmentedFieldChrome {
         let m = k.field_metrics();
         let pr = if has_picker { 4.0 } else { m.padding_x };
         let mut container = row().h(height).pl(m.padding_x).pr(pr).gap(6.0).center_y();
-        container = match self.width {
+        let resolved_w = crate::controls::sanitize_opt_width(self.width, Some(self.default_width));
+        container = match resolved_w {
             Some(w) => container.w(w),
             None => container.w_full(),
         };
@@ -136,7 +139,7 @@ impl SegmentedFieldChrome {
                 plain: self.plain,
                 visual_state: self.visual_state,
                 show_invalid,
-                full_width: self.width.is_none(),
+                full_width: resolved_w.is_none(),
             },
         }
     }
@@ -217,7 +220,7 @@ macro_rules! impl_segmented_field_builders {
 
         /// Overrides the box height in points (clamped to at least one point).
         pub fn height(mut self, points: f32) -> Self {
-            self.chrome.height = Some(points.max(1.0));
+            self.chrome.height = crate::controls::finite_pos(points);
             self
         }
 

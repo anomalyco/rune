@@ -672,3 +672,201 @@ fn segmented_control_icon_el_and_icon_with_resolve_ink_sizing_and_a11y() {
     step_settle(&mut rt);
     assert_eq!(find_sub(&rt, "cmp-el", "icon/fixed").fill, FIXED_INK);
 }
+
+#[test]
+fn segmented_control_guards_oob_indices_and_non_finite_widths() {
+    use super::Width;
+    use crate::controls::{finite_pos, sanitize_opt_width};
+
+    const BAD: [(&str, f32); 3] = [("nan", f32::NAN), ("inf", f32::INFINITY), ("neg-inf", f32::NEG_INFINITY)];
+    for &(_, bad) in &BAD {
+        assert_eq!(finite_pos(bad), None);
+        assert_eq!(sanitize_opt_width(Some(bad), Some(160.0)), Some(160.0));
+        assert_eq!(sanitize_opt_width(Some(bad), None), None);
+        assert_eq!(SegmentedControl::new(&["A", "B"], Some(0)).width(Some(bad)).width, Width::Default);
+    }
+    assert_eq!((finite_pos(-0.0), finite_pos(0.0), finite_pos(-12.0), finite_pos(42.5)), (Some(1.0), Some(1.0), Some(1.0), Some(42.5)));
+    assert_eq!(sanitize_opt_width(None, Some(160.0)), None);
+    assert_eq!(sanitize_opt_width(Some(-5.0), Some(160.0)), Some(1.0));
+    assert_eq!(sanitize_opt_width(Some(200.0), Some(160.0)), Some(200.0));
+    assert_eq!(SegmentedControl::new(&["A", "B"], Some(0)).width(Some(-8.0)).width, Width::Points(1.0));
+    assert_eq!(SegmentedControl::new(&["A", "B"], Some(0)).width(None).width, Width::Fill);
+
+    let guarded = SegmentedControl::new(&["A", "B"], Some(0))
+        .segment_state(0, State::Disabled)
+        .segment_state(2, State::Hover)
+        .segment_state(usize::MAX - 1, State::Focus)
+        .segment_state(usize::MAX, State::Disabled);
+    assert_eq!(guarded.states, vec![State::Disabled]);
+    let empty_labels: &[&str] = &[];
+    assert!(SegmentedControl::new(empty_labels, Some(0)).segment_state(0, State::Disabled).states.is_empty());
+
+    let k = Kit::neutral(true);
+    let default_fit = SegmentedControl::new(&["A", "B"], Some(0)).labels_fit(&k);
+    assert_eq!(SegmentedControl::new(&["A", "B"], Some(0)).width(Some(f32::NAN)).labels_fit(&k), default_fit);
+    assert!(!SegmentedControl::new(&["A", "B"], Some(0)).width(Some(0.0)).labels_fit(&k));
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let empty: &[&str] = &[];
+        let mut body = col()
+            .w(500.0)
+            .items_start()
+            .gap(4.0)
+            .child(SegmentedControl::new(&["A", "B"], Some(1)).width(Some(200.0)).key("in-bounds").build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(5)).width(Some(200.0)).key("oob-pts").build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(usize::MAX)).fit().key("oob-fit").build(&k))
+            .child(SegmentedControl::new(empty, Some(0)).key("empty-pts").build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(0)).key("seg-default").build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(0)).width(Some(1.0)).key("seg-one").build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(0)).width(Some(0.0)).key("seg-zero").build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(0)).width(Some(-12.0)).key("seg-neg").build(&k))
+            .child(SegmentedControl::new(&["A", "B"], Some(0)).width(None).key("seg-fill").build(&k))
+            .child(SegmentedControl::icons_only(&[("A", k.glyph.check), ("B", k.glyph.close)], Some(0)).key("seg-icon-default").build(&k))
+            .child(SegmentedControl::icons_only(&[("A", k.glyph.check), ("B", k.glyph.close)], Some(0)).width(Some(f32::NAN)).key("seg-icon-nan").build(&k));
+        for &(tag, bad) in &BAD {
+            body = body.child(SegmentedControl::new(&["A", "B"], Some(0)).width(Some(bad)).key(format!("seg-{tag}")).build(&k));
+        }
+        col().w_full().h_full().items_start().child(body)
+    }
+
+    let mut rt = Runtime::new((), view, (600.0, 800.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let els = rt.elements();
+    assert!(els.iter().all(|e| e.rect.iter().all(|v| v.is_finite())));
+    let by_key = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
+    let has_indicator = |root_key: &str| {
+        let p = &by_key(root_key).path;
+        els.iter().any(|e| e.key.as_deref() == Some("indicator") && e.path.starts_with(p) && e.path.as_bytes().get(p.len()) == Some(&b'/'))
+    };
+
+    assert!(has_indicator("in-bounds"));
+    assert!(!has_indicator("oob-pts") && !has_indicator("oob-fit") && !has_indicator("empty-pts"));
+    assert_eq!(by_key("seg-default").rect[2], 232.0);
+    for &(tag, _) in &BAD {
+        assert_eq!(by_key(&format!("seg-{tag}")).rect[2], 232.0);
+    }
+    let one_w = by_key("seg-one").rect[2];
+    assert_eq!((by_key("seg-zero").rect[2], by_key("seg-neg").rect[2]), (one_w, one_w));
+    assert_eq!(by_key("seg-fill").rect[2], 500.0);
+    assert_eq!(by_key("seg-icon-nan").rect[2], by_key("seg-icon-default").rect[2]);
+}
+
+#[test]
+fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
+    use rune::TextEdit;
+
+    use crate::{
+        DateField, DateFieldState, DateTimeField, DateTimeFieldState, FindBar, FindBarAppearance, NumberField,
+        NumberFieldState, ShortcutRecorder, ShortcutRecorderState, TextArea, TextInput, TimeField, TimeFieldState,
+    };
+
+    const BAD: [(&str, f32); 3] = [("nan", f32::NAN), ("inf", f32::INFINITY), ("neg-inf", f32::NEG_INFINITY)];
+
+    #[derive(Default)]
+    struct Form {
+        edit: TextEdit,
+        num: NumberFieldState,
+        time: TimeFieldState,
+        date: DateFieldState,
+        dt: DateTimeFieldState,
+        shortcut: ShortcutRecorderState,
+    }
+
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let k = Kit::neutral(true);
+        let kf = k.with_fill_fields(true);
+        let mut layer = Vec::new();
+        let mut body = col()
+            .w(500.0)
+            .items_start()
+            .gap(4.0)
+            .child(TimeField::new(&s.time).key("tf-default").build(&k))
+            .child(TimeField::new(&s.time).width(Some(1.0)).height(1.0).key("tf-one").build(&k))
+            .child(TimeField::new(&s.time).width(Some(-5.0)).height(-5.0).key("tf-neg").build(&k))
+            .child(TimeField::new(&s.time).width(None).key("tf-fill").build(&k))
+            .child(DateField::new(&s.date).key("df-default").build(&k, &mut layer))
+            .child(DateField::new(&s.date).width(Some(1.0)).height(1.0).key("df-one").build(&k, &mut layer))
+            .child(DateField::new(&s.date).width(Some(-4.0)).height(-4.0).key("df-neg").build(&k, &mut layer))
+            .child(DateField::new(&s.date).width(None).key("df-fill").build(&k, &mut layer))
+            .child(DateTimeField::new(&s.dt).key("dt-default").build(&k))
+            .child(DateTimeField::new(&s.dt).width(Some(1.0)).height(1.0).key("dt-one").build(&k))
+            .child(DateTimeField::new(&s.dt).width(Some(0.0)).height(0.0).key("dt-neg").build(&k))
+            .child(DateTimeField::new(&s.dt).width(None).key("dt-fill").build(&k))
+            .child(NumberField::new(&s.num).build(&k).key("nf-default"))
+            .child(NumberField::new(&s.num).width(Some(1.0)).height(1.0).build(&k).key("nf-one"))
+            .child(NumberField::new(&s.num).width(Some(-8.0)).height(-8.0).build(&k).key("nf-neg"))
+            .child(NumberField::new(&s.num).width(None).build(&k).key("nf-fill"))
+            .child(TextInput::new(&s.edit).leading_icon(k.glyph.search).build(&k).key("ti-default"))
+            .child(TextInput::new(&s.edit).leading_icon(k.glyph.search).leading_icon_size(1.0).width(Some(1.0)).height(1.0).build(&k).key("ti-one"))
+            .child(TextInput::new(&s.edit).leading_icon(k.glyph.search).leading_icon_size(-4.0).width(Some(-4.0)).height(-4.0).build(&k).key("ti-neg"))
+            .child(TextInput::new(&s.edit).width(None).build(&k).key("ti-fill"))
+            .child(TextArea::new(&s.edit).build(&k).key("ta-default"))
+            .child(TextArea::new(&s.edit).width(Some(1.0)).max_height(1.0).build(&k).key("ta-one"))
+            .child(TextArea::new(&s.edit).width(Some(0.0)).max_height(-4.0).build(&k).key("ta-neg"))
+            .child(TextArea::new(&s.edit).width(None).build(&k).key("ta-fill"))
+            .child(FindBar::new(&s.edit).key("fb-float-one").width(Some(1.0)).build(&k))
+            .child(FindBar::new(&s.edit).key("fb-float-neg").width(Some(-10.0)).build(&k))
+            .child(FindBar::new(&s.edit).key("fb-float-fill").width(None).build(&k))
+            .child(ShortcutRecorder::new("sr-neg", &s.shortcut, |s: &mut Form| &mut s.shortcut).width(-5.0).build(&k));
+        for &(tag, bad) in &BAD {
+            body = body
+                .child(TimeField::new(&s.time).width(Some(bad)).height(bad).key(format!("tf-{tag}")).build(&k))
+                .child(DateField::new(&s.date).width(Some(bad)).height(bad).key(format!("df-{tag}")).build(&k, &mut layer))
+                .child(DateTimeField::new(&s.dt).width(Some(bad)).height(bad).key(format!("dt-{tag}")).build(&k))
+                .child(NumberField::new(&s.num).width(Some(bad)).height(bad).build(&k).key(format!("nf-{tag}")))
+                .child(TextInput::new(&s.edit).leading_icon(k.glyph.search).leading_icon_size(bad).width(Some(bad)).height(bad).build(&k).key(format!("ti-{tag}")))
+                .child(TextInput::new(&s.edit).width(Some(bad)).build(&kf).key(format!("ti-kf-{tag}")))
+                .child(TextArea::new(&s.edit).width(Some(bad)).max_height(bad).build(&k).key(format!("ta-{tag}")))
+                .child(TextArea::new(&s.edit).width(Some(bad)).build(&kf).key(format!("ta-kf-{tag}")))
+                .child(FindBar::new(&s.edit).key(format!("fb-float-{tag}")).width(Some(bad)).build(&k))
+                .child(FindBar::new(&s.edit).key(format!("fb-inline-{tag}")).appearance(FindBarAppearance::Inline).width(Some(bad)).build(&k))
+                .child(ShortcutRecorder::new(format!("sr-{tag}"), &s.shortcut, |s: &mut Form| &mut s.shortcut).width(bad).build(&k));
+        }
+        crate::root(col().w_full().h_full().items_start().child(body), layer)
+    }
+
+    let mut rt = Runtime::new(Form::default(), view, (600.0, 3200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let els = rt.elements();
+    assert!(els.iter().all(|e| e.rect.iter().all(|v| v.is_finite())));
+    let by_key = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
+    let size = |key: &str| {
+        let r = by_key(key).rect;
+        (r[2], r[3])
+    };
+    let leading_size = |root_key: &str| {
+        let p = &by_key(root_key).path;
+        let r = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("leading") && e.path.starts_with(p) && e.path.as_bytes().get(p.len()) == Some(&b'/'))
+            .unwrap_or_else(|| panic!("missing {root_key}/leading"))
+            .rect;
+        (r[2], r[3])
+    };
+
+    for (prefix, default_w) in [("tf", 140.0), ("df", 164.0), ("dt", 260.0), ("nf", 160.0), ("ti", 280.0), ("ta", 280.0)] {
+        let def = size(&format!("{prefix}-default"));
+        assert_eq!(def.0, default_w, "{prefix}");
+        for &(tag, _) in &BAD {
+            assert_eq!(size(&format!("{prefix}-{tag}")), def, "{prefix}-{tag}");
+        }
+        assert_eq!(size(&format!("{prefix}-neg")), size(&format!("{prefix}-one")), "{prefix}-neg");
+        assert_eq!(size(&format!("{prefix}-fill")).0, 500.0, "{prefix}-fill");
+    }
+    assert!(size("nf-neg").1 < size("nf-default").1);
+    assert!(size("ta-default").1 > size("ta-one").1);
+    let ti_lead = leading_size("ti-default");
+    assert_eq!(leading_size("ti-neg"), leading_size("ti-one"));
+    assert!(leading_size("ti-neg").0 < ti_lead.0 && leading_size("ti-neg").1 < ti_lead.1);
+    assert_eq!((size("fb-float-neg").0, size("fb-float-fill").0), (size("fb-float-one").0, 500.0));
+    assert_eq!(size("sr-neg-field").0, 1.0);
+    for &(tag, _) in &BAD {
+        assert_eq!(leading_size(&format!("ti-{tag}")), ti_lead);
+        assert_eq!(size(&format!("ti-kf-{tag}")).0, 500.0);
+        assert_eq!(size(&format!("ta-kf-{tag}")).0, 500.0);
+        assert_eq!(size(&format!("fb-float-{tag}")).0, 340.0);
+        assert_eq!(size(&format!("fb-inline-{tag}")).0, 500.0);
+        assert_eq!(size(&format!("sr-{tag}-field")).0, 240.0);
+    }
+}

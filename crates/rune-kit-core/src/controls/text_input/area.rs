@@ -194,7 +194,7 @@ impl TextArea {
         [val] rows(r: usize) => rows = r.max(1);
         /// Cap the field's height and scroll overflowing text. With [`TextArea::auto_grow`],
         /// also stop growing at this many points of text.
-        [some] max_height(h: f32) => max_height;
+        [val] max_height(h: f32) => max_height = crate::controls::finite_pos(h);
         /// A borderless multi-line field for sitting inside a custom container, such as a chat
         /// composer: no fill, sheen, shadow, border, hover tint or focus outline, so the surrounding
         /// container draws the box. Focus shows as the caret and selection (in a forced-colors theme,
@@ -401,7 +401,8 @@ impl TextArea {
         if let Some(h) = min_h {
             e = e.min_h(h);
         }
-        let width = self.width.unwrap_or_else(|| (!k.fill_fields()).then_some(280.0));
+        let default_w = (!k.fill_fields()).then_some(280.0);
+        let width = self.width.map_or(default_w, |w| crate::controls::sanitize_opt_width(w, default_w));
         e = match width {
             Some(w) => e.w(w),
             None => e.w_full(),

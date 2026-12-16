@@ -78,6 +78,22 @@ pub(crate) fn label_block(root: El, key: &'static str, gap: f32, spec: LabelSpec
     (root, block)
 }
 
+/// Returns `Some(points.max(1.0))` for finite values, or `None` for `NaN` / `±inf`.
+#[inline]
+pub(crate) fn finite_pos(points: f32) -> Option<f32> {
+    points.is_finite().then_some(points.max(1.0))
+}
+
+/// Sanitizes an optional point width: finite `Some(w)` clamps to at least `1.0`, non-finite
+/// `Some(w)` falls back to `fallback`, and `None` stays `None` to fill the parent.
+#[inline]
+pub(crate) fn sanitize_opt_width(width: Option<f32>, fallback: Option<f32>) -> Option<f32> {
+    match width {
+        Some(w) => finite_pos(w).or(fallback),
+        None => None,
+    }
+}
+
 pub(crate) mod actions;
 pub(crate) mod checkbox;
 pub(crate) mod color_picker;
