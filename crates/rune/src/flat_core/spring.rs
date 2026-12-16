@@ -99,6 +99,7 @@ impl SpringTable {
 fn valid_params(p: SpringParams) -> bool {
     p.duration.is_finite()
         && p.duration >= MIN_DUR
+        && p.duration < 1e4
         && p.bounce.is_finite()
         && p.bounce > -1.0
         && p.bounce < 1.0
@@ -260,6 +261,10 @@ mod tests {
         for bad in [
             SpringParams {
                 duration: 1e-7,
+                bounce: 0.0,
+            },
+            SpringParams {
+                duration: 1e4,
                 bounce: 0.0,
             },
             SpringParams {

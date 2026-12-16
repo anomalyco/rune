@@ -213,14 +213,14 @@ impl FlatLayoutText {
         #[cfg(feature = "text-system")]
         let text = &mut self.text;
         store.compute_layout_with_measure(root, avail, &mut |inp, ctx, st| {
-            compute_leaf_layout(inp, st, |k, sp| {
+            compute_leaf_layout(inp, st, |_, sp| {
                 #[cfg(feature = "text-system")]
                 if let Some(i) = ctx {
                     if let Some(spec) = scene.text[i].as_deref() {
-                        return text.measure(scene.key_hash[i], spec, sc, k.width, sp.width);
+                        return text.measure(scene.key_hash[i], spec, sc, sp.width);
                     }
                 }
-                let _ = (ctx, k, sp);
+                let _ = (ctx, sp);
                 Size::ZERO
             })
         });
@@ -518,20 +518,18 @@ impl TextState {
         }
     }
 
-    fn measure(
-        &mut self,
-        k: u64,
-        spec: &TextSpec,
-        sc: f32,
-        kw: Option<f32>,
-        aw: AvailableSpace,
-    ) -> Size<f32> {
-        let av = match aw {
-            AvailableSpace::Definite(w) => Some(w),
-            AvailableSpace::MinContent => Some(0.0),
-            AvailableSpace::MaxContent => None,
+    fn measure(&mut self, k: u64, spec: &TextSpec, sc: f32, aw: AvailableSpace) -> Size<f32> {
+        // `avail` is already the content box; wrap against it (matching `leaf_measure.rs:285-297`).
+        let mw = if spec.wrap {
+            match aw {
+                AvailableSpace::Definite(w) => Some(w.max(0.0)),
+                AvailableSpace::MinContent => Some(0.0),
+                AvailableSpace::MaxContent => None,
+            }
+        } else {
+            None
         };
-        let p = self.shape(k, spec, sc, if spec.wrap { kw.or(av) } else { None });
+        let p = self.shape(k, spec, sc, mw);
         let px = (pos(spec.style.size, 14.0) * sc).max(1.0);
         let (w, h) = self.shaped[p].2.iter().fold((0.0f32, 0.0f32), |(w, h), l| {
             let (lh, _) = line_height_and_baseline(l, spec.style, px, sc);
