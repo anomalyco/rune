@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Weak;
 
-use x11rb::protocol::xinput;
-use x11rb::protocol::xproto;
+use rune_core::linux_x11::{xinput, xproto};
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{

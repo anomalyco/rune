@@ -5,7 +5,7 @@ fn main() {
     x11_cfg();
 }
 
-/// `cfg(x11)`: a Linux or BSD build with the `x11` feature, where the native `x11rb` X11
+/// `cfg(x11)`: a Linux or BSD build with the `x11` feature, where the native `libxcb` X11
 /// clipboard and primary-selection backend is compiled in. `cfg(wayland_only)`: the same targets
 /// without it, Wayland only, with the
 /// primary-selection fallback on Wayland data-control (`ext_data_control_v1` / `zwlr_data_control_v1`).

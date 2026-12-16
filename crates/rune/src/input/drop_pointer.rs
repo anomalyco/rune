@@ -9,15 +9,14 @@ use winit::window::Window;
 pub(crate) struct DropPointer {
     /// A connection kept for the drag, so sampling 60 times a second doesn't reconnect.
     #[cfg(x11)]
-    x11: Option<(x11rb::rust_connection::RustConnection, u32)>,
+    x11: Option<(rune_core::linux_x11::XcbConn, u32)>,
 }
 
 impl DropPointer {
     pub(crate) fn new() -> Self {
         #[cfg(x11)]
         return Self {
-            x11: x11rb::connect(None).ok().and_then(|(c, screen)| {
-                use x11rb::connection::Connection as _;
+            x11: rune_core::linux_x11::connect(None).ok().and_then(|(c, screen)| {
                 let root = c.setup().roots.get(screen)?.root;
                 Some((c, root))
             }),
@@ -49,7 +48,6 @@ impl DropPointer {
         }
         #[cfg(x11)]
         {
-            use x11rb::protocol::xproto::ConnectionExt as _;
             let (c, root) = self.x11.as_ref()?;
             let p = c.query_pointer(*root).ok()?.reply().ok()?;
             return p.same_screen.then(|| screen_to_window(window, (i32::from(p.root_x), i32::from(p.root_y)))).flatten();

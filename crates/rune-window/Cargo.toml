@@ -11,7 +11,7 @@ macos = []
 windows = ["dep:windows-sys"]
 wayland = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols"]
 wayland-dlopen = ["wayland", "wayland-backend/dlopen"]
-x11 = ["dep:x11rb", "dep:libloading", "xkbcommon-dl/x11"]
+x11 = ["rune-core/x11", "dep:libloading", "xkbcommon-dl/x11"]
 web = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 
 [dependencies]
@@ -25,19 +25,6 @@ xkbcommon-dl = "0.4.2"
 wayland-backend = { version = "0.3", optional = true, features = ["client_system"] }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "staging", "unstable"] }
-x11rb = { version = "0.13", optional = true, default-features = false, features = [
-    "allow-unsafe-code",
-    "dl-libxcb",
-    "randr",
-    "render",
-    "resource_manager",
-    "shape",
-    "shm",
-    "sync",
-    "xfixes",
-    "xinput",
-    "xkb",
-] }
 libloading = { version = "0.8", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

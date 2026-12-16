@@ -4,15 +4,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
-use x11rb::connection::{Connection, RequestConnection};
-use x11rb::protocol::randr::ConnectionExt as _;
-use x11rb::protocol::shape::{self, ConnectionExt as _};
-use x11rb::protocol::sync::{self, ConnectionExt as _};
-use x11rb::protocol::xinput::{self, ConnectionExt as _};
-use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, ClientMessageData, ClientMessageEvent, ConnectionExt as _};
-use x11rb::resource_manager;
-use x11rb::xcb_ffi::XCBConnection;
+use rune_core::linux_x11::{
+    self as x11, XcbConn, randr, resource_manager, shape, sync, xinput, xkb,
+    xproto::{self, ClientMessageData, ClientMessageEvent},
+};
 
 use crate::event_loop::OsError;
 use crate::monitor::MonitorHandle;
@@ -20,9 +15,9 @@ use crate::monitor::MonitorHandle;
 use super::atoms::Atoms;
 use super::xsettings;
 
-/// Shared X11 connection state built directly over `x11rb::xcb_ffi::XCBConnection`.
+/// Shared X11 connection state built directly over `rune_core::linux_x11::XcbConn`.
 pub(crate) struct XConnection {
-    xcb: XCBConnection,
+    xcb: XcbConn,
     atoms: Box<Atoms>,
     default_screen: usize,
     timestamp: AtomicU32,
@@ -39,8 +34,8 @@ pub(crate) struct XConnection {
 
 impl XConnection {
     pub(crate) fn connect() -> Result<Self, OsError> {
-        let (xcb, default_screen) = XCBConnection::connect(None)
-            .map_err(|e| OsError::new(format!("X11 XCBConnection::connect failed: {e}")))?;
+        let (xcb, default_screen) = XcbConn::connect(None)
+            .map_err(|e| OsError::new(format!("X11 XcbConn::connect failed: {e}")))?;
 
         let atoms = Atoms::new(&xcb)
             .map_err(|e| OsError::new(format!("X11 intern atoms failed: {e}")))?
@@ -51,7 +46,7 @@ impl XConnection {
             .unwrap_or_else(|_| resource_manager::Database::new_from_data(b""));
 
         let randr_ext = xcb
-            .extension_information(x11rb::protocol::randr::X11_EXTENSION_NAME)
+            .extension_information(randr::X11_EXTENSION_NAME)
             .ok()
             .flatten();
 
@@ -131,7 +126,7 @@ impl XConnection {
         Ok(conn)
     }
 
-    fn init_xsettings_screen(xcb: &XCBConnection, default_screen: usize) -> Option<xproto::Atom> {
+    fn init_xsettings_screen(xcb: &XcbConn, default_screen: usize) -> Option<xproto::Atom> {
         let atom = xcb
             .intern_atom(false, format!("_XSETTINGS_S{default_screen}").as_bytes())
             .ok()?
@@ -139,7 +134,7 @@ impl XConnection {
             .ok()?
             .atom;
         let owner = xcb.get_selection_owner(atom).ok()?.reply().ok()?.owner;
-        if owner != x11rb::NONE {
+        if owner != x11::NONE {
             xcb.change_window_attributes(
                 owner,
                 &xproto::ChangeWindowAttributesAux::new()
@@ -150,7 +145,7 @@ impl XConnection {
     }
 
     #[inline]
-    pub(crate) fn xcb(&self) -> &XCBConnection {
+    pub(crate) fn xcb(&self) -> &XcbConn {
         &self.xcb
     }
 
@@ -224,7 +219,7 @@ impl XConnection {
     pub(crate) fn xsettings_dpi(&self) -> Option<f64> {
         let screen_atom = self.xsettings_screen?;
         let owner = self.xcb.get_selection_owner(screen_atom).ok()?.reply().ok()?.owner;
-        if owner == x11rb::NONE {
+        if owner == x11::NONE {
             return None;
         }
         let reply = self

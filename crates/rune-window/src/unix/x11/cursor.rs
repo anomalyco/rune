@@ -4,10 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use x11rb::connection::Connection;
-use x11rb::protocol::render::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, ConnectionExt as _};
-use x11rb::xcb_ffi::XCBConnection;
+use rune_core::linux_x11::{XcbConn, render, xproto};
 
 use crate::cursor::{Cursor, CursorIcon, CustomCursorSource};
 
@@ -184,7 +181,7 @@ fn create_argb_cursor(
 }
 
 /// Frees a transient custom cursor XID previously allocated by `create_rgba_cursor`.
-pub(crate) fn free_cursor(xcb: &XCBConnection, cursor: xproto::Cursor) {
+pub(crate) fn free_cursor(xcb: &XcbConn, cursor: xproto::Cursor) {
     if let Ok(c) = xcb.free_cursor(cursor) {
         c.ignore_error();
     }

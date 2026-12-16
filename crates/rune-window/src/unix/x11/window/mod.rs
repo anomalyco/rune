@@ -14,13 +14,12 @@ use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WindowHandle, XcbDisplayHandle,
     XcbWindowHandle,
 };
-use x11rb::connection::Connection;
-use x11rb::properties::WmHints;
-use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-use x11rb::protocol::xproto::{
-    self, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, EventMask, PropMode, Rectangle,
+use rune_core::linux_x11::{
+    self as x11,
+    properties::WmHints,
+    shape::{SK, SO},
+    xproto::{self, ClipOrdering, ConfigureWindowAux, EventMask, PropMode, Rectangle},
 };
-use x11rb::wrapper::ConnectionExt as _;
 
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
@@ -469,7 +468,7 @@ impl WindowBackend for X11Window {
             .xconn
             .xcb()
             .warp_pointer(
-                x11rb::NONE,
+                x11::NONE,
                 self.inner.xwindow,
                 0,
                 0,
@@ -488,7 +487,7 @@ impl WindowBackend for X11Window {
         let xcb = self.inner.xconn.xcb();
         match mode {
             CursorGrabMode::None => {
-                xcb.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+                xcb.ungrab_pointer(x11::CURRENT_TIME).ok();
             }
             CursorGrabMode::Confined | CursorGrabMode::Locked => {
                 let mask = EventMask::BUTTON_PRESS
@@ -501,8 +500,8 @@ impl WindowBackend for X11Window {
                     xproto::GrabMode::ASYNC,
                     xproto::GrabMode::ASYNC,
                     self.inner.xwindow,
-                    x11rb::NONE,
-                    x11rb::CURRENT_TIME,
+                    x11::NONE,
+                    x11::CURRENT_TIME,
                 )
                 .map_err(|e| ExternalError::Os(OsError::new(format!("X11 grab_pointer failed: {e}"))))?
                 .reply()
@@ -536,7 +535,7 @@ impl WindowBackend for X11Window {
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer failed: {e}"))))?
             .reply()
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer reply failed: {e}"))))?;
-        self.inner.xconn.xcb().ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.inner.xconn.xcb().ungrab_pointer(x11::CURRENT_TIME).ok();
         let atoms = self.inner.xconn.atoms();
         self.inner.xconn.send_client_msg(
             self.inner.xwindow,
@@ -569,7 +568,7 @@ impl WindowBackend for X11Window {
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer failed: {e}"))))?
             .reply()
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer reply failed: {e}"))))?;
-        self.inner.xconn.xcb().ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.inner.xconn.xcb().ungrab_pointer(x11::CURRENT_TIME).ok();
         let atoms = self.inner.xconn.atoms();
         self.inner.xconn.send_client_msg(
             self.inner.xwindow,

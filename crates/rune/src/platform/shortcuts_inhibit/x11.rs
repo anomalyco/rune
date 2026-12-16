@@ -106,21 +106,21 @@ impl X11Guard {
                 }
             }
             RawDisplayHandle::Xcb(handle) => {
-                use x11rb::connection::Connection as _;
-                use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, GrabStatus};
+                use rune_core::linux_x11::{
+                    self as x11, XcbConn,
+                    xproto::{GrabMode, GrabStatus},
+                };
 
                 let conn_ptr = handle.connection.ok_or(AcquireError::Unsupported)?.as_ptr();
                 // SAFETY: non-owning borrow of winit's live xcb_connection_t on the UI thread;
-                // `should_drop == false` prevents libxcb from disconnecting it.
-                let xcb = unsafe {
-                    x11rb::xcb_ffi::XCBConnection::from_raw_xcb_connection(conn_ptr, false)
-                }
-                .map_err(|_| AcquireError::Unsupported)?;
+                // `borrow_raw` sets `owning = false` so libxcb never disconnects it.
+                let xcb = unsafe { XcbConn::borrow_raw(conn_ptr) }
+                    .map_err(|_| AcquireError::Unsupported)?;
                 let reply = xcb
                     .grab_keyboard(
                         true,
                         xwindow,
-                        x11rb::CURRENT_TIME,
+                        x11::CURRENT_TIME,
                         GrabMode::ASYNC,
                         GrabMode::ASYNC,
                     )
@@ -152,13 +152,10 @@ impl Drop for X11Guard {
                 }
             }
             NativeConnection::Xcb(conn_ptr) => {
-                use x11rb::connection::Connection as _;
-                use x11rb::protocol::xproto::ConnectionExt as _;
+                use rune_core::linux_x11::{self as x11, XcbConn};
                 // SAFETY: non-owning borrow of winit's still-live xcb_connection_t.
-                if let Ok(xcb) = unsafe {
-                    x11rb::xcb_ffi::XCBConnection::from_raw_xcb_connection(conn_ptr, false)
-                } {
-                    xcb.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+                if let Ok(xcb) = unsafe { XcbConn::borrow_raw(conn_ptr) } {
+                    xcb.ungrab_keyboard(x11::CURRENT_TIME).ok();
                     xcb.flush().ok();
                 }
             }

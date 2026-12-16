@@ -20,6 +20,9 @@ json = ["dep:serde", "dep:serde_json"]
 # work stays on 8 ms timer slices with `can_wait() == false` and `wait() == None`. No effect on
 # native targets.
 jspi = []
+# Linux/BSD: minimal first-party X11 wire client over dlopen("libxcb.so.1"). Off by default so
+# Wayland-only and non-Linux builds compile zero X11 code.
+x11 = []
 
 [dependencies]
 rune-motion = { workspace = true }

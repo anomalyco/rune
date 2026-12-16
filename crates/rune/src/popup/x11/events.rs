@@ -2,8 +2,7 @@
 //! keyboard keys, `FocusOut`, parent move/unmap/destroy, and keymap refresh) for
 //! [`super::backend::X11PopupBackend`].
 
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::xproto::KeyButMask;
+use rune_core::linux_x11::{Event as XEvent, xproto::KeyButMask};
 
 use crate::popup::{BackendEvent, BackendKeyEvent, PopupInputKind};
 use crate::{Key, Mods};

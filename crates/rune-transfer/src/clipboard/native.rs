@@ -33,7 +33,7 @@ pub fn register_primary_hooks(hooks: PrimarySelectionHooks) {
 
 /// Thin OS primary-selection board used by `rune`'s Linux `rune-primary` worker. Prefers
 /// Wayland data-control (`ext_data_control_v1` / `zwlr_data_control_v1`) and falls back to
-/// Rune's first-party X11 (`x11rb`) selection worker when the `x11` feature is enabled.
+/// Rune's first-party X11 (`libxcb`) selection worker when the `x11` feature is enabled.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub struct PrimaryBoard {

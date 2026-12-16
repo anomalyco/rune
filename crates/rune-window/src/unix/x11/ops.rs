@@ -1,23 +1,22 @@
 //! Primary-connection X11 window-manager, overlay, and display query operations.
 //!
-//! Executes directly on `rune-window`'s `XConnection` (`XCBConnection`) with atoms interned once
-//! at connection startup — eliminating secondary `x11rb::connect(None)` sockets, cross-socket
+//! Executes directly on `rune-window`'s `XConnection` (`XcbConn`) with atoms interned once
+//! at connection startup — eliminating secondary `XcbConn::connect(None)` sockets, cross-socket
 //! ordering syncs, and `dlopen("libX11.so.6")` hacks.
 
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use x11rb::connection::Connection as _;
-use x11rb::errors::ReplyError;
-use x11rb::protocol::randr::ConnectionExt as _;
-use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-use x11rb::protocol::xproto::{
-    self, AtomEnum, ClientMessageEvent, ClipOrdering, ConfigureWindowAux, ConnectionExt as _,
-    CreateWindowAux, EventMask, InputFocus, MapState, PropMode, Rectangle, StackMode, WindowClass,
-    WindowWrapper,
+use rune_core::linux_x11::{
+    self as x11, ReplyError, ReplyOrIdError,
+    shape::{SK, SO},
+    xproto::{
+        self, AtomEnum, ClientMessageEvent, ClipOrdering, ConfigureWindowAux, CreateWindowAux,
+        EventMask, InputFocus, MapState, PropMode, Rectangle, StackMode, WindowClass,
+        WindowWrapper,
+    },
 };
-use x11rb::wrapper::ConnectionExt as _;
 
 use crate::platform::x11::{X11WmProperties, XWindow};
 use crate::window::WindowLevel;
@@ -60,7 +59,7 @@ fn property_u32s(
 
 pub(crate) fn ungrab_pointer(inner: &X11WindowInner) {
     let xcb = inner.xconn.xcb();
-    xcb.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+    xcb.ungrab_pointer(x11::CURRENT_TIME).ok();
     xcb.sync().ok();
 }
 
@@ -297,7 +296,7 @@ pub(crate) fn activate_startup(
     let atoms = inner.xconn.atoms();
     let screen = inner.xconn.default_root();
 
-    (|| -> Result<(), x11rb::errors::ReplyOrIdError> {
+    (|| -> Result<(), ReplyOrIdError> {
         let active_event =
             ClientMessageEvent::new(32, inner.xwindow, atoms._NET_ACTIVE_WINDOW, active_data);
         xcb.send_event(
@@ -416,7 +415,7 @@ pub(crate) fn set_input_shape_on(
     let xcb = xconn.xcb();
     let ok = match rects {
         None => xcb
-            .shape_mask(SO::SET, SK::INPUT, xwindow, 0, 0, x11rb::NONE)
+            .shape_mask(SO::SET, SK::INPUT, xwindow, 0, 0, x11::NONE)
             .ok()
             .and_then(|c| c.check().ok())
             .is_some(),
@@ -447,7 +446,7 @@ pub(crate) fn set_input_shape_rects(
 pub(crate) fn set_input_focus_on(xconn: &XConnection, xwindow: XWindow) -> bool {
     xconn
         .xcb()
-        .set_input_focus(InputFocus::PARENT, xwindow, x11rb::CURRENT_TIME)
+        .set_input_focus(InputFocus::PARENT, xwindow, x11::CURRENT_TIME)
         .ok()
         .and_then(|r| r.check().ok())
         .is_some()
@@ -499,7 +498,7 @@ pub(crate) fn query_root_pointer() -> Option<(i32, i32)> {
 
 pub(crate) fn randr_output_crtc(output: u32) -> Option<u32> {
     let xconn = primary_xconn()?;
-    let crtc = xconn.xcb().randr_get_output_info(output, x11rb::CURRENT_TIME).ok()?.reply().ok()?.crtc;
+    let crtc = xconn.xcb().randr_get_output_info(output, x11::CURRENT_TIME).ok()?.reply().ok()?.crtc;
     (crtc != 0).then_some(crtc)
 }
 
@@ -527,11 +526,11 @@ pub(crate) fn xsettings_and_resources(screen: Option<usize>) -> Option<(Option<V
     let xsettings_bytes = (|| -> Option<Vec<u8>> {
         let sel_name = format!("_XSETTINGS_S{screen_idx}");
         let sel_atom = xcb.intern_atom(true, sel_name.as_bytes()).ok()?.reply().ok()?.atom;
-        if sel_atom == x11rb::NONE {
+        if sel_atom == x11::NONE {
             return None;
         }
         let owner = xcb.get_selection_owner(sel_atom).ok()?.reply().ok()?.owner;
-        if owner == x11rb::NONE {
+        if owner == x11::NONE {
             return None;
         }
         let reply = xcb

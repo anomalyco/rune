@@ -1,4 +1,4 @@
-//! X11 `x11rb::protocol::Event` processor, IME generation gating, XDND, XSync, and XI2 dispatch.
+//! X11 `Event` processor, IME generation gating, XDND, XSync, and XI2 dispatch.
 
 pub(crate) mod input;
 
@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
-use x11rb::connection::Connection;
-use x11rb::protocol::Event as XrbEvent;
-use x11rb::protocol::sync;
-use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
+use rune_core::linux_x11::{
+    self as x11, Event as XrbEvent, sync,
+    xproto::{self, EventMask},
+};
 
 use crate::event::{
     DeviceEvent, DeviceEvents, DeviceId, ElementState, Ime, Modifiers, RawKeyEvent, TouchPhase,
@@ -368,7 +368,7 @@ impl X11EventProcessor {
                         u32::from(u16::from(ev.locked_mods)),
                         u32::from(ev.base_group.max(0) as u16),
                         u32::from(ev.latched_group.max(0) as u16),
-                        u32::from(u8::from(ev.locked_group)),
+                        u32::from(ev.locked_group),
                     );
                     if let Some(active) = self.active_window {
                         self.events_sink.push_window_event(
@@ -444,7 +444,7 @@ impl X11EventProcessor {
             self.dnd.source_window = Some(source);
         } else if ev.type_ == atoms.XdndPosition {
             let source = data[0];
-            let time = if self.dnd.version.unwrap_or(0) >= 1 { data[3] } else { x11rb::CURRENT_TIME };
+            let time = if self.dnd.version.unwrap_or(0) >= 1 { data[3] } else { x11::CURRENT_TIME };
             let wants_uri = self
                 .dnd
                 .type_list

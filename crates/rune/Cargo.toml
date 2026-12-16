@@ -260,12 +260,12 @@ wayland-csd-title = ["wayland-csd-frame"]
 # No effect on other platforms.
 dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-lite", "dep:serde", "dep:zbus", "json"]
 # Linux and the BSDs: X11 windows (winit's X11 backend), the XWayland overlay fallback, X11 global
-# shortcuts, X11 window menus, WM state, aspect-ratio hints and pointer/display queries (x11rb),
+# shortcuts, X11 window menus, WM state, aspect-ratio hints and pointer/display queries (libxcb),
 # and the clipboard through arboard. Off, none of them are built and no X library is linked:
 # windows and overlays are Wayland only, and the clipboard and primary-selection fallback go
 # through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
-x11 = ["rune-window/x11", "dep:x11rb", "rune-transfer/x11"]
+x11 = ["rune-window/x11", "rune-core/x11", "rune-transfer/x11"]
 # macOS and iOS: Rune's direct native Metal backend (no wgpu dependency).
 metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend"]
 # macOS and iOS: runtime WGSL->MSL translation via `rune_gpu::wgsl` for custom shaders.
@@ -369,7 +369,6 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "shm", "allow-unsafe-code", "dl-libxcb"] }
 xkbcommon-dl = "0.4.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]

@@ -1,5 +1,5 @@
 //! X11 multi-MIME clipboard protocol helpers (`TARGETS`, `SAVE_TARGETS`, `INCR`,
-//! `SelectionClear`) and live `x11rb` clipboard owner/reader under `#[cfg(x11)]`.
+//! `SelectionClear`) and live `libxcb` clipboard owner/reader under `#[cfg(x11)]`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

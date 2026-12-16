@@ -4,14 +4,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use x11rb::connection::Connection;
-use x11rb::errors::ReplyError;
-use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
-use x11rb::protocol::sync;
-use x11rb::protocol::xproto::{
-    self, ConfigureWindowAux, ConnectionExt as _, EventMask, InputFocus, PropMode,
+use rune_core::linux_x11::{
+    self as x11, ReplyError,
+    properties::{AspectRatio, WmSizeHints, WmSizeHintsSpecification},
+    sync, xinput,
+    xproto::{self, ConfigureWindowAux, EventMask, InputFocus, PropMode},
 };
-use x11rb::wrapper::ConnectionExt as _;
 
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
@@ -151,16 +149,16 @@ impl X11WindowInner {
         .map_err(|e| OsError::new(format!("X11 create_window rejected: {e}")))?;
 
         // Select XI2 events on this window.
-        let xi_mask = x11rb::protocol::xinput::XIEventMask::BUTTON_PRESS
-            | x11rb::protocol::xinput::XIEventMask::BUTTON_RELEASE
-            | x11rb::protocol::xinput::XIEventMask::MOTION
-            | x11rb::protocol::xinput::XIEventMask::ENTER
-            | x11rb::protocol::xinput::XIEventMask::LEAVE
-            | x11rb::protocol::xinput::XIEventMask::FOCUS_IN
-            | x11rb::protocol::xinput::XIEventMask::FOCUS_OUT
-            | x11rb::protocol::xinput::XIEventMask::TOUCH_BEGIN
-            | x11rb::protocol::xinput::XIEventMask::TOUCH_UPDATE
-            | x11rb::protocol::xinput::XIEventMask::TOUCH_END;
+        let xi_mask = xinput::XIEventMask::BUTTON_PRESS
+            | xinput::XIEventMask::BUTTON_RELEASE
+            | xinput::XIEventMask::MOTION
+            | xinput::XIEventMask::ENTER
+            | xinput::XIEventMask::LEAVE
+            | xinput::XIEventMask::FOCUS_IN
+            | xinput::XIEventMask::FOCUS_OUT
+            | xinput::XIEventMask::TOUCH_BEGIN
+            | xinput::XIEventMask::TOUCH_UPDATE
+            | xinput::XIEventMask::TOUCH_END;
         xconn.select_xinput_events(xwindow, 1 /* XIAllMasterDevices */, xi_mask);
 
         // Create XSync counter before mapping when XSync >= 3.0 is available.
@@ -341,7 +339,7 @@ impl X11WindowInner {
             hints.max_size = Some(sz);
         }
         hints.aspect = st.aspect_ratio.map(|(numerator, denominator)| {
-            let pair = x11rb::properties::AspectRatio { numerator, denominator };
+            let pair = AspectRatio { numerator, denominator };
             (pair, pair)
         });
         hints.size = Some((
@@ -567,13 +565,13 @@ impl X11WindowInner {
                 root,
                 atoms._NET_ACTIVE_WINDOW,
                 EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                [1, x11rb::CURRENT_TIME, 0, 0, 0],
+                [1, x11::CURRENT_TIME, 0, 0, 0],
             );
         } else {
             self.xconn.xcb().set_input_focus(
                 InputFocus::POINTER_ROOT,
                 self.xwindow,
-                x11rb::CURRENT_TIME,
+                x11::CURRENT_TIME,
             ).ok();
         }
         self.xconn.xcb().flush().ok();
