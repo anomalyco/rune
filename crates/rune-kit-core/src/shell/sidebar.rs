@@ -727,16 +727,21 @@ fn reorder_drag(r: &mut Reorder, index: usize, count: usize, d: &Drag, tx: &mut 
     match d.phase {
         Phase::Down => { r.press(index, d.window_point()); None }
         Phase::Move => {
-            // The rows it passes spring aside; it follows the pointer exactly.
-            tx.animated();
+            let before = (r.held(), r.dragging(), r.target(), r.offset().map(f32::to_bits));
             r.drag(index, count, d.window_point(), d.dx, d.dy, d.h);
+            if (r.held(), r.dragging(), r.target(), r.offset().map(f32::to_bits)) != before {
+                // The rows it passes spring aside; it follows the pointer exactly.
+                tx.animated();
+            } else {
+                tx.live_only();
+            }
             None
         }
         Phase::Up => {
             if !d.cancelled() && r.dragging().is_some() {
                 r.drag(index, count, d.window_point(), d.dx, d.dy, d.h);
             }
-            r.end(d.cancelled())
+            r.end(d.cancelled()).filter(|&(from, to)| from < count && to < count)
         }
     }
 }

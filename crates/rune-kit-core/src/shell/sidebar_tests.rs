@@ -1,10 +1,12 @@
 use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::render::unpack_fade;
 use rune::runtime::ElementInfo;
 use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 
-use super::super::{PaneState, SidebarToggle, SplitView};
+use super::super::{PaneState, Reorder, SidebarToggle, SplitView};
 use super::{INSET, ROW_HEIGHT, RowStatus, Sidebar, SidebarRow, SidebarSection};
 use crate::{FileNode, FileTree, Kit, Tree, TreeItem, TreeModel};
 
@@ -569,4 +571,111 @@ fn sidebar_row_and_collapsed_toggle_status_dots_scale_with_text_scale() {
             toggle.rect[2] - 1.5
         );
     }
+}
+
+#[test]
+fn sidebar_row_reorder_skips_160hz_sub_slop_rebuilds_and_survives_mid_drag_shrink() {
+    struct ReorderApp {
+        reorder: Reorder,
+        ids: Vec<usize>,
+        drops: Vec<(usize, usize)>,
+        builds: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &ReorderApp, _: &mut Cx<ReorderApp>) -> El {
+        s.builds.fetch_add(1, Ordering::Relaxed);
+        let k = Kit::neutral(true);
+        let count = s.ids.len();
+        col().size(240.0, 200.0).gap(2.0).children(s.ids.iter().enumerate().map(|(i, &id)| {
+            SidebarRow::new(format!("Row {id}"))
+                .height(24.0)
+                .reorder(&s.reorder, i, count, |s: &mut ReorderApp| &mut s.reorder, |s: &mut ReorderApp, from, to| {
+                    let moved = s.ids.remove(from);
+                    s.ids.insert(to, moved);
+                    s.drops.push((from, to));
+                })
+                .build(&k)
+                .key(format!("r{id}"))
+        }))
+    }
+
+    let builds = Arc::new(AtomicUsize::new(0));
+    let app = ReorderApp { reorder: Reorder::new().gap(2.0), ids: (0..5).collect(), drops: Vec::new(), builds: Arc::clone(&builds) };
+    let mut rt = Runtime::new(app, view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let center_of = |rt: &Runtime<ReorderApp>, key: &str| {
+        let els = rt.elements();
+        let r = expect_el(&els, key).rect;
+        (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+    };
+
+    // Hold row 4 and jitter inside slop at 160 Hz: zero view rebuilds and zero commits.
+    let (x, y) = center_of(&rt, "r4");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.reorder.held());
+    assert_eq!(rt.state.reorder.dragging(), None);
+
+    let builds_before = builds.load(Ordering::Relaxed);
+    let commits_before = rt.stats.commits;
+    let skips_before = rt.live_only_events();
+    for i in 0..160 {
+        let dy = [0.0, 1.5, -2.0, 3.0][i % 4];
+        let dx = if i % 2 == 0 { 0.0 } else { 1.0 };
+        rt.pointer_move(x + dx, y + dy);
+        rt.frame(1.0 / 160.0);
+    }
+    assert_eq!(builds.load(Ordering::Relaxed), builds_before, "sub-slop jitter must not rebuild view");
+    assert_eq!(rt.stats.commits, commits_before, "sub-slop jitter must not commit");
+    assert!(rt.live_only_events() >= skips_before + 160, "expected live_only skips for sub-slop moves");
+    assert_eq!(rt.state.reorder.dragging(), None);
+
+    // Drag past slop (2 pitches = 52 pt); subsequent zero-dy moves stay live_only.
+    rt.pointer_move(x, y - 52.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.reorder.dragging(), rt.state.reorder.target()), (Some(4), Some(2)));
+    let (active_builds, active_commits) = (builds.load(Ordering::Relaxed), rt.stats.commits);
+    rt.pointer_move(x, y - 52.0);
+    rt.frame(1.0 / 160.0);
+    rt.pointer_move(x + 2.0, y - 52.0);
+    rt.frame(1.0 / 160.0);
+    assert_eq!(builds.load(Ordering::Relaxed), active_builds, "zero-dy move during drag must not rebuild");
+    assert_eq!(rt.stats.commits, active_commits, "zero-dy move during drag must not commit");
+
+    // Shrink past dragged index (4 >= 2) while keeping row 4 mounted; Phase::Move clears target.
+    rt.update(|s, _| s.ids.retain(|&id| id >= 3));
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x, y - 52.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.reorder.target(), None);
+    assert_eq!((rt.state.reorder.shift(0), rt.state.reorder.shift(1)), (0.0, 0.0));
+    rt.pointer_up(x, y - 52.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drops.is_empty());
+    assert_eq!(rt.state.reorder.dragging(), None);
+    assert_eq!(rt.state.ids, [3, 4]);
+
+    // Shrink past dragged index before Phase::Up with zero intervening Phase::Move: no OOB drop.
+    rt.update(|s, _| s.ids = (0..5).collect());
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let (x, y) = center_of(&rt, "r4");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - 52.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.reorder.dragging(), rt.state.reorder.target()), (Some(4), Some(2)));
+    rt.update(|s, _| s.ids.retain(|&id| id >= 3));
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, y - 52.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drops.is_empty());
+    assert_eq!(rt.state.reorder.dragging(), None);
+    assert_eq!(rt.state.ids, [3, 4]);
 }

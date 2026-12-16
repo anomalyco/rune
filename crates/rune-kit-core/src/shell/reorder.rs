@@ -42,7 +42,7 @@ pub struct Reorder {
 }
 
 /// A row held by a press: still a press inside the slop, then a drag that carries it from its
-/// place `from` to `to` (`None` when outside [`Reorder::cancel_outside_x`] or in an empty list),
+/// place `from` to `to` (`None` when outside [`Reorder::cancel_outside_x`], in an empty list, or once `from >= count`),
 /// `dy` from where it was pressed, rows `pitch` apart.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Lift {
@@ -190,12 +190,20 @@ impl Reorder {
         let slop = self.slop();
         let (from, pitch) = match self.grip.get() {
             Some(&Lift::Dragging { from, pitch, .. }) => (from, pitch),
+            Some(&Lift::Pressed { index: from }) if from >= count => {
+                self.grip.release();
+                return;
+            }
+            None if index >= count => {
+                self.grip.release();
+                return;
+            }
             _ if dy.abs() <= slop => return,
             Some(&Lift::Pressed { index }) => (index, (h + self.gap).max(1.0)),
             None => (index, (h + self.gap).max(1.0)),
         };
         let outside = self.cancel_x.is_some_and(|max| dx.abs() > max);
-        let to = if outside || count == 0 {
+        let to = if outside || count == 0 || from >= count {
             None
         } else {
             let steps = match self.landing {
