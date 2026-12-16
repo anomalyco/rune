@@ -7,6 +7,7 @@ use rune_core::HashMap;
 
 use std::sync::Arc;
 
+use super::retire::{RETIRE_SYNC_SHAPED_CAP, RetiredEntryMode};
 use super::tracker::{shaped_heap_bytes, stage2_heap_bytes};
 #[cfg(test)]
 use super::layout_heap_bytes;
@@ -64,10 +65,41 @@ impl BrokenParagraphPool {
         p.owned_caps.insert(Rc::as_ptr(rc).addr(), cap);
     }
 
-    fn take_owned_cap(pool: &mut Option<Box<Self>>, rc: &Rc<BrokenParagraph>) -> usize {
+    pub(super) fn take_owned_cap(pool: &mut Option<Box<Self>>, rc: &Rc<BrokenParagraph>) -> usize {
         pool.as_mut()
             .and_then(|p| p.owned_caps.remove(&Rc::as_ptr(rc).addr()))
             .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn has_owned_caps(&self) -> bool {
+        !self.owned_caps.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn len_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Like [`Self::push_rc_deferred`], admitting a uniquely-owned `Rc<BrokenParagraph>` only
+    /// when its retained Stage-2 heap capacity fits inside `max_bytes` and returning the exact
+    /// retained byte count admitted (`0` if rejected).
+    pub(super) fn push_rc_within_budget(
+        pool: &mut Option<Box<Self>>,
+        mut rc: Rc<BrokenParagraph>,
+        max_bytes: usize,
+    ) -> usize {
+        let Some(layout) = Rc::get_mut(&mut rc) else {
+            return 0;
+        };
+        layout.clear();
+        let retained = stage2_heap_bytes(layout);
+        if retained == 0 || retained > max_bytes || retained > RECYCLE_POOL_MAX_BYTES {
+            return 0;
+        }
+        pool.get_or_insert_with(|| Box::new(Self::new()))
+            .push_deferred(rc, retained);
+        retained
     }
 
     /// Clears a uniquely-owned `Rc<BrokenParagraph>` (`strong_count == 1 && weak_count == 0`) via
@@ -492,6 +524,7 @@ impl Cache<Rc<ParagraphLayout>> {
         mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
     ) {
         let mut evicted = Vec::new();
+        let mut to_retire = Vec::new();
         let mut recorded_ghost = false;
         let tracker = &self.tracker;
         let map = &mut self.map;
@@ -513,10 +546,30 @@ impl Cache<Rc<ParagraphLayout>> {
                     ghost.get_or_insert_with(Box::default).push_unsynced(e.shape);
                     recorded_ghost = true;
                 }
-                if let Some(tr) = tr.as_deref_mut() {
-                    e.release_from_tracker(tr);
+                let defer = Rc::strong_count(&e.value) == 1
+                    && Rc::strong_count(&e.value.paragraphs) == 1
+                    && e.value.shaped_record_hint() > RETIRE_SYNC_SHAPED_CAP;
+                if defer {
+                    let vec_addr = Rc::as_ptr(&e.value.paragraphs).addr();
+                    let released = tr
+                        .as_deref_mut()
+                        .map_or(0, |tr| tr.release_active_for_retire(vec_addr));
+                    let mode = if e.is_tracked_whole() {
+                        RetiredEntryMode::WholeLease {
+                            released_bytes: released,
+                        }
+                    } else {
+                        RetiredEntryMode::ActivePerParagraph {
+                            released_meta: released,
+                        }
+                    };
+                    to_retire.push((e.value, mode));
+                } else {
+                    if let Some(tr) = tr.as_deref_mut() {
+                        e.release_from_tracker(tr);
+                    }
+                    evicted.push(e.value);
                 }
-                evicted.push(e.value);
             }
             if let Some(tr) = tr {
                 tr.prune_detached();
@@ -527,7 +580,7 @@ impl Cache<Rc<ParagraphLayout>> {
         } else {
             release(None);
         }
-        if evicted.is_empty() {
+        if evicted.is_empty() && to_retire.is_empty() {
             return;
         }
         // Active paragraph gauge bytes are already released above before admitting recycled inner
@@ -538,23 +591,42 @@ impl Cache<Rc<ParagraphLayout>> {
         {
             g.sync_gauge();
         }
-        if recycle {
-            for para in evicted {
-                BrokenParagraphPool::push_paragraph_deferred(
-                    &mut layouts.recycle,
-                    para,
-                );
-            }
-            layouts.sync_recycled_gauge();
-        } else {
-            for para in evicted {
-                if let Ok(para_layout) = Rc::try_unwrap(para)
-                    && let Ok(paragraphs) = Rc::try_unwrap(para_layout.paragraphs)
-                {
-                    for p in paragraphs {
-                        if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
-                            let _ = BrokenParagraphPool::take_owned_cap(&mut layouts.recycle, &p.layout);
-                                        }
+        for (para, mode) in to_retire {
+            layouts.enqueue_retired_entry(para, mode, recycle);
+        }
+        if !evicted.is_empty() {
+            if recycle {
+                for para in evicted {
+                    if Rc::strong_count(&para) == 1
+                        && Rc::strong_count(&para.paragraphs) == 1
+                        && para.shaped_record_hint() > RETIRE_SYNC_SHAPED_CAP
+                    {
+                        layouts.retire_standalone_paragraph(para, true);
+                    } else {
+                        BrokenParagraphPool::push_paragraph_deferred(&mut layouts.recycle, para);
+                    }
+                }
+                layouts.sync_recycled_gauge();
+            } else {
+                for para in evicted {
+                    if Rc::strong_count(&para) == 1
+                        && Rc::strong_count(&para.paragraphs) == 1
+                        && para.shaped_record_hint() > RETIRE_SYNC_SHAPED_CAP
+                    {
+                        layouts.retire_standalone_paragraph(para, false);
+                    } else if layouts
+                        .recycle
+                        .as_deref()
+                        .is_some_and(BrokenParagraphPool::has_owned_caps)
+                        && let Ok(para_layout) = Rc::try_unwrap(para)
+                        && let Ok(paragraphs) = Rc::try_unwrap(para_layout.paragraphs)
+                    {
+                        for p in paragraphs {
+                            if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
+                                let _ =
+                                    BrokenParagraphPool::take_owned_cap(&mut layouts.recycle, &p.layout);
+                            }
+                        }
                     }
                 }
             }

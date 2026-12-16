@@ -526,20 +526,37 @@ impl TextSystem {
             };
             let tail_count = vec.len() - tail_start;
             let sup_end = old_mid_len.saturating_sub(after_mid);
+            let defer_sup = sup_end.saturating_sub(before_mid) > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP;
+            let mut retired_mid = if defer_sup {
+                Vec::with_capacity(sup_end.saturating_sub(before_mid))
+            } else {
+                Vec::new()
+            };
             if dirty_len == old_mid_len {
                 for (idx, new_p) in new_mid.drain(..).enumerate() {
                     let old_p = std::mem::replace(&mut vec[head_len + idx], new_p);
                     if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
-                        self.layouts.recycle_owned_layout(old_p.layout);
+                        if defer_sup {
+                            retired_mid.push(old_p);
+                        } else {
+                            self.layouts.recycle_owned_layout(old_p.layout);
+                        }
                     }
                 }
             } else {
                 types::reserve_paragraph_growth(&mut vec, dirty_len.saturating_sub(old_mid_len));
                 for (idx, old_p) in vec.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
                     if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
-                        self.layouts.recycle_owned_layout(old_p.layout);
+                        if defer_sup {
+                            retired_mid.push(old_p);
+                        } else {
+                            self.layouts.recycle_owned_layout(old_p.layout);
+                        }
                     }
                 }
+            }
+            if !retired_mid.is_empty() {
+                self.layouts.enqueue_retired_vec(retired_mid, true);
             }
             (vec, tail_count, pl.lazy)
         } else {

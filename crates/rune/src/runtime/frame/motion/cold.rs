@@ -73,11 +73,15 @@ impl RuntimeCore {
     #[inline(never)]
     pub(super) fn handle_idle_build_skip_wakes_cold(
         &mut self,
-        animating: bool,
+        mut animating: bool,
         hold_wake: Option<f64>,
         chrome_hold_wake: Option<f64>,
     ) -> bool {
         self.motion.set_non_text_fill_animating(animating);
+        if self.step_retired_text(true) {
+            self.motion.add_anim_sources(AnimSource::TEXT_FILL);
+            animating = true;
+        }
         let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
             .flatten();

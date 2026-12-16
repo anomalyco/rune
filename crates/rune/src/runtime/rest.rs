@@ -429,6 +429,9 @@ impl RuntimeCore {
     /// Trims budgeted GPU image residency on OS memory pressure and remaps any compacted slots.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
+        if critical || unseen {
+            self.text.flush_retired_paragraphs();
+        }
         if !unseen { self.classify_settled_image_visibility(); }
         let pinned = self.element_shader_pinned_rects();
         let moved = self.images.on_memory_pressure_with_moves(critical, unseen, |p, r| slot_overlaps_pinned(p, r, &pinned));

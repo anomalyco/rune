@@ -217,7 +217,9 @@ impl TextSystem {
             if let Some(refreshed) = self.try_refresh_cached_hit_across_fallback(key, &mut prev, spec, effective_proof, input, scale, max_width, align, trimmed_ll, whole, g) {
                 return TextLayout::Paragraphs(refreshed);
             }
-            let _ = self.paragraphs.remove(&key);
+            if let Some(old) = self.paragraphs.remove(&key) {
+                self.retire_paragraph_layout(old.value);
+            }
         }
         let same_ll = |p: &ParagraphLayout| crate::layout::indent::same_line_layouts(&p.line_layouts, trimmed_ll);
         let same_params = |p: &ParagraphLayout| {
@@ -283,11 +285,17 @@ impl TextSystem {
         let (mut raw_built, was_promoted) = self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_prev, prev_poisoned, other.as_deref());
         let cost = raw_built.resolve_and_seed_cache_cost();
         let built = Rc::new(raw_built);
-        if let Some(old_last) = self.last_paragraphs.replace(built.clone())
-            && let Ok(old_pl) = Rc::try_unwrap(old_last)
-            && let Ok(v) = Rc::try_unwrap(old_pl.paragraphs)
-        {
-            types::recycle_paragraph_vec(v);
+        if let Some(old_last) = self.last_paragraphs.replace(built.clone()) {
+            if Rc::strong_count(&old_last) == 1
+                && Rc::strong_count(&old_last.paragraphs) == 1
+                && old_last.shaped_record_hint() > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP
+            {
+                self.retire_paragraph_layout(old_last);
+            } else if let Ok(old_pl) = Rc::try_unwrap(old_last)
+                && let Ok(v) = Rc::try_unwrap(old_pl.paragraphs)
+            {
+                types::recycle_paragraph_vec(v);
+            }
         }
         if let Some(k) = built.keyed.as_ref() {
             k.cost_units.set(cost.min(u32::MAX as usize) as u32);

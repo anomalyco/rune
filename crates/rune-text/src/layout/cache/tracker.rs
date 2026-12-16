@@ -179,6 +179,31 @@ impl LayoutTracker {
         match self.active.remove(&addr) { Some(e) => { self.active_bytes = self.active_bytes.saturating_sub(u64::from(e.cost)); e.cost } None => 0 }
     }
 
+    /// Releases `addr` from `active` without detaching and returns the byte cost released when
+    /// `active_refs` reached `0` (used before `Rc::try_unwrap` during incremental retirement).
+    #[inline]
+    pub(super) fn release_active_for_retire(&mut self, addr: usize) -> u32 {
+        if !procwatch::gauges_enabled() {
+            return 0;
+        }
+        let cost = match self.active.entry(addr) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let e = occ.get_mut();
+                if e.active_refs > 1 {
+                    e.active_refs -= 1;
+                    return 0;
+                }
+                let cost = e.cost;
+                occ.remove();
+                cost
+            }
+            std::collections::hash_map::Entry::Vacant(_) => return 0,
+        };
+        self.active_bytes = self.active_bytes.saturating_sub(u64::from(cost));
+        self.sync_active_gauge();
+        cost
+    }
+
     /// Decrements `active[addr]`'s recorded byte cost in O(1) after an in-place `Vec<Paragraph>`
     /// shrink without releasing or detaching inner shaped `Rc<Layout<Ink>>`s.
     #[inline]
@@ -600,6 +625,9 @@ impl<T: CacheValue> Cache<T> {
         self.hints = None;
         self.recycle = None;
         self.ephemeral = None;
+        if let Some(mut retired) = self.retired.take() {
+            retired.flush_all(None);
+        }
         self.ghost = None;
         self.l1 = None;
         self.l1_len = 0;

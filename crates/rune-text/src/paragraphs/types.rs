@@ -412,6 +412,26 @@ impl ParagraphLayout {
         self.lazy.as_deref().map(|lz| lz.cache_key)
     }
 
+    /// O(1) estimate of shaped [`Paragraph`] records in `self.paragraphs` used to decide whether
+    /// dropping this layout should be time-sliced rather than running synchronously.
+    #[inline]
+    pub(crate) fn shaped_record_hint(&self) -> usize {
+        let len = self.paragraphs.len();
+        let Some(lz) = self.lazy.as_deref() else {
+            return len;
+        };
+        if lz.waiting_stats.0 == self.id {
+            return len.saturating_sub(lz.waiting_stats.1);
+        }
+        if lz.cost_stats.0 == self.id {
+            return lz.cost_stats.2.min(len);
+        }
+        if let Some((_, sc)) = self.keyed.as_ref().and_then(|k| k.cost_shaped.get()) {
+            return sc.min(len);
+        }
+        len
+    }
+
     #[inline]
     pub(super) fn cache_cost_from_stats(para_len: usize, shaped_bytes: usize, shaped_count: usize) -> usize {
         shaped_bytes + shaped_count.saturating_sub(1) * 32 + (para_len * size_of::<Paragraph>()).div_ceil(64)

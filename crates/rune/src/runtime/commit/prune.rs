@@ -568,7 +568,10 @@ impl RuntimeCore {
                     if old_idx < old_present_len {
                         present_unchanged = false;
                     }
-                    pruned_text_layout |= n.text_layout().is_some();
+                    if let Some(tl) = n.take_text_layout() {
+                        pruned_text_layout = true;
+                        self.text.retire_text_layout(tl);
+                    }
                     if !n.path.is_empty() && self.tree.retired_paths.len() < 2048 {
                         self.tree.retired_paths.push(n.path.as_str().to_owned());
                     }

@@ -527,6 +527,11 @@ impl RuntimeCore {
         self.motion
             .set_non_text_fill_animating(non_text_fill || (sources & !AnimSource::TEXT_FILL) != 0);
         self.record_idle_paint_stamp(other_anim, animating, build_anim);
+        if self.step_retired_text(false) {
+            sources |= AnimSource::TEXT_FILL;
+            animating = true;
+            self.motion.set_anim_sources(sources);
+        }
         animating
     }
 
@@ -639,7 +644,8 @@ impl RuntimeCore {
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
-        let animating = (motion_anim || extra) && self.time_scale > 0.0;
+        let animating = ((motion_anim || extra) && self.time_scale > 0.0)
+            || self.text.has_retired_paragraphs();
         self.animating |= animating;
         animating
     }

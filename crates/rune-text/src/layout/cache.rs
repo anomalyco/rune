@@ -4,10 +4,13 @@ mod fast;
 mod grid;
 mod maintenance;
 mod pool;
+mod retire;
 mod tracker;
 pub(crate) use fast::{KeyMap, L1Cache, PlainHitL0, ShapeIndex};
 pub(crate) use grid::GridLayoutCache;
 use pool::BrokenParagraphPool;
+pub(crate) use retire::RETIRE_SYNC_SHAPED_CAP;
+use retire::ParagraphRetireQueue;
 pub(crate) use tracker::{CacheValue, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};
 
 use std::rc::Rc;
@@ -54,6 +57,7 @@ pub(crate) struct Cache<T> {
     hints: Option<Box<LayoutHints>>,
     recycle: Option<Box<BrokenParagraphPool>>,
     ephemeral: Option<Rc<BrokenParagraph>>,
+    retired: Option<Box<ParagraphRetireQueue>>,
     ghost: Option<Box<evict::ShapeGhostRing>>,
     l1: Option<Box<L1Cache>>,
     l1_len: usize,
@@ -71,6 +75,7 @@ impl<T> Cache<T> {
             hints: None,
             recycle: None,
             ephemeral: None,
+            retired: None,
             ghost: None,
             l1: None,
             l1_len: 0,
