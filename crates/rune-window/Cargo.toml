@@ -11,7 +11,7 @@ macos = []
 windows = ["dep:windows-sys"]
 wayland = ["rune-core/wayland"]
 wayland-dlopen = ["wayland"]
-x11 = ["rune-core/x11", "dep:libloading", "xkbcommon-dl/x11"]
+x11 = ["rune-core/x11", "dep:libloading", "rune-xkb/x11"]
 web = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 
 [dependencies]
@@ -21,7 +21,7 @@ rune-core = { workspace = true }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies]
 libc = { workspace = true }
-xkbcommon-dl = "0.4.2"
+rune-xkb = { workspace = true }
 libloading = { version = "0.8", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -1,8 +1,6 @@
 //! Shared `libxkbcommon` keyboard translation, modifier resolution, and dead-key compose.
 //!
-//! Dynamically loads `libxkbcommon.so.0` (falling back to `libxkbcommon.so`) via `xkbcommon-dl`
-//! plus `libc::dlopen`/`dlsym` for the few symbols `xkbcommon-dl` omits (`xkb_keymap_led_get_index`,
-//! `xkb_state_led_index_is_active`, `xkb_compose_table_ref`, `xkb_compose_table_new_from_buffer`).
+//! Dynamically loads `libxkbcommon.so.0` (falling back to `libxkbcommon.so`) via `rune-xkb`.
 
 #![allow(unsafe_code)]
 
@@ -12,7 +10,7 @@ pub(crate) mod state;
 #[cfg(test)]
 mod tests;
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int};
 use std::ops::Deref;
 #[cfg(feature = "wayland")]
 use std::os::fd::OwnedFd;
@@ -20,13 +18,12 @@ use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use xkbcommon_dl::keysyms;
-pub use xkbcommon_dl::{
+pub use rune_xkb::keysyms;
+pub use rune_xkb::{
     XKB_LED_INVALID as LED_INVALID, XKB_MOD_INVALID as MOD_INVALID, xkb_state_component,
 };
-use xkbcommon_dl::{
-    self as xkb, XkbCommon, XkbCommonCompose, xkb_compose_compile_flags, xkb_compose_format,
-    xkb_compose_status, xkb_compose_table, xkb_context, xkb_context_flags, xkb_keymap, xkb_state,
+use rune_xkb::{
+    self as xkb, XkbCommon, XkbCommonCompose, xkb_compose_status, xkb_context, xkb_context_flags,
     xkbcommon_compose_handle, xkbcommon_handle,
 };
 
@@ -47,68 +44,6 @@ pub const MOD_NAME_CAPS: &CStr = c"Lock";
 pub const MOD_NAME_CTRL: &CStr = c"Control";
 pub const MOD_NAME_NUM: &CStr = c"Mod2";
 pub const LED_NAME_SCROLL: &CStr = c"Scroll Lock";
-
-const SONAMES: &[&CStr] = &[c"libxkbcommon.so.0", c"libxkbcommon.so"];
-
-pub(crate) type KeymapLedGetIndexFn = unsafe extern "C" fn(*mut xkb_keymap, *const c_char) -> u32;
-pub(crate) type StateLedIndexIsActiveFn = unsafe extern "C" fn(*mut xkb_state, u32) -> c_int;
-pub(crate) type ComposeTableRefFn =
-    unsafe extern "C" fn(*mut xkb_compose_table) -> *mut xkb_compose_table;
-pub(crate) type ComposeTableNewFromBufferFn = unsafe extern "C" fn(
-    *mut xkb_context,
-    *const c_char,
-    usize,
-    *const c_char,
-    xkb_compose_format,
-    xkb_compose_compile_flags,
-) -> *mut xkb_compose_table;
-
-pub(crate) struct ExtraSymbols {
-    pub(crate) keymap_led_get_index: Option<KeymapLedGetIndexFn>,
-    pub(crate) state_led_index_is_active: Option<StateLedIndexIsActiveFn>,
-    pub(crate) compose_table_ref: Option<ComposeTableRefFn>,
-    pub(crate) compose_table_new_from_buffer: Option<ComposeTableNewFromBufferFn>,
-}
-
-/// # Safety
-/// `handle` must be a live handle returned by `libc::dlopen`, and `T` must match the C symbol's
-/// exact ABI signature.
-unsafe fn dlsym_opt<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
-    // SAFETY: Caller guarantees `handle` is live and `name` is NUL-terminated.
-    let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
-    if sym.is_null() {
-        return None;
-    }
-    // SAFETY: Caller guarantees `T` is a function pointer matching `name`.
-    Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) })
-}
-
-pub(crate) fn extra_symbols() -> Option<&'static ExtraSymbols> {
-    static EXTRA: OnceLock<Option<ExtraSymbols>> = OnceLock::new();
-    EXTRA
-        .get_or_init(|| {
-            let handle = SONAMES.iter().find_map(|soname| {
-                // SAFETY: `soname` is a static NUL-terminated shared-library name; handle stays
-                // mapped for the process lifetime so resolved function pointers stay valid.
-                let ptr = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-                (!ptr.is_null()).then_some(ptr)
-            })?;
-            // SAFETY: `handle` stays loaded for `'static`; signatures match `xkbcommon.h` and
-            // `xkbcommon-compose.h`.
-            unsafe {
-                Some(ExtraSymbols {
-                    keymap_led_get_index: dlsym_opt(handle, c"xkb_keymap_led_get_index"),
-                    state_led_index_is_active: dlsym_opt(handle, c"xkb_state_led_index_is_active"),
-                    compose_table_ref: dlsym_opt(handle, c"xkb_compose_table_ref"),
-                    compose_table_new_from_buffer: dlsym_opt(
-                        handle,
-                        c"xkb_compose_table_new_from_buffer",
-                    ),
-                })
-            }
-        })
-        .as_ref()
-}
 
 /// XKB keycode (Wayland evdev scancode + 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -8,7 +8,7 @@ use crate::unix::xkb::keymap::{keysym_location, keysym_to_key};
 
 #[test]
 fn xkb_maps_meta_keysyms_to_named_meta_with_sided_locations() {
-    use xkbcommon_dl::keysyms;
+    use rune_xkb::keysyms;
     assert_eq!(keysym_to_key(keysyms::Meta_L), Key::Named(NamedKey::Meta));
     assert_eq!(keysym_to_key(keysyms::Meta_R), Key::Named(NamedKey::Meta));
     assert_eq!(keysym_location(keysyms::Meta_L), KeyLocation::Left);

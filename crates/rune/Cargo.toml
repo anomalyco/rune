@@ -351,7 +351,6 @@ objc2-metal = { workspace = true, features = ["MTLDevice"] }
 rune-window = { workspace = true, features = ["wayland", "wayland-dlopen"] }
 libloading = "0.8"
 rune-core = { workspace = true, features = ["wayland"] }
-xkbcommon-dl = "0.4.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # First-party Win32 windowing backend replacing vendored `winit` on Windows (all 6 platforms

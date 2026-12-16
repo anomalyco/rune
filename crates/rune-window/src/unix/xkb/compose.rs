@@ -7,7 +7,7 @@ use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::ptr::NonNull;
 
-use xkbcommon_dl::{
+use rune_xkb::{
     self as xkb, xkb_compose_compile_flags, xkb_compose_feed_result, xkb_compose_format,
     xkb_compose_state, xkb_compose_state_flags, xkb_compose_status, xkb_compose_table,
     xkb_keysym_t,
@@ -15,10 +15,7 @@ use xkbcommon_dl::{
 
 use crate::keyboard::SmolStr;
 
-use super::{
-    ComposeTableRefFn, Keysym, XkbContext, extra_symbols, make_string_with, read_utf8_snprintf,
-    xkbch,
-};
+use super::{Keysym, XkbContext, make_string_with, read_utf8_snprintf, xkbch};
 
 /// Result of feeding a keysym into a compose state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +37,6 @@ pub enum Status {
 #[derive(Debug)]
 pub struct Table {
     table: NonNull<xkb_compose_table>,
-    ref_fn: ComposeTableRefFn,
 }
 
 /// Alias kept for internal `KeyboardContext`.
@@ -58,7 +54,6 @@ impl Table {
 
     pub fn new_from_locale(context: &XkbContext, locale: &OsStr) -> Option<Self> {
         let lib = xkb::xkbcommon_compose_option()?;
-        let ref_fn = extra_symbols()?.compose_table_ref?;
         let bytes = locale.as_bytes();
         let c_locale = match CStr::from_bytes_with_nul(bytes) {
             Ok(cstr) => Cow::Borrowed(cstr),
@@ -72,18 +67,15 @@ impl Table {
                 xkb_compose_compile_flags::XKB_COMPOSE_COMPILE_NO_FLAGS,
             )
         };
-        Some(Self { table: NonNull::new(table)?, ref_fn })
+        Some(Self { table: NonNull::new(table)? })
     }
 
     pub fn new_from_buffer(context: &XkbContext, buffer: &[u8], locale: &str) -> Option<Self> {
-        let _lib = xkb::xkbcommon_compose_option()?;
-        let ext = extra_symbols()?;
-        let ref_fn = ext.compose_table_ref?;
-        let from_buf = ext.compose_table_new_from_buffer?;
+        let lib = xkb::xkbcommon_compose_option()?;
         let c_locale = CString::new(locale).ok()?;
         // SAFETY: `context` is valid, `buffer` provides `buffer.len()` bytes, `c_locale` is NUL-terminated.
         let ptr = unsafe {
-            from_buf(
+            (lib.xkb_compose_table_new_from_buffer)(
                 context.as_ptr(),
                 buffer.as_ptr().cast(),
                 buffer.len(),
@@ -92,7 +84,7 @@ impl Table {
                 xkb_compose_compile_flags::XKB_COMPOSE_COMPILE_NO_FLAGS,
             )
         };
-        Some(Self { table: NonNull::new(ptr)?, ref_fn })
+        Some(Self { table: NonNull::new(ptr)? })
     }
 
     pub(crate) fn new_state(&self) -> Option<XkbComposeState> {
@@ -102,10 +94,12 @@ impl Table {
 
 impl Clone for Table {
     fn clone(&self) -> Self {
-        // SAFETY: `self.table` is a live `xkb_compose_table`; `self.ref_fn` was resolved at
-        // construction and increments its reference count, returning the same non-null pointer.
-        let table = unsafe { NonNull::new_unchecked((self.ref_fn)(self.table.as_ptr())) };
-        Self { table, ref_fn: self.ref_fn }
+        // SAFETY: `self.table` is a live `xkb_compose_table` constructed after
+        // `xkbcommon_compose_option()` succeeded; `xkb_compose_table_ref` increments its reference
+        // count and returns the same non-null pointer.
+        let table =
+            unsafe { NonNull::new_unchecked((xkbch().xkb_compose_table_ref)(self.table.as_ptr())) };
+        Self { table }
     }
 }
 
