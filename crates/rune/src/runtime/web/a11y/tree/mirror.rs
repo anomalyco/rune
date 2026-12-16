@@ -3,10 +3,301 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
-use super::super::{A11yItem, MirrorAria, anchor_id};
+use rune_motion::NodeId;
+
+use super::super::{A11yItem, MirrorAria, is_anchor_id};
 use crate::a11y::{node as a11y_node, roles};
-use crate::runtime::RuntimeCore;
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::runtime::NodeKey;
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::runtime::memo_reuse::A11yReusedSpan;
+use crate::runtime::{HashMap, Node, RuntimeCore};
+
+enum KeySlot {
+    One(NodeId),
+    Many(Vec<NodeId>),
+}
+
+impl KeySlot {
+    #[inline]
+    fn collides(&self) -> bool {
+        matches!(self, Self::Many(_))
+    }
+
+    #[inline]
+    fn push(&mut self, id: NodeId) {
+        match self {
+            Self::One(first) => {
+                let prev = *first;
+                *self = Self::Many(vec![prev, id]);
+            }
+            Self::Many(ids) => ids.push(id),
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[inline]
+    fn remove(&mut self, id: NodeId) -> bool {
+        match self {
+            Self::One(only) => *only == id,
+            Self::Many(ids) => {
+                if let Some(pos) = ids.iter().position(|&x| x == id) {
+                    ids.swap_remove(pos);
+                }
+                match ids.len() {
+                    0 => true,
+                    1 => {
+                        *self = Self::One(ids[0]);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(NodeId)) {
+        match self {
+            Self::One(id) => f(*id),
+            Self::Many(ids) => {
+                for &id in ids {
+                    f(id);
+                }
+            }
+        }
+    }
+}
+
+/// Counts of live mirrorable anchor keys (`is_anchor_id`) so colliding keys emit unique
+/// `"{key}--p{node_id}"` DOM ids in `O(1)` per lookup and `O(dirty)` per incremental sync.
+#[derive(Default)]
+pub(in super::super) struct IdKeyCounts {
+    by_key: HashMap<Rc<str>, KeySlot>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    by_node: HashMap<NodeId, NodeKey>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    touched: HashMap<NodeKey, bool>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    old_spans: Vec<(usize, usize)>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    stamp: Option<(u64, u64, u64, bool)>,
+}
+
+impl IdKeyCounts {
+    pub(super) fn from_core(core: &RuntimeCore) -> Self {
+        let mut out = Self::default();
+        for (k, n) in core.tree.nodes.iter().enumerate() {
+            let Some(ks) = core.node_mirror_id_key(k, n) else { continue; };
+            if let Some(slot) = out.by_key.get_mut(ks) {
+                slot.push(n.id);
+            } else {
+                out.by_key.insert(Rc::from(ks), KeySlot::One(n.id));
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub(super) fn collides(&self, key: &str) -> bool {
+        self.by_key.get(key).is_some_and(KeySlot::collides)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[inline]
+    pub(super) fn matches_stamp(&self, commits: u64, nodes_gen: u64) -> bool {
+        matches!(self.stamp, Some((c, g, _, true)) if c == commits && g == nodes_gen)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn trim(&mut self, n_cap: usize) {
+        if self.by_key.capacity() > n_cap {
+            let target = self.by_key.len().saturating_add(self.by_key.len() / 4).max(64);
+            self.by_key.shrink_to(target);
+        }
+        if self.by_node.capacity() > n_cap {
+            let target = self.by_node.len().saturating_add(self.by_node.len() / 4).max(64);
+            self.by_node.shrink_to(target);
+        }
+        self.touched.clear();
+        if self.touched.capacity() > n_cap { self.touched.shrink_to(0); }
+        self.old_spans.clear();
+        if self.old_spans.capacity() > n_cap { self.old_spans.shrink_to(0); }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_for_cache(
+        &mut self,
+        core: &RuntimeCore,
+        commits: u64,
+        nodes_gen: u64,
+        can_use_prev: bool,
+        tree_changed: bool,
+        prev_commits: u64,
+        prev_nodes_gen: u64,
+        strict_preorder: bool,
+        has_spans: bool,
+        prev_len: usize,
+        prev_id: impl Fn(usize) -> NodeId,
+        node_spans: &[A11yReusedSpan],
+        spatial_dirty: &mut Vec<usize>,
+    ) {
+        let all_live = core.scene.exiting().is_empty() && core.scene.len() == core.tree.nodes.len();
+        let new_stamp = (commits, nodes_gen, core.scene.mutation_gen(), all_live);
+        if self.stamp == Some(new_stamp) && (!can_use_prev || !tree_changed) {
+            return;
+        }
+        let prev_exact = can_use_prev
+            && matches!(self.stamp, Some((c, g, _, _)) if c == prev_commits && g == prev_nodes_gen);
+        let prev_all_live = matches!(self.stamp, Some((_, _, _, true)));
+        if prev_exact
+            && tree_changed
+            && has_spans
+            && strict_preorder
+            && all_live
+            && prev_all_live
+            && self.try_apply_gaps(core, prev_len, prev_id, node_spans, spatial_dirty)
+        {
+            self.stamp = Some(new_stamp);
+            return;
+        }
+        self.rebuild_full(core, new_stamp, can_use_prev, prev_exact, spatial_dirty);
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn rebuild_full(
+        &mut self,
+        core: &RuntimeCore,
+        stamp: (u64, u64, u64, bool),
+        can_use_prev: bool,
+        prev_exact: bool,
+        spatial_dirty: &mut Vec<usize>,
+    ) {
+        let old_by_key = if can_use_prev && prev_exact {
+            std::mem::take(&mut self.by_key)
+        } else {
+            self.by_key.clear();
+            HashMap::default()
+        };
+        self.by_node.clear();
+        self.touched.clear();
+        let nodes = &core.tree.nodes;
+        for (k, n) in nodes.iter().enumerate() {
+            let Some(ks) = core.node_mirror_id_key(k, n) else { continue; };
+            if let Some(slot) = self.by_key.get_mut(ks) {
+                slot.push(n.id);
+            } else {
+                self.by_key.insert(Rc::from(ks), KeySlot::One(n.id));
+            }
+            self.by_node.insert(n.id, n.key.clone());
+            if can_use_prev && !prev_exact {
+                spatial_dirty.push(k);
+            }
+        }
+        if can_use_prev && prev_exact {
+            let n_nodes = nodes.len();
+            for (rc_key, slot) in &self.by_key {
+                let ks: &str = rc_key;
+                let was = old_by_key.get(ks).is_some_and(KeySlot::collides);
+                if slot.collides() != was {
+                    slot.for_each(|id| {
+                        if let Some(&idx) = core.tree.node_index.get(&id) && idx < n_nodes {
+                            spatial_dirty.push(idx);
+                        }
+                    });
+                }
+            }
+        }
+        self.stamp = Some(stamp);
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn try_apply_gaps(
+        &mut self,
+        core: &RuntimeCore,
+        prev_len: usize,
+        prev_id: impl Fn(usize) -> NodeId,
+        node_spans: &[A11yReusedSpan],
+        spatial_dirty: &mut Vec<usize>,
+    ) -> bool {
+        let nodes = &core.tree.nodes;
+        let n_nodes = nodes.len();
+        self.old_spans.clear();
+        let (mut new_cursor, mut kept) = (0usize, 0usize);
+        for sp in node_spans {
+            if !sp.box_clean || sp.len == 0 { continue; }
+            let (ns, os, len) = (sp.new_start as usize, sp.old_start as usize, sp.len as usize);
+            let Some(ne) = ns.checked_add(len) else { return false; };
+            let Some(oe) = os.checked_add(len) else { return false; };
+            if ns < new_cursor || ne > n_nodes || oe > prev_len { return false; }
+            new_cursor = ne;
+            kept += len;
+            self.old_spans.push((os, oe));
+        }
+        if kept == 0 { return false; }
+        if self.old_spans.len() > 1 {
+            self.old_spans.sort_unstable_by_key(|&(os, _)| os);
+            if !self.old_spans.windows(2).all(|w| w[0].1 <= w[1].0) { return false; }
+        }
+        self.touched.clear();
+        let mut old_cursor = 0usize;
+        for s in 0..self.old_spans.len() {
+            let (os, oe) = self.old_spans[s];
+            for oi in old_cursor..os { self.remove_old_gap_node(prev_id(oi)); }
+            old_cursor = oe;
+        }
+        for oi in old_cursor..prev_len { self.remove_old_gap_node(prev_id(oi)); }
+        let mut cur = 0usize;
+        for sp in node_spans {
+            if !sp.box_clean || sp.len == 0 { continue; }
+            let (ns, len) = (sp.new_start as usize, sp.len as usize);
+            for ni in cur..ns { self.insert_new_gap_node(core, ni, &nodes[ni]); }
+            cur = ns + len;
+        }
+        for ni in cur..n_nodes { self.insert_new_gap_node(core, ni, &nodes[ni]); }
+        for (key, was_colliding) in self.touched.drain() {
+            let Some(ks) = key.as_deref() else { continue; };
+            let Some(slot) = self.by_key.get(ks) else { continue; };
+            if slot.collides() != was_colliding {
+                slot.for_each(|id| {
+                    if let Some(&idx) = core.tree.node_index.get(&id) && idx < n_nodes {
+                        spatial_dirty.push(idx);
+                    }
+                });
+            }
+        }
+        true
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn remove_old_gap_node(&mut self, id: NodeId) {
+        let Some(old_key) = self.by_node.remove(&id) else { return; };
+        let Some(ks) = old_key.as_deref() else { return; };
+        let (was, empty) = match self.by_key.get_mut(ks) {
+            Some(slot) => (slot.collides(), slot.remove(id)),
+            None => return,
+        };
+        if empty { self.by_key.remove(ks); }
+        self.touched.entry(old_key).or_insert(was);
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn insert_new_gap_node(&mut self, core: &RuntimeCore, ni: usize, n: &Node) {
+        let Some(ks) = core.node_mirror_id_key(ni, n) else { return; };
+        if let Some(slot) = self.by_key.get_mut(ks) {
+            let was = slot.collides();
+            slot.push(n.id);
+            self.touched.entry(n.key.clone()).or_insert(was);
+        } else {
+            self.by_key.insert(Rc::from(ks), KeySlot::One(n.id));
+        }
+        self.by_node.insert(n.id, n.key.clone());
+    }
+}
 
 impl RuntimeCore {
     fn mirror_in_secure_subtree(&self, i: usize) -> bool {
@@ -54,6 +345,7 @@ impl RuntimeCore {
 
     /// Stamps common accessible metadata (`description`, `text`, `disabled`, `busy`, `aria`,
     /// `test_id`) onto `item`. Pass `Some(aria)` when already computed to avoid recomputing.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn stamp_mirror_item(
         &self,
         item: &mut A11yItem,
@@ -64,12 +356,13 @@ impl RuntimeCore {
         busy: bool,
         test_id: Option<String>,
         aria: Option<MirrorAria>,
+        id_counts: Option<&IdKeyCounts>,
     ) {
         item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
         item.text = label;
         item.disabled = disabled;
         item.busy = busy;
-        item.aria = aria.unwrap_or_else(|| self.mirror_aria(i));
+        item.aria = aria.unwrap_or_else(|| self.mirror_aria_with(i, id_counts));
         item.test_id = test_id;
     }
 
@@ -80,21 +373,42 @@ impl RuntimeCore {
         self.tree.nodes[i].a11y.more.as_ref().and_then(|m| m.value.as_deref()).filter(|s| !s.is_empty())
     }
 
-    pub(super) fn mirror_node_id(&self, j: usize) -> Option<String> {
-        let n = self.tree.nodes.get(j)?;
+    #[inline]
+    pub(super) fn node_mirror_id_key<'a>(&self, k: usize, n: &'a Node) -> Option<&'a str> {
         let key = n.key.as_deref()?;
-        let base = anchor_id(Some(key))?;
-        if !self.tree.has_portal || self.enclosing_portal_owner_index(j).is_none() {
-            return Some(base);
-        }
-        let collides = self.tree.nodes.iter().enumerate().any(|(k, other)| {
-            k != j && !self.subtree_exiting(k) && !other.is_moved_stub() && other.key.as_deref() == Some(key)
-        });
-        Some(if collides { format!("{base}--p{}", n.id.0) } else { base })
+        (!n.is_moved_stub()
+            && !n.hidden()
+            && is_anchor_id(key)
+            && !self.subtree_exiting(k)
+            && self.scene.contains(n.id))
+            .then_some(key)
     }
 
-    fn mirror_related_id(&self, i: usize, key: Option<&str>) -> Option<String> {
-        self.mirror_node_id(self.a11y_related_target(i, key?)?)
+    fn mirror_key_collides_scan(&self, j: usize, key: &str) -> bool {
+        let is_other = |k: usize| k != j && self.node_mirror_id_key(k, &self.tree.nodes[k]) == Some(key);
+        if let Some(ix) = self.key_index_for(&self.tree.nodes) {
+            ix.keyed(&self.tree.nodes, key).any(is_other)
+        } else {
+            (0..self.tree.nodes.len()).any(is_other)
+        }
+    }
+
+    pub(super) fn mirror_node_id_with(&self, j: usize, id_counts: Option<&IdKeyCounts>) -> Option<String> {
+        let n = self.tree.nodes.get(j)?;
+        let key = n.key.as_deref()?;
+        if !is_anchor_id(key) {
+            return None;
+        }
+        let collides = self.node_mirror_id_key(j, n).is_some()
+            && match id_counts {
+                Some(counts) => counts.collides(key),
+                None => self.mirror_key_collides_scan(j, key),
+            };
+        Some(if collides { format!("{key}--p{}", n.id.0) } else { key.to_owned() })
+    }
+
+    fn mirror_related_id(&self, i: usize, key: Option<&str>, id_counts: Option<&IdKeyCounts>) -> Option<String> {
+        self.mirror_node_id_with(self.a11y_related_target(i, key?)?, id_counts)
     }
 
     /// 1-based `(position, optional_size)` for a mirrored ordered-set item or focus proxy:
@@ -115,7 +429,12 @@ impl RuntimeCore {
             })
     }
 
+    #[allow(dead_code)]
     pub(in super::super) fn mirror_aria(&self, i: usize) -> MirrorAria {
+        self.mirror_aria_with(i, None)
+    }
+
+    pub(in super::super) fn mirror_aria_with(&self, i: usize, id_counts: Option<&IdKeyCounts>) -> MirrorAria {
         let n = &self.tree.nodes[i];
         let secure = self.mirror_in_secure_subtree(i);
         let mut aria = MirrorAria::default();
@@ -134,8 +453,8 @@ impl RuntimeCore {
                 aria.has_popup = m.has_popup;
                 aria.orientation = m.orientation;
                 aria.auto_complete = m.auto_complete;
-                aria.controls = self.mirror_related_id(i, m.controls.as_deref());
-                aria.owns = self.mirror_related_id(i, m.owns.as_deref());
+                aria.controls = self.mirror_related_id(i, m.controls.as_deref(), id_counts);
+                aria.owns = self.mirror_related_id(i, m.owns.as_deref(), id_counts);
             }
             aria.row_count = m.row_count;
             aria.column_count = m.column_count;
@@ -152,7 +471,7 @@ impl RuntimeCore {
                 .map(|s| s.split_whitespace().map(str::to_owned).collect())
                 .unwrap_or_default();
             for j in self.a11y_portal_owned(i) {
-                if let Some(id) = self.mirror_node_id(j) && !tokens.iter().any(|t| t == &id) {
+                if let Some(id) = self.mirror_node_id_with(j, id_counts) && !tokens.iter().any(|t| t == &id) {
                     tokens.push(id);
                 }
             }

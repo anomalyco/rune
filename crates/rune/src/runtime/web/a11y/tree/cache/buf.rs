@@ -8,7 +8,7 @@ use rune_motion::NodeId;
 
 use super::super::super::A11yItem;
 use super::super::super::text::Inline;
-use super::super::OWN_NONE;
+use super::super::{IdKeyCounts, OWN_NONE};
 use super::super::pose::MirrorPose;
 use super::stage::StageBuf;
 use crate::TextCase;
@@ -40,7 +40,8 @@ pub(super) const F_MERGED_INTO_PREV: u32 = 1 << 11;
 pub(super) const F_EXTENDED_BY_NEXT: u32 = 1 << 12;
 pub(super) const F_CLEARS_FLOW: u32 = 1 << 13;
 pub(super) const F_INLINE_CANDIDATE: u32 = 1 << 14;
-// Bit `1 << 15` is reserved for `F_ID_COLLIDES` (portal id-collision tracking).
+pub(super) const F_ID_COLLIDES: u32 = 1 << 15;
+pub(super) const F_EVAL_MASK: u32 = F_PASS1_MASK | F_ID_COLLIDES;
 pub(super) const F_NO_REUSE_MASK: u32 = F_MERGED_INTO_PREV | F_EXTENDED_BY_NEXT | F_FLOW_WORD;
 pub(super) const F_END_INLINE_NONE: u32 = 1 << 16;
 pub(super) const F_END_INLINE_SOME: u32 = 1 << 17;
@@ -326,6 +327,7 @@ pub(in super::super::super) struct MirrorTreeCache {
     pub(super) by_id: HashMap<NodeId, u32>,
     pub(super) key_buf: String,
     pub(super) empty_key: Option<Rc<str>>,
+    pub(super) id_counts: IdKeyCounts,
     live_keys: HashSet<Rc<str>>,
     #[cfg(test)]
     pub(super) last_stats: MirrorWalkStats,
@@ -340,6 +342,9 @@ impl MirrorTreeCache {
     #[inline] pub(in super::super::super) fn last_sync_unchanged(&self) -> bool { self.unchanged }
     #[inline] pub(in super::super::super) fn content_id(&self) -> u64 { self.content_id }
     #[inline] pub(in super::super::super) fn scratch_node_spans_mut(&mut self) -> &mut Vec<A11yReusedSpan> { &mut self.node_spans }
+    #[inline] pub(in super::super::super) fn fresh_id_counts(&self, commits: u64, nodes_gen: u64) -> Option<&IdKeyCounts> {
+        self.id_counts.matches_stamp(commits, nodes_gen).then_some(&self.id_counts)
+    }
     #[cfg(test)] pub(crate) fn last_stats(&self) -> MirrorWalkStats { self.last_stats }
 
     /// Looks up `(key, rect_origin)` of old item index `old_idx` across `prev_gaps` and reused spans.
@@ -376,6 +381,7 @@ impl MirrorTreeCache {
         let n_cap = self.cur.nodes.len().saturating_mul(2).max(OVERSIZED_FLOOR);
         let i_cap = self.cur.items.len().saturating_mul(2).max(OVERSIZED_FLOOR);
         self.stage.trim(n_cap, i_cap);
+        self.id_counts.trim(n_cap);
         clear_if_over(&mut self.node_spans, n_cap);
         clear_if_over(&mut self.spatial_dirty, n_cap);
         clear_if_over(&mut self.open_tmp, n_cap);

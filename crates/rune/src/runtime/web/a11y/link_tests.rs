@@ -199,3 +199,148 @@ fn anchor_id_accepts_html5_numeric_leading_keys_in_live_mirror_and_aria_relation
     assert_eq!(toggle.aria.controls.as_deref(), Some("0-panel"));
     assert_eq!(toggle.aria.owns.as_deref(), Some("0-panel"));
 }
+
+#[test]
+fn non_portal_duplicate_keys_disambiguate_dom_ids_and_scoped_aria_relations() {
+    assert!(is_anchor_id("panel") && is_anchor_id("0-panel") && !is_anchor_id("") && !is_anchor_id("a/b"));
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col()
+            .key("root")
+            .size(400.0, 260.0)
+            .child(
+                crate::col()
+                    .key("comp-a")
+                    .child(
+                        crate::row()
+                            .key("tab-a")
+                            .role("tab")
+                            .label("Tab A")
+                            .focusable(true)
+                            .controls("panel")
+                            .owns("status")
+                            .size(80.0, 24.0),
+                    )
+                    .child(crate::col().key("panel").role("region").label("Panel A").size(120.0, 24.0))
+                    .child(crate::text("Ready A").key("status").role("status").size(120.0, 20.0)),
+            )
+            .child(
+                crate::col()
+                    .key("comp-b")
+                    .child(
+                        crate::row()
+                            .key("tab-b")
+                            .role("tab")
+                            .label("Tab B")
+                            .focusable(true)
+                            .controls("panel")
+                            .owns("status")
+                            .size(80.0, 24.0),
+                    )
+                    .child(crate::col().key("panel").role("region").label("Panel B").size(120.0, 24.0))
+                    .child(crate::text("Ready B").key("status").role("status").size(120.0, 20.0)),
+            )
+            .child(
+                crate::col()
+                    .key("solo-hidden-wrap")
+                    .child(crate::col().key("solo").role("region").label("Hidden Solo").hidden(true).size(100.0, 20.0)),
+            )
+            .child(
+                crate::col()
+                    .key("solo-live-wrap")
+                    .child(crate::col().key("solo").role("region").label("Visible Solo").size(100.0, 20.0))
+                    .child(crate::text("Unique").key("solo-status").role("status").size(100.0, 20.0)),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().tree.has_portal);
+
+    let node_id = |suffix: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing node ending with {suffix}"))
+            .id
+            .0
+    };
+    let panel_a_id = format!("panel--p{}", node_id("comp-a/panel"));
+    let panel_b_id = format!("panel--p{}", node_id("comp-b/panel"));
+    let status_a_id = format!("status--p{}", node_id("comp-a/status"));
+    let status_b_id = format!("status--p{}", node_id("comp-b/status"));
+    assert_ne!(panel_a_id, panel_b_id);
+    assert_ne!(status_a_id, status_b_id);
+
+    let items = rt.web_a11y_items();
+    let by_suffix = |suffix: &str| {
+        items
+            .iter()
+            .find(|it| it.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing item ending with {suffix}: {items:?}"))
+    };
+    assert_eq!(by_suffix("comp-a/panel").id.as_deref(), Some(panel_a_id.as_str()));
+    assert_eq!(by_suffix("comp-b/panel").id.as_deref(), Some(panel_b_id.as_str()));
+    let st_a = by_suffix("comp-a/status");
+    let st_b = by_suffix("comp-b/status");
+    assert_eq!((st_a.kind, st_a.role, st_a.id.as_deref()), ("text", Some("status"), Some(status_a_id.as_str())));
+    assert_eq!((st_b.kind, st_b.role, st_b.id.as_deref()), ("text", Some("status"), Some(status_b_id.as_str())));
+    assert_eq!(by_suffix("comp-a/tab-a").aria.controls.as_deref(), Some(panel_a_id.as_str()));
+    assert_eq!(by_suffix("comp-a/tab-a").aria.owns.as_deref(), Some(status_a_id.as_str()));
+    assert_eq!(by_suffix("comp-b/tab-b").aria.controls.as_deref(), Some(panel_b_id.as_str()));
+    assert_eq!(by_suffix("comp-b/tab-b").aria.owns.as_deref(), Some(status_b_id.as_str()));
+    // Hidden duplicate keys do not collide with the sole live node, and unique role-text keeps its bare id.
+    assert_eq!(by_suffix("solo-live-wrap/solo").id.as_deref(), Some("solo"));
+    assert_eq!(by_suffix("solo-live-wrap/solo-status").id.as_deref(), Some("solo-status"));
+
+    // Focus proxy matches both via the fallback scan (cold mirror) and cached IdKeyCounts (warm mirror).
+    rt.update(|_, tx| tx.focus("tab-a", true));
+    rt.frame(0.0);
+    let mut cold = A11yMirror::default();
+    let cold_focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut cold).expect("cold focus")).unwrap();
+    assert_eq!((&cold_focus["ct"], &cold_focus["ow"]), (&json!(panel_a_id), &json!(status_a_id)));
+
+    let mut warm = A11yMirror::default();
+    assert!(rt.core().web_a11y_patch(&mut warm).is_some());
+    let warm_focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut warm).expect("warm focus")).unwrap();
+    assert_eq!((&warm_focus["ct"], &warm_focus["ow"]), (&json!(panel_a_id), &json!(status_a_id)));
+}
+
+#[test]
+fn caret_browsing_host_preserves_individual_flow_words_without_merging() {
+    fn view(caret: &bool, _: &mut Cx<bool>) -> El {
+        let mut line = crate::row().key("flow-wrap").size(300.0, 28.0);
+        if *caret {
+            line = line.selection_group(true).caret_browsing(true);
+        }
+        crate::col().key("root").size(320.0, 80.0).child(
+            line.child(crate::text("one ").key("flow-0").font(crate::tok::type_::BODY).selectable(true))
+                .child(crate::text("two ").key("flow-1").font(crate::tok::type_::BODY).selectable(true))
+                .child(crate::text("three").key("flow-2").font(crate::tok::type_::BODY).selectable(true)),
+        )
+    }
+
+    let mut rt = Runtime::new(false, view, (320.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    assert_eq!(rt.web_a11y_items().iter().filter(|it| it.kind == "text").count(), 1);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+
+    // Enabling caret browsing on the flow host keeps each word as a distinct DOM item.
+    rt.update(|c, _| *c = true);
+    rt.frame(0.0);
+    let items = rt.web_a11y_items();
+    let texts: Vec<&str> = items.iter().filter(|it| it.kind == "text").map(|it| it.text.as_str()).collect();
+    assert_eq!(texts, vec!["one ", "two ", "three"]);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+
+    // Disabling caret browsing merges consecutive flow words again.
+    rt.update(|c, _| *c = false);
+    rt.frame(0.0);
+    assert_eq!(rt.web_a11y_items().iter().filter(|it| it.kind == "text").count(), 1);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+}

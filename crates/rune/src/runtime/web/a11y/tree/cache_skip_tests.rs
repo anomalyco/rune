@@ -474,3 +474,215 @@ fn sibling_run_skip_does_not_bypass_inline_join_across_unmirrored_spacer_after_l
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "lang-spacer-split").is_some());
     assert_eq!(rt.web_a11y_items().len(), 2, "diverging en/fr tokens must split again");
 }
+
+#[test]
+fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplicates_and_scroll() {
+    struct State {
+        extra_panels: usize,
+        extra_badge: bool,
+        tail_rev: u64,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut list = col().key("list").w_full();
+        for c in 0..16usize {
+            list = list.child(memo(format!("c-{c}"), 0u64, move || {
+                let mut g = col().w_full();
+                for j in 0..16usize {
+                    g = g.child(text(format!("Steady {c}:{j}")).key(format!("steady-{j}")).w_full().h(20.0));
+                }
+                g
+            }));
+        }
+        list = list.child(memo("target-wrap", 0u64, || {
+            col().w_full()
+                .child(col().key("panel").role("region").label("Clean Panel").w(160.0).h(24.0))
+                .child(text("Ready").key("badge").role("status").w(160.0).h(20.0))
+        }));
+        let tail_rev = s.tail_rev;
+        list = list.child(memo("tail", tail_rev, move || text(format!("Tail {tail_rev}")).w_full().h(20.0)));
+        for k in 0..s.extra_panels {
+            list = list.child(
+                col().key(format!("ex-{k}"))
+                    .child(col().key("panel").role("region").label(format!("Extra {k}")).w(160.0).h(24.0)),
+            );
+        }
+        if s.extra_badge {
+            list = list.child(col().key("ex-badge").child(text("Busy").key("badge").role("status").w(160.0).h(20.0)));
+        }
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State { extra_panels: 0, extra_badge: false, tail_rev: 0 },
+        view,
+        (360.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut mirror, mut model) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-init").is_some());
+
+    let node_id = |rt: &Runtime<State>, suffix: &str| {
+        rt.core().tree.nodes.iter().find(|n| n.path.ends_with(suffix)).unwrap().id.0
+    };
+    let clean_panel_nid = node_id(&rt, "target-wrap/panel");
+    let clean_badge_nid = node_id(&rt, "target-wrap/badge");
+    let item_id = |mirror: &A11yMirror, suffix: &str| -> Option<String> {
+        materialized(mirror).into_iter().find(|it| it.path.ends_with(suffix)).and_then(|it| it.id)
+    };
+    assert_eq!(item_id(&mirror, "target-wrap/panel").as_deref(), Some("panel"));
+    assert_eq!(item_id(&mirror, "target-wrap/badge").as_deref(), Some("badge"));
+
+    // 1 -> 2 flips the untouched memo descendant's id in O(dirty) without rebuilding the 16 steady chunks.
+    rt.update(|s, _| s.extra_panels = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-1-to-2").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    let expected_panel = format!("panel--p{clean_panel_nid}");
+    assert_eq!(item_id(&mirror, "target-wrap/panel").as_deref(), Some(expected_panel.as_str()));
+    assert_eq!(item_id(&mirror, "ex-0/panel").as_deref(), Some(format!("panel--p{}", node_id(&rt, "ex-0/panel")).as_str()));
+    assert_eq!(ws.items_cloned, 0, "1->2: {ws:?}");
+    assert!(ws.items_rebuilt <= 4 && ws.nodes_visited <= 16 && ws.items_reused >= 256, "1->2: {ws:?}");
+
+    // 2 -> 3 keeps collision state steady: clean memo descendant stays skipped.
+    rt.update(|s, _| s.extra_panels = 2);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-2-to-3").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    assert_eq!(ws.items_cloned, 0, "2->3: {ws:?}");
+    assert!(ws.items_rebuilt <= 4 && ws.nodes_visited <= 16 && ws.items_reused >= 256, "2->3: {ws:?}");
+
+    // Unrelated edit while duplicates are active skips all steady duplicate chunks and panels.
+    rt.update(|s, _| s.tail_rev = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-tail").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    assert_eq!(ws.items_cloned, 0, "tail: {ws:?}");
+    assert!(ws.items_rebuilt <= 2 && ws.nodes_visited <= 16 && ws.items_reused >= 256, "tail: {ws:?}");
+
+    // Scrolling with active duplicate keys stays on the Stage 1 O(1) fast path.
+    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 80.0));
+    rt.frame(0.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-scroll").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    assert_eq!((ws.same_topology, ws.items_rebuilt, ws.nodes_visited, ws.geom_hashes, ws.items_cloned), (true, 1, 0, 0, 0), "scroll: {ws:?}");
+
+    // 3 -> 2 stays colliding; 2 -> 1 restores the bare id on the clean memo descendant.
+    rt.update(|s, _| s.extra_panels = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-3-to-2").is_some());
+    assert_eq!(item_id(&mirror, "target-wrap/panel").as_deref(), Some(expected_panel.as_str()));
+
+    rt.update(|s, _| s.extra_panels = 0);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-2-to-1").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    assert_eq!(item_id(&mirror, "target-wrap/panel").as_deref(), Some("panel"));
+    assert_eq!(ws.items_cloned, 0, "2->1: {ws:?}");
+    assert!(ws.items_rebuilt <= 4 && ws.nodes_visited <= 16 && ws.items_reused >= 256, "2->1: {ws:?}");
+
+    // Collapsed role-text also flips cleanly on 1 -> 2 -> 1.
+    rt.update(|s, _| s.extra_badge = true);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "badge-1-to-2").is_some());
+    assert_eq!(item_id(&mirror, "target-wrap/badge").as_deref(), Some(format!("badge--p{clean_badge_nid}").as_str()));
+    rt.update(|s, _| s.extra_badge = false);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "badge-2-to-1").is_some());
+    assert_eq!(item_id(&mirror, "target-wrap/badge").as_deref(), Some("badge"));
+}
+
+#[test]
+fn web_a11y_snapshot_preserves_non_virtual_commit_signal_tier_deltas_and_zero_commit_stamps() {
+    use super::super::super::schedule::ScheduleEvent;
+
+    struct State { label: &'static str, rev: u64, tick: u64 }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let (label, rev) = (s.label, s.rev);
+        col().key("root").w(320.0).h(60.0)
+            .child(memo("head", rev, move || text(label).w(300.0).h(20.0)))
+            .child(memo("body", 0u64, || text("Static").w(300.0).h(20.0)))
+    }
+
+    let mut rt = Runtime::new(State { label: "v0", rev: 0, tick: 0 }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().host.set_fit_height(true);
+    rt.frame(0.0);
+    let (mut mirror, mut model) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "stamps-init").is_some());
+    assert!(matches!(
+        rt.core().web_a11y_frame_event(&mut mirror, crate::time::now(), false),
+        ScheduleEvent::Frame { dirty: false, non_virtual_commit: false, .. },
+    ));
+
+    // Snapshot-only mirror (never patched) releases prev_meta immediately.
+    let mut snap_only = A11yMirror::default();
+    assert!(rt.core().web_a11y(&mut snap_only).is_some());
+    assert_eq!(snap_only.tree_cache.prev_meta().build_id, 0);
+
+    // 1. Snapshot before patch after a commit preserves non_virtual_commit and Tier 2 delta.
+    rt.update(|s, _| { s.label = "v1"; s.rev = 1; });
+    rt.frame(1.0 / 60.0);
+    let snap1 = rt.core().web_a11y(&mut mirror).expect("snapshot v1").to_owned();
+    assert_eq!(snap1, rt.a11y_json());
+    assert_ne!(mirror.tree_cache.prev_meta().build_id, 0, "snapshot must keep prev delta while patch lags");
+    let ev1 = rt.core().web_a11y_frame_event(&mut mirror, crate::time::now(), false);
+    assert!(matches!(ev1, ScheduleEvent::Frame { dirty: true, non_virtual_commit: true, .. }), "{ev1:?}");
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "patch-v1-after-snap").is_some());
+    assert_eq!(mirror.patch.last_stats().tier, 2);
+    assert_eq!(mirror.tree_cache.prev_meta().build_id, 0);
+    let ev1_done = rt.core().web_a11y_frame_event(&mut mirror, crate::time::now(), false);
+    assert!(matches!(ev1_done, ScheduleEvent::Frame { dirty: false, non_virtual_commit: false, .. }), "{ev1_done:?}");
+
+    // 2. Snapshot before patch on an unchanged commit preserves non_virtual_commit and Tier 1 delta.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y(&mut mirror).is_none());
+    assert_ne!(mirror.tree_cache.prev_meta().build_id, 0, "unchanged snapshot must keep prev delta while patch lags");
+    let ev2 = rt.core().web_a11y_frame_event(&mut mirror, crate::time::now(), false);
+    assert!(matches!(ev2, ScheduleEvent::Frame { dirty: true, non_virtual_commit: true, .. }), "{ev2:?}");
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "patch-noop-after-snap").is_none());
+    assert_eq!(mirror.patch.last_stats().tier, 1);
+    assert_eq!(mirror.tree_cache.prev_meta().build_id, 0);
+
+    // 3. Patch-first then snapshot-second releases prev_meta cleanly.
+    rt.update(|s, _| { s.label = "v2"; s.rev = 2; });
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "patch-v2").is_some());
+    assert!(rt.core().web_a11y(&mut mirror).is_some());
+    assert_eq!(mirror.tree_cache.prev_meta().build_id, 0);
+
+    // 4. All 10 zero-commit stamps trigger needs_sync without bumping commits, and focus_at tracks nodes_gen/text_fill_gen.
+    let assert_stamp = |rt: &mut Runtime<State>, mirror: &mut A11yMirror, name: &str, mutate: fn(&mut Runtime<State>, &mut A11yMirror)| {
+        assert!(!rt.core().web_a11y_needs_sync_for_test(mirror), "{name}: expected clean before mutation");
+        let commits_before = rt.core().commit.commits;
+        mutate(rt, mirror);
+        assert_eq!(rt.core().commit.commits, commits_before, "{name}: mutation must be zero-commit");
+        assert!(rt.core().web_a11y_needs_sync_for_test(mirror), "{name}: stamp must invalidate mirror");
+        let _ = rt.core().web_a11y_patch(mirror);
+        assert!(!rt.core().web_a11y_needs_sync_for_test(mirror), "{name}: expected clean after sync");
+    };
+    assert_stamp(&mut rt, &mut mirror, "nodes_gen", |r, _| r.core_mut().tree.nodes_changed());
+    let _ = rt.core().web_a11y_focus(&mut mirror);
+    assert_eq!(mirror.focus_at.2, rt.core().tree.nodes_gen());
+
+    assert_stamp(&mut rt, &mut mirror, "text_fill_gen", |r, _| r.core_mut().tree.text_fill_gen += 1);
+    let _ = rt.core().web_a11y_focus(&mut mirror);
+    assert_eq!(mirror.focus_at.3, rt.core().tree.text_fill_gen);
+
+    assert_stamp(&mut rt, &mut mirror, "env_scale", |r, _| r.core_mut().set_env(Env::new(true, 2.0)));
+    assert_stamp(&mut rt, &mut mirror, "fit_anchor_offset", |r, _| {
+        r.core_mut().host.set_resize_anchor(crate::ResizeAnchor::BottomLeft);
+    });
+    assert_stamp(&mut rt, &mut mirror, "is_page", |r, _| r.core_mut().page_mode());
+    assert_stamp(&mut rt, &mut mirror, "page_offset", |r, _| {
+        r.core_mut().host.page.as_mut().expect("page").top = 48.0;
+    });
+    assert_stamp(&mut rt, &mut mirror, "web_automation", |r, _| r.core_mut().host.web_automation = true);
+    assert_stamp(&mut rt, &mut mirror, "web_focus_default", |r, _| {
+        r.core_mut().commit.defaults.web_focus = !r.core().commit.defaults.web_focus;
+    });
+    assert_stamp(&mut rt, &mut mirror, "has_portal", |r, _| r.core_mut().tree.has_portal = true);
+    assert_stamp(&mut rt, &mut mirror, "focused_idx", |_, m| m.focused_idx = Some(usize::MAX));
+}
