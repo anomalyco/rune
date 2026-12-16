@@ -174,12 +174,17 @@ impl Renderer {
                     let Some(active) = layers.scroll_fade_blur.get(i) else {
                         return false;
                     };
+                    let unsubmitted_flush = self
+                        .uploads
+                        .unsubmitted_flush
+                        .load(std::sync::atomic::Ordering::Acquire);
                     if !active.strips.iter().any(Option::is_some)
                         || active.exempt_ranges != draw.exempt_ranges
                         || !active.strips.iter().flatten().all(|st| {
                             st.skip_render
                                 && st.src.binding == layers.bindings
-                                && st.encoded.load(std::sync::atomic::Ordering::Acquire)
+                                && st.composite_binding == layers.bindings
+                                && st.sync_confirmed(ctx, unsubmitted_flush)
                                 && layers
                                     .slabs
                                     .projection_is_confirmed(st.src.slab_slot.index(), ctx)
