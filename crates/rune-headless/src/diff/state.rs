@@ -87,10 +87,18 @@ impl DiffState {
         } else {
             self.collapsed_files.remove(&file)
         };
-        if changed {
-            if collapsed && self.cursor.is_some_and(|c| c.file == file) {
+        if collapsed {
+            if self.cursor.is_some_and(|c| c.file == file) {
                 self.cursor = None;
             }
+            if self
+                .selection
+                .is_some_and(|s| s.anchor.file == file || s.focus.file == file)
+            {
+                self.selection = None;
+            }
+        }
+        if changed {
             self.rebuild_rows();
         }
     }
@@ -106,6 +114,7 @@ impl DiffState {
     pub fn collapse_all(&mut self) {
         self.collapsed_files = (0..self.files.len()).collect();
         self.cursor = None;
+        self.selection = None;
         self.rebuild_rows();
     }
 
@@ -180,7 +189,7 @@ impl DiffState {
             return None;
         }
         let cap = |n: u64| n.min(u64::from(u32::MAX)) as u32;
-        let (old_start, new_start, old_end, new_end) = if gap_index == 0 {
+        let (old_start, new_start, mut old_end, mut new_end) = if gap_index == 0 {
             let first = &f.hunks[0];
             (1u32, 1u32, first.first(Side::Old), first.first(Side::New))
         } else if gap_index < f.hunks.len() {
@@ -205,6 +214,12 @@ impl DiffState {
         } else {
             return None;
         };
+        if let Some(ol) = f.old_len() {
+            old_end = old_end.min(ol.saturating_add(1));
+        }
+        if let Some(nl) = f.new_len() {
+            new_end = new_end.min(nl.saturating_add(1));
+        }
         if old_end <= old_start && new_end <= new_start {
             return None;
         }
@@ -465,9 +480,11 @@ impl DiffState {
         if count == 0 {
             return false;
         }
+        let last = count - 1;
         let next_pos = match cur_pos {
-            Some(p) => (p as isize + delta).clamp(0, (count - 1) as isize) as usize,
-            None if delta < 0 => count - 1,
+            Some(p) if delta >= 0 => p.saturating_add(delta.unsigned_abs()).min(last),
+            Some(p) => p.saturating_sub(delta.unsigned_abs()),
+            None if delta < 0 => last,
             None => 0,
         };
         self.move_cursor_to_nav_pos(next_pos, extend_selection)
@@ -534,12 +551,18 @@ impl DiffState {
             .selection
             .or_else(|| self.cursor.map(DiffLineRange::single))?;
         let (start, end) = range.ordered();
+        if self.files.is_empty() || start.file >= self.files.len() {
+            return None;
+        }
         let side_filter =
             (self.mode == DiffMode::Split && start.side == end.side).then_some(start.side);
 
         let mut out = String::new();
         let mut any = false;
-        for fi in start.file..=end.file.min(self.files.len().saturating_sub(1)) {
+        for fi in start.file..=end.file.min(self.files.len() - 1) {
+            if self.is_file_collapsed(fi) {
+                continue;
+            }
             let file = &self.files[fi];
             let h_lo = if fi == start.file { start.hunk } else { 0 };
             let h_hi = if fi == end.file {
@@ -623,7 +646,7 @@ impl DiffState {
     /// - `Escape` (clears active selection)
     /// - `Cmd/Ctrl+C` (emits [`DiffKeyAction::CopyText`] for active selection or cursor line)
     pub fn handle_key(&mut self, ev: &KeyEvent, page_step: usize) -> DiffKeyAction {
-        let page = page_step.max(1) as isize;
+        let page = page_step.clamp(1, isize::MAX as usize) as isize;
         let extend = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
         let plain =
             !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;

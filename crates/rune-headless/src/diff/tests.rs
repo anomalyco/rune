@@ -428,3 +428,133 @@ fn headless_diff_builder_virtualizes_and_wires_aria() {
     rt.frame(0.048);
     assert_eq!(rt.state.copied.as_deref(), Some("old"));
 }
+
+#[test]
+fn diff_state_guards_collapse_gap_bounds_step_overflow_and_empty_selection() {
+    let f0 = FileDiff::from_texts_with_context("a.rs", "a0\n", "a1\n", 0);
+    let f1 = FileDiff::from_texts_with_context("b.rs", "b0\n", "b1\n", 0);
+    let f2 = FileDiff::from_texts_with_context("c.rs", "c0\n", "c1\n", 0);
+    let mut st = DiffState::new(vec![f0, f1, f2]);
+
+    let p0 = DiffLineRef {
+        file: 0,
+        hunk: 0,
+        line: 0,
+        side: Side::Old,
+    };
+    let p1 = DiffLineRef {
+        file: 1,
+        hunk: 0,
+        line: 0,
+        side: Side::Old,
+    };
+    let p2 = DiffLineRef {
+        file: 2,
+        hunk: 0,
+        line: 1,
+        side: Side::New,
+    };
+
+    // Collapsing an interior file preserves the selection and skips it in `selected_text`.
+    st.set_selection(Some(DiffLineRange {
+        anchor: p0,
+        focus: p2,
+    }));
+    st.set_file_collapsed(1, true);
+    assert_eq!(
+        st.selection(),
+        Some(DiffLineRange {
+            anchor: p0,
+            focus: p2,
+        })
+    );
+    assert_eq!(st.selected_text().as_deref(), Some("a0\na1\nc0\nc1"));
+
+    // Collapsing a file containing `anchor` or `focus` clears selection, as does `collapse_all`.
+    st.set_file_collapsed(0, true);
+    assert_eq!(st.selection(), None);
+    assert_eq!(st.selected_text(), None);
+
+    st.expand_all();
+    st.set_selection(Some(DiffLineRange {
+        anchor: p1,
+        focus: p2,
+    }));
+    st.set_file_collapsed(2, true);
+    assert_eq!(st.selection(), None);
+
+    st.expand_all();
+    st.set_selection(Some(DiffLineRange::single(p1)));
+    st.collapse_all();
+    assert_eq!(st.selection(), None);
+    assert_eq!(st.selected_text(), None);
+
+    // Empty files and out-of-range selections return `None` instead of indexing out of bounds.
+    let mut empty = DiffState::new(Vec::new());
+    empty.set_selection(Some(DiffLineRange::single(p0)));
+    assert_eq!(empty.selected_text(), None);
+
+    st.expand_all();
+    st.set_selection(Some(DiffLineRange::single(DiffLineRef {
+        file: 99,
+        hunk: 0,
+        line: 0,
+        side: Side::New,
+    })));
+    assert_eq!(st.selected_text(), None);
+
+    // Source-backed gap bounds clamp `old_end` / `new_end` to `len + 1`.
+    let mut oversized = FileDiff::from_texts_with_context("short.rs", "x\ny\n", "x\nY\n", 0);
+    oversized.hunks[0].old_start = 10_000_000;
+    oversized.hunks[0].new_start = 10_000_000;
+    let mut gst = DiffState::new(vec![oversized]);
+    let gap = gst.visible_rows().iter().find_map(|r| match r {
+        DiffVisibleRow::FoldGap {
+            gap_index: 0,
+            old_range,
+            new_range,
+            hidden_lines,
+            ..
+        } => Some((old_range.clone(), new_range.clone(), *hidden_lines)),
+        _ => None,
+    });
+    assert_eq!(gap, Some((1..3, 1..3, 2)));
+    assert!(gst.expand_gap(0, 0, usize::MAX));
+    let expanded = gst
+        .visible_rows()
+        .iter()
+        .filter(|r| matches!(r, DiffVisibleRow::ExpandedContext { .. }))
+        .count();
+    assert_eq!(expanded, 2);
+
+    // Extreme `step_line` deltas and `page_step` values clamp cleanly without overflow.
+    let mut nst = DiffState::new(vec![FileDiff::from_texts_with_context(
+        "nav.rs",
+        "a\nb\nc\n",
+        "A\nb\nC\n",
+        0,
+    )]);
+    assert!(nst.step_line(1, false));
+    let first_cur = nst.cursor().expect("first cursor");
+    assert!(nst.step_line(isize::MAX, false));
+    let last_cur = nst.cursor().expect("last cursor");
+    assert_ne!(first_cur, last_cur);
+    assert!(nst.step_line(isize::MIN, false));
+    assert_eq!(nst.cursor(), Some(first_cur));
+
+    assert_eq!(
+        nst.handle_key(&key(Key::PageDown), usize::MAX),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(nst.cursor(), Some(last_cur));
+    assert_eq!(
+        nst.handle_key(&key(Key::PageUp), (isize::MAX as usize) + 1),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(nst.cursor(), Some(first_cur));
+    assert_eq!(
+        nst.handle_key(&key(Key::PageUp), usize::MAX),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(nst.cursor(), Some(first_cur));
+}

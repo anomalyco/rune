@@ -75,7 +75,10 @@ pub fn first_child_row(
     len: usize,
     nesting_at: impl Fn(usize) -> TableRowNesting,
 ) -> Option<usize> {
-    let next = parent + 1;
+    if parent >= len {
+        return None;
+    }
+    let next = parent.checked_add(1)?;
     if next >= len {
         return None;
     }
@@ -95,6 +98,9 @@ pub fn parent_row_of(
     len: usize,
     nesting_at: impl Fn(usize) -> TableRowNesting,
 ) -> Option<usize> {
+    if cur_idx >= len {
+        return None;
+    }
     if let Some(p) = cur.parent_row() {
         return (p < len && p != cur_idx).then_some(p);
     }

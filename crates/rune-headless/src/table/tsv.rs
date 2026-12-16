@@ -3,6 +3,10 @@
 
 use super::CellCoord;
 
+/// Maximum number of cells expanded by a single `1 × 1` TSV fill-paste in
+/// [`plan_tsv_paste_in_range`].
+pub(super) const MAX_TSV_FILL_CELLS: usize = 1_048_576;
+
 /// Appends a single cell formatted for spreadsheet-compatible TSV, quoting the cell with `"` and
 /// doubling interior quotes whenever it contains a tab, newline, carriage return, or quote.
 fn push_tsv_cell(out: &mut String, cell: &str) {
@@ -174,7 +178,8 @@ pub fn plan_tsv_paste(
 /// selection `range`:
 ///
 /// - When `tsv` parses to a single `1 × 1` value and `range` spans multiple cells, that value
-///   fills every cell in `range` (standard spreadsheet fill-paste).
+///   fills every cell in `range` (standard spreadsheet fill-paste), returning an empty vector if
+///   the range overflows or exceeds `1_048_576` cells.
 /// - Otherwise, the parsed 2D block is anchored at `range.map_or(origin, |(lo, _)| lo)` and
 ///   clipped to `0..rows` × `0..cols`.
 pub fn plan_tsv_paste_in_range(
@@ -200,8 +205,15 @@ pub fn plan_tsv_paste_in_range(
         let c_lo = a.col.min(b.col);
         let c_hi = a.col.max(b.col).min(cols - 1);
         if r_lo <= r_hi && c_lo <= c_hi && (r_lo != r_hi || c_lo != c_hi) {
+            let Some(cell_count) = (r_hi - r_lo)
+                .checked_add(1)
+                .and_then(|nr| (c_hi - c_lo).checked_add(1).and_then(|nc| nr.checked_mul(nc)))
+                .filter(|&n| n <= MAX_TSV_FILL_CELLS)
+            else {
+                return Vec::new();
+            };
             let val = &parsed[0][0];
-            let mut out = Vec::with_capacity((r_hi - r_lo + 1) * (c_hi - c_lo + 1));
+            let mut out = Vec::with_capacity(cell_count);
             for r in r_lo..=r_hi {
                 for c in c_lo..=c_hi {
                     out.push((CellCoord::new(r, c), val.clone()));

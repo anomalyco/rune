@@ -474,3 +474,115 @@ fn aria_row_header_blank_label_derives_name_and_preserves_optional_index_and_spa
     assert!(sibling.get("rowSpan").is_none());
     assert!(sibling.get("columnSpan").is_none());
 }
+
+#[test]
+fn table_guards_overflow_non_finite_widths_treegrid_bounds_and_tsv_fill_cap() {
+    let plain = Mods::default();
+    let mut cells = CellSelection::default();
+    cells.select(CellCoord::new(5, usize::MAX - 1));
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Right, mods: plain }, Direction::Ltr, 10, usize::MAX, 1),
+        Some(CellCoord::new(5, usize::MAX - 1))
+    );
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Left, mods: plain }, Direction::Ltr, 10, usize::MAX, 1),
+        Some(CellCoord::new(5, usize::MAX - 2))
+    );
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Left, mods: plain }, Direction::Rtl, 10, usize::MAX, 1),
+        Some(CellCoord::new(5, usize::MAX - 1))
+    );
+    assert_eq!(
+        cells.handle_key(
+            &KeyEvent { key: Key::PageDown, mods: plain },
+            Direction::Ltr,
+            10,
+            usize::MAX,
+            usize::MAX,
+        ),
+        Some(CellCoord::new(9, usize::MAX - 1))
+    );
+    assert_eq!(
+        cells.handle_key(
+            &KeyEvent { key: Key::PageDown, mods: plain },
+            Direction::Ltr,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+        ),
+        Some(CellCoord::new(usize::MAX - 1, usize::MAX - 1))
+    );
+    assert_eq!(
+        cells.handle_key(
+            &KeyEvent { key: Key::Down, mods: plain },
+            Direction::Ltr,
+            usize::MAX,
+            usize::MAX,
+            1,
+        ),
+        Some(CellCoord::new(usize::MAX - 1, usize::MAX - 1))
+    );
+
+    assert_eq!(clamp_column_width(f32::NAN, 48.0, 200.0), 48.0);
+    assert_eq!(clamp_column_width(f32::INFINITY, 48.0, 200.0), 200.0);
+    assert_eq!(clamp_column_width(f32::NEG_INFINITY, 48.0, 200.0), 48.0);
+    assert_eq!(clamp_column_width(100.0, 200.0, 48.0), 200.0);
+    assert_eq!(clamp_column_width(140.0, 48.0, f32::INFINITY), 140.0);
+    assert_eq!(clamp_column_width(f32::INFINITY, 48.0, f32::INFINITY), 48.0);
+    assert_eq!(clamp_column_width(f32::NAN, f32::NAN, f32::NAN), 0.0);
+    assert_eq!(clamp_column_width(100.0, f32::INFINITY, 200.0), 100.0);
+    assert_eq!(clamp_column_width(100.0, 48.0, f32::NEG_INFINITY), 48.0);
+    assert_eq!(clamp_column_width(-10.0, -5.0, -1.0), 0.0);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(target_column_slot(&[100.0, 100.0, 100.0], 1, bad), 1);
+        assert_eq!(target_column_slot(&[100.0, bad, 100.0], 2, 10.0), 2);
+    }
+    assert_eq!(target_column_slot(&[f32::MAX, f32::MAX], 1, 0.0), 1);
+
+    let rows = [TableRowNesting::branch(0, true), TableRowNesting::leaf(1)];
+    assert_eq!(first_child_row(usize::MAX, 0, rows.len(), |i| rows[i]), None);
+    assert_eq!(first_child_row(rows.len(), 0, rows.len(), |i| rows[i]), None);
+    assert_eq!(first_child_row(usize::MAX, 0, usize::MAX, |_| TableRowNesting::leaf(1)), None);
+    assert_eq!(
+        parent_row_of(rows.len(), TableRowNesting::leaf(1), rows.len(), |i| rows[i]),
+        None
+    );
+    assert_eq!(
+        parent_row_of(rows.len() + 5, TableRowNesting::leaf(1).parent(0), rows.len(), |i| rows[i]),
+        None
+    );
+    assert_eq!(parent_row_of(0, TableRowNesting::leaf(1), 0, |i| rows[i]), None);
+
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(usize::MAX - 1, usize::MAX - 1))),
+            usize::MAX,
+            usize::MAX,
+            "x",
+        )
+        .is_empty()
+    );
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1024, 1024))),
+            2000,
+            2000,
+            "x",
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1, 1))),
+            4,
+            4,
+            "x",
+        )
+        .len(),
+        4
+    );
+}
