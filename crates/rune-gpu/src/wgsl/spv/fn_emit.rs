@@ -619,7 +619,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         };
                     }
                 }
-                if let Some(cv) = self.b.module.const_value(name) {
+                if let Some(cv) = self.b.module.const_value(name)
+                    && !self
+                        .b
+                        .module
+                        .ast
+                        .consts
+                        .iter()
+                        .any(|c| c.name == *name && expr_has_logical_op(&c.init))
+                {
                     return match cv {
                         crate::wgsl::check::ConstValue::Bool(v) => Ok(Val { id: self.b.intern_const_bool(v)?, ty: Type::Scalar(Scalar::Bool) }),
                         crate::wgsl::check::ConstValue::U32(v) => Ok(Val { id: self.b.intern_const_u32(v)?, ty: Type::Scalar(Scalar::U32) }),
@@ -747,5 +755,32 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
         }
     }
+}
 
+fn expr_has_logical_op(root: &Expr) -> bool {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Binary { op: BinOp::LogAnd | BinOp::LogOr, .. } => return true,
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => stack.push(expr),
+            Expr::Index { base, index } => {
+                stack.push(base);
+                stack.push(index);
+            }
+            Expr::Call { template_args, args, .. } => {
+                for arg in template_args {
+                    if let TemplateArg::Expr(e) = arg {
+                        stack.push(e);
+                    }
+                }
+                stack.extend(args);
+            }
+            Expr::Lit(_) | Expr::Ident(_) => {}
+        }
+    }
+    false
 }

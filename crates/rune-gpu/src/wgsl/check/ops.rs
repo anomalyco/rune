@@ -214,9 +214,10 @@ pub(super) fn check_unary_type(
     match op {
         UnOp::Neg => match inner {
             Type::Scalar(Scalar::I32 | Scalar::F32 | Scalar::F16)
-            | Type::Vec(_, Scalar::I32 | Scalar::F32 | Scalar::F16) => Ok(inner.clone()),
+            | Type::Vec(_, Scalar::I32 | Scalar::F32 | Scalar::F16)
+            | Type::Mat(_, _, Scalar::F32 | Scalar::F16) => Ok(inner.clone()),
             _ if is_abstract_int_expr_in(consts, expr) => Ok(inner.clone()),
-            other => Err(WgslError::at(span, format!("unary '-' requires signed numeric scalar or vector, got {other:?}"))),
+            other => Err(WgslError::at(span, format!("unary '-' requires signed numeric scalar, vector, or float matrix, got {other:?}"))),
         },
         UnOp::Not => match inner {
             Type::Scalar(Scalar::Bool) | Type::Vec(_, Scalar::Bool) => Ok(inner.clone()),
