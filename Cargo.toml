@@ -22,6 +22,7 @@ members = [
     "crates/rune-present",
     "crates/rune-preview",
     "crates/rune-render",
+    "crates/rune-sha",
     "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-split-macro",
@@ -191,6 +192,7 @@ rune-preview = { path = "crates/rune-preview" }
 rune-ref = { path = "crates/rune-ref" }
 rune-register = { path = "crates/rune-register" }
 rune-render = { path = "crates/rune-render", default-features = false }
+rune-sha = { path = "crates/rune-sha" }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
