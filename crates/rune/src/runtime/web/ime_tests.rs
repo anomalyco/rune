@@ -176,7 +176,7 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     assert!(!should_activate_web(WebActivate::IfFieldFocused, rt.core()));
     assert!(!rt.web_context(&mut mirror));
     assert!(!mirror.app_ime && mirror.key.is_empty());
-    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "drop" })));
+    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "drop" }), &mut mirror));
 
     // Drawing El::ime_cursor activates app_ime mode on Mirror and enables IfFieldFocused activation.
     rt.update(|s, _| s.caret = true);
@@ -195,10 +195,10 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     rt.frame(0.0);
 
     // Composition preedit + UTF-16 clause range + commit reach App::on_ime.
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "enabled" })));
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "日本", "start": 0, "end": 1 })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "enabled" }), &mut mirror));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "日本", "start": 0, "end": 1 }), &mut mirror));
     rt.frame(0.0);
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "日本" })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "日本" }), &mut mirror));
     rt.frame(0.0);
     assert_eq!(
         rt.state.log,
@@ -219,14 +219,14 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     // Mid-composition switch to built-in text_input finishes app composition in App::on_ime
     // without leaking into the field, and hands Mirror over to field_path.
     rt.state.log.clear();
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "か", "start": 1, "end": 1 })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "か", "start": 1, "end": 1 }), &mut mirror));
     rt.frame(0.0);
     rt.set_focus(Some(field_path.to_string()), true);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert_eq!(mirror.key, field_path);
     assert!(!mirror.app_ime);
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "disabled" })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "disabled" }), &mut mirror));
     rt.frame(0.0);
     assert_eq!(
         rt.state.log,
@@ -239,7 +239,7 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     assert!(rt.state.field.text.is_empty());
 
     // Subsequent stale app-IME commit while text_input is focused is rejected.
-    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "stale" })));
+    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "stale" }), &mut mirror));
 
     // Read-only or disabled focused text_input suppresses app_ime even while El::ime_cursor is drawn.
     rt.update(|s, _| s.read_only = true);
@@ -827,24 +827,24 @@ fn app_ime_empty_preedit_and_queued_commit_dedup_without_breaking_commit_guard()
     assert!(bridge.app_ime && bridge.key.is_empty());
 
     // Normal commit on AppCursor leaves ime_reset clear so bridge.js keeps appImeJustEnded.
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "enabled" })));
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "か", "start": 1, "end": 1 })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "enabled" }), &mut bridge.mirror));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "か", "start": 1, "end": 1 }), &mut bridge.mirror));
     rt.frame(0.0);
     bridge.composing = false;
     let (c0, s0) = (bridge.cancels, bridge.syncs);
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "か" })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "か" }), &mut bridge.mirror));
     assert!(!rt.core().edit.ime_reset);
     rt.frame(0.0);
     bridge.sync_input(&mut rt, false, false);
     assert_eq!((bridge.cancels, bridge.syncs), (c0, s0));
 
     // Empty preedit without compositionend on AppCursor sets ime_reset and clears h.composing.
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "き", "start": 1, "end": 1 })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "き", "start": 1, "end": 1 }), &mut bridge.mirror));
     rt.frame(0.0);
     bridge.composing = true;
     bridge.dom = "き".into();
     rt.state.log.clear();
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "" })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "" }), &mut bridge.mirror));
     assert!(rt.core().edit.ime_reset);
     rt.frame(0.0);
     bridge.sync_input(&mut rt, false, false);
@@ -854,32 +854,32 @@ fn app_ime_empty_preedit_and_queued_commit_dedup_without_breaking_commit_guard()
 
     // After switching to a built-in field, duplicate queued commits are dropped and a late
     // Disabled does not set ime_reset against the newly focused field.
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "く", "start": 1, "end": 1 })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "く", "start": 1, "end": 1 }), &mut bridge.mirror));
     rt.frame(0.0);
     rt.set_focus(Some(field.clone()), true);
     rt.frame(0.0);
     bridge.sync_input(&mut rt, false, false);
     assert_eq!(rt.core().web_ime_target(), WebImeTarget::Field);
     rt.state.log.clear();
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "く" })));
-    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "く" })));
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "disabled" })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "く" }), &mut bridge.mirror));
+    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "く" }), &mut bridge.mirror));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "disabled" }), &mut bridge.mirror));
     assert!(!rt.core().edit.ime_reset);
     rt.frame(0.0);
     assert_eq!(rt.state.log, ["Commit(\"く\")", "Disabled"]);
     assert!(rt.state.field.text.is_empty());
 
     // Disabled while still on AppCursor and composing clears both runtime and browser state.
-    rt.set_focus(Some(doc), true);
+    rt.set_focus(Some(doc.clone()), true);
     rt.frame(0.0);
     bridge.sync_input(&mut rt, false, false);
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "け", "start": 1, "end": 1 })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "け", "start": 1, "end": 1 }), &mut bridge.mirror));
     rt.frame(0.0);
     bridge.composing = true;
     bridge.dom = "け".into();
     rt.state.log.clear();
     let c1 = bridge.cancels;
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "disabled" })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "disabled" }), &mut bridge.mirror));
     assert!(rt.core().edit.ime_reset);
     rt.frame(0.0);
     bridge.sync_input(&mut rt, false, false);
@@ -888,15 +888,66 @@ fn app_ime_empty_preedit_and_queued_commit_dedup_without_breaking_commit_guard()
     assert_eq!(rt.state.log, ["Preedit(\"\", None, [])", "Disabled"]);
 
     // Queued FinishIme blocks a duplicate closing commit after focus moves away.
-    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "こ", "start": 1, "end": 1 })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "こ", "start": 1, "end": 1 }), &mut bridge.mirror));
     rt.frame(0.0);
     rt.set_focus(Some(field), true);
     rt.frame(0.0);
     bridge.sync_input(&mut rt, false, false);
     rt.finish_composition();
-    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "こ" })));
+    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "こ" }), &mut bridge.mirror));
     rt.state.log.clear();
     rt.frame(0.0);
     bridge.sync_input(&mut rt, false, false);
     assert_eq!(rt.state.log, ["Commit(\"こ\")"]);
-}
+
+    // Empty preedit during touch deferral followed by a newer non-empty preedit (or commit)
+    // clears the soft reset so touch release does not cancel the newer composition.
+    rt.set_focus(Some(doc), true);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "さ", "start": 1, "end": 1 }), &mut bridge.mirror));
+    rt.frame(0.0);
+    bridge.composing = true;
+    bridge.dom = "さ".into();
+    rt.touch(1, crate::TouchPhase::Started, 250.0, 150.0, 0.0);
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "" }), &mut bridge.mirror));
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(rt.core().edit.ime_reset);
+    bridge.dom = "し".into();
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "し", "start": 1, "end": 1 }), &mut bridge.mirror));
+    assert!(!rt.core().edit.ime_reset);
+    rt.frame(0.0);
+    rt.touch(1, crate::TouchPhase::Cancelled, 250.0, 150.0, 0.05);
+    let c2 = bridge.cancels;
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(bridge.cancels, c2, "newer app-IME preedit clears empty-preedit reset");
+    assert!(bridge.composing && bridge.dom == "し");
+
+    // Commit after an empty preedit during touch deferral also clears the soft reset.
+    rt.touch(2, crate::TouchPhase::Started, 250.0, 150.0, 0.10);
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "" }), &mut bridge.mirror));
+    assert!(rt.core().edit.ime_reset);
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "す" }), &mut bridge.mirror));
+    assert!(!rt.core().edit.ime_reset);
+    rt.frame(0.0);
+    rt.touch(2, crate::TouchPhase::Cancelled, 250.0, 150.0, 0.15);
+    let c3 = bridge.cancels;
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(bridge.cancels, c3);
+
+    // A hard reset (finish_composition) is never cleared or downgraded by a later preedit.
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "せ", "start": 1, "end": 1 }), &mut bridge.mirror));
+    rt.frame(0.0);
+    rt.finish_composition();
+    rt.frame(0.0);
+    rt.touch(3, crate::TouchPhase::Started, 250.0, 150.0, 0.20);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(rt.core().edit.ime_reset);
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "" }), &mut bridge.mirror));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "そ", "start": 1, "end": 1 }), &mut bridge.mirror));
+    assert!(rt.core().edit.ime_reset, "hard reset must not be downgraded to soft reset");
+    rt.touch(3, crate::TouchPhase::Cancelled, 250.0, 150.0, 0.25);
+    let c4 = bridge.cancels;
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(bridge.cancels, c4 + 1);}

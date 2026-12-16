@@ -691,7 +691,7 @@ impl Running {
                     }
                 }
             }
-            Some("ime") => if !self.app.web_ime(event) { return false; },
+            Some("ime") => if !self.app.web_ime(event, &mut self.input.mirror) { return false; },
             Some("key") => {
                 {
                     let rt = self.app.rt_mut();

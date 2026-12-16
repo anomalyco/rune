@@ -650,15 +650,12 @@ impl Running {
                 });
             }
             "ime" => {
-                let changed = self
-                    .in_canvas
-                    .manager
-                    .with_focused_driver(|rt, app, _| {
-                        let ok = rt.web_ime(app, event);
-                        if ok { let _ = rt.frame(app, 0.0); }
-                        ok
-                    })
-                    .unwrap_or(false);
+                let mirror = &mut self.input.mirror;
+                let changed = self.in_canvas.manager.with_focused_driver(|rt, app, _| {
+                    let ok = rt.web_ime(app, event, mirror);
+                    if ok { let _ = rt.frame(app, 0.0); }
+                    ok
+                }).unwrap_or(false);
                 if !changed {
                     return Some(false);
                 }

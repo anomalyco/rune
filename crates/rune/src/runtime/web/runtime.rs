@@ -491,19 +491,24 @@ impl RuntimeCore {
 
     /// Queues a browser `{ kind: "ime", phase, ... }` event for an app-drawn `El::ime_cursor`
     /// editor when accepted by [`should_accept_web_ime`]. Returns whether an event was queued.
-    pub(crate) fn web_ime(&mut self, app: &dyn AppDriver, event: &serde_json::Value) -> bool {
+    pub(crate) fn web_ime(&mut self, app: &dyn AppDriver, event: &serde_json::Value, mirror: &mut Mirror) -> bool {
         let Some(ime) = parse_web_ime_event(event) else { return false };
         let target = self.web_ime_target();
         let app_composing = self.app_ime_composing_queued(app);
         if !should_accept_web_ime(&ime, target, app_composing) { return false; }
-        // Reset browser `h.composing` on empty preedit or `Disabled` while still on `AppCursor`
-        // (cancel without `compositionend`). Keep `ime_reset` clear on `Commit` so `bridge.js`
-        // preserves `appImeJustEnded`, and after focus moved so a late event cannot cancel a field.
-        if target == WebImeTarget::AppCursor
-            && (matches!(&ime, crate::Ime::Preedit(text, ..) if text.is_empty())
-                || (matches!(&ime, crate::Ime::Disabled) && app_composing))
-        {
-            self.edit.ime_reset = true;
+        // Empty preedit on `AppCursor` sets a soft reset so a newer preedit/commit during touch
+        // deferral clears it without losing a hard reset (`FinishIme` or `Disabled`). Keep
+        // `ime_reset` clear on `Commit` (`appImeJustEnded`) and after focus moved away.
+        if target == WebImeTarget::AppCursor {
+            let has_queued_finish = self.frame.queue.iter().any(|a| matches!(a, Action::FinishIme { reset_ime: true }));
+            let soft_reset = !has_queued_finish && self.edit.ime_reset && mirror.empty_preedit_reset;
+            let hard_reset = has_queued_finish || (self.edit.ime_reset && !soft_reset);
+            match &ime {
+                crate::Ime::Preedit(t, ..) if t.is_empty() => if !hard_reset { self.edit.ime_reset = true; mirror.empty_preedit_reset = true; },
+                crate::Ime::Disabled if app_composing => { self.edit.ime_reset = true; mirror.empty_preedit_reset = false; }
+                crate::Ime::Preedit(..) | crate::Ime::Commit(_) if soft_reset => { self.edit.ime_reset = false; mirror.empty_preedit_reset = false; }
+                _ => {}
+            }
         }
         self.ime(ime);
         true

@@ -215,8 +215,8 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
-    pub(crate) fn web_ime(&mut self, event: &serde_json::Value) -> bool {
-        self.with_scoped_driver(|core, app| core.web_ime(app, event))
+    pub(crate) fn web_ime(&mut self, event: &serde_json::Value, mirror: &mut web_runtime::Mirror) -> bool {
+        self.with_scoped_driver(|core, app| core.web_ime(app, event, mirror))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
