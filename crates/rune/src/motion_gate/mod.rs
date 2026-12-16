@@ -147,8 +147,12 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new<S>(rt: &mut Runtime<S>, hz: f64) -> Self {
-        rt.core_mut().enable_paint_rank();
-        Sampler { rec: Recording::new(rt.viewport, hz), raster: Raster::default() }
+        Self::new_core(rt.core_mut(), hz)
+    }
+
+    pub(crate) fn new_core(core: &mut crate::runtime::RuntimeCore, hz: f64) -> Self {
+        core.enable_paint_rank();
+        Sampler { rec: Recording::new(core.viewport, hz), raster: Raster::default() }
     }
 
     /// An input on the next frame.
@@ -158,13 +162,37 @@ impl Sampler {
 
     /// Clears what the last frame left, before `rt.frame`.
     pub fn before<S>(&mut self, rt: &mut Runtime<S>) {
-        rt.core_mut().begin_motion_gate_frame();
+        self.before_core(rt.core_mut());
+    }
+
+    pub(crate) fn before_core(&mut self, core: &mut crate::runtime::RuntimeCore) {
+        core.begin_motion_gate_frame();
     }
 
     /// Samples the frame `rt` just took; `awake` is what `rt.frame` returned.
     pub fn frame<S>(&mut self, rt: &mut Runtime<S>, awake: bool) {
+        self.frame_core(rt.core_mut(), awake);
+    }
+
+    pub(crate) fn frame_core(&mut self, core: &mut crate::runtime::RuntimeCore, awake: bool) {
         self.rec.awake.push(awake);
-        sample(rt.core_mut(), &mut self.rec, &mut self.raster, None);
+        sample(core, &mut self.rec, &mut self.raster, None);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
+impl crate::overlay::headless::HeadlessOverlay {
+    pub(crate) fn new_gate(&mut self, hz: f64) -> Sampler {
+        Sampler::new_core(self.rt_mut(), hz)
+    }
+
+    pub(crate) fn gate_before(&mut self, gate: &mut Sampler) {
+        gate.before_core(self.rt_mut());
+    }
+
+    pub(crate) fn gate_frame(&mut self, gate: &mut Sampler, awake: bool) {
+        gate.frame_core(self.rt_mut(), awake);
     }
 }
 

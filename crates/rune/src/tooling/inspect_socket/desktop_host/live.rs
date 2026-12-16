@@ -25,14 +25,14 @@ use crate::tooling::{
     Ev, Kind, SyntheticDragOut, cancel_batch_app_drag, leave_window_on_inspect_switch,
 };
 use crate::window::AnyHost;
-use crate::window::host::Host;
+use crate::window::tooling_hooks::{InspectHost, OFFSCREEN_FALLBACK_DELAY};
 
 use super::hosts::{
-    available_host_keys, find_host_by_key_mut, find_host_index_by_key, host_mut_at, host_ref_at,
-    request_inspect_host_redraw, request_inspect_redraws, resolve_host_mut,
+    available_host_keys, dispatch_host_inspect_event, find_host_by_key_mut,
+    find_host_index_by_key, host_mut_at, host_ref_at, request_inspect_host_redraw,
+    request_inspect_redraws, request_live_inspect_resize, resolve_host_mut,
     seed_live_inspect_clipboard, send_window_not_found,
 };
-use super::offscreen::{OFFSCREEN_FALLBACK_DELAY, render_inspect_offscreen_frame};
 use super::{InspectBridge, PendingKind};
 
 pub(super) struct ActiveRecording {
@@ -126,15 +126,16 @@ impl InspectBridge {
             send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
             return;
         };
-        let frame = host.presented_frame();
-        let idle = host.is_inspect_idle();
+        let frame = host.inspect_presented_frame();
+        let idle = host.inspect_is_idle();
         let policy = if allow_keys.is_empty() {
             PrivacyPolicy::Strict
         } else {
             PrivacyPolicy::Allowlist { keys: allow_keys }
         };
-        let payload = host.inspect.semantic.diff_json(
-            host.app.rt(),
+        let (rt, inspect) = host.inspect_rt_and_state_mut();
+        let payload = inspect.semantic.diff_json(
+            rt,
             &key,
             frame,
             idle,
@@ -155,9 +156,9 @@ impl InspectBridge {
             send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
             return;
         };
-        let frame = host.presented_frame();
-        let idle = host.is_inspect_idle();
-        reply.send_ok(eval_a11y_audit(host.app.rt(), &options, &key, frame, idle));
+        let frame = host.inspect_presented_frame();
+        let idle = host.inspect_is_idle();
+        reply.send_ok(eval_a11y_audit(host.inspect_rt(), &options, &key, frame, idle));
     }
 
     pub(super) fn dispatch_find(
@@ -171,7 +172,7 @@ impl InspectBridge {
             send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
             return;
         };
-        reply.send_ok(eval_find(host.app.rt(), &query, &key, host.presented_frame()));
+        reply.send_ok(eval_find(host.inspect_rt(), &query, &key, host.inspect_presented_frame()));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -190,12 +191,12 @@ impl InspectBridge {
             send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
             return;
         };
-        let before_frame = host.presented_frame();
-        host.inspect.resize_from = None;
-        host.request_live_inspect_resize((width, height), false);
-        let (width, height) = host.app.rt().window_viewport();
+        let before_frame = host.inspect_presented_frame();
+        host.inspect_state_mut().resize_from = None;
+        request_live_inspect_resize(host, (width, height), false);
+        let (width, height) = host.inspect_rt().window_viewport();
         request_inspect_host_redraw(host);
-        if await_frame && (host.shown_win().is_some() || host.can_offscreen_render()) {
+        if await_frame && (host.inspect_is_shown() || host.inspect_can_offscreen_render()) {
             let fallback = self.fallback_instant_for(host, now);
             self.push_wait_with_fallback(
                 key,
@@ -225,10 +226,10 @@ impl InspectBridge {
             send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
             return;
         };
-        let before_frame = host.presented_frame();
-        patch.apply_appearance_patch_to_runtime(host, |h| h.app.rt_mut(), Host::set_color_scheme);
+        let before_frame = host.inspect_presented_frame();
+        patch.apply_appearance_patch_to_runtime(host, |h| h.inspect_rt_mut(), InspectHost::inspect_set_color_scheme);
         request_inspect_host_redraw(host);
-        if await_frame && (host.shown_win().is_some() || host.can_offscreen_render()) {
+        if await_frame && (host.inspect_is_shown() || host.inspect_can_offscreen_render()) {
             let fallback = self.fallback_instant_for(host, now);
             self.push_wait_with_fallback(
                 key,
@@ -240,7 +241,7 @@ impl InspectBridge {
                 reply,
             );
         } else {
-            reply.send_window_appearance_immediate(before_frame, &key, host.app.rt().env.system_dark);
+            reply.send_window_appearance_immediate(before_frame, &key, host.inspect_rt().env.system_dark);
         }
     }
 
@@ -256,7 +257,7 @@ impl InspectBridge {
             send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
             return;
         };
-        if (host.inspect.background_lock || self.background_locked) && !confirm {
+        if (host.inspect_state().background_lock || self.background_locked) && !confirm {
             reply.send_err(
                 ERR_GUARD_REQUIRED,
                 "window.foreground requires {\"confirm\": true} to release background activation lock",
@@ -265,21 +266,18 @@ impl InspectBridge {
             return;
         }
         #[cfg(target_os = "macos")]
-        let released_background_lock = self.background_locked || host.inspect.background_lock;
+        let released_background_lock = self.background_locked || host.inspect_state().background_lock;
         self.background_locked = false;
-        host.inspect.background_lock = false;
+        host.inspect_state_mut().background_lock = false;
         #[cfg(target_os = "macos")]
         if released_background_lock {
             crate::native_menu::register_native_menu();
             crate::platform::macos::set_dock_icon(true);
         }
-        if let Some(w) = &mut host.win {
-            w.show(true);
-        }
-        host.focus(event_loop);
+        host.inspect_show_and_focus(event_loop);
         reply.send_ok(json!({
             "window": key,
-            "frame": host.presented_frame(),
+            "frame": host.inspect_presented_frame(),
             "foreground": true,
             "backgroundLocked": false,
         }));
@@ -308,7 +306,7 @@ impl InspectBridge {
             );
             return;
         };
-        if host.shown_win().is_none() && !host.can_offscreen_render() {
+        if !host.inspect_is_shown() && !host.inspect_can_offscreen_render() {
             reply.send_err(
                 ERR_WINDOW,
                 format!("window {key:?} is not currently shown"),
@@ -348,8 +346,8 @@ impl InspectBridge {
             return;
         }
         for slot in hosts.iter_mut().flatten() {
-            if let Some(host) = slot.as_inspect_host() && !host.life.finished() {
-                host.quit_from(event_loop, crate::quit::After::Exit);
+            if let Some(host) = slot.as_inspect_host() && !host.inspect_is_finished() {
+                host.inspect_quit_exit(event_loop);
                 return;
             }
         }
@@ -436,14 +434,14 @@ impl InspectBridge {
                         {
                             let old_key = batch.cur_window.clone();
                             if leave_window_on_inspect_switch(
-                                host_mut_at(hosts, cur_idx).app.rt_mut(),
+                                host_mut_at(hosts, cur_idx).inspect_rt_mut(),
                                 &old_key,
                                 &mut batch.active_drag_out,
                             ) {
                                 mark_touched(&mut touched, cur_idx);
                             }
                         }
-                        batch.cur_window = host_ref_at(hosts, next_idx).native_handle.key().to_owned();
+                        batch.cur_window = host_ref_at(hosts, next_idx).inspect_key().to_owned();
                         continue;
                     }
                     _ => {}
@@ -456,7 +454,7 @@ impl InspectBridge {
                     ));
                     break;
                 };
-                if host_ref_at(hosts, cur_idx).options.is_inspect_input_denied() {
+                if host_ref_at(hosts, cur_idx).inspect_input_denied() {
                     failed = Some((
                         ERR_INPUT_DENIED,
                         format!("window {:?} denies synthetic inspector input", batch.cur_window),
@@ -469,7 +467,7 @@ impl InspectBridge {
                     batch.dispatched += 1;
                     continue;
                 }
-                if let Err(msg) = host_mut_at(hosts, cur_idx).dispatch_inspect_event(
+                if let Err(msg) = dispatch_host_inspect_event(host_mut_at(hosts, cur_idx),
                     idx,
                     ev,
                     &mut batch.active_drag_out,
@@ -483,7 +481,7 @@ impl InspectBridge {
             }
 
             for &idx in &touched {
-                let key = host_ref_at(hosts, idx).native_handle.key();
+                let key = host_ref_at(hosts, idx).inspect_key();
                 if !batch.touched_keys.iter().any(|k| k == key) {
                     batch.touched_keys.push(key.to_owned());
                 }
@@ -507,8 +505,8 @@ impl InspectBridge {
                 };
                 request_inspect_redraws(hosts, &touched, Some(final_idx), false);
                 let final_h = host_ref_at(hosts, final_idx);
-                let final_frame = final_h.presented_frame();
-                if batch.await_frame && (final_h.shown_win().is_some() || final_h.can_offscreen_render()) {
+                let final_frame = final_h.inspect_presented_frame();
+                if batch.await_frame && (final_h.inspect_is_shown() || final_h.inspect_can_offscreen_render()) {
                     let remaining = batch
                         .deadline
                         .map(|d| d.saturating_duration_since(now))
@@ -557,20 +555,20 @@ impl InspectBridge {
                 rec.recorder.stop_detached();
                 continue;
             };
-            if !host.can_offscreen_render() && host.win.is_none() {
+            if !host.inspect_can_offscreen_render() && !host.inspect_has_win() {
                 rec.capture_in_flight.store(false, Ordering::Release);
                 rec.recorder.repeat_last_frame();
                 continue;
             }
-            if !rec.recorder.enqueue_srgb_capture(host.app.rt_mut(), &rec.capture_in_flight) {
+            if !rec.recorder.enqueue_srgb_capture(host.inspect_rt_mut(), &rec.capture_in_flight) {
                 continue;
             }
-            if host.is_occluded_for_inspect() && host.can_offscreen_render() {
-                if !render_inspect_offscreen_frame(host, &mut self.offscreen, now) {
+            if host.inspect_is_occluded() && host.inspect_can_offscreen_render() {
+                if !host.inspect_render_offscreen(&mut self.offscreen, now) {
                     rec.capture_in_flight.store(false, Ordering::Release);
                     rec.recorder.repeat_last_frame();
                 }
-            } else if host.win.is_some() {
+            } else if host.inspect_has_win() {
                 request_inspect_host_redraw(host);
                 arm_snap_fallback_in(&mut self.snap_fallbacks, &rec.recorder.window, now);
             } else {
@@ -588,11 +586,11 @@ impl InspectBridge {
         self.offscreen.retain_keys(&available_host_keys(hosts));
         for (key, due) in std::mem::take(&mut self.snap_fallbacks) {
             let Some(host) = find_host_by_key_mut(hosts, &key) else { continue };
-            if !host.app.rt().has_pending_frame_captures() {
+            if !host.inspect_rt().has_pending_frame_captures() {
                 continue;
             }
-            if now >= due && host.can_offscreen_render() {
-                let _rendered = render_inspect_offscreen_frame(host, &mut self.offscreen, now);
+            if now >= due && host.inspect_can_offscreen_render() {
+                let _rendered = host.inspect_render_offscreen(&mut self.offscreen, now);
             } else {
                 self.snap_fallbacks.push((key, due));
             }
@@ -603,10 +601,10 @@ impl InspectBridge {
         arm_snap_fallback_in(&mut self.snap_fallbacks, key, now);
     }
 
-    pub(super) fn fallback_instant_for(&self, host: &Host, now: Instant) -> Option<Instant> {
+    pub(super) fn fallback_instant_for(&self, host: &InspectHost, now: Instant) -> Option<Instant> {
         super::hosts::fallback_instant_for_state(
-            host.can_offscreen_render(),
-            host.is_occluded_for_inspect(),
+            host.inspect_can_offscreen_render(),
+            host.inspect_is_occluded(),
             now,
         )
     }
@@ -629,7 +627,7 @@ fn finish_paced_drag(
         let rt_host = drag.hovered_window().and_then(|k| find_host_index_by_key(hosts, k));
         match rt_host {
             Some(h_idx) => drag.finish_without_drop(
-                Some(host_mut_at(hosts, h_idx).app.rt_mut()),
+                Some(host_mut_at(hosts, h_idx).inspect_rt_mut()),
                 crate::DragOutcome::Cancelled,
             ),
             None => drag.finish_without_drop(None, crate::DragOutcome::Cancelled),

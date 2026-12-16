@@ -211,6 +211,40 @@ fn time_init(f: &mut dyn FnMut()) {
     perf_warn::launch::init(f);
 }
 
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+fn connect_hot_session(core: &mut crate::runtime::RuntimeCore, wake: crate::runtime::Waker) {
+    core.frame.set_hot(crate::hot::Session::connect(wake));
+}
+
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    any(
+        feature = "tooling",
+        feature = "devtools",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test,
+    ),
+))]
+impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::VirtualDesktop {
+    fn display_count(&self) -> usize {
+        self.displays.len()
+    }
+
+    fn display_at(&self, idx: usize) -> crate::overlay::headless::HeadlessDisplay {
+        let d = &self.displays[idx];
+        crate::overlay::headless::HeadlessDisplay { id: d.id, frame: d.frame, primary: d.primary }
+    }
+
+    fn primary_display_id(&self) -> u32 {
+        self.primary().id
+    }
+
+    fn pointer(&self) -> Option<(f64, f64)> {
+        self.pointer
+    }
+}
+
 /// Lazily populates [`crate::app::tooling_hooks`] on first use by `crate::app`.
 pub(crate) fn ensure_registered() {
     crate::app::tooling_hooks::register(crate::app::tooling_hooks::ToolingHooks {
@@ -251,157 +285,30 @@ pub(crate) fn ensure_registered() {
         run_headless_window_factory,
         #[cfg(debug_assertions)]
         time_init,
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            any(feature = "tooling", feature = "devtools", test),
+        ))]
+        flush_interaction: interaction::flush,
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        hot_enabled: crate::hot::enabled,
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        connect_hot_session,
+        #[cfg(any(feature = "devtools", test))]
+        playground_offered_by_env: crate::playground::offered_by_env,
     });
 }
 
-#[cfg(all(
-    debug_assertions,
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-))]
-fn perf_warn_timed(name: &'static str, f: &mut dyn FnMut()) {
-    perf_warn::timed(name, f);
-}
-
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test),
-))]
-fn start_inspect_bridge(
-    path: &std::path::Path,
-    wake: crate::runtime::Waker,
-    default_window: Option<String>,
-    background_locked: bool,
-) -> Result<crate::window::tooling_hooks::InspectBridge, String> {
-    let server = inspect_socket::transport::InspectServer::bind(path, dev_tooling_enabled(), wake)?;
-    Ok(crate::window::tooling_hooks::InspectBridge::new(
-        server,
-        default_window,
-        background_locked,
-    ))
-}
-
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test),
-))]
-impl crate::window::tooling_hooks::TraceRecorder for Trace {
-    fn frame_timed(
-        &mut self,
-        rt: &mut crate::runtime::RuntimeCore,
-        t_ms: f64,
-        cpu_ms: f64,
-        timing: crate::window::tooling_hooks::TraceFrameTiming,
-    ) {
-        self.frame_timed_core(
-            rt,
-            t_ms,
-            cpu_ms,
-            FrameTiming {
-                target_ms: timing.target_ms,
-                drawable: timing.drawable,
-                continuous: timing.continuous,
-                hz: timing.hz,
-            },
-        );
-    }
-
-    fn settle_presents(&mut self, wait: std::time::Duration) {
-        Trace::settle_presents(self, wait);
-    }
-}
-
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test),
-))]
-fn open_window_trace(
-    open: crate::window::tooling_hooks::TraceOpen<'_>,
-) -> crate::window::tooling_hooks::TraceHandle {
-    let mut trace = Trace::open_clock(open.path, open.size, open.fps, open.scale, "wall");
-    trace.all = open.all;
-    #[cfg(target_os = "macos")]
-    if let Some((source, start)) = open.present {
-        trace.record_presents(source, start);
-    }
-    trace.record_surface(open.surface, open.app_stats);
-    Box::new(trace)
-}
-
-/// Lazily populates [`crate::window::tooling_hooks`] on first use by desktop `crate::window`.
 #[cfg(all(
     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
     any(debug_assertions, feature = "tooling", feature = "hot", feature = "devtools", test),
 ))]
-pub(crate) fn ensure_window_hooks() {
-    crate::window::tooling_hooks::register(crate::window::tooling_hooks::WindowToolingHooks {
-        #[cfg(any(
-            feature = "tooling",
-            feature = "hot",
-            all(debug_assertions, feature = "devtools"),
-            test,
-        ))]
-        dev_tooling_enabled,
-        #[cfg(any(
-            feature = "tooling",
-            feature = "hot",
-            all(debug_assertions, feature = "json"),
-            test,
-        ))]
-        check_inspect_launch_support: || {
-            inspect_socket::check_launch_support(dev_tooling_enabled())
-        },
-        #[cfg(any(
-            feature = "tooling",
-            feature = "hot",
-            all(debug_assertions, feature = "json"),
-            test,
-        ))]
-        start_inspect_bridge,
-        #[cfg(debug_assertions)]
-        launch_run_starts: perf_warn::launch::run_starts,
-        #[cfg(debug_assertions)]
-        launch_first_frame: perf_warn::launch::first_frame,
-        #[cfg(debug_assertions)]
-        perf_warn_timed,
-        #[cfg(any(feature = "tooling", feature = "devtools", test))]
-        flush_interaction: interaction::flush,
-        #[cfg(any(
-            feature = "tooling",
-            feature = "hot",
-            all(debug_assertions, feature = "json"),
-            test,
-        ))]
-        open_trace: open_window_trace,
-        #[cfg(any(
-            feature = "tooling",
-            feature = "hot",
-            all(debug_assertions, feature = "json"),
-            test,
-        ))]
-        read_window_script: events::read_window_script,
-        #[cfg(any(
-            feature = "tooling",
-            feature = "hot",
-            all(debug_assertions, feature = "json"),
-            test,
-        ))]
-        script_point: events::script_point,
-        #[cfg(any(
-            feature = "tooling",
-            feature = "hot",
-            all(debug_assertions, feature = "json"),
-            test,
-        ))]
-        script_input_at: events::script_input_at,
-        #[cfg(any(
-            feature = "tooling",
-            feature = "hot",
-            all(debug_assertions, feature = "json"),
-            test,
-        ))]
-        headless_overlay_standalone: headless::headless_overlay_standalone,
-    });
-}
+pub(crate) mod window_hooks;
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    any(debug_assertions, feature = "tooling", feature = "hot", feature = "devtools", test),
+))]
+pub(crate) use window_hooks::ensure_window_hooks;
 
 #[cfg(test)]
 pub(crate) fn window_args(args: Option<Vec<String>>, process: impl FnOnce() -> Args) -> Args {
@@ -572,11 +479,6 @@ pub(crate) mod record;
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code, unused_imports))]
 pub(crate) mod virtual_desktop;
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))] #[path = "tooling/lean_stubs.rs"] mod lean_stubs;
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(any(feature = "tooling", feature = "devtools", test)),
-))]
-pub(crate) use lean_stubs::interaction;
 #[cfg(all(
     not(target_arch = "wasm32"),
     not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),

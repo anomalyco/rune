@@ -320,7 +320,7 @@ impl Host {
             attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true)
                 .unwrap_or_else(|e| crate::app::die(&e));
         }
-        if args.playground.is_some() && let Some(stage) = args.stage.take() && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
+        if args.playground.is_some() && let Some(stage) = args.stage.take() && let Some(window) = rt.hooks.playground.as_deref().map(|live| live.driver().window_size_for_stage(stage)) {
             args.size = Some(window);
             rt.set_viewport(window, 1.0);
         }
@@ -556,7 +556,7 @@ impl Host {
                 Some(key) => native_handle.key() == key,
                 None => window_script::claim_first(),
             };
-            let script = replays.then(|| super::tooling_hooks::read_window_script(&args).map(|events| window_script::WindowScript::new(events, crate::time::now()))).flatten();
+            let script = replays.then(|| window_script::open(&args, crate::time::now())).flatten();
             if replays { println!("rune-script-window {}", native_handle.key()); }
             script
         };

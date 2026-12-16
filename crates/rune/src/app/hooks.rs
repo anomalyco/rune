@@ -40,11 +40,11 @@ impl<S> TurnScope<S> {
     pub(crate) fn enter(self, state: &mut S, key: Option<&str>) {
         match self {
             #[cfg(feature = "hot")]
-            Self::Simple { enter, .. } => crate::hot::patched_or_original!("turn_scope::enter", enter, state),
+            Self::Simple { enter, .. } => crate::app::tooling_hooks::patched_or_original!("turn_scope::enter", enter, state),
             #[cfg(not(feature = "hot"))]
             Self::Simple { enter, .. } => enter(state),
             #[cfg(feature = "hot")]
-            Self::WithKey { enter, .. } => crate::hot::patched_or_original!("turn_scope::enter", enter, state, key),
+            Self::WithKey { enter, .. } => crate::app::tooling_hooks::patched_or_original!("turn_scope::enter", enter, state, key),
             #[cfg(not(feature = "hot"))]
             Self::WithKey { enter, .. } => enter(state, key),
         }
@@ -54,11 +54,11 @@ impl<S> TurnScope<S> {
     pub(crate) fn leave(self, state: &mut S, key: Option<&str>) {
         match self {
             #[cfg(feature = "hot")]
-            Self::Simple { leave, .. } => crate::hot::patched_or_original!("turn_scope::leave", leave, state),
+            Self::Simple { leave, .. } => crate::app::tooling_hooks::patched_or_original!("turn_scope::leave", leave, state),
             #[cfg(not(feature = "hot"))]
             Self::Simple { leave, .. } => leave(state),
             #[cfg(feature = "hot")]
-            Self::WithKey { leave, .. } => crate::hot::patched_or_original!("turn_scope::leave", leave, state, key),
+            Self::WithKey { leave, .. } => crate::app::tooling_hooks::patched_or_original!("turn_scope::leave", leave, state, key),
             #[cfg(not(feature = "hot"))]
             Self::WithKey { leave, .. } => leave(state, key),
         }

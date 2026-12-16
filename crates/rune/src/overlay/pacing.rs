@@ -158,8 +158,8 @@ impl OverlayCore {
         };
         // A live-edit patch re-runs the view like new data does, shown or hidden.
         #[cfg(feature = "hot")]
-        if crate::hot::enabled() && !app.rt().frame.has_hot() {
-            app.rt_mut().frame.set_hot(crate::hot::Session::connect(rerun()));
+        if crate::app::tooling_hooks::hot_enabled() && !app.rt().frame.has_hot() {
+            crate::app::tooling_hooks::connect_hot_session(app.rt_mut(), rerun());
         }
         app.run_setup(rerun());
         // Requests made before the loop existed.

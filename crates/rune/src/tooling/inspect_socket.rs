@@ -26,6 +26,11 @@ pub(crate) mod transport;
 pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test),
+))]
+pub(crate) mod desktop_host;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod mobile;

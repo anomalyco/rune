@@ -64,23 +64,13 @@ use crate::overlay::OverlayHost;
     test
 ))]
 use crate::runtime::{AppDriver, RuntimeCore, Waker};
-#[cfg(all(
-    target_os = "macos",
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "json"),
-        test
-    )
-))]
-use crate::time::Instant;
 #[cfg(any(
     feature = "tooling",
     feature = "hot",
     all(debug_assertions, feature = "json"),
     test
 ))]
-use crate::tooling::{Ev, Kind};
+use crate::time::Instant;
 
 #[cfg(any(
     feature = "tooling",
@@ -88,11 +78,111 @@ use crate::tooling::{Ev, Kind};
     all(debug_assertions, feature = "json"),
     test
 ))]
-pub(crate) use super::inspect::InspectBridge;
+pub(crate) use super::Host as InspectHost;
+#[cfg(test)]
+pub(crate) use super::inspect::{
+    CPU_MAX_SURFACE_DIM, test_apply_immediate_resize,
+    test_mark_surface_dirty_clears_quiet_and_touches,
+};
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "json"),
+    test
+))]
+pub(crate) use super::inspect::{OFFSCREEN_FALLBACK_DELAY, OffscreenFallbackCache};
 
 /// Matches `crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR` so lean builds without
 /// `tooling` or registered hooks reject `--inspect-socket` with the exact same diagnostic.
 const INSPECT_TOOLING_DISABLED_ERROR: &str = "--inspect-socket requires a debug build with the default rune/json feature or the rune/tooling feature (run with --features rune/tooling)";
+
+/// Type-erased event-loop bridge for desktop `--inspect-socket`, backed by
+/// `crate::tooling::inspect_socket::desktop_host::InspectBridge`.
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "json"),
+    test
+))]
+pub(crate) trait DesktopInspectBridge {
+    /// Earliest timeout, fallback, paced-input, or recording tick deadline so the event loop
+    /// sleeps via `WaitUntil` with zero polling.
+    fn next_deadline(&self) -> Option<Instant>;
+    /// Drains newly arrived socket requests and dispatches each on the UI thread.
+    fn drain_requests(
+        &mut self,
+        hosts: &mut [Option<Box<dyn super::super::AnyHost>>],
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        now: Instant,
+    );
+    /// Evaluates active paced batches, live recordings, offscreen fallbacks, and condition waits.
+    fn poll_waits(&mut self, hosts: &mut [Option<Box<dyn super::super::AnyHost>>], now: Instant);
+    /// Cancels pending frame captures across all live hosts before shutting down the inspector
+    /// server so parked capture callbacks release their writer handles before teardown.
+    fn shutdown_with_hosts(&mut self, hosts: &mut [Option<Box<dyn super::super::AnyHost>>]);
+}
+
+/// Heap-allocated handle to a live [`DesktopInspectBridge`], stored on [`crate::window::Windows`].
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "json"),
+    test
+))]
+pub(crate) type InspectBridge = Box<dyn DesktopInspectBridge>;
+
+/// How long a window may go without drawing its first frame before `--window-script` says it never
+/// started.
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "json"),
+    test
+))]
+pub(crate) const WINDOW_SCRIPT_NO_FRAME: Duration = Duration::from_secs(10);
+
+/// What one `--window-script` replay turn did: the lines it printed, and whether any input ran
+/// (so a frame is owed).
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "json"),
+    test
+))]
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct WindowScriptTurn {
+    pub lines: Vec<String>,
+    pub ran: bool,
+}
+
+/// Dyn-compatible runtime view lent to a [`WindowScriptSession`] while replaying due events.
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "json"),
+    test
+))]
+pub(crate) trait WindowScriptTarget {
+    fn rt(&self) -> &RuntimeCore;
+    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
+}
+
+/// Type-erased `--window-script` replay session, keeping parsed script `Ev`/`Kind` types inside
+/// `crate::tooling`.
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "json"),
+    test
+))]
+pub(crate) trait WindowScriptSession {
+    #[cfg_attr(test, allow(dead_code))]
+    fn start(&mut self, at: Instant);
+    #[cfg_attr(test, allow(dead_code))]
+    fn next_at(&self) -> Option<Instant>;
+    fn replay_due(&mut self, now: Instant, target: &mut dyn WindowScriptTarget)
+    -> WindowScriptTurn;
+}
 
 /// Per-frame timing metadata forwarded to a live [`TraceRecorder`].
 #[cfg(any(
@@ -155,24 +245,6 @@ pub(crate) trait TraceRecorder {
 ))]
 pub(crate) type TraceHandle = Box<dyn TraceRecorder>;
 
-#[cfg(any(
-    feature = "tooling",
-    feature = "hot",
-    all(debug_assertions, feature = "json"),
-    test
-))]
-pub(crate) type ScriptPointFn =
-    fn(&RuntimeCore, &Ev, (f32, f32), &mut Option<(f32, f32)>) -> Result<(f32, f32), String>;
-
-#[cfg(any(
-    feature = "tooling",
-    feature = "hot",
-    all(debug_assertions, feature = "json"),
-    test
-))]
-pub(crate) type ScriptInputAtFn =
-    fn(&mut RuntimeCore, &mut dyn AppDriver, &Kind, (f32, f32), Option<f64>) -> bool;
-
 /// Non-generic callbacks supplied by `crate::tooling` (or a future `rune-devtools` crate).
 #[cfg(any(
     debug_assertions,
@@ -233,23 +305,8 @@ pub(crate) struct WindowToolingHooks {
         all(debug_assertions, feature = "json"),
         test
     ))]
-    pub(crate) read_window_script: fn(&Args) -> Option<Vec<Ev>>,
-
-    #[cfg(any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "json"),
-        test
-    ))]
-    pub(crate) script_point: ScriptPointFn,
-
-    #[cfg(any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "json"),
-        test
-    ))]
-    pub(crate) script_input_at: ScriptInputAtFn,
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) open_window_script: fn(&Args, Instant) -> Option<Box<dyn WindowScriptSession>>,
 
     #[cfg(any(
         feature = "tooling",
@@ -278,7 +335,7 @@ static HOOKS: OnceLock<WindowToolingHooks> = OnceLock::new();
     test
 ))]
 pub(crate) fn register(hooks: WindowToolingHooks) {
-    HOOKS.set(hooks).ok();
+    HOOKS.get_or_init(|| hooks);
 }
 
 #[cfg(any(
@@ -420,45 +477,13 @@ pub(crate) fn open_trace(open: TraceOpen<'_>) -> Option<TraceHandle> {
     all(debug_assertions, feature = "json"),
     test
 ))]
+#[cfg_attr(test, allow(dead_code))]
 #[inline]
-pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
-    get().and_then(|hooks| (hooks.read_window_script)(args))
-}
-
-#[cfg(any(
-    feature = "tooling",
-    feature = "hot",
-    all(debug_assertions, feature = "json"),
-    test
-))]
-#[inline]
-pub(crate) fn script_point(
-    rt: &RuntimeCore,
-    event: &Ev,
-    last_down: (f32, f32),
-    drag_target: &mut Option<(f32, f32)>,
-) -> Result<(f32, f32), String> {
-    get().map_or_else(
-        || Err(WITHOUT_TOOLING.to_owned()),
-        |hooks| (hooks.script_point)(rt, event, last_down, drag_target),
-    )
-}
-
-#[cfg(any(
-    feature = "tooling",
-    feature = "hot",
-    all(debug_assertions, feature = "json"),
-    test
-))]
-#[inline]
-pub(crate) fn script_input_at(
-    core: &mut RuntimeCore,
-    app: &mut dyn AppDriver,
-    kind: &Kind,
-    at: (f32, f32),
-    t: Option<f64>,
-) -> bool {
-    get().is_some_and(|hooks| (hooks.script_input_at)(core, app, kind, at, t))
+pub(crate) fn open_window_script(
+    args: &Args,
+    created: Instant,
+) -> Option<Box<dyn WindowScriptSession>> {
+    get().and_then(|hooks| (hooks.open_window_script)(args, created))
 }
 
 #[cfg(any(

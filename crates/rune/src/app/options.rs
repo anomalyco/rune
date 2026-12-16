@@ -521,7 +521,7 @@ impl<S: 'static> App<S> {
     /// too, where it otherwise never appears, so snapshots and goldens don't change.
     #[cfg(any(feature = "devtools", test))]
     pub fn playground(mut self, playground: crate::Playground<S>) -> Self {
-        if playground.is_enabled() && crate::playground::offered_by_env() {
+        if playground.is_enabled() && super::tooling_hooks::playground_offered_by_env() {
             let item = crate::MenuItem::new("Playground", |_: &mut S, tx: &mut Tx| tx.toggle_playground())
                 .id("rune.playground")
                 .menu("View");
