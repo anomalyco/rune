@@ -599,20 +599,35 @@ fn limits_roundtrip_and_adapter_capabilities_parity() {
         raw_downlevel.flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
     );
 
+    use crate::types::{AstcBlock, AstcChannel};
     for format in [
         TextureFormat::Rgba8Unorm,
         TextureFormat::Bgra8Unorm,
         TextureFormat::Depth32Float,
         TextureFormat::R64Uint,
+        TextureFormat::Bc7RgbaUnorm,
+        TextureFormat::Etc2Rgb8Unorm,
+        TextureFormat::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
     ] {
+        let w = super::convert::to_wgpu_texture_format(format);
+        assert_eq!(super::convert::from_wgpu_texture_format(w), format);
         let got = adapter.get_texture_format_features(format);
-        let raw = wgpu::custom::AdapterInterface::get_texture_format_features(
-            &*adapter.0,
-            super::convert::to_wgpu_texture_format(format),
-        );
+        let raw = wgpu::custom::AdapterInterface::get_texture_format_features(&*adapter.0, w);
         assert_eq!(got.allowed_usages, super::convert::from_wgpu_texture_usages(raw.allowed_usages));
         assert_eq!(got.flags.bits(), raw.flags.bits());
     }
     let r64 = adapter.get_texture_format_features(TextureFormat::R64Uint);
     assert!(r64.allowed_usages.is_empty() && r64.flags.is_empty());
+
+    if let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default())) {
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let _invalid = device.create_buffer(&BufferDescriptor {
+            label: Some("empty-usage-probe"),
+            size: 4,
+            usage: BufferUsages::empty(),
+            mapped_at_creation: false,
+        });
+        let err = rune_core::task::block_on(scope.pop()).expect("empty buffer usage must report validation error");
+        assert!(format!("{err}").contains("empty-usage-probe"), "unexpected error: {err}");
+    }
 }

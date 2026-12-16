@@ -6,7 +6,8 @@
 #![cfg(all(
     target_vendor = "apple",
     feature = "metal-backend",
-    feature = "metal-wgsl-compiler"
+    feature = "metal-wgsl-compiler",
+    not(feature = "test-gpu-noop")
 ))]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

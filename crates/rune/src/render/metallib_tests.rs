@@ -260,18 +260,18 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "wgpu-metal-fallback"))]
 #[test]
 fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
     use super::super::{Gpu, OFFSCREEN_FORMAT, Renderer};
 
-    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
-    if crate::gpu::backend::native(&gpu.device) {
+    if crate::gpu::backend::native_instance(&Gpu::wgpu_instance()) {
         // Under direct Metal (`metal-backend`), `Gpu::wgpu_instance()` is Rune's native Metal
         // backend, which loads `uber_native.metallib` without `PASSTHROUGH_SHADERS`
         // (verified by `native_backend_loads_its_metallib_and_falls_back_cleanly`).
         return;
     }
+    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     assert!(
         gpu.device.features().contains(rune_gpu::Features::PASSTHROUGH_SHADERS),
         "Metal device must enable PASSTHROUGH_SHADERS"

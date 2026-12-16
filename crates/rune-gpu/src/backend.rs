@@ -282,7 +282,7 @@ static MISSING: std::sync::Mutex<crate::Features> = std::sync::Mutex::new(crate:
 
 /// Requested features absent from `native`, ignoring experimental bits unless opted in.
 #[cfg_attr(
-    not(any(test, all(wgpu_backend, target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))),
+    not(any(test, all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback"))),
     allow(dead_code)
 )]
 fn missing_for_native(
@@ -298,13 +298,17 @@ fn missing_for_native(
 /// asked for it, and it lacks one of `wanted`'s effective (experimental-filtered) features.
 /// Says so once.
 #[cfg_attr(
-    not(all(wgpu_backend, target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback")),
+    not(all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback")),
     allow(unused_variables)
 )]
 pub fn wgpu_for(wanted: crate::Features) -> bool {
-    #[cfg(all(wgpu_backend, target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+    #[cfg(all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback"))]
     {
-        let missing = missing_for_native(wanted, crate::metal::FEATURES, crate::experimental::current());
+        #[cfg(feature = "metal-backend")]
+        let native_features = crate::metal::FEATURES;
+        #[cfg(not(feature = "metal-backend"))]
+        let native_features = crate::Features::empty();
+        let missing = missing_for_native(wanted, native_features, crate::experimental::current());
         if !missing.is_empty() && DEFAULT == GpuBackend::Metal && defaulted(env().as_deref(), chosen()) {
             *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -478,7 +482,7 @@ fn report_metal_os_unsupported() {
 }
 
 #[cfg_attr(
-    not(any(test, all(wgpu_backend, target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))),
+    not(any(test, all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback"))),
     allow(dead_code)
 )]
 #[cold]
