@@ -209,7 +209,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.active_clock
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn monitor(&self) -> MonitorKey {
         self.monitor

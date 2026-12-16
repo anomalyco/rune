@@ -212,8 +212,11 @@ impl Host {
         }
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    pub(super) fn on_moved(&mut self, event_loop: &ActiveEventLoop) {
+    pub(super) fn on_moved(
+        &mut self,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] event_loop: &ActiveEventLoop,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] display_changed: bool,
+    ) {
         #[cfg(target_os = "macos")]
         let pending_latency = self.stage_display_frame_latency();
         #[cfg(target_os = "macos")]
@@ -291,7 +294,9 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         {
-            self.sync_subpixel_order();
+            if display_changed || scale_changed {
+                self.sync_subpixel_order();
+            }
             if self.sync_windows_input_pane_inset()
                 && let Some(l) = self.win.as_ref()
             {

@@ -107,6 +107,20 @@ impl DisplayHzEntry {
             }
         }
     }
+
+    /// Returns `true` when this entry already sampled `monitor_id` at `scale_bits`, without
+    /// enforcing [`DISPLAY_HZ_TTL`] (TTL expiry refreshes lazily on the next [`DisplayHzEvent::Query`]).
+    #[cfg(any(target_os = "windows", test))]
+    pub(in crate::window) const fn matches_monitor(self, monitor_id: u64, scale_bits: u64) -> bool {
+        matches!(
+            self,
+            Self::Sampled {
+                monitor_id: Some(cached),
+                scale_bits: cached_scale,
+                ..
+            } if cached == monitor_id && cached_scale == scale_bits
+        )
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -258,6 +272,24 @@ impl Win {
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn take_cpu_present_failed_wake(&mut self) -> bool {
         self.native.mode.take_cpu_present_failed_wake()
+    }
+
+    /// Like [`Self::invalidate_display_hz`], returning `true` only when the window's active monitor
+    /// or DPI scale changed (or could not be verified). On Windows, a same-`HMONITOR`, same-scale
+    /// move or resize stays on the `MonitorFromWindow` fast path instead of resetting CPU pacing,
+    /// re-querying `current_monitor()`, and waking `compositor_pace.on_display_changed`.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn invalidate_display_hz_if_monitor_changed(&mut self) -> bool {
+        let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&self.window);
+        let scale_bits = self.window.scale_factor().to_bits();
+        if !monitor.is_unspecified()
+            && self.display_hz.get().matches_monitor(monitor.0 as u64, scale_bits)
+            && self.native.compositor_pace.monitor() == monitor
+        {
+            return false;
+        }
+        self.invalidate_display_hz();
+        true
     }
 
     /// Clears this window's cached monitor refresh rate so the next `display_hz` query re-samples
