@@ -988,4 +988,12 @@ fn non_finite_attributes_match_multi_face_families_dedup_buckets_and_keep_synthe
     }
     assert_eq!((buckets.len(), faces_out.len()), (1, 1));
     assert_eq!(buckets[0].1, Attributes::new(FontWidth::NORMAL, FontStyle::Oblique(None), FontWeight::NORMAL));
+
+    // register_fonts + unregister_font with out-of-range/NaN overrides leaves 0 stale faces.
+    let mut ucol = FontCollection::new();
+    for (w, st, wt) in [(999.0, -200.0, 9999.0), (f32::NAN, f32::NAN, f32::NAN), (1.0, 14.1, 400.0)] {
+        let (w, st, wt) = (FontWidth::from_ratio(w), FontStyle::Oblique(Some(st)), FontWeight::new(wt));
+        let ufid = ucol.register_fonts(blob.clone(), Some(FontInfoOverride { family_name: None, width: Some(w), style: Some(st), weight: Some(wt) }))[0].0;
+        assert!(ucol.unregister_font(ufid, w, st, wt) && ucol.family(ufid).unwrap().fonts().is_empty());
+    }
 }

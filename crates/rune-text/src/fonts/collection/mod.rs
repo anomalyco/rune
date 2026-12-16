@@ -90,6 +90,18 @@ pub struct FaceInfo {
 const _: () = assert!(std::mem::size_of::<FaceInfo>() == 64);
 
 impl FaceInfo {
+    fn encode_style(style: FontStyle) -> (u16, i16) {
+        match style {
+            FontStyle::Normal => (STYLE_NORMAL, 0),
+            FontStyle::Italic => (STYLE_ITALIC, 0),
+            FontStyle::Oblique(None) => (STYLE_OBLIQUE_DEFAULT, 0),
+            FontStyle::Oblique(Some(deg)) => {
+                let d = if deg.is_finite() { deg.clamp(-127.0, 127.0) } else { 14.0 };
+                (STYLE_OBLIQUE_ANGLE, (d * 256.0).round() as i16)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         blob: FontBlob,
@@ -102,15 +114,7 @@ impl FaceInfo {
         charmap_index: CharmapIndex,
         is_color: bool,
     ) -> Self {
-        let (style_bits, oblique_angle_q8) = match style {
-            FontStyle::Normal => (STYLE_NORMAL, 0),
-            FontStyle::Italic => (STYLE_ITALIC, 0),
-            FontStyle::Oblique(None) => (STYLE_OBLIQUE_DEFAULT, 0),
-            FontStyle::Oblique(Some(deg)) => {
-                let d = if deg.is_finite() { deg.clamp(-127.0, 127.0) } else { 14.0 };
-                (STYLE_OBLIQUE_ANGLE, (d * 256.0).round() as i16)
-            }
-        };
+        let (style_bits, oblique_angle_q8) = Self::encode_style(style);
         let mut flags = style_bits;
         if let Some(axis_slice) = axes.as_deref() {
             if !axis_slice.is_empty() {
@@ -321,19 +325,16 @@ impl CollectionData {
     }
 
     fn unregister_font(
-        &mut self,
-        id: FamilyId,
-        width: FontWidth,
-        style: FontStyle,
-        weight: FontWeight,
+        &mut self, id: FamilyId, width: FontWidth, style: FontStyle, weight: FontWeight,
     ) -> bool {
-        let Some(entry) = self.families.get_mut(id.0 as usize) else {
-            return false;
-        };
+        let Some(entry) = self.families.get_mut(id.0 as usize) else { return false; };
+        let width = matching::sanitize_width_ratio(width.ratio());
+        let style = FaceInfo::encode_style(style);
+        let weight = matching::sanitize_weight_value(weight.value());
         let mut removed_blobs: Vec<u64> = Vec::new();
         let before = entry.faces.len();
         entry.faces.retain(|f| {
-            let drop = f.width() == width && f.style() == style && f.weight() == weight;
+            let drop = f.width == width && (f.flags & STYLE_MASK, f.oblique_angle_q8) == style && f.weight == weight;
             if drop {
                 removed_blobs.push(f.blob().id());
             }
