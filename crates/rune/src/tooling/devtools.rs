@@ -105,8 +105,7 @@ pub(crate) mod playground {
     pub(crate) enum Nav {}
     pub(crate) enum Region {}
 
-    #[derive(Clone, Debug)]
-    pub(crate) enum Request {}
+    pub(crate) use rune_el::playground::Request;
 
     pub(crate) type Attach<S> = fn(
         &mut crate::Runtime<S>,

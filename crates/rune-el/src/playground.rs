@@ -1,6 +1,5 @@
-#[cfg(any(feature = "devtools", test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 mod inner {
-    use crate::Tx;
 
 /// What a handler asks of the playground (`Tx::open_playground`, its keys and its controls),
 /// applied at the start of the next commit, before the view runs against the new stage.
@@ -42,8 +41,9 @@ impl Request {
         matches!(self, Request::Open(_) | Request::OpenAt(..) | Request::Close | Request::Toggle | Request::Select(_) | Request::Replay | Request::Variant(_))
     }
 }
-
-impl Tx {
+}
+#[cfg(any(feature = "devtools", test))]
+impl crate::Tx {
     /// Show [`App::playground`](crate::App::playground) in this window. Without one, or in a
     /// run that doesn't show it (a release build, `RUNE_PLAYGROUND=0`, a headless render
     /// without `--playground`), nothing happens.
@@ -66,8 +66,8 @@ impl Tx {
         self.cold_mut().playground.push(Request::Toggle);
     }
 }
-
-impl Tx {
+#[cfg(any(feature = "devtools", test))]
+impl crate::Tx {
     /// Shows [`App::playground`](crate::App::playground) on `story` (its `"Group/Name"` path,
     /// its name, or its path's [`slug`]), on `variant` (by number from 1, or by name) if given,
     /// as `--playground NAME --variant V` does. From `App::on_open_url` a link opens straight
@@ -93,11 +93,10 @@ impl Tx {
         self.cold_mut().playground.push(if key == 'r' { Request::Replay } else { Request::Trigger(key) });
     }
 }
-}
-#[cfg(any(feature = "devtools", test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[doc(hidden)] pub use inner::Request;
 
-#[cfg(not(any(feature = "devtools", test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[derive(Clone, Debug)]
 #[doc(hidden)] pub struct Request(pub std::convert::Infallible);
 
@@ -106,3 +105,5 @@ impl crate::Tx {
     #[doc(hidden)] #[inline(always)] pub fn close_playground(&mut self) {}
     #[doc(hidden)] #[inline(always)] pub fn toggle_playground(&mut self) {}
 }
+
+#[cfg(test)] #[path = "playground_tests.rs"] mod tests;
