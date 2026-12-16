@@ -77,6 +77,7 @@ bitflags! {
 pub(crate) struct MouseProperties {
     pub(crate) selected_cursor: SelectedCursor,
     pub(crate) capture_count: u32,
+    pub(crate) pressed_buttons: u8,
     cursor_flags: CursorFlags,
     pub(crate) last_position: Option<PhysicalPosition<f64>>,
 }
@@ -217,6 +218,7 @@ impl WindowState {
             mouse: MouseProperties {
                 selected_cursor: SelectedCursor::default(),
                 capture_count: 0,
+                pressed_buttons: 0,
                 cursor_flags: CursorFlags::empty(),
                 last_position: None,
             },

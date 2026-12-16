@@ -195,8 +195,11 @@ impl RuntimeCore {
             }
         } else if !focused {
             // Already logically unfocused, but unfocused pointer/wheel/physical/IME traffic may
-            // have left stale held modifiers, keys, or composition: clear them without re-firing
-            // `App::on_focus(false)` or `Action::WindowFocus(false)`.
+            // have left stale held pointers, modifiers, keys, or composition: clear them without
+            // re-firing `App::on_focus(false)` or `Action::WindowFocus(false)`.
+            if self.has_active_pointer_interaction() || self.any_button_down() {
+                self.cancel_pointer();
+            }
             if self.has_unfocused_keys_to_clear() {
                 self.kbd.held = physical_dispatch::Activation::Up;
             }

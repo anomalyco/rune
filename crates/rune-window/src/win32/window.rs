@@ -34,9 +34,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     FlashWindowEx, GWLP_HINSTANCE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu,
     GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindowVisible,
-    LoadCursorW, MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PostMessageW,
-    RegisterClassExW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetCursorPos,
+    MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PostMessageW, RegisterClassExW,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos,
     SetForegroundWindow, SetMenuDefaultItem, SetWindowDisplayAffinity, SetWindowPos,
     SetWindowTextW, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WNDCLASSEXW,
@@ -55,6 +55,7 @@ use crate::window::{
     WindowButtons, WindowId, WindowLevel,
 };
 
+use super::cursor::set_window_cursor;
 use super::dark_mode::try_theme;
 use super::dpi::{dpi_to_scale_factor, enable_non_client_dpi_scaling, hwnd_dpi};
 use super::event_loop::{DESTROY_MSG_ID, EventLoopThreadExecutor, Win32ActiveLoop};
@@ -62,7 +63,7 @@ use super::fullscreen::{
     apply_fullscreen_transition, restore_exclusive_display_mode, set_skip_taskbar,
 };
 use super::hooks::{WindowHooks, register_live_window};
-use super::icon::{IconType, SelectedCursor, WinIcon, create_custom_cursor, unset_for_window};
+use super::icon::{IconType, WinIcon, unset_for_window};
 use super::ime::ImeContext;
 use super::keyboard::KeyEventBuilder;
 use super::monitor::{available_monitors, current_monitor, primary_monitor};
@@ -70,7 +71,7 @@ use super::state::{CursorFlags, MouseProperties, WindowAtomics, WindowFlags, Win
 use super::wndproc::{WindowData, public_window_callback};
 use super::{
     SendHwnd, WindowArea, decode_wide, encode_wide, get_instance_handle, get_window_long,
-    hwnd_to_window_id, is_maximized, is_minimized, to_windows_cursor,
+    hwnd_to_window_id, is_maximized, is_minimized,
 };
 
 /// Live Win32 top-level or owned window.
@@ -495,36 +496,7 @@ impl WindowBackend for Win32Window {
         crate::win32::ignore(unsafe { SetWindowDisplayAffinity(self.hwnd(), aff) });
     }
     fn set_cursor(&self, cursor: Cursor) {
-        match cursor {
-            Cursor::Icon(icon) => {
-                let retired = {
-                    let mut state = self.window_state_lock();
-                    mem::replace(&mut state.mouse.selected_cursor, SelectedCursor::Named(icon))
-                };
-                drop(retired);
-                self.thread_executor.execute_in_thread(move || {
-                    // SAFETY: loads and applies stock cursor on the UI thread.
-                    unsafe {
-                        let hc = LoadCursorW(ptr::null_mut(), to_windows_cursor(icon));
-                        if !hc.is_null() { let _ = SetCursor(hc); }
-                    }
-                });
-            }
-            Cursor::Custom(custom) => match create_custom_cursor(custom.source()) {
-                Ok(raii) => {
-                    let retired = {
-                        let mut state = self.window_state_lock();
-                        mem::replace(&mut state.mouse.selected_cursor, SelectedCursor::Custom(Arc::clone(&raii)))
-                    };
-                    drop(retired);
-                    self.thread_executor.execute_in_thread(move || {
-                        // SAFETY: applies owned custom cursor handle on the UI thread.
-                        let _ = unsafe { SetCursor(raii.as_raw_handle()) };
-                    });
-                }
-                Err(err) => crate::diag_log!(warn, "failed to create Win32 custom cursor: {err}"),
-            },
-        }
+        set_window_cursor(self.window, &self.window_state, &self.destroyed, &self.thread_executor, cursor);
     }
     fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
         let pos = position.to_physical::<i32>(self.scale_factor());

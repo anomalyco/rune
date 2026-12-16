@@ -18,6 +18,9 @@ mod geometry_tests;
 #[path = "ime_tests.rs"]
 mod ime_tests;
 mod pointer;
+#[cfg(test)]
+#[path = "pointer_tests.rs"]
+mod pointer_tests;
 
 /// Whether `handle_window_event` defers `note_input_now`, `timer_frame.no_longer_quiet`, and
 /// `loop_frame.touched` until the event's handler confirms a redraw is needed.

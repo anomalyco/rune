@@ -7,6 +7,31 @@ use super::*;
 use super::cursor_moved_physical_core;
 use drag::begin_host_drag_out;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CursorMoveStep {
+    ApplyCursor,
+    NoteInput,
+    RequestRedraw,
+}
+
+/// Orders post-`CursorMoved` host updates: apply the OS cursor unconditionally so deferred frames
+/// cannot leave it stale, notify input pacing before `request_redraw` so `FrameCap` lifts ambient
+/// or unfocused caps first, then request the redraw.
+#[inline]
+pub(super) fn for_each_cursor_move_step(
+    redraw: bool,
+    has_input_time: bool,
+    mut run: impl FnMut(CursorMoveStep),
+) {
+    run(CursorMoveStep::ApplyCursor);
+    if redraw {
+        if has_input_time {
+            run(CursorMoveStep::NoteInput);
+        }
+        run(CursorMoveStep::RequestRedraw);
+    }
+}
+
 #[inline]
 fn drain_wayland_serial(wayland: bool, window: &Window) {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -125,15 +150,25 @@ impl Host {
         if let Some(start) = drag_out {
             begin_host_drag_out(self.gpu.as_ref(), l, app.rt(), &self.native_handle, scale, start);
         }
-        if redraw {
-            l.request_redraw();
-            let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
-        } else {
-            l.apply_cursor_core(app.rt(), l.window.has_focus());
-        }
-        if redraw && crate::input::time::current().is_some() {
-            self.note_input_now();
-        }
+        let has_input_time = crate::input::time::current().is_some();
+        for_each_cursor_move_step(redraw, has_input_time, |step| match step {
+            CursorMoveStep::ApplyCursor => {
+                if let Some(l) = self.win.as_mut() {
+                    let focused = l.window.has_focus();
+                    l.apply_cursor_core(self.app.rt(), focused);
+                }
+            }
+            CursorMoveStep::NoteInput => self.note_input_now(),
+            CursorMoveStep::RequestRedraw => {
+                if let Some(l) = &self.win {
+                    l.request_redraw();
+                }
+                let _ = crate::window::frame_hold::step(
+                    &mut self.frame_hold,
+                    crate::window::FrameHoldEvent::Reset,
+                );
+            }
+        });
     }
 
     pub(super) fn on_cursor_left(&mut self) {
@@ -142,6 +177,8 @@ impl Host {
         drain_wayland_serial(self.wayland, &l.window);
         let app = &mut *self.app;
         app.rt_mut().pointer_leave();
+        let focused = l.window.has_focus();
+        l.apply_cursor_core(app.rt(), focused);
         l.request_redraw();
         let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
     }

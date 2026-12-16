@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod cursor;
 pub(crate) mod dark_mode;
 pub(crate) mod dll;
 pub(crate) mod dpi;
@@ -23,6 +24,8 @@ pub(crate) mod wndproc;
 
 #[cfg(test)]
 mod atomics_tests;
+#[cfg(test)]
+mod cursor_tests;
 #[cfg(test)]
 mod hooks_tests;
 #[cfg(test)]
