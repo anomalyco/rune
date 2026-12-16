@@ -22,6 +22,7 @@ members = [
     "crates/rune-paint",
     "crates/rune-present",
     "crates/rune-preview",
+    "crates/rune-rand",
     "crates/rune-render",
     "crates/rune-sha",
     "crates/rune-speech",
@@ -192,6 +193,7 @@ rune-perf = { path = "crates/rune-perf" }
 rune-present = { path = "crates/rune-present" }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-preview = { path = "crates/rune-preview" }
+rune-rand = { path = "crates/rune-rand" }
 rune-ref = { path = "crates/rune-ref" }
 rune-register = { path = "crates/rune-register" }
 rune-render = { path = "crates/rune-render", default-features = false }

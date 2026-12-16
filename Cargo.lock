@@ -2974,6 +2974,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-rand"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rune-ref"
 version = "0.0.1"
 dependencies = [
