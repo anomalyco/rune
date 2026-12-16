@@ -41,7 +41,9 @@ impl RuntimeCore {
     ///
     /// Rubber-band overscroll outside `[0.0, max]` or RTL horizontal panning fails closed to `Full`
     /// with exact telemetry so elastic edges and RTL mirrors never drift from CPU paint.
-    pub(in crate::runtime) fn route_touch_scroll_to_retained_pose(
+    #[cold]
+    #[inline(never)]
+    pub(super) fn route_touch_scroll_to_retained_pose_impl(
         &mut self,
         viewport_id: NodeId,
         before_offset: Option<(f64, f64)>,
@@ -92,7 +94,9 @@ impl RuntimeCore {
 
     /// Requests lazy GPU pose arming for an actively coasting touch fling on `viewport_id` so the
     /// post-lift `Full` frame re-arms `PresentBridge` for zero-rebuild `PoseOnly` fling frames.
-    pub(in crate::runtime) fn request_lazy_pose_arm_for_touch_coast(
+    #[cold]
+    #[inline(never)]
+    pub(super) fn request_lazy_pose_arm_for_touch_coast_impl(
         &mut self,
         viewport_id: NodeId,
     ) {
@@ -283,8 +287,10 @@ impl RuntimeCore {
     /// `false` (leaving `self.animating` and `anim_sources` unchanged) for zero-momentum settles,
     /// overscroll rebounds, unarmed layers, or independent presenter work so the caller promotes
     /// `frame_touch` to `Full` cleanly without spinning.
+    #[cold]
+    #[inline(never)]
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(crate) fn prepare_deferred_touch_coast_for_pose(&mut self) -> bool {
+    pub(super) fn prepare_deferred_touch_coast_for_pose_impl(&mut self) -> bool {
         self.paint.deferred_touch_coast_pan = None;
         let Some(TouchScroll::Coasting { id, .. }) = self.pointer.touch_scroll() else {
             return false;
@@ -351,8 +357,10 @@ impl RuntimeCore {
     /// settle, virtual-window check, painted-coverage exit, or generation/binding change),
     /// restores `ScrollState`, `self.clock`, `scroll_hold_wake`, and `PresentBridge` verbatim so
     /// the caller's same-frame `Full` fallback steps cleanly with zero double-advance.
+    #[cold]
+    #[inline(never)]
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(crate) fn step_retained_pose_only_with_coast(
+    pub(super) fn step_retained_pose_only_with_coast_impl(
         &mut self,
         dt_s: f64,
         target_size_px: [u32; 2],

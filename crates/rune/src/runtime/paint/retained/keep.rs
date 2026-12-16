@@ -98,7 +98,7 @@ pub(in crate::runtime::paint) struct RetainedKeepState {
 
 impl RetainedKeepState {
     /// Swaps current-frame retained keep metadata into `prev_*` at the start of a new paint.
-    pub(in crate::runtime::paint) fn swap(&mut self) {
+    #[cold] #[inline(never)] pub(super) fn swap_impl(&mut self) {
         use std::mem::swap;
         swap(&mut self.cur_slots, &mut self.prev_slots); self.cur_slots.clear();
         swap(&mut self.cur_hits, &mut self.prev_hits); self.cur_hits.clear();
@@ -112,7 +112,7 @@ impl RetainedKeepState {
 
     /// Clears current-frame retained keep buffers before a same-frame retry pass without touching
     /// `prev_*`.
-    pub(in crate::runtime::paint) fn clear_cur(&mut self) {
+    #[cold] #[inline(never)] pub(super) fn clear_cur_impl(&mut self) {
         self.cur_slots.clear(); self.cur_hits.clear(); self.cur_wheel.clear();
         self.cur_help.clear(); self.cur_overlay.clear(); self.cur_unpainted.clear();
         self.open_unpainted_start = 0;
@@ -122,8 +122,8 @@ impl RetainedKeepState {
 
     /// Clears captured descendant `El::drawn_rect_into` bindings at the start of a real paint pass,
     /// retaining allocated capacity for steady-state reuse.
-    #[inline]
-    pub(in crate::runtime::paint) fn clear_drawn_rects(&mut self) {
+    #[cold] #[inline(never)]
+    pub(super) fn clear_drawn_rects_impl(&mut self) {
         self.drawn_rect_groups.clear();
         self.drawn_rect_entries.clear();
     }
@@ -183,7 +183,7 @@ impl RetainedKeepState {
     /// Consumes the per-node unpainted coverage flag when `keep_painted` finishes a node.
     #[inline]
     pub(in crate::runtime::paint) fn take_node_unpainted(&mut self) -> bool {
-        std::mem::take(&mut self.node_unpainted)
+        rune_core::render_used::retained_layer_used() && std::mem::take(&mut self.node_unpainted)
     }
 
     /// Marks the start index in `cur_unpainted` for the newly activated eligible capture.
@@ -202,7 +202,7 @@ impl RetainedKeepState {
     /// Releases excess swap capacity on rest and periodic active trim (`1.5x` target on live
     /// `cur_*` buffers; on active trim, cleared `prev_*` twins track `1.5x` of live working set
     /// to avoid steady-state sawtooth reallocations, and drop to 0 on idle `rest` or when empty).
-    pub(in crate::runtime::paint) fn rest(&mut self, idle_rest: bool) {
+    #[cold] #[inline(never)] pub(super) fn rest_impl(&mut self, idle_rest: bool) {
         use super::super::keep::{shrink_tight_clear, shrink_tight_vec};
         let has_live = !self.cur_slots.is_empty();
         let cap = if idle_rest || !has_live { 0 } else { 32 };
@@ -230,8 +230,8 @@ impl RetainedKeepState {
     }
 
     /// Approximate Rust heap bytes held by retained keep metadata and raw hit swap buffers.
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_bytes(&self) -> usize {
+    #[cold] #[inline(never)]
+    pub(super) fn retained_bytes_impl(&self) -> usize {
         #[inline(always)]
         fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
         vb(&self.cur_slots) + vb(&self.prev_slots)
@@ -262,6 +262,7 @@ impl RetainedKeepState {
         live_slots: usize,
         live_hits: usize,
     ) {
+        rune_core::render_used::mark_retained_layer();
         let dummy_slot = RetainedKeepSlot {
             layer_id: RetainedLayerId(1), content_idx: 0, content_key: LayerContentKey::default(),
             cull_rect_px: [0.0; 4], budget_exceeded: false, hits_base: 0, hits_len: live_hits,
@@ -324,7 +325,7 @@ pub(in crate::runtime::paint) fn prev_paint_slices<'a>(
     let k = &paint.keep;
     let ex = &k.prev_rec_extras;
     let was_inst = was.inst(ex);
-    if was.capture_slot() == BASE_CAPTURE_SLOT {
+    if was.capture_slot() == BASE_CAPTURE_SLOT || !rune_core::render_used::retained_layer_used() { debug_assert_eq!(was.capture_slot(), BASE_CAPTURE_SLOT);
         return PrevPaintSlices {
             instances: &k.instances[range_of(was_inst)],
             marks: k.marks.get(range_of(was_inst)),
@@ -400,7 +401,7 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
     if found_marker || r.has_marker() {
         rt.paint.has_compositor_markers = true;
     }
-    if r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
+    if rune_core::render_used::retained_layer_used() && r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
         let slot = rt.paint.keep.retained.prev_slots[(r.capture_slot() - 1) as usize];
         if slot.unpainted_len > 0
             && let Some(&cur_i) = rt.tree.node_index.get(&r.id)
@@ -471,8 +472,8 @@ impl RuntimeCore {
     /// Keeps `rec.keep = false` on capture roots and inside fallback captures so capture open/close
     /// always runs, while permitting `PaintKeep` hits on descendants strictly inside an active
     /// eligible retained capture.
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_keep_open_state(
+    #[cold] #[inline(never)] #[cfg_attr(not(any(feature = "retained-paint", test)), allow(dead_code))]
+    pub(super) fn retained_keep_open_state_impl(
         &mut self,
         i: usize,
         keep: bool,
@@ -500,8 +501,8 @@ impl RuntimeCore {
     /// Capture root `owner` itself stays tagged `BASE_CAPTURE_SLOT` while its children carry
     /// `ACTIVE_CAPTURE_SLOT`; when `owner`'s own isolation layer folds onto a single child, pass
     /// `ACTIVE_CAPTURE_SLOT` so `unmark_after` and `unmark_dot_cycles_after` update that child.
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_unmark_owner_slot(&self, owner: usize) -> u8 {
+    #[cold] #[inline(never)] #[cfg_attr(not(any(feature = "retained-paint", test)), allow(dead_code))]
+    pub(super) fn retained_unmark_owner_slot_impl(&self, owner: usize) -> u8 {
         if let Some(cap) = self
             .paint
             .present
@@ -518,8 +519,8 @@ impl RuntimeCore {
 
     /// Returns `true` when `was_slot` matches the active capture context (both base stream, or both
     /// descendants of the same eligible retained layer with intact `PresentBridge::contents`).
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_keep_slot_matches(&self, was_slot: u8) -> bool {
+    #[cold] #[inline(never)] #[cfg_attr(not(any(feature = "retained-paint", test)), allow(dead_code))]
+    pub(super) fn retained_keep_slot_matches_impl(&self, was_slot: u8) -> bool {
         if was_slot == BASE_CAPTURE_SLOT {
             return !self.paint.is_capturing_retained();
         }
@@ -555,7 +556,7 @@ impl RuntimeCore {
     /// Verifies content key, slice bounds, instance budget headroom, `DotCycle` viewport wake
     /// safety, unseen nowrap-text bounds, and cull-window compatibility before copying retained
     /// descendant `r` spanning `span = (i, o, end)`.
-    pub(in crate::runtime::paint) fn retained_keep_can_copy(
+    #[cold] #[inline(never)] #[cfg_attr(not(any(feature = "retained-paint", test)), allow(dead_code))] pub(super) fn retained_keep_can_copy_impl(
         &self,
         r: PaintRec,
         span: (usize, usize, usize),

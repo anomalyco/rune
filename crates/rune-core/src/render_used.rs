@@ -20,6 +20,7 @@ static IMAGE: AtomicBool = AtomicBool::new(false);
 static IMAGE_UPLOAD: AtomicBool = AtomicBool::new(false);
 static ON_IMAGE_UPLOAD: OnceLock<fn()> = OnceLock::new();
 static BLOCK_IMAGE: AtomicBool = AtomicBool::new(false);
+static RETAINED_LAYER: AtomicBool = AtomicBool::new(false);
 static WGSL_COMPILER: AtomicBool = AtomicBool::new(false);
 
 /// Marks isolation-only offscreen layer hooks used (without shader-backed layer effects or
@@ -158,6 +159,21 @@ pub fn mark_block_image() {
 #[must_use]
 pub fn block_image_used() -> bool {
     BLOCK_IMAGE.load(Ordering::Relaxed)
+}
+
+/// Marks retained-layer presentation (`PresentBridge`), GPU pose-only renderer state
+/// (`PoseGpuState`), and `runtime::paint::retained` capture/pose subsystems used.
+#[inline(always)]
+pub fn mark_retained_layer() {
+    RETAINED_LAYER.store(true, Ordering::Release);
+}
+
+/// Whether any retained-layer, auto-pose virtual list, imperative presenter, or direct GPU pose
+/// producer has been marked used in this process.
+#[inline(always)]
+#[must_use]
+pub fn retained_layer_used() -> bool {
+    RETAINED_LAYER.load(Ordering::Acquire)
 }
 
 /// Marks the runtime WGSL compiler hook used.

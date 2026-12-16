@@ -58,7 +58,7 @@ impl super::Renderer {
             )?;
             (plan, bridge.base_stream_rev())
         };
-        self.stage_pose_op(
+        self.stage_pose_op_if_latched(
             device,
             super::pose::StagedPoseOp::ArmAndDraw {
                 plan,

@@ -36,6 +36,9 @@ impl PaintState {
         default_vp: [f32; 4],
         inst_len: usize,
     ) -> [f32; 4] {
+        if !rune_core::render_used::retained_layer_used() {
+            return default_vp;
+        }
         let Some(cap) = self
             .present
             .as_deref_mut()
@@ -64,6 +67,9 @@ impl PaintState {
         rect_px: [f32; 4],
         clip_px: [f32; 4],
     ) {
+        if !rune_core::render_used::retained_layer_used() {
+            return;
+        }
         let clipped = intersect(rect_px, clip_px);
         if !(clipped[2] > clipped[0] && clipped[3] > clipped[1]) {
             return;
@@ -227,6 +233,9 @@ impl RuntimeCore {
         node_index: usize,
         layers_len: usize,
     ) {
+        if !rune_core::render_used::retained_layer_used() {
+            return;
+        }
         if !self
             .paint
             .present

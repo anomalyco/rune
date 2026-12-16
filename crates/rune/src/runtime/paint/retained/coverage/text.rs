@@ -10,7 +10,9 @@ impl RuntimeCore {
     /// Verifies exact glyph-line and paragraph emission coverage for text node `leaf.i` inside an
     /// active scrollable retained capture, shrinking `proven_interval` strictly away from any
     /// omitted line bands, skipped off-window paragraphs, or unshaped waiting `Lazy` paragraphs.
-    pub(in crate::runtime::paint) fn record_captured_text_coverage(&mut self, leaf: &TextLeaf) {
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn record_captured_text_coverage_impl(&mut self, leaf: &TextLeaf) {
         let (present, keep) = (&mut self.paint.present, &mut self.paint.keep);
         let Some(cap) = present.as_deref_mut().and_then(|p| p.open_capture.as_mut()) else {
             return;

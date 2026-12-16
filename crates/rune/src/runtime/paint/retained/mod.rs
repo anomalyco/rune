@@ -6,7 +6,6 @@ use std::sync::Arc;
 use rune_paint::{Kind, NO_CLIP};
 
 use super::content::clip::trim_round_mask;
-use super::state::PaintState;
 use crate::present::{
     CapturedLayer, LayerTraits, OpenRetainedCapture, PresentBridge, PresentRect,
     RetainedLayerContent, RetainedTargetBinding, TargetId, instances_bytes_eq,
@@ -27,6 +26,7 @@ mod fallback;
 pub(in crate::runtime::paint) mod keep;
 #[cfg(test)]
 mod keep_tests;
+mod latch;
 mod passthrough;
 mod pose;
 #[cfg(test)]
@@ -72,129 +72,25 @@ pub(in crate::runtime::paint) struct RetainedOpenArgs {
     pub(in crate::runtime::paint) layer_depth: usize,
 }
 
-impl PaintState {
-    /// Returns `true` when the lazy independent presentation bridge has been allocated.
-    #[inline]
-    pub(crate) fn has_presenter(&self) -> bool {
-        self.present.is_some()
-    }
-
-    /// Returns `true` while any eligible retained layer (or manual patch session) is live.
-    #[inline]
-    pub(crate) fn has_active_retained_layers(&self) -> bool {
-        self.present
-            .as_deref()
-            .is_some_and(PresentBridge::has_active_layers)
-    }
-
-    /// Returns `true` while retained presentation is animating, dirty/uncomposited, mid-capture, or manually driven.
-    #[inline]
-    pub(crate) fn has_busy_retained_layers(&self) -> bool {
-        self.present
-            .as_deref()
-            .is_some_and(PresentBridge::has_busy_layers)
-    }
-
-    /// Returns `true` when the presenter bridge is manually driven outside `El::retained_layer`.
-    #[inline]
-    pub(in crate::runtime::paint) fn has_manual_retained_layers(&self) -> bool {
-        self.present
-            .as_deref()
-            .is_some_and(PresentBridge::is_manual_active)
-    }
-
-    /// Eligible retained layers already captured during the current `build()`.
-    #[inline]
-    pub(in crate::runtime::paint) fn eligible_retained_capture_count(&self) -> usize {
-        self.present
-            .as_deref()
-            .map_or(0, PresentBridge::eligible_capture_count)
-    }
-
-    /// Returns `true` while `build()` is currently painting inside an active retained capture.
-    #[inline]
-    pub(in crate::runtime::paint) fn is_capturing_retained(&self) -> bool {
-        self.present
-            .as_deref()
-            .and_then(|p| p.open_capture.as_ref())
-            .is_some_and(|c| c.children_active)
-    }
-
-    /// Returns `true` when a retained capture slot is open (including fixed-viewport roots before
-    /// child capture activates).
-    #[inline]
-    pub(in crate::runtime::paint) fn has_open_retained_capture(&self) -> bool {
-        self.present
-            .as_deref()
-            .is_some_and(|p| p.open_capture.is_some())
-    }
-
-    /// Expanded viewport cull rectangle in device pixels while capturing inside an active retained
-    /// layer (falling back to `outer_clip_px` once off-screen overscan crosses the instance cap).
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_capture_cull_px(&self) -> Option<[f32; 4]> {
-        self.present
-            .as_deref()
-            .and_then(|p| p.open_capture.as_ref())
-            .filter(|c| c.children_active)
-            .map(|c| {
-                if c.budget_exceeded {
-                    c.outer_clip_px
-                } else {
-                    c.cull_rect_px
-                }
-            })
-    }
-
-    /// Returns `true` when a retained capture drained instances inside an ancestor layer opened at
-    /// `layer_start` during this frame's `build()`.
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_drained_after(&self, layer_start: usize) -> bool {
-        self.present
-            .as_deref()
-            .is_some_and(|p| p.drained_after(layer_start))
-    }
-
-    /// Bitmask of glyph atlas pages sampled by live retained layer `Arc<Vec<Instance>>` buffers.
-    #[inline]
-    pub(in crate::runtime::paint) fn pinned_retained_glyph_pages(&self) -> u32 {
-        self.present
-            .as_deref()
-            .map_or(0, PresentBridge::pinned_glyph_pages)
-    }
-}
-
 impl RuntimeCore {
-    /// Presenter clock timestamp in seconds matching either the window's monotonic wall epoch or
-    /// the deterministic headless virtual clock.
-    #[inline]
-    pub(crate) fn present_clock_s(&self) -> f64 {
-        if self.wall_start.is_none() {
-            return self.clock;
-        }
-        self.paint
-            .present
-            .as_deref()
-            .map_or(self.clock, PresentBridge::wall_now_s)
-    }
-
-    /// Event timestamp in presenter seconds for pointer hit-testing against `PresentedFrame`.
-    #[inline]
-    pub(crate) fn present_event_time_s(&self) -> f64 {
-        if self.wall_start.is_none() {
-            return self.clock;
-        }
-        let Some(bridge) = self.paint.present.as_deref() else {
-            return self.clock;
-        };
-        if let Some(at) = crate::input::time::current() {
-            return bridge.secs_for_instant(at);
-        }
-        bridge.wall_now_s()
-    }
-
-    /// Lazily initializes `self.paint.present` on first opt-in retained layer or imperative call.
+    /// Lazily initializes `self.paint.present` on imperative presenter calls
+    /// (`Runtime::present_send_property`, `Runtime::present_apply_patch`), latching
+    /// `RETAINED_LAYER` so consumer paths in `rune` and `rune-render` stay active.
     pub(crate) fn ensure_present_bridge(&mut self, prefer_threaded: bool) -> &mut PresentBridge {
+        rune_core::render_used::mark_retained_layer();
+        self.ensure_present_bridge_inner(prefer_threaded)
+    }
+
+    /// Non-latching counterpart called only from `retained` paths already gated by
+    /// `rune_core::render_used::retained_layer_used()`.
+    pub(in crate::runtime::paint::retained) fn ensure_present_bridge_inner(
+        &mut self,
+        prefer_threaded: bool,
+    ) -> &mut PresentBridge {
+        debug_assert!(
+            rune_core::render_used::retained_layer_used(),
+            "ensure_present_bridge_inner called without mark_retained_layer()"
+        );
         let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let scale = self.env.scale;
         let virtual_clock = self.wall_start.is_none();
@@ -216,8 +112,9 @@ impl RuntimeCore {
 
     /// Restores the non-retained base instance, mark, and overlay-hit streams before
     /// `PaintKeep::keep_swap()` runs.
-    #[inline]
-    pub(in crate::runtime::paint) fn begin_retained_paint(&mut self) {
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn begin_retained_paint_impl(&mut self) {
         self.paint.keep.retained.clear_drawn_rects();
         self.record_retained_upload_prefix_baseline();
         self.sync_auto_pose_scrollport_for_paint();
@@ -246,7 +143,9 @@ impl RuntimeCore {
     /// inner node clips or drops scrolled-off rows / off-screen drawers at capture time.
     /// Ineligible subtrees still open in `early_fallback` mode so closing applies live translation,
     /// scroll offset, outer clip, and isolated opacity seamlessly.
-    pub(in crate::runtime::paint) fn maybe_open_retained_layer(
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn maybe_open_retained_layer_impl(
         &mut self,
         mut args: RetainedOpenArgs,
         baked: Option<BakedRetainedFallback>,
@@ -268,7 +167,7 @@ impl RuntimeCore {
                 .traits
                 .union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
             if let Some(reason) = traits.first_unsupported() {
-                let bridge = self.ensure_present_bridge(false);
+                let bridge = self.ensure_present_bridge_inner(false);
                 let duplicate_id = bridge.has_captured_id(spec.id);
                 let pose = bridge.fallback_pose_for(&spec);
                 bridge.frame_captures.push(CapturedLayer::Fallback {
@@ -433,7 +332,7 @@ impl RuntimeCore {
         self.paint.fast.retained_outer_fade = args.fade;
         self.paint.fast.retained_outer_fade_origin = args.fade_origin;
         let prefer_threaded = early_fallback.is_none() && spec.prefer_threaded;
-        let bridge = self.ensure_present_bridge(prefer_threaded);
+        let bridge = self.ensure_present_bridge_inner(prefer_threaded);
         bridge.open_fallback_baked = baked.map(|b| (i, b.gliding, b.scroll_delta, b.moving));
         bridge.open_capture = Some(OpenRetainedCapture {
             node_index: i,
@@ -470,72 +369,11 @@ impl RuntimeCore {
         });
     }
 
-    /// Closes an enclosing ancestor `Kind::Layer` without folding when a retained child drained
-    /// inside it; returns `true` if handled (leaving `folded = false`).
-    #[inline]
-    pub(in crate::runtime::paint) fn close_retained_ancestor_layer(
-        &mut self,
-        start: usize,
-    ) -> bool {
-        if !self.paint.retained_drained_after(start) {
-            return false;
-        }
-        self.instances.push(crate::render::Instance::end_layer());
-        if let Some(&mark) = self.marks.get(start) {
-            self.marks.push(mark);
-        }
-        true
-    }
-
-    /// Returns `true` when the currently open retained capture is rooted at `node_index`.
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_capture_is_node(&self, node_index: usize) -> bool {
-        self.paint
-            .present
-            .as_deref()
-            .and_then(|p| p.open_capture.as_ref())
-            .is_some_and(|c| c.node_index == node_index)
-    }
-
-    /// Returns `true` when closing layers to `to_parent` exits the currently open retained capture.
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_capture_exits(
-        &self,
-        to_parent: Option<Option<usize>>,
-    ) -> bool {
-        let Some(cap) = self
-            .paint
-            .present
-            .as_deref()
-            .and_then(|p| p.open_capture.as_ref())
-        else {
-            return false;
-        };
-        let Some(mut parent) = to_parent else {
-            return true;
-        };
-        while let Some(p) = parent {
-            if p == cap.node_index {
-                return false;
-            }
-            parent = self.tree.nodes[p].parent();
-        }
-        true
-    }
-
-    /// Layer stack depth recorded when the currently open retained capture began.
-    #[inline]
-    pub(in crate::runtime::paint) fn retained_capture_layer_depth(&self) -> usize {
-        self.paint
-            .present
-            .as_deref()
-            .and_then(|p| p.open_capture.as_ref())
-            .map_or(0, |c| c.layer_depth)
-    }
-
     /// Finalizes the open retained capture right after its own inner `Kind::Layer` scopes closed
     /// and right before any enclosing ancestor `Kind::Layer` closes.
-    pub(in crate::runtime::paint) fn close_open_retained_capture(&mut self) {
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn close_open_retained_capture_impl(&mut self) {
         let Some(cap) = self.paint.present.as_deref_mut().and_then(|p| p.open_capture.take()) else {
             return;
         };

@@ -33,14 +33,16 @@ pub(in crate::window) struct ActiveMetalPoseLease {
 impl crate::window::host::Host {
     #[inline]
     pub(in crate::window) fn has_active_metal_pose_lease(&self) -> bool {
-        self.metal_pose_lease
-            .as_ref()
-            .is_some_and(|l| !l.core.is_revoked())
+        rune_core::render_used::retained_layer_used()
+            && self
+                .metal_pose_lease
+                .as_ref()
+                .is_some_and(|l| !l.core.is_revoked())
     }
 
     #[inline]
     pub(in crate::window) fn has_metal_pose_lease_or_undrained(&self) -> bool {
-        self.metal_pose_lease.is_some()
+        rune_core::render_used::retained_layer_used() && self.metal_pose_lease.is_some()
     }
 
     #[inline]
@@ -65,6 +67,9 @@ impl crate::window::host::Host {
     #[inline]
     pub(in crate::window) fn host_in_flight_present_pending(&self) -> usize {
         let a = self.frame_presented.pending_len();
+        if !rune_core::render_used::retained_layer_used() {
+            return a;
+        }
         let b = self
             .app
             .rt()
@@ -82,6 +87,7 @@ impl crate::window::host::Host {
         }
     }
 
+    #[inline]
     #[cfg_attr(
         any(not(feature = "metal-backend"), feature = "test-gpu-noop"),
         allow(unused_variables)
@@ -97,6 +103,23 @@ impl crate::window::host::Host {
             false
         }
         #[cfg(all(feature = "metal-backend", not(feature = "test-gpu-noop")))]
+        {
+            if !rune_core::render_used::retained_layer_used() {
+                return false;
+            }
+            self.maybe_grant_metal_pose_lease_cold(corners, transactional, live_resize)
+        }
+    }
+
+    #[cfg(all(feature = "metal-backend", not(feature = "test-gpu-noop")))]
+    #[cold]
+    #[inline(never)]
+    fn maybe_grant_metal_pose_lease_cold(
+        &mut self,
+        corners: f32,
+        transactional: bool,
+        live_resize: bool,
+    ) -> bool {
         {
             if self.metal_pose_lease.is_some() {
                 return true;
@@ -280,7 +303,17 @@ impl crate::window::host::Host {
     /// Drains buffered lease records and emits `on_frame_encoded` strictly before
     /// `frame_presented.drain_with` delivers `on_frame_presented`. Returns `(worker_revoked,
     /// worker_settled)` for [`Self::finish_metal_pose_lease_drain`].
+    #[inline]
     pub(in crate::window) fn drain_metal_pose_lease_records(&mut self) -> (bool, bool) {
+        if !rune_core::render_used::retained_layer_used() {
+            return (false, false);
+        }
+        self.drain_metal_pose_lease_records_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_metal_pose_lease_records_cold(&mut self) -> (bool, bool) {
         let Some(core) = self.metal_pose_lease.as_ref().map(|l| Arc::clone(&l.core)) else {
             return (false, false);
         };
@@ -307,7 +340,20 @@ impl crate::window::host::Host {
 
     /// Replenishes worker permits after `frame_presented` drains, or revokes the lease when the
     /// worker settled, hit a surface/plan rejection, or `swap_generation` changed.
+    #[inline]
     pub(in crate::window) fn finish_metal_pose_lease_drain(
+        &mut self,
+        flags: (bool, bool),
+    ) {
+        if !rune_core::render_used::retained_layer_used() {
+            return;
+        }
+        self.finish_metal_pose_lease_drain_cold(flags);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_metal_pose_lease_drain_cold(
         &mut self,
         (worker_revoked, worker_settled): (bool, bool),
     ) {
@@ -335,6 +381,8 @@ impl crate::window::host::Host {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn revoke_inner(&mut self, emit_reports: bool) {
         let Some(lease) = self.metal_pose_lease.take() else {
             return;
@@ -369,12 +417,18 @@ impl crate::window::host::Host {
 
     /// Revokes the active lease, waits for any in-flight worker acquire/encode/present, drops
     /// leased GPU/surface handles, and emits any remaining buffered encoded records in order.
+    #[inline]
     pub(in crate::window) fn revoke_metal_pose_lease(&mut self) {
-        self.revoke_inner(true);
+        if rune_core::render_used::retained_layer_used() {
+            self.revoke_inner(true);
+        }
     }
 
     /// Like [`Self::revoke_metal_pose_lease`], skipping user callbacks during `Host::drop` / teardown.
+    #[inline]
     pub(in crate::window) fn revoke_metal_pose_lease_for_drop(&mut self) {
-        self.revoke_inner(false);
+        if rune_core::render_used::retained_layer_used() {
+            self.revoke_inner(false);
+        }
     }
 }

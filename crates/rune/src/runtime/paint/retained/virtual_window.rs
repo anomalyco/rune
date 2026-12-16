@@ -519,27 +519,9 @@ impl RuntimeCore {
     /// arm-time logical `f64` [`crate::present::ScrollThresholdBounds`] against current runtime
     /// generations, observer report states, virtual-list state, and candidate `f64` + snapped
     /// scroll offsets.
-    pub(in crate::runtime) fn verify_armed_virtual_window_live(
-        &self,
-        armed: &ArmedPoseLayer,
-        candidate_scroll: Option<(f64, f64)>,
-    ) -> Result<(), PoseRejectReason> {
-        self.verify_armed_virtual_window_live_inner(armed, candidate_scroll, false)
-    }
-
-    /// Like [`Self::verify_armed_virtual_window_live`], permitting a certified in-place
-    /// `on_visible_rows` slide within `mounted_row_bounds` so pre-pose routing and frame gating
-    /// admit row-boundary crossings that [`Self::step_retained_pose_only_with_driver`] will
-    /// deliver synchronously.
-    pub(in crate::runtime) fn verify_armed_virtual_window_live_for_slide(
-        &self,
-        armed: &ArmedPoseLayer,
-        candidate_scroll: Option<(f64, f64)>,
-    ) -> Result<(), PoseRejectReason> {
-        self.verify_armed_virtual_window_live_inner(armed, candidate_scroll, true)
-    }
-
-    fn verify_armed_virtual_window_live_inner(
+    #[cold]
+    #[inline(never)]
+    pub(super) fn verify_armed_virtual_window_live_inner(
         &self,
         armed: &ArmedPoseLayer,
         candidate_scroll: Option<(f64, f64)>,
@@ -721,8 +703,10 @@ impl RuntimeCore {
     /// Returns `true` when an armed `PoseOnly` layer has already presented its latest pose with
     /// zero pending scroll/motion/commit/input/wake work, so an untouched coasting display tick
     /// can skip without disarming `PoseOnly` or triggering a redundant full `PaintKeep` redraw.
+    #[cold]
+    #[inline(never)]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn armed_pose_idle_unchanged(&self) -> bool {
+    pub(super) fn armed_pose_idle_unchanged_impl(&self) -> bool {
         let Some(bridge) = self.paint.present.as_deref() else { return false };
         if bridge.armed_pose_layer().is_none()
             || bridge.has_pending_pose_wheel()
