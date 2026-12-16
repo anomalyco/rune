@@ -303,14 +303,38 @@ pub(in crate::markdown) fn doc_tail_para_closed(src: &str, blocks: &[Block], map
 /// What a justified paragraph keeps whole: each inline code span with its padding, and each
 /// link's label.
 pub(in crate::markdown) fn atoms(inl: &Inline) -> Vec<std::ops::Range<usize>> {
-    let mut ranges: Vec<(usize, usize)> = inl.spans.iter().filter(|s| matches!(s.2, Style::Code | Style::CodePad | Style::Link)).map(|s| (s.0 as usize, s.1 as usize)).collect();
-    ranges.sort_unstable();
-    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut prev_start = 0usize;
+    let mut sorted = true;
+    for &(a, b, style) in &inl.spans {
+        if !matches!(style, Style::Code | Style::CodePad | Style::Link) {
+            continue;
+        }
+        let (a, b) = (a as usize, b as usize);
+        if !sorted || a < prev_start {
+            sorted = false;
+            out.push(a..b);
+            continue;
+        }
+        prev_start = a;
         match out.last_mut() {
             Some(last) if a <= last.end => last.end = last.end.max(b),
             _ => out.push(a..b),
         }
+    }
+    if !sorted {
+        out.sort_unstable_by_key(|r| (r.start, r.end));
+        let mut w = 0usize;
+        for r in 1..out.len() {
+            let (a, b) = (out[r].start, out[r].end);
+            if a <= out[w].end {
+                out[w].end = out[w].end.max(b);
+            } else {
+                w += 1;
+                out[w] = a..b;
+            }
+        }
+        out.truncate(w + 1);
     }
     out
 }

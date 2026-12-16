@@ -16,6 +16,8 @@ pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::code_overflows_at;
+#[cfg(test)]
+pub(super) use code::{diff_line_builds, reset_diff_line_builds};
 pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};
 #[cfg(test)]
 pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};

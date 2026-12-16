@@ -307,13 +307,13 @@ impl Renderer<'_> {
                         let card = match self.settled_diff_card_digest(src, open, code_map) {
                             Some(digest) => rune::memo::cached(digest, || {
                                 memo::note_block_build();
-                                self.diff(src, code_map).key("card")
+                                self.diff(src, open, code_map).key("card")
                             }),
-                            None => self.diff(src, code_map).key("card"),
+                            None => self.diff(src, open, code_map).key("card"),
                         };
                         f(card, &DiffFrame { index: n, source: src, open })
                     }
-                    None => self.diff(src, code_map),
+                    None => self.diff(src, open, code_map),
                 }
             }
             Block::Mermaid(src) => {

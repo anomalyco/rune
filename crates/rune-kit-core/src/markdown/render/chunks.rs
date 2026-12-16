@@ -29,6 +29,7 @@ const CHUNK_TASK: u8 = 1 << 2;
 const CHUNK_LINK: u8 = 1 << 3;
 const CHUNK_DEEP_TAIL: u8 = 1 << 4;
 const CHUNK_ENDS_HEADING: u8 = 1 << 5;
+const CHUNK_TABLE: u8 = 1 << 6;
 
 const LEAF_MEMO_TAG: u8 = 7;
 const GROUP_MEMO_TAG: u8 = 8;
@@ -214,6 +215,9 @@ fn summarize_leaf(
     for (k, pb) in meta.iter().enumerate() {
         pb.digest.hash(&mut ch);
         flags |= pb.flags;
+        if pb.has_table() {
+            meta_flags |= CHUNK_TABLE;
+        }
         if !pb.links().is_empty() {
             meta_flags |= CHUNK_LINK;
         }
@@ -412,6 +416,9 @@ impl Renderer<'_> {
             summary.content_digest,
         )
             .hash(&mut h);
+        if self.block_reads_text_width(summary.flags, summary.meta_flags & CHUNK_TABLE != 0) {
+            self.s.text_width.map(f32_bits).hash(&mut h);
+        }
         if has_link {
             self.hash_link_keys(&mut h);
         }

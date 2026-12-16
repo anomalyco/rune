@@ -6,7 +6,7 @@ use super::*;
 use crate::tokens::palette::tint;
 
 mod builders;
-mod hash;
+pub(in crate::markdown) mod hash;
 
 /// How markdown looks. [`MarkdownStyle::from_kit`] takes every colour and font from the kit's
 /// tokens, [`MarkdownStyle::neutral`] needs no kit; each builder

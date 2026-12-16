@@ -341,11 +341,21 @@ impl Markdown {
         let settled_greedy_tail =
             !self.streaming && self.justify && self.reveal_lines.is_none() && render::has_streamed_greedy_doc(doc_id);
         let root = if can_cache {
+            struct StyleHash<'a>(&'a MarkdownStyle, bool);
+            impl Hash for StyleHash<'_> {
+                fn hash<H: Hasher>(&self, state: &mut H) {
+                    style::hash::hash_style(self.0, self.1, state);
+                }
+            }
             let renderer_gen = if has_fence || may_have_math { renderers::renderer_generation() } else { 0 };
+            // `can_cache` already excludes `code_frame`, `renderers`, active global fence/math hooks,
+            // and built-in math (including entity/backslash-escaped fence labels), so only windowed
+            // height estimates and GFM tables read `text_width`.
+            let include_text_width = self.windowed || src_ref.contains('|');
             let h = rune::memo::digest(&(
                 (
                     src_ref,
-                    style,
+                    StyleHash(style, include_text_width),
                     root_key.as_deref(),
                     &self.block_keys,
                     &self.highlights,
@@ -485,6 +495,8 @@ mod mermaid_stream_tests;
 mod perf_tests;
 #[cfg(test)]
 mod renderers_tests;
+#[cfg(test)]
+mod resize_memo_tests;
 #[cfg(test)]
 mod streaming_chunk_tests;
 #[cfg(test)]
