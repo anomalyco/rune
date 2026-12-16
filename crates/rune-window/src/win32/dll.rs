@@ -38,7 +38,7 @@ pub(crate) const WCA_USEDARKMODECOLORS: u32 = 26;
 pub(crate) type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> NTSTATUS;
 pub(crate) type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
-pub(crate) type ShouldAppsUseDarkModeFn = unsafe extern "system" fn() -> bool;
+pub(crate) type ShouldAppsUseDarkModeFn = unsafe extern "system" fn() -> u8;
 pub(crate) type SetProcessDpiAwarenessContextFn =
     unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> BOOL;
 pub(crate) type SetProcessDpiAwarenessFn =
@@ -192,7 +192,10 @@ pub(crate) fn should_apps_use_dark_mode_fn() -> Option<ShouldAppsUseDarkModeFn> 
     *PROC.get_or_init(|| {
         const UXTHEME_SHOULD_APPS_USE_DARK_MODE_ORDINAL: u16 = 132;
         let ptr = proc_by_ordinal(uxtheme(), UXTHEME_SHOULD_APPS_USE_DARK_MODE_ORDINAL)?;
-        // SAFETY: ordinal 132 in `uxtheme.dll` (Win10 >= 17763) is `bool __stdcall ()`.
+        // SAFETY: ordinal 132 in `uxtheme.dll` (Win10 >= 17763) takes no arguments and returns a
+        // raw byte in `AL` whose bit 0 encodes dark mode while bits 1..=7 may be unmasked.
+        // Returning `u8` instead of `bool` avoids Rust `bool` validity UB when any upper bit is
+        // set; callers must inspect `(raw & 1) != 0`.
         Some(unsafe { std::mem::transmute::<*const c_void, ShouldAppsUseDarkModeFn>(ptr) })
     })
 }

@@ -92,14 +92,23 @@ pub(crate) fn should_use_dark_mode() -> bool {
     should_apps_use_dark_mode() && !is_high_contrast()
 }
 
+/// Decodes the raw byte returned in `AL` by `uxtheme.dll` ordinal 132 (`ShouldAppsUseDarkMode`).
+///
+/// Only bit 0 encodes dark mode; bits 1..=7 may be unmasked.
+#[inline]
+pub(crate) const fn decode_should_apps_use_dark_mode(raw: u8) -> bool {
+    (raw & 1) != 0
+}
+
 fn should_apps_use_dark_mode() -> bool {
     if !dark_mode_supported() {
         return false;
     }
     dll::should_apps_use_dark_mode_fn()
         .map(|f| {
-            // SAFETY: `uxtheme.dll` ordinal 132 takes no arguments on Win10 >= 17763.
-            unsafe { f() }
+            // SAFETY: `uxtheme.dll` ordinal 132 takes no arguments on Win10 >= 17763 and returns
+            // a raw byte in `AL` (reading `u8` avoids Rust `bool` validity UB on bits 1..=7).
+            decode_should_apps_use_dark_mode(unsafe { f() })
         })
         .unwrap_or(false)
 }
@@ -121,3 +130,7 @@ fn is_high_contrast() -> bool {
     != 0;
     ok && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0
 }
+
+#[cfg(test)]
+#[path = "dark_mode_tests.rs"]
+mod tests;
