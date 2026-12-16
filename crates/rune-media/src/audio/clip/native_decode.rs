@@ -1,6 +1,8 @@
 //! OS-native MP3/AAC/M4A/ALAC decoding into interleaved `f32` PCM (zero new dependencies).
 //! Apple: AudioToolbox (`ExtAudioFile` + `AudioFileOpenWithCallbacks`). Windows (`windows-media`):
 //! lazy-loaded Media Foundation (`SHCreateMemStream` + `IMFSourceReader`). Other targets: `None`.
+//! Note: Windows Media Foundation rejects otherwise-valid ALAC MP4 files containing a `btrt` box
+//! with `MF_E_UNSUPPORTED_BYTESTREAM_TYPE` (`0xC00D_36C4`); ALAC MP4 without `btrt` decodes cleanly.
 
 #![allow(dead_code)]
 
@@ -63,34 +65,51 @@ mod shared {
         if v.is_finite() { v } else { 0.0 }
     }
     pub(super) fn classify(b: &[u8], hint: Option<&str>) -> Option<Kind> {
-        let (h, t) = (b.get(..4), b.get(8..12));
-        let wav = matches!(h, Some(b"RIFF" | b"RF64")) && matches!(t, Some(b"WAVE"));
-        let aif = matches!(h, Some(b"FORM")) && matches!(t, Some(b"AIFF" | b"AIFC"));
-        if wav || aif || matches!(h, Some(b"fLaC" | b"OggS" | b"\x1AE\xDF\xA3")) {
+        let is_rust = |s: &[u8]| {
+            let (h, t) = (s.get(..4), s.get(8..12));
+            (matches!(h, Some(b"RIFF" | b"RF64")) && matches!(t, Some(b"WAVE")))
+                || (matches!(h, Some(b"FORM")) && matches!(t, Some(b"AIFF" | b"AIFC")))
+                || matches!(h, Some(b"fLaC" | b"OggS" | b"\x1AE\xDF\xA3"))
+        };
+        let adts = |s: &[u8]| s.len() >= 2 && s[0] == 0xFF && (s[1] & 0xF6) == 0xF0;
+        let is_mpeg = |s: &[u8]| {
+            let b1 = s.get(1).copied().unwrap_or(0);
+            s.first() == Some(&0xFF) && b1 & 0xE0 == 0xE0 && b1 & 0x18 != 8 && b1 & 6 != 0
+        };
+        if is_rust(b) {
             return None;
         }
-        let adts = |s: &[u8]| s.len() >= 2 && s[0] == 0xFF && (s[1] & 0xF6) == 0xF0;
         let lo = hint.map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase());
         let ext = lo.as_deref().filter(|s| !s.is_empty());
         if b.len() >= 10 && &b[..3] == b"ID3" {
             let sync = (b[6] | b[7] | b[8] | b[9]) & 0x80 == 0;
             let sz: usize = b[6..10].iter().fold(0, |a, &x| (a << 7) | usize::from(x));
             let end = 10 + sz + usize::from(b[5] & 0x10 != 0) * 10;
-            let tail = b.get(end..).filter(|_| sync).unwrap_or(&[]);
-            let skip =
-                tail.starts_with(b"fLaC") || ext.is_some_and(|e| RUST.split(',').any(|k| k == e));
-            let (aac, mp3): (Kind, Kind) = (("aac", b"adts"), ("mp3", b"MPG3"));
-            return (!skip).then_some(if adts(tail) { aac } else { mp3 });
+            let raw = b.get(end..).filter(|_| sync).unwrap_or(&[]);
+            let tail = &raw[raw.iter().position(|&x| x != 0).unwrap_or(raw.len())..];
+            if is_rust(tail) {
+                return None;
+            }
+            if adts(tail) {
+                return Some(("aac", b"adts"));
+            }
+            if is_mpeg(tail) {
+                return Some(("mp3", b"MPG3"));
+            }
+            return match ext {
+                Some(e) if RUST.split(',').any(|k| k == e) => None,
+                Some("aac" | "adts") => Some(("aac", b"adts")),
+                _ => Some(("mp3", b"MPG3")),
+            };
         }
+        let t = b.get(8..12);
         let m4a = matches!(t, Some(b"M4A " | b"M4B " | b"M4P " | b"M4R "));
-        let b1 = b.get(1).copied().unwrap_or(0);
-        let mpeg = b.first() == Some(&0xFF) && b1 & 0xE0 == 0xE0 && b1 & 0x18 != 8 && b1 & 6 != 0;
         let (k4a, kp4): (Kind, Kind) = (("m4a", b"m4af"), ("mp4", b"mp4f"));
         let mp4 = if m4a { k4a } else { kp4 };
         match (
             matches!(b.get(4..8), Some(b"ftyp")) && t.is_some(),
             adts(b),
-            mpeg,
+            is_mpeg(b),
         ) {
             (true, _, _) => Some(mp4),
             (_, true, _) => Some(("aac", b"adts")),
@@ -111,12 +130,14 @@ mod shared {
 mod apple {
     use super::{NativePcm, shared::*};
     use core::ffi::c_void;
-    use core::ptr::{self, null, null_mut};
+    use core::ptr::{self, null_mut};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     type P = *mut c_void;
     type C = *const c_void;
     type Rd = unsafe extern "C" fn(P, i64, u32, P, *mut u32) -> i32;
+    type Wr = unsafe extern "C" fn(P, i64, u32, C, *mut u32) -> i32;
     type Sz = unsafe extern "C" fn(P) -> i64;
+    type SetSz = unsafe extern "C" fn(P, i64) -> i32;
     const CHUNK: usize = 4096;
     const fn fcc(b: &[u8; 4]) -> u32 {
         u32::from_be_bytes(*b)
@@ -132,7 +153,15 @@ mod apple {
     struct AudioBufList(u32, AudioBuf);
     #[link(name = "AudioToolbox", kind = "framework")]
     unsafe extern "C" {
-        fn AudioFileOpenWithCallbacks(d: P, r: Rd, w: C, s: Sz, ss: C, h: u32, o: *mut P) -> i32;
+        fn AudioFileOpenWithCallbacks(
+            d: P,
+            r: Rd,
+            w: Option<Wr>,
+            s: Sz,
+            ss: Option<SetSz>,
+            h: u32,
+            o: *mut P,
+        ) -> i32;
         fn AudioFileClose(f: P) -> i32;
         fn ExtAudioFileWrapAudioFileID(f: P, write: u8, o: *mut P) -> i32;
         fn ExtAudioFileGetProperty(f: P, id: u32, sz: *mut u32, o: P) -> i32;
@@ -207,7 +236,7 @@ mod apple {
         ok(!bytes.is_empty(), "empty audio input")?;
         let ctx = Ctx(bytes.as_ptr(), bytes.len());
         let mut af = File(null_mut(), null_mut(), &ctx);
-        let (raw, z) = (ptr::from_ref(af.2).cast_mut().cast(), null());
+        let raw = ptr::from_ref(af.2).cast_mut().cast();
         let (mut st, mut src, mut sz) = (-50, Asbd::default(), 40u32);
         let (open, get) = (AudioFileOpenWithCallbacks, ExtAudioFileGetProperty);
         let (set, read) = (ExtAudioFileSetProperty, ExtAudioFileRead);
@@ -217,7 +246,7 @@ mod apple {
         unsafe {
             for h in [fcc(hint), 0] {
                 af.0 = null_mut();
-                st = open(raw, rd, z, sz_fn, z, h, &mut af.0);
+                st = open(raw, rd, None, sz_fn, None, h, &mut af.0);
                 if st == 0 && !af.0.is_null() {
                     break;
                 }
@@ -262,7 +291,7 @@ mod apple {
 mod windows {
     use super::{NativePcm, shared::*};
     use crate::audio::wasapi::ComGuard;
-    use crate::win_com::{ComUnknown, DxWrapper, HResult, hr_message, mf::*, wide_nul};
+    use crate::win_com::{ComUnknown, DxWrapper, Guid, HResult, hr_message, mf::*, wide_nul};
     use core::ffi::{CStr, c_void};
     use core::ptr::null_mut;
     use rune_gpu::d3d11_interop::load_system_dll;
@@ -405,11 +434,34 @@ mod windows {
         finish(rate, ch, samples)
     }
     fn query_fmt(rdr: &IMFSourceReader) -> Result<(u32, u16), String> {
-        // SAFETY: `rdr` is live and `FA` is selected.
+        type GetGuidFn = unsafe extern "system" fn(P, *const Guid, *mut Guid) -> HResult;
+        // `IMFAttributes::GetGUID` is slot 10 in `IMFAttributesVtbl` (`mfobjects.h`).
+        const GET_GUID_SLOT: usize = 10;
+        // SAFETY: `rdr` is live and `FA` is selected; `IMFMediaType` inherits `IMFAttributes` at
+        // offset 0 so slot 10 of its vtable is `GetGUID`.
         unsafe {
             let mt = mf(rdr.GetCurrentMediaType(FA), "query format")?;
-            let bits = mt.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE);
-            ok(!bits.is_ok_and(|b| b != 32), "not 32-bit float")?;
+            ok(
+                mf(mt.GetMajorType(), "major type")? == MFMediaType_Audio,
+                "not audio",
+            )?;
+            let get_guid = mt
+                .as_raw()
+                .cast::<*const GetGuidFn>()
+                .read()
+                .add(GET_GUID_SLOT)
+                .read();
+            let mut subtype = Guid::default();
+            mf(
+                get_guid(mt.as_raw(), &MF_MT_SUBTYPE, &mut subtype).ok(),
+                "subtype",
+            )?;
+            ok(subtype == MFAudioFormat_Float, "not float PCM")?;
+            let bits = mf(
+                mt.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE),
+                "bits per sample",
+            )?;
+            ok(bits == 32, "not 32-bit float")?;
             let rate = mf(mt.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND), "rate")?;
             let raw = mf(mt.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS), "ch")?;
             let ch = u16::try_from(raw).map_err(|_| "bad channels")?;
