@@ -578,8 +578,10 @@ fn finish_flex(
     StepOutcome::Done(out)
 }
 
+/// Sorts `(key, original_index)` pairs via one shared, non-generic `ipnsort` instantiation so
+/// `rune-layout` stays zero-dependency without duplicating `driftsort`/`ipnsort` per item type.
 #[inline(never)]
-fn sort_u64_u32_pairs(slice: &mut [(u64, u32)]) {
+pub(crate) fn sort_u64_u32_pairs(slice: &mut [(u64, u32)]) {
     slice.sort_unstable();
 }
 

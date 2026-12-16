@@ -7,7 +7,16 @@ description = "Zero-dependency, iterative, SoA retained CSS layout engine for Ru
 publish = false
 
 [features]
-default = []
+default = ["css-grid", "block-layout"]
+# Compile the CSS Grid solver (`grid/*`, Grid scratch arenas, and Grid child `aspect_ratio`
+# transfer). Public value types (`GridTrack`, `GridPlacement`, `Display::Grid`), `LayoutStyle`
+# setters, and `register_css_grid_layout()` remain unchanged (with latches and registration
+# becoming no-ops) when disabled.
+css-grid = []
+# Compile the CSS Block / FlowRoot solver (`solver::block`). Public value types (`Display::Block`,
+# `Display::FlowRoot`), `LayoutStyle` setters, and `register_block_layout()` remain unchanged
+# (with latches and registration becoming no-ops) when disabled.
+block-layout = []
 # Relax non-latch `#[inline(always)]` attributes so `opt-level = "z"` / `release-lean` builds let
 # LLVM choose whether to inline helpers instead of force-inlining them. Monotonic Grid and Block
 # latch helpers stay `#[inline(always)]` so LTO constant-folding dead-stripping stays intact.

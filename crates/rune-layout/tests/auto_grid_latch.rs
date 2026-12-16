@@ -2,6 +2,8 @@
 //! even before `take_box_placement` promotes a hidden style with auto tracks to `Display::Grid` in
 //! a fresh process.
 
+#![cfg(feature = "css-grid")]
+
 use rune_layout::compute_leaf_layout;
 use rune_layout::prelude::*;
 

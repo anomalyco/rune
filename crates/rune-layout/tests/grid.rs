@@ -1,5 +1,7 @@
 //! CSS Grid solver integration tests (explicit, fr, minmax, auto-fit/fill, spans, dense, uniform, OOF).
 
+#![cfg(feature = "css-grid")]
+
 use rune_layout::compute_leaf_layout;
 use rune_layout::prelude::*;
 

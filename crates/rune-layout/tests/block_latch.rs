@@ -2,6 +2,8 @@
 //! `LayoutStyle::set_display` lazily installs `BLOCK_LAYOUT_HOOK` via `USED_BLOCK_LAYOUT` in a
 //! fresh process.
 
+#![cfg(feature = "block-layout")]
+
 use rune_layout::compute_leaf_layout;
 use rune_layout::prelude::*;
 

@@ -22,6 +22,7 @@ fn def_leaf(inp: LayoutInput, _ctx: Option<usize>, st: &LayoutStyle) -> LayoutOu
     compute_leaf_layout(inp, st, |_, _| Size::new(10.0, 10.0))
 }
 
+#[cfg(feature = "css-grid")]
 fn uniform_grid_style() -> LayoutStyle {
     let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
     gs.set_size(Size::new(length(200.0), length(100.0)));
@@ -30,6 +31,7 @@ fn uniform_grid_style() -> LayoutStyle {
     gs
 }
 
+#[cfg(feature = "css-grid")]
 fn grid_cell_style() -> LayoutStyle {
     let mut s = LayoutStyle::rune_base(FlexDirection::Row);
     s.set_align_self(Some(AlignSelf::START));
@@ -362,6 +364,7 @@ fn negative_parent_size_recomputes_child_boxes_and_nan_baseline_keeps_content_si
     assert_eq!(bst.content_size(leaf), Size::new(85.0, 42.0));
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn pre_mutated_slot_without_ancestors_propagates_dirty_on_next_commit_in_flex_and_uniform_grid() {
     // Flex container: pre-mutating leaf without ancestors propagates dirty on the next commit.
@@ -546,6 +549,7 @@ fn pre_mutated_slot_without_ancestors_propagates_dirty_on_next_commit_in_flex_an
     assert_eq!(hst.last_computed_nodes(), 0);
 }
 
+#[cfg(feature = "css-grid")]
 fn uniform_grid_256_style() -> LayoutStyle {
     let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
     gs.set_size(Size::new(length(160.0), length(160.0)));
@@ -554,6 +558,7 @@ fn uniform_grid_256_style() -> LayoutStyle {
     gs
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn unrelated_hidden_subtree_and_subtree_layout_preserve_sibling_uniform_grid_incremental_fast_path() {
     let mut st = LayoutStore::new();
@@ -759,6 +764,7 @@ fn unrelated_hidden_subtree_and_subtree_layout_preserve_sibling_uniform_grid_inc
     assert_eq!(anc_measured, vec![1, 2], "ancestor uniform grid must overflow after inner subtree solve");
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn subtree_layout_partial_flatten_avoids_sibling_grid_and_invalidates_ancestor_and_nested() {
     let mut st = LayoutStore::new();

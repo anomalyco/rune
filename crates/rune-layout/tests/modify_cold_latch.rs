@@ -2,9 +2,12 @@
 //! `modify_cold_preserve_display` latch `USED_CSS_GRID` and `USED_BLOCK_LAYOUT` when their closure
 //! introduces Grid or Block/FlowRoot display modes in a fresh process.
 
+#![cfg(any(feature = "css-grid", feature = "block-layout"))]
+
 use rune_layout::compute_leaf_layout;
 use rune_layout::prelude::*;
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn modify_cold_preserve_display_introduces_grid_and_registers_hook() {
     let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
@@ -38,6 +41,7 @@ fn modify_cold_preserve_display_introduces_grid_and_registers_hook() {
     assert!((st.box_layout(c1).w - 120.0).abs() <= 1e-2);
 }
 
+#[cfg(feature = "block-layout")]
 #[test]
 fn modify_cold_introduces_flow_root_and_registers_hook() {
     let mut bs = LayoutStyle::default();

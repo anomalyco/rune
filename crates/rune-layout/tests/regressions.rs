@@ -101,6 +101,7 @@ fn p1_02_flex_linear_oof_collection_preserves_order_and_scales() {
 }
 
 // P1 #3: Grid max-content maximizes tracks and measures intrinsic children in `minmax(0, 1fr)`.
+#[cfg(feature = "css-grid")]
 #[test]
 fn p1_03_grid_minmax_zero_fr_measures_intrinsic_child_and_maximizes() {
     let mut st = LayoutStore::new();
@@ -129,6 +130,7 @@ fn p1_03_grid_minmax_zero_fr_measures_intrinsic_child_and_maximizes() {
 }
 
 // P1 #4: Nonuniform explicit rows `[20px, 40px]` + uniform implicit `30px` must bail out of uniform fast path.
+#[cfg(feature = "css-grid")]
 #[test]
 fn p1_04_uniform_grid_bails_out_on_nonuniform_explicit_tracks() {
     let mut st = LayoutStore::new();
@@ -156,6 +158,7 @@ fn p1_04_uniform_grid_bails_out_on_nonuniform_explicit_tracks() {
 }
 
 // P1 #5: Uniform grid forwards child cell `oof_candidates` upward and disables incremental cache.
+#[cfg(feature = "css-grid")]
 #[test]
 fn p1_05_uniform_grid_propagates_nested_oof_candidates() {
     let mut st = LayoutStore::new();
@@ -238,6 +241,7 @@ fn p1_06_fixed_inside_absolute_reaches_root_containing_block() {
 }
 
 // P1 #7: OOF grid-area child with `GridPlacement::Span` (`set_grid_place(1, 1, 0, 1)`).
+#[cfg(feature = "css-grid")]
 #[test]
 fn p1_07_oof_grid_area_resolves_span() {
     let mut st = LayoutStore::new();
@@ -338,6 +342,7 @@ fn p1_08_scroll_cull_rejects_unsupported_and_computes_list_top() {
 }
 
 // P1 #9: Block child with `BoxSizing::ContentBox` adds padding + border to raw width/height.
+#[cfg(feature = "block-layout")]
 #[test]
 fn p1_09_block_content_box_child_adds_padding_and_border() {
     let mut st = LayoutStore::new();
@@ -434,6 +439,7 @@ fn p2_02_fractional_flex_grow_no_double_gap_subtraction() {
 }
 
 // P2 #3: Uniform grid recomputes overflow bounds cleanly when a cell shrinks.
+#[cfg(feature = "css-grid")]
 #[test]
 fn p2_03_uniform_grid_shrink_recomputes_overflow_bounds() {
     let mut st = LayoutStore::new();
@@ -473,6 +479,7 @@ fn p2_03_uniform_grid_shrink_recomputes_overflow_bounds() {
 }
 
 // P2 #4: `DetailedGridInfo` item lines are 1-based.
+#[cfg(feature = "css-grid")]
 #[test]
 fn p2_04_detailed_grid_info_item_lines_are_one_based() {
     let mut st = LayoutStore::new();
@@ -496,6 +503,7 @@ fn p2_04_detailed_grid_info_item_lines_are_one_based() {
 }
 
 // P2 #5: `auto-fit` collapses ONLY empty tracks inside the auto-repeat range (preserves implicit tracks).
+#[cfg(feature = "css-grid")]
 #[test]
 fn p2_05_auto_fit_preserves_empty_implicit_tracks() {
     let mut st = LayoutStore::new();
@@ -528,6 +536,7 @@ fn p2_05_auto_fit_preserves_empty_implicit_tracks() {
 }
 
 // P2 #6: Empty `FlowRoot` leaves must NOT collapse margins through themselves.
+#[cfg(feature = "block-layout")]
 #[test]
 fn p2_06_empty_flow_root_leaf_does_not_collapse_through() {
     let mut st = LayoutStore::new();

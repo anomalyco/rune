@@ -2,7 +2,9 @@
 
 use core::ops::Add;
 
-use crate::geom::{AbsoluteAxis, AbstractAxis, AvailableSpace, Point, Rect, Size};
+#[cfg(any(feature = "css-grid", test))]
+use crate::geom::AbstractAxis;
+use crate::geom::{AbsoluteAxis, AvailableSpace, Point, Rect, Size};
 use crate::length::{CompactLength, Dimension};
 use crate::types::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignmentSafety, Contain,
@@ -46,6 +48,7 @@ pub(crate) trait SizeAxisExt<T> {
     fn set_cross_axis(&mut self, dir: FlexDirection, value: T);
     fn with_main_axis(self, dir: FlexDirection, value: T) -> Self;
     fn with_cross_axis(self, dir: FlexDirection, value: T) -> Self;
+    #[cfg(any(feature = "css-grid", test))]
     fn with_abstract(self, axis: AbstractAxis, value: T) -> Self;
 }
 
@@ -76,6 +79,7 @@ impl<T> SizeAxisExt<T> for Size<T> {
         self.set_cross_axis(dir, value);
         self
     }
+    #[cfg(any(feature = "css-grid", test))]
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn with_abstract(mut self, axis: AbstractAxis, value: T) -> Self {
         self.set(axis, value);

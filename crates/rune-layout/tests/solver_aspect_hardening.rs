@@ -1,9 +1,12 @@
 //! Integration tests for aspect-ratio transfer, block auto-width alignment, and non-finite guards.
 
+#![cfg(feature = "block-layout")]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune_layout::compute_leaf_layout;
 use rune_layout::prelude::*;
+#[cfg(feature = "css-grid")]
 use rune_layout::types::{Baselines, CollapsibleMarginSet};
 
 fn approx(a: f32, b: f32) {
@@ -53,6 +56,7 @@ fn apply_asymmetric_pb(s: &mut LayoutStyle) {
     s.set_border([3.0, 5.0, 3.0, 5.0]);
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn stretched_block_and_grid_containers_transfer_aspect_ratio_in_border_and_content_box() {
     let mut st = LayoutStore::new();
@@ -387,6 +391,7 @@ fn auto_width_block_centers_early_narrow_children_and_translates_nested_oof() {
     approx(st5.box_layout(rtl_c).x, 12.0);
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn non_finite_constraints_margins_and_extreme_aspect_ratios_stay_finite() {
     assert_eq!(CollapsibleMarginSet::from_margin(f32::NAN), CollapsibleMarginSet::ZERO);

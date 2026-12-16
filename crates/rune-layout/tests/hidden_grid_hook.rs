@@ -1,6 +1,8 @@
 //! Separate integration test binary verifying that unhiding an initially-hidden Grid created via
 //! `LayoutStyle::from_style` registers `CSS_GRID_HOOK` in a fresh process (P1 #10).
 
+#![cfg(feature = "css-grid")]
+
 use rune_layout::compute_leaf_layout;
 use rune_layout::prelude::*;
 

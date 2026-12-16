@@ -2,18 +2,22 @@
 //! display preservation, sparse multi-span intrinsic sizing, staggered `fit-content` distribution,
 //! negative baselines, and non-finite box-edge sanitization.
 
+#[cfg(feature = "css-grid")]
 use rune_layout::compute_leaf_layout;
 use rune_layout::length::MAX_GRID_TRACKS;
 use rune_layout::prelude::*;
 
+#[cfg(feature = "css-grid")]
 fn approx(a: f32, b: f32) {
     assert!((a - b).abs() <= 1e-2, "expected {b}, got {a} (diff {})", (a - b).abs());
 }
 
+#[cfg(feature = "css-grid")]
 fn def_leaf(inp: LayoutInput, _ctx: Option<usize>, st: &LayoutStyle) -> LayoutOutput {
     compute_leaf_layout(inp, st, |_, _| Size::ZERO)
 }
 
+#[cfg(feature = "css-grid")]
 fn assert_box_finite(b: BoxLayout) {
     assert!(
         b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite(),
@@ -25,6 +29,7 @@ fn assert_box_finite(b: BoxLayout) {
     );
 }
 
+#[cfg(feature = "css-grid")]
 fn assert_box_and_inset_finite(b: BoxLayout) {
     assert_box_finite(b);
     assert!(
@@ -76,6 +81,7 @@ fn set_grid_cell_clamps_i16_boundary_and_usize_max_without_overflow_or_negative_
     }
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn track_builders_and_repeat_count_cap_at_max_grid_tracks_without_oom() {
     assert_eq!(MAX_GRID_TRACKS, 4096);
@@ -273,6 +279,7 @@ fn take_box_placement_preserves_block_flow_root_and_grid_across_inline_and_cold_
     assert_eq!(gs.display(), Display::Grid);
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn multi_span_4096_intrinsic_skip_and_staggered_fit_content_distribution() {
     // Sparse spans `{1, 4096}` skip intermediate empty spans while sizing all 4,096 auto columns.
@@ -369,6 +376,7 @@ fn multi_span_4096_intrinsic_skip_and_staggered_fit_content_distribution() {
     approx(st_fc.box_layout(r_fc).w, total_width);
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn grid_negative_baseline_and_non_finite_box_edges_stay_exact_and_finite() {
     // Negative baselines align to their true max (`-4.0`, not `0.0`); non-finite baselines fall back.
@@ -618,6 +626,7 @@ fn from_style_ref_caps_oversized_templates_and_auto_tracks_preserving_prefix() {
     assert_eq!(from_ref, LayoutStyle::from_style(raw));
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn grid_measure_sanitizes_each_edge_before_summing() {
     // Definite-size items in auto tracks: `NaN` left margin must not discard the `10 px` right
@@ -720,6 +729,7 @@ fn grid_measure_sanitizes_each_edge_before_summing() {
     approx(st2.box_layout(root2).h, 15.0);
 }
 
+#[cfg(feature = "css-grid")]
 #[test]
 fn zero_min_auto_repeat_retains_zero_min_and_bounds_repetitions() {
     // Fixed `0 px` auto-fill: repetition count uses the `1 px` floor and caps at `MAX_GRID_TRACKS`,
