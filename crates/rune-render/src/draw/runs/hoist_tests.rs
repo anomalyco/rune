@@ -588,3 +588,275 @@ fn general_barriers_fail_closed_and_coalescer_respects_boundaries() {
     assert_eq!(try_merge_contiguous(w_lcd0, w_lcd1), None, "RunPipeline::Lcd must never coalesce");
     assert_eq!(try_merge_contiguous(w_gen0, c0), None);
 }
+
+fn make_lcd_atlas_glyph(x: f32, y: f32, w: f32, h: f32) -> Instance {
+    let mut g = make_glyph(x, y, w, h);
+    g.radii = [1.0, 0.0, 0.0, 0.0];
+    g.uv = [0.0; 4];
+    g
+}
+
+fn make_outline_glyph(x: f32, y: f32, w: f32, h: f32, pen: [f32; 2], mode: u32) -> Instance {
+    let mut g = make_glyph(x, y, w, h);
+    g.radii = [pen[0], pen[1], 0.02, 1.0];
+    g.border = [1.0, 0.0, 0.0, mode as f32];
+    g.uv = [0.0; 4];
+    g
+}
+
+#[test]
+fn disjoint_lcd_compact_lcd_atlas_and_real_outline_glyphs_hoist_and_coalesce() {
+    // 1. 8 disjoint columns of [RectOpaque, LcdAtlas, OutlineGlyph] produce finite, matching
+    //    bounds under both `BoundsSource::Instances` and `BoundsSource::RunBounds`, and hoist.
+    let mut wide_instances = Vec::with_capacity(24);
+    for i in 0..8u32 {
+        let x = (i as f32) * 100.0;
+        let y = 0.0;
+        wide_instances.push(make_rect(x, y, 20.0, 20.0));
+        wide_instances.push(make_lcd_atlas_glyph(x + 30.0, y, 16.0, 20.0));
+        wide_instances.push(make_outline_glyph(x + 60.0, y, 16.0, 20.0, [x + 2.0, y + 12.0], 0));
+    }
+    let wide_kinds: Vec<RunKind> = wide_instances.iter().map(RunKind::of).collect();
+    let mut wide_rbs = Vec::new();
+    build_run_bounds(&wide_kinds, &wide_instances, &mut wide_rbs);
+    assert_eq!(wide_rbs.len(), 24);
+    let wide_inst_src = BoundsSource::Instances(&wide_instances);
+    let wide_rb_src = BoundsSource::RunBounds(&wide_rbs);
+
+    let mut wide_sched = DisjointHoistScheduler::new();
+    let mut wide_out = Vec::with_capacity(24);
+    for i in 0..8u32 {
+        let base = i * 3;
+        assert_eq!(wide_kinds[base as usize], RunKind::RectOpaqueFlat);
+        assert_eq!(wide_kinds[(base + 1) as usize], RunKind::LcdGlyph);
+        assert_eq!(wide_kinds[(base + 2) as usize], RunKind::OutlineGlyph);
+
+        let entries = [
+            (base, RunPipeline::PinnedRectOpaque, HoistKey::RectOpaque),
+            (base + 1, RunPipeline::Lcd, HoistKey::LcdAtlas),
+            (base + 2, RunPipeline::PinnedGlyph, HoistKey::Glyph),
+        ];
+        for (idx, slot, expected_key) in entries {
+            let key = HoistKey::for_wide_run(slot, &wide_kinds, idx..idx + 1, true);
+            assert_eq!(key, Some(expected_key));
+            let bi = wide_inst_src
+                .range_bounds(idx..idx + 1)
+                .expect("disjoint rect, LCD atlas, and outline glyph must yield bounds");
+            let br = wide_rb_src
+                .range_bounds(idx..idx + 1)
+                .expect("RunBounds must match Instances for LCD atlas and outline glyphs");
+            assert!(bi.iter().all(|v| v.is_finite()));
+            assert_eq!(br, bi);
+            wide_sched.push(
+                ScheduledDraw::new(
+                    ScheduledDrawPayload::Wide { start: idx, end: idx + 1, slot },
+                    key,
+                    Some(br),
+                ),
+                &mut |p| wide_out.push(p),
+            );
+        }
+    }
+    wide_sched.finish(&mut |p| wide_out.push(p));
+    assert_eq!(wide_out.len(), 24);
+    assert_eq!(
+        count_switches(&wide_out, true),
+        5,
+        "24 alternating disjoint [RectOpaque, LcdAtlas, OutlineGlyph] draws should hoist to 5 switches",
+    );
+
+    // RGB and BGR Windfoil outline glyphs, negative finite pen coords, zero outline scale, and
+    // negative-zero atlas `radii[0]` also produce finite bounds; RGB/BGR outlines map to LcdUber.
+    let rgb_outline = make_outline_glyph(
+        10.0,
+        20.0,
+        14.0,
+        18.0,
+        [12.0, 32.0],
+        shader_consts::OUTLINE_MODE_RGB,
+    );
+    let bgr_outline = make_outline_glyph(
+        40.0,
+        20.0,
+        14.0,
+        18.0,
+        [42.0, 32.0],
+        shader_consts::OUTLINE_MODE_BGR,
+    );
+    for inst in [rgb_outline, bgr_outline] {
+        let kind = RunKind::of(&inst);
+        assert_eq!(kind, RunKind::LcdOutlineGlyph);
+        assert_eq!(
+            HoistKey::for_wide_run(RunPipeline::Lcd, &[kind], 0..1, true),
+            Some(HoistKey::LcdUber),
+        );
+        let b = hoist_instance_bounds(&inst).expect("RGB/BGR outline glyph must yield bounds");
+        assert!(b.iter().all(|v| v.is_finite()));
+    }
+    let neg_pen = make_outline_glyph(0.0, 0.0, 12.0, 16.0, [-4.0, -2.0], 0);
+    assert!(hoist_instance_bounds(&neg_pen).is_some());
+    let mut zero_scale = neg_pen;
+    zero_scale.radii[2] = 0.0;
+    assert!(hoist_instance_bounds(&zero_scale).is_some());
+    let mut neg_zero_atlas = make_lcd_atlas_glyph(10.0, 10.0, 12.0, 16.0);
+    neg_zero_atlas.radii[0] = -0.0;
+    assert!(hoist_instance_bounds(&neg_zero_atlas).is_some());
+
+    // 2. 8 disjoint [RectOpaque, CompactLcdUnfaded] columns hoist to 2 pipeline switches and
+    //    coalesce all 8 contiguous CompactLcdUnfaded segments into 1 GPU draw call.
+    let mut lcd_sched = DisjointHoistScheduler::new();
+    let mut lcd_scheduled = Vec::with_capacity(16);
+    let compact_key = HoistKey::for_compact(true, true, true);
+    assert_eq!(compact_key, HoistKey::CompactLcdUnfaded);
+    for i in 0..8u32 {
+        let x = (i as f32) * 100.0;
+        let rect_box = hoist_instance_bounds(&make_rect(x, 0.0, 30.0, 20.0));
+        let glyph_box = hoist_instance_bounds(&make_lcd_atlas_glyph(x + 40.0, 0.0, 30.0, 20.0));
+        assert!(glyph_box.is_some(), "LCD atlas glyph must yield hoist bounds");
+        lcd_sched.push(
+            ScheduledDraw::new(
+                ScheduledDrawPayload::Wide {
+                    start: i * 10,
+                    end: i * 10 + 1,
+                    slot: RunPipeline::PinnedRectOpaque,
+                },
+                Some(HoistKey::RectOpaque),
+                rect_box,
+            ),
+            &mut |p| lcd_scheduled.push(p),
+        );
+        lcd_sched.push(
+            ScheduledDraw::new(
+                ScheduledDrawPayload::Compact {
+                    wide_start: i * 10 + 1,
+                    wide_end: i * 10 + 10,
+                    compact_start: i * 9,
+                    compact_end: (i + 1) * 9,
+                    style_block: 0,
+                    is_lcd: true,
+                    unfaded: true,
+                },
+                Some(compact_key),
+                glyph_box,
+            ),
+            &mut |p| lcd_scheduled.push(p),
+        );
+    }
+    lcd_sched.finish(&mut |p| lcd_scheduled.push(p));
+    assert_eq!(lcd_scheduled.len(), 16);
+    assert_eq!(count_switches(&lcd_scheduled, true), 2);
+
+    let mut coalescer = ContiguousDrawCoalescer::new();
+    let mut coalesced = Vec::new();
+    for p in lcd_scheduled {
+        if let Some(ready) = coalescer.push(p) {
+            coalesced.push(ready);
+        }
+    }
+    if let Some(last) = coalescer.finish() {
+        coalesced.push(last);
+    }
+    assert_eq!(count_switches(&coalesced, true), 2);
+    let compact_draws: Vec<ScheduledDrawPayload> = coalesced
+        .iter()
+        .copied()
+        .filter(|p| matches!(p, ScheduledDrawPayload::Compact { .. }))
+        .collect();
+    assert_eq!(
+        compact_draws,
+        vec![ScheduledDrawPayload::Compact {
+            wide_start: 1,
+            wide_end: 80,
+            compact_start: 0,
+            compact_end: 72,
+            style_block: 0,
+            is_lcd: true,
+            unfaded: true,
+        }],
+    );
+
+    // 3. Malformed glyph `radii` and `params[3]` all fail closed to `None`.
+    let bad_radii = [
+        [10.0, 12.0, 0.02, -0.5],
+        [10.0, 12.0, 0.02, f32::NAN],
+        [10.0, 12.0, 0.02, f32::INFINITY],
+        [10.0, 12.0, -0.01, 1.0],
+        [10.0, 12.0, f32::NAN, 1.0],
+        [10.0, 12.0, f32::INFINITY, 1.0],
+        [f32::NAN, 12.0, 0.02, 1.0],
+        [-0.5, 0.0, 0.0, 0.0],
+        [0.25, 0.0, 0.0, 0.0],
+        [shader_consts::FLAG_ON_THRESHOLD, 0.0, 0.0, 0.0],
+        [f32::NAN, 0.0, 0.0, 0.0],
+        [f32::INFINITY, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, -0.25, 0.0, 0.0],
+        [0.0, f32::NAN, 0.0, 0.0],
+        [0.0, 0.0, 0.5, 0.0],
+        [1.0, 0.0, -1.0, 0.0],
+        [0.0, 0.0, f32::NAN, 0.0],
+    ];
+    for radii in bad_radii {
+        let mut g = make_lcd_atlas_glyph(10.0, 10.0, 12.0, 16.0);
+        g.radii = radii;
+        assert!(
+            hoist_instance_bounds(&g).is_none(),
+            "malformed glyph radii {radii:?} must fail closed",
+        );
+    }
+    let mut bad_run = wide_instances.clone();
+    bad_run[1].radii[0] = shader_consts::FLAG_ON_THRESHOLD;
+    let mut bad_rbs = Vec::new();
+    build_run_bounds(&wide_kinds, &bad_run, &mut bad_rbs);
+    assert!(BoundsSource::RunBounds(&bad_rbs).range_bounds(1..2).is_none());
+    for bad_gamma in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut lcd = make_lcd_atlas_glyph(10.0, 10.0, 12.0, 16.0);
+        lcd.params[3] = bad_gamma;
+        assert!(hoist_instance_bounds(&lcd).is_none());
+        let mut outline = make_outline_glyph(10.0, 10.0, 12.0, 16.0, [12.0, 22.0], 0);
+        outline.params[3] = bad_gamma;
+        assert!(hoist_instance_bounds(&outline).is_none());
+    }
+
+    // 4. Overlapping [RectOpaque, LcdAtlas, RectOpaque] must not reorder or coalesce past overlap.
+    let ov_r0 = hoist_instance_bounds(&make_rect(10.0, 10.0, 80.0, 24.0)).unwrap();
+    let ov_lcd = hoist_instance_bounds(&make_lcd_atlas_glyph(20.0, 14.0, 60.0, 16.0)).unwrap();
+    let ov_r1 = hoist_instance_bounds(&make_rect(30.0, 12.0, 40.0, 20.0)).unwrap();
+    assert!(!boxes_strictly_disjoint(ov_r0, ov_lcd));
+    assert!(!boxes_strictly_disjoint(ov_lcd, ov_r1));
+    let ov_draws = [
+        ScheduledDraw::new(
+            ScheduledDrawPayload::Wide { start: 0, end: 1, slot: RunPipeline::PinnedRectOpaque },
+            Some(HoistKey::RectOpaque),
+            Some(ov_r0),
+        ),
+        ScheduledDraw::new(
+            ScheduledDrawPayload::Wide { start: 1, end: 2, slot: RunPipeline::Lcd },
+            Some(HoistKey::LcdAtlas),
+            Some(ov_lcd),
+        ),
+        ScheduledDraw::new(
+            ScheduledDrawPayload::Wide { start: 2, end: 3, slot: RunPipeline::PinnedRectOpaque },
+            Some(HoistKey::RectOpaque),
+            Some(ov_r1),
+        ),
+    ];
+    let mut ov_sched = DisjointHoistScheduler::new();
+    let mut ov_out = Vec::new();
+    for d in ov_draws {
+        ov_sched.push(d, &mut |p| ov_out.push(p));
+    }
+    ov_sched.finish(&mut |p| ov_out.push(p));
+    assert_eq!(ov_out, vec![ov_draws[0].payload, ov_draws[1].payload, ov_draws[2].payload]);
+    let mut ov_coalescer = ContiguousDrawCoalescer::new();
+    let mut ov_coalesced = Vec::new();
+    for p in ov_out {
+        if let Some(ready) = ov_coalescer.push(p) {
+            ov_coalesced.push(ready);
+        }
+    }
+    if let Some(last) = ov_coalescer.finish() {
+        ov_coalesced.push(last);
+    }
+    assert_eq!(ov_coalesced, vec![ov_draws[0].payload, ov_draws[1].payload, ov_draws[2].payload]);
+}

@@ -199,8 +199,8 @@ const fn hoist_group(kind: RunKind) -> Option<u8> {
 
 /// Conservative expanded device-pixel screen bounds `[x0, y0, x1, y1]` enclosing every pixel that
 /// a `Kind::Rect` or `Kind::Glyph` instance may touch (with [`HOIST_AA_APRON_PX`] on all four
-/// sides), or `None` to fail closed on any non-finite, rotated, slanted, negative-size, or
-/// non-`Rect`/`Glyph` instance.
+/// sides), or `None` to fail closed on any non-finite, rotated, slanted, negative-size,
+/// negative-gamma, malformed-`radii` glyph, or non-`Rect`/`Glyph` instance.
 #[inline]
 pub fn hoist_instance_bounds(inst: &Instance) -> Option<[f32; 4]> {
     let kind = inst.kind()?;
@@ -223,10 +223,23 @@ pub fn hoist_instance_bounds(inst: &Instance) -> Option<[f32; 4]> {
             }
         }
         Kind::Glyph => {
-            if inst.params[0] != 0.0
-                || inst.params[3] < 0.0
-                || inst.radii[0] > shader_consts::FLAG_ON_THRESHOLD
-            {
+            // Finiteness of every `Instance` field (including `radii` and `params`) is verified
+            // above; keep comparisons positive so any `NaN` still fails closed.
+            if !(inst.params[0] == 0.0 && inst.params[3] >= 0.0 && inst.radii[3] >= 0.0) {
+                return None;
+            }
+            let valid_radii = if inst.radii[3] > 0.0 {
+                // Windfoil outline (`radii = [pen.x, pen.y, scale, zoom]`): allow any finite pen
+                // (`pen.x` routinely exceeds `FLAG_ON_THRESHOLD`) and non-negative scale.
+                inst.radii[2] >= 0.0
+            } else {
+                // Atlas glyph (`radii[3] == 0.0`): plain grayscale (`0.0`) or subpixel LCD mask
+                // (`> FLAG_ON_THRESHOLD`) matching `outline.wgsl` `lcd_mask`, zeroed unused lanes.
+                (inst.radii[0] == 0.0 || inst.radii[0] > shader_consts::FLAG_ON_THRESHOLD)
+                    && inst.radii[1] == 0.0
+                    && inst.radii[2] == 0.0
+            };
+            if !valid_radii {
                 return None;
             }
         }
