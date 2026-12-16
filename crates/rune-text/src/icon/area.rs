@@ -494,12 +494,13 @@ fn inside_quad(quad: &[Point; 4], q: Point) -> f32 {
 /// Covers `out` (`px` × `px`, cleared first) with `shape` under `ctm` as Skia's analytic scan
 /// converter does (`super::aaa`): stroked first, if `pen`, as Skia strokes (in user space, its
 /// curves approximated for the device scale, then mapped to device pixels).
+#[cfg(test)]
 pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: Transform, origin: Point, px: u32, out: &mut [u8]) {
     out.fill(0);
     let _dirty = render_aaa_dirty(shape, pen, fill, ctm, origin, px, out);
 }
 
-/// Like [`render_aaa`], writing only the returned half-open rectangle `[x0, y0, x1, y1]` (clamped
+/// Like `render_aaa`, writing only the returned half-open rectangle `[x0, y0, x1, y1]` (clamped
 /// to `0..px`) and leaving pixels outside it untouched.
 pub(super) fn render_aaa_dirty(
     shape: &Shape<'_>,

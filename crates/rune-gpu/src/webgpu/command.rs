@@ -65,12 +65,6 @@ fn retain_slice_into(list: &RetainedList, buffers: &[WebGpuBuffer]) {
     }
 }
 
-fn push_unique_buffer(list: &mut Vec<WebGpuBuffer>, buffer: &WebGpuBuffer) {
-    if !list.iter().any(|b| b == buffer) {
-        list.push(buffer.clone());
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct RenderPassColorAttachment<'tex> {
     pub view: &'tex WebGpuTextureView,

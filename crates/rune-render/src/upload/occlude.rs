@@ -678,14 +678,17 @@ impl Occlusion {
             }
         }
         if slot0_dirty {
+            #[cfg(any(test, feature = "test-hooks"))]
             let mut s0_scanned = 0usize;
             if let Some(limit) = stopped_at {
                 if self.any_occluder && limit > 1 {
-                    s0_scanned = collect_slot0_occluders(
+                    let scanned = collect_slot0_occluders(
                         instances, limit, &self.surface_fences,
                         &mut st.occluders, &mut st.occ_len, &mut st.blurs, &mut st.blur_len,
                     );
-                    if 1 + s0_scanned >= limit {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    { s0_scanned = scanned; }
+                    if 1 + scanned >= limit {
                         stopped_early = false;
                     }
                 } else {

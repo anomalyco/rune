@@ -365,7 +365,7 @@ impl<'a> Lexer<'a> {
         self.pos += 3;
         self.consume_newline()?;
         let mut out = String::new();
-        let mut chunk_start = self.pos;
+        let chunk_start = self.pos;
         loop {
             let Some(b) = self.peek() else {
                 return Err(self.err(TomlErrorKind::UnterminatedString, start));
