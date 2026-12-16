@@ -513,3 +513,132 @@ fn flowchart_geometry_sanitizes_non_finite_and_negative_inputs_and_keys_cache() 
     let b1 = crate::canvas::scenes::built(src, &wide_node, None, None).0.expect("cached wide");
     assert!(b1.full[0] > b0.full[0], "scene cache differentiates FlowchartGeometry");
 }
+
+#[test]
+fn nested_and_mutual_subgraph_placeholders_redirect_only_to_kept_members() {
+    let nested = flow(
+        "flowchart TD\n\
+         Start --> outer\n\
+         subgraph outer\n\
+           inner\n\
+           subgraph inner\n\
+             Leaf[Leaf]\n\
+           end\n\
+         end",
+    );
+    assert!(!nested.nodes.iter().any(|n| n.id == "outer" || n.id == "inner"));
+    assert_eq!(edges(&nested), [("Start", "Leaf")]);
+    assert_eq!(nested.edges[0].on_cluster, [None, Some(0)]);
+    assert!(draw(&nested, &DiagramStyle::neutral(true), None).is_some());
+
+    let nested_empty = flow(
+        "flowchart TD\n\
+         Start --> outer\n\
+         subgraph outer\n\
+           inner\n\
+           subgraph inner\n\
+           end\n\
+         end",
+    );
+    assert_eq!(nested_empty.nodes.len(), 3);
+    assert_eq!(edges(&nested_empty), [("Start", "outer")]);
+
+    let mutual = flow(
+        "flowchart TD\n\
+         Start --> a\n\
+         subgraph a\n\
+           b\n\
+         end\n\
+         subgraph b\n\
+           a\n\
+         end",
+    );
+    assert!(mutual.nodes.iter().any(|n| n.id == "a"));
+    assert!(mutual.nodes.iter().any(|n| n.id == "b"));
+    assert!(mutual.edges.iter().all(|e| e.from < mutual.nodes.len() && e.to < mutual.nodes.len()));
+    assert_eq!(edges(&mutual), [("Start", "a")]);
+    assert!(draw(&mutual, &DiagramStyle::neutral(false), None).is_some());
+
+    let bare_mutual = flow(
+        "flowchart TD\n\
+         subgraph a\n\
+           b\n\
+         end\n\
+         subgraph b\n\
+           a\n\
+         end\n\
+         a --> b",
+    );
+    assert_eq!(edges(&bare_mutual), [("a", "b")]);
+    assert!(draw(&bare_mutual, &DiagramStyle::neutral(false), None).is_some());
+}
+
+#[test]
+fn entity_semicolons_stay_intact_in_pipe_and_inline_edge_labels() {
+    let f = flow(
+        "flowchart LR\n\
+         A -->|read &amp; write #59; sync| B\n\
+         B -- &lt;ok&gt; &quot;hi&quot; &apos;x&apos; #apos;y#apos; #quot;z#quot; #35;1 --> C\n\
+         A &B; C --> D",
+    );
+    assert_eq!(edges(&f), [("A", "B"), ("B", "C"), ("C", "D")]);
+    assert_eq!(f.edges[0].label.as_deref(), Some("read & write ; sync"));
+    assert_eq!(f.edges[1].label.as_deref(), Some("<ok> \"hi\" 'x' 'y' \"z\" #1"));
+    assert_eq!(f.edges[2].label.as_deref(), None);
+    assert_eq!(crate::statements("A &B; C --> D"), vec!["A &B", "C --> D"]);
+    assert_eq!(crate::statements("A -->|&AMP;| B"), vec!["A -->|&AMP;| B"]);
+    assert_eq!(
+        crate::statements("café; #123456; #1234567; #;"),
+        vec!["café", "#123456; #1234567", "#"]
+    );
+}
+
+#[test]
+fn numeric_hex_colours_do_not_swallow_following_statements() {
+    fn node_a(f: &Flowchart) -> &Node { f.nodes.iter().find(|n| n.id == "A").unwrap() }
+    let hex = |s| Some(rune::color::hex(s).unwrap());
+
+    let short = flow("flowchart LR\n  style A fill:#333; A --> B");
+    assert_eq!(edges(&short), [("A", "B")]);
+    assert_eq!(node_a(&short).style.fill, hex("#333"));
+
+    let long = flow("flowchart LR\n  style A fill:#123456; A --> B");
+    assert_eq!(edges(&long), [("A", "B")]);
+    assert_eq!(node_a(&long).style.fill, hex("#123456"));
+
+    let cls = flow("flowchart LR\n  classDef c fill:#000000,stroke:#111; A:::c --> B");
+    assert_eq!(edges(&cls), [("A", "B")]);
+    assert_eq!(node_a(&cls).style.fill, hex("#000000"));
+    assert_eq!(node_a(&cls).style.stroke, hex("#111"));
+
+    let linked = flow("flowchart LR\n  linkStyle 0 stroke:#222; A --> B");
+    assert_eq!(edges(&linked), [("A", "B")]);
+    assert_eq!(linked.edges[0].style.stroke, hex("#222"));
+
+    let labelled = flow("flowchart LR\n  style\tA fill:#333; A -->|a #59; #35;1 &amp; b| B");
+    assert_eq!(edges(&labelled), [("A", "B")]);
+    assert_eq!(node_a(&labelled).style.fill, hex("#333"));
+    assert_eq!(labelled.edges[0].label.as_deref(), Some("a ; #1 & b"));
+
+    assert_eq!(
+        crate::statements("CLASSDEF c fill:#123456; A --> B"),
+        vec!["CLASSDEF c fill:#123456", "A --> B"]
+    );
+    assert_eq!(
+        crate::statements("style A fill:#f00; stroke:#333; A --> B"),
+        vec!["style A fill:#f00", "stroke:#333", "A --> B"]
+    );
+    assert_eq!(
+        crate::statements("background-color: #1234; A --> B"),
+        vec!["background-color: #1234", "A --> B"]
+    );
+    assert_eq!(
+        crate::statements("style A&amp;B fill:#333; A --> B"),
+        vec!["style A&amp;B fill:#333", "A --> B"]
+    );
+    assert_eq!(crate::statements("Idle --> Busy : step #59; 2"), vec!["Idle --> Busy : step #59; 2"]);
+    assert_eq!(crate::statements("A -->|color:#59; #35;1| B"), vec!["A -->|color:#59; #35;1| B"]);
+    assert_eq!(crate::statements("Busy :#333; ok"), vec!["Busy :#333; ok"]);
+    assert_eq!(crate::statements("mycolor:#333; ok"), vec!["mycolor:#333; ok"]);
+    assert_eq!(crate::statements("cafécolor:#333; ok"), vec!["cafécolor:#333; ok"]);
+}

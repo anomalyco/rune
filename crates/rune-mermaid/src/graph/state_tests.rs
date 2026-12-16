@@ -132,6 +132,7 @@ fn add_note_reserves_budget_atomically_without_orphan_note_nodes() {
         stack: Vec::new(),
         mode: Mode::Reading,
         pseudo_seq: 0,
+        descs: 0,
         styles: StyleSheet::default(),
         max_items,
         limit: None,
@@ -158,4 +159,70 @@ fn add_note_reserves_budget_atomically_without_orphan_note_nodes() {
     assert_eq!(p_fit.add_note("B", Side::Left, "ok"), Some(()));
     assert_eq!(p_fit.d.states.len(), 2);
     assert_eq!(p_fit.d.edges.len(), 1);
+}
+
+#[test]
+fn nested_forward_referenced_composites_keep_valid_endpoints_and_draw() {
+    let nested = state(
+        "stateDiagram-v2\n  [*] --> Outer\n  state Outer {\n    Inner\n    state Inner {\n      Leaf\n    }\n  }\n  Outer --> Done",
+    );
+    assert!(!nested.states.iter().any(|st| st.id == "Outer" || st.id == "Inner"));
+    assert!(nested.edges.iter().all(|e| e.from < nested.states.len() && e.to < nested.states.len()));
+    let entry = nested.edges.iter().find(|e| nested.states[e.from].kind == StateKind::Start).unwrap();
+    assert_eq!(nested.states[entry.to].id, "Leaf");
+    let exit = nested.edges.iter().find(|e| nested.states[e.to].id == "Done").unwrap();
+    assert_eq!(nested.states[exit.from].id, "Leaf");
+    assert!(draw(&nested, &DiagramStyle::neutral(true), None).is_some());
+
+    let empty_inner = state(
+        "stateDiagram-v2\n  [*] --> Outer\n  state Outer {\n    Inner\n    state Inner {\n    }\n  }",
+    );
+    assert!(empty_inner.states.iter().any(|st| st.id == "Outer"));
+    assert!(empty_inner.states.iter().any(|st| st.id == "Inner"));
+    assert!(empty_inner.edges.iter().all(|e| e.from < empty_inner.states.len() && e.to < empty_inner.states.len()));
+    let to_outer = empty_inner.edges.iter().find(|e| empty_inner.states[e.from].kind == StateKind::Start).unwrap();
+    assert_eq!(empty_inner.states[to_outer.to].id, "Outer");
+    assert!(draw(&empty_inner, &DiagramStyle::neutral(true), None).is_some());
+
+    let mutual = state(
+        "stateDiagram-v2\n  Start --> A\n  state A {\n    B\n  }\n  state B {\n    A\n  }",
+    );
+    assert!(mutual.states.iter().any(|st| st.id == "A"));
+    assert!(mutual.states.iter().any(|st| st.id == "B"));
+    assert!(mutual.edges.iter().all(|e| e.from < mutual.states.len() && e.to < mutual.states.len()));
+    assert_eq!(mutual.states[mutual.edges[0].to].id, "A");
+    assert!(draw(&mutual, &DiagramStyle::neutral(false), None).is_some());
+}
+
+#[test]
+fn state_descriptions_respect_member_cap_and_entity_semicolons() {
+    let s = state(
+        "stateDiagram-v2\n  Busy : read &amp; write #59; sync\n  Busy : &lt;ok&gt; #quot;yes#quot; &apos;go&apos; #35;1",
+    );
+    let busy = s.states.iter().find(|st| st.id == "Busy").unwrap();
+    assert_eq!(busy.desc, vec!["read & write ; sync", "<ok> \"yes\" 'go' #1"]);
+
+    let mut src = String::from("stateDiagram-v2\n  A :   \n");
+    for i in 0..8 {
+        src.push_str(&format!("  A : d{i}\n"));
+    }
+    let parsed = crate::try_parse_with(&src, 2).expect("exact member cap fits");
+    match parsed.diagram {
+        crate::Diagram::State(st) => assert_eq!(st.states[0].desc.len(), 8),
+        _ => panic!("expected state diagram"),
+    }
+
+    src.push_str("  A : d8\n");
+    let err = match crate::try_parse_with(&src, 2) {
+        Err(e) => e,
+        Ok(_) => panic!("expected member limit error"),
+    };
+    assert_eq!(
+        err,
+        crate::MermaidError::ItemLimitExceeded {
+            diagram: "stateDiagram-v2".into(),
+            limit: 8,
+            kind: "members",
+        }
+    );
 }

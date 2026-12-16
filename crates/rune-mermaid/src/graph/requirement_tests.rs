@@ -34,3 +34,31 @@ fn draws_each_box_with_its_fields() {
         assert!(s.labels.iter().any(|l| l.text == t), "{t}");
     }
 }
+
+#[test]
+fn requirement_fields_enforce_member_budget() {
+    let mut src = String::from("requirementDiagram\n  requirement r {\n    unknown: ignored\n");
+    for i in 0..8 {
+        src.push_str(&format!("    id: {i}\n"));
+    }
+    src.push_str("  }\n");
+    let parsed = crate::try_parse_with(&src, 2).expect("exact member cap fits");
+    match parsed.diagram {
+        crate::Diagram::Requirement(r) => assert_eq!(r.nodes[0].fields.len(), 8),
+        _ => panic!("expected requirement diagram"),
+    }
+
+    let over = src.replace("  }\n", "    text: one too many\n  }\n");
+    let err = match crate::try_parse_with(&over, 2) {
+        Err(e) => e,
+        Ok(_) => panic!("expected member limit error"),
+    };
+    assert_eq!(
+        err,
+        crate::MermaidError::ItemLimitExceeded {
+            diagram: "requirementDiagram".into(),
+            limit: 8,
+            kind: "members",
+        }
+    );
+}
