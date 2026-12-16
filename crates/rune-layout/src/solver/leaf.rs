@@ -43,17 +43,10 @@ fn compute_leaf_layout_inner(
     let parent_size = finite_size_opt(parent_size);
     let known_dimensions = finite_size_opt(known_dimensions);
     let available_space = available_space.map(sanitize_available_space);
-    let ov = container_aspect_override(style, parent_size, known_dimensions, sizing_mode);
-    let raw_size = ov.map_or_else(|| style.size(), |o| o.size);
-    let aspect_ratio =
-        ov.map_or_else(|| style.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0), |o| o.aspect_ratio);
-
     let padding = finite_rect_non_neg(style.padding().resolve_or_zero(parent_size.width));
     let border = finite_rect_non_neg(style.border().resolve_or_zero(parent_size.width));
     let pb_rect = finite_rect_non_neg(padding + border);
     let pb_sum = finite_sum_axes(pb_rect);
-    let box_sizing_adj =
-        if style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
 
     let overflow = style.overflow();
     let is_scroll = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
@@ -67,32 +60,43 @@ fn compute_leaf_layout_inner(
     }
     let inset_sum = finite_sum_axes(content_inset);
 
-    let (min_size, max_size) = sanitize_min_max(
-        style
-            .min_size()
-            .maybe_resolve(parent_size)
-            .map(finite_opt)
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adj),
-        style
-            .max_size()
-            .maybe_resolve(parent_size)
-            .map(finite_opt)
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adj),
-    );
-
-    let style_size = if sizing_mode == SizingMode::InherentSize {
-        finite_size_opt(
+    // Match Taffy/CSS leaf semantics: under `SizingMode::ContentSize`, the caller (flex/OOF)
+    // has already applied the node's own `size`, `min_size`, `max_size`, and `aspect_ratio`.
+    let (style_size, min_size, max_size, aspect_ratio) = if sizing_mode == SizingMode::InherentSize
+    {
+        let ov = container_aspect_override(style, parent_size, known_dimensions, sizing_mode);
+        let raw_size = ov.map_or_else(|| style.size(), |o| o.size);
+        let aspect_ratio = ov.map_or_else(
+            || style.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0),
+            |o| o.aspect_ratio,
+        );
+        let box_sizing_adj =
+            if style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+        let (min_size, max_size) = sanitize_min_max(
+            style
+                .min_size()
+                .maybe_resolve(parent_size)
+                .map(finite_opt)
+                .maybe_apply_aspect_ratio(aspect_ratio)
+                .maybe_add(box_sizing_adj),
+            style
+                .max_size()
+                .maybe_resolve(parent_size)
+                .map(finite_opt)
+                .maybe_apply_aspect_ratio(aspect_ratio)
+                .maybe_add(box_sizing_adj),
+        );
+        let style_size = finite_size_opt(
             raw_size
                 .maybe_resolve(parent_size)
                 .map(finite_opt)
                 .maybe_apply_aspect_ratio(aspect_ratio)
                 .maybe_add(box_sizing_adj),
         )
-        .maybe_clamp(min_size, max_size)
+        .maybe_clamp(min_size, max_size);
+        (style_size, min_size, max_size, aspect_ratio)
     } else {
-        Size::NONE
+        (Size::NONE, Size::NONE, Size::NONE, None)
     };
     let known = finite_size_opt(
         known_dimensions
