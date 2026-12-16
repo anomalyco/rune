@@ -9,7 +9,7 @@ use rune_core::fx::FxHashMap;
 use super::super::shaped::{L1Class, LogicalItem, ShapedParagraph};
 use super::super::unicode::Whitespace;
 use super::super::{Alignment, AlignmentOptions, BidiLevel, BreakReason, InlineBoxKind};
-use super::step::{KeepPrevCursor, is_horizontal_ws};
+use super::step::{KeepPrevCursor, has_zero_keep_next_in, is_horizontal_ws};
 use super::{LineExtra, LineRecord, PendingItem};
 
 /// Configuration for `rune-justify` total-fit paragraph justification.
@@ -54,6 +54,10 @@ pub fn plan_total_fit(
     let mut para_idx = 0_usize;
     let mut glue_next = false;
     let mut keep_prev = KeepPrevCursor::new(shaped);
+    let mut no_wrap = NoWrapCursor::new(cfg.no_wrap_ranges);
+    let has_zero_keep_next = shaped.inline_boxes.iter().any(|b| {
+        b.inline_box.is_transparent_overlay() && b.inline_box.keep_with_next
+    });
 
     for (item_pos, &item) in shaped.logical_items.iter().enumerate() {
         match item {
@@ -83,13 +87,23 @@ pub fn plan_total_fit(
                         para_idx += 1;
                         glue_next = false;
                     } else if c.is_space_or_nbsp() {
-                        let at = c.byte_start as usize;
+                        let cr = shaped.cluster_byte_range(ci);
+                        if has_zero_keep_next && has_zero_keep_next_in(shaped, cr.start, cr.end) {
+                            glue_next = true;
+                        }
+                        let at = cr.start;
                         let breaks = !glue_next
                             && text.as_bytes().get(at) == Some(&b' ')
-                            && !cfg.no_wrap_ranges.iter().any(|&(s, e)| s <= at && at + 1 < e)
+                            && !no_wrap.contains_space(at)
                             && !keep_prev.at(shaped, item_pos as u32, atom_end as u32);
                         para.space(adv, breaks);
                     } else if is_horizontal_ws(c.whitespace()) {
+                        if has_zero_keep_next {
+                            let cr = shaped.cluster_byte_range(ci);
+                            if has_zero_keep_next_in(shaped, cr.start, cr.end) {
+                                glue_next = true;
+                            }
+                        }
                         para.ink(adv);
                     } else {
                         para.ink(adv);
@@ -102,6 +116,74 @@ pub fn plan_total_fit(
     }
     para.finish(para_idx, &room_for, &mut out);
     out
+}
+
+enum NoWrapRanges<'a> {
+    Borrowed(&'a [(usize, usize)]),
+    Owned(Vec<(usize, usize)>),
+}
+
+impl<'a> NoWrapRanges<'a> {
+    fn new(ranges: &'a [(usize, usize)]) -> Self {
+        let sorted_disjoint = ranges.iter().all(|&(s, e)| s + 1 < e)
+            && ranges.windows(2).all(|w| w[0].1 <= w[1].0);
+        if sorted_disjoint {
+            return Self::Borrowed(ranges);
+        }
+        let mut merged: Vec<(usize, usize)> =
+            ranges.iter().copied().filter(|&(s, e)| s + 1 < e).collect();
+        merged.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut write = 0_usize;
+        for i in 0..merged.len() {
+            let (s, e) = merged[i];
+            if write > 0 && s < merged[write - 1].1 {
+                merged[write - 1].1 = merged[write - 1].1.max(e);
+            } else {
+                merged[write] = (s, e);
+                write += 1;
+            }
+        }
+        merged.truncate(write);
+        Self::Owned(merged)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+/// Strictly `O(N)` monotonic membership cursor for `no_wrap_ranges` (`s <= at && at + 1 < e`).
+struct NoWrapCursor<'a> {
+    ranges: NoWrapRanges<'a>,
+    idx: usize,
+    last_at: usize,
+}
+
+impl<'a> NoWrapCursor<'a> {
+    #[inline]
+    fn new(ranges: &'a [(usize, usize)]) -> Self {
+        Self { ranges: NoWrapRanges::new(ranges), idx: 0, last_at: 0 }
+    }
+
+    #[inline]
+    fn contains_space(&mut self, at: usize) -> bool {
+        let slice = self.ranges.as_slice();
+        if slice.is_empty() {
+            return false;
+        }
+        if at < self.last_at {
+            self.idx = slice.partition_point(|&(_, e)| e <= at + 1);
+        }
+        self.last_at = at;
+        while self.idx < slice.len() && slice[self.idx].1 <= at + 1 {
+            self.idx += 1;
+        }
+        slice.get(self.idx).is_some_and(|&(s, e)| s <= at && at + 1 < e)
+    }
 }
 
 struct FitBuilder {

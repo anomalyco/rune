@@ -556,13 +556,19 @@ impl<'a> LineSink<'a> {
                     continue;
                 }
                 let at = sb.inline_box.index;
-                if !is_last_commit && (!has_text || at >= hi_byte as usize) {
+                let line_items = &self.items[vis_start as usize..text_items_end];
+                let same_byte_box_on_line = line_items.iter().any(|&it| {
+                    it.is_inline_box()
+                        && self.shaped.inline_boxes[it.index as usize].inline_box.index == at
+                });
+                if !is_last_commit && !same_byte_box_on_line && (!has_text || at >= hi_byte as usize) {
                     break;
                 }
                 let (box_x, box_lvl) = resolve_overlay_x(
                     self.shaped,
-                    &self.items[vis_start as usize..text_items_end],
+                    line_items,
                     self.glyph_slices,
+                    bi,
                     at,
                     vis_x,
                     para_level,
@@ -629,18 +635,58 @@ impl<'a> LineSink<'a> {
 
 /// Resolves `(x, bidi_level)` for a zero-width transparent overlay box at UTF-8 byte `at`
 /// against a line's already-positioned visual items (before justification).
+#[allow(clippy::too_many_arguments)]
 fn resolve_overlay_x(
     shaped: &ShapedParagraph,
     line_items: &[VisualItem],
     glyph_slices: &[GlyphSliceRecord],
+    target_bi: usize,
     at: usize,
     fallback_x: f32,
     para_level: BidiLevel,
 ) -> (f32, BidiLevel) {
+    let mut best_prev_box: Option<(usize, f32, BidiLevel)> = None;
+    let mut best_next_box: Option<(usize, f32, BidiLevel)> = None;
+    for &it in line_items {
+        if !it.is_inline_box() {
+            continue;
+        }
+        let obi = it.index as usize;
+        let oib = shaped.inline_boxes[obi].inline_box;
+        if oib.is_transparent_overlay() || oib.index != at {
+            continue;
+        }
+        let lvl = it.bidi_level();
+        let rtl = lvl.is_rtl();
+        if obi < target_bi && best_prev_box.is_none_or(|(p, _, _)| obi > p) {
+            let trail_x = if rtl { it.x } else { it.x + it.advance };
+            best_prev_box = Some((obi, trail_x, lvl));
+        } else if obi > target_bi && best_next_box.is_none_or(|(n, _, _)| obi < n) {
+            let lead_x = if rtl { it.x + it.advance } else { it.x };
+            best_next_box = Some((obi, lead_x, lvl));
+        }
+    }
+    if let Some((_, x, lvl)) = best_prev_box {
+        return (x, lvl);
+    }
+    if let Some((_, x, lvl)) = best_next_box {
+        return (x, lvl);
+    }
+
     let total_clusters = shaped.clusters.len();
     let mut best_after: Option<(usize, f32, BidiLevel)> = None;
     for &it in line_items {
         if it.is_inline_box() {
+            let obi = it.index as usize;
+            let oib = shaped.inline_boxes[obi].inline_box;
+            if !oib.is_transparent_overlay()
+                && oib.index <= at
+                && best_after.is_none_or(|(prev_end, _, _)| oib.index >= prev_end)
+            {
+                let lvl = it.bidi_level();
+                let end_x = if lvl.is_rtl() { it.x } else { it.x + it.advance };
+                best_after = Some((oib.index, end_x, lvl));
+            }
             continue;
         }
         let sl = glyph_slices[it.index as usize];

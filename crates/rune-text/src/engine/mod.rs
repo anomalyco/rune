@@ -363,15 +363,13 @@ impl InlineBox {
         }
     }
 
-    /// True when this box is a zero-width, break-transparent in-flow anchor with no keep-with
-    /// constraints, so it must not split shaping segments or alter line breaking.
+    /// True when this box is a zero-width, break-transparent in-flow box (with or without
+    /// keep-with flags), so it never splits shaping segments and is placed against unbroken runs.
     #[inline]
     pub(crate) const fn is_transparent_overlay(self) -> bool {
         matches!(self.kind, InlineBoxKind::InFlow)
             && self.transparent_break
             && self.width == 0.0
-            && !self.keep_with_prev
-            && !self.keep_with_next
     }
 }
 

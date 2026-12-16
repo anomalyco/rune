@@ -453,7 +453,13 @@ pub(super) fn justify_shift_at_byte(broken: &BrokenParagraph, line_index: usize,
     let mut found_shift: Option<f32> = None;
     let mut best_after: Option<(usize, f32)> = None;
     for &it in &broken.items[range] {
-        if it.is_inline_box() { continue; }
+        if it.is_inline_box() {
+            let ib = shaped.inline_boxes[it.index as usize].inline_box;
+            if !ib.is_transparent_overlay() && ib.index == byte {
+                return shift;
+            }
+            continue;
+        }
         let sl = broken.glyph_slices[it.index as usize];
         let sl_start = sl.cluster_start as usize;
         let sl_end = sl.cluster_end as usize;

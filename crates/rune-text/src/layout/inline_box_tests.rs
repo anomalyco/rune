@@ -766,3 +766,116 @@ fn zero_width_inline_box_is_break_transparent_at_every_boundary() {
     assert_eq!(b_start.0, 1, "\"alpha |beta\" caret moves to start of line 1");
     assert!(b_start.1.x <= 1.0, "\"alpha |beta\" sits at start of line 1: x={}", b_start.1.x);
 }
+
+#[test]
+fn zero_width_caret_adjacent_to_positive_width_box_and_keep_with_shaping() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let badge = InlineBox::new(28.0, 16.0);
+    let caret = InlineBox::new(0.0, 14.0);
+
+    // Caret AFTER positive-width box at same byte index (mid-text and end-of-text):
+    // must resolve to the trailing edge of the positive-width box.
+    for (label, body, at) in [("mid_text", "hello world", 5u32), ("end_text", "hello", 5u32)] {
+        let after = lay_spec(
+            &mut ts,
+            body,
+            &[
+                InlineBoxRun { at, slot: badge, child: 0 },
+                InlineBoxRun { at, slot: caret, child: 1 },
+            ],
+            style,
+            Some(240.0),
+            Alignment::Start,
+            false,
+            false,
+            false,
+            crate::TextDir::Auto,
+        );
+        let placed = positioned_boxes(&after);
+        let b_pos = placed.iter().find(|(_, b)| b.id == (INLINE_BOX | 0)).expect("badge").1;
+        let c_pos = placed.iter().find(|(_, b)| b.id == (INLINE_BOX | 1)).expect("caret").1;
+        assert!(
+            (c_pos.x - (b_pos.x + b_pos.width)).abs() < 0.01,
+            "{label}: caret after badge must sit at badge trailing edge ({} + {} = {}), got {}",
+            b_pos.x,
+            b_pos.width,
+            b_pos.x + b_pos.width,
+            c_pos.x,
+        );
+
+        // Caret BEFORE positive-width box at same byte index sits at badge leading edge.
+        let before = lay_spec(
+            &mut ts,
+            body,
+            &[
+                InlineBoxRun { at, slot: caret, child: 0 },
+                InlineBoxRun { at, slot: badge, child: 1 },
+            ],
+            style,
+            Some(240.0),
+            Alignment::Start,
+            false,
+            false,
+            false,
+            crate::TextDir::Auto,
+        );
+        let placed_b = positioned_boxes(&before);
+        let c_before = placed_b.iter().find(|(_, b)| b.id == (INLINE_BOX | 0)).expect("caret").1;
+        let b_after = placed_b.iter().find(|(_, b)| b.id == (INLINE_BOX | 1)).expect("badge").1;
+        assert!(
+            (c_before.x - b_after.x).abs() < 0.01,
+            "{label}: caret before badge must sit at badge leading edge {}, got {}",
+            b_after.x,
+            c_before.x,
+        );
+    }
+
+    // Zero-width box WITH keep_with_next(true) still never splits kerning, ligatures, or CRLF,
+    // while still gluing across spaces when wrapping.
+    let zero_keep_next = InlineBox::new(0.0, 14.0).keep_with_next(true);
+    for pair in ["AV", "fi"] {
+        let plain = lay_spec(&mut ts, pair, &[], style, None, Alignment::Start, false, false, false, crate::TextDir::Auto);
+        let laid = lay_spec(
+            &mut ts,
+            pair,
+            &[InlineBoxRun { at: 1, slot: zero_keep_next, child: 0 }],
+            style,
+            None,
+            Alignment::Start,
+            false,
+            false,
+            false,
+            crate::TextDir::Auto,
+        );
+        assert_eq!(laid.width().to_bits(), plain.width().to_bits(), "{pair}: zero-width keep_with_next must not split shaping");
+        let b = positioned_boxes(&laid)[0];
+        assert!(b.1.x > 0.0 && b.1.x < plain.width(), "{pair}: box inside run: x={}", b.1.x);
+    }
+    let crlf_keep = lay_spec(
+        &mut ts,
+        "alpha\r\nbeta",
+        &[InlineBoxRun { at: 6, slot: zero_keep_next, child: 0 }],
+        style,
+        Some(200.0),
+        Alignment::Start,
+        false,
+        false,
+        false,
+        crate::TextDir::Auto,
+    );
+    assert_eq!(crlf_keep.len(), 2, "zero-width keep_with_next between \\r and \\n must produce 1 explicit break, not 2");
+    assert_eq!(positioned_boxes(&crlf_keep)[0].0, 0);
+
+    // Zero-width keep_with_next(true) still glues across space ("prev | In ...").
+    let glue_body = "prev  In the beginning";
+    let glue_run = [InlineBoxRun { at: 5, slot: zero_keep_next, child: 0 }];
+    for w in (1..=160).rev().step_by(4) {
+        let l = lay_spec(&mut ts, glue_body, &glue_run, style, Some(w as f32), Alignment::Start, false, false, false, crate::TextDir::Auto);
+        assert_eq!(
+            positioned_boxes(&l)[0].0,
+            line_of_byte(&l, 6),
+            "w={w}: zero-width keep_with_next must stay on same line as 'I'",
+        );
+    }
+}
