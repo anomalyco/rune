@@ -293,3 +293,54 @@ fn mid_drag_list_shrink_past_dragged_index_clears_target_and_never_emits_oob_dro
     assert_eq!(partial.target(), Some(2));
     assert_eq!(partial.end(false), Some((1, 2)));
 }
+
+#[test]
+fn non_finite_move_after_shrink_validates_bounds_without_poisoning_offset() {
+    for bad_dy in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        // Active drag shrunk past `from` (4 >= 2): clears target and neighbours, preserves offset.
+        let mut r = Reorder::new().gap(2.0);
+        r.follow(4, 5, 0.0, -52.0, 24.0);
+        assert_eq!((r.dragging(), r.target(), r.last_count()), (Some(4), Some(2), Some(5)));
+        r.follow(1, 2, 0.0, bad_dy, 24.0);
+        assert_eq!((r.dragging(), r.target(), r.offset(), r.last_count()), (Some(4), None, Some(-52.0), Some(2)));
+        assert_eq!((r.shift(0), r.shift(1), r.shift(2)), (0.0, 0.0, 0.0));
+        assert_eq!(r.end(false), None);
+        assert_eq!((r.held(), r.dragging(), r.target(), r.last_count()), (false, None, None, None));
+
+        // Exact boundary (`from == count`) and empty list (`count == 0`).
+        r.follow(3, 4, 0.0, -52.0, 24.0);
+        r.follow(3, 3, 0.0, bad_dy, 24.0);
+        assert_eq!((r.dragging(), r.target(), r.offset(), r.end(false)), (Some(3), None, Some(-52.0), None));
+
+        r.follow(0, 3, 0.0, 52.0, 24.0);
+        r.follow(0, 0, 0.0, bad_dy, 24.0);
+        assert_eq!((r.dragging(), r.target(), r.offset(), r.end(false)), (Some(0), None, Some(52.0), None));
+
+        // Partial shrink (`from < count`, `to >= count`): clamps target to `count - 1`.
+        let mut partial = Reorder::new().gap(2.0);
+        partial.follow(1, 5, 0.0, 78.0, 24.0);
+        assert_eq!(partial.target(), Some(4));
+        partial.follow(1, 3, 0.0, bad_dy, 24.0);
+        assert_eq!(
+            (partial.dragging(), partial.target(), partial.offset(), partial.last_count()),
+            (Some(1), Some(2), Some(78.0), Some(3)),
+        );
+        assert_eq!(partial.end(false), Some((1, 2)));
+
+        // Pressed row shrunk out of bounds releases; in-bounds stays pressed.
+        let mut pressed = Reorder::new().gap(2.0);
+        pressed.press(4, [0.0, 100.0]);
+        pressed.follow(1, 2, 0.0, bad_dy, 24.0);
+        assert_eq!((pressed.held(), pressed.dragging(), pressed.target(), pressed.end(false)), (false, None, None, None));
+
+        let mut pressed_ok = Reorder::new().gap(2.0);
+        pressed_ok.press(1, [0.0, 100.0]);
+        pressed_ok.follow(1, 2, 0.0, bad_dy, 24.0);
+        assert_eq!((pressed_ok.held(), pressed_ok.dragging(), pressed_ok.target()), (true, None, None));
+
+        // Idle out-of-bounds follow stays released.
+        let mut idle = Reorder::new().gap(2.0);
+        idle.follow(2, 2, 0.0, bad_dy, 24.0);
+        assert_eq!((idle.held(), idle.dragging(), idle.target(), idle.end(false)), (false, None, None, None));
+    }
+}

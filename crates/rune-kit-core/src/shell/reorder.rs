@@ -42,12 +42,13 @@ pub struct Reorder {
 }
 
 /// A row held by a press: still a press inside the slop, then a drag that carries it from its
-/// place `from` to `to` (`None` when outside [`Reorder::cancel_outside_x`], in an empty list, or once `from >= count`),
-/// `dy` from where it was pressed, rows `pitch` apart.
+/// place `from` to `to` (`None` when outside [`Reorder::cancel_outside_x`], in an empty list, or
+/// once `from >= count`), `dy` from where it was pressed, rows `pitch` apart, and the latest list
+/// length `count` observed by `follow`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Lift {
     Pressed { index: usize },
-    Dragging { from: usize, to: Option<usize>, dy: f32, pitch: f32 },
+    Dragging { from: usize, to: Option<usize>, dy: f32, pitch: f32, count: usize },
 }
 
 impl Reorder {
@@ -117,8 +118,8 @@ impl Reorder {
             _ => None,
         }
     }
-    /// Where the dragged row would land if dropped now, or `None` when not dragging or while
-    /// outside [`Self::cancel_outside_x`].
+    /// Where the dragged row would land if dropped now, or `None` when not dragging, while
+    /// outside [`Self::cancel_outside_x`], or once the list shrinks to `from >= count`.
     pub fn target(&self) -> Option<usize> {
         match self.grip.get() {
             Some(Lift::Dragging { to, .. }) => *to,
@@ -163,6 +164,14 @@ impl Reorder {
         self.grip.is_held()
     }
 
+    /// The latest list length observed by `follow` during the active drag, if any.
+    pub(super) fn last_count(&self) -> Option<usize> {
+        match self.grip.get() {
+            Some(Lift::Dragging { count, .. }) => Some(*count),
+            _ => None,
+        }
+    }
+
     /// The primary button went down on row `index`, at `at` in window points. A drag whose
     /// release was lost ends here, moving nothing.
     pub(super) fn press(&mut self, index: usize, at: [f32; 2]) {
@@ -184,12 +193,18 @@ impl Reorder {
 
     /// The pointer moved `(dx, dy)` since the press on row `index`, which is `h` tall.
     pub(super) fn follow(&mut self, index: usize, count: usize, dx: f32, dy: f32, h: f32) {
-        if !dy.is_finite() {
-            return;
-        }
         let slop = self.slop();
         let (from, pitch) = match self.grip.get() {
-            Some(&Lift::Dragging { from, pitch, .. }) => (from, pitch),
+            Some(&Lift::Dragging { from, to, dy: prev_dy, pitch, count: prev_count }) => {
+                if !dy.is_finite() {
+                    let clamped = if from >= count { None } else { to.map(|t| t.min(count - 1)) };
+                    if clamped != to || prev_count != count {
+                        self.grip.hold(Lift::Dragging { from, to: clamped, dy: prev_dy, pitch, count });
+                    }
+                    return;
+                }
+                (from, pitch)
+            }
             Some(&Lift::Pressed { index: from }) if from >= count => {
                 self.grip.release();
                 return;
@@ -198,7 +213,7 @@ impl Reorder {
                 self.grip.release();
                 return;
             }
-            _ if dy.abs() <= slop => return,
+            _ if !dy.is_finite() || dy.abs() <= slop => return,
             Some(&Lift::Pressed { index }) => (index, (h + self.gap).max(1.0)),
             None => (index, (h + self.gap).max(1.0)),
         };
@@ -212,7 +227,7 @@ impl Reorder {
             };
             Some((from as f32 + steps).clamp(0.0, (count - 1) as f32) as usize)
         };
-        self.grip.hold(Lift::Dragging { from, to, dy, pitch });
+        self.grip.hold(Lift::Dragging { from, to, dy, pitch, count });
     }
 
     /// The drag ended: `(from, to)` for a drop that moves a row, `None` for a cancel or a drop
@@ -237,7 +252,7 @@ impl Reorder {
     /// assert_eq!(reorder.shift(0), 0.0);
     /// ```
     pub fn shift(&self, index: usize) -> f32 {
-        let Some(&Lift::Dragging { from, to, dy, pitch }) = self.grip.get() else { return 0.0 };
+        let Some(&Lift::Dragging { from, to, dy, pitch, .. }) = self.grip.get() else { return 0.0 };
         if index == from {
             dy
         } else if let Some(to) = to {

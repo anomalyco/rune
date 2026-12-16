@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::render::unpack_fade;
 use rune::runtime::ElementInfo;
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
+use rune::{Color, Cx, Drag, El, Env, Key, KeyEvent, Mods, Phase, Runtime, Tx, col, el};
 
 use super::super::{PaneState, Reorder, SidebarToggle, SplitView};
 use super::{INSET, ROW_HEIGHT, RowStatus, Sidebar, SidebarRow, SidebarSection};
@@ -647,7 +647,7 @@ fn sidebar_row_reorder_skips_160hz_sub_slop_rebuilds_and_survives_mid_drag_shrin
     assert_eq!(builds.load(Ordering::Relaxed), active_builds, "zero-dy move during drag must not rebuild");
     assert_eq!(rt.stats.commits, active_commits, "zero-dy move during drag must not commit");
 
-    // Shrink past dragged index (4 >= 2) while keeping row 4 mounted; Phase::Move clears target.
+    // Post-commit shrink past dragged index (4 >= 2) while keeping row 4 mounted; Phase::Move clears target.
     rt.update(|s, _| s.ids.retain(|&id| id >= 3));
     rt.frame(1.0 / 60.0);
     rt.pointer_move(x, y - 52.0);
@@ -660,7 +660,7 @@ fn sidebar_row_reorder_skips_160hz_sub_slop_rebuilds_and_survives_mid_drag_shrin
     assert_eq!(rt.state.reorder.dragging(), None);
     assert_eq!(rt.state.ids, [3, 4]);
 
-    // Shrink past dragged index before Phase::Up with zero intervening Phase::Move: no OOB drop.
+    // Post-commit shrink past dragged index before Phase::Up with zero intervening Phase::Move: no OOB drop.
     rt.update(|s, _| s.ids = (0..5).collect());
     rt.frame(1.0 / 60.0);
     rt.settle_all();
@@ -678,4 +678,103 @@ fn sidebar_row_reorder_skips_160hz_sub_slop_rebuilds_and_survives_mid_drag_shrin
     assert!(rt.state.drops.is_empty());
     assert_eq!(rt.state.reorder.dragging(), None);
     assert_eq!(rt.state.ids, [3, 4]);
+}
+
+#[test]
+fn reorder_drag_release_respects_smaller_count_seen_by_follow() {
+    struct App {
+        reorder: Reorder,
+        index: usize,
+        move_count: usize,
+        release_count: usize,
+        non_finite_move: bool,
+        ups: usize,
+        drops: Vec<(usize, usize)>,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        el().key("row").size(200.0, 200.0).on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| {
+            d.h = 24.0;
+            if d.phase == Phase::Move && s.non_finite_move {
+                d.dy = f32::NAN;
+            }
+            let count = if d.phase == Phase::Up {
+                s.ups += 1;
+                s.release_count
+            } else {
+                s.move_count
+            };
+            if let Some(pair) = super::reorder_drag(&mut s.reorder, s.index, count, d, tx) {
+                s.drops.push(pair);
+            }
+        })
+    }
+
+    let app = App {
+        reorder: Reorder::new().gap(2.0),
+        index: 4,
+        move_count: 5,
+        release_count: 5,
+        non_finite_move: false,
+        ups: 0,
+        drops: Vec::new(),
+    };
+    let mut rt = Runtime::new(app, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Drag row 4 up 2 pitches to target 2, then observe a shrink to 2 via a non-finite move.
+    rt.pointer_move(50.0, 100.0);
+    rt.pointer_down(50.0, 100.0);
+    rt.pointer_move(50.0, 48.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.reorder.dragging(), rt.state.reorder.target()), (Some(4), Some(2)));
+
+    rt.update(|s, _| {
+        s.index = 1;
+        s.move_count = 2;
+        s.non_finite_move = true;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(50.0, 46.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        (rt.state.reorder.dragging(), rt.state.reorder.target(), rt.state.reorder.offset()),
+        (Some(4), None, Some(-52.0)),
+    );
+    assert_eq!(rt.state.reorder.last_count(), Some(2));
+
+    // Releasing with a stale `count = 5` must not resurrect the out-of-bounds drop.
+    rt.pointer_up(50.0, 48.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.ups, 1);
+    assert!(rt.state.drops.is_empty());
+    assert_eq!(rt.state.reorder.dragging(), None);
+
+    // Partial shrink (`5 -> 3`) followed by a stale `count = 5` release stays clamped to `0..3`.
+    rt.update(|s, _| {
+        s.index = 0;
+        s.move_count = 5;
+        s.release_count = 5;
+        s.non_finite_move = false;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(50.0, 40.0);
+    rt.pointer_down(50.0, 40.0);
+    rt.pointer_move(50.0, 144.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.reorder.dragging(), rt.state.reorder.target()), (Some(0), Some(4)));
+
+    rt.update(|s, _| s.move_count = 3);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(50.0, 143.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.reorder.target(), rt.state.reorder.last_count()), (Some(2), Some(3)));
+
+    rt.pointer_up(50.0, 143.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.ups, 2);
+    assert_eq!(rt.state.drops, [(0, 2)]);
+    assert_eq!(rt.state.reorder.dragging(), None);
 }

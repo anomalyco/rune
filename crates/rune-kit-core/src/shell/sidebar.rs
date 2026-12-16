@@ -470,6 +470,13 @@ impl SidebarRow {
     /// moving on when the row never hears its release (it unmounted mid-drag). `access` finds
     /// the [`Reorder`] in the app's state. A press that doesn't move is still a select.
     ///
+    /// `count` is captured when the row is built. Shrinks observed via a view commit or via an
+    /// earlier `Reorder` update during the drag clamp or cancel the release even without an
+    /// intervening pointer move. Same-tick pre-commit mutations to `S` are not visible here, so
+    /// guard `drop` if the backing list can shrink ahead of a queued release (and rows kept alive
+    /// while scrolled outside a virtualised window retain the handler from their last mounted
+    /// build).
+    ///
     /// Use [`Self::reorder_tx`] when the drop callback also needs [`Tx`].
     pub fn reorder<S: 'static>(
         self,
@@ -738,10 +745,11 @@ fn reorder_drag(r: &mut Reorder, index: usize, count: usize, d: &Drag, tx: &mut 
             None
         }
         Phase::Up => {
+            let limit = r.last_count().map_or(count, |last| count.min(last));
             if !d.cancelled() && r.dragging().is_some() {
-                r.drag(index, count, d.window_point(), d.dx, d.dy, d.h);
+                r.drag(index, limit, d.window_point(), d.dx, d.dy, d.h);
             }
-            r.end(d.cancelled()).filter(|&(from, to)| from < count && to < count)
+            r.end(d.cancelled()).filter(|&(from, to)| from < limit && to < limit)
         }
     }
 }
