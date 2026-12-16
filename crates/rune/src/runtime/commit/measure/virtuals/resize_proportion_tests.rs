@@ -920,7 +920,7 @@ fn unhiding_scrollport_or_ancestor_tab_at_same_window_size_preserves_offset_with
 
         rt.update(|s, _| s.hidden = true);
         rt.frame(1.0 / 60.0);
-        rt.capture_resize_proportions(&crate::el::Tx::default());
+        rt.core_mut().capture_resize_proportions(&crate::el::Tx::default());
         assert!(rt.commit.resize_proportions.is_empty(), "hide_ancestor_tab={hide_ancestor_tab}");
         assert!((scroll_offset(&rt, "scroll") - target).abs() < 0.5);
 
@@ -937,58 +937,63 @@ fn unhiding_scrollport_or_ancestor_tab_at_same_window_size_preserves_offset_with
 
 #[test]
 fn exiting_proportional_scrollport_is_ignored_and_does_not_block_sibling_bounded_remount() {
-    struct PaneApp { show_exit: bool }
-    fn view(s: &PaneApp, _: &mut Cx<PaneApp>) -> El {
-        let list = col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
-            400, 28.0,
-            |_: &PaneApp, i| Cow::Owned(format!("r-{i}")),
-            |_: &PaneApp, _| el().w_full().h(28.0),
-        );
-        let vp = col().key("vp").size(320.0, 320.0).scroll(ScrollSpec::default()).child(list);
-        let mut root = row().size(640.0, 320.0).child(vp);
-        if s.show_exit {
-            root = root.child(
-                col().key("exit_vp").size(320.0, 320.0).fill(crate::Color::WHITE)
-                    .scroll(ScrollSpec::default()).no_scroll_anchor().scroll_resize_proportion(true)
-                    .transition(crate::Transition::opacity())
-                    .child(el().w_full().h(2_000.0).fill(crate::Color::WHITE)),
+    for exit_parent in [false, true] {
+        struct PaneApp { show_exit: bool, exit_parent: bool }
+        fn view(s: &PaneApp, _: &mut Cx<PaneApp>) -> El {
+            let list = col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+                400, 28.0,
+                |_: &PaneApp, i| Cow::Owned(format!("r-{i}")),
+                |_: &PaneApp, _| el().w_full().h(28.0),
             );
+            let vp = col().key("vp").size(320.0, 320.0).scroll(ScrollSpec::default()).child(list);
+            let mut root = row().size(640.0, 320.0).child(vp);
+            if s.show_exit {
+                let mut exit_vp = col().key("exit_vp").size(320.0, 320.0).fill(crate::Color::WHITE)
+                    .scroll(ScrollSpec::default()).no_scroll_anchor().scroll_resize_proportion(true)
+                    .child(el().w_full().h(2_000.0).fill(crate::Color::WHITE));
+                if !s.exit_parent { exit_vp = exit_vp.transition(crate::Transition::opacity()); }
+                root = root.child(if s.exit_parent {
+                    col().key("exit_wrap").size(320.0, 320.0).fill(crate::Color::WHITE).transition(crate::Transition::opacity()).child(exit_vp)
+                } else { exit_vp });
+            }
+            root
         }
-        root
-    }
-    let mut rt = Runtime::new(PaneApp { show_exit: true }, view, (640.0, 320.0), Env::default());
-    rt.set_wheel_glide(false);
-    rt.frame(0.0);
-    rt.update_if(|_, tx| { tx.scroll_to_instant("exit_vp", 0.0, 400.0); false });
-    for _ in 0..8 { if !rt.frame(1.0 / 120.0) { break; } }
-    let exit_id = node_by_key(&rt, "exit_vp").expect("exit_vp").id;
-    rt.capture_resize_proportions(&crate::el::Tx::default());
-    assert!(!rt.commit.resize_proportions.is_empty(), "live proportional scrollport captured");
+        let mut rt = Runtime::new(PaneApp { show_exit: true, exit_parent }, view, (640.0, 320.0), Env::default());
+        rt.set_wheel_glide(false);
+        rt.frame(0.0);
+        rt.update_if(|_, tx| { tx.scroll_to_instant("exit_vp", 0.0, 400.0); false });
+        for _ in 0..8 { if !rt.frame(1.0 / 120.0) { break; } }
+        let exit_vp_id = node_by_key(&rt, "exit_vp").expect("exit_vp").id;
+        let exit_id = if exit_parent { node_by_key(&rt, "exit_wrap").expect("exit_wrap").id } else { exit_vp_id };
+        rt.core_mut().capture_resize_proportions(&crate::el::Tx::default());
+        assert!(!rt.commit.resize_proportions.is_empty(), "live proportional scrollport captured");
 
-    // 1. Exiting node in `0..present_len` is skipped and leaves sibling bounded remount unblocked.
-    rt.stats.bounded_remounts = 0;
-    rt.stats.remount_cross_boundary_reasons = Default::default();
-    let remounts0 = rt.stats.remounts;
-    for _ in 0..6 {
-        rt.scene.remove(exit_id);
-        assert!(matches!(rt.scene.phase(exit_id), Some(super::PresencePhase::Exiting { .. })));
-        rt.capture_resize_proportions(&crate::el::Tx::default());
-        assert!(rt.commit.resize_proportions.is_empty(), "exiting scrollport must be skipped");
-        rt.wheel(160.0, 160.0, -400.0);
+        // 1. Exiting subtree in `0..present_len` is skipped and leaves sibling bounded remount unblocked.
+        rt.stats.bounded_remounts = 0;
+        rt.stats.remount_cross_boundary_reasons = Default::default();
+        let remounts0 = rt.stats.remounts;
+        for _ in 0..6 {
+            rt.scene.remove(exit_id);
+            assert!(matches!(rt.scene.phase(exit_id), Some(super::PresencePhase::Exiting { .. })));
+            if exit_parent { assert!(!matches!(rt.scene.phase(exit_vp_id), Some(super::PresencePhase::Exiting { .. }))); }
+            rt.core_mut().capture_resize_proportions(&crate::el::Tx::default());
+            assert!(rt.commit.resize_proportions.is_empty(), "exiting scrollport skipped: exit_parent={exit_parent}");
+            rt.wheel(160.0, 160.0, -400.0);
+            rt.frame(1.0 / 120.0);
+            if rt.stats.remounts > remounts0 { break; }
+        }
+        assert!(rt.stats.remounts > remounts0, "sibling scroll must run Remount");
+        if rt.commit.layout.supports_subtree_layout() {
+            assert!(rt.stats.bounded_remounts > 0, "expected bounded remount: {:?}", rt.stats);
+            assert_eq!(rt.stats.remount_cross_boundary_reasons.scrollport_state, 0);
+        }
+
+        // 2. Unmounted scrollport sitting in the retained-exit tail `present_len..` is also skipped.
+        rt.update(|s, _| s.show_exit = false);
         rt.frame(1.0 / 120.0);
-        if rt.stats.remounts > remounts0 { break; }
+        let tail = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("exit_vp")).expect("tail");
+        assert!(tail >= rt.commit.memo.present_len && rt.scroll.scrolls.contains_key(&exit_vp_id));
+        rt.core_mut().capture_resize_proportions(&crate::el::Tx::default());
+        assert!(rt.commit.resize_proportions.is_empty(), "retained-exit tail skipped: exit_parent={exit_parent}");
     }
-    assert!(rt.stats.remounts > remounts0, "sibling scroll must run Remount");
-    if rt.commit.layout.supports_subtree_layout() {
-        assert!(rt.stats.bounded_remounts > 0, "expected bounded remount: {:?}", rt.stats);
-        assert_eq!(rt.stats.remount_cross_boundary_reasons.scrollport_state, 0);
-    }
-
-    // 2. Unmounted scrollport sitting in the retained-exit tail `present_len..` is also skipped.
-    rt.update(|s, _| s.show_exit = false);
-    rt.frame(1.0 / 120.0);
-    let tail = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("exit_vp")).expect("tail");
-    assert!(tail >= rt.commit.memo.present_len && rt.scroll.scrolls.contains_key(&exit_id));
-    rt.capture_resize_proportions(&crate::el::Tx::default());
-    assert!(rt.commit.resize_proportions.is_empty(), "retained-exit tail must be skipped");
 }

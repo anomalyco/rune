@@ -397,7 +397,7 @@ impl RuntimeCore {
     /// offset, max overflow, and `offset / max` proportion before `measure_commit` runs.
     ///
     /// Looks up live scrollports through `node_index` in `O(|scrolls|)` when indexed (falling back
-    /// to scanning `0..present_len` otherwise), and excludes hidden subtrees and exiting nodes so
+    /// to scanning `0..present_len` otherwise), and excludes hidden and exiting subtrees so
     /// revealing a hidden tab does not treat `0x0 -> restored` as a resize and exiting scrollports
     /// do not populate stale entries.
     pub(in crate::runtime) fn capture_resize_proportions(&mut self, tx: &Tx) {
@@ -410,8 +410,6 @@ impl RuntimeCore {
         let node_index = &self.tree.node_index;
         let scrolls = &self.scroll.scrolls;
         let requests = &self.scroll.requests;
-        let scene = &self.scene;
-        let exiting_any = !scene.exiting().is_empty();
         let touch = self.pointer.touch_scroll();
         let indexed = node_index.len() >= present_len;
         let mut staged: Vec<(usize, Entry)> = Vec::new();
@@ -426,10 +424,7 @@ impl RuntimeCore {
                 {
                     return;
                 }
-                if is_hidden_in_tree(present, idx)
-                    || (exiting_any
-                        && matches!(scene.phase(n.id), Some(PresencePhase::Exiting { .. })))
-                {
+                if is_hidden_in_tree(present, idx) || self.subtree_exiting(idx) {
                     return;
                 }
                 if requests.owns(&n.path) {
