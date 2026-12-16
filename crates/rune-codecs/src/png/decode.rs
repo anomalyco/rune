@@ -8,7 +8,7 @@ use crate::error::try_alloc_zeroed;
 use crate::{AlphaMode, CodecError, DecodeLimits};
 
 use super::adam7::{pass_dimensions, scatter_row_bytes, scatter_row_native};
-use super::chunks::{ChunkIter, inflate_spans, parse_ihdr, parse_png};
+use super::chunks::{ChunkIter, ChunkRun, ParseMode, inflate_run, parse_ihdr, parse_png};
 use super::filter::unfilter_row;
 use super::pixel::{PaletteLut, expand_row_rgb8, expand_row_rgba8};
 use super::{DecodedPng, DecodedPngRaw, InterlaceMethod, PngHeader, PngInfo};
@@ -27,7 +27,7 @@ pub fn read_header(bytes: &[u8]) -> Result<PngHeader, CodecError> {
 /// decompressed `iCCP`), verifying chunk CRCs without decompressing `IDAT`.
 pub fn read_info(bytes: &[u8], limits: DecodeLimits) -> Result<PngInfo, CodecError> {
     let mut scratch = InflateScratch::new();
-    Ok(parse_png(bytes, limits, &mut scratch, false)?.info)
+    Ok(parse_png(bytes, limits, &mut scratch, ParseMode::Full)?.info)
 }
 
 /// Decodes a PNG image into straight-alpha packed RGBA8 (`width * height * 4` bytes).
@@ -61,12 +61,11 @@ pub fn decode_with_scratch(
     alpha: AlphaMode,
     scratch: &mut InflateScratch,
 ) -> Result<DecodedPng, CodecError> {
-    let parsed = parse_png(bytes, limits, scratch, false)?;
+    let parsed = parse_png(bytes, limits, scratch, ParseMode::Full)?;
     let palette = PaletteLut::from_info(&parsed.info, alpha)?;
-    let mut concat = Vec::new();
     let pixels = decode_frame_rgba8(
         bytes,
-        &parsed.idat_spans,
+        parsed.idat_run,
         &parsed.info,
         palette.as_ref(),
         parsed.info.width,
@@ -74,7 +73,6 @@ pub fn decode_with_scratch(
         limits,
         alpha,
         scratch,
-        &mut concat,
     )?;
     Ok(DecodedPng { info: parsed.info, pixels })
 }
@@ -84,7 +82,7 @@ pub fn decode_with_scratch(
 /// Returns [`CodecError::UnsupportedFormat`] if the image carries an alpha channel or `tRNS`.
 pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPng, CodecError> {
     let mut scratch = InflateScratch::new();
-    let parsed = parse_png(bytes, limits, &mut scratch, false)?;
+    let parsed = parse_png(bytes, limits, &mut scratch, ParseMode::Full)?;
     if !parsed.info.is_opaque() {
         return Err(CodecError::UnsupportedFormat);
     }
@@ -97,10 +95,7 @@ pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPng, Cod
     })?;
     let expected_raw = limits.check_bytes(expected_raw_u64)?;
     let palette = PaletteLut::from_info(&parsed.info, AlphaMode::Straight)?;
-    let mut concat = Vec::new();
-    let mut inflated =
-        inflate_spans(bytes, &parsed.idat_spans, expected_raw, limits, &mut scratch, &mut concat)?;
-    drop(concat);
+    let mut inflated = inflate_run(bytes, parsed.idat_run, expected_raw, limits, &mut scratch)?;
 
     let pixels = reconstruct_rgb8(&header, palette.as_ref(), w, h, out_len, limits, &mut inflated)?;
     Ok(DecodedPng { info: parsed.info, pixels })
@@ -110,7 +105,7 @@ pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPng, Cod
 /// (16-bit samples remain big-endian; sub-byte samples remain MSB-first packed).
 pub fn decode_raw(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPngRaw, CodecError> {
     let mut scratch = InflateScratch::new();
-    let parsed = parse_png(bytes, limits, &mut scratch, false)?;
+    let parsed = parse_png(bytes, limits, &mut scratch, ParseMode::Full)?;
     let header = parsed.info.header();
     let (w, h) = (header.width, header.height);
     limits.check_dimensions(w, h)?;
@@ -129,10 +124,7 @@ pub fn decode_raw(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPngRaw, C
     })?;
     let expected_raw = limits.check_bytes(expected_raw_u64)?;
 
-    let mut concat = Vec::new();
-    let mut inflated =
-        inflate_spans(bytes, &parsed.idat_spans, expected_raw, limits, &mut scratch, &mut concat)?;
-    drop(concat);
+    let mut inflated = inflate_run(bytes, parsed.idat_run, expected_raw, limits, &mut scratch)?;
 
     let bpp = header.filter_bpp();
     let pixels = match header.interlace {
@@ -198,7 +190,7 @@ pub fn decode_raw(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPngRaw, C
 /// Shared frame decoder used by still PNG decode and [`super::ApngDecoder`].
 pub(crate) fn decode_frame_rgba8(
     bytes: &[u8],
-    spans: &[(usize, usize)],
+    run: ChunkRun,
     info: &PngInfo,
     palette: Option<&PaletteLut>,
     w: u32,
@@ -206,7 +198,6 @@ pub(crate) fn decode_frame_rgba8(
     limits: DecodeLimits,
     alpha: AlphaMode,
     scratch: &mut InflateScratch,
-    concat_buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>, CodecError> {
     let header = info.header();
     let out_len = limits.check_image_bytes(w, h, 4)?;
@@ -215,7 +206,7 @@ pub(crate) fn decode_frame_rgba8(
         max: limits.max_bytes,
     })?;
     let expected_raw = limits.check_bytes(expected_raw_u64)?;
-    let mut inflated = inflate_spans(bytes, spans, expected_raw, limits, scratch, concat_buf)?;
+    let mut inflated = inflate_run(bytes, run, expected_raw, limits, scratch)?;
 
     let row_bytes = limits.check_bytes(
         header
@@ -451,7 +442,7 @@ impl PngRowReader {
     /// Returns [`CodecError::UnsupportedFormat`] for Adam7-interlaced PNGs.
     pub fn new(bytes: &[u8], limits: DecodeLimits) -> Result<Self, CodecError> {
         let mut scratch = InflateScratch::new();
-        let parsed = parse_png(bytes, limits, &mut scratch, false)?;
+        let parsed = parse_png(bytes, limits, &mut scratch, ParseMode::Full)?;
         if parsed.info.interlaced() {
             return Err(CodecError::UnsupportedFormat);
         }
@@ -469,9 +460,7 @@ impl PngRowReader {
         )?;
         let palette_straight = PaletteLut::from_info(&parsed.info, AlphaMode::Straight)?;
         let palette_premul = PaletteLut::from_info(&parsed.info, AlphaMode::Premultiplied)?;
-        let mut concat = Vec::new();
-        let inflated =
-            inflate_spans(bytes, &parsed.idat_spans, expected_raw, limits, &mut scratch, &mut concat)?;
+        let inflated = inflate_run(bytes, parsed.idat_run, expected_raw, limits, &mut scratch)?;
         let prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
         let cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
         Ok(Self {

@@ -235,18 +235,7 @@ fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes(
     let cache = ImageCache::new(Arc::new(|| {}));
     let w = STANDALONE_IMAGE_THRESHOLD + 88;
     let h = 200;
-    let png = {
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().unwrap();
-        writer
-            .write_image_data(&[50, 180, 90, 255].repeat(w as usize * h as usize))
-            .unwrap();
-        drop(writer);
-        out
-    };
+    let png = crate::test_fixtures::encode_png_solid(w, h, [50, 180, 90, 255]);
     let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
     assert_eq!(img.wait(), Ok([w, h]));
     assert!(img.decoded_bytes() > 0);
@@ -326,18 +315,7 @@ fn second_warm_on_resident_gpu_only_image_does_not_reload_cpu_pixels() {
     let cache = ImageCache::new(Arc::new(move || {
         wake_tx.send(()).ok();
     }));
-    let png = {
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, 300, 200);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().unwrap();
-        writer
-            .write_image_data(&[70, 140, 210, 255].repeat(300 * 200))
-            .unwrap();
-        drop(writer);
-        out
-    };
+    let png = crate::test_fixtures::encode_png_solid(300, 200, [70, 140, 210, 255]);
     let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
     assert_eq!(img.wait(), Ok([300, 200]));
     wake_rx
@@ -376,18 +354,7 @@ fn dead_device_publish_preserves_gpu_only_cpu_pixels() {
     let cache = ImageCache::new(Arc::new(move || {
         wake_tx.send(()).ok();
     }));
-    let png = {
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, 300, 200);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().unwrap();
-        writer
-            .write_image_data(&[110, 90, 200, 255].repeat(300 * 200))
-            .unwrap();
-        drop(writer);
-        out
-    };
+    let png = crate::test_fixtures::encode_png_solid(300, 200, [110, 90, 200, 255]);
     let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
     assert_eq!(img.wait(), Ok([300, 200]));
     wake_rx
@@ -425,18 +392,7 @@ fn device_key_zero_and_u64_max_report_residency_handle_and_pending_reload() {
         let cache = ImageCache::new(Arc::new(move || {
             wake_tx.send(()).ok();
         }));
-        let png = {
-            let mut out = Vec::new();
-            let mut enc = png::Encoder::new(&mut out, 300, 200);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut writer = enc.write_header().unwrap();
-            writer
-                .write_image_data(&[180, 70, 220, 255].repeat(300 * 200))
-                .unwrap();
-            drop(writer);
-            out
-        };
+        let png = crate::test_fixtures::encode_png_solid(300, 200, [180, 70, 220, 255]);
         let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
         assert_eq!(img.wait(), Ok([300, 200]));
         wake_rx

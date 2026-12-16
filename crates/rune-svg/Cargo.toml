@@ -11,7 +11,7 @@ description = "Pure-Rust SVG parser, iterative compiler, software rasterizer, Sk
 default = []
 # Full sandboxed SVG/SVGZ compiler, CSS cascade, gradients, patterns, clips, masks, markers,
 # filters, and iterative software rasterizer.
-svg = []
+svg = ["dep:rune-deflate"]
 # Isolated SFNT/TTC `<text>`/`<tspan>`/`<tref>`/`<foreignObject>` shaping and glyph outline
 # emission via `harfrust` + `skrifa` with zero host OS font leakage.
 text = ["svg", "dep:skrifa", "dep:harfrust"]
@@ -19,6 +19,7 @@ text = ["svg", "dep:skrifa", "dep:harfrust"]
 [dependencies]
 harfrust = { version = "0.12", default-features = false, features = ["std"], optional = true }
 rune-core = { workspace = true }
+rune-deflate = { workspace = true, default-features = false, optional = true }
 skrifa = { workspace = true, optional = true }
 
 [lints]

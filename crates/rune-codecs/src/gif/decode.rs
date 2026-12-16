@@ -27,7 +27,7 @@ struct GraphicControl {
 /// Parses a GIF header and leading extensions (`NETSCAPE2.0`/`ANIMEXTS1.0` repeat count and
 /// `ICCRGBG1012` ICC profile) without decoding any frame pixels.
 pub fn read_info(bytes: &[u8], limits: DecodeLimits) -> Result<GifInfo, CodecError> {
-    Ok(GifDecoder::new(bytes, limits)?.info)
+    Ok(GifCore::new(bytes, limits)?.info)
 }
 
 /// Decodes the first frame of a GIF into RGBA8 (de-interlaced), returning `(info, frame)`.
@@ -35,15 +35,130 @@ pub fn decode_first_frame_rgba8(
     bytes: &[u8],
     limits: DecodeLimits,
 ) -> Result<(GifInfo, GifFrame), CodecError> {
-    let mut decoder = GifDecoder::new(bytes, limits)?;
-    let frame = decoder.next_frame()?.ok_or(CodecError::MissingData)?;
-    Ok((decoder.info, frame))
+    let mut core = GifCore::new(bytes, limits)?;
+    let frame = core.next_frame(bytes)?.ok_or(CodecError::MissingData)?;
+    Ok((core.info, frame))
 }
 
-/// Streaming frame-by-frame GIF87a/89a decoder.
+/// Streaming frame-by-frame GIF87a/89a decoder borrowing the encoded GIF bytes.
 #[derive(Debug)]
 pub struct GifDecoder<'a> {
-    bytes: &'a [u8],
+    inner: OwnedGifDecoder<&'a [u8]>,
+}
+
+impl<'a> GifDecoder<'a> {
+    /// Opens a GIF stream, parses the logical screen descriptor and optional global color table,
+    /// enforces `limits.check_dimensions`, and reads any leading extensions up to the first frame.
+    pub fn new(bytes: &'a [u8], limits: DecodeLimits) -> Result<Self, CodecError> {
+        Ok(Self { inner: OwnedGifDecoder::new(bytes, limits)? })
+    }
+
+    /// Returns parsed logical screen metadata (including `repeat` and `icc_profile`).
+    #[inline]
+    pub fn info(&self) -> &GifInfo {
+        self.inner.info()
+    }
+
+    /// Returns the logical screen width in pixels.
+    #[inline]
+    pub const fn width(&self) -> u16 {
+        self.inner.width()
+    }
+
+    /// Returns the logical screen height in pixels.
+    #[inline]
+    pub const fn height(&self) -> u16 {
+        self.inner.height()
+    }
+
+    /// Returns the parsed animation repeat policy.
+    #[inline]
+    pub const fn repeat(&self) -> Repeat {
+        self.inner.repeat()
+    }
+
+    /// Returns the embedded ICC profile bytes (`ICCRGBG1012`), if present.
+    #[inline]
+    pub fn icc_profile(&self) -> Option<&[u8]> {
+        self.inner.icc_profile()
+    }
+
+    /// Decodes and returns the next frame as a freshly allocated [`GifFrame`], or `Ok(None)` when
+    /// the GIF trailer (`0x3B`) is reached.
+    pub fn next_frame(&mut self) -> Result<Option<GifFrame>, CodecError> {
+        self.inner.next_frame()
+    }
+
+    /// Decodes the next frame's RGBA8 pixels into `out` (reusing its capacity), returning its
+    /// [`GifFrameInfo`] or `Ok(None)` at the end of the GIF stream.
+    pub fn next_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<GifFrameInfo>, CodecError> {
+        self.inner.next_frame_into(out)
+    }
+}
+
+/// Lifetime-free streaming GIF87a/89a decoder owning or sharing its encoded backing buffer `B`
+/// (such as `Arc<[u8]>` or `Vec<u8>`).
+#[derive(Debug)]
+pub struct OwnedGifDecoder<B> {
+    bytes: B,
+    core: GifCore,
+}
+
+impl<B> OwnedGifDecoder<B> {
+    /// Returns parsed logical screen metadata (including `repeat` and `icc_profile`).
+    #[inline]
+    pub fn info(&self) -> &GifInfo {
+        &self.core.info
+    }
+
+    /// Returns the logical screen width in pixels.
+    #[inline]
+    pub const fn width(&self) -> u16 {
+        self.core.info.width
+    }
+
+    /// Returns the logical screen height in pixels.
+    #[inline]
+    pub const fn height(&self) -> u16 {
+        self.core.info.height
+    }
+
+    /// Returns the parsed animation repeat policy.
+    #[inline]
+    pub const fn repeat(&self) -> Repeat {
+        self.core.info.repeat
+    }
+
+    /// Returns the embedded ICC profile bytes (`ICCRGBG1012`), if present.
+    #[inline]
+    pub fn icc_profile(&self) -> Option<&[u8]> {
+        self.core.info.icc_profile.as_deref()
+    }
+}
+
+impl<B: AsRef<[u8]>> OwnedGifDecoder<B> {
+    /// Opens a GIF stream backed by `bytes`, parses the logical screen descriptor and optional
+    /// global color table, enforces `limits.check_dimensions`, and reads any leading extensions.
+    pub fn new(bytes: B, limits: DecodeLimits) -> Result<Self, CodecError> {
+        let core = GifCore::new(bytes.as_ref(), limits)?;
+        Ok(Self { bytes, core })
+    }
+
+    /// Decodes and returns the next frame as a freshly allocated [`GifFrame`], or `Ok(None)` when
+    /// the GIF trailer (`0x3B`) is reached.
+    pub fn next_frame(&mut self) -> Result<Option<GifFrame>, CodecError> {
+        self.core.next_frame(self.bytes.as_ref())
+    }
+
+    /// Decodes the next frame's RGBA8 pixels into `out` (reusing its capacity), returning its
+    /// [`GifFrameInfo`] or `Ok(None)` at the end of the GIF stream.
+    pub fn next_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<GifFrameInfo>, CodecError> {
+        self.core.next_frame_into(self.bytes.as_ref(), out)
+    }
+}
+
+#[derive(Debug)]
+struct GifCore {
     pos: usize,
     limits: DecodeLimits,
     info: GifInfo,
@@ -52,10 +167,8 @@ pub struct GifDecoder<'a> {
     finished: bool,
 }
 
-impl<'a> GifDecoder<'a> {
-    /// Opens a GIF stream, parses the logical screen descriptor and optional global color table,
-    /// enforces `limits.check_dimensions`, and reads any leading extensions up to the first frame.
-    pub fn new(bytes: &'a [u8], limits: DecodeLimits) -> Result<Self, CodecError> {
+impl GifCore {
+    fn new(bytes: &[u8], limits: DecodeLimits) -> Result<Self, CodecError> {
         if bytes.len() < 13 {
             return Err(CodecError::UnexpectedEof);
         }
@@ -81,8 +194,7 @@ impl<'a> GifDecoder<'a> {
             None
         };
 
-        let mut decoder = Self {
-            bytes,
+        let mut core = Self {
             pos,
             limits,
             info: GifInfo {
@@ -99,75 +211,45 @@ impl<'a> GifDecoder<'a> {
             lzw: None,
             finished: false,
         };
-        decoder.advance_to_block()?;
-        Ok(decoder)
+        core.advance_to_block(bytes)?;
+        Ok(core)
     }
 
-    /// Returns parsed logical screen metadata (including `repeat` and `icc_profile`).
-    #[inline]
-    pub fn info(&self) -> &GifInfo {
-        &self.info
-    }
-
-    /// Returns the logical screen width in pixels.
-    #[inline]
-    pub const fn width(&self) -> u16 {
-        self.info.width
-    }
-
-    /// Returns the logical screen height in pixels.
-    #[inline]
-    pub const fn height(&self) -> u16 {
-        self.info.height
-    }
-
-    /// Returns the parsed animation repeat policy.
-    #[inline]
-    pub const fn repeat(&self) -> Repeat {
-        self.info.repeat
-    }
-
-    /// Returns the embedded ICC profile bytes (`ICCRGBG1012`), if present.
-    #[inline]
-    pub fn icc_profile(&self) -> Option<&[u8]> {
-        self.info.icc_profile.as_deref()
-    }
-
-    /// Decodes and returns the next frame as a freshly allocated [`GifFrame`], or `Ok(None)` when
-    /// the GIF trailer (`0x3B`) is reached.
-    pub fn next_frame(&mut self) -> Result<Option<GifFrame>, CodecError> {
+    fn next_frame(&mut self, bytes: &[u8]) -> Result<Option<GifFrame>, CodecError> {
         let mut pixels = Vec::new();
-        let Some(info) = self.next_frame_into(&mut pixels)? else {
+        let Some(info) = self.next_frame_into(bytes, &mut pixels)? else {
             return Ok(None);
         };
         Ok(Some(GifFrame { info, pixels }))
     }
 
-    /// Decodes the next frame's RGBA8 pixels into `out` (reusing its capacity), returning its
-    /// [`GifFrameInfo`] or `Ok(None)` at the end of the GIF stream.
-    pub fn next_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<GifFrameInfo>, CodecError> {
+    fn next_frame_into(
+        &mut self,
+        bytes: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<GifFrameInfo>, CodecError> {
         if self.finished {
             return Ok(None);
         }
-        self.advance_to_block()?;
+        self.advance_to_block(bytes)?;
         if self.finished {
             return Ok(None);
         }
-        let intro = *self.bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?;
+        let intro = *bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?;
         if intro != IMAGE_SEPARATOR {
             return Err(CodecError::InvalidChunk);
         }
         self.pos += 1;
 
         let desc_end = self.pos.checked_add(9).ok_or(CodecError::UnexpectedEof)?;
-        if desc_end > self.bytes.len() {
+        if desc_end > bytes.len() {
             return Err(CodecError::UnexpectedEof);
         }
-        let left = u16::from_le_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]);
-        let top = u16::from_le_bytes([self.bytes[self.pos + 2], self.bytes[self.pos + 3]]);
-        let width = u16::from_le_bytes([self.bytes[self.pos + 4], self.bytes[self.pos + 5]]);
-        let height = u16::from_le_bytes([self.bytes[self.pos + 6], self.bytes[self.pos + 7]]);
-        let packed = self.bytes[self.pos + 8];
+        let left = u16::from_le_bytes([bytes[self.pos], bytes[self.pos + 1]]);
+        let top = u16::from_le_bytes([bytes[self.pos + 2], bytes[self.pos + 3]]);
+        let width = u16::from_le_bytes([bytes[self.pos + 4], bytes[self.pos + 5]]);
+        let height = u16::from_le_bytes([bytes[self.pos + 6], bytes[self.pos + 7]]);
+        let packed = bytes[self.pos + 8];
         self.pos = desc_end;
 
         if width == 0
@@ -184,7 +266,7 @@ impl<'a> GifDecoder<'a> {
         let mut local_table = None;
         if has_local {
             let (table, next_pos) =
-                read_color_table(self.bytes, self.pos, packed & 0x07, self.limits.max_bytes)?;
+                read_color_table(bytes, self.pos, packed & 0x07, self.limits.max_bytes)?;
             self.pos = next_pos;
             local_table = Some(table);
         }
@@ -203,7 +285,7 @@ impl<'a> GifDecoder<'a> {
             lut[usize::from(t)] = [0, 0, 0, 0];
         }
 
-        let min_code_size = *self.bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?;
+        let min_code_size = *bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?;
         self.pos += 1;
 
         if self.lzw.is_none() {
@@ -228,7 +310,7 @@ impl<'a> GifDecoder<'a> {
         };
         let mut sink =
             FramePixelSink::new(out.as_mut_slice(), &lut, usize::from(width), usize::from(height), interlaced);
-        self.pos = lzw.decode_into(self.bytes, self.pos, min_code_size, &mut sink)?;
+        self.pos = lzw.decode_into(bytes, self.pos, min_code_size, &mut sink)?;
 
         Ok(Some(GifFrameInfo {
             left,
@@ -243,9 +325,9 @@ impl<'a> GifDecoder<'a> {
         }))
     }
 
-    fn advance_to_block(&mut self) -> Result<(), CodecError> {
+    fn advance_to_block(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
         loop {
-            let b = *self.bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?;
+            let b = *bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?;
             match b {
                 IMAGE_SEPARATOR => return Ok(()),
                 TRAILER => {
@@ -255,28 +337,28 @@ impl<'a> GifDecoder<'a> {
                 }
                 EXTENSION_INTRODUCER => {
                     self.pos += 1;
-                    self.parse_extension()?;
+                    self.parse_extension(bytes)?;
                 }
                 _ => return Err(CodecError::InvalidChunk),
             }
         }
     }
 
-    fn parse_extension(&mut self) -> Result<(), CodecError> {
-        let label = *self.bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?;
+    fn parse_extension(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
+        let label = *bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?;
         self.pos += 1;
         match label {
             EXT_GRAPHIC_CONTROL => {
                 let end = self.pos.checked_add(6).ok_or(CodecError::UnexpectedEof)?;
-                if end > self.bytes.len() {
+                if end > bytes.len() {
                     return Err(CodecError::UnexpectedEof);
                 }
-                if self.bytes[self.pos] != 4 || self.bytes[self.pos + 5] != 0 {
+                if bytes[self.pos] != 4 || bytes[self.pos + 5] != 0 {
                     return Err(CodecError::InvalidChunk);
                 }
-                let packed = self.bytes[self.pos + 1];
-                let delay = u16::from_le_bytes([self.bytes[self.pos + 2], self.bytes[self.pos + 3]]);
-                let transparent = if packed & 1 != 0 { Some(self.bytes[self.pos + 4]) } else { None };
+                let packed = bytes[self.pos + 1];
+                let delay = u16::from_le_bytes([bytes[self.pos + 2], bytes[self.pos + 3]]);
+                let transparent = if packed & 1 != 0 { Some(bytes[self.pos + 4]) } else { None };
                 let dispose = match (packed >> 2) & 0x07 {
                     0 => DisposalMethod::None,
                     1 => DisposalMethod::Keep,
@@ -288,55 +370,54 @@ impl<'a> GifDecoder<'a> {
                 self.pos = end;
                 Ok(())
             }
-            EXT_APPLICATION => self.parse_application_extension(),
+            EXT_APPLICATION => self.parse_application_extension(bytes),
             EXT_PLAIN_TEXT => {
                 // Per GIF89a, a GCE applies only to the next graphic rendering block.
                 self.pending_gce = None;
-                self.skip_sub_blocks()
+                self.skip_sub_blocks(bytes)
             }
-            _ => self.skip_sub_blocks(),
+            _ => self.skip_sub_blocks(bytes),
         }
     }
 
-    fn parse_application_extension(&mut self) -> Result<(), CodecError> {
-        let block_size = usize::from(*self.bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?);
+    fn parse_application_extension(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
+        let block_size = usize::from(*bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?);
         self.pos += 1;
         let id_end = self.pos.checked_add(block_size).ok_or(CodecError::UnexpectedEof)?;
-        if id_end > self.bytes.len() {
+        if id_end > bytes.len() {
             return Err(CodecError::UnexpectedEof);
         }
-        let app_id = &self.bytes[self.pos..id_end];
+        let app_id = &bytes[self.pos..id_end];
         self.pos = id_end;
 
         if app_id == b"NETSCAPE2.0" || app_id == b"ANIMEXTS1.0" || app_id == b"ANIMEXTS2.0" {
-            let sub_len = usize::from(*self.bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?);
+            let sub_len = usize::from(*bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?);
             self.pos += 1;
             if sub_len == 0 {
                 return Ok(());
             }
             let sub_end = self.pos.checked_add(sub_len).ok_or(CodecError::UnexpectedEof)?;
-            if sub_end > self.bytes.len() {
+            if sub_end > bytes.len() {
                 return Err(CodecError::UnexpectedEof);
             }
-            let sub = &self.bytes[self.pos..sub_end];
+            let sub = &bytes[self.pos..sub_end];
             if sub.len() >= 3 && sub[0] == 0x01 {
                 let count = u16::from_le_bytes([sub[1], sub[2]]);
                 self.info.repeat = if count == 0 { Repeat::Infinite } else { Repeat::Finite(count) };
             }
             self.pos = sub_end;
-            self.skip_sub_blocks()
+            self.skip_sub_blocks(bytes)
         } else if app_id == b"ICCRGBG1012" {
             let max_bytes = self.limits.max_bytes;
             let mut profile = try_alloc_vec(0, max_bytes)?;
             loop {
-                let sub_len =
-                    usize::from(*self.bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?);
+                let sub_len = usize::from(*bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?);
                 self.pos += 1;
                 if sub_len == 0 {
                     break;
                 }
                 let sub_end = self.pos.checked_add(sub_len).ok_or(CodecError::UnexpectedEof)?;
-                if sub_end > self.bytes.len() {
+                if sub_end > bytes.len() {
                     return Err(CodecError::UnexpectedEof);
                 }
                 let new_len = profile.len().checked_add(sub_len).ok_or(
@@ -352,7 +433,7 @@ impl<'a> GifDecoder<'a> {
                     let grow = profile.capacity().max(sub_len).min(max_bytes - profile.len());
                     profile.try_reserve_exact(grow).map_err(|_| CodecError::OutOfMemory)?;
                 }
-                profile.extend_from_slice(&self.bytes[self.pos..sub_end]);
+                profile.extend_from_slice(&bytes[self.pos..sub_end]);
                 self.pos = sub_end;
             }
             if !profile.is_empty() && self.info.icc_profile.is_none() {
@@ -360,19 +441,19 @@ impl<'a> GifDecoder<'a> {
             }
             Ok(())
         } else {
-            self.skip_sub_blocks()
+            self.skip_sub_blocks(bytes)
         }
     }
 
-    fn skip_sub_blocks(&mut self) -> Result<(), CodecError> {
+    fn skip_sub_blocks(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
         loop {
-            let len = usize::from(*self.bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?);
+            let len = usize::from(*bytes.get(self.pos).ok_or(CodecError::UnexpectedEof)?);
             self.pos += 1;
             if len == 0 {
                 return Ok(());
             }
             let end = self.pos.checked_add(len).ok_or(CodecError::UnexpectedEof)?;
-            if end > self.bytes.len() {
+            if end > bytes.len() {
                 return Err(CodecError::UnexpectedEof);
             }
             self.pos = end;

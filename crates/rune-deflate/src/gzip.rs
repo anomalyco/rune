@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::crc32::crc32;
 use crate::deflate::compress_raw_with_scratch;
 use crate::error::DeflateError;
-use crate::inflate::{inflate_raw_stream_with_scratch, initial_buffer};
+use crate::inflate::{InflateLimits, inflate_raw_stream_with_limits, initial_buffer};
 use crate::stream::{DeflateScratch, InflateScratch};
 
 const DEFAULT_MAX_CONSECUTIVE_EMPTY_MEMBERS: usize = 64;
@@ -21,17 +21,29 @@ pub struct GzipLimits {
     /// Optional cap on consecutive zero-output gzip members (default `Some(64)`).
     /// Resets to `0` whenever a member emits at least one output byte.
     pub max_consecutive_empty_members: Option<usize>,
+    /// Optional cap on cumulative zero-output gzip members across the whole stream (default
+    /// `None` so unconstrained concatenated gzip streams decode normally).
+    pub max_total_empty_members: Option<usize>,
+    /// Optional per-member [`InflateLimits`] applied when inflating each member's raw DEFLATE
+    /// payload (default `None`, using `InflateLimits::new(max_output_bytes)`).
+    ///
+    /// When set, each member's `max_output_bytes` is clamped to `self.max_output_bytes` so
+    /// cumulative `out.len()` never exceeds `GzipLimits::max_output_bytes`.
+    pub member_inflate_limits: Option<InflateLimits>,
 }
 
 impl GzipLimits {
-    /// Creates default limits capped at `max_output_bytes` with no total-member cap and
-    /// `Some(64)` consecutive empty members.
+    /// Creates default limits capped at `max_output_bytes` with no total-member cap,
+    /// `Some(64)` consecutive empty members, no cumulative empty-member cap, and default
+    /// per-member inflate limits.
     #[inline]
     pub const fn new(max_output_bytes: usize) -> Self {
         Self {
             max_output_bytes,
             max_members: None,
             max_consecutive_empty_members: Some(DEFAULT_MAX_CONSECUTIVE_EMPTY_MEMBERS),
+            max_total_empty_members: None,
+            member_inflate_limits: None,
         }
     }
 }
@@ -116,13 +128,21 @@ pub fn decompress_gzip_stream_with_limits(
     if start_pos > src.len() {
         return Err(DeflateError::UnexpectedEof);
     }
+    let member_limits = match limits.member_inflate_limits {
+        Some(mut ml) => {
+            ml.max_output_bytes = ml.max_output_bytes.min(limits.max_output_bytes);
+            ml
+        }
+        None => InflateLimits::new(limits.max_output_bytes),
+    };
     let mut pos = start_pos;
     let mut members = 0usize;
     let mut empty_members = 0usize;
+    let mut total_empty_members = 0usize;
 
     loop {
         let before = out.len();
-        pos = decompress_member(src, pos, out, limits.max_output_bytes, scratch)?;
+        pos = decompress_member(src, pos, out, member_limits, scratch)?;
         members = members.saturating_add(1);
         if let Some(limit) = limits.max_members
             && members > limit
@@ -133,6 +153,12 @@ pub fn decompress_gzip_stream_with_limits(
             empty_members = empty_members.saturating_add(1);
             if let Some(limit) = limits.max_consecutive_empty_members
                 && empty_members > limit
+            {
+                return Err(DeflateError::TooManyBlocks);
+            }
+            total_empty_members = total_empty_members.saturating_add(1);
+            if let Some(limit) = limits.max_total_empty_members
+                && total_empty_members > limit
             {
                 return Err(DeflateError::TooManyBlocks);
             }
@@ -150,7 +176,7 @@ fn decompress_member(
     src: &[u8],
     start: usize,
     out: &mut Vec<u8>,
-    max_output_bytes: usize,
+    member_limits: InflateLimits,
     scratch: &mut InflateScratch,
 ) -> Result<usize, DeflateError> {
     let head_end = start.checked_add(10).ok_or(DeflateError::UnexpectedEof)?;
@@ -188,7 +214,7 @@ fn decompress_member(
     }
 
     let member_out_start = out.len();
-    let end_pos = inflate_raw_stream_with_scratch(src, pos, out, max_output_bytes, scratch)?;
+    let end_pos = inflate_raw_stream_with_limits(src, pos, out, member_limits, scratch)?;
     let trailer_end = end_pos.checked_add(8).ok_or(DeflateError::UnexpectedEof)?;
     let trailer = src.get(end_pos..trailer_end).ok_or(DeflateError::UnexpectedEof)?;
     let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);

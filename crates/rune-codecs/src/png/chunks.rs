@@ -3,7 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use rune_deflate::{Crc32, InflateScratch, decompress_zlib_with_scratch};
+use rune_deflate::{Crc32, InflateScratch, ZlibInflater, decompress_zlib_with_scratch};
 
 use crate::error::{map_deflate_err, try_alloc_vec};
 use crate::{CodecError, DecodeLimits};
@@ -49,8 +49,27 @@ impl<'a> ChunkIter<'a> {
         Ok(Self { bytes, pos: 8, done: false })
     }
 
+    /// Peeks the next chunk's 4-byte ASCII type without validating its CRC-32.
+    #[inline]
+    pub(crate) fn peek_kind(&self) -> Option<[u8; 4]> {
+        if self.done {
+            return None;
+        }
+        let h = self.bytes.get(self.pos..self.pos.checked_add(8)?)?;
+        Some([h[4], h[5], h[6], h[7]])
+    }
+
     /// Reads and CRC-verifies the next chunk, returning `Ok(None)` only after `IEND`.
+    #[inline]
     pub(crate) fn next_chunk(&mut self) -> Result<Option<ChunkSpan>, CodecError> {
+        self.next_chunk_with_crc(true)
+    }
+
+    /// Reads the next chunk (validating framing, length, and bounds), optionally verifying CRC-32.
+    pub(crate) fn next_chunk_with_crc(
+        &mut self,
+        verify_crc: bool,
+    ) -> Result<Option<ChunkSpan>, CodecError> {
         if self.done {
             return Ok(None);
         }
@@ -82,18 +101,24 @@ impl<'a> ChunkIter<'a> {
         if crc_end > self.bytes.len() {
             return Err(CodecError::UnexpectedEof);
         }
-        let expected_crc = u32::from_be_bytes([
-            self.bytes[data_end],
-            self.bytes[data_end + 1],
-            self.bytes[data_end + 2],
-            self.bytes[data_end + 3],
-        ]);
-        let mut hasher = Crc32::new();
-        hasher.update(&kind);
-        hasher.update(&self.bytes[header_end..data_end]);
-        let actual_crc = hasher.finalize();
-        if actual_crc != expected_crc {
-            return Err(CodecError::CrcMismatch { chunk: kind, expected: expected_crc, actual: actual_crc });
+        if verify_crc {
+            let expected_crc = u32::from_be_bytes([
+                self.bytes[data_end],
+                self.bytes[data_end + 1],
+                self.bytes[data_end + 2],
+                self.bytes[data_end + 3],
+            ]);
+            let mut hasher = Crc32::new();
+            hasher.update(&kind);
+            hasher.update(&self.bytes[header_end..data_end]);
+            let actual_crc = hasher.finalize();
+            if actual_crc != expected_crc {
+                return Err(CodecError::CrcMismatch {
+                    chunk: kind,
+                    expected: expected_crc,
+                    actual: actual_crc,
+                });
+            }
         }
         self.pos = crc_end;
         if &kind == b"IEND" {
@@ -109,8 +134,18 @@ impl<'a> ChunkIter<'a> {
     }
 
     #[inline]
-    pub(crate) fn is_done(&self) -> bool {
-        self.done
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    pub(crate) fn state(&self) -> (usize, bool) {
+        (self.pos, self.done)
+    }
+
+    #[inline]
+    pub(crate) fn from_state(bytes: &'a [u8], pos: usize, done: bool) -> Self {
+        Self { bytes, pos, done }
     }
 }
 
@@ -119,24 +154,112 @@ pub(crate) const fn is_critical(kind: [u8; 4]) -> bool {
     kind[0] & 0x20 == 0
 }
 
-/// Pushes a byte span while strictly keeping total backing capacity within `max_bytes`.
-pub(crate) fn push_span(
-    spans: &mut Vec<(usize, usize)>,
-    span: (usize, usize),
-    max_bytes: usize,
-) -> Result<(), CodecError> {
-    let elem = core::mem::size_of::<(usize, usize)>();
-    let needed = spans.len().saturating_add(1).saturating_mul(elem);
-    if needed > max_bytes {
-        return Err(CodecError::MemoryLimitExceeded { needed: Some(needed), max: max_bytes });
+/// Zero-allocation byte range describing a run of matching `IDAT` or `fdAT` chunks inside the
+/// caller's source PNG buffer (which may contain already-validated intervening ancillary chunks
+/// when `kind == *b"fdAT"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChunkRun {
+    pub(crate) kind: [u8; 4],
+    pub(crate) payload_skip: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) non_empty_count: usize,
+    pub(crate) total_bytes: usize,
+    pub(crate) first_payload: (usize, usize),
+}
+
+impl ChunkRun {
+    #[inline]
+    pub(crate) const fn empty(kind: [u8; 4], payload_skip: usize) -> Self {
+        Self {
+            kind,
+            payload_skip,
+            start: 0,
+            end: 0,
+            non_empty_count: 0,
+            total_bytes: 0,
+            first_payload: (0, 0),
+        }
     }
-    if spans.len() == spans.capacity() {
-        let max_elems = max_bytes / elem;
-        let grow = spans.capacity().max(4).min(max_elems - spans.len());
-        spans.try_reserve_exact(grow).map_err(|_| CodecError::OutOfMemory)?;
+
+    #[inline]
+    pub(crate) fn record(&mut self, chunk: ChunkSpan, payload_start: usize, payload_end: usize) {
+        let chunk_start = chunk.start - 8;
+        let chunk_end = chunk.end + 4;
+        if self.end == 0 {
+            self.start = chunk_start;
+        }
+        self.end = chunk_end;
+        if payload_start < payload_end {
+            if self.non_empty_count == 0 {
+                self.first_payload = (payload_start, payload_end);
+            }
+            self.non_empty_count += 1;
+            self.total_bytes = self.total_bytes.saturating_add(payload_end - payload_start);
+        }
     }
-    spans.push(span);
-    Ok(())
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.non_empty_count == 0
+    }
+}
+
+/// Zero-allocation cursor walking matching chunk payloads inside a [`ChunkRun`], optionally
+/// validating each matching chunk's IEEE 802.3 CRC-32 as it is visited.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChunkCursor {
+    kind: [u8; 4],
+    payload_skip: usize,
+    pos: usize,
+    end: usize,
+    verify_crc: bool,
+}
+
+impl ChunkCursor {
+    #[inline]
+    pub(crate) const fn new(run: ChunkRun, verify_crc: bool) -> Self {
+        Self {
+            kind: run.kind,
+            payload_skip: run.payload_skip,
+            pos: run.start,
+            end: run.end,
+            verify_crc,
+        }
+    }
+
+    /// Returns the next non-empty matching chunk payload range `(start, end)` inside `bytes`.
+    pub(crate) fn next_payload_range(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(usize, usize)>, CodecError> {
+        while self.pos < self.end {
+            let mut iter = ChunkIter::from_state(bytes, self.pos, false);
+            let is_match = iter.peek_kind() == Some(self.kind);
+            let Some(chunk) = iter.next_chunk_with_crc(self.verify_crc && is_match)? else {
+                return Ok(None);
+            };
+            self.pos = iter.pos();
+            if chunk.kind == self.kind {
+                let p_start =
+                    chunk.start.checked_add(self.payload_skip).ok_or(CodecError::InvalidChunk)?;
+                if p_start > chunk.end {
+                    return Err(CodecError::InvalidAnimation);
+                }
+                if p_start < chunk.end {
+                    return Ok(Some((p_start, chunk.end)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Verifies any remaining empty matching chunks' CRCs (when `verify_crc` is `true`) and
+    /// returns `true` if any non-empty payload byte remains.
+    #[inline]
+    pub(crate) fn drain_and_has_more(&mut self, bytes: &[u8]) -> Result<bool, CodecError> {
+        Ok(self.next_payload_range(bytes)?.is_some())
+    }
 }
 
 #[inline]
@@ -377,23 +500,33 @@ enum IdatState {
     After,
 }
 
-/// Parsed chunks up to the end of `IDAT` (when `stop_after_idat`) or through `IEND`.
+/// Controls how [`parse_png`] walks `IDAT` chunks and stops relative to `IEND`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseMode {
+    /// Scan and CRC-verify all chunks through `IEND`.
+    Full,
+    /// Scan through `IEND`, CRC-verifying all non-`IDAT` chunks while deferring `IDAT` CRC-32
+    /// checks to [`super::PngStreamReader`]'s [`ChunkCursor`] so `IDAT` bytes are hashed once.
+    Stream,
+    /// Require `acTL` before the first `IDAT` (failing fast with [`CodecError::MissingData`] on
+    /// peeking `IDAT` without hashing it) and pause on the first post-`IDAT` chunk.
+    Apng,
+}
+
+/// Parsed chunks up to the end of `IDAT` (in [`ParseMode::Apng`]) or through `IEND`.
 pub(crate) struct ParsedPng<'a> {
     pub(crate) info: PngInfo,
-    pub(crate) idat_spans: Vec<(usize, usize)>,
+    pub(crate) idat_run: ChunkRun,
     pub(crate) iter: ChunkIter<'a>,
     pub(crate) peeked: Option<ChunkSpan>,
 }
 
-/// Parses `IHDR` (enforcing `limits.check_dimensions`), metadata chunks, and `IDAT` payload spans.
-///
-/// When `stop_after_idat` is `true`, iteration pauses on the first chunk following the contiguous
-/// `IDAT` run (stored in `peeked`) so [`super::ApngDecoder`] can stream `fcTL`/`fdAT` lazily.
+/// Parses `IHDR` (enforcing `limits.check_dimensions`), metadata chunks, and the `IDAT` run.
 pub(crate) fn parse_png<'a>(
     bytes: &'a [u8],
     limits: DecodeLimits,
     scratch: &mut InflateScratch,
-    stop_after_idat: bool,
+    mode: ParseMode,
 ) -> Result<ParsedPng<'a>, CodecError> {
     let mut iter = ChunkIter::new(bytes)?;
     let first = iter.next_chunk()?.ok_or(CodecError::MissingData)?;
@@ -404,12 +537,20 @@ pub(crate) fn parse_png<'a>(
     limits.check_dimensions(header.width, header.height)?;
 
     let mut info = PngInfo::from_header(header);
-    let mut idat_spans = Vec::new();
+    let mut idat_run = ChunkRun::empty(*b"IDAT", 0);
     let mut idat_state = IdatState::Before;
     let mut saw_iend = false;
     let mut peeked = None;
 
-    while let Some(chunk) = iter.next_chunk()? {
+    loop {
+        let next_is_idat = iter.peek_kind() == Some(*b"IDAT");
+        if mode == ParseMode::Apng && next_is_idat && info.actl.is_none() {
+            return Err(CodecError::MissingData);
+        }
+        let verify_crc = !(mode == ParseMode::Stream && next_is_idat);
+        let Some(chunk) = iter.next_chunk_with_crc(verify_crc)? else {
+            break;
+        };
         if &chunk.kind == b"IDAT" {
             if idat_state == IdatState::After {
                 return Err(CodecError::InvalidChunk);
@@ -420,14 +561,12 @@ pub(crate) fn parse_png<'a>(
                 }
                 idat_state = IdatState::In;
             }
-            if chunk.start < chunk.end {
-                push_span(&mut idat_spans, (chunk.start, chunk.end), limits.max_bytes)?;
-            }
+            idat_run.record(chunk, chunk.start, chunk.end);
             continue;
         }
         if idat_state == IdatState::In {
             idat_state = IdatState::After;
-            if stop_after_idat {
+            if mode == ParseMode::Apng {
                 if &chunk.kind != b"IEND" {
                     peeked = Some(chunk);
                 }
@@ -509,61 +648,88 @@ pub(crate) fn parse_png<'a>(
     if idat_state == IdatState::Before {
         return Err(CodecError::MissingData);
     }
-    if !stop_after_idat && !saw_iend {
+    if mode != ParseMode::Apng && !saw_iend {
         return Err(CodecError::UnexpectedEof);
     }
-    Ok(ParsedPng { info, idat_spans, iter, peeked })
+    Ok(ParsedPng { info, idat_run, iter, peeked })
 }
 
-/// Concatenates non-empty payload spans (borrowing directly when only one span exists) and
-/// inflates their zlib datastream with strict output-size checking.
-pub(crate) fn inflate_spans(
+/// Inflates the zlib datastream across a [`ChunkRun`] with strict output-size checking.
+///
+/// Single-chunk runs inflate directly via `decompress_zlib_with_scratch` reusing `scratch`.
+/// Multi-chunk runs feed each payload slice directly into [`ZlibInflater`] via [`ChunkCursor`]
+/// without allocating a span table or concatenating compressed bytes into a scratch buffer.
+pub(crate) fn inflate_run(
     bytes: &[u8],
-    spans: &[(usize, usize)],
+    run: ChunkRun,
     expected_len: usize,
     limits: DecodeLimits,
     scratch: &mut InflateScratch,
-    concat_buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>, CodecError> {
-    if spans.is_empty() {
+    if run.is_empty() {
         return Err(CodecError::UnexpectedEof);
     }
-    let compressed: &[u8] = if spans.len() == 1 {
-        let (s, e) = spans[0];
-        &bytes[s..e]
-    } else {
-        let mut total = 0usize;
-        for &(s, e) in spans {
-            total = total.checked_add(e - s).ok_or(CodecError::MemoryLimitExceeded {
-                needed: None,
-                max: limits.max_bytes,
-            })?;
+    let cap_limit = expected_len.min(limits.max_bytes);
+    let init_cap = run.total_bytes.saturating_mul(4).max(4096).min(cap_limit);
+    if run.non_empty_count == 1 {
+        let (s, e) = run.first_payload;
+        let compressed = &bytes[s..e];
+        let mut inflated = try_alloc_vec(init_cap, cap_limit)?;
+        let consumed = decompress_zlib_with_scratch(compressed, &mut inflated, expected_len, scratch)
+            .map_err(|e| map_deflate_err(e, cap_limit))?;
+        if consumed != compressed.len() {
+            return Err(CodecError::TrailingData);
         }
-        if total > limits.max_bytes {
-            return Err(CodecError::MemoryLimitExceeded {
-                needed: Some(total),
-                max: limits.max_bytes,
-            });
+        if inflated.len() != expected_len {
+            return Err(CodecError::UnexpectedEof);
         }
-        concat_buf.clear();
-        if concat_buf.capacity() < total {
-            concat_buf
-                .try_reserve_exact(total - concat_buf.len())
-                .map_err(|_| CodecError::OutOfMemory)?;
+        return Ok(inflated);
+    }
+
+    let mut inflated = try_alloc_vec(init_cap, cap_limit)?;
+    let mut inflater = ZlibInflater::new_with_limit(expected_len as u64);
+    let mut cursor = ChunkCursor::new(run, false);
+    let pump = |inflater: &mut ZlibInflater,
+                inflated: &mut Vec<u8>,
+                slice: &[u8]|
+     -> Result<usize, CodecError> {
+        let mut pos = 0usize;
+        loop {
+            let len = inflated.len();
+            if len == inflated.capacity() && len < expected_len {
+                let target = len.saturating_mul(2).max(4096).min(expected_len);
+                inflated.try_reserve_exact(target - len).map_err(|_| CodecError::OutOfMemory)?;
+            }
+            let write_end = inflated.capacity().min(expected_len);
+            inflated.resize(write_end, 0);
+            let progress = inflater
+                .decompress(&slice[pos..], &mut inflated[len..write_end])
+                .map_err(|e| map_deflate_err(e, cap_limit))?;
+            inflated.truncate(len + progress.written);
+            pos += progress.consumed;
+            if progress.done || (progress.consumed == 0 && progress.written == 0) {
+                return Ok(pos);
+            }
         }
-        for &(s, e) in spans {
-            concat_buf.extend_from_slice(&bytes[s..e]);
-        }
-        concat_buf.as_slice()
     };
 
-    let init_cap = expected_len
-        .min(compressed.len().saturating_mul(4).max(4096))
-        .min(limits.max_bytes);
-    let mut inflated = try_alloc_vec(init_cap, limits.max_bytes)?;
-    let consumed = decompress_zlib_with_scratch(compressed, &mut inflated, expected_len, scratch)
-        .map_err(|e| map_deflate_err(e, expected_len.min(limits.max_bytes)))?;
-    if consumed != compressed.len() {
+    while let Some((s, e)) = cursor.next_payload_range(bytes)? {
+        if inflater.is_done() {
+            return Err(CodecError::TrailingData);
+        }
+        let slice = &bytes[s..e];
+        let consumed = pump(&mut inflater, &mut inflated, slice)?;
+        if inflater.is_done() && consumed < slice.len() {
+            return Err(CodecError::TrailingData);
+        }
+    }
+    if !inflater.is_done() {
+        let _ = pump(&mut inflater, &mut inflated, &[])?;
+    }
+    if !inflater.is_done() {
+        return Err(CodecError::UnexpectedEof);
+    }
+    if inflater.buffered_input() > 0 {
         return Err(CodecError::TrailingData);
     }
     if inflated.len() != expected_len {

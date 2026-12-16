@@ -109,8 +109,8 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image must enable png, icc, and svg by default, got {image_default:?}"
     );
     assert!(
-        image_manifest.contains(r#"png = ["dep:png"]"#),
-        "rune-image png feature must wire directly to dep:png without dep:image"
+        image_manifest.contains(r#"png = ["dep:rune-codecs"]"#),
+        "rune-image png feature must wire directly to dep:rune-codecs without dep:png or dep:image"
     );
     assert!(
         image_manifest.contains("icc = []"),
@@ -129,8 +129,12 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image exr feature must wire directly to dep:exr"
     );
     assert!(
-        image_manifest.contains(r#"png = { workspace = true, optional = true }"#),
-        "rune-image wasm32 png dependency must be optional"
+        image_manifest.contains(r#"rune-codecs = { workspace = true, default-features = false, optional = true }"#),
+        "rune-image rune-codecs dependency must be optional and no_std"
+    );
+    assert!(
+        !image_manifest.lines().any(|l| l.trim_start().starts_with("png = {")),
+        "rune-image must not depend on the external png crate"
     );
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))

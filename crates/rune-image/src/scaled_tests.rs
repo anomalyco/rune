@@ -6,24 +6,19 @@ use crate::{ImageCache, ImageLimits, header, mips, scaled};
 /// images encode in milliseconds inside unit tests.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_banded_rgb_png(w: u32, h: u32, top: [u8; 3], bottom: [u8; 3]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.set_filter(png::Filter::NoFilter);
-    let mut writer = enc.write_header().expect("png header");
-    let mut stream = writer.stream_writer().expect("png stream");
     let top_row: Vec<u8> = top.repeat(w as usize);
     let bot_row: Vec<u8> = bottom.repeat(w as usize);
     let half = h / 2;
-    use std::io::Write;
+    let mut raw = Vec::with_capacity(w as usize * h as usize * 3);
     for y in 0..h {
-        stream.write_all(if y < half { &top_row } else { &bot_row }).expect("png row");
+        raw.extend_from_slice(if y < half { &top_row } else { &bot_row });
     }
-    stream.finish().expect("png finish");
-    drop(writer);
-    out
+    let opts = rune_codecs::png::EncodeOptions {
+        compression: 1,
+        filter: rune_codecs::png::FilterStrategy::None,
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    rune_codecs::png::encode_rgb8_with_options(w, h, &raw, &opts).expect("png encode")
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -263,14 +258,17 @@ fn scaled_png_handles_exif_grayscale_alpha_and_interlaced_source_alloc_fallback(
     assert_eq!(img.wait(), Ok([16, 32]));
 
     // 2. GrayscaleAlpha PNG row-streaming preserves alpha.
-    let mut ga_png = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut ga_png, 32, 32);
-        enc.set_color(png::ColorType::GrayscaleAlpha);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(&[180u8, 128].repeat(32 * 32)).unwrap();
-    }
+    let ga_png = rune_codecs::png::encode_raw(
+        32,
+        32,
+        rune_codecs::png::ColorType::GrayscaleAlpha,
+        rune_codecs::png::BitDepth::Eight,
+        &[180u8, 128].repeat(32 * 32),
+        None,
+        None,
+        &rune_codecs::png::EncodeOptions::default(),
+    )
+    .unwrap();
     let ga = cache.load_scaled(ga_png, 8.0, 1.0);
     assert_eq!(ga.wait(), Ok([8, 8]));
     let px = &ga.decoded().unwrap().unwrap().mips[0].pixels[0..4];

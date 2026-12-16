@@ -5,7 +5,7 @@ mod lzw;
 
 use alloc::vec::Vec;
 
-pub use decode::{GifDecoder, decode_first_frame_rgba8, read_info};
+pub use decode::{GifDecoder, OwnedGifDecoder, decode_first_frame_rgba8, read_info};
 
 /// GIF header version identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

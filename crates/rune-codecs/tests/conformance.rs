@@ -909,11 +909,9 @@ fn adversarial_png_bombs_truncation_and_corruption() {
     two_idat.extend_from_slice(&make_chunk(*b"IDAT", &z5[..2]));
     two_idat.extend_from_slice(&make_chunk(*b"IDAT", &z5[2..]));
     two_idat.extend_from_slice(&make_chunk(*b"IEND", &[]));
+    // Multi-IDAT tracking uses a zero-allocation ChunkRun, so read_info succeeds even under tiny max_bytes.
     let one_span = core::mem::size_of::<(usize, usize)>();
-    assert!(matches!(
-        read_info(&two_idat, DecodeLimits::new(16, 16, 256, one_span)),
-        Err(CodecError::MemoryLimitExceeded { .. })
-    ));
+    assert_eq!(read_info(&two_idat, DecodeLimits::new(16, 16, 256, one_span)).unwrap().width, 1);
 }
 
 #[test]
@@ -948,10 +946,13 @@ fn apng_ancillary_between_fdat_and_span_limit_regressions() {
     assert!(dec.next_frame(AlphaMode::Straight).unwrap().is_none());
     let bad_crit = build(*b"AbCd", &[]);
     assert_eq!(ApngDecoder::new(&bad_crit, limits).unwrap().next_frame(AlphaMode::Straight).unwrap_err(), CodecError::UnsupportedCriticalChunk(*b"AbCd"));
-    // P2 #1: frame_spans obeys small max_bytes without a 1024-byte floor.
-    let one_span = core::mem::size_of::<(usize, usize)>();
+    // Multi-fdAT tracking is zero-allocation; next_frame only checks the decoded filtered buffer size (2 * 9 = 18 > 16).
     assert!(matches!(
-        ApngDecoder::new(&good, DecodeLimits::new(16, 16, 256, one_span)).unwrap().next_frame(AlphaMode::Straight),
-        Err(CodecError::MemoryLimitExceeded { .. })
+        ApngDecoder::new(&good, DecodeLimits::new(16, 16, 256, 16)).unwrap().next_frame(AlphaMode::Straight),
+        Err(CodecError::MemoryLimitExceeded { needed: Some(18), max: 16 })
     ));
+    assert_eq!(
+        ApngDecoder::new(&good, DecodeLimits::new(16, 16, 256, 18)).unwrap().next_frame(AlphaMode::Straight).unwrap().unwrap().pixels,
+        f1
+    );
 }

@@ -75,19 +75,17 @@ fn assert_roundtrip(w: u32, h: u32, rgba: &[u8]) {
     assert_eq!(info.encoded_size, [w, h]);
     assert_eq!(info.upright_size, Some([w, h]));
 
-    let decoder = png::Decoder::new(std::io::Cursor::new(encoded.as_slice()));
-    let mut reader = decoder.read_info().expect("png::Decoder::read_info");
-    assert_eq!(reader.info().width, w);
-    assert_eq!(reader.info().height, h);
-    assert_eq!(reader.info().color_type, png::ColorType::Rgba);
-    assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
-    assert_eq!(reader.info().srgb, Some(png::SrgbRenderingIntent::Perceptual));
-    let mut raw = vec![0u8; reader.output_buffer_size().expect("png output_buffer_size")];
-    let frame = reader.next_frame(&mut raw).expect("png::Reader::next_frame");
+    let raw_dec = rune_codecs::png::decode_rgba8(&encoded, rune_codecs::DecodeLimits::default())
+        .expect("rune_codecs::png::decode_rgba8");
+    assert_eq!(raw_dec.info.width, w);
+    assert_eq!(raw_dec.info.height, h);
+    assert_eq!(raw_dec.info.color_type, rune_codecs::png::ColorType::Rgba);
+    assert_eq!(raw_dec.info.bit_depth, rune_codecs::png::BitDepth::Eight);
+    assert_eq!(raw_dec.info.srgb, Some(rune_codecs::png::SrgbIntent::Perceptual));
     assert_eq!(
-        &raw[..frame.buffer_size()],
+        raw_dec.pixels,
         rgba,
-        "png::Decoder must round-trip straight-alpha RGBA bit-exactly ({w}x{h})"
+        "rune_codecs must round-trip straight-alpha RGBA bit-exactly ({w}x{h})"
     );
 
     let decoded = png_rgba8(&encoded).expect("png_rgba8 decode");

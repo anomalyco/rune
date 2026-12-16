@@ -4,7 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 
 #[cfg(feature = "svg")]
-use rune_core::deflate::{DeflateError, crc32, inflate_raw_stream};
+use rune_deflate::{
+    DeflateError, GzipLimits, InflateLimits, InflateScratch, decompress_gzip_stream_with_limits,
+};
 
 /// Error returned by SVG compilation, validation, or rasterization.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,99 +555,32 @@ const MAX_GZIP_EMPTY_MEMBERS: usize = 64;
 #[cfg(feature = "svg")]
 const MAX_GZIP_MEMBERS: usize = 4_096;
 
-/// Bounded streaming RFC 1952 gzip decompression for SVGZ inputs, backed by `rune_core::deflate`.
+/// Bounded streaming RFC 1952 gzip decompression for SVGZ inputs, backed by `rune_deflate`.
 #[cfg(feature = "svg")]
 pub fn decompress_svgz(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, SvgError> {
-    let malformed = || SvgError::new("SVG: provided data has a malformed GZip content");
-    let too_large = || SvgError::new("SVG is too large");
+    const MAX_GZIP_EMPTY_BLOCKS: usize = 64;
+    const MAX_GZIP_BLOCKS_BASE: usize = 4_096;
     let init_cap = bytes.len().saturating_mul(2).min(max_bytes).min(64 * 1024);
     let mut out = Vec::with_capacity(init_cap);
-    let mut pos = 0usize;
-    let mut members = 0usize;
-    let mut empty_members = 0usize;
-    loop {
-        let before = out.len();
-        pos = decompress_member(bytes, pos, &mut out, max_bytes, &malformed, &too_large)?;
-        members += 1;
-        if members > MAX_GZIP_MEMBERS {
-            return Err(malformed());
-        }
-        if out.len() == before {
-            empty_members += 1;
-            if empty_members > MAX_GZIP_EMPTY_MEMBERS {
-                return Err(malformed());
+    let mut scratch = InflateScratch::new();
+    let mut member_inflate = InflateLimits::new(max_bytes);
+    member_inflate.max_blocks = Some(MAX_GZIP_BLOCKS_BASE.saturating_add(max_bytes / 256));
+    member_inflate.max_consecutive_empty_blocks = Some(MAX_GZIP_EMPTY_BLOCKS);
+    member_inflate.max_total_empty_blocks = Some(MAX_GZIP_EMPTY_BLOCKS);
+    let limits = GzipLimits {
+        max_output_bytes: max_bytes,
+        max_members: Some(MAX_GZIP_MEMBERS),
+        max_consecutive_empty_members: Some(MAX_GZIP_EMPTY_MEMBERS),
+        max_total_empty_members: Some(MAX_GZIP_EMPTY_MEMBERS),
+        member_inflate_limits: Some(member_inflate),
+    };
+    decompress_gzip_stream_with_limits(bytes, 0, &mut out, limits, &mut scratch).map_err(|err| {
+        match err {
+            DeflateError::OutputLimitExceeded { .. } | DeflateError::OutOfMemory => {
+                SvgError::new("SVG is too large")
             }
+            _ => SvgError::new("SVG: provided data has a malformed GZip content"),
         }
-        if pos >= bytes.len() || !bytes[pos..].starts_with(&[0x1f, 0x8b]) {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(feature = "svg")]
-fn decompress_member(
-    bytes: &[u8],
-    start: usize,
-    out: &mut Vec<u8>,
-    max_bytes: usize,
-    malformed: &dyn Fn() -> SvgError,
-    too_large: &dyn Fn() -> SvgError,
-) -> Result<usize, SvgError> {
-    let head = bytes
-        .get(start..start.checked_add(10).ok_or_else(malformed)?)
-        .ok_or_else(malformed)?;
-    if head[0] != 0x1f || head[1] != 0x8b || head[2] != 8 || head[3] & 0xe0 != 0 {
-        return Err(malformed());
-    }
-    let flg = head[3];
-    let mut pos = start + 10;
-    if flg & 0x04 != 0 {
-        let len_bytes = bytes
-            .get(pos..pos.checked_add(2).ok_or_else(malformed)?)
-            .ok_or_else(malformed)?;
-        let xlen = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
-        pos = pos
-            .checked_add(2 + xlen)
-            .filter(|&p| p <= bytes.len())
-            .ok_or_else(malformed)?;
-    }
-    if flg & 0x08 != 0 {
-        pos = skip_nul(bytes, pos, malformed)?;
-    }
-    if flg & 0x10 != 0 {
-        pos = skip_nul(bytes, pos, malformed)?;
-    }
-    if flg & 0x02 != 0 {
-        pos = pos
-            .checked_add(2)
-            .filter(|&p| p <= bytes.len())
-            .ok_or_else(malformed)?;
-    }
-    let member_out_start = out.len();
-    let end_pos = inflate_raw_stream(bytes, pos, out, max_bytes).map_err(|err| match err {
-        DeflateError::Malformed => malformed(),
-        DeflateError::LimitExceeded { .. } => too_large(),
     })?;
-    let trailer = bytes
-        .get(end_pos..end_pos.checked_add(8).ok_or_else(malformed)?)
-        .ok_or_else(malformed)?;
-    let want_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    let want_size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-    let member_bytes = &out[member_out_start..];
-    if crc32(member_bytes) != want_crc || (member_bytes.len() as u32) != want_size {
-        return Err(malformed());
-    }
-    Ok(end_pos + 8)
-}
-
-#[cfg(feature = "svg")]
-fn skip_nul(bytes: &[u8], pos: usize, malformed: &dyn Fn() -> SvgError) -> Result<usize, SvgError> {
-    let rel = bytes
-        .get(pos..)
-        .ok_or_else(malformed)?
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(malformed)?;
-    Ok(pos + rel + 1)
+    Ok(out)
 }

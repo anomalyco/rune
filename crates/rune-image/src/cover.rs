@@ -1,9 +1,6 @@
 //! Bounded raster image decoding to upright, center-cropped (`object-fit: cover`) square
 //! straight-alpha sRGB RGBA8 pixels.
 
-#[cfg(feature = "png")]
-use std::io::Cursor;
-
 #[cfg(any(
     feature = "png",
     all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
@@ -222,9 +219,12 @@ fn sensor_center_crop_origin(
     }
 }
 
-/// Row-streamed pre-scaled decode for large non-interlaced 8-bit PNGs, cropping the exact
-/// centered sensor square `(sx0, sy0, s, s)` directly into `RowDownsampler` (`s × s -> px × px`)
-/// while staying within `limits.max_source_*` and applying pre- or post-IDAT `eXIf` orientation.
+/// Row-streamed pre-scaled decode for large non-interlaced PNGs, cropping the exact centered
+/// sensor square `(sx0, sy0, s, s)` directly into `RowDownsampler` (`s × s -> px × px`) while
+/// staying within `limits.max_source_*` and applying pre- or post-IDAT `eXIf` orientation.
+///
+/// 16-bit PNG samples are rounded to 8 bits via `(v + 128) / 257` (nearest-integer PNG spec
+/// scaling, matching still PNG decode) rather than truncated to the high byte.
 #[cfg(feature = "png")]
 fn decode_png_for_cover(
     bytes: &[u8],
@@ -251,52 +251,59 @@ fn decode_png_for_cover(
         return scaled::ScaledDecodeOutcome::Fallback;
     }
 
+    use rune_codecs::png::{InterlaceMethod, PngStreamReader, read_header};
+    use rune_codecs::{AlphaMode, CodecError, DecodeLimits};
+
+    let header = match read_header(bytes) {
+        Ok(h) => h,
+        Err(e) => return scaled::ScaledDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
+    };
+    if header.interlace == InterlaceMethod::Adam7 {
+        return scaled::ScaledDecodeOutcome::Fallback;
+    }
+
     let max_alloc = limits.max_source_alloc();
-    let png_limit = usize::try_from(max_alloc).unwrap_or(usize::MAX);
-    let mut decoder =
-        png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: png_limit });
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-
-    let interlaced = match decoder.read_header_info() {
-        Ok(info) => info.interlaced,
-        Err(e) => return scaled::ScaledDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
+    let map_err = |e: CodecError| match e {
+        CodecError::DimensionsExceeded { .. }
+        | CodecError::PixelsExceeded { .. }
+        | CodecError::MemoryLimitExceeded { .. }
+        | CodecError::OutOfMemory => over_budget(),
+        other => ImageError(other.to_string()),
     };
-    if interlaced {
-        return scaled::ScaledDecodeOutcome::Fallback;
-    }
-
-    let mut reader = match decoder.read_info() {
+    let png_limits = DecodeLimits::new(
+        limits.max_source_side(),
+        limits.max_source_side(),
+        limits.max_source_pixels(),
+        usize::try_from(max_alloc.saturating_add(1)).unwrap_or(usize::MAX),
+    );
+    let mut reader = match PngStreamReader::new(bytes, png_limits) {
         Ok(r) => r,
-        Err(e) => return scaled::ScaledDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
+        Err(e) => return scaled::ScaledDecodeOutcome::Decoded(Err(map_err(e))),
     };
-    let (color_type, bit_depth) = reader.output_color_type();
-    if bit_depth != png::BitDepth::Eight || color_type == png::ColorType::Indexed {
-        return scaled::ScaledDecodeOutcome::Fallback;
-    }
-    let Some(row_bytes) = reader.output_line_size(dw) else {
+    let opaque = reader.info().is_opaque();
+    let bpp = if opaque { 3usize } else { 4usize };
+    let Some(row_bytes) = (dw as usize).checked_mul(bpp) else {
         return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
     };
     if (row_bytes as u64) > max_alloc {
         return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
 
-    let opaque = matches!(color_type, png::ColorType::Rgb | png::ColorType::Grayscale);
-    let cicp = reader.info().coding_independent_code_points.and_then(|c| {
+    let cicp = reader.info().cicp.and_then(|c| {
         icc::cicp_gamut(
             c.color_primaries,
-            c.transfer_function,
+            c.transfer_characteristics,
             c.matrix_coefficients,
-            c.is_video_full_range_image,
+            c.video_full_range,
         )
     });
     let (gamut, rgb_icc, rgba_icc) = if opaque {
-        match icc::classify_rgb(reader.info().icc_profile.as_deref(), cicp) {
+        match icc::classify_rgb(reader.info().icc_profile(), cicp) {
             icc::RgbColorAction::Keep(gamut) => (gamut, None, None),
             icc::RgbColorAction::Convert(t) => (ColorGamut::Srgb, Some(t), None),
         }
     } else {
-        match icc::classify_rgba(reader.info().icc_profile.as_deref(), cicp) {
+        match icc::classify_rgba(reader.info().icc_profile(), cicp) {
             icc::RgbaColorAction::Keep(gamut) => (gamut, None, None),
             icc::RgbaColorAction::Convert(t) => (ColorGamut::Srgb, None, Some(t)),
         }
@@ -315,81 +322,37 @@ fn decode_png_for_cover(
     }
     row_buf.resize(row_bytes, 0);
 
-    let scratch_len = match color_type {
-        png::ColorType::Grayscale => (s as usize).checked_mul(3),
-        png::ColorType::GrayscaleAlpha => (s as usize).checked_mul(4),
-        png::ColorType::Rgb | png::ColorType::Rgba => Some(0),
-        png::ColorType::Indexed => unreachable!(),
-    };
-    let Some(scratch_len) = scratch_len else {
-        return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    };
-    if (scratch_len as u64) > max_alloc {
-        return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    }
-    let mut scratch = Vec::new();
-    if scratch_len > 0 {
-        if scratch.try_reserve_exact(scratch_len).is_err() {
-            return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
-        }
-        scratch.resize(scratch_len, 0);
-    }
-
     let sx0_u = sx0 as usize;
     let s_u = s as usize;
     for row_idx in 0..(sy0 + s) {
-        match reader.read_row(&mut row_buf) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
+        let read_res = if opaque {
+            reader.next_row_rgb8(&mut row_buf)
+        } else {
+            reader.next_row_rgba8(AlphaMode::Straight, &mut row_buf)
+        };
+        match read_res {
+            Ok(true) => {}
+            Ok(false) => {
                 return scaled::ScaledDecodeOutcome::Decoded(Err(ImageError(
                     "PNG ended before all rows were decoded".into(),
                 )));
             }
-            Err(e) => return scaled::ScaledDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
+            Err(e) => return scaled::ScaledDecodeOutcome::Decoded(Err(map_err(e))),
         }
         if row_idx < sy0 {
             continue;
         }
-        let push_res = match color_type {
-            png::ColorType::Rgb => {
-                let slice = &mut row_buf[sx0_u * 3..(sx0_u + s_u) * 3];
-                if let Some(t) = &rgb_icc {
-                    t.apply_rgb(slice);
-                }
-                downsampler.push_rgb_row(slice)
+        let slice = &mut row_buf[sx0_u * bpp..(sx0_u + s_u) * bpp];
+        let push_res = if opaque {
+            if let Some(t) = &rgb_icc {
+                t.apply_rgb(slice);
             }
-            png::ColorType::Rgba => {
-                let slice = &mut row_buf[sx0_u * 4..(sx0_u + s_u) * 4];
-                if let Some(t) = &rgba_icc {
-                    t.apply_rgba(slice);
-                }
-                downsampler.push_rgba_row(slice)
+            downsampler.push_rgb_row(slice)
+        } else {
+            if let Some(t) = &rgba_icc {
+                t.apply_rgba(slice);
             }
-            png::ColorType::Grayscale => {
-                for (&g, dst) in row_buf[sx0_u..sx0_u + s_u].iter().zip(scratch.as_chunks_mut::<3>().0)
-                {
-                    *dst = [g, g, g];
-                }
-                if let Some(t) = &rgb_icc {
-                    t.apply_rgb(&mut scratch);
-                }
-                downsampler.push_rgb_row(&scratch)
-            }
-            png::ColorType::GrayscaleAlpha => {
-                for (&[g, a], dst) in row_buf[sx0_u * 2..(sx0_u + s_u) * 2]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(scratch.as_chunks_mut::<4>().0)
-                {
-                    *dst = [g, g, g, a];
-                }
-                if let Some(t) = &rgba_icc {
-                    t.apply_rgba(&mut scratch);
-                }
-                downsampler.push_rgba_row(&scratch)
-            }
-            png::ColorType::Indexed => unreachable!(),
+            downsampler.push_rgba_row(slice)
         };
         if let Err(e) = push_res {
             return scaled::ScaledDecodeOutcome::Decoded(Err(e));

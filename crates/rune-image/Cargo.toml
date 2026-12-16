@@ -24,11 +24,11 @@ web-browser = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 # available and returns `PdfPreviewError::Unsupported`.
 pdf-preview = []
 # PNG, APNG, and ICNS PNG decoding and straight-alpha RGBA8 PNG encoding (`encode_png_rgba8`)
-# directly via `png` (zero `image` crate dependency). On native targets, disabling `png` omits the
-# Rust PNG decoder and returns an `ImageError` naming `png`; off on any target, `encode_png_rgba8`
-# returns an `ImageError` naming `png`. On browser `wasm32`, disabling `png` hands PNG and ICNS
-# bytes to the browser's `createImageBitmap` decoder instead.
-png = ["dep:png"]
+# directly via first-party `rune-codecs` (zero external PNG/DEFLATE deps). On native targets,
+# disabling `png` omits the Rust PNG decoder and returns an `ImageError` naming `png`; off on any
+# target, `encode_png_rgba8` returns an `ImageError` naming `png`. On browser `wasm32`, disabling
+# `png` hands PNG and ICNS bytes to the browser's `createImageBitmap` decoder instead.
+png = ["dep:rune-codecs"]
 # Native JPEG decoding directly via `zune-jpeg` (single JPEG decoder, zero `image` crate dep).
 # Off on native targets, JPEG bytes resolve to an `ImageError` naming `jpeg`. No effect on browser
 # `wasm32`, where the browser decodes JPEG.
@@ -38,10 +38,10 @@ jpeg = ["dep:zune-core", "dep:zune-jpeg"]
 # default (and not implied by `jpeg` decode) so decoder-only builds omit the encoder tables and
 # DCT code; when off, `encode_jpeg_rgb8` returns an `ImageError` naming `jpeg-encode`.
 jpeg-encode = []
-# Native GIF (still and animated) decoding directly via `gif` (zero `image` crate dependency).
-# Off on native targets, GIF bytes resolve to an `ImageError` naming `gif`. No effect on browser
-# `wasm32`, where the browser decodes GIF.
-gif = ["dep:gif"]
+# Native GIF (still and animated) decoding directly via first-party `rune-codecs` (zero external
+# GIF/LZW deps). Off on native targets, GIF bytes resolve to an `ImageError` naming `gif`. No
+# effect on browser `wasm32`, where the browser decodes GIF.
+gif = ["dep:rune-codecs"]
 # WebP (still and animated) decoding and lossless encoding (`encode_webp_lossless`) directly via
 # `image-webp` (zero `image` crate dependency). Off on native targets, WebP decoding resolves to
 # an `ImageError` naming `webp`; off on any target, `encode_webp_lossless` returns an `ImageError`
@@ -105,12 +105,12 @@ test-hooks = []
 
 [dependencies]
 # Direct optional raster codecs; opt-out via default-features = false (zero `image`/`moxcms` deps).
-gif = { version = "0.14", default-features = false, features = ["std"], optional = true }
 image-webp = { version = "0.2", optional = true }
-png = { workspace = true, optional = true }
 procwatch = { workspace = true }
-rune-svg = { workspace = true, optional = true }
+rune-codecs = { workspace = true, default-features = false, optional = true }
 rune-core = { workspace = true }
+rune-deflate = { workspace = true, default-features = false }
+rune-svg = { workspace = true, optional = true }
 zune-core = { version = "0.5", default-features = false, features = ["std"], optional = true }
 zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86", "neon"], optional = true }
 
@@ -129,7 +129,7 @@ objc2 = { workspace = true }
 objc2-foundation = { workspace = true, features = ["std", "NSGeometry", "NSObject", "NSString", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-png = { workspace = true }
+rune-codecs = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }

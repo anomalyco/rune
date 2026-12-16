@@ -7,15 +7,17 @@ mod decode;
 mod encode;
 mod filter;
 mod pixel;
+mod stream;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use apng::ApngDecoder;
+pub use apng::{ApngDecoder, OwnedApngDecoder};
 pub use decode::{
     PngRowReader, decode_premultiplied_rgba8, decode_raw, decode_rgb8, decode_rgba8,
     decode_with_alpha, decode_with_scratch, read_header, read_info,
 };
+pub use stream::PngStreamReader;
 pub use encode::{
     EncodeOptions, FilterStrategy, encode_gray8, encode_gray8_with_options, encode_raw,
     encode_rgb8, encode_rgb8_with_options, encode_rgba8, encode_rgba8_with_options,
