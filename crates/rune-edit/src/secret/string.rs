@@ -1,7 +1,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use super::{SecretString, ct_eq_bytes};
 use crate::wipe;
