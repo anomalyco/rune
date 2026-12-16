@@ -613,10 +613,9 @@ fn spawn(cell: &Rc<RefCell<WebSandbox>>, id: Attempt) -> SpawnResult {
     let Some(deflated) = cell.borrow().assets.wasm_bytes() else {
         return SpawnResult::Failed;
     };
-    let mut wasm = Vec::new();
-    if rune_core::deflate::inflate_raw_stream(&deflated, 0, &mut wasm, MAX_WASM_INFLATE_BYTES).is_err() {
+    let Some(wasm) = raster::inflate_raw_asset(&deflated, MAX_WASM_INFLATE_BYTES) else {
         return SpawnResult::CorruptWasm;
-    }
+    };
     if !wasm.starts_with(b"\0asm") {
         return SpawnResult::CorruptWasm;
     }

@@ -171,7 +171,7 @@ pub(crate) fn native_inter_bytes(index: usize) -> &'static Arc<[u8]> {
     NATIVE_INTER_BYTES[index].get_or_init(|| {
         let packed = PACKED_NATIVE_INTER[index];
         let mut raw = Vec::with_capacity(packed.len().saturating_mul(2));
-        let consumed = rune_core::deflate::inflate_raw_stream(packed, 0, &mut raw, 1_048_576)
+        let consumed = rune_deflate::inflate_raw_stream(packed, 0, &mut raw, 1_048_576)
             .expect("bundled Inter font deflate payload must be valid");
         debug_assert_eq!(consumed, packed.len());
         Arc::from(raw)

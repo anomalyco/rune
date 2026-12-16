@@ -85,9 +85,21 @@ fn font_index(name: &str) -> Option<usize> {
     FONT_NAMES.binary_search(&stripped).ok()
 }
 
+/// Inflates a raw RFC 1951 math asset with strict output and block caps (matching the former
+/// `rune_core::deflate::inflate_raw_stream` bounds for fetched `wasm32` payloads).
+pub(super) fn inflate_raw_asset(src: &[u8], max_out_bytes: usize) -> Option<Vec<u8>> {
+    let mut limits = rune_deflate::InflateLimits::new(max_out_bytes);
+    limits.max_blocks = Some(4_096usize.saturating_add(max_out_bytes / 256));
+    limits.max_consecutive_empty_blocks = Some(64);
+    limits.max_total_empty_blocks = Some(64);
+    let mut out = Vec::new();
+    let mut scratch = rune_deflate::InflateScratch::new();
+    rune_deflate::inflate_raw_stream_with_limits(src, 0, &mut out, limits, &mut scratch).ok()?;
+    Some(out)
+}
+
 pub(super) fn load_font_store_from_deflate(deflated: &[u8]) -> Option<FontStore> {
-    let mut pack = Vec::new();
-    rune_core::deflate::inflate_raw_stream(deflated, 0, &mut pack, MAX_FONT_PACK_BYTES).ok()?;
+    let mut pack = inflate_raw_asset(deflated, MAX_FONT_PACK_BYTES)?;
     if pack.len() < 8 || &pack[..4] != b"KF01" {
         return None;
     }
