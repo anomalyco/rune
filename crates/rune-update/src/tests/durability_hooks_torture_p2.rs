@@ -150,6 +150,7 @@ mod win_thin_tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         let mut cfg = UpdaterConfig::new("Acme", "1.0.0")
+            .with_channels(BuildChannel::Dev, "dev")
             .with_companion_dll("acme.dll")
             .with_updates_dir(&updates);
         cfg.trust.signature_mode = crate::trust::SignatureMode::Disabled;

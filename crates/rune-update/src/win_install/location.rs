@@ -295,9 +295,10 @@ mod tests {
         let dir = sb.join("InstallDir");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("legacy-myapp.exe"), b"MZ").unwrap();
+        let expected_dir = super::physical(&dir).expect("physical InstallDir");
         assert_eq!(
             InstallLocation::resolve(&spec, Some(&dir)).unwrap().root(),
-            dir.as_path()
+            expected_dir.as_path()
         );
         let json = serde_json::json!({
             "app": "myapp",
