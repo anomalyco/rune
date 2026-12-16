@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
 
 use crate::types::{
-    Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, CompositeAlphaMode,
-    DeviceDescriptor, DeviceLostReason, ErrorFilter, Extent3d, InstanceDescriptor, Limits,
-    MapMode, Origin3d, PollError, PollType, PresentMode, RequestAdapterOptions, SubmissionIndex,
-    SurfaceConfiguration, SurfaceTargetUnsafe, TexelCopyBufferInfo, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureAspect, TextureDimension, TextureFormat, TextureUsages,
-    TextureViewDescriptor,
+    Backends, BufferDescriptor, BufferSize, BufferUsages, CommandEncoderDescriptor,
+    CompositeAlphaMode, DeviceDescriptor, DeviceLostReason, ErrorFilter, Extent3d,
+    ImageSubresourceRange, InstanceDescriptor, Limits, MapMode, Origin3d, PollError, PollType,
+    PresentMode, RequestAdapterOptions, SubmissionIndex, SurfaceConfiguration, SurfaceTargetUnsafe,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use super::dispatch::{NativeOrNoop, selects_noop};
@@ -655,4 +655,194 @@ fn uncaptured_submit_error_handler_can_reenter_submit_without_deadlocking() {
     let idx = queue.submit([enc.finish()]);
     assert_eq!(idx.index, 1);
     assert!(ran.load(Ordering::Acquire));
+}
+
+#[test]
+fn stale_mutable_view_drop_after_unmap_does_not_clobber_buffer() {
+    let (_adapter, device, queue) = open_device(&enabled_instance());
+    let buf = device.create_buffer(&BufferDescriptor {
+        label: Some("stale_view"),
+        size: 16,
+        usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("stale_view_rb"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let read_buf = || {
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(&buf, 0, &readback, 0, Some(16));
+        enc.map_buffer_on_submit(&readback, MapMode::Read, .., |r| assert!(r.is_ok()));
+        queue.submit([enc.finish()]);
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        let view = readback.slice(..).get_mapped_range().unwrap();
+        let bytes = view.to_vec();
+        drop(view);
+        readback.unmap();
+        bytes
+    };
+
+    // Dropping a mutable view retained across `unmap()` must not overwrite later queue writes.
+    let mut stale_unmap = buf.slice(0..8).get_mapped_range_mut().unwrap();
+    stale_unmap.fill(0xAA);
+    buf.unmap();
+    queue.write_buffer(&buf, 0, &[0x11; 16]);
+    drop(stale_unmap);
+    assert_eq!(read_buf(), vec![0x11; 16]);
+
+    // Dropping a stale mutable view across `unmap()` and a new write mapping must not clobber the
+    // new mapping's committed bytes.
+    buf.slice(0..8).map_async(MapMode::Write, |r| assert!(r.is_ok()));
+    device.poll(PollType::wait_indefinitely()).unwrap();
+    let mut stale_remap = buf.slice(0..8).get_mapped_range_mut().unwrap();
+    stale_remap.fill(0xBB);
+    buf.unmap();
+
+    buf.slice(0..8).map_async(MapMode::Write, |r| assert!(r.is_ok()));
+    device.poll(PollType::wait_indefinitely()).unwrap();
+    let mut fresh = buf.slice(0..8).get_mapped_range_mut().unwrap();
+    fresh.fill(0x22);
+    drop(fresh);
+    drop(stale_remap);
+    buf.unmap();
+
+    let mut expected = vec![0x22; 8];
+    expected.extend_from_slice(&[0x11; 8]);
+    assert_eq!(read_buf(), expected);
+}
+
+#[test]
+fn buffer_and_texture_destroy_reclaim_backing_memory_and_ignore_post_destroy_ops() {
+    let (_adapter, device, queue) = open_device(&enabled_instance());
+    let buf = device.create_buffer(&BufferDescriptor {
+        label: Some("reclaim_buf"),
+        size: 256,
+        usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST | BufferUsages::MAP_WRITE,
+        mapped_at_creation: true,
+    });
+    assert!(buf.allocated_capacity() >= 256);
+    {
+        let mut v = buf.slice(..).get_mapped_range_mut().unwrap();
+        v.fill(0x55);
+    }
+    let mut stale = buf.slice(0..16).get_mapped_range_mut().unwrap();
+    stale.fill(0xEE);
+
+    let live_buf = device.create_buffer(&BufferDescriptor {
+        label: Some("live_buf"),
+        size: 16,
+        usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&live_buf, 0, &[0x33; 16]);
+
+    let tex = device.create_texture(&exports::TextureDescriptor {
+        label: Some("reclaim_tex"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 2,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    assert_eq!(tex.allocated_mip_capacity(), 0);
+    queue.write_texture(
+        tex.as_image_copy(),
+        &[0x77; 64],
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+    queue.write_texture(
+        TexelCopyTextureInfo { texture: &tex, mip_level: 1, origin: Origin3d::ZERO, aspect: TextureAspect::All },
+        &[0x88; 16],
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(2) },
+        Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+    );
+    assert!(tex.allocated_mip_capacity() >= 80);
+
+    let live_tex = device.create_texture(&exports::TextureDescriptor {
+        label: Some("live_tex"),
+        size: Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let sub2 = Extent3d { width: 2, height: 2, depth_or_array_layers: 1 };
+    let layout2 = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(2) };
+    queue.write_texture(live_tex.as_image_copy(), &[0x44; 16], layout2, sub2);
+
+    buf.destroy();
+    tex.destroy();
+    assert_eq!(buf.allocated_capacity(), 0);
+    assert_eq!(tex.allocated_mip_capacity(), 0);
+    assert!(buf.slice(..).get_mapped_range().is_err());
+    drop(stale);
+    assert_eq!(buf.allocated_capacity(), 0);
+
+    assert!(queue.write_buffer_with(&buf, 0, BufferSize::new(16).unwrap()).is_none());
+    let val_scope = device.push_error_scope(ErrorFilter::Validation);
+    let invalid_buf = device.create_buffer(&BufferDescriptor {
+        label: Some("invalid_buf"),
+        size: 16,
+        usage: BufferUsages::empty(),
+        mapped_at_creation: false,
+    });
+    assert!(rune_core::task::block_on(val_scope.pop()).is_some());
+    assert!(queue.write_buffer_with(&invalid_buf, 0, BufferSize::new(4).unwrap()).is_none());
+
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    queue.write_buffer(&buf, 0, &[0x99; 16]);
+    queue.write_texture(
+        tex.as_image_copy(),
+        &[0x99; 64],
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&buf, 0, &live_buf, 0, Some(16));
+    enc.copy_buffer_to_buffer(&invalid_buf, 0, &live_buf, 0, Some(16));
+    enc.copy_buffer_to_buffer(&live_buf, 0, &buf, 0, Some(16));
+    enc.clear_buffer(&buf, 0, Some(16));
+    enc.copy_buffer_to_texture(
+        TexelCopyBufferInfo { buffer: &live_buf, layout: layout2 },
+        tex.as_image_copy(),
+        sub2,
+    );
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        TexelCopyBufferInfo { buffer: &live_buf, layout: layout2 },
+        sub2,
+    );
+    enc.copy_texture_to_texture(live_tex.as_image_copy(), tex.as_image_copy(), sub2);
+    enc.copy_texture_to_texture(tex.as_image_copy(), live_tex.as_image_copy(), sub2);
+    enc.clear_texture(&tex, &ImageSubresourceRange::default());
+    queue.submit([enc.finish()]);
+    assert!(rune_core::task::block_on(scope.pop()).is_none());
+
+    assert_eq!(buf.allocated_capacity(), 0);
+    assert_eq!(tex.allocated_mip_capacity(), 0);
+
+    live_buf.slice(..).map_async(MapMode::Read, |r| assert!(r.is_ok()));
+    device.poll(PollType::wait_indefinitely()).unwrap();
+    assert_eq!(&*live_buf.slice(..).get_mapped_range().unwrap(), &[0x33; 16]);
+    live_buf.unmap();
+
+    let mut enc_rb = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc_rb.copy_texture_to_buffer(
+        live_tex.as_image_copy(),
+        TexelCopyBufferInfo { buffer: &live_buf, layout: layout2 },
+        sub2,
+    );
+    enc_rb.map_buffer_on_submit(&live_buf, MapMode::Read, .., |r| assert!(r.is_ok()));
+    queue.submit([enc_rb.finish()]);
+    device.poll(PollType::wait_indefinitely()).unwrap();
+    assert_eq!(&*live_buf.slice(..).get_mapped_range().unwrap(), &[0x44; 16]);
+    live_buf.unmap();
 }

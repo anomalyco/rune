@@ -5,7 +5,7 @@
 //! `try_reserve_exact`, reporting any `OutOfMemory` error after releasing the mip lock.
 
 use core::fmt;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::types::{
@@ -238,6 +238,7 @@ struct TextureInner {
     format: TextureFormat,
     usage: TextureUsages,
     mips: Vec<Mutex<MipPlane>>,
+    destroyed: AtomicBool,
     _live: LiveCounter,
 }
 
@@ -286,13 +287,17 @@ impl NoopTexture {
                 format: desc.format,
                 usage: desc.usage,
                 mips,
+                destroyed: AtomicBool::new(false),
                 _live: LiveCounter::new(&device.counters.textures),
             }),
         }
     }
 
     fn mip_layout(&self, mip: u32) -> Result<MipLayout, CopyError> {
-        if mip >= self.inner.mip_level_count || mip >= 32 {
+        if self.inner.destroyed.load(Ordering::Acquire)
+            || mip >= self.inner.mip_level_count
+            || mip >= 32
+        {
             return Err(CopyError::Skip);
         }
         let block_bytes = usize::try_from(self.inner.format.block_copy_size(None).ok_or(CopyError::Skip)?)
@@ -326,6 +331,9 @@ impl NoopTexture {
         check_buf_len(bl, reg, data.len()).ok_or(CopyError::Skip)?;
         let slot = self.inner.mips.get(mip as usize).ok_or(CopyError::Skip)?;
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.destroyed.load(Ordering::Acquire) {
+            return Err(CopyError::Skip);
+        }
         let dst = guard.ensure_allocated(ml.total_bytes).map_err(mip_oom)?;
         for dz in 0..reg.depth {
             for dy in 0..reg.height_blocks {
@@ -369,10 +377,17 @@ impl NoopTexture {
         let bl = buffer_layout(layout, reg)?;
         let packed = {
             let guard = src.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            pack_buf_rows(&guard, bl, reg)
+            if src.inner.destroyed.load(Ordering::Acquire) {
+                Err(CopyError::Skip)
+            } else {
+                pack_buf_rows(&guard, bl, reg)
+            }
         }?;
         let slot = self.inner.mips.get(mip as usize).ok_or(CopyError::Skip)?;
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.destroyed.load(Ordering::Acquire) {
+            return Err(CopyError::Skip);
+        }
         let dst = guard.ensure_allocated(ml.total_bytes).map_err(mip_oom)?;
         unpack_tex_rows(dst, ml, reg, &packed);
         Ok(())
@@ -395,7 +410,9 @@ impl NoopTexture {
         let slot = self.inner.mips.get(mip as usize).ok_or(CopyError::Skip)?;
         let snapshot = {
             let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.data.is_empty() {
+            if self.inner.destroyed.load(Ordering::Acquire) {
+                Err(CopyError::Skip)
+            } else if guard.data.is_empty() {
                 Ok(None)
             } else {
                 pack_tex_rows(&guard.data, ml, reg).map(Some)
@@ -449,13 +466,18 @@ impl NoopTexture {
         // opposite-direction concurrent copies never deadlock or clobber unread source rows.
         let snapshot = {
             let guard = src_slot.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.data.is_empty() {
+            if self.inner.destroyed.load(Ordering::Acquire) {
+                Err(CopyError::Skip)
+            } else if guard.data.is_empty() {
                 Ok(None)
             } else {
                 pack_tex_rows(&guard.data, sml, sreg).map(Some)
             }
         }?;
         let mut dst_guard = dst_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if dst.inner.destroyed.load(Ordering::Acquire) {
+            return Err(CopyError::Skip);
+        }
         match snapshot {
             Some(packed) => {
                 let dst_bytes = dst_guard.ensure_allocated(dml.total_bytes).map_err(mip_oom)?;
@@ -468,13 +490,16 @@ impl NoopTexture {
     }
 
     pub(crate) fn clear_subresources(&self, range: &ImageSubresourceRange) {
+        if self.inner.destroyed.load(Ordering::Acquire) {
+            return;
+        }
         let mips = range.mip_range(self.inner.mip_level_count);
         let mip_end = mips.end.min(self.inner.mips.len() as u32);
         for mip in mips.start..mip_end {
             let Ok(ml) = self.mip_layout(mip) else { continue; };
             let Some(slot) = self.inner.mips.get(mip as usize) else { continue; };
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.data.is_empty() {
+            if self.inner.destroyed.load(Ordering::Acquire) || guard.data.is_empty() {
                 continue;
             }
             if self.inner.dimension == TextureDimension::D3 {
@@ -538,7 +563,21 @@ impl NoopTexture {
         }
     }
 
-    pub fn destroy(&self) {}
+    pub fn destroy(&self) {
+        self.inner.destroyed.store(true, Ordering::Release);
+        for slot in &self.inner.mips {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).data = Vec::new();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_mip_capacity(&self) -> usize {
+        self.inner
+            .mips
+            .iter()
+            .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).data.capacity())
+            .sum()
+    }
 }
 
 struct TextureViewInner {

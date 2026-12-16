@@ -491,6 +491,9 @@ impl NoopQueue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<NoopQueueWriteBufferView<'a>> {
+        if !buffer.is_valid() || buffer.inner.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
         let len = usize::try_from(size.get()).ok()?;
         if offset.checked_add(size.get())? > buffer.size() {
             return None;
@@ -525,12 +528,23 @@ impl NoopQueue {
             for op in cb.ops {
                 match op {
                     RecordedOp::CopyBuffer { src, src_offset, dst, dst_offset, size } => {
+                        if !src.is_valid()
+                            || !dst.is_valid()
+                            || src.inner.destroyed.load(Ordering::Acquire)
+                            || dst.inner.destroyed.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
                         if let (Ok(s), Ok(l)) = (usize::try_from(src_offset), usize::try_from(size)) {
                             let bytes = {
                                 let guard = src.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                                s.checked_add(l)
-                                    .and_then(|end| guard.get(s..end))
-                                    .map(|slice| slice.to_vec())
+                                if src.inner.destroyed.load(Ordering::Acquire) {
+                                    None
+                                } else {
+                                    s.checked_add(l)
+                                        .and_then(|end| guard.get(s..end))
+                                        .map(|slice| slice.to_vec())
+                                }
                             };
                             if let Some(bytes) = bytes {
                                 dst.write_bytes(dst_offset, &bytes);
