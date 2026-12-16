@@ -11,6 +11,8 @@ pub(crate) mod gpu_recovery;
 pub(crate) mod handover_machine;
 pub(crate) mod idle_surface;
 pub(crate) mod in_canvas;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(crate) mod input_warmup;
 pub(crate) mod islands;
 pub(crate) mod lifecycle;
 pub(crate) mod page_fonts;

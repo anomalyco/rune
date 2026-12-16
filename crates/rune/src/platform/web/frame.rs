@@ -604,7 +604,7 @@ impl FrameHost for WebFrameHost<'_> {
             self.r.presented = true;
             self.first_presented_at = Some(now);
             crate::marks::mark("web.first.presented");
-            self.r.input.presented();
+            self.r.input.presented(&self.r.shared);
             self.r.on_first_frame_presented();
             page_fonts::share_later(self.r.fonts, self.r.shared.clone());
             let proxy = self.proxy.clone();

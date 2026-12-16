@@ -10,6 +10,8 @@ mod presented_cursor;
 mod query;
 mod register;
 
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(in crate::runtime::input) use grid::GRID_THRESHOLD;
 pub use large_content::LargeContentItem;
 pub(in crate::runtime) use packed::PackedPick;
 

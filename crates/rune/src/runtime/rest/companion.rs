@@ -247,6 +247,19 @@ impl CompanionStore {
         self.run_callbacks(runtime_commit_gen, |s| s.trim.as_ref());
     }
 
+    /// Removes this runtime's ID from thread-shared active/commit tracking so a throwaway scratch
+    /// runtime never keeps sibling live runtimes from observing `mark_at_rest() == true`.
+    pub(in crate::runtime) fn detach_from_thread_runtimes(&self) {
+        THREAD_RUNTIMES
+            .try_with(|tr| {
+                if let Ok(mut tr) = tr.try_borrow_mut() {
+                    tr.active.remove(&self.runtime_id);
+                    tr.last_commit.remove(&self.runtime_id);
+                }
+            })
+            .ok();
+    }
+
     pub(in crate::runtime) fn mark_at_rest(&self) -> bool {
         THREAD_RUNTIMES
             .try_with(|tr| {
@@ -263,14 +276,7 @@ impl CompanionStore {
 
 impl Drop for CompanionStore {
     fn drop(&mut self) {
-        THREAD_RUNTIMES
-            .try_with(|tr| {
-                if let Ok(mut tr) = tr.try_borrow_mut() {
-                    tr.active.remove(&self.runtime_id);
-                    tr.last_commit.remove(&self.runtime_id);
-                }
-            })
-            .ok();
+        self.detach_from_thread_runtimes();
         if let Ok(mut inner) = self.inner.try_borrow_mut() {
             inner.slots.clear();
         }

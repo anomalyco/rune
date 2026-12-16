@@ -7,7 +7,7 @@ mod lookup;
 
 /// Minimum hit entries before building a spatial grid; below this a linear reverse scan fits in
 /// a few cache lines and allocates nothing.
-pub(super) const GRID_THRESHOLD: usize = 16;
+pub(in crate::runtime::input) const GRID_THRESHOLD: usize = 16;
 
 /// Max 2D cells a single hit rect may replicate into before promoting to a 1D band or `overflow`.
 const MAX_CELLS_PER_RECT: usize = 16;
