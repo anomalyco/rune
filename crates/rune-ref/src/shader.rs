@@ -1,7 +1,7 @@
 //! Deliberately scalar transcription of shader.wgsl. No shared shader generator:
 //! keeping the implementations independent catches changes to either lane.
 use crate::{Atlas, Primitive};
-use libm::{cosf, floorf, powf, roundf, sinf, sqrtf};
+use rune_libm::{cosf, floorf, powf, roundf, sinf, sqrtf};
 
 mod sdf;
 #[cfg(test)]
@@ -306,7 +306,7 @@ fn clip_coverage(i: &Primitive, screen: [f32; 2]) -> f32 {
         let distance = if edge < 2 { i.clip[edge] - origin[edge] } else { origin[edge] - i.clip[edge] };
         let w = i.fade[edge].abs();
         let offset = if w > 0.0 { (distance / w).clamp(0.0, 1.0) } else { 0.0 };
-        let offset = libm::floorf(offset * 255.0 + 0.5) / 255.0;
+        let offset = floorf(offset * 255.0 + 0.5) / 255.0;
         if offset >= 1.0 { ramp(hard[edge], 0.0) }
         else if offset > 0.0 { ramp(hard[edge], 0.0).min(ramp(hard[edge] + offset * width.abs(), width)) }
         else { ramp(hard[edge], width) }

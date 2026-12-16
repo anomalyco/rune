@@ -1,4 +1,4 @@
-use libm::{atan2f, cosf, expf, floorf, sinf, sqrtf};
+use rune_libm::{atan2f, cosf, expf, floorf, sinf, sqrtf};
 
 pub(super) fn clamp(x: f32) -> f32 {
     x.clamp(0.0, 1.0)

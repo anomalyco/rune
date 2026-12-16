@@ -1,6 +1,6 @@
 //! Scalar oracle for Rune's device-pixel instance stream, not a vector rasterizer.
 //! Basic operations use strict Rust f32 semantics (no mul_add or fast-math); all
-//! transcendentals use pinned libm. The canonical output is sRGB RGBA8, quantized
+//! transcendentals use `rune-libm`. The canonical output is sRGB RGBA8, quantized
 //! after each source-over operation, including clear. See research/24.
 
 #![forbid(unsafe_code)]
@@ -194,7 +194,7 @@ impl Frame {
                         let turn = if affine.is_some() || perspective.is_some() {
                             None
                         } else {
-                            p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, libm::sinf(a), libm::cosf(a), [px, py]))
+                            p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, rune_libm::sinf(a), rune_libm::cosf(a), [px, py]))
                         };
                         let [x0, y0, x1, y1] = match (perspective, affine, turn) {
                             (Some(h), _, _) => {
@@ -268,7 +268,7 @@ impl Frame {
                                 };
                                 let (src, src_owner) = match sample_uv {
                                     Some((ux, uy)) => {
-                                        let (bx, by) = (libm::floorf(ux), libm::floorf(uy));
+                                        let (bx, by) = (rune_libm::floorf(ux), rune_libm::floorf(uy));
                                         let (fx, fy) = (ux - bx, uy - by);
                                         let texel = |tx: i32, ty: i32| -> [f32; 4] {
                                             if tx < 0 || ty < 0 || tx >= lw as i32 || ty >= lh as i32 {
@@ -292,7 +292,7 @@ impl Frame {
                                                 }
                                                 l_ids[(ty as u32 * lw + tx as u32) as usize]
                                             };
-                                            let (nx, ny) = (libm::roundf(ux) as i32, libm::roundf(uy) as i32);
+                                            let (nx, ny) = (rune_libm::roundf(ux) as i32, rune_libm::roundf(uy) as i32);
                                             pick(nx, ny)
                                                 .or_else(|| pick(ix, iy))
                                                 .or_else(|| pick(ix + 1, iy))
@@ -368,10 +368,10 @@ impl Frame {
 fn pixel_box(quad: [f32; 4], [ox, oy]: [i32; 2], (tw, th): (u32, u32), scissor: [u32; 4]) -> [u32; 4] {
     let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
     [
-        edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
-        edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
-        edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
-        edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
+        edge(rune_libm::floorf(quad[0]), ox, tw).max(scissor[0]),
+        edge(rune_libm::floorf(quad[1]), oy, th).max(scissor[1]),
+        edge(rune_libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
+        edge(rune_libm::ceilf(quad[3]), oy, th).min(scissor[3]),
     ]
 }
 
@@ -428,9 +428,9 @@ pub(crate) fn encode(c: [f32; 4]) -> [u8; 4] {
         } else if v <= 0.0031308 {
             v * 12.92
         } else {
-            1.055 * libm::powf(v, 1.0 / 2.4) - 0.055
+            1.055 * rune_libm::powf(v, 1.0 / 2.4) - 0.055
         };
-        libm::roundf(v * 255.0) as u8
+        rune_libm::roundf(v * 255.0) as u8
     })
 }
 pub(crate) fn decode(c: [u8; 4]) -> [f32; 4] {
@@ -441,7 +441,7 @@ pub(crate) fn decode(c: [u8; 4]) -> [f32; 4] {
         } else if v <= 0.04045 {
             v / 12.92
         } else {
-            libm::powf((v + 0.055) / 1.055, 2.4)
+            rune_libm::powf((v + 0.055) / 1.055, 2.4)
         }
     })
 }

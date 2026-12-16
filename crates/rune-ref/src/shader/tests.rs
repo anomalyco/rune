@@ -30,7 +30,7 @@ fn ring_arc_walks_the_centre_line() {
         let steps = 400;
         for n in 0..steps {
             let angle = n as f32 / steps as f32 * std::f32::consts::TAU;
-            let dir = [libm::sinf(angle), -libm::cosf(angle)];
+            let dir = [rune_libm::sinf(angle), -rune_libm::cosf(angle)];
             // Ray from the centre to the centre line: bisect on the ring's centre distance.
             let (mut lo, mut hi) = (0.0, size[0] + size[1]);
             for _ in 0..60 {
