@@ -18,6 +18,9 @@ mod arm;
 pub mod copy_ring;
 pub mod cull;
 mod draw_armed;
+// Temporarily mounted here while #8812 owns `lib.rs`; PR 6 moves `mod hash_bits;` to `lib.rs`.
+#[path = "hash_bits.rs"]
+pub(crate) mod hash_bits;
 pub mod hazards;
 pub mod restore;
 pub mod retained;
@@ -42,7 +45,11 @@ pub use retained::{
     USE_TBDR_RETAINED_GATE, armed_rect_pixels, is_intel_pre_xe_integrated_device_id,
     is_low_fill_rate_uma,
 };
-pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, LayerPartialMode, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32, rect_covers};
+pub use hash_bits::{
+    EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, LayerPartialMode, f32_bits,
+    f32x4_bits, hash_instances, mix_words,
+};
+pub use hazards::{padded_edges_to_i32, rect_covers};
 pub use arm::gather_bounds_inline;
 #[cfg(not(target_arch = "wasm32"))]
 pub use restore::{restore_via_copy, supports_scroll_blit};
@@ -542,6 +549,31 @@ impl Renderer {
     /// copy (`CopyRingTarget::NonPreserving`). Cleared back to `NonPreserving` in `damage_drawn`.
     pub fn set_damage_copy_target(&self, target: CopyRingTarget) {
         lock(&self.damage).copy_ring_target = target;
+    }
+
+    /// Clears any unconsumed verified-prefix hint on the partial-damage cull scratch.
+    #[inline]
+    pub(crate) fn clear_damage_verified_prefix(&self) {
+        lock(&self.damage).scratch.clear_pending_verified_prefix();
+    }
+
+    /// Records a one-shot verified unchanged leading instance prefix (`verified_prefix`) validated
+    /// against `Baseline::Shadow` generation `base_stream_gen` for the upcoming `instances_id`
+    /// (`(ptr, len)`) assigned generation `next_stream_gen`.
+    #[inline]
+    pub(crate) fn set_damage_verified_prefix(
+        &self,
+        base_stream_gen: u64,
+        next_stream_gen: u64,
+        instances_id: (usize, usize),
+        verified_prefix: usize,
+    ) {
+        lock(&self.damage).scratch.set_pending_verified_prefix(
+            base_stream_gen,
+            next_stream_gen,
+            instances_id,
+            verified_prefix,
+        );
     }
 
     /// Rectangles are armed for the next `draw` (asked before it looks up its target's texture).
