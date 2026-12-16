@@ -274,3 +274,591 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     assert!(rt.web_context(&mut mirror));
     assert!(mirror.key.is_empty() && !mirror.app_ime);
 }
+#[derive(Default)]
+struct SimBridge {
+    mirror: Mirror,
+    key: String,
+    app_ime: bool,
+    value: String,
+    dom: String,
+    composing: bool,
+    cancels: usize,
+    syncs: usize,
+}
+
+impl SimBridge {
+    fn cancel_ime(&mut self) {
+        self.composing = false;
+        self.cancels += 1;
+        if self.app_ime && self.key.is_empty() {
+            self.dom.clear();
+        }
+    }
+
+    fn sync(&mut self) {
+        self.syncs += 1;
+        let want_app_ime = self.mirror.key.is_empty() && self.mirror.app_ime;
+        if self.composing
+            && ((!self.mirror.key.is_empty() && self.mirror.key == self.key)
+                || (want_app_ime && self.app_ime))
+        {
+            return;
+        }
+        self.composing = false;
+        self.key.clone_from(&self.mirror.key);
+        self.app_ime = want_app_ime;
+        self.value.clone_from(&self.mirror.text);
+        self.dom = if !self.mirror.key.is_empty() && !self.mirror.secure {
+            self.mirror.text.clone()
+        } else {
+            String::new()
+        };
+    }
+
+    fn sync_input<S: 'static>(&mut self, rt: &mut Runtime<S>, focus: bool, dismiss_keyboard: bool) {
+        let defer = rt.core().should_defer_web_mirror_sync(focus, dismiss_keyboard);
+        let reset = if defer {
+            drop(crate::input::host_events::ime_area_window(rt.core()));
+            false
+        } else {
+            crate::input::host_events::ime_sync_state(rt.core_mut()).0
+        };
+        if dismiss_keyboard {
+            self.cancel_ime();
+            self.mirror = Mirror::default();
+            self.sync();
+        } else if !defer {
+            let step = rt.core().web_context_step(&mut self.mirror, reset);
+            if step.cancel_ime { self.cancel_ime(); }
+            if step.sync_mirror { self.sync(); }
+        }
+    }
+
+    fn sync_live_edit<S: 'static>(&mut self, rt: &mut Runtime<S>) -> bool {
+        let Some(changed) = rt.web_edit_context(&mut self.mirror) else { return false };
+        let reset = crate::input::host_events::ime_sync_state(rt.core_mut()).0;
+        let step = WebSyncStep::finalize_live(changed, self.mirror.take_cancel_ime(), reset);
+        if step.cancel_ime { self.cancel_ime(); }
+        if step.sync_mirror { self.sync(); }
+        true
+    }
+}
+
+struct TwoFieldsState {
+    a: crate::TextEdit,
+    b: crate::TextEdit,
+    show_a: bool,
+    read_only_a: bool,
+    clear_a_on_change: bool,
+}
+
+impl Default for TwoFieldsState {
+    fn default() -> Self {
+        Self {
+            a: crate::TextEdit::default(),
+            b: crate::TextEdit::default(),
+            show_a: true,
+            read_only_a: false,
+            clear_a_on_change: false,
+        }
+    }
+}
+
+fn two_fields_view(s: &TwoFieldsState, _: &mut Cx<TwoFieldsState>) -> El {
+    let mut items = Vec::new();
+    if s.show_a {
+        let mut a = crate::text_input(&s.a, crate::TextStyle::new(14.0, 400.0))
+            .key("a")
+            .size(200.0, 28.0)
+            .on_edit(|st: &mut TwoFieldsState| &mut st.a)
+            .on_input_change(|st: &mut TwoFieldsState, _| {
+                if st.clear_a_on_change {
+                    st.a.clear();
+                }
+            });
+        if s.read_only_a {
+            a = a.read_only(true);
+        }
+        items.push(a);
+    }
+    items.push(
+        crate::text_input(&s.b, crate::TextStyle::new(14.0, 400.0))
+            .key("b")
+            .size(200.0, 28.0)
+            .on_edit(|st: &mut TwoFieldsState| &mut st.b),
+    );
+    crate::col().size(320.0, 200.0).children(items)
+}
+
+fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
+}
+
+fn preedit_ev(key: &str, expected: &str, start: usize, end: usize, text: &str) -> serde_json::Value {
+    let caret = start + text.encode_utf16().count();
+    json!({
+        "kind": "preedit", "key": key, "base": 0, "expected": expected,
+        "start": start, "end": end, "text": text, "anchor": caret, "focus": caret,
+    })
+}
+
+fn edit_ev(key: &str, expected: &str, start: usize, end: usize, text: &str) -> serde_json::Value {
+    let caret = start + text.encode_utf16().count();
+    json!({
+        "kind": "edit", "key": key, "base": 0, "expected": expected,
+        "start": start, "end": end, "text": text, "anchor": caret, "focus": caret,
+    })
+}
+
+fn two_fields_rt(initial_a: &str) -> (Runtime<TwoFieldsState>, SimBridge, String, String) {
+    let state = TwoFieldsState { a: crate::TextEdit::new(initial_a), ..Default::default() };
+    let mut rt = Runtime::new(state, two_fields_view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let a = node_path(&rt, "a");
+    let b = node_path(&rt, "b");
+    rt.set_focus(Some(a.clone()), true);
+    rt.frame(0.0);
+    let mut bridge = SimBridge::default();
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!((bridge.key.as_str(), bridge.dom.as_str()), (a.as_str(), initial_a));
+    (rt, bridge, a, b)
+}
+
+#[test]
+fn empty_and_stale_preedit_clear_stuck_composing_so_plain_typing_resumes() {
+    let (mut rt, mut bridge, a, _) = two_fields_rt("hi");
+
+    // Active non-empty preedit keeps DOM untouched during sync_input.
+    bridge.composing = true;
+    bridge.dom = "hiか".into();
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, "か"), &mut bridge.mirror);
+    rt.frame(0.0);
+    let (c0, s0) = (bridge.cancels, bridge.syncs);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!((bridge.cancels, bridge.syncs), (c0, s0));
+    assert!(bridge.composing && bridge.dom == "hiか");
+    assert_eq!(rt.state.a.preedit().map(|(t, _)| t), Some("か"));
+
+    // Empty no-op preedit without compositionend clears browser composing state.
+    bridge.dom = "hi".into();
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, ""), &mut bridge.mirror);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(bridge.cancels, c0 + 1);
+    assert!(!bridge.composing && bridge.dom == "hi");
+    assert!(rt.state.a.preedit().is_none());
+
+    // Empty preedit straight after compositionstart (no prior non-empty preedit) also resets.
+    bridge.composing = true;
+    let c1 = bridge.cancels;
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, ""), &mut bridge.mirror);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(bridge.cancels, c1 + 1);
+    assert!(!bridge.composing);
+
+    // Plain typing resumes immediately after recovery.
+    rt.web_edit(&edit_ev(&a, "hi", 2, 2, "!"), &mut bridge.mirror);
+    assert!(bridge.sync_live_edit(&mut rt));
+    rt.frame(0.0);
+    assert_eq!((rt.state.a.text.as_str(), bridge.dom.as_str()), ("hi!", "hi!"));
+
+    // Stale expected snapshot, inverted range, and missing base/expected all cancel and reset.
+    for bad in [
+        preedit_ev(&a, "old", 0, 0, "に"),
+        preedit_ev(&a, "hi!", 2, 1, "に"),
+        json!({ "kind": "preedit", "key": a.as_str(), "text": "に" }),
+    ] {
+        bridge.composing = true;
+        bridge.dom = "hi!に".into();
+        rt.web_edit(&preedit_ev(&a, "hi!", 3, 3, "に"), &mut bridge.mirror);
+        rt.frame(0.0);
+        rt.web_edit(&bad, &mut bridge.mirror);
+        rt.frame(0.0);
+        bridge.sync_input(&mut rt, false, false);
+        assert!(!bridge.composing && bridge.dom == "hi!");
+        assert_eq!(rt.state.a.text, "hi!");
+        if bad.get("base").is_some() {
+            assert!(rt.state.a.preedit().is_none());
+        } else {
+            rt.update(|s, _| s.a.cancel_composition());
+            rt.frame(0.0);
+            bridge.sync_input(&mut rt, false, false);
+        }
+    }
+}
+
+#[test]
+fn empty_recomposition_delete_preserves_dom_until_commit() {
+    let (mut rt, mut bridge, a, _) = two_fields_rt("hello ");
+
+    bridge.composing = true;
+    bridge.dom = "h".into();
+    rt.web_edit(&preedit_ev(&a, "hello ", 0, 6, "h"), &mut bridge.mirror);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+
+    // Deleting the entire recomposed word to empty must not force cancel_ime or restore "hello ".
+    bridge.dom.clear();
+    let c0 = bridge.cancels;
+    rt.web_edit(&preedit_ev(&a, "hello ", 0, 6, ""), &mut bridge.mirror);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(bridge.cancels, c0);
+    assert!(bridge.composing && bridge.dom.is_empty());
+    assert!(rt.state.a.preedit().is_none());
+
+    // compositionend then commits the deletion cleanly.
+    rt.web_edit(&edit_ev(&a, "hello ", 0, 6, ""), &mut bridge.mirror);
+    assert!(bridge.sync_live_edit(&mut rt));
+    bridge.composing = false;
+    bridge.mirror.invalidate();
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!((rt.state.a.text.as_str(), bridge.dom.as_str()), ("", ""));
+}
+
+#[test]
+fn sync_live_edit_preserves_active_preedit_and_cancels_before_commit_or_click_sync() {
+    let (mut rt, mut bridge, a, b) = two_fields_rt("hi");
+
+    // Recomposition shifts target selection 0..2; sync_live_edit must preserve it, and a late
+    // edit tagged with field `b` must not invalidate `a`'s active mirror.
+    bridge.composing = true;
+    bridge.dom = "か".into();
+    rt.web_edit(&preedit_ev(&a, "hi", 0, 2, "か"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.web_edit(&edit_ev(&b, "", 0, 0, "late"), &mut bridge.mirror);
+    let (c0, s0) = (bridge.cancels, bridge.syncs);
+    assert!(bridge.sync_live_edit(&mut rt));
+    assert_eq!((bridge.cancels, bridge.syncs), (c0, s0));
+    assert!(bridge.composing && bridge.dom == "か");
+    assert_eq!(rt.state.a.preedit().map(|(t, _)| t), Some("か"));
+
+    // Simulate compositionend firing "edit" while `bridge.composing` is still true.
+    bridge.dom = "漢".into();
+    rt.web_edit(&edit_ev(&a, "hi", 0, 2, "漢"), &mut bridge.mirror);
+    assert!(bridge.sync_live_edit(&mut rt));
+    assert_eq!(bridge.cancels, c0 + 1);
+    assert!(!bridge.composing && bridge.dom == "漢");
+    assert_eq!(rt.state.a.text, "漢");
+    rt.frame(0.0);
+
+    // Clicking the same composing field commits via web_focus_field and sets ime_reset;
+    // sync_live_edit must cancel IME before syncing so bridge.js does not drop the update.
+    bridge.composing = true;
+    bridge.dom = "漢か".into();
+    rt.web_edit(&preedit_ev(&a, "漢", 1, 1, "か"), &mut bridge.mirror);
+    rt.frame(0.0);
+    let (ax, ay) = rt.find("a").unwrap();
+    rt.pointer_down(ax, ay);
+    let focused = {
+        let (core, mut app) = rt.split_mut();
+        core.web_focus_field(&mut app)
+    };
+    assert!(focused);
+    let c1 = bridge.cancels;
+    assert!(bridge.sync_live_edit(&mut rt));
+    assert_eq!(bridge.cancels, c1 + 1);
+    assert!(!bridge.composing && bridge.dom == "漢か");
+    assert_eq!(rt.state.a.text, "漢か");
+    assert!(rt.state.a.preedit().is_none());
+    rt.pointer_up(ax, ay);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+
+    // Clearing text in on_input_change during compositionend syncs "" immediately.
+    rt.update(|s, _| s.clear_a_on_change = true);
+    rt.frame(0.0);
+    bridge.composing = true;
+    bridge.dom = "漢かに".into();
+    rt.web_edit(&preedit_ev(&a, "漢か", 2, 2, "に"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.web_edit(&edit_ev(&a, "漢か", 2, 2, "に"), &mut bridge.mirror);
+    assert!(bridge.sync_live_edit(&mut rt));
+    assert!(!bridge.composing && bridge.dom.is_empty());
+    assert!(rt.state.a.text.is_empty());
+}
+
+#[test]
+fn touch_deferred_mirror_sync_latches_reset_and_blocks_zombie_preedit() {
+    let (mut rt, mut bridge, a, _) = two_fields_rt("hi");
+
+    // 1. Cancel composition while a finger is down (committed text stays "hi").
+    bridge.composing = true;
+    bridge.dom = "hiか".into();
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, "か"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.touch(1, crate::TouchPhase::Started, 250.0, 150.0, 0.0);
+    assert!(rt.touching());
+    rt.update(|s, _| s.a.cancel_composition());
+    rt.core_mut().edit.ime_reset = true;
+    rt.frame(0.0);
+    let (c0, s0) = (bridge.cancels, bridge.syncs);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!((bridge.cancels, bridge.syncs), (c0, s0), "deferred while touching");
+    assert!(rt.core().edit.ime_reset, "ime_reset must remain latched until sync flushes");
+
+    // Lifting the finger flushes cancel_ime + sync_mirror and wipes the zombie "か".
+    rt.touch(1, crate::TouchPhase::Ended, 250.0, 150.0, 0.05);
+    assert!(!rt.touching());
+    bridge.sync_input(&mut rt, true, false);
+    assert_eq!(bridge.cancels, c0 + 1);
+    assert!(!bridge.composing && bridge.dom == "hi");
+    // Drain any tap blur queued by the empty-space release and keep `a` focused for part 2.
+    rt.frame(0.0);
+    rt.set_focus(Some(a.clone()), true);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+
+    // 2. Finished composition during touch drops stale preedit/edit arriving before flush.
+    bridge.composing = true;
+    bridge.dom = "hiか".into();
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, "か"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.finish_composition();
+    rt.frame(0.0);
+    assert_eq!(rt.state.a.text, "hiか");
+    rt.touch(2, crate::TouchPhase::Started, 250.0, 150.0, 0.10);
+    bridge.sync_input(&mut rt, false, false);
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, "か"), &mut bridge.mirror);
+    rt.web_edit(&edit_ev(&a, "hi", 2, 2, "か"), &mut bridge.mirror);
+    assert_eq!(rt.state.a.text, "hiか", "stale preedit/edit must not duplicate committed text");
+    assert!(rt.state.a.preedit().is_none());
+    rt.touch(2, crate::TouchPhase::Ended, 250.0, 150.0, 0.15);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(!bridge.composing && bridge.dom == "hiか");
+    rt.frame(0.0);
+    rt.set_focus(Some(a.clone()), true);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+
+    // 3. Stale events arriving while Action::FinishIme is still queued do not cancel the commit.
+    bridge.composing = true;
+    bridge.dom = "hiかほ".into();
+    rt.web_edit(&preedit_ev(&a, "hiか", 3, 3, "ほ"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.finish_composition();
+    assert!(!bridge.sync_live_edit(&mut rt), "queued FinishIme must fall back to a full frame");
+    rt.web_edit(&preedit_ev(&a, "hiか", 3, 3, "ほん"), &mut bridge.mirror);
+    rt.web_edit(&edit_ev(&a, "hiか", 3, 3, "ほ"), &mut bridge.mirror);
+    assert_eq!(rt.state.a.preedit().map(|(t, _)| t), Some("ほ"));
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!((rt.state.a.text.as_str(), bridge.dom.as_str()), ("hiかほ", "hiかほ"));
+
+    // 4. Explicit keyboard dismiss bypasses touch deferral immediately.
+    bridge.composing = true;
+    rt.touch(3, crate::TouchPhase::Started, 250.0, 150.0, 0.20);
+    bridge.sync_input(&mut rt, false, true);
+    assert!(!bridge.composing && bridge.key.is_empty() && bridge.dom.is_empty());
+    rt.touch(3, crate::TouchPhase::Cancelled, 250.0, 150.0, 0.25);
+}
+
+#[test]
+fn focus_switch_blur_unmount_and_programmatic_edit_never_leak_or_stick_composing() {
+    let (mut rt, mut bridge, a, b) = two_fields_rt("hi");
+
+    // Clicking field `b` while `a` is composing queues FinishIme ahead of Focus(b), so
+    // web_focus_field declines the fast path and the full frame transitions cleanly.
+    bridge.composing = true;
+    bridge.dom = "hiか".into();
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, "か"), &mut bridge.mirror);
+    rt.frame(0.0);
+    let (bx, by) = rt.find("b").unwrap();
+    rt.pointer_down(bx, by);
+    let fast = {
+        let (core, mut app) = rt.split_mut();
+        core.web_focus_field(&mut app)
+    };
+    assert!(!fast);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, true, false);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    assert!(!bridge.composing && bridge.key == b && bridge.dom.is_empty());
+    assert_eq!(rt.state.a.text, "hiか");
+    assert!(rt.state.b.text.is_empty() && rt.state.b.preedit().is_none());
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, "late"), &mut bridge.mirror);
+    assert!(rt.state.b.preedit().is_none());
+
+    // Blur without compositionend clears composing and parks the mirror.
+    rt.set_focus(Some(a.clone()), true);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    bridge.composing = true;
+    bridge.dom = "hiかに".into();
+    rt.web_edit(&preedit_ev(&a, "hiか", 3, 3, "に"), &mut bridge.mirror);
+    rt.frame(0.0);
+    assert!(rt.core_mut().web_field_blur_with_escape(&a, false));
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(!bridge.composing && bridge.key.is_empty());
+
+    // Programmatic replace_text and cancel_composition (without ime_reset) clear h.composing.
+    rt.set_focus(Some(a.clone()), true);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    let cur = rt.state.a.text.clone();
+    let cur_u16 = cur.encode_utf16().count();
+    bridge.composing = true;
+    bridge.dom = format!("{cur}は");
+    rt.web_edit(&preedit_ev(&a, &cur, cur_u16, cur_u16, "は"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.update(|s, _| s.a.replace_text("reset"));
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(!bridge.composing && bridge.dom == "reset");
+
+    bridge.composing = true;
+    bridge.dom = "resetほ".into();
+    rt.web_edit(&preedit_ev(&a, "reset", 5, 5, "ほ"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.update(|s, _| s.a.cancel_composition());
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(!bridge.composing && bridge.dom == "reset");
+
+    // Direct text mutation while composing cancels stale preedit during sync_live_edit.
+    bridge.composing = true;
+    bridge.dom = "resetへ".into();
+    rt.web_edit(&preedit_ev(&a, "reset", 5, 5, "へ"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.update(|s, _| s.a.text = "other".into());
+    assert!(bridge.sync_live_edit(&mut rt));
+    assert!(!bridge.composing && bridge.dom == "other");
+    assert!(rt.state.a.preedit().is_none());
+    rt.frame(0.0);
+
+    // Read-only transition rejects late preedit with ime_reset; secure transition cancels IME.
+    bridge.composing = true;
+    bridge.dom = "otherみ".into();
+    rt.web_edit(&preedit_ev(&a, "other", 5, 5, "み"), &mut bridge.mirror);
+    rt.update(|s, _| s.read_only_a = true);
+    rt.frame(0.0);
+    rt.web_edit(&preedit_ev(&a, "other", 5, 5, "み"), &mut bridge.mirror);
+    assert!(rt.core().edit.ime_reset);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(!bridge.composing && bridge.key.is_empty());
+
+    rt.update(|s, _| { s.read_only_a = false; s.a.cancel_composition(); });
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    bridge.composing = true;
+    bridge.dom = "otherむ".into();
+    rt.web_edit(&preedit_ev(&a, "other", 5, 5, "む"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.update(|s, _| s.a.set_secure(true));
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(!bridge.composing && bridge.mirror.secure && bridge.dom.is_empty());
+
+    // Unmounting the active field while composing clears composing and parks the mirror.
+    rt.update(|s, _| { s.a.set_secure(false); s.a.replace_text("other"); });
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    bridge.composing = true;
+    bridge.dom = "otherま".into();
+    rt.web_edit(&preedit_ev(&a, "other", 5, 5, "ま"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.update(|s, _| s.show_a = false);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(!bridge.composing && bridge.key.is_empty());
+    let before_late = rt.state.a.text.clone();
+    rt.web_edit(&preedit_ev(&a, "other", 5, 5, "late"), &mut bridge.mirror);
+    assert_eq!(rt.state.a.text, before_late);
+}
+
+#[test]
+fn app_ime_empty_preedit_and_queued_commit_dedup_without_breaking_commit_guard() {
+    let mut rt = Runtime::new(
+        AppImeState { caret: true, ..Default::default() },
+        app_ime_view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.hooks.on_ime = Some(|s, ev, _| { s.log.push(format!("{ev:?}")); true });
+    rt.frame(0.0);
+    let field = node_path(&rt, "field");
+    let doc = node_path(&rt, "doc");
+    rt.set_focus(Some(doc.clone()), true);
+    rt.frame(0.0);
+    let mut bridge = SimBridge::default();
+    bridge.sync_input(&mut rt, false, false);
+    assert!(bridge.app_ime && bridge.key.is_empty());
+
+    // Normal commit on AppCursor leaves ime_reset clear so bridge.js keeps appImeJustEnded.
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "enabled" })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "か", "start": 1, "end": 1 })));
+    rt.frame(0.0);
+    bridge.composing = false;
+    let (c0, s0) = (bridge.cancels, bridge.syncs);
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "か" })));
+    assert!(!rt.core().edit.ime_reset);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!((bridge.cancels, bridge.syncs), (c0, s0));
+
+    // Empty preedit without compositionend on AppCursor sets ime_reset and clears h.composing.
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "き", "start": 1, "end": 1 })));
+    rt.frame(0.0);
+    bridge.composing = true;
+    bridge.dom = "き".into();
+    rt.state.log.clear();
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "" })));
+    assert!(rt.core().edit.ime_reset);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(bridge.cancels, c0 + 1);
+    assert!(!bridge.composing && bridge.dom.is_empty());
+    assert_eq!(rt.state.log, ["Preedit(\"\", None, [])"]);
+
+    // After switching to a built-in field, duplicate queued commits are dropped and a late
+    // Disabled does not set ime_reset against the newly focused field.
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "く", "start": 1, "end": 1 })));
+    rt.frame(0.0);
+    rt.set_focus(Some(field.clone()), true);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(rt.core().web_ime_target(), WebImeTarget::Field);
+    rt.state.log.clear();
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "く" })));
+    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "く" })));
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "disabled" })));
+    assert!(!rt.core().edit.ime_reset);
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, ["Commit(\"く\")", "Disabled"]);
+    assert!(rt.state.field.text.is_empty());
+
+    // Disabled while still on AppCursor and composing clears both runtime and browser state.
+    rt.set_focus(Some(doc), true);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "け", "start": 1, "end": 1 })));
+    rt.frame(0.0);
+    bridge.composing = true;
+    bridge.dom = "け".into();
+    rt.state.log.clear();
+    let c1 = bridge.cancels;
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "disabled" })));
+    assert!(rt.core().edit.ime_reset);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(bridge.cancels, c1 + 1);
+    assert!(!bridge.composing && bridge.dom.is_empty());
+    assert_eq!(rt.state.log, ["Preedit(\"\", None, [])", "Disabled"]);
+
+    // Queued FinishIme blocks a duplicate closing commit after focus moves away.
+    assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "こ", "start": 1, "end": 1 })));
+    rt.frame(0.0);
+    rt.set_focus(Some(field), true);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    rt.finish_composition();
+    assert!(!rt.web_ime(&json!({ "kind": "ime", "phase": "commit", "text": "こ" })));
+    rt.state.log.clear();
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(rt.state.log, ["Commit(\"こ\")"]);
+}

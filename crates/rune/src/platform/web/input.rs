@@ -365,10 +365,12 @@ impl Running {
         self.input.sync_rune_focus_state(web_math::focus_policy::has_rune_focus(self.app.rt()));
         self.sync_touch_hold();
         let dismiss_keyboard = self.app.rt_mut().take_keyboard_dismiss_request();
-        let (reset, caret) = crate::input::host_events::ime_sync_state(self.app.rt_mut());
-        if reset || dismiss_keyboard {
-            cancel_ime(&self.input.handle);
-        }
+        let defer_touch_sync = self.app.rt().should_defer_web_mirror_sync(focus, dismiss_keyboard);
+        let (reset, caret) = if defer_touch_sync {
+            (false, crate::input::host_events::ime_area_window(self.app.rt()))
+        } else {
+            crate::input::host_events::ime_sync_state(self.app.rt_mut())
+        };
         // The page's text field sits at the caret in window points, so an input method's
         // candidates open beside it at any zoom (placed before `sync_mirror` focuses it).
         if self.input.caret != caret {
@@ -377,17 +379,19 @@ impl Running {
         }
         // While a finger is still down, wait for the touch release (`TouchPhase::Ended`, which
         // calls `sync_input(true)` inside the `touchend` gesture) instead of focusing the hidden
-        // input prematurely from a mid-tap `requestAnimationFrame` outside any user gesture.
+        // input prematurely from a mid-tap `requestAnimationFrame` outside any user gesture. Keep
+        // any pending `ime_reset` latched until sync flushes so `cancel_ime` and `sync_mirror`
+        // run together without stranding stale preedit text in the hidden DOM field.
         // An explicit scroll-drag keyboard dismissal (`KeyboardDismissMode`) bypasses deferral and
         // clears the mirror immediately so `bridge.js` blurs the active hidden input proxy.
         if dismiss_keyboard {
+            cancel_ime(&self.input.handle);
             self.input.mirror = Default::default();
             self.input.sync_mirror();
-        } else {
-            let defer_touch_sync = !focus && self.app.rt().touching();
-            if !defer_touch_sync && (self.app.rt().web_context(&mut self.input.mirror) || reset) {
-                self.input.sync_mirror();
-            }
+        } else if !defer_touch_sync {
+            let step = self.app.rt().web_context_step(&mut self.input.mirror, reset);
+            if step.cancel_ime { cancel_ime(&self.input.handle); }
+            if step.sync_mirror { self.input.sync_mirror(); }
         }
         let next_stamp = match self.app.rt().web_copy_stamp() {
             Some(rev) => CopyStamp::Active { owner: CopyOwner::Main, rev },
@@ -491,7 +495,14 @@ impl Running {
     /// false when a whole frame has to run inside this event instead.
     fn sync_live_edit(&mut self) -> bool {
         let Some(changed) = self.app.web_edit_context(&mut self.input.mirror) else { return false };
-        if changed { self.input.sync_mirror(); }
+        let (reset, _) = crate::input::host_events::ime_sync_state(self.app.rt_mut());
+        let step = crate::runtime::web_runtime::WebSyncStep::finalize_live(
+            changed,
+            self.input.mirror.take_cancel_ime(),
+            reset,
+        );
+        if step.cancel_ime { cancel_ime(&self.input.handle); }
+        if step.sync_mirror { self.input.sync_mirror(); }
         true
     }
 
