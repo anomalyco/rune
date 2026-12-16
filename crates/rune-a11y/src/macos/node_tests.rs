@@ -875,7 +875,7 @@ fn action_selectors_drop_tree_borrow_before_reentrant_action_handler_on_main() {
             root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
             root.set_label(format!("tick-{n}"));
             let ev_u = adapter.update_if_active(|| TreeUpdate {
-                nodes: vec![(NodeId(0), root)], tree: None, tree_id: TreeId::ROOT, focus: NodeId(3), kind: UpdateKind::Delta,
+                nodes: vec![(NodeId(0), root)], tree: None, tree_id: TreeId::ROOT, focus: NodeId(3), kind: UpdateKind::Incremental,
             });
             assert!(ev_u.is_some());
             drop(ev_u);

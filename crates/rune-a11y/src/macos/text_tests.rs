@@ -708,7 +708,7 @@ fn set_selected_text_range_reentrant_action_handler_on_main() {
                 tree: None,
                 tree_id: TreeId::ROOT,
                 focus: NodeId(1),
-                kind: UpdateKind::Delta,
+                kind: UpdateKind::Incremental,
             });
             assert!(ev_u.is_some());
             drop(ev_u);

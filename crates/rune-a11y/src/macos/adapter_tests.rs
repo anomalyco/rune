@@ -232,7 +232,7 @@ fn run_placeholder_promotion(focus_before_promote: bool) {
                 tree: None,
                 tree_id: TreeId::ROOT,
                 focus: NodeId(0),
-                kind: UpdateKind::Delta,
+                kind: UpdateKind::Incremental,
             })
         },
     );
