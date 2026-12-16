@@ -23,7 +23,15 @@ use crate::geom::{Point, Transform};
 pub use geom::compute_resolution_scale;
 pub use stroker::{PathStroker, Stroke};
 
-use geom::{AutoConicToQuads, SCALAR_ROOT_2_OVER_2, transform_is_identity, transform_map_points};
+use geom::{
+    AutoConicToQuads, SCALAR_ROOT_2_OVER_2, pt_is_finite, transform_is_identity,
+    transform_map_points,
+};
+
+/// Lower clamp on finite positive resolution scales to avoid extreme stroke/dash tolerances.
+pub(super) const MIN_RES_SCALE: f32 = 1e-4;
+/// Upper clamp on finite positive resolution scales to prevent flatness subdivision explosion.
+pub(super) const MAX_RES_SCALE: f32 = 1e4;
 
 /// Finite axis-aligned bounding box (`left <= right`, `top <= bottom`, finite spans).
 #[derive(Copy, Clone, Default, PartialEq, Debug)]
@@ -220,6 +228,7 @@ impl PathBuf {
             points_index: 0,
             weight_index: 0,
             is_auto_close: false,
+            auto_closed: false,
             last_move_to: Point::ZERO,
             last_point: Point::ZERO,
         }
@@ -246,6 +255,7 @@ pub struct SegmentsIter<'a> {
     points_index: usize,
     weight_index: usize,
     is_auto_close: bool,
+    auto_closed: bool,
     last_move_to: Point,
     last_point: Point,
 }
@@ -256,10 +266,17 @@ impl<'a> SegmentsIter<'a> {
     }
 
     fn auto_close(&mut self) -> Segment {
-        if self.is_auto_close && self.last_point != self.last_move_to {
+        if self.is_auto_close
+            && !self.auto_closed
+            && pt_is_finite(self.last_point)
+            && pt_is_finite(self.last_move_to)
+            && self.last_point != self.last_move_to
+        {
+            self.auto_closed = true;
             self.verb_index -= 1;
             Segment::LineTo(self.last_move_to)
         } else {
+            self.auto_closed = false;
             Segment::Close
         }
     }
@@ -304,6 +321,9 @@ impl Iterator for SegmentsIter<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let &verb = self.path.verbs.get(self.verb_index)?;
         self.verb_index += 1;
+        if verb != Verb::Close {
+            self.auto_closed = false;
+        }
         match verb {
             Verb::Move => {
                 self.points_index += 1;

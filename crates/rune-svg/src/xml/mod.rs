@@ -567,17 +567,35 @@ pub fn view_box_transform(
     dh: f32,
     par: PreserveAspectRatio,
 ) -> Transform {
-    if vb.w <= 0.0 || vb.h <= 0.0 || dw <= 0.0 || dh <= 0.0 {
+    if !(vb.x.is_finite() && vb.y.is_finite() && vb.w.is_finite() && vb.h.is_finite())
+        || !(dx.is_finite() && dy.is_finite() && dw.is_finite() && dh.is_finite())
+        || vb.w <= 0.0
+        || vb.h <= 0.0
+        || dw <= 0.0
+        || dh <= 0.0
+    {
         return Transform::IDENTITY;
     }
     let sx = dw / vb.w;
     let sy = dh / vb.h;
+    if !sx.is_finite() || !sy.is_finite() {
+        return Transform::IDENTITY;
+    }
     if par.align == AspectAlign::None {
-        return Transform::new(sx, 0.0, 0.0, sy, dx - vb.x * sx, dy - vb.y * sy);
+        let tx = dx - vb.x * sx;
+        let ty = dy - vb.y * sy;
+        return if tx.is_finite() && ty.is_finite() {
+            Transform::new(sx, 0.0, 0.0, sy, tx, ty)
+        } else {
+            Transform::IDENTITY
+        };
     }
     let scale = if par.slice { sx.max(sy) } else { sx.min(sy) };
     let extra_x = dw - vb.w * scale;
     let extra_y = dh - vb.h * scale;
+    if !(scale.is_finite() && extra_x.is_finite() && extra_y.is_finite()) {
+        return Transform::IDENTITY;
+    }
     let ax = match par.align {
         AspectAlign::XMinYMin | AspectAlign::XMinYMid | AspectAlign::XMinYMax => 0.0,
         AspectAlign::XMidYMin | AspectAlign::XMidYMid | AspectAlign::XMidYMax => 0.5,
@@ -592,7 +610,11 @@ pub fn view_box_transform(
     };
     let tx = dx + extra_x * ax - vb.x * scale;
     let ty = dy + extra_y * ay - vb.y * scale;
-    Transform::new(scale, 0.0, 0.0, scale, tx, ty)
+    if tx.is_finite() && ty.is_finite() {
+        Transform::new(scale, 0.0, 0.0, scale, tx, ty)
+    } else {
+        Transform::IDENTITY
+    }
 }
 
 /// Parses an SVG `viewBox="x y w h"` attribute.
@@ -670,7 +692,7 @@ impl Length {
             "ex" => return Some(Self::Ex(v)),
             _ => return None,
         };
-        Some(Self::Px(px))
+        px.is_finite().then_some(Self::Px(px))
     }
 
     /// Resolves in `userSpaceOnUse` coordinates.
