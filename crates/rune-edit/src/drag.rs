@@ -72,26 +72,48 @@ impl DraggedSlice {
 
 impl TextEdit {
     /// Clamps `dst` to a UTF-8 character boundary of `self.text` and snaps off mid-CRLF pairs,
-    /// atomic [`Mark::Pill`]s, display transforms, and non-editable [`Block::Rule`] lines.
-    fn snap_drop_offset(&self, dst: usize) -> usize {
-        let snap_nearer = |at: usize, (s, e): (usize, usize)| if at - s < e - at { s } else { e };
+    /// overlapping atomic [`Mark::Pill`]s and display transforms, and non-editable [`Block::Rule`]
+    /// lines. Returns `None` when every line in the document is a [`Block::Rule`].
+    fn snap_drop_offset(&self, dst: usize) -> Option<usize> {
         let bytes = self.text.as_bytes();
         let mut at = input::snap_mid_crlf(bytes, Self::clamp_char_boundary(&self.text, dst));
-        if let Some(span) = self.pill_around(at) {
-            at = snap_nearer(at, span);
-        }
-        if let Some((s, e)) = self.transform_around(at) {
-            let s = Self::clamp_char_boundary(&self.text, s);
-            let e = Self::clamp_char_boundary(&self.text, e);
-            if s < at && at < e {
-                at = snap_nearer(at, (s, e));
-                if let Some(span) = self.pill_around(at) {
-                    at = snap_nearer(at, span);
+        let (mut lo, mut hi) = (at, at);
+        let expand = |probe: usize, lo: &mut usize, hi: &mut usize| {
+            let mut absorb = |s: usize, e: usize| {
+                let s = Self::clamp_char_boundary(&self.text, s);
+                let e = Self::clamp_char_boundary(&self.text, e);
+                if s < probe && probe < e {
+                    *lo = (*lo).min(s);
+                    *hi = (*hi).max(e);
                 }
+            };
+            if let Some((s, e)) = self.pill_around(probe) {
+                absorb(s, e);
+            }
+            if let Some((s, e)) = self.transform_around(probe) {
+                absorb(s, e);
+            }
+        };
+        let (mut check_lo, mut check_hi) = (true, false);
+        for _ in 0..bytes.len() {
+            let (prev_lo, prev_hi) = (lo, hi);
+            if check_lo {
+                expand(prev_lo, &mut lo, &mut hi);
+            }
+            if check_hi && hi == prev_hi {
+                expand(prev_hi, &mut lo, &mut hi);
+            }
+            check_lo = lo < prev_lo;
+            check_hi = hi > prev_hi;
+            if !check_lo && !check_hi {
+                break;
             }
         }
-        at = self.out_of_rule(at, true);
-        input::snap_mid_crlf(bytes, at)
+        if lo < hi {
+            at = if at - lo <= hi - at { lo } else { hi };
+        }
+        at = input::snap_mid_crlf(bytes, self.out_of_rule(at, true));
+        (!self.on_rule(at)).then_some(at)
     }
 
     fn is_rich_drag_candidate(
@@ -217,7 +239,9 @@ impl TextEdit {
         let (at, a, b) = if hidden_multiline && self.is_pristine() {
             (0, 0, self.text.len())
         } else {
-            let at = self.snap_drop_offset(dst);
+            let Some(at) = self.snap_drop_offset(dst) else {
+                return false;
+            };
             (at, at, at)
         };
         let use_rich_candidate = self.is_rich_drag_candidate(at, slice, single_line, secure);
@@ -242,8 +266,8 @@ impl TextEdit {
             return None;
         }
         self.sync_invariants();
+        let at = self.snap_drop_offset(dst)?;
         self.clear_extra_carets();
-        let at = self.snap_drop_offset(dst);
         let single_line = self.is_single_line();
         let use_rich_candidate = self.is_rich_drag_candidate(at, slice, single_line, self.secure);
         let flat = (use_rich_candidate && single_line).then(|| flatten_rich_line(&slice.plain));
@@ -385,7 +409,9 @@ impl TextEdit {
             return false;
         }
         let (src_a, src_b) = self.cover_pills(raw_a, raw_b);
-        let dst = self.snap_drop_offset(dst);
+        let Some(dst) = self.snap_drop_offset(dst) else {
+            return false;
+        };
         if dst >= src_a && dst <= src_b {
             return false;
         }
@@ -441,8 +467,10 @@ impl TextEdit {
     /// newly inserted range. Returns `true` when non-empty bytes were inserted.
     pub fn insert_text_at(&mut self, dst: usize, text: &str) -> bool {
         self.sync_invariants();
+        let Some(at) = self.snap_drop_offset(dst) else {
+            return false;
+        };
         self.clear_extra_carets();
-        let at = self.snap_drop_offset(dst);
         let mut inserted = false;
         self.undo_group(|e| {
             inserted = e.insert_plain_slice_at(at, text).is_some();

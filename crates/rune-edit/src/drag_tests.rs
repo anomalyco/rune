@@ -179,8 +179,8 @@ fn stale_pill_direct_text_mutation_never_panics_in_read_only_drag_queries() {
     assert_eq!(e.pill_around(2), None);
     assert_eq!(e.pill_around(3), None);
     assert!(!e.range_intersects_pill(0, 4));
-    assert_eq!(e.snap_drop_offset(2), 1);
-    assert_eq!(e.snap_drop_offset(99), 4);
+    assert_eq!(e.snap_drop_offset(2), Some(1));
+    assert_eq!(e.snap_drop_offset(99), Some(4));
     assert!(e.can_insert_full_drag_slice_at(2, &payload));
     assert!(e.can_insert_full_drag_slice_at(99, &payload));
     let extracted = e.extract_drag_slice().expect("clamped selection");
@@ -194,7 +194,7 @@ fn stale_pill_direct_text_mutation_never_panics_in_read_only_drag_queries() {
     mid.anchor = 0;
     mid.focus = 1;
     assert_eq!(mid.pill_around(1), None);
-    assert_eq!(mid.snap_drop_offset(1), 1);
+    assert_eq!(mid.snap_drop_offset(1), Some(1));
     assert!(mid.can_insert_full_drag_slice_at(1, &payload));
     assert_eq!(mid.extract_drag_slice().expect("mid-utf8 pill ignored").plain(), "h");
 
@@ -206,7 +206,7 @@ fn stale_pill_direct_text_mutation_never_panics_in_read_only_drag_queries() {
     nl.focus = 3;
     assert_eq!(nl.pill_around(2), None);
     assert!(!nl.range_intersects_pill(0, 5));
-    assert_eq!(nl.snap_drop_offset(2), 2);
+    assert_eq!(nl.snap_drop_offset(2), Some(2));
     assert!(nl.can_insert_full_drag_slice_at(2, &payload));
     let nl_slice = nl.extract_drag_slice().expect("newline-spanning pill ignored");
     assert_eq!(nl_slice.plain(), "b\n");
@@ -215,8 +215,8 @@ fn stale_pill_direct_text_mutation_never_panics_in_read_only_drag_queries() {
     // Stale concealed range past mutated text end clamps cleanly to UTF-8 boundaries.
     let mut c = TextEdit::new("a12345").with_concealed([1..6]).with_input_budget(InputBudget::chars(10));
     c.text = "hé!".into();
-    assert_eq!(c.snap_drop_offset(2), 1);
-    assert_eq!(c.snap_drop_offset(3), 4);
+    assert_eq!(c.snap_drop_offset(2), Some(1));
+    assert_eq!(c.snap_drop_offset(3), Some(4));
     assert!(c.can_insert_full_drag_slice_at(2, &payload));
     assert!(c.can_insert_full_drag_slice_at(99, &payload));
 }
@@ -279,33 +279,67 @@ fn budgeted_rich_drag_preserves_pills_and_marks_and_snaps_off_crlf_transforms_an
 
     // Drop offsets snap off mid-CRLF, concealed/replacement transforms, pills, and rule lines.
     let mut crlf = TextEdit::new("a\r\nb");
-    assert_eq!(crlf.snap_drop_offset(2), 1);
+    assert_eq!(crlf.snap_drop_offset(2), Some(1));
     assert!(crlf.insert_text_at(2, "X"));
     assert_eq!(crlf.text, "aX\r\nb");
 
     let xform = TextEdit::new("a***b1234c")
         .with_concealed([1..4])
         .with_replacements([(5..9, "R")]);
-    assert_eq!(xform.snap_drop_offset(2), 1);
-    assert_eq!(xform.snap_drop_offset(3), 4);
-    assert_eq!(xform.snap_drop_offset(6), 5);
-    assert_eq!(xform.snap_drop_offset(8), 9);
+    assert_eq!(xform.snap_drop_offset(2), Some(1));
+    assert_eq!(xform.snap_drop_offset(3), Some(4));
+    assert_eq!(xform.snap_drop_offset(6), Some(5));
+    assert_eq!(xform.snap_drop_offset(8), Some(9));
 
     let mut overlap = TextEdit::new("a123456b").rich();
     overlap.replace_with_pill(3..7, "p:x", "3456");
     overlap.set_concealed([1..5]);
-    assert_eq!(overlap.snap_drop_offset(3), 7);
+    assert_eq!(overlap.snap_drop_offset(3), Some(1));
+    assert_eq!(overlap.snap_drop_offset(5), Some(7));
+
+    // Overlapping conceal `1..5` and pill `3..8` expand to the merged union `1..8` instead of
+    // oscillating `3 -> 5 -> 3`.
+    let mut osc = TextEdit::new("a1234567b").rich();
+    osc.replace_with_pill(3..8, "p:y", "34567");
+    osc.set_concealed([1..5]);
+    assert_eq!(osc.snap_drop_offset(3), Some(1));
+    assert_eq!(osc.snap_drop_offset(4), Some(1));
+    assert_eq!(osc.snap_drop_offset(5), Some(8));
+    assert!(osc.insert_text_at(3, "X"));
+    assert_eq!(osc.text, "aX1234567b");
+    assert_eq!(osc.pills().collect::<Vec<_>>(), vec![(4..9, "p:y")]);
 
     let mut rule = TextEdit::from_parts(
         "ab\n\ncd",
         vec![],
         vec![Block::Paragraph, Block::Rule, Block::Paragraph],
     );
-    assert_eq!(rule.snap_drop_offset(3), 4);
+    assert_eq!(rule.snap_drop_offset(3), Some(4));
     assert!(rule.insert_text_at(3, "X"));
     assert_eq!(rule.text, "ab\n\nXcd");
     assert_eq!(rule.blocks(), &[Block::Paragraph, Block::Rule, Block::Paragraph]);
 
     let crlf_rule = TextEdit::from_parts("a\r\n", vec![], vec![Block::Paragraph, Block::Rule]);
-    assert_eq!(crlf_rule.snap_drop_offset(3), 1);
+    assert_eq!(crlf_rule.snap_drop_offset(3), Some(1));
+
+    // Documents where every line is `Block::Rule` reject drops cleanly without mutating rules.
+    let mut solo_rule = TextEdit::from_parts("", vec![], vec![Block::Rule]);
+    assert_eq!(solo_rule.snap_drop_offset(0), None);
+    assert!(!solo_rule.insert_text_at(0, "X"));
+    assert!(!solo_rule.can_insert_full_drag_slice_at(0, &multi_slice));
+    assert_eq!(solo_rule.insert_drag_slice_at(0, &multi_slice), None);
+    assert_eq!(solo_rule.text, "");
+    assert_eq!(solo_rule.blocks(), &[Block::Rule]);
+
+    let mut all_rules = TextEdit::from_parts("\n\n", vec![], vec![Block::Rule; 3]);
+    all_rules.clear_history();
+    all_rules.set_selection(0, 1);
+    assert_eq!(all_rules.snap_drop_offset(0), None);
+    assert_eq!(all_rules.snap_drop_offset(2), None);
+    assert!(!all_rules.insert_text_at(1, "X"));
+    assert!(!all_rules.drag_selection_to(2, false));
+    assert!(!all_rules.drag_selection_to(2, true));
+    assert_eq!(all_rules.text, "\n\n");
+    assert_eq!(all_rules.blocks(), &[Block::Rule; 3]);
+    assert_eq!(all_rules.history_len(), (0, 0));
 }
