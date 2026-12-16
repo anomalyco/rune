@@ -225,5 +225,39 @@ class GenApiIndexTests(unittest.TestCase):
                 self.assertEqual(gen_api_index.main(["--check", "--repo", str(root)]), 1)
 
 
+    def test_synthetic_repo_scans_rune_el_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rune_src = root / "crates" / "rune" / "src"
+            rune_el_src = root / "crates" / "rune-el" / "src"
+            rune_src.mkdir(parents=True)
+            (rune_src / "lib.rs").write_text(
+                "impl El {\n    /// Stays in rune.\n    pub fn in_rune(self) -> Self { self }\n}\n",
+                encoding="utf-8",
+            )
+            without_el, _ = gen_api_index.generate_index(root)
+            self.assertIn("El::in_rune", without_el)
+            self.assertNotIn("El::in_rune_el", without_el)
+
+            (rune_el_src / "sub").mkdir(parents=True)
+            (rune_el_src / "lib.rs").write_text(
+                '#[cfg(feature = "extra")]\nmod sub;\nimpl El {\n    /// Moved to rune-el.\n    pub fn in_rune_el(self) -> Self { self }\n}\n',
+                encoding="utf-8",
+            )
+            (rune_el_src / "sub.rs").write_text(
+                "impl Tx {\n    /// Gated in rune-el.\n    pub fn gated_el(&mut self) {}\n}\n",
+                encoding="utf-8",
+            )
+            (rune_el_src / "foo_tests.rs").write_text(
+                "impl El { pub fn ignored_test_el(self) -> Self { self } }\n",
+                encoding="utf-8",
+            )
+            with_el, _ = gen_api_index.generate_index(root)
+            self.assertIn("`El::in_rune(self) -> Self` — Stays in rune. [crates/rune/src/lib.rs:3]", with_el)
+            self.assertIn("`El::in_rune_el(self) -> Self` — Moved to rune-el. [crates/rune-el/src/lib.rs:5]", with_el)
+            self.assertIn('`Tx::gated_el(&mut self)` `[cfg(feature = "extra")]` — Gated in rune-el. [crates/rune-el/src/sub.rs:3]', with_el)
+            self.assertNotIn("ignored_test_el", with_el)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -140,7 +140,7 @@ impl El {
         let r = if radians.is_finite() { radians } else { 0.0 };
         if r != 0.0 {
             rune_core::render_used::mark_layer_effects();
-            rune_core::render_used::mark_effect_warm();
+            rune_core::render_used::mark_effect_warm(); crate::el::used::mark_vector();
         }
         if r != 0.0 || self.vis.cold.rotate != 0.0 {
             self.vis.cold_mut().rotate = r;

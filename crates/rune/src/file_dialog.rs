@@ -73,12 +73,9 @@ use windows::{
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod presenter;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) use presenter::{Presenter, register_file_dialog};
+pub(crate) use presenter::Presenter;
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
 pub(crate) use presenter::file_dialog_hook_registered;
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-#[inline]
-pub(crate) fn register_file_dialog() {}
 mod tx;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +138,7 @@ pub struct FileDialogOptions {
 }
 impl Default for FileDialogOptions {
     fn default() -> Self {
-        register_file_dialog();
+        crate::el::used::mark_file_dialog();
         Self {
             title: String::new(),
             directory: None,
@@ -281,11 +278,11 @@ impl FileDialogs {
     /// `open_files` and `save` return an error when the desktop has no XDG portal FileChooser.
     #[cfg(feature = "native-file-dialog")]
     pub fn native() -> Self {
-        register_file_dialog();
+        crate::el::used::mark_file_dialog();
         Self(Backend::Native)
     }
     pub fn scripted(responses: impl IntoIterator<Item = ScriptedFileDialog>) -> Self {
-        register_file_dialog();
+        crate::el::used::mark_file_dialog();
         let entries = responses.into_iter().map(|r| ScriptedEntry {
             kind: r.kind, multiple: false, paths: r.path.map(|p| vec![p]), handles: None, filter_index: None, checked: None,
         }).collect();
@@ -296,7 +293,7 @@ impl FileDialogs {
     /// expected dialog kind, whether it expects multi-select, and the handles to return (or
     /// `None` for cancellation).
     pub fn scripted_handles(responses: impl IntoIterator<Item = (FileDialogKind, bool, Option<Vec<FileHandle>>)>) -> Self {
-        register_file_dialog();
+        crate::el::used::mark_file_dialog();
         let entries = responses.into_iter().map(|(kind, multiple, handles)| ScriptedEntry {
             kind, multiple, paths: None, handles, filter_index: None, checked: None,
         }).collect();
@@ -357,7 +354,7 @@ impl FileDialogs {
     /// Headless fixture for [`FileDialogs::show`]: each entry carries the expected kind,
     /// multi-select flag, and chosen [`FileDialogChoice`] (or `None` for cancellation).
     pub fn scripted_choices(responses: impl IntoIterator<Item = (FileDialogKind, bool, Option<FileDialogChoice>)>) -> Self {
-        register_file_dialog();
+        crate::el::used::mark_file_dialog();
         let entries = responses.into_iter().map(|(kind, multiple, choice)| {
             let (paths, filter_index, checked) = match choice {
                 Some(c) => (Some(c.paths), c.filter_index, Some(c.checked)),

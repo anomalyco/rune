@@ -134,7 +134,7 @@ fn popup_menu_hooks() -> Option<&'static PopupMenuHooks> {
     if let Some(h) = POPUP_MENU_HOOK.get() {
         return Some(h);
     }
-    if crate::el::used::selection_used() {
+    if crate::el::used::popup_menu_used() {
         register_popup_menu_cold();
         return POPUP_MENU_HOOK.get();
     }
@@ -143,7 +143,7 @@ fn popup_menu_hooks() -> Option<&'static PopupMenuHooks> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn popup_menu_hook_registered() -> bool {
-    POPUP_MENU_HOOK.get().is_some() || crate::el::used::selection_used()
+    POPUP_MENU_HOOK.get().is_some() || crate::el::used::popup_menu_used()
 }
 
 /// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
@@ -244,7 +244,7 @@ impl Tx {
         anchor: impl Into<PopupAnchor>,
         on_pick: impl FnOnce(&mut S, Option<&str>, &mut Tx) + 'static,
     ) {
-        register_popup_menu();
+        crate::el::used::mark_popup_menu();
         let on_pick: PickFn = Box::new(move |s, picked, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_pick(s, picked, tx); }
@@ -266,7 +266,7 @@ impl Tx {
         anchor: impl Into<PopupAnchor>,
         on_pick: impl FnOnce(crate::states::StateAccess<'_>, Option<&str>, &mut Tx) + 'static,
     ) {
-        register_popup_menu();
+        crate::el::used::mark_popup_menu();
         let on_pick: PickFn = Box::new(move |s, picked, tx| {
             on_pick(crate::states::StateAccess::new(s), picked, tx);
         });

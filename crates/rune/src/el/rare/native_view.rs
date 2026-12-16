@@ -167,16 +167,7 @@ impl El {
     fn native_view_inner(mut self, view: HostedNativeView) -> Self {
         crate::el::used::mark_native_view();
         rune_core::render_used::mark_layer_effects();
-        if let Some(native) = view.downcast_ref::<crate::NativeView>() {
-            let placement = if view.is_under() && crate::NativeView::under_supported() {
-                crate::NativeViewPlacement::Under
-            } else {
-                crate::NativeViewPlacement::Above
-            };
-            self.cold_mut().native_view = Some(native.with_placement(placement));
-        } else {
-            debug_assert!(false, "HostedNativeView did not contain crate::NativeView");
-        }
+        self.cold_mut().native_view = Some(view);
         self
     }
 
@@ -188,7 +179,11 @@ impl El {
     ) -> Self {
         crate::native_view::register_native_view();
         crate::el::used::mark_native_view();
-        self.cold_mut().native_view = Some(view.with_placement(placement));
+        self.cold_mut().native_view = Some(HostedNativeView::new(
+            view.with_placement(placement),
+            view.id().get(),
+            matches!(placement, crate::NativeViewPlacement::Under),
+        ));
         self
     }
 }

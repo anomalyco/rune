@@ -33,7 +33,7 @@ macro_rules! impl_erased_handler_debug {
 
 macro_rules! impl_erased_handler_tail {
     (@reg mutable) => {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
     };
     (@reg readonly) => {};
     (@ $mode:ident $State:ident $ro:literal $article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {

@@ -21,7 +21,7 @@ pub(crate) static USED_ICON: AtomicBool = AtomicBool::new(false);
 pub(crate) static USED_SELECTION: AtomicBool = AtomicBool::new(false);
 /// Set by `ElementShader::new`, `El::shader`, and `Tx::prewarm_shader*`.
 pub(crate) static USED_SHADER: AtomicBool = AtomicBool::new(false);
-/// Set by `ShapeBuilder`, `El::shape`, and `GridRow::shape`.
+/// Set by `ShapeBuilder`, `El::shape`, `GridRow::shape`, and rotation/sequence `El` builders.
 pub(crate) static USED_VECTOR: AtomicBool = AtomicBool::new(false);
 /// Set by `El::native_surface` (and `El::video`).
 #[cfg(feature = "media")]
@@ -38,22 +38,20 @@ pub(crate) static USED_TIFF_TO_PNG: AtomicBool = AtomicBool::new(false);
 /// Set by `Tx::snapshot_static_html` and `Tx::snapshot_static_html_erased`.
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 pub(crate) static USED_STATIC_HTML_SNAPSHOT: AtomicBool = AtomicBool::new(false);
-/// Set by file-dialog and photo-picker `Tx` builders (wired in `W0-6c PR 2`).
-#[allow(dead_code)]
+/// Set by file-dialog, photo-picker, and `FileDialogs` builders.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) static USED_FILE_DIALOG: AtomicBool = AtomicBool::new(false);
-/// Set by popup-menu builders (wired in `W0-6c PR 2`).
-#[allow(dead_code)]
+/// Set by `PopupMenu` and `Tx::popup_menu*` / `Tx::resolve_popup_menu` builders.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) static USED_POPUP_MENU: AtomicBool = AtomicBool::new(false);
-/// Set by share-sheet `Tx` builders (wired in `W0-6c PR 2`).
-#[allow(dead_code)]
+/// Set by `Share` and `Tx::share` builders.
 pub(crate) static USED_SHARE: AtomicBool = AtomicBool::new(false);
-/// Set by user-presence / idle-timeout builders (wired in `W0-6c PR 2`).
-#[allow(dead_code)]
+/// Set by `UserPresenceOptions` and `Tx::request_user_presence` builders.
 pub(crate) static USED_USER_PRESENCE: AtomicBool = AtomicBool::new(false);
 /// Set by `El::native_view`, `El::native_view_under`, and `NativeView` hosting builders.
 pub(crate) static USED_NATIVE_VIEW: AtomicBool = AtomicBool::new(false);
-/// Set by in-app payload drag builders (wired in `W0-6c PR 2`).
-#[allow(dead_code)]
+/// Set by `DragPayload::new` (and `DragPayload::tagged`).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) static USED_APP_DRAG: AtomicBool = AtomicBool::new(false);
 
 /// Marks the text-editing subsystem used and preserves immediate `LAYER_EFFECTS_HOOK`
@@ -143,28 +141,30 @@ pub(crate) fn mark_static_html_snapshot() {
 }
 
 /// Marks the file-dialog subsystem used.
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn mark_file_dialog() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     USED_FILE_DIALOG.store(true, Ordering::Relaxed);
 }
 
-/// Marks the popup-menu subsystem used.
-#[allow(dead_code)]
+/// Marks the popup-menu subsystem used and preserves immediate `LAYER_EFFECTS_HOOK`
+/// registration (matching `register_popup_menu_cold`).
 #[inline(always)]
 pub(crate) fn mark_popup_menu() {
-    USED_POPUP_MENU.store(true, Ordering::Relaxed);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        USED_POPUP_MENU.store(true, Ordering::Relaxed);
+        rune_core::render_used::mark_layer_effects();
+    }
 }
 
 /// Marks the share-sheet subsystem used.
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn mark_share() {
     USED_SHARE.store(true, Ordering::Relaxed);
 }
 
 /// Marks the user-presence subsystem used.
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn mark_user_presence() {
     USED_USER_PRESENCE.store(true, Ordering::Relaxed);
@@ -177,9 +177,9 @@ pub(crate) fn mark_native_view() {
 }
 
 /// Marks the in-app drag subsystem used.
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn mark_app_drag() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     USED_APP_DRAG.store(true, Ordering::Relaxed);
 }
 
@@ -208,4 +208,38 @@ pub(crate) fn drag_out_used() -> bool {
         return true;
     }
     USED_DRAG_OUT.load(Ordering::Relaxed)
+}
+
+/// Whether file-dialog presenter hooks are needed.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(always)]
+pub(crate) fn file_dialog_used() -> bool {
+    USED_FILE_DIALOG.load(Ordering::Relaxed)
+}
+
+/// Whether popup-menu hooks are needed (directly or transitively through selection / `text-edit`).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(always)]
+pub(crate) fn popup_menu_used() -> bool {
+    USED_POPUP_MENU.load(Ordering::Relaxed) || selection_used()
+}
+
+/// Whether share-sheet hooks are needed.
+#[inline(always)]
+pub(crate) fn share_used() -> bool {
+    USED_SHARE.load(Ordering::Relaxed)
+}
+
+/// Whether user-presence verification has been used.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline(always)]
+pub(crate) fn user_presence_used() -> bool {
+    USED_USER_PRESENCE.load(Ordering::Relaxed)
+}
+
+/// Whether cross-window in-app drag host hooks are needed.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(always)]
+pub(crate) fn app_drag_used() -> bool {
+    USED_APP_DRAG.load(Ordering::Relaxed)
 }
