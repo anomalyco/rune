@@ -7,10 +7,10 @@ use std::hash::BuildHasher;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use crate::error::{Error, Result};
-use crate::names::{ObjectPath, Signature, type_alignment};
+use crate::names::{MAX_DEPTH, ObjectPath, Signature, validate_single_complete_type};
 #[cfg(unix)]
 use crate::value::Fd;
-use crate::value::Value;
+use crate::value::{Value, validate_basic_dict_key};
 
 /// Maximum byte length of a single D-Bus array (64 MiB per specification).
 pub const MAX_ARRAY_LEN: usize = 64 * 1024 * 1024;
@@ -29,6 +29,7 @@ pub struct Encoder {
     fds: Vec<OwnedFd>,
     big_endian: bool,
     zeroize: bool,
+    depth: usize,
 }
 
 impl Default for Encoder {
@@ -66,6 +67,7 @@ impl Encoder {
             fds: Vec::new(),
             big_endian,
             zeroize,
+            depth: 0,
         }
     }
 
@@ -199,18 +201,33 @@ impl Encoder {
 
     /// Writes a raw byte slice as a D-Bus `"ay"` byte array in O(1) without per-byte overhead.
     pub fn write_byte_array(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > MAX_ARRAY_LEN {
-            return Err(Error::Protocol("D-Bus byte array exceeds 64 MiB limit".into()));
+        self.enter_depth(|enc| {
+            if bytes.len() > MAX_ARRAY_LEN {
+                return Err(Error::Protocol("D-Bus byte array exceeds 64 MiB limit".into()));
+            }
+            enc.write_u32(bytes.len() as u32);
+            enc.buf.extend_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    /// Enters a nested container (struct, array, dict entry, variant) enforcing [`MAX_DEPTH`].
+    fn enter_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Error::Protocol("D-Bus wire nesting exceeds maximum depth".into()));
         }
-        self.write_u32(bytes.len() as u32);
-        self.buf.extend_from_slice(bytes);
-        Ok(())
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     /// Encodes a D-Bus struct or dict entry (always aligned to 8 bytes, no trailing padding).
     pub fn write_struct(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        self.align(8);
-        f(self)
+        self.enter_depth(|enc| {
+            enc.align(8);
+            f(enc)
+        })
     }
 
     /// Encodes a D-Bus array, aligning to `elem_align` immediately after the 4-byte length prefix
@@ -220,23 +237,25 @@ impl Encoder {
         elem_align: usize,
         f: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        self.align(4);
-        let len_pos = self.buf.len();
-        self.buf.extend_from_slice(&[0u8; 4]);
-        self.align(elem_align);
-        let data_start = self.buf.len();
-        f(self)?;
-        let byte_len = self.buf.len() - data_start;
-        if byte_len > MAX_ARRAY_LEN {
-            return Err(Error::Protocol("D-Bus array exceeds 64 MiB limit".into()));
-        }
-        let len_bytes = if self.big_endian {
-            (byte_len as u32).to_be_bytes()
-        } else {
-            (byte_len as u32).to_le_bytes()
-        };
-        self.buf[len_pos..len_pos + 4].copy_from_slice(&len_bytes);
-        Ok(())
+        self.enter_depth(|enc| {
+            enc.align(4);
+            let len_pos = enc.buf.len();
+            enc.buf.extend_from_slice(&[0u8; 4]);
+            enc.align(elem_align);
+            let data_start = enc.buf.len();
+            f(enc)?;
+            let byte_len = enc.buf.len() - data_start;
+            if byte_len > MAX_ARRAY_LEN {
+                return Err(Error::Protocol("D-Bus array exceeds 64 MiB limit".into()));
+            }
+            let len_bytes = if enc.big_endian {
+                (byte_len as u32).to_be_bytes()
+            } else {
+                (byte_len as u32).to_le_bytes()
+            };
+            enc.buf[len_pos..len_pos + 4].copy_from_slice(&len_bytes);
+            Ok(())
+        })
     }
 
     /// Encodes a D-Bus variant: 1-byte-aligned signature, padded to `inner_sig.alignment()`, then payload.
@@ -245,9 +264,12 @@ impl Encoder {
         inner_sig: &Signature,
         f: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        self.write_signature(inner_sig)?;
-        self.align(inner_sig.alignment());
-        f(self)
+        validate_single_complete_type(inner_sig.as_str())?;
+        self.enter_depth(|enc| {
+            enc.write_signature(inner_sig)?;
+            enc.align(inner_sig.alignment());
+            f(enc)
+        })
     }
 
     /// Encodes a [`Value`] payload without an outer variant signature header.
@@ -267,18 +289,15 @@ impl Encoder {
             Value::Signature(v) => self.write_signature(v)?,
             Value::Bytes(v) => self.write_byte_array(v)?,
             Value::Array(elem_sig, items) => {
-                let first = elem_sig
-                    .as_bytes()
-                    .first()
-                    .copied()
-                    .ok_or_else(|| Error::Protocol("empty array element signature".into()))?;
-                let elem_align = type_alignment(first)?;
+                validate_single_complete_type(elem_sig.as_str())?;
+                let elem_align = elem_sig.alignment();
                 let is_variant_elem = elem_sig.as_str() == "v";
                 self.write_array(elem_align, |enc| {
                     for item in items {
                         if is_variant_elem {
                             item.encode(enc)?;
                         } else {
+                            item.check_matches_signature(elem_sig.as_str(), enc.depth)?;
                             enc.write_value_raw(item)?;
                         }
                     }
@@ -297,15 +316,18 @@ impl Encoder {
                 })?;
             }
             Value::Dict(k_sig, v_sig, entries) => {
-                let _ = k_sig;
+                validate_basic_dict_key(k_sig.as_str())?;
+                validate_single_complete_type(v_sig.as_str())?;
                 let is_variant_val = v_sig.as_str() == "v";
                 self.write_array(8, |enc| {
                     for (k, v) in entries {
                         enc.write_struct(|enc| {
+                            k.check_matches_signature(k_sig.as_str(), enc.depth)?;
                             enc.write_value_raw(k)?;
                             if is_variant_val {
                                 v.encode(enc)
                             } else {
+                                v.check_matches_signature(v_sig.as_str(), enc.depth)?;
                                 enc.write_value_raw(v)
                             }
                         })?;

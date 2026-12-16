@@ -3,7 +3,7 @@
 use std::io;
 use std::os::fd::BorrowedFd;
 
-use rune_core::time::{Instant, now};
+use rune_core::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::sys::{self, POLLIN, POLLOUT, PollEntry};
@@ -123,7 +123,11 @@ fn parse_ok_guid(line: &str) -> Option<String> {
 ///
 /// Server lines are read one byte at a time so zero binary D-Bus frame bytes are ever over-read
 /// after `BEGIN\r\n`.
-pub(crate) fn authenticate(sock: BorrowedFd<'_>, uid: u32, deadline: Instant) -> Result<AuthResult> {
+pub(crate) fn authenticate(
+    sock: BorrowedFd<'_>,
+    uid: u32,
+    deadline: Option<Instant>,
+) -> Result<AuthResult> {
     let uid_hex = encode_uid_hex(uid);
     let initial = format!("\0AUTH EXTERNAL {uid_hex}\r\n");
     write_all_deadline(sock, initial.as_bytes(), deadline)?;
@@ -148,7 +152,7 @@ pub(crate) fn authenticate(sock: BorrowedFd<'_>, uid: u32, deadline: Instant) ->
 pub(crate) fn write_all_deadline(
     sock: BorrowedFd<'_>,
     mut data: &[u8],
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
     while !data.is_empty() {
@@ -161,7 +165,7 @@ pub(crate) fn write_all_deadline(
             }
             Ok(n) => data = &data[n..],
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let timeout_ms = remaining_ms(deadline)?;
+                let timeout_ms = sys::remaining_poll_ms(deadline)?;
                 let mut entry = [PollEntry { fd: sock.as_raw_fd(), events: POLLOUT, revents: 0 }];
                 match sys::poll_fds(&mut entry, timeout_ms) {
                     Ok(0) => return Err(Error::TimedOut),
@@ -179,7 +183,7 @@ pub(crate) fn write_all_deadline(
 pub(crate) fn read_line_deadline(
     sock: BorrowedFd<'_>,
     out: &mut Vec<u8>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
     out.clear();
@@ -187,13 +191,18 @@ pub(crate) fn read_line_deadline(
     let mut byte = [0u8; 1];
     loop {
         match sys::recv_with_fds(sock, &mut byte, &mut fds) {
-            Ok(0) => {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "EOF during SASL handshake",
-                )));
-            }
-            Ok(_) => {
+            Ok(n) => {
+                if !fds.is_empty() {
+                    return Err(Error::Protocol(
+                        "unexpected Unix file descriptor received during SASL handshake".into(),
+                    ));
+                }
+                if n == 0 {
+                    return Err(Error::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF during SASL handshake",
+                    )));
+                }
                 out.push(byte[0]);
                 if out.ends_with(b"\r\n") {
                     return Ok(());
@@ -203,7 +212,7 @@ pub(crate) fn read_line_deadline(
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let timeout_ms = remaining_ms(deadline)?;
+                let timeout_ms = sys::remaining_poll_ms(deadline)?;
                 let mut entry = [PollEntry { fd: sock.as_raw_fd(), events: POLLIN, revents: 0 }];
                 match sys::poll_fds(&mut entry, timeout_ms) {
                     Ok(0) => return Err(Error::TimedOut),
@@ -217,16 +226,6 @@ pub(crate) fn read_line_deadline(
     }
 }
 
-fn remaining_ms(deadline: Instant) -> Result<i32> {
-    let cur = now();
-    if cur >= deadline {
-        return Err(Error::TimedOut);
-    }
-    let rem = deadline.saturating_duration_since(cur);
-    let ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
-    Ok(ms)
-}
-
 /// Minimal server-side SASL acceptor used by in-process `UnixStream::pair()` tests.
 #[cfg(test)]
 pub(crate) fn accept_test_auth(
@@ -235,6 +234,7 @@ pub(crate) fn accept_test_auth(
     reject_first_with_data_challenge: bool,
     deadline: Instant,
 ) -> Result<bool> {
+    let deadline = Some(deadline);
     let mut line = Vec::new();
     // Consume leading NUL byte + first AUTH line.
     read_line_deadline(sock, &mut line, deadline)?;

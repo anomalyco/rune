@@ -114,6 +114,12 @@ impl Address {
 
     /// Connects non-blockingly to the first reachable transport entry before `deadline`.
     pub fn connect(&self, deadline: Instant) -> Result<UnixStream> {
+        self.connect_until(Some(deadline))
+    }
+
+    /// Connects non-blockingly to the first reachable transport entry before optional `deadline`
+    /// (`None` waits without a timeout).
+    pub fn connect_until(&self, deadline: Option<Instant>) -> Result<UnixStream> {
         let mut last_err = None;
         for entry in &self.entries {
             let res = match entry {
