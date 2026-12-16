@@ -9,16 +9,19 @@ use std::sync::{Arc, Mutex};
 
 use super::vk_ffi as vk;
 
+#[path = "query_validate.rs"]
+pub(crate) mod validate;
+
 use crate::types::{
     BufferDescriptor, BufferUsages, ExternalTextureDescriptor, ExternalTextureParams, Extent3d,
-    IMMEDIATE_DATA_ALIGNMENT, ImageSubresourceRange, InternalCounters, Label, MapMode, Origin3d,
+    ImageSubresourceRange, InternalCounters, Label, MapMode, Origin3d,
     QUERY_RESOLVE_BUFFER_ALIGNMENT, QuerySetDescriptor, QueryType, TextureAspect, TextureDimension,
     TextureUsages,
 };
 
 use super::command::{VulkanCommandEncoder, VulkanComputePass, VulkanRenderPass};
 use super::descriptors::VulkanTextureView;
-use super::device::{VulkanDeviceShared, VulkanTexture};
+use super::device::{TextureMemoryKind, VulkanDeviceShared, VulkanTexture};
 use super::readback::VulkanBuffer;
 use super::sync::RetainedObject;
 use super::{VulkanError, check_same_device, state_for_layout, validate_buffer_span};
@@ -99,15 +102,9 @@ impl VulkanQuerySet {
         shared: &Arc<VulkanDeviceShared>,
         desc: &QuerySetDescriptor<Label<'_>>,
     ) -> Result<Self, VulkanError> {
-        if desc.count == 0 {
-            return Err(VulkanError::InvalidArgument("query set count must be > 0"));
-        }
-        let vk_ty = match desc.ty {
-            QueryType::Occlusion => vk::QueryType::OCCLUSION,
-            QueryType::Timestamp => vk::QueryType::TIMESTAMP,
-        };
+        let vk_ty = validate::validate_query_set_desc(desc.ty, desc.count, shared.features)?;
         let info = vk::QueryPoolCreateInfo { query_type: vk_ty, query_count: desc.count, ..Default::default() };
-        // SAFETY: `info` has valid query type and positive query count on `shared.raw`.
+        // SAFETY: `info` has a supported query type and `query_count` in `1..=QUERY_SET_MAX_QUERIES` on `shared.raw`.
         let raw = unsafe { shared.raw.create_query_pool(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateQueryPool", e))?;
         Ok(Self {
@@ -387,15 +384,16 @@ impl VulkanCommandEncoder {
         size: Option<u64>,
     ) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &buffer.inner.shared)?;
+        validate::validate_clear_buffer_usage(buffer.usage())?;
         let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
         validate_buffer_span(buffer.size(), offset, len)?;
-        if len == 0 {
-            return Ok(());
-        }
         if !offset.is_multiple_of(4) || !len.is_multiple_of(4) {
             return Err(VulkanError::InvalidArgument(
                 "clear_buffer offset and size must be 4-byte aligned",
             ));
+        }
+        if len == 0 {
+            return Ok(());
         }
         // SAFETY: `buffer` is bounds-checked, 4-byte aligned, and retained.
         unsafe {
@@ -416,31 +414,18 @@ impl VulkanCommandEncoder {
         range: &ImageSubresourceRange,
     ) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &texture.inner.shared)?;
-        let mip_count = range
-            .mip_level_count
-            .unwrap_or_else(|| texture.mip_level_count().saturating_sub(range.base_mip_level));
-        let layer_count = range
-            .array_layer_count
-            .unwrap_or_else(|| texture.array_layer_count().saturating_sub(range.base_array_layer));
-        if mip_count == 0 || layer_count == 0 {
+        let is_owned = matches!(texture.inner.memory, TextureMemoryKind::Owned(_));
+        let Some(vk_range) = validate::validate_clear_texture(
+            texture.format(), texture.sample_count(), texture.usage(), is_owned,
+            texture.mip_level_count(), texture.array_layer_count(), range,
+        )? else {
             return Ok(());
-        }
+        };
+        let (mip_count, layer_count) = (vk_range.level_count, vk_range.layer_count);
         self.transition_subresources(
-            texture,
-            range.base_mip_level,
-            mip_count,
-            range.base_array_layer,
-            layer_count,
+            texture, range.base_mip_level, mip_count, range.base_array_layer, layer_count,
             state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
         );
-        let aspect = super::texture_aspect_flags(texture.format(), range.aspect);
-        let vk_range = vk::ImageSubresourceRange {
-            aspect_mask: aspect,
-            base_mip_level: range.base_mip_level,
-            level_count: mip_count,
-            base_array_layer: range.base_array_layer,
-            layer_count,
-        };
         if texture.format().is_depth_stencil_format() {
             let val = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
             // SAFETY: depth/stencil image transitioned to `TRANSFER_DST_OPTIMAL` and retained.
@@ -483,12 +468,9 @@ impl VulkanCommandEncoder {
         range: Range<u32>,
     ) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &query_set.inner.shared)?;
-        let count = range.end.saturating_sub(range.start);
+        let count = validate::validate_query_range(&range, query_set.count())?;
         if count == 0 {
             return Ok(());
-        }
-        if range.end > query_set.count() {
-            return Err(VulkanError::InvalidArgument("reset_query_set range out of bounds"));
         }
         // SAFETY: `query_set` is valid on `self.shared.raw` and reset outside a render pass.
         unsafe {
@@ -509,15 +491,14 @@ impl VulkanCommandEncoder {
         query_index: u32,
     ) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &query_set.inner.shared)?;
-        if !matches!(query_set.query_type(), QueryType::Timestamp) {
-            return Err(VulkanError::InvalidArgument(
-                "write_timestamp requires a QueryType::Timestamp query set",
-            ));
-        }
-        if query_index >= query_set.count() {
-            return Err(VulkanError::InvalidArgument("query_index out of bounds"));
-        }
-        // SAFETY: `query_set` is valid on `self.shared.raw` and retained.
+        validate::validate_timestamp_write(
+            query_set.query_type(),
+            query_set.count(),
+            query_index,
+            self.shared.features,
+        )?;
+        // SAFETY: `query_set` is a timestamp pool on `self.shared.raw` with `query_index` in bounds,
+        // timestamp queries are supported by `self.shared.features`, and `query_set` is retained.
         unsafe {
             self.shared
                 .raw
@@ -555,20 +536,17 @@ impl VulkanCommandEncoder {
                 "resolve_query_set destination_offset must be 256-byte aligned",
             ));
         }
-        let count = query_range.end.saturating_sub(query_range.start);
+        let count = validate::validate_query_range(&query_range, query_set.count())?;
+        let byte_size = u64::from(count).saturating_mul(8);
+        validate_buffer_span(destination.size(), destination_offset, byte_size)?;
         if count == 0 {
             return Ok(());
-        }
-        if query_range.start > query_range.end || query_range.end > query_set.count() {
-            return Err(VulkanError::InvalidArgument("resolve_query_set range out of bounds"));
         }
         if !self.is_query_range_written(query_set, &query_range) {
             return Err(VulkanError::InvalidArgument(
                 "resolve_query_set cannot resolve unwritten queries (would stall WAIT)",
             ));
         }
-        let byte_size = u64::from(count).saturating_mul(8);
-        validate_buffer_span(destination.size(), destination_offset, byte_size)?;
         // SAFETY: `query_set` and `destination` are validated and retained.
         unsafe {
             self.shared.raw.cmd_copy_query_pool_results(
@@ -629,23 +607,12 @@ fn push_immediates_checked(
     };
     let len = u32::try_from(data.len())
         .map_err(|_| VulkanError::InvalidArgument("set_immediates data length overflow"))?;
-    if !offset.is_multiple_of(IMMEDIATE_DATA_ALIGNMENT) || !len.is_multiple_of(IMMEDIATE_DATA_ALIGNMENT) {
-        return Err(VulkanError::InvalidArgument("set_immediates offset and size must be 4-byte aligned"));
-    }
-    let (stages, declared_size) = (pl.push_constant_stages(), pl.push_constant_size());
-    if declared_size == 0 || stages.is_empty() {
-        return Err(VulkanError::InvalidArgument("bound pipeline layout declares no immediate/push-constant range"));
-    }
-    let max_imm = declared_size.min(encoder.shared.limits.max_immediate_size);
-    if offset.checked_add(len).is_none_or(|end| end > max_imm) {
-        return Err(VulkanError::InvalidArgument(
-            "set_immediates range exceeds declared push-constant size or device max_immediate_size",
-        ));
-    }
-    if data.is_empty() {
+    let Some(stages) = validate::resolve_push_constant_stages(
+        &pl.push_ranges, offset, len, encoder.shared.limits.max_immediate_size,
+    )? else {
         return Ok(());
-    }
-    // SAFETY: `pl.raw()` is live and `data` is bounds-checked against `declared_size` and device limits.
+    };
+    // SAFETY: `pl.raw()` is live and `data` is bounds-checked and stage-matched against `pl.push_ranges`.
     unsafe { encoder.shared.raw.cmd_push_constants(encoder.active, pl.raw(), stages, offset, data) };
     encoder.pass_binds.note_push_constants(&pl);
     encoder.record_cmd(1);
@@ -660,7 +627,7 @@ impl VulkanRenderPass<'_> {
 
     pub fn draw_indirect(&mut self, buffer: &VulkanBuffer, offset: u64) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
-        validate_buffer_span(buffer.size(), offset, 16)?;
+        validate::validate_indirect_buffer(buffer.usage(), buffer.size(), offset, 16)?;
         super::pass_state::flush_graphics(self.encoder)?;
         // SAFETY: `buffer` is bounds-checked and retained in `self.encoder.uses`.
         unsafe {
@@ -680,7 +647,7 @@ impl VulkanRenderPass<'_> {
         offset: u64,
     ) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
-        validate_buffer_span(buffer.size(), offset, 20)?;
+        validate::validate_indirect_buffer(buffer.usage(), buffer.size(), offset, 20)?;
         super::pass_state::flush_graphics(self.encoder)?;
         // SAFETY: `buffer` is bounds-checked and retained in `self.encoder.uses`.
         unsafe {
@@ -703,6 +670,7 @@ impl VulkanRenderPass<'_> {
                 "render pass has no occlusion_query_set",
             ));
         };
+        check_same_device(&self.encoder.shared, &qs.inner.shared)?;
         if !matches!(qs.query_type(), QueryType::Occlusion) {
             return Err(VulkanError::InvalidArgument(
                 "begin_occlusion_query requires a QueryType::Occlusion query set",
@@ -711,7 +679,19 @@ impl VulkanRenderPass<'_> {
         if query_index >= qs.count() {
             return Err(VulkanError::InvalidArgument("occlusion query_index out of bounds"));
         }
-        // SAFETY: `qs` was reset before the render pass and is retained in `self.encoder.uses`.
+        if self.active_occlusion_query.is_some() {
+            return Err(VulkanError::InvalidArgument(
+                "occlusion query is already active in this render pass",
+            ));
+        }
+        let qs_clone = qs.clone();
+        if self.encoder.is_query_range_written(&qs_clone, &(query_index..query_index + 1)) {
+            return Err(VulkanError::InvalidArgument(
+                "occlusion query slot was already written and must be reset before reuse",
+            ));
+        }
+        // SAFETY: `qs` belongs to `self.encoder.shared`, is an in-bounds unwritten occlusion query
+        // reset before the render pass, and is retained in `self.encoder.uses`.
         unsafe {
             self.encoder.shared.raw.cmd_begin_query(
                 self.encoder.active,
@@ -720,8 +700,8 @@ impl VulkanRenderPass<'_> {
                 vk::QueryControlFlags::empty(),
             );
         }
-        let qs_clone = qs.clone();
         self.encoder.record_query_write(&qs_clone, query_index);
+        self.encoder.uses.query_sets.push(qs_clone);
         self.active_occlusion_query = Some(query_index);
         self.encoder.record_cmd(1);
         Ok(())
@@ -758,7 +738,7 @@ impl VulkanComputePass<'_> {
         offset: u64,
     ) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
-        validate_buffer_span(buffer.size(), offset, 12)?;
+        validate::validate_indirect_buffer(buffer.usage(), buffer.size(), offset, 12)?;
         super::pass_state::flush_compute(self.encoder)?;
         // SAFETY: `buffer` is bounds-checked and retained.
         unsafe {

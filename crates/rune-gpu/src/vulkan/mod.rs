@@ -22,6 +22,8 @@ pub(crate) mod pass_state;
 #[path = "command_soundness_tests.rs"]
 mod command_soundness_tests;
 #[cfg(test)]
+mod command_query_tests;
+#[cfg(test)]
 mod pass_state_tests;
 pub mod pipeline;
 pub mod query;

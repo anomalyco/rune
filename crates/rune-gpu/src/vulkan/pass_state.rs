@@ -399,9 +399,13 @@ fn queue_general_post_pass_transition(
     lc: u32,
     req_layout: vk::ImageLayout,
 ) {
-    if req_layout == vk::ImageLayout::GENERAL
-        && tex.usage().contains(TextureUsages::TEXTURE_BINDING)
-    {
+    if req_layout != vk::ImageLayout::GENERAL {
+        return;
+    }
+    let key = (Arc::as_ptr(&tex.inner).addr(), bm, mc, bl, lc);
+    if encoder.pending_post_pass_transitions.iter().all(|(t, tbm, tmc, tbl, tlc)| {
+        (Arc::as_ptr(&t.inner).addr(), *tbm, *tmc, *tbl, *tlc) != key
+    }) {
         encoder.pending_post_pass_transitions.push((tex, bm, mc, bl, lc));
     }
 }
