@@ -259,7 +259,7 @@ impl SpotlightItem {
 /// `CSSearchableIndex.isIndexingAvailable` reports `YES`. Returns `false` on headless runs and
 /// all other platforms.
 pub fn spotlight_available() -> bool {
-    if crate::is_headless() {
+    if crate::app::is_headless() {
         return false;
     }
     #[cfg(target_os = "macos")]
@@ -283,7 +283,7 @@ pub fn spotlight_index(items: &[SpotlightItem]) -> Result<(), SpotlightError> {
     for item in items {
         item.validate()?;
     }
-    if crate::is_headless() {
+    if crate::app::is_headless() {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -308,7 +308,7 @@ where
     S: AsRef<str>,
 {
     let normalized = validate_ids(ids)?;
-    if crate::is_headless() {
+    if crate::app::is_headless() {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -329,7 +329,7 @@ where
 /// returns [`SpotlightError::Unsupported`] when unavailable or on non-macOS platforms.
 pub fn spotlight_delete_domain(domain: &str) -> Result<(), SpotlightError> {
     let domain = validate_domain(domain)?;
-    if crate::is_headless() {
+    if crate::app::is_headless() {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -348,7 +348,7 @@ pub fn spotlight_delete_domain(domain: &str) -> Result<(), SpotlightError> {
 /// Dispatches asynchronously to `CSSearchableIndex.deleteAllSearchableItemsWithCompletionHandler:`
 /// on macOS; returns [`SpotlightError::Unsupported`] when unavailable or on non-macOS platforms.
 pub fn spotlight_delete_all() -> Result<(), SpotlightError> {
-    if crate::is_headless() {
+    if crate::app::is_headless() {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -405,7 +405,7 @@ pub fn spotlight_replace_domain_then(
     items: &[SpotlightItem],
     on_done: impl FnOnce(Result<(), SpotlightError>) + Send + 'static,
 ) -> Result<(), SpotlightError> {
-    replace_domain_with_headless(domain.as_ref(), items, crate::is_headless(), on_done)
+    replace_domain_with_headless(domain.as_ref(), items, crate::app::is_headless(), on_done)
 }
 
 fn replace_domain_with_headless(

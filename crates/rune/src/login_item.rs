@@ -473,7 +473,7 @@ fn headless() -> bool {
         || crate::credentials::headless_runtime_noted()
         || rune_core::env::var(MEMORY_ENV).is_some_and(|v| v == "memory")
         || crate::app::headless_run().is_some()
-        || crate::is_headless()
+        || crate::app::is_headless()
 }
 
 #[cfg(target_os = "macos")]

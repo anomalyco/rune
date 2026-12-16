@@ -176,7 +176,7 @@ impl AppIdentity {
     #[cfg(target_os = "linux")]
     pub(super) fn resolve_live() -> Result<Self, UrlSchemeError> {
         Self::resolve_with_env(
-            crate::tooling::app_id(),
+            crate::app::app_id(),
             |k| std::env::var_os(k),
             std::env::current_exe,
         )

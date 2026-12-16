@@ -5,7 +5,7 @@ use super::{App, app_setters};
 impl<S: 'static> App<S> {
     app_setters! { @set
         /// Configure this window's frame. Overlays retain their own native behaviour.
-        chrome(chrome: crate::Chrome) => chrome;
+        chrome(chrome: crate::app::Chrome) => chrome;
         /// Native window policy, also retained by a single-window App.
         macos_window(options: crate::MacWindowOptions) => macos_window;
         /// Win32 native window policy, retained across recreation and ignored on other platforms.
