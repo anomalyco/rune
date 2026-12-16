@@ -246,16 +246,19 @@ pub(super) struct ReuseBounds {
 }
 
 fn diff_cached(old: &[u8], new: &[u8], last: &mut Option<([usize; 4], usize, usize)>) -> (usize, usize) {
+    let same_len = old.len() == new.len();
+    if same_len && std::ptr::eq(old.as_ptr(), new.as_ptr()) { return (old.len(), old.len()); }
     let texts = [old.as_ptr().addr(), old.len(), new.as_ptr().addr(), new.len()];
-    match *last {
-        Some((t, p, s)) if t == texts => (p, s),
-        _ => {
-            let prefix = common_start(old, new);
-            let suffix = common_end(old, new);
-            *last = Some((texts, prefix, suffix));
-            (prefix, suffix)
-        }
+    let min_len = old.len().min(new.len());
+    if let Some((t, p, s)) = *last && t == texts && p <= min_len && s <= min_len
+        && old[..p] == new[..p] && ((same_len && p == min_len) || old[old.len() - s..] == new[new.len() - s..])
+    {
+        return (p, s);
     }
+    let prefix = common_start(old, new);
+    let suffix = if same_len && prefix == min_len { prefix } else { common_end(old, new) };
+    *last = Some((texts, prefix, suffix));
+    (prefix, suffix)
 }
 
 #[inline]
@@ -447,7 +450,7 @@ pub(super) fn reuse_bounds_validated(
     start_flow: Flow,
     last: &mut Option<([usize; 4], usize, usize)>,
 ) -> Option<ReuseBounds> {
-    let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow)?;
+    let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow && k.forced == forced)?;
     let old_len = keyed.doc_len;
     let new_bytes = content.as_bytes();
     let new_len = new_bytes.len();

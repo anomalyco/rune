@@ -181,8 +181,9 @@ impl TextSystem {
         self.follow_family_features();
         let whole = spec.shape_key.unwrap_or_else(|| spec.fresh_shape_key_with_proof(effective_proof, scale));
         let whole = hash::mix_family_features_hash(whole, self.family_features_hash);
-        // Lines with no strong character take the element's flow, so it keys the whole too.
+        // Lines with no strong character take the element's flow; plaintext resolves each line separately.
         let whole = if forced.unwrap_or(spec.plaintext_flow()) == Flow::Rtl { whole ^ 0x3c6e_f372_fe94_f82b } else { whole };
+        let whole = if forced.is_none() { whole ^ 0xa54f_f53a_5f1d_36f1 } else { whole };
         let blocks = spec.blocks;
         let indented = blocks.iter().any(|&b| b != Block::Paragraph).then_some(blocks);
         let pretty = spec.by_line && spec.pretty && !input && max_width.is_some() && !matches!(spec.style.family, Family::Mono | Family::SystemMono);
@@ -310,9 +311,10 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     fn lay_out_paragraphs(&mut self, spec: &TextInput<'_>, proof: SpanProof, input: bool, scale: f32, max_width: Option<f32>, align: Alignment, (whole, cache_key): (u64, u64), mut prev_rc: Option<Rc<ParagraphLayout>>, take_prev: TakePrev, prev_poisoned: bool, other: Option<&ParagraphLayout>) -> (ParagraphLayout, bool) {
         let (content, style) = (spec.content, spec.style);
+        let forced = spec.paragraphs_flow();
         let style_key = {
             let mut h = hash::KeyHasher::default();
-            (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.mono_tab_columns, spec.line_height_mode, spec.is_byte_order()).hash(&mut h);
+            (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.mono_tab_columns, spec.line_height_mode, spec.is_byte_order(), forced).hash(&mut h);
             h.finish()
         };
         // An edit without pills, boxes, indent or non-paragraph blocks keys only the paragraphs it
@@ -322,7 +324,6 @@ impl TextSystem {
         let span_proof = SpanProof::from_resolved(layout_spans.is_empty(), disjoint_spans);
         let trimmed_ll = crate::layout::indent::trim_line_layouts(spec.line_layouts);
         let no_pills_or_blocks = trimmed_ll.is_empty() && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.line_widgets.is_empty() && spec.no_wrap_ranges.is_empty() && spec.span_styles.is_empty() && spec.text_indent == 0.0 && spec.blocks.iter().all(|&b| b == Block::Paragraph);
-        let forced = spec.paragraphs_flow();
         let start_flow = forced.unwrap_or(spec.plaintext_flow());
         let raw_hint = no_pills_or_blocks.then(|| lookup_edit_hint(content)).flatten();
         let valid_hint = keying::validate_hint(raw_hint, content, spec.shape_key);
@@ -737,7 +738,7 @@ impl TextSystem {
         exact_int_y &= y < 16_777_216.0;
         let prev = source.prev();
         // Share unchanged content/spans across widths and commits; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
-        let mut keyed = no_pills_or_blocks.then(|| Keyed::new(Keyed::snapshot_source(self.last_paragraphs.as_deref(), prev, whole), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
+        let mut keyed = no_pills_or_blocks.then(|| Keyed::new(Keyed::snapshot_source(self.last_paragraphs.as_deref(), prev, whole), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, forced, width_top2, full_width_top2, exact_int_y));
         if let Some(k) = keyed.as_mut() {
             if input && can_defer { k.set_evict_meta(prev.and_then(|p| p.keyed.as_ref()).and_then(|pk| pk.lazy_meta.as_ref()), cache_key, spec, forced, allow_fw); }
             if let (Some(p), Some(b)) = (prev, bounds) { k.inherit_narrow_width(p, b, old_len, whole, self.shaped_epoch, rebreak, rebreak_first, max_width, align, spec.hanging_indent); }

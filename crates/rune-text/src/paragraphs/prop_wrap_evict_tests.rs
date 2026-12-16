@@ -712,3 +712,94 @@ fn unchanged_full_prefix_reuse_matrix_and_negative_controls() {
     assert_cold_parity(&drain_clone(&pl_it), &drain_clone(&cold_it), true, &[0, ls, le, doc.len()], "eof-span-italic");
     keying::clear_edit_hints();
 }
+
+#[test]
+fn inplace_same_length_mutation_does_not_spoof_diff_cached() {
+    keying::clear_edit_hints();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let orig = "alpha line one\nbravo line two\ncharlie line three\ndelta line four";
+    let both = "Xlpha line one\nbravo line two\ncharlie line three\ndelta line fouX";
+    let cases = [
+        ("first", "Xlpha line one\nbravo line two\ncharlie line three\ndelta line four", 0usize, 0usize, 1usize),
+        ("last", "alpha line one\nbravo line two\ncharlie line three\ndelta line fouX", 3usize, 3usize, orig.len() - 1),
+    ];
+    for (label, replacement, want_head, dirty_idx, probe) in cases {
+        for next_w in [260.0_f32, 300.0] {
+            let mut ts = local_text_system();
+            let mut cold_ts = local_text_system();
+            let mut doc = String::with_capacity(orig.len() * 2);
+            doc.push_str(orig);
+            let ptr = doc.as_ptr();
+            let pl0 = unwrap_pl(ts.layout_text(&editor_input(&doc, style, false), true, 1.0, Some(400.0), Alignment::Start, None));
+            assert!(!pl0.waiting() && pl0.lazy.is_none(), "{label}: short doc must be settled");
+            // Unchanged reflow populates `ts.last_diff` for `(old_rc_ptr, len, doc_ptr, len)`.
+            let pl1 = unwrap_pl(ts.layout_text(&editor_input(&doc, style, false), true, 1.0, Some(300.0), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&pl0)))));
+            assert!(!pl1.waiting() && pl1.lazy.is_none());
+            let k0 = pl0.keyed.as_ref().expect("keyed");
+            let k1 = pl1.keyed.as_ref().expect("keyed");
+            assert_eq!(k1.content.as_deref().expect("content").as_ptr(), k0.content.as_deref().expect("content").as_ptr());
+
+            let mut last_diff = None;
+            let b0 = keying::reuse_bounds(&pl1, &doc, None, None, true, None, &[], true, k1.style_key, None, k1.start_flow, &mut last_diff).expect("unchanged");
+            assert_eq!((b0.head_len, b0.tail_start, b0.byte_delta), (4, 4, 0));
+
+            doc.clear();
+            doc.push_str(replacement);
+            assert_eq!(doc.as_ptr(), ptr, "{label}: String buffer must be reused in place");
+            assert_eq!(doc.len(), orig.len(), "{label}: replacement must keep byte length");
+
+            let b1 = keying::reuse_bounds(&pl1, &doc, None, None, true, None, &[], true, k1.style_key, None, k1.start_flow, &mut last_diff).expect("edited bounds");
+            assert_eq!(b1.head_len, want_head, "{label} w={next_w}: in-place edit must not spoof diff_cached");
+
+            let pl2 = unwrap_pl(ts.layout_text(&editor_input(&doc, style, false), true, 1.0, Some(next_w), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&pl1)))));
+            assert_ne!(pl2.paragraphs[dirty_idx].key, pl1.paragraphs[dirty_idx].key, "{label} w={next_w}: dirty paragraph must re-key");
+            assert_eq!(pl2.paragraphs[3 - dirty_idx].key, pl1.paragraphs[3 - dirty_idx].key, "{label} w={next_w}: untouched paragraph keeps key");
+            let cold = unwrap_pl(cold_ts.layout_text(&editor_input(&doc, style, false), true, 1.0, Some(next_w), Alignment::Start, None));
+            assert_cold_parity(&pl2, &cold, true, &[0, probe, 15, orig.len() - 1, orig.len()], &format!("inplace-{label}-w{next_w}"));
+
+            if label == "last" && next_w == 260.0 {
+                doc.clear();
+                doc.push_str(both);
+                assert_eq!(doc.as_ptr(), ptr);
+                let b2 = keying::reuse_bounds(&pl1, &doc, None, None, true, None, &[], true, k1.style_key, None, k1.start_flow, &mut last_diff).expect("second edit");
+                assert_eq!(b2.head_len, 0, "second in-place edit at byte 0 must invalidate cached partial prefix");
+            }
+        }
+    }
+    keying::clear_edit_hints();
+}
+
+#[test]
+fn direction_switch_plaintext_and_fixed_invalidates_reuse() {
+    keying::clear_edit_hints();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let doc = "hello world\nשלום עולם";
+    let make_spec = |dir: TextDir| TextInput { dir, ..editor_input(doc, style, false) };
+    let mut ts = local_text_system();
+    let pl_plain = unwrap_pl(ts.layout_text(&make_spec(TextDir::Plaintext(Some(Flow::Ltr))), true, 1.0, Some(400.0), Alignment::Start, None));
+    assert_eq!((pl_plain.paragraphs[0].flow(), pl_plain.paragraphs[1].flow()), (Flow::Ltr, Flow::Rtl));
+    let k = pl_plain.keyed.as_ref().expect("keyed");
+    let mut last_diff = None;
+    assert!(
+        keying::reuse_bounds(&pl_plain, doc, None, None, true, None, &[], true, k.style_key, Some(Flow::Ltr), k.start_flow, &mut last_diff).is_none(),
+        "switching forced direction from None to Some(Ltr) must reject reuse_bounds"
+    );
+    for w in [400.0_f32, 300.0] {
+        let pl_ltr = unwrap_pl(ts.layout_text(&make_spec(TextDir::Fixed(Flow::Ltr)), true, 1.0, Some(w), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&pl_plain)))));
+        assert_eq!((pl_ltr.paragraphs[0].flow(), pl_ltr.paragraphs[1].flow()), (Flow::Ltr, Flow::Ltr), "w={w}: plaintext->Fixed(Ltr) must not retain RTL final paragraph");
+        assert_ne!(pl_ltr.keyed.as_ref().expect("keyed").style_key, k.style_key, "w={w}: forced dir must enter style_key");
+        let mut cold_ts = local_text_system();
+        let cold = unwrap_pl(cold_ts.layout_text(&make_spec(TextDir::Fixed(Flow::Ltr)), true, 1.0, Some(w), Alignment::Start, None));
+        assert_cold_parity(&pl_ltr, &cold, true, &[0, doc.len()], &format!("plain-to-ltr-w{w}"));
+    }
+    let pl_ltr = unwrap_pl(ts.layout_text(&make_spec(TextDir::Fixed(Flow::Ltr)), true, 1.0, Some(300.0), Alignment::Start, None));
+    let pl_back = unwrap_pl(ts.layout_text(&make_spec(TextDir::Plaintext(Some(Flow::Ltr))), true, 1.0, Some(260.0), Alignment::Start, Some(&TextLayout::Paragraphs(pl_ltr))));
+    assert_eq!(pl_back.paragraphs[1].flow(), Flow::Rtl, "Fixed(Ltr)->plaintext must restore RTL final paragraph");
+
+    let rtl_doc = "שלום עולם\nhello world";
+    let pl_rp = unwrap_pl(ts.layout_text(&TextInput { dir: TextDir::Plaintext(Some(Flow::Rtl)), ..editor_input(rtl_doc, style, false) }, true, 1.0, Some(400.0), Alignment::Start, None));
+    assert_eq!((pl_rp.paragraphs[0].flow(), pl_rp.paragraphs[1].flow()), (Flow::Rtl, Flow::Ltr));
+    let pl_rf = unwrap_pl(ts.layout_text(&TextInput { dir: TextDir::Fixed(Flow::Rtl), ..editor_input(rtl_doc, style, false) }, true, 1.0, Some(300.0), Alignment::Start, Some(&TextLayout::Paragraphs(pl_rp))));
+    assert_eq!((pl_rf.paragraphs[0].flow(), pl_rf.paragraphs[1].flow()), (Flow::Rtl, Flow::Rtl), "plaintext(Rtl)->Fixed(Rtl) must not retain LTR final paragraph");
+    keying::clear_edit_hints();
+}
