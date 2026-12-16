@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 
 mod copy;
+mod init;
 pub(crate) mod pass;
 pub(crate) mod pass_state;
 #[cfg(test)]
@@ -14,6 +15,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use init::{PendingLazyInit, build_dsv_desc, build_rtv_desc, ensure_subresource_initialized_direct};
 pub use pass::{Dx12ComputePass, Dx12RenderPass};
 pub use state::{
     AllocatorPeak, AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, EncodingEffect,
@@ -104,6 +106,7 @@ pub struct Dx12CommandBuffer {
     pub(crate) retained: RetainedResources,
     pub(crate) initial_tex_states: Vec<RecordedTextureStates>,
     pub(crate) initial_buf_states: Vec<RecordedBufferState>,
+    pub(crate) pending_lazy_init: Vec<PendingLazyInit>,
     pub(crate) pending_maps: Vec<EncoderPendingMap>,
     pub(crate) pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
     pub(crate) drain_marker: Option<(u32, u32)>,
@@ -177,6 +180,7 @@ pub struct Dx12CommandEncoder {
     pending_barriers: Vec<PendingBarrier>,
     local_tex_states: HashMap<usize, RecordedTextureStates>,
     local_buf_states: HashMap<usize, RecordedBufferState>,
+    pub(super) local_lazy_init: HashMap<usize, PendingLazyInit>,
     pub(crate) graphics_state: pass_state::Dx12GraphicsPassState,
     pub(crate) compute_state: pass_state::Dx12ComputePassState,
     pending_maps: Vec<EncoderPendingMap>,
@@ -206,6 +210,7 @@ impl Dx12CommandEncoder {
             pending_barriers: Vec::new(),
             local_tex_states: HashMap::new(),
             local_buf_states: HashMap::new(),
+            local_lazy_init: HashMap::new(),
             retained: RetainedResources::default(),
             graphics_state: pass_state::Dx12GraphicsPassState::new(),
             compute_state: pass_state::Dx12ComputePassState::new(),
@@ -488,94 +493,6 @@ impl Dx12CommandEncoder {
         Ok(())
     }
 
-    /// Zero-fills a subrange of `buffer` via the device upload ring.
-    pub fn clear_buffer(
-        &mut self,
-        buffer: &Dx12Buffer,
-        offset: u64,
-        size: Option<u64>,
-    ) -> Result<(), Dx12Error> {
-        let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
-        if len == 0 {
-            return Ok(());
-        }
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| Dx12Error::InvalidArgument("clear_buffer range overflow".into()))?;
-        if end > buffer.size() {
-            return Err(Dx12Error::InvalidArgument("clear_buffer range out of bounds".into()));
-        }
-        let mut slice = self
-            .device
-            .sync
-            .upload_ring
-            .alloc_upload_slice(&self.device.raw, len, 4)?;
-        slice.as_mut_slice().fill(0);
-        let src_res = slice.upload_ref.resource.clone();
-        let src_offset = slice.upload_ref.offset;
-        // P0-4: retain `slice` (keeping its upload slab lease pinned) until GPU fence completion!
-        self.retained.upload_slices.push(slice);
-        self.queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.retained.buffers.push(buffer.clone());
-        let list = self.ensure_list()?;
-        // SAFETY: validated zero-filled upload slice retained through submit completion.
-        unsafe {
-            list.CopyBufferRegion(&buffer.resource, offset, &src_res, src_offset, len);
-        }
-        self.stats.commands += 1;
-        Ok(())
-    }
-
-    /// Zero-clears subresources of `texture` (RTV/DSV clear when supported).
-    pub fn clear_texture(
-        &mut self,
-        texture: &Dx12Texture,
-        range: &types::ImageSubresourceRange,
-    ) -> Result<(), Dx12Error> {
-        let mips = range.mip_range(texture.mip_level_count);
-        let layers = range.layer_range(texture.array_layer_count);
-        for layer in layers {
-            for mip in mips.clone() {
-                if let Ok(view) = texture.create_view(&types::TextureViewDescriptor {
-                    label: None,
-                    format: Some(texture.format),
-                    dimension: Some(types::TextureViewDimension::D2),
-                    usage: None,
-                    aspect: range.aspect,
-                    base_mip_level: mip,
-                    mip_level_count: Some(1),
-                    base_array_layer: layer,
-                    array_layer_count: Some(1),
-                }) {
-                    if let Some(rtv) = view.rtv() {
-                        self.queue_texture_view(&view, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                        self.retained.views.push(view);
-                        let list = self.ensure_list()?;
-                        // SAFETY: valid RTV handle in `RENDER_TARGET` state.
-                        unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
-                        self.stats.commands += 1;
-                    } else if let Some(dsv) = view.dsv() {
-                        self.queue_texture_view(&view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                        self.retained.views.push(view);
-                        let list = self.ensure_list()?;
-                        // SAFETY: valid DSV handle in `DEPTH_WRITE` state.
-                        unsafe {
-                            list.ClearDepthStencilView(
-                                dsv,
-                                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
-                                0.0,
-                                0,
-                                Some(&[]),
-                            );
-                        }
-                        self.stats.commands += 1;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Stages `buffer` to be mapped once THIS encoder's submission finishes on the GPU (P1-8).
     /// Abandoned encoders never register or fire staged callbacks against unrelated submissions.
     pub fn map_buffer_on_submit(
@@ -622,12 +539,18 @@ impl Dx12CommandEncoder {
                 .view
                 .rtv()
                 .ok_or_else(|| Dx12Error::InvalidArgument("color attachment lacks RTV".into()))?;
-            rtv_handles.push((rtv, ca.ops.load));
+            let load = self.resolve_color_attachment_lazy_init(ca.view, ca.ops);
+            rtv_handles.push((rtv, load));
             if vp_w == 0 {
                 vp_w = (ca.view.texture.size.width >> ca.view.base_mip).max(1);
                 vp_h = (ca.view.texture.size.height >> ca.view.base_mip).max(1);
             }
             if let Some(res_target) = ca.resolve_target {
+                self.ensure_subresource_initialized(
+                    &res_target.texture,
+                    res_target.base_mip,
+                    res_target.base_layer,
+                )?;
                 self.retained.views.push(res_target.clone());
                 self.retained.textures.push(res_target.texture.clone());
                 resolves.push((
@@ -652,7 +575,9 @@ impl Dx12CommandEncoder {
                 vp_w = (ds.view.texture.size.width >> ds.view.base_mip).max(1);
                 vp_h = (ds.view.texture.size.height >> ds.view.base_mip).max(1);
             }
-            Some((dsv, ds.depth_ops, ds.stencil_ops))
+            let (depth_ops, stencil_ops) =
+                self.resolve_depth_stencil_lazy_init(ds.view, ds.depth_ops, ds.stencil_ops);
+            Some((dsv, depth_ops, stencil_ops))
         } else {
             None
         };
@@ -745,6 +670,8 @@ impl Dx12CommandEncoder {
             core::mem::take(&mut self.local_tex_states).into_values().collect();
         let initial_buf_states: Vec<RecordedBufferState> =
             core::mem::take(&mut self.local_buf_states).into_values().collect();
+        let pending_lazy_init: Vec<PendingLazyInit> =
+            core::mem::take(&mut self.local_lazy_init).into_values().collect();
 
         if self.list.is_none() {
             // Return unused allocator to the pool immediately!
@@ -759,6 +686,7 @@ impl Dx12CommandEncoder {
                 drain_marker: None,
                 initial_tex_states,
                 initial_buf_states,
+                pending_lazy_init,
                 retained: core::mem::take(&mut self.retained),
                 pending_maps: core::mem::take(&mut self.pending_maps),
                 pending_work_done: core::mem::take(&mut self.pending_work_done),
@@ -778,6 +706,7 @@ impl Dx12CommandEncoder {
             drain_marker,
             initial_tex_states,
             initial_buf_states,
+            pending_lazy_init,
             retained: core::mem::take(&mut self.retained),
             pending_maps: core::mem::take(&mut self.pending_maps),
             pending_work_done: core::mem::take(&mut self.pending_work_done),

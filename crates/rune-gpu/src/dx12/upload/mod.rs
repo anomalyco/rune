@@ -2,7 +2,7 @@
 //! - Persistently mapped committed `UPLOAD` / `READBACK` buffers (mapped once at creation)
 //! - 4 MiB persistently mapped `UploadRing` slabs pinned by RAII `UploadSlice` leases
 //! - Legacy-Intel-safe 4 MiB linear first-fit coalescing placed `DEFAULT` heaps
-//!   (`D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`) with committed fallback on legacy Intel UMA
+//!   with committed fallback on legacy Intel UMA
 
 #![allow(unsafe_code)]
 
@@ -45,12 +45,11 @@ pub(crate) enum HeapClass {
 
 impl HeapClass {
     fn heap_flags(self) -> D3D12_HEAP_FLAGS {
-        let base = match self {
+        match self {
             Self::Buffers => D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
             Self::NonRtDsTextures => D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
             Self::RtDsTextures => D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
-        };
-        base | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        }
     }
 }
 
@@ -70,7 +69,7 @@ impl PlacedBlock {
             Flags: class.heap_flags(),
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: valid 4 MiB `DEFAULT` heap descriptor with `CREATE_NOT_ZEROED`.
+        // SAFETY: valid 4 MiB `DEFAULT` heap descriptor.
         unsafe { device.CreateHeap(&desc, &mut heap) }
             .map_err(|e| Dx12Error::from_win("CreateHeap(DEFAULT 4MiB)", &e))?;
         let heap = heap.ok_or_else(|| Dx12Error::OutOfMemory("CreateHeap returned null".into()))?;
@@ -268,7 +267,7 @@ impl Dx12MemoryAllocator {
         unsafe {
             device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                D3D12_HEAP_FLAG_NONE,
                 desc,
                 initial_state,
                 clear_ptr,

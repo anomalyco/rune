@@ -12,6 +12,7 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
+use crate::dx12::command::{build_dsv_desc, build_rtv_desc};
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, SamplerDescKey};
 use crate::dx12::readback::{ActiveMapLeases, BufferMapState};
 use crate::dx12::sync::Dx12SyncState;
@@ -19,6 +20,7 @@ use crate::dx12::{
     Dx12Error, borrow_interface_temporarily, map_texture_format, map_texture_format_srv,
     map_texture_format_typeless, set_debug_name,
 };
+use crate::lazy_init::LazyInit;
 use crate::types;
 
 struct Dx12BufferInner {
@@ -266,6 +268,7 @@ pub struct Dx12Texture {
     pub usage: types::TextureUsages,
     pub plane_slice: u32,
     pub(crate) subresource_states: Arc<Mutex<Vec<D3D12_RESOURCE_STATES>>>,
+    pub(crate) lazy_init: Option<Arc<LazyInit>>,
     pub(crate) copy_subrects: Arc<Mutex<Vec<[u32; 4]>>>,
     pub(crate) device: ID3D12Device,
     pub(crate) heaps: Arc<DescriptorHeaps>,
@@ -341,6 +344,8 @@ impl Dx12Texture {
         )?;
         set_debug_name(&resource, desc.label);
         let sub_count = (mips as usize) * (array_layers as usize);
+        let lazy_init = (class == HeapClass::RtDsTextures)
+            .then(|| Arc::new(LazyInit::new(mips, array_layers)));
         Ok(Self {
             resource,
             size: desc.size,
@@ -352,6 +357,7 @@ impl Dx12Texture {
             usage: desc.usage,
             plane_slice: 0,
             subresource_states: Arc::new(Mutex::new(vec![D3D12_RESOURCE_STATE_COMMON; sub_count])),
+            lazy_init,
             copy_subrects: Arc::new(Mutex::new(Vec::new())),
             device: device.clone(),
             heaps: Arc::clone(heaps),
@@ -397,6 +403,7 @@ impl Dx12Texture {
             usage: desc.usage,
             plane_slice,
             subresource_states: Arc::new(Mutex::new(vec![initial_state; sub_count])),
+            lazy_init: None,
             copy_subrects: Arc::new(Mutex::new(Vec::new())),
             device,
             heaps,
@@ -540,24 +547,7 @@ impl Dx12Texture {
 
         let rtv = if !is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.rtv.alloc(&self.device)?;
-            let mut rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
-                Format: map_texture_format(format),
-                ..Default::default()
-            };
-            if self.sample_count > 1 {
-                rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
-            } else if view_dim == types::TextureViewDimension::D2Array {
-                rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-                rtv_desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV {
-                    MipSlice: base_mip,
-                    FirstArraySlice: base_layer,
-                    ArraySize: layer_count,
-                    PlaneSlice: 0,
-                };
-            } else {
-                rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-                rtv_desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: base_mip, PlaneSlice: 0 };
-            }
+            let rtv_desc = build_rtv_desc(self, format, view_dim, base_mip, base_layer, layer_count);
             // SAFETY: `self.resource` and `h.raw` are valid for creating an RTV.
             unsafe { self.device.CreateRenderTargetView(&self.resource, Some(&rtv_desc), h.raw) };
             Some(h)
@@ -567,17 +557,7 @@ impl Dx12Texture {
 
         let dsv = if is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.dsv.alloc(&self.device)?;
-            let mut dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
-                Format: map_texture_format(format),
-                Flags: D3D12_DSV_FLAG_NONE,
-                ..Default::default()
-            };
-            if self.sample_count > 1 {
-                dsv_desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
-            } else {
-                dsv_desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-                dsv_desc.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: base_mip };
-            }
+            let dsv_desc = build_dsv_desc(self, format, view_dim, base_mip, base_layer, layer_count);
             // SAFETY: `self.resource` and `h.raw` are valid for creating a DSV.
             unsafe { self.device.CreateDepthStencilView(&self.resource, Some(&dsv_desc), h.raw) };
             Some(h)
@@ -683,14 +663,48 @@ impl Dx12Texture {
             mip_count,
             base_layer,
             layer_count,
-            inner: Arc::new(Dx12TextureViewInner {
-                rtv,
-                dsv,
-                srv,
-                uav,
-                heaps: Arc::clone(&self.heaps),
-            }),
+            inner: Arc::new(Dx12TextureViewInner { rtv, dsv, srv, uav, heaps: Arc::clone(&self.heaps) }),
         })
+    }
+
+    /// Allocates a single RTV- or DSV-only view for clearing `(mip, layer)` without consuming SRV/UAV slots.
+    pub(crate) fn create_clear_view(&self, mip: u32, layer: u32) -> Result<Option<Dx12TextureView>, Dx12Error> {
+        if !self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
+            return Ok(None);
+        }
+        let is_depth = self.format.has_depth_aspect() || self.format.has_stencil_aspect();
+        if is_depth && self.dimension == types::TextureDimension::D3 {
+            return Ok(None);
+        }
+        let view_dim = if self.dimension == types::TextureDimension::D3 {
+            types::TextureViewDimension::D3
+        } else if self.array_layer_count > 1 || layer > 0 {
+            types::TextureViewDimension::D2Array
+        } else {
+            types::TextureViewDimension::D2
+        };
+        let (rtv, dsv) = if is_depth {
+            let h = self.heaps.dsv.alloc(&self.device)?;
+            let d = build_dsv_desc(self, self.format, view_dim, mip, layer, 1);
+            // SAFETY: `self.resource` and `h.raw` are valid for creating a DSV.
+            unsafe { self.device.CreateDepthStencilView(&self.resource, Some(&d), h.raw) };
+            (None, Some(h))
+        } else {
+            let h = self.heaps.rtv.alloc(&self.device)?;
+            let d = build_rtv_desc(self, self.format, view_dim, mip, layer, 1);
+            // SAFETY: `self.resource` and `h.raw` are valid for creating an RTV.
+            unsafe { self.device.CreateRenderTargetView(&self.resource, Some(&d), h.raw) };
+            (Some(h), None)
+        };
+        Ok(Some(Dx12TextureView {
+            texture: self.clone(),
+            format: self.format,
+            base_mip: mip,
+            mip_count: 1,
+            base_layer: layer,
+            layer_count: 1,
+            inner: Arc::new(Dx12TextureViewInner { rtv, dsv, srv: None, uav: None, heaps: Arc::clone(&self.heaps) }),
+        }))
     }
 }
 

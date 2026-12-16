@@ -76,6 +76,9 @@ impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_>
             self.encoder.queue_buffer_transition(buf, *state);
         }
         for (tv, state) in group.views_to_bind.iter() {
+            if let Err(err) = self.encoder.ensure_view_initialized(tv) {
+                self.encoder.device.error_hub.report_validation(err.to_string());
+            }
             self.encoder.queue_texture_view(tv, *state);
         }
     }
@@ -174,6 +177,9 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
             }
         }
         for (tv, state) in group.views_to_bind.iter() {
+            if let Err(err) = self.encoder.ensure_view_initialized(tv) {
+                self.encoder.device.error_hub.report_validation(err.to_string());
+            }
             self.encoder.queue_texture_view(tv, *state);
             if *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                 && !self.uav_resources.contains(&tv.texture.resource)

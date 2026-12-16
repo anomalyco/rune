@@ -447,6 +447,7 @@ impl Dx12SyncState {
             drain_marker,
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
+            pending_lazy_init: Vec::new(),
             retained,
             pending_maps: Vec::new(),
             pending_work_done: Vec::new(),
@@ -686,6 +687,14 @@ impl Dx12Queue {
                 let high = used_lists.saturating_mul(4).max(TEMP_LISTS_RETAIN_CAPACITY);
                 if cap > high {
                     lists_guard.shrink_to(used_lists.saturating_mul(2).max(TEMP_LISTS_RETAIN_CAPACITY));
+                }
+            }
+
+            for cb in &mut submitted_buffers {
+                if cb.list.is_some() {
+                    for pending in cb.pending_lazy_init.drain(..) {
+                        pending.commit();
+                    }
                 }
             }
 

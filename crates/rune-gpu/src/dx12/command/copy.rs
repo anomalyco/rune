@@ -142,6 +142,7 @@ impl Dx12CommandEncoder {
         self.retained.buffers.push(dst.clone());
 
         if src.dimension == types::TextureDimension::D3 {
+            self.ensure_subresource_initialized(src, mip_level, 0)?;
             let sub = src.calc_subresource(mip_level, 0);
             self.queue_texture_subresource(src, sub, D3D12_RESOURCE_STATE_COPY_SOURCE);
             let list = self.ensure_list()?;
@@ -180,6 +181,9 @@ impl Dx12CommandEncoder {
             unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box)) };
             self.stats.commands += 1;
         } else {
+            for layer_idx in 0..size.depth_or_array_layers {
+                self.ensure_subresource_initialized(src, mip_level, origin.z + layer_idx)?;
+            }
             for layer_idx in 0..size.depth_or_array_layers {
                 let sub = src.calc_subresource(mip_level, origin.z + layer_idx);
                 self.queue_texture_subresource(src, sub, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -242,6 +246,7 @@ impl Dx12CommandEncoder {
         self.retained.textures.push(dst.clone());
 
         if dst.dimension == types::TextureDimension::D3 {
+            self.ensure_subresource_initialized(dst, mip_level, 0)?;
             let sub = dst.calc_subresource(mip_level, 0);
             self.queue_texture_subresource(dst, sub, D3D12_RESOURCE_STATE_COPY_DEST);
             let list = self.ensure_list()?;
@@ -272,6 +277,9 @@ impl Dx12CommandEncoder {
             unsafe { list.CopyTextureRegion(&dst_loc, origin.x, origin.y, origin.z, &src_loc, None) };
             self.stats.commands += 1;
         } else {
+            for layer_idx in 0..size.depth_or_array_layers {
+                self.ensure_subresource_initialized(dst, mip_level, origin.z + layer_idx)?;
+            }
             for layer_idx in 0..size.depth_or_array_layers {
                 let sub = dst.calc_subresource(mip_level, origin.z + layer_idx);
                 self.queue_texture_subresource(dst, sub, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -322,6 +330,10 @@ impl Dx12CommandEncoder {
         size: types::Extent3d,
     ) -> Result<(), Dx12Error> {
         let subrects = dst.take_copy_subrects();
+        let src_layer = if src.dimension == types::TextureDimension::D3 { 0 } else { src_origin.z };
+        let dst_layer = if dst.dimension == types::TextureDimension::D3 { 0 } else { dst_origin.z };
+        self.ensure_subresource_initialized(src, src_mip, src_layer)?;
+        self.ensure_subresource_initialized(dst, dst_mip, dst_layer)?;
         let src_sub = src.calc_subresource(src_mip, src_origin.z);
         let dst_sub = dst.calc_subresource(dst_mip, dst_origin.z);
         self.queue_texture_subresource(src, src_sub, D3D12_RESOURCE_STATE_COPY_SOURCE);
