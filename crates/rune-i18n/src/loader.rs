@@ -3,8 +3,8 @@
 //! [`LocaleLoader`] ensures every missing locale in the target's BCP 47 fallback chain is fetched
 //! and validated into the [`Catalog`] before flipping [`I18n::set_locale`], so the UI never
 //! flashes a half-switched language. On browser `wasm32-unknown-unknown`, blobs are fetched via
-//! `globalThis.fetch` (with `AbortController` cancellation) and `js_sys::Promise::then2` callbacks
-//! (zero extra crates); native apps and tests can plug in a custom [`LocaleFetcher`].
+//! `globalThis.fetch` (with `AbortController` cancellation) and a single shared promise-dispatch
+//! closure (zero extra crates); native apps and tests can plug in a custom [`LocaleFetcher`].
 
 #![forbid(unsafe_code)]
 
@@ -352,30 +352,40 @@ fn join_url(base: &str, rel: &str) -> String {
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web_fetch {
     use std::cell::{Cell, RefCell};
-    use std::collections::VecDeque;
-    use std::panic::AssertUnwindSafe;
+    use std::collections::{HashMap, VecDeque};
     use std::rc::Rc;
 
     use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
     use rune_core::lazy::LazyCompleter;
     use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::prelude::wasm_bindgen;
     use wasm_bindgen::{JsCast, JsValue};
 
     use super::LocaleFetchTarget;
     use crate::catalog::Catalog;
 
-    type SharedCompleter = Rc<RefCell<Option<LazyCompleter<usize, String>>>>;
-    type ClosurePair = (Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>);
-
-    struct PendingPromise {
-        id: u64,
-        cancel_id: u64,
-        _pair: ClosurePair,
+    #[wasm_bindgen(
+        inline_js = "export function await_promise(p, token, dispatch) { p.then(v => dispatch(token, true, v), e => dispatch(token, false, e)); }"
+    )]
+    extern "C" {
+        fn await_promise(p: &Promise, token: u32, dispatch: &Function);
     }
 
+    type SharedCompleter = Rc<RefCell<Option<LazyCompleter<usize, String>>>>;
+    type Handler = Box<dyn FnOnce(Result<JsValue, JsValue>)>;
+
     thread_local! {
-        static NEXT_PROMISE_ID: Cell<u64> = const { Cell::new(1) };
-        static PENDING_PROMISES: RefCell<Vec<PendingPromise>> = const { RefCell::new(Vec::new()) };
+        static NEXT_TOKEN: Cell<u32> = const { Cell::new(1) };
+        static PENDING_HANDLERS: RefCell<HashMap<u32, (u64, Handler)>> =
+            RefCell::new(HashMap::new());
+        static DISPATCH: Closure<dyn FnMut(u32, bool, JsValue)> = Closure::new(
+            |token: u32, ok: bool, val: JsValue| {
+                let entry = PENDING_HANDLERS.with_borrow_mut(|map| map.remove(&token));
+                if let Some((_, handler)) = entry {
+                    handler(if ok { Ok(val) } else { Err(val) });
+                }
+            },
+        );
         static ACTIVE_CONTROLLERS: RefCell<Vec<(u64, JsValue)>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -394,21 +404,20 @@ mod web_fetch {
         fetch_next(catalog, target, VecDeque::from(requests), shared, cancel_id, signal);
     }
 
-    /// Cancels an in-flight browser fetch attempt: aborts its `AbortController` (if present) and
-    /// immediately removes and drops every pending promise callback registered under `cancel_id`
-    /// so never-settling promises cannot retain closures after superseding, timeout, or drop.
+    /// Cancels an in-flight browser fetch attempt: immediately removes and drops every pending
+    /// Rust handler tagged with `cancel_id` (freeing per-attempt state even for never-settling
+    /// promises) and aborts the attempt's `AbortController`. When the aborted promise's rejection
+    /// microtask later calls the single shared `DISPATCH` closure, the missing token is a silent
+    /// no-op with zero wasm-bindgen dropped-closure exceptions.
     pub(super) fn cancel_pending_attempt(cancel_id: u64) {
-        let dropped: Vec<PendingPromise> = PENDING_PROMISES.with_borrow_mut(|list| {
-            let mut removed = Vec::new();
-            let mut i = 0;
-            while i < list.len() {
-                if list[i].cancel_id == cancel_id {
-                    removed.push(list.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            removed
+        let dropped: Vec<Handler> = PENDING_HANDLERS.with_borrow_mut(|map| {
+            let keys: Vec<u32> = map
+                .iter()
+                .filter_map(|(&k, &(cid, _))| (cid == cancel_id).then_some(k))
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| map.remove(&k).map(|(_, h)| h))
+                .collect()
         });
         drop(dropped);
 
@@ -668,52 +677,39 @@ mod web_fetch {
             .map_err(|_| format!("Response.{method_name}({url}) did not return a Promise"))
     }
 
-    fn take_pending_promise(id: u64) -> Option<PendingPromise> {
-        PENDING_PROMISES.with_borrow_mut(|list| {
-            list.iter()
-                .position(|entry| entry.id == id)
-                .map(|idx| list.swap_remove(idx))
+    fn allocate_token(map: &HashMap<u32, (u64, Handler)>) -> u32 {
+        NEXT_TOKEN.with(|cell| {
+            let mut token = cell.get();
+            while token == 0 || map.contains_key(&token) {
+                token = token.wrapping_add(1);
+            }
+            cell.set(token.wrapping_add(1));
+            token
         })
     }
 
-    /// Attaches one-shot resolve/reject callbacks to `promise` via `Promise::then2` backed by a
-    /// thread-local table tagged with `cancel_id`: zero `Rc` cycles, zero `inline_js`/`new
-    /// Function`, immediate cleanup on settlement, and deterministic cleanup on
-    /// [`cancel_pending_attempt`] (superseding `switch_to`, timeout/failure, or `Drop`).
+    /// Registers a one-shot handler under `cancel_id` and routes `promise` settlement through the
+    /// single thread-local `DISPATCH` closure: `O(1)` closure memory forever, zero per-promise
+    /// `Closure` leaks, zero `Rc` cycles, and silent no-op settlement after cancellation.
     fn settle_promise(
         promise: &Promise,
         cancel_id: u64,
         on_ok: impl FnOnce(JsValue) + 'static,
         on_err: impl FnOnce(JsValue) + 'static,
     ) {
-        let id = NEXT_PROMISE_ID.with(|c| {
-            let cur = c.get();
-            c.set(cur.wrapping_add(1));
-            cur
+        let handler: Handler = Box::new(move |res| match res {
+            Ok(val) => on_ok(val),
+            Err(err) => on_err(err),
         });
-        let mut on_ok = AssertUnwindSafe(Some(on_ok));
-        let resolve = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-            let held = take_pending_promise(id);
-            if let Some(f) = on_ok.0.take() {
-                f(val);
+        let token = PENDING_HANDLERS.with_borrow_mut(|map| {
+            let token = allocate_token(map);
+            map.insert(token, (cancel_id, handler));
+            token
+        });
+        DISPATCH.with(|closure| {
+            if let Some(func) = closure.as_ref().dyn_ref::<Function>() {
+                await_promise(promise, token, func);
             }
-            drop(held);
-        });
-        let mut on_err = AssertUnwindSafe(Some(on_err));
-        let reject = Closure::<dyn FnMut(JsValue)>::new(move |err: JsValue| {
-            let held = take_pending_promise(id);
-            if let Some(f) = on_err.0.take() {
-                f(err);
-            }
-            drop(held);
-        });
-        drop(promise.then2(&resolve, &reject));
-        PENDING_PROMISES.with_borrow_mut(|list| {
-            list.push(PendingPromise {
-                id,
-                cancel_id,
-                _pair: (resolve, reject),
-            });
         });
     }
 }
