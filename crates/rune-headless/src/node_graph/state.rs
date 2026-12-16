@@ -10,12 +10,16 @@ use super::geometry::{lookup_endpoint, snap_point_xy};
 use super::groups::refit_groups_in_place;
 use super::look::{EdgeStroke, HitSpace, NodeGraphLook, PortShape, PortStyle};
 use super::machine::NodeGraphPhase;
+use super::markers::EdgeMarkers;
+use super::routing::EdgeRouting;
 use super::types::{
     ConnectionError, ConnectionRequest, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_PORT_SNAP_RADIUS,
     EdgeRouter, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GridStyle, GroupLayout,
     NodeGraphChange, NodeMove, PortEndpoint, PortSide, sanitize_point,
 };
-use super::validation::{ConnectionRules, has_cycle, validate_connection, would_create_cycle};
+use super::validation::{
+    ConnectionRules, has_cycle, validate_connection_with_self_loops, would_create_cycle,
+};
 use crate::zoom_pan::{WheelMode, ZoomPan};
 
 /// Application-owned state for an interactive [`NodeGraph`](super::NodeGraph).
@@ -29,6 +33,8 @@ pub struct NodeGraphState {
     pub(super) edges: Vec<GraphEdge>,
     pub(super) group_layouts: BTreeMap<GraphNodeId, GroupLayout>,
     pub(super) edge_strokes: BTreeMap<GraphEdgeId, EdgeStroke>,
+    pub(super) default_edge_markers: EdgeMarkers,
+    pub(super) edge_markers: BTreeMap<GraphEdgeId, EdgeMarkers>,
     pub(super) port_styles: BTreeMap<PortEndpoint, PortStyle>,
     pub(super) selected_nodes: BTreeSet<GraphNodeId>,
     pub(super) selected_edges: BTreeSet<GraphEdgeId>,
@@ -37,6 +43,8 @@ pub struct NodeGraphState {
     pub(super) phase: NodeGraphPhase,
     pub(super) snap_grid: Option<[f32; 2]>,
     pub(super) rules: ConnectionRules,
+    pub(super) allow_self_loops: bool,
+    pub(super) edge_routing: EdgeRouting,
     pub(super) edge_hit_tolerance: f32,
     pub(super) edge_hit_tolerance_space: HitSpace,
     pub(super) port_snap_radius: f32,
@@ -65,6 +73,8 @@ impl std::fmt::Debug for NodeGraphState {
             .field("edges", &self.edges.len())
             .field("groups", &self.group_layouts.len())
             .field("edge_strokes", &self.edge_strokes.len())
+            .field("default_edge_markers", &self.default_edge_markers)
+            .field("edge_markers", &self.edge_markers.len())
             .field("port_styles", &self.port_styles.len())
             .field("selected_nodes", &self.selected_nodes)
             .field("selected_edges", &self.selected_edges)
@@ -73,6 +83,8 @@ impl std::fmt::Debug for NodeGraphState {
             .field("phase", &self.phase)
             .field("snap_grid", &self.snap_grid)
             .field("rules", &self.rules)
+            .field("allow_self_loops", &self.allow_self_loops)
+            .field("edge_routing", &self.edge_routing)
             .field("has_edge_router", &self.edge_router.is_some())
             .finish()
     }
@@ -87,6 +99,8 @@ impl NodeGraphState {
             edges: Vec::new(),
             group_layouts: BTreeMap::new(),
             edge_strokes: BTreeMap::new(),
+            default_edge_markers: EdgeMarkers::none(),
+            edge_markers: BTreeMap::new(),
             port_styles: BTreeMap::new(),
             selected_nodes: BTreeSet::new(),
             selected_edges: BTreeSet::new(),
@@ -95,6 +109,8 @@ impl NodeGraphState {
             phase: NodeGraphPhase::Idle,
             snap_grid: None,
             rules: ConnectionRules::default(),
+            allow_self_loops: false,
+            edge_routing: EdgeRouting::standard(),
             edge_hit_tolerance: DEFAULT_EDGE_HIT_TOLERANCE,
             edge_hit_tolerance_space: HitSpace::World,
             port_snap_radius: DEFAULT_PORT_SNAP_RADIUS,
@@ -209,6 +225,47 @@ impl NodeGraphState {
         self.rules.allow_parallel_edges = allow;
     }
 
+    /// Builder-style parallel edge policy configuration.
+    pub fn with_allow_parallel_edges(mut self, allow: bool) -> Self {
+        self.rules.allow_parallel_edges = allow;
+        self
+    }
+
+    /// Whether same-node self-loop connections are allowed independently of `allow_cycles`.
+    pub fn allow_self_loops(&self) -> bool {
+        self.allow_self_loops
+    }
+
+    /// Sets whether same-node self-loop connections are allowed independently of `allow_cycles`.
+    pub fn set_allow_self_loops(&mut self, allow: bool) {
+        self.allow_self_loops = allow;
+    }
+
+    /// Builder-style self-loop admission configuration.
+    pub fn with_allow_self_loops(mut self, allow: bool) -> Self {
+        self.allow_self_loops = allow;
+        self
+    }
+
+    /// Current built-in multigraph edge routing policy (default [`EdgeRouting::standard`]).
+    pub fn edge_routing(&self) -> EdgeRouting {
+        self.edge_routing
+    }
+
+    /// Sets the built-in edge routing policy and refreshes live edge geometry.
+    pub fn set_edge_routing(&mut self, routing: EdgeRouting) {
+        if self.edge_routing != routing {
+            self.edge_routing = routing;
+            self.sync_edges_shape();
+        }
+    }
+
+    /// Builder-style edge routing policy configuration.
+    pub fn with_edge_routing(mut self, routing: EdgeRouting) -> Self {
+        self.set_edge_routing(routing);
+        self
+    }
+
     /// Current connection validation rules.
     pub fn connection_rules(&self) -> ConnectionRules {
         self.rules
@@ -310,9 +367,59 @@ impl NodeGraphState {
         self.edge_strokes.get(id)
     }
 
+    /// Default directional [`EdgeMarkers`] painted on edges without a per-edge override.
+    pub fn default_edge_markers(&self) -> EdgeMarkers {
+        self.default_edge_markers
+    }
+
+    /// Sets the default directional [`EdgeMarkers`] for edges without a per-edge override and
+    /// refreshes live edge geometry.
+    pub fn set_default_edge_markers(&mut self, markers: EdgeMarkers) {
+        if self.default_edge_markers != markers {
+            self.default_edge_markers = markers;
+            self.sync_edges_shape();
+        }
+    }
+
+    /// Builder-style default directional edge marker configuration.
+    pub fn with_default_edge_markers(mut self, markers: EdgeMarkers) -> Self {
+        self.set_default_edge_markers(markers);
+        self
+    }
+
+    /// Attaches or replaces a per-edge [`EdgeMarkers`] override for `id` and refreshes live edge
+    /// geometry. Passing [`EdgeMarkers::none`] suppresses [`Self::default_edge_markers`] for `id`.
+    pub fn set_edge_markers(&mut self, id: impl Into<GraphEdgeId>, markers: EdgeMarkers) {
+        self.edge_markers.insert(id.into(), markers);
+        self.sync_edges_shape();
+    }
+
+    /// Removes any per-edge [`EdgeMarkers`] override for `id`, returning it if one was set.
+    pub fn clear_edge_markers(&mut self, id: &GraphEdgeId) -> Option<EdgeMarkers> {
+        let removed = self.edge_markers.remove(id);
+        if removed.is_some() {
+            self.sync_edges_shape();
+        }
+        removed
+    }
+
+    /// Returns the explicit per-edge [`EdgeMarkers`] override for `id`, if any.
+    pub fn edge_markers(&self, id: &GraphEdgeId) -> Option<EdgeMarkers> {
+        self.edge_markers.get(id).copied()
+    }
+
+    /// Returns the effective [`EdgeMarkers`] for `id` (per-edge override, or
+    /// [`Self::default_edge_markers`]).
+    pub fn resolved_edge_markers(&self, id: &GraphEdgeId) -> EdgeMarkers {
+        self.edge_markers.get(id).copied().unwrap_or(self.default_edge_markers)
+    }
+
     /// Attaches or replaces a per-port [`PortStyle`] override for `endpoint`.
     pub fn set_port_style(&mut self, endpoint: PortEndpoint, style: PortStyle) {
         self.port_styles.insert(endpoint, style);
+        if !self.default_edge_markers.is_empty() || !self.edge_markers.is_empty() {
+            self.sync_edges_shape();
+        }
     }
 
     /// Sets the built-in [`PortShape`] for `endpoint`, preserving any existing radius or hit-size
@@ -326,7 +433,13 @@ impl NodeGraphState {
 
     /// Removes any per-port [`PortStyle`] override for `endpoint`, returning it if one was set.
     pub fn clear_port_style(&mut self, endpoint: &PortEndpoint) -> Option<PortStyle> {
-        self.port_styles.remove(endpoint)
+        let removed = self.port_styles.remove(endpoint);
+        if removed.is_some()
+            && (!self.default_edge_markers.is_empty() || !self.edge_markers.is_empty())
+        {
+            self.sync_edges_shape();
+        }
+        removed
     }
 
     /// Returns the per-port [`PortStyle`] override for `endpoint`, if any.
@@ -438,6 +551,7 @@ impl NodeGraphState {
             if incident {
                 removed_edges.push(e.id.clone());
                 self.edge_strokes.remove(&e.id);
+                self.edge_markers.remove(&e.id);
                 self.selected_edges.remove(&e.id);
                 if self.hovered_edge.as_ref() == Some(&e.id) {
                     self.hovered_edge = None;
@@ -489,13 +603,28 @@ impl NodeGraphState {
         self.add_edge(edge);
     }
 
-    /// Checks whether connecting `a` and `b` is valid under this graph's [`ConnectionRules`].
+    /// Inserts `edge` with an associated [`EdgeMarkers`] override, replacing any existing edge with
+    /// the same ID.
+    pub fn add_edge_with_markers(&mut self, edge: GraphEdge, markers: EdgeMarkers) {
+        self.edge_markers.insert(edge.id.clone(), markers);
+        self.add_edge(edge);
+    }
+
+    /// Checks whether connecting `a` and `b` is valid under this graph's [`ConnectionRules`] and
+    /// [`Self::allow_self_loops`] setting.
     pub fn validate_connection(
         &self,
         a: &PortEndpoint,
         b: &PortEndpoint,
     ) -> Result<ConnectionRequest, ConnectionError> {
-        validate_connection(&self.nodes, &self.edges, a, b, self.rules)
+        validate_connection_with_self_loops(
+            &self.nodes,
+            &self.edges,
+            a,
+            b,
+            self.rules,
+            self.allow_self_loops,
+        )
     }
 
     /// Returns `true` if adding a directed edge `from -> to` would introduce a directed cycle.
@@ -530,6 +659,7 @@ impl NodeGraphState {
         let idx = self.edges.iter().position(|e| &e.id == id)?;
         let removed = self.edges.remove(idx);
         self.edge_strokes.remove(id);
+        self.edge_markers.remove(id);
         self.selected_edges.remove(id);
         if self.hovered_edge.as_ref() == Some(id) {
             self.hovered_edge = None;

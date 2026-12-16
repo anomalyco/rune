@@ -447,3 +447,107 @@ fn kit_node_graph_forwards_activate_follow_focus_arrow_keys_and_focusable_edges(
     rt.frame(1.0 / 60.0);
     assert!(rt.state.graph.edges().is_empty());
 }
+
+#[test]
+fn kit_reexports_and_struct_literal_locks() {
+    assert_eq!(TypeId::of::<crate::EdgeMarker>(), TypeId::of::<rune_headless::EdgeMarker>());
+    assert_eq!(
+        TypeId::of::<crate::EdgeMarker>(),
+        TypeId::of::<rune_headless::node_graph::EdgeMarker>()
+    );
+    assert_eq!(
+        TypeId::of::<crate::EdgeMarkerKind>(),
+        TypeId::of::<rune_headless::EdgeMarkerKind>()
+    );
+    assert_eq!(TypeId::of::<crate::EdgeMarkers>(), TypeId::of::<rune_headless::EdgeMarkers>());
+    assert_eq!(TypeId::of::<crate::EdgeRouting>(), TypeId::of::<rune_headless::EdgeRouting>());
+    assert_eq!(
+        crate::DEFAULT_EDGE_MARKER_SIZE.to_bits(),
+        rune_headless::DEFAULT_EDGE_MARKER_SIZE.to_bits()
+    );
+    assert_eq!(
+        crate::DEFAULT_PARALLEL_EDGE_SPACING.to_bits(),
+        rune_headless::DEFAULT_PARALLEL_EDGE_SPACING.to_bits()
+    );
+    assert_eq!(
+        crate::DEFAULT_SELF_LOOP_RADIUS.to_bits(),
+        rune_headless::DEFAULT_SELF_LOOP_RADIUS.to_bits()
+    );
+
+    // Exhaustive struct literals guarantee no fields were added to GraphEdge, ConnectionRules, or NodeGraphLook.
+    let rules = ConnectionRules { allow_cycles: false, allow_parallel_edges: false };
+    let edge = GraphEdge {
+        id: "mg-e".into(),
+        from: PortEndpoint::new("n", "out"),
+        to: PortEndpoint::new("n", "in"),
+        style: EdgeStyle::Bezier,
+        label: None,
+        tone: PortTone::Accent,
+        color: None,
+        selectable: true,
+    };
+    let base = NodeGraphLook::light();
+    let look = NodeGraphLook {
+        pane_fill: base.pane_fill,
+        grid: base.grid,
+        edge: base.edge,
+        edge_hover: base.edge_hover,
+        edge_selected: base.edge_selected,
+        accent: base.accent,
+        success: base.success,
+        warning: base.warning,
+        danger: base.danger,
+        info: base.info,
+        port_neutral: base.port_neutral,
+        port_ring: base.port_ring,
+        port_active_ring: base.port_active_ring,
+        marquee_fill: base.marquee_fill,
+        marquee_border: base.marquee_border,
+        focus_ring: base.focus_ring,
+        focus_ring_width: base.focus_ring_width,
+        edge_width: base.edge_width,
+        edge_hover_extra: base.edge_hover_extra,
+        edge_selected_extra: base.edge_selected_extra,
+        port_radius: base.port_radius,
+        port_hit_size: base.port_hit_size,
+    };
+    assert_eq!(look, base);
+    assert_eq!(edge.from.node, edge.to.node);
+
+    let mut graph = NodeGraphState::new()
+        .with_allow_self_loops(true)
+        .with_allow_parallel_edges(true)
+        .with_edge_routing(EdgeRouting::multigraph())
+        .with_default_edge_markers(EdgeMarkers::directed());
+    graph.add_node(
+        GraphNode::new("n", "Node", [0.0, 0.0])
+            .size(160.0, 80.0)
+            .port(PortSpec::output("out", "Out"))
+            .port(PortSpec::input("in", "In")),
+    );
+    assert!(
+        crate::validate_connection_with_self_loops(
+            graph.nodes(),
+            graph.edges(),
+            &edge.from,
+            &edge.to,
+            rules,
+            true,
+        )
+        .is_ok()
+    );
+    assert!(
+        crate::node_graph::validate_connection_with_self_loops(
+            graph.nodes(),
+            graph.edges(),
+            &edge.from,
+            &edge.to,
+            rules,
+            true,
+        )
+        .is_ok()
+    );
+    assert!(graph.connect(edge.from, edge.to).is_ok());
+    assert!(graph.edge_routing().is_multigraph());
+    assert!(!graph.default_edge_markers().is_empty());
+}

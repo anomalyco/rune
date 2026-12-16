@@ -3,11 +3,15 @@
 use rune::{Color, LineCap, LineJoin, Live, LiveShape, Path, Shape, StrokeStyle};
 
 use super::geometry::{
-    edge_bounds, extract_path_subpaths, lookup_endpoint, normalize_rect, opposite_side,
+    edge_bounds, edge_path, extract_path_subpaths, lookup_endpoint, normalize_rect, opposite_side,
     projected_edge_path, rects_intersect,
 };
 use super::look::{EdgeStroke, NodeGraphLook};
 use super::machine::NodeGraphPhase;
+use super::markers::{
+    EdgeMarkers, paint_marker_core, paint_marker_halo, resolve_edge_markers, trim_open_polyline,
+};
+use super::routing::compute_edge_slots;
 use super::state::NodeGraphState;
 use super::types::{EdgeStyle, GraphEdge, GridStyle, PortSide};
 
@@ -129,10 +133,13 @@ fn adaptive_grid_step(spacing: f32, scale: f32, min_screen_px: f32) -> f32 {
     step
 }
 
-/// Resolved endpoint anchors (and optional custom world-space path) for rendering an edge.
+/// Resolved endpoint anchors (and optional routed world-space path) for rendering an edge.
 pub(crate) struct ResolvedEdge<'a> {
     pub edge: &'a GraphEdge,
     pub stroke: Option<&'a EdgeStroke>,
+    pub markers: EdgeMarkers,
+    pub from_port_radius: f32,
+    pub to_port_radius: f32,
     pub from_world: [f32; 2],
     pub from_side: PortSide,
     pub to_world: [f32; 2],
@@ -164,6 +171,64 @@ fn resolved_dash_style(stroke: Option<&EdgeStroke>, scale: f32) -> Option<Stroke
     }
     let period: f32 = style.dash_array().iter().copied().sum();
     (period.is_finite() && period >= 1.0).then_some(style)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_world_edge(
+    mut buf: Shape,
+    world_path: &Path,
+    item: &ResolvedEdge<'_>,
+    width: f32,
+    stroke_color: Color,
+    halo_color: Color,
+    dash_style: Option<&StrokeStyle>,
+    world_to_screen: &impl Fn([f32; 2]) -> [f32; 2],
+) -> Shape {
+    let plan = resolve_edge_markers(
+        world_path,
+        item.markers,
+        item.from_port_radius,
+        item.to_port_radius,
+    );
+    let mut subpaths = extract_path_subpaths(world_path);
+    if let Some(plan) = &plan
+        && subpaths.len() == 1
+        && !subpaths[0].1
+    {
+        subpaths[0].0 = trim_open_polyline(&subpaths[0].0, plan.trim_start, plan.trim_end);
+    }
+    let projected: Vec<(Vec<[f32; 2]>, bool)> = subpaths
+        .into_iter()
+        .filter(|(pts, _)| pts.len() >= 2)
+        .map(|(pts, closed)| (pts.into_iter().map(world_to_screen).collect(), closed))
+        .collect();
+    if item.selected {
+        for (pts, closed) in &projected {
+            buf = if let Some(style) = dash_style {
+                buf.stroke_styled(pts.clone(), *closed, width + 3.0, style.clone(), halo_color)
+            } else {
+                buf.stroke_with(pts.clone(), *closed, width + 3.0, LineCap::Round, halo_color)
+            };
+        }
+        if let Some(plan) = plan {
+            for marker in [plan.start, plan.end].into_iter().flatten() {
+                buf = paint_marker_halo(buf, marker, width, halo_color, world_to_screen);
+            }
+        }
+    }
+    for (pts, closed) in projected {
+        buf = if let Some(style) = dash_style {
+            buf.stroke_styled(pts, closed, width, style.clone(), stroke_color)
+        } else {
+            buf.stroke_with(pts, closed, width, LineCap::Round, stroke_color)
+        };
+    }
+    if let Some(plan) = plan {
+        for marker in [plan.start, plan.end].into_iter().flatten() {
+            buf = paint_marker_core(buf, marker, width, stroke_color, world_to_screen);
+        }
+    }
+    buf
 }
 
 /// Builds all visible committed edges in viewport space into `buf`.
@@ -204,7 +269,7 @@ pub(crate) fn build_edges_shape<'a>(
             let halo_color = color.alpha((color.a * 0.22 * opacity).clamp(0.0, 1.0));
             let dash_style = resolved_dash_style(item.stroke, safe_scale);
             let max_stroke_px = if item.selected { width + 3.0 } else { width };
-            let edge_pad = 24.0_f32.max(max_stroke_px * 0.5 / safe_scale);
+            let edge_pad = 24.0_f32.max(max_stroke_px * 0.5 / safe_scale) + item.markers.max_size();
             if let Some(custom) = &item.custom_path {
                 let Some(raw) = custom.bounds() else {
                     continue;
@@ -218,41 +283,16 @@ pub(crate) fn build_edges_shape<'a>(
                 if !rects_intersect(bounds, visible_world) {
                     continue;
                 }
-                let projected: Vec<(Vec<[f32; 2]>, bool)> = extract_path_subpaths(custom)
-                    .into_iter()
-                    .map(|(pts, closed)| (pts.into_iter().map(&world_to_screen).collect(), closed))
-                    .collect();
-                if let Some(style) = &dash_style {
-                    if item.selected {
-                        for (pts, closed) in &projected {
-                            buf = buf.stroke_styled(
-                                pts.clone(),
-                                *closed,
-                                width + 3.0,
-                                style.clone(),
-                                halo_color,
-                            );
-                        }
-                    }
-                    for (pts, closed) in projected {
-                        buf = buf.stroke_styled(pts, closed, width, style.clone(), stroke_color);
-                    }
-                } else {
-                    if item.selected {
-                        for (pts, closed) in &projected {
-                            buf = buf.stroke_with(
-                                pts.clone(),
-                                *closed,
-                                width + 3.0,
-                                LineCap::Round,
-                                halo_color,
-                            );
-                        }
-                    }
-                    for (pts, closed) in projected {
-                        buf = buf.stroke_with(pts, closed, width, LineCap::Round, stroke_color);
-                    }
-                }
+                buf = paint_world_edge(
+                    buf,
+                    custom,
+                    item,
+                    width,
+                    stroke_color,
+                    halo_color,
+                    dash_style.as_ref(),
+                    &world_to_screen,
+                );
             } else {
                 let bounds = edge_bounds(
                     item.edge.style,
@@ -265,24 +305,44 @@ pub(crate) fn build_edges_shape<'a>(
                 if !rects_intersect(bounds, visible_world) {
                     continue;
                 }
-                let path = projected_edge_path(
-                    item.edge.style,
-                    item.from_world,
-                    item.from_side,
-                    item.to_world,
-                    item.to_side,
-                    &world_to_screen,
-                );
-                if let Some(style) = &dash_style {
-                    if item.selected {
-                        buf = buf.stroke_path_styled(&path, width + 3.0, style, halo_color);
-                    }
-                    buf = buf.stroke_path_styled(&path, width, style, stroke_color);
+                if !item.markers.is_empty() {
+                    let world_path = edge_path(
+                        item.edge.style,
+                        item.from_world,
+                        item.from_side,
+                        item.to_world,
+                        item.to_side,
+                    );
+                    buf = paint_world_edge(
+                        buf,
+                        &world_path,
+                        item,
+                        width,
+                        stroke_color,
+                        halo_color,
+                        dash_style.as_ref(),
+                        &world_to_screen,
+                    );
                 } else {
-                    if item.selected {
-                        buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, halo_color);
+                    let path = projected_edge_path(
+                        item.edge.style,
+                        item.from_world,
+                        item.from_side,
+                        item.to_world,
+                        item.to_side,
+                        &world_to_screen,
+                    );
+                    if let Some(style) = &dash_style {
+                        if item.selected {
+                            buf = buf.stroke_path_styled(&path, width + 3.0, style, halo_color);
+                        }
+                        buf = buf.stroke_path_styled(&path, width, style, stroke_color);
+                    } else {
+                        if item.selected {
+                            buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, halo_color);
+                        }
+                        buf = buf.stroke_path(&path, width, LineCap::Round, stroke_color);
                     }
-                    buf = buf.stroke_path(&path, width, LineCap::Round, stroke_color);
                 }
             }
         }
@@ -454,19 +514,46 @@ impl NodeGraphState {
         let look = self.cached_look.get();
         let rects = self.compute_effective_rects();
         let index = self.node_index_map();
+        let slots = self.edge_routing.is_multigraph().then(|| compute_edge_slots(&self.edges));
         let resolved: Vec<ResolvedEdge<'_>> = self
             .edges
             .iter()
-            .filter_map(|edge| {
+            .enumerate()
+            .filter_map(|(i, edge)| {
+                let &from_idx = index.get(&edge.from.node)?;
+                let &to_idx = index.get(&edge.to.node)?;
                 let (from_world, from_side) =
                     self.port_world_pos_with_rects(&index, &rects, &edge.from)?;
                 let (to_world, to_side) =
                     self.port_world_pos_with_rects(&index, &rects, &edge.to)?;
-                let custom_path =
-                    self.custom_edge_path(edge, from_world, from_side, to_world, to_side);
+                let slot = slots.as_ref().map(|s| s[i]);
+                let custom_path = self.routed_edge_path_with_slot(
+                    edge,
+                    from_world,
+                    from_side,
+                    rects[from_idx],
+                    to_world,
+                    to_side,
+                    rects[to_idx],
+                    slot,
+                );
+                let markers = self.resolved_edge_markers(&edge.id);
+                let from_port_radius = if markers.start().is_some() {
+                    self.port_style(&edge.from).and_then(|s| s.radius()).unwrap_or(look.port_radius)
+                } else {
+                    look.port_radius
+                };
+                let to_port_radius = if markers.end().is_some() {
+                    self.port_style(&edge.to).and_then(|s| s.radius()).unwrap_or(look.port_radius)
+                } else {
+                    look.port_radius
+                };
                 Some(ResolvedEdge {
                     edge,
                     stroke: self.edge_strokes.get(&edge.id),
+                    markers,
+                    from_port_radius,
+                    to_port_radius,
                     from_world,
                     from_side,
                     to_world,

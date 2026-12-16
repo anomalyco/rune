@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use rune::{Path, Tx};
 
 use super::geometry::{
-    edge_midpoint, edge_path, has_ancestor_in, lookup_endpoint, path_midpoint,
-    port_local_anchor_for_size, rects_intersect, resolve_world_position,
+    edge_midpoint, edge_path, has_ancestor_in, path_midpoint, port_local_anchor_for_size,
+    rects_intersect, resolve_world_position,
 };
 use super::groups::compute_effective_rects;
 use super::machine::NodeGraphPhase;
+use super::routing::{EdgeSlot, routed_multigraph_path, slot_for_edge};
 use super::state::NodeGraphState;
 use super::types::{GraphEdge, GraphNodeId, PortEndpoint, PortSide, ViewportSnapshot};
 use crate::zoom_pan::{CanvasBounds, ZoomPan, ZoomPanGeom, ZoomPanView};
@@ -28,33 +29,70 @@ impl NodeGraphState {
         router(from_world, from_side, to_world, to_side, edge)
     }
 
-    /// Resolves the world-space [`Path`] for `edge`, consulting any custom edge router first and
-    /// falling back to [`edge_path`] for `edge.style`.
-    pub fn resolve_edge_path(&self, edge: &GraphEdge) -> Option<Path> {
-        let (_, fp) = lookup_endpoint(&self.nodes, &edge.from)?;
-        let (_, tp) = lookup_endpoint(&self.nodes, &edge.to)?;
-        let from_w = self.port_world_position(&edge.from)?;
-        let to_w = self.port_world_position(&edge.to)?;
-        Some(
-            self.custom_edge_path(edge, from_w, fp.side, to_w, tp.side)
-                .unwrap_or_else(|| edge_path(edge.style, from_w, fp.side, to_w, tp.side)),
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn routed_edge_path_with_slot(
+        &self,
+        edge: &GraphEdge,
+        from_world: [f32; 2],
+        from_side: PortSide,
+        from_rect: [f32; 4],
+        to_world: [f32; 2],
+        to_side: PortSide,
+        to_rect: [f32; 4],
+        slot: Option<EdgeSlot>,
+    ) -> Option<Path> {
+        if let Some(custom) = self.custom_edge_path(edge, from_world, from_side, to_world, to_side)
+        {
+            return Some(custom);
+        }
+        if !self.edge_routing.is_multigraph() {
+            return None;
+        }
+        let slot = slot.unwrap_or_else(|| slot_for_edge(&self.edges, edge));
+        routed_multigraph_path(
+            self.edge_routing,
+            edge,
+            slot,
+            from_world,
+            from_side,
+            from_rect,
+            to_world,
+            to_side,
+            to_rect,
         )
     }
 
-    /// Computes the world-space visual midpoint for `edge`, consulting any custom edge router.
-    pub fn resolve_edge_midpoint(&self, edge: &GraphEdge) -> Option<[f32; 2]> {
-        let (_, fp) = lookup_endpoint(&self.nodes, &edge.from)?;
-        let (_, tp) = lookup_endpoint(&self.nodes, &edge.to)?;
-        let from_w = self.port_world_position(&edge.from)?;
-        let to_w = self.port_world_position(&edge.to)?;
-        if let Some(custom) = self.custom_edge_path(edge, from_w, fp.side, to_w, tp.side) {
-            Some(
-                path_midpoint(&custom)
-                    .unwrap_or_else(|| [(from_w[0] + to_w[0]) * 0.5, (from_w[1] + to_w[1]) * 0.5]),
+    /// Resolves the world-space [`Path`] for `edge`, consulting any custom edge router first, then
+    /// the configured [`EdgeRouting`](super::EdgeRouting) policy, and finally [`edge_path`] for
+    /// `edge.style`.
+    pub fn resolve_edge_path(&self, edge: &GraphEdge) -> Option<Path> {
+        let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
+        let &from_idx = index.get(&edge.from.node)?;
+        let &to_idx = index.get(&edge.to.node)?;
+        let (from_w, from_side) = self.port_world_pos_with_rects(&index, &rects, &edge.from)?;
+        let (to_w, to_side) = self.port_world_pos_with_rects(&index, &rects, &edge.to)?;
+        Some(
+            self.routed_edge_path_with_slot(
+                edge,
+                from_w,
+                from_side,
+                rects[from_idx],
+                to_w,
+                to_side,
+                rects[to_idx],
+                None,
             )
-        } else {
-            Some(edge_midpoint(edge.style, from_w, fp.side, to_w, tp.side))
-        }
+            .unwrap_or_else(|| edge_path(edge.style, from_w, from_side, to_w, to_side)),
+        )
+    }
+
+    /// Computes the world-space visual midpoint for `edge`, consulting any custom edge router and
+    /// configured [`EdgeRouting`](super::EdgeRouting) policy.
+    pub fn resolve_edge_midpoint(&self, edge: &GraphEdge) -> Option<[f32; 2]> {
+        let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
+        self.resolve_edge_midpoint_with_rects(&index, &rects, edge)
     }
 
     /// Underlying unbounded [`ZoomPan`] camera.
@@ -128,11 +166,22 @@ impl NodeGraphState {
         rects: &[[f32; 4]],
         edge: &GraphEdge,
     ) -> Option<[f32; 2]> {
+        let &from_idx = index.get(&edge.from.node)?;
+        let &to_idx = index.get(&edge.to.node)?;
         let (from_w, from_side) = self.port_world_pos_with_rects(index, rects, &edge.from)?;
         let (to_w, to_side) = self.port_world_pos_with_rects(index, rects, &edge.to)?;
-        if let Some(custom) = self.custom_edge_path(edge, from_w, from_side, to_w, to_side) {
+        if let Some(routed) = self.routed_edge_path_with_slot(
+            edge,
+            from_w,
+            from_side,
+            rects[from_idx],
+            to_w,
+            to_side,
+            rects[to_idx],
+            None,
+        ) {
             Some(
-                path_midpoint(&custom)
+                path_midpoint(&routed)
                     .unwrap_or_else(|| [(from_w[0] + to_w[0]) * 0.5, (from_w[1] + to_w[1]) * 0.5]),
             )
         } else {
