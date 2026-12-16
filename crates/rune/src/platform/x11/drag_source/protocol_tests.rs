@@ -393,4 +393,24 @@ fn late_status_for_timed_out_position_does_not_authorize_drop() {
     assert!(step(&mut state, &a, status(600, true, XdndAction::Copy))
         .iter()
         .any(|e| matches!(e, Effect::SendDrop { target, .. } if *target == t2)));
+
+    // Unsolicited zero-count reply after rejection cannot overwrite acceptance.
+    drop(step(&mut state, &a, start_event(4)));
+    drop(step(&mut state, &a, move_event(10, 10, 30, t1)));
+    drop(step(&mut state, &a, status(500, false, XdndAction::None)));
+    assert!(step(&mut state, &a, status(500, true, XdndAction::Copy)).is_empty());
+    let rej = step(&mut state, &a, Event::ButtonReleased { timestamp: 31 });
+    assert!(!rej.iter().any(|e| matches!(e, Effect::SendDrop { .. })));
+    assert!(rej.contains(&Effect::Complete { drag_id: 4, outcome: DragOutcome::NotAccepted }));
+
+    // Late reply after timeout without pending motion is consumed without restoring acceptance.
+    drop(step(&mut state, &a, start_event(5)));
+    drop(step(&mut state, &a, move_event(10, 10, 40, t1)));
+    assert!(step(&mut state, &a, Event::Timeout).is_empty());
+    assert!(step(&mut state, &a, status(500, true, XdndAction::Copy)).is_empty());
+    drop(step(&mut state, &a, move_event(20, 20, 41, t1)));
+    drop(step(&mut state, &a, Event::ButtonReleased { timestamp: 42 }));
+    assert!(step(&mut state, &a, status(500, true, XdndAction::Copy))
+        .iter()
+        .any(|e| matches!(e, Effect::SendDrop { target, .. } if *target == t1)));
 }

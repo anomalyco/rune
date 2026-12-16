@@ -67,17 +67,16 @@ fn cancel_active(state: &mut State, outcome: DragOutcome, flush: bool, out: &mut
     cancel_to(state, drag_id, outcome, flush, out);
 }
 
-/// Consumes one FIFO `XdndStatus` reply against `in_flight`, returning `false` when the reply
-/// corresponds to an earlier timed-out `XdndPosition` and must be discarded as stale.
+/// Consumes one FIFO `XdndStatus` reply against `in_flight`. Returns `true` only when it answers
+/// the sole active, non-expired `XdndPosition`; rejects unsolicited (`0`) replies and consumes
+/// stale replies (`in_flight > 1` or `!waiting` after a timeout) without accepting.
 #[inline]
-fn take_authoritative_status(in_flight: &mut u32) -> bool {
-    if *in_flight > 1 {
-        *in_flight -= 1;
-        false
-    } else {
-        *in_flight = 0;
-        true
+fn take_authoritative_status(in_flight: &mut u32, waiting: bool) -> bool {
+    if *in_flight == 0 {
+        return false;
     }
+    *in_flight -= 1;
+    waiting && *in_flight == 0
 }
 
 #[inline]
@@ -260,9 +259,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                     let Some(h) = s.hover.as_mut().filter(|h| h.target.window == target) else {
                         return out;
                     };
-                    if (h.in_flight_statuses == 0 && (h.waiting_status || h.pending_move.is_some()))
-                        || !take_authoritative_status(&mut h.in_flight_statuses)
-                    {
+                    if !take_authoritative_status(&mut h.in_flight_statuses, h.waiting_status) {
                         return out;
                     }
                     h.waiting_status = false;
@@ -283,7 +280,7 @@ pub(crate) fn step(state: &mut State, atoms: &XdndAtoms, event: Event) -> Vec<Ef
                 }
                 State::WaitingStatusOnDrop(wd) => {
                     if wd.target.window != target
-                        || !take_authoritative_status(&mut wd.in_flight_statuses)
+                        || !take_authoritative_status(&mut wd.in_flight_statuses, true)
                     {
                         return out;
                     }
