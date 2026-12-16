@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex};
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, SendCom};
 
-use super::{Dx12Buffer, Dx12Texture, plan_staged_texture_write, resolve_dx12_texture_copy};
+use super::{
+    Dx12Buffer, Dx12Texture, StagedTextureWritePlan, align_up, plan_staged_texture_write,
+    resolve_dx12_texture_copy,
+};
 use crate::dx12::command::{LazyInitShadow, RetainedResources, ensure_subresource_initialized_direct};
 use crate::dx12::readback::BufferMapState;
 use crate::dx12::sync::{DrainTracker, ensure_buffer_submittable};
@@ -20,6 +23,41 @@ use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
 const UPLOAD_SLAB_SIZE: u64 = 4 * 1024 * 1024;
+
+/// Validates that a source slice of length `data_len` covers every row read by `plan` across
+/// `depth` slices starting at `offset`, using checked arithmetic before allocating upload memory.
+pub(crate) fn validate_staged_texture_source_len(
+    data_len: usize,
+    offset: u64,
+    depth: u32,
+    plan: &StagedTextureWritePlan,
+) -> Result<(), Dx12Error> {
+    let src_base = usize::try_from(offset)
+        .map_err(|_| Dx12Error::InvalidArgument("layout offset overflows usize".into()))?;
+    if depth == 0 || plan.height_blocks == 0 {
+        return if src_base > data_len {
+            Err(Dx12Error::InvalidArgument("write_texture data slice too small".into()))
+        } else {
+            Ok(())
+        };
+    }
+    let slice_stride = u64::from(plan.src_rows_per_img)
+        .checked_mul(u64::from(plan.src_row_stride))
+        .ok_or_else(|| Dx12Error::InvalidArgument("source copy slice stride overflow".into()))?;
+    let last_slice = u64::from(plan.src_row_stride)
+        .checked_mul(u64::from(plan.height_blocks - 1))
+        .and_then(|v| v.checked_add(u64::from(plan.dense_row)))
+        .ok_or_else(|| Dx12Error::InvalidArgument("source copy end overflow".into()))?;
+    let required = slice_stride
+        .checked_mul(u64::from(depth - 1))
+        .and_then(|v| v.checked_add(last_slice))
+        .and_then(|v| offset.checked_add(v))
+        .ok_or_else(|| Dx12Error::InvalidArgument("source copy end overflow".into()))?;
+    if usize::try_from(required).ok().is_none_or(|end| end > data_len) {
+        return Err(Dx12Error::InvalidArgument("write_texture data slice too small".into()));
+    }
+    Ok(())
+}
 
 /// Shared persistently mapped slab backing one or more [`UploadSlice`]s.
 pub(crate) struct UploadSlabInner {
@@ -177,8 +215,9 @@ impl UploadSlab {
     }
 
     fn try_alloc(&mut self, size: u64, align: u64) -> Option<UploadSlice> {
-        let align = align.max(1);
-        let offset = (self.cursor.checked_add(align - 1)?) & !(align - 1);
+        let len = usize::try_from(size).ok()?;
+        let offset = align_up(self.cursor, align)?;
+        let offset_usize = usize::try_from(offset).ok()?;
         let end = offset.checked_add(size)?;
         if end > self.inner.size {
             return None;
@@ -186,7 +225,7 @@ impl UploadSlab {
         self.cursor = end;
         self.inner.active_leases.fetch_add(1, Ordering::AcqRel);
         // SAFETY: `offset < end <= self.inner.size` inside persistently mapped `self.inner.mapped`.
-        let ptr = unsafe { NonNull::new_unchecked(self.inner.mapped.as_ptr().add(offset as usize)) };
+        let ptr = unsafe { NonNull::new_unchecked(self.inner.mapped.as_ptr().add(offset_usize)) };
         Some(UploadSlice {
             upload_ref: UploadRef {
                 resource: self.inner.resource.clone(),
@@ -195,7 +234,7 @@ impl UploadSlab {
             },
             slab: Arc::clone(&self.inner),
             ptr,
-            len: size as usize,
+            len,
         })
     }
 }
@@ -459,19 +498,26 @@ impl UploadRing {
         if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
             return Ok(());
         }
+        validate_staged_texture_source_len(
+            data.len(),
+            layout.offset,
+            size.depth_or_array_layers,
+            &plan,
+        )?;
         let mut slice = self.alloc_upload_slice(
             device,
             plan.total_bytes,
             u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
         )?;
-        let src_base = usize::try_from(layout.offset)
-            .map_err(|_| Dx12Error::InvalidArgument("layout offset overflows usize".into()))?;
         let copy_len = plan.dense_row as usize;
+        let src_slice_stride = u64::from(plan.src_rows_per_img) * u64::from(plan.src_row_stride);
         for z in 0..size.depth_or_array_layers {
             for y in 0..plan.height_blocks {
-                let s_off = src_base
-                    .checked_add((z as usize).saturating_mul(plan.src_rows_per_img as usize).saturating_mul(plan.src_row_stride as usize))
-                    .and_then(|v| v.checked_add((y as usize).saturating_mul(plan.src_row_stride as usize)))
+                let s_off = u64::from(z)
+                    .checked_mul(src_slice_stride)
+                    .and_then(|v| layout.offset.checked_add(v))
+                    .and_then(|v| v.checked_add(u64::from(y) * u64::from(plan.src_row_stride)))
+                    .and_then(|v| usize::try_from(v).ok())
                     .ok_or_else(|| Dx12Error::InvalidArgument("source copy offset overflow".into()))?;
                 let s_end = s_off
                     .checked_add(copy_len)

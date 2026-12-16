@@ -22,6 +22,15 @@ const DRAIN_STALL_TIMEOUT: Duration = Duration::from_millis(250);
 const DRAIN_TOTAL_TIMEOUT: Duration = Duration::from_millis(1_000);
 const FENCE_WAIT_SLICE_MS: u32 = 100;
 
+/// Computes the monotonic wait deadline, treating overflow as an unbounded wait instead of panicking.
+#[inline]
+pub(crate) fn compute_wait_deadline(
+    now: rune_core::time::Instant,
+    timeout: Option<Duration>,
+) -> Option<rune_core::time::Instant> {
+    timeout.and_then(|d| now.checked_add(d))
+}
+
 struct WinEvent(HANDLE);
 // SAFETY: Win32 event `HANDLE`s are kernel objects safe to move across threads.
 unsafe impl Send for WinEvent {}
@@ -130,7 +139,7 @@ impl Dx12Fence {
         if cur >= target {
             return Ok(true);
         }
-        let deadline = timeout.map(|d| rune_core::time::now() + d);
+        let deadline = compute_wait_deadline(rune_core::time::now(), timeout);
         let event = WinEvent::new()?;
         // SAFETY: associates a call-local `event` with fence reaching `target` so concurrent
         // waiters never race on a shared auto-reset handle.
@@ -283,6 +292,17 @@ pub struct DrainTracker {
     marker: Option<DrainMarker>,
     in_flight: Mutex<DrainInFlight>,
     removed: Arc<AtomicBool>,
+    unproven_stall: AtomicBool,
+}
+
+impl Drop for DrainTracker {
+    fn drop(&mut self) {
+        if self.unproven_stall.load(Ordering::Acquire) {
+            if let Some(m) = self.marker.take() {
+                std::mem::forget(m);
+            }
+        }
+    }
 }
 
 impl DrainTracker {
@@ -293,6 +313,7 @@ impl DrainTracker {
             marker,
             in_flight: Mutex::new(DrainInFlight { pending: VecDeque::new(), latest_tag }),
             removed,
+            unproven_stall: AtomicBool::new(false),
         }
     }
 
@@ -380,9 +401,25 @@ impl DrainTracker {
             if now.duration_since(start) >= DRAIN_TOTAL_TIMEOUT
                 || now.duration_since(last_progress) >= DRAIN_STALL_TIMEOUT
             {
+                self.unproven_stall.store(true, Ordering::Release);
                 return;
             }
             std::thread::yield_now();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_wait_deadline_handles_duration_max_without_panicking() {
+        let now = rune_core::time::now();
+        assert_eq!(compute_wait_deadline(now, None), None);
+        assert_eq!(compute_wait_deadline(now, Some(Duration::ZERO)), Some(now));
+        let delta = Duration::from_millis(50);
+        assert_eq!(compute_wait_deadline(now, Some(delta)), now.checked_add(delta));
+        assert_eq!(compute_wait_deadline(now, Some(Duration::MAX)), None);
     }
 }

@@ -1,4 +1,5 @@
-use super::{plan_staged_texture_write, resolve_texture_copy_plane, StagedTextureWritePlan};
+use super::ring::validate_staged_texture_source_len;
+use super::{StagedTextureWritePlan, align_up, plan_staged_texture_write, resolve_texture_copy_plane};
 use crate::dx12::Dx12Error;
 use crate::types::{
     Extent3d, Origin3d, TexelCopyBufferLayout, TextureAspect as Ta, TextureDimension as Td,
@@ -241,4 +242,80 @@ fn staged_write_rejects_multisampled_destinations() {
             );
         }
     }
+}
+
+#[test]
+fn align_up_supports_power_of_two_non_power_of_two_zero_and_u64_max_overflow() {
+    for align in [0, 1] {
+        assert_eq!(align_up(0, align), Some(0));
+        assert_eq!(align_up(17, align), Some(17));
+        assert_eq!(align_up(u64::MAX, align), Some(u64::MAX));
+    }
+    assert_eq!(align_up(0, 16), Some(0));
+    assert_eq!(align_up(1, 16), Some(16));
+    assert_eq!(align_up(16, 16), Some(16));
+    assert_eq!(align_up(17, 16), Some(32));
+    assert_eq!(align_up(u64::MAX - 15, 16), Some(u64::MAX - 15));
+    assert_eq!(align_up(u64::MAX - 14, 16), None);
+    assert_eq!(align_up(u64::MAX, 256), None);
+    assert_eq!(align_up(1, 1u64 << 63), Some(1u64 << 63));
+    assert_eq!(align_up((1u64 << 63) + 1, 1u64 << 63), None);
+    assert_eq!(align_up(0, 3), Some(0));
+    assert_eq!(align_up(1, 3), Some(3));
+    assert_eq!(align_up(3, 3), Some(3));
+    assert_eq!(align_up(4, 3), Some(6));
+    assert_eq!(align_up(10, 6), Some(12));
+    assert_eq!(align_up(u64::MAX - 1, 3), Some(u64::MAX));
+    assert_eq!(align_up(u64::MAX, 3), Some(u64::MAX));
+    assert_eq!(align_up(u64::MAX, 6), None);
+    assert_eq!(align_up(u64::MAX, 7), None);
+    assert_eq!(align_up(1, u64::MAX), Some(u64::MAX));
+    assert_eq!(align_up(u64::MAX, u64::MAX), Some(u64::MAX));
+    assert_eq!(align_up(u64::MAX, u64::MAX - 1), None);
+}
+
+#[test]
+fn validate_staged_texture_source_len_rejects_short_slices_and_overflow_before_alloc() {
+    let ext = Extent3d { width: 4, height: 2, depth_or_array_layers: 2 };
+    let layout = TexelCopyBufferLayout { offset: 8, bytes_per_row: Some(256), rows_per_image: Some(4) };
+    let plan = stage_plan(
+        Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM, Td::D2, ext, 1, 0, Origin3d::ZERO, Ta::All, layout, ext,
+    )
+    .expect("valid plan");
+    // 8 + (4 * 256) + (256 + 16) = 1304
+    assert!(validate_staged_texture_source_len(1304, 8, 2, &plan).is_ok());
+    assert!(matches!(
+        validate_staged_texture_source_len(1303, 8, 2, &plan),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+    let one_row = Extent3d { width: 4, height: 1, depth_or_array_layers: 1 };
+    let row_plan = stage_plan(
+        Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM, Td::D2, ext, 1, 0, Origin3d::ZERO, Ta::All, layout, one_row,
+    )
+    .expect("valid single-row plan");
+    assert!(validate_staged_texture_source_len(24, 8, 1, &row_plan).is_ok());
+    assert!(matches!(
+        validate_staged_texture_source_len(23, 8, 1, &row_plan),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_staged_texture_source_len(usize::MAX, u64::MAX, 1, &row_plan),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+    let huge = StagedTextureWritePlan {
+        src_row_stride: u32::MAX,
+        src_rows_per_img: u32::MAX,
+        height_blocks: u32::MAX,
+        dense_row: u32::MAX,
+        ..plan
+    };
+    assert!(matches!(
+        validate_staged_texture_source_len(usize::MAX, 0, u32::MAX, &huge),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+    assert!(validate_staged_texture_source_len(8, 8, 0, &plan).is_ok());
+    assert!(matches!(
+        validate_staged_texture_source_len(7, 8, 0, &plan),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
 }

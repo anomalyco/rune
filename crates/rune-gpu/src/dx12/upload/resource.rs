@@ -62,6 +62,7 @@ pub struct Dx12Buffer {
     pub(crate) map_state: Arc<Mutex<BufferMapState>>,
     pub(crate) map_leases: Arc<Mutex<ActiveMapLeases>>,
     pub(crate) map_gen: Arc<AtomicU64>,
+    pub(crate) pending_map_cb: Arc<Mutex<Option<(u64, Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>)>>>,
     pub(crate) host_write_lock: Arc<Mutex<()>>,
     pub(crate) sync: Arc<Dx12SyncState>,
     inner: Arc<Dx12BufferInner>,
@@ -179,6 +180,7 @@ impl Dx12Buffer {
             map_state: Arc::new(Mutex::new(initial_map_state)),
             map_leases: Arc::new(Mutex::new(ActiveMapLeases::default())),
             map_gen: Arc::new(AtomicU64::new(0)),
+            pending_map_cb: Arc::new(Mutex::new(None)),
             host_write_lock: Arc::new(Mutex::new(())),
             sync: Arc::clone(sync),
             inner,
@@ -196,7 +198,7 @@ impl Dx12Buffer {
     }
 
     pub fn destroy(&self) {
-        self.unmap().ok();
+        self.destroy_buffer();
     }
 
     /// Returns the currently committed D3D12 resource state of this buffer (updated on `submit`).
@@ -285,6 +287,9 @@ impl Dx12Texture {
         heaps: &Arc<DescriptorHeaps>,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Self, Dx12Error> {
+        if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
+            return Err(Dx12Error::InvalidArgument("texture dimensions must be non-zero".into()));
+        }
         let is_depth = desc.format.has_depth_aspect() || desc.format.has_stencil_aspect();
         let needs_typeless = !desc.view_formats.is_empty()
             || (is_depth && desc.usage.contains(types::TextureUsages::TEXTURE_BINDING));
@@ -313,18 +318,22 @@ impl Dx12Texture {
             types::TextureDimension::D3 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         };
         let mips = desc.mip_level_count.max(1);
-        let array_layers = if desc.dimension == types::TextureDimension::D3 {
-            1
-        } else {
-            desc.size.depth_or_array_layers.max(1)
-        };
+        let depth_or_layers = u16::try_from(desc.size.depth_or_array_layers)
+            .map_err(|_| Dx12Error::InvalidArgument("texture depth_or_array_layers exceeds u16::MAX".into()))?;
+        let mips_u16 = u16::try_from(mips)
+            .map_err(|_| Dx12Error::InvalidArgument("texture mip_level_count exceeds u16::MAX".into()))?;
+        let array_layers = if desc.dimension == types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
+        let sub_count = (mips as usize)
+            .checked_mul(array_layers as usize)
+            .and_then(|n| n.checked_mul(d3d12_plane_count(desc.format) as usize))
+            .ok_or_else(|| Dx12Error::InvalidArgument("texture subresource count overflow".into()))?;
         let rdesc = D3D12_RESOURCE_DESC {
             Dimension: dim,
             Alignment: 0,
             Width: u64::from(desc.size.width),
             Height: desc.size.height,
-            DepthOrArraySize: desc.size.depth_or_array_layers as u16,
-            MipLevels: mips as u16,
+            DepthOrArraySize: depth_or_layers,
+            MipLevels: mips_u16,
             Format: dxgi_fmt,
             SampleDesc: DXGI_SAMPLE_DESC { Count: desc.sample_count.max(1), Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
@@ -346,7 +355,6 @@ impl Dx12Texture {
             None,
         )?;
         set_debug_name(&resource, desc.label);
-        let sub_count = (mips as usize) * (array_layers as usize) * (d3d12_plane_count(desc.format) as usize);
         let lazy_init = (class == HeapClass::RtDsTextures).then(|| {
             Arc::new(LazyInit::new(mips, array_layers.saturating_mul(lazy_init_plane_count(desc.format))))
         });
@@ -520,48 +528,53 @@ impl Dx12Texture {
         &self,
         desc: &types::TextureViewDescriptor<types::Label<'_>>,
     ) -> Result<Dx12TextureView, Dx12Error> {
-        let format = desc.format.unwrap_or(self.format);
-        let base_mip = desc.base_mip_level;
-        let mip_count = desc
-            .mip_level_count
-            .unwrap_or_else(|| self.mip_level_count.saturating_sub(base_mip).max(1));
-        let base_layer = desc.base_array_layer;
-        let layer_count = desc.array_layer_count.unwrap_or_else(|| {
-            if self.dimension == types::TextureDimension::D3 {
-                1
-            } else {
-                self.array_layer_count.saturating_sub(base_layer).max(1)
-            }
-        });
+        let check_range = |base: u32, count: Option<u32>, total: u32, name: &str| -> Result<u32, Dx12Error> {
+            let rem = total.checked_sub(base).filter(|&r| r > 0)
+                .ok_or_else(|| Dx12Error::InvalidArgument(format!("texture view base_{name} out of range")))?;
+            let len = count.unwrap_or(rem);
+            (len > 0 && len <= rem).then_some(len)
+                .ok_or_else(|| Dx12Error::InvalidArgument(format!("texture view {name}_count out of range")))
+        };
+        let (format, base_mip, base_layer) = (desc.format.unwrap_or(self.format), desc.base_mip_level, desc.base_array_layer);
+        let mip_count = check_range(base_mip, desc.mip_level_count, self.mip_level_count, "mip_level")?;
+        let layer_count = if self.dimension == types::TextureDimension::D3 {
+            desc.array_layer_count.unwrap_or(1)
+        } else {
+            check_range(base_layer, desc.array_layer_count, self.array_layer_count, "array_layer")?
+        };
         let view_dim = desc.dimension.unwrap_or_else(|| {
             infer_view_dimension(self.dimension, self.array_layer_count, base_layer, layer_count)
         });
+        let is_d2 = self.dimension == types::TextureDimension::D2;
+        if (matches!(view_dim, types::TextureViewDimension::Cube) && (!is_d2 || layer_count != 6))
+            || (matches!(view_dim, types::TextureViewDimension::CubeArray)
+                && (!is_d2 || layer_count == 0 || layer_count % 6 != 0))
+        {
+            return Err(Dx12Error::InvalidArgument("cube texture view requires D2 texture and valid 6-layer count".into()));
+        }
         let is_depth = format.has_depth_aspect() || format.has_stencil_aspect();
-
-        let rtv = if !is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
+        let mut inner = Dx12TextureViewInner {
+            rtv: None, dsv: None, ro_dsvs: Default::default(), srv: None, uav: None, heaps: Arc::clone(&self.heaps),
+        };
+        if !is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.rtv.alloc(&self.device)?;
+            inner.rtv = Some(h);
             let rtv_desc = build_rtv_desc(self, format, view_dim, base_mip, base_layer, layer_count);
             // SAFETY: `self.resource` and `h.raw` are valid for creating an RTV.
             unsafe { self.device.CreateRenderTargetView(&self.resource, Some(&rtv_desc), h.raw) };
-            Some(h)
-        } else {
-            None
-        };
-
-        let dsv = if is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
+        }
+        if is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.dsv.alloc(&self.device)?;
+            inner.dsv = Some(h);
             let dsv_desc = build_dsv_desc(
                 self, format, view_dim, base_mip, base_layer, layer_count, D3D12_DSV_FLAG_NONE,
             );
             // SAFETY: `self.resource` and `h.raw` are valid for creating a DSV.
             unsafe { self.device.CreateDepthStencilView(&self.resource, Some(&dsv_desc), h.raw) };
-            Some(h)
-        } else {
-            None
-        };
-
-        let srv = if self.usage.contains(types::TextureUsages::TEXTURE_BINDING) {
+        }
+        if self.usage.contains(types::TextureUsages::TEXTURE_BINDING) {
             let h = self.heaps.cbv_cpu.alloc(&self.device)?;
+            inner.srv = Some(h);
             let srv_plane =
                 srv_plane_slice(self.format, format, desc.aspect, self.plane_slice, self.plane_count());
             let srv_desc = build_srv_desc(
@@ -570,36 +583,18 @@ impl Dx12Texture {
             );
             // SAFETY: `self.resource` and `h.raw` are valid for creating an SRV.
             unsafe { self.device.CreateShaderResourceView(&self.resource, Some(&srv_desc), h.raw) };
-            Some(h)
-        } else {
-            None
-        };
-
-        let uav = if self.usage.contains(types::TextureUsages::STORAGE_BINDING) {
+        }
+        if self.usage.contains(types::TextureUsages::STORAGE_BINDING) {
             let h = self.heaps.cbv_cpu.alloc(&self.device)?;
+            inner.uav = Some(h);
             let uav_desc = build_uav_desc(format, view_dim, base_mip, base_layer, layer_count);
             // SAFETY: `self.resource` and `h.raw` are valid for creating a UAV.
-            unsafe {
-                self.device
-                    .CreateUnorderedAccessView(&self.resource, None, Some(&uav_desc), h.raw)
-            };
-            Some(h)
-        } else {
-            None
-        };
-
+            unsafe { self.device.CreateUnorderedAccessView(&self.resource, None, Some(&uav_desc), h.raw) };
+        }
         Ok(Dx12TextureView {
-            texture: self.clone(),
-            format,
-            dimension: view_dim,
-            base_mip,
-            mip_count,
-            base_layer,
-            layer_count,
-            aspect: desc.aspect,
-            inner: Arc::new(Dx12TextureViewInner {
-                rtv, dsv, ro_dsvs: Default::default(), srv, uav, heaps: Arc::clone(&self.heaps),
-            }),
+            texture: self.clone(), format, dimension: view_dim,
+            base_mip, mip_count, base_layer, layer_count, aspect: desc.aspect,
+            inner: Arc::new(inner),
         })
     }
 
