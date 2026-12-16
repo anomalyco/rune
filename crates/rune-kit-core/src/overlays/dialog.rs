@@ -22,27 +22,37 @@ type ResizeAttach = Box<dyn FnOnce(El, [f32; 2], Option<([f32; 2], MoveFn)>, Opt
 const MAX_ACTIVE_DRAGS: usize = 64;
 
 #[derive(Default)]
-struct ActiveDrags(Vec<String>);
+struct ActiveDrags(Vec<(String, u64)>);
+
+fn rest_active_drags(drags: &mut ActiveDrags, commit_gen: u64) {
+    drags.0.retain(|(_, g)| commit_gen > 0 && *g == commit_gen);
+    if drags.0.is_empty() {
+        drags.0.shrink_to_fit();
+    }
+}
 
 fn active_drags() -> Rc<RefCell<ActiveDrags>> {
-    rune::runtime_slot(ActiveDrags::default, None)
+    rune::runtime_slot(ActiveDrags::default, Some(rest_active_drags))
 }
 
 fn is_dragging(drags: &RefCell<ActiveDrags>, key: &str) -> bool {
-    drags.borrow().0.iter().any(|k| k == key)
+    drags.borrow().0.iter().any(|(k, _)| k == key)
 }
 
 fn set_dragging(drags: &RefCell<ActiveDrags>, key: &str, active: bool) {
     let mut drags = drags.borrow_mut();
     if active {
+        let commit = rune::runtime_commit_generation();
+        if let Some(entry) = drags.0.iter_mut().find(|(k, _)| k == key) {
+            entry.1 = commit;
+            return;
+        }
         if drags.0.len() >= MAX_ACTIVE_DRAGS {
             drags.0.clear();
         }
-        if !drags.0.iter().any(|k| k == key) {
-            drags.0.push(key.to_owned());
-        }
+        drags.0.push((key.to_owned(), commit));
     } else {
-        drags.0.retain(|k| k != key);
+        drags.0.retain(|(k, _)| k != key);
     }
 }
 
@@ -207,6 +217,9 @@ impl Dialog {
             set_dragging(&drags, &self.key, false);
             return;
         }
+        if let Some(entry) = drags.borrow_mut().0.iter_mut().find(|(k, _)| *k == self.key) {
+            entry.1 = rune::runtime_commit_generation();
+        }
         let dm = k.dialog_metrics();
         let fallback_w = sanitize_dim(self.width, DEFAULT_WIDTH);
         let fallback_h = match self.height {
@@ -218,7 +231,7 @@ impl Dialog {
                 let size = sanitize_size(r.size, [fallback_w, fallback_h]);
                 (size[0], DialogHeight::Fixed(size[1]), Some(size))
             }
-            None => (self.width, self.height, None),
+            None => (fallback_w, self.height, None),
         };
         let pad_body = |el: El| {
             let el = el.px(dm.padding).pb(dm.padding);

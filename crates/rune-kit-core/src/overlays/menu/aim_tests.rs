@@ -358,3 +358,79 @@ fn safe_triangle_state_is_isolated_across_runtimes_on_same_thread() {
     dwell(&mut rt_b, 9);
     assert!(!rt_b.state.export_open, "rt_a aim grace must not affect rt_b");
 }
+
+#[test]
+fn aim_store_rest_clears_stale_state_and_isolates_sibling_runtimes() {
+    use std::cell::{OnceCell, RefCell};
+    use std::rc::Rc;
+
+    struct ProbeState {
+        open: bool,
+        slot: OnceCell<Rc<RefCell<super::aim::MenuAimStore>>>,
+    }
+
+    fn probe_view(s: &ProbeState, _: &mut Cx<ProbeState>) -> El {
+        s.slot.get_or_init(super::aim::aim_store);
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        if s.open {
+            let sub = vec![MenuEntry::item(MenuItem::new("PDF").key("p-pdf"))];
+            drop(
+                Menu::new("file")
+                    .open(true)
+                    .item(MenuItem::new("Export").key("export").submenu(sub, true).on_submenu(|_: &mut ProbeState, _| {}))
+                    .build(&k, &mut layer),
+            );
+        }
+        root(col().w_full().h_full(), layer)
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            ProbeState { open: true, slot: OnceCell::new() },
+            probe_view,
+            (480.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let slot = rt.state.slot.get().expect("aim slot").clone();
+        {
+            let mut g = slot.borrow_mut();
+            g.record_layout("file", [0.0, 0.0, 160.0, 200.0]);
+            g.record_layout("export-sub", [160.0, 40.0, 160.0, 160.0]);
+            g.sync_open_sub("file", Some("export-sub"));
+            g.record_pointer_move("file", None, [40.0, 100.0], 1.0);
+            g.record_pointer_move("file", None, [80.0, 100.0], 1.02);
+        }
+        (rt, slot)
+    };
+
+    let (mut rt_a, slot_a) = make();
+    let (mut rt_b, slot_b) = make();
+    assert!(!Rc::ptr_eq(&slot_a, &slot_b));
+    let gen_a = slot_a.borrow().last_commit();
+    let gen_b = slot_b.borrow().last_commit();
+    assert!(gen_a > 0 && gen_b > 0);
+    assert!(slot_a.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_some());
+    assert!(slot_b.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_some());
+
+    rt_a.rest();
+    assert_eq!(slot_a.borrow().last_commit(), gen_a, "active menu aim state survives rest");
+    assert!(slot_a.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_some());
+
+    rt_a.update(|s, _| s.open = false);
+    rt_a.frame(0.0);
+    rt_a.rest();
+    assert_eq!(slot_a.borrow().last_commit(), 0, "unmounted menu aim store resets on rest");
+    assert!(slot_a.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_none());
+    assert_eq!(slot_b.borrow().last_commit(), gen_b, "resting rt_a must not wipe sibling rt_b");
+    assert!(slot_b.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_some());
+
+    rt_b.rest();
+    assert_eq!(slot_b.borrow().last_commit(), gen_b);
+    rt_b.update(|s, _| s.open = false);
+    rt_b.frame(0.0);
+    rt_b.rest();
+    assert_eq!(slot_b.borrow().last_commit(), 0);
+    assert!(slot_b.borrow_mut().remaining_grace("file", "export-sub", 1.03).is_none());
+}

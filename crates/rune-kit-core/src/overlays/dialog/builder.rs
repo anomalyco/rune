@@ -240,7 +240,12 @@ impl Dialog {
     }
     pub fn description(mut self, description: impl Into<String>) -> Self { self.description = Some(description.into()); self }
     pub fn child(mut self, body: El) -> Self { self.body.push(body); self }
-    pub fn width(mut self, width: f32) -> Self { self.width = width; self }
+    pub fn width(mut self, width: f32) -> Self {
+        if width.is_finite() {
+            self.width = if width > 0.0 { width } else { 0.0 };
+        }
+        self
+    }
     /// Fixes the panel height in points in place of the standard 368 point height, clamped to
     /// the window's height less its layer margin (`16.0` points by default; see
     /// [`Self::layer_margin`]) just like the default. The body grows to fill the remaining height;

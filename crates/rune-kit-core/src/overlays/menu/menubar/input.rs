@@ -35,6 +35,14 @@ impl MenubarStore {
 
 pub(super) fn rest_menubar_store(store: &mut MenubarStore, _commit_gen: u64) {
     store.sweep_dead();
+    if store.bars.is_empty() {
+        store.bars.shrink_to_fit();
+    } else {
+        let cap = store.bars.len().saturating_mul(2).max(8);
+        if store.bars.capacity() > crate::budget::hash_usable_cap(cap) {
+            store.bars.shrink_to(cap);
+        }
+    }
 }
 
 pub(super) fn menubar_store() -> Rc<RefCell<MenubarStore>> {
@@ -118,7 +126,6 @@ pub(super) fn wire_trigger(
     shared: &Rc<MenubarShared>,
     set: &OpenChangeFn,
 ) -> El {
-    let is_open = shared.live_open.get() == Some(idx);
     let press_info = info.clone();
     let press_shared = shared.clone();
     let press_set = set.clone();
@@ -131,21 +138,17 @@ pub(super) fn wire_trigger(
                 tx.set_keyboard_cues(false);
                 tx.clear_menu_return_focus();
             }
-            if is_open {
-                if press_shared.live_open.replace(None).is_some() {
-                    press_shared.close_submenus(s.reborrow(), tx);
-                    press_set(s, None, tx);
-                    let target = press_shared.active_return_to().unwrap_or_else(|| return_to.clone());
-                    tx.return_focus(target, ring);
-                } else {
-                    tx.live_only();
-                }
-            } else if press_shared.live_open.replace(Some(idx)) != Some(idx) {
+            if press_shared.live_open.get() == Some(idx) {
+                press_shared.live_open.set(None);
+                press_shared.close_submenus(s.reborrow(), tx);
+                press_set(s, None, tx);
+                let target = press_shared.active_return_to().unwrap_or_else(|| return_to.clone());
+                tx.return_focus(target, ring);
+            } else {
+                press_shared.live_open.set(Some(idx));
                 press_shared.close_submenus(s.reborrow(), tx);
                 press_set(s, Some(&press_info.key), tx);
                 focus_slot_menu(tx, &press_info, ring, false);
-            } else {
-                tx.live_only();
             }
         }));
 
@@ -390,6 +393,7 @@ pub(super) fn wire_popup_layer(
         let any_set = set.clone();
         popup_group = popup_group.on_any_press_handler(AnyPressHandler::any(
             move |_, p: PointerEvent, tx: &mut Tx| {
+                tx.live_only();
                 let layer_id = layer_key.clone();
                 let anchors = anchors.clone();
                 let shared = shared.clone();
@@ -408,6 +412,8 @@ pub(super) fn wire_popup_layer(
                         set(s, None, tx);
                         tx.set_keyboard_cues(false);
                         tx.clear_menu_return_focus();
+                    } else {
+                        tx.live_only();
                     }
                 });
             },

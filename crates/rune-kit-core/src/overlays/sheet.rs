@@ -7,7 +7,7 @@
 //! area, keyboard inset, and Reduce Motion from `&Cx<S>`.
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -49,11 +49,12 @@ struct LiveSheet {
     offset: Live<[f32; 2]>,
     scrim_opacity: Live<f32>,
     drag_active: Cell<bool>,
+    last_commit: Cell<u64>,
 }
 
 impl LiveSheet {
-    fn new() -> Self {
-        Self { offset: Live::new([0.0, 0.0]), scrim_opacity: Live::new(1.0), drag_active: Cell::new(false) }
+    fn new(commit: u64) -> Self {
+        Self { offset: Live::new([0.0, 0.0]), scrim_opacity: Live::new(1.0), drag_active: Cell::new(false), last_commit: Cell::new(commit) }
     }
     fn snap_rest(&self) {
         self.offset.snap([0.0, 0.0]);
@@ -72,19 +73,35 @@ impl LiveSheet {
 #[derive(Default)]
 struct SheetMap(HashMap<String, Rc<LiveSheet>>);
 
+fn rest_sheet_map(map: &mut SheetMap, commit_gen: u64) {
+    map.0.retain(|_, v| (commit_gen > 0 && v.last_commit.get() == commit_gen) || v.drag_active.get());
+    if map.0.is_empty() {
+        map.0.shrink_to_fit();
+    } else {
+        let cap = map.0.len().saturating_mul(2).max(8);
+        if map.0.capacity() > crate::budget::hash_usable_cap(cap) { map.0.shrink_to(cap); }
+    }
+}
+
+fn sheet_map() -> Rc<RefCell<SheetMap>> {
+    rune::runtime_slot(SheetMap::default, Some(rest_sheet_map))
+}
+
 fn live_slot(key: &str) -> Rc<LiveSheet> {
-    let slot = rune::runtime_slot(SheetMap::default, None);
+    let commit = rune::runtime_commit_generation();
+    let slot = sheet_map();
     let mut guard = slot.borrow_mut();
     let map = &mut guard.0;
     // Every build looks its sheet up: a hit borrows `key` and never allocates one.
     if let Some(hit) = map.get(key) {
+        hit.last_commit.set(commit);
         return Rc::clone(hit);
     }
     if map.len() >= KEPT_SHEETS {
         map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
         if map.len() >= KEPT_SHEETS { map.retain(|_, v| v.drag_active.get()); }
     }
-    let created = Rc::new(LiveSheet::new());
+    let created = Rc::new(LiveSheet::new(commit));
     map.insert(key.to_owned(), Rc::clone(&created));
     created
 }
@@ -725,10 +742,27 @@ impl<'a> Sheet<'a> {
             .placement(self.placement)
             .padding(DEFAULT_POPOVER_PADDING);
         if let Some(t) = self.trigger { pop = pop.trigger(t); }
-        if let Some(title) = self.title { pop = pop.title(title); }
-        else if let Some(label) = self.label { pop = pop.label(label); }
+        if let Some(ret) = self.focus_return { pop = pop.focus_return_key(ret); }
+        let can_close = cfg.dismissible && (self.any_lens.is_some() || self.any_close.is_some());
+        let mut plain_title = None;
+        if let Some(title) = self.title {
+            if can_close && self.close_button.unwrap_or(true) {
+                pop = pop.title(title);
+            } else {
+                pop = pop.label(title.clone());
+                plain_title = Some(title);
+            }
+        } else if let Some(label) = self.label {
+            pop = pop.label(label);
+        }
         if let Some(desc) = self.description { pop = pop.description(desc); }
         if let Some(w) = self.popover_width { pop = pop.width(w); }
+        if let Some(title) = plain_title {
+            pop = pop.child(
+                row().key("header").pb(4.0).center_y()
+                    .child(text(title).key("title").font(k.ty.body_medium).color(k.c.text_strong).truncate()),
+            );
+        }
         for c in self.body { pop = pop.child(c); }
         if let Some(footer) = self.footer {
             pop = pop.child(
@@ -741,7 +775,7 @@ impl<'a> Sheet<'a> {
                     .child(footer),
             );
         }
-        if cfg.dismissible && (self.any_lens.is_some() || self.any_close.is_some()) {
+        if can_close {
             let (any_lens, any_close) = (self.any_lens, self.any_close);
             pop = pop.on_close_tx(move |s: &mut S, tx: &mut Tx| {
                 let mut notify = true;
