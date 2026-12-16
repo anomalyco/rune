@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::IsTerminal;
+use std::ops::Bound;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -12,7 +13,7 @@ use crate::config::ResolvedDevConfig;
 use crate::dev::fingerprint::{clear_manifest_fingerprints, is_manifest_change};
 use crate::dev::mirror::{
     atomic_write, default_target_dir_for, discover_layout, join_posix, mirror_dir_for,
-    sync_generated_lockfile, sync_mirror, touch_bin_entries,
+    resolve_package_crate_key, sync_generated_lockfile, sync_mirror, touch_bin_entries,
 };
 use crate::dev::proc::ChildGuard;
 use crate::dev::state::DevStateHandoff;
@@ -109,6 +110,47 @@ pub fn shell_join(args: &[String]) -> String {
     out
 }
 
+/// Collects minimal trailing-slash directory prefixes for nested Cargo packages under `prefix`
+/// across both `before` and `after`.
+fn collect_nested_package_prefixes<'a>(
+    prefix: &str,
+    before: &'a Snapshot,
+    after: &'a Snapshot,
+) -> Vec<&'a str> {
+    const MANIFEST: &str = "Cargo.toml";
+    let min_len = prefix.len() + MANIFEST.len();
+    let mut nested = Vec::new();
+    for snapshot in [before, after] {
+        for (key, _) in snapshot
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(prefix))
+        {
+            if key.len() > min_len
+                && key.ends_with("/Cargo.toml")
+                && let Some(pkg_prefix) = key.strip_suffix(MANIFEST)
+            {
+                nested.push(pkg_prefix);
+            }
+        }
+    }
+    nested.sort_unstable();
+    let mut prev: Option<&str> = None;
+    nested.retain(|&candidate| {
+        if prev.is_some_and(|p| candidate.starts_with(p)) {
+            false
+        } else {
+            prev = Some(candidate);
+            true
+        }
+    });
+    nested
+}
+
+#[inline]
+fn in_app_crate(key: &str, prefix: &str, nested: &[&str]) -> bool {
+    key.starts_with(prefix) && !nested.iter().any(|&n| key.starts_with(n))
+}
+
 /// Evaluates a snapshot diff against `patch_globs` and the embedded AST guard.
 pub fn classify_change(
     crate_key: &str,
@@ -130,12 +172,19 @@ pub fn classify_change(
         });
     }
 
-    let prefix = [crate_key.trim_end_matches('/'), "/"].concat();
+    let trimmed = crate_key.trim_end_matches('/');
+    let prefix = if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    };
+    let nested_prefixes = collect_nested_package_prefixes(&prefix, before, after);
     let mut non_patchable: Vec<&str> = Vec::new();
     for key in &diff.modified {
-        let is_patchable = key.strip_prefix(&prefix).is_some_and(|rel| {
-            rel.ends_with(".rs") && glob::matches_any(rel, patch_globs)
-        });
+        let is_patchable = in_app_crate(key, &prefix, &nested_prefixes)
+            && key.strip_prefix(&prefix).is_some_and(|rel| {
+                rel.ends_with(".rs") && glob::matches_any(rel, patch_globs)
+            });
         if !is_patchable {
             non_patchable.push(key.as_str());
         }
@@ -179,9 +228,13 @@ pub fn classify_change(
 
     for (key, old_src, new_src) in &parsed_edits {
         let mut other_sources = Vec::new();
-        for (other_key, bytes) in before {
+        for (other_key, bytes) in before
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(prefix.as_str()))
+        {
             if other_key != *key
                 && other_key.ends_with(".rs")
+                && !nested_prefixes.iter().any(|&n| other_key.starts_with(n))
                 && let Ok(src) = std::str::from_utf8(bytes)
             {
                 other_sources.push(src);
@@ -450,6 +503,11 @@ where
         let mut baseline = scan_sources(&mut cache, &sources).map_err(|err| {
             CliError::new(format!("failed to scan project files: {err}"))
         })?;
+        let target_crate_key = resolve_package_crate_key(
+            &layout.crate_key,
+            &baseline,
+            (!cfg.package.is_empty()).then_some(cfg.package.as_str()),
+        );
         sync_mirror(&mirror_dir, &layout.crate_key, &baseline)?;
         touch_bin_entries(
             &mirror_dir,
@@ -530,7 +588,7 @@ where
             };
 
             let Some(decision) =
-                classify_change(&layout.crate_key, &cfg.patch, &baseline, &current)
+                classify_change(&target_crate_key, &cfg.patch, &baseline, &current)
             else {
                 continue;
             };
