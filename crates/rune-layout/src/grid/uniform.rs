@@ -12,6 +12,7 @@ use crate::store::uniform::{
     inspect_uniform_auto, inspect_uniform_axis, is_uniform_grid_child, is_uniform_grid_container,
     rect_bits,
 };
+use crate::style::LayoutStyle;
 use crate::types::{
     AlignContent, AlignContentKeyword, AlignItemsKeyword, AlignSelf, Baselines,
     BoxSizing, Layout, LayoutInput, LayoutOutput, OofCandidates, OofPositioningArea, Overflow,
@@ -45,6 +46,12 @@ pub(crate) struct UniformResumeState {
     pub(super) contrib_base: u32,
     pub(super) first_baseline: Option<f32>,
     pub(super) oof_candidates: OofCandidates,
+}
+
+#[inline(always)]
+fn is_valid_uniform_child(cs: &LayoutStyle) -> bool {
+    is_uniform_grid_child(cs)
+        && !cs.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
 }
 
 pub(super) fn try_enter_uniform_grid(
@@ -108,31 +115,11 @@ pub(super) fn try_enter_uniform_grid(
     let tracks_h = rows as f32 * row_h + sum_axis_gaps(gap_h, rows);
     let min_sz = st.min_size().maybe_resolve(inputs.parent_size);
     let max_sz = st.max_size().maybe_resolve(inputs.parent_size);
-    let outer_w = known.width.unwrap_or(tracks_w + inset_sum.width).maybe_clamp(min_sz.width, max_sz.width).max(inset_sum.width);
-    let outer_h = known.height.unwrap_or(tracks_h + inset_sum.height).maybe_clamp(min_sz.height, max_sz.height).max(inset_sum.height);
-    if inputs.run_mode == RunMode::ComputeSize {
-        return Some((None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }))));
-    }
-
-    let eff_iw = (outer_w - inset_sum.width).max(0.0);
-    let eff_ih = (outer_h - inset_sum.height).max(0.0);
+    let outer_w = super::resolve_outer_axis(known.width, tracks_w, inset_sum.width, min_sz.width, max_sz.width);
+    let outer_h = super::resolve_outer_axis(known.height, tracks_h, inset_sum.height, min_sz.height, max_sz.height);
+    let node_key = node.0 as u64;
     let align_content = st.align_content();
     let justify_content = st.justify_content();
-    // Bail out on space-between/around/evenly (step != track + gap)
-    let is_uniform_align = |a: AlignContent| !matches!(
-        a.keyword(),
-        AlignContentKeyword::SpaceBetween | AlignContentKeyword::SpaceAround | AlignContentKeyword::SpaceEvenly
-    );
-    if !is_uniform_align(align_content) || !is_uniform_align(justify_content) {
-        return None;
-    }
-    let jc = match justify_content.keyword() { AlignContentKeyword::Normal => AlignContent::START, _ => justify_content };
-    let ac = match align_content.keyword() { AlignContentKeyword::Normal => AlignContent::START, _ => align_content };
-    let col_origin = inset.left + compute_alignment_offset(eff_iw - tracks_w, cols, 0.0, apply_alignment_fallback(eff_iw - tracks_w, cols, jc), false, true);
-    let row_origin = inset.top + compute_alignment_offset(eff_ih - tracks_h, rows, 0.0, apply_alignment_fallback(eff_ih - tracks_h, rows, ac), false, true);
-
-    let ov = st.overflow();
-    let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
     let sig = UniformGridSig {
         child_count: count,
         cols: cols as u32,
@@ -151,12 +138,67 @@ pub(super) fn try_enter_uniform_grid(
         justify_content,
         flow,
     };
+    if inputs.run_mode == RunMode::ComputeSize {
+        let mut validated = false;
+        let mut invalid = false;
+        if let Some(ug) = solver.store.uniform_grids.get(&node_key)
+            && ug.sig == sig
+            && let Some(dirty_slice) = ug.dirty.dirty_slice()
+        {
+            let mut in_bounds = true;
+            for &ord in dirty_slice {
+                if (ord as usize) >= count {
+                    in_bounds = false;
+                    break;
+                }
+                let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + ord as usize] as usize];
+                if !is_valid_uniform_child(cs) {
+                    invalid = true;
+                    break;
+                }
+            }
+            validated = in_bounds;
+        }
+        if !invalid && !validated {
+            for k in 0..count {
+                let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
+                if !is_valid_uniform_child(cs) {
+                    invalid = true;
+                    break;
+                }
+            }
+        }
+        if invalid {
+            if !solver.store.uniform_grids.is_empty() {
+                solver.store.uniform_grids.remove(&node_key);
+            }
+            return None;
+        }
+        return Some((None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }))));
+    }
+
+    let eff_iw = (outer_w - inset_sum.width).max(0.0);
+    let eff_ih = (outer_h - inset_sum.height).max(0.0);
+    // Bail out on space-between/around/evenly (step != track + gap)
+    let is_uniform_align = |a: AlignContent| !matches!(
+        a.keyword(),
+        AlignContentKeyword::SpaceBetween | AlignContentKeyword::SpaceAround | AlignContentKeyword::SpaceEvenly
+    );
+    if !is_uniform_align(align_content) || !is_uniform_align(justify_content) {
+        return None;
+    }
+    let jc = match justify_content.keyword() { AlignContentKeyword::Normal => AlignContent::START, _ => justify_content };
+    let ac = match align_content.keyword() { AlignContentKeyword::Normal => AlignContent::START, _ => align_content };
+    let col_origin = inset.left + compute_alignment_offset(eff_iw - tracks_w, cols, 0.0, apply_alignment_fallback(eff_iw - tracks_w, cols, jc), false, true);
+    let row_origin = inset.top + compute_alignment_offset(eff_ih - tracks_h, rows, 0.0, apply_alignment_fallback(eff_ih - tracks_h, rows, ac), false, true);
+
+    let ov = st.overflow();
+    let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
 
     if sig.align_items.keyword == AlignItemsKeyword::Baseline {
         return None;
     }
 
-    let node_key = node.0 as u64;
     if let Some(ug) = solver.store.uniform_grids.get(&node_key)
         && ug.sig == sig
         && ug.overflow.finite
@@ -169,7 +211,7 @@ pub(super) fn try_enter_uniform_grid(
                 break;
             }
             let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + ord as usize] as usize];
-            if !is_uniform_grid_child(cs) || cs.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline) {
+            if !is_valid_uniform_child(cs) {
                 ok = false;
                 break;
             }
@@ -213,7 +255,7 @@ pub(super) fn try_enter_uniform_grid(
     // Validate all children for full uniform pass.
     for k in 0..count {
         let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
-        if !is_uniform_grid_child(cs) || cs.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline) {
+        if !is_valid_uniform_child(cs) {
             solver.store.uniform_grids.remove(&node_key);
             return None;
         }
@@ -277,11 +319,12 @@ pub(super) fn step_uniform_grid(
             let cs = &solver.store.styles[ci];
             let cpad = cs.padding().resolve_or_zero(Some(s.col_w));
             let cborder = cs.border().resolve_or_zero(Some(s.col_w));
-            let pb = (cpad + cborder).sum_axes();
+            let finite = |v: Option<f32>| v.filter(|x| x.is_finite());
+            let pb = (cpad + cborder).sum_axes().map(|v| if v.is_finite() { v } else { 0.0 });
             let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb } else { Size::ZERO };
-            let inh = cs.size().maybe_resolve(area_size).maybe_add(adj);
-            let min_sz = cs.min_size().maybe_resolve(area_size).maybe_add(adj).or(pb.map(Some)).maybe_max(pb);
-            let max_sz = cs.max_size().maybe_resolve(area_size).maybe_add(adj);
+            let inh = cs.size().maybe_resolve(area_size).maybe_add(adj).map(finite);
+            let min_sz = cs.min_size().maybe_resolve(area_size).maybe_add(adj).map(finite).or(pb.map(Some)).maybe_max(pb);
+            let max_sz = cs.max_size().maybe_resolve(area_size).maybe_add(adj).map(finite);
             let js = cs.justify_self().unwrap_or(s.sig.justify_items);
             let as_ = cs.align_self().unwrap_or(s.sig.align_items);
             let ah = match js.keyword { AlignItemsKeyword::Normal => if inh.width.is_some() { AlignSelf::START } else { AlignSelf::STRETCH }, _ => js };
@@ -291,7 +334,7 @@ pub(super) fn step_uniform_grid(
             let amh = s.row_h.maybe_sub(margin.top).maybe_sub(margin.bottom).max(0.0);
             let w = inh.width.or_else(|| (margin.left.is_some() && margin.right.is_some() && ah.keyword == AlignItemsKeyword::Stretch).then_some(amw));
             let h = inh.height.or_else(|| (margin.top.is_some() && margin.bottom.is_some() && av.keyword == AlignItemsKeyword::Stretch).then_some(amh));
-            let known = Size { width: w, height: h }.maybe_clamp(min_sz, max_sz);
+            let known = Size { width: w, height: h }.map(finite).maybe_clamp(min_sz, max_sz);
             let ins = cs.inset();
             let ih = ins.horizontal_components().map(|v| v.resolve_to_option(Some(s.col_w)));
             let iv = ins.vertical_components().map(|v| v.resolve_to_option(Some(s.row_h)));
@@ -321,7 +364,8 @@ pub(super) fn step_uniform_grid(
                 return StepOutcome::PushChild { slot: child, input: inp, round_for_parent: false };
             }
         };
-        let sz = known.unwrap_or(lo.size).maybe_clamp(min_sz, max_sz);
+        let lo_sz = lo.size.map(|v| if v.is_finite() { v } else { 0.0 });
+        let sz = known.unwrap_or(lo_sz).maybe_clamp(min_sz, max_sz);
         let (x, _, xm) = align_item_axis(area.horizontal_components(), align_h, sz.width, pos, ins_h, margin.horizontal_components(), 0.0);
         let (y, y_no_rel, ym) = align_item_axis(area.vertical_components(), align_v, sz.height, pos, ins_v, margin.vertical_components(), 0.0);
         if ord == 0 {

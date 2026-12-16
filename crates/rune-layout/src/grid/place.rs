@@ -48,11 +48,12 @@ pub(super) fn prepare_item_placement(item: &GridItemState, area: Rect<f32>) -> P
     };
     let padding = item.padding.resolve_or_zero(Some(area_size.width));
     let border = item.border.resolve_or_zero(Some(area_size.width));
-    let pb = (padding + border).sum_axes();
+    let finite = |v: Option<f32>| v.filter(|x| x.is_finite());
+    let pb = (padding + border).sum_axes().map(|v| if v.is_finite() { v } else { 0.0 });
     let adj = if item.box_sizing == BoxSizing::ContentBox { pb } else { Size::ZERO };
-    let inherent = item.size.maybe_resolve(area_size).maybe_add(adj);
-    let min_size = item.min_size.maybe_resolve(area_size).maybe_add(adj).or(pb.map(Some)).maybe_max(pb);
-    let max_size = item.max_size.maybe_resolve(area_size).maybe_add(adj);
+    let inherent = item.size.maybe_resolve(area_size).maybe_add(adj).map(finite);
+    let min_size = item.min_size.maybe_resolve(area_size).maybe_add(adj).map(finite).or(pb.map(Some)).maybe_max(pb);
+    let max_size = item.max_size.maybe_resolve(area_size).maybe_add(adj).map(finite);
     let align_h = match item.justify_self.keyword {
         AlignItemsKeyword::Normal => if inherent.width.is_some() { AlignSelf::START } else { AlignSelf::STRETCH },
         _ => item.justify_self,
@@ -80,7 +81,7 @@ pub(super) fn prepare_item_placement(item: &GridItemState, area: Rect<f32>) -> P
             None
         }
     });
-    let known = Size { width, height }.maybe_apply_aspect_ratio(item.aspect_ratio).maybe_clamp(min_size, max_size);
+    let known = Size { width, height }.maybe_apply_aspect_ratio(item.aspect_ratio).map(finite).maybe_clamp(min_size, max_size);
     let input = LayoutInput {
         known_dimensions: known,
         known_dimensions_are_definite: Size { width: true, height: true },
@@ -104,7 +105,8 @@ pub(super) fn finalize_item_layout(
     container_is_scroll: bool,
     out: &LayoutOutput,
 ) -> (Layout, Rect<f32>, f32, f32) {
-    let size = prep.known.unwrap_or(out.size).maybe_clamp(prep.min_size, prep.max_size);
+    let out_size = out.size.map(|v| if v.is_finite() { v } else { 0.0 });
+    let size = prep.known.unwrap_or(out_size).maybe_clamp(prep.min_size, prep.max_size);
     let (x, _, xm) = align_item_axis(
         prep.area.horizontal_components(),
         prep.align_h,
@@ -221,7 +223,7 @@ pub(super) fn build_detailed_grid_info(
         DetailedGridTracksInfo {
             negative_implicit_tracks: neg,
             explicit_tracks: exp,
-            positive_implicit_tracks: total.saturating_sub(neg + exp),
+            positive_implicit_tracks: total.saturating_sub(neg.saturating_add(exp)),
             positions,
             collapsed_tracks: collapsed,
         }
@@ -229,10 +231,10 @@ pub(super) fn build_detailed_grid_info(
     let packed_items = items
         .iter()
         .map(|it| DetailedGridItemsInfo {
-            row_start: it.row_start + 1,
-            row_end: it.row_end + 1,
-            column_start: it.col_start + 1,
-            column_end: it.col_end + 1,
+            row_start: it.row_start.saturating_add(1),
+            row_end: it.row_end.saturating_add(1),
+            column_start: it.col_start.saturating_add(1),
+            column_end: it.col_end.saturating_add(1),
         })
         .collect();
     DetailedGridInfo {

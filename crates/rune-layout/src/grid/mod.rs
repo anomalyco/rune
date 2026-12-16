@@ -135,9 +135,13 @@ pub(crate) fn step_grid(
                         .map(|t| t.base_size)
                         .sum();
                     if s.input.run_mode == RunMode::ComputeSize && s.input.axis == RequestedAxis::Horizontal {
-                        let w = s.known_outer.width.unwrap_or(col_sum + s.content_inset.horizontal_axis_sum())
-                            .maybe_clamp(s.min_size.width, s.max_size.width)
-                            .max(s.content_inset.horizontal_axis_sum());
+                        let w = resolve_outer_axis(
+                            s.known_outer.width,
+                            col_sum,
+                            s.content_inset.horizontal_axis_sum(),
+                            s.min_size.width,
+                            s.max_size.width,
+                        );
                         cleanup_grid(solver, s, None);
                         return StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: w, height: 0.0 }));
                     }
@@ -361,6 +365,24 @@ pub(crate) fn step_grid(
     }
 }
 
+#[inline(always)]
+fn resolve_outer_axis(
+    known: Option<f32>,
+    track_sum: f32,
+    inset: f32,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
+) -> f32 {
+    let inset = if inset.is_finite() { inset } else { 0.0 };
+    let track_sum = if track_sum.is_finite() { track_sum } else { 0.0 };
+    let content = track_sum + inset;
+    let fallback = if content.is_finite() { content } else { inset };
+    let base = known.filter(|v| v.is_finite()).unwrap_or(fallback);
+    let min = min_size.filter(|v| v.is_finite());
+    let max = max_size.filter(|v| v.is_finite()).map(|v| min.map_or(v, |lo| v.max(lo)));
+    base.maybe_clamp(min, max).max(inset)
+}
+
 fn maybe_finish_compute_size(solver: &mut LayoutSolver<'_, '_>, s: &mut GridResumeState) -> Option<StepOutcome> {
     if s.input.run_mode != RunMode::ComputeSize {
         return None;
@@ -368,8 +390,8 @@ fn maybe_finish_compute_size(solver: &mut LayoutSolver<'_, '_>, s: &mut GridResu
     let col_sum: f32 = solver.store.scratch.grid_cols[s.col_base as usize..s.col_end as usize].iter().map(|t| t.base_size).sum();
     let row_sum: f32 = solver.store.scratch.grid_rows[s.row_base as usize..s.row_end as usize].iter().map(|t| t.base_size).sum();
     let inset_sum = s.content_inset.sum_axes();
-    let w = s.known_outer.width.unwrap_or(col_sum + inset_sum.width).maybe_clamp(s.min_size.width, s.max_size.width).max(inset_sum.width);
-    let h = s.known_outer.height.unwrap_or(row_sum + inset_sum.height).maybe_clamp(s.min_size.height, s.max_size.height).max(inset_sum.height);
+    let w = resolve_outer_axis(s.known_outer.width, col_sum, inset_sum.width, s.min_size.width, s.max_size.width);
+    let h = resolve_outer_axis(s.known_outer.height, row_sum, inset_sum.height, s.min_size.height, s.max_size.height);
     cleanup_grid(solver, s, None);
     Some(StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: w, height: h })))
 }
@@ -378,8 +400,8 @@ fn begin_placement(solver: &mut LayoutSolver<'_, '_>, s: &mut GridResumeState) {
     let col_sum: f32 = solver.store.scratch.grid_cols[s.col_base as usize..s.col_end as usize].iter().map(|t| t.base_size).sum();
     let row_sum: f32 = solver.store.scratch.grid_rows[s.row_base as usize..s.row_end as usize].iter().map(|t| t.base_size).sum();
     let inset_sum = s.content_inset.sum_axes();
-    let w = s.known_outer.width.unwrap_or(col_sum + inset_sum.width).maybe_clamp(s.min_size.width, s.max_size.width).max(inset_sum.width);
-    let h = s.known_outer.height.unwrap_or(row_sum + inset_sum.height).maybe_clamp(s.min_size.height, s.max_size.height).max(inset_sum.height);
+    let w = resolve_outer_axis(s.known_outer.width, col_sum, inset_sum.width, s.min_size.width, s.max_size.width);
+    let h = resolve_outer_axis(s.known_outer.height, row_sum, inset_sum.height, s.min_size.height, s.max_size.height);
     s.container_size = Size { width: w, height: h };
     let iw = (w - inset_sum.width).max(0.0);
     let ih = (h - inset_sum.height).max(0.0);

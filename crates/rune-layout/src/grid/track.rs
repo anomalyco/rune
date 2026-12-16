@@ -33,6 +33,17 @@ fn expansion_available_space(axis: AbstractAxis, inner: Option<f32>, avail: Avai
     } else { AvailableSpace::MaxContent }, AvailableSpace::Definite)
 }
 
+#[inline(always)]
+fn definite_finite(raw: CompactLength, parent: Option<f32>) -> Option<f32> {
+    definite_value(raw, parent).filter(|v| v.is_finite()).map(|v| v.max(0.0))
+}
+
+#[inline(always)]
+fn finite_flex(t: &GridTrackState) -> f32 {
+    let f = t.flex_factor();
+    if f.is_finite() && f > 0.0 { f } else { 0.0 }
+}
+
 fn split_tracks(
     sc: &mut crate::scratch::SolverScratch, axis: AbstractAxis, cb: usize, ce: usize, rb: usize, re: usize,
 ) -> (&mut [GridTrackState], &[GridTrackState]) {
@@ -79,13 +90,13 @@ pub(super) fn step_size_tracks(
                         continue;
                     }
                     if t.is_gutter {
-                        let g = t.min.resolve_or_zero(axis_inner).max(0.0);
+                        let g = definite_finite(t.min, axis_inner).unwrap_or(0.0);
                         t.base_size = g;
                         t.growth_limit = g;
                         continue;
                     }
-                    t.base_size = definite_value(t.min, axis_inner).unwrap_or(0.0).max(0.0);
-                    t.growth_limit = match definite_value(t.max, axis_inner) {
+                    t.base_size = definite_finite(t.min, axis_inner).unwrap_or(0.0);
+                    t.growth_limit = match definite_finite(t.max, axis_inner) {
                         Some(v) => v.max(t.base_size),
                         None => f32::INFINITY,
                     };
@@ -168,7 +179,7 @@ pub(super) fn step_size_tracks(
                             }
                         }
                     }
-                    let extra = (contrib - current).max(0.0);
+                    let extra = if contrib.is_finite() { (contrib - current).max(0.0) } else { 0.0 };
                     if extra > 0.0 && eligible > 0 {
                         distribute_extra(tracks, c0, c1, substep, extra, updates_max, axis_inner);
                     }
@@ -363,7 +374,7 @@ fn maximize_tracks(tracks: &mut [GridTrackState], avail: AvailableSpace, frozen:
         }
         return;
     }
-    if free <= 0.0 {
+    if !free.is_finite() || free <= 0.0 {
         return;
     }
     frozen.clear();
@@ -416,8 +427,12 @@ fn expand_flexible_tracks(
     }
     let fr_size = match avail {
         AvailableSpace::Definite(avail_px) => {
-            let used: f32 = tracks.iter().map(|t| t.base_size).sum();
-            if avail_px - used <= 0.0 { 0.0 } else { find_fr_size(tracks, avail_px, frozen) }
+            if !avail_px.is_finite() {
+                0.0
+            } else {
+                let used: f32 = tracks.iter().map(|t| t.base_size).sum();
+                if avail_px - used <= 0.0 { 0.0 } else { find_fr_size(tracks, avail_px, frozen) }
+            }
         }
         AvailableSpace::MinContent => 0.0,
         AvailableSpace::MaxContent => {
@@ -425,7 +440,7 @@ fn expand_flexible_tracks(
                 .iter()
                 .filter(|t| !t.is_gutter && !t.is_collapsed && t.is_flexible())
                 .map(|t| {
-                    let f = t.flex_factor();
+                    let f = finite_flex(t);
                     if f > 1.0 { t.base_size / f } else { t.base_size }
                 })
                 .max_by(|a, b| a.total_cmp(b))
@@ -442,10 +457,16 @@ fn expand_flexible_tracks(
             }
             let hyp: f32 = tracks
                 .iter()
-                .map(|t| if !t.is_gutter && !t.is_collapsed && t.is_flexible() { t.base_size.max(t.flex_factor() * fr) } else { t.base_size })
+                .map(|t| {
+                    if !t.is_gutter && !t.is_collapsed && t.is_flexible() {
+                        t.base_size.max(finite_flex(t) * fr)
+                    } else {
+                        t.base_size
+                    }
+                })
                 .sum();
-            let min_s = axis_min_size.unwrap_or(0.0);
-            let max_s = axis_max_size.unwrap_or(f32::INFINITY);
+            let min_s = axis_min_size.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+            let max_s = axis_max_size.filter(|v| v.is_finite()).map_or(f32::INFINITY, |m| m.max(min_s));
             if hyp < min_s {
                 find_fr_size(tracks, min_s, frozen)
             } else if hyp > max_s {
@@ -457,7 +478,10 @@ fn expand_flexible_tracks(
     };
     for t in tracks.iter_mut() {
         if !t.is_gutter && !t.is_collapsed && t.is_flexible() {
-            t.base_size = t.base_size.max(t.flex_factor() * fr_size);
+            let grown = finite_flex(t) * fr_size;
+            if grown.is_finite() {
+                t.base_size = t.base_size.max(grown);
+            }
             t.growth_limit = t.base_size;
         }
     }
@@ -465,10 +489,13 @@ fn expand_flexible_tracks(
 
 /// CSS Grid §11.7.1: `Find the Size of an fr`.
 fn find_fr_size(tracks: &[GridTrackState], space: f32, frozen: &mut Vec<u8>) -> f32 {
+    if !space.is_finite() || space <= 0.0 {
+        return 0.0;
+    }
     frozen.clear();
     frozen.resize(tracks.len(), 0);
     for (i, t) in tracks.iter().enumerate() {
-        if t.is_gutter || t.is_collapsed || !t.is_flexible() {
+        if t.is_gutter || t.is_collapsed || !t.is_flexible() || finite_flex(t) == 0.0 {
             frozen[i] = 1;
         }
     }
@@ -479,16 +506,19 @@ fn find_fr_size(tracks: &[GridTrackState], space: f32, frozen: &mut Vec<u8>) -> 
             if frozen[i] != 0 {
                 leftover -= t.base_size;
             } else {
-                flex_sum += t.flex_factor();
+                flex_sum += finite_flex(t);
             }
         }
-        if flex_sum <= 0.0 || leftover <= 0.0 {
+        if !flex_sum.is_finite() || flex_sum <= 0.0 || !leftover.is_finite() || leftover <= 0.0 {
             return 0.0;
         }
         let hyp = leftover / flex_sum.max(1.0);
+        if !hyp.is_finite() || hyp <= 0.0 {
+            return 0.0;
+        }
         let mut any_new = false;
         for (i, t) in tracks.iter().enumerate() {
-            if frozen[i] == 0 && t.flex_factor() * hyp < t.base_size {
+            if frozen[i] == 0 && finite_flex(t) * hyp < t.base_size {
                 frozen[i] = 1;
                 any_new = true;
             }
@@ -507,7 +537,7 @@ fn stretch_auto_tracks(tracks: &mut [GridTrackState], axis_min_size: Option<f32>
     } else {
         axis_min_size.map_or(0.0, |min_s| min_s - used)
     };
-    if free <= 0.0 { return; }
+    if !free.is_finite() || free <= 0.0 { return; }
     let count = tracks.iter().filter(|t| !t.is_gutter && !t.is_collapsed && t.max.is_auto()).count();
     if count == 0 { return; }
     let add = free / count as f32;
@@ -563,14 +593,15 @@ pub(super) fn align_tracks(
     align: AlignContent,
 ) {
     let total_used: f32 = tracks.iter().map(|t| t.base_size).sum();
-    let free = inner_size - total_used;
+    let raw_free = inner_size - total_used;
+    let free = if raw_free.is_finite() { raw_free } else { 0.0 };
     let non_collapsed = tracks.iter().filter(|t| !t.is_gutter && !t.is_collapsed).count();
     let eff = match align.keyword() {
         AlignContentKeyword::Normal => AlignContent::START,
         _ => align,
     };
     let mode = apply_alignment_fallback(free, non_collapsed, eff);
-    let mut pos = origin;
+    let mut pos = if origin.is_finite() { origin } else { 0.0 };
     let mut content_idx = 0usize;
     let mut pending_gap = 0.0f32;
     for t in tracks.iter_mut() {
