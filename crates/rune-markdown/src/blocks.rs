@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 use core::mem;
 use core::ops::Range;
 
-use crate::MAX_NESTING_DEPTH;
 use crate::event::{Event, ReferenceDefinitions};
 use crate::options::Options;
 use crate::util::normalize_label;
@@ -32,8 +31,9 @@ pub(crate) use tree::SpanLine;
 pub(crate) fn parse(
     src: &str,
     options: Options,
+    max_block_depth: usize,
 ) -> (Vec<(Event<'_>, Range<usize>)>, ReferenceDefinitions<'_>) {
-    let mut bp = BlockParser::new(src, options);
+    let mut bp = BlockParser::new(src, options, max_block_depth);
     for raw in split_lines(src) {
         process_line(&mut bp, raw);
     }
@@ -194,7 +194,7 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
         }
 
         let depth = bp.container_depth(last_matched);
-        let can_open = depth < MAX_NESTING_DEPTH;
+        let can_open = depth < bp.max_block_depth;
 
         if can_open {
             if let Some(next) = match_blockquote(bytes, cursor) {
@@ -538,7 +538,7 @@ fn try_open_list_item(
         return None;
     }
     let needed = if is_list { 1 } else { 2 };
-    if depth + needed > MAX_NESTING_DEPTH {
+    if depth + needed > bp.max_block_depth {
         return None;
     }
     bp.close_unmatched(last_matched, same_list);

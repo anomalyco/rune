@@ -3,14 +3,14 @@
 use alloc::vec::Vec;
 
 use crate::event::Alignment;
-use crate::util::{is_escaped, trim_span};
+use crate::util::trim_span;
 
 /// Maximum number of columns parsed in a single GFM table.
 pub(crate) const MAX_TABLE_COLUMNS: usize = 1024;
 
-/// Maximum total cells (including auto-padded empty cells) emitted per GFM table,
-/// matching `pulldown-cmark`'s `MAX_AUTOCOMPLETED_CELLS`.
-pub(crate) const MAX_TABLE_CELLS: usize = 1 << 18;
+/// Maximum number of automatically padded (missing trailing) empty cells emitted per
+/// GFM table, matching `pulldown-cmark`'s `MAX_AUTOCOMPLETED_CELLS`.
+pub(crate) const MAX_AUTOCOMPLETED_CELLS: usize = 1 << 18;
 
 /// Trimmed source slice for one cell in a GFM table row.
 #[derive(Clone, Copy, Debug)]
@@ -58,13 +58,16 @@ pub(crate) fn parse_delimiter_row(line: &str) -> Option<Vec<Alignment>> {
 
 /// Splits a non-blank GFM table row `src[start..end]` on unescaped `|` delimiters,
 /// stripping optional single outer pipes and trimming ASCII spaces/tabs per cell.
+///
+/// Matches `pulldown-cmark` 0.13: any `|` immediately preceded by `\` stays inside
+/// the cell regardless of backslash parity (including `\\|`).
 pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableCellSlice> {
     let bytes = src.as_bytes();
     let (mut s, mut e) = trim_span(bytes, start, end);
     if s < e && bytes[s] == b'|' {
         s += 1;
     }
-    if e > s && bytes[e - 1] == b'|' && !is_escaped(bytes, e - 1) {
+    if e > s && bytes[e - 1] == b'|' && !(e - 1 > s && bytes[e - 2] == b'\\') {
         e -= 1;
     }
     let mut cells = Vec::new();
@@ -73,7 +76,7 @@ pub(crate) fn split_table_row(src: &str, start: usize, end: usize) -> Vec<TableC
     let mut i = s;
     while i < e {
         if bytes[i] == b'|' {
-            if is_escaped(bytes, i) {
+            if i > s && bytes[i - 1] == b'\\' {
                 has_escaped = true;
             } else {
                 let (cs, ce) = trim_span(bytes, cell_start, i);

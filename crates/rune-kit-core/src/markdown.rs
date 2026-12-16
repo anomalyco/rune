@@ -1,4 +1,4 @@
-//! Markdown (pulldown-cmark): headings, paragraphs, emphasis, inline code, code blocks, lists
+//! Markdown (rune-markdown): headings, paragraphs, emphasis, inline code, code blocks, lists
 //! (with GFM task checkboxes; see [`Markdown::on_task`]), block quotes, rules, links, GFM tables,
 //! ```` ```diff ```` fences and (with the `mermaid` feature) ```` ```mermaid ```` diagrams,
 //! rendered from a [`MarkdownStyle`]. Fences are syntax-coloured by [`crate::syntax`] when
@@ -60,7 +60,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use rune_markdown::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use rune::{
     Align, Color, Cursor, El, Family, Link, LinkPaint, Span, TextHighlight, TextStyle, Tx, col, el, icon, rich, row,
     text,

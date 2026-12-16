@@ -1,4 +1,4 @@
-//! Markdown source to blocks: the pulldown-cmark event walk, code spans, GFM tables, and the
+//! Markdown source to blocks: the rune-markdown event walk, code spans, GFM tables, and the
 //! maps from source bytes to rendered text.
 
 use super::*;
@@ -23,6 +23,16 @@ pub(super) use map::SpanMapEntry;
 pub(super) use probe::probe_doc_tail;
 #[cfg(test)]
 pub(in crate::markdown) use text::{backward_scan_steps, reset_backward_scan_steps};
+
+/// Block-container depth limit passed to `Parser::new_ext_with_max_block_depth`: covers
+/// `builder::MAX_ELEMENT_DEPTH` (`511`) plus the nested-list (`256+` lists = `512+` containers)
+/// and blockquote (`515+`) inputs that enter `DeepTail` collapsing, while staying bounded.
+const PARSER_MAX_BLOCK_DEPTH: usize = 1024;
+
+#[inline]
+pub(super) fn parser_ext(src: &str, opts: Options) -> Parser<'_> {
+    Parser::new_ext_with_max_block_depth(src, opts, PARSER_MAX_BLOCK_DEPTH)
+}
 
 /// What the source ends inside, from the last block-level start the walk met.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,7 +168,7 @@ pub(super) fn parse_doc_with(src: &str, dialect: Dialect) -> ParsedDoc {
     parse_doc_tail(src, dialect).0
 }
 
-/// [`parse_doc_with`], plus whether `pulldown-cmark` registered any link reference definition
+/// [`parse_doc_with`], plus whether `rune-markdown` registered any link reference definition
 /// and a `None` streaming patch offset (non-streaming parses never patch the tail).
 pub(super) fn parse_doc_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool, Option<usize>) {
     let (doc, _, has_ref_def) = parse_doc_tail(src, dialect);
@@ -196,7 +206,7 @@ impl SkipMode {
     }
 }
 
-/// [`parse_doc_with`], what the source ends inside, and whether `pulldown-cmark` registered any
+/// [`parse_doc_with`], what the source ends inside, and whether `rune-markdown` registered any
 /// link reference definition.
 pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, bool) {
     #[cfg(test)]
@@ -205,7 +215,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let (parse_src, mut math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
     let parse_src: &str = &parse_src;
-    let parser = Parser::new_ext(parse_src, opts);
+    let parser = parser_ext(parse_src, opts);
     let has_ref_def = parser.reference_definitions().iter().next().is_some();
     let mut events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
     let mut skip: Option<SkipMode> = None;

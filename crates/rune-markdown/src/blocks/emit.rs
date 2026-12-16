@@ -12,9 +12,9 @@ use crate::event::{
 };
 use crate::inlines::{self, InlineCtx};
 use crate::options::Options;
-use crate::util::{is_space_or_tab, replace_nul, trim_span, unescape_and_decode};
+use crate::util::{is_ascii_ws, is_space_or_tab, replace_nul, trim_span, unescape_and_decode};
 
-use super::table::MAX_TABLE_CELLS;
+use super::table::MAX_AUTOCOMPLETED_CELLS;
 use super::tree::{CodeLine, Node, NodeId, NodeKind, SpanLine};
 
 enum Frame {
@@ -226,31 +226,26 @@ pub(super) fn emit<'a>(
                         let ncols = alignments.len();
                         out.push((Event::Start(Tag::Table(alignments)), range.clone()));
                         out.push((Event::Start(Tag::TableHead), header_range.clone()));
-                        let mut emitted_cells = 0usize;
                         for cell in header.into_iter().take(ncols) {
-                            emitted_cells += 1;
                             let cr = cell.start..cell.end;
                             out.push((Event::Start(Tag::TableCell), cr.clone()));
                             inlines::parse_table_cell(src, cell, &mut ctx, &mut out);
                             out.push((Event::End(TagEnd::TableCell), cr));
                         }
                         out.push((Event::End(TagEnd::TableHead), header_range));
+                        let mut autocompleted_cells = 0usize;
                         for (row_range, cells) in rows {
                             out.push((Event::Start(Tag::TableRow), row_range.clone()));
                             let mut col = 0usize;
                             for cell in cells.into_iter().take(ncols) {
-                                if emitted_cells >= MAX_TABLE_CELLS {
-                                    break;
-                                }
-                                emitted_cells += 1;
                                 col += 1;
                                 let cr = cell.start..cell.end;
                                 out.push((Event::Start(Tag::TableCell), cr.clone()));
                                 inlines::parse_table_cell(src, cell, &mut ctx, &mut out);
                                 out.push((Event::End(TagEnd::TableCell), cr));
                             }
-                            while col < ncols && emitted_cells < MAX_TABLE_CELLS {
-                                emitted_cells += 1;
+                            while col < ncols && autocompleted_cells < MAX_AUTOCOMPLETED_CELLS {
+                                autocompleted_cells += 1;
                                 col += 1;
                                 let pad = row_range.end..row_range.end;
                                 out.push((Event::Start(Tag::TableCell), pad.clone()));
@@ -306,8 +301,10 @@ fn strip_task_marker(src: &str, lines: &mut Vec<SpanLine>) -> Option<(bool, Rang
     let first = lines.first_mut()?;
     let bytes = src.as_bytes();
     let s = first.start;
-    if first.end < s + 4 || bytes[s] != b'[' || bytes[s + 2] != b']' || !is_space_or_tab(bytes[s + 3])
-    {
+    if first.end < s + 3 || bytes[s] != b'[' || bytes[s + 2] != b']' {
+        return None;
+    }
+    if first.end > s + 3 && !is_ascii_ws(bytes[s + 3]) {
         return None;
     }
     let checked = match bytes[s + 1] {
@@ -315,8 +312,8 @@ fn strip_task_marker(src: &str, lines: &mut Vec<SpanLine>) -> Option<(bool, Rang
         b'x' | b'X' => true,
         _ => return None,
     };
-    let mut after = s + 4;
-    while after < first.end && is_space_or_tab(bytes[after]) {
+    let mut after = s + 3;
+    while after < first.end && is_ascii_ws(bytes[after]) {
         after += 1;
     }
     first.start = after;

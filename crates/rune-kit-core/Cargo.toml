@@ -12,11 +12,11 @@ rune-deflate = { workspace = true, default-features = false, optional = true }
 rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
 rune-highlights = { workspace = true, optional = true }
+rune-markdown = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 # Search's accent folding (`search`): NFD decomposition (shared with `rune-text`).
 rune-unicode = { workspace = true }
-pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 skrifa = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
@@ -89,7 +89,7 @@ syntax = ["dep:rune-highlights"]
 # `syntax` feature; with `default-features = false, features = ["markdown"]`, fenced code blocks
 # draw as plain monospace text unless a custom highlighter is passed. Add `"syntax"` to keep
 # the built-in `rune-highlights` lexers.
-markdown = ["dep:pulldown-cmark"]
+markdown = ["dep:rune-markdown"]
 # Native ```mermaid diagrams in `Markdown` (17 diagram types), and `mermaid`.
 mermaid = ["markdown", "dep:rune-mermaid"]
 # Sandboxed LaTeX display math for closed ```latex and ```math fences in `Markdown`, and `math`:
