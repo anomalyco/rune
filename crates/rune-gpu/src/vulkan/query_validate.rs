@@ -7,12 +7,14 @@ use core::ops::Range;
 use std::sync::Arc;
 
 use crate::types::{
-    BufferUsages, COPY_BUFFER_ALIGNMENT, IMMEDIATE_DATA_ALIGNMENT, ImageSubresourceRange,
-    IndexFormat, TextureFormat, TextureUsages,
+    BufferUsages, COPY_BUFFER_ALIGNMENT, Extent3d, Features, IMMEDIATE_DATA_ALIGNMENT,
+    ImageSubresourceRange, IndexFormat, QUERY_SET_MAX_QUERIES, QueryType, TextureFormat,
+    TextureUsages,
 };
 
+use super::VulkanQuerySet;
 use crate::vulkan::descriptors::VulkanTextureView;
-use crate::vulkan::device::VulkanDeviceShared;
+use crate::vulkan::device::{VulkanDeviceShared, VulkanTexture};
 use crate::vulkan::vk_ffi as vk;
 use crate::vulkan::{VulkanError, check_same_device, texture_aspect_flags, validate_buffer_span};
 
@@ -329,8 +331,195 @@ pub(crate) fn resolve_push_constant_stages(
     Ok(expected)
 }
 
-/// Validates that a render-pass attachment view belongs to `shared` and has `RENDER_ATTACHMENT`.
-pub(crate) fn check_attachment_view(
+/// Validates query-set creation count (`1..=QUERY_SET_MAX_QUERIES`) and device timestamp support.
+pub(crate) fn validate_query_set_desc(
+    ty: QueryType,
+    count: u32,
+    features: Features,
+) -> Result<vk::QueryType, VulkanError> {
+    if count == 0 {
+        return Err(VulkanError::InvalidArgument("query set count must be > 0"));
+    }
+    if count > QUERY_SET_MAX_QUERIES {
+        return Err(VulkanError::InvalidArgument("query set count exceeds QUERY_SET_MAX_QUERIES"));
+    }
+    match ty {
+        QueryType::Occlusion => Ok(vk::QueryType::OCCLUSION),
+        QueryType::Timestamp => {
+            if !features.contains(Features::TIMESTAMP_QUERY) {
+                return Err(VulkanError::Unsupported(
+                    "timestamp queries are not supported by this device",
+                ));
+            }
+            Ok(vk::QueryType::TIMESTAMP)
+        }
+    }
+}
+
+/// Validates timestamp capability, query type, and index bounds for a single timestamp write.
+pub(crate) fn validate_timestamp_write(
+    ty: QueryType,
+    count: u32,
+    index: u32,
+    features: Features,
+) -> Result<(), VulkanError> {
+    if !features.contains(Features::TIMESTAMP_QUERY) {
+        return Err(VulkanError::Unsupported("timestamp queries are not supported by this device"));
+    }
+    if !matches!(ty, QueryType::Timestamp) {
+        return Err(VulkanError::InvalidArgument(
+            "write_timestamp requires a QueryType::Timestamp query set",
+        ));
+    }
+    if index >= count {
+        return Err(VulkanError::InvalidArgument("query_index out of bounds"));
+    }
+    Ok(())
+}
+
+/// Validates pass-boundary timestamp writes before any query commands are recorded.
+pub(crate) fn validate_pass_timestamp_writes(
+    ty: QueryType,
+    count: u32,
+    beginning: Option<u32>,
+    end: Option<u32>,
+    features: Features,
+) -> Result<(), VulkanError> {
+    if !features.contains(Features::TIMESTAMP_QUERY) {
+        return Err(VulkanError::Unsupported("timestamp queries are not supported by this device"));
+    }
+    if !matches!(ty, QueryType::Timestamp) {
+        return Err(VulkanError::InvalidArgument(
+            "pass timestamp_writes requires a QueryType::Timestamp query set",
+        ));
+    }
+    if beginning.is_some_and(|i| i >= count) {
+        return Err(VulkanError::InvalidArgument("beginning_of_pass_write_index out of bounds"));
+    }
+    if end.is_some_and(|i| i >= count) {
+        return Err(VulkanError::InvalidArgument("end_of_pass_write_index out of bounds"));
+    }
+    if let (Some(b), Some(e)) = (beginning, end) {
+        if b == e {
+            return Err(VulkanError::InvalidArgument(
+                "beginning_of_pass_write_index and end_of_pass_write_index must differ",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates that a render-pass occlusion query pool has `QueryType::Occlusion`.
+pub(crate) fn validate_occlusion_query_set(ty: QueryType) -> Result<(), VulkanError> {
+    if !matches!(ty, QueryType::Occlusion) {
+        return Err(VulkanError::InvalidArgument(
+            "render pass occlusion_query_set requires a QueryType::Occlusion query set",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a pass `timestamp_writes` descriptor against `shared` and splits out begin/end targets.
+pub(crate) fn resolve_pass_timestamps<'a>(
+    shared: &Arc<VulkanDeviceShared>,
+    ts: Option<(Option<&'a VulkanQuerySet>, Option<u32>, Option<u32>)>,
+) -> Result<(Option<(&'a VulkanQuerySet, u32)>, Option<(VulkanQuerySet, u32)>), VulkanError> {
+    let Some((raw_opt, begin, end)) = ts else { return Ok((None, None)) };
+    let raw = raw_opt
+        .ok_or(VulkanError::InvalidArgument("pass timestamp_writes query_set is invalid"))?;
+    check_same_device(shared, &raw.inner.shared)?;
+    validate_pass_timestamp_writes(raw.query_type(), raw.count(), begin, end, shared.features)?;
+    Ok((begin.map(|i| (raw, i)), end.map(|i| (raw.clone(), i))))
+}
+
+/// Validates a render-pass `occlusion_query_set` descriptor against `shared` before reset or retain.
+pub(crate) fn resolve_pass_occlusion(
+    shared: &Arc<VulkanDeviceShared>,
+    qs: Option<Option<&VulkanQuerySet>>,
+) -> Result<Option<VulkanQuerySet>, VulkanError> {
+    let Some(raw_opt) = qs else { return Ok(None) };
+    let raw = raw_opt
+        .ok_or(VulkanError::InvalidArgument("render pass occlusion_query_set is invalid"))?;
+    check_same_device(shared, &raw.inner.shared)?;
+    validate_occlusion_query_set(raw.query_type())?;
+    Ok(Some(raw.clone()))
+}
+
+/// Validates that a render-pass attachment extent is non-zero and matches prior attachments.
+pub(crate) fn check_attachment_extent(
+    expected: &mut Option<(u32, u32)>,
+    ext: Extent3d,
+) -> Result<(), VulkanError> {
+    let pair = (ext.width, ext.height);
+    if pair.0 == 0 || pair.1 == 0 {
+        return Err(VulkanError::InvalidArgument("render pass attachment has zero extent"));
+    }
+    if let Some(prev) = *expected {
+        // P2-2: require all render-pass attachments to have matching extents.
+        if prev != pair {
+            return Err(VulkanError::InvalidArgument("mismatched render pass attachment extents"));
+        }
+    } else {
+        *expected = Some(pair);
+    }
+    Ok(())
+}
+
+/// Validates that a color or depth-stencil attachment sample count is non-zero and matches prior
+/// attachments in the same render pass.
+pub(crate) fn check_attachment_samples(
+    expected: &mut Option<u32>,
+    samples: u32,
+) -> Result<(), VulkanError> {
+    if samples == 0 {
+        return Err(VulkanError::InvalidArgument(
+            "render pass attachment sample count must be > 0",
+        ));
+    }
+    if let Some(prev) = *expected {
+        if prev != samples {
+            return Err(VulkanError::InvalidArgument(
+                "mismatched render pass attachment sample counts",
+            ));
+        }
+    } else {
+        *expected = Some(samples);
+    }
+    Ok(())
+}
+
+/// Validates that a resolve target resolves a multisampled color attachment into a single-sampled
+/// view with matching format and non-zero array layer count.
+pub(crate) fn validate_resolve_target(
+    color_format: TextureFormat,
+    color_samples: u32,
+    color_layers: u32,
+    resolve_format: TextureFormat,
+    resolve_samples: u32,
+    resolve_layers: u32,
+) -> Result<(), VulkanError> {
+    if color_samples <= 1 {
+        return Err(VulkanError::InvalidArgument(
+            "resolve target requires a multisampled color attachment",
+        ));
+    }
+    if resolve_samples != 1 {
+        return Err(VulkanError::InvalidArgument("resolve target must have sample_count == 1"));
+    }
+    if resolve_format != color_format {
+        return Err(VulkanError::InvalidArgument(
+            "resolve target format must match color attachment format",
+        ));
+    }
+    if color_layers == 0 || resolve_layers != color_layers {
+        return Err(VulkanError::InvalidArgument(
+            "resolve target layer count must match color attachment layer count",
+        ));
+    }
+    Ok(())
+}
+
+fn check_attachment_view(
     shared: &Arc<VulkanDeviceShared>,
     view: &VulkanTextureView,
 ) -> Result<(), VulkanError> {
@@ -341,4 +530,53 @@ pub(crate) fn check_attachment_view(
         ));
     }
     Ok(())
+}
+
+/// Validates ownership, usage, extent, and sample count for a color or depth-stencil attachment.
+pub(crate) fn check_render_attachment(
+    shared: &Arc<VulkanDeviceShared>,
+    view: &VulkanTextureView,
+    expected_extent: &mut Option<(u32, u32)>,
+    expected_samples: &mut Option<u32>,
+) -> Result<(), VulkanError> {
+    check_attachment_view(shared, view)?;
+    check_attachment_extent(expected_extent, view.extent())?;
+    check_attachment_samples(expected_samples, view.sample_count())
+}
+
+/// Validates ownership, usage, extent, format, sample count, and layer count for a resolve target.
+pub(crate) fn check_resolve_attachment(
+    shared: &Arc<VulkanDeviceShared>,
+    color: &VulkanTextureView,
+    resolve: &VulkanTextureView,
+    expected_extent: &mut Option<(u32, u32)>,
+) -> Result<(), VulkanError> {
+    check_attachment_view(shared, resolve)?;
+    check_attachment_extent(expected_extent, resolve.extent())?;
+    validate_resolve_target(
+        color.format(),
+        color.sample_count(),
+        color.inner.array_layer_count,
+        resolve.format(),
+        resolve.sample_count(),
+        resolve.inner.array_layer_count,
+    )
+}
+
+/// Stages a subresource layout transition for an attachment view's backing texture, if owned/known.
+pub(crate) fn stage_view_transition(
+    view: &VulkanTextureView,
+    layout: vk::ImageLayout,
+    out: &mut Vec<(VulkanTexture, u32, u32, u32, u32, vk::ImageLayout)>,
+) {
+    if let Some(tex) = view.texture() {
+        out.push((
+            tex,
+            view.inner.base_mip_level,
+            view.inner.mip_level_count,
+            view.inner.base_array_layer,
+            view.inner.array_layer_count,
+            layout,
+        ));
+    }
 }

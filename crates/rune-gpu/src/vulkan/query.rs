@@ -102,15 +102,9 @@ impl VulkanQuerySet {
         shared: &Arc<VulkanDeviceShared>,
         desc: &QuerySetDescriptor<Label<'_>>,
     ) -> Result<Self, VulkanError> {
-        if desc.count == 0 {
-            return Err(VulkanError::InvalidArgument("query set count must be > 0"));
-        }
-        let vk_ty = match desc.ty {
-            QueryType::Occlusion => vk::QueryType::OCCLUSION,
-            QueryType::Timestamp => vk::QueryType::TIMESTAMP,
-        };
+        let vk_ty = validate::validate_query_set_desc(desc.ty, desc.count, shared.features)?;
         let info = vk::QueryPoolCreateInfo { query_type: vk_ty, query_count: desc.count, ..Default::default() };
-        // SAFETY: `info` has valid query type and positive query count on `shared.raw`.
+        // SAFETY: `info` has a supported query type and `query_count` in `1..=QUERY_SET_MAX_QUERIES` on `shared.raw`.
         let raw = unsafe { shared.raw.create_query_pool(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateQueryPool", e))?;
         Ok(Self {
@@ -497,15 +491,14 @@ impl VulkanCommandEncoder {
         query_index: u32,
     ) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &query_set.inner.shared)?;
-        if !matches!(query_set.query_type(), QueryType::Timestamp) {
-            return Err(VulkanError::InvalidArgument(
-                "write_timestamp requires a QueryType::Timestamp query set",
-            ));
-        }
-        if query_index >= query_set.count() {
-            return Err(VulkanError::InvalidArgument("query_index out of bounds"));
-        }
-        // SAFETY: `query_set` is valid on `self.shared.raw` and retained.
+        validate::validate_timestamp_write(
+            query_set.query_type(),
+            query_set.count(),
+            query_index,
+            self.shared.features,
+        )?;
+        // SAFETY: `query_set` is a timestamp pool on `self.shared.raw` with `query_index` in bounds,
+        // timestamp queries are supported by `self.shared.features`, and `query_set` is retained.
         unsafe {
             self.shared
                 .raw
@@ -677,6 +670,7 @@ impl VulkanRenderPass<'_> {
                 "render pass has no occlusion_query_set",
             ));
         };
+        check_same_device(&self.encoder.shared, &qs.inner.shared)?;
         if !matches!(qs.query_type(), QueryType::Occlusion) {
             return Err(VulkanError::InvalidArgument(
                 "begin_occlusion_query requires a QueryType::Occlusion query set",
@@ -696,7 +690,8 @@ impl VulkanRenderPass<'_> {
                 "occlusion query slot was already written and must be reset before reuse",
             ));
         }
-        // SAFETY: `qs` was reset before the render pass and is retained in `self.encoder.uses`.
+        // SAFETY: `qs` belongs to `self.encoder.shared`, is an in-bounds unwritten occlusion query
+        // reset before the render pass, and is retained in `self.encoder.uses`.
         unsafe {
             self.encoder.shared.raw.cmd_begin_query(
                 self.encoder.active,
@@ -706,6 +701,7 @@ impl VulkanRenderPass<'_> {
             );
         }
         self.encoder.record_query_write(&qs_clone, query_index);
+        self.encoder.uses.query_sets.push(qs_clone);
         self.active_occlusion_query = Some(query_index);
         self.encoder.record_cmd(1);
         Ok(())
