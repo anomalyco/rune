@@ -1,6 +1,7 @@
 //! Inherent `Runtime<S>`, `RuntimeCore`, and `HostState` methods folded back into `runtime`
-//! from host modules (`haptics`, `look_up`, `web_image`, `open_path`, `compose`, and
-//! `app::shared_runtime`) so `rune-runtime` can extract without `E0116` coherence violations.
+//! from host modules (`haptics`, `look_up`, `web_image`, `system_material`, `open_path`,
+//! `compose`, and `app::shared_runtime`) so `rune-runtime` can extract without `E0116` coherence
+//! violations.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -15,6 +16,7 @@ use rune_el::web_image::WebImageDraw;
 use super::*;
 use crate::app::shared_runtime::headless::{HeadlessSecondaryExt, HeadlessSharedExt};
 use crate::app::shared_runtime::headless_lifecycle::HeadlessLifecycleExt;
+use crate::system_material::MaterialDraw;
 use crate::{
     ClockChangeKind, CloseResponse, NetworkStatus, QuitCleanupStatus, QuitReason, QuitResponse,
     SharedWindowSpec, WindowHandle,
@@ -204,6 +206,24 @@ impl<S: 'static> Runtime<S> {
     /// paint order and CSS pixels.
     pub fn web_images(&self) -> &[WebImageDraw] {
         self.core().web_images()
+    }
+
+    /// The visible [`El::system_material`](crate::El::system_material) elements of the last
+    /// built frame, in paint order and physical pixels ([`MaterialDraw`]), for an app that
+    /// drives its own backdrop under them where Rune hosts no native material. A window can
+    /// read them from `App::on_frame_drawn`; an overlay hears each frame's just before it
+    /// presents through [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials).
+    ///
+    /// ```
+    /// # use rune::{Env, Runtime, SystemMaterial, el};
+    /// let view = |_: &(), _: &mut rune::Cx<()>| el().size(100.0, 40.0).radius(20.0).system_material(SystemMaterial::Glass);
+    /// let mut rt = Runtime::new((), view, (100.0, 40.0), Env::default());
+    /// rt.frame(0.0);
+    /// let draw = rt.system_materials()[0];
+    /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 100.0, 40.0], 20.0));
+    /// ```
+    pub fn system_materials(&self) -> &[MaterialDraw] {
+        self.core().system_materials()
     }
 
     #[inline]
