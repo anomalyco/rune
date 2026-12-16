@@ -156,9 +156,9 @@ pub(crate) mod wayland_layer;
 pub(crate) mod xwayland;
 
 #[cfg(test)]
-use crate::compose::{Compositor, Frame};
+use crate::app::AppSpec;
 #[cfg(test)]
-use crate::tooling::AppSpec;
+use crate::compose::{Compositor, Frame};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::window::retire::Retire;
 #[cfg(test)]
