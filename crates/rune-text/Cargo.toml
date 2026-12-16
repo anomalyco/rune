@@ -24,6 +24,7 @@ text-full = [
     "dep:skrifa",
     "dep:rune-win32",
     "dep:zeroize",
+    "rune-image/runtime",
 ]
 # Opt-in lean OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`):
 # DirectWrite (`dwrite.dll` via `rune_core::com`) on Windows, CoreText + CoreGraphics on Apple,

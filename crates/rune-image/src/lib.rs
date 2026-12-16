@@ -125,6 +125,9 @@ use runtime_stub::{
 };
 #[cfg(all(not(feature = "runtime"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 use runtime_stub::from_url;
+#[cfg(all(not(feature = "runtime"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[path = "from_url/path.rs"]
+mod url_path;
 #[cfg(not(feature = "runtime"))]
 #[doc(hidden)]
 pub use runtime_stub::pixels;

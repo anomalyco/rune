@@ -294,6 +294,11 @@ impl ImageAtlas {
     }
 
     #[inline]
+    pub fn place(&mut self, pixels: &Pixels, drawn: [f32; 2]) -> Option<Placed> {
+        self.place_at(pixels, drawn, None).map(|(placed, _)| placed)
+    }
+
+    #[inline]
     pub fn place_at(
         &mut self,
         _pixels: &Pixels,
@@ -469,8 +474,8 @@ impl ImageAtlas {
 
     #[doc(hidden)]
     #[inline]
-    pub fn placed_version(&self, _pixels: &Pixels, _placed: &Placed) -> (u64, u64) {
-        (0, 0)
+    pub fn placed_version(&self, pixels: &Pixels, _placed: &Placed) -> (u64, u64) {
+        (pixels.signature().0, 0)
     }
 
     #[doc(hidden)]

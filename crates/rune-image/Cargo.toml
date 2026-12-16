@@ -9,14 +9,15 @@ description = "Content-addressed image decoding, linear-light mip generation, sh
 default = ["bmp", "gif", "icc", "ico", "jpeg", "json", "pdf-preview", "png", "runtime", "svg", "svg-raster", "web-browser", "webp"]
 # Full image runtime: async decode queue, cache, shelf pixel atlas, linear-light mip generation
 # (including sRGB LUTs), GPU residency budgeting, pixel readback, KTX2, Lottie cache, and OS icon
-# rasterization. On by default and implied by every codec feature and `test-hooks`; disable with
-# `default-features = false` (and no codec features) so image-free builds compile down to lean
-# API-identical type and handle stubs.
+# rasterization. On by default and implied by every codec feature, `json`, and `test-hooks`;
+# disable with `default-features = false` (and no codec/`json` features) so image-free builds
+# compile down to lean API-identical stubs (retaining in-memory `Pixels`, URL/`srcset` metadata,
+# and local `font_file` reads).
 runtime = []
 # Bodymovin / dotLottie JSON parsing via `rune-core/json`. On by default so `LottieCache`
 # decodes Lottie animations out of the box; disable with `default-features = false` to omit
 # `serde` and `serde_json` completely.
-json = ["rune-core/json"]
+json = ["runtime", "rune-core/json"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`from_url.js`, `fetch`,
 # `createImageBitmap`, WebCodecs `ImageDecoder`, and Canvas 2D SVG rasterization) and async
 # `wasm_bindgen_futures::spawn_local` scheduling. Off (for example with `default-features = false`),

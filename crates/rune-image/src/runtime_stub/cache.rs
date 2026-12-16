@@ -254,59 +254,64 @@ impl ImageCache {
         Image::disabled()
     }
 
+    fn disabled_file(path: &Path) -> Image {
+        let url = Some(Arc::<str>::from(path.to_string_lossy()));
+        Image::disabled_with_url(url, None)
+    }
+
     #[inline]
-    pub fn file(&self, _path: impl AsRef<Path>, _size_pt: f32, _scale: f32) -> Image {
-        Image::disabled()
+    pub fn file(&self, path: impl AsRef<Path>, _size_pt: f32, _scale: f32) -> Image {
+        Self::disabled_file(path.as_ref())
     }
 
     #[inline]
     pub fn file_with_limits(
         &self,
-        _path: impl AsRef<Path>,
+        path: impl AsRef<Path>,
         _size_pt: f32,
         _scale: f32,
         _limits: ImageLimits,
     ) -> Image {
-        Image::disabled()
+        Self::disabled_file(path.as_ref())
     }
 
     #[inline]
-    pub fn file_scaled(&self, _path: impl AsRef<Path>, _size_pt: f32, _scale: f32) -> Image {
-        Image::disabled()
+    pub fn file_scaled(&self, path: impl AsRef<Path>, _size_pt: f32, _scale: f32) -> Image {
+        Self::disabled_file(path.as_ref())
     }
 
     #[inline]
     pub fn file_scaled_with_limits(
         &self,
-        _path: impl AsRef<Path>,
+        path: impl AsRef<Path>,
         _size_pt: f32,
         _scale: f32,
         _limits: ImageLimits,
     ) -> Image {
-        Image::disabled()
+        Self::disabled_file(path.as_ref())
     }
 
     #[inline]
     pub fn file_resized(
         &self,
-        _path: impl AsRef<Path>,
+        path: impl AsRef<Path>,
         _size_pt: [f32; 2],
         _scale: f32,
         _fit: SurfaceFit,
     ) -> Image {
-        Image::disabled()
+        Self::disabled_file(path.as_ref())
     }
 
     #[inline]
     pub fn file_resized_with_limits(
         &self,
-        _path: impl AsRef<Path>,
+        path: impl AsRef<Path>,
         _size_pt: [f32; 2],
         _scale: f32,
         _fit: SurfaceFit,
         _limits: ImageLimits,
     ) -> Image {
-        Image::disabled()
+        Self::disabled_file(path.as_ref())
     }
 
     #[inline]
@@ -331,18 +336,31 @@ impl ImageCache {
     }
 
     #[inline]
-    pub fn url(&self, _url: &str, _size_pt: f32, _scale: f32) -> Image {
-        Image::disabled()
+    pub fn url(&self, url: &str, _size_pt: f32, _scale: f32) -> Image {
+        Image::disabled_with_url(Some(Arc::from(url)), None)
     }
 
-    #[inline]
-    pub fn url_set(&self, _sources: &[(&str, u32)], _size_pt: f32, _scale: f32) -> Image {
-        Image::disabled()
+    pub fn url_set(&self, sources: &[(&str, u32)], size_pt: f32, scale: f32) -> Image {
+        let need = (size_pt * scale).ceil();
+        let mut sorted = sources.to_vec();
+        sorted.sort_by_key(|s| s.1);
+        let Some(&(url, _)) = sorted.iter().find(|s| s.1 as f32 >= need).or(sorted.last()) else {
+            return Image::disabled_with_url(Some(Arc::from("")), None);
+        };
+        let mut srcset = String::with_capacity(sorted.iter().map(|(u, _)| u.len() + 10).sum());
+        for (i, (u, w)) in sorted.iter().enumerate() {
+            if i > 0 {
+                srcset.push_str(", ");
+            }
+            fmt::Write::write_fmt(&mut srcset, format_args!("{u} {w}w")).ok();
+        }
+        Image::disabled_with_url(Some(Arc::from(url)), Some(Arc::from(srcset)))
     }
 }
 
 pub(crate) mod image {
     use std::fmt;
+    use std::sync::Arc;
 
     use super::super::animated::AnimationControl;
     use super::super::runtime_disabled_error_ref;
@@ -364,6 +382,11 @@ pub(crate) mod image {
         #[inline]
         pub(super) fn disabled() -> Self {
             Self(Pixels::new())
+        }
+
+        #[inline]
+        pub(super) fn disabled_with_url(url: Option<Arc<str>>, srcset: Option<Arc<str>>) -> Self {
+            Self(Pixels::from_url(url, srcset))
         }
 
         #[inline]

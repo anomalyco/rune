@@ -367,12 +367,41 @@ pub(crate) mod freedesktop {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod from_url {
-    use super::runtime_disabled_error;
-    use crate::ImageError;
+    use std::io::Read;
+
+    use crate::{ImageError, MAX_ALLOC};
 
     #[doc(hidden)]
-    pub fn font_file(_url: &str) -> Result<Vec<u8>, ImageError> {
-        Err(runtime_disabled_error())
+    pub fn font_file(url: &str) -> Result<Vec<u8>, ImageError> {
+        let path = crate::url_path::file_path(url)?;
+        let err = |e: std::io::Error| ImageError(format!("{}: {e}", path.display()));
+        let meta = std::fs::metadata(&path).map_err(err)?;
+        if !meta.is_file() {
+            return Err(ImageError(format!(
+                "{}: not a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_ALLOC {
+            return Err(ImageError(format!("{}: file is too large", path.display())));
+        }
+        let file = std::fs::File::open(&path).map_err(err)?;
+        let handle_meta = file.metadata().map_err(err)?;
+        if !handle_meta.is_file() {
+            return Err(ImageError(format!(
+                "{}: not a regular file",
+                path.display()
+            )));
+        }
+        let cap = handle_meta.len().min(MAX_ALLOC) as usize;
+        let mut out = Vec::with_capacity(cap.min(64 * 1024));
+        file.take(MAX_ALLOC.saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(err)?;
+        if out.len() as u64 > MAX_ALLOC {
+            return Err(ImageError(format!("{}: file is too large", path.display())));
+        }
+        Ok(out)
     }
 }
 

@@ -348,6 +348,7 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         "heif",
         "ico",
         "jpeg",
+        "json",
         "jxl",
         "pdf-preview",
         "png",
@@ -540,20 +541,59 @@ fn browser_decodes_is_false_without_web_browser_feature() {
 
 #[cfg(not(feature = "runtime"))]
 #[test]
-fn runtime_disabled_stubs_return_empty_handles_and_errors() {
+fn runtime_disabled_stubs_preserve_pixels_urls_and_font_file() {
     let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
     let img = cache.load(b"png".as_slice());
     assert!(img.is_ready());
     assert!(img.error().is_some());
     assert!(img.wait().is_err());
     assert_eq!(img.pixels().size(), (0, 0));
-    assert_eq!(crate::Pixels::new().size(), (0, 0));
+
+    // In-memory Pixels storage and clone-shared updates stay intact.
+    let pixels = crate::Pixels::new();
+    let cloned = pixels.clone();
+    assert_eq!(pixels.size(), (0, 0));
+    pixels.set(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 128]);
+    assert_eq!(cloned.size(), (2, 1));
+    assert_eq!(cloned.to_rgba(), Some((2, 1, vec![10, 20, 30, 255, 40, 50, 60, 128])));
+    let from = crate::Pixels::from_rgba(1, 1, vec![1, 2, 3, 4]);
+    assert_eq!(from.with_rgba(|w, h, b| (w, h, b.to_vec())), Some((1, 1, vec![1, 2, 3, 4])));
+    from.update_rects(1, 1, &[9, 8, 7, 6], &[[0, 0, 1, 1]]);
+    assert_eq!(from.rgba(), vec![9, 8, 7, 6]);
+    assert_eq!(from.replace(1, 1, vec![5, 5, 5, 5]), vec![9, 8, 7, 6]);
+
+    // URL and srcset metadata remain available for static/web exports.
+    let url_img = cache.url("https://example.com/a.avif", 100.0, 1.0);
+    assert_eq!(url_img.pixels().source_url(), Some("https://example.com/a.avif"));
+    assert_eq!(url_img.pixels().source_set(), None);
+    let set_img = cache.url_set(
+        &[("https://example.com/a-640.avif", 640), ("https://example.com/a-320.avif", 320)],
+        200.0,
+        2.0,
+    );
+    assert_eq!(set_img.pixels().source_url(), Some("https://example.com/a-640.avif"));
+    assert_eq!(
+        set_img.pixels().source_set(),
+        Some("https://example.com/a-320.avif 320w, https://example.com/a-640.avif 640w")
+    );
+    let file_img = cache.file("assets/logo.png", 32.0, 2.0);
+    assert_eq!(file_img.pixels().source_url(), Some("assets/logo.png"));
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let manifest_path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let bytes = crate::font_file(manifest_path).expect("font_file reads local regular file");
+        assert!(bytes.starts_with(b"[package]"));
+        assert!(crate::font_file("https://example.com/font.ttf").is_err());
+    }
+
     assert!(!crate::gpu_budget_active());
     assert!(!crate::heif_available());
     assert!(crate::downsample_rgba(1, 1, &[0; 4], 1, 1).is_err());
     assert!(crate::probe_raster(b"", crate::ImageLimits::new()).is_err());
     let mut atlas = crate::pixels::ImageAtlas::default();
     assert!(atlas.pages.is_empty());
+    assert_eq!(atlas.place(&from, [1.0, 1.0]), None);
     assert!(atlas.all_shown_current());
     assert!(atlas.dirty_images().is_none());
     assert!(!atlas.clear());
