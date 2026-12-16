@@ -15,6 +15,7 @@ use crate::text::{TextPosition as Position, TextRange as Range, WeakRange};
 use crate::{A11yTree, NodeId, NodeRef};
 
 use super::com::ITextRangeProvider;
+use super::context::Context;
 use super::text::PlatformRange;
 use super::util::{element_not_available, invalid_arg};
 
@@ -106,6 +107,12 @@ fn validate_live_range(tree: &A11yTree, state: &State) -> ComResult<()> {
         }
         State::Runs(weak) => upgrade_range(weak, tree).map(|_| ()),
     }
+}
+
+fn validate_live_in_context(ctx: &Context, range: &PlatformRange) -> ComResult<()> {
+    let tree = ctx.read_tree();
+    let state = range.read_state().clone();
+    validate_live_range(&tree, &state)
 }
 
 /// Clones each range state under a single short-lived read lock so two locks are never nested
@@ -424,16 +431,8 @@ impl PlatformRange {
                 other.upgrade_context()?
             };
             if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
-                {
-                    let tree = mine_ctx.read_tree();
-                    let mine = self.read_state().clone();
-                    validate_live_range(&tree, &mine)?;
-                }
-                {
-                    let tree = their_ctx.read_tree();
-                    let theirs = other.read_state().clone();
-                    validate_live_range(&tree, &theirs)?;
-                }
+                validate_live_in_context(&mine_ctx, self)?;
+                validate_live_in_context(&their_ctx, other)?;
                 return Ok(false);
             }
             let tree = mine_ctx.read_tree();
@@ -483,6 +482,8 @@ impl PlatformRange {
                 other.upgrade_context()?
             };
             if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
+                validate_live_in_context(&mine_ctx, self)?;
+                validate_live_in_context(&their_ctx, other)?;
                 return Err(invalid_arg());
             }
             let tree = mine_ctx.read_tree();
@@ -492,15 +493,15 @@ impl PlatformRange {
                     State::Long { node: n1, start: s1, end: e1 },
                     State::Long { node: n2, start: s2, end: e2 },
                 ) => {
-                    if n1 != n2 {
-                        return Err(invalid_arg());
-                    }
                     let (s1, e1) = clamp_long_endpoints(&tree, *n1, *s1, *e1)?;
                     let (s2, e2) = if ptr::eq(self, other) {
                         (s1, e1)
                     } else {
                         clamp_long_endpoints(&tree, *n2, *s2, *e2)?
                     };
+                    if n1 != n2 {
+                        return Err(invalid_arg());
+                    }
                     let a = long_endpoint(s1, e1, endpoint)?;
                     let b = long_endpoint(s2, e2, other_endpoint)?;
                     Ok(a.cmp(&b) as i32)
@@ -521,7 +522,11 @@ impl PlatformRange {
                     let result = pos.partial_cmp(&other_pos).ok_or_else(invalid_arg)?;
                     Ok(result as i32)
                 }
-                _ => Err(invalid_arg()),
+                _ => {
+                    validate_live_range(&tree, &mine)?;
+                    validate_live_range(&tree, &theirs)?;
+                    Err(invalid_arg())
+                }
             }
         })
     }

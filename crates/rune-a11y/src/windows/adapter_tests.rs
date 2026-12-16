@@ -856,7 +856,7 @@ fn placeholder_ignores_incremental_updates_and_focus_without_leaking_node_zero()
 
 #[test]
 fn wrapper_overflows_unwraps_range_set_value_and_null_hwnd_client_top_left_are_guarded() {
-    use super::com::{IRangeValueProvider, IValueProvider};
+    use super::node::PlatformNode;
     use super::util::{client_top_left, element_not_available, element_not_enabled};
     use super::wrapper::NodeWrapper;
     let mk = |role: Role, f: fn(&mut Node)| { let mut n = Node::new(role); f(&mut n); n };
@@ -896,32 +896,24 @@ fn wrapper_overflows_unwraps_range_set_value_and_null_hwnd_client_top_left_are_g
         assert_eq!(w(6), (None, None, false, 0.0, 0.0, 0.0, 0.0, ToggleState_Off));
         assert_eq!(w(12).3, 0.0);
     }
-    let simple = |id| ctx.get_or_create_platform_node(NodeId(id)).unwrap().into_simple();
-    let rv = |id| -> ComPtr<IRangeValueProvider> { simple(id).cast().unwrap() };
-    let (s, ro_s, dis_s, inv_s) = (rv(7), rv(8), rv(9), rv(10));
-    let ro_vp: ComPtr<IValueProvider> = simple(11).cast().unwrap();
-    let b_frag: ComPtr<IRawElementProviderFragment> = simple(12).cast().unwrap();
-    let froot: ComPtr<IRawElementProviderFragmentRoot> = simple(0).cast().unwrap();
-    let ok_wide: [u16; 2] = [b'x' as u16, 0];
-    // SAFETY: in-process COM provider calls in unit test.
-    unsafe {
-        for bad in [f64::NAN, f64::INFINITY, -1.0, 11.0] {
-            assert_eq!((s.vtbl().SetValue)(s.as_raw(), bad), HResult::E_INVALIDARG);
-        }
-        assert_eq!((s.vtbl().SetValue)(s.as_raw(), 5.0), HResult::S_OK);
-        assert_eq!((ro_s.vtbl().SetValue)(ro_s.as_raw(), 5.0), element_not_enabled());
-        assert_eq!((dis_s.vtbl().SetValue)(dis_s.as_raw(), 5.0), element_not_enabled());
-        assert_eq!((inv_s.vtbl().SetValue)(inv_s.as_raw(), 5.0), HResult::S_OK);
-        assert_eq!(test_client::value_set_value(&ro_vp, ok_wide.as_ptr()), Err(element_not_enabled()));
-        assert_eq!(test_client::bounding_rectangle(&b_frag).err(), Some(element_not_available()));
-        assert!(test_client::element_provider_from_point(&froot, f64::NAN, 0.0).unwrap().is_none());
-        assert_eq!(test_client::element_provider_from_point(&froot, 1.0, 1.0).err(), Some(element_not_available()));
+    let weak = Arc::downgrade(&ctx);
+    let pn = |id| PlatformNode { context: weak.clone(), node_id: Some(NodeId(id)) };
+    for bad in [f64::NAN, f64::INFINITY, -1.0, 11.0] {
+        assert_eq!(pn(7).set_range_value(bad), Err(HResult::E_INVALIDARG));
     }
+    assert_eq!(pn(7).set_range_value(5.0), Ok(()));
+    assert_eq!(pn(8).set_range_value(5.0), Err(element_not_enabled()));
+    assert_eq!(pn(9).set_range_value(5.0), Err(element_not_enabled()));
+    assert_eq!(pn(10).set_range_value(5.0), Ok(()));
+    assert_eq!(pn(11).set_value("x".into()), Err(element_not_enabled()));
+    assert_eq!(pn(12).bounding_rectangle().err(), Some(element_not_available()));
+    assert!(pn(0).element_provider_from_point(f64::NAN, 0.0).unwrap().is_none());
+    assert_eq!(pn(0).element_provider_from_point(1.0, 1.0).err(), Some(element_not_available()));
 }
 
 #[test]
 fn range_compare_matches_boundary_runs_clamped_long_offsets_self_compare_and_disconnect() {
-    use super::com::ITextProvider;
+    use super::node::PlatformNode;
     use super::text::PlatformRange;
     use super::util::{element_not_available, invalid_arg};
     use crate::{TextSelection, text::WeakPosition};
@@ -951,40 +943,42 @@ fn range_compare_matches_boundary_runs_clamped_long_offsets_self_compare_and_dis
         let mid = tree.node_by_id(NodeId(1)).unwrap().document_start().forward_to_character_start().forward_to_character_start();
         let (a, b) = (mid.to_degenerate_range(), mid.biased_to_end().to_degenerate_range());
         assert!(a != b);
-        (PlatformRange::new(&weak, a).into_com(), PlatformRange::new(&weak, b).into_com())
+        (PlatformRange::new(&weak, a), PlatformRange::new(&weak, b))
     };
-    let lng = |w: &std::sync::Weak<Context>, id, a, b| PlatformRange::new_long(w, NodeId(id), a, b).into_com();
+    let lng = |w: &std::sync::Weak<Context>, id, a, b| PlatformRange::new_long(w, NodeId(id), a, b);
     let (l_raw, l_norm, l_inv, l_end) = (lng(&weak, 2, 2, 99), lng(&weak, 2, 1, 3), lng(&weak, 2, 99, 2), lng(&weak, 2, 3, 3));
     let (l_mv, l_other, l_dead, l_b) = (lng(&weak, 2, 0, 0), lng(&weak, 3, 0, 1), lng(&weak, 99, 0, 1), lng(&weak_b, 2, 1, 3));
-    let tp: ComPtr<ITextProvider> = ctx.get_or_create_platform_node(NodeId(2)).unwrap().into_simple().cast().unwrap();
+    let tp = PlatformNode { context: weak.clone(), node_id: Some(NodeId(2)) };
     let (st, en) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
-    // SAFETY: in-process COM provider calls in unit test.
-    unsafe {
-        assert_eq!(test_client::range_compare(&r_a, &r_b), Ok(true));
-        assert_eq!(test_client::range_compare(&r_a, &r_a), Ok(true));
-        assert_eq!(test_client::range_compare_endpoints(&r_a, st, &r_b, st), Ok(0));
-        assert_eq!(test_client::range_compare_endpoints(&r_a, st, &r_a, en), Ok(0));
-        assert_eq!(test_client::range_compare(&l_raw, &l_norm), Ok(true));
-        assert_eq!(test_client::range_compare(&l_inv, &l_end), Ok(true));
-        assert_eq!(test_client::range_compare(&l_raw, &l_raw), Ok(true));
-        assert_eq!(test_client::range_compare_endpoints(&l_raw, st, &l_norm, st), Ok(0));
-        assert_eq!(test_client::range_compare_endpoints(&l_inv, en, &l_end, en), Ok(0));
-        assert_eq!(test_client::range_compare_endpoints(&l_raw, st, &l_raw, en), Ok(-1));
-        test_client::range_move_endpoint_by_range(&l_mv, en, &l_inv, en).unwrap();
-        assert_eq!(test_client::range_compare_endpoints(&l_mv, en, &l_end, en), Ok(0));
-        assert_eq!(test_client::range_compare(&l_norm, &l_other), Ok(false));
-        assert_eq!(test_client::range_compare_endpoints(&l_norm, st, &l_other, st), Err(invalid_arg()));
-        assert_eq!(test_client::range_compare(&l_norm, &l_b), Ok(false));
-        assert_eq!(test_client::range_compare_endpoints(&l_norm, st, &l_b, st), Err(invalid_arg()));
-        assert_eq!(test_client::range_compare(&l_norm, &l_dead), Err(element_not_available()));
-        assert_eq!(test_client::range_compare(&l_dead, &l_dead), Err(element_not_available()));
-        assert_eq!(test_client::range_compare(&l_b, &l_dead), Err(element_not_available()));
-        let mut out = ptr::null_mut();
-        assert_eq!((tp.vtbl().RangeFromPoint)(tp.as_raw(), UiaPoint { x: f64::NAN, y: 0.0 }, &mut out), invalid_arg());
-        ctx.mark_disconnected();
-        assert_eq!(test_client::range_compare(&r_a, &r_a), Err(element_not_available()));
-        assert_eq!(test_client::range_compare(&l_norm, &l_b), Err(element_not_available()));
-        assert_eq!(test_client::range_compare(&l_b, &l_norm), Err(element_not_available()));
-        assert_eq!(test_client::range_compare_endpoints(&r_a, st, &r_a, en), Err(element_not_available()));
-    }
+    assert_eq!(r_a.compare(&r_b), Ok(true));
+    assert_eq!(r_a.compare(&r_a), Ok(true));
+    assert_eq!(r_a.compare_endpoints(st, &r_b, st), Ok(0));
+    assert_eq!(r_a.compare_endpoints(st, &r_a, en), Ok(0));
+    assert_eq!(l_raw.compare(&l_norm), Ok(true));
+    assert_eq!(l_inv.compare(&l_end), Ok(true));
+    assert_eq!(l_raw.compare(&l_raw), Ok(true));
+    assert_eq!(l_raw.compare_endpoints(st, &l_norm, st), Ok(0));
+    assert_eq!(l_inv.compare_endpoints(en, &l_end, en), Ok(0));
+    assert_eq!(l_raw.compare_endpoints(st, &l_raw, en), Ok(-1));
+    l_mv.move_endpoint_by_range(en, &l_inv, en).unwrap();
+    assert_eq!(l_mv.compare_endpoints(en, &l_end, en), Ok(0));
+    assert_eq!(l_norm.compare(&l_other), Ok(false));
+    assert_eq!(l_norm.compare_endpoints(st, &l_other, st), Err(invalid_arg()));
+    assert_eq!(l_norm.compare(&l_b), Ok(false));
+    assert_eq!(l_norm.compare_endpoints(st, &l_b, st), Err(invalid_arg()));
+    assert_eq!(r_a.compare_endpoints(st, &l_norm, st), Err(invalid_arg()));
+    assert_eq!(l_norm.compare(&l_dead), Err(element_not_available()));
+    assert_eq!(l_dead.compare(&l_dead), Err(element_not_available()));
+    assert_eq!(l_b.compare(&l_dead), Err(element_not_available()));
+    assert_eq!(l_norm.compare_endpoints(st, &l_dead, st), Err(element_not_available()));
+    assert_eq!(l_b.compare_endpoints(st, &l_dead, st), Err(element_not_available()));
+    assert_eq!(l_dead.compare_endpoints(st, &l_b, st), Err(element_not_available()));
+    assert_eq!(r_a.compare_endpoints(st, &l_dead, st), Err(element_not_available()));
+    assert_eq!(tp.text_range_from_point(&UiaPoint { x: f64::NAN, y: 0.0 }).err(), Some(invalid_arg()));
+    ctx.mark_disconnected();
+    assert_eq!(r_a.compare(&r_a), Err(element_not_available()));
+    assert_eq!(l_norm.compare(&l_b), Err(element_not_available()));
+    assert_eq!(l_b.compare(&l_norm), Err(element_not_available()));
+    assert_eq!(l_b.compare_endpoints(st, &l_norm, st), Err(element_not_available()));
+    assert_eq!(r_a.compare_endpoints(st, &r_a, en), Err(element_not_available()));
 }

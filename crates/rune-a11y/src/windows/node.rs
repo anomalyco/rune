@@ -390,6 +390,53 @@ impl PlatformNode {
         })
     }
 
+    pub(super) fn bounding_rectangle(&self) -> ComResult<UiaRect> {
+        self.resolve_with_context(|node, context| {
+            if !node.is_root() {
+                context.mark_tree_traversed();
+            }
+            let Some(rect) = node.bounding_box() else {
+                return Ok(UiaRect::default());
+            };
+            let origin = context.client_top_left()?;
+            let (left, top) = (rect.x0 + origin.x, rect.y0 + origin.y);
+            let (width, height) = (rect.width(), rect.height());
+            if left.is_finite()
+                && top.is_finite()
+                && width.is_finite()
+                && height.is_finite()
+                && width >= 0.0
+                && height >= 0.0
+            {
+                Ok(UiaRect { left, top, width, height })
+            } else {
+                Ok(UiaRect::default())
+            }
+        })
+    }
+
+    pub(super) fn element_provider_from_point(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> ComResult<Option<ComPtr<IRawElementProviderFragment>>> {
+        self.resolve_with_context(|node, context| {
+            context.mark_tree_traversed();
+            if !x.is_finite() || !y.is_finite() {
+                return Ok(None);
+            }
+            let origin = context.client_top_left()?;
+            let pt = node.transform().inverse() * Point::new(x - origin.x, y - origin.y);
+            if !pt.x.is_finite() || !pt.y.is_finite() {
+                return Ok(None);
+            }
+            match node.node_at_point(pt, &filter) {
+                Some(hit) => Ok(Some(context.get_or_create_platform_node(hit.id())?.into_fragment())),
+                None => Ok(None),
+            }
+        })
+    }
+
     fn is_root(&self, tree: &A11yTree) -> bool {
         self.node_id.is_none_or(|id| id == tree.root_id())
     }
@@ -618,28 +665,7 @@ unsafe extern "system" fn fragment_bounding_rectangle(
     let body = || {
         // SAFETY: `this` is non-null slot 1 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 1>(this)).inner };
-        node.resolve_with_context(|node, context| {
-            if !node.is_root() {
-                context.mark_tree_traversed();
-            }
-            let Some(rect) = node.bounding_box() else {
-                return Ok(UiaRect::default());
-            };
-            let origin = context.client_top_left()?;
-            let (left, top) = (rect.x0 + origin.x, rect.y0 + origin.y);
-            let (width, height) = (rect.width(), rect.height());
-            if left.is_finite()
-                && top.is_finite()
-                && width.is_finite()
-                && height.is_finite()
-                && width >= 0.0
-                && height >= 0.0
-            {
-                Ok(UiaRect { left, top, width, height })
-            } else {
-                Ok(UiaRect::default())
-            }
-        })
+        node.bounding_rectangle()
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, UiaRect::default(), body) }
@@ -713,21 +739,7 @@ unsafe extern "system" fn froot_element_provider_from_point(
     let body = || {
         // SAFETY: `this` is non-null slot 2 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 2>(this)).inner };
-        node.resolve_with_context(|node, context| {
-            context.mark_tree_traversed();
-            if !x.is_finite() || !y.is_finite() {
-                return Ok(ptr::null_mut());
-            }
-            let origin = context.client_top_left()?;
-            let pt = node.transform().inverse() * Point::new(x - origin.x, y - origin.y);
-            if !pt.x.is_finite() || !pt.y.is_finite() {
-                return Ok(ptr::null_mut());
-            }
-            match node.node_at_point(pt, &filter) {
-                Some(hit) => Ok(context.get_or_create_platform_node(hit.id())?.into_fragment().into_raw()),
-                None => Ok(ptr::null_mut()),
-            }
-        })
+        Ok(node.element_provider_from_point(x, y)?.map_or(ptr::null_mut(), ComPtr::into_raw))
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }

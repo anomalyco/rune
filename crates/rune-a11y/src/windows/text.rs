@@ -460,7 +460,7 @@ impl PlatformRange {
         })
     }
 
-    fn move_endpoint_by_range(
+    pub(super) fn move_endpoint_by_range(
         &self,
         endpoint: TextPatternRangeEndpoint,
         other: &PlatformRange,
