@@ -407,9 +407,6 @@ impl Gpu {
         // Linux Vulkan 1.1+ dmabuf imports for biplanar `NV12` / `P010` video surfaces.
         #[cfg(all(feature = "media", target_os = "linux"))]
         let features = features | rune_gpu::Features::TEXTURE_FORMAT_NV12 | rune_gpu::Features::TEXTURE_FORMAT_P010;
-        // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let features = features | rune_gpu::Features::PASSTHROUGH_SHADERS;
         #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         let features = features | rune_gpu::Features::PIPELINE_CACHE;
         features

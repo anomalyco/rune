@@ -7,7 +7,6 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
-use objc2_foundation::NSRange;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{
@@ -15,10 +14,9 @@ use objc2_metal::{
     MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLStorageMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
-use wgpu::custom::*;
 
 use crate::lazy_init::{LazyInit, SubresourceRange};
-use super::format::{compact_pixel_format, try_pixel_format, try_view_pixel_format};
+use super::format::{compact_pixel_format, try_pixel_format};
 use super::shader::debug_stub;
 use super::store::Store;
 use super::submit::TextureUses;
@@ -36,7 +34,7 @@ pub(crate) struct BufferRaw {
 pub(crate) struct MetalBuffer {
     pub(super) store: Arc<Store>,
     pub(super) shared: Arc<Shared>,
-    pub(super) usage: wgpu::BufferUsages,
+    pub(super) usage: crate::types::BufferUsages,
 }
 
 pub(crate) enum MappedRange {
@@ -48,7 +46,7 @@ pub(crate) enum MappedRange {
         _raw: Arc<BufferRaw>,
     },
     /// Fallback when `get_mapped_range` is called on an invalid buffer whose Metal allocation
-    /// failed (`wgpu::MapRangeError` has no public constructor for custom backends).
+    /// failed (`crate::types::MapRangeError` has no public constructor for custom backends).
     Invalid(Box<[u8]>),
 }
 
@@ -57,17 +55,17 @@ pub(crate) struct TextureRaw {
     /// `None` when `newTextureWithDescriptor` returned `nil` inside an error scope.
     pub(super) raw: Option<Obj<dyn MTLTexture>>,
     /// Mip-0 extent (`depth_or_array_layers` is depth for 3D textures, else array layers).
-    pub(super) size: wgpu::Extent3d,
-    pub(super) format: wgpu::TextureFormat,
+    pub(super) size: crate::types::Extent3d,
+    pub(super) format: crate::types::TextureFormat,
     /// Actual Metal pixel format backing `raw` (differs from `try_pixel_format(format)` for
     /// 4-byte extended-range `BGR10_XR` / `BGR10_XR_sRGB` drawables and compact targets).
     pub(super) mtl_format: MTLPixelFormat,
-    pub(super) dimension: wgpu::TextureDimension,
+    pub(super) dimension: crate::types::TextureDimension,
     pub(super) raw_type: MTLTextureType,
     pub(super) sample_count: u32,
     pub(super) layers: u32,
     pub(super) mips: u32,
-    pub(super) usage: wgpu::TextureUsages,
+    pub(super) usage: crate::types::TextureUsages,
     pub(super) drawable: bool,
     /// Allocated with `MTLStorageMode::Shared` (lazily CPU-zeroed per subresource, never blit-zeroed).
     pub(super) shared_storage: bool,
@@ -94,12 +92,12 @@ impl Drop for MetalTexture { fn drop(&mut self) { super::pool::drop_drawable_tex
 pub(crate) struct ViewRaw {
     /// `None` when the parent texture failed to allocate or `newTextureView` returned `nil`.
     pub(super) raw: Option<Obj<dyn MTLTexture>>,
-    pub(super) format: wgpu::TextureFormat,
+    pub(super) format: crate::types::TextureFormat,
     pub(super) mtl_format: MTLPixelFormat,
-    pub(super) aspect: wgpu::TextureAspect,
-    pub(super) dimension: wgpu::TextureViewDimension,
+    pub(super) aspect: crate::types::TextureAspect,
+    pub(super) dimension: crate::types::TextureViewDimension,
     pub(super) sample_count: u32,
-    pub(super) usage: wgpu::TextureUsages,
+    pub(super) usage: crate::types::TextureUsages,
     /// Logical `MetalDevice` identity (`Shared::device_id`), or `None` for `from_raw` / drawable.
     pub(super) device_id: Option<usize>,
     pub(super) drawable: bool,
@@ -210,15 +208,6 @@ impl BufferRaw {
         offset.checked_add(len as u64).is_some_and(|end| end <= self.size)
     }
 
-    /// Reads a native-endian `u32` at `offset` from shared storage after GPU completion.
-    #[cfg(feature = "metal-ray-query")]
-    pub(super) fn read_u32(&self, offset: u64) -> u32 {
-        assert!(self.fits(offset, 4), "a read past the end of a buffer");
-        let mut bytes = [0u8; 4];
-        // SAFETY: 4 bytes at `offset` are in bounds of storage that lives as long as `raw`.
-        unsafe { std::ptr::copy_nonoverlapping(self.contents.as_ptr().add(offset as usize), bytes.as_mut_ptr(), 4) };
-        u32::from_ne_bytes(bytes)
-    }
 
     /// Writes `data` at `offset` from the CPU, which the GPU must not be reading then.
     pub(super) fn write(&self, offset: u64, data: &[u8]) {
@@ -247,17 +236,17 @@ impl BufferRaw {
 }
 
 impl MetalBuffer {
-    pub(crate) fn new(shared: &Arc<Shared>, size: u64, usage: wgpu::BufferUsages, label: Option<&str>) -> Self {
+    pub(crate) fn new(shared: &Arc<Shared>, size: u64, usage: crate::types::BufferUsages, label: Option<&str>) -> Self {
         if usage.is_empty() {
             let name = label.unwrap_or("buffer");
-            shared.report(wgpu::ErrorFilter::Validation, format!("{name}: buffer usage must not be empty"));
+            shared.report(crate::types::ErrorFilter::Validation, format!("{name}: buffer usage must not be empty"));
             return MetalBuffer { store: Arc::new(Store::invalid(size)), shared: shared.clone(), usage };
         }
         let store = match BufferRaw::new(shared, size, label) {
             Some(raw) => Store::new(raw),
             None => {
                 let name = label.unwrap_or("buffer");
-                shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{name}: Metal could not allocate {size}-byte buffer"));
+                shared.report(crate::types::ErrorFilter::OutOfMemory, format!("{name}: Metal could not allocate {size}-byte buffer"));
                 Store::invalid(size)
             }
         };
@@ -268,55 +257,9 @@ impl MetalBuffer {
     pub(super) fn raw(&self) -> Option<Arc<BufferRaw>> { self.store.current() }
 }
 
-impl BufferInterface for MetalBuffer {
-    fn map_async(&self, _: wgpu::MapMode, _: Range<wgpu::BufferAddress>, callback: BufferMapCallback) {
-        if !self.store.is_valid() {
-            callback(Err(wgpu::BufferAsyncError));
-            return;
-        }
-        self.shared.map_after_work(callback);
-    }
-    fn get_mapped_range(&self, range: Range<wgpu::BufferAddress>) -> Result<DispatchBufferMappedRange, wgpu::MapRangeError> {
-        let Some(raw) = self.store.current() else {
-            self.shared.report(
-                wgpu::ErrorFilter::Validation,
-                "Buffer::get_mapped_range: buffer allocation failed".to_owned(),
-            );
-            return Ok(DispatchBufferMappedRange::custom(MappedRange::Invalid(Box::default())));
-        };
-        Ok(DispatchBufferMappedRange::custom(raw.range(range)))
-    }
-    fn unmap(&self) {}
-    fn destroy(&self) {}
-}
 
-impl BufferMappedRangeInterface for MappedRange {
-    fn len(&self) -> usize {
-        match self {
-            Self::Live { len, .. } => *len,
-            Self::Invalid(bytes) => bytes.len(),
-        }
-    }
-    unsafe fn read_slice(&self) -> &[u8] {
-        match self {
-            // SAFETY: `at..at + len` was bounds-checked in `BufferRaw::range` against the
-            // storage `_raw` keeps alive, and the caller guarantees no concurrent writes.
-            Self::Live { at, len, .. } => unsafe { std::slice::from_raw_parts(at.as_ptr(), *len) },
-            Self::Invalid(bytes) => bytes,
-        }
-    }
-    unsafe fn write_slice(&mut self) -> wgpu::WriteOnly<'_, [u8]> {
-        match self {
-            // SAFETY: `at..at + len` was bounds-checked in `BufferRaw::range` against the
-            // storage `_raw` keeps alive, and the caller guarantees exclusive access while mapped.
-            Self::Live { at, len, .. } => unsafe { std::slice::from_raw_parts_mut(at.as_ptr(), *len) }.into(),
-            Self::Invalid(bytes) => bytes.as_mut().into(),
-        }
-    }
-}
-
-fn texture_type(dimension: wgpu::TextureViewDimension, sample_count: u32) -> MTLTextureType {
-    use wgpu::TextureViewDimension as D;
+fn texture_type(dimension: crate::types::TextureViewDimension, sample_count: u32) -> MTLTextureType {
+    use crate::types::TextureViewDimension as D;
     if sample_count > 1 {
         return match dimension {
             D::D2 => MTLTextureType::Type2DMultisample,
@@ -334,32 +277,32 @@ fn texture_type(dimension: wgpu::TextureViewDimension, sample_count: u32) -> MTL
     }
 }
 
-fn descriptor_texture_type(dimension: wgpu::TextureDimension, layers: u32, sample_count: u32) -> MTLTextureType {
+fn descriptor_texture_type(dimension: crate::types::TextureDimension, layers: u32, sample_count: u32) -> MTLTextureType {
     match dimension {
-        wgpu::TextureDimension::D1 => MTLTextureType::Type1D,
-        wgpu::TextureDimension::D2 if sample_count > 1 && layers > 1 => MTLTextureType::Type2DMultisampleArray,
-        wgpu::TextureDimension::D2 if sample_count > 1 => MTLTextureType::Type2DMultisample,
-        wgpu::TextureDimension::D2 if layers > 1 => MTLTextureType::Type2DArray,
-        wgpu::TextureDimension::D2 => MTLTextureType::Type2D,
-        wgpu::TextureDimension::D3 => MTLTextureType::Type3D,
+        crate::types::TextureDimension::D1 => MTLTextureType::Type1D,
+        crate::types::TextureDimension::D2 if sample_count > 1 && layers > 1 => MTLTextureType::Type2DMultisampleArray,
+        crate::types::TextureDimension::D2 if sample_count > 1 => MTLTextureType::Type2DMultisample,
+        crate::types::TextureDimension::D2 if layers > 1 => MTLTextureType::Type2DArray,
+        crate::types::TextureDimension::D2 => MTLTextureType::Type2D,
+        crate::types::TextureDimension::D3 => MTLTextureType::Type3D,
     }
 }
 
-fn texture_extent(raw: &Obj<dyn MTLTexture>, dimension: wgpu::TextureDimension, layers: u32) -> wgpu::Extent3d {
+fn texture_extent(raw: &Obj<dyn MTLTexture>, dimension: crate::types::TextureDimension, layers: u32) -> crate::types::Extent3d {
     let clamp = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    wgpu::Extent3d {
+    crate::types::Extent3d {
         width: clamp(raw.width()),
         height: clamp(raw.height()),
-        depth_or_array_layers: if dimension == wgpu::TextureDimension::D3 { clamp(raw.depth()) } else { layers },
+        depth_or_array_layers: if dimension == crate::types::TextureDimension::D3 { clamp(raw.depth()) } else { layers },
     }
 }
 
 impl TextureRaw {
     /// A drawable's texture, which a surface hands out for one frame.
-    pub(super) fn drawable(raw: Obj<dyn MTLTexture>, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> Self {
-        let size = texture_extent(&raw, wgpu::TextureDimension::D2, 1);
+    pub(super) fn drawable(raw: Obj<dyn MTLTexture>, format: crate::types::TextureFormat, usage: crate::types::TextureUsages) -> Self {
+        let size = texture_extent(&raw, crate::types::TextureDimension::D2, 1);
         let mtl_format = raw.pixelFormat();
-        TextureRaw { raw: Some(raw), size, format, mtl_format, dimension: wgpu::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
+        TextureRaw { raw: Some(raw), size, format, mtl_format, dimension: crate::types::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
             layers: 1, mips: 1, usage, drawable: true, shared_storage: false, uses: None, lazy_init: None,
             zero_count: AtomicU64::new(0),
             owner: None, live: None }
@@ -376,7 +319,7 @@ impl TextureRaw {
     /// never need `ViewRaw::texture` or `GroupRaw::lazy_views` tracking.
     pub(super) fn needs_lazy_view(&self) -> bool {
         self.lazy_init.as_ref().is_some_and(|l| {
-            l.has_uninit() || self.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            l.has_uninit() || self.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT)
         })
     }
 
@@ -400,50 +343,50 @@ impl TextureRaw {
         shared.wait_texture_idle(uses)
     }
 
-    pub(super) fn view_dimension(&self) -> wgpu::TextureViewDimension {
+    pub(super) fn view_dimension(&self) -> crate::types::TextureViewDimension {
         match self.dimension {
-            wgpu::TextureDimension::D1 => wgpu::TextureViewDimension::D1,
-            wgpu::TextureDimension::D2 if self.layers > 1 => wgpu::TextureViewDimension::D2Array,
-            wgpu::TextureDimension::D2 => wgpu::TextureViewDimension::D2,
-            wgpu::TextureDimension::D3 => wgpu::TextureViewDimension::D3,
+            crate::types::TextureDimension::D1 => crate::types::TextureViewDimension::D1,
+            crate::types::TextureDimension::D2 if self.layers > 1 => crate::types::TextureViewDimension::D2Array,
+            crate::types::TextureDimension::D2 => crate::types::TextureViewDimension::D2,
+            crate::types::TextureDimension::D3 => crate::types::TextureViewDimension::D3,
         }
     }
 }
 
 impl MetalTexture {
-    pub(crate) fn new(shared: &Arc<Shared>, device_features: wgpu::Features, desc: &wgpu::TextureDescriptor<'_>) -> Self {
+    pub(crate) fn new(shared: &Arc<Shared>, device_features: crate::types::Features, desc: &crate::TextureDescriptor<'_>) -> Self {
         if let Err(message) = crate::features::validate_compressed_texture(desc, device_features) {
-            shared.report(wgpu::ErrorFilter::Validation, message);
+            shared.report(crate::types::ErrorFilter::Validation, message);
             return Self::invalid(shared, desc);
         }
         let Some(mtl_format) = try_pixel_format(desc.format) else {
             shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 super::unsupported_message(format_args!("texture format {:?}", desc.format)),
             );
             return Self::invalid(shared, desc);
         };
         if let Some(&bad_view) = desc.view_formats.iter().find(|&&vf| try_pixel_format(vf).is_none()) {
             shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 super::unsupported_message(format_args!("texture view format {bad_view:?}")),
             );
             return Self::invalid(shared, desc);
         }
         let sample_count = desc.sample_count.max(1);
         if sample_count > 1 {
-            if desc.dimension != wgpu::TextureDimension::D2 {
+            if desc.dimension != crate::types::TextureDimension::D2 {
                 super::unsupported!("multisampled {:?} textures", desc.dimension);
             }
             if !shared.device.supportsTextureSampleCount(sample_count as usize) {
                 super::unsupported!("sample count {sample_count}");
             }
         }
-        let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
+        let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
         let Some((mtl, is_shared)) = device_texture(shared, desc, mtl_format, layers, raw_type, sample_count) else {
             let name = desc.label.unwrap_or("texture");
-            shared.report(wgpu::ErrorFilter::OutOfMemory, format!(
+            shared.report(crate::types::ErrorFilter::OutOfMemory, format!(
                 "{name}: Metal could not allocate {}x{}x{} {:?} texture",
                 desc.size.width, desc.size.height, desc.size.depth_or_array_layers, desc.format,
             ));
@@ -454,11 +397,11 @@ impl MetalTexture {
 
     #[allow(clippy::too_many_arguments)]
     fn owned(
-        shared: &Arc<Shared>, mtl: Obj<dyn MTLTexture>, is_shared: bool, desc: &wgpu::TextureDescriptor<'_>,
+        shared: &Arc<Shared>, mtl: Obj<dyn MTLTexture>, is_shared: bool, desc: &crate::TextureDescriptor<'_>,
         mtl_format: MTLPixelFormat, layers: u32, raw_type: MTLTextureType, sample_count: u32,
     ) -> Self {
         let size = texture_extent(&mtl, desc.dimension, layers);
-        let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(TextureUses::new()));
+        let uses = (is_shared && desc.usage.contains(crate::types::TextureUsages::COPY_DST)).then(|| Arc::new(TextureUses::new()));
         let lazy_init = (is_shared || lazy_clear_texture(desc, is_shared)).then(|| LazyInit::new(desc.mip_level_count, layers));
         let owner: Owner = Arc::new(OwnedTexturePurgeGuard { raw: mtl.clone(), uses: uses.clone() });
         let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count, layers,
@@ -472,12 +415,12 @@ impl MetalTexture {
     /// devices matching `desc` (`desc.format` must be `Rgba16Float`).
     pub(crate) fn new_compact(
         shared: &Arc<Shared>,
-        desc: &wgpu::TextureDescriptor<'_>,
+        desc: &crate::TextureDescriptor<'_>,
         compact: crate::CompactWideColorFormat,
     ) -> Option<Self> {
         if !shared.supports_bgr10_xr
-            || desc.format != wgpu::TextureFormat::Rgba16Float
-            || desc.dimension != wgpu::TextureDimension::D2
+            || desc.format != crate::types::TextureFormat::Rgba16Float
+            || desc.dimension != crate::types::TextureDimension::D2
             || desc.sample_count.max(1) != 1
         {
             return None;
@@ -490,9 +433,9 @@ impl MetalTexture {
     }
 
     /// An invalid texture placeholder when Metal refused allocation (or zero-fill buffer creation).
-    pub(super) fn invalid(shared: &Arc<Shared>, desc: &wgpu::TextureDescriptor<'_>) -> Self {
+    pub(super) fn invalid(shared: &Arc<Shared>, desc: &crate::TextureDescriptor<'_>) -> Self {
         let sample_count = desc.sample_count.max(1);
-        let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
+        let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
         let mtl_format = try_pixel_format(desc.format).unwrap_or(MTLPixelFormat::Invalid);
         let raw = TextureRaw {
@@ -505,9 +448,9 @@ impl MetalTexture {
     }
 
     /// Over `raw`, a texture made elsewhere that matches `desc`, kept valid by `owner`.
-    pub(crate) fn from_raw(raw: Obj<dyn MTLTexture>, desc: &wgpu::TextureDescriptor<'_>, owner: Owner) -> Self {
+    pub(crate) fn from_raw(raw: Obj<dyn MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner) -> Self {
         let sample_count = desc.sample_count.max(1);
-        let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
+        let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
         let stored_layers = desc.size.depth_or_array_layers.max(1);
         let size = texture_extent(&raw, desc.dimension, stored_layers);
@@ -521,63 +464,28 @@ impl MetalTexture {
         MetalTexture { raw: Arc::new(raw), shared: None }
     }
 
-    /// Allocates an uninitialized `MTLStorageMode::Shared` texture with arbitrary `desc.usage`
-    /// (including `COPY_SRC`) to test `copy_texture_to_buffer` lazy CPU zeroing directly.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn new_shared_for_test(shared: &Arc<Shared>, desc: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
-        let mtl_format = try_pixel_format(desc.format).expect("supported test texture format");
-        let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
-        let raw_type = descriptor_texture_type(desc.dimension, layers, 1);
-        let d = MTLTextureDescriptor::new();
-        d.setTextureType(raw_type);
-        d.setPixelFormat(mtl_format);
-        // SAFETY: tests pass nonzero sizes within device limits.
-        unsafe {
-            d.setWidth(desc.size.width.max(1) as usize);
-            d.setHeight(desc.size.height.max(1) as usize);
-            d.setDepth(if raw_type == MTLTextureType::Type3D { desc.size.depth_or_array_layers.max(1) as usize } else { 1 });
-            d.setArrayLength(layers.max(1) as usize);
-            d.setMipmapLevelCount(desc.mip_level_count.max(1) as usize);
-        }
-        let mut usage = MTLTextureUsage::Unknown;
-        if desc.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) { usage |= MTLTextureUsage::ShaderRead; }
-        if desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) { usage |= MTLTextureUsage::RenderTarget; }
-        d.setUsage(usage);
-        d.setStorageMode(MTLStorageMode::Shared);
-        let mtl = shared.device.newTextureWithDescriptor(&d).expect("shared test texture");
-        let size = texture_extent(&mtl, desc.dimension, layers);
-        let uses = desc.usage.contains(wgpu::TextureUsages::COPY_DST).then(|| Arc::new(TextureUses::new()));
-        let owner: Owner = Arc::new(OwnedTexturePurgeGuard { raw: mtl.clone(), uses: uses.clone() });
-        let raw = TextureRaw {
-            raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count: 1, layers,
-            mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: true, uses,
-            lazy_init: Some(LazyInit::new(desc.mip_level_count, layers)), zero_count: AtomicU64::new(0),
-            owner: Some(owner), live: Some(Live::new(&shared.textures)),
-        };
-        wgpu::Texture::from_custom(MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }, desc)
-    }
 }
 
 /// Single-aspect 2D `Private` textures with `RENDER_ATTACHMENT` (single-sample or multisampled,
 /// color, depth-only, or stencil-only) skip eager `zero_texture` blits and clear lazily via
 /// render-pass load actions or clear-only passes. Combined depth-stencil formats clear eagerly
 /// via a clear-only render pass so depth and stencil can have independent store ops.
-fn lazy_clear_texture(desc: &wgpu::TextureDescriptor<'_>, is_shared: bool) -> bool {
+fn lazy_clear_texture(desc: &crate::TextureDescriptor<'_>, is_shared: bool) -> bool {
     !is_shared
-        && desc.dimension == wgpu::TextureDimension::D2
+        && desc.dimension == crate::types::TextureDimension::D2
         && !desc.format.is_combined_depth_stencil_format()
-        && desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        && desc.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT)
 }
 
 fn device_texture(
     shared: &Shared,
-    desc: &wgpu::TextureDescriptor<'_>,
+    desc: &crate::TextureDescriptor<'_>,
     mtl_format: MTLPixelFormat,
     layers: u32,
     kind: MTLTextureType,
     sample_count: u32,
 ) -> Option<(Obj<dyn MTLTexture>, bool)> {
-    use wgpu::TextureUsages as U;
+    use crate::types::TextureUsages as U;
     #[cfg(test)]
     if shared.take_fault(super::device::fault::TEXTURE) {
         return None;
@@ -612,126 +520,25 @@ fn device_texture(
     Some((raw, is_shared))
 }
 
-impl TextureInterface for MetalTexture {
-    fn create_view(&self, desc: &wgpu::TextureViewDescriptor<'_>) -> DispatchTextureView {
-        let t = &self.raw;
-        let format = desc.format.unwrap_or(t.format);
-        let dimension = desc.dimension.unwrap_or_else(|| t.view_dimension());
-        let mips = desc.mip_level_count.unwrap_or_else(|| t.mips.saturating_sub(desc.base_mip_level)).max(1);
-        let layers = desc.array_layer_count.unwrap_or_else(|| t.layers.saturating_sub(desc.base_array_layer)).max(1);
-        let mut view_mtl_format = t.mtl_format;
-        let raw = match &t.raw {
-            None => None,
-            Some(tex) => {
-                let base_format = Some(t.mtl_format);
-                let view_format = if !t.format.is_combined_depth_stencil_format()
-                    && (desc.format.is_none() || desc.format == Some(t.format))
-                {
-                    Some(t.mtl_format)
-                } else {
-                    try_view_pixel_format(t.format, desc.format, desc.aspect)
-                };
-                let (Some(base_format), Some(raw_format)) = (base_format, view_format) else {
-                    if let Some(shared) = &self.shared {
-                        let name = desc.label.unwrap_or("texture view");
-                        shared.report(
-                            wgpu::ErrorFilter::Validation,
-                            format!(
-                                "{name}: {}",
-                                super::unsupported_message(format_args!("texture view format {format:?} (aspect {:?})", desc.aspect)),
-                            ),
-                        );
-                    }
-                    let texture = t.needs_lazy_view().then(|| self.raw.clone());
-                    let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
-                    let device_id = (!t.drawable).then(|| self.shared.as_deref().map(Shared::device_id)).flatten();
-                    return DispatchTextureView::custom(MetalView { raw: super::pool::make_view_raw(self.shared.as_deref(), ViewRaw {
-                        raw: None, format, mtl_format: t.mtl_format, aspect: desc.aspect, dimension, sample_count: t.sample_count, usage: t.usage, device_id,
-                        drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
-                    }), shared: self.shared.clone() });
-                };
-                view_mtl_format = raw_format;
-                let raw_type = texture_type(dimension, t.sample_count);
-                let whole = raw_format == base_format && raw_type == t.raw_type && desc.base_mip_level == 0 && mips == t.mips
-                    && desc.base_array_layer == 0 && layers == t.layers;
-                if whole {
-                    Some(tex.clone())
-                } else {
-                    let in_bounds = desc.base_mip_level.checked_add(mips).is_some_and(|e| e <= t.mips)
-                        && desc.base_array_layer.checked_add(layers).is_some_and(|e| e <= t.layers);
-                    if !in_bounds {
-                        if let Some(shared) = &self.shared {
-                            let name = desc.label.unwrap_or("texture view");
-                            shared.report(wgpu::ErrorFilter::Validation, format!("{name}: texture view range out of bounds"));
-                        }
-                        None
-                    } else {
-                        #[cfg(test)]
-                        let injected = self.shared.as_ref().is_some_and(|s| s.take_fault(super::device::fault::TEXTURE_VIEW));
-                        #[cfg(not(test))]
-                        let injected = false;
-                        let levels = NSRange::new(desc.base_mip_level as usize, mips as usize);
-                        let slices = NSRange::new(desc.base_array_layer as usize, layers as usize);
-                        // SAFETY: `in_bounds` verified the mip and slice ranges lie within `tex`.
-                        let view = (!injected)
-                            .then(|| unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(raw_format, raw_type, levels, slices) })
-                            .flatten();
-                        match view {
-                            Some(view) => {
-                                #[cfg(debug_assertions)]
-                                if let Some(label) = desc.label {
-                                    view.setLabel(Some(&NSString::from_str(label)));
-                                } else if let Some(label) = tex.label() {
-                                    view.setLabel(Some(&label));
-                                }
-                                Some(view)
-                            }
-                            None => {
-                                if let Some(shared) = &self.shared {
-                                    let name = desc.label.unwrap_or("texture view");
-                                    let undeclared = raw_format != base_format
-                                        && !tex.usage().contains(MTLTextureUsage::PixelFormatView);
-                                    let filter = if undeclared { wgpu::ErrorFilter::Validation } else { wgpu::ErrorFilter::OutOfMemory };
-                                    shared.report(filter, format!("{name}: Metal could not create {format:?} texture view"));
-                                }
-                                None
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        let texture = t.needs_lazy_view().then(|| self.raw.clone());
-        let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
-        let device_id = (!t.drawable).then(|| self.shared.as_deref().map(Shared::device_id)).flatten();
-        DispatchTextureView::custom(MetalView { raw: super::pool::make_view_raw(self.shared.as_deref(), ViewRaw {
-            raw, format, mtl_format: view_mtl_format, aspect: desc.aspect, dimension, sample_count: t.sample_count, usage: t.usage, device_id,
-            drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
-        }), shared: self.shared.clone() })
-    }
-    fn destroy(&self) {}
-}
 
-impl TextureViewInterface for MetalView {}
-
-fn address(mode: wgpu::AddressMode) -> MTLSamplerAddressMode {
+fn address(mode: crate::types::AddressMode) -> MTLSamplerAddressMode {
     match mode {
-        wgpu::AddressMode::ClampToEdge => MTLSamplerAddressMode::ClampToEdge,
-        wgpu::AddressMode::Repeat => MTLSamplerAddressMode::Repeat,
-        wgpu::AddressMode::MirrorRepeat => MTLSamplerAddressMode::MirrorRepeat,
-        wgpu::AddressMode::ClampToBorder => MTLSamplerAddressMode::ClampToBorderColor,
+        crate::types::AddressMode::ClampToEdge => MTLSamplerAddressMode::ClampToEdge,
+        crate::types::AddressMode::Repeat => MTLSamplerAddressMode::Repeat,
+        crate::types::AddressMode::MirrorRepeat => MTLSamplerAddressMode::MirrorRepeat,
+        crate::types::AddressMode::ClampToBorder => MTLSamplerAddressMode::ClampToBorderColor,
     }
 }
 
-fn min_mag(mode: wgpu::FilterMode) -> MTLSamplerMinMagFilter {
+fn min_mag(mode: crate::types::FilterMode) -> MTLSamplerMinMagFilter {
     match mode {
-        wgpu::FilterMode::Nearest => MTLSamplerMinMagFilter::Nearest,
-        wgpu::FilterMode::Linear => MTLSamplerMinMagFilter::Linear,
+        crate::types::FilterMode::Nearest => MTLSamplerMinMagFilter::Nearest,
+        crate::types::FilterMode::Linear => MTLSamplerMinMagFilter::Linear,
     }
 }
 
-pub(super) fn compare(function: wgpu::CompareFunction) -> MTLCompareFunction {
-    use wgpu::CompareFunction as C;
+pub(super) fn compare(function: crate::types::CompareFunction) -> MTLCompareFunction {
+    use crate::types::CompareFunction as C;
     match function {
         C::Never => MTLCompareFunction::Never,
         C::Less => MTLCompareFunction::Less,
@@ -745,7 +552,7 @@ pub(super) fn compare(function: wgpu::CompareFunction) -> MTLCompareFunction {
 }
 
 impl MetalSampler {
-    pub(crate) fn new(shared: &Shared, desc: &wgpu::SamplerDescriptor<'_>) -> Self {
+    pub(crate) fn new(shared: &Shared, desc: &crate::types::SamplerDescriptor<crate::types::Label<'_>>) -> Self {
         let d = MTLSamplerDescriptor::new();
         d.setSAddressMode(address(desc.address_mode_u));
         d.setTAddressMode(address(desc.address_mode_v));
@@ -753,19 +560,19 @@ impl MetalSampler {
         d.setMinFilter(min_mag(desc.min_filter));
         d.setMagFilter(min_mag(desc.mag_filter));
         d.setMipFilter(match desc.mipmap_filter {
-            wgpu::MipmapFilterMode::Nearest => MTLSamplerMipFilter::Nearest,
-            wgpu::MipmapFilterMode::Linear => MTLSamplerMipFilter::Linear,
+            crate::types::MipmapFilterMode::Nearest => MTLSamplerMipFilter::Nearest,
+            crate::types::MipmapFilterMode::Linear => MTLSamplerMipFilter::Linear,
         });
         d.setLodMinClamp(desc.lod_min_clamp);
         d.setLodMaxClamp(desc.lod_max_clamp);
         d.setMaxAnisotropy(usize::from(desc.anisotropy_clamp.max(1)));
         if let Some(function) = desc.compare { d.setCompareFunction(compare(function)); }
         d.setBorderColor(match desc.border_color {
-            Some(wgpu::SamplerBorderColor::OpaqueBlack) => MTLSamplerBorderColor::OpaqueBlack,
-            Some(wgpu::SamplerBorderColor::OpaqueWhite) => MTLSamplerBorderColor::OpaqueWhite,
+            Some(crate::types::SamplerBorderColor::OpaqueBlack) => MTLSamplerBorderColor::OpaqueBlack,
+            Some(crate::types::SamplerBorderColor::OpaqueWhite) => MTLSamplerBorderColor::OpaqueWhite,
             _ => MTLSamplerBorderColor::TransparentBlack,
         });
-        let supports_argument_buffers = shared.device_features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY);
+        let supports_argument_buffers = false;
         if supports_argument_buffers {
             d.setSupportArgumentBuffers(true);
         }
@@ -778,7 +585,7 @@ impl MetalSampler {
         let raw = (!injected).then(|| shared.device.newSamplerStateWithDescriptor(&d)).flatten();
         if raw.is_none() {
             let name = desc.label.unwrap_or("sampler");
-            shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{name}: Metal could not create sampler state"));
+            shared.report(crate::types::ErrorFilter::OutOfMemory, format!("{name}: Metal could not create sampler state"));
         }
         MetalSampler {
             raw: Arc::new(SamplerRaw {
@@ -789,5 +596,3 @@ impl MetalSampler {
         }
     }
 }
-
-impl SamplerInterface for MetalSampler {}

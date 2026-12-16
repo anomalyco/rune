@@ -365,12 +365,30 @@ pub(super) fn verify_msl_with_xcrun(label: &str, msl_src: &str) {
     static HAS_METAL: OnceLock<bool> = OnceLock::new();
     if !*HAS_METAL.get_or_init(|| {
         Command::new("xcrun")
-            .args(["-sdk", "macosx", "--find", "metal"])
+            .args(["-sdk", "macosx", "metal", "--version"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
     }) {
+        // When Xcode's offline MetalToolchain CLI is not downloaded, compile MSL directly
+        // through macOS Metal.framework's live runtime compiler.
+        #[cfg(feature = "metal-backend")]
+        {
+            use objc2_foundation::NSString;
+            use objc2_metal::{MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice as _};
+            if let Some(device) = MTLCreateSystemDefaultDevice() {
+                let opts = MTLCompileOptions::new();
+                device
+                    .newLibraryWithSource_options_error(&NSString::from_str(msl_src), Some(&opts))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{label}: Metal runtime compiler rejected MSL:\n{}\n--- MSL ---\n{msl_src}",
+                            e.localizedDescription()
+                        )
+                    });
+            }
+        }
         return;
     }
     static AIR_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -400,7 +418,7 @@ pub(super) fn verify_msl_with_xcrun(label: &str, msl_src: &str) {
         .expect("spawn xcrun metal");
     child.stdin.take().unwrap().write_all(msl_src.as_bytes()).unwrap();
     let out = child.wait_with_output().expect("wait xcrun metal");
-    let _ = std::fs::remove_file(&out_air);
+    drop(std::fs::remove_file(&out_air));
     assert!(
         out.status.success(),
         "{label}: xcrun metal failed:\n{}{}\n--- MSL ---\n{msl_src}",
@@ -789,4 +807,64 @@ fn body_type_checks_parser_depth_and_vulkan_hook_compile() {
         .expect("runtime hook must be registered")
         .expect("custom WGSL must compile to SPIR-V");
     verify_spirv_with_spirv_val("vulkan_custom_hook", &words);
+}
+#[test]
+fn translates_workgroup_threadgroup_and_atomics_to_msl() {
+    let field_src = r#"
+const MAX_LOCAL: u32 = 256u;
+
+struct Frame { counts: vec4<u32>, size: vec2<u32>, pad: vec2<u32> }
+@group(0) @binding(0) var<uniform> F: Frame;
+@group(0) @binding(1) var<storage, read> prims: array<u32>;
+@group(0) @binding(2) var out_field: texture_storage_2d<rgba16float, write>;
+
+var<workgroup> local_ids: array<u32, MAX_LOCAL>;
+var<workgroup> local_n: atomic<u32>;
+
+@compute @workgroup_size(16, 16)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) li: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    if (li == 0u) {
+        atomicStore(&local_n, 0u);
+    }
+    workgroupBarrier();
+    let i = wid.x * MAX_LOCAL + li;
+    if (i < F.counts.x) {
+        let k = atomicAdd(&local_n, 1u);
+        if (k < MAX_LOCAL) {
+            local_ids[k] = prims[i];
+        }
+    }
+    workgroupBarrier();
+    let count = min(atomicLoad(&local_n), MAX_LOCAL);
+    if (gid.x < F.size.x && gid.y < F.size.y) {
+        var acc = 0.0;
+        for (var k = 0u; k < count; k = k + 1u) {
+            acc = acc + f32(local_ids[k]);
+        }
+        textureStore(out_field, gid.xy, vec4<f32>(acc, 0.0, 0.0, 1.0));
+    }
+}
+"#;
+    let msl = compile_to_msl(field_src, &MslOptions::default())
+        .expect("field.wgsl with var<workgroup> must translate to MSL");
+    assert!(
+        msl.source.contains("threadgroup metal::array<uint, 256> local_ids;"),
+        "expected threadgroup array in MSL:\n{}",
+        msl.source
+    );
+    assert!(
+        msl.source.contains("threadgroup atomic_uint local_n;"),
+        "expected threadgroup atomic_uint in MSL:\n{}",
+        msl.source
+    );
+    assert!(msl.source.contains("atomic_store_explicit((&local_n), 0u, memory_order_relaxed)"));
+    assert!(msl.source.contains("atomic_fetch_add_explicit((&local_n), 1u, memory_order_relaxed)"));
+    assert!(msl.source.contains("atomic_load_explicit((&local_n), memory_order_relaxed)"));
+    assert!(msl.source.contains("threadgroup_barrier(mem_flags::mem_threadgroup)"));
+
+    verify_msl_with_xcrun("field_workgroup", &msl.source);
 }

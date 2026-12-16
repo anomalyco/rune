@@ -133,13 +133,7 @@ pub fn drop_builtin_shader_library(device: &crate::Device) -> bool {
     {
         device.0.drop_builtin_shader_library()
     }
-    #[cfg(wgpu_backend)]
-    {
-        device
-            .as_custom::<super::MetalDevice>()
-            .is_some_and(super::MetalDevice::drop_builtin_shader_library)
-    }
-    #[cfg(not(any(direct_metal, wgpu_backend)))]
+    #[cfg(not(direct_metal))]
     {
         let _ = device;
         false
@@ -314,6 +308,11 @@ pub(super) fn key(
         .as_bytes(),
     );
     format!("k{}", short(&hasher.finalize()))
+}
+
+#[cfg(test)]
+pub(super) fn has_function_key(key: &str) -> bool {
+    lookup_entry(key).is_some()
 }
 
 fn lookup_entry(key: &str) -> Option<(usize, &'static [u8], BuiltinMetalFunction)> {

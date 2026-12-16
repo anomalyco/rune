@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
-use wgpu::custom::BufferMapCallback;
+use super::BufferMapCallback;
 
 use super::super::{Obj, Shared};
 use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
@@ -151,7 +151,7 @@ impl Shared {
         }
         let p = st.retire.pop_front()?;
         if let Some(message) = failed(&p.cb) {
-            self.record_lost(st, wgpu::DeviceLostReason::Unknown, message);
+            self.record_lost(st, crate::types::DeviceLostReason::Unknown, message);
         }
         st.retired = st.retired.max(p.value);
         Some(p)
@@ -249,15 +249,11 @@ impl Shared {
             let _running = RunningCallback(self);
             match callback {
                 Callback::Map(f) => f(if lost {
-                    Err(wgpu::BufferAsyncError)
+                    Err(crate::types::BufferAsyncError)
                 } else {
                     Ok(())
                 }),
                 Callback::Done(f) => f(),
-                #[cfg(feature = "metal-ray-query")]
-                Callback::BlasCompact(blas, generation, f) => {
-                    super::super::ray_query::finish_prepare_compact(&blas, generation, lost, f)
-                }
                 Callback::Lost(f, reason, message) => f(reason, message),
             }
         }
@@ -265,9 +261,9 @@ impl Shared {
 
     pub(in super::super) fn poll(
         &self,
-        poll: wgpu::wgt::PollType<u64>,
-    ) -> Result<wgpu::PollStatus, wgpu::PollError> {
-        let wgpu::wgt::PollType::Wait {
+        poll: crate::types::PollType<u64>,
+    ) -> Result<crate::types::PollStatus, crate::types::PollError> {
+        let crate::types::PollType::Wait {
             submission_index,
             timeout,
         } = poll
@@ -279,9 +275,9 @@ impl Shared {
             let st = self.lock();
             let idle = done >= st.last && st.queue_empty();
             return Ok(if idle {
-                wgpu::PollStatus::QueueEmpty
+                crate::types::PollStatus::QueueEmpty
             } else {
-                wgpu::PollStatus::Poll
+                crate::types::PollStatus::Poll
             });
         };
         let last = {
@@ -291,14 +287,14 @@ impl Shared {
         };
         let target = submission_index.unwrap_or(last);
         if target > last {
-            return Err(wgpu::PollError::WrongSubmissionIndex(target, last));
+            return Err(crate::types::PollError::WrongSubmissionIndex(target, last));
         }
         if let Some(t) = timeout {
             if t.is_zero() {
                 let done = self.retire();
                 if done < target {
                     self.trim_spares(false);
-                    return Err(wgpu::PollError::Timeout);
+                    return Err(crate::types::PollError::Timeout);
                 }
                 let force_idle = submission_index.is_none();
                 self.trim_spares(force_idle);
@@ -307,16 +303,16 @@ impl Shared {
                 }
                 let st = self.lock();
                 return Ok(if st.queue_empty() {
-                    wgpu::PollStatus::QueueEmpty
+                    crate::types::PollStatus::QueueEmpty
                 } else {
-                    wgpu::PollStatus::WaitSucceeded
+                    crate::types::PollStatus::WaitSucceeded
                 });
             }
             let ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1);
             if self.event.signaledValue() < target
                 && !self.event.waitUntilSignaledValue_timeoutMS(target, ms)
             {
-                return Err(wgpu::PollError::Timeout);
+                return Err(crate::types::PollError::Timeout);
             }
         }
         // Wait until Metal marks every command buffer through `target` completed: the shared event
@@ -331,9 +327,9 @@ impl Shared {
         }
         let st = self.lock();
         Ok(if st.queue_empty() {
-            wgpu::PollStatus::QueueEmpty
+            crate::types::PollStatus::QueueEmpty
         } else {
-            wgpu::PollStatus::WaitSucceeded
+            crate::types::PollStatus::WaitSucceeded
         })
     }
 

@@ -7,10 +7,7 @@ use super::super::{ActivePass, CopyRect, clamp_copy_rect};
 use super::super::super::*;
 
 fn supports_first_instance(gpu: &Gpu) -> bool {
-    gpu.adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(rune_gpu::DownlevelFlags::BASE_VERTEX)
+    true
 }
 
 fn force_backdrop_mode(renderer: &mut Renderer, device: &rune_gpu::Device, prefer_blit: bool) {

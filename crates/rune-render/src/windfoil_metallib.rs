@@ -6,8 +6,6 @@
 
 include!("uber/windfoil_hash.rs");
 
-#[cfg(feature = "wgpu-metal-fallback")]
-const LIBRARY: &[u8] = super::uber_wgsl::UBER_WINDFOIL_METALLIB_BYTES;
 #[cfg(feature = "metal-backend")]
 const NATIVE_LIBRARY: &[u8] = super::uber_wgsl::UBER_WINDFOIL_NATIVE_METALLIB_BYTES;
 
@@ -32,14 +30,10 @@ pub fn load<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&super::dxb
     let native = rune_gpu::metal::raw_device(device).is_some();
     #[cfg(not(feature = "metal-backend"))]
     let native = false;
-    #[cfg(feature = "wgpu-metal-fallback")]
-    let fallback_library = LIBRARY;
-    #[cfg(not(feature = "wgpu-metal-fallback"))]
-    let fallback_library: &[u8] = &[];
     #[cfg(feature = "metal-backend")]
-    let library = if native { NATIVE_LIBRARY } else { fallback_library };
+    let library = if native { NATIVE_LIBRARY } else { &[] };
     #[cfg(not(feature = "metal-backend"))]
-    let library = fallback_library;
+    let library: &[u8] = &[];
     if !super::metallib::metallib_enabled() {
         return None;
     }
@@ -62,8 +56,7 @@ pub fn load<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&super::dxb
         }
         return None;
     }
-    // Rune's backend takes a library without the feature, which promises arbitrary passthrough.
-    if !native && !device.features().contains(rune_gpu::Features::PASSTHROUGH_SHADERS) {
+    if !native {
         return None;
     }
     let validation = device.push_error_scope(rune_gpu::ErrorFilter::Validation);

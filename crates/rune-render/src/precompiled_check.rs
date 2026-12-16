@@ -713,25 +713,7 @@ pub(crate) fn check_metallib(
 
     let mut decls = String::new();
     let mut missing_metallibs = Vec::new();
-    let uber_expr = if has_wgpu_metal_fallback {
-        let (ok, expr) = opt_presence_expr(root, "src/shaders/uber.metallib", on_path);
-        if !ok {
-            missing_metallibs.push("src/shaders/uber.metallib");
-        }
-        let (wf_ok, wf_expr) = opt_presence_expr(root, "src/shaders/uber_windfoil.metallib", on_path);
-        if !wf_ok {
-            missing_metallibs.push("src/shaders/uber_windfoil.metallib");
-        }
-        decls.push_str(&format!(
-            "#[cfg(all(target_os = \"macos\", feature = \"wgpu-metal-fallback\"))]\npub(crate) const UBER_WINDFOIL_METALLIB_BYTES: &[u8] = {wf_expr};\n"
-        ));
-        expr
-    } else {
-        opt_file_expr(root, "src/shaders/uber.metallib")
-    };
-    decls.push_str(&format!(
-        "#[cfg(any(any(test, feature = \"test-hooks\"), all(target_os = \"macos\", feature = \"wgpu-metal-fallback\")))]\npub(crate) const UBER_METALLIB_BYTES: &[u8] = {uber_expr};\n"
-    ));
+    let _ = has_wgpu_metal_fallback;
     if has_metal_backend {
         let (nat_ok, nat_expr) = opt_presence_expr(root, "src/shaders/uber_native.metallib", on_path);
         if !nat_ok {

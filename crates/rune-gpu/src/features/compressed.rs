@@ -11,8 +11,8 @@ fn texture_err(args: std::fmt::Arguments<'_>) -> String {
 /// multisampling, invalid dimensions, misaligned block extents, and incompatible `view_formats`
 /// fail cleanly as validation errors instead of panicking or hitting Metal API assertions.
 pub(crate) fn validate_compressed_texture(
-    desc: &wgpu::TextureDescriptor<'_>,
-    device_features: wgpu::Features,
+    desc: &crate::TextureDescriptor<'_>,
+    device_features: crate::types::Features,
 ) -> Result<(), String> {
     if !desc.format.is_compressed() {
         return Ok(());
@@ -26,12 +26,12 @@ pub(crate) fn validate_compressed_texture(
         )));
     }
     match desc.dimension {
-        wgpu::TextureDimension::D2 => {}
-        wgpu::TextureDimension::D3 => {
+        crate::types::TextureDimension::D2 => {}
+        crate::types::TextureDimension::D3 => {
             let sliced = if desc.format.is_bcn() {
-                Some(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
+                Some(crate::types::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
             } else if desc.format.is_astc() {
-                Some(wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D)
+                Some(crate::types::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D)
             } else {
                 None
             };
@@ -51,7 +51,7 @@ pub(crate) fn validate_compressed_texture(
                 }
             }
         }
-        wgpu::TextureDimension::D1 => {
+        crate::types::TextureDimension::D1 => {
             return Err(texture_err(format_args!(
                 "{name}: compressed texture format {:?} cannot be created with dimension D1",
                 desc.format,
@@ -112,10 +112,10 @@ pub(crate) fn validate_compressed_texture(
 /// Metal's buffer↔texture blit encoders expect virtual mip extents (matching `wgpu-hal`'s
 /// `max_copy_size().min()`). For texture→texture copies Metal takes physical sizes directly.
 pub(crate) fn clamp_copy_size_to_mip_virtual(
-    texture_size: wgpu::Extent3d,
+    texture_size: crate::types::Extent3d,
     mip: u32,
-    origin: wgpu::Origin3d,
-    size: wgpu::Extent3d,
+    origin: crate::types::Origin3d,
+    size: crate::types::Extent3d,
 ) -> (u32, u32) {
     let mip_w = texture_size.width.checked_shr(mip).unwrap_or(0).max(1);
     let mip_h = texture_size.height.checked_shr(mip).unwrap_or(0).max(1);
@@ -131,8 +131,8 @@ pub(crate) fn clamp_copy_size_to_mip_virtual(
 /// when only a single block row of a single slice is transferred (where no row stride is stepped).
 pub(crate) fn pack_block_rows(
     data: &[u8],
-    format: wgpu::TextureFormat,
-    size: wgpu::Extent3d,
+    format: crate::types::TextureFormat,
+    size: crate::types::Extent3d,
     row_stride: usize,
     image_stride: usize,
 ) -> Option<(Vec<u8>, usize, usize)> {

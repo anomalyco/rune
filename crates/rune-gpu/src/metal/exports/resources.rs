@@ -28,10 +28,6 @@ use super::super::resource::{
 };
 use super::super::shader::ShaderModule as RawShaderModule;
 use super::command::{BindingResource, BufferBinding};
-use super::convert::{
-    from_wgpu_buffer_usages, from_wgpu_extent, from_wgpu_texture_dim, from_wgpu_texture_format,
-    from_wgpu_texture_usages, to_wgpu_texture_format,
-};
 
 pub(super) fn resolve_bounds<S: RangeBounds<BufferAddress>>(bounds: S, total: u64) -> Range<u64> {
     let start = match bounds.start_bound() {
@@ -106,7 +102,7 @@ impl Buffer {
     }
 
     #[inline] #[must_use] pub fn size(&self) -> BufferAddress { self.raw.store.size() }
-    #[inline] #[must_use] pub fn usage(&self) -> BufferUsages { from_wgpu_buffer_usages(self.raw.usage) }
+    #[inline] #[must_use] pub fn usage(&self) -> BufferUsages { self.raw.usage }
 
     #[must_use]
     pub fn slice<S: RangeBounds<BufferAddress>>(&self, bounds: S) -> BufferSlice<'_> {
@@ -441,19 +437,19 @@ impl PartialEq for Texture {
 impl Eq for Texture {}
 
 impl Texture {
-    pub(super) fn new(raw: MetalTexture) -> Self {
+    pub(crate) fn new(raw: MetalTexture) -> Self {
         Self { raw: Arc::new(raw) }
     }
 
-    #[inline] #[must_use] pub fn size(&self) -> Extent3d { from_wgpu_extent(self.raw.raw.size) }
+    #[inline] #[must_use] pub fn size(&self) -> Extent3d { self.raw.raw.size }
     #[inline] #[must_use] pub fn width(&self) -> u32 { self.raw.raw.size.width }
     #[inline] #[must_use] pub fn height(&self) -> u32 { self.raw.raw.size.height }
     #[inline] #[must_use] pub fn depth_or_array_layers(&self) -> u32 { self.raw.raw.size.depth_or_array_layers }
     #[inline] #[must_use] pub fn mip_level_count(&self) -> u32 { self.raw.raw.mips }
     #[inline] #[must_use] pub fn sample_count(&self) -> u32 { self.raw.raw.sample_count }
-    #[inline] #[must_use] pub fn dimension(&self) -> TextureDimension { from_wgpu_texture_dim(self.raw.raw.dimension) }
-    #[inline] #[must_use] pub fn format(&self) -> TextureFormat { from_wgpu_texture_format(self.raw.raw.format) }
-    #[inline] #[must_use] pub fn usage(&self) -> TextureUsages { from_wgpu_texture_usages(self.raw.raw.usage) }
+    #[inline] #[must_use] pub fn dimension(&self) -> TextureDimension { self.raw.raw.dimension }
+    #[inline] #[must_use] pub fn format(&self) -> TextureFormat { self.raw.raw.format }
+    #[inline] #[must_use] pub fn usage(&self) -> TextureUsages { self.raw.raw.usage }
 
     /// Sets the Metal resource purgeability state directly without `as_hal` / `as_custom`.
     pub fn set_purgeable(&self, state: crate::PurgeableState) -> bool {
@@ -481,25 +477,11 @@ impl Texture {
     #[must_use]
     pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> TextureView {
         let t = &self.raw.raw;
-        let format = desc.format.map(to_wgpu_texture_format).unwrap_or(t.format);
-        let dimension = desc.dimension.map(|d| match d {
-            crate::types::TextureViewDimension::D1 => wgpu::TextureViewDimension::D1,
-            crate::types::TextureViewDimension::D2 => wgpu::TextureViewDimension::D2,
-            crate::types::TextureViewDimension::D2Array => wgpu::TextureViewDimension::D2Array,
-            crate::types::TextureViewDimension::Cube => wgpu::TextureViewDimension::Cube,
-            crate::types::TextureViewDimension::CubeArray => wgpu::TextureViewDimension::CubeArray,
-            crate::types::TextureViewDimension::D3 => wgpu::TextureViewDimension::D3,
-        }).unwrap_or_else(|| t.view_dimension());
+        let format = desc.format.unwrap_or(t.format);
+        let dimension = desc.dimension.unwrap_or_else(|| t.view_dimension());
         let mips = desc.mip_level_count.unwrap_or_else(|| t.mips.saturating_sub(desc.base_mip_level)).max(1);
         let layers = desc.array_layer_count.unwrap_or_else(|| t.layers.saturating_sub(desc.base_array_layer)).max(1);
-        let aspect = match desc.aspect {
-            TextureAspect::All => wgpu::TextureAspect::All,
-            TextureAspect::StencilOnly => wgpu::TextureAspect::StencilOnly,
-            TextureAspect::DepthOnly => wgpu::TextureAspect::DepthOnly,
-            TextureAspect::Plane0 => wgpu::TextureAspect::Plane0,
-            TextureAspect::Plane1 => wgpu::TextureAspect::Plane1,
-            TextureAspect::Plane2 => wgpu::TextureAspect::Plane2,
-        };
+        let aspect = desc.aspect;
         let view_raw = super::super::resource::ViewRaw {
             raw: t.raw.clone(),
             format,
@@ -632,7 +614,7 @@ impl fmt::Debug for PipelineCache {
 impl PipelineCache {
     #[must_use]
     pub fn get_data(&self) -> Option<Vec<u8>> {
-        wgpu::custom::PipelineCacheInterface::get_data(&*self.raw)
+        self.raw.get_data()
     }
 }
 

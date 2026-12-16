@@ -321,7 +321,6 @@ fn required_device_limits_clamps_computeless_gles_adapters_within_caps() {
         max_compute_workgroup_size_y: 0,
         max_compute_workgroup_size_z: 0,
         max_vertex_buffer_array_stride: 255,
-        max_buffers_and_acceleration_structures_per_shader_stage: 19,
         min_uniform_buffer_offset_alignment: 256,
         min_storage_buffer_offset_alignment: 512,
         ..rune_gpu::Limits::downlevel_webgl2_defaults()

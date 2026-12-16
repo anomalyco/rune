@@ -155,7 +155,7 @@ fn backend_fallback_sites_emit_structured_degraded_diagnostics() {
 #[allow(unsafe_code)]
 fn missing_for_native_ignores_experimental_bits_unless_opted_in() {
     let native = crate::Features::TIMESTAMP_QUERY | crate::Features::IMMEDIATES;
-    let ray = crate::Features::EXPERIMENTAL_RAY_QUERY;
+    let ray = crate::Features::EXPERIMENTAL_MESH_SHADER;
     let line = crate::Features::POLYGON_MODE_LINE;
     let disabled = crate::ExperimentalFeatures::disabled();
     // SAFETY: Pure bitmask test; no GPU device or experimental operation is invoked.

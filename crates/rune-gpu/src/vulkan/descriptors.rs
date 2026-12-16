@@ -748,7 +748,6 @@ pub(crate) fn binding_type_to_vk(ty: &BindingType) -> (vk::DescriptorType, bool)
         BindingType::Sampler(_) => (vk::DescriptorType::SAMPLER, false),
         BindingType::Texture { .. } | BindingType::ExternalTexture => (vk::DescriptorType::SAMPLED_IMAGE, false),
         BindingType::StorageTexture { .. } => (vk::DescriptorType::STORAGE_IMAGE, false),
-        BindingType::AccelerationStructure { .. } => (vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, false),
     }
 }
 pub(crate) struct VulkanTextureViewInner {

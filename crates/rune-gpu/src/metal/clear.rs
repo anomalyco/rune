@@ -16,7 +16,6 @@ use objc2_metal::{
     MTLTextureUsage,
 };
 use rune_core::sync::Mutex;
-use wgpu::custom::DispatchTexture;
 
 use crate::lazy_init::{Event, Subresource, SubresourceRange};
 use crate::mipmap::{MipmapError, validate_metal_blit};
@@ -327,30 +326,10 @@ fn mark_range_initialized(
 
 /// Validates and records `CommandEncoder::clear_texture` on `encoder`.
 ///
-/// Reports out-of-bounds mip/layer ranges, mismatched aspects, cross-device textures, and
-/// unclearable textures via `ErrorFilter::Validation` without panicking when captured by an
-/// error scope or uncaptured-error handler.
-pub(super) fn encode_clear_texture(
-    encoder: &MetalEncoder,
-    target: &DispatchTexture,
-    range: &wgpu::ImageSubresourceRange,
-) {
-    let shared = encoder.shared_arc();
-    let Some(metal_tex) = target.as_custom::<MetalTexture>() else {
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            "CommandEncoder::clear_texture: texture does not belong to Rune's Metal backend"
-                .to_owned(),
-        );
-        return;
-    };
-    encode_clear_texture_direct(encoder, metal_tex, range);
-}
-
 pub(super) fn encode_clear_texture_direct(
     encoder: &MetalEncoder,
     metal_tex: &MetalTexture,
-    range: &wgpu::ImageSubresourceRange,
+    range: &crate::types::ImageSubresourceRange,
 ) {
     let shared = encoder.shared_arc();
     let tex = metal_tex.raw.clone();
@@ -359,7 +338,7 @@ pub(super) fn encode_clear_texture_direct(
         && !Arc::ptr_eq(tex_shared, &shared)
     {
         shared.report(
-            wgpu::ErrorFilter::Validation,
+            crate::types::ErrorFilter::Validation,
             "CommandEncoder::clear_texture: texture belongs to a different Metal device".to_owned(),
         );
         return;
@@ -377,7 +356,7 @@ pub(super) fn encode_clear_texture_direct(
         Ok(Some(plan)) => plan,
         Ok(None) => return,
         Err(err) => {
-            shared.report(wgpu::ErrorFilter::Validation, err.to_string());
+            shared.report(crate::types::ErrorFilter::Validation, err.to_string());
             return;
         }
     };
@@ -414,7 +393,7 @@ pub(super) fn encode_clear_texture_direct(
                 let (w, _, _) = mip_extent(tex.size, tex.dimension, mip);
                 if buffer_copy_layout(w, block_bytes, block_width, block_height, ZEROS).is_none() {
                     shared.report(
-                        wgpu::ErrorFilter::Validation,
+                        crate::types::ErrorFilter::Validation,
                         format!(
                             "CommandEncoder::clear_texture: mip {mip} width {w} ({:?}) exceeds the {ZEROS}-byte zero-fill buffer",
                             tex.format,
@@ -426,7 +405,7 @@ pub(super) fn encode_clear_texture_direct(
             let Some(zeros) = shared.zeros() else { return };
             encoder.with_rec(|rec| {
                 let Some(blit) = rec.blit("clear_texture") else { return };
-                let is_3d = tex.dimension == wgpu::TextureDimension::D3;
+                let is_3d = tex.dimension == crate::types::TextureDimension::D3;
                 for mip in plan.mips.clone() {
                     let (w, h, depth) = mip_extent(tex.size, tex.dimension, mip);
                     let Some(layout) =
@@ -536,14 +515,6 @@ pub(super) fn encode_generate_mipmaps(
     let Some(raw) = &tex.raw else {
         return Err(MipmapError::InvalidTexture);
     };
-    #[cfg(not(wgpu_backend))]
-    validate_metal_blit(
-        super::exports::convert::from_wgpu_texture_format(tex.format),
-        super::exports::convert::from_wgpu_texture_dim(tex.dimension),
-        tex.sample_count,
-        super::exports::convert::from_wgpu_features(enc_shared.device_features),
-    )?;
-    #[cfg(wgpu_backend)]
     validate_metal_blit(
         tex.format,
         tex.dimension,
@@ -584,8 +555,8 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
     let dst_mtl = dst_raw.pixelFormat();
     if !src.is_shared()
         || !dst.is_shared()
-        || src.dimension != wgpu::TextureDimension::D2
-        || dst.dimension != wgpu::TextureDimension::D2
+        || src.dimension != crate::types::TextureDimension::D2
+        || dst.dimension != crate::types::TextureDimension::D2
         || src.sample_count != 1
         || dst.sample_count != 1
         || src.format != dst.format
@@ -710,13 +681,13 @@ pub(super) fn copy_shared_texture_rect(
     if width == 0 || height == 0 { return true; }
     if !src.is_shared()
         || !dst.is_shared()
-        || src.dimension != wgpu::TextureDimension::D2
-        || dst.dimension != wgpu::TextureDimension::D2
+        || src.dimension != crate::types::TextureDimension::D2
+        || dst.dimension != crate::types::TextureDimension::D2
         || src.sample_count != 1
         || dst.sample_count != 1
         || src.format != dst.format
         || src.format.is_compressed()
-        || src.usage.intersects(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING)
+        || src.usage.intersects(crate::types::TextureUsages::RENDER_ATTACHMENT | crate::types::TextureUsages::STORAGE_BINDING)
     {
         return false;
     }

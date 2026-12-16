@@ -1,4 +1,4 @@
-//! What `wgpu::custom` costs on top of the Metal calls it makes. The `metal_dispatch`
+//! What `crate::custom` costs on top of the Metal calls it makes. The `metal_dispatch`
 //! example runs it, in the perf profile (Rune's unit tests need debug assertions).
 
 #![allow(unsafe_code)]
@@ -222,7 +222,7 @@ pub fn dispatch_overhead() {
     let median = |mut v: Vec<f64>| { v.sort_by(f64::total_cmp); (v[1] + v[2]) / 2.0 };
     for writes in [0, 1] {
         let (w, d) = (median(runs[writes * 2].clone()), median(runs[writes * 2 + 1].clone()));
-        println!("writes={writes} kinstr/frame: wgpu::custom {w:.1}, direct {d:.1}, custom adds {:.1} (rounds {:.1?} vs {:.1?})",
+        println!("writes={writes} kinstr/frame: crate::custom {w:.1}, direct {d:.1}, custom adds {:.1} (rounds {:.1?} vs {:.1?})",
             w - d, runs[writes * 2], runs[writes * 2 + 1]);
     }
 }

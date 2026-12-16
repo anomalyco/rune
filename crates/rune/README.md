@@ -17,21 +17,14 @@ foundation crates beneath it (`rune-core`, `rune-motion`, `rune-gpu`, `rune-imag
 
 ## Depending on Rune
 
-Pin Rune to a `dev` revision. Cargo does not inherit `[patch.crates-io]` from a git dependency, so
-copy every patch listed in Rune's [root `Cargo.toml`](../../Cargo.toml) into your workspace root
-`Cargo.toml` at the exact same `rev`:
+Pin Rune to a `dev` revision. Rune ships zero vendored crates and requires no `[patch.crates-io]` entries:
 
 ```toml
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
-All native accessibility bridges (`crates/rune-a11y`), windowing (`crates/rune-window`), and SVG (`crates/rune-svg`) live in first-party workspace crates with no vendored or path-dependency forks.
+All GPU backends (`crates/rune-gpu`), accessibility bridges (`crates/rune-a11y`), windowing (`crates/rune-window`), text (`crates/rune-text`), and SVG (`crates/rune-svg`) live in first-party workspace crates with zero vendored forks.
 
 ### From a mirror or without network
 

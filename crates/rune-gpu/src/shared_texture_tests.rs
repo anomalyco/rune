@@ -1,4 +1,5 @@
-use wgpu::{Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages};
+use crate::TextureDescriptor;
+use crate::types::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 
 use super::{device_supports_shared_textures, is_paravirtual_device, use_shared_texture};
 
@@ -77,8 +78,8 @@ fn sampled_atlases_follow_device_shared_texture_support() {
     let stand_in = desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING, 1);
     let astc_srgb = desc(
         TextureFormat::Astc {
-            block: wgpu::AstcBlock::B4x4,
-            channel: wgpu::AstcChannel::UnormSrgb,
+            block: crate::types::AstcBlock::B4x4,
+            channel: crate::types::AstcChannel::UnormSrgb,
         },
         U::TEXTURE_BINDING | U::COPY_DST,
         1,
@@ -113,8 +114,8 @@ fn sampled_atlases_follow_device_shared_texture_support() {
         desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC, 1),
         desc(
             TextureFormat::Astc {
-                block: wgpu::AstcBlock::B4x4,
-                channel: wgpu::AstcChannel::UnormSrgb,
+                block: crate::types::AstcBlock::B4x4,
+                channel: crate::types::AstcChannel::UnormSrgb,
             },
             U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC,
             1,

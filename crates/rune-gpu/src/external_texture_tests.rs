@@ -13,8 +13,8 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
 }
 
-fn sample_desc(format: wgpu::ExternalTextureFormat) -> wgpu::ExternalTextureDescriptor<'static> {
-    wgpu::ExternalTextureDescriptor {
+fn sample_desc(format: crate::types::ExternalTextureFormat) -> crate::ExternalTextureDescriptor<'static> {
+    crate::ExternalTextureDescriptor {
         label: Some("video-frame"),
         width: 1920,
         height: 1080,
@@ -30,13 +30,13 @@ fn sample_desc(format: wgpu::ExternalTextureFormat) -> wgpu::ExternalTextureDesc
             0.177, 0.966, 0.072,
             0.001, 0.001, 0.911,
         ],
-        src_transfer_function: wgpu::ExternalTextureTransferFunction {
+        src_transfer_function: crate::types::ExternalTextureTransferFunction {
             a: 1.099,
             b: 0.018,
             g: 2.222,
             k: 4.5,
         },
-        dst_transfer_function: wgpu::ExternalTextureTransferFunction {
+        dst_transfer_function: crate::types::ExternalTextureTransferFunction {
             a: 1.055,
             b: 0.0031308,
             g: 2.4,
@@ -47,20 +47,20 @@ fn sample_desc(format: wgpu::ExternalTextureFormat) -> wgpu::ExternalTextureDesc
     }
 }
 
-fn plane_2d(format: wgpu::TextureFormat) -> PlaneInfo {
+fn plane_2d(format: crate::types::TextureFormat) -> PlaneInfo {
     PlaneInfo {
         format,
-        aspect: wgpu::TextureAspect::All,
-        dimension: wgpu::TextureViewDimension::D2,
+        aspect: crate::types::TextureAspect::All,
+        dimension: crate::types::TextureViewDimension::D2,
         sample_count: 1,
         mip_level_count: 1,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: crate::types::TextureUsages::TEXTURE_BINDING,
     }
 }
 
 #[test]
 fn params_from_desc_packs_exact_naga_208_byte_layout() {
-    let desc = sample_desc(wgpu::ExternalTextureFormat::Nv12);
+    let desc = sample_desc(crate::types::ExternalTextureFormat::Nv12);
     let params = ExternalTextureParams::from_desc(&desc);
     let bytes = params.to_bytes();
     assert_eq!(bytes.len(), PARAMS_BYTES);
@@ -115,7 +115,7 @@ fn params_from_desc_packs_exact_naga_208_byte_layout() {
 
 #[test]
 fn params_num_planes_and_zero_size_sentinel() {
-    let mut rgba = sample_desc(wgpu::ExternalTextureFormat::Rgba);
+    let mut rgba = sample_desc(crate::types::ExternalTextureFormat::Rgba);
     rgba.width = 0;
     rgba.height = 0;
     let rgba_bytes = ExternalTextureParams::from_desc(&rgba).to_bytes();
@@ -123,7 +123,7 @@ fn params_num_planes_and_zero_size_sentinel() {
     assert_eq!(read_u32(&rgba_bytes, 196), 0);
     assert_eq!(read_u32(&rgba_bytes, 200), 1);
 
-    let yu12 = sample_desc(wgpu::ExternalTextureFormat::Yu12);
+    let yu12 = sample_desc(crate::types::ExternalTextureFormat::Yu12);
     let yu12_bytes = ExternalTextureParams::from_desc(&yu12).to_bytes();
     assert_eq!(read_u32(&yu12_bytes, 200), 3);
 }
@@ -166,15 +166,15 @@ fn default_params_for_texture_view_are_identity_single_plane() {
 
 #[test]
 fn require_feature_checks_external_texture_bit() {
-    let err = require_feature(wgpu::Features::empty(), "test").unwrap_err();
+    let err = require_feature(crate::types::Features::empty(), "test").unwrap_err();
     assert!(err.contains("external textures"));
     assert!(err.contains("EXTERNAL_TEXTURE"));
-    assert!(require_feature(wgpu::Features::EXTERNAL_TEXTURE, "test").is_ok());
+    assert!(require_feature(crate::types::Features::EXTERNAL_TEXTURE, "test").is_ok());
 }
 
 #[test]
 fn expected_plane_components_matches_format_table() {
-    use wgpu::ExternalTextureFormat as F;
+    use crate::types::ExternalTextureFormat as F;
     assert_eq!(expected_plane_components(F::Rgba, 0), Some(4));
     assert_eq!(expected_plane_components(F::Rgba, 1), None);
     assert_eq!(expected_plane_components(F::Nv12, 0), Some(1));
@@ -188,7 +188,7 @@ fn expected_plane_components_matches_format_table() {
 
 #[test]
 fn validate_create_accepts_rgba_nv12_p010_and_yu12_planes() {
-    use wgpu::{ExternalTextureFormat as EF, Features as F, TextureFormat as TF};
+    use crate::types::{ExternalTextureFormat as EF, Features as F, TextureFormat as TF};
     let ext = F::EXTERNAL_TEXTURE;
 
     for fmt in [
@@ -241,7 +241,7 @@ fn validate_create_accepts_rgba_nv12_p010_and_yu12_planes() {
 
 #[test]
 fn validate_create_rejects_invalid_feature_counts_formats_and_usages() {
-    use wgpu::{ExternalTextureFormat as EF, Features as F, TextureAspect, TextureFormat as TF, TextureViewDimension as D};
+    use crate::types::{ExternalTextureFormat as EF, Features as F, TextureAspect, TextureFormat as TF, TextureViewDimension as D};
     let ext = F::EXTERNAL_TEXTURE;
 
     // Missing feature checked even if plane slice is empty.
@@ -353,13 +353,13 @@ fn validate_create_rejects_invalid_feature_counts_formats_and_usages() {
 
     // Missing TEXTURE_BINDING usage.
     let mut no_bind = plane_2d(TF::Rgba8Unorm);
-    no_bind.usage = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT;
+    no_bind.usage = crate::types::TextureUsages::COPY_SRC | crate::types::TextureUsages::RENDER_ATTACHMENT;
     assert!(validate_create_external_texture(ext, &sample_desc(EF::Rgba), &[no_bind], "usage").is_err());
 }
 
 #[test]
 fn validate_direct_texture_view_binding_matches_webgpu_rules() {
-    use wgpu::{TextureFormat as TF, TextureViewDimension as D};
+    use crate::types::{TextureFormat as TF, TextureViewDimension as D};
     for ok_fmt in [TF::Rgba8Unorm, TF::Bgra8Unorm, TF::Rgba16Float] {
         assert!(validate_texture_view_binding(0, plane_2d(ok_fmt), "bg").is_ok());
     }
@@ -379,30 +379,30 @@ fn validate_direct_texture_view_binding_matches_webgpu_rules() {
     assert!(validate_texture_view_binding(0, arr, "bg").is_err());
 
     let mut no_usage = plane_2d(TF::Rgba8Unorm);
-    no_usage.usage = wgpu::TextureUsages::COPY_DST;
+    no_usage.usage = crate::types::TextureUsages::COPY_DST;
     assert!(validate_texture_view_binding(0, no_usage, "bg").is_err());
 }
 
 #[test]
 fn validate_bgl_entry_enforces_feature_and_rejects_binding_arrays() {
-    let mut entry = wgpu::BindGroupLayoutEntry {
+    let mut entry = crate::types::BindGroupLayoutEntry {
         binding: 3,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::ExternalTexture,
+        visibility: crate::types::ShaderStages::FRAGMENT,
+        ty: crate::types::BindingType::ExternalTexture,
         count: None,
     };
-    assert!(validate_bind_group_layout_entry(wgpu::Features::empty(), &entry, "bgl").is_err());
-    assert!(validate_bind_group_layout_entry(wgpu::Features::EXTERNAL_TEXTURE, &entry, "bgl").is_ok());
+    assert!(validate_bind_group_layout_entry(crate::types::Features::empty(), &entry, "bgl").is_err());
+    assert!(validate_bind_group_layout_entry(crate::types::Features::EXTERNAL_TEXTURE, &entry, "bgl").is_ok());
     entry.count = std::num::NonZeroU32::new(2);
-    assert!(validate_bind_group_layout_entry(wgpu::Features::EXTERNAL_TEXTURE, &entry, "bgl").is_err());
+    assert!(validate_bind_group_layout_entry(crate::types::Features::EXTERNAL_TEXTURE, &entry, "bgl").is_err());
 
-    let non_ext = wgpu::BindGroupLayoutEntry {
+    let non_ext = crate::types::BindGroupLayoutEntry {
         binding: 0,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        visibility: crate::types::ShaderStages::FRAGMENT,
+        ty: crate::types::BindingType::Sampler(crate::types::SamplerBindingType::Filtering),
         count: None,
     };
-    assert!(validate_bind_group_layout_entry(wgpu::Features::empty(), &non_ext, "bgl").is_ok());
+    assert!(validate_bind_group_layout_entry(crate::types::Features::empty(), &non_ext, "bgl").is_ok());
 }
 
 #[test]

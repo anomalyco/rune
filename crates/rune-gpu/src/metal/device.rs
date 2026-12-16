@@ -11,14 +11,12 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2_foundation::NSString;
 use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use rune_core::sync::Mutex;
-use wgpu::custom::*;
 
 use super::encode::Zeros;
 use super::submit::{Callback, State};
 use super::{Obj, send_sync};
 
 mod create;
-mod interface;
 
 pub(super) use create::new;
 
@@ -43,10 +41,6 @@ pub(super) mod fault {
     pub(crate) const OCCLUSION_BUFFER: u32 = 1 << 15;
     pub(crate) const TIMESTAMP_SCRATCH: u32 = 1 << 16;
     pub(crate) const ARGUMENT_BUFFER: u32 = 1 << 17;
-    #[cfg(feature = "metal-ray-query")]
-    pub(crate) const ACCELERATION_STRUCTURE: u32 = 1 << 18;
-    #[cfg(feature = "metal-ray-query")]
-    pub(crate) const ACCEL_ENCODER: u32 = 1 << 19;
 }
 
 /// The device, its one queue, the event every command buffer signals on completion, and the
@@ -78,16 +72,7 @@ pub(crate) struct Shared {
     /// drawables and render targets (`MTLGPUFamily::Apple3+` on macOS 11+ / iOS 10+).
     pub(super) supports_bgr10_xr: bool,
     /// Features enabled when this device was requested (used by blit mipgen, bundle, binding-array, and query checks).
-    pub(super) device_features: wgpu::Features,
-    /// Active per-device binding-array limits clamped to hardware capabilities.
-    pub(super) binding_array_limits: crate::binding_array::BindingArrayLimits,
-    /// Active per-device ray-query / acceleration-structure limits clamped to hardware capabilities.
-    pub(super) ray_query_limits: crate::ray_query::RayQueryLimits,
-    /// Whether this OS and device support `MTLResidencySet` (macOS 15+ / iOS 18+).
-    #[cfg(feature = "metal-ray-query")]
-    supports_residency_set: bool,
-    #[cfg(all(test, feature = "metal-ray-query"))]
-    force_legacy_residency: AtomicBool,
+    pub(super) device_features: crate::types::Features,
     /// Hardware counter-sampling points probed from `device`.
     pub(super) counter_caps: super::query::CounterCaps,
     /// Nanoseconds per timestamp counter tick (`83.333` on Intel Macs, `1.0` elsewhere).
@@ -118,9 +103,6 @@ pub(crate) struct Shared {
     timestamp_scratch: OnceLock<Arc<super::query::TimestampScratch>>,
     /// Lazy identity `NagaExternalTextureParams` uniform buffer for direct `TextureView` bindings.
     default_external_texture_params: OnceLock<Arc<super::store::Store>>,
-    /// Small shared zero buffer used for acceleration-structure size queries and empty TLAS builds.
-    #[cfg(feature = "metal-ray-query")]
-    rt_zero_buffer: OnceLock<Arc<super::resource::BufferRaw>>,
     /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
     default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
@@ -140,7 +122,7 @@ pub(crate) struct Shared {
 }
 
 #[derive(Clone)]
-struct Uncaptured(Arc<dyn wgpu::UncapturedErrorHandler>);
+struct Uncaptured(Arc<dyn crate::error_hub::UncapturedErrorHandler>);
 
 impl std::fmt::Debug for Uncaptured {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Uncaptured") }
@@ -153,7 +135,7 @@ send_sync!(Shared);
 #[derive(Default)]
 pub(super) struct ErrorScopes {
     next: u32,
-    stack: Vec<(u32, std::thread::ThreadId, wgpu::ErrorFilter, Option<wgpu::Error>)>,
+    stack: Vec<(u32, std::thread::ThreadId, crate::types::ErrorFilter, Option<crate::types::Error>)>,
 }
 
 impl std::fmt::Debug for ErrorScopes {
@@ -165,14 +147,14 @@ impl std::fmt::Debug for ErrorScopes {
 /// The device's loss (`Device::set_device_lost_callback`), reported either through a failed
 /// command buffer (`submit::failed`) or an explicit `Device::destroy`.
 pub(super) struct Lost {
-    pub(super) reason: wgpu::DeviceLostReason,
+    pub(super) reason: crate::types::DeviceLostReason,
     pub(super) message: Option<String>,
-    pub(super) callback: Option<BoxDeviceLostCallback>,
+    pub(super) callback: Option<super::submit::BoxDeviceLostCallback>,
 }
 
 impl Default for Lost {
     fn default() -> Self {
-        Self { reason: wgpu::DeviceLostReason::Unknown, message: None, callback: None }
+        Self { reason: crate::types::DeviceLostReason::Unknown, message: None, callback: None }
     }
 }
 
@@ -182,19 +164,19 @@ impl std::fmt::Debug for Lost {
     }
 }
 
-fn error(filter: wgpu::ErrorFilter, message: String) -> wgpu::Error {
+fn error(filter: crate::types::ErrorFilter, message: String) -> crate::types::Error {
     let source = Box::new(std::io::Error::other(message.clone()));
     match filter {
-        wgpu::ErrorFilter::Validation => wgpu::Error::Validation { source, description: message },
-        wgpu::ErrorFilter::OutOfMemory => wgpu::Error::OutOfMemory { source },
-        wgpu::ErrorFilter::Internal => wgpu::Error::Internal { source, description: message },
+        crate::types::ErrorFilter::Validation => crate::types::Error::Validation { source, description: message },
+        crate::types::ErrorFilter::OutOfMemory => crate::types::Error::OutOfMemory { source },
+        crate::types::ErrorFilter::Internal => crate::types::Error::Internal { source, description: message },
     }
 }
 
 impl Shared {
     /// Records an error of `filter` into the current thread's innermost matching error scope,
     /// returning `true` when a scope captured it and `false` when no matching scope is active.
-    pub(super) fn capture_error(&self, filter: wgpu::ErrorFilter, message: String) -> bool {
+    pub(super) fn capture_error(&self, filter: crate::types::ErrorFilter, message: String) -> bool {
         let tid = std::thread::current().id();
         let mut scopes = self.scopes.lock();
         let Some((_, _, _, slot)) = scopes.stack.iter_mut().rfind(|(_, thread, kind, _)| *thread == tid && *kind == filter) else {
@@ -210,7 +192,7 @@ impl Shared {
     pub(super) fn capture_any_error(&self, message: String) -> bool {
         let tid = std::thread::current().id();
         let mut scopes = self.scopes.lock();
-        for filter in [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal] {
+        for filter in [crate::types::ErrorFilter::Validation, crate::types::ErrorFilter::OutOfMemory, crate::types::ErrorFilter::Internal] {
             if let Some((_, _, _, slot)) = scopes.stack.iter_mut().rfind(|(_, thread, kind, _)| *thread == tid && *kind == filter) {
                 if slot.is_none() { *slot = Some(error(filter, message)); }
                 return true;
@@ -222,18 +204,18 @@ impl Shared {
     /// Reports an error as wgpu does: to the current thread's innermost matching error scope,
     /// else to `Device::on_uncaptured_error`'s handler, else as a panic, as wgpu's default
     /// handler does.
-    pub(super) fn report(&self, filter: wgpu::ErrorFilter, message: String) {
+    pub(super) fn report(&self, filter: crate::types::ErrorFilter, message: String) {
         self.error_gen.fetch_add(1, Ordering::AcqRel);
         if self.capture_error(filter, message.clone()) { return }
         let hub_err = match filter {
-            wgpu::ErrorFilter::Validation => crate::types::Error::Validation {
+            crate::types::ErrorFilter::Validation => crate::types::Error::Validation {
                 source: Box::new(std::io::Error::other(message.clone())),
                 description: message.clone(),
             },
-            wgpu::ErrorFilter::OutOfMemory => crate::types::Error::OutOfMemory {
+            crate::types::ErrorFilter::OutOfMemory => crate::types::Error::OutOfMemory {
                 source: Box::new(std::io::Error::other(message.clone())),
             },
-            wgpu::ErrorFilter::Internal => crate::types::Error::Internal {
+            crate::types::ErrorFilter::Internal => crate::types::Error::Internal {
                 source: Box::new(std::io::Error::other(message.clone())),
                 description: message.clone(),
             },
@@ -248,16 +230,13 @@ impl Shared {
 
     /// Records the first device loss `(reason, message)` under `st` and queues its callback at
     /// the front of `st.callbacks`. Returns `false` if the device was already lost.
-    pub(super) fn record_lost(&self, st: &mut State, reason: wgpu::DeviceLostReason, message: String) -> bool {
+    pub(super) fn record_lost(&self, st: &mut State, reason: crate::types::DeviceLostReason, message: String) -> bool {
         let mut lost = self.lost.lock();
         if lost.message.is_some() { return false }
         self.error_gen.fetch_add(1, Ordering::AcqRel);
         lost.reason = reason;
         lost.message = Some(message.clone());
-        let hub_reason = match reason {
-            wgpu::DeviceLostReason::Destroyed => crate::types::DeviceLostReason::Destroyed,
-            wgpu::DeviceLostReason::Unknown => crate::types::DeviceLostReason::Unknown,
-        };
+        let hub_reason = reason;
         let hub = Arc::clone(&self.error_hub);
         let hub_msg = message.clone();
         // P1-6: enqueue ErrorHub device-lost delivery at priority 0 so hardware loss during
@@ -273,7 +252,7 @@ impl Shared {
 
     /// Marks the device lost once with `(reason, message)`, enqueues its device-lost callback
     /// ahead of pending work-done and map callbacks, and dispatches them in order.
-    pub(super) fn mark_lost(&self, reason: wgpu::DeviceLostReason, message: String) {
+    pub(super) fn mark_lost(&self, reason: crate::types::DeviceLostReason, message: String) {
         {
             let mut st = self.state.lock();
             if !self.record_lost(&mut st, reason, message) { return }
@@ -290,12 +269,12 @@ impl Shared {
         }
         #[cfg(test)]
         if self.take_fault(fault::DEPTH_STENCIL) {
-            self.report(wgpu::ErrorFilter::OutOfMemory, "Metal could not create default depth stencil state".to_owned());
+            self.report(crate::types::ErrorFilter::OutOfMemory, "Metal could not create default depth stencil state".to_owned());
             return None;
         }
         let desc = MTLDepthStencilDescriptor::new();
         let Some(state) = self.device.newDepthStencilStateWithDescriptor(&desc) else {
-            self.report(wgpu::ErrorFilter::OutOfMemory, "Metal could not create default depth stencil state".to_owned());
+            self.report(crate::types::ErrorFilter::OutOfMemory, "Metal could not create default depth stencil state".to_owned());
             return None;
         };
         if let Err(other) = self.default_depth_stencil.set(state) {
@@ -311,7 +290,7 @@ impl Shared {
             return Some(zeros);
         }
         let Some(zeros) = Zeros::new(self) else {
-            self.report(wgpu::ErrorFilter::OutOfMemory, "Metal could not create texture zero-fill buffer".to_owned());
+            self.report(crate::types::ErrorFilter::OutOfMemory, "Metal could not create texture zero-fill buffer".to_owned());
             return None;
         };
         if let Err(other) = self.zeros.set(zeros) {
@@ -334,7 +313,7 @@ impl Shared {
         }
         let Some(store) = super::external_texture::new_default_params_store(self) else {
             self.report(
-                wgpu::ErrorFilter::OutOfMemory,
+                crate::types::ErrorFilter::OutOfMemory,
                 "Metal could not allocate default external texture params buffer".to_owned(),
             );
             return None;
@@ -354,7 +333,7 @@ impl Shared {
         }
         let Some(scratch) = super::query::TimestampScratch::new(self) else {
             self.report(
-                wgpu::ErrorFilter::OutOfMemory,
+                crate::types::ErrorFilter::OutOfMemory,
                 "Metal could not create timestamp scratch buffer".to_owned(),
             );
             return None;
@@ -441,37 +420,12 @@ impl Shared {
         self.shared_texture_zeros.load(Ordering::Relaxed)
     }
 
-    /// Whether BLAS residency uses `MTLResidencySet` (macOS 15+ / iOS 18+) vs legacy `useResource`.
-    #[cfg(feature = "metal-ray-query")]
-    pub(super) fn use_residency_set(&self) -> bool {
-        #[cfg(test)]
-        if self.force_legacy_residency.load(Ordering::Relaxed) {
-            return false;
-        }
-        self.supports_residency_set
-    }
-
-    /// Forces the macOS 13–14 `useResource` fallback path in tests on macOS 15+ hosts.
-    #[cfg(all(test, feature = "metal-ray-query"))]
-    pub(super) fn set_force_legacy_residency(&self, force: bool) {
-        self.force_legacy_residency.store(force, Ordering::Relaxed);
-    }
-
-    /// Lazy 64-byte shared zero buffer for acceleration-structure size queries and empty TLAS builds.
-    #[cfg(feature = "metal-ray-query")]
-    pub(super) fn rt_zero_buffer(&self) -> Option<&Arc<super::resource::BufferRaw>> {
-        if let Some(buf) = self.rt_zero_buffer.get() {
-            return Some(buf);
-        }
-        let buf = Arc::new(super::resource::BufferRaw::new(self, 64, Some("rune metal rt zero"))?);
-        Some(self.rt_zero_buffer.get_or_init(|| buf))
-    }
 
     /// The device is lost, and its callback hears it once (a command buffer's failure does it
     /// under the state lock: `submit::Shared::pop_completed`).
     #[cfg(test)]
     pub(super) fn lose(&self, message: String) {
-        self.mark_lost(wgpu::DeviceLostReason::Unknown, message);
+        self.mark_lost(crate::types::DeviceLostReason::Unknown, message);
     }
 
     #[cfg(test)]
@@ -487,8 +441,8 @@ impl Shared {
 
 pub(crate) struct MetalDevice {
     pub(crate) shared: Arc<Shared>,
-    pub(super) features: wgpu::Features,
-    pub(super) limits: wgpu::Limits,
+    pub(super) features: crate::types::Features,
+    pub(super) limits: crate::types::Limits,
 }
 super::shader::debug_stub!(Shared, MetalDevice);
 
@@ -602,12 +556,6 @@ pub(super) fn probe_raytracing(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
         && raw.supportsRaytracingFromRender()
 }
 
-/// Queries whether `MTLResidencySet` is available on this OS and device (macOS 15+ / iOS 18+).
-#[cfg(feature = "metal-ray-query")]
-pub(super) fn probe_residency_set(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
-    objc2::available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0)
-        && device_class_responds_to(raw, objc2::sel!(newResidencySetWithDescriptor:error:))
-}
 
 /// Probes the hardware and MSL capabilities of `device`.
 pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::MetalCapabilities {
@@ -675,44 +623,4 @@ impl MetalDevice {
     pub(crate) fn current_allocated_size(&self) -> Option<u64> {
         self.shared.current_allocated_size()
     }
-}
-
-#[cfg(not(feature = "metal-ray-query"))]
-pub(super) struct InvalidBlas {
-    shared: Weak<Shared>,
-    label: Box<str>,
-}
-
-#[cfg(not(feature = "metal-ray-query"))]
-pub(super) struct InvalidTlas;
-
-#[cfg(not(feature = "metal-ray-query"))]
-super::shader::debug_stub!(InvalidBlas, InvalidTlas);
-
-#[cfg(not(feature = "metal-ray-query"))]
-impl wgpu::custom::BlasInterface for InvalidBlas {
-    fn prepare_compact_async(&self, callback: wgpu::custom::BlasCompactCallback) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.report(
-                wgpu::ErrorFilter::Validation,
-                format!("{}: cannot prepare invalid BLAS for compaction", self.label),
-            );
-        }
-        callback(Err(wgpu::BlasAsyncError));
-    }
-
-    fn ready_for_compaction(&self) -> bool {
-        false
-    }
-}
-
-#[cfg(not(feature = "metal-ray-query"))]
-impl wgpu::custom::TlasInterface for InvalidTlas {}
-
-#[cfg(not(feature = "metal-ray-query"))]
-pub(super) fn invalid_blas(shared: &Arc<Shared>, label: &str) -> wgpu::custom::DispatchBlas {
-    wgpu::custom::DispatchBlas::custom(InvalidBlas {
-        shared: Arc::downgrade(shared),
-        label: Box::from(label),
-    })
 }

@@ -21,7 +21,7 @@ pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize,
     CreateSurfaceError, DeviceDescriptor, DeviceKey,
-    DownlevelCapabilities, ErrorFilter, Features, InstanceDescriptor,
+    ErrorFilter, Features, InstanceDescriptor,
     InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError, PollStatus, PollType,
     PresentationTimestamp, QuerySetDescriptor, RequestAdapterError, RequestAdapterOptions,
     RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, SurfaceTarget,
@@ -229,7 +229,6 @@ impl Adapter {
     #[must_use] pub fn get_info(&self) -> AdapterInfo { self.0.get_info() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits().clone() }
-    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
     #[must_use] pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
         surface.with_raw(|raw| self.0.is_surface_supported(raw)).unwrap_or(false)
     }

@@ -5,75 +5,58 @@
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLDevice;
-#[cfg(wgpu_backend)]
-use wgpu::custom::*;
 
 use super::{
     EdrMetadata, MetalDevice, Obj, Owner, clear, encode, exports,
     format, resource, shader, submit, surface, write_check,
 };
-#[cfg(wgpu_backend)]
-use super::{MetalAdapter, MetalInstance, queue};
-#[cfg(feature = "metal-wgsl-compiler")]
-use super::wgsl_compiler;
 
 pub use super::builtin::{
     builtin_misses, drop_builtin_shader_library, register_builtin_library,
     register_effects_metallib,
 };
 pub use super::surface::set_surface_frame_latency;
-#[cfg(feature = "metal-wgsl-compiler")]
-pub use super::wgsl_compiler::render_msl;
+pub use super::shader::render_msl;
 pub use crate::MetalTimeoutReason;
 
 #[inline]
 #[cfg(direct_metal)]
 pub(super) fn as_metal_device(device: &crate::Device) -> Option<&MetalDevice> { Some(&device.0) }
 #[inline]
-#[cfg(wgpu_backend)]
-pub(super) fn as_metal_device(device: &crate::Device) -> Option<&MetalDevice> { device.as_custom::<MetalDevice>() }
 #[inline]
-#[cfg(not(any(direct_metal, wgpu_backend)))]
+#[cfg(not(direct_metal))]
 pub(super) fn as_metal_device(_device: &crate::Device) -> Option<&MetalDevice> { None }
 
 #[inline]
 #[cfg(direct_metal)]
 pub(super) fn as_metal_texture(texture: &crate::Texture) -> Option<&resource::MetalTexture> { Some(&texture.raw) }
 #[inline]
-#[cfg(wgpu_backend)]
-pub(super) fn as_metal_texture(texture: &crate::Texture) -> Option<&resource::MetalTexture> { texture.as_custom::<resource::MetalTexture>() }
 #[inline]
-#[cfg(not(any(direct_metal, wgpu_backend)))]
+#[cfg(not(direct_metal))]
 pub(super) fn as_metal_texture(_texture: &crate::Texture) -> Option<&resource::MetalTexture> { None }
 
 #[inline]
 #[cfg(direct_metal)]
 pub(super) fn as_metal_buffer(buffer: &crate::Buffer) -> Option<&resource::MetalBuffer> { Some(&buffer.raw) }
 #[inline]
-#[cfg(wgpu_backend)]
-pub(super) fn as_metal_buffer(buffer: &crate::Buffer) -> Option<&resource::MetalBuffer> { buffer.as_custom::<resource::MetalBuffer>() }
 #[inline]
-#[cfg(not(any(direct_metal, wgpu_backend)))]
+#[cfg(not(direct_metal))]
 pub(super) fn as_metal_buffer(_buffer: &crate::Buffer) -> Option<&resource::MetalBuffer> { None }
 
 #[inline]
 #[cfg(direct_metal)]
 pub(super) fn as_metal_surface<'s>(surface: &'s crate::Surface<'_>) -> Option<&'s surface::MetalSurface> { Some(&surface.raw) }
 #[inline]
-#[cfg(wgpu_backend)]
-pub(super) fn as_metal_surface<'s>(surface: &'s crate::Surface<'_>) -> Option<&'s surface::MetalSurface> { surface.as_custom::<surface::MetalSurface>() }
 #[inline]
-#[cfg(not(any(direct_metal, wgpu_backend)))]
+#[cfg(not(direct_metal))]
 pub(super) fn as_metal_surface<'s>(_surface: &'s crate::Surface<'_>) -> Option<&'s surface::MetalSurface> { None }
 
 #[inline]
 #[cfg(direct_metal)]
 pub(super) fn as_metal_encoder(encoder: &crate::CommandEncoder) -> Option<&encode::MetalEncoder> { Some(&encoder.raw) }
 #[inline]
-#[cfg(wgpu_backend)]
-pub(super) fn as_metal_encoder(encoder: &crate::CommandEncoder) -> Option<&encode::MetalEncoder> { encoder.as_custom::<encode::MetalEncoder>() }
 #[inline]
-#[cfg(not(any(direct_metal, wgpu_backend)))]
+#[cfg(not(direct_metal))]
 pub(super) fn as_metal_encoder(_encoder: &crate::CommandEncoder) -> Option<&encode::MetalEncoder> { None }
 
 /// The Metal device under `device`, when it's this backend's.
@@ -150,29 +133,7 @@ pub(crate) fn set_texture_purgeable(
 /// A texture over `raw`, made on `raw_device`'s device and matching `desc`, which `owner` keeps valid.
 #[cfg(direct_metal)]
 pub fn texture_from_raw(raw: Obj<dyn objc2_metal::MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner) -> crate::Texture {
-    let view_fmts: Vec<wgpu::TextureFormat> = desc
-        .view_formats
-        .iter()
-        .copied()
-        .map(exports::convert::to_wgpu_texture_format)
-        .collect();
-    let wgpu_desc = wgpu::TextureDescriptor {
-        label: desc.label,
-        size: exports::convert::to_wgpu_extent(desc.size),
-        mip_level_count: desc.mip_level_count,
-        sample_count: desc.sample_count,
-        dimension: exports::convert::to_wgpu_texture_dim(desc.dimension),
-        format: exports::convert::to_wgpu_texture_format(desc.format),
-        usage: exports::convert::to_wgpu_texture_usages(desc.usage),
-        view_formats: &view_fmts,
-    };
-    exports::Texture { raw: std::sync::Arc::new(resource::MetalTexture::from_raw(raw, &wgpu_desc, owner)) }
-}
-
-/// A texture over `raw`, made on `raw_device`'s device and matching `desc`, which `owner` keeps valid.
-#[cfg(wgpu_backend)]
-pub fn texture_from_raw(raw: Obj<dyn objc2_metal::MTLTexture>, desc: &wgpu::TextureDescriptor<'_>, owner: Owner) -> wgpu::Texture {
-    wgpu::Texture::from_custom(resource::MetalTexture::from_raw(raw, desc, owner), desc)
+    exports::Texture::new(resource::MetalTexture::from_raw(raw, desc, owner))
 }
 
 /// Whether `module`, made on this backend, can make pipelines from all its entry points: false
@@ -182,11 +143,7 @@ pub fn module_ready(module: &crate::ShaderModule) -> bool {
     {
         module.ready()
     }
-    #[cfg(wgpu_backend)]
-    {
-        module.as_custom::<shader::ShaderModule>().is_some_and(shader::ShaderModule::ready)
-    }
-    #[cfg(not(any(direct_metal, wgpu_backend)))]
+    #[cfg(not(direct_metal))]
     {
         let _ = module;
         false
@@ -195,7 +152,7 @@ pub fn module_ready(module: &crate::ShaderModule) -> bool {
 
 /// Registers the runtime WGSL->MSL compiler hook (`naga`) for custom shaders (no-op when `metal-wgsl-compiler` is off).
 #[inline]
-pub fn register_wgsl_compiler() { #[cfg(feature = "metal-wgsl-compiler")] wgsl_compiler::register(); }
+pub fn register_wgsl_compiler() { shader::register_builtin_wgsl_compiler(); }
 
 /// Whether the runtime WGSL->MSL compiler hook has been registered in this process.
 #[doc(hidden)]
@@ -207,14 +164,8 @@ pub fn wgsl_compiler_registered() -> bool { shader::wgsl_compiler_hooks().is_som
 /// The wgpu features this backend can offer when supported by the `MTLDevice`: a compositor
 /// that wants others draws with wgpu unless the app or `RUNE_GPU_BACKEND` asked for this
 /// backend (`backend::wgpu_for`).
-#[cfg(feature = "metal-ray-query")]
-#[cfg_attr(not(any(test, all(wgpu_backend, feature = "wgpu-metal-fallback"))), allow(dead_code))]
-pub(crate) const FEATURES: wgpu::Features = crate::features::METAL_FEATURES;
-
-#[cfg(not(feature = "metal-ray-query"))]
-#[cfg_attr(not(any(test, all(wgpu_backend, feature = "wgpu-metal-fallback"))), allow(dead_code))]
-pub(crate) const FEATURES: wgpu::Features =
-    crate::features::METAL_FEATURES.difference(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+#[allow(dead_code)]
+pub(crate) const FEATURES: crate::types::Features = crate::features::METAL_FEATURES;
 
 /// The most immediate data a pipeline takes: what `setVertexBytes` and `setFragmentBytes` copy.
 pub(super) const MAX_IMMEDIATE_SIZE: u32 = 4096;
@@ -223,9 +174,7 @@ pub(super) const MAX_IMMEDIATE_SIZE: u32 = 4096;
 pub fn owns_instance(instance: &crate::Instance) -> bool {
     #[cfg(direct_metal)]
     { let _ = instance; true }
-    #[cfg(wgpu_backend)]
-    { instance.as_custom::<MetalInstance>().is_some() }
-    #[cfg(not(any(direct_metal, wgpu_backend)))]
+    #[cfg(not(direct_metal))]
     { let _ = instance; false }
 }
 
@@ -233,9 +182,7 @@ pub fn owns_instance(instance: &crate::Instance) -> bool {
 pub(crate) fn owns_adapter(adapter: &crate::Adapter) -> bool {
     #[cfg(direct_metal)]
     { let _ = adapter; true }
-    #[cfg(wgpu_backend)]
-    { adapter.as_custom::<MetalAdapter>().is_some() }
-    #[cfg(not(any(direct_metal, wgpu_backend)))]
+    #[cfg(not(direct_metal))]
     { let _ = adapter; false }
 }
 
@@ -404,20 +351,12 @@ pub fn write_shared_texture_disjoint(
     if !tex.raw.is_valid() || !tex.raw.is_shared() {
         return false;
     }
-    #[cfg(not(wgpu_backend))]
-    let (origin, layout, size, usage) = (
-        exports::convert::to_wgpu_origin(origin),
-        exports::convert::to_wgpu_texel_layout(layout),
-        exports::convert::to_wgpu_extent(size),
-        exports::convert::to_wgpu_texture_usages(texture.usage()),
-    );
-    #[cfg(wgpu_backend)]
     let usage = texture.usage();
     let place = write_check::Place {
         target: write_check::Target::of(&tex.raw),
         usage,
         mip: mip_level,
-        aspect: wgpu::TextureAspect::All,
+        aspect: crate::types::TextureAspect::All,
         origin,
     };
     let span = match write_check::check_write(place, size, layout, data.len()) {
@@ -466,11 +405,7 @@ pub fn instance() -> crate::Instance {
     {
         exports::Instance::default()
     }
-    #[cfg(wgpu_backend)]
-    {
-        wgpu::Instance::from_custom(MetalInstance)
-    }
-    #[cfg(not(any(direct_metal, wgpu_backend)))]
+    #[cfg(not(direct_metal))]
     {
         crate::Instance::default()
     }
@@ -481,22 +416,16 @@ pub fn instance() -> crate::Instance {
 pub(crate) fn owns(queue: &crate::Queue) -> bool {
     #[cfg(direct_metal)]
     { let _ = queue; true }
-    #[cfg(wgpu_backend)]
-    { queue.as_custom::<queue::MetalQueue>().is_some() }
-    #[cfg(not(any(direct_metal, wgpu_backend)))]
+    #[cfg(not(direct_metal))]
     { let _ = queue; false }
-}
-
-pub(super) fn write_metal_buffer_in_place(b: &resource::MetalBuffer, offset: u64, data: &[u8]) -> bool {
-    if !b.store.is_valid() { return true }
-    if offset.checked_add(data.len() as u64).is_none_or(|end| end > b.store.size()) { return false }
-    b.store.write_ahead(&b.shared, offset, data, || true)
 }
 
 /// Staging's in-place writer: a Metal buffer the GPU only reads takes writes into its storage.
 fn write_in_place(buffer: &crate::Buffer, offset: u64, data: &[u8]) -> bool {
     let Some(b) = as_metal_buffer(buffer) else { return false };
-    write_metal_buffer_in_place(b, offset, data)
+    if !b.store.is_valid() { return true }
+    if offset.checked_add(data.len() as u64).is_none_or(|end| end > b.store.size()) { return false }
+    b.store.write_ahead(&b.shared, offset, data, || true)
 }
 
 /// Staging's in-place texture rectangle writer: an Apple Silicon shared texture takes an
@@ -611,31 +540,10 @@ pub fn create_compact_wide_color_texture(
     let dev = as_metal_device(device)?;
     #[cfg(direct_metal)]
     {
-        let view_fmts: Vec<wgpu::TextureFormat> = desc
-            .view_formats
-            .iter()
-            .copied()
-            .map(exports::convert::to_wgpu_texture_format)
-            .collect();
-        let wgpu_desc = wgpu::TextureDescriptor {
-            label: desc.label,
-            size: exports::convert::to_wgpu_extent(desc.size),
-            mip_level_count: desc.mip_level_count,
-            sample_count: desc.sample_count,
-            dimension: exports::convert::to_wgpu_texture_dim(desc.dimension),
-            format: exports::convert::to_wgpu_texture_format(desc.format),
-            usage: exports::convert::to_wgpu_texture_usages(desc.usage),
-            view_formats: &view_fmts,
-        };
-        let tex = resource::MetalTexture::new_compact(&dev.shared, &wgpu_desc, compact)?;
-        Some(exports::Texture { raw: std::sync::Arc::new(tex) })
-    }
-    #[cfg(wgpu_backend)]
-    {
         let tex = resource::MetalTexture::new_compact(&dev.shared, desc, compact)?;
-        Some(wgpu::Texture::from_custom(tex, desc))
+        Some(exports::Texture::new(tex))
     }
-    #[cfg(not(any(direct_metal, wgpu_backend)))]
+    #[cfg(not(direct_metal))]
     {
         let _ = (dev, desc, compact);
         None

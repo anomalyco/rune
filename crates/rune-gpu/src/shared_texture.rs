@@ -34,10 +34,10 @@ pub(crate) fn device_supports_shared_textures(apple_family: bool, name: &str) ->
 /// also use `Shared` on physical Apple Silicon; colour render targets, pure GPU render targets
 /// without `COPY_DST`, `STORAGE_BINDING`, and `COPY_SRC` textures stay `Private` to keep
 /// lossless GPU compression and lazy clears.
-pub(crate) fn use_shared_texture(device_supports: bool, desc: &wgpu::TextureDescriptor<'_>) -> bool {
-    use wgpu::TextureUsages as U;
-    let shared_r8_atlas = desc.format == wgpu::TextureFormat::R8Unorm
-        && desc.dimension == wgpu::TextureDimension::D2
+pub(crate) fn use_shared_texture(device_supports: bool, desc: &crate::TextureDescriptor<'_>) -> bool {
+    use crate::types::TextureUsages as U;
+    let shared_r8_atlas = desc.format == crate::types::TextureFormat::R8Unorm
+        && desc.dimension == crate::types::TextureDimension::D2
         && desc.usage.contains(U::COPY_DST);
     let forbidden = if shared_r8_atlas {
         U::STORAGE_BINDING | U::COPY_SRC

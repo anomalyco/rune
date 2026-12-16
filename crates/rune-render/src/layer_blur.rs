@@ -358,10 +358,8 @@ impl Pipeline {
         let precompiled = None;
         #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
         let pipelines = precompiled.unwrap_or_else(|| {
-            crate::dxbc::release_vulkan_ir_after(|| {
-                let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: rune_gpu::ShaderSource::Wgsl(WGSL.into()) });
-                make(&shader, &[&shader; 5], true)
-            })
+            let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: rune_gpu::ShaderSource::Wgsl(WGSL.into()) });
+            make(&shader, &[&shader; 5], true)
         });
         let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("gaussian linear taps"), mag_filter: rune_gpu::FilterMode::Linear, min_filter: rune_gpu::FilterMode::Linear,

@@ -114,7 +114,10 @@ pub(super) fn entry_stage(attrs: &[Attribute]) -> Option<WgslStage> {
 pub(super) fn msl_type_from_resolved(ty: &Type) -> String {
     match ty {
         Type::Void => "void".to_owned(),
-        Type::Scalar(s) | Type::Atomic(s) => msl_scalar(*s).to_owned(),
+        Type::Scalar(s) => msl_scalar(*s).to_owned(),
+        Type::Atomic(Scalar::U32) => "atomic_uint".to_owned(),
+        Type::Atomic(Scalar::I32) => "atomic_int".to_owned(),
+        Type::Atomic(s) => msl_scalar(*s).to_owned(),
         Type::Vec(n, s) => format!("{}{n}", msl_scalar(*s)),
         Type::Mat(c, r, s) => format!("{}{c}x{r}", msl_scalar(*s)),
         Type::Array { elem, len: Some(n), .. } => {

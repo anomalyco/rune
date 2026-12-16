@@ -962,7 +962,7 @@ fn empty_frame_with_parked_resolve_drains_resolve_and_retires_completion() {
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let queue_arc = Arc::new(gpu.queue.clone());
     let (resolved_tx, resolved_rx) = mpsc::channel();
-    let mut resolve_enc = gpu.device.create_command_encoder(&Default::default());
+    let resolve_enc = gpu.device.create_command_encoder(&Default::default());
     resolve_enc.on_submitted_work_done(move || {
         resolved_tx.send(()).ok();
     });

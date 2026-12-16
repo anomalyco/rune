@@ -45,7 +45,7 @@ impl CsdCorners {
                     .as_ref()
                     .and_then(|c| c.get_csd_corners_shader())
                     .unwrap_or_else(|| {
-                        let shader = crate::dxbc::TrackedShader::from_wgsl(
+                        let shader = crate::dxbc::shader_from_wgsl(
                             device,
                             Some("rounded corners"),
                             r#"
@@ -87,8 +87,10 @@ struct Vertex {
                     immediate_size: 0,
                 });
                 let pipeline_cache = super::pipelines::cache::borrow_pipeline_cache(device);
-                let pipeline = shader.create_render_pipeline(
+                let pipeline = crate::dxbc::create_render_pipeline_with_shader(
                     device,
+                    &shader,
+                    false,
                     &crate::dxbc::RenderPipelineSpec {
                         label: Some("rounded corners"),
                         layout: Some(&pipeline_layout),

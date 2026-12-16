@@ -292,10 +292,7 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
     else {
         return;
     };
-    let has_base_vertex = adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(rune_gpu::DownlevelFlags::BASE_VERTEX);
+    let has_base_vertex = true;
     let Ok((device, queue)) =
         rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     else {
@@ -453,10 +450,7 @@ fn scroll_blit_copy_dst_false_to_true_transition_reallocates_and_runs_copy_path(
     else {
         return;
     };
-    let has_base_vertex = adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(rune_gpu::DownlevelFlags::BASE_VERTEX);
+    let has_base_vertex = true;
     let Ok((device, queue)) =
         rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     else {

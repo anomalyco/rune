@@ -67,6 +67,7 @@ struct MslWriter<'a> {
     opts: &'a MslOptions,
     out: String,
     globals: Vec<GlobalSlot>,
+    workgroup_globals: Vec<(String, Type)>,
     helper_names: HashSet<String>,
     struct_names: HashSet<String>,
     io_structs: HashMap<String, WgslStage>,
@@ -91,8 +92,13 @@ impl<'a> MslWriter<'a> {
         }
 
         let mut globals = Vec::new();
+        let mut workgroup_globals = Vec::new();
         for g in module.globals() {
-            if matches!(g.space, AddressSpace::Private | AddressSpace::Workgroup) {
+            if g.space == AddressSpace::Workgroup {
+                workgroup_globals.push((g.name.clone(), g.ty.clone()));
+                continue;
+            }
+            if g.space == AddressSpace::Private {
                 continue;
             }
             let slot = if g.space == AddressSpace::Immediate {
@@ -165,6 +171,7 @@ impl<'a> MslWriter<'a> {
             opts,
             out: String::with_capacity(4096),
             globals,
+            workgroup_globals,
             helper_names,
             struct_names,
             io_structs,
@@ -315,6 +322,11 @@ impl<'a> MslWriter<'a> {
             self.out.push_str(&decl);
         }
         self.out.push_str(") {\n");
+        if stage == Some(WgslStage::Compute) {
+            for (name, ty) in &self.workgroup_globals {
+                writeln!(self.out, "    threadgroup {} {name};", msl_type_from_resolved(ty)).ok();
+            }
+        }
         let wrap_ret = if bare_vs_pos { Some(actual_ret) } else { None };
         for stmt in &f.body {
             self.write_stmt(stmt, 1, wrap_ret.as_deref());
@@ -590,6 +602,16 @@ impl<'a> MslWriter<'a> {
             "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
             "workgroupBarrier" => "threadgroup_barrier(mem_flags::mem_threadgroup)".to_owned(),
             "storageBarrier" => "threadgroup_barrier(mem_flags::mem_device)".to_owned(),
+            "atomicLoad" if a.len() == 1 => format!("atomic_load_explicit({}, memory_order_relaxed)", a[0]),
+            "atomicStore" if a.len() == 2 => format!("atomic_store_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicAdd" if a.len() == 2 => format!("atomic_fetch_add_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicSub" if a.len() == 2 => format!("atomic_fetch_sub_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicMax" if a.len() == 2 => format!("atomic_fetch_max_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicMin" if a.len() == 2 => format!("atomic_fetch_min_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicAnd" if a.len() == 2 => format!("atomic_fetch_and_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicOr" if a.len() == 2 => format!("atomic_fetch_or_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicXor" if a.len() == 2 => format!("atomic_fetch_xor_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicExchange" if a.len() == 2 => format!("atomic_exchange_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
             "select" if a.len() == 3 => format!("metal::select({}, {}, {})", a[0], a[1], a[2]),
             _ => {
                 // Struct constructor
@@ -692,6 +714,10 @@ impl<'a> MslWriter<'a> {
                         _ => format!("{elem}*"),
                     }
                 }
+                "atomic" => match args.first() {
+                    Some(TemplateArg::Type(TypeExpr::Named(n))) if n == "i32" => "atomic_int".to_owned(),
+                    _ => "atomic_uint".to_owned(),
+                },
                 "texture_2d" => {
                     let s = match args.first() {
                         Some(TemplateArg::Type(t)) => self.msl_type_expr(t),

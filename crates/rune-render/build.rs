@@ -429,8 +429,7 @@ fn main() {
         .and_then(|v| v.into_string().ok())
         .unwrap_or_default();
     let has_metal_backend = std::env::var_os("CARGO_FEATURE_METAL_BACKEND").is_some();
-    let has_wgpu_metal_fallback = std::env::var_os("CARGO_FEATURE_WGPU_METAL_FALLBACK").is_some();
-    let _has_direct_metal = std::env::var_os("CARGO_FEATURE_DIRECT_METAL").is_some();
+        let _has_direct_metal = std::env::var_os("CARGO_FEATURE_DIRECT_METAL").is_some();
     let _has_direct_dx12 = std::env::var_os("CARGO_FEATURE_DIRECT_DX12").is_some();
     let _has_direct_vulkan = std::env::var_os("CARGO_FEATURE_DIRECT_VULKAN").is_some();
 
@@ -473,23 +472,20 @@ fn main() {
     let metallib_decls = if precompiled_check::target_checks_metallib(
         &target_os,
         has_metal_backend,
-        has_wgpu_metal_fallback,
+        false,
     ) {
         precompiled_check::check_metallib(
             root,
             &uber.classic_hash,
             &uber.windfoil_hash,
             has_metal_backend,
-            has_wgpu_metal_fallback,
+            false,
             &[],
             &mut report,
             &mut rerun,
         )
     } else {
-        let uber_expr = precompiled_check::opt_file_expr(root, "src/shaders/uber.metallib");
-        format!(
-            "#[cfg(any(any(test, feature = \"test-hooks\"), all(target_os = \"macos\", feature = \"wgpu-metal-fallback\")))]\npub(crate) const UBER_METALLIB_BYTES: &[u8] = {uber_expr};\n"
-        )
+        String::new()
     };
     if target_checks_spv(&target_os) {
         check_spv(root, &wgsl, &uber, &dual_wgsl, &pinned_off, &mut report, &mut rerun);

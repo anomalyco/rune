@@ -2,12 +2,12 @@
 //! query encoding helpers, and `mach_absolute_time` presentation timestamps for Rune's native
 //! Metal backend.
 //!
-//! - **Occlusion queries** (`wgpu::QueryType::Occlusion`, WebGPU core) allocate a zero-initialized
+//! - **Occlusion queries** (`crate::types::QueryType::Occlusion`, WebGPU core) allocate a zero-initialized
 //!   `MTLStorageModeShared` `MTLBuffer` sized `count * 8` bytes, attach it via
 //!   `MTLRenderPassDescriptor::setVisibilityResultBuffer`, toggle `MTLVisibilityResultMode::Boolean`
 //!   and `Disabled` at `query_index * 8` (matching `wgpu-hal` and WebGPU's boolean `0`/`1` contract),
 //!   and resolve little-endian `u64` results via blit `copyFromBuffer`.
-//! - **Timestamp queries** (`wgpu::QueryType::Timestamp`) allocate an `MTLCounterSampleBuffer` on
+//! - **Timestamp queries** (`crate::types::QueryType::Timestamp`) allocate an `MTLCounterSampleBuffer` on
 //!   the `"timestamp"` counter set. Pass boundaries use sample buffer attachments; between-pass
 //!   `CommandEncoder::write_timestamp` uses `sampleCountersInBuffer:atSampleIndex:withBarrier:` on
 //!   devices supporting `AtBlitBoundary` (AMD/Intel Macs) and a stage-boundary
@@ -15,10 +15,10 @@
 //!   `AtStageBoundary`-only devices (Apple Silicon); in-pass `write_timestamp` uses
 //!   `sampleCountersInBuffer:atSampleIndex:withBarrier:` when both `AtDrawBoundary` and
 //!   `AtDispatchBoundary` are supported.
-//! - **Pipeline-statistics queries** (`wgpu::QueryType::PipelineStatistics`) probe Metal's
+//! - **Pipeline-statistics queries** (`crate::types::QueryType::PipelineStatistics`) probe Metal's
 //!   `"statistic"` counter set honestly for diagnostics but stay unadvertised (matching `wgpu-hal`
 //!   30.0.1), because Metal lacks native in-pass delta-packed queries for
-//!   `wgpu::PipelineStatisticsTypes`. Never fakes zeros.
+//!   `crate::types::PipelineStatisticsTypes`. Never fakes zeros.
 //! - **Presentation timestamps** read `mach_absolute_time()` scaled by cached `mach_timebase_info`
 //!   in 128-bit nanosecond math, matching `wgpu-hal`'s Metal presentation timer clock.
 
@@ -32,13 +32,12 @@ use objc2_foundation::{NSRange, NSString};
 use objc2_metal::MTLResource;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLBuffer, MTLCommandEncoder,
-    MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLCounterDontSample,
+    MTLComputePassDescriptor, MTLCounterDontSample,
     MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor, MTLCounterSampleBufferError,
     MTLCounterSamplingPoint, MTLCounterSet, MTLDevice, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLResourceOptions, MTLStorageMode, MTLVisibilityResultMode,
 };
 use rune_core::sync::Mutex;
-use wgpu::custom::*;
 
 use crate::query_check::{
     OcclusionTracker, QueryKind, occlusion_copy_span, scale_mach_ticks_to_ns,
@@ -130,11 +129,11 @@ pub(crate) struct QuerySet {
 }
 super::shader::debug_stub!(QuerySet);
 
-pub(super) fn counter_error_filter(code: isize) -> wgpu::ErrorFilter {
+pub(super) fn counter_error_filter(code: isize) -> crate::types::ErrorFilter {
     match MTLCounterSampleBufferError(code) {
-        MTLCounterSampleBufferError::OutOfMemory => wgpu::ErrorFilter::OutOfMemory,
-        MTLCounterSampleBufferError::Invalid => wgpu::ErrorFilter::Validation,
-        _ => wgpu::ErrorFilter::Internal,
+        MTLCounterSampleBufferError::OutOfMemory => crate::types::ErrorFilter::OutOfMemory,
+        MTLCounterSampleBufferError::Invalid => crate::types::ErrorFilter::Validation,
+        _ => crate::types::ErrorFilter::Internal,
     }
 }
 
@@ -183,14 +182,14 @@ pub(super) fn supported(device: &Obj<dyn MTLDevice>) -> bool {
 fn alloc_counter_buffer(
     shared: &Shared,
     desc: &MTLCounterSampleBufferDescriptor,
-) -> Result<Obj<dyn MTLCounterSampleBuffer>, (wgpu::ErrorFilter, String)> {
+) -> Result<Obj<dyn MTLCounterSampleBuffer>, (crate::types::ErrorFilter, String)> {
     #[cfg(test)]
     {
         if shared.take_fault(super::device::fault::COUNTER_BUFFER_OOM) {
-            return Err((wgpu::ErrorFilter::OutOfMemory, "injected counter sample buffer OOM".to_owned()));
+            return Err((crate::types::ErrorFilter::OutOfMemory, "injected counter sample buffer OOM".to_owned()));
         }
         if shared.take_fault(super::device::fault::COUNTER_BUFFER_INVALID) {
-            return Err((wgpu::ErrorFilter::Validation, "injected invalid counter sample buffer".to_owned()));
+            return Err((crate::types::ErrorFilter::Validation, "injected invalid counter sample buffer".to_owned()));
         }
     }
     shared
@@ -204,32 +203,25 @@ impl QuerySet {
         Self { raw: Arc::new(QueryRaw(QueryStorage::Invalid)), kind, count }
     }
 
-    pub(super) fn new(shared: &Shared, desc: &wgpu::QuerySetDescriptor<'_>) -> Self {
+    pub(super) fn new(shared: &Shared, desc: &crate::types::QuerySetDescriptor<crate::types::Label<'_>>) -> Self {
         let label = desc.label.unwrap_or("query set");
         match desc.ty {
-            wgpu::QueryType::Occlusion => Self::new_occlusion(shared, desc, label),
-            wgpu::QueryType::Timestamp => Self::new_timestamp(shared, desc, label),
-            wgpu::QueryType::PipelineStatistics(_) => {
-                shared.report(
-                    wgpu::ErrorFilter::Validation,
-                    super::unsupported_message(format_args!("PipelineStatistics queries")),
-                );
-                Self::invalid(None, desc.count)
-            }
+            crate::types::QueryType::Occlusion => Self::new_occlusion(shared, desc, label),
+            crate::types::QueryType::Timestamp => Self::new_timestamp(shared, desc, label),
         }
     }
 
-    fn new_occlusion(shared: &Shared, desc: &wgpu::QuerySetDescriptor<'_>, label: &str) -> Self {
+    fn new_occlusion(shared: &Shared, desc: &crate::types::QuerySetDescriptor<crate::types::Label<'_>>, label: &str) -> Self {
         let byte_size = match validate_query_set_count(desc.count, label) {
             Ok(size) => size,
             Err(msg) => {
-                shared.report(wgpu::ErrorFilter::Validation, msg);
+                shared.report(crate::types::ErrorFilter::Validation, msg);
                 return Self::invalid(Some(QueryKind::Occlusion), desc.count);
             }
         };
         let Ok(len) = usize::try_from(byte_size) else {
             shared.report(
-                wgpu::ErrorFilter::OutOfMemory,
+                crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: occlusion query buffer size {byte_size} exceeds address space"),
             );
             return Self::invalid(Some(QueryKind::Occlusion), desc.count);
@@ -237,7 +229,7 @@ impl QuerySet {
         #[cfg(test)]
         if shared.take_fault(super::device::fault::OCCLUSION_BUFFER) {
             shared.report(
-                wgpu::ErrorFilter::OutOfMemory,
+                crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not allocate {len}-byte occlusion query buffer"),
             );
             return Self::invalid(Some(QueryKind::Occlusion), desc.count);
@@ -247,7 +239,7 @@ impl QuerySet {
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
         else {
             shared.report(
-                wgpu::ErrorFilter::OutOfMemory,
+                crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not allocate {len}-byte occlusion query buffer"),
             );
             return Self::invalid(Some(QueryKind::Occlusion), desc.count);
@@ -263,9 +255,9 @@ impl QuerySet {
         }
     }
 
-    fn new_timestamp(shared: &Shared, desc: &wgpu::QuerySetDescriptor<'_>, label: &str) -> Self {
+    fn new_timestamp(shared: &Shared, desc: &crate::types::QuerySetDescriptor<crate::types::Label<'_>>, label: &str) -> Self {
         if let Err(msg) = validate_query_set_count(desc.count, label) {
-            shared.report(wgpu::ErrorFilter::Validation, msg);
+            shared.report(crate::types::ErrorFilter::Validation, msg);
             return Self::invalid(Some(QueryKind::Timestamp), desc.count);
         }
         let d = MTLCounterSampleBufferDescriptor::new();
@@ -288,7 +280,7 @@ impl QuerySet {
             .and_then(|sets| sets.iter().find(|s| s.name().to_string() == "timestamp"));
         let Some(timestamp) = timestamp else {
             shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("{label}: Metal device has no timestamp counter set"),
             );
             return Self::invalid(Some(QueryKind::Timestamp), desc.count);
@@ -305,27 +297,9 @@ impl QuerySet {
     }
 }
 
-impl QuerySetInterface for QuerySet {
-    fn destroy(&self) {}
-}
-
 /// A pass's timestamp index as Metal takes it (`MTLCounterDontSample` when omitted).
 fn sample_index(at: Option<u32>) -> usize {
     at.map_or(MTLCounterDontSample, |i| i as usize)
-}
-
-/// Validates pass-boundary timestamp writes and delegates sample-buffer attachment to `attach`.
-/// Returns `false` if the pass should be invalidated.
-fn attach_pass_timestamps(
-    shared: &Shared,
-    keep: &mut Keep,
-    query_set: &wgpu::QuerySet,
-    indices: (Option<u32>, Option<u32>),
-    caller: &str,
-    attach: impl FnOnce(&ProtocolObject<dyn MTLCounterSampleBuffer>, usize, usize),
-) -> bool {
-    let Some(set) = query_set.as_custom::<QuerySet>() else { return false };
-    attach_pass_timestamps_set(shared, keep, set, indices, caller, attach)
 }
 
 fn attach_pass_timestamps_set(
@@ -342,13 +316,13 @@ fn attach_pass_timestamps_set(
         Ok(false) => return true,
         Ok(true) => {}
         Err(msg) => {
-            shared.report(wgpu::ErrorFilter::Validation, msg);
+            shared.report(crate::types::ErrorFilter::Validation, msg);
             return false;
         }
     }
     if !shared.counter_caps.timestamp_stage {
         shared.report(
-            wgpu::ErrorFilter::Validation,
+            crate::types::ErrorFilter::Validation,
             super::unsupported_message(format_args!("pass timestamp writes")),
         );
         return false;
@@ -359,53 +333,6 @@ fn attach_pass_timestamps_set(
     true
 }
 
-/// Validates and attaches `timestamp_writes` onto `MTLRenderPassDescriptor`. Returns `false` if
-/// the pass should be invalidated (reporting `Validation` when a valid query set is misused).
-pub(super) fn attach_render_timestamps(
-    shared: &Shared,
-    d: &MTLRenderPassDescriptor,
-    keep: &mut Keep,
-    ts: Option<&wgpu::RenderPassTimestampWrites<'_>>,
-) -> bool {
-    let Some(ts) = ts else { return true };
-    let indices = (ts.beginning_of_pass_write_index, ts.end_of_pass_write_index);
-    attach_pass_timestamps(shared, keep, ts.query_set, indices, "CommandEncoder::begin_render_pass", |sample_buf, start, end| {
-        // SAFETY: attachment 0 exists on every `MTLRenderPassDescriptor`, and
-        // `validate_pass_timestamp_writes` verified each present index is `< set.count`.
-        unsafe {
-            let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-            attachment.setSampleBuffer(Some(sample_buf));
-            attachment.setStartOfVertexSampleIndex(start);
-            attachment.setEndOfVertexSampleIndex(MTLCounterDontSample);
-            attachment.setStartOfFragmentSampleIndex(MTLCounterDontSample);
-            attachment.setEndOfFragmentSampleIndex(end);
-        }
-    })
-}
-
-/// Validates and attaches `timestamp_writes` onto `MTLComputePassDescriptor`. Returns `false` if
-/// the pass should be invalidated.
-pub(super) fn attach_compute_timestamps(
-    shared: &Shared,
-    d: &MTLComputePassDescriptor,
-    keep: &mut Keep,
-    ts: Option<&wgpu::ComputePassTimestampWrites<'_>>,
-) -> bool {
-    let Some(ts) = ts else { return true };
-    let indices = (ts.beginning_of_pass_write_index, ts.end_of_pass_write_index);
-    attach_pass_timestamps(shared, keep, ts.query_set, indices, "CommandEncoder::begin_compute_pass", |sample_buf, start, end| {
-        // SAFETY: attachment 0 exists on every `MTLComputePassDescriptor`, and
-        // `validate_pass_timestamp_writes` verified each present index is `< set.count`.
-        unsafe {
-            let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-            attachment.setSampleBuffer(Some(sample_buf));
-            attachment.setStartOfEncoderSampleIndex(start);
-            attachment.setEndOfEncoderSampleIndex(end);
-        }
-    })
-}
-
-/// Direct zero-vtable variant of `attach_render_timestamps` for `metal::exports`.
 pub(super) fn attach_render_timestamps_direct(
     shared: &Shared,
     d: &MTLRenderPassDescriptor,
@@ -461,18 +388,6 @@ pub(super) fn attach_compute_timestamps_direct(
 
 /// Validates and attaches `occlusion_query_set` as `visibilityResultBuffer` on
 /// `MTLRenderPassDescriptor`. Returns `Err(())` when the pass should be invalidated.
-pub(super) fn attach_render_occlusion(
-    shared: &Shared,
-    d: &MTLRenderPassDescriptor,
-    keep: &mut Keep,
-    query_set: Option<&wgpu::QuerySet>,
-) -> Result<Option<Box<OcclusionTracker>>, ()> {
-    let Some(query_set) = query_set else { return Ok(None) };
-    let Some(set) = query_set.as_custom::<QuerySet>() else { return Err(()) };
-    attach_render_occlusion_direct(shared, d, keep, Some(set))
-}
-
-/// Direct zero-vtable variant of `attach_render_occlusion` for `metal::exports`.
 pub(super) fn attach_render_occlusion_direct(
     shared: &Shared,
     d: &MTLRenderPassDescriptor,
@@ -485,7 +400,7 @@ pub(super) fn attach_render_occlusion_direct(
     }
     let Some(occ_buf) = set.raw.occlusion() else {
         shared.report(
-            wgpu::ErrorFilter::Validation,
+            crate::types::ErrorFilter::Validation,
             "CommandEncoder::begin_render_pass: occlusion_query_set requires a QueryType::Occlusion query set".to_owned(),
         );
         return Err(());
@@ -512,7 +427,7 @@ fn step_occlusion(
         Ok(offset) => enc.setVisibilityResultMode_offset(mode, offset),
         Err(msg) => {
             let shared = rec.lock().shared_arc();
-            shared.report(wgpu::ErrorFilter::Validation, msg);
+            shared.report(crate::types::ErrorFilter::Validation, msg);
         }
     }
 }
@@ -551,7 +466,7 @@ pub(super) fn disable_active_occlusion(
 struct TimestampWriteSpec {
     supported: fn(CounterCaps) -> bool,
     unsupported: &'static str,
-    feature: wgpu::Features,
+    feature: crate::types::Features,
     feature_name: &'static str,
     caller: &'static str,
 }
@@ -559,37 +474,27 @@ struct TimestampWriteSpec {
 const ENCODER_TIMESTAMP: TimestampWriteSpec = TimestampWriteSpec {
     supported: |c: CounterCaps| c.timestamp_stage,
     unsupported: "timestamps between passes",
-    feature: wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+    feature: crate::types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
     feature_name: "TIMESTAMP_QUERY_INSIDE_ENCODERS",
     caller: "CommandEncoder::write_timestamp",
 };
 const RENDER_PASS_TIMESTAMP: TimestampWriteSpec = TimestampWriteSpec {
     supported: |c: CounterCaps| c.draw_boundary,
     unsupported: "timestamps inside passes",
-    feature: wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+    feature: crate::types::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
     feature_name: "TIMESTAMP_QUERY_INSIDE_PASSES",
     caller: "RenderPass::write_timestamp",
 };
 const COMPUTE_PASS_TIMESTAMP: TimestampWriteSpec = TimestampWriteSpec {
     supported: |c: CounterCaps| c.dispatch_boundary,
     unsupported: "timestamps inside passes",
-    feature: wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+    feature: crate::types::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
     feature_name: "TIMESTAMP_QUERY_INSIDE_PASSES",
     caller: "ComputePass::write_timestamp",
 };
 
 /// Validates a `write_timestamp` call (between passes or inside a pass) against hardware counter
-/// caps, enabled `wgpu::Features`, and query-set bounds.
-fn validate_timestamp_write<'a>(
-    set: &'a DispatchQuerySet,
-    query_index: u32,
-    spec: &TimestampWriteSpec,
-    get_shared: impl FnOnce() -> Arc<Shared>,
-) -> Option<(Arc<Shared>, &'a Arc<QueryRaw>)> {
-    let set = set.as_custom::<QuerySet>()?;
-    validate_timestamp_write_direct(set, query_index, spec, get_shared)
-}
-
+/// caps, enabled `crate::types::Features`, and query-set bounds.
 fn validate_timestamp_write_direct<'a>(
     set: &'a QuerySet,
     query_index: u32,
@@ -603,12 +508,12 @@ fn validate_timestamp_write_direct<'a>(
         return None;
     }
     if !shared.device_features.contains(spec.feature) {
-        shared.report(wgpu::ErrorFilter::Validation, format!("{} requires Features::{}", spec.caller, spec.feature_name));
+        shared.report(crate::types::ErrorFilter::Validation, format!("{} requires Features::{}", spec.caller, spec.feature_name));
         return None;
     }
     let kind = set.kind?;
     if let Err(msg) = validate_query_index(kind, QueryKind::Timestamp, set.count, query_index, spec.caller) {
-        shared.report(wgpu::ErrorFilter::Validation, msg);
+        shared.report(crate::types::ErrorFilter::Validation, msg);
         return None;
     }
     Some((shared, &set.raw))
@@ -620,15 +525,6 @@ fn validate_timestamp_write_direct<'a>(
 /// device supports `AtBlitBoundary` (AMD/Intel Macs), or a stage-boundary `MTLBlitPassDescriptor`
 /// pass with a 4-byte `fillBuffer` into `Shared::timestamp_scratch` when only `AtStageBoundary`
 /// is supported (Apple Silicon).
-pub(super) fn encode_write_timestamp(
-    encoder: &MetalEncoder,
-    set: &DispatchQuerySet,
-    query_index: u32,
-) {
-    let Some(set) = set.as_custom::<QuerySet>() else { return };
-    encode_write_timestamp_direct(encoder, set, query_index);
-}
-
 pub(super) fn encode_write_timestamp_direct(
     encoder: &MetalEncoder,
     set: &QuerySet,
@@ -681,54 +577,6 @@ pub(super) fn encode_write_timestamp_direct(
     });
 }
 
-fn encode_pass_timestamp(
-    rec: &Mutex<Rec>,
-    keep: &mut Keep,
-    set: &DispatchQuerySet,
-    query_index: u32,
-    spec: &TimestampWriteSpec,
-    sample: impl FnOnce(&ProtocolObject<dyn MTLCounterSampleBuffer>, usize),
-) {
-    let Some((_, raw)) = validate_timestamp_write(set, query_index, spec, || rec.lock().shared_arc()) else { return };
-    let Some(sample_buf) = raw.timestamp() else { return };
-    sample(sample_buf, query_index as usize);
-    keep.push(raw.clone());
-}
-
-/// Encodes `RenderPass::write_timestamp` on devices advertising `TIMESTAMP_QUERY_INSIDE_PASSES`
-/// (`AtDrawBoundary`), reporting a validation error otherwise.
-pub(super) fn encode_render_pass_timestamp(
-    rec: &Mutex<Rec>,
-    enc: Option<&ProtocolObject<dyn MTLRenderCommandEncoder>>,
-    keep: &mut Keep,
-    set: &DispatchQuerySet,
-    query_index: u32,
-) {
-    let Some(enc) = enc else { return };
-    encode_pass_timestamp(rec, keep, set, query_index, &RENDER_PASS_TIMESTAMP, |sample_buf, idx| {
-        // SAFETY: `validate_query_index` verified `query_index < set.count`, `sample_buf` is kept
-        // alive in `keep`, and `draw_boundary` verified `AtDrawBoundary` support.
-        unsafe { enc.sampleCountersInBuffer_atSampleIndex_withBarrier(sample_buf, idx, true); }
-    });
-}
-
-/// Encodes `ComputePass::write_timestamp` on devices advertising `TIMESTAMP_QUERY_INSIDE_PASSES`
-/// (`AtDispatchBoundary`), reporting a validation error otherwise.
-pub(super) fn encode_compute_pass_timestamp(
-    rec: &Mutex<Rec>,
-    enc: Option<&ProtocolObject<dyn MTLComputeCommandEncoder>>,
-    keep: &mut Keep,
-    set: &DispatchQuerySet,
-    query_index: u32,
-) {
-    let Some(enc) = enc else { return };
-    encode_pass_timestamp(rec, keep, set, query_index, &COMPUTE_PASS_TIMESTAMP, |sample_buf, idx| {
-        // SAFETY: `validate_query_index` verified `query_index < set.count`, `sample_buf` is kept
-        // alive in `keep`, and `dispatch_boundary` verified `AtDispatchBoundary` support.
-        unsafe { enc.sampleCountersInBuffer_atSampleIndex_withBarrier(sample_buf, idx, true); }
-    });
-}
-
 /// Resolves validated `first..first + count` queries from `set` into `dst` at `offset` on `blit`.
 pub(super) fn resolve_on_blit(
     blit: &ProtocolObject<dyn MTLBlitCommandEncoder>,
@@ -773,7 +621,7 @@ pub(super) fn resolve_on_blit(
 
 /// Current host monotonic timestamp in nanoseconds via `mach_absolute_time()` scaled by cached
 /// `mach_timebase_info`, matching `wgpu-hal`'s Metal presentation timer clock.
-pub(super) fn presentation_timestamp() -> wgpu::PresentationTimestamp {
+pub(super) fn presentation_timestamp() -> crate::types::PresentationTimestamp {
     #[repr(C)]
     struct MachTimebaseInfo {
         numer: u32,
@@ -796,5 +644,5 @@ pub(super) fn presentation_timestamp() -> wgpu::PresentationTimestamp {
     });
     // SAFETY: `mach_absolute_time` is an infallible thread-safe monotonic clock read.
     let ticks = unsafe { mach_absolute_time() };
-    wgpu::PresentationTimestamp(scale_mach_ticks_to_ns(ticks, numer, denom))
+    crate::types::PresentationTimestamp(scale_mach_ticks_to_ns(ticks, numer, denom))
 }

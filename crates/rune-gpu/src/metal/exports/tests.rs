@@ -54,24 +54,31 @@ fn metal_exports_facade_identity_iosurface_validation_and_buffer_copy() {
     assert!(err.contains("null IOSurfaceRef"), "unexpected error: {err}");
 
     let non_null_sentinel = core::ptr::dangling_mut::<core::ffi::c_void>();
-    // SAFETY: invalid descriptors rejected BEFORE calling `msg_send!`!
     let bad_mip = exports::TextureDescriptor { mip_level_count: 2, ..base_desc };
-    assert!(unsafe {
+    // SAFETY: invalid mip_level_count is rejected before dereferencing the sentinel IOSurfaceRef.
+    let err = unsafe {
         device.texture_from_iosurface(non_null_sentinel, 0, MTLPixelFormat::BGRA8Unorm, &bad_mip, Arc::new(()))
-    }.unwrap_err().contains("mip_level_count"));
+    };
+    assert!(err.unwrap_err().contains("mip_level_count"));
 
     let bad_dim = exports::TextureDescriptor { dimension: TextureDimension::D3, ..base_desc };
-    assert!(unsafe {
+    // SAFETY: invalid dimension is rejected before dereferencing the sentinel IOSurfaceRef.
+    let err = unsafe {
         device.texture_from_iosurface(non_null_sentinel, 0, MTLPixelFormat::BGRA8Unorm, &bad_dim, Arc::new(()))
-    }.unwrap_err().contains("TextureDimension::D2"));
+    };
+    assert!(err.unwrap_err().contains("TextureDimension::D2"));
 
-    assert!(unsafe {
+    // SAFETY: invalid plane index is rejected before dereferencing the sentinel IOSurfaceRef.
+    let err = unsafe {
         device.texture_from_iosurface(non_null_sentinel, 3, MTLPixelFormat::BGRA8Unorm, &base_desc, Arc::new(()))
-    }.unwrap_err().contains("plane index"));
+    };
+    assert!(err.unwrap_err().contains("plane index"));
 
-    assert!(unsafe {
+    // SAFETY: mismatched pixel format is rejected before dereferencing the sentinel IOSurfaceRef.
+    let err = unsafe {
         device.texture_from_iosurface(non_null_sentinel, 0, MTLPixelFormat::RGBA8Unorm, &base_desc, Arc::new(()))
-    }.unwrap_err().contains("does not match"));
+    };
+    assert!(err.unwrap_err().contains("does not match"));
 
     // Zero-vtable buffer write (including staging fallback while an encoder is open!) + copy + clear + readback.
     let src = device.create_buffer_init(&exports::util::BufferInitDescriptor {
@@ -472,16 +479,7 @@ fn metal_adapter_infos_matches_enumerate_adapters_and_device_adapter_info() {
     let adapters = rune_core::task::block_on(instance.enumerate_adapters(Backends::METAL));
     let enumerated: Vec<crate::types::AdapterInfo> = adapters.iter().map(exports::Adapter::get_info).collect();
 
-    #[cfg(not(wgpu_backend))]
     assert_eq!(super::super::adapter_infos(), enumerated);
-    #[cfg(wgpu_backend)]
-    assert_eq!(
-        super::super::adapter_infos()
-            .into_iter()
-            .map(super::convert::from_wgpu_adapter_info)
-            .collect::<Vec<_>>(),
-        enumerated
-    );
     #[cfg(direct_metal)]
     {
         let top = crate::Instance::new(InstanceDescriptor::new_without_display_handle());
@@ -490,7 +488,6 @@ fn metal_adapter_infos_matches_enumerate_adapters_and_device_adapter_info() {
 
     for info in &enumerated {
         assert_eq!(info.backend, Backend::Metal);
-        assert!(info.limit_bucket.is_none(), "Metal adapter info must default limit_bucket to None");
     }
     if let Some(adapter) = adapters.first()
         && let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
@@ -500,122 +497,11 @@ fn metal_adapter_infos_matches_enumerate_adapters_and_device_adapter_info() {
 }
 
 #[test]
-fn from_wgpu_adapter_info_preserves_all_fields_and_defaults_limit_bucket_none() {
-    use crate::types::{Backend, DeviceType};
-
-    let cases = [
-        (wgpu::DeviceType::IntegratedGpu, DeviceType::IntegratedGpu),
-        (wgpu::DeviceType::DiscreteGpu, DeviceType::DiscreteGpu),
-        (wgpu::DeviceType::VirtualGpu, DeviceType::VirtualGpu),
-        (wgpu::DeviceType::Cpu, DeviceType::Cpu),
-        (wgpu::DeviceType::Other, DeviceType::Other),
-    ];
-    for (w_kind, want_kind) in cases {
-        let mut src = wgpu::AdapterInfo::new(w_kind, wgpu::Backend::Metal);
-        src.name = "Apple M4 Max".into();
-        src.vendor = 0x106b;
-        src.device = 0x4242;
-        src.device_pci_bus_id = "0000:01:00.0".into();
-        src.driver = "rune metal".into();
-        src.driver_info = "Metal 3.2".into();
-        src.subgroup_min_size = 8;
-        src.subgroup_max_size = 64;
-        src.transient_saves_memory = Some(true);
-
-        let out = super::convert::from_wgpu_adapter_info(src);
-        assert_eq!(out.name, "Apple M4 Max");
-        assert_eq!(out.vendor, 0x106b);
-        assert_eq!(out.device, 0x4242);
-        assert_eq!(out.device_type, want_kind);
-        assert_eq!(out.device_pci_bus_id, "0000:01:00.0");
-        assert_eq!(out.driver, "rune metal");
-        assert_eq!(out.driver_info, "Metal 3.2");
-        assert_eq!(out.backend, Backend::Metal);
-        assert_eq!(out.subgroup_min_size, 8);
-        assert_eq!(out.subgroup_max_size, 64);
-        assert_eq!(out.transient_saves_memory, Some(true));
-        assert!(out.limit_bucket.is_none());
-    }
-}
-
-#[test]
-fn limits_roundtrip_and_adapter_capabilities_parity() {
-    use crate::types::{DownlevelFlags, Limits};
-
-    let mut custom = Limits::defaults();
-    custom.max_texture_dimension_1d = 16_384;
-    custom.max_texture_dimension_2d = 16_384;
-    custom.max_texture_dimension_3d = 4_096;
-    custom.max_texture_array_layers = 2_048;
-    custom.max_bind_groups = 8;
-    custom.max_bind_groups_plus_vertex_buffers = 30;
-    custom.max_bindings_per_bind_group = 1_500;
-    custom.max_dynamic_uniform_buffers_per_pipeline_layout = 12;
-    custom.max_dynamic_storage_buffers_per_pipeline_layout = 6;
-    custom.max_sampled_textures_per_shader_stage = 32;
-    custom.max_samplers_per_shader_stage = 24;
-    custom.max_storage_buffers_per_shader_stage = 16;
-    custom.max_storage_textures_per_shader_stage = 12;
-    custom.max_uniform_buffers_per_shader_stage = 14;
-    custom.max_binding_array_elements_per_shader_stage = 1_024;
-    custom.max_binding_array_sampler_elements_per_shader_stage = 64;
-    custom.max_uniform_buffer_binding_size = 1 << 24;
-    custom.max_storage_buffer_binding_size = 1 << 28;
-    custom.max_vertex_buffers = 16;
-    custom.max_buffer_size = 1 << 30;
-    custom.max_vertex_attributes = 31;
-    custom.max_vertex_buffer_array_stride = 4_096;
-    custom.max_inter_stage_shader_variables = 31;
-    custom.min_uniform_buffer_offset_alignment = 64;
-    custom.min_storage_buffer_offset_alignment = 32;
-    custom.max_color_attachments = 8;
-    custom.max_color_attachment_bytes_per_sample = 64;
-    custom.max_compute_workgroup_storage_size = 32_768;
-    custom.max_compute_invocations_per_workgroup = 1_024;
-    custom.max_compute_workgroup_size_x = 1_024;
-    custom.max_compute_workgroup_size_y = 1_024;
-    custom.max_compute_workgroup_size_z = 64;
-    custom.max_compute_workgroups_per_dimension = 65_535;
-    custom.max_immediate_size = 4_096;
-    custom.max_blas_primitive_count = 16_777_216;
-    custom.max_blas_geometry_count = 1_048_576;
-    custom.max_tlas_instance_count = 1_048_576;
-    custom.max_acceleration_structures_per_shader_stage = 16;
-    custom.max_buffers_and_acceleration_structures_per_shader_stage = 31;
-
-    let roundtripped = super::convert::from_wgpu_limits(&super::convert::to_wgpu_limits(&custom));
-    assert_eq!(roundtripped, custom);
-
+fn empty_buffer_usage_reports_labeled_validation_error() {
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default())) else {
         return;
     };
-    let raw_limits = wgpu::custom::AdapterInterface::limits(&*adapter.0);
-    assert_eq!(adapter.limits(), super::convert::from_wgpu_limits(&raw_limits));
-
-    let raw_downlevel = wgpu::custom::AdapterInterface::downlevel_capabilities(&*adapter.0);
-    assert_eq!(
-        adapter.get_downlevel_capabilities().flags.contains(DownlevelFlags::INDIRECT_EXECUTION),
-        raw_downlevel.flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
-    );
-
-    use crate::types::{AstcBlock, AstcChannel};
-    for format in [
-        TextureFormat::Rgba8Unorm,
-        TextureFormat::Bgra8Unorm,
-        TextureFormat::Depth32Float,
-        TextureFormat::R64Uint,
-        TextureFormat::Bc7RgbaUnorm,
-        TextureFormat::Etc2Rgb8Unorm,
-        TextureFormat::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
-    ] {
-        let w = super::convert::to_wgpu_texture_format(format);
-        assert_eq!(super::convert::from_wgpu_texture_format(w), format);
-        let got = adapter.get_texture_format_features(format);
-        let raw = wgpu::custom::AdapterInterface::get_texture_format_features(&*adapter.0, w);
-        assert_eq!(got.allowed_usages, super::convert::from_wgpu_texture_usages(raw.allowed_usages));
-        assert_eq!(got.flags.bits(), raw.flags.bits());
-    }
     let r64 = adapter.get_texture_format_features(TextureFormat::R64Uint);
     assert!(r64.allowed_usages.is_empty() && r64.flags.is_empty());
 

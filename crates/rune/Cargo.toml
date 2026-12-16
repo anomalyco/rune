@@ -3,11 +3,11 @@ name = "rune"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element trees, Taffy layout, analytic springs, and headless tooling."
+description = "GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs, and headless tooling."
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -41,8 +41,8 @@ embedded-mono = ["rune-text/embedded-mono"]
 # `default-features = false`), `start_runners` is a no-op, `can_wait` returns `false`, `wait`
 # returns `None`, and task work runs in 8 ms timer slices. No effect on native targets.
 jspi = ["rune-core/jspi"]
-# Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
-webgl = ["rune-gpu/webgl", "rune-render/webgl"]
+# Deprecated no-op alias (wasm32 runs directly on WebGPU).
+webgl = []
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
 # `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
 # (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback
@@ -266,31 +266,16 @@ dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-
 # through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
 x11 = ["rune-window/x11", "dep:x11rb", "rune-transfer/x11"]
-# macOS and iOS: Rune's native Metal backend (research/34). Mac apps draw with it by default; an
-# app opts out with `App::gpu_backend(GpuBackend::Wgpu)`, or a launch with `RUNE_GPU_BACKEND=wgpu`,
-# and an app built with `default-features = false` draws with wgpu unless it adds this feature.
-# iOS apps keep wgpu unless they choose `GpuBackend::Metal`. It plugs in through wgpu's `custom`
-# backend, which Rune turns on for Apple targets alone. No effect on other platforms: its crates
-# are Apple-only dependencies.
-# Linux: fall back to OpenGL/GLES when no hardware Vulkan adapter is available, and honor
-# `RUNE_GPU_BACKEND=gl`/`gles`. Off (for example with `default-features = false`), Vulkan-only
-# Linux builds omit `wgpu-hal/gles`, `glow`, `khronos-egl`, and `naga/glsl-out`. No effect on
-# other platforms (Windows never compiles GLES; Android keeps GLES unconditionally).
-gles = ["rune-gpu/gles", "rune-render/gles"]
+# macOS and iOS: Rune's direct native Metal backend (no wgpu dependency).
 metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend"]
-# macOS and iOS: runtime WGSL->MSL translation and derived pipeline layouts via `naga` for
-# custom shaders (`ElementShader`, custom `Compositor` WGSL, or unprecompiled shaders) on
-# Rune's native Metal backend. Enabled by `default` and implied by `wgpu-metal-fallback`.
-# Off (with `metal-backend` on), Apple builds omit `naga/msl-out` and `wgpu-naga-bridge` from
-# `rune-gpu` and serve all 46 built-in shaders from precompiled `.metallib` archives so Thin LTO
-# strips `naga` from native-Metal-only binaries.
-metal-ray-query = ["rune-gpu/metal-ray-query"]
+# macOS and iOS: runtime WGSL->MSL translation via `rune_gpu::wgsl` for custom shaders.
+# Off (with `metal-backend` on), Apple builds serve built-in shaders from precompiled `.metallib` archives.
 metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-compiler"]
-# macOS and iOS: compile `wgpu/metal` (`wgpu-hal/metal`), its wgpu-only precompiled metallibs,
-# and `wgpu::Instance::new` fallback alongside `metal-backend`. Off (with `metal-backend` on),
-# Apple builds omit `wgpu-hal/metal` and duplicate wgpu metallibs and construct only Rune's native
-# `Dispatch*::Custom` Metal backend so Thin LTO strips `wgpu-core` and `wgpu-hal`.
-wgpu-metal-fallback = ["metal-wgsl-compiler", "rune-gpu/wgpu-metal-fallback", "rune-media?/wgpu-metal-fallback", "rune-render/wgpu-metal-fallback"]
+# Deprecated no-op compatibility aliases kept so existing manifests and CI commands continue to build
+# cleanly after retiring `wgpu`, `wgpu-hal`, and `naga`.
+gles = []
+metal-ray-query = []
+wgpu-metal-fallback = []
 # Every window and overlay exposes its elements to the OS accessibility API through `rune-a11y`:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
@@ -304,7 +289,7 @@ baseline-taffy = ["rune-taffy/baseline-taffy"]
 test-support = []
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
 test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render/test-gpu-counters"]
-# GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
+# GPU-free noop backend for Linux surface-failure and device-loss tests.
 test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render/test-gpu-noop"]
 # The CoreText pixel comparison harness (`text::pixel_compare`) and its
 # `--example coretext_compare`: a development tool, off in every app build.

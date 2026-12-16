@@ -7,7 +7,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use wgpu::{Extent3d, ImageSubresourceRange, TextureAspect, TextureDimension, TextureFormat};
+use crate::types::{Extent3d, ImageSubresourceRange, TextureAspect, TextureDimension, TextureFormat};
 
 /// Texture metadata inspected when validating and planning a `CommandEncoder::clear_texture` call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

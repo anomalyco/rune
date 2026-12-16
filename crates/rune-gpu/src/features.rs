@@ -1,4 +1,4 @@
-//! Per-device optional `wgpu::Features`, texture format capability gating, and compressed texture
+//! Per-device optional `crate::types::Features`, texture format capability gating, and compressed texture
 //! copy/validation helpers for Rune's native Metal backend.
 //!
 //! `METAL_FEATURES` is the union of features the native backend implements; [`metal_features`]
@@ -17,13 +17,13 @@ pub(crate) const SHADER_F16_MIN_MSL: (u8, u8) = (2, 3);
 /// Sample-and-copy-only texture usages (no render/transient attachment or storage binding), used
 /// for compressed (BC, ETC2/EAC, ASTC) formats, `Rgb9e5Ufloat`, and `Rg11b10Ufloat` without
 /// `RG11B10UFLOAT_RENDERABLE`.
-pub(crate) const SAMPLE_AND_COPY_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::COPY_SRC
-    .union(wgpu::TextureUsages::COPY_DST)
-    .union(wgpu::TextureUsages::TEXTURE_BINDING);
+pub(crate) const SAMPLE_AND_COPY_USAGES: crate::types::TextureUsages = crate::types::TextureUsages::COPY_SRC
+    .union(crate::types::TextureUsages::COPY_DST)
+    .union(crate::types::TextureUsages::TEXTURE_BINDING);
 
 /// Exact texture usages allowed on compressed (BC, ETC2/EAC, ASTC) formats: sample and copy only,
 /// never render/transient attachment or storage binding.
-pub(crate) const COMPRESSED_TEXTURE_USAGES: wgpu::TextureUsages = SAMPLE_AND_COPY_USAGES;
+pub(crate) const COMPRESSED_TEXTURE_USAGES: crate::types::TextureUsages = SAMPLE_AND_COPY_USAGES;
 
 /// The wgpu features Rune's native Metal backend can offer when the underlying `MTLDevice`
 /// supports them: a compositor requesting others draws with wgpu unless the app or
@@ -33,27 +33,25 @@ pub(crate) const COMPRESSED_TEXTURE_USAGES: wgpu::TextureUsages = SAMPLE_AND_COP
 /// `ACCELERATION_STRUCTURE_BINDING_ARRAY`, `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN`, and
 /// `EXPERIMENTAL_RAY_TRACING_PIPELINES` are intentionally excluded (matching `wgpu-hal` 30.0.1
 /// on Metal).
-pub(crate) const METAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
-    .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
-    .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
-    .union(wgpu::Features::INDIRECT_FIRST_INSTANCE)
-    .union(wgpu::Features::IMMEDIATES)
-    .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
-    .union(wgpu::Features::DEPTH_CLIP_CONTROL)
-    .union(wgpu::Features::PIPELINE_CACHE)
-    .union(wgpu::Features::CLEAR_TEXTURE)
-    .union(wgpu::Features::EXTERNAL_TEXTURE)
-    .union(wgpu::Features::FLOAT32_FILTERABLE)
-    .union(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
-    .union(wgpu::Features::SHADER_F16)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_BC)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_ETC2)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D)
-    .union(crate::binding_array::METAL_BINDING_ARRAY_FEATURES)
-    .union(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+pub(crate) const METAL_FEATURES: crate::types::Features = crate::types::Features::TIMESTAMP_QUERY
+    .union(crate::types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    .union(crate::types::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+    .union(crate::types::Features::INDIRECT_FIRST_INSTANCE)
+    .union(crate::types::Features::IMMEDIATES)
+    .union(crate::types::Features::DEPTH32FLOAT_STENCIL8)
+    .union(crate::types::Features::DEPTH_CLIP_CONTROL)
+    .union(crate::types::Features::PIPELINE_CACHE)
+    .union(crate::types::Features::CLEAR_TEXTURE)
+    .union(crate::types::Features::EXTERNAL_TEXTURE)
+    .union(crate::types::Features::FLOAT32_FILTERABLE)
+    .union(crate::types::Features::RG11B10UFLOAT_RENDERABLE)
+    .union(crate::types::Features::SHADER_F16)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_BC)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_ETC2)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC_HDR)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D);
 
 /// Hardware and compiler capabilities probed from an `MTLDevice`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -229,97 +227,63 @@ pub(crate) const fn supports_timestamp_query_inside_passes(caps: MetalCapabiliti
     caps.timestamp_query && caps.timestamp_at_draw_boundary && caps.timestamp_at_dispatch_boundary
 }
 
-/// Whether `caps` supports Metal 3 Tier 2 texture and sampler binding arrays, non-uniform
-/// indexing, and partially bound arrays (`wgpu-hal` 30.0.1 parity).
-pub(crate) const fn supports_texture_binding_array(caps: MetalCapabilities) -> bool {
-    caps.argument_buffers_tier2
-        && (caps.apple3 || caps.mac2 || caps.metal3)
-        && crate::msl_version::encode_msl_version(caps.msl_version)
-            >= crate::msl_version::encode_msl_version(
-                crate::binding_array::TEXTURE_BINDING_ARRAY_MIN_MSL,
-            )
-}
 
-/// Whether `caps` supports Tier 2 buffer binding arrays (`BUFFER_BINDING_ARRAY`, `wgpu-hal`
-/// 30.0.1 parity).
-pub(crate) const fn supports_buffer_binding_array(caps: MetalCapabilities) -> bool {
-    caps.argument_buffers_tier2
-        && crate::msl_version::encode_msl_version(caps.msl_version)
-            >= crate::msl_version::encode_msl_version(
-                crate::binding_array::BUFFER_BINDING_ARRAY_MIN_MSL,
-            )
-}
 
-/// Whether `caps` supports storage texture and storage buffer binding arrays
-/// (`STORAGE_RESOURCE_BINDING_ARRAY`, requiring writable texture arrays on `Apple6+`, `Mac2`, or
-/// `Metal3`, matching `wgpu-hal` 30.0.1).
-pub(crate) const fn supports_storage_resource_binding_array(caps: MetalCapabilities) -> bool {
-    supports_texture_binding_array(caps) && (caps.apple6 || caps.mac2 || caps.metal3)
-}
-
-/// Computes the exact `wgpu::Features` advertised for a Metal adapter with `caps`.
-pub(crate) fn metal_features(caps: MetalCapabilities) -> wgpu::Features {
+/// Computes the exact `crate::types::Features` advertised for a Metal adapter with `caps`.
+pub(crate) fn metal_features(caps: MetalCapabilities) -> crate::types::Features {
     let mut features = METAL_FEATURES;
     let bc = supports_texture_compression_bc(caps);
-    features.set(wgpu::Features::TIMESTAMP_QUERY, caps.timestamp_query);
+    features.set(crate::types::Features::TIMESTAMP_QUERY, caps.timestamp_query);
     features.set(
-        wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+        crate::types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
         supports_timestamp_query_inside_encoders(caps),
     );
     features.set(
-        wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+        crate::types::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
         supports_timestamp_query_inside_passes(caps),
     );
     features.set(
-        wgpu::Features::INDIRECT_FIRST_INSTANCE,
+        crate::types::Features::INDIRECT_FIRST_INSTANCE,
         supports_indirect_first_instance(caps),
     );
     features.set(
-        wgpu::Features::PIPELINE_CACHE,
+        crate::types::Features::PIPELINE_CACHE,
         supports_pipeline_cache(caps),
     );
     features.set(
-        wgpu::Features::FLOAT32_FILTERABLE,
+        crate::types::Features::FLOAT32_FILTERABLE,
         supports_float32_filterable(caps),
     );
     features.set(
-        wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+        crate::types::Features::RG11B10UFLOAT_RENDERABLE,
         supports_rg11b10ufloat_renderable(caps),
     );
-    features.set(wgpu::Features::SHADER_F16, supports_shader_f16(caps));
-    features.set(wgpu::Features::TEXTURE_COMPRESSION_BC, bc);
-    features.set(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D, bc);
+    features.set(crate::types::Features::SHADER_F16, supports_shader_f16(caps));
+    features.set(crate::types::Features::TEXTURE_COMPRESSION_BC, bc);
+    features.set(crate::types::Features::TEXTURE_COMPRESSION_BC_SLICED_3D, bc);
     features.set(
-        wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+        crate::types::Features::TEXTURE_COMPRESSION_ETC2,
         supports_texture_compression_etc2(caps),
     );
     features.set(
-        wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+        crate::types::Features::TEXTURE_COMPRESSION_ASTC,
         supports_texture_compression_astc(caps),
     );
     features.set(
-        wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR,
+        crate::types::Features::TEXTURE_COMPRESSION_ASTC_HDR,
         supports_texture_compression_astc_hdr(caps),
     );
     features.set(
-        wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
+        crate::types::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
         supports_texture_compression_astc_sliced_3d(caps),
     );
-    let tex_array = supports_texture_binding_array(caps);
-    features.set(wgpu::Features::TEXTURE_BINDING_ARRAY, tex_array);
-    features.set(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING, tex_array);
-    features.set(wgpu::Features::STORAGE_TEXTURE_ARRAY_NON_UNIFORM_INDEXING, tex_array);
-    features.set(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY, tex_array);
-    features.set(wgpu::Features::BUFFER_BINDING_ARRAY, supports_buffer_binding_array(caps));
-    features.set(wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY, supports_storage_resource_binding_array(caps));
-    features.set(wgpu::Features::EXPERIMENTAL_RAY_QUERY, crate::ray_query::supports_ray_query(caps));
     features
 }
 
 /// Maximum color render targets per render pass supported by a Metal device with `caps`.
 ///
 /// Matches Apple's Metal Feature Set Tables and `wgpu-hal`: `Apple2+`, `Mac2`, and `Metal3`
-/// support 8 (WebGPU core `wgpu::Limits::default().max_color_attachments`); `Apple1` supports 4.
+/// support 8 (WebGPU core `crate::types::Limits::default().max_color_attachments`); `Apple1` supports 4.
 pub(crate) const fn max_color_attachments(caps: MetalCapabilities) -> u32 {
     if caps.apple2 || caps.mac2 || caps.metal3 {
         8
@@ -344,7 +308,7 @@ pub(crate) const fn max_color_attachment_bytes_per_sample(
     } else if caps.apple2 {
         32
     } else if caps.mac2 {
-        8 * wgpu::TextureFormat::MAX_TARGET_PIXEL_BYTE_COST
+        8 * crate::types::TextureFormat::MAX_TARGET_PIXEL_BYTE_COST
     } else {
         16
     }
@@ -354,6 +318,7 @@ mod compressed;
 mod texture_format;
 
 pub(crate) use compressed::{clamp_copy_size_to_mip_virtual, pack_block_rows, validate_compressed_texture};
+#[cfg(test)]
 pub(crate) use texture_format::texture_format_features;
 #[cfg(test)]
 pub(crate) use texture_format::{

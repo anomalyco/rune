@@ -241,7 +241,7 @@ struct Store {
     backdrop_blit_base: Option<BackdropBlitBase>,
     backdrop_blit: BoundedList<rune_gpu::TextureFormat, rune_gpu::RenderPipeline>,
     #[cfg(not(target_arch = "wasm32"))]
-    csd_corners_shader: Option<dxbc::TrackedShader>,
+    csd_corners_shader: Option<rune_gpu::ShaderModule>,
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners: BoundedList<rune_gpu::TextureFormat, rune_gpu::RenderPipeline>,
     damage_blit_base: Option<DamageBlitBase>,
@@ -355,7 +355,7 @@ cached_pipelines! {
     surface_alpha: get_surface_alpha / put_surface_alpha (format: rune_gpu::TextureFormat, precompiled: bool) -> rune_gpu::RenderPipeline;
     =>
     #[cfg(not(target_arch = "wasm32"))]
-    csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> dxbc::TrackedShader;
+    csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> rune_gpu::ShaderModule;
     backdrop_blit_base: get_backdrop_blit_base / put_backdrop_blit_base -> BackdropBlitBase;
     damage_blit_base: get_damage_blit_base / put_damage_blit_base -> DamageBlitBase;
     damage_clear_base: get_damage_clear_base / put_damage_clear_base -> DamageClearBase;

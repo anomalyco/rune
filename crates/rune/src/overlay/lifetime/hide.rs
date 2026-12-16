@@ -287,7 +287,7 @@ impl OverlayCore {
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::overlay) fn drop_hidden_images(&mut self, app: &mut dyn OverlayApp) {
         app.rt_mut().drop_images();
-        let dropped_gpu = self.renderer.as_mut().is_some_and(Renderer::clear_images);
+        let dropped_gpu = self.renderer.as_mut().is_some_and(|r| r.clear_images());
         if dropped_gpu && self.release != Release::Now
             && let Some(gpu) = &self.gpu
         {

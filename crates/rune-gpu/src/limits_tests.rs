@@ -24,13 +24,6 @@ fn desktop_adapter() -> crate::Limits {
         min_uniform_buffer_offset_alignment: 64,
         min_storage_buffer_offset_alignment: 32,
         max_multiview_view_count: 4,
-        max_binding_array_elements_per_shader_stage: 500_000,
-        max_binding_array_sampler_elements_per_shader_stage: 1_000,
-        max_binding_array_acceleration_structure_elements_per_shader_stage: 16,
-        max_mesh_output_vertices: 256,
-        max_mesh_multiview_view_count: 4,
-        max_blas_primitive_count: 1 << 24,
-        max_ray_dispatch_count: 1 << 20,
         ..crate::Limits::default()
     }
 }
@@ -141,33 +134,29 @@ fn feature_gated_limits_stay_zero_unless_required_features_enable_them() {
     });
     assert_eq!(no_features.max_immediate_size, 0);
     assert_eq!(no_features.max_multiview_view_count, 0);
-    assert_eq!(no_features.max_binding_array_elements_per_shader_stage, 0);
-    assert_eq!(no_features.max_binding_array_sampler_elements_per_shader_stage, 0);
-    assert_eq!(no_features.max_binding_array_acceleration_structure_elements_per_shader_stage, 0);
-    assert_eq!(no_features.max_mesh_output_vertices, 0);
-    assert_eq!(no_features.max_mesh_multiview_view_count, 0);
-    assert_eq!(no_features.max_blas_primitive_count, 0);
-    assert_eq!(no_features.max_ray_dispatch_count, 0);
+
+
+
+
+
+
     assert_eq!(no_features.max_texture_array_layers, 2048);
     assert!(no_features.check_limits(&adapter));
 
     // Enabling specific features unlocks only their corresponding limits.
     let enabled = crate::Features::IMMEDIATES
-        | crate::Features::MULTIVIEW
-        | crate::Features::TEXTURE_BINDING_ARRAY
-        | crate::Features::EXPERIMENTAL_MESH_SHADER;
+        | crate::Features::MULTIVIEW;
     let with_features = apply_with(baseline, &adapter, enabled, |a, limits| {
         *limits = a.clone();
     });
     assert_eq!(with_features.max_immediate_size, 128);
     assert_eq!(with_features.max_multiview_view_count, 4);
-    assert_eq!(with_features.max_binding_array_elements_per_shader_stage, 500_000);
-    assert_eq!(with_features.max_binding_array_sampler_elements_per_shader_stage, 1_000);
-    assert_eq!(with_features.max_binding_array_acceleration_structure_elements_per_shader_stage, 0);
-    assert_eq!(with_features.max_mesh_output_vertices, 256);
-    assert_eq!(with_features.max_mesh_multiview_view_count, 0, "requires EXPERIMENTAL_MESH_SHADER_MULTIVIEW");
-    assert_eq!(with_features.max_blas_primitive_count, 0);
-    assert_eq!(with_features.max_ray_dispatch_count, 0);
+
+
+
+
+
+
     assert!(with_features.check_limits(&adapter));
 }
 

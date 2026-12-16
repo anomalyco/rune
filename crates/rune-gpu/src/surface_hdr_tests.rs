@@ -1,7 +1,7 @@
 //! Cross-platform deterministic unit tests for Metal surface color spaces, EDR headroom mapping,
 //! and `EdrMetadata` validation.
 
-use wgpu::{SurfaceColorSpace as CS, SurfaceColorSpaces as Flags, TextureFormat as F};
+use crate::types::{SurfaceColorSpace as CS, SurfaceColorSpaces as Flags, TextureFormat as F};
 
 use super::{
     CgColorSpaceKey, ColorSpaceAction, ColorSpaceSupport, EdrMetadata, HDR10_CONTENT_INFO_LEN,
@@ -275,7 +275,7 @@ fn edr_metadata_validation_accepts_valid_and_rejects_malformed() {
 fn resolve_compact_wide_color_matches_opaque_extended_srgb_only() {
     use super::{CgColorSpaceKey, resolve_compact_wide_color};
     use crate::CompactWideColorFormat as CF;
-    use wgpu::{CompositeAlphaMode as A, SurfaceColorSpace as CS, TextureFormat as F};
+    use crate::types::{CompositeAlphaMode as A, SurfaceColorSpace as CS, TextureFormat as F};
 
     // Opaque & Auto with Apple3+ and Rgba16Float pick BGR10_XR_sRGB / BGR10_XR + ExtendedSrgb layer tag.
     for alpha in [A::Opaque, A::Auto] {

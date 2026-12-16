@@ -149,7 +149,7 @@ fn hosting_window_on_main(
 /// Reads EDR headroom selectors from a macOS `NSScreen` (or test double). Caller must ensure
 /// AppKit main-thread access when passing a real `NSScreen`.
 #[cfg(target_os = "macos")]
-pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgpu::DisplayHdrInfo> {
+pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<crate::types::DisplayHdrInfo> {
     use objc2_core_foundation::CGFloat;
     if !screen.respondsToSelector(sel!(maximumExtendedDynamicRangeColorComponentValue)) {
         return None;
@@ -193,7 +193,7 @@ pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgp
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
+pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<crate::types::DisplayHdrInfo> {
     // `NSWindow` and `NSScreen` are main-thread-only; off-thread access is UB.
     static WARN_ONCE: std::sync::Once = std::sync::Once::new();
     let mtm = require_main_thread(
@@ -214,7 +214,7 @@ pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::Displa
 }
 
 #[cfg(target_os = "ios")]
-pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
+pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<crate::types::DisplayHdrInfo> {
     use objc2_core_foundation::CGFloat;
     // `UIView`, `UIWindow`, `UIWindowScene`, and `UIScreen` are main-thread-only.
     static WARN_ONCE: std::sync::Once = std::sync::Once::new();
@@ -267,7 +267,7 @@ pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::Displa
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-pub(super) fn display_hdr_info_for_layer(_: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
+pub(super) fn display_hdr_info_for_layer(_: &CALayer) -> Option<crate::types::DisplayHdrInfo> {
     None
 }
 

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Rune incorporates the third-party assets and libraries listed below. Original copyright notices and license texts are preserved for attribution and redistribution compliance. Bundled fonts under `crates/rune/assets/`, `crates/rune-text/assets/`, `themes/`, and `www/public/fonts/` and vendored packages under `vendor/` and `crates/rune-highlights/vendor/` ship their own license files alongside those assets.
+Rune incorporates the third-party assets and libraries listed below. Original copyright notices and license texts are preserved for attribution and redistribution compliance. Bundled fonts under `crates/rune/assets/`, `crates/rune-text/assets/`, `themes/`, and `www/public/fonts/` and bundled grammars under `crates/rune-highlights/vendor/` ship their own license files alongside those assets.
 
 ---
 

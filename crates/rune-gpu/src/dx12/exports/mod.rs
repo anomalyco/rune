@@ -24,7 +24,7 @@ pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize, BufferUsages,
     CreateSurfaceError, DeviceDescriptor, DeviceKey,
-    DownlevelCapabilities, ErrorFilter, ExternalTextureParams, Features,
+    ErrorFilter, ExternalTextureParams, Features,
     InstanceDescriptor, InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError,
     PollStatus, PollType, PresentationTimestamp, QuerySetDescriptor, RequestAdapterError,
     RequestAdapterOptions, RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor,
@@ -267,7 +267,6 @@ impl Adapter {
     #[must_use] pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 { self.0.raw_dxgi_adapter() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
-    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
     #[must_use] pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
         self.0.is_surface_supported(&surface.raw)
     }

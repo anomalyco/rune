@@ -456,7 +456,6 @@ fn build_bgl_entry(entry: &BindGroupLayoutEntry) -> Object {
             set_prop(&obj, Atom::StorageTexture, st.as_ref());
         }
         BindingType::ExternalTexture => set_prop(&obj, Atom::ExternalTexture, js_obj().as_ref()),
-        BindingType::AccelerationStructure { .. } => {}
     }
     obj
 }

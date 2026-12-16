@@ -68,9 +68,6 @@ pub enum BindingType {
         format: TextureFormat,
         view_dimension: TextureViewDimension,
     },
-    AccelerationStructure {
-        vertex_return: bool,
-    },
     ExternalTexture,
 }
 
@@ -608,34 +605,6 @@ pub struct PipelineCacheDescriptor<'a> {
     pub fallback: bool,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RenderBundleDepthStencil {
-    pub format: TextureFormat,
-    pub depth_read_only: bool,
-    pub stencil_read_only: bool,
-}
-
-#[repr(C)]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RenderBundleDescriptor<L = Label<'static>> {
-    pub label: L,
-}
-
-impl<L> RenderBundleDescriptor<L> {
-    #[must_use]
-    pub fn map_label<'a, K>(&'a self, fun: impl FnOnce(&'a L) -> K) -> RenderBundleDescriptor<K> {
-        RenderBundleDescriptor {
-            label: fun(&self.label),
-        }
-    }
-}
-
-impl<T> Default for RenderBundleDescriptor<Option<T>> {
-    fn default() -> Self {
-        Self { label: None }
-    }
-}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]

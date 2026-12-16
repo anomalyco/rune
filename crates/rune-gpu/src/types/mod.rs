@@ -4,9 +4,8 @@
 //! `wgpu` / `wgpu-types` completely while `api_parity_tests` verifies bit-for-bit parity
 //! against `wgpu` 30.0.1 on every platform.
 
-#![cfg_attr(any(wgpu_backend, direct_dx12, direct_vulkan), allow(dead_code, unused_imports))]
+#![cfg_attr(any(direct_dx12, direct_vulkan), allow(dead_code, unused_imports))]
 
-mod accel;
 mod caps;
 mod counters;
 mod descriptors;
@@ -23,7 +22,6 @@ mod texture;
 use core::fmt;
 use core::time::Duration;
 
-pub use accel::*;
 pub use caps::*;
 pub use counters::*;
 pub use descriptors::*;
@@ -384,42 +382,6 @@ impl PresentationTimestamp {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DownlevelLimits {}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ShaderModel {
-    Sm2,
-    Sm4,
-    Sm5,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DownlevelCapabilities {
-    pub flags: DownlevelFlags,
-    pub limits: DownlevelLimits,
-    pub shader_model: ShaderModel,
-}
-
-impl Default for DownlevelCapabilities {
-    fn default() -> Self {
-        Self {
-            flags: DownlevelFlags::all(),
-            limits: DownlevelLimits::default(),
-            shader_model: ShaderModel::Sm5,
-        }
-    }
-}
-
-impl DownlevelCapabilities {
-    #[must_use]
-    pub fn is_webgpu_compliant(&self) -> bool {
-        self.flags.contains(DownlevelFlags::compliant())
-            && self.limits == DownlevelLimits::default()
-            && self.shader_model >= ShaderModel::Sm5
-    }
-}
-
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Backend {
@@ -460,13 +422,6 @@ impl fmt::Display for Backend {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
-pub enum FeatureLevel {
-    #[default]
-    Core,
-    Compatibility,
-}
-
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub enum PowerPreference {
@@ -499,15 +454,6 @@ pub enum DeviceType {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct AdapterLimitBucketInfo {
-    pub name: std::borrow::Cow<'static, str>,
-    pub raw_limits: Limits,
-    pub raw_features: Features,
-    pub raw_subgroup_min_size: u32,
-    pub raw_subgroup_max_size: u32,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AdapterInfo {
     pub name: String,
     pub vendor: u32,
@@ -520,7 +466,6 @@ pub struct AdapterInfo {
     pub subgroup_min_size: u32,
     pub subgroup_max_size: u32,
     pub transient_saves_memory: Option<bool>,
-    pub limit_bucket: Option<AdapterLimitBucketInfo>,
 }
 
 impl AdapterInfo {
@@ -537,7 +482,6 @@ impl AdapterInfo {
             subgroup_min_size: MINIMUM_SUBGROUP_MIN_SIZE,
             subgroup_max_size: MAXIMUM_SUBGROUP_MAX_SIZE,
             transient_saves_memory: None,
-            limit_bucket: None,
         }
     }
 }
@@ -645,32 +589,12 @@ impl LoadOpDontCare {
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum CooperativeScalarType {
-    F32,
-    F16,
-    I32,
-    U32,
-}
-
-#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
-pub struct CooperativeMatrixProperties {
-    pub m_size: u32,
-    pub n_size: u32,
-    pub k_size: u32,
-    pub ab_type: CooperativeScalarType,
-    pub cr_type: CooperativeScalarType,
-    pub saturating_accumulation: bool,
-}
-
 /// Compatibility submodule matching `wgpu::wgt`.
 pub mod wgt {
     pub use super::{
-        AABB_GEOMETRY_MIN_STRIDE, BufferTextureCopyInfo, BufferTextureCopyInfoError,
-        BufferTransition, CooperativeMatrixProperties, CooperativeScalarType, DispatchIndirectArgs,
-        DrawIndexedIndirectArgs, DrawIndirectArgs, INSTANCE_BUFFER_ALIGNMENT, PollType,
-        STORAGE_BINDING_SIZE_ALIGNMENT, TRANSFORM_BUFFER_ALIGNMENT, TextureTransition,
+        BufferTextureCopyInfo, BufferTextureCopyInfoError, BufferTransition,
+        DispatchIndirectArgs, DrawIndexedIndirectArgs, DrawIndirectArgs, PollType,
+        STORAGE_BINDING_SIZE_ALIGNMENT, TextureTransition,
     };
 }
 

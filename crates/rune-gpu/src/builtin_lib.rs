@@ -4,6 +4,7 @@
 //! invalidation, permanent failure/disable latching, and rest-time release (`Loaded -> Cold`) in
 //! one pure transition function so callers always perform Metal FFI and ObjC drops outside locks.
 
+#![cfg_attr(not(test), allow(dead_code))]
 /// Lifecycle phase for a device's cached precompiled builtin shader library.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinLibPhase<L> {

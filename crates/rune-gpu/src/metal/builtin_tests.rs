@@ -260,3 +260,38 @@ fn register_builtin_library_is_idempotent_and_resolves_registered_entries() {
     assert!(std::ptr::eq(bytes, DUMMY_METALLIB));
     assert_eq!(entry.1, "m0000::fs_dummy");
 }
+
+#[test]
+fn transparent_clear_shader_hits_precompiled_metallib_key() {
+    use super::shader::{EntryPointResources, Ir, Point, ShaderStage};
+    // Exact WGSL from crates/rune-render/src/damaged/retained/blit.rs (CLEAR_WGSL)
+    // and ShaderRuntimeChecks::checked() must produce keys present in MACOS_FUNCTIONS.
+    let checks_dbg = format!("{:?}", crate::types::ShaderRuntimeChecks::checked());
+    assert!(
+        checks_dbg.contains("ray_query_initialization_tracking: true")
+            && checks_dbg.contains("task_shader_dispatch_tracking: true")
+            && checks_dbg.contains("mesh_shader_primitive_indices_clamp: true"),
+        "ShaderRuntimeChecks Debug format drifted and would invalidate precompiled .metallib keys: {checks_dbg}"
+    );
+    let clear_wgsl = r#"
+@vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4(points[index], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+"#;
+    let hash = source_hash(clear_wgsl);
+    assert!(
+        builtin::known(&hash),
+        "clear.wgsl hash {} must be in builtin MACOS_SOURCES",
+        hash.to_hex()
+    );
+    let ir = Ir::for_key_test(clear_wgsl, crate::types::ShaderRuntimeChecks::checked());
+    let empty = EntryPointResources::default();
+    let vs_key = builtin::key(&ir, &Point { kind: ShaderStage::Vertex, entry: Some("vs"), constants: &[] }, &empty, false);
+    let fs_key = builtin::key(&ir, &Point { kind: ShaderStage::Fragment, entry: Some("fs"), constants: &[] }, &empty, false);
+    assert!(builtin::has_function_key(&vs_key), "missing precompiled clear vs key {vs_key}");
+    assert!(builtin::has_function_key(&fs_key), "missing precompiled clear fs key {fs_key}");
+}

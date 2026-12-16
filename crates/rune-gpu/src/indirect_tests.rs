@@ -1,6 +1,6 @@
 use std::mem::{align_of, offset_of, size_of};
 
-use wgpu::BufferUsages;
+use crate::types::BufferUsages;
 
 use super::{
     DISPATCH_ARGS_SIZE, DISPATCH_OFFSET_ALIGNMENT, DRAW_ARGS_SIZE, DRAW_INDEXED_ARGS_SIZE,
@@ -9,7 +9,7 @@ use super::{
 
 #[test]
 fn dispatch_indirect_args_matches_metal_layout() {
-    type Args = wgpu::wgt::DispatchIndirectArgs;
+    type Args = crate::types::wgt::DispatchIndirectArgs;
     assert_eq!(DISPATCH_OFFSET_ALIGNMENT, 4);
     assert_eq!(INDIRECT_OFFSET_ALIGNMENT, 4);
     assert_eq!(DISPATCH_ARGS_SIZE, 12);
@@ -22,7 +22,7 @@ fn dispatch_indirect_args_matches_metal_layout() {
 
 #[test]
 fn draw_indirect_args_match_metal_layouts() {
-    type Draw = wgpu::wgt::DrawIndirectArgs;
+    type Draw = crate::types::wgt::DrawIndirectArgs;
     assert_eq!(DRAW_ARGS_SIZE, 16);
     assert_eq!(IndirectDrawKind::Draw.stride(), 16);
     assert_eq!(size_of::<Draw>(), 16);
@@ -32,7 +32,7 @@ fn draw_indirect_args_match_metal_layouts() {
     assert_eq!(offset_of!(Draw, first_vertex), 8);
     assert_eq!(offset_of!(Draw, first_instance), 12);
 
-    type DrawIndexed = wgpu::wgt::DrawIndexedIndirectArgs;
+    type DrawIndexed = crate::types::wgt::DrawIndexedIndirectArgs;
     assert_eq!(DRAW_INDEXED_ARGS_SIZE, 20);
     assert_eq!(IndirectDrawKind::DrawIndexed.stride(), 20);
     assert_eq!(size_of::<DrawIndexed>(), 20);

@@ -1,18 +1,16 @@
+#![cfg_attr(not(test), allow(dead_code))]
 use super::{METAL_FEATURES, SAMPLE_AND_COPY_USAGES, SampleCounts};
 
 /// Whether `format` has a direct `MTLPixelFormat` mapping in `metal::format::try_pixel_format`.
 ///
 /// Backed by the exhaustive [`crate::mipmap::classify_texture_format`] table so new upstream
-/// `wgpu::TextureFormat` variants fail to compile until audited. `R16Unorm`/`Rg16Unorm`/
+/// `crate::types::TextureFormat` variants fail to compile until audited. `R16Unorm`/`Rg16Unorm`/
 /// `Rgba16Unorm` remain mapped for CoreVideo `texture_from_raw` planes, while
 /// [`is_supported_texture_format`] gates them out unless `TEXTURE_FORMAT_16BIT_NORM` is offered in
 /// [`METAL_FEATURES`].
-pub(crate) const fn is_mapped_texture_format(format: wgpu::TextureFormat) -> bool {
+pub(crate) const fn is_mapped_texture_format(format: crate::types::TextureFormat) -> bool {
     use crate::mipmap::TextureFormatClass as C;
-    #[cfg(wgpu_backend)]
     let class = crate::mipmap::classify_texture_format(format);
-    #[cfg(not(wgpu_backend))]
-    let class = crate::mipmap::classify_wgpu_texture_format(format);
     match class {
         C::ColorLinearFull
         | C::Rgb10a2Unorm
@@ -32,8 +30,8 @@ pub(crate) const fn is_mapped_texture_format(format: wgpu::TextureFormat) -> boo
 
 /// Whether `format` is supported on a native Metal adapter exposing `adapter_features`.
 pub(crate) fn is_supported_texture_format(
-    format: wgpu::TextureFormat,
-    adapter_features: wgpu::Features,
+    format: crate::types::TextureFormat,
+    adapter_features: crate::types::Features,
 ) -> bool {
     if !is_mapped_texture_format(format) {
         return false;
@@ -47,8 +45,8 @@ pub(crate) fn is_supported_texture_format(
 /// All 41 non-`Float64` WebGPU core vertex formats are supported; Metal has no 64-bit float
 /// vertex attribute format (`VERTEX_ATTRIBUTE_64BIT`).
 #[cfg(test)]
-pub(crate) const fn is_supported_vertex_format(format: wgpu::VertexFormat) -> bool {
-    use wgpu::VertexFormat as Vf;
+pub(crate) const fn is_supported_vertex_format(format: crate::types::VertexFormat) -> bool {
+    use crate::types::VertexFormat as Vf;
     match format {
         Vf::Unorm8
         | Vf::Snorm8
@@ -95,22 +93,22 @@ pub(crate) const fn is_supported_vertex_format(format: wgpu::VertexFormat) -> bo
     }
 }
 
-/// Computes `wgpu::TextureFormatFeatures` for `format` on a Metal adapter exposing
+/// Computes `crate::types::TextureFormatFeatures` for `format` on a Metal adapter exposing
 /// `adapter_features` and `samples`.
 ///
-/// Unmapped formats and formats whose required `wgpu::Features` are absent from
+/// Unmapped formats and formats whose required `crate::types::Features` are absent from
 /// `adapter_features & METAL_FEATURES` return empty usages and flags so compositors can query
 /// adapter capabilities without crashing. Compressed formats (BC, ETC2/EAC, ASTC) and
 /// `Rgb9e5Ufloat` are strictly sample/filter/copy-only (never `RENDER_ATTACHMENT`,
 /// `TRANSIENT_ATTACHMENT`, `STORAGE_BINDING`, `BLENDABLE`, or `MULTISAMPLE_*`).
 pub(crate) fn texture_format_features(
-    format: wgpu::TextureFormat,
-    adapter_features: wgpu::Features,
+    format: crate::types::TextureFormat,
+    adapter_features: crate::types::Features,
     samples: SampleCounts,
-) -> wgpu::TextureFormatFeatures {
+) -> crate::types::TextureFormatFeatures {
     use crate::mipmap::TextureFormatClass as C;
-    use wgpu::{TextureFormatFeatureFlags as F, TextureUsages as U};
-    let empty = wgpu::TextureFormatFeatures {
+    use crate::types::{TextureFormatFeatureFlags as F, TextureUsages as U};
+    let empty = crate::types::TextureFormatFeatures {
         allowed_usages: U::empty(),
         flags: F::empty(),
     };
@@ -132,15 +130,12 @@ pub(crate) fn texture_format_features(
     let s_ro_wo = F::STORAGE_READ_ONLY | F::STORAGE_WRITE_ONLY;
     let s_all = s_ro_wo | F::STORAGE_READ_WRITE;
     let filter_blend_resolve = F::FILTERABLE | F::BLENDABLE | F::MULTISAMPLE_RESOLVE;
-    let f32_filter = if adapter_features.contains(wgpu::Features::FLOAT32_FILTERABLE) {
+    let f32_filter = if adapter_features.contains(crate::types::Features::FLOAT32_FILTERABLE) {
         F::FILTERABLE
     } else {
         F::empty()
     };
-    #[cfg(wgpu_backend)]
     let class = crate::mipmap::classify_texture_format(format);
-    #[cfg(not(wgpu_backend))]
-    let class = crate::mipmap::classify_wgpu_texture_format(format);
     let (allowed_usages, flags) = match class {
         // Compressed formats and Rgb9e5Ufloat: strictly sample, filter, and copy only.
         C::SampleCopyFilter => (SAMPLE_AND_COPY_USAGES, F::FILTERABLE),
@@ -150,7 +145,7 @@ pub(crate) fn texture_format_features(
         C::ColorSrgb | C::Rgb10a2Unorm => (attachment, filter_blend_resolve | msaa),
         // Rg11b10Ufloat: always filterable; render/blend/MSAA/storage gated on feature.
         C::Rg11b10Ufloat => {
-            if adapter_features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+            if adapter_features.contains(crate::types::Features::RG11B10UFLOAT_RENDERABLE) {
                 (attachment_storage, filter_blend_resolve | s_ro_wo | msaa)
             } else {
                 (SAMPLE_AND_COPY_USAGES, F::FILTERABLE)
@@ -168,7 +163,7 @@ pub(crate) fn texture_format_features(
         // Excluded above by `is_supported_texture_format`.
         C::Norm16Unorm | C::Norm16Snorm | C::UnmappedOther => return empty,
     };
-    wgpu::TextureFormatFeatures {
+    crate::types::TextureFormatFeatures {
         allowed_usages,
         flags,
     }

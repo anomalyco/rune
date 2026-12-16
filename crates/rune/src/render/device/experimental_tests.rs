@@ -8,7 +8,7 @@ use super::super::Gpu;
 #[allow(unsafe_code)]
 fn enabled_token() -> rune_gpu::ExperimentalFeatures {
     // SAFETY: Test verifies Rune's opt-in forwarding and device creation with
-    // `EXPERIMENTAL_RAY_QUERY`; no experimental GPU commands are recorded.
+    // `EXPERIMENTAL_MESH_SHADER`; no experimental GPU commands are recorded.
     unsafe { rune_gpu::ExperimentalFeatures::enabled() }
 }
 
@@ -38,7 +38,7 @@ fn apply_gpu_experimental_features_chooses_before_invalidating_and_skips_when_un
 }
 
 fn try_headless_with_ray_query() -> Option<Gpu> {
-    let wanted = rune_gpu::Features::EXPERIMENTAL_RAY_QUERY;
+    let wanted = rune_gpu::Features::EXPERIMENTAL_MESH_SHADER;
     let instance = Gpu::instance_for(wanted);
     match Gpu::try_with_features(instance, None, wanted) {
         Ok(gpu) => Some(gpu),
@@ -54,7 +54,7 @@ fn try_headless_with_ray_query() -> Option<Gpu> {
 fn gpu_experimental_features_child() {
     let mode = crate::env::var("RUNE_TEST_GPU_EXPERIMENTAL")
         .expect("experimental features test mode");
-    let ray = rune_gpu::Features::EXPERIMENTAL_RAY_QUERY;
+    let ray = rune_gpu::Features::EXPERIMENTAL_MESH_SHADER;
     match mode.as_str() {
         "default" => {
             assert!(!crate::gpu::experimental::is_enabled());
@@ -74,7 +74,7 @@ fn gpu_experimental_features_child() {
                 assert_eq!(
                     gpu.device.features().contains(ray),
                     gpu.adapter.features().contains(ray),
-                    "with opt-in, device gets EXPERIMENTAL_RAY_QUERY iff the adapter advertises it",
+                    "with opt-in, device gets EXPERIMENTAL_MESH_SHADER iff the adapter advertises it",
                 );
             }
             crate::set_gpu_experimental_features(rune_gpu::ExperimentalFeatures::disabled());

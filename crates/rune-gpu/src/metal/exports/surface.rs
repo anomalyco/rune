@@ -17,7 +17,6 @@ use super::super::queue::MetalQueue;
 use super::super::submit::Callback;
 use super::super::surface::{MetalOutput, MetalSurface};
 use super::command::CommandBuffer;
-use super::convert;
 use super::resources::{Buffer, QueueWriteBufferView, Texture};
 use super::{Adapter, Device};
 
@@ -34,7 +33,7 @@ impl Queue {
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
         if buffer.is_mapped_or_pending() {
             self.0.0.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 "Queue::write_buffer: cannot write to a mapped or pending-map buffer".into(),
             );
             return;
@@ -65,12 +64,12 @@ impl Queue {
     ) {
         self.0.write_texture_direct(
             texture.texture.raw.raw.clone(),
-            convert::to_wgpu_aspect(texture.aspect),
+            texture.aspect,
             texture.mip_level,
-            convert::to_wgpu_origin(texture.origin),
+            texture.origin,
             data,
-            convert::to_wgpu_texel_layout(layout),
-            convert::to_wgpu_extent(size),
+            layout,
+            size,
         );
     }
 
@@ -79,7 +78,7 @@ impl Queue {
         for cb in command_buffers {
             if cb.used_buffers.iter().any(Buffer::is_mapped_or_pending) {
                 self.0.0.report(
-                    wgpu::ErrorFilter::Validation,
+                    crate::types::ErrorFilter::Validation,
                     "Queue::submit: command buffer references a mapped or pending-map buffer".into(),
                 );
                 continue;
@@ -163,7 +162,7 @@ impl fmt::Debug for Surface<'_> {
 
 impl Surface<'static> {
     /// Creates a concrete Metal surface directly from a non-null `CALayer` / `CAMetalLayer`
-    /// pointer without going through `wgpu::SurfaceTargetUnsafe::CoreAnimationLayer`.
+    /// pointer without going through `crate::types::SurfaceTargetUnsafe::CoreAnimationLayer`.
     ///
     /// # Safety
     /// `layer` must be a valid non-null `CALayer` / `CAMetalLayer` pointer outliving the surface.
@@ -191,7 +190,7 @@ impl Surface<'_> {
 
     #[must_use]
     pub fn get_capabilities(&self, _adapter: &Adapter) -> SurfaceCapabilities {
-        convert::from_wgpu_surface_caps(super::super::surface::capabilities_direct())
+        super::super::surface::capabilities_direct()
     }
 
     #[must_use]
@@ -217,15 +216,14 @@ impl Surface<'_> {
 
     #[must_use]
     pub fn display_hdr_info(&self, _adapter: &Adapter) -> DisplayHdrInfo {
-        convert::from_wgpu_hdr_info(super::super::surface::display_hdr_info_direct(self.raw.layer()))
+        super::super::surface::display_hdr_info_direct(self.raw.layer())
     }
 
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
         if device.0.shared.error_hub.is_destroyed_or_lost() {
             return;
         }
-        let wgpu_cfg = convert::to_wgpu_surface_config(config);
-        self.raw.configure_direct(&device.0, &wgpu_cfg);
+        self.raw.configure_direct(&device.0, config);
         *self.bound.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Arc::new(MetalQueue(device.0.shared.clone())));
     }
@@ -235,13 +233,13 @@ impl Surface<'_> {
         let queue = self.bound.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (tex, status, output) = self.raw.get_current_texture_direct();
         match (tex, status) {
-            (Some(t), wgpu::SurfaceStatus::Good) => CurrentSurfaceTexture::Success(SurfaceTexture {
+            (Some(t), crate::types::SurfaceStatus::Good) => CurrentSurfaceTexture::Success(SurfaceTexture {
                 texture: Texture::new(t),
                 suboptimal: false,
                 queue,
                 output: Some(output),
             }),
-            (Some(t), wgpu::SurfaceStatus::Suboptimal) => {
+            (Some(t), crate::types::SurfaceStatus::Suboptimal) => {
                 CurrentSurfaceTexture::Suboptimal(SurfaceTexture {
                     texture: Texture::new(t),
                     suboptimal: true,
@@ -249,16 +247,16 @@ impl Surface<'_> {
                     output: Some(output),
                 })
             }
-            (_, wgpu::SurfaceStatus::Timeout) => CurrentSurfaceTexture::Timeout,
-            (_, wgpu::SurfaceStatus::Occluded) => CurrentSurfaceTexture::Occluded,
-            (_, wgpu::SurfaceStatus::Outdated) => CurrentSurfaceTexture::Outdated,
-            (_, wgpu::SurfaceStatus::Validation) => CurrentSurfaceTexture::Validation,
-            (_, wgpu::SurfaceStatus::Lost) | (None, _) => CurrentSurfaceTexture::Lost,
+            (_, crate::types::SurfaceStatus::Timeout) => CurrentSurfaceTexture::Timeout,
+            (_, crate::types::SurfaceStatus::Occluded) => CurrentSurfaceTexture::Occluded,
+            (_, crate::types::SurfaceStatus::Outdated) => CurrentSurfaceTexture::Outdated,
+            (_, crate::types::SurfaceStatus::Validation) => CurrentSurfaceTexture::Validation,
+            (_, crate::types::SurfaceStatus::Lost) | (None, _) => CurrentSurfaceTexture::Lost,
         }
     }
 }
 
-/// Utility compatibility helpers matching `wgpu::util`.
+/// Utility compatibility helpers matching `crate::types::util`.
 pub mod util {
     use crate::types::{BufferDescriptor, BufferUsages, Label};
 

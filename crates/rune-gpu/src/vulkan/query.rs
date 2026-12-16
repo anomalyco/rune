@@ -105,9 +105,6 @@ impl VulkanQuerySet {
         let vk_ty = match desc.ty {
             QueryType::Occlusion => vk::QueryType::OCCLUSION,
             QueryType::Timestamp => vk::QueryType::TIMESTAMP,
-            QueryType::PipelineStatistics(_) => {
-                return Err(VulkanError::Unsupported("pipeline statistics queries"));
-            }
         };
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk_ty)
