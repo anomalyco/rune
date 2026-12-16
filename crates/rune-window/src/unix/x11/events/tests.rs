@@ -8,6 +8,7 @@ use crate::unix::x11::monitor::{
 };
 
 use super::input::{decode_xi_raw_valuators, decode_xi_scroll_valuators, xi_valuator_index};
+use super::matches_pending_dnd_request;
 
 fn fp(integral: i32) -> Fp3232 {
     Fp3232 { integral, frac: 0 }
@@ -165,4 +166,13 @@ fn hints_and_x11_scale_guards_reject_non_normal_huge_and_negative_inputs() {
     assert_eq!(calc_dpi_factor((1920, 1080), (500, 0)), 1.0);
     assert_eq!(calc_dpi_factor((u32::MAX, u32::MAX), (1, 1)), 1.0);
     assert_eq!(calc_dpi_factor((1920, 1080), (u64::MAX, u64::MAX)), 1.0);
+}
+
+#[test]
+fn pending_dnd_request_ignores_stale_window_and_source_replies() {
+    assert!(matches_pending_dnd_request(Some((2, 10)), Some(10), 2));
+    assert!(!matches_pending_dnd_request(Some((2, 10)), Some(10), 1));
+    assert!(!matches_pending_dnd_request(Some((2, 10)), Some(20), 2));
+    assert!(!matches_pending_dnd_request(Some((2, 10)), None, 2));
+    assert!(!matches_pending_dnd_request(None, Some(10), 2));
 }

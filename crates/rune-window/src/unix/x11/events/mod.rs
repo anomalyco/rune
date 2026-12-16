@@ -35,6 +35,7 @@ pub(crate) struct X11EventProcessor {
     pub(crate) xconn: Arc<XConnection>,
     pub(crate) xkb: xkb::KeyboardContext,
     pub(crate) dnd: Dnd,
+    pub(crate) pending_dnd_request: Option<(xproto::Window, xproto::Window)>,
     pub(crate) valuators: DeviceValuators,
     pub(crate) xim: Option<XimManager>,
     pub(crate) ime_rx: Receiver<ImeRequest>,
@@ -62,6 +63,7 @@ impl X11EventProcessor {
             xconn,
             xkb,
             dnd,
+            pending_dnd_request: None,
             valuators,
             xim,
             ime_rx,
@@ -267,6 +269,12 @@ impl X11EventProcessor {
             XrbEvent::DestroyNotify(ev) => {
                 self.composing_windows.remove(&ev.window);
                 self.ime_generations.remove(&ev.window);
+                if self
+                    .pending_dnd_request
+                    .is_some_and(|(req, src)| req == ev.window || src == ev.window)
+                {
+                    self.pending_dnd_request = None;
+                }
                 if let Some(xim) = self.xim.as_mut() {
                     xim.remove_context(ev.window);
                 }
@@ -386,6 +394,11 @@ impl X11EventProcessor {
         self.collect_xim_queue();
     }
 
+    fn reset_dnd(&mut self) {
+        self.dnd.reset();
+        self.pending_dnd_request = None;
+    }
+
     fn on_client_message(
         &mut self,
         ev: &xproto::ClientMessageEvent,
@@ -441,7 +454,7 @@ impl X11EventProcessor {
             if version > 5 || source == x11::NONE {
                 return;
             }
-            self.dnd.reset();
+            self.reset_dnd();
             self.dnd.version = Some(version);
             let has_type_list = (flags & 1) != 0;
             let types = if has_type_list {
@@ -468,6 +481,7 @@ impl X11EventProcessor {
                 .is_some_and(|list| list.contains(&atoms.TextUriList));
             if wants_uri {
                 if self.dnd.result.is_none() {
+                    self.pending_dnd_request = Some((ev.window, source));
                     self.dnd.convert_selection(ev.window, time);
                 }
                 let status = Dnd::status_state(self.dnd.result.as_ref());
@@ -494,12 +508,12 @@ impl X11EventProcessor {
                 }
             }
             self.dnd.send_finished(ev.window, source, state);
-            self.dnd.reset();
+            self.reset_dnd();
             self.xconn.xcb().flush().ok();
         } else if ev.type_ == atoms.XdndLeave {
             let source = data[0];
             if self.dnd.source_window == Some(source) {
-                self.dnd.reset();
+                self.reset_dnd();
                 self.events_sink.push_window_event(
                     WindowEvent::HoveredFileCancelled,
                     make_window_id(ev.window),
@@ -514,14 +528,20 @@ impl X11EventProcessor {
         windows: &HashMap<u32, Weak<X11WindowInner>>,
     ) {
         let atoms = self.xconn.atoms();
-        if ev.selection != atoms.XdndSelection || !windows.contains_key(&ev.requestor) {
+        if ev.selection != atoms.XdndSelection
+            || !windows.contains_key(&ev.requestor)
+            || !matches_pending_dnd_request(
+                self.pending_dnd_request,
+                self.dnd.source_window,
+                ev.requestor,
+            )
+            || (ev.property != x11::NONE && ev.property != atoms.XdndSelection)
+        {
             return;
         }
+        self.pending_dnd_request = None;
         if ev.property == x11::NONE {
             self.dnd.result = Some(Err(DndDataParseError::EmptyData));
-            return;
-        }
-        if ev.property != atoms.XdndSelection {
             return;
         }
         let parsed = match self.dnd.read_data(ev.requestor) {
@@ -674,6 +694,16 @@ pub(crate) fn apply_map_notify_state(
         return None;
     }
     Some(X11WindowInner::apply_mapped_or_visible_state(state))
+}
+
+/// Returns `true` when `requestor` matches the pending `XdndSelection` request for the active
+/// drag source window.
+fn matches_pending_dnd_request(
+    pending: Option<(xproto::Window, xproto::Window)>,
+    source_window: Option<xproto::Window>,
+    requestor: xproto::Window,
+) -> bool {
+    source_window.is_some_and(|source| pending == Some((requestor, source)))
 }
 
 #[cfg(test)]
