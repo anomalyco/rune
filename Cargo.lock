@@ -535,7 +535,7 @@ version = "0.0.1"
 dependencies = [
  "js-sys",
  "rune",
- "serde_json",
+ "rune-json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1976,7 +1976,7 @@ version = "0.0.1"
 dependencies = [
  "procwatch",
  "rune",
- "serde_json",
+ "rune-json",
 ]
 
 [[package]]
@@ -3946,7 +3946,7 @@ version = "0.0.1"
 dependencies = [
  "rune",
  "rune-gpu",
- "serde_json",
+ "rune-json",
 ]
 
 [[package]]
