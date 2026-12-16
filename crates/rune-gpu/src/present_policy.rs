@@ -57,6 +57,23 @@ pub fn parse_dx12_driver_version(driver: &str) -> Option<[u16; 4]> {
     parts.next().is_none().then_some(out)
 }
 
+/// Extracts the Windows DX12 `a.b.c.d` driver version from `info.driver` or `info.driver_info`.
+///
+/// `wgpu-hal` populates `info.driver` (with empty `driver_info`), whereas Rune's direct DX12
+/// backend populates `info.driver_info` (with empty `driver`). Prefers a non-zero major version
+/// (`major >= 1`) when either field reports `"0.0.0.0"`.
+pub fn dx12_driver_version(info: &crate::AdapterInfo) -> Option<[u16; 4]> {
+    let from_driver = parse_dx12_driver_version(&info.driver);
+    if matches!(from_driver, Some([major, ..]) if major >= 1) {
+        return from_driver;
+    }
+    let from_info = parse_dx12_driver_version(&info.driver_info);
+    if matches!(from_info, Some([major, ..]) if major >= 1) {
+        return from_info;
+    }
+    from_driver.or(from_info)
+}
+
 /// Whether `driver` names a legacy Intel Windows DX12 driver (`1 <= major < 26`, such as
 /// `20.19.15.5126`, `21.20.16.4550`, or `10.18.15.4248`).
 ///
@@ -103,7 +120,11 @@ pub fn is_dx12_warp(info: &crate::AdapterInfo) -> bool {
 pub fn is_legacy_intel_dx12(info: &crate::AdapterInfo) -> bool {
     info.backend == crate::Backend::Dx12
         && info.vendor == INTEL_VENDOR_ID
-        && (is_intel_haswell_device_id(info.device) || is_legacy_intel_dx12_driver(&info.driver))
+        && (is_intel_haswell_device_id(info.device)
+            || matches!(
+                dx12_driver_version(info),
+                Some([major, ..]) if (1..MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR).contains(&major)
+            ))
 }
 
 /// Whether `info` is a pre-27 or Haswell Intel Windows DX12 adapter.
@@ -114,7 +135,7 @@ fn is_pre_27_or_haswell_intel_dx12(info: &crate::AdapterInfo) -> bool {
     info.backend == crate::Backend::Dx12
         && info.vendor == INTEL_VENDOR_ID
         && (matches!(
-            parse_dx12_driver_version(&info.driver),
+            dx12_driver_version(info),
             Some([major, ..]) if (1..MIN_INTEL_DX12_GPU_GLYPH_FILL_MAJOR).contains(&major)
         ) || is_intel_haswell_device_id(info.device))
 }
@@ -127,7 +148,7 @@ pub fn dx12_disables_sub4byte_t2t_copy(info: &crate::AdapterInfo) -> bool {
         && info.vendor == INTEL_VENDOR_ID
         && (is_legacy_intel_igpu_device_id(info.device)
             || matches!(
-                parse_dx12_driver_version(&info.driver),
+                dx12_driver_version(info),
                 Some([major, ..]) if (1..MIN_INTEL_DX12_SUB4BYTE_T2T_COPY_MAJOR).contains(&major)
             ))
 }

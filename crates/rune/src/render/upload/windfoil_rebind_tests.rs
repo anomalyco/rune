@@ -234,7 +234,7 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
             .atlas
             .usage()
             .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
-        !renderer.core.cpu_atlas_fills(),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     assert_eq!(atlas.outlines.support(), Support::Drawn);
     assert_eq!(
@@ -433,14 +433,14 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
             .atlas
             .usage()
             .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
-        !renderer.core.cpu_atlas_fills(),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     assert_eq!(
         renderer.atlas_pages[0]
             .0
             .usage()
             .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
-        !renderer.core.cpu_atlas_fills(),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     let ver1_after = renderer
         .layers
@@ -638,7 +638,7 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
             .atlas
             .usage()
             .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
-        !renderer.core.cpu_atlas_fills(),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     assert_eq!(renderer.atlas_pages.len(), 1);
     assert_eq!(
@@ -646,7 +646,7 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
             .0
             .usage()
             .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
-        !renderer.core.cpu_atlas_fills(),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
 
     let target = Offscreen::new(device, SIZE.0, SIZE.1);

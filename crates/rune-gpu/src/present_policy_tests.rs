@@ -1,9 +1,9 @@
 use super::{
     ARM_VENDOR_ID, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
     MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID,
-    dx12_disables_compact_glyphs, dx12_disables_sub4byte_t2t_copy, dx12_handover_swapchain_kind,
-    dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames, is_dx12_warp,
-    is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
+    dx12_disables_compact_glyphs, dx12_disables_sub4byte_t2t_copy, dx12_driver_version,
+    dx12_handover_swapchain_kind, dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames,
+    is_dx12_warp, is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
     is_low_fill_rate_intel_igpu, is_mobile_gpu, outline_gliding_for_adapter_with,
     parse_dx12_driver_version, parse_outline_glide_override, warp_handover_prefers_hwnd,
     whole_frames_reason,
@@ -449,4 +449,61 @@ fn legacy_intel_dx12_glyph_atlas_and_compact_policies_match_driver_and_device_ma
     let hd520_vk = adapter(Backend::Vulkan, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "21.20.16.4550");
     assert_eq!(flags(&hd520_vk), (false, false, false, false));
     assert!(!dx12_uses_cpu_glyph_atlas_fills_with(&hd520_vk, Some(true)));
+}
+
+#[test]
+fn direct_dx12_driver_info_adapter_shape_matches_wgpu_driver_shape() {
+    use crate::{Backend, DeviceType};
+
+    let direct = |device_type: DeviceType, device: u32, name: &str, driver: &str, driver_info: &str| {
+        crate::AdapterInfo {
+            name: name.into(),
+            vendor: INTEL_VENDOR_ID,
+            device,
+            driver: driver.into(),
+            driver_info: driver_info.into(),
+            ..crate::AdapterInfo::new(device_type, Backend::Dx12)
+        }
+    };
+    let flags = |info: &crate::AdapterInfo| {
+        (
+            forces_whole_frames(info),
+            dx12_disables_sub4byte_t2t_copy(info),
+            dx12_uses_cpu_glyph_atlas_fills_with(info, None),
+            dx12_disables_compact_glyphs(info),
+        )
+    };
+
+    // Real direct_dx12 shape: driver == "", driver_info == "21.20.16.4550" on HD 520.
+    let hd520_direct = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "", "21.20.16.4550");
+    let hd520_wgpu = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "21.20.16.4550");
+    assert_eq!(dx12_driver_version(&hd520_direct), Some([21, 20, 16, 4550]));
+    assert_eq!(flags(&hd520_direct), (true, true, true, true));
+    assert_eq!(flags(&hd520_direct), flags(&hd520_wgpu));
+    assert_eq!(whole_frames_reason(&hd520_direct), Some("legacy intel dx12"));
+
+    // Unknown "0.0.0.0" in driver_info on modern Xe2 must never false-positive.
+    let xe2_zero = direct(DeviceType::IntegratedGpu, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "", "0.0.0.0");
+    assert_eq!(dx12_driver_version(&xe2_zero), Some([0, 0, 0, 0]));
+    assert_eq!(flags(&xe2_zero), (false, false, false, false));
+
+    // Skylake on direct_dx12 driver_info "31.0.101.2125" disables only sub-4-byte T2T copy.
+    let hd520_31 = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "", "31.0.101.2125");
+    assert_eq!(dx12_driver_version(&hd520_31), Some([31, 0, 101, 2125]));
+    assert_eq!(flags(&hd520_31), (false, true, false, false));
+
+    // Skylake on direct_dx12 driver_info "26.20.100.8141" allows partial present, keeps CPU fills/no T2T/no compact.
+    let hd520_26 = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "", "26.20.100.8141");
+    assert_eq!(flags(&hd520_26), (false, true, true, true));
+
+    // Non-zero driver_info wins over a placeholder "0.0.0.0" driver string.
+    let zero_driver_real_info = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "0.0.0.0", "21.20.16.4550");
+    assert_eq!(dx12_driver_version(&zero_driver_real_info), Some([21, 20, 16, 4550]));
+    assert_eq!(flags(&zero_driver_real_info), (true, true, true, true));
+
+    // Modern Arc / Xe2 on direct_dx12 driver_info "32.0.101.6078" stay off all four.
+    let arc_direct = direct(DeviceType::DiscreteGpu, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "", "32.0.101.6078");
+    let xe2_direct = direct(DeviceType::IntegratedGpu, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "", "32.0.101.6078");
+    assert_eq!(flags(&arc_direct), (false, false, false, false));
+    assert_eq!(flags(&xe2_direct), (false, false, false, false));
 }

@@ -281,8 +281,8 @@ fn second_renderer_does_not_copy_blank_rows_for_first_renderers_promoted_gpu_mas
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer_a = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");
     renderer_a.attach_gpu(&gpu);
-    if renderer_a.core.is_software_adapter() {
-        // Software adapters fill Windfoil masks on CPU and never create GPU-only GpuMasks.
+    if renderer_a.core.uses_cpu_atlas_fills() || !renderer_a.core.allows_atlas_t2t_copy() {
+        // CPU-filled and non-T2T-copy adapters retain CPU outlines and never create GPU-only GpuMasks.
         return;
     }
     let mut renderer_b = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");

@@ -533,11 +533,10 @@ impl Renderer {
             self.uploads.atlas_resets = atlas.resets();
             self.uploads.atlas_external_rows.clear();
         }
-        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`), or all queued Windfoil masks when
-        // `cpu_atlas_fills` is `true` (software adapters or legacy Intel DX12), into their atlas
-        // pages strictly before glyph atlas page uploads so touched pages reach the GPU without
-        // invoking GPU `FillPass`.
+        // Flush CPU-only masks (`COVERAGE_LCD_BGR`), or all Windfoil masks when `cpu_atlas_fills`
+        // is `true`, before page uploads; retain CPU outlines whenever T2T growth copy is off.
         flush_pre_upload_fills(atlas, self.cpu_atlas_fills);
+        if !self.allow_atlas_t2t_copy { atlas.ensure_cpu_outlines(); }
         let (atlas_mutated, glyph_dropped_or_replaced, atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
         let pages::GlyphPageSync {
@@ -588,7 +587,7 @@ impl Renderer {
         } else if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
-        Self::release_cpu_outlines(atlas, retain_cpu || self.cpu_atlas_fills);
+        Self::release_cpu_outlines(atlas, retain_cpu || self.retains_cpu_outlines());
         glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {

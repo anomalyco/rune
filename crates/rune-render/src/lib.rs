@@ -436,8 +436,23 @@ impl Renderer {
     /// (software adapters and legacy pre-27/Haswell Intel DX12 drivers).
     #[doc(hidden)]
     #[inline]
-    pub fn cpu_atlas_fills(&self) -> bool {
+    pub fn uses_cpu_atlas_fills(&self) -> bool {
         self.cpu_atlas_fills
+    }
+
+    /// Whether this renderer allows `R8Unorm` texture-to-texture copies when growing or shrinking
+    /// glyph atlas pages (disabled on legacy Gen7–Gen11 Intel iGPUs and Intel DX12 drivers `< 31.*`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn allows_atlas_t2t_copy(&self) -> bool {
+        self.allow_atlas_t2t_copy
+    }
+
+    /// Whether this renderer keeps `OutlineStore` on `OutlineBacking::Cpu` so CPU fills and
+    /// non-T2T-copy page-growth resends never lose settled Windfoil glyphs after `rest()`.
+    #[inline]
+    pub(crate) fn retains_cpu_outlines(&self) -> bool {
+        self.cpu_atlas_fills || !self.allow_atlas_t2t_copy
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
