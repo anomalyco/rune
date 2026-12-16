@@ -7,7 +7,8 @@ use super::storage::{
 };
 use super::{
     Anim, Animatable, Color, FxMap, Handover, NONE, Node, NodeId, Path, Presented, PropId, Rect,
-    Rest, Reveal, Scene, SceneIndex, TrackId, Vec2, encode_resting, lanes, prop,
+    Rest, Reveal, Scene, SceneIndex, SlotRef, TrackId, Vec2, decode_slot, encode_resting, lanes,
+    prop,
 };
 
 const IDLE_OUT_CAP: usize = 256;
@@ -363,45 +364,64 @@ impl Scene {
 
     fn prune_stale_cached_tracks(&mut self) {
         if self.hot_tracks.live_len() != 0 {
-            for node in &mut self.nodes {
-                if !node.is_alive() || node.hot_slot == NONE {
+            for i in 0..self.nodes.len() {
+                if !self.nodes[i].is_alive() || self.nodes[i].hot_slot == NONE {
                     continue;
                 }
-                let hot_slot = node.hot_slot;
+                let node_id = self.nodes[i].id;
+                let hot_slot = self.nodes[i].hot_slot;
                 for (h, slot) in self.hot_tracks.slot_mut(hot_slot).iter_mut().enumerate() {
+                    let prop_id = HOT_PROPS[h];
                     if let Some(id) = *slot
-                        && self.store.owner(id) != Some((node.id, HOT_PROPS[h]))
+                        && self.store.owner(id) != Some((node_id, prop_id))
                     {
                         *slot = None;
-                        node.track_mask &= !(1u16 << HOT_PROPS[h].0);
+                        self.nodes[i].track_mask &= !(1u16 << prop_id.0);
+                        Self::push_changed(&mut self.nodes, &mut self.dirty_slots, self.dirty_all, i, prop_id);
                     }
                 }
-                if (node.track_mask & HOT_TRACK_MASK) == 0 {
+                if (self.nodes[i].track_mask & HOT_TRACK_MASK) == 0 {
                     self.hot_tracks.free(hot_slot);
-                    node.hot_slot = NONE;
+                    self.nodes[i].hot_slot = NONE;
                 }
             }
         }
         if !self.cold_tracks.is_empty() {
             let store = &self.store;
             let nodes = &mut self.nodes;
+            let dirty_slots = &mut self.dirty_slots;
+            let dirty_all = self.dirty_all;
             self.cold_tracks.retain(|&key, id| {
                 let (slot, prop_id) = split_cold_track_key(key);
-                let Some(node) = nodes.get_mut(slot as usize) else {
+                let i = slot as usize;
+                let Some(node) = nodes.get_mut(i) else {
                     return false;
                 };
                 if node.is_alive() && store.owner(*id) == Some((node.id, prop_id)) {
                     true
                 } else {
                     node.track_mask &= !(1u16 << prop_id.0);
+                    Self::push_changed(nodes, dirty_slots, dirty_all, i, prop_id);
                     false
                 }
             });
         }
         if !self.presence_opacity_tracks.is_empty() {
             let store = &self.store;
-            self.presence_opacity_tracks
-                .retain(|&node_key, id| store.owner(*id) == Some((NodeId(node_key), prop::PRESENCE_OPACITY.id)));
+            let index = &self.index;
+            let nodes = &mut self.nodes;
+            let dirty_slots = &mut self.dirty_slots;
+            let dirty_all = self.dirty_all;
+            self.presence_opacity_tracks.retain(|&node_key, id| {
+                if store.owner(*id) == Some((NodeId(node_key), prop::PRESENCE_OPACITY.id)) {
+                    true
+                } else {
+                    if let Some(SlotRef::Active(i)) = index.get(&node_key).copied().and_then(decode_slot) {
+                        Self::push_changed(nodes, dirty_slots, dirty_all, i, prop::PRESENCE_OPACITY.id);
+                    }
+                    false
+                }
+            });
         }
     }
 
