@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use super::helpers::{entry_stage, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved};
 use super::matrix::emit_cbuffer_global;
 use super::{HlslOptions, HlslWriter};
+use crate::wgsl::WgslError;
 use crate::wgsl::ast::{AccessMode, AddressSpace, Expr, FnDecl, Stmt, TemplateArg};
 use crate::wgsl::check::{GlobalBindingInfo, Type, ValidatedModule};
 
@@ -242,14 +243,8 @@ struct OccupiedRegisters {
 }
 
 impl OccupiedRegisters {
-    fn from_options(globals: &[GlobalBindingInfo], opts: &HlslOptions, has_imm: bool) -> Self {
+    fn from_options(globals: &[GlobalBindingInfo], opts: &HlslOptions) -> Self {
         let mut occ = Self::default();
-        if let Some(imm) = opts.immediates_register {
-            occ.cbv.insert(imm);
-        }
-        if has_imm {
-            occ.cbv.insert((0, 0));
-        }
         for &sr in opts.sampler_index_buffers.values() {
             occ.srv.insert(sr);
         }
@@ -285,49 +280,77 @@ impl OccupiedRegisters {
     }
 }
 
-fn advance_slot(cursor: &mut (u32, u32)) {
-    if let Some(next) = cursor.1.checked_add(1) {
-        cursor.1 = next;
+fn next_slot(slot: (u32, u32)) -> Option<(u32, u32)> {
+    if let Some(next_reg) = slot.1.checked_add(1) {
+        Some((slot.0, next_reg))
     } else {
-        cursor.0 = cursor.0.wrapping_add(1);
-        cursor.1 = 0;
+        slot.0.checked_add(1).map(|next_space| (next_space, 0))
     }
 }
 
-fn alloc_reg(cursor: &mut (u32, u32), occupied: &mut HashSet<(u32, u32)>) -> (u32, u32) {
-    while occupied.contains(cursor) {
-        advance_slot(cursor);
+pub(super) fn alloc_reg(
+    cursor: &mut Option<(u32, u32)>,
+    occupied: &mut HashSet<(u32, u32)>,
+    class: char,
+) -> Result<(u32, u32), WgslError> {
+    while let Some(slot) = *cursor {
+        *cursor = next_slot(slot);
+        if occupied.insert(slot) {
+            return Ok(slot);
+        }
     }
-    let slot = *cursor;
-    occupied.insert(slot);
-    advance_slot(cursor);
-    slot
+    Err(WgslError::msg(format!("exhausted HLSL '{class}' register space")))
 }
 
 impl<'a> HlslWriter<'a> {
-    pub(super) fn write_globals(&mut self) {
+    pub(super) fn write_globals(&mut self) -> Result<(), WgslError> {
         let globals: &'a [GlobalBindingInfo] = self.module.globals();
-        let mut cbv = (0u32, 0u32);
-        let mut srv = (0u32, 0u32);
-        let mut uav = (0u32, 0u32);
-        let mut smp_cursors: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut cbv = Some((0u32, 0u32));
+        let mut srv = Some((0u32, 0u32));
+        let mut uav = Some((0u32, 0u32));
+        let mut smp_cursors: HashMap<u32, Option<(u32, u32)>> = HashMap::new();
 
         let has_imm = globals
             .iter()
             .any(|g| g.space == AddressSpace::Immediate && self.reachable.includes_global(&g.name));
-        let mut occupied = OccupiedRegisters::from_options(globals, self.opts, has_imm);
+        let mut occupied = OccupiedRegisters::from_options(globals, self.opts);
         let mut emitted_any = false;
 
         if has_imm {
-            let (sp, reg) = self.opts.immediates_register.unwrap_or(cbv);
+            let (sp, reg) = if let Some(imm) = self.opts.immediates_register {
+                if let Some(conflict) = globals.iter().find(|g| {
+                    self.reachable.includes_global(&g.name)
+                        && matches!(global_register_class(g), Some(RegisterClass::Cbv))
+                        && self
+                            .opts
+                            .resource_map
+                            .get(&(g.group.unwrap_or(0), g.binding.unwrap_or(0)))
+                            == Some(&imm)
+                }) {
+                    return Err(WgslError::msg(format!(
+                        "HLSL immediates_register (b{}, space{}) collides with uniform '{}' at @group({}) @binding({})",
+                        imm.1,
+                        imm.0,
+                        conflict.name,
+                        conflict.group.unwrap_or(0),
+                        conflict.binding.unwrap_or(0)
+                    )));
+                }
+                occupied.cbv.insert(imm);
+                imm
+            } else {
+                let mut imm_cursor = Some((0u32, 0u32));
+                alloc_reg(&mut imm_cursor, &mut occupied.cbv, 'b')?
+            };
             for g in globals {
                 if g.space == AddressSpace::Immediate && self.reachable.includes_global(&g.name) {
                     emit_cbuffer_global(&mut self.out, "_Imm", &g.name, &g.ty, reg, sp);
                     emitted_any = true;
                 }
             }
-            cbv.0 += 1;
-            cbv.1 += 1;
+            cbv = Some((1, 1));
+        } else if let Some(imm) = self.opts.immediates_register {
+            occupied.cbv.insert(imm);
         }
 
         let use_heap = !self.opts.sampler_index_buffers.is_empty();
@@ -385,13 +408,31 @@ impl<'a> HlslWriter<'a> {
                         )
                         .ok();
                     } else {
-                        let (sp, reg) = explicit.unwrap_or_else(|| {
-                            let cursor = smp_cursors.entry(key.0).or_insert((key.0, 0));
-                            if use_heap && cursor.0 == 0 && cursor.1 < SAMPLER_HEAP_SPACE0_END {
-                                cursor.1 = SAMPLER_HEAP_SPACE0_END;
+                        let (sp, reg) = match explicit {
+                            Some((sp, reg)) => {
+                                if use_heap && sp == 0 && reg < SAMPLER_HEAP_SPACE0_END {
+                                    return Err(WgslError::msg(format!(
+                                        "HLSL explicit sampler register (s{reg}, space0) for '{}' at @group({}) @binding({}) collides with _SamplerHeap range s0..s{}",
+                                        g.name,
+                                        key.0,
+                                        key.1,
+                                        SAMPLER_HEAP_SPACE0_END - 1
+                                    )));
+                                }
+                                (sp, reg)
                             }
-                            alloc_reg(cursor, &mut occupied.smp)
-                        });
+                            None => {
+                                let cursor = smp_cursors.entry(key.0).or_insert(Some((key.0, 0)));
+                                if let Some((sp, reg)) = cursor
+                                    && use_heap
+                                    && *sp == 0
+                                    && *reg < SAMPLER_HEAP_SPACE0_END
+                                {
+                                    *reg = SAMPLER_HEAP_SPACE0_END;
+                                }
+                                alloc_reg(cursor, &mut occupied.smp, 's')?
+                            }
+                        };
                         let st = if g.ty == Type::SamplerComparison {
                             "SamplerComparisonState"
                         } else {
@@ -402,8 +443,10 @@ impl<'a> HlslWriter<'a> {
                     emitted_any = true;
                 }
                 Type::Texture2d(s) => {
-                    let (sp, reg) =
-                        explicit.unwrap_or_else(|| alloc_reg(&mut srv, &mut occupied.srv));
+                    let (sp, reg) = match explicit {
+                        Some(sr) => sr,
+                        None => alloc_reg(&mut srv, &mut occupied.srv, 't')?,
+                    };
                     writeln!(
                         self.out,
                         "Texture2D<{}4> {} : register(t{reg}, space{sp});",
@@ -414,8 +457,10 @@ impl<'a> HlslWriter<'a> {
                     emitted_any = true;
                 }
                 Type::Texture3d(s) => {
-                    let (sp, reg) =
-                        explicit.unwrap_or_else(|| alloc_reg(&mut srv, &mut occupied.srv));
+                    let (sp, reg) = match explicit {
+                        Some(sr) => sr,
+                        None => alloc_reg(&mut srv, &mut occupied.srv, 't')?,
+                    };
                     writeln!(
                         self.out,
                         "Texture3D<{}4> {} : register(t{reg}, space{sp});",
@@ -426,8 +471,10 @@ impl<'a> HlslWriter<'a> {
                     emitted_any = true;
                 }
                 Type::TextureStorage2d { .. } => {
-                    let (sp, reg) =
-                        explicit.unwrap_or_else(|| alloc_reg(&mut uav, &mut occupied.uav));
+                    let (sp, reg) = match explicit {
+                        Some(sr) => sr,
+                        None => alloc_reg(&mut uav, &mut occupied.uav, 'u')?,
+                    };
                     writeln!(
                         self.out,
                         "RWTexture2D<float4> {} : register(u{reg}, space{sp});",
@@ -437,8 +484,10 @@ impl<'a> HlslWriter<'a> {
                     emitted_any = true;
                 }
                 _ if g.space == AddressSpace::Uniform => {
-                    let (sp, reg) =
-                        explicit.unwrap_or_else(|| alloc_reg(&mut cbv, &mut occupied.cbv));
+                    let (sp, reg) = match explicit {
+                        Some(sr) => sr,
+                        None => alloc_reg(&mut cbv, &mut occupied.cbv, 'b')?,
+                    };
                     emit_cbuffer_global(&mut self.out, "_U", &g.name, &g.ty, reg, sp);
                     emitted_any = true;
                 }
@@ -446,8 +495,10 @@ impl<'a> HlslWriter<'a> {
                     // Matches DX12 raw buffer views (`D3D12_BUFFER_{SRV,UAV}_FLAG_RAW`).
                     // Unannotated `var<storage>` defaults to read-only in WGSL.
                     if g.access != Some(AccessMode::ReadWrite) {
-                        let (sp, reg) =
-                            explicit.unwrap_or_else(|| alloc_reg(&mut srv, &mut occupied.srv));
+                        let (sp, reg) = match explicit {
+                            Some(sr) => sr,
+                            None => alloc_reg(&mut srv, &mut occupied.srv, 't')?,
+                        };
                         writeln!(
                             self.out,
                             "ByteAddressBuffer {} : register(t{reg}, space{sp});",
@@ -455,8 +506,10 @@ impl<'a> HlslWriter<'a> {
                         )
                         .ok();
                     } else {
-                        let (sp, reg) =
-                            explicit.unwrap_or_else(|| alloc_reg(&mut uav, &mut occupied.uav));
+                        let (sp, reg) = match explicit {
+                            Some(sr) => sr,
+                            None => alloc_reg(&mut uav, &mut occupied.uav, 'u')?,
+                        };
                         writeln!(
                             self.out,
                             "RWByteAddressBuffer {} : register(u{reg}, space{sp});",
@@ -472,5 +525,6 @@ impl<'a> HlslWriter<'a> {
         if emitted_any {
             self.out.push('\n');
         }
+        Ok(())
     }
 }

@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use super::bindings::alloc_reg;
 use super::emit_hlsl;
 use crate::wgsl::ast::{Expr, Stmt};
 use crate::wgsl::tests::verify_hlsl_with_fxc;
@@ -442,4 +443,215 @@ fn cs_dead() {
     assert!(!mat.source.contains("_rune_store_mat4x4"), "HLSL:\n{}", mat.source);
     assert_no_duplicate_registers(&mat.source);
     verify_hlsl_with_fxc("mat_cx2_and_pruned_storage", &mat.source, &mat.entry_points);
+}
+
+#[test]
+fn immediate_default_skips_occupied_b0_and_explicit_collision_errors() {
+    let src = r#"
+struct BoxVec { v: vec4<f32> }
+var<immediate> imm: BoxVec;
+@group(0) @binding(0) var<uniform> u0: BoxVec;
+@group(1) @binding(0) var<uniform> u_extra: BoxVec;
+
+@fragment
+fn fs_all() -> @location(0) vec4<f32> {
+    return imm.v + u0.v + u_extra.v;
+}
+
+@fragment
+fn fs_imm_only() -> @location(0) vec4<f32> {
+    return imm.v;
+}
+"#;
+    // Default immediates_register skips b0, space0 already claimed by u0 in resource_map.
+    let mut default_opts =
+        HlslOptions { entry_point: Some("fs_all".to_owned()), ..Default::default() };
+    default_opts.resource_map.insert((0, 0), (0, 0));
+    let out = compile_to_hlsl(src, &default_opts).expect("compile immediate skipping b0");
+    assert!(
+        out.source.contains("cbuffer _Imm_imm : register(b1, space0)"),
+        "HLSL:\n{}",
+        out.source
+    );
+    assert!(out.source.contains("cbuffer _U_u0 : register(b0, space0)"), "HLSL:\n{}", out.source);
+    assert!(
+        out.source.contains("cbuffer _U_u_extra : register(b1, space1)"),
+        "HLSL:\n{}",
+        out.source
+    );
+    assert_no_duplicate_registers(&out.source);
+    verify_hlsl_with_fxc("immediate_skips_occupied_b0", &out.source, &out.entry_points);
+
+    // Explicit immediates_register colliding with a reachable explicit uniform fails cleanly.
+    let mut conflict_opts = HlslOptions {
+        entry_point: Some("fs_all".to_owned()),
+        immediates_register: Some((0, 0)),
+        ..Default::default()
+    };
+    conflict_opts.resource_map.insert((0, 0), (0, 0));
+    let err = compile_to_hlsl(src, &conflict_opts)
+        .expect_err("explicit immediates collision with reachable uniform must fail");
+    assert!(err.message.contains("immediates_register"), "unexpected error: {err}");
+
+    // Same explicit immediates_register succeeds when the colliding uniform is pruned.
+    let mut pruned_opts = HlslOptions {
+        entry_point: Some("fs_imm_only".to_owned()),
+        immediates_register: Some((0, 0)),
+        ..Default::default()
+    };
+    pruned_opts.resource_map.insert((0, 0), (0, 0));
+    let pruned = compile_to_hlsl(src, &pruned_opts).expect("pruned uniform does not collide");
+    assert!(
+        pruned.source.contains("cbuffer _Imm_imm : register(b0, space0)"),
+        "HLSL:\n{}",
+        pruned.source
+    );
+    assert!(!pruned.source.contains("_U_u0"), "HLSL:\n{}", pruned.source);
+    assert_no_duplicate_registers(&pruned.source);
+    verify_hlsl_with_fxc("immediate_explicit_pruned_uniform", &pruned.source, &pruned.entry_points);
+}
+
+#[test]
+fn explicit_direct_sampler_heap_collision_errors_and_register_exhaustion_fails() {
+    let src = r#"
+@group(0) @binding(0) var s_direct: sampler;
+@group(1) @binding(0) var s_heap: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_both() -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(0.5, 0.5);
+    return textureSample(tex, s_direct, uv) + textureSample(tex, s_heap, uv);
+}
+
+@fragment
+fn fs_heap_only() -> @location(0) vec4<f32> {
+    return textureSample(tex, s_heap, vec2<f32>(0.5, 0.5));
+}
+"#;
+    for bad_reg in [0u32, 4095u32] {
+        let mut opts =
+            HlslOptions { entry_point: Some("fs_both".to_owned()), ..Default::default() };
+        opts.sampler_index_buffers.insert(1, (0, 1));
+        opts.resource_map.insert((0, 1), (0, 0));
+        opts.resource_map.insert((0, 0), (0, bad_reg));
+        let err = compile_to_hlsl(src, &opts)
+            .expect_err("explicit direct sampler inside s0..s4095 must fail when heap is active");
+        assert!(err.message.contains("_SamplerHeap"), "unexpected error: {err}");
+    }
+
+    for (slot, expected) in [
+        ((0, 4096), "SamplerState s_direct : register(s4096, space0);"),
+        ((1, 0), "SamplerState s_direct : register(s0, space1);"),
+    ] {
+        let mut opts =
+            HlslOptions { entry_point: Some("fs_both".to_owned()), ..Default::default() };
+        opts.sampler_index_buffers.insert(1, (0, 1));
+        opts.resource_map.insert((0, 1), (0, 0));
+        opts.resource_map.insert((0, 0), slot);
+        let ok = compile_to_hlsl(src, &opts).expect("disjoint explicit direct sampler succeeds");
+        assert!(ok.source.contains(expected), "missing `{expected}` in:\n{}", ok.source);
+        assert_no_duplicate_registers(&ok.source);
+        verify_hlsl_with_fxc("explicit_direct_sampler_disjoint", &ok.source, &ok.entry_points);
+    }
+
+    let mut pruned_opts =
+        HlslOptions { entry_point: Some("fs_heap_only".to_owned()), ..Default::default() };
+    pruned_opts.sampler_index_buffers.insert(1, (0, 1));
+    pruned_opts.resource_map.insert((0, 1), (0, 0));
+    pruned_opts.resource_map.insert((0, 0), (0, 0));
+    let pruned = compile_to_hlsl(src, &pruned_opts).expect("pruned direct sampler is ignored");
+    assert!(!pruned.source.contains("s_direct"), "HLSL:\n{}", pruned.source);
+
+    // Register space advances via checked_add and returns Err rather than wrapping to (0, 0).
+    let mut occ = HashSet::from([(0u32, u32::MAX)]);
+    let mut cur = Some((0u32, u32::MAX));
+    assert_eq!(alloc_reg(&mut cur, &mut occ, 't').expect("carry into space 1"), (1, 0));
+
+    let mut occ_end = HashSet::new();
+    let mut cur_end = Some((u32::MAX, u32::MAX));
+    assert_eq!(
+        alloc_reg(&mut cur_end, &mut occ_end, 'b').expect("final slot allocated once"),
+        (u32::MAX, u32::MAX)
+    );
+    let err = alloc_reg(&mut cur_end, &mut occ_end, 'b').expect_err("exhausted space must error");
+    assert!(err.message.contains("exhausted"), "unexpected error: {err}");
+}
+
+#[test]
+fn raw_storage_self_init_and_post_if_shadowing_preserve_loads() {
+    let self_init_src = r#"
+@group(0) @binding(0) var<storage, read> s: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_let() {
+    let s = s[0u];
+    out_buf[0u] = s;
+}
+
+@compute @workgroup_size(1)
+fn cs_var() {
+    var s = s[1u];
+    out_buf[0u] = s;
+}
+
+@compute @workgroup_size(1)
+fn cs_arr() {
+    let s = array<f32, 1>(s[0u]);
+    out_buf[0u] = s[0u];
+}
+"#;
+    let out = compile_to_hlsl(self_init_src, &HlslOptions::default()).expect("compile self-init");
+    assert!(
+        out.source.contains("const float s = asfloat(s.Load(((uint)(0u) * 4u)));"),
+        "missing raw-buffer load in `let s = s[0u]`:\n{}",
+        out.source
+    );
+    assert!(
+        out.source.contains("float s = asfloat(s.Load(((uint)(1u) * 4u)));"),
+        "missing raw-buffer load in `var s = s[1u]`:\n{}",
+        out.source
+    );
+    assert!(
+        out.source.contains("const float s[1] = { asfloat(s.Load(((uint)(0u) * 4u))) };"),
+        "missing raw-buffer load in array self-init:\n{}",
+        out.source
+    );
+    assert!(
+        out.source.contains("out_buf.Store(((uint)(0u) * 4u), asuint(s[0u]));"),
+        "local array read after self-init should not become raw-buffer load:\n{}",
+        out.source
+    );
+
+    let scoped_src = r#"
+@group(0) @binding(0) var<storage, read> s: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_scoped(@builtin(global_invocation_id) id: vec3<u32>) {
+    var acc = 0.0;
+    if (id.x == 0u) {
+        let s = 2.0;
+        acc += s;
+    } else {
+        let s = array<f32, 1>(3.0);
+        acc += s[0u];
+    }
+    for (var s = 0u; s < 1u; s++) {
+        acc += f32(s);
+    }
+    acc += s[0u];
+    out_buf[0u] = acc;
+}
+"#;
+    let scoped = compile_to_hlsl(scoped_src, &HlslOptions::default()).expect("compile scoped");
+    assert!(
+        scoped.source.contains("acc += asfloat(s.Load(((uint)(0u) * 4u)));"),
+        "raw-buffer load after shadowing if/else/for must be restored:\n{}",
+        scoped.source
+    );
+    assert!(scoped.source.contains("acc += s;"), "HLSL:\n{}", scoped.source);
+    assert!(scoped.source.contains("acc += s[0u];"), "HLSL:\n{}", scoped.source);
+    verify_hlsl_with_fxc("raw_storage_post_if_shadowing", &scoped.source, &scoped.entry_points);
 }
