@@ -255,6 +255,9 @@ pub fn repair_interrupted(
 
     let verified_stage = store.and_then(receipt::staged).and_then(|st| {
         let staged_dir = st.staged_path(root);
+        if stage_has_draining_marker(&staged_dir) {
+            return None;
+        }
         bundle::matches_id_for_version(
             &staged_dir,
             exe_name,
@@ -276,7 +279,12 @@ pub fn repair_interrupted(
     // - Only if no intact `dead_old` exists, merge remaining `verified_stage` entries into `root`.
     if root.is_dir() {
         if let Some(old) = dead_old {
-            let evac_complete = old.join(EVACUATION_COMPLETE_MARKER).is_file();
+            let evac_complete = match std::fs::symlink_metadata(old.join(EVACUATION_COMPLETE_MARKER))
+            {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => return false,
+            };
             let restored = if evac_complete {
                 place_bundle_into_root(&old, root, exe_name, companion_dll)
             } else {
